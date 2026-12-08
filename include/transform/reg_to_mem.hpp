@@ -24,6 +24,7 @@ namespace wolvrix::lib::transform
         bool normalizeWriteConflicts = false;
         bool proveMuxWriteGuards = false;
         bool shareWriteGuards = false;
+        bool includeGroupSymbols = false;
     };
 
     class RegToMemPass : public Pass

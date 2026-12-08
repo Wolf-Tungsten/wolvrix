@@ -4,21 +4,28 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <optional>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #include "emit/system_verilog.hpp"
 #include "slang/numeric/SVInt.h"
@@ -188,6 +195,7 @@ namespace wolvrix::lib::emit
             // Verilator path; populated deterministically for GrhSIM.
             std::string backendModelName;
             std::vector<std::string> trackedInputPorts;
+            std::vector<std::string> trackedOutputPorts;
         };
 
         struct UnitShimInfo
@@ -959,9 +967,1186 @@ namespace wolvrix::lib::emit
             return chunks;
         }
 
+        struct DeferNegedgeWordGuard
+        {
+            std::size_t edgeIdx;
+            std::string repInstanceName;
+            std::string repPortName;
+            std::string driverInstanceName;
+            std::string driverPortName;
+            std::size_t wordIndex;
+            std::uint64_t mask;
+        };
+
+        struct DeferNegedgePortGuard
+        {
+            std::string instanceName;
+            std::string portName;
+            std::string driverInstanceName;
+            std::string driverPortName;
+        };
+
+        struct DeferNegedgePlan
+        {
+            bool enabled = false;
+            std::string clockTopPort;
+            std::vector<std::size_t> negMutableConnectionIndices;
+            std::size_t rawSliceGuardCount = 0;
+            std::size_t guardedEdges = 0;
+            std::vector<DeferNegedgeWordGuard> wordGuards;
+            std::vector<DeferNegedgePortGuard> portGuards;
+            std::unordered_map<std::string, std::string> singleEvalFusedClockShimPortByInstance;
+        };
+
+        DeferNegedgePlan buildDeferNegedgePlan(
+            const wolvrix::lib::grh::Design &design,
+            const PackageManifest &manifest,
+            const std::unordered_map<std::string, UnitShimInfo> &unitShimByInstance,
+            bool repcutSingleEvalFused = false,
+            bool inputDirtyTracking = false)
+        {
+            using wolvrix::lib::grh::Operation;
+            using wolvrix::lib::grh::OperationId;
+            using wolvrix::lib::grh::OperationKind;
+            using wolvrix::lib::grh::ValueId;
+            using wolvrix::lib::grh::ValueIdHash;
+
+            DeferNegedgePlan plan;
+            if (manifest.units.empty())
+            {
+                return plan;
+            }
+            for (const auto &unit : manifest.units)
+            {
+                if (unit.phase != ManifestUnit::Phase::Normal)
+                {
+                    return plan;
+                }
+            }
+
+            using Endpoint = std::pair<std::string, std::string>;
+            std::map<Endpoint, std::size_t> incomingEdgeByUnitPort;
+            std::set<Endpoint> trackedOutputs;
+            std::set<Endpoint> trackedInputs;
+            for (const auto &unit : manifest.units)
+            {
+                for (const auto &outPort : unit.trackedOutputPorts)
+                {
+                    trackedOutputs.insert({unit.instanceName, outPort});
+                }
+                for (const auto &inPort : unit.trackedInputPorts)
+                {
+                    trackedInputs.insert({unit.instanceName, inPort});
+                }
+            }
+            for (std::size_t edgeIdx = 0; edgeIdx < manifest.connections.size(); ++edgeIdx)
+            {
+                const auto &edge = manifest.connections[edgeIdx];
+                if (edge.driver.kind == DriverDesc::Kind::Top)
+                {
+                    for (const auto &sink : edge.sinks)
+                    {
+                        if (sink.kind == SinkDesc::Kind::Top)
+                        {
+                            return plan;
+                        }
+                    }
+                }
+                if (edge.kind == "unit_to_unit")
+                {
+                    if (edge.publishPhase != ManifestEdge::PublishPhase::Final ||
+                        !trackedOutputs.contains({edge.driver.instanceName, edge.driver.portName}))
+                    {
+                        return plan;
+                    }
+                }
+                for (const auto &sink : edge.sinks)
+                {
+                    if (sink.kind == SinkDesc::Kind::Unit)
+                    {
+                        incomingEdgeByUnitPort[{sink.instanceName, sink.portName}] = edgeIdx;
+                    }
+                }
+            }
+
+            std::unordered_map<std::string, int64_t> topInputWidthByName;
+            for (const auto &port : manifest.topInputs)
+            {
+                topInputWidthByName.emplace(port.name, port.width);
+            }
+
+            auto extractOpEvents = [](const Operation &op)
+            {
+                struct OpEvents
+                {
+                    std::vector<std::string> edges;
+                    std::vector<ValueId> values;
+                } info;
+                info.edges = getAttribute<std::vector<std::string>>(op, "eventEdge")
+                                 .value_or(std::vector<std::string>{});
+                if (info.edges.empty())
+                {
+                    return info;
+                }
+                const auto operands = op.operands();
+                std::size_t eventStart = operands.size();
+                switch (op.kind())
+                {
+                case OperationKind::kRegisterWritePort:
+                    eventStart = 3;
+                    break;
+                case OperationKind::kMemoryWritePort:
+                    eventStart = 4;
+                    break;
+                case OperationKind::kBehaviorStateGroup:
+                    eventStart = operands.size() - 1;
+                    break;
+                case OperationKind::kMemoryFillPort:
+                    eventStart = 2;
+                    break;
+                case OperationKind::kSystemTask:
+                case OperationKind::kDpicCall:
+                    eventStart = operands.size() >= info.edges.size()
+                                     ? (operands.size() - info.edges.size())
+                                     : operands.size();
+                    break;
+                default:
+                    eventStart = operands.size();
+                    break;
+                }
+                const std::size_t eventCount =
+                    std::min(info.edges.size(), operands.size() - std::min(eventStart, operands.size()));
+                info.values.reserve(eventCount);
+                for (std::size_t i = 0; i < eventCount; ++i)
+                {
+                    info.values.push_back(operands[eventStart + i]);
+                }
+                info.edges.resize(eventCount);
+                return info;
+            };
+
+            std::unordered_map<std::string, std::size_t> clockCandidateVotes;
+            for (const auto &unit : manifest.units)
+            {
+                const auto *unitGraph = design.findGraph(unit.moduleGraphName);
+                const auto shimIt = unitShimByInstance.find(unit.instanceName);
+                if (!unitGraph || shimIt == unitShimByInstance.end())
+                {
+                    return plan;
+                }
+                const auto &shim = shimIt->second;
+                std::unordered_map<ValueId, std::string, ValueIdHash> top1BitByValue;
+                std::unordered_map<ValueId, std::size_t, ValueIdHash> valuePortCount;
+                for (const auto &port : unitGraph->inputPorts())
+                {
+                    ++valuePortCount[port.value];
+                }
+                for (const auto &port : unitGraph->inputPorts())
+                {
+                    if (valuePortCount[port.value] != 1 || unitGraph->valueWidth(port.value) != 1)
+                    {
+                        continue;
+                    }
+                    const auto shimPortIt = shim.inputPortByGraphName.find(port.name);
+                    if (shimPortIt == shim.inputPortByGraphName.end())
+                    {
+                        continue;
+                    }
+                    const auto edgeIt = incomingEdgeByUnitPort.find({unit.instanceName, shimPortIt->second});
+                    if (edgeIt == incomingEdgeByUnitPort.end())
+                    {
+                        continue;
+                    }
+                    const auto &edge = manifest.connections[edgeIt->second];
+                    if (edge.driver.kind == DriverDesc::Kind::Top &&
+                        topInputWidthByName[edge.driver.portName] == 1)
+                    {
+                        top1BitByValue.emplace(port.value, edge.driver.portName);
+                    }
+                }
+                for (const auto opId : unitGraph->operations())
+                {
+                    const auto events = extractOpEvents(unitGraph->getOperation(opId));
+                    for (const auto evVal : events.values)
+                    {
+                        if (const auto topIt = top1BitByValue.find(evVal); topIt != top1BitByValue.end())
+                        {
+                            ++clockCandidateVotes[topIt->second];
+                        }
+                    }
+                }
+            }
+
+            std::string bestClock;
+            std::size_t bestVotes = 0;
+            std::size_t secondVotes = 0;
+            for (const auto &[candName, votes] : clockCandidateVotes)
+            {
+                if (votes > bestVotes)
+                {
+                    secondVotes = bestVotes;
+                    bestVotes = votes;
+                    bestClock = candName;
+                }
+                else if (votes > secondVotes)
+                {
+                    secondVotes = votes;
+                }
+            }
+            if (bestClock.empty() || bestVotes == 0 || bestVotes <= secondVotes)
+            {
+                return plan;
+            }
+
+            using SliceKey = std::tuple<std::size_t, std::size_t, std::size_t>;
+            std::set<SliceKey> uniqueSliceKeys;
+            std::set<Endpoint> uniquePortGuards;
+            std::set<std::size_t> negMutableEdges;
+            using Mask = std::vector<bool>;
+            std::vector<Mask> zeroBits(manifest.connections.size());
+
+            auto checkConstZeroState = [](const wolvrix::lib::grh::Graph &g, ValueId v) -> int
+            {
+                // Returns 1 if known constant == 0, 2 if known constant != 0, 0 otherwise.
+                if (!v.valid() || v.graph != g.id())
+                {
+                    return 0;
+                }
+                const auto def = g.valueDef(v);
+                if (!def.valid() || g.opKind(def) != OperationKind::kConstant)
+                {
+                    return 0;
+                }
+                const auto lit = getAttribute<std::string>(g.getOperation(def), "constValue");
+                if (!lit)
+                {
+                    return 0;
+                }
+                try
+                {
+                    const auto sv = slang::SVInt::fromString(*lit);
+                    if (sv.hasUnknown())
+                    {
+                        return 0;
+                    }
+                    return sv == 0 ? 1 : 2;
+                }
+                catch (...)
+                {
+                    return 0;
+                }
+            };
+
+            auto zeroMask = [&](const auto &graph, const std::string &instance, const auto &clocks,
+                                const auto &ports, const auto &aliases, auto &memo, auto &visiting,
+                                auto &&self, ValueId v) -> Mask
+            {
+                if (!v.valid() || v.graph != graph.id() || graph.valueWidth(v) <= 0) return {};
+                if (const auto it = memo.find(v); it != memo.end()) return it->second;
+                Mask result(graph.valueWidth(v), false);
+                if (aliases.contains(v) || !visiting.insert(v).second) return result;
+                const auto input = ports.find(v);
+                const auto def = graph.valueDef(v);
+                if (input != ports.end())
+                {
+                    const auto &mask = zeroBits[incomingEdgeByUnitPort.at({instance, input->second})];
+                    if (mask.size() == result.size()) result = mask;
+                }
+                else if (clocks.contains(v)) std::fill(result.begin(), result.end(), true);
+                else if (def.valid())
+                {
+                    const auto op = graph.getOperation(def);
+                    const auto args = op.operands();
+                    const auto kind = op.kind();
+                    auto child = [&](std::size_t i) {
+                        return self(graph, instance, clocks, ports, aliases, memo, visiting, self, args[i]);
+                    };
+                    auto all = [](const Mask &m) { return !m.empty() && std::all_of(m.begin(), m.end(), [](bool b){ return b; }); };
+                    if (kind == OperationKind::kConstant)
+                    {
+                        auto literal = getAttribute<std::string>(op, "constValue");
+                        if (literal) try {
+                            auto sv = slang::SVInt::fromString(*literal);
+                            if (!sv.hasUnknown() && sv.getBitWidth() == result.size())
+                                for (std::size_t i = 0; i < result.size(); ++i)
+                                    result[i] = sv[static_cast<int32_t>(i)].value == 0;
+                        } catch (const std::exception &) {}
+                    }
+                    else if (kind == OperationKind::kConcat)
+                    {
+                        Mask concat;
+                        for (std::size_t i = args.size(); i > 0; --i) {
+                            auto m = child(i-1);
+                            concat.insert(concat.end(), m.begin(), m.end());
+                        }
+                        if (concat.size() == result.size()) result = std::move(concat);
+                    }
+                    else if (args.size() == 1)
+                    {
+                        if (kind == OperationKind::kAssign || kind == OperationKind::kSliceStatic ||
+                            kind == OperationKind::kReplicate || kind == OperationKind::kReduceOr ||
+                            kind == OperationKind::kReduceXor || kind == OperationKind::kReduceAnd)
+                        {
+                            auto m = child(0);
+                            if (kind == OperationKind::kAssign && result.size() == m.size()) result = m;
+                            else if (kind == OperationKind::kSliceStatic)
+                            {
+                                const auto lo = getAttribute<int64_t>(op, "sliceStart");
+                                const auto hi = getAttribute<int64_t>(op, "sliceEnd");
+                                if (lo && hi && *lo >= 0 && *hi >= *lo && static_cast<uint64_t>(*hi) < m.size()
+                                    && static_cast<uint64_t>(*hi - *lo + 1) == result.size())
+                                    std::copy_n(m.begin() + *lo, result.size(), result.begin());
+                            }
+                            else if (kind == OperationKind::kReplicate && !m.empty())
+                                for (std::size_t i = 0; i < result.size(); ++i) result[i] = m[i % m.size()];
+                            else if (kind == OperationKind::kReduceAnd)
+                                result[0] = std::find(m.begin(), m.end(), true) != m.end();
+                            else if (kind == OperationKind::kReduceOr || kind == OperationKind::kReduceXor)
+                                result[0] = all(m);
+                        }
+                    }
+                    else if (args.size() == 2 && (kind == OperationKind::kAnd || kind == OperationKind::kOr ||
+                             kind == OperationKind::kXor || kind == OperationKind::kLogicAnd || kind == OperationKind::kLogicOr))
+                    {
+                        auto a = child(0), b = child(1);
+                        if (kind == OperationKind::kLogicAnd) result[0] = all(a) || all(b);
+                        else if (kind == OperationKind::kLogicOr) result[0] = all(a) && all(b);
+                        else if (a.size() == result.size() && b.size() == result.size())
+                            for (std::size_t i = 0; i < result.size(); ++i)
+                                result[i] = kind == OperationKind::kAnd ? a[i] || b[i] : a[i] && b[i];
+                    }
+                    else if (kind == OperationKind::kMux && args.size() == 3)
+                    {
+                        auto condition = child(0);
+                        auto yes = child(1), no = child(2);
+                        if (yes.size() == result.size() && no.size() == result.size()) {
+                            if (condition.size() == 1 && condition[0]) result = no;
+                            else if (condition.size() == 1 && checkConstZeroState(graph, args[0]) == 2) result = yes;
+                            else for (std::size_t i = 0; i < result.size(); ++i) result[i] = yes[i] && no[i];
+                        }
+                    }
+                }
+                visiting.erase(v);
+                memo.emplace(v, result);
+                return result;
+            };
+
+            // Propagate zero-when-clock-low across unit_to_unit edges to fixed point.
+            for (bool grew = true; grew;)
+            {
+                grew = false;
+                for (const auto &unit : manifest.units)
+                {
+                    const auto *unitGraph = design.findGraph(unit.moduleGraphName);
+                    const auto &shim = unitShimByInstance.at(unit.instanceName);
+                    std::unordered_set<ValueId, ValueIdHash> clockInputValues;
+                    std::unordered_map<ValueId, std::string, ValueIdHash> u2uPortByValue;
+                    std::unordered_set<ValueId, ValueIdHash> seen, aliases;
+                    for (const auto &port : unitGraph->inputPorts())
+                    {
+                        if (!seen.insert(port.value).second) aliases.insert(port.value);
+                        const auto &shimPort = shim.inputPortByGraphName.at(port.name);
+                        const auto edgeIt = incomingEdgeByUnitPort.find({unit.instanceName, shimPort});
+                        if (edgeIt == incomingEdgeByUnitPort.end())
+                        {
+                            continue;
+                        }
+                        const auto &edge = manifest.connections[edgeIt->second];
+                        if (edge.driver.kind == DriverDesc::Kind::Top && edge.driver.portName == bestClock)
+                        {
+                            clockInputValues.insert(port.value);
+                        }
+                        else if (edge.driver.kind == DriverDesc::Kind::Unit)
+                        {
+                            u2uPortByValue.emplace(port.value, shimPort);
+                        }
+                    }
+                    std::unordered_map<std::string, ValueId> outputValueByShimPort;
+                    for (const auto &port : unitGraph->outputPorts())
+                    {
+                        outputValueByShimPort.emplace(shim.outputPortByGraphName.at(port.name), port.value);
+                    }
+                    std::unordered_map<ValueId, Mask, ValueIdHash> memo;
+                    std::unordered_set<ValueId, ValueIdHash> visiting;
+                    for (const auto &edge : manifest.connections)
+                    {
+                        if (edge.kind != "unit_to_unit" || edge.driver.instanceName != unit.instanceName)
+                        {
+                            continue;
+                        }
+                        const auto outIt = outputValueByShimPort.find(edge.driver.portName);
+                        if (outIt == outputValueByShimPort.end())
+                        {
+                            continue;
+                        }
+                        auto m = zeroMask(*unitGraph, unit.instanceName, clockInputValues, u2uPortByValue,
+                                          aliases, memo, visiting, zeroMask, outIt->second);
+                        auto &prior = zeroBits[&edge - manifest.connections.data()];
+                        if (prior.empty()) prior.resize(m.size(), false);
+                        for (std::size_t i = 0; i < m.size(); ++i)
+                            if (m[i] && !prior[i]) { prior[i] = true; grew = true; }
+                    }
+                }
+            }
+
+            for (const auto &unit : manifest.units)
+            {
+                const auto *unitGraph = design.findGraph(unit.moduleGraphName);
+                const auto &shim = unitShimByInstance.at(unit.instanceName);
+
+                std::unordered_set<ValueId, ValueIdHash> clockInputValues;
+                std::unordered_map<ValueId, std::string, ValueIdHash> u2uPortByValue;
+                std::unordered_set<ValueId, ValueIdHash> aliasedInputValues;
+                std::unordered_map<ValueId, std::size_t, ValueIdHash> inputAliases;
+                for (const auto &port : unitGraph->inputPorts())
+                {
+                    if (++inputAliases[port.value] > 1)
+                    {
+                        aliasedInputValues.insert(port.value);
+                    }
+                }
+                for (const auto &port : unitGraph->inputPorts())
+                {
+                    const auto &shimPort = shim.inputPortByGraphName.at(port.name);
+                    const auto edgeIt = incomingEdgeByUnitPort.find({unit.instanceName, shimPort});
+                    if (edgeIt == incomingEdgeByUnitPort.end())
+                    {
+                        continue;
+                    }
+                    const auto &edge = manifest.connections[edgeIt->second];
+                    if (edge.driver.kind == DriverDesc::Kind::Top && edge.driver.portName == bestClock)
+                    {
+                        clockInputValues.insert(port.value);
+                    }
+                    else if (edge.driver.kind == DriverDesc::Kind::Unit)
+                    {
+                        u2uPortByValue.emplace(port.value, shimPort);
+                    }
+                }
+
+                std::unordered_map<std::string, std::vector<OperationId>> regWrites;
+                std::unordered_map<std::string, std::vector<OperationId>> memWrites;
+                for (const auto opId : unitGraph->operations())
+                {
+                    const auto op = unitGraph->getOperation(opId);
+                    switch (op.kind())
+                    {
+                    case OperationKind::kRegisterWritePort:
+                        if (const auto sym = getAttribute<std::string>(op, "regSymbol"))
+                        {
+                            regWrites[*sym].push_back(opId);
+                        }
+                        break;
+                    case OperationKind::kMemoryWritePort:
+                    case OperationKind::kMemoryFillPort:
+                    case OperationKind::kBehaviorStateGroup:
+                        if (const auto sym = getAttribute<std::string>(op, "memSymbol"))
+                        {
+                            memWrites[*sym].push_back(opId);
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                }
+
+                std::unordered_map<ValueId, Mask, ValueIdHash> zeroClockLowMemo;
+                std::unordered_set<ValueId, ValueIdHash> zeroClockLowVisiting;
+                decltype(zeroClockLowMemo) localZeroMemo;
+                const decltype(u2uPortByValue) noRemoteInputs;
+                auto isZeroWhenClockLow = [&](ValueId v, bool includeRemote) -> bool
+                {
+                    if (!v.valid() || v.graph != unitGraph->id() || unitGraph->valueWidth(v) != 1)
+                    {
+                        return false;
+                    }
+                    return zeroMask(*unitGraph, unit.instanceName, clockInputValues,
+                                    includeRemote ? u2uPortByValue : noRemoteInputs, aliasedInputValues,
+                                    includeRemote ? zeroClockLowMemo : localZeroMemo,
+                                    zeroClockLowVisiting, zeroMask, v)[0];
+                };
+
+                auto unwrapSingleAssign = [&](ValueId v) -> ValueId
+                {
+                    std::unordered_set<ValueId, ValueIdHash> seen;
+                    while (v.valid() && v.graph == unitGraph->id() && !clockInputValues.contains(v) &&
+                           !u2uPortByValue.contains(v) && seen.insert(v).second)
+                    {
+                        const auto def = unitGraph->valueDef(v);
+                        if (!def.valid() || unitGraph->opKind(def) != OperationKind::kAssign)
+                        {
+                            break;
+                        }
+                        const auto opnds = unitGraph->opOperands(def);
+                        if (opnds.size() != 1)
+                        {
+                            break;
+                        }
+                        v = opnds.front();
+                    }
+                    return v;
+                };
+
+                auto addU2USliceKeys = [&](ValueId uVal, int64_t lo, int64_t hi, std::vector<SliceKey> &outKeys) -> bool
+                {
+                    if (aliasedInputValues.contains(uVal) || lo < 0 || hi < lo)
+                    {
+                        return false;
+                    }
+                    const int64_t totalWidth = unitGraph->valueWidth(uVal);
+                    if (totalWidth <= 0 || hi >= totalWidth)
+                    {
+                        return false;
+                    }
+                    const auto portIt = u2uPortByValue.find(uVal);
+                    if (portIt == u2uPortByValue.end())
+                    {
+                        return false;
+                    }
+                    const auto edgeIt = incomingEdgeByUnitPort.find({unit.instanceName, portIt->second});
+                    if (edgeIt == incomingEdgeByUnitPort.end())
+                    {
+                        return false;
+                    }
+                    std::size_t cur = static_cast<std::size_t>(lo);
+                    const std::size_t endBit = static_cast<std::size_t>(hi);
+                    while (cur <= endBit)
+                    {
+                        const std::size_t remInWord = 64u - (cur % 64u);
+                        const std::size_t remTotal = endBit - cur + 1u;
+                        const std::size_t chunkWidth = std::min(remInWord, remTotal);
+                        outKeys.emplace_back(edgeIt->second, cur, chunkWidth);
+                        cur += chunkWidth;
+                    }
+                    return true;
+                };
+
+                struct WriteGuardInfo
+                {
+                    bool ok = false;
+                    std::vector<SliceKey> slices;
+                };
+                std::unordered_map<OperationId, WriteGuardInfo, wolvrix::lib::grh::OperationIdHash> writeGuardedMemo;
+                std::unordered_set<OperationId, wolvrix::lib::grh::OperationIdHash> writeGuardedVisiting;
+
+                bool internalDelivery = false;
+                auto checkWriteGuarded = [&](auto &&checkSelf, OperationId wId) -> WriteGuardInfo
+                {
+                    if (const auto it = writeGuardedMemo.find(wId); it != writeGuardedMemo.end())
+                    {
+                        return it->second;
+                    }
+                    if (!writeGuardedVisiting.insert(wId).second)
+                    {
+                        return WriteGuardInfo{false, {}};
+                    }
+
+                    auto collectEventSliceGuards = [&](ValueId evVal, std::vector<SliceKey> &outKeys) -> bool
+                    {
+                        std::unordered_set<ValueId, ValueIdHash> visited;
+                        auto walk = [&](auto &&self, ValueId v) -> bool
+                        {
+                            if (!v.valid() || v.graph != unitGraph->id())
+                            {
+                                return true;
+                            }
+                            if (!visited.insert(v).second)
+                            {
+                                return true;
+                            }
+                            if (clockInputValues.contains(v))
+                            {
+                                return false;
+                            }
+                            if (u2uPortByValue.contains(v))
+                            {
+                                const int64_t w = unitGraph->valueWidth(v);
+                                return w > 0 && w <= 64 && addU2USliceKeys(v, 0, w - 1, outKeys);
+                            }
+                            const auto def = unitGraph->valueDef(v);
+                            if (!def.valid())
+                            {
+                                return true;
+                            }
+                            const auto op = unitGraph->getOperation(def);
+                            const auto kind = op.kind();
+                            if (kind == OperationKind::kConstant)
+                            {
+                                return true;
+                            }
+                            if (kind == OperationKind::kRegisterReadPort)
+                            {
+                                const auto sym = getAttribute<std::string>(op, "regSymbol");
+                                if (!sym)
+                                {
+                                    return false;
+                                }
+                                const auto wIt = regWrites.find(*sym);
+                                if (wIt == regWrites.end())
+                                {
+                                    return true;
+                                }
+                                for (const auto depWId : wIt->second)
+                                {
+                                    const WriteGuardInfo depInfo = checkSelf(checkSelf, depWId);
+                                    if (!depInfo.ok)
+                                    {
+                                        return false;
+                                    }
+                                    outKeys.insert(outKeys.end(), depInfo.slices.begin(), depInfo.slices.end());
+                                }
+                                return true;
+                            }
+                            if (kind == OperationKind::kSliceStatic && op.operands().size() == 1)
+                            {
+                                const ValueId src = unwrapSingleAssign(op.operands().front());
+                                if (u2uPortByValue.contains(src) && !clockInputValues.contains(src))
+                                {
+                                    const auto lo = getAttribute<int64_t>(op, "sliceStart");
+                                    const auto hi = getAttribute<int64_t>(op, "sliceEnd");
+                                    if (lo && hi && addU2USliceKeys(src, *lo, *hi, outKeys))
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                            if (isEffectTransparentCombOp(kind) ||
+                                (kind == OperationKind::kSystemFunction &&
+                                 !getAttribute<bool>(op, "hasSideEffects").value_or(false)))
+                            {
+                                for (const auto opnd : op.operands())
+                                {
+                                    if (!self(self, opnd))
+                                    {
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            }
+                            return false;
+                        };
+                        return walk(walk, evVal);
+                    };
+
+                    WriteGuardInfo res;
+                    const auto events = extractOpEvents(unitGraph->getOperation(wId));
+                    if (!events.edges.empty())
+                    {
+                        bool allOk = true;
+                        std::set<SliceKey> dedupSlices;
+                        for (std::size_t i = 0; i < events.edges.size(); ++i)
+                        {
+                            if (events.edges[i] == "posedge" &&
+                                isZeroWhenClockLow(events.values[i], false))
+                            {
+                                continue;
+                            }
+                            // A transported clock can rise at the receiver on its falling half-step.
+                            // Deliver the resulting internal state before the fused rising evaluation.
+                            // Host-visible effects instead need their input slice checked before deferral.
+                            if (internalDelivery && events.edges[i] == "posedge" &&
+                                isZeroWhenClockLow(events.values[i], true))
+                            {
+                                allOk = false;
+                                break;
+                            }
+                            std::vector<SliceKey> evSlices;
+                            if (!collectEventSliceGuards(events.values[i], evSlices))
+                            {
+                                allOk = false;
+                                break;
+                            }
+                            dedupSlices.insert(evSlices.begin(), evSlices.end());
+                        }
+                        if (allOk)
+                        {
+                            res.ok = true;
+                            res.slices.assign(dedupSlices.begin(), dedupSlices.end());
+                        }
+                    }
+                    writeGuardedVisiting.erase(wId);
+                    writeGuardedMemo.emplace(wId, res);
+                    return res;
+                };
+
+                auto isWriteGuardedOrImpossibleOnNegedge = [&](OperationId wId) -> bool
+                {
+                    const WriteGuardInfo info = checkWriteGuarded(checkWriteGuarded, wId);
+                    if (!info.ok)
+                    {
+                        return false;
+                    }
+                    uniqueSliceKeys.insert(info.slices.begin(), info.slices.end());
+                    return true;
+                };
+
+                struct ConeSensitivity
+                {
+                    bool intrinsicNeg = false;
+                    bool untrackedU2U = false;
+                    std::set<std::string> trackedU2UPorts;
+                    std::set<SliceKey> u2uSliceKeys;
+                    bool anyChange() const noexcept
+                    {
+                        return intrinsicNeg || untrackedU2U || !trackedU2UPorts.empty() || !u2uSliceKeys.empty();
+                    }
+                };
+                std::unordered_map<ValueId, ConeSensitivity, ValueIdHash> coneMemo;
+                std::unordered_set<ValueId, ValueIdHash> coneVisiting;
+                auto analyzeCone = [&](auto &&self, ValueId v) -> ConeSensitivity
+                {
+                    if (!v.valid() || v.graph != unitGraph->id())
+                    {
+                        return {};
+                    }
+                    if (const auto it = coneMemo.find(v); it != coneMemo.end())
+                    {
+                        return it->second;
+                    }
+                    if (!coneVisiting.insert(v).second)
+                    {
+                        return ConeSensitivity{true, false, {}, {}};
+                    }
+                    ConeSensitivity sens;
+                    if (clockInputValues.contains(v))
+                    {
+                        sens.intrinsicNeg = true;
+                    }
+                    if (const auto u2uIt = u2uPortByValue.find(v); u2uIt != u2uPortByValue.end())
+                    {
+                        const int64_t w = unitGraph->valueWidth(v);
+                        std::vector<SliceKey> fullScalarSlice;
+                        if (w > 0 && w <= 64 && !clockInputValues.contains(v) &&
+                            addU2USliceKeys(v, 0, w - 1, fullScalarSlice))
+                        {
+                            sens.u2uSliceKeys.insert(fullScalarSlice.begin(), fullScalarSlice.end());
+                        }
+                        else if (!aliasedInputValues.contains(v) &&
+                                 trackedInputs.contains({unit.instanceName, u2uIt->second}))
+                        {
+                            sens.trackedU2UPorts.insert(u2uIt->second);
+                        }
+                        else
+                        {
+                            sens.untrackedU2U = true;
+                        }
+                    }
+                    const auto def = unitGraph->valueDef(v);
+                    if (def.valid())
+                    {
+                        const auto op = unitGraph->getOperation(def);
+                        const auto kind = op.kind();
+                        auto mergeChild = [&](const ConeSensitivity &child)
+                        {
+                            sens.intrinsicNeg = sens.intrinsicNeg || child.intrinsicNeg;
+                            sens.untrackedU2U = sens.untrackedU2U || child.untrackedU2U;
+                            sens.trackedU2UPorts.insert(child.trackedU2UPorts.begin(), child.trackedU2UPorts.end());
+                            sens.u2uSliceKeys.insert(child.u2uSliceKeys.begin(), child.u2uSliceKeys.end());
+                        };
+                        if (kind == OperationKind::kConstant)
+                        {
+                        }
+                        else if (kind == OperationKind::kLatchReadPort)
+                        {
+                            sens.intrinsicNeg = true;
+                        }
+                        else if (kind == OperationKind::kRegisterReadPort)
+                        {
+                            const auto sym = getAttribute<std::string>(op, "regSymbol");
+                            if (!sym)
+                            {
+                                sens.intrinsicNeg = true;
+                            }
+                            else if (const auto wIt = regWrites.find(*sym); wIt != regWrites.end())
+                            {
+                                for (const auto wId : wIt->second)
+                                {
+                                    if (!isWriteGuardedOrImpossibleOnNegedge(wId))
+                                    {
+                                        sens.intrinsicNeg = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        else if (kind == OperationKind::kMemoryReadPort)
+                        {
+                            for (const auto opnd : op.operands())
+                            {
+                                mergeChild(self(self, opnd));
+                            }
+                            const auto sym = getAttribute<std::string>(op, "memSymbol");
+                            if (!sym)
+                            {
+                                sens.intrinsicNeg = true;
+                            }
+                            else if (const auto wIt = memWrites.find(*sym); wIt != memWrites.end())
+                            {
+                                for (const auto wId : wIt->second)
+                                {
+                                    if (!isWriteGuardedOrImpossibleOnNegedge(wId))
+                                    {
+                                        sens.intrinsicNeg = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        else if (kind == OperationKind::kSliceStatic && op.operands().size() == 1)
+                        {
+                            const ValueId src = unwrapSingleAssign(op.operands().front());
+                            const auto lo = getAttribute<int64_t>(op, "sliceStart");
+                            const auto hi = getAttribute<int64_t>(op, "sliceEnd");
+                            std::vector<SliceKey> sliceVec;
+                            if (u2uPortByValue.contains(src) && !clockInputValues.contains(src) &&
+                                lo && hi && addU2USliceKeys(src, *lo, *hi, sliceVec))
+                            {
+                                sens.u2uSliceKeys.insert(sliceVec.begin(), sliceVec.end());
+                            }
+                            else
+                            {
+                                for (const auto opnd : op.operands())
+                                {
+                                    mergeChild(self(self, opnd));
+                                }
+                            }
+                        }
+                        else if (isEffectTransparentCombOp(kind) ||
+                                 (kind == OperationKind::kSystemFunction &&
+                                  !getAttribute<bool>(op, "hasSideEffects").value_or(false)))
+                        {
+                            for (const auto opnd : op.operands())
+                            {
+                                mergeChild(self(self, opnd));
+                            }
+                        }
+                        else
+                        {
+                            sens.intrinsicNeg = true;
+                        }
+                    }
+                    coneVisiting.erase(v);
+                    coneMemo.emplace(v, sens);
+                    return sens;
+                };
+
+                std::unordered_map<std::string, ValueId> outputValueByShimPort;
+                for (const auto &port : unitGraph->outputPorts())
+                {
+                    outputValueByShimPort.emplace(shim.outputPortByGraphName.at(port.name), port.value);
+                }
+
+                // Output-less side-effecting ops (kSystemTask such as $fwrite/$finish/$fatal
+                // and void kDpicCall host callbacks) have no SSA results and therefore are not
+                // visited by backward output-cone traversal. Require every such steady-state op
+                // to be impossible or guarded on negedge before enabling cross-cycle deferral.
+                for (const auto opId : unitGraph->operations())
+                {
+                    const auto op = unitGraph->getOperation(opId);
+                    const auto kind = op.kind();
+                    const bool isSystemTask = (kind == OperationKind::kSystemTask);
+                    const bool isVoidSideEffectDpi =
+                        (kind == OperationKind::kDpicCall && op.results().empty() &&
+                         getAttribute<bool>(op, "hasSideEffects").value_or(true));
+                    if (!isSystemTask && !isVoidSideEffectDpi)
+                    {
+                        continue;
+                    }
+                    const std::string procKind = getAttribute<std::string>(op, "procKind").value_or(std::string{});
+                    const bool hasTiming = getAttribute<bool>(op, "hasTiming").value_or(false);
+                    if (procKind == "final" || (procKind == "initial" && !hasTiming))
+                    {
+                        continue;
+                    }
+                    const auto events = extractOpEvents(op);
+                    if (!events.edges.empty())
+                    {
+                        if (!isWriteGuardedOrImpossibleOnNegedge(opId))
+                        {
+                            return plan;
+                        }
+                    }
+                    else
+                    {
+                        const bool hasLeadingEnable =
+                            isSystemTask || getAttribute<bool>(op, "hasEnable").value_or(false);
+                        const auto opnds = op.operands();
+                        if (!hasLeadingEnable || opnds.empty() ||
+                            !isZeroWhenClockLow(opnds.front(), false))
+                        {
+                            return plan;
+                        }
+                    }
+                }
+
+                for (const bool internal : {false, true})
+                {
+                    internalDelivery = internal;
+                    writeGuardedMemo.clear();
+                    coneMemo.clear();
+                    for (std::size_t edgeIdx = 0; edgeIdx < manifest.connections.size(); ++edgeIdx)
+                    {
+                        const auto &edge = manifest.connections[edgeIdx];
+                        if (edge.driver.kind != DriverDesc::Kind::Unit || edge.driver.instanceName != unit.instanceName ||
+                            (edge.kind == "unit_to_unit") != internalDelivery)
+                        {
+                            continue;
+                        }
+                        const auto outValIt = outputValueByShimPort.find(edge.driver.portName);
+                        if (outValIt == outputValueByShimPort.end())
+                        {
+                            return plan;
+                        }
+                        const ConeSensitivity sens = analyzeCone(analyzeCone, outValIt->second);
+                        if (edge.kind == "unit_to_top")
+                        {
+                            if (sens.intrinsicNeg || sens.untrackedU2U)
+                            {
+                                return plan;
+                            }
+                            uniqueSliceKeys.insert(sens.u2uSliceKeys.begin(), sens.u2uSliceKeys.end());
+                            for (const auto &inPort : sens.trackedU2UPorts)
+                            {
+                                uniquePortGuards.insert({unit.instanceName, inPort});
+                            }
+                        }
+                        else if (edge.kind == "unit_to_unit")
+                        {
+                            if (sens.anyChange())
+                            {
+                                negMutableEdges.insert(edgeIdx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            plan.enabled = true;
+            plan.clockTopPort = bestClock;
+            plan.negMutableConnectionIndices.assign(negMutableEdges.begin(), negMutableEdges.end());
+            plan.rawSliceGuardCount = uniqueSliceKeys.size();
+            for (const auto &[edgeIdx, bitOffset, bitWidth] : uniqueSliceKeys)
+            {
+                const auto word = bitOffset / 64u;
+                const auto mask = bitWidth == 64u ? UINT64_MAX : ((UINT64_C(1) << bitWidth) - 1u) << (bitOffset % 64u);
+                const bool sameEdge = !plan.wordGuards.empty() && plan.wordGuards.back().edgeIdx == edgeIdx;
+                if (sameEdge && plan.wordGuards.back().wordIndex == word)
+                {
+                    plan.wordGuards.back().mask |= mask;
+                    continue;
+                }
+                const auto &edge = manifest.connections[edgeIdx];
+                for (const auto &sink : edge.sinks)
+                {
+                    if (sink.kind == SinkDesc::Kind::Unit)
+                    {
+                        if (!sameEdge) ++plan.guardedEdges;
+                        plan.wordGuards.push_back(DeferNegedgeWordGuard{
+                            edgeIdx,
+                            sink.instanceName,
+                            sink.portName,
+                            edge.driver.instanceName,
+                            edge.driver.portName,
+                            word,
+                            mask,
+                        });
+                        break;
+                    }
+                }
+            }
+            for (const auto &[instName, portName] : uniquePortGuards)
+            {
+                const auto edgeIt = incomingEdgeByUnitPort.find({instName, portName});
+                if (edgeIt == incomingEdgeByUnitPort.end())
+                {
+                    plan.enabled = false;
+                    return plan;
+                }
+                const auto &edge = manifest.connections[edgeIt->second];
+                plan.portGuards.push_back(DeferNegedgePortGuard{
+                    instName,
+                    portName,
+                    edge.driver.instanceName,
+                    edge.driver.portName,
+                });
+            }
+            if (repcutSingleEvalFused && inputDirtyTracking)
+            {
+                std::unordered_set<std::string> negEdgeUnits;
+                for (const std::size_t edgeIdx : plan.negMutableConnectionIndices)
+                {
+                    const auto &edge = manifest.connections[edgeIdx];
+                    if (edge.driver.kind == DriverDesc::Kind::Unit)
+                    {
+                        negEdgeUnits.insert(edge.driver.instanceName);
+                    }
+                    for (const auto &sink : edge.sinks)
+                    {
+                        if (sink.kind == SinkDesc::Kind::Unit)
+                        {
+                            negEdgeUnits.insert(sink.instanceName);
+                        }
+                    }
+                }
+                for (const auto &unit : manifest.units)
+                {
+                    if (unit.phase != ManifestUnit::Phase::Normal ||
+                        unit.trackedInputPorts.empty() ||
+                        negEdgeUnits.contains(unit.instanceName))
+                    {
+                        continue;
+                    }
+                    const auto *unitGraph = design.findGraph(unit.moduleGraphName);
+                    const auto shimIt = unitShimByInstance.find(unit.instanceName);
+                    if (!unitGraph || shimIt == unitShimByInstance.end() || !unitGraph->inoutPorts().empty())
+                    {
+                        continue;
+                    }
+                    const std::array<const wolvrix::lib::grh::Graph *, 1> unitTop = {unitGraph};
+                    if (reachableGraphsFromTops(design, unitTop).size() != 1u)
+                    {
+                        continue;
+                    }
+                    const auto &shim = shimIt->second;
+                    std::unordered_map<ValueId, std::size_t, ValueIdHash> inputPortCount;
+                    for (const auto &port : unitGraph->inputPorts())
+                    {
+                        ++inputPortCount[port.value];
+                    }
+                    std::string clockShimPort;
+                    ValueId clockValue = ValueId::invalid();
+                    bool clockPortUnique = true;
+                    for (const auto &port : unitGraph->inputPorts())
+                    {
+                        const auto &shimPort = shim.inputPortByGraphName.at(port.name);
+                        const auto edgeIt = incomingEdgeByUnitPort.find({unit.instanceName, shimPort});
+                        if (edgeIt == incomingEdgeByUnitPort.end())
+                        {
+                            continue;
+                        }
+                        const auto &edge = manifest.connections[edgeIt->second];
+                        if (edge.driver.kind == DriverDesc::Kind::Top && edge.driver.portName == bestClock)
+                        {
+                            if (clockValue.valid() || inputPortCount[port.value] != 1u ||
+                                unitGraph->valueWidth(port.value) != 1 ||
+                                unitGraph->valueIsOutput(port.value) ||
+                                unitGraph->valueIsInout(port.value))
+                            {
+                                clockPortUnique = false;
+                                break;
+                            }
+                            clockValue = port.value;
+                            clockShimPort = shimPort;
+                        }
+                    }
+                    if (!clockPortUnique || !clockValue.valid())
+                    {
+                        continue;
+                    }
+                    bool clockStrictlyPosedgeEvent = true;
+                    const auto clockValueObj = unitGraph->getValue(clockValue);
+                    for (const auto &user : clockValueObj.users())
+                    {
+                        const Operation uOp = unitGraph->getOperation(user.operation);
+                        const auto events = extractOpEvents(uOp);
+                        if (events.edges.empty())
+                        {
+                            clockStrictlyPosedgeEvent = false;
+                            break;
+                        }
+                        const auto opnds = uOp.operands();
+                        const std::size_t eventStart = opnds.size() - events.edges.size();
+                        if (user.operandIndex < eventStart)
+                        {
+                            clockStrictlyPosedgeEvent = false;
+                            break;
+                        }
+                        const std::size_t evIdx = user.operandIndex - eventStart;
+                        if (evIdx >= events.edges.size() || events.edges[evIdx] != "posedge")
+                        {
+                            clockStrictlyPosedgeEvent = false;
+                            break;
+                        }
+                    }
+                    if (!clockStrictlyPosedgeEvent)
+                    {
+                        continue;
+                    }
+                    bool allOpsPosedgeOnly = true;
+                    for (const auto opId : unitGraph->operations())
+                    {
+                        const Operation op = unitGraph->getOperation(opId);
+                        const OperationKind kind = op.kind();
+                        if (kind == OperationKind::kLatch ||
+                            kind == OperationKind::kLatchReadPort ||
+                            kind == OperationKind::kLatchWritePort ||
+                            kind == OperationKind::kBehaviorStateGroup ||
+                            kind == OperationKind::kInstance)
+                        {
+                            allOpsPosedgeOnly = false;
+                            break;
+                        }
+                        const auto events = extractOpEvents(op);
+                        for (const auto &edge : events.edges)
+                        {
+                            if (edge != "posedge")
+                            {
+                                allOpsPosedgeOnly = false;
+                                break;
+                            }
+                        }
+                        if (!allOpsPosedgeOnly)
+                        {
+                            break;
+                        }
+                        if ((kind == OperationKind::kRegisterWritePort ||
+                             kind == OperationKind::kMemoryWritePort ||
+                             kind == OperationKind::kMemoryFillPort) &&
+                            events.edges.empty())
+                        {
+                            allOpsPosedgeOnly = false;
+                            break;
+                        }
+                        const bool isSystemTask = (kind == OperationKind::kSystemTask);
+                        const bool isVoidSideEffectDpi =
+                            (kind == OperationKind::kDpicCall && op.results().empty() &&
+                             getAttribute<bool>(op, "hasSideEffects").value_or(true));
+                        if (isSystemTask || isVoidSideEffectDpi)
+                        {
+                            const std::string procKind =
+                                getAttribute<std::string>(op, "procKind").value_or(std::string{});
+                            const bool hasTiming = getAttribute<bool>(op, "hasTiming").value_or(false);
+                            if (procKind == "final" || (procKind == "initial" && !hasTiming))
+                            {
+                                continue;
+                            }
+                            if (events.edges.empty())
+                            {
+                                allOpsPosedgeOnly = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (allOpsPosedgeOnly)
+                    {
+                        plan.singleEvalFusedClockShimPortByInstance.emplace(unit.instanceName, clockShimPort);
+                    }
+                }
+            }
+            return plan;
+        }
+
         WrapperCode generatePartitionedWrapperCode(const PackageManifest &manifest,
                                                    bool grhSim,
-                                                   bool inputDirtyTracking)
+                                                   bool inputDirtyTracking,
+                                                   bool repcutFuseLoadEpoch = false,
+                                                   bool repcutSkipEmptyUpdate = false,
+                                                   bool repcutInputSummary = false,
+                                                   bool repcutTscTiming = false,
+                                                   const DeferNegedgePlan &deferNegedgePlan = {},
+                                                   bool compactInputChanges = false,
+                                                   bool repcutReceiverPull = false,
+                                                   bool *outReceiverPullActive = nullptr)
         {
             const std::string simClass = grhSim ? "WolviRepCutGrhSimSim" : "WolviRepCutVerilatorSim";
             const std::string simStem = grhSim ? "wolvi_repcut_grhsim_sim" : "wolvi_repcut_verilator_sim";
@@ -974,6 +2159,7 @@ namespace wolvrix::lib::emit
                 std::unordered_map<std::string, CppSignalDesc> portDescByName;
                 std::unordered_map<std::string, std::string> portCppMemberByName;
                 std::unordered_map<std::string, std::size_t> inputIndexByName;
+                std::unordered_map<std::string, std::size_t> outputIndexByName;
             };
             struct NamedSignal
             {
@@ -990,9 +2176,10 @@ namespace wolvrix::lib::emit
                 ManifestUnit::Phase phase = ManifestUnit::Phase::Normal;
             };
 
-            constexpr std::size_t kLoadChunkTargetBytes = 4u * 1024u * 1024u;
-            constexpr std::size_t kEvalChunkTargetBytes = 4u * 1024u * 1024u;
-            constexpr std::size_t kUpdateChunkTargetBytes = 4u * 1024u * 1024u;
+            constexpr std::size_t kLoadChunkTargetBytes = 256u * 1024u;
+            constexpr std::size_t kEvalChunkTargetBytes = 256u * 1024u;
+            constexpr std::size_t kUpdateChunkTargetBytes = 128u * 1024u;
+            const std::size_t inputChangeStride = compactInputChanges ? 1u : 64u;
 
             std::unordered_set<std::string> usedUnitIdentifiers;
             std::unordered_map<std::string, UnitInfo> unitInfoByInstance;
@@ -1016,6 +2203,8 @@ namespace wolvrix::lib::emit
                     unitInfo.portDescByName.emplace(port.name, cppSignalDesc(port.width, grhSim));
                     unitInfo.portCppMemberByName.emplace(port.name, verilatorPublicMemberName(port.name));
                 }
+                for (std::size_t i = 0; i < unit.trackedOutputPorts.size(); ++i)
+                    unitInfo.outputIndexByName.emplace(unit.trackedOutputPorts[i], i);
                 for (std::size_t i = 0; i < unit.trackedInputPorts.size(); ++i)
                 {
                     unitInfo.inputIndexByName.emplace(unit.trackedInputPorts[i], i);
@@ -1118,18 +2307,19 @@ namespace wolvrix::lib::emit
                 const std::string indent(static_cast<std::size_t>(indentLevel * 2), ' ');
                 if (dstIsWide && srcIsWide)
                 {
+                    const std::size_t words = std::min(dstWordCount, srcWordCount);
                     if (copyChangedValues && !changedHook.empty())
                     {
                         out << indent << "if (copy_tracked_wide_words_("
                             << dstExpr << ", " << srcExpr
-                            << ", " << std::min(dstWordCount, srcWordCount) << ")) "
+                            << ", " << words << ")) "
                             << changedHook << ";\n";
                     }
                     else
                     {
                         out << indent << (copyChangedValues ? "copy_changed_wide_words_(" : "copy_wide_words_(")
                             << dstExpr << ", " << srcExpr
-                            << ", " << std::min(dstWordCount, srcWordCount) << ");\n";
+                            << ", " << words << ");\n";
                     }
                 }
                 else if (dstIsWide)
@@ -1139,6 +2329,11 @@ namespace wolvrix::lib::emit
                 else if (srcIsWide)
                 {
                     out << indent << "copy_to_verilated_(" << dstExpr << ", " << srcExpr << ");\n";
+                }
+                else if (copyChangedValues && !changedHook.empty())
+                {
+                    out << indent << "if (" << dstExpr << " != " << srcExpr << ") { "
+                        << dstExpr << " = " << srcExpr << "; " << changedHook << "; }\n";
                 }
                 else if (copyChangedValues)
                 {
@@ -1150,7 +2345,10 @@ namespace wolvrix::lib::emit
                 }
             };
 
-            auto emitTopInputLoadsForUnit = [&](std::ostream &out, const std::string &instanceName, int indentLevel)
+            auto emitTopInputLoadsForUnitWithPrefix = [&](std::ostream &out,
+                                                          const std::string &instanceName,
+                                                          int indentLevel,
+                                                          std::string_view memberPrefix)
             {
                 const auto unitIt = unitInfoByInstance.find(instanceName);
                 if (unitIt == unitInfoByInstance.end())
@@ -1183,17 +2381,24 @@ namespace wolvrix::lib::emit
                             out << indent << "// top inputs for " << instanceName << "\n";
                             wroteAny = true;
                         }
+                        const std::string srcMember =
+                            std::string(memberPrefix) + topInputIt->second.memberName;
                         emitAssign(out,
                                    unitInfo.memberName + "->" + unitInfo.portCppMemberByName.at(sink.portName),
                                    unitInfo.portDescByName.at(sink.portName).isWide,
                                    unitInfo.portDescByName.at(sink.portName).wordCount,
-                                   topInputIt->second.memberName,
+                                   srcMember,
                                    topInputIt->second.desc.isWide,
                                    topInputIt->second.desc.wordCount,
                                    indentLevel);
                     }
                 }
                 return wroteAny;
+            };
+
+            auto emitTopInputLoadsForUnit = [&](std::ostream &out, const std::string &instanceName, int indentLevel)
+            {
+                return emitTopInputLoadsForUnitWithPrefix(out, instanceName, indentLevel, "");
             };
 
             auto emitConstLoadsForUnit = [&](std::ostream &out, const std::string &instanceName, int indentLevel)
@@ -1244,7 +2449,10 @@ namespace wolvrix::lib::emit
             auto emitUnitUpdatesForUnit = [&](std::ostream &out,
                                               const std::string &instanceName,
                                               ManifestEdge::PublishPhase publishPhase,
-                                              int indentLevel)
+                                              int indentLevel,
+                                              bool includeUnitEdges = true,
+                                              bool includeTopOutputs = true,
+                                              bool *hasUntrackedUnitUpdates = nullptr)
             {
                 const auto unitIt = unitInfoByInstance.find(instanceName);
                 if (unitIt == unitInfoByInstance.end())
@@ -1268,6 +2476,22 @@ namespace wolvrix::lib::emit
                         unitInfo.memberName + "->" + unitInfo.portCppMemberByName.at(edge.driver.portName);
                     if (edge.kind == "unit_to_unit")
                     {
+                        if (!includeUnitEdges)
+                        {
+                            continue;
+                        }
+                        const auto output = unitInfo.outputIndexByName.find(edge.driver.portName);
+                        const bool gated = output != unitInfo.outputIndexByName.end();
+                        if (!gated && hasUntrackedUnitUpdates != nullptr)
+                        {
+                            *hasUntrackedUnitUpdates = true;
+                        }
+                        std::string change;
+                        if (gated)
+                        {
+                            change = unitInfo.memberName + "->output_changes_[" + std::to_string(output->second) + "u]";
+                            out << indent << "if (" << change << ") {\n";
+                        }
                         for (const auto &sink : edge.sinks)
                         {
                             if (sink.kind != SinkDesc::Kind::Unit)
@@ -1291,24 +2515,43 @@ namespace wolvrix::lib::emit
                                 const auto inputIndexIt = sinkUnitInfo.inputIndexByName.find(sink.portName);
                                 if (inputIndexIt != sinkUnitInfo.inputIndexByName.end())
                                 {
-                                    changedHook = sinkUnitInfo.memberName + "->input_changes_[" +
-                                                  std::to_string(inputIndexIt->second * 64u) + "u] = 1";
+                                    const std::string slotOffset =
+                                        std::to_string(inputIndexIt->second * inputChangeStride) + "u";
+                                    changedHook = sinkUnitInfo.memberName + "->input_changes_[" + slotOffset + "] = 1";
                                 }
                             }
+                            const auto &sinkDesc = sinkUnitInfo.portDescByName.at(sink.portName);
+                            const auto &srcDesc = unitInfo.portDescByName.at(edge.driver.portName);
+                            const auto dst = sinkUnitInfo.memberName + "->" +
+                                             sinkUnitInfo.portCppMemberByName.at(sink.portName);
+                            if (gated)
+                            {
+                                // Only the initial synchronization may inspect an independently initialized receiver.
+                                if (!changedHook.empty())
+                                    out << indent << "  if (" << change << " != 2 || " << dst << " != " << srcExpr
+                                        << ") " << changedHook << ";\n";
+                                out << indent << "  " << dst << " = " << srcExpr << ";\n";
+                                continue;
+                            }
                             emitAssign(out,
-                                       sinkUnitInfo.memberName + "->" + sinkUnitInfo.portCppMemberByName.at(sink.portName),
-                                       sinkUnitInfo.portDescByName.at(sink.portName).isWide,
-                                       sinkUnitInfo.portDescByName.at(sink.portName).wordCount,
+                                       dst,
+                                       sinkDesc.isWide,
+                                       sinkDesc.wordCount,
                                        srcExpr,
-                                       unitInfo.portDescByName.at(edge.driver.portName).isWide,
-                                       unitInfo.portDescByName.at(edge.driver.portName).wordCount,
+                                       srcDesc.isWide,
+                                       srcDesc.wordCount,
                                        indentLevel,
                                        grhSim,
                                        changedHook);
                         }
+                        if (gated) out << indent << "}\n";
                     }
                     else if (edge.kind == "unit_to_top")
                     {
+                        if (!includeTopOutputs)
+                        {
+                            continue;
+                        }
                         for (const auto &sink : edge.sinks)
                         {
                             if (sink.kind != SinkDesc::Kind::Top)
@@ -1339,12 +2582,357 @@ namespace wolvrix::lib::emit
                 return wroteAny;
             };
 
+            std::unordered_map<std::string, ManifestUnit::Phase> phaseByInstance;
+            phaseByInstance.reserve(manifest.units.size());
+            for (const auto &unit : manifest.units)
+            {
+                phaseByInstance.emplace(unit.instanceName, unit.phase);
+            }
+            bool earlyUpdateTouchesEarly = false;
+            bool earlyUpdateTouchesNormal = false;
+            bool finalUpdateTouchesEarly = false;
+            bool finalUpdateTouchesNormal = false;
+            if (repcutInputSummary && inputDirtyTracking)
+            {
+                for (const auto &edge : manifest.connections)
+                {
+                    if (edge.kind != "unit_to_unit")
+                    {
+                        continue;
+                    }
+                    for (const auto &sink : edge.sinks)
+                    {
+                        if (sink.kind != SinkDesc::Kind::Unit)
+                        {
+                            continue;
+                        }
+                        const auto sinkUnitIt = unitInfoByInstance.find(sink.instanceName);
+                        const auto sinkPhaseIt = phaseByInstance.find(sink.instanceName);
+                        if (sinkUnitIt == unitInfoByInstance.end() || sinkPhaseIt == phaseByInstance.end())
+                        {
+                            continue;
+                        }
+                        if (sinkUnitIt->second.inputIndexByName.find(sink.portName) ==
+                            sinkUnitIt->second.inputIndexByName.end())
+                        {
+                            continue;
+                        }
+                        if (edge.publishPhase == ManifestEdge::PublishPhase::EarlyEffect)
+                        {
+                            if (sinkPhaseIt->second == ManifestUnit::Phase::Early)
+                            {
+                                earlyUpdateTouchesEarly = true;
+                            }
+                            else
+                            {
+                                earlyUpdateTouchesNormal = true;
+                            }
+                        }
+                        else if (edge.publishPhase == ManifestEdge::PublishPhase::Final)
+                        {
+                            if (sinkPhaseIt->second == ManifestUnit::Phase::Early)
+                            {
+                                finalUpdateTouchesEarly = true;
+                            }
+                            else
+                            {
+                                finalUpdateTouchesNormal = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::ostringstream earlyTopOutputsBody;
+            std::ostringstream finalTopOutputsBody;
+            bool hasEarlyTopOutputs = false;
+            bool hasFinalTopOutputs = false;
+            bool hasAnyUntrackedEarlyUpdates = false;
+            bool hasAnyUntrackedFinalUpdates = false;
+            std::vector<std::string> earlyUnitsWithEarlyUpdates;
+            std::vector<std::string> earlyUnitsWithFinalUpdates;
+            if (repcutSkipEmptyUpdate)
+            {
+                for (const auto &instanceName : evalOrder)
+                {
+                    if (emitUnitUpdatesForUnit(earlyTopOutputsBody,
+                                               instanceName,
+                                               ManifestEdge::PublishPhase::EarlyEffect,
+                                               1,
+                                               false,
+                                               true))
+                    {
+                        hasEarlyTopOutputs = true;
+                    }
+                    if (emitUnitUpdatesForUnit(finalTopOutputsBody,
+                                               instanceName,
+                                               ManifestEdge::PublishPhase::Final,
+                                               1,
+                                               false,
+                                               true))
+                    {
+                        hasFinalTopOutputs = true;
+                    }
+                }
+            }
+
+            const bool fastTscTiming = grhSim && repcutTscTiming;
+            const auto clockNowExpr = [&]() -> std::string
+            {
+                return fastTscTiming ? "read_fast_tick_()" : "WolviClock::now()";
+            };
+            const auto clockElapsedExpr = [&](std::string_view beginVar, std::string_view endVar) -> std::string
+            {
+                return std::string(fastTscTiming ? "elapsed_ticks_(" : "elapsed_ns_(") +
+                       std::string(beginVar) + ", " + std::string(endVar) + ")";
+            };
+
+            const bool deferNegedgeCandidate =
+                grhSim && deferNegedgePlan.enabled && repcutFuseLoadEpoch &&
+                repcutSkipEmptyUpdate && repcutInputSummary &&
+                topInputByPort.find(deferNegedgePlan.clockTopPort) != topInputByPort.end();
+            std::unordered_map<std::string, std::size_t> evalOrderIndexByInstance;
+            for (std::size_t idx = 0; idx < evalOrder.size(); ++idx)
+            {
+                evalOrderIndexByInstance.emplace(evalOrder[idx], idx);
+            }
+            struct NegEdgeRuntimeDesc
+            {
+                std::size_t edgeIndex = 0;
+                std::size_t senderEvalIndex = 0;
+                std::string senderInstance;
+                std::string senderPort;
+                std::size_t senderTrackedOutIdx = 0;
+                std::string stagingMemberName;
+                CppSignalDesc stagingDesc;
+            };
+            std::vector<NegEdgeRuntimeDesc> negEdgeDescs;
+            std::unordered_map<std::string, std::vector<std::size_t>> outgoingNegEdgesByInstance;
+            std::unordered_map<std::string, std::vector<std::pair<std::size_t, std::string>>> incomingNegEdgesByInstance;
+            if (deferNegedgeCandidate)
+            {
+                negEdgeDescs.reserve(deferNegedgePlan.negMutableConnectionIndices.size());
+                for (std::size_t ord = 0; ord < deferNegedgePlan.negMutableConnectionIndices.size(); ++ord)
+                {
+                    const std::size_t connIdx = deferNegedgePlan.negMutableConnectionIndices[ord];
+                    const auto &edge = manifest.connections.at(connIdx);
+                    const auto &srcUnitInfo = unitInfoByInstance.at(edge.driver.instanceName);
+                    const std::size_t outIdx = srcUnitInfo.outputIndexByName.at(edge.driver.portName);
+                    const std::size_t senderEvalIdx = evalOrderIndexByInstance.at(edge.driver.instanceName);
+                    NegEdgeRuntimeDesc desc{
+                        connIdx,
+                        senderEvalIdx,
+                        edge.driver.instanceName,
+                        edge.driver.portName,
+                        outIdx,
+                        "neg_edge_val_" + std::to_string(ord) + "_",
+                        srcUnitInfo.portDescByName.at(edge.driver.portName),
+                    };
+                    outgoingNegEdgesByInstance[edge.driver.instanceName].push_back(ord);
+                    for (const auto &sink : edge.sinks)
+                    {
+                        if (sink.kind == SinkDesc::Kind::Unit)
+                        {
+                            incomingNegEdgesByInstance[sink.instanceName].emplace_back(ord, sink.portName);
+                        }
+                    }
+                    negEdgeDescs.push_back(std::move(desc));
+                }
+            }
+
             std::unordered_set<std::string> usedMethodIdentifiers;
+            const bool hasEarlyUnits = std::any_of(
+                manifest.units.begin(),
+                manifest.units.end(),
+                [](const ManifestUnit &unit) { return unit.phase == ManifestUnit::Phase::Early; });
+            bool allU2UEdgesPullEligible = true;
+            for (const auto &edge : manifest.connections)
+            {
+                if (edge.kind != "unit_to_unit")
+                {
+                    continue;
+                }
+                if (edge.publishPhase != ManifestEdge::PublishPhase::Final ||
+                    edge.driver.kind != DriverDesc::Kind::Unit)
+                {
+                    allU2UEdgesPullEligible = false;
+                    break;
+                }
+                const auto srcIt = unitInfoByInstance.find(edge.driver.instanceName);
+                if (srcIt == unitInfoByInstance.end() ||
+                    !srcIt->second.outputIndexByName.contains(edge.driver.portName))
+                {
+                    allU2UEdgesPullEligible = false;
+                    break;
+                }
+                for (const auto &sink : edge.sinks)
+                {
+                    if (sink.kind != SinkDesc::Kind::Unit)
+                    {
+                        continue;
+                    }
+                    const auto dstIt = unitInfoByInstance.find(sink.instanceName);
+                    if (dstIt == unitInfoByInstance.end() ||
+                        !dstIt->second.inputIndexByName.contains(sink.portName))
+                    {
+                        allU2UEdgesPullEligible = false;
+                        break;
+                    }
+                }
+                if (!allU2UEdgesPullEligible)
+                {
+                    break;
+                }
+            }
+            const bool receiverPullActive =
+                grhSim && repcutReceiverPull && inputDirtyTracking &&
+                repcutFuseLoadEpoch && repcutSkipEmptyUpdate && repcutInputSummary &&
+                !hasEarlyUnits && allU2UEdgesPullEligible;
+            if (outReceiverPullActive != nullptr)
+            {
+                *outReceiverPullActive = receiverPullActive;
+            }
+
+            struct PublishedPortDesc
+            {
+                std::string portName;
+                std::string fieldName;
+                std::size_t outIdx = 0;
+                CppSignalDesc desc;
+            };
+            struct PublisherUnitDesc
+            {
+                std::string instanceName;
+                std::string structName;
+                std::string bankMemberName;
+                std::string publishMethodName;
+                std::size_t trackedOutputCount = 0;
+                std::vector<PublishedPortDesc> ports;
+            };
+            struct IncomingPullItem
+            {
+                std::size_t srcOutIdx = 0;
+                std::string srcFieldName;
+                std::string dstCppMember;
+                std::size_t dstInIdx = 0;
+            };
+            struct IncomingPullSenderGroup
+            {
+                std::string srcInstance;
+                std::vector<IncomingPullItem> items;
+            };
+            struct ReceiverUnitPullDesc
+            {
+                std::string instanceName;
+                std::string pullMethodName;
+                std::vector<IncomingPullSenderGroup> senderGroups;
+            };
+
+            std::vector<PublisherUnitDesc> publisherUnits;
+            std::unordered_map<std::string, std::size_t> publisherIndexByInstance;
+            std::unordered_map<std::string, ReceiverUnitPullDesc> receiverPullByInstance;
+            if (receiverPullActive)
+            {
+                std::unordered_set<std::string> usedPubStructNames;
+                std::unordered_set<std::string> usedPubMemberNames;
+                std::unordered_map<std::string, std::size_t> trackedOutCountByInstance;
+                for (const auto &unit : manifest.units)
+                {
+                    trackedOutCountByInstance.emplace(unit.instanceName, unit.trackedOutputPorts.size());
+                }
+                std::unordered_map<std::string, std::vector<std::string>> pubPortsByInstance;
+                std::unordered_map<std::string, std::unordered_set<std::string>> seenPubPortsByInstance;
+                std::unordered_map<std::string, std::unordered_map<std::string, std::vector<IncomingPullItem>>>
+                    rawPullByDstAndSrc;
+
+                for (const auto &edge : manifest.connections)
+                {
+                    if (edge.kind != "unit_to_unit")
+                    {
+                        continue;
+                    }
+                    const auto &srcInfo = unitInfoByInstance.at(edge.driver.instanceName);
+                    const std::size_t srcOutIdx = srcInfo.outputIndexByName.at(edge.driver.portName);
+                    const std::string &srcFieldName = srcInfo.portCppMemberByName.at(edge.driver.portName);
+                    if (seenPubPortsByInstance[edge.driver.instanceName].insert(edge.driver.portName).second)
+                    {
+                        pubPortsByInstance[edge.driver.instanceName].push_back(edge.driver.portName);
+                    }
+                    for (const auto &sink : edge.sinks)
+                    {
+                        if (sink.kind != SinkDesc::Kind::Unit)
+                        {
+                            continue;
+                        }
+                        const auto &dstInfo = unitInfoByInstance.at(sink.instanceName);
+                        rawPullByDstAndSrc[sink.instanceName][edge.driver.instanceName].push_back(IncomingPullItem{
+                            srcOutIdx,
+                            srcFieldName,
+                            dstInfo.portCppMemberByName.at(sink.portName),
+                            dstInfo.inputIndexByName.at(sink.portName),
+                        });
+                    }
+                }
+
+                for (const auto &instanceName : evalOrder)
+                {
+                    const auto pubIt = pubPortsByInstance.find(instanceName);
+                    if (pubIt != pubPortsByInstance.end() && !pubIt->second.empty())
+                    {
+                        const auto &uInfo = unitInfoByInstance.at(instanceName);
+                        PublisherUnitDesc pubDesc;
+                        pubDesc.instanceName = instanceName;
+                        pubDesc.structName =
+                            makeUniqueIdentifier("PubOut_" + instanceName, usedPubStructNames) + "_";
+                        pubDesc.bankMemberName =
+                            makeUniqueIdentifier("pub_" + instanceName, usedPubMemberNames) + "_";
+                        pubDesc.publishMethodName =
+                            makeUniqueIdentifier("publish_outputs_" + instanceName, usedMethodIdentifiers) + "_";
+                        pubDesc.trackedOutputCount = trackedOutCountByInstance.at(instanceName);
+                        pubDesc.ports.reserve(pubIt->second.size());
+                        for (const auto &pName : pubIt->second)
+                        {
+                            pubDesc.ports.push_back(PublishedPortDesc{
+                                pName,
+                                uInfo.portCppMemberByName.at(pName),
+                                uInfo.outputIndexByName.at(pName),
+                                uInfo.portDescByName.at(pName),
+                            });
+                        }
+                        publisherIndexByInstance.emplace(instanceName, publisherUnits.size());
+                        publisherUnits.push_back(std::move(pubDesc));
+                    }
+
+                    const auto pullIt = rawPullByDstAndSrc.find(instanceName);
+                    if (pullIt != rawPullByDstAndSrc.end() && !pullIt->second.empty())
+                    {
+                        ReceiverUnitPullDesc pullDesc;
+                        pullDesc.instanceName = instanceName;
+                        pullDesc.pullMethodName =
+                            makeUniqueIdentifier("run_pull_" + instanceName, usedMethodIdentifiers) + "_";
+                        for (const auto &srcInstance : evalOrder)
+                        {
+                            const auto grpIt = pullIt->second.find(srcInstance);
+                            if (grpIt != pullIt->second.end() && !grpIt->second.empty())
+                            {
+                                pullDesc.senderGroups.push_back(IncomingPullSenderGroup{
+                                    srcInstance,
+                                    grpIt->second,
+                                });
+                            }
+                        }
+                        receiverPullByInstance.emplace(instanceName, std::move(pullDesc));
+                    }
+                }
+            }
+
             std::vector<PhaseMethodDef> loadMethods;
             std::vector<PhaseMethodDef> evalMethods;
+            std::vector<PhaseMethodDef> fusedEvalMethods;
             std::vector<PhaseMethodDef> updateMethods;
             loadMethods.reserve(evalOrder.size());
             evalMethods.reserve(evalOrder.size());
+            fusedEvalMethods.reserve(evalOrder.size());
             updateMethods.reserve(evalOrder.size());
             for (const auto &instanceName : evalOrder)
             {
@@ -1369,6 +2957,7 @@ namespace wolvrix::lib::emit
                 }
                 const ManifestUnit::Phase unitPhase = manifestUnitIt->phase;
 
+                if (!repcutFuseLoadEpoch)
                 {
                     std::ostringstream body;
                     if (emitTopInputLoadsForUnit(body, instanceName, 1))
@@ -1380,11 +2969,13 @@ namespace wolvrix::lib::emit
                         method << "  (void)workerIndex;\n";
                         method << "  PartTimingStats* partTimingStats = &part_timing_stats_["
                                << timingIndexIt->second << "];\n";
-                        method << "  const auto inputApplyBegin = WolviClock::now();\n";
+                        method << "  const auto inputApplyBegin = " << clockNowExpr() << ";\n";
                         method << body.str();
-                        method << "  const auto inputApplyEnd = WolviClock::now();\n";
-                        method << "  partTimingStats->input_apply_ns += elapsed_ns_(inputApplyBegin, inputApplyEnd);\n";
-                        method << "  partTimingStats->total_ns += elapsed_ns_(inputApplyBegin, inputApplyEnd);\n";
+                        method << "  const auto inputApplyEnd = " << clockNowExpr() << ";\n";
+                        method << "  partTimingStats->input_apply_ns += "
+                               << clockElapsedExpr("inputApplyBegin", "inputApplyEnd") << ";\n";
+                        method << "  partTimingStats->total_ns += "
+                               << clockElapsedExpr("inputApplyBegin", "inputApplyEnd") << ";\n";
                         method << "}\n";
                         loadMethods.push_back(PhaseMethodDef{
                             instanceName,
@@ -1396,11 +2987,127 @@ namespace wolvrix::lib::emit
                     }
                 }
 
+                std::ostringstream unitEarlyUpdateBody;
+                bool unitHasUntrackedEarly = false;
+                const bool unitHasEarlyUpdateMethod = repcutSkipEmptyUpdate &&
+                    unitPhase == ManifestUnit::Phase::Early &&
+                    emitUnitUpdatesForUnit(unitEarlyUpdateBody,
+                                           instanceName,
+                                           ManifestEdge::PublishPhase::EarlyEffect,
+                                           1,
+                                           true,
+                                           false,
+                                           &unitHasUntrackedEarly);
+                if (unitHasUntrackedEarly)
+                {
+                    hasAnyUntrackedEarlyUpdates = true;
+                }
+                if (repcutSkipEmptyUpdate && unitPhase == ManifestUnit::Phase::Early && unitHasEarlyUpdateMethod)
+                {
+                    earlyUnitsWithEarlyUpdates.push_back(unitInfo.memberName);
+                }
+
+                std::ostringstream unitFinalUpdateBody;
+                bool unitHasUntrackedFinal = false;
+                const bool unitHasFinalUpdateMethod = repcutSkipEmptyUpdate &&
+                    emitUnitUpdatesForUnit(unitFinalUpdateBody,
+                                           instanceName,
+                                           ManifestEdge::PublishPhase::Final,
+                                           1,
+                                           true,
+                                           false,
+                                           &unitHasUntrackedFinal);
+                if (unitHasUntrackedFinal)
+                {
+                    hasAnyUntrackedFinalUpdates = true;
+                }
+                if (repcutSkipEmptyUpdate && unitPhase == ManifestUnit::Phase::Early && unitHasFinalUpdateMethod)
+                {
+                    earlyUnitsWithFinalUpdates.push_back(unitInfo.memberName);
+                }
+
+                const auto pubIdxIt = publisherIndexByInstance.find(instanceName);
+                const PublisherUnitDesc *unitPublisherDesc =
+                    pubIdxIt != publisherIndexByInstance.end() ? &publisherUnits[pubIdxIt->second] : nullptr;
+                const auto pullDescIt = receiverPullByInstance.find(instanceName);
+                const ReceiverUnitPullDesc *unitPullDesc =
+                    pullDescIt != receiverPullByInstance.end() ? &pullDescIt->second : nullptr;
+
+                std::string unitPullPublishHelperDefs;
+                if (receiverPullActive && (unitPullDesc != nullptr || unitPublisherDesc != nullptr))
+                {
+                    std::ostringstream helperOut;
+                    if (unitPullDesc != nullptr)
+                    {
+                        helperOut << "bool " + simClass + "::" << unitPullDesc->pullMethodName
+                                  << "(std::size_t pullBank) noexcept {\n";
+                        helperOut << "  bool dirty = false;\n";
+                        for (const auto &grp : unitPullDesc->senderGroups)
+                        {
+                            const auto &srcPub = publisherUnits[publisherIndexByInstance.at(grp.srcInstance)];
+                            helperOut << "  if (" << srcPub.bankMemberName << "[pullBank].any_changed) {\n";
+                            helperOut << "    const auto& pub = " << srcPub.bankMemberName << "[pullBank];\n";
+                            for (const auto &item : grp.items)
+                            {
+                                const std::string dstExpr = unitInfo.memberName + "->" + item.dstCppMember;
+                                const std::string srcExpr = "pub." + item.srcFieldName;
+                                const std::size_t slotIdx = item.dstInIdx * inputChangeStride;
+                                helperOut << "    if (pub.output_changes[" << item.srcOutIdx << "u]) {\n"
+                                          << "      if (pub.output_changes[" << item.srcOutIdx << "u] != 2 || "
+                                          << dstExpr << " != " << srcExpr << ") {\n"
+                                          << "        " << unitInfo.memberName << "->input_changes_["
+                                          << slotIdx << "u] = 1;\n"
+                                          << "        dirty = true;\n"
+                                          << "      }\n"
+                                          << "      " << dstExpr << " = " << srcExpr << ";\n"
+                                          << "    }\n";
+                            }
+                            helperOut << "  }\n";
+                        }
+                        helperOut << "  return dirty;\n";
+                        helperOut << "}\n\n";
+                    }
+                    if (unitPublisherDesc != nullptr)
+                    {
+                        helperOut << "void " + simClass + "::" << unitPublisherDesc->publishMethodName
+                                  << "(std::size_t writeBank, std::size_t workerIndex) noexcept {\n";
+                        helperOut << "  auto& pub = " << unitPublisherDesc->bankMemberName << "[writeBank];\n";
+                        helperOut << "  if (!" << unitInfo.memberName << "->any_output_changed()) {\n"
+                                  << "    pub.any_changed = false;\n"
+                                  << "    return;\n"
+                                  << "  }\n";
+                        helperOut << "  pub.any_changed = true;\n";
+                        helperOut << "  pub.output_changes = " << unitInfo.memberName << "->output_changes_;\n";
+                        for (const auto &p : unitPublisherDesc->ports)
+                        {
+                            helperOut << "  if (pub.output_changes[" << p.outIdx << "u]) {\n"
+                                      << "    pub." << p.fieldName << " = "
+                                      << unitInfo.memberName << "->" << p.fieldName << ";\n"
+                                      << "  }\n";
+                        }
+                        helperOut << "  if (phase_parallel_) {\n"
+                                  << "    phase_workers_[workerIndex].hasPendingUpdate = true;\n"
+                                  << "  } else {\n"
+                                  << "    host_pending_update_ = true;\n"
+                                  << "  }\n";
+                        helperOut << "}\n\n";
+                    }
+                    unitPullPublishHelperDefs = helperOut.str();
+                }
+
                 {
                     const std::string methodName =
                         makeUniqueIdentifier("run_eval_" + instanceName, usedMethodIdentifiers) + "_";
                     std::ostringstream method;
+                    if (receiverPullActive && !deferNegedgeCandidate)
+                    {
+                        method << unitPullPublishHelperDefs;
+                    }
                     method << "void " + simClass + "::" << methodName << "(std::size_t workerIndex) {\n";
+                    if (!receiverPullActive && !(repcutSkipEmptyUpdate && unitPhase == ManifestUnit::Phase::Normal && unitHasFinalUpdateMethod))
+                    {
+                        method << "  (void)workerIndex;\n";
+                    }
                     method << "  PartTimingStats* partTimingStats = &part_timing_stats_["
                            << timingIndexIt->second << "];\n";
                     method << "  if (phase_parallel_) {\n";
@@ -1408,13 +3115,89 @@ namespace wolvrix::lib::emit
                     method << "    partTimingStats = &part_timing_worker_stats_[workerIndex]["
                            << timingIndexIt->second << "];\n";
                     method << "  }\n";
-                    method << "  const auto evalBegin = WolviClock::now();\n";
-                    method << "  // eval " << instanceName << "\n";
-                    method << "  " << unitInfo.memberName << "->"
-                           << (!unitInfo.inputIndexByName.empty() ? "eval_tracked()" : "eval()") << ";\n";
-                    method << "  const auto evalEnd = WolviClock::now();\n";
-                    method << "  partTimingStats->eval_ns += elapsed_ns_(evalBegin, evalEnd);\n";
-                    method << "  partTimingStats->total_ns += elapsed_ns_(evalBegin, evalEnd);\n";
+                    if (receiverPullActive)
+                    {
+                        if (unitPublisherDesc == nullptr)
+                        {
+                            method << "  (void)workerIndex;\n";
+                        }
+                        method << "  const auto pullBegin = " << clockNowExpr() << ";\n";
+                        if (unitPullDesc != nullptr)
+                        {
+                            method << "  bool pulledInputsDirty = false;\n"
+                                   << "  if (active_pull_bank_ >= 0) {\n"
+                                   << "    pulledInputsDirty = " << unitPullDesc->pullMethodName
+                                   << "(static_cast<std::size_t>(active_pull_bank_));\n"
+                                   << "  }\n";
+                        }
+                        method << "  const auto evalBegin = " << clockNowExpr() << ";\n";
+                        emitTopInputLoadsForUnit(method, instanceName, 1);
+                        method << "  // eval " << instanceName << "\n";
+                        method << "  " << unitInfo.memberName << "->"
+                               << (!unitInfo.inputIndexByName.empty()
+                                       ? (unitPullDesc != nullptr
+                                              ? std::string("eval_tracked_repcut(pulledInputsDirty)")
+                                              : std::string("eval_tracked_repcut(false)"))
+                                       : std::string("eval()"))
+                               << ";\n";
+                        const bool hasPub = (unitPublisherDesc != nullptr);
+                        if (hasPub)
+                        {
+                            method << "  const auto evalEnd = " << clockNowExpr() << ";\n";
+                            method << "  " << unitPublisherDesc->publishMethodName
+                                   << "(active_write_bank_, workerIndex);\n";
+                            method << "  const auto publishEnd = " << clockNowExpr() << ";\n";
+                            method << "  partTimingStats->input_apply_ns += "
+                                   << clockElapsedExpr("pullBegin", "evalBegin") << ";\n";
+                            method << "  partTimingStats->eval_ns += "
+                                   << clockElapsedExpr("evalBegin", "evalEnd") << ";\n";
+                            method << "  partTimingStats->update_push_ns += "
+                                   << clockElapsedExpr("evalEnd", "publishEnd") << ";\n";
+                            method << "  partTimingStats->total_ns += "
+                                   << clockElapsedExpr("pullBegin", "publishEnd") << ";\n";
+                        }
+                        else
+                        {
+                            method << "  const auto evalEnd = " << clockNowExpr() << ";\n";
+                            method << "  partTimingStats->input_apply_ns += "
+                                   << clockElapsedExpr("pullBegin", "evalBegin") << ";\n";
+                            method << "  partTimingStats->eval_ns += "
+                                   << clockElapsedExpr("evalBegin", "evalEnd") << ";\n";
+                            method << "  partTimingStats->total_ns += "
+                                   << clockElapsedExpr("pullBegin", "evalEnd") << ";\n";
+                        }
+                    }
+                    else
+                    {
+                        method << "  const auto evalBegin = " << clockNowExpr() << ";\n";
+                        if (repcutFuseLoadEpoch)
+                        {
+                            emitTopInputLoadsForUnit(method, instanceName, 1);
+                        }
+                        method << "  // eval " << instanceName << "\n";
+                        const std::string dirtyFlagExpr =
+                            unitPhase == ManifestUnit::Phase::Early ? "early_inputs_dirty_" : "normal_inputs_dirty_";
+                        method << "  " << unitInfo.memberName << "->"
+                               << (!unitInfo.inputIndexByName.empty()
+                                       ? (repcutInputSummary
+                                              ? ("eval_tracked_repcut(" + dirtyFlagExpr + ")")
+                                              : std::string("eval_tracked()"))
+                                       : std::string("eval()"))
+                               << ";\n";
+                        if (repcutSkipEmptyUpdate && unitPhase == ManifestUnit::Phase::Normal && unitHasFinalUpdateMethod)
+                        {
+                            method << "  if (" << unitInfo.memberName << "->any_output_changed()) {\n"
+                                   << "    if (phase_parallel_) {\n"
+                                   << "      phase_workers_[workerIndex].hasPendingUpdate = true;\n"
+                                   << "    } else {\n"
+                                   << "      host_pending_update_ = true;\n"
+                                   << "    }\n"
+                                   << "  }\n";
+                        }
+                        method << "  const auto evalEnd = " << clockNowExpr() << ";\n";
+                        method << "  partTimingStats->eval_ns += " << clockElapsedExpr("evalBegin", "evalEnd") << ";\n";
+                        method << "  partTimingStats->total_ns += " << clockElapsedExpr("evalBegin", "evalEnd") << ";\n";
+                    }
                     method << "}\n";
                     evalMethods.push_back(PhaseMethodDef{
                         instanceName,
@@ -1425,12 +3208,274 @@ namespace wolvrix::lib::emit
                     });
                 }
 
+                if (deferNegedgeCandidate && unitPhase == ManifestUnit::Phase::Normal)
+                {
+                    const std::string fusedMethodName =
+                        makeUniqueIdentifier("run_fused_eval_" + instanceName, usedMethodIdentifiers) + "_";
+                    std::ostringstream method;
+                    if (receiverPullActive)
+                    {
+                        method << unitPullPublishHelperDefs;
+                    }
+                    method << "void " + simClass + "::" << fusedMethodName << "(std::size_t workerIndex) {\n";
+                    method << "  PartTimingStats* partTimingStats = &part_timing_stats_["
+                           << timingIndexIt->second << "];\n";
+                    method << "  if (phase_parallel_) {\n";
+                    method << "    assert(workerIndex < part_timing_worker_stats_.size());\n";
+                    method << "    partTimingStats = &part_timing_worker_stats_[workerIndex]["
+                           << timingIndexIt->second << "];\n";
+                    method << "  }\n";
+                    const bool unitSingleEvalFused =
+                        deferNegedgePlan.singleEvalFusedClockShimPortByInstance.contains(instanceName) &&
+                        !outgoingNegEdgesByInstance.contains(instanceName) &&
+                        !incomingNegEdgesByInstance.contains(instanceName) &&
+                        !unitInfo.inputIndexByName.empty();
+                    if (unitSingleEvalFused)
+                    {
+                        if (receiverPullActive)
+                        {
+                            if (unitPublisherDesc == nullptr)
+                            {
+                                method << "  (void)workerIndex;\n";
+                            }
+                            method << "  const auto pullBegin = " << clockNowExpr() << ";\n";
+                            if (unitPullDesc != nullptr)
+                            {
+                                method << "  bool negInputsDirty = false;\n"
+                                       << "  if (active_pull_bank_ >= 0) {\n"
+                                       << "    negInputsDirty = " << unitPullDesc->pullMethodName
+                                       << "(static_cast<std::size_t>(active_pull_bank_));\n"
+                                       << "  }\n";
+                            }
+                            method << "  const auto evalBegin = " << clockNowExpr() << ";\n";
+                            emitTopInputLoadsForUnit(method, instanceName, 1);
+                            method << "  // single-eval fused negedge+posedge " << instanceName << "\n";
+                            method << "  " << unitInfo.memberName << "->"
+                                   << (unitPullDesc != nullptr
+                                           ? std::string("eval_fused_posedge_repcut(negInputsDirty)")
+                                           : std::string("eval_fused_posedge_repcut(false)"))
+                                   << ";\n";
+                        }
+                        else
+                        {
+                            method << "  const auto evalBegin = " << clockNowExpr() << ";\n";
+                            emitTopInputLoadsForUnit(method, instanceName, 1);
+                            method << "  // single-eval fused negedge+posedge " << instanceName << "\n";
+                            method << "  " << unitInfo.memberName
+                                   << "->eval_fused_posedge_repcut(deferred_normal_inputs_dirty_);\n";
+                        }
+                    }
+                    else
+                    {
+                    if (receiverPullActive)
+                    {
+                        if (unitPublisherDesc == nullptr)
+                        {
+                            method << "  (void)workerIndex;\n";
+                        }
+                        method << "  const auto pullBegin = " << clockNowExpr() << ";\n";
+                        if (unitPullDesc != nullptr)
+                        {
+                            method << "  bool negInputsDirty = false;\n"
+                                   << "  if (active_pull_bank_ >= 0) {\n"
+                                   << "    negInputsDirty = " << unitPullDesc->pullMethodName
+                                   << "(static_cast<std::size_t>(active_pull_bank_));\n"
+                                   << "  }\n";
+                        }
+                        method << "  const auto evalBegin = " << clockNowExpr() << ";\n";
+                        emitTopInputLoadsForUnitWithPrefix(method, instanceName, 1, "deferred_");
+                        method << "  // fused negedge eval " << instanceName << "\n";
+                        method << "  " << unitInfo.memberName << "->"
+                               << (!unitInfo.inputIndexByName.empty()
+                                       ? (unitPullDesc != nullptr
+                                              ? std::string("eval_tracked_repcut(negInputsDirty)")
+                                              : std::string("eval_tracked_repcut(false)"))
+                                       : std::string("eval()"))
+                               << ";\n";
+                    }
+                    else
+                    {
+                        method << "  const auto evalBegin = " << clockNowExpr() << ";\n";
+                        emitTopInputLoadsForUnitWithPrefix(method, instanceName, 1, "deferred_");
+                        method << "  // fused negedge eval " << instanceName << "\n";
+                        method << "  " << unitInfo.memberName << "->"
+                               << (!unitInfo.inputIndexByName.empty()
+                                       ? std::string("eval_tracked_repcut(deferred_normal_inputs_dirty_)")
+                                       : std::string("eval()"))
+                               << ";\n";
+                    }
+                    if (const auto outIt = outgoingNegEdgesByInstance.find(instanceName);
+                        outIt != outgoingNegEdgesByInstance.end() && !outIt->second.empty())
+                    {
+                        method << "  if (" << unitInfo.memberName << "->any_output_changed()) {\n";
+                        for (const std::size_t ord : outIt->second)
+                        {
+                            const auto &desc = negEdgeDescs[ord];
+                            const std::string outExpr =
+                                unitInfo.memberName + "->" + unitInfo.portCppMemberByName.at(desc.senderPort);
+                            method << "    if (" << unitInfo.memberName << "->output_changes_["
+                                   << desc.senderTrackedOutIdx << "u] != 0) {\n"
+                                   << "      " << desc.stagingMemberName << " = " << outExpr << ";\n"
+                                   << "      neg_edge_changed_epoch_[" << ord << "u] = fused_sync_epoch_;\n"
+                                   << "    }\n";
+                        }
+                        method << "  }\n";
+                        const std::size_t senderEvalIdx = evalOrderIndexByInstance.at(instanceName);
+                        method << "  neg_unit_done_epoch_[" << senderEvalIdx
+                               << "u].epoch.store(fused_sync_epoch_, std::memory_order_release);\n";
+                    }
+                    bool hasIncomingNeg = false;
+                    if (const auto inIt = incomingNegEdgesByInstance.find(instanceName);
+                        inIt != incomingNegEdgesByInstance.end() && !inIt->second.empty())
+                    {
+                        hasIncomingNeg = true;
+                        method << "  bool posInputsDirty = false;\n";
+                        const std::size_t selfEvalIdx = evalOrderIndexByInstance.at(instanceName);
+                        std::set<std::size_t> waitedSenders;
+                        for (const auto &[ord, sinkPort] : inIt->second)
+                        {
+                            (void)sinkPort;
+                            if (negEdgeDescs[ord].senderEvalIndex != selfEvalIdx)
+                            {
+                                waitedSenders.insert(negEdgeDescs[ord].senderEvalIndex);
+                            }
+                        }
+                        for (const std::size_t senderEvalIdx : waitedSenders)
+                        {
+                            method << "  while (neg_unit_done_epoch_[" << senderEvalIdx
+                                   << "u].epoch.load(std::memory_order_acquire) != fused_sync_epoch_) {\n"
+                                   << "    spin_pause_();\n"
+                                   << "  }\n";
+                        }
+                        for (const auto &[ord, sinkPort] : inIt->second)
+                        {
+                            const auto &desc = negEdgeDescs[ord];
+                            const std::string dstExpr =
+                                unitInfo.memberName + "->" + unitInfo.portCppMemberByName.at(sinkPort);
+                            const auto &dstDesc = unitInfo.portDescByName.at(sinkPort);
+                            const auto inputIndexIt = unitInfo.inputIndexByName.find(sinkPort);
+                            method << "  if (neg_edge_changed_epoch_[" << ord << "u] == fused_sync_epoch_) {\n";
+                            if (inputIndexIt != unitInfo.inputIndexByName.end())
+                            {
+                                const std::string markDirty =
+                                    "(" + unitInfo.memberName + "->input_changes_[" +
+                                    std::to_string(inputIndexIt->second * inputChangeStride) +
+                                    "u] = 1, posInputsDirty = true)";
+                                emitAssign(method,
+                                           dstExpr,
+                                           dstDesc.isWide,
+                                           dstDesc.wordCount,
+                                           desc.stagingMemberName,
+                                           desc.stagingDesc.isWide,
+                                           desc.stagingDesc.wordCount,
+                                           2,
+                                           true,
+                                           markDirty);
+                            }
+                            else
+                            {
+                                emitAssign(method,
+                                           dstExpr,
+                                           dstDesc.isWide,
+                                           dstDesc.wordCount,
+                                           desc.stagingMemberName,
+                                           desc.stagingDesc.isWide,
+                                           desc.stagingDesc.wordCount,
+                                           2,
+                                           true);
+                            }
+                            method << "  }\n";
+                        }
+                    }
+                    emitTopInputLoadsForUnit(method, instanceName, 1);
+                    method << "  // fused posedge eval " << instanceName << "\n";
+                    method << "  " << unitInfo.memberName << "->"
+                           << (!unitInfo.inputIndexByName.empty()
+                                   ? (hasIncomingNeg
+                                          ? std::string("eval_tracked_repcut(posInputsDirty)")
+                                          : std::string("eval_tracked_repcut(false)"))
+                                   : std::string("eval()"))
+                           << ";\n";
+                    }
+                    if (receiverPullActive)
+                    {
+                        if (unitPublisherDesc != nullptr)
+                        {
+                            method << "  const auto evalEnd = " << clockNowExpr() << ";\n";
+                            method << "  " << unitPublisherDesc->publishMethodName
+                                   << "(active_write_bank_, workerIndex);\n";
+                            method << "  const auto publishEnd = " << clockNowExpr() << ";\n";
+                            method << "  partTimingStats->input_apply_ns += "
+                                   << clockElapsedExpr("pullBegin", "evalBegin") << ";\n";
+                            method << "  partTimingStats->eval_ns += "
+                                   << clockElapsedExpr("evalBegin", "evalEnd") << ";\n";
+                            method << "  partTimingStats->update_push_ns += "
+                                   << clockElapsedExpr("evalEnd", "publishEnd") << ";\n";
+                            method << "  partTimingStats->total_ns += "
+                                   << clockElapsedExpr("pullBegin", "publishEnd") << ";\n";
+                        }
+                        else
+                        {
+                            method << "  const auto evalEnd = " << clockNowExpr() << ";\n";
+                            method << "  partTimingStats->input_apply_ns += "
+                                   << clockElapsedExpr("pullBegin", "evalBegin") << ";\n";
+                            method << "  partTimingStats->eval_ns += "
+                                   << clockElapsedExpr("evalBegin", "evalEnd") << ";\n";
+                            method << "  partTimingStats->total_ns += "
+                                   << clockElapsedExpr("pullBegin", "evalEnd") << ";\n";
+                        }
+                    }
+                    else
+                    {
+                        if (unitHasFinalUpdateMethod)
+                        {
+                            method << "  if (" << unitInfo.memberName << "->any_output_changed()) {\n"
+                                   << "    if (phase_parallel_) {\n"
+                                   << "      phase_workers_[workerIndex].hasPendingUpdate = true;\n"
+                                   << "    } else {\n"
+                                   << "      host_pending_update_ = true;\n"
+                                   << "    }\n"
+                                   << "  }\n";
+                        }
+                        method << "  const auto evalEnd = " << clockNowExpr() << ";\n";
+                        method << "  const auto evalElapsed = " << clockElapsedExpr("evalBegin", "evalEnd") << ";\n";
+                        method << "  partTimingStats->eval_ns += evalElapsed;\n";
+                        method << "  partTimingStats->total_ns += evalElapsed;\n";
+                    }
+                    method << "}\n";
+                    fusedEvalMethods.push_back(PhaseMethodDef{
+                        instanceName,
+                        fusedMethodName,
+                        {unitInfo.modelType},
+                        method.str(),
+                        unitPhase,
+                    });
+                }
+
                 auto appendUpdateMethod = [&](ManifestEdge::PublishPhase publishPhase,
                                               ManifestUnit::Phase schedulePhase,
                                               std::string_view methodTag)
                 {
+                    if (receiverPullActive && publishPhase == ManifestEdge::PublishPhase::Final)
+                    {
+                        return;
+                    }
                     std::ostringstream body;
-                    if (emitUnitUpdatesForUnit(body, instanceName, publishPhase, 1))
+                    bool methodHasUntrackedUnitUpdates = false;
+                    const bool wroteBody =
+                        (repcutSkipEmptyUpdate && publishPhase == ManifestEdge::PublishPhase::Final)
+                            ? (unitHasFinalUpdateMethod ? (body << unitFinalUpdateBody.str(),
+                                                           methodHasUntrackedUnitUpdates = unitHasUntrackedFinal,
+                                                           true)
+                                                        : false)
+                            : emitUnitUpdatesForUnit(body,
+                                                     instanceName,
+                                                     publishPhase,
+                                                     1,
+                                                     true,
+                                                     !repcutSkipEmptyUpdate,
+                                                     &methodHasUntrackedUnitUpdates);
+                    if (wroteBody)
                     {
                         std::unordered_set<std::string> seenMethodModels;
                         std::vector<std::string> methodModels;
@@ -1471,6 +3516,12 @@ namespace wolvrix::lib::emit
                             "_";
                         std::ostringstream method;
                         method << "void " + simClass + "::" << methodName << "(std::size_t workerIndex) {\n";
+                        if (repcutSkipEmptyUpdate && !methodHasUntrackedUnitUpdates)
+                        {
+                            method << "  if (!" << unitInfo.memberName << "->any_output_changed()) {\n"
+                                   << "    return;\n"
+                                   << "  }\n";
+                        }
                         method << "  PartTimingStats* partTimingStats = &part_timing_stats_["
                                << timingIndexIt->second << "];\n";
                         method << "  if (phase_parallel_) {\n";
@@ -1478,11 +3529,13 @@ namespace wolvrix::lib::emit
                         method << "    partTimingStats = &part_timing_worker_stats_[workerIndex]["
                                << timingIndexIt->second << "];\n";
                         method << "  }\n";
-                        method << "  const auto updatePushBegin = WolviClock::now();\n";
+                        method << "  const auto updatePushBegin = " << clockNowExpr() << ";\n";
                         method << body.str();
-                        method << "  const auto updatePushEnd = WolviClock::now();\n";
-                        method << "  partTimingStats->update_push_ns += elapsed_ns_(updatePushBegin, updatePushEnd);\n";
-                        method << "  partTimingStats->total_ns += elapsed_ns_(updatePushBegin, updatePushEnd);\n";
+                        method << "  const auto updatePushEnd = " << clockNowExpr() << ";\n";
+                        method << "  partTimingStats->update_push_ns += "
+                               << clockElapsedExpr("updatePushBegin", "updatePushEnd") << ";\n";
+                        method << "  partTimingStats->total_ns += "
+                               << clockElapsedExpr("updatePushBegin", "updatePushEnd") << ";\n";
                         method << "}\n";
                         updateMethods.push_back(PhaseMethodDef{
                             instanceName,
@@ -1504,10 +3557,20 @@ namespace wolvrix::lib::emit
                                    "final");
             }
 
+            const bool deferNegedgeActive =
+                deferNegedgeCandidate && !hasAnyUntrackedFinalUpdates &&
+                fusedEvalMethods.size() == evalMethods.size();
+
             auto loadChunks = chunkEntriesByEstimatedSize(
                 loadMethods, [](const PhaseMethodDef &method) { return method.definition.size(); }, kLoadChunkTargetBytes);
             auto evalChunks = chunkEntriesByEstimatedSize(
                 evalMethods, [](const PhaseMethodDef &method) { return method.definition.size(); }, kEvalChunkTargetBytes);
+            auto fusedEvalChunks = deferNegedgeActive
+                ? chunkEntriesByEstimatedSize(
+                      fusedEvalMethods,
+                      [](const PhaseMethodDef &method) { return method.definition.size(); },
+                      kEvalChunkTargetBytes)
+                : std::vector<std::vector<std::size_t>>{};
             auto updateChunks = chunkEntriesByEstimatedSize(
                 updateMethods, [](const PhaseMethodDef &method) { return method.definition.size(); }, kUpdateChunkTargetBytes);
 
@@ -1563,6 +3626,8 @@ namespace wolvrix::lib::emit
                 header << "  void dump_runtime_profile() const;\n";
             }
             header << "  void step();\n";
+            header << "  void flush_deferred_step();\n";
+            header << "  void at_clone();\n";
             if (!topInputs.empty())
             {
                 header << "\n";
@@ -1682,6 +3747,42 @@ namespace wolvrix::lib::emit
             header << "    return static_cast<std::uint64_t>(\n";
             header << "        std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count());\n";
             header << "  }\n\n";
+            if (fastTscTiming)
+            {
+                header << "#if defined(__x86_64__)\n";
+                header << "  static std::uint64_t read_fast_tick_() noexcept { return __builtin_ia32_rdtsc(); }\n";
+                header << "  static std::uint64_t elapsed_ticks_(std::uint64_t begin, std::uint64_t end) noexcept {\n";
+                header << "    return end >= begin ? (end - begin) : 0;\n";
+                header << "  }\n";
+                header << "#else\n";
+                header << "  static WolviClock::time_point read_fast_tick_() noexcept { return WolviClock::now(); }\n";
+                header << "  static std::uint64_t elapsed_ticks_(WolviClock::time_point begin, WolviClock::time_point end) noexcept {\n";
+                header << "    return elapsed_ns_(begin, end);\n";
+                header << "  }\n";
+                header << "#endif\n";
+                header << "  static std::uint64_t scale_ticks_to_ns_(std::uint64_t ticks, double scale) noexcept {\n";
+                header << "    return static_cast<std::uint64_t>(static_cast<double>(ticks) * scale + 0.5);\n";
+                header << "  }\n";
+                header << "  double get_tsc_to_ns_scale_() const noexcept;\n\n";
+            }
+            if (deferNegedgeActive)
+            {
+                header << "  static void spin_pause_() noexcept {\n";
+                header << "#if defined(__i386__) || defined(__x86_64__)\n";
+                header << "    __builtin_ia32_pause();\n";
+                header << "#elif defined(__aarch64__)\n";
+                header << "    asm volatile(\"yield\");\n";
+                header << "#else\n";
+                header << "    std::this_thread::yield();\n";
+                header << "#endif\n";
+                header << "  }\n\n";
+                if (!negEdgeDescs.empty())
+                {
+                    header << "  struct alignas(64) NegUnitSyncSlot {\n";
+                    header << "    std::atomic<std::uint64_t> epoch{0};\n";
+                    header << "  };\n\n";
+                }
+            }
             header << "  struct alignas(64) PhaseWorker {\n";
             header << "    std::thread thread;\n";
             header << "    std::mutex mutex;\n";
@@ -1693,7 +3794,20 @@ namespace wolvrix::lib::emit
             header << "    std::atomic<bool> completedFast{false};\n";
             header << "    std::atomic<bool> stopFast{false};\n";
             header << "    std::exception_ptr error;\n";
+            if (repcutFuseLoadEpoch || repcutSkipEmptyUpdate)
+            {
+                header << "    alignas(64) std::atomic<std::uint64_t> completedEpoch{0};\n";
+                header << "    std::atomic<bool> hasError{false};\n";
+                header << "    bool hasPendingUpdate{false};\n";
+            }
             header << "  };\n\n";
+            if (repcutFuseLoadEpoch)
+            {
+                header << "  struct alignas(64) BroadcastPhaseState {\n";
+                header << "    std::atomic<std::uint64_t> epoch{0};\n";
+                header << "    const std::vector<StepFn>* fns{nullptr};\n";
+                header << "  };\n\n";
+            }
             header << "  struct alignas(64) PartTimingStats {\n";
             header << "    std::uint64_t input_apply_ns{};\n";
             header << "    std::uint64_t eval_ns{};\n";
@@ -1702,6 +3816,8 @@ namespace wolvrix::lib::emit
             header << "  };\n\n";
             header << "  struct StepTimingStats {\n";
             header << "    std::uint64_t steps{};\n";
+            header << "    std::uint64_t barrier_dispatches{};\n";
+            header << "    std::uint64_t fused_pairs{};\n";
             header << "    std::uint64_t input_load_ns{};\n";
             header << "    std::uint64_t part_eval_ns{};\n";
             header << "    std::uint64_t global_update_ns{};\n";
@@ -1712,14 +3828,35 @@ namespace wolvrix::lib::emit
             header << "  void shutdown_phase_workers_();\n";
             header << "  void phase_worker_loop_(std::size_t workerIndex);\n";
             header << "  void run_host_phase_(const std::vector<StepFn>& phaseFns);\n";
-            header << "  void run_phase_workers_(const std::vector<StepFn>& phaseFns);\n";
+            header << "  " << (repcutSkipEmptyUpdate ? "bool" : "void")
+                   << " run_phase_workers_(const std::vector<StepFn>& phaseFns);\n";
             header << "  void run_phase_batch_(const std::vector<StepFn>& phaseFns,\n";
             header << "                        std::size_t workerIndex,\n";
             header << "                        std::size_t workerCount);\n";
+            if (repcutSkipEmptyUpdate)
+            {
+                if (hasEarlyTopOutputs)
+                {
+                    header << "  void refresh_early_top_outputs_();\n";
+                }
+                if (hasFinalTopOutputs)
+                {
+                    header << "  void refresh_final_top_outputs_();\n";
+                }
+            }
             header << "  PartTimingStats collect_part_timing_stats_(std::size_t partIndex) const;\n";
             header << "  void report_step_timing_() const;\n";
             header << "  void report_part_timing_() const;\n";
             header << "  void dump_timing_jsonl_() const;\n";
+            if (deferNegedgeActive)
+            {
+                header << "  bool can_defer_negedge_step_() const noexcept;\n";
+                header << "  bool can_fuse_deferred_with_current_() const noexcept;\n";
+                header << "  void snapshot_pos_defer_baseline_() noexcept;\n";
+                header << "  void run_single_step_();\n";
+                header << "  void flush_deferred_negedge_();\n";
+                header << "  void run_fused_negedge_posedge_step_();\n";
+            }
             for (const auto &method : loadMethods)
             {
                 header << "  void " << method.methodName << "(std::size_t workerIndex);\n";
@@ -1728,9 +3865,34 @@ namespace wolvrix::lib::emit
             {
                 header << "  void " << method.methodName << "(std::size_t workerIndex);\n";
             }
+            if (deferNegedgeActive)
+            {
+                for (const auto &method : fusedEvalMethods)
+                {
+                    header << "  void " << method.methodName << "(std::size_t workerIndex);\n";
+                }
+            }
             for (const auto &method : updateMethods)
             {
                 header << "  void " << method.methodName << "(std::size_t workerIndex);\n";
+            }
+            if (receiverPullActive)
+            {
+                for (const auto &instanceName : evalOrder)
+                {
+                    if (const auto pullIt = receiverPullByInstance.find(instanceName);
+                        pullIt != receiverPullByInstance.end())
+                    {
+                        header << "  bool " << pullIt->second.pullMethodName
+                               << "(std::size_t pullBank) noexcept;\n";
+                    }
+                    if (const auto pubIt = publisherIndexByInstance.find(instanceName);
+                        pubIt != publisherIndexByInstance.end())
+                    {
+                        header << "  void " << publisherUnits[pubIt->second].publishMethodName
+                               << "(std::size_t writeBank, std::size_t workerIndex) noexcept;\n";
+                    }
+                }
             }
             header << "\n";
             for (const auto &signal : constSignals)
@@ -1754,6 +3916,10 @@ namespace wolvrix::lib::emit
             header << "  std::vector<StepFn> early_eval_step_fns_;\n";
             header << "  std::vector<StepFn> early_update_step_fns_;\n";
             header << "  std::vector<StepFn> normal_eval_step_fns_;\n";
+            if (deferNegedgeActive)
+            {
+                header << "  std::vector<StepFn> fused_eval_step_fns_;\n";
+            }
             header << "  std::vector<StepFn> normal_update_step_fns_;\n";
             header << "  const std::vector<StepFn>* active_phase_fns_{};\n";
             header << "  std::unique_ptr<PhaseWorker[]> phase_workers_;\n";
@@ -1773,11 +3939,81 @@ namespace wolvrix::lib::emit
                 header << "  bool phase_pin_threads_{};\n";
             }
             header << "  bool restore_host_affinity_{};\n";
+            header << "  std::int64_t phase_workers_owner_pid_{};\n";
+            if (repcutFuseLoadEpoch)
+            {
+                header << "  BroadcastPhaseState broadcast_phase_{};\n";
+                header << "  std::uint64_t host_phase_epoch_{};\n";
+            }
+            if (repcutSkipEmptyUpdate)
+            {
+                header << "  bool host_pending_update_{};\n";
+            }
+            if (repcutInputSummary)
+            {
+                header << "  bool early_inputs_dirty_{};\n";
+                header << "  bool normal_inputs_dirty_{};\n";
+            }
+            if (receiverPullActive)
+            {
+                for (const auto &pub : publisherUnits)
+                {
+                    header << "  struct alignas(64) " << pub.structName << " {\n";
+                    header << "    bool any_changed{};\n";
+                    header << "    std::array<std::uint8_t, " << pub.trackedOutputCount << "> output_changes{};\n";
+                    for (const auto &p : pub.ports)
+                    {
+                        header << "    " << p.desc.typeName << " " << p.fieldName << "{};\n";
+                    }
+                    header << "  };\n";
+                    header << "  std::array<" << pub.structName << ", 2> " << pub.bankMemberName << "{};\n";
+                }
+                header << "  int pending_pull_bank_{-1};\n";
+                header << "  int active_pull_bank_{-1};\n";
+                header << "  std::size_t active_write_bank_{0};\n";
+            }
             header << "  std::uint64_t step_count_{};\n";
             header << "  StepTimingStats step_timing_{};\n";
             header << "  std::array<PartTimingStats, " << manifest.units.size() << "> part_timing_stats_{};\n\n";
             header << "  std::vector<std::array<PartTimingStats, " << manifest.units.size()
                    << ">> part_timing_worker_stats_{};\n\n";
+            if (fastTscTiming)
+            {
+                header << "  WolviClock::time_point tsc_cal_steady_begin_{};\n";
+                header << "  std::uint64_t tsc_cal_tick_begin_{};\n";
+                header << "  mutable double cached_tsc_to_ns_{};\n\n";
+            }
+            if (deferNegedgeActive)
+            {
+                if (!negEdgeDescs.empty())
+                {
+                    header << "  std::array<NegUnitSyncSlot, " << evalOrder.size() << "> neg_unit_done_epoch_{};\n";
+                    header << "  std::array<std::uint64_t, " << negEdgeDescs.size() << "> neg_edge_changed_epoch_{};\n";
+                    for (const auto &desc : negEdgeDescs)
+                    {
+                        header << "  " << desc.stagingDesc.typeName << " " << desc.stagingMemberName << "{};\n";
+                    }
+                    header << "  std::uint64_t fused_sync_epoch_{};\n";
+                }
+                if (!receiverPullActive && !deferNegedgePlan.wordGuards.empty())
+                {
+                    header << "  std::array<std::uint64_t, " << deferNegedgePlan.wordGuards.size()
+                           << "> last_pos_slice_guards_{};\n";
+                }
+                header << "  bool deferred_negedge_pending_{};\n";
+                header << "  bool deferred_normal_inputs_dirty_{};\n";
+                header << "  bool prev_step_clock_{};\n";
+                header << "  std::uint64_t executed_steps_{};\n";
+                for (const auto &signal : topInputs)
+                {
+                    header << "  " << signal.desc.typeName << " deferred_" << signal.memberName << "{};\n";
+                    if (signal.originalName != deferNegedgePlan.clockTopPort)
+                    {
+                        header << "  " << signal.desc.typeName << " last_pos_" << signal.memberName << "{};\n";
+                    }
+                }
+                header << "\n";
+            }
             for (const auto &signal : topInputs)
             {
                 header << "  " << signal.desc.typeName << " " << signal.memberName << "{};\n";
@@ -1817,8 +4053,8 @@ namespace wolvrix::lib::emit
             {
                 commonSource << "#include <link.h>\n";
                 commonSource << "#include <sys/mman.h>\n";
-                commonSource << "#include <unistd.h>\n";
             }
+            commonSource << "#include <unistd.h>\n";
             commonSource << "#include <pthread.h>\n";
             commonSource << "#include <sched.h>\n";
             commonSource << "#endif\n\n";
@@ -2187,7 +4423,8 @@ namespace wolvrix::lib::emit
             {
                 commonSource << "  wolvi_repcut_json_array(out, cpus);\n";
             }
-            commonSource << "  out << \",\\\"update_mode\\\":\\\"push\\\",\\\"wait_policy\\\":\\\"\" << waitPolicy << '\"'\n";
+            commonSource << "  out << \",\\\"update_mode\\\":\\\"" << (receiverPullActive ? "pull" : "push")
+                         << "\\\",\\\"wait_policy\\\":\\\"\" << waitPolicy << '\"'\n";
             if (grhSim)
             {
                 commonSource << "      << \",\\\"thread_pinning\\\":\\\"\" << (pinThreads ? \"enabled\" : \"disabled\") << '\"'\n";
@@ -2236,6 +4473,16 @@ namespace wolvrix::lib::emit
             {
                 commonSource << "  wolvi_repcut_enable_code_hugepages();\n";
             }
+            if (fastTscTiming)
+            {
+                commonSource << "  tsc_cal_steady_begin_ = WolviClock::now();\n";
+                commonSource << "#if defined(__x86_64__)\n";
+                commonSource << "  tsc_cal_tick_begin_ = __builtin_ia32_rdtsc();\n";
+                commonSource << "#else\n";
+                commonSource << "  tsc_cal_tick_begin_ = 0;\n";
+                commonSource << "#endif\n";
+                commonSource << "  cached_tsc_to_ns_ = 0.0;\n";
+            }
             for (const auto &instanceName : evalOrder)
             {
                 emitConstLoadsForUnit(commonSource, instanceName, 1);
@@ -2255,6 +4502,64 @@ namespace wolvrix::lib::emit
                 for (const auto &signal : topOutputs)
                     commonSource << "  " << signal.memberName << " = {};\n";
                 commonSource << "  step_count_ = 0;\n  step_timing_ = {};\n  part_timing_stats_ = {};\n";
+                if (repcutSkipEmptyUpdate)
+                {
+                    commonSource << "  host_pending_update_ = false;\n";
+                }
+                if (repcutInputSummary)
+                {
+                    commonSource << "  early_inputs_dirty_ = false;\n";
+                    commonSource << "  normal_inputs_dirty_ = false;\n";
+                }
+                if (receiverPullActive)
+                {
+                    commonSource << "  pending_pull_bank_ = -1;\n";
+                    commonSource << "  active_pull_bank_ = -1;\n";
+                    commonSource << "  active_write_bank_ = 0;\n";
+                    for (const auto &pub : publisherUnits)
+                    {
+                        commonSource << "  " << pub.bankMemberName << " = {};\n";
+                    }
+                }
+                if (deferNegedgeActive)
+                {
+                    commonSource << "  deferred_negedge_pending_ = false;\n";
+                    commonSource << "  deferred_normal_inputs_dirty_ = false;\n";
+                    commonSource << "  prev_step_clock_ = false;\n";
+                    commonSource << "  executed_steps_ = 0;\n";
+                    if (!negEdgeDescs.empty())
+                    {
+                        commonSource << "  fused_sync_epoch_ = 0;\n";
+                        commonSource << "  for (auto& slot : neg_unit_done_epoch_) slot.epoch.store(0, std::memory_order_relaxed);\n";
+                        commonSource << "  neg_edge_changed_epoch_.fill(0);\n";
+                        for (const auto &desc : negEdgeDescs)
+                        {
+                            commonSource << "  " << desc.stagingMemberName << " = {};\n";
+                        }
+                    }
+                    if (!receiverPullActive && !deferNegedgePlan.wordGuards.empty())
+                    {
+                        commonSource << "  last_pos_slice_guards_.fill(0);\n";
+                    }
+                    for (const auto &signal : topInputs)
+                    {
+                        commonSource << "  deferred_" << signal.memberName << " = {};\n";
+                        if (signal.originalName != deferNegedgePlan.clockTopPort)
+                        {
+                            commonSource << "  last_pos_" << signal.memberName << " = {};\n";
+                        }
+                    }
+                }
+                if (fastTscTiming)
+                {
+                    commonSource << "  tsc_cal_steady_begin_ = WolviClock::now();\n";
+                    commonSource << "#if defined(__x86_64__)\n";
+                    commonSource << "  tsc_cal_tick_begin_ = __builtin_ia32_rdtsc();\n";
+                    commonSource << "#else\n";
+                    commonSource << "  tsc_cal_tick_begin_ = 0;\n";
+                    commonSource << "#endif\n";
+                    commonSource << "  cached_tsc_to_ns_ = 0.0;\n";
+                }
                 commonSource << "  for (auto& stats : part_timing_worker_stats_) stats = {};\n";
                 commonSource << "}\n\n";
                 commonSource << "void " + simClass + "::set_runtime_profile_enabled(bool enabled) {\n";
@@ -2263,16 +4568,45 @@ namespace wolvrix::lib::emit
                                  << "->set_runtime_profile_enabled(enabled);\n";
                 commonSource << "}\n\n";
                 commonSource << "void " + simClass + "::dump_runtime_profile() const {\n";
+                if (deferNegedgeActive)
+                {
+                    commonSource << "  const_cast<" << simClass << "*>(this)->flush_deferred_negedge_();\n";
+                }
                 for (const auto &unit : manifest.units)
                     commonSource << "  " << unitInfoByInstance.at(unit.instanceName).memberName
                                  << "->dump_runtime_profile();\n";
                 commonSource << "}\n\n";
             }
             commonSource << "" + simClass + "::~" + simClass + "() {\n";
+            if (deferNegedgeActive)
+            {
+                commonSource << "#if defined(__linux__)\n";
+                commonSource << "  const bool forkedUncloned = phase_workers_ && phase_workers_owner_pid_ != 0 && static_cast<std::int64_t>(::getpid()) != phase_workers_owner_pid_;\n";
+                commonSource << "#else\n";
+                commonSource << "  const bool forkedUncloned = false;\n";
+                commonSource << "#endif\n";
+                commonSource << "  if (!forkedUncloned) {\n";
+                commonSource << "    try { flush_deferred_negedge_(); } catch (...) {}\n";
+                commonSource << "  }\n";
+            }
             commonSource << "  report_step_timing_();\n";
             commonSource << "  report_part_timing_();\n";
             commonSource << "  dump_timing_jsonl_();\n";
             commonSource << "  shutdown_phase_workers_();\n";
+            commonSource << "}\n\n";
+            commonSource << "void " + simClass + "::flush_deferred_step() {\n";
+            if (deferNegedgeActive)
+            {
+                commonSource << "  flush_deferred_negedge_();\n";
+            }
+            commonSource << "}\n\n";
+            commonSource << "void " + simClass + "::at_clone() {\n";
+            commonSource << "  shutdown_phase_workers_();\n";
+            commonSource << "  initialize_phase_workers_();\n";
+            if (deferNegedgeActive)
+            {
+                commonSource << "  flush_deferred_negedge_();\n";
+            }
             commonSource << "}\n\n";
             commonSource << "void " + simClass + "::register_step_fns_() {\n";
             commonSource << "  load_step_fns_.reserve(" << loadMethods.size() << ");\n";
@@ -2301,6 +4635,15 @@ namespace wolvrix::lib::emit
                              << ".push_back(&" + simClass + "::" << method.methodName
                              << ");\n";
             }
+            if (deferNegedgeActive)
+            {
+                commonSource << "  fused_eval_step_fns_.reserve(" << fusedEvalMethods.size() << ");\n";
+                for (const auto &method : fusedEvalMethods)
+                {
+                    commonSource << "  fused_eval_step_fns_.push_back(&" + simClass + "::" << method.methodName
+                                 << ");\n";
+                }
+            }
             commonSource << "  early_update_step_fns_.reserve(" << earlyUpdateMethodCount << ");\n";
             commonSource << "  normal_update_step_fns_.reserve(" << normalUpdateMethodCount << ");\n";
             for (const auto &method : updateMethods)
@@ -2313,6 +4656,9 @@ namespace wolvrix::lib::emit
             }
             commonSource << "}\n\n";
             commonSource << "void " + simClass + "::initialize_phase_workers_() {\n";
+            commonSource << "#if defined(__linux__)\n";
+            commonSource << "  phase_workers_owner_pid_ = static_cast<std::int64_t>(::getpid());\n";
+            commonSource << "#endif\n";
             commonSource << "  const std::size_t requestedWorkers = wolvi_repcut_requested_workers();\n";
             commonSource << "  const std::size_t maxParallelFns = std::max({early_eval_step_fns_.size(), early_update_step_fns_.size(), normal_eval_step_fns_.size(), normal_update_step_fns_.size()});\n";
             commonSource << "  if (requestedWorkers > " << manifest.units.size() << ") {\n";
@@ -2444,28 +4790,48 @@ namespace wolvrix::lib::emit
             commonSource << "}\n\n";
             commonSource << "void " + simClass + "::shutdown_phase_workers_() {\n";
             commonSource << "  if (phase_workers_) {\n";
-            commonSource << "    for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
-            commonSource << "      auto &worker = phase_workers_[workerIndex];\n";
-            commonSource << "      if (!worker.thread.joinable()) {\n";
-            commonSource << "        continue;\n";
+            commonSource << "#if defined(__linux__)\n";
+            commonSource << "    if (phase_workers_owner_pid_ != 0 && static_cast<std::int64_t>(::getpid()) != phase_workers_owner_pid_) {\n";
+            commonSource << "      (void)phase_workers_.release();\n";
+            commonSource << "      restore_host_affinity_ = false;\n";
+            commonSource << "    } else\n";
+            commonSource << "#endif\n";
+            commonSource << "    {\n";
+            if (repcutFuseLoadEpoch)
+            {
+                commonSource << "      broadcast_phase_.epoch.store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_release);\n";
+            }
+            commonSource << "      for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
+            commonSource << "        auto &worker = phase_workers_[workerIndex];\n";
+            commonSource << "        if (!worker.thread.joinable()) {\n";
+            commonSource << "          continue;\n";
+            commonSource << "        }\n";
+            commonSource << "        {\n";
+            commonSource << "          std::lock_guard<std::mutex> lock(worker.mutex);\n";
+            commonSource << "          worker.stop = true;\n";
+            commonSource << "          worker.hasWork = true;\n";
+            commonSource << "          worker.stopFast.store(true, std::memory_order_release);\n";
+            commonSource << "          worker.workFast.store(true, std::memory_order_release);\n";
+            commonSource << "        }\n";
+            commonSource << "        worker.cv.notify_one();\n";
             commonSource << "      }\n";
-            commonSource << "      {\n";
-            commonSource << "        std::lock_guard<std::mutex> lock(worker.mutex);\n";
-            commonSource << "        worker.stop = true;\n";
-            commonSource << "        worker.hasWork = true;\n";
-            commonSource << "        worker.stopFast.store(true, std::memory_order_release);\n";
-            commonSource << "        worker.workFast.store(true, std::memory_order_release);\n";
-            commonSource << "      }\n";
-            commonSource << "      worker.cv.notify_one();\n";
-            commonSource << "    }\n";
-            commonSource << "    for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
-            commonSource << "      auto &worker = phase_workers_[workerIndex];\n";
-            commonSource << "      if (worker.thread.joinable()) {\n";
-            commonSource << "        worker.thread.join();\n";
+            commonSource << "      for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
+            commonSource << "        auto &worker = phase_workers_[workerIndex];\n";
+            commonSource << "        if (worker.thread.joinable()) {\n";
+            commonSource << "          worker.thread.join();\n";
+            commonSource << "        }\n";
             commonSource << "      }\n";
             commonSource << "    }\n";
             commonSource << "  }\n";
             commonSource << "  phase_workers_.reset();\n";
+            commonSource << "  active_phase_fns_ = nullptr;\n";
+            commonSource << "  phase_workers_owner_pid_ = 0;\n";
+            if (repcutFuseLoadEpoch)
+            {
+                commonSource << "  broadcast_phase_.epoch.store(0, std::memory_order_relaxed);\n";
+                commonSource << "  broadcast_phase_.fns = nullptr;\n";
+                commonSource << "  host_phase_epoch_ = 0;\n";
+            }
             commonSource << "  if (restore_host_affinity_) {\n";
             commonSource << "    if (!wolvi_repcut_set_current_thread_affinity(original_host_cpu_ids_)) {\n";
             commonSource << "      wolvi_repcut_thread_config_error(\"failed to restore Host affinity\");\n";
@@ -2491,7 +4857,36 @@ namespace wolvrix::lib::emit
             commonSource << "}\n\n";
             commonSource << "void " + simClass + "::phase_worker_loop_(std::size_t workerIndex) {\n";
             commonSource << "  auto &worker = phase_workers_[workerIndex];\n";
+            if (repcutFuseLoadEpoch)
+            {
+                commonSource << "  std::uint64_t expectedEpoch = 1;\n";
+            }
             commonSource << "  while (true) {\n";
+            if (repcutFuseLoadEpoch)
+            {
+                commonSource << "    if (phase_host_spin_infinite_ && phase_worker_spin_infinite_) {\n";
+                commonSource << "      std::uint64_t seenEpoch = broadcast_phase_.epoch.load(std::memory_order_acquire);\n";
+                commonSource << "      while (seenEpoch < expectedEpoch) {\n";
+                commonSource << "        wolvi_repcut_spin_pause();\n";
+                commonSource << "        seenEpoch = broadcast_phase_.epoch.load(std::memory_order_acquire);\n";
+                commonSource << "      }\n";
+                commonSource << "      if (seenEpoch == std::numeric_limits<std::uint64_t>::max()) {\n";
+                commonSource << "        return;\n";
+                commonSource << "      }\n";
+                commonSource << "      expectedEpoch = seenEpoch + 1;\n";
+                commonSource << "      try {\n";
+                commonSource << "        const auto* phaseFns = broadcast_phase_.fns;\n";
+                commonSource << "        if (phaseFns != nullptr) {\n";
+                commonSource << "          run_phase_batch_(*phaseFns, workerIndex, phase_worker_count_);\n";
+                commonSource << "        }\n";
+                commonSource << "      } catch (...) {\n";
+                commonSource << "        worker.error = std::current_exception();\n";
+                commonSource << "        worker.hasError.store(true, std::memory_order_relaxed);\n";
+                commonSource << "      }\n";
+                commonSource << "      worker.completedEpoch.store(seenEpoch, std::memory_order_release);\n";
+                commonSource << "      continue;\n";
+                commonSource << "    }\n";
+            }
             commonSource << "    if (phase_worker_spin_infinite_) {\n";
             commonSource << "      while (!worker.stopFast.load(std::memory_order_acquire) &&\n";
             commonSource << "             !worker.workFast.load(std::memory_order_acquire)) {\n";
@@ -2551,6 +4946,12 @@ namespace wolvrix::lib::emit
             commonSource << "void " + simClass + "::run_phase_batch_(const std::vector<StepFn>& phaseFns,\n";
             commonSource << "                                            std::size_t workerIndex,\n";
             commonSource << "                                            std::size_t workerCount) {\n";
+            if (repcutSkipEmptyUpdate)
+            {
+                commonSource << "  if (phase_parallel_) {\n";
+                commonSource << "    phase_workers_[workerIndex].hasPendingUpdate = false;\n";
+                commonSource << "  }\n";
+            }
             commonSource << "  if (workerCount == 0 || phaseFns.empty()) {\n";
             commonSource << "    return;\n";
             commonSource << "  }\n";
@@ -2560,14 +4961,75 @@ namespace wolvrix::lib::emit
             commonSource << "    (this->*phaseFns[index])(workerIndex);\n";
             commonSource << "  }\n";
             commonSource << "}\n\n";
-            commonSource << "void " + simClass + "::run_phase_workers_(const std::vector<StepFn>& phaseFns) {\n";
+            commonSource << (repcutSkipEmptyUpdate ? "bool " : "void ") + simClass + "::run_phase_workers_(const std::vector<StepFn>& phaseFns) {\n";
             commonSource << "  if (phaseFns.empty()) {\n";
-            commonSource << "    return;\n";
+            commonSource << "    return" << (repcutSkipEmptyUpdate ? " false" : "") << ";\n";
             commonSource << "  }\n";
             commonSource << "  if (!phase_parallel_) {\n";
+            if (repcutSkipEmptyUpdate)
+            {
+                commonSource << "    host_pending_update_ = false;\n";
+            }
             commonSource << "    run_phase_batch_(phaseFns, 0, 1);\n";
-            commonSource << "    return;\n";
+            commonSource << "    return" << (repcutSkipEmptyUpdate ? " host_pending_update_" : "") << ";\n";
             commonSource << "  }\n";
+            if (repcutFuseLoadEpoch)
+            {
+                commonSource << "  if (phase_host_spin_infinite_ && phase_worker_spin_infinite_) {\n";
+                commonSource << "    try {\n";
+                commonSource << "      const std::uint64_t epoch = ++host_phase_epoch_;\n";
+                commonSource << "      broadcast_phase_.fns = &phaseFns;\n";
+                commonSource << "      broadcast_phase_.epoch.store(epoch, std::memory_order_release);\n";
+                commonSource << "      std::exception_ptr hostError;\n";
+                commonSource << "      if (phase_host_participates_) {\n";
+                commonSource << "        try {\n";
+                commonSource << "          run_phase_batch_(phaseFns, phase_host_lane_, phase_worker_count_);\n";
+                commonSource << "        } catch (...) {\n";
+                commonSource << "          hostError = std::current_exception();\n";
+                commonSource << "        }\n";
+                commonSource << "      }\n";
+                commonSource << "      std::exception_ptr workerError;\n";
+                if (repcutSkipEmptyUpdate)
+                {
+                    commonSource << "      bool anyPendingUpdate = phase_host_participates_ ? phase_workers_[phase_host_lane_].hasPendingUpdate : false;\n";
+                }
+                commonSource << "      for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
+                commonSource << "        if (phase_host_participates_ && workerIndex == phase_host_lane_) {\n";
+                commonSource << "          continue;\n";
+                commonSource << "        }\n";
+                commonSource << "        auto &worker = phase_workers_[workerIndex];\n";
+                commonSource << "        while (worker.completedEpoch.load(std::memory_order_acquire) != epoch) {\n";
+                commonSource << "          wolvi_repcut_spin_pause();\n";
+                commonSource << "        }\n";
+                if (repcutSkipEmptyUpdate)
+                {
+                    commonSource << "        if (worker.hasPendingUpdate) {\n";
+                    commonSource << "          anyPendingUpdate = true;\n";
+                    commonSource << "        }\n";
+                }
+                commonSource << "        if (worker.hasError.load(std::memory_order_relaxed)) {\n";
+                commonSource << "          if (!workerError) {\n";
+                commonSource << "            workerError = worker.error;\n";
+                commonSource << "          }\n";
+                commonSource << "          worker.error = nullptr;\n";
+                commonSource << "          worker.hasError.store(false, std::memory_order_relaxed);\n";
+                commonSource << "        }\n";
+                commonSource << "      }\n";
+                commonSource << "      broadcast_phase_.fns = nullptr;\n";
+                commonSource << "      if (hostError) {\n";
+                commonSource << "        std::rethrow_exception(hostError);\n";
+                commonSource << "      }\n";
+                commonSource << "      if (workerError) {\n";
+                commonSource << "        std::rethrow_exception(workerError);\n";
+                commonSource << "      }\n";
+                commonSource << "      return" << (repcutSkipEmptyUpdate ? " anyPendingUpdate" : "") << ";\n";
+                commonSource << "    } catch (...) {\n";
+                commonSource << "      broadcast_phase_.fns = nullptr;\n";
+                commonSource << "      shutdown_phase_workers_();\n";
+                commonSource << "      throw;\n";
+                commonSource << "    }\n";
+                commonSource << "  }\n";
+            }
             commonSource << "  active_phase_fns_ = &phaseFns;\n";
             commonSource << "  try {\n";
             commonSource << "    for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
@@ -2608,6 +5070,10 @@ namespace wolvrix::lib::emit
             commonSource << "      }\n";
             commonSource << "    }\n";
             commonSource << "    std::exception_ptr workerError;\n";
+            if (repcutSkipEmptyUpdate)
+            {
+                commonSource << "    bool anyPendingUpdate = phase_host_participates_ ? phase_workers_[phase_host_lane_].hasPendingUpdate : false;\n";
+            }
             commonSource << "    for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
             commonSource << "      if (phase_host_participates_ && workerIndex == phase_host_lane_) {\n";
             commonSource << "        continue;\n";
@@ -2631,6 +5097,12 @@ namespace wolvrix::lib::emit
             commonSource << "        std::unique_lock<std::mutex> lock(worker.mutex);\n";
             commonSource << "        worker.cv.wait(lock, [&worker]() { return worker.completed; });\n";
             commonSource << "      }\n";
+            if (repcutSkipEmptyUpdate)
+            {
+                commonSource << "      if (worker.hasPendingUpdate) {\n";
+                commonSource << "        anyPendingUpdate = true;\n";
+                commonSource << "      }\n";
+            }
             commonSource << "      if (!workerError && worker.error) {\n";
             commonSource << "        workerError = worker.error;\n";
             commonSource << "      }\n";
@@ -2642,12 +5114,36 @@ namespace wolvrix::lib::emit
             commonSource << "    if (workerError) {\n";
             commonSource << "      std::rethrow_exception(workerError);\n";
             commonSource << "    }\n";
+            if (repcutSkipEmptyUpdate)
+            {
+                commonSource << "    return anyPendingUpdate;\n";
+            }
             commonSource << "  } catch (...) {\n";
             commonSource << "    active_phase_fns_ = nullptr;\n";
             commonSource << "    shutdown_phase_workers_();\n";
             commonSource << "    throw;\n";
             commonSource << "  }\n";
             commonSource << "}\n\n";
+            if (fastTscTiming)
+            {
+                commonSource << "double " + simClass + "::get_tsc_to_ns_scale_() const noexcept {\n";
+                commonSource << "#if defined(__x86_64__)\n";
+                commonSource << "  if (cached_tsc_to_ns_ > 0.0) {\n";
+                commonSource << "    return cached_tsc_to_ns_;\n";
+                commonSource << "  }\n";
+                commonSource << "  const auto steadyEnd = WolviClock::now();\n";
+                commonSource << "  const std::uint64_t tickEnd = __builtin_ia32_rdtsc();\n";
+                commonSource << "  const std::uint64_t steadyNs = elapsed_ns_(tsc_cal_steady_begin_, steadyEnd);\n";
+                commonSource << "  const std::uint64_t ticks = tickEnd > tsc_cal_tick_begin_ ? (tickEnd - tsc_cal_tick_begin_) : 0;\n";
+                commonSource << "  cached_tsc_to_ns_ = (ticks > 0 && steadyNs > 0)\n";
+                commonSource << "      ? (static_cast<double>(steadyNs) / static_cast<double>(ticks))\n";
+                commonSource << "      : 0.5;\n";
+                commonSource << "  return cached_tsc_to_ns_;\n";
+                commonSource << "#else\n";
+                commonSource << "  return 1.0;\n";
+                commonSource << "#endif\n";
+                commonSource << "}\n\n";
+            }
             commonSource << "" + simClass + "::PartTimingStats " + simClass + "::collect_part_timing_stats_(std::size_t partIndex) const {\n";
             commonSource << "  PartTimingStats total = part_timing_stats_[partIndex];\n";
             commonSource << "  for (const auto& workerStats : part_timing_worker_stats_) {\n";
@@ -2656,34 +5152,75 @@ namespace wolvrix::lib::emit
             commonSource << "    total.update_push_ns += workerStats[partIndex].update_push_ns;\n";
             commonSource << "    total.total_ns += workerStats[partIndex].total_ns;\n";
             commonSource << "  }\n";
+            if (fastTscTiming)
+            {
+                commonSource << "  const double scale = get_tsc_to_ns_scale_();\n";
+                commonSource << "  total.input_apply_ns = scale_ticks_to_ns_(total.input_apply_ns, scale);\n";
+                commonSource << "  total.eval_ns = scale_ticks_to_ns_(total.eval_ns, scale);\n";
+                commonSource << "  total.update_push_ns = scale_ticks_to_ns_(total.update_push_ns, scale);\n";
+                commonSource << "  total.total_ns = scale_ticks_to_ns_(total.total_ns, scale);\n";
+            }
             commonSource << "  return total;\n";
             commonSource << "}\n\n";
             commonSource << "void " + simClass + "::report_step_timing_() const {\n";
             commonSource << "  if (step_timing_.steps == 0) {\n";
             commonSource << "    return;\n";
             commonSource << "  }\n";
-            commonSource << "  const double steps = static_cast<double>(step_timing_.steps);\n";
-            commonSource << "  const double totalMs = static_cast<double>(step_timing_.total_ns) / 1.0e6;\n";
-            commonSource << "  const auto printPhase = [&](const char* name, std::uint64_t ns) {\n";
-            commonSource << "    const double totalPhaseMs = static_cast<double>(ns) / 1.0e6;\n";
-            commonSource << "    const double avgPhaseUs = static_cast<double>(ns) / steps / 1.0e3;\n";
-            commonSource << "    const double pct = step_timing_.total_ns == 0 ? 0.0 :\n";
-            commonSource << "                       (100.0 * static_cast<double>(ns) / static_cast<double>(step_timing_.total_ns));\n";
-            commonSource << "    std::fprintf(stderr,\n";
-            commonSource << "                 \"[WOLVI][step-timing] %s total=%.3f ms avg=%.3f us pct=%.2f%%\\n\",\n";
-            commonSource << "                 name,\n";
-            commonSource << "                 totalPhaseMs,\n";
-            commonSource << "                 avgPhaseUs,\n";
-            commonSource << "                 pct);\n";
-            commonSource << "  };\n";
-            commonSource << "  std::fprintf(stderr,\n";
-            commonSource << "               \"[WOLVI][step-timing] steps=%llu total=%.3f ms avg=%.3f us\\n\",\n";
-            commonSource << "               static_cast<unsigned long long>(step_timing_.steps),\n";
-            commonSource << "               totalMs,\n";
-            commonSource << "               totalMs * 1000.0 / steps);\n";
-            commonSource << "  printPhase(\"input_load\", step_timing_.input_load_ns);\n";
-            commonSource << "  printPhase(\"part_eval\", step_timing_.part_eval_ns);\n";
-            commonSource << "  printPhase(\"global_update\", step_timing_.global_update_ns);\n";
+            if (fastTscTiming)
+            {
+                commonSource << "  const double tickScale = get_tsc_to_ns_scale_();\n";
+                commonSource << "  const std::uint64_t totalStepNs = scale_ticks_to_ns_(step_timing_.total_ns, tickScale);\n";
+                commonSource << "  const std::uint64_t inputLoadNs = scale_ticks_to_ns_(step_timing_.input_load_ns, tickScale);\n";
+                commonSource << "  const std::uint64_t partEvalNs = scale_ticks_to_ns_(step_timing_.part_eval_ns, tickScale);\n";
+                commonSource << "  const std::uint64_t globalUpdateNs = scale_ticks_to_ns_(step_timing_.global_update_ns, tickScale);\n";
+                commonSource << "  const double steps = static_cast<double>(step_timing_.steps);\n";
+                commonSource << "  const double totalMs = static_cast<double>(totalStepNs) / 1.0e6;\n";
+                commonSource << "  const auto printPhase = [&](const char* name, std::uint64_t ns) {\n";
+                commonSource << "    const double totalPhaseMs = static_cast<double>(ns) / 1.0e6;\n";
+                commonSource << "    const double avgPhaseUs = static_cast<double>(ns) / steps / 1.0e3;\n";
+                commonSource << "    const double pct = totalStepNs == 0 ? 0.0 :\n";
+                commonSource << "                       (100.0 * static_cast<double>(ns) / static_cast<double>(totalStepNs));\n";
+                commonSource << "    std::fprintf(stderr,\n";
+                commonSource << "                 \"[WOLVI][step-timing] %s total=%.3f ms avg=%.3f us pct=%.2f%%\\n\",\n";
+                commonSource << "                 name,\n";
+                commonSource << "                 totalPhaseMs,\n";
+                commonSource << "                 avgPhaseUs,\n";
+                commonSource << "                 pct);\n";
+                commonSource << "  };\n";
+                commonSource << "  std::fprintf(stderr,\n";
+                commonSource << "               \"[WOLVI][step-timing] steps=%llu total=%.3f ms avg=%.3f us\\n\",\n";
+                commonSource << "               static_cast<unsigned long long>(step_timing_.steps),\n";
+                commonSource << "               totalMs,\n";
+                commonSource << "               totalMs * 1000.0 / steps);\n";
+                commonSource << "  printPhase(\"input_load\", inputLoadNs);\n";
+                commonSource << "  printPhase(\"part_eval\", partEvalNs);\n";
+                commonSource << "  printPhase(\"global_update\", globalUpdateNs);\n";
+            }
+            else
+            {
+                commonSource << "  const double steps = static_cast<double>(step_timing_.steps);\n";
+                commonSource << "  const double totalMs = static_cast<double>(step_timing_.total_ns) / 1.0e6;\n";
+                commonSource << "  const auto printPhase = [&](const char* name, std::uint64_t ns) {\n";
+                commonSource << "    const double totalPhaseMs = static_cast<double>(ns) / 1.0e6;\n";
+                commonSource << "    const double avgPhaseUs = static_cast<double>(ns) / steps / 1.0e3;\n";
+                commonSource << "    const double pct = step_timing_.total_ns == 0 ? 0.0 :\n";
+                commonSource << "                       (100.0 * static_cast<double>(ns) / static_cast<double>(step_timing_.total_ns));\n";
+                commonSource << "    std::fprintf(stderr,\n";
+                commonSource << "                 \"[WOLVI][step-timing] %s total=%.3f ms avg=%.3f us pct=%.2f%%\\n\",\n";
+                commonSource << "                 name,\n";
+                commonSource << "                 totalPhaseMs,\n";
+                commonSource << "                 avgPhaseUs,\n";
+                commonSource << "                 pct);\n";
+                commonSource << "  };\n";
+                commonSource << "  std::fprintf(stderr,\n";
+                commonSource << "               \"[WOLVI][step-timing] steps=%llu total=%.3f ms avg=%.3f us\\n\",\n";
+                commonSource << "               static_cast<unsigned long long>(step_timing_.steps),\n";
+                commonSource << "               totalMs,\n";
+                commonSource << "               totalMs * 1000.0 / steps);\n";
+                commonSource << "  printPhase(\"input_load\", step_timing_.input_load_ns);\n";
+                commonSource << "  printPhase(\"part_eval\", step_timing_.part_eval_ns);\n";
+                commonSource << "  printPhase(\"global_update\", step_timing_.global_update_ns);\n";
+            }
             commonSource << "}\n\n";
             commonSource << "void " + simClass + "::report_part_timing_() const {\n";
             commonSource << "  if (step_count_ == 0) {\n";
@@ -2731,30 +5268,91 @@ namespace wolvrix::lib::emit
             commonSource << "    return;\n";
             commonSource << "  }\n";
             commonSource << "  if (step_timing_.steps != 0) {\n";
-            commonSource << "    const double steps = static_cast<double>(step_timing_.steps);\n";
-            commonSource << "    const double totalMs = static_cast<double>(step_timing_.total_ns) / 1.0e6;\n";
-            commonSource << "    const double avgUs = static_cast<double>(step_timing_.total_ns) / steps / 1.0e3;\n";
-            commonSource << "    std::fprintf(file,\n";
-            commonSource << "                 \"{\\\"record_type\\\":\\\"step_timing_summary\\\",\\\"schema_version\\\":1,\\\"steps\\\":%llu,\\\"total_ms\\\":%.3f,\\\"avg_us\\\":%.3f}\\n\",\n";
-            commonSource << "                 static_cast<unsigned long long>(step_timing_.steps),\n";
-            commonSource << "                 totalMs,\n";
-            commonSource << "                 avgUs);\n";
-            commonSource << "    const auto dumpPhase = [&](const char* name, std::uint64_t ns) {\n";
-            commonSource << "      const double phaseTotalMs = static_cast<double>(ns) / 1.0e6;\n";
-            commonSource << "      const double phaseAvgUs = static_cast<double>(ns) / steps / 1.0e3;\n";
-            commonSource << "      const double pct = step_timing_.total_ns == 0 ? 0.0 :\n";
-            commonSource << "                         (100.0 * static_cast<double>(ns) / static_cast<double>(step_timing_.total_ns));\n";
-            commonSource << "      std::fprintf(file,\n";
-            commonSource << "                   \"{\\\"record_type\\\":\\\"step_timing_phase\\\",\\\"schema_version\\\":1,\\\"phase\\\":\\\"%s\\\",\\\"steps\\\":%llu,\\\"total_ms\\\":%.3f,\\\"avg_us\\\":%.3f,\\\"pct\\\":%.2f}\\n\",\n";
-            commonSource << "                   name,\n";
-            commonSource << "                   static_cast<unsigned long long>(step_timing_.steps),\n";
-            commonSource << "                   phaseTotalMs,\n";
-            commonSource << "                   phaseAvgUs,\n";
-            commonSource << "                   pct);\n";
-            commonSource << "    };\n";
-            commonSource << "    dumpPhase(\"input_load\", step_timing_.input_load_ns);\n";
-            commonSource << "    dumpPhase(\"part_eval\", step_timing_.part_eval_ns);\n";
-            commonSource << "    dumpPhase(\"global_update\", step_timing_.global_update_ns);\n";
+            if (fastTscTiming)
+            {
+                commonSource << "    const double tickScale = get_tsc_to_ns_scale_();\n";
+                commonSource << "    const std::uint64_t totalStepNs = scale_ticks_to_ns_(step_timing_.total_ns, tickScale);\n";
+                commonSource << "    const std::uint64_t inputLoadNs = scale_ticks_to_ns_(step_timing_.input_load_ns, tickScale);\n";
+                commonSource << "    const std::uint64_t partEvalNs = scale_ticks_to_ns_(step_timing_.part_eval_ns, tickScale);\n";
+                commonSource << "    const std::uint64_t globalUpdateNs = scale_ticks_to_ns_(step_timing_.global_update_ns, tickScale);\n";
+                commonSource << "    const double steps = static_cast<double>(step_timing_.steps);\n";
+                commonSource << "    const double totalMs = static_cast<double>(totalStepNs) / 1.0e6;\n";
+                commonSource << "    const double avgUs = static_cast<double>(totalStepNs) / steps / 1.0e3;\n";
+                if (deferNegedgeActive)
+                {
+                    commonSource << "    std::fprintf(file,\n";
+                    commonSource << "                 \"{\\\"record_type\\\":\\\"step_timing_summary\\\",\\\"schema_version\\\":1,\\\"steps\\\":%llu,\\\"barrier_dispatches\\\":%llu,\\\"fused_pairs\\\":%llu,\\\"total_ms\\\":%.3f,\\\"avg_us\\\":%.3f}\\n\",\n";
+                    commonSource << "                 static_cast<unsigned long long>(step_timing_.steps),\n";
+                    commonSource << "                 static_cast<unsigned long long>(step_timing_.barrier_dispatches),\n";
+                    commonSource << "                 static_cast<unsigned long long>(step_timing_.fused_pairs),\n";
+                    commonSource << "                 totalMs,\n";
+                    commonSource << "                 avgUs);\n";
+                }
+                else
+                {
+                    commonSource << "    std::fprintf(file,\n";
+                    commonSource << "                 \"{\\\"record_type\\\":\\\"step_timing_summary\\\",\\\"schema_version\\\":1,\\\"steps\\\":%llu,\\\"total_ms\\\":%.3f,\\\"avg_us\\\":%.3f}\\n\",\n";
+                    commonSource << "                 static_cast<unsigned long long>(step_timing_.steps),\n";
+                    commonSource << "                 totalMs,\n";
+                    commonSource << "                 avgUs);\n";
+                }
+                commonSource << "    const auto dumpPhase = [&](const char* name, std::uint64_t ns) {\n";
+                commonSource << "      const double phaseTotalMs = static_cast<double>(ns) / 1.0e6;\n";
+                commonSource << "      const double phaseAvgUs = static_cast<double>(ns) / steps / 1.0e3;\n";
+                commonSource << "      const double pct = totalStepNs == 0 ? 0.0 :\n";
+                commonSource << "                         (100.0 * static_cast<double>(ns) / static_cast<double>(totalStepNs));\n";
+                commonSource << "      std::fprintf(file,\n";
+                commonSource << "                   \"{\\\"record_type\\\":\\\"step_timing_phase\\\",\\\"schema_version\\\":1,\\\"phase\\\":\\\"%s\\\",\\\"steps\\\":%llu,\\\"total_ms\\\":%.3f,\\\"avg_us\\\":%.3f,\\\"pct\\\":%.2f}\\n\",\n";
+                commonSource << "                   name,\n";
+                commonSource << "                   static_cast<unsigned long long>(step_timing_.steps),\n";
+                commonSource << "                   phaseTotalMs,\n";
+                commonSource << "                   phaseAvgUs,\n";
+                commonSource << "                   pct);\n";
+                commonSource << "    };\n";
+                commonSource << "    dumpPhase(\"input_load\", inputLoadNs);\n";
+                commonSource << "    dumpPhase(\"part_eval\", partEvalNs);\n";
+                commonSource << "    dumpPhase(\"global_update\", globalUpdateNs);\n";
+            }
+            else
+            {
+                commonSource << "    const double steps = static_cast<double>(step_timing_.steps);\n";
+                commonSource << "    const double totalMs = static_cast<double>(step_timing_.total_ns) / 1.0e6;\n";
+                commonSource << "    const double avgUs = static_cast<double>(step_timing_.total_ns) / steps / 1.0e3;\n";
+                if (deferNegedgeActive)
+                {
+                    commonSource << "    std::fprintf(file,\n";
+                    commonSource << "                 \"{\\\"record_type\\\":\\\"step_timing_summary\\\",\\\"schema_version\\\":1,\\\"steps\\\":%llu,\\\"barrier_dispatches\\\":%llu,\\\"fused_pairs\\\":%llu,\\\"total_ms\\\":%.3f,\\\"avg_us\\\":%.3f}\\n\",\n";
+                    commonSource << "                 static_cast<unsigned long long>(step_timing_.steps),\n";
+                    commonSource << "                 static_cast<unsigned long long>(step_timing_.barrier_dispatches),\n";
+                    commonSource << "                 static_cast<unsigned long long>(step_timing_.fused_pairs),\n";
+                    commonSource << "                 totalMs,\n";
+                    commonSource << "                 avgUs);\n";
+                }
+                else
+                {
+                    commonSource << "    std::fprintf(file,\n";
+                    commonSource << "                 \"{\\\"record_type\\\":\\\"step_timing_summary\\\",\\\"schema_version\\\":1,\\\"steps\\\":%llu,\\\"total_ms\\\":%.3f,\\\"avg_us\\\":%.3f}\\n\",\n";
+                    commonSource << "                 static_cast<unsigned long long>(step_timing_.steps),\n";
+                    commonSource << "                 totalMs,\n";
+                    commonSource << "                 avgUs);\n";
+                }
+                commonSource << "    const auto dumpPhase = [&](const char* name, std::uint64_t ns) {\n";
+                commonSource << "      const double phaseTotalMs = static_cast<double>(ns) / 1.0e6;\n";
+                commonSource << "      const double phaseAvgUs = static_cast<double>(ns) / steps / 1.0e3;\n";
+                commonSource << "      const double pct = step_timing_.total_ns == 0 ? 0.0 :\n";
+                commonSource << "                         (100.0 * static_cast<double>(ns) / static_cast<double>(step_timing_.total_ns));\n";
+                commonSource << "      std::fprintf(file,\n";
+                commonSource << "                   \"{\\\"record_type\\\":\\\"step_timing_phase\\\",\\\"schema_version\\\":1,\\\"phase\\\":\\\"%s\\\",\\\"steps\\\":%llu,\\\"total_ms\\\":%.3f,\\\"avg_us\\\":%.3f,\\\"pct\\\":%.2f}\\n\",\n";
+                commonSource << "                   name,\n";
+                commonSource << "                   static_cast<unsigned long long>(step_timing_.steps),\n";
+                commonSource << "                   phaseTotalMs,\n";
+                commonSource << "                   phaseAvgUs,\n";
+                commonSource << "                   pct);\n";
+                commonSource << "    };\n";
+                commonSource << "    dumpPhase(\"input_load\", step_timing_.input_load_ns);\n";
+                commonSource << "    dumpPhase(\"part_eval\", step_timing_.part_eval_ns);\n";
+                commonSource << "    dumpPhase(\"global_update\", step_timing_.global_update_ns);\n";
+            }
             commonSource << "  }\n";
             commonSource << "  if (step_count_ != 0) {\n";
             commonSource << "    static constexpr std::array<const char*, " << manifest.units.size() << "> kPartNames = {";
@@ -2797,43 +5395,550 @@ namespace wolvrix::lib::emit
             commonSource << "  }\n";
             commonSource << "  std::fclose(file);\n";
             commonSource << "}\n\n";
-            commonSource << "void " + simClass + "::step() {\n";
-            commonSource << "  ++step_count_;\n";
-            commonSource << "  ++step_timing_.steps;\n";
-            commonSource << "  const auto stepBegin = WolviClock::now();\n";
-            commonSource << "  const auto inputLoadBegin = stepBegin;\n";
-            if (grhSim)
+            if (repcutSkipEmptyUpdate)
             {
-                // Each GrhSIM load method writes only one partition's top-input
-                // fields. Dispatch this independent fanout through the same
-                // all-spin worker pool used by the eval/update phases.
-                commonSource << "  run_phase_workers_(load_step_fns_);\n";
+                if (hasEarlyTopOutputs)
+                {
+                    commonSource << "void " + simClass + "::refresh_early_top_outputs_() {\n"
+                                 << earlyTopOutputsBody.str() << "}\n\n";
+                }
+                if (hasFinalTopOutputs)
+                {
+                    commonSource << "void " + simClass + "::refresh_final_top_outputs_() {\n"
+                                 << finalTopOutputsBody.str() << "}\n\n";
+                }
+            }
+            const auto guardWord = [&](const DeferNegedgeWordGuard &guard, bool useDriverPort) -> std::string
+            {
+                const std::string &instName = useDriverPort ? guard.driverInstanceName : guard.repInstanceName;
+                const std::string &portName = useDriverPort ? guard.driverPortName : guard.repPortName;
+                const auto &uInfo = unitInfoByInstance.at(instName);
+                const std::string field = uInfo.memberName + "->" + uInfo.portCppMemberByName.at(portName);
+                const auto &pDesc = uInfo.portDescByName.at(portName);
+                const std::string wordExpr = pDesc.isWide
+                    ? ("static_cast<std::uint64_t>(" + field + "[" + std::to_string(guard.wordIndex) + "u])")
+                    : ("static_cast<std::uint64_t>(" + field + ")");
+                return wordExpr;
+            };
+
+            const auto emitMarkEarlyUpdateDirty = [&](const char *indent)
+            {
+                if (!repcutInputSummary)
+                {
+                    return;
+                }
+                if (earlyUpdateTouchesEarly)
+                {
+                    commonSource << indent << "early_inputs_dirty_ = true;\n";
+                }
+                if (earlyUpdateTouchesNormal)
+                {
+                    commonSource << indent << "normal_inputs_dirty_ = true;\n";
+                }
+            };
+            const auto emitMarkFinalUpdateDirty = [&](const char *indent)
+            {
+                if (!repcutInputSummary)
+                {
+                    return;
+                }
+                if (finalUpdateTouchesEarly)
+                {
+                    commonSource << indent << "early_inputs_dirty_ = true;\n";
+                }
+                if (finalUpdateTouchesNormal)
+                {
+                    commonSource << indent << "normal_inputs_dirty_ = true;\n";
+                }
+            };
+
+            if (deferNegedgeActive)
+            {
+                const std::string clockMember = topInputByPort.at(deferNegedgePlan.clockTopPort).memberName;
+                commonSource << "bool " + simClass + "::can_defer_negedge_step_() const noexcept {\n";
+                commonSource << "  if (!phase_parallel_ || executed_steps_ < 2 || !prev_step_clock_ || " << clockMember << ") {\n";
+                commonSource << "    return false;\n";
+                commonSource << "  }\n";
+                if (!negEdgeDescs.empty())
+                {
+                    commonSource << "  if (phase_worker_count_ != normal_eval_step_fns_.size() ||\n";
+                    commonSource << "      !phase_host_spin_infinite_ || !phase_worker_spin_infinite_) {\n";
+                    commonSource << "    return false;\n";
+                    commonSource << "  }\n";
+                }
+                for (const auto &signal : topInputs)
+                {
+                    if (signal.originalName == deferNegedgePlan.clockTopPort)
+                    {
+                        continue;
+                    }
+                    commonSource << "  if (" << signal.memberName << " != last_pos_" << signal.memberName << ") {\n";
+                    commonSource << "    return false;\n";
+                    commonSource << "  }\n";
+                }
+                if (receiverPullActive && (!deferNegedgePlan.portGuards.empty() || !deferNegedgePlan.wordGuards.empty()))
+                {
+                    struct Checks
+                    {
+                        bool whole = false;
+                        std::vector<const DeferNegedgeWordGuard *> words;
+                    };
+                    std::map<std::string, std::map<std::string, Checks>> checks;
+                    for (const auto &g : deferNegedgePlan.portGuards)
+                        checks[g.driverInstanceName][g.driverPortName].whole = true;
+                    for (const auto &g : deferNegedgePlan.wordGuards)
+                        checks[g.driverInstanceName][g.driverPortName].words.push_back(&g);
+                    commonSource << "  if (pending_pull_bank_ >= 0) {\n"
+                                 << "    const auto bank = static_cast<std::size_t>(pending_pull_bank_);\n";
+                    for (const auto &[unit, ports] : checks)
+                    {
+                        const auto &pub = publisherUnits[publisherIndexByInstance.at(unit)];
+                        commonSource << "    if (" << pub.bankMemberName << "[bank].any_changed) {\n";
+                        for (const auto &[port, check] : ports)
+                        {
+                            commonSource << "      if (" << pub.bankMemberName << "[bank].output_changes["
+                                         << unitInfoByInstance.at(unit).outputIndexByName.at(port) << "u]) {\n";
+                            if (check.whole) commonSource << "        return false;\n";
+                            else for (const auto *g : check.words)
+                            {
+                                const auto driver = guardWord(*g, true);
+                                const auto receiver = guardWord(*g, false);
+                                if (g->mask == UINT64_MAX)
+                                    commonSource << "        if (" << driver << " != " << receiver << ") return false;\n";
+                                else
+                                    commonSource << "        if (((" << driver << " ^ " << receiver << ") & UINT64_C("
+                                                 << g->mask << ")) != 0) return false;\n";
+                            }
+                            commonSource << "      }\n";
+                        }
+                        commonSource << "    }\n";
+                    }
+                    commonSource << "  }\n";
+                }
+                else if (!receiverPullActive)
+                {
+                    for (const auto &pg : deferNegedgePlan.portGuards)
+                    {
+                        const auto &info = unitInfoByInstance.at(pg.instanceName);
+                        commonSource << "  if (" << info.memberName << "->input_changes_["
+                                     << info.inputIndexByName.at(pg.portName) * inputChangeStride << "u]) return false;\n";
+                    }
+                    for (std::size_t i = 0; i < deferNegedgePlan.wordGuards.size(); ++i)
+                    {
+                        const auto &g = deferNegedgePlan.wordGuards[i];
+                        commonSource << "  if ((" << guardWord(g, false) << " & UINT64_C(" << g.mask
+                                     << ")) != last_pos_slice_guards_[" << i << "u]) return false;\n";
+                    }
+                }
+                commonSource << "  return true;\n";
+                commonSource << "}\n\n";
+
+                commonSource << "bool " + simClass + "::can_fuse_deferred_with_current_() const noexcept {\n";
+                commonSource << "  if (!" << clockMember << ") {\n";
+                commonSource << "    return false;\n";
+                commonSource << "  }\n";
+                if (!negEdgeDescs.empty())
+                {
+                    commonSource << "  return phase_parallel_ &&\n";
+                    commonSource << "         phase_worker_count_ == normal_eval_step_fns_.size() &&\n";
+                    commonSource << "         phase_host_spin_infinite_ &&\n";
+                    commonSource << "         phase_worker_spin_infinite_;\n";
+                }
+                else
+                {
+                    commonSource << "  return true;\n";
+                }
+                commonSource << "}\n\n";
+
+                commonSource << "void " + simClass + "::snapshot_pos_defer_baseline_() noexcept {\n";
+                for (const auto &signal : topInputs)
+                {
+                    if (signal.originalName == deferNegedgePlan.clockTopPort)
+                    {
+                        continue;
+                    }
+                    commonSource << "  last_pos_" << signal.memberName << " = " << signal.memberName << ";\n";
+                }
+                for (std::size_t g = 0; !receiverPullActive && g < deferNegedgePlan.wordGuards.size(); ++g)
+                {
+                    commonSource << "  last_pos_slice_guards_[" << g << "u] = "
+                                 << guardWord(deferNegedgePlan.wordGuards[g], false) << " & UINT64_C(" << deferNegedgePlan.wordGuards[g].mask << ");\n";
+                }
+                commonSource << "}\n\n";
+
+                commonSource << "void " + simClass + "::run_single_step_() {\n";
+                if (fastTscTiming)
+                {
+                    commonSource << "  cached_tsc_to_ns_ = 0.0;\n";
+                }
+                commonSource << "  ++step_count_;\n";
+                commonSource << "  ++step_timing_.steps;\n";
+                commonSource << "  ++step_timing_.barrier_dispatches;\n";
+                commonSource << "  const auto stepBegin = " << clockNowExpr() << ";\n";
+                if (receiverPullActive)
+                {
+                    commonSource << "  active_pull_bank_ = pending_pull_bank_;\n";
+                    commonSource << "  active_write_bank_ = (active_pull_bank_ == 0) ? 1u : 0u;\n";
+                }
+                commonSource << "  bool anyFinalUpdate = run_phase_workers_(normal_eval_step_fns_);\n";
+                if (receiverPullActive)
+                {
+                    commonSource << "  active_pull_bank_ = -1;\n";
+                }
+                commonSource << "  normal_inputs_dirty_ = false;\n";
+                commonSource << "  if (" << clockMember << ") {\n";
+                commonSource << "    snapshot_pos_defer_baseline_();\n";
+                commonSource << "  }\n";
+                if (receiverPullActive)
+                {
+                    commonSource << "  pending_pull_bank_ = anyFinalUpdate ? static_cast<int>(active_write_bank_) : -1;\n";
+                }
+                const auto normalEvalEnd = "normalEvalEnd";
+                commonSource << "  const auto " << normalEvalEnd << " = " << clockNowExpr() << ";\n";
+                commonSource << "  step_timing_.part_eval_ns += " << clockElapsedExpr("stepBegin", normalEvalEnd) << ";\n";
+                if (!receiverPullActive)
+                {
+                    commonSource << "  if (anyFinalUpdate) {\n";
+                    commonSource << "    (void)run_phase_workers_(normal_update_step_fns_);\n";
+                    emitMarkFinalUpdateDirty("    ");
+                    commonSource << "  }\n";
+                }
+                if (hasFinalTopOutputs)
+                {
+                    commonSource << "  refresh_final_top_outputs_();\n";
+                }
+                commonSource << "  ++executed_steps_;\n";
+                commonSource << "  prev_step_clock_ = " << clockMember << ";\n";
+                commonSource << "  const auto finalUpdateEnd = " << clockNowExpr() << ";\n";
+                commonSource << "  step_timing_.global_update_ns += " << clockElapsedExpr("normalEvalEnd", "finalUpdateEnd") << ";\n";
+                commonSource << "  step_timing_.total_ns += " << clockElapsedExpr("stepBegin", "finalUpdateEnd") << ";\n";
+                commonSource << "}\n\n";
+
+                commonSource << "void " + simClass + "::flush_deferred_negedge_() {\n";
+                commonSource << "  if (!deferred_negedge_pending_) {\n";
+                commonSource << "    return;\n";
+                commonSource << "  }\n";
+                for (const auto &signal : topInputs)
+                {
+                    commonSource << "  const auto saved_" << signal.memberName << " = " << signal.memberName << ";\n";
+                    commonSource << "  " << signal.memberName << " = deferred_" << signal.memberName << ";\n";
+                }
+                commonSource << "  normal_inputs_dirty_ = deferred_normal_inputs_dirty_;\n";
+                commonSource << "  deferred_normal_inputs_dirty_ = false;\n";
+                commonSource << "  deferred_negedge_pending_ = false;\n";
+                commonSource << "  try {\n";
+                commonSource << "    run_single_step_();\n";
+                for (const auto &signal : topInputs)
+                {
+                    commonSource << "    " << signal.memberName << " = saved_" << signal.memberName << ";\n";
+                }
+                commonSource << "  } catch (...) {\n";
+                for (const auto &signal : topInputs)
+                {
+                    commonSource << "    " << signal.memberName << " = saved_" << signal.memberName << ";\n";
+                }
+                commonSource << "    throw;\n";
+                commonSource << "  }\n";
+                commonSource << "}\n\n";
+
+                commonSource << "void " + simClass + "::run_fused_negedge_posedge_step_() {\n";
+                if (fastTscTiming)
+                {
+                    commonSource << "  cached_tsc_to_ns_ = 0.0;\n";
+                }
+                commonSource << "  step_count_ += 2;\n";
+                commonSource << "  step_timing_.steps += 2;\n";
+                commonSource << "  ++step_timing_.barrier_dispatches;\n";
+                commonSource << "  ++step_timing_.fused_pairs;\n";
+                commonSource << "  deferred_negedge_pending_ = false;\n";
+                if (!negEdgeDescs.empty())
+                {
+                    commonSource << "  ++fused_sync_epoch_;\n";
+                }
+                commonSource << "  const auto stepBegin = " << clockNowExpr() << ";\n";
+                if (receiverPullActive)
+                {
+                    commonSource << "  active_pull_bank_ = pending_pull_bank_;\n";
+                    commonSource << "  active_write_bank_ = (active_pull_bank_ == 0) ? 1u : 0u;\n";
+                }
+                commonSource << "  bool anyFinalUpdate = run_phase_workers_(fused_eval_step_fns_);\n";
+                if (receiverPullActive)
+                {
+                    commonSource << "  active_pull_bank_ = -1;\n";
+                }
+                commonSource << "  deferred_normal_inputs_dirty_ = false;\n";
+                commonSource << "  normal_inputs_dirty_ = false;\n";
+                commonSource << "  snapshot_pos_defer_baseline_();\n";
+                if (receiverPullActive)
+                {
+                    commonSource << "  pending_pull_bank_ = anyFinalUpdate ? static_cast<int>(active_write_bank_) : -1;\n";
+                }
+                commonSource << "  const auto normalEvalEnd = " << clockNowExpr() << ";\n";
+                commonSource << "  step_timing_.part_eval_ns += " << clockElapsedExpr("stepBegin", "normalEvalEnd") << ";\n";
+                if (!receiverPullActive)
+                {
+                    commonSource << "  if (anyFinalUpdate) {\n";
+                    commonSource << "    (void)run_phase_workers_(normal_update_step_fns_);\n";
+                    emitMarkFinalUpdateDirty("    ");
+                    commonSource << "  }\n";
+                }
+                if (hasFinalTopOutputs)
+                {
+                    commonSource << "  refresh_final_top_outputs_();\n";
+                }
+                commonSource << "  executed_steps_ += 2;\n";
+                commonSource << "  prev_step_clock_ = true;\n";
+                commonSource << "  const auto finalUpdateEnd = " << clockNowExpr() << ";\n";
+                commonSource << "  step_timing_.global_update_ns += " << clockElapsedExpr("normalEvalEnd", "finalUpdateEnd") << ";\n";
+                commonSource << "  step_timing_.total_ns += " << clockElapsedExpr("stepBegin", "finalUpdateEnd") << ";\n";
+                commonSource << "}\n\n";
+            }
+
+            commonSource << "void " + simClass + "::step() {\n";
+            if (deferNegedgeActive)
+            {
+                commonSource << "  if (deferred_negedge_pending_) {\n";
+                commonSource << "    if (can_fuse_deferred_with_current_()) {\n";
+                commonSource << "      run_fused_negedge_posedge_step_();\n";
+                commonSource << "      return;\n";
+                commonSource << "    }\n";
+                commonSource << "    flush_deferred_negedge_();\n";
+                commonSource << "  }\n";
+                commonSource << "  if (can_defer_negedge_step_()) {\n";
+                for (const auto &signal : topInputs)
+                {
+                    commonSource << "    deferred_" << signal.memberName << " = " << signal.memberName << ";\n";
+                }
+                commonSource << "    deferred_normal_inputs_dirty_ = normal_inputs_dirty_;\n";
+                commonSource << "    normal_inputs_dirty_ = false;\n";
+                commonSource << "    deferred_negedge_pending_ = true;\n";
+                commonSource << "    prev_step_clock_ = false;\n";
+                commonSource << "    return;\n";
+                commonSource << "  }\n";
+                commonSource << "  run_single_step_();\n";
+                commonSource << "}\n";
             }
             else
             {
-                // Keep the Verilator wrapper's established Host-only load path.
-                commonSource << "  run_host_phase_(load_step_fns_);\n";
+                if (fastTscTiming)
+                {
+                    commonSource << "  cached_tsc_to_ns_ = 0.0;\n";
+                }
+                commonSource << "  ++step_count_;\n";
+                commonSource << "  ++step_timing_.steps;\n";
+                commonSource << "  ++step_timing_.barrier_dispatches;\n";
+                commonSource << "  const auto stepBegin = " << clockNowExpr() << ";\n";
+                if (repcutFuseLoadEpoch)
+                {
+                    commonSource << "  auto phaseCursor = stepBegin;\n";
+                    if (earlyEvalMethodCount != 0)
+                    {
+                        commonSource << "  (void)run_phase_workers_(early_eval_step_fns_);\n";
+                        if (repcutInputSummary)
+                        {
+                            commonSource << "  early_inputs_dirty_ = false;\n";
+                        }
+                        const auto earlyEvalEnd = "earlyEvalEnd";
+                        commonSource << "  const auto " << earlyEvalEnd << " = " << clockNowExpr() << ";\n";
+                        commonSource << "  step_timing_.part_eval_ns += " << clockElapsedExpr("phaseCursor", earlyEvalEnd) << ";\n";
+                        commonSource << "  phaseCursor = " << earlyEvalEnd << ";\n";
+                    }
+                    if (earlyUpdateMethodCount != 0 || (repcutSkipEmptyUpdate && hasEarlyTopOutputs))
+                    {
+                        if (earlyUpdateMethodCount != 0)
+                        {
+                            if (repcutSkipEmptyUpdate && !hasAnyUntrackedEarlyUpdates)
+                            {
+                                commonSource << "  bool anyEarlyUpdate = false;\n";
+                                for (const auto &earlyMember : earlyUnitsWithEarlyUpdates)
+                                {
+                                    commonSource << "  anyEarlyUpdate = anyEarlyUpdate || " << earlyMember << "->any_output_changed();\n";
+                                }
+                                commonSource << "  if (anyEarlyUpdate) {\n";
+                                commonSource << "    (void)run_phase_workers_(early_update_step_fns_);\n";
+                                emitMarkEarlyUpdateDirty("    ");
+                                commonSource << "  }\n";
+                            }
+                            else
+                            {
+                                commonSource << "  " << (repcutSkipEmptyUpdate ? "(void)" : "")
+                                             << "run_phase_workers_(early_update_step_fns_);\n";
+                                emitMarkEarlyUpdateDirty("  ");
+                            }
+                        }
+                        if (repcutSkipEmptyUpdate && hasEarlyTopOutputs)
+                        {
+                            commonSource << "  refresh_early_top_outputs_();\n";
+                        }
+                        const std::string earlyEndName = "earlyUpdateEnd";
+                        commonSource << "  const auto " << earlyEndName << " = " << clockNowExpr() << ";\n";
+                        commonSource << "  step_timing_.global_update_ns += " << clockElapsedExpr("phaseCursor", earlyEndName) << ";\n";
+                        commonSource << "  phaseCursor = " << earlyEndName << ";\n";
+                    }
+                    if (receiverPullActive)
+                    {
+                        commonSource << "  active_pull_bank_ = pending_pull_bank_;\n";
+                        commonSource << "  active_write_bank_ = (active_pull_bank_ == 0) ? 1u : 0u;\n";
+                    }
+                    if (repcutSkipEmptyUpdate)
+                    {
+                        commonSource << "  bool anyFinalUpdate = run_phase_workers_(normal_eval_step_fns_);\n";
+                    }
+                    else
+                    {
+                        commonSource << "  run_phase_workers_(normal_eval_step_fns_);\n";
+                    }
+                    if (receiverPullActive)
+                    {
+                        commonSource << "  active_pull_bank_ = -1;\n";
+                        commonSource << "  pending_pull_bank_ = anyFinalUpdate ? static_cast<int>(active_write_bank_) : -1;\n";
+                    }
+                    if (repcutInputSummary)
+                    {
+                        commonSource << "  normal_inputs_dirty_ = false;\n";
+                    }
+                    commonSource << "  const auto normalEvalEnd = " << clockNowExpr() << ";\n";
+                    commonSource << "  step_timing_.part_eval_ns += " << clockElapsedExpr("phaseCursor", "normalEvalEnd") << ";\n";
+                    if (receiverPullActive)
+                    {
+                        if (hasFinalTopOutputs)
+                        {
+                            commonSource << "  refresh_final_top_outputs_();\n";
+                        }
+                    }
+                    else if (repcutSkipEmptyUpdate && !hasAnyUntrackedFinalUpdates)
+                    {
+                        for (const auto &earlyMember : earlyUnitsWithFinalUpdates)
+                        {
+                            commonSource << "  anyFinalUpdate = anyFinalUpdate || " << earlyMember << "->any_output_changed();\n";
+                        }
+                        commonSource << "  if (anyFinalUpdate) {\n";
+                        commonSource << "    (void)run_phase_workers_(normal_update_step_fns_);\n";
+                        emitMarkFinalUpdateDirty("    ");
+                        commonSource << "  }\n";
+                        if (hasFinalTopOutputs)
+                        {
+                            commonSource << "  refresh_final_top_outputs_();\n";
+                        }
+                    }
+                    else
+                    {
+                        commonSource << "  " << (repcutSkipEmptyUpdate ? "(void)" : "")
+                                     << "run_phase_workers_(normal_update_step_fns_);\n";
+                        if (normalUpdateMethodCount != 0)
+                        {
+                            emitMarkFinalUpdateDirty("  ");
+                        }
+                        if (repcutSkipEmptyUpdate && hasFinalTopOutputs)
+                        {
+                            commonSource << "  refresh_final_top_outputs_();\n";
+                        }
+                    }
+                    commonSource << "  const auto finalUpdateEnd = " << clockNowExpr() << ";\n";
+                    commonSource << "  step_timing_.global_update_ns += " << clockElapsedExpr("normalEvalEnd", "finalUpdateEnd") << ";\n";
+                    commonSource << "  step_timing_.total_ns += " << clockElapsedExpr("stepBegin", "finalUpdateEnd") << ";\n";
+                }
+                else
+                {
+                    commonSource << "  const auto inputLoadBegin = stepBegin;\n";
+                    if (grhSim)
+                    {
+                        commonSource << "  " << (repcutSkipEmptyUpdate ? "(void)" : "")
+                                     << "run_phase_workers_(load_step_fns_);\n";
+                    }
+                    else
+                    {
+                        commonSource << "  run_host_phase_(load_step_fns_);\n";
+                    }
+                    commonSource << "  const auto inputLoadEnd = " << clockNowExpr() << ";\n";
+                    commonSource << "  step_timing_.input_load_ns += " << clockElapsedExpr("inputLoadBegin", "inputLoadEnd") << ";\n";
+                    const auto earlyEvalBegin = "earlyEvalBegin";
+                    commonSource << "  const auto " << earlyEvalBegin << " = inputLoadEnd;\n";
+                    commonSource << "  " << (repcutSkipEmptyUpdate ? "(void)" : "")
+                                 << "run_phase_workers_(early_eval_step_fns_);\n";
+                    if (repcutInputSummary && earlyEvalMethodCount != 0)
+                    {
+                        commonSource << "  early_inputs_dirty_ = false;\n";
+                    }
+                    commonSource << "  const auto earlyEvalEnd = " << clockNowExpr() << ";\n";
+                    commonSource << "  step_timing_.part_eval_ns += " << clockElapsedExpr(earlyEvalBegin, "earlyEvalEnd") << ";\n";
+                    commonSource << "  const auto earlyUpdateBegin = earlyEvalEnd;\n";
+                    if (repcutSkipEmptyUpdate && !hasAnyUntrackedEarlyUpdates)
+                    {
+                        if (earlyUpdateMethodCount != 0)
+                        {
+                            commonSource << "  bool anyEarlyUpdate = false;\n";
+                            for (const auto &earlyMember : earlyUnitsWithEarlyUpdates)
+                            {
+                                commonSource << "  anyEarlyUpdate = anyEarlyUpdate || " << earlyMember << "->any_output_changed();\n";
+                            }
+                            commonSource << "  if (anyEarlyUpdate) {\n";
+                            commonSource << "    (void)run_phase_workers_(early_update_step_fns_);\n";
+                            emitMarkEarlyUpdateDirty("    ");
+                            commonSource << "  }\n";
+                        }
+                    }
+                    else
+                    {
+                        commonSource << "  " << (repcutSkipEmptyUpdate ? "(void)" : "")
+                                     << "run_phase_workers_(early_update_step_fns_);\n";
+                        if (earlyUpdateMethodCount != 0)
+                        {
+                            emitMarkEarlyUpdateDirty("  ");
+                        }
+                    }
+                    if (repcutSkipEmptyUpdate && hasEarlyTopOutputs)
+                    {
+                        commonSource << "  refresh_early_top_outputs_();\n";
+                    }
+                    commonSource << "  const auto earlyUpdateEnd = " << clockNowExpr() << ";\n";
+                    commonSource << "  step_timing_.global_update_ns += " << clockElapsedExpr("earlyUpdateBegin", "earlyUpdateEnd") << ";\n";
+                    commonSource << "  const auto normalEvalBegin = earlyUpdateEnd;\n";
+                    if (repcutSkipEmptyUpdate)
+                    {
+                        commonSource << "  bool anyFinalUpdate = run_phase_workers_(normal_eval_step_fns_);\n";
+                    }
+                    else
+                    {
+                        commonSource << "  run_phase_workers_(normal_eval_step_fns_);\n";
+                    }
+                    if (repcutInputSummary)
+                    {
+                        commonSource << "  normal_inputs_dirty_ = false;\n";
+                    }
+                    commonSource << "  const auto normalEvalEnd = " << clockNowExpr() << ";\n";
+                    commonSource << "  step_timing_.part_eval_ns += " << clockElapsedExpr("normalEvalBegin", "normalEvalEnd") << ";\n";
+                    commonSource << "  const auto finalUpdateBegin = normalEvalEnd;\n";
+                    if (repcutSkipEmptyUpdate && !hasAnyUntrackedFinalUpdates)
+                    {
+                        for (const auto &earlyMember : earlyUnitsWithFinalUpdates)
+                        {
+                            commonSource << "  anyFinalUpdate = anyFinalUpdate || " << earlyMember << "->any_output_changed();\n";
+                        }
+                        commonSource << "  if (anyFinalUpdate) {\n";
+                        commonSource << "    (void)run_phase_workers_(normal_update_step_fns_);\n";
+                        emitMarkFinalUpdateDirty("    ");
+                        commonSource << "  }\n";
+                    }
+                    else
+                    {
+                        commonSource << "  " << (repcutSkipEmptyUpdate ? "(void)" : "")
+                                     << "run_phase_workers_(normal_update_step_fns_);\n";
+                        if (normalUpdateMethodCount != 0)
+                        {
+                            emitMarkFinalUpdateDirty("  ");
+                        }
+                    }
+                    if (repcutSkipEmptyUpdate && hasFinalTopOutputs)
+                    {
+                        commonSource << "  refresh_final_top_outputs_();\n";
+                    }
+                    commonSource << "  const auto finalUpdateEnd = " << clockNowExpr() << ";\n";
+                    commonSource << "  step_timing_.global_update_ns += " << clockElapsedExpr("finalUpdateBegin", "finalUpdateEnd") << ";\n";
+                    commonSource << "  step_timing_.total_ns += " << clockElapsedExpr("stepBegin", "finalUpdateEnd") << ";\n";
+                }
+                commonSource << "}\n";
             }
-            commonSource << "  const auto inputLoadEnd = WolviClock::now();\n";
-            commonSource << "  step_timing_.input_load_ns += elapsed_ns_(inputLoadBegin, inputLoadEnd);\n";
-            commonSource << "  const auto earlyEvalBegin = inputLoadEnd;\n";
-            commonSource << "  run_phase_workers_(early_eval_step_fns_);\n";
-            commonSource << "  const auto earlyEvalEnd = WolviClock::now();\n";
-            commonSource << "  step_timing_.part_eval_ns += elapsed_ns_(earlyEvalBegin, earlyEvalEnd);\n";
-            commonSource << "  const auto earlyUpdateBegin = earlyEvalEnd;\n";
-            commonSource << "  run_phase_workers_(early_update_step_fns_);\n";
-            commonSource << "  const auto earlyUpdateEnd = WolviClock::now();\n";
-            commonSource << "  step_timing_.global_update_ns += elapsed_ns_(earlyUpdateBegin, earlyUpdateEnd);\n";
-            commonSource << "  const auto normalEvalBegin = earlyUpdateEnd;\n";
-            commonSource << "  run_phase_workers_(normal_eval_step_fns_);\n";
-            commonSource << "  const auto normalEvalEnd = WolviClock::now();\n";
-            commonSource << "  step_timing_.part_eval_ns += elapsed_ns_(normalEvalBegin, normalEvalEnd);\n";
-            commonSource << "  const auto finalUpdateBegin = normalEvalEnd;\n";
-            commonSource << "  run_phase_workers_(normal_update_step_fns_);\n";
-            commonSource << "  const auto finalUpdateEnd = WolviClock::now();\n";
-            commonSource << "  step_timing_.global_update_ns += elapsed_ns_(finalUpdateBegin, finalUpdateEnd);\n";
-            commonSource << "  step_timing_.total_ns += elapsed_ns_(stepBegin, finalUpdateEnd);\n";
-            commonSource << "}\n";
             sources.push_back(WrapperCode::SourceFile{
                 "" + simStem + "_common.cpp",
                 commonSource.str(),
@@ -2889,6 +5994,33 @@ namespace wolvrix::lib::emit
                 }
                 sources.push_back(WrapperCode::SourceFile{
                     "" + simStem + "_eval_" + std::to_string(chunkIndex) + ".cpp",
+                    chunkSource.str(),
+                });
+            }
+
+            for (std::size_t chunkIndex = 0; chunkIndex < fusedEvalChunks.size(); ++chunkIndex)
+            {
+                std::unordered_set<std::string> seenChunkModels;
+                std::vector<std::string> chunkModels;
+                std::ostringstream chunkSource;
+                for (const std::size_t methodIndex : fusedEvalChunks[chunkIndex])
+                {
+                    const auto &method = fusedEvalMethods[methodIndex];
+                    for (const auto &modelType : method.modelTypes)
+                    {
+                        if (seenChunkModels.insert(modelType).second)
+                        {
+                            chunkModels.push_back(modelType);
+                        }
+                    }
+                }
+                emitSourcePreamble(chunkSource, chunkModels);
+                for (const std::size_t methodIndex : fusedEvalChunks[chunkIndex])
+                {
+                    chunkSource << fusedEvalMethods[methodIndex].definition << "\n";
+                }
+                sources.push_back(WrapperCode::SourceFile{
+                    "" + simStem + "_fused_eval_" + std::to_string(chunkIndex) + ".cpp",
                     chunkSource.str(),
                 });
             }
@@ -3088,6 +6220,18 @@ namespace wolvrix::lib::emit
                 out << "    " << sanitizeIdentifier(port.name) << " = model_.get_"
                     << sanitizeIdentifier(port.name) << "();\n";
             out << "  }\n";
+            out << "  void flush_deferred_step() {\n";
+            out << "    model_.flush_deferred_step();\n";
+            for (const auto &port : manifest.topOutputs)
+                out << "    " << sanitizeIdentifier(port.name) << " = model_.get_"
+                    << sanitizeIdentifier(port.name) << "();\n";
+            out << "  }\n";
+            out << "  void atClone() {\n";
+            out << "    model_.at_clone();\n";
+            for (const auto &port : manifest.topOutputs)
+                out << "    " << sanitizeIdentifier(port.name) << " = model_.get_"
+                    << sanitizeIdentifier(port.name) << "();\n";
+            out << "  }\n";
             out << "  void set_runtime_profile_enabled(bool enabled) { model_.set_runtime_profile_enabled(enabled); }\n";
             out << "  void dump_runtime_profile() const { model_.dump_runtime_profile(); }\n";
             out << "};\n";
@@ -3150,10 +6294,23 @@ namespace wolvrix::lib::emit
             }
             for (const auto &[attribute, value] : options.attributes)
             {
-                if ((attribute != "proved_zero_value_elision" && attribute != "input_dirty_tracking") ||
+                if (attribute == "cold_assert_dpi_imports")
+                {
+                    continue;
+                }
+                if ((attribute != "proved_zero_value_elision" && attribute != "input_dirty_tracking" &&
+                     attribute != "output_dirty_tracking" && attribute != "accumulate_bank" &&
+                     attribute != "repcut_fuse_load_epoch" && attribute != "repcut_skip_empty_update" &&
+                     attribute != "sparse_batch_dispatch" && attribute != "repcut_input_summary" &&
+                     attribute != "mux1h_table_read" && attribute != "repcut_defer_negedge" &&
+                     attribute != "repcut_tsc_timing" && attribute != "repcut_receiver_pull" &&
+                     attribute != "compact_input_changes") ||
                     (value != "0" && value != "1"))
                 {
-                    reportError("GrhSIM RepCut accepts only proved_zero_value_elision and input_dirty_tracking "
+                    reportError("GrhSIM RepCut accepts only proved_zero_value_elision, input_dirty_tracking, output_dirty_tracking, "
+                                "accumulate_bank, repcut_fuse_load_epoch, repcut_skip_empty_update, sparse_batch_dispatch, "
+                                "repcut_input_summary, mux1h_table_read, repcut_defer_negedge, repcut_tsc_timing, "
+                                "repcut_receiver_pull and compact_input_changes "
                                 "emitter attributes with values 0 or 1; "
                                 "waveform and per-model perf are disabled");
                     result.success = false;
@@ -3724,8 +6881,11 @@ namespace wolvrix::lib::emit
             edge.publishPhase = ManifestEdge::PublishPhase::EarlyEffect;
         }
 
-        std::optional<wolvrix::lib::grh::Design> grhDesign;
-        if (grhSim) grhDesign.emplace(design.clone());
+        const char *reuseUnitsEnv = grhSim ? std::getenv("WOLVRIX_REPCUT_REUSE_UNITS_DIR") : nullptr;
+        const std::filesystem::path reuseUnitsDir =
+            (reuseUnitsEnv != nullptr && *reuseUnitsEnv != '\0')
+                ? std::filesystem::path(reuseUnitsEnv)
+                : std::filesystem::path{};
         const auto inputDirtyTrackingAttribute = options.attributes.find("input_dirty_tracking");
         const bool inputDirtyTracking = grhSim &&
             (inputDirtyTrackingAttribute != options.attributes.end()
@@ -3734,33 +6894,107 @@ namespace wolvrix::lib::emit
                inputDirtyTrackingAttribute->second == "yes" ||
                inputDirtyTrackingAttribute->second == "on")
              : environmentFlag("WOLVRIX_GRHSIM_INPUT_DIRTY_TRACKING"));
-        if (inputDirtyTracking)
+        const auto outputOption = options.attributes.find("output_dirty_tracking");
+        const bool outputDirtyTracking = grhSim && (outputOption != options.attributes.end()
+            ? (outputOption->second == "1" || outputOption->second == "true" || outputOption->second == "on")
+            : (std::getenv("WOLVRIX_GRHSIM_OUTPUT_DIRTY_TRACKING") == nullptr ||
+               environmentFlag("WOLVRIX_GRHSIM_OUTPUT_DIRTY_TRACKING")));
+        const auto parseRepcutBoolAttr = [&](const char *attrKey, const char *envName)
         {
+            if (const auto it = options.attributes.find(attrKey); it != options.attributes.end())
+            {
+                return it->second == "1" || it->second == "true" ||
+                       it->second == "yes" || it->second == "on";
+            }
+            return environmentFlag(envName);
+        };
+        const bool repcutFuseLoadEpoch =
+            grhSim && parseRepcutBoolAttr("repcut_fuse_load_epoch", "WOLVRIX_REPCUT_FUSE_LOAD_EPOCH");
+        const bool repcutSkipEmptyUpdate =
+            grhSim && outputDirtyTracking &&
+            parseRepcutBoolAttr("repcut_skip_empty_update", "WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE");
+        const bool sparseBatchDispatch =
+            grhSim && parseRepcutBoolAttr("sparse_batch_dispatch", "WOLVRIX_GRHSIM_SPARSE_BATCH_DISPATCH");
+        const bool repcutInputSummary =
+            grhSim && parseRepcutBoolAttr("repcut_input_summary", "WOLVRIX_REPCUT_INPUT_SUMMARY");
+        const bool mux1hTableRead =
+            grhSim && parseRepcutBoolAttr("mux1h_table_read", "WOLVRIX_GRHSIM_MUX1H_TABLE_READ");
+        const bool repcutDeferNegedge =
+            grhSim && parseRepcutBoolAttr("repcut_defer_negedge", "WOLVRIX_REPCUT_DEFER_NEGEDGE");
+        const bool repcutSingleEvalFused =
+            grhSim && parseRepcutBoolAttr("repcut_single_eval_fused", "WOLVRIX_REPCUT_SINGLE_EVAL_FUSED");
+        const bool repcutTscTiming =
+            grhSim && parseRepcutBoolAttr("repcut_tsc_timing", "WOLVRIX_REPCUT_TSC_TIMING");
+        const bool repcutReceiverPull =
+            grhSim && parseRepcutBoolAttr("repcut_receiver_pull", "WOLVRIX_REPCUT_RECEIVER_PULL");
+        const bool explicitCompactInputChanges =
+            options.attributes.contains("compact_input_changes") ||
+            (std::getenv("WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES") != nullptr &&
+             *std::getenv("WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES") != '\0');
+        bool compactInputChanges =
+            grhSim && (explicitCompactInputChanges
+                           ? parseRepcutBoolAttr("compact_input_changes", "WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES")
+                           : repcutReceiverPull);
+        if (inputDirtyTracking || outputDirtyTracking)
+        {
+            using Endpoint = std::pair<std::string, std::string>;
+            std::map<Endpoint, std::size_t> writers;
+            std::map<Endpoint, int64_t> uniqueReceivers, outputWidths;
+            for (const auto &edge : manifest.connections)
+                for (const auto &sink : edge.sinks)
+                    if (sink.kind == SinkDesc::Kind::Unit) ++writers[{sink.instanceName, sink.portName}];
+
             for (auto &unit : manifest.units)
             {
                 const auto &graph = *design.findGraph(unit.moduleGraphName);
                 const auto &shim = unitShimByInstance.at(unit.instanceName);
-                std::unordered_map<wolvrix::lib::grh::ValueId, std::size_t,
-                                   wolvrix::lib::grh::ValueIdHash> aliases;
+                std::unordered_map<grh::ValueId, std::size_t, grh::ValueIdHash> aliases;
                 for (const auto &port : graph.inputPorts()) ++aliases[port.value];
                 for (const auto &port : graph.inputPorts())
                 {
-                    const auto width = graph.valueWidth(port.value);
-                    if ((width + 63) / 64 < 128 || aliases.at(port.value) != 1) continue;
                     const auto &member = shim.inputPortByGraphName.at(port.name);
-                    std::size_t writers = 0;
-                    bool internalFullWidth = false;
-                    for (const auto &edge : manifest.connections)
-                    {
-                        for (const auto &sink : edge.sinks)
-                        {
-                            if (sink.kind != SinkDesc::Kind::Unit || sink.instanceName != unit.instanceName ||
-                                sink.portName != member) continue;
-                            ++writers;
-                            internalFullWidth = edge.kind == "unit_to_unit" && edge.width == width;
-                        }
-                    }
-                    if (writers == 1 && internalFullWidth) unit.trackedInputPorts.push_back(member);
+                    Endpoint endpoint{unit.instanceName, member};
+                    if (writers[endpoint] == 1 && aliases[port.value] == 1)
+                        uniqueReceivers.emplace(endpoint, graph.valueWidth(port.value));
+                }
+                for (const auto &port : graph.outputPorts())
+                {
+                    outputWidths[{unit.instanceName, shim.outputPortByGraphName.at(port.name)}] = graph.valueWidth(port.value);
+                }
+            }
+
+            std::set<Endpoint> trackedInputs, sources, unsafeSources;
+            for (const auto &edge : manifest.connections)
+            {
+                if (edge.kind != "unit_to_unit") continue;
+                Endpoint source{edge.driver.instanceName, edge.driver.portName};
+                sources.insert(source);
+                for (const auto &sink : edge.sinks)
+                {
+                    Endpoint dest{sink.instanceName, sink.portName};
+                    const auto receiver = uniqueReceivers.find(dest);
+                    if (receiver == uniqueReceivers.end() || receiver->second != edge.width ||
+                        outputWidths.at(source) != edge.width)
+                        unsafeSources.insert(source);
+                    else if (inputDirtyTracking && (outputDirtyTracking || (edge.width + 63) / 64 >= 128))
+                        trackedInputs.insert(dest);
+                }
+            }
+            for (auto &unit : manifest.units)
+            {
+                const auto &graph = *design.findGraph(unit.moduleGraphName);
+                const auto &shim = unitShimByInstance.at(unit.instanceName);
+                for (const auto &port : graph.inputPorts())
+                {
+                    const auto &member = shim.inputPortByGraphName.at(port.name);
+                    if (trackedInputs.contains({unit.instanceName, member})) unit.trackedInputPorts.push_back(member);
+                }
+                for (const auto &port : graph.outputPorts())
+                {
+                    const auto &member = shim.outputPortByGraphName.at(port.name);
+                    Endpoint source{unit.instanceName, member};
+                    if (outputDirtyTracking && sources.contains(source) && !unsafeSources.contains(source))
+                        unit.trackedOutputPorts.push_back(member);
                 }
             }
         }
@@ -3806,6 +7040,361 @@ namespace wolvrix::lib::emit
                 }
             }
         }
+        DeferNegedgePlan deferNegedgePlan;
+        if (grhSim && repcutDeferNegedge && repcutFuseLoadEpoch && repcutSkipEmptyUpdate && repcutInputSummary)
+        {
+            deferNegedgePlan = buildDeferNegedgePlan(
+                design, manifest, unitShimByInstance, repcutSingleEvalFused, inputDirtyTracking);
+        }
+        if (grhSim && !reuseUnitsDir.empty())
+        {
+            const std::filesystem::path reuseMakefilePath = reuseUnitsDir / "Makefile";
+            std::ifstream reuseMakefile(reuseMakefilePath);
+            if (!reuseMakefile)
+            {
+                reportError("Failed to open WOLVRIX_REPCUT_REUSE_UNITS_DIR Makefile", reuseMakefilePath.string());
+                result.success = false;
+                return result;
+            }
+            for (const auto &unit : manifest.units)
+            {
+                const auto hdrPath = reuseUnitsDir / (unit.backendModelName + ".h");
+                if (!std::filesystem::exists(hdrPath))
+                {
+                    reportError("Missing unit adapter header in WOLVRIX_REPCUT_REUSE_UNITS_DIR", hdrPath.string());
+                    result.success = false;
+                    return result;
+                }
+                const bool checkFusedHdr =
+                    deferNegedgePlan.singleEvalFusedClockShimPortByInstance.contains(unit.instanceName);
+                if ((inputDirtyTracking && !unit.trackedInputPorts.empty() && !explicitCompactInputChanges) ||
+                    checkFusedHdr)
+                {
+                    std::ifstream hdrIn(hdrPath);
+                    std::string hdrContent((std::istreambuf_iterator<char>(hdrIn)),
+                                           std::istreambuf_iterator<char>());
+                    if (inputDirtyTracking && !unit.trackedInputPorts.empty() && !explicitCompactInputChanges)
+                    {
+                        const std::string stridedDecl =
+                            "std::array<std::int8_t, " + std::to_string(unit.trackedInputPorts.size() * 64u) +
+                            "> input_changes_";
+                        const std::string compactDecl =
+                            "std::array<std::int8_t, " + std::to_string(unit.trackedInputPorts.size()) +
+                            "> input_changes_";
+                        if (hdrContent.find(stridedDecl) != std::string::npos)
+                        {
+                            compactInputChanges = false;
+                        }
+                        else if (hdrContent.find(compactDecl) != std::string::npos)
+                        {
+                            compactInputChanges = true;
+                        }
+                    }
+                    if (checkFusedHdr && hdrContent.find("eval_fused_posedge_repcut(") == std::string::npos)
+                    {
+                        deferNegedgePlan.singleEvalFusedClockShimPortByInstance.erase(unit.instanceName);
+                    }
+                }
+            }
+            const std::string wrapperPrefix = "wolvi_repcut_grhsim_sim";
+            const std::string facadeFilename = "grhsim_" + manifest.topModule + ".hpp";
+            const std::string archiveFilename = "libgrhsim_" + manifest.topModule + ".a";
+            std::string line;
+            bool foundSrcs = false;
+            while (std::getline(reuseMakefile, line))
+            {
+                if (line.rfind("SRCS :=", 0) == 0)
+                {
+                    foundSrcs = true;
+                    std::istringstream iss(line.substr(7));
+                    std::string srcName;
+                    while (iss >> srcName)
+                    {
+                        if (srcName.rfind(wrapperPrefix, 0) == 0)
+                        {
+                            continue;
+                        }
+                        result.artifacts.push_back((packageDir / srcName).string());
+                    }
+                    break;
+                }
+            }
+            if (!foundSrcs)
+            {
+                reportError("Failed to parse SRCS from WOLVRIX_REPCUT_REUSE_UNITS_DIR Makefile", reuseMakefilePath.string());
+                result.success = false;
+                return result;
+            }
+            std::filesystem::create_directories(packageDir);
+            const auto absReuseDir = std::filesystem::canonical(reuseUnitsDir);
+            for (const auto &entry : std::filesystem::directory_iterator(absReuseDir))
+            {
+                const std::string fname = entry.path().filename().string();
+                if (fname == "Makefile" || fname == facadeFilename || fname == archiveFilename ||
+                    fname.rfind(wrapperPrefix, 0) == 0)
+                {
+                    continue;
+                }
+                const auto dstPath = packageDir / fname;
+                std::error_code ec;
+                if (std::filesystem::exists(std::filesystem::symlink_status(dstPath, ec)))
+                {
+                    std::filesystem::remove_all(dstPath, ec);
+                    ec.clear();
+                }
+                if (entry.is_directory())
+                {
+                    std::filesystem::create_directory_symlink(entry.path(), dstPath, ec);
+                }
+                else
+                {
+                    std::filesystem::create_symlink(entry.path(), dstPath, ec);
+                }
+                if (ec)
+                {
+                    reportError("Failed to symlink reused unit artifact: " + ec.message(), dstPath.string());
+                    result.success = false;
+                    return result;
+                }
+            }
+        }
+        else if (grhSim)
+        {
+            const std::size_t numUnits = manifest.units.size();
+            std::vector<const wolvrix::lib::grh::Graph *> unitGraphs(numUnits, nullptr);
+            std::vector<std::vector<std::string>> unitReachableNames(numUnits);
+            for (std::size_t u = 0; u < numUnits; ++u)
+            {
+                const auto *unitGraph = design.findGraph(manifest.units[u].moduleGraphName);
+                if (!unitGraph)
+                {
+                    reportError("Unit graph missing while generating GrhSIM unit", manifest.units[u].moduleGraphName);
+                    result.success = false;
+                    return result;
+                }
+                unitGraphs[u] = unitGraph;
+                const std::array<const wolvrix::lib::grh::Graph *, 1> unitTop = {unitGraph};
+                for (const auto *rg : reachableGraphsFromTops(design, unitTop))
+                {
+                    if (rg)
+                    {
+                        (void)rg->operations();
+                        (void)rg->values();
+                        (void)rg->inputPorts();
+                        (void)rg->outputPorts();
+                        (void)rg->inoutPorts();
+                        unitReachableNames[u].push_back(rg->symbol());
+                    }
+                }
+            }
+
+            std::filesystem::create_directories(packageDir / "grhsim");
+            std::size_t availThreads = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+#if defined(__linux__)
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            if (sched_getaffinity(0, sizeof(mask), &mask) == 0)
+            {
+                const int cnt = CPU_COUNT(&mask);
+                if (cnt > 0)
+                {
+                    availThreads = static_cast<std::size_t>(cnt);
+                }
+            }
+#endif
+            if (const char *jobsEnv = std::getenv("WOLVRIX_REPCUT_EMIT_JOBS"); jobsEnv != nullptr && *jobsEnv != '\0')
+            {
+                const long parsed = std::strtol(jobsEnv, nullptr, 10);
+                if (parsed > 0)
+                {
+                    availThreads = static_cast<std::size_t>(parsed);
+                }
+            }
+            const std::size_t workerCount = std::max<std::size_t>(1, std::min(numUnits, availThreads));
+            std::vector<std::size_t> unitOrder(numUnits);
+            for (std::size_t i = 0; i < numUnits; ++i)
+            {
+                unitOrder[i] = i;
+            }
+            std::stable_sort(unitOrder.begin(), unitOrder.end(), [&](std::size_t lhs, std::size_t rhs) {
+                return unitGraphs[lhs]->operations().size() > unitGraphs[rhs]->operations().size();
+            });
+            std::size_t medianUnitOps = 0;
+            if (!unitOrder.empty())
+            {
+                medianUnitOps = unitGraphs[unitOrder[unitOrder.size() / 2]]->operations().size();
+            }
+            const bool explicitInnerParallelism =
+                options.attributes.find("emit_parallelism") != options.attributes.end() ||
+                (std::getenv("WOLVRIX_GRHSIM_EMIT_PARALLELISM") != nullptr &&
+                 *std::getenv("WOLVRIX_GRHSIM_EMIT_PARALLELISM") != '\0');
+            const std::size_t defaultInnerParallelism =
+                std::clamp<std::size_t>(availThreads / workerCount, 1, 2);
+            const std::size_t heavyInnerParallelism =
+                std::min<std::size_t>(16, std::max<std::size_t>(defaultInnerParallelism, availThreads / 2));
+
+            std::vector<EmitResult> unitResults(numUnits);
+            std::vector<EmitDiagnostics> unitDiagnostics(numUnits);
+            std::vector<std::string> unitExceptionMessages(numUnits);
+            std::atomic<std::size_t> nextUnit{0};
+            std::atomic<bool> anyFailed{false};
+
+            auto runWorker = [&]()
+            {
+                for (;;)
+                {
+                    if (anyFailed.load(std::memory_order_relaxed))
+                    {
+                        return;
+                    }
+                    const std::size_t orderIdx = nextUnit.fetch_add(1, std::memory_order_relaxed);
+                    if (orderIdx >= numUnits)
+                    {
+                        return;
+                    }
+                    const std::size_t u = unitOrder[orderIdx];
+                    try
+                    {
+                        const auto &unit = manifest.units[u];
+                        const auto *unitGraph = unitGraphs[u];
+                        std::vector<detail::GrhSimRepCutPort> ports;
+                        const auto &shim = unitShimByInstance.at(unit.instanceName);
+                        for (const auto &port : unitGraph->inputPorts())
+                            ports.push_back({port.name, shim.inputPortByGraphName.at(port.name),
+                                             unitGraph->valueWidth(port.value), true});
+                        for (const auto &port : unitGraph->outputPorts())
+                            ports.push_back({port.name, shim.outputPortByGraphName.at(port.name),
+                                             unitGraph->valueWidth(port.value), false});
+                        EmitOptions modelOptions = options;
+                        if (!explicitInnerParallelism)
+                        {
+                            const bool isHeavyUnit =
+                                (numUnits >= 4 && medianUnitOps > 0 &&
+                                 unitGraph->operations().size() > medianUnitOps * 2);
+                            modelOptions.attributes["emit_parallelism"] =
+                                std::to_string(isHeavyUnit ? heavyInnerParallelism : defaultInnerParallelism);
+                        }
+                        modelOptions.attributes["input_dirty_tracking"] = unit.trackedInputPorts.empty() ? "0" : "1";
+                        modelOptions.attributes.erase("tracked_input_ports");
+                        if (!unit.trackedInputPorts.empty())
+                        {
+                            std::string names;
+                            for (const auto &member : unit.trackedInputPorts)
+                            {
+                                if (!names.empty()) names += ',';
+                                names += member;
+                            }
+                            modelOptions.attributes["tracked_input_ports"] = names;
+                        }
+                        std::string trackedOutputs;
+                        for (const auto &member : unit.trackedOutputPorts)
+                        {
+                            if (!trackedOutputs.empty()) trackedOutputs += ',';
+                            trackedOutputs += member;
+                        }
+                        modelOptions.attributes["tracked_output_ports"] = trackedOutputs;
+                        modelOptions.attributes["sender_change_tracking"] = outputDirtyTracking ? "1" : "0";
+                        if (repcutSkipEmptyUpdate)
+                        {
+                            modelOptions.attributes["repcut_skip_empty_update"] = "1";
+                        }
+                        if (sparseBatchDispatch)
+                        {
+                            modelOptions.attributes["sparse_batch_dispatch"] = "1";
+                        }
+                        if (repcutInputSummary)
+                        {
+                            modelOptions.attributes["repcut_input_summary"] = "1";
+                        }
+                        if (mux1hTableRead)
+                        {
+                            modelOptions.attributes["mux1h_table_read"] = "1";
+                        }
+                        if (compactInputChanges)
+                        {
+                            modelOptions.attributes["compact_input_changes"] = "1";
+                        }
+                        modelOptions.attributes.erase("fused_posedge_clock_port");
+                        if (const auto fusedClkIt =
+                                deferNegedgePlan.singleEvalFusedClockShimPortByInstance.find(unit.instanceName);
+                            fusedClkIt != deferNegedgePlan.singleEvalFusedClockShimPortByInstance.end())
+                        {
+                            modelOptions.attributes["fused_posedge_clock_port"] = fusedClkIt->second;
+                        }
+                        wolvrix::lib::grh::Design unitDesign = design.cloneSubdesign(unitReachableNames[u]);
+                        unitResults[u] = detail::emitGrhSimRepCutUnit(
+                            unitDesign, unit.moduleGraphName, unit.backendModelName, ports,
+                            packageDir, modelOptions, &unitDiagnostics[u]);
+                        if (!unitResults[u].success)
+                        {
+                            anyFailed.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    catch (const std::exception &ex)
+                    {
+                        unitExceptionMessages[u] = ex.what();
+                        anyFailed.store(true, std::memory_order_relaxed);
+                    }
+                    catch (...)
+                    {
+                        unitExceptionMessages[u] = "unknown exception during parallel unit emission";
+                        anyFailed.store(true, std::memory_order_relaxed);
+                    }
+                }
+            };
+
+            if (workerCount <= 1)
+            {
+                runWorker();
+            }
+            else
+            {
+                std::vector<std::thread> workers;
+                workers.reserve(workerCount - 1);
+                for (std::size_t t = 1; t < workerCount; ++t)
+                {
+                    workers.emplace_back(runWorker);
+                }
+                runWorker();
+                for (auto &w : workers)
+                {
+                    w.join();
+                }
+            }
+
+            for (std::size_t u = 0; u < numUnits; ++u)
+            {
+                if (diagnostics() != nullptr)
+                {
+                    for (const auto &msg : unitDiagnostics[u].messages())
+                    {
+                        switch (msg.kind)
+                        {
+                        case EmitDiagnosticKind::Error: diagnostics()->error(msg.message, msg.context); break;
+                        case EmitDiagnosticKind::Warning: diagnostics()->warning(msg.message, msg.context); break;
+                        case EmitDiagnosticKind::Info: diagnostics()->info(msg.message, msg.context); break;
+                        case EmitDiagnosticKind::Debug: diagnostics()->debug(msg.message, msg.context); break;
+                        }
+                    }
+                }
+                if (!unitExceptionMessages[u].empty())
+                {
+                    reportError(unitExceptionMessages[u], manifest.units[u].instanceName);
+                    result.success = false;
+                    return result;
+                }
+                if (!unitResults[u].success)
+                {
+                    result.success = false;
+                    return result;
+                }
+                result.artifacts.insert(result.artifacts.end(),
+                                        unitResults[u].artifacts.begin(),
+                                        unitResults[u].artifacts.end());
+            }
+        }
+        else
+        {
         for (const auto &unit : manifest.units)
         {
             const auto *unitGraph = design.findGraph(unit.moduleGraphName);
@@ -3814,36 +7403,6 @@ namespace wolvrix::lib::emit
                 reportError("Unit graph missing while generating Verilator file list", unit.moduleGraphName);
                 result.success = false;
                 return result;
-            }
-
-            if (grhSim)
-            {
-                std::vector<detail::GrhSimRepCutPort> ports;
-                const auto &shim = unitShimByInstance.at(unit.instanceName);
-                for (const auto &port : unitGraph->inputPorts())
-                    ports.push_back({port.name, shim.inputPortByGraphName.at(port.name),
-                                     unitGraph->valueWidth(port.value), true});
-                for (const auto &port : unitGraph->outputPorts())
-                    ports.push_back({port.name, shim.outputPortByGraphName.at(port.name),
-                                     unitGraph->valueWidth(port.value), false});
-                EmitOptions modelOptions = options;
-                modelOptions.attributes["input_dirty_tracking"] = unit.trackedInputPorts.empty() ? "0" : "1";
-                modelOptions.attributes.erase("tracked_input_ports");
-                if (!unit.trackedInputPorts.empty())
-                {
-                    std::string names;
-                    for (const auto &member : unit.trackedInputPorts)
-                    {
-                        if (!names.empty()) names += ',';
-                        names += member;
-                    }
-                    modelOptions.attributes["tracked_input_ports"] = names;
-                }
-                auto unitResult = detail::emitGrhSimRepCutUnit(*grhDesign, unit.moduleGraphName,
-                    unit.backendModelName, ports, packageDir, modelOptions, diagnostics());
-                if (!unitResult.success) { result.success = false; return result; }
-                result.artifacts.insert(result.artifacts.end(), unitResult.artifacts.begin(), unitResult.artifacts.end());
-                continue;
             }
             const std::array<const wolvrix::lib::grh::Graph *, 1> unitTopGraphs = {unitGraph};
             const auto reachableForUnit = reachableGraphsFromTops(design, unitTopGraphs);
@@ -3871,9 +7430,48 @@ namespace wolvrix::lib::emit
             }
             result.artifacts.push_back(fileListPath.string());
         }
+        }
+
+        if (grhSim && repcutDeferNegedge && repcutFuseLoadEpoch && repcutSkipEmptyUpdate && repcutInputSummary)
+        {
+            if (diagnostics() != nullptr)
+            {
+                std::ostringstream msg;
+                msg << "GrhSIM RepCut defer-negedge: enabled=" << (deferNegedgePlan.enabled ? 1 : 0)
+                    << " clock=" << (deferNegedgePlan.clockTopPort.empty() ? "none" : deferNegedgePlan.clockTopPort)
+                    << " units=" << manifest.units.size()
+                    << " single_eval_units=" << deferNegedgePlan.singleEvalFusedClockShimPortByInstance.size()
+                    << " neg_u2u_edges=" << deferNegedgePlan.negMutableConnectionIndices.size()
+                    << " slice_guards=" << deferNegedgePlan.rawSliceGuardCount
+                    << " port_guards=" << deferNegedgePlan.portGuards.size()
+                    << " word_guards=" << deferNegedgePlan.wordGuards.size()
+                    << " guarded_u2u_edges=" << deferNegedgePlan.guardedEdges;
+                diagnostics()->info(msg.str());
+            }
+        }
 
         const std::string wrapperStem = grhSim ? "wolvi_repcut_grhsim_sim" : "wolvi_repcut_verilator_sim";
-        const WrapperCode wrapperCode = generatePartitionedWrapperCode(manifest, grhSim, inputDirtyTracking);
+        bool receiverPullActive = false;
+        const WrapperCode wrapperCode = generatePartitionedWrapperCode(
+            manifest,
+            grhSim,
+            inputDirtyTracking,
+            repcutFuseLoadEpoch,
+            repcutSkipEmptyUpdate,
+            repcutInputSummary,
+            repcutTscTiming,
+            deferNegedgePlan,
+            compactInputChanges,
+            repcutReceiverPull,
+            &receiverPullActive);
+        if (repcutReceiverPull && diagnostics() != nullptr)
+        {
+            std::ostringstream msg;
+            msg << "GrhSIM RepCut receiver-pull: enabled=" << (receiverPullActive ? 1 : 0)
+                << " compact_input_changes=" << (compactInputChanges ? 1 : 0)
+                << " units=" << manifest.units.size();
+            diagnostics()->info(msg.str());
+        }
         std::error_code cleanupEc;
         std::filesystem::remove(packageDir / "partitioned_wrapper.h", cleanupEc);
         cleanupEc.clear();

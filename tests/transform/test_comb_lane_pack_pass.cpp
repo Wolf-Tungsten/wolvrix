@@ -391,6 +391,14 @@ int main()
                 graph.setAttr(reg, "width", static_cast<int64_t>(8));
                 graph.setAttr(reg, "isSigned", false);
 
+                // The packing pass runs dead-code elimination. Expose each register so its write cone is live.
+                const auto output = makeLogicValue(graph, "q" + std::to_string(lane), 8);
+                const auto read = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterReadPort,
+                                                        graph.internSymbol("read_q_" + std::to_string(lane)));
+                graph.setAttr(read, "regSymbol", std::string("reg_q_" + std::to_string(lane)));
+                graph.addResult(read, output);
+                graph.bindOutputPort("q" + std::to_string(lane), output);
+
                 const auto andValue = makeBinary(graph,
                                                  wolvrix::lib::grh::OperationKind::kAnd,
                                                  "storage_and_" + std::to_string(lane),

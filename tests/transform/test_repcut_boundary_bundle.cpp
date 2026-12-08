@@ -94,5 +94,45 @@ int main()
         return fail("single connectivity value should not be bundled");
     }
 
+    const std::vector<RepcutBoundaryValueDesc> chunks = {
+        {4, 0, 17, {1, 2}}, {1, 0, 3, {2, 1}}, {2, 0, 5, {1, 2}},
+        {3, 0, 2, {1, 2}}, {5, 1, 9, {0}},
+    };
+    const auto capped = buildRepcutBoundaryBundles(chunks, 8);
+    if (capped.groups.size() != 7 || capped.groups[0].members != std::vector<uint64_t>{1, 2} ||
+        capped.members.at(1).sliceStart != 5 || capped.members.at(2).sliceStart != 0 ||
+        capped.groups[1].members != std::vector<uint64_t>{3})
+        return fail("whole values including an exact fill must retain their bit order");
+    for (const auto &group : capped.groups)
+        if (group.totalWidth < 1 || group.totalWidth > 8) return fail("oversized physical port");
+    if (capped.groups[2].sourceLowBit != 0 || capped.groups[3].sourceLowBit != 8 ||
+        capped.groups[4].sourceLowBit != 16 || capped.groups[4].totalWidth != 1 ||
+        capped.groups[6].sourceLowBit != 8 || capped.groups[6].totalWidth != 1)
+        return fail("oversized single values must be split at exact bit offsets");
+
+    const std::vector<RepcutBoundaryValueDesc> negIsolated = {
+        {.valueKey = 10, .ownerPart = 0, .width = 64, .dstParts = {1}, .negedgeMutable = false},
+        {.valueKey = 11, .ownerPart = 0, .width = 64, .dstParts = {1}, .negedgeMutable = false},
+        {.valueKey = 12, .ownerPart = 0, .width = 1, .dstParts = {1}, .negedgeMutable = true},
+        {.valueKey = 13, .ownerPart = 0, .width = 1, .dstParts = {1}, .negedgeMutable = true},
+    };
+    const auto negRes = buildRepcutBoundaryBundles(negIsolated, 2048);
+    if (negRes.groups.size() != 2)
+    {
+        return fail("negedgeMutable boundary values must never be bundled with posedge values");
+    }
+    bool sawPosGroup = false;
+    bool sawNegGroup = false;
+    for (const auto &grp : negRes.groups)
+    {
+        if (grp.dstSignature == "p1" && grp.members == std::vector<uint64_t>({10, 11}) && grp.totalWidth == 128)
+            sawPosGroup = true;
+        if (grp.dstSignature == "neg_p1" && grp.members == std::vector<uint64_t>({12, 13}) && grp.totalWidth == 2)
+            sawNegGroup = true;
+    }
+    if (!sawPosGroup || !sawNegGroup)
+    {
+        return fail("unexpected group signatures/members for negedge-isolated boundary bundles");
+    }
     return 0;
 }

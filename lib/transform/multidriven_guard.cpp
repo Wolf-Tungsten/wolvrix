@@ -156,15 +156,11 @@ namespace wolvrix::lib::transform
 
             for (const auto opId : graph->operations())
             {
-                if (!opId.valid())
+                if (!opId.valid() || graph->opKind(opId) != wolvrix::lib::grh::OperationKind::kInstance)
                 {
                     continue;
                 }
                 const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance)
-                {
-                    continue;
-                }
                 const std::string moduleName = getAttrString(op, "moduleName").value_or(std::string());
                 wolvrix::lib::grh::Graph *child = moduleName.empty()
                                                      ? nullptr
@@ -272,15 +268,11 @@ namespace wolvrix::lib::transform
 
             for (const auto opId : graph.operations())
             {
-                if (!opId.valid())
+                if (!opId.valid() || graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kInstance)
                 {
                     continue;
                 }
                 const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance)
-                {
-                    continue;
-                }
 
                 const std::string moduleName = getAttrString(op, "moduleName").value_or(std::string());
                 const std::optional<std::string> instanceName = getAttrString(op, "instanceName");

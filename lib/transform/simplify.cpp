@@ -32,12 +32,21 @@ namespace wolvrix::lib::transform
         {
             PassManagerOptions pmOptions;
             pmOptions.stopOnError = true;
-            pmOptions.emitTiming = false;
+            pmOptions.emitTiming = true;
             pmOptions.verbosity = verbosity();
-            pmOptions.logLevel = LogLevel::Warn;
+            pmOptions.logLevel = LogLevel::Info;
             pmOptions.keepDeclaredSymbols = keepDeclaredSymbols();
-            pmOptions.logSink = [this](LogLevel level, std::string_view tag, std::string_view message) {
-                this->log(level, tag, std::string(message));
+            pmOptions.logSink = [this, iter](LogLevel level, std::string_view tag, std::string_view message) {
+                if (tag == "timing")
+                {
+                    this->log(LogLevel::Info, "timing",
+                              "simplify[iter=" + std::to_string(iter) + "] " + std::string(message));
+                    return;
+                }
+                if (level >= LogLevel::Warn)
+                {
+                    this->log(level, tag, std::string(message));
+                }
             };
 
             PassManager pm(pmOptions);

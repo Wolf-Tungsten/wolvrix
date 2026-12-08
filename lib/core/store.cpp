@@ -1,4 +1,5 @@
 #include "core/store.hpp"
+#include "core/grh_binary.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1925,7 +1926,7 @@ namespace wolvrix::lib::store
             return nullptr;
         }
 
-        auto stream = std::make_unique<std::ofstream>(path, std::ios::out | std::ios::trunc);
+        auto stream = std::make_unique<std::ofstream>(path, std::ios::out | std::ios::trunc | std::ios::binary);
         if (!stream->is_open())
         {
             reportError("Failed to open output file for writing", path.string());
@@ -1978,7 +1979,11 @@ namespace wolvrix::lib::store
     {
         StoreResult result;
 
-        std::string jsonText;
+        const std::string filename = options.outputFilename.value_or(std::string("grh.json"));
+        const std::filesystem::path outputPath = resolveOutputDir(options) / filename;
+        const bool binaryFormat = (outputPath.extension() == ".grhb");
+
+        std::string payload;
         const bool timingEnabled = jsonTimingEnabled();
         TimingClock::time_point totalStart;
         TimingClock::time_point serializeStart;
@@ -1989,11 +1994,14 @@ namespace wolvrix::lib::store
         }
         try
         {
-            jsonText = serializeDesignJson(design, topGraphs, options.jsonMode);
+            payload = binaryFormat ? serializeDesignBinary(design, topGraphs)
+                                   : serializeDesignJson(design, topGraphs, options.jsonMode);
         }
         catch (const std::exception &ex)
         {
-            reportError("Failed to serialize design to JSON: " + std::string(ex.what()));
+            reportError(std::string(binaryFormat ? "Failed to serialize design to binary GRH: "
+                                                 : "Failed to serialize design to JSON: ") +
+                        std::string(ex.what()));
             result.success = false;
             return result;
         }
@@ -2001,13 +2009,11 @@ namespace wolvrix::lib::store
         {
             const auto serializeEnd = TimingClock::now();
             std::ostringstream details;
-            details << "bytes=" << jsonText.size()
-                    << " mode=" << jsonModeName(options.jsonMode);
+            details << "bytes=" << payload.size()
+                    << " mode=" << (binaryFormat ? "grhb" : jsonModeName(options.jsonMode));
             logJsonTiming("store_json.serialize", toMillis(serializeEnd - serializeStart), details.str());
         }
 
-        const std::string filename = options.outputFilename.value_or(std::string("grh.json"));
-        const std::filesystem::path outputPath = resolveOutputDir(options) / filename;
         auto stream = openOutputFile(outputPath);
         if (!stream)
         {
@@ -2020,12 +2026,18 @@ namespace wolvrix::lib::store
         {
             writeStart = TimingClock::now();
         }
-        *stream << jsonText;
+        stream->write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        if (!stream->good())
+        {
+            reportError("Failed writing serialized GRH to output file", outputPath.string());
+            result.success = false;
+            return result;
+        }
         if (timingEnabled)
         {
             const auto writeEnd = TimingClock::now();
             std::ostringstream details;
-            details << "bytes=" << jsonText.size()
+            details << "bytes=" << payload.size()
                     << " path=" << outputPath.string();
             logJsonTiming("store_json.write_file", toMillis(writeEnd - writeStart), details.str());
             const auto totalEnd = TimingClock::now();

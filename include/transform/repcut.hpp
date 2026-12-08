@@ -38,11 +38,21 @@ namespace wolvrix::lib::transform
         // one width-weighted edge for each wide value with multiple ASC
         // consumers; zero keeps the existing piece hypergraph unchanged.
         uint32_t communicationValueEdgeWeightScale = 0;
+        // Physical boundary packing after assignment. Zero preserves unlimited groups.
+        uint32_t maxBoundaryBundleBits = 2048;
         bool keepIntermediateFiles = false;
+        // When replaying a pre-computed assignment solely to materialize partition
+        // graphs, skip piece construction, hypergraph construction, HGR disk output,
+        // and post-partition static feature summaries.
+        bool fastReplayMaterializeOnly = false;
         // Independent GrhSIM initial construction. The ordinary solver result
         // supplies structural budgets and a fallback, never core labels.
         std::string initialAssignment = "solver";
         double initialCoreImbalanceFactor = 0.05;
+        // Replicate eligible 1-bit level-sensitive clock-gate latches (and their
+        // posedge-sourced enable cones) into consumer partitions during Phase E,
+        // and isolate any remaining negedge-mutable signals from posedge bundles.
+        bool replicateClockGateLatches = false;
     };
 
     // Experimental C++ replay, selected only by partitioner="assignment-replay".

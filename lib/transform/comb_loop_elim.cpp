@@ -164,7 +164,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::vector<Scc> tarjanScc(std::span<const ValueId> nodes, const SuccMap &succ)
+        [[maybe_unused]] std::vector<Scc> tarjanScc(std::span<const ValueId> nodes, const SuccMap &succ)
         {
             TarjanState state{succ};
             state.index.reserve(nodes.size());
@@ -180,7 +180,7 @@ namespace wolvrix::lib::transform
             return state.sccs;
         }
 
-        bool hasSelfLoop(ValueId v, const SuccMap &succ)
+        [[maybe_unused]] bool hasSelfLoop(ValueId v, const SuccMap &succ)
         {
             auto it = succ.find(v);
             if (it == succ.end())
@@ -1209,7 +1209,7 @@ namespace wolvrix::lib::transform
             return desc;
         }
 
-        std::vector<LoopInfo> collectLoopInfos(const Graph &graph,
+        [[maybe_unused]] std::vector<LoopInfo> collectLoopInfos(const Graph &graph,
                                                const std::span<const ValueId> values,
                                                const SuccMap &succ)
         {
@@ -1244,6 +1244,229 @@ namespace wolvrix::lib::transform
                 });
                 loop.loopOps = collectLoopOps(graph, loop.loopValues);
                 loops.push_back(std::move(loop));
+            }
+            return loops;
+        }
+
+        // Fast zero-copy CSR Kahn peeling + iterative flat-array Tarjan SCC on
+        // residual cyclic nodes. Mathematically equivalent to buildSucc + collectLoopInfos.
+        std::vector<LoopInfo> collectLoopInfosFast(const Graph &graph)
+        {
+            const auto values = graph.values();
+            if (values.empty())
+            {
+                return {};
+            }
+            std::size_t maxValIdx = 1;
+            for (const ValueId v : values)
+            {
+                if (v.valid() && static_cast<std::size_t>(v.index) + 1 > maxValIdx)
+                {
+                    maxValIdx = static_cast<std::size_t>(v.index) + 1;
+                }
+            }
+            std::vector<ValueId> valByIdx(maxValIdx, ValueId::invalid());
+            std::vector<uint8_t> alive(maxValIdx, 0);
+            std::size_t liveCount = 0;
+            for (const ValueId v : values)
+            {
+                if (v.valid())
+                {
+                    valByIdx[v.index] = v;
+                    if (!alive[v.index])
+                    {
+                        alive[v.index] = 1;
+                        ++liveCount;
+                    }
+                }
+            }
+
+            std::vector<uint32_t> outDeg(maxValIdx, 0);
+            std::vector<uint32_t> inDeg(maxValIdx, 0);
+            std::vector<uint8_t> selfLoop(maxValIdx, 0);
+            std::size_t totalEdges = 0;
+            const auto ops = graph.operations();
+            for (const OperationId opId : ops)
+            {
+                if (isBoundaryOp(graph.opKind(opId)))
+                {
+                    continue;
+                }
+                const auto operands = graph.opOperands(opId);
+                const auto results = graph.opResults(opId);
+                if (operands.empty() || results.empty())
+                {
+                    continue;
+                }
+                const uint32_t rCount = static_cast<uint32_t>(results.size());
+                const uint32_t oCount = static_cast<uint32_t>(operands.size());
+                for (const ValueId operand : operands)
+                {
+                    outDeg[operand.index] += rCount;
+                }
+                for (const ValueId res : results)
+                {
+                    inDeg[res.index] += oCount;
+                }
+                for (const ValueId operand : operands)
+                {
+                    for (const ValueId res : results)
+                    {
+                        if (operand.index == res.index)
+                        {
+                            selfLoop[operand.index] = 1;
+                        }
+                    }
+                }
+                totalEdges += static_cast<std::size_t>(oCount) * static_cast<std::size_t>(rCount);
+            }
+
+            std::vector<std::size_t> head(maxValIdx + 1, 0);
+            for (std::size_t i = 0; i < maxValIdx; ++i)
+            {
+                head[i + 1] = head[i] + outDeg[i];
+            }
+            std::vector<uint32_t> csrEdges(totalEdges);
+            std::vector<std::size_t> cursor(head.begin(), head.begin() + maxValIdx);
+            for (const OperationId opId : ops)
+            {
+                if (isBoundaryOp(graph.opKind(opId)))
+                {
+                    continue;
+                }
+                const auto operands = graph.opOperands(opId);
+                const auto results = graph.opResults(opId);
+                if (operands.empty() || results.empty())
+                {
+                    continue;
+                }
+                for (const ValueId operand : operands)
+                {
+                    std::size_t &pos = cursor[operand.index];
+                    for (const ValueId res : results)
+                    {
+                        csrEdges[pos++] = res.index;
+                    }
+                }
+            }
+
+            // Kahn's topological peeling: any node peeled to inDeg==0 cannot belong to any cycle.
+            std::vector<uint32_t> queue;
+            queue.reserve(liveCount);
+            for (const ValueId v : values)
+            {
+                if (v.valid() && alive[v.index] && inDeg[v.index] == 0)
+                {
+                    queue.push_back(v.index);
+                }
+            }
+            for (std::size_t q = 0; q < queue.size(); ++q)
+            {
+                const uint32_t u = queue[q];
+                const std::size_t begin = head[u];
+                const std::size_t end = head[u + 1];
+                for (std::size_t e = begin; e < end; ++e)
+                {
+                    const uint32_t w = csrEdges[e];
+                    if (--inDeg[w] == 0 && alive[w])
+                    {
+                        queue.push_back(w);
+                    }
+                }
+            }
+            if (queue.size() == liveCount)
+            {
+                return {};
+            }
+
+            // Iterative flat-array Tarjan SCC over residual nodes (inDeg > 0).
+            std::vector<int> disc(maxValIdx, -1);
+            std::vector<int> low(maxValIdx, 0);
+            std::vector<uint8_t> onStack(maxValIdx, 0);
+            std::vector<uint32_t> tarjanStack;
+            int nextIndex = 0;
+            struct Frame
+            {
+                uint32_t u;
+                std::size_t edgePos;
+            };
+            std::vector<Frame> callStack;
+            std::vector<LoopInfo> loops;
+
+            for (const ValueId v : values)
+            {
+                if (!v.valid() || !alive[v.index] || inDeg[v.index] == 0 || disc[v.index] != -1)
+                {
+                    continue;
+                }
+                disc[v.index] = low[v.index] = nextIndex++;
+                tarjanStack.push_back(v.index);
+                onStack[v.index] = 1;
+                callStack.push_back(Frame{v.index, head[v.index]});
+
+                while (!callStack.empty())
+                {
+                    Frame &frame = callStack.back();
+                    const uint32_t u = frame.u;
+                    const std::size_t end = head[u + 1];
+                    if (frame.edgePos < end)
+                    {
+                        const uint32_t w = csrEdges[frame.edgePos++];
+                        if (!alive[w] || inDeg[w] == 0)
+                        {
+                            continue;
+                        }
+                        if (disc[w] == -1)
+                        {
+                            disc[w] = low[w] = nextIndex++;
+                            tarjanStack.push_back(w);
+                            onStack[w] = 1;
+                            callStack.push_back(Frame{w, head[w]});
+                        }
+                        else if (onStack[w])
+                        {
+                            low[u] = std::min(low[u], disc[w]);
+                        }
+                    }
+                    else
+                    {
+                        if (low[u] == disc[u])
+                        {
+                            std::vector<ValueId> sccNodes;
+                            while (!tarjanStack.empty())
+                            {
+                                const uint32_t w = tarjanStack.back();
+                                tarjanStack.pop_back();
+                                onStack[w] = 0;
+                                sccNodes.push_back(valByIdx[w]);
+                                if (w == u)
+                                {
+                                    break;
+                                }
+                            }
+                            if (sccNodes.size() > 1 || (sccNodes.size() == 1 && selfLoop[sccNodes.front().index]))
+                            {
+                                LoopInfo loop;
+                                loop.loopValues = std::move(sccNodes);
+                                std::sort(loop.loopValues.begin(), loop.loopValues.end(),
+                                          [](const ValueId &lhs, const ValueId &rhs) {
+                                              if (lhs.index != rhs.index) return lhs.index < rhs.index;
+                                              if (lhs.generation != rhs.generation) return lhs.generation < rhs.generation;
+                                              if (lhs.graph.index != rhs.graph.index) return lhs.graph.index < rhs.graph.index;
+                                              return lhs.graph.generation < rhs.graph.generation;
+                                          });
+                                loop.loopOps = collectLoopOps(graph, loop.loopValues);
+                                loops.push_back(std::move(loop));
+                            }
+                        }
+                        callStack.pop_back();
+                        if (!callStack.empty())
+                        {
+                            const uint32_t parent = callStack.back().u;
+                            low[parent] = std::min(low[parent], low[u]);
+                        }
+                    }
+                }
             }
             return loops;
         }
@@ -3229,37 +3452,6 @@ namespace wolvrix::lib::transform
                 continue;
             }
 
-            auto buildSucc = [&](std::size_t valueCount) {
-                SuccMap succ;
-                succ.reserve(valueCount);
-                for (const auto opId : graph.operations())
-                {
-                    const Operation op = graph.getOperation(opId);
-                    if (isBoundaryOp(op.kind()))
-                    {
-                        continue;
-                    }
-
-                    const auto operands = op.operands();
-                    const auto results = op.results();
-                    if (operands.empty() || results.empty())
-                    {
-                        continue;
-                    }
-
-                    for (ValueId operand : operands)
-                    {
-                        auto &edges = succ[operand];
-                        edges.reserve(edges.size() + results.size());
-                        for (ValueId resultValue : results)
-                        {
-                            edges.push_back(resultValue);
-                        }
-                    }
-                }
-                return succ;
-            };
-
             auto classifyLoops = [&](std::vector<LoopInfo> &loops,
                                      std::size_t &falseLoops,
                                      std::size_t &trueLoops,
@@ -3394,39 +3586,36 @@ namespace wolvrix::lib::transform
             std::size_t initialFalseLoops = 0;
             bool graphChanged = false;
 
+            std::vector<LoopInfo> initialLoops = collectLoopInfosFast(graph);
+            if (!initialLoops.empty())
             {
-                const auto valueSpan = graph.values();
-                SuccMap succ = buildSucc(valueSpan.size());
-                std::vector<LoopInfo> initialLoops = collectLoopInfos(graph, valueSpan, succ);
-                if (!initialLoops.empty())
-                {
-                    std::size_t falseLoops = 0;
-                    std::size_t trueLoops = 0;
-                    classifyLoops(initialLoops, falseLoops, trueLoops, true);
-                    initialLoopsDetected = initialLoops.size();
-                    initialTrueLoops = trueLoops;
-                    initialFalseLoops = falseLoops;
-                }
+                std::size_t falseLoops = 0;
+                std::size_t trueLoops = 0;
+                classifyLoops(initialLoops, falseLoops, trueLoops, true);
+                initialLoopsDetected = initialLoops.size();
+                initialTrueLoops = trueLoops;
+                initialFalseLoops = falseLoops;
             }
 
-            if (options_.fixFalseLoops)
+            if (options_.fixFalseLoops && initialFalseLoops > 0)
             {
+                std::vector<LoopInfo> loops = initialLoops;
                 for (std::size_t iter = 0; iter < options_.maxFixIterations; ++iter)
                 {
-                    const auto valueSpan = graph.values();
-                    SuccMap succ = buildSucc(valueSpan.size());
-                    std::vector<LoopInfo> loops = collectLoopInfos(graph, valueSpan, succ);
-                    if (loops.empty())
+                    if (iter > 0)
                     {
-                        break;
-                    }
-
-                    std::size_t falseLoops = 0;
-                    std::size_t trueLoops = 0;
-                    classifyLoops(loops, falseLoops, trueLoops, true);
-                    if (falseLoops == 0)
-                    {
-                        break;
+                        loops = collectLoopInfosFast(graph);
+                        if (loops.empty())
+                        {
+                            break;
+                        }
+                        std::size_t falseLoops = 0;
+                        std::size_t trueLoops = 0;
+                        classifyLoops(loops, falseLoops, trueLoops, true);
+                        if (falseLoops == 0)
+                        {
+                            break;
+                        }
                     }
 
                     bool changedThisIter = false;
@@ -3479,12 +3668,27 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            const auto finalValues = graph.values();
-            SuccMap finalSucc = buildSucc(finalValues.size());
-            std::vector<LoopInfo> finalLoops = collectLoopInfos(graph, finalValues, finalSucc);
+            std::vector<LoopInfo> finalLoops;
             std::size_t falseLoops = 0;
             std::size_t trueLoops = 0;
-            classifyLoops(finalLoops, falseLoops, trueLoops, options_.fixFalseLoops);
+            if (graphChanged)
+            {
+                finalLoops = collectLoopInfosFast(graph);
+                classifyLoops(finalLoops, falseLoops, trueLoops, options_.fixFalseLoops);
+            }
+            else if (!initialLoops.empty())
+            {
+                finalLoops = std::move(initialLoops);
+                if (options_.fixFalseLoops)
+                {
+                    falseLoops = initialFalseLoops;
+                    trueLoops = initialTrueLoops;
+                }
+                else
+                {
+                    classifyLoops(finalLoops, falseLoops, trueLoops, false);
+                }
+            }
             std::size_t unresolvedFalseLoops = 0;
             if (options_.fixFalseLoops && falseLoops > 0)
             {

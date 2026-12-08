@@ -26,6 +26,7 @@ namespace wolvrix::lib::transform
         std::size_t maxConeOps = 256;
         std::size_t maxLeaves = 8;
         std::string reportPath;
+        std::string path;
     };
 
     // One leaf of the next-value mux tree. `path` lists the mux selects from

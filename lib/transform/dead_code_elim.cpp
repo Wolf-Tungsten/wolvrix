@@ -153,32 +153,70 @@ namespace wolvrix::lib::transform
             return value.isInput() || value.isOutput() || value.isInout();
         }
 
-        std::optional<std::string> getAttrString(const Operation &op, std::string_view key)
+        std::optional<std::string_view> getAttrStringView(const wolvrix::lib::grh::Graph &graph,
+                                                          OperationId opId,
+                                                          std::string_view key)
         {
-            auto attr = op.attr(key);
+            const auto *attr = graph.opAttr(opId, key);
             if (!attr)
             {
                 return std::nullopt;
             }
-            if (const auto *value = std::get_if<std::string>(&*attr))
+            if (const auto *value = std::get_if<std::string>(attr))
             {
-                return *value;
+                return std::string_view(*value);
             }
             return std::nullopt;
         }
 
-        StorageInfo &ensureStorage(std::unordered_map<std::string, StorageInfo> &map, const std::string &sym)
+        std::optional<std::string_view> getStorageSymbolFast(const wolvrix::lib::grh::Graph &graph,
+                                                             OperationId opId,
+                                                             OperationKind kind)
+        {
+            switch (kind)
+            {
+            case OperationKind::kRegister:
+            case OperationKind::kLatch:
+            case OperationKind::kMemory: {
+                const auto sym = graph.operationSymbol(opId);
+                if (sym.valid())
+                {
+                    const auto text = graph.symbolText(sym);
+                    if (!text.empty())
+                    {
+                        return text;
+                    }
+                }
+                return std::nullopt;
+            }
+            case OperationKind::kRegisterReadPort:
+            case OperationKind::kRegisterWritePort:
+                return getAttrStringView(graph, opId, "regSymbol");
+            case OperationKind::kLatchReadPort:
+            case OperationKind::kLatchWritePort:
+                return getAttrStringView(graph, opId, "latchSymbol");
+            case OperationKind::kMemoryReadPort:
+            case OperationKind::kMemoryWritePort:
+            case OperationKind::kMemoryFillPort:
+            case OperationKind::kBehaviorStateGroup:
+                return getAttrStringView(graph, opId, "memSymbol");
+            default:
+                return std::nullopt;
+            }
+        }
+
+        StorageInfo &ensureStorage(std::unordered_map<std::string_view, StorageInfo> &map, std::string_view sym)
         {
             auto [it, inserted] = map.try_emplace(sym);
             (void)inserted;
             return it->second;
         }
 
-        std::unordered_map<std::string, StorageInfo> *storageMapForKind(
+        std::unordered_map<std::string_view, StorageInfo> *storageMapForKind(
             OperationKind kind,
-            std::unordered_map<std::string, StorageInfo> &regInfos,
-            std::unordered_map<std::string, StorageInfo> &latchInfos,
-            std::unordered_map<std::string, StorageInfo> &memInfos)
+            std::unordered_map<std::string_view, StorageInfo> &regInfos,
+            std::unordered_map<std::string_view, StorageInfo> &latchInfos,
+            std::unordered_map<std::string_view, StorageInfo> &memInfos)
         {
             switch (kind)
             {
@@ -198,34 +236,6 @@ namespace wolvrix::lib::transform
                 return &memInfos;
             default:
                 return nullptr;
-            }
-        }
-
-        std::optional<std::string> getStorageSymbol(const Operation &op)
-        {
-            switch (op.kind())
-            {
-            case OperationKind::kRegister:
-            case OperationKind::kLatch:
-            case OperationKind::kMemory:
-                if (!op.symbolText().empty())
-                {
-                    return std::string(op.symbolText());
-                }
-                return std::nullopt;
-            case OperationKind::kRegisterReadPort:
-            case OperationKind::kRegisterWritePort:
-                return getAttrString(op, "regSymbol");
-            case OperationKind::kLatchReadPort:
-            case OperationKind::kLatchWritePort:
-                return getAttrString(op, "latchSymbol");
-            case OperationKind::kMemoryReadPort:
-            case OperationKind::kMemoryWritePort:
-            case OperationKind::kMemoryFillPort:
-            case OperationKind::kBehaviorStateGroup:
-                return getAttrString(op, "memSymbol");
-            default:
-                return std::nullopt;
             }
         }
 
@@ -333,13 +343,23 @@ namespace wolvrix::lib::transform
     PassResult DeadCodeElimPass::run()
     {
         PassResult result;
+        if (!options_.path.empty() && design().findGraph(options_.path) == nullptr)
+        {
+            error("dead-code-elim target graph not found: " + options_.path);
+            result.failed = true;
+            return result;
+        }
         bool anyChanged = false;
-        const std::size_t graphCount = design().graphs().size();
+        const std::size_t graphCount = options_.path.empty() ? design().graphs().size() : 1u;
         logDebug("begin graphs=" + std::to_string(graphCount));
         std::size_t changedGraphs = 0;
 
         for (const auto &entry : design().graphs())
         {
+            if (!options_.path.empty() && entry.first != options_.path)
+            {
+                continue;
+            }
             wolvrix::lib::grh::Graph &graph = *entry.second;
             bool graphChanged = false;
 
@@ -410,85 +430,55 @@ namespace wolvrix::lib::transform
                 markPort(port.oe);
             }
 
-            struct OpInfo
-            {
-                OperationId id;
-                OperationKind kind = OperationKind::kConstant;
-                std::vector<ValueId> operands;
-                std::vector<ValueId> results;
+            const bool trackRootMasks = !options_.outputKey.empty();
+            auto collapseMask = [&](uint32_t m) -> uint32_t {
+                return trackRootMasks ? m : (m ? 1u : 0u);
             };
 
-            std::vector<OpInfo> ops;
-            ops.reserve(opSpan.size());
-            std::vector<int32_t> opIndexById;
-            if (maxOpIndex > 0)
-            {
-                opIndexById.assign(static_cast<std::size_t>(maxOpIndex + 1), -1);
-            }
+            std::vector<OperationId> ops(opSpan.begin(), opSpan.end());
+            std::unordered_map<std::string_view, StorageInfo> regInfos;
+            std::unordered_map<std::string_view, StorageInfo> latchInfos;
+            std::unordered_map<std::string_view, StorageInfo> memInfos;
+            regInfos.reserve(ops.size() / 16 + 1024);
+            latchInfos.reserve(128);
+            memInfos.reserve(1024);
 
-            for (const auto opId : opSpan)
+            for (const auto opId : ops)
             {
                 if (!opId.valid())
                 {
                     continue;
                 }
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                OpInfo info;
-                info.id = opId;
-                info.kind = op.kind();
-                info.operands = std::vector<ValueId>(op.operands().begin(), op.operands().end());
-                info.results = std::vector<ValueId>(op.results().begin(), op.results().end());
-                const std::size_t infoIndex = ops.size();
-                ops.push_back(std::move(info));
-                if (opId.index < opIndexById.size())
-                {
-                    opIndexById[opId.index] = static_cast<int32_t>(infoIndex);
-                }
-                for (const auto valueId : ops.back().results)
+                const OperationKind kind = graph.opKind(opId);
+                for (const auto valueId : graph.opResults(opId))
                 {
                     if (valueId.valid() && valueId.index < defOpByValue.size())
                     {
                         defOpByValue[valueId.index] = opId;
                     }
                 }
-            }
-
-            std::unordered_map<std::string, StorageInfo> regInfos;
-            std::unordered_map<std::string, StorageInfo> latchInfos;
-            std::unordered_map<std::string, StorageInfo> memInfos;
-            regInfos.reserve(1024);
-            latchInfos.reserve(128);
-            memInfos.reserve(256);
-
-            for (const auto &info : ops)
-            {
-                const Operation op = graph.getOperation(info.id);
-                switch (info.kind)
+                switch (kind)
                 {
                 case OperationKind::kRegister:
                 case OperationKind::kLatch:
                 case OperationKind::kMemory: {
-                    auto sym = getStorageSymbol(op);
-                    if (sym)
+                    if (auto sym = getStorageSymbolFast(graph, opId, kind))
                     {
-                        ensureStorage(*storageMapForKind(info.kind, regInfos, latchInfos, memInfos), *sym).declOp = info.id;
+                        ensureStorage(*storageMapForKind(kind, regInfos, latchInfos, memInfos), *sym).declOp = opId;
                     }
                     break;
                 }
-                case OperationKind::kRegisterReadPort:
-                case OperationKind::kLatchReadPort:
-                case OperationKind::kMemoryReadPort:
-                    break;
                 case OperationKind::kRegisterWritePort:
                 case OperationKind::kLatchWritePort:
                 case OperationKind::kMemoryWritePort:
                 case OperationKind::kMemoryFillPort:
                 case OperationKind::kBehaviorStateGroup: {
-                    auto sym = getStorageSymbol(op);
-                    auto *map = storageMapForKind(info.kind, regInfos, latchInfos, memInfos);
-                    if (sym && map)
+                    if (auto sym = getStorageSymbolFast(graph, opId, kind))
                     {
-                        ensureStorage(*map, *sym).writePorts.push_back(info.id);
+                        if (auto *map = storageMapForKind(kind, regInfos, latchInfos, memInfos))
+                        {
+                            ensureStorage(*map, *sym).writePorts.push_back(opId);
+                        }
                     }
                     break;
                 }
@@ -508,11 +498,12 @@ namespace wolvrix::lib::transform
                 uint32_t deltaMask = 0;
             };
 
-            auto markValueLive = [&](ValueId valueId, uint32_t mask, std::deque<ValueWorkItem> &worklist) {
+            auto markValueLive = [&](ValueId valueId, uint32_t mask, std::vector<ValueWorkItem> &worklist) {
                 if (!valueId.valid() || valueId.index >= liveValueMask.size())
                 {
                     return;
                 }
+                mask = collapseMask(mask);
                 const uint32_t prevMask = liveValueMask[valueId.index];
                 const uint32_t deltaMask = mask & ~prevMask;
                 if (deltaMask == 0)
@@ -522,11 +513,12 @@ namespace wolvrix::lib::transform
                 liveValueMask[valueId.index] = prevMask | deltaMask;
                 worklist.push_back({valueId, deltaMask});
             };
-            auto markOpLive = [&](OperationId opId, uint32_t mask, std::deque<OpWorkItem> &worklist) {
+            auto markOpLive = [&](OperationId opId, uint32_t mask, std::vector<OpWorkItem> &worklist) {
                 if (!opId.valid() || opId.index >= liveOpMask.size())
                 {
                     return;
                 }
+                mask = collapseMask(mask);
                 const uint32_t prevMask = liveOpMask[opId.index];
                 const uint32_t deltaMask = mask & ~prevMask;
                 if (deltaMask == 0)
@@ -536,16 +528,17 @@ namespace wolvrix::lib::transform
                 liveOpMask[opId.index] = prevMask | deltaMask;
                 worklist.push_back({opId, deltaMask});
             };
-            auto markStorageLive = [&](std::unordered_map<std::string, StorageInfo> &map,
-                                       const std::string &sym,
+            auto markStorageLive = [&](std::unordered_map<std::string_view, StorageInfo> &map,
+                                       std::string_view sym,
                                        uint32_t mask,
-                                       std::deque<OpWorkItem> &worklist) {
+                                       std::vector<OpWorkItem> &worklist) {
                 auto it = map.find(sym);
                 if (it == map.end())
                 {
                     return;
                 }
                 it->second.live = true;
+                mask = collapseMask(mask);
                 const uint32_t deltaMask = mask & ~it->second.rootMask;
                 if (deltaMask == 0)
                 {
@@ -576,18 +569,21 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    const Operation op = graph.getOperation(opId);
-                    auto symText = getStorageSymbol(op);
-                    auto *map = storageMapForKind(op.kind(), regInfos, latchInfos, memInfos);
-                    if (symText && map)
+                    const OperationKind kind = graph.opKind(opId);
+                    if (auto *map = storageMapForKind(kind, regInfos, latchInfos, memInfos))
                     {
-                        ensureStorage(*map, *symText).declaredRoot = true;
+                        if (auto symText = getStorageSymbolFast(graph, opId, kind))
+                        {
+                            ensureStorage(*map, *symText).declaredRoot = true;
+                        }
                     }
                 }
             }
 
-            std::deque<ValueWorkItem> liveValueWorklist;
-            std::deque<OpWorkItem> liveOpWorklist;
+            std::vector<ValueWorkItem> liveValueWorklist;
+            std::vector<OpWorkItem> liveOpWorklist;
+            liveValueWorklist.reserve(valueSpan.size() / 4 + 64);
+            liveOpWorklist.reserve(ops.size() / 4 + 64);
 
             for (const auto valueId : valueSpan)
             {
@@ -627,14 +623,19 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            for (const auto &info : ops)
+            for (const auto opId : ops)
             {
-                if (isObservableBoundaryOp(info.kind))
+                if (!opId.valid())
                 {
-                    const uint32_t rootMask = rootMaskForObservableBoundaryOp(info.kind);
+                    continue;
+                }
+                const OperationKind kind = graph.opKind(opId);
+                if (isObservableBoundaryOp(kind))
+                {
+                    const uint32_t rootMask = rootMaskForObservableBoundaryOp(kind);
                     if (rootMask != 0)
                     {
-                        markOpLive(info.id, rootMask, liveOpWorklist);
+                        markOpLive(opId, rootMask, liveOpWorklist);
                     }
                 }
             }
@@ -643,8 +644,8 @@ namespace wolvrix::lib::transform
             {
                 while (!liveValueWorklist.empty())
                 {
-                    const ValueWorkItem item = liveValueWorklist.front();
-                    liveValueWorklist.pop_front();
+                    const ValueWorkItem item = liveValueWorklist.back();
+                    liveValueWorklist.pop_back();
                     const ValueId valueId = item.id;
                     if (!valueId.valid() || valueId.index >= defOpByValue.size())
                     {
@@ -659,32 +660,26 @@ namespace wolvrix::lib::transform
 
                 while (!liveOpWorklist.empty())
                 {
-                    const OpWorkItem item = liveOpWorklist.front();
-                    liveOpWorklist.pop_front();
+                    const OpWorkItem item = liveOpWorklist.back();
+                    liveOpWorklist.pop_back();
                     const OperationId opId = item.id;
-                    if (!opId.valid() || opId.index >= opIndexById.size())
+                    if (!opId.valid())
                     {
                         continue;
                     }
-                    const int32_t opIdx = opIndexById[opId.index];
-                    if (opIdx < 0 || static_cast<std::size_t>(opIdx) >= ops.size())
+                    const OperationKind kind = graph.opKind(opId);
+                    if (isStateReadOp(kind) || isStateWriteOp(kind) || isStateDeclOp(kind))
                     {
-                        continue;
-                    }
-
-                    const OpInfo &info = ops[static_cast<std::size_t>(opIdx)];
-                    const Operation op = graph.getOperation(opId);
-                    if (isStateReadOp(info.kind) || isStateWriteOp(info.kind) || isStateDeclOp(info.kind))
-                    {
-                        auto sym = getStorageSymbol(op);
-                        auto *map = storageMapForKind(info.kind, regInfos, latchInfos, memInfos);
-                        if (sym && map)
+                        if (auto *map = storageMapForKind(kind, regInfos, latchInfos, memInfos))
                         {
-                            markStorageLive(*map, *sym, item.deltaMask, liveOpWorklist);
+                            if (auto sym = getStorageSymbolFast(graph, opId, kind))
+                            {
+                                markStorageLive(*map, *sym, item.deltaMask, liveOpWorklist);
+                            }
                         }
                     }
 
-                    for (const auto operandId : info.operands)
+                    for (const auto operandId : graph.opOperands(opId))
                     {
                         markValueLive(operandId, item.deltaMask, liveValueWorklist);
                     }
@@ -693,12 +688,12 @@ namespace wolvrix::lib::transform
 
             if (!options_.outputKey.empty())
             {
-                auto recordSample = [&](std::vector<std::string> &samples, const std::string &sym) {
+                auto recordSample = [&](std::vector<std::string> &samples, std::string_view sym) {
                     if (samples.size() >= options_.sampleLimit)
                     {
                         return;
                     }
-                    samples.push_back(sym);
+                    samples.emplace_back(sym);
                 };
                 auto emitPrefixCounts = [&](std::ostringstream &out, const std::map<std::string, std::size_t> &counts, std::size_t limit) {
                     out << "[";
@@ -875,13 +870,13 @@ namespace wolvrix::lib::transform
                 setSessionValue(options_.outputKey, report.str(), "stats");
             }
 
-            for (const auto &info : ops)
+            for (const auto opId : ops)
             {
-                if (info.id.valid() && info.id.index < liveOpMask.size() && liveOpMask[info.id.index] != 0)
+                if (!opId.valid() || (opId.index < liveOpMask.size() && liveOpMask[opId.index] != 0))
                 {
                     continue;
                 }
-                if (graph.eraseOpUnchecked(info.id))
+                if (graph.eraseOpUnchecked(opId))
                 {
                     graphChanged = true;
                 }
@@ -894,8 +889,7 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                const Value value = graph.getValue(valueId);
-                if (isPortValue(value))
+                if (valueId.index < isPort.size() && isPort[valueId.index] != 0)
                 {
                     continue;
                 }
@@ -908,11 +902,15 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                if (!value.users().empty())
+                if (graph.valueIsInput(valueId) || graph.valueIsOutput(valueId) || graph.valueIsInout(valueId))
                 {
                     continue;
                 }
-                const OperationId defOp = value.definingOp();
+                if (!graph.valueUsers(valueId).empty())
+                {
+                    continue;
+                }
+                const OperationId defOp = graph.valueDef(valueId);
                 if (defOp.valid() && defOp.index < liveOpMask.size() && liveOpMask[defOp.index] != 0)
                 {
                     continue;

@@ -158,53 +158,69 @@ namespace wolvrix::lib::grh
                 return cloned;
             };
 
+            clone.reserveSymbolCapacity(source.values().size() + source.operations().size());
+            clone.reserveValueCapacity(source.values().size());
+            clone.reserveOperationCapacity(source.operations().size());
             std::unordered_map<ValueId, ValueId, ValueIdHash> valueMap;
             valueMap.reserve(source.values().size());
             for (const auto srcValueId : source.values())
             {
-                const Value srcValue = source.getValue(srcValueId);
-                SymbolId dstSym = mapSymbol(srcValue.symbol());
+                SymbolId dstSym = mapSymbol(source.valueSymbol(srcValueId));
                 ValueId dstValue = clone.createValue(dstSym,
-                                                     srcValue.width(),
-                                                     srcValue.isSigned(),
-                                                     srcValue.type());
-                if (srcValue.srcLoc())
+                                                     source.valueWidth(srcValueId),
+                                                     source.valueSigned(srcValueId),
+                                                     source.valueType(srcValueId));
+                if (auto loc = source.valueSrcLoc(srcValueId))
                 {
-                    clone.setValueSrcLoc(dstValue, *srcValue.srcLoc());
+                    clone.setValueSrcLoc(dstValue, std::move(*loc));
                 }
                 valueMap.emplace(srcValueId, dstValue);
             }
 
             for (const auto srcOpId : source.operations())
             {
-                const Operation srcOp = source.getOperation(srcOpId);
-                SymbolId dstSym = mapSymbol(srcOp.symbol());
-                OperationId dstOp = clone.createOperation(srcOp.kind(), dstSym);
-                for (const auto &attr : srcOp.attrs())
+                SymbolId dstSym = mapSymbol(source.operationSymbol(srcOpId));
+                OperationId dstOp = clone.createOperation(source.opKind(srcOpId), dstSym);
+                const auto attrs = source.opAttrs(srcOpId);
+                if (!attrs.empty())
                 {
-                    clone.setAttr(dstOp, attr.key, attr.value);
-                }
-                for (const auto srcOperand : srcOp.operands())
-                {
-                    auto it = valueMap.find(srcOperand);
-                    if (it == valueMap.end())
+                    clone.reserveOpAttrCapacity(dstOp, attrs.size());
+                    for (const auto &attr : attrs)
                     {
-                        throw std::runtime_error("Missing operand during graph clone");
+                        clone.setAttr(dstOp, attr.key, attr.value);
                     }
-                    clone.addOperand(dstOp, it->second);
                 }
-                for (const auto srcResult : srcOp.results())
+                const auto operands = source.opOperands(srcOpId);
+                if (!operands.empty())
                 {
-                    auto it = valueMap.find(srcResult);
-                    if (it == valueMap.end())
+                    clone.reserveOpOperandCapacity(dstOp, operands.size());
+                    for (const auto srcOperand : operands)
                     {
-                        throw std::runtime_error("Missing result during graph clone");
+                        auto it = valueMap.find(srcOperand);
+                        if (it == valueMap.end())
+                        {
+                            throw std::runtime_error("Missing operand during graph clone");
+                        }
+                        clone.addOperand(dstOp, it->second);
                     }
-                    clone.addResult(dstOp, it->second);
                 }
-                if (srcOp.srcLoc())
+                const auto results = source.opResults(srcOpId);
+                if (!results.empty())
                 {
-                    clone.setOpSrcLoc(dstOp, *srcOp.srcLoc());
+                    clone.reserveOpResultCapacity(dstOp, results.size());
+                    for (const auto srcResult : results)
+                    {
+                        auto it = valueMap.find(srcResult);
+                        if (it == valueMap.end())
+                        {
+                            throw std::runtime_error("Missing result during graph clone");
+                        }
+                        clone.addResult(dstOp, it->second);
+                    }
+                }
+                if (auto loc = source.opSrcLoc(srcOpId))
+                {
+                    clone.setOpSrcLoc(dstOp, std::move(*loc));
                 }
             }
 
@@ -1106,10 +1122,21 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("Operand index out of range");
         }
-        const std::vector<ValueId> oldOperands = operands;
+        if (index == operands.size())
+        {
+            operands.push_back(value);
+            addValueUser(value, op, index);
+            return;
+        }
+        for (std::size_t i = index; i < operands.size(); ++i)
+        {
+            removeValueUser(operands[i], op, i);
+        }
         operands.insert(operands.begin() + static_cast<std::ptrdiff_t>(index), value);
-        removeOpUses(op, oldOperands);
-        addOpUses(op, operands);
+        for (std::size_t i = index; i < operands.size(); ++i)
+        {
+            addValueUser(operands[i], op, i);
+        }
     }
 
     void GraphBuilder::addResult(OperationId op, ValueId value)
@@ -1352,6 +1379,46 @@ namespace wolvrix::lib::grh
         addValueUser(value, op, index);
     }
 
+    void GraphBuilder::setOperands(OperationId op, std::span<const ValueId> newOperands)
+    {
+        const std::size_t opIdx = opIndex(op);
+        if (!operations_[opIdx].alive)
+        {
+            throw std::runtime_error("OperationId refers to erased operation");
+        }
+        for (const ValueId value : newOperands)
+        {
+            const std::size_t valIdx = valueIndex(value);
+            if (!values_[valIdx].alive)
+            {
+                throw std::runtime_error("ValueId refers to erased value");
+            }
+        }
+        auto &operands = operations_[opIdx].operands;
+        const std::size_t oldSize = operands.size();
+        const std::size_t newSize = newOperands.size();
+        const std::size_t commonSize = std::min(oldSize, newSize);
+        for (std::size_t i = 0; i < commonSize; ++i)
+        {
+            if (operands[i] != newOperands[i])
+            {
+                removeValueUser(operands[i], op, i);
+                operands[i] = newOperands[i];
+                addValueUser(newOperands[i], op, i);
+            }
+        }
+        for (std::size_t i = commonSize; i < oldSize; ++i)
+        {
+            removeValueUser(operands[i], op, i);
+        }
+        operands.resize(newSize);
+        for (std::size_t i = commonSize; i < newSize; ++i)
+        {
+            operands[i] = newOperands[i];
+            addValueUser(newOperands[i], op, i);
+        }
+    }
+
     void GraphBuilder::replaceResult(OperationId op, std::size_t index, ValueId value)
     {
         const std::size_t opIdx = opIndex(op);
@@ -1488,10 +1555,21 @@ namespace wolvrix::lib::grh
         {
             return false;
         }
-        const std::vector<ValueId> oldOperands = operands;
+        if (index + 1 == operands.size())
+        {
+            removeValueUser(operands.back(), op, index);
+            operands.pop_back();
+            return true;
+        }
+        for (std::size_t i = index; i < operands.size(); ++i)
+        {
+            removeValueUser(operands[i], op, i);
+        }
         operands.erase(operands.begin() + static_cast<std::ptrdiff_t>(index));
-        removeOpUses(op, oldOperands);
-        addOpUses(op, operands);
+        for (std::size_t i = index; i < operands.size(); ++i)
+        {
+            addValueUser(operands[i], op, i);
+        }
         return true;
     }
 
@@ -1517,16 +1595,9 @@ namespace wolvrix::lib::grh
         {
             return false;
         }
-        if (values_[valIdx].isInput || values_[valIdx].isOutput)
+        if (values_[valIdx].isInput || values_[valIdx].isOutput || values_[valIdx].isInout)
         {
             return false;
-        }
-        for (const auto &port : inoutPorts_)
-        {
-            if (port.in == value || port.out == value || port.oe == value)
-            {
-                return false;
-            }
         }
         values_[valIdx].definingOp = OperationId::invalid();
         results.erase(results.begin() + static_cast<std::ptrdiff_t>(index));
@@ -1651,16 +1722,9 @@ namespace wolvrix::lib::grh
         {
             return false;
         }
-        if (values_[valIdx].isInput || values_[valIdx].isOutput)
+        if (values_[valIdx].isInput || values_[valIdx].isOutput || values_[valIdx].isInout)
         {
             return false;
-        }
-        for (const auto &port : inoutPorts_)
-        {
-            if (port.in == value || port.out == value || port.oe == value)
-            {
-                return false;
-            }
         }
         if (values_[valIdx].definingOp.valid())
         {
@@ -1672,6 +1736,7 @@ namespace wolvrix::lib::grh
             unbindSymbol(symbol, SymbolKind::kValue, static_cast<uint32_t>(valIdx + 1));
         }
         valueUsers_[valIdx].clear();
+        highFanoutUserPos_.erase(valIdx);
         values_[valIdx].alive = false;
         return true;
     }
@@ -1683,16 +1748,9 @@ namespace wolvrix::lib::grh
         {
             return false;
         }
-        if (values_[valIdx].isInput || values_[valIdx].isOutput)
+        if (values_[valIdx].isInput || values_[valIdx].isOutput || values_[valIdx].isInout)
         {
             return false;
-        }
-        for (const auto &port : inoutPorts_)
-        {
-            if (port.in == value || port.out == value || port.oe == value)
-            {
-                return false;
-            }
         }
         if (values_[valIdx].definingOp.valid())
         {
@@ -1703,11 +1761,13 @@ namespace wolvrix::lib::grh
         {
             unbindSymbol(symbol, SymbolKind::kValue, static_cast<uint32_t>(valIdx + 1));
         }
+        valueUsers_[valIdx].clear();
+        highFanoutUserPos_.erase(valIdx);
         values_[valIdx].alive = false;
         return true;
     }
 
-    void GraphBuilder::bindPort(std::vector<Port> &ports, std::string_view name, ValueId value, std::string_view context)
+    void GraphBuilder::bindPort(std::vector<Port> &ports, std::string_view name, ValueId value, std::string_view context, bool isInput)
     {
         if (name.empty())
         {
@@ -1718,11 +1778,17 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
+        if (values_[valIdx].isInout)
+        {
+            throw std::runtime_error("Inout port references value bound as input/output");
+        }
+        ValueId replacedVal = ValueId::invalid();
         bool updated = false;
         for (auto &port : ports)
         {
             if (port.name == name)
             {
+                replacedVal = port.value;
                 port.value = value;
                 updated = true;
                 break;
@@ -1732,104 +1798,62 @@ namespace wolvrix::lib::grh
         {
             ports.push_back(Port{std::string(name), value});
         }
-        recomputePortFlags();
+        if (isInput)
+        {
+            values_[valIdx].isInput = true;
+        }
+        else
+        {
+            values_[valIdx].isOutput = true;
+        }
+        if (replacedVal.valid() && replacedVal != value)
+        {
+            bool stillBound = false;
+            for (const auto &port : ports)
+            {
+                if (port.value == replacedVal)
+                {
+                    stillBound = true;
+                    break;
+                }
+            }
+            if (!stillBound)
+            {
+                const std::size_t oldIdx = valueIndex(replacedVal);
+                if (isInput)
+                {
+                    values_[oldIdx].isInput = false;
+                }
+                else
+                {
+                    values_[oldIdx].isOutput = false;
+                }
+            }
+        }
     }
 
     void GraphBuilder::bindInputPorts(std::span<const Port> ports)
     {
         for (const auto &port : ports)
         {
-            if (port.name.empty())
-            {
-                throw std::runtime_error("Input port name is empty");
-            }
-            const std::size_t valIdx = valueIndex(port.value);
-            if (!values_[valIdx].alive)
-            {
-                throw std::runtime_error("ValueId refers to erased value");
-            }
-            bool updated = false;
-            for (auto &entry : inputPorts_)
-            {
-                if (entry.name == port.name)
-                {
-                    entry.value = port.value;
-                    updated = true;
-                    break;
-                }
-            }
-            if (!updated)
-            {
-                inputPorts_.push_back(Port{port.name, port.value});
-            }
+            bindPort(inputPorts_, port.name, port.value, "Input port", true);
         }
-        recomputePortFlags();
     }
 
     void GraphBuilder::bindOutputPorts(std::span<const Port> ports)
     {
         for (const auto &port : ports)
         {
-            if (port.name.empty())
-            {
-                throw std::runtime_error("Output port name is empty");
-            }
-            const std::size_t valIdx = valueIndex(port.value);
-            if (!values_[valIdx].alive)
-            {
-                throw std::runtime_error("ValueId refers to erased value");
-            }
-            bool updated = false;
-            for (auto &entry : outputPorts_)
-            {
-                if (entry.name == port.name)
-                {
-                    entry.value = port.value;
-                    updated = true;
-                    break;
-                }
-            }
-            if (!updated)
-            {
-                outputPorts_.push_back(Port{port.name, port.value});
-            }
+            bindPort(outputPorts_, port.name, port.value, "Output port", false);
         }
-        recomputePortFlags();
     }
 
     void GraphBuilder::bindInoutPorts(std::span<const InoutPort> ports)
     {
         for (const auto &port : ports)
         {
-            if (port.name.empty())
-            {
-                throw std::runtime_error("Inout port name is empty");
-            }
-            const std::size_t inIdx = valueIndex(port.in);
-            const std::size_t outIdx = valueIndex(port.out);
-            const std::size_t oeIdx = valueIndex(port.oe);
-            if (!values_[inIdx].alive || !values_[outIdx].alive || !values_[oeIdx].alive)
-            {
-                throw std::runtime_error("ValueId refers to erased value");
-            }
-            bool updated = false;
-            for (auto &entry : inoutPorts_)
-            {
-                if (entry.name == port.name)
-                {
-                    entry.in = port.in;
-                    entry.out = port.out;
-                    entry.oe = port.oe;
-                    updated = true;
-                    break;
-                }
-            }
-            if (!updated)
-            {
-                inoutPorts_.push_back(InoutPort{port.name, port.in, port.out, port.oe});
-            }
+            bindInoutPort(inoutPorts_, port.name, port.in, port.out, port.oe, "Inout port");
         }
-        recomputePortFlags();
     }
 
     void GraphBuilder::bindInoutPort(std::vector<InoutPort> &ports, std::string_view name, ValueId in,
@@ -1846,11 +1870,19 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
+        if (values_[inIdx].isInput || values_[inIdx].isOutput ||
+            values_[outIdx].isInput || values_[outIdx].isOutput ||
+            values_[oeIdx].isInput || values_[oeIdx].isOutput)
+        {
+            throw std::runtime_error("Inout port references value bound as input/output");
+        }
+        std::array<ValueId, 3> oldVals{};
         bool updated = false;
         for (auto &port : ports)
         {
             if (port.name == name)
             {
+                oldVals = {port.in, port.out, port.oe};
                 port.in = in;
                 port.out = out;
                 port.oe = oe;
@@ -1862,10 +1894,35 @@ namespace wolvrix::lib::grh
         {
             ports.push_back(InoutPort{std::string(name), in, out, oe});
         }
-        recomputePortFlags();
+        values_[inIdx].isInout = true;
+        values_[outIdx].isInout = true;
+        values_[oeIdx].isInout = true;
+        if (updated)
+        {
+            for (const ValueId oldVal : oldVals)
+            {
+                if (!oldVal.valid() || oldVal == in || oldVal == out || oldVal == oe)
+                {
+                    continue;
+                }
+                bool stillBound = false;
+                for (const auto &port : ports)
+                {
+                    if (port.in == oldVal || port.out == oldVal || port.oe == oldVal)
+                    {
+                        stillBound = true;
+                        break;
+                    }
+                }
+                if (!stillBound)
+                {
+                    values_[valueIndex(oldVal)].isInout = false;
+                }
+            }
+        }
     }
 
-    bool GraphBuilder::removePort(std::vector<Port> &ports, std::string_view name, std::string_view context)
+    bool GraphBuilder::removePort(std::vector<Port> &ports, std::string_view name, std::string_view context, bool isInput)
     {
         if (name.empty())
         {
@@ -1875,8 +1932,29 @@ namespace wolvrix::lib::grh
         {
             if (it->name == name)
             {
+                const ValueId oldVal = it->value;
                 ports.erase(it);
-                recomputePortFlags();
+                bool stillBound = false;
+                for (const auto &port : ports)
+                {
+                    if (port.value == oldVal)
+                    {
+                        stillBound = true;
+                        break;
+                    }
+                }
+                if (!stillBound)
+                {
+                    const std::size_t oldIdx = valueIndex(oldVal);
+                    if (isInput)
+                    {
+                        values_[oldIdx].isInput = false;
+                    }
+                    else
+                    {
+                        values_[oldIdx].isOutput = false;
+                    }
+                }
                 return true;
             }
         }
@@ -1893,8 +1971,28 @@ namespace wolvrix::lib::grh
         {
             if (it->name == name)
             {
+                const std::array<ValueId, 3> oldVals{it->in, it->out, it->oe};
                 ports.erase(it);
-                recomputePortFlags();
+                for (const ValueId oldVal : oldVals)
+                {
+                    if (!oldVal.valid())
+                    {
+                        continue;
+                    }
+                    bool stillBound = false;
+                    for (const auto &port : ports)
+                    {
+                        if (port.in == oldVal || port.out == oldVal || port.oe == oldVal)
+                        {
+                            stillBound = true;
+                            break;
+                        }
+                    }
+                    if (!stillBound)
+                    {
+                        values_[valueIndex(oldVal)].isInout = false;
+                    }
+                }
                 return true;
             }
         }
@@ -1903,12 +2001,12 @@ namespace wolvrix::lib::grh
 
     void GraphBuilder::bindInputPort(std::string_view name, ValueId value)
     {
-        bindPort(inputPorts_, name, value, "Input port");
+        bindPort(inputPorts_, name, value, "Input port", true);
     }
 
     void GraphBuilder::bindOutputPort(std::string_view name, ValueId value)
     {
-        bindPort(outputPorts_, name, value, "Output port");
+        bindPort(outputPorts_, name, value, "Output port", false);
     }
 
     void GraphBuilder::bindInoutPort(std::string_view name, ValueId in, ValueId out, ValueId oe)
@@ -1918,12 +2016,12 @@ namespace wolvrix::lib::grh
 
     bool GraphBuilder::removeInputPort(std::string_view name)
     {
-        return removePort(inputPorts_, name, "Input port");
+        return removePort(inputPorts_, name, "Input port", true);
     }
 
     bool GraphBuilder::removeOutputPort(std::string_view name)
     {
-        return removePort(outputPorts_, name, "Output port");
+        return removePort(outputPorts_, name, "Output port", false);
     }
 
     bool GraphBuilder::removeInoutPort(std::string_view name)
@@ -2260,7 +2358,33 @@ namespace wolvrix::lib::grh
         }
         std::sort(view.inoutPorts_.begin(), view.inoutPorts_.end(), inoutPortLess);
 
-        std::vector<std::vector<ValueUser>> users(valueCount);
+        std::vector<std::size_t> userCounts(valueCount, 0);
+        std::size_t totalUses = 0;
+        for (std::size_t i = 0; i < operations_.size(); ++i)
+        {
+            const OperationData &opData = operations_[i];
+            if (!opData.alive)
+            {
+                continue;
+            }
+            for (const ValueId operand : opData.operands)
+            {
+                const uint32_t newValIdx = valueRemap[operand.index];
+                ++userCounts[static_cast<std::size_t>(newValIdx - 1)];
+                ++totalUses;
+            }
+        }
+
+        std::vector<std::size_t> userOffsets(valueCount, 0);
+        std::size_t userOffset = 0;
+        for (std::size_t v = 0; v < valueCount; ++v)
+        {
+            view.valueUserRanges_.push_back(Range{userOffset, userCounts[v]});
+            userOffsets[v] = userOffset;
+            userOffset += userCounts[v];
+        }
+        view.useList_.resize(totalUses);
+
         for (std::size_t i = 0; i < operations_.size(); ++i)
         {
             const OperationData &opData = operations_[i];
@@ -2274,18 +2398,10 @@ namespace wolvrix::lib::grh
             opId.graph = graphId_;
             for (std::size_t operandIndex = 0; operandIndex < opData.operands.size(); ++operandIndex)
             {
-                const ValueId valueId = remapValue(opData.operands[operandIndex]);
-                const std::size_t valIdx = static_cast<std::size_t>(valueId.index - 1);
-                users[valIdx].push_back(ValueUser{opId, static_cast<uint32_t>(operandIndex)});
+                const uint32_t newValIdx = valueRemap[opData.operands[operandIndex].index];
+                const std::size_t valIdx = static_cast<std::size_t>(newValIdx - 1);
+                view.useList_[userOffsets[valIdx]++] = ValueUser{opId, static_cast<uint32_t>(operandIndex)};
             }
-        }
-
-        std::size_t userOffset = 0;
-        for (const auto &bucket : users)
-        {
-            view.valueUserRanges_.push_back(Range{userOffset, bucket.size()});
-            view.useList_.insert(view.useList_.end(), bucket.begin(), bucket.end());
-            userOffset += bucket.size();
         }
 
         return view;
@@ -2350,7 +2466,17 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
-        valueUsers_[valIdx].push_back(ValueUser{op, static_cast<uint32_t>(operandIndex)});
+        auto &users = valueUsers_[valIdx];
+        const uint32_t pos = static_cast<uint32_t>(users.size());
+        users.push_back(ValueUser{op, static_cast<uint32_t>(operandIndex)});
+        if (!highFanoutUserPos_.empty())
+        {
+            if (auto it = highFanoutUserPos_.find(valIdx); it != highFanoutUserPos_.end())
+            {
+                const uint64_t key = (static_cast<uint64_t>(op.index) << 32) | static_cast<uint32_t>(operandIndex);
+                it->second[key] = pos;
+            }
+        }
     }
 
     void GraphBuilder::removeValueUser(ValueId value, OperationId op, std::size_t operandIndex)
@@ -2358,15 +2484,51 @@ namespace wolvrix::lib::grh
         const std::size_t valIdx = valueIndex(value);
         op.assertGraph(graphId_);
         auto &users = valueUsers_[valIdx];
-        for (std::size_t i = 0; i < users.size(); ++i)
+        constexpr std::size_t kHighFanoutThreshold = 64;
+        if (users.size() <= kHighFanoutThreshold && highFanoutUserPos_.find(valIdx) == highFanoutUserPos_.end())
         {
-            if (users[i].operation == op && users[i].operandIndex == operandIndex)
+            for (std::size_t i = 0; i < users.size(); ++i)
             {
-                users.erase(users.begin() + static_cast<std::ptrdiff_t>(i));
-                return;
+                if (users[i].operation == op && users[i].operandIndex == operandIndex)
+                {
+                    users.erase(users.begin() + static_cast<std::ptrdiff_t>(i));
+                    return;
+                }
+            }
+            throw std::runtime_error("Value use-list out of sync while removing user");
+        }
+
+        auto [mapIt, inserted] = highFanoutUserPos_.try_emplace(valIdx);
+        auto &posMap = mapIt->second;
+        if (inserted)
+        {
+            posMap.reserve(users.size());
+            for (std::size_t i = 0; i < users.size(); ++i)
+            {
+                const uint64_t entryKey = (static_cast<uint64_t>(users[i].operation.index) << 32) | users[i].operandIndex;
+                posMap.emplace(entryKey, static_cast<uint32_t>(i));
             }
         }
-        throw std::runtime_error("Value use-list out of sync while removing user");
+        const uint64_t key = (static_cast<uint64_t>(op.index) << 32) | static_cast<uint32_t>(operandIndex);
+        auto posIt = posMap.find(key);
+        if (posIt == posMap.end())
+        {
+            throw std::runtime_error("Value use-list out of sync while removing user");
+        }
+        const uint32_t idx = posIt->second;
+        const uint32_t lastIdx = static_cast<uint32_t>(users.size() - 1);
+        posMap.erase(posIt);
+        if (idx != lastIdx)
+        {
+            users[idx] = users[lastIdx];
+            const uint64_t movedKey = (static_cast<uint64_t>(users[idx].operation.index) << 32) | users[idx].operandIndex;
+            posMap[movedKey] = idx;
+        }
+        users.pop_back();
+        if (users.size() <= 32)
+        {
+            highFanoutUserPos_.erase(mapIt);
+        }
     }
 
     void GraphBuilder::removeOpUses(OperationId op, const std::vector<ValueId> &operands)
@@ -2402,10 +2564,23 @@ namespace wolvrix::lib::grh
             skipOp->assertGraph(graphId_);
         }
 
-        std::vector<ValueUser> users = valueUsers_[fromIdx];
+        std::vector<ValueUser> users = std::move(valueUsers_[fromIdx]);
         valueUsers_[fromIdx].clear();
-        valueUsers_[fromIdx].reserve(users.size());
-        valueUsers_[toIdx].reserve(valueUsers_[toIdx].size() + users.size());
+        highFanoutUserPos_.erase(fromIdx);
+        auto &toUsers = valueUsers_[toIdx];
+        const std::size_t needed = toUsers.size() + users.size();
+        if (needed > toUsers.capacity())
+        {
+            toUsers.reserve(std::max(needed, toUsers.capacity() * 2));
+        }
+        std::unordered_map<uint64_t, uint32_t> *toPosMap = nullptr;
+        if (!highFanoutUserPos_.empty())
+        {
+            if (auto it = highFanoutUserPos_.find(toIdx); it != highFanoutUserPos_.end())
+            {
+                toPosMap = &it->second;
+            }
+        }
 
         for (const auto &user : users)
         {
@@ -2429,7 +2604,13 @@ namespace wolvrix::lib::grh
                 throw std::runtime_error("Value use-list out of sync with operands");
             }
             operands[user.operandIndex] = to;
-            valueUsers_[toIdx].push_back(ValueUser{user.operation, user.operandIndex});
+            const uint32_t newPos = static_cast<uint32_t>(toUsers.size());
+            toUsers.push_back(ValueUser{user.operation, user.operandIndex});
+            if (toPosMap)
+            {
+                const uint64_t key = (static_cast<uint64_t>(user.operation.index) << 32) | user.operandIndex;
+                (*toPosMap)[key] = newPos;
+            }
         }
     }
 
@@ -2552,7 +2733,8 @@ namespace wolvrix::lib::grh
             graphOrder_ = std::move(other.graphOrder_);
             topGraphs_ = std::move(other.topGraphs_);
             declaredSymbols_ = std::move(other.declaredSymbols_);
-            declaredSymbolSet_ = std::move(other.declaredSymbolSet_);
+            declaredSymbolPos_ = std::move(other.declaredSymbolPos_);
+            declaredSymbolsTombstones_ = other.declaredSymbolsTombstones_;
             designSymbols_ = std::move(other.designSymbols_);
             resetGraphOwners();
 
@@ -2560,7 +2742,8 @@ namespace wolvrix::lib::grh
             other.graphOrder_.clear();
             other.topGraphs_.clear();
             other.declaredSymbols_.clear();
-            other.declaredSymbolSet_.clear();
+            other.declaredSymbolPos_.clear();
+            other.declaredSymbolsTombstones_ = 0;
         }
         return *this;
     }
@@ -3007,6 +3190,34 @@ namespace wolvrix::lib::grh
         }
     }
 
+    void Graph::compactDeclaredSymbols() const noexcept
+    {
+        if (declaredSymbolsTombstones_ == 0)
+        {
+            return;
+        }
+        std::size_t write = 0;
+        for (std::size_t read = 0; read < declaredSymbols_.size(); ++read)
+        {
+            const SymbolId sym = declaredSymbols_[read];
+            if (!sym.valid())
+            {
+                continue;
+            }
+            if (write != read)
+            {
+                declaredSymbols_[write] = sym;
+                if (auto it = declaredSymbolPos_.find(sym.value); it != declaredSymbolPos_.end())
+                {
+                    it->second = write;
+                }
+            }
+            ++write;
+        }
+        declaredSymbols_.resize(write);
+        declaredSymbolsTombstones_ = 0;
+    }
+
     void Graph::addDeclaredSymbol(SymbolId sym)
     {
         if (!sym.valid())
@@ -3017,7 +3228,7 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("Declared symbol is not in the graph symbol table");
         }
-        if (declaredSymbolSet_.insert(sym.value).second)
+        if (declaredSymbolPos_.try_emplace(sym.value, declaredSymbols_.size()).second)
         {
             declaredSymbols_.push_back(sym);
         }
@@ -3033,15 +3244,18 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("Declared symbol is not in the graph symbol table");
         }
-        if (declaredSymbolSet_.erase(sym.value) == 0)
+        auto it = declaredSymbolPos_.find(sym.value);
+        if (it == declaredSymbolPos_.end())
         {
             return false;
         }
-        auto it = std::remove_if(declaredSymbols_.begin(), declaredSymbols_.end(),
-                                 [&](SymbolId entry) { return entry == sym; });
-        if (it != declaredSymbols_.end())
+        const std::size_t pos = it->second;
+        declaredSymbolPos_.erase(it);
+        declaredSymbols_[pos] = SymbolId::invalid();
+        ++declaredSymbolsTombstones_;
+        if (declaredSymbolsTombstones_ >= 1024 && declaredSymbolsTombstones_ * 2 >= declaredSymbols_.size())
         {
-            declaredSymbols_.erase(it, declaredSymbols_.end());
+            compactDeclaredSymbols();
         }
         return true;
     }
@@ -3049,7 +3263,8 @@ namespace wolvrix::lib::grh
     void Graph::clearDeclaredSymbols()
     {
         declaredSymbols_.clear();
-        declaredSymbolSet_.clear();
+        declaredSymbolPos_.clear();
+        declaredSymbolsTombstones_ = 0;
     }
 
     bool Graph::isDeclaredSymbol(SymbolId sym) const noexcept
@@ -3058,11 +3273,15 @@ namespace wolvrix::lib::grh
         {
             return false;
         }
-        return declaredSymbolSet_.find(sym.value) != declaredSymbolSet_.end();
+        return declaredSymbolPos_.find(sym.value) != declaredSymbolPos_.end();
     }
 
     std::span<const SymbolId> Graph::declaredSymbols() const noexcept
     {
+        if (declaredSymbolsTombstones_ != 0)
+        {
+            compactDeclaredSymbols();
+        }
         return std::span<const SymbolId>(declaredSymbols_.data(), declaredSymbols_.size());
     }
 
@@ -3119,8 +3338,7 @@ namespace wolvrix::lib::grh
             }
             return std::span<const Port>();
         }
-        ensurePortsCache();
-        return std::span<const Port>(inputPortsCache_.data(), inputPortsCache_.size());
+        return std::span<const Port>(builder_->inputPorts_.data(), builder_->inputPorts_.size());
     }
 
     std::span<const Port> Graph::outputPorts() const
@@ -3133,8 +3351,7 @@ namespace wolvrix::lib::grh
             }
             return std::span<const Port>();
         }
-        ensurePortsCache();
-        return std::span<const Port>(outputPortsCache_.data(), outputPortsCache_.size());
+        return std::span<const Port>(builder_->outputPorts_.data(), builder_->outputPorts_.size());
     }
 
     std::span<const InoutPort> Graph::inoutPorts() const
@@ -3147,8 +3364,7 @@ namespace wolvrix::lib::grh
             }
             return std::span<const InoutPort>();
         }
-        ensurePortsCache();
-        return std::span<const InoutPort>(inoutPortsCache_.data(), inoutPortsCache_.size());
+        return std::span<const InoutPort>(builder_->inoutPorts_.data(), builder_->inoutPorts_.size());
     }
 
     ValueId Graph::createValue(SymbolId symbol, int32_t width, bool isSigned, ValueType type)
@@ -3579,6 +3795,24 @@ namespace wolvrix::lib::grh
         throw std::runtime_error("GraphView is not available; freeze the graph first");
     }
 
+    std::span<const ValueUser> Graph::valueUsers(ValueId id) const noexcept
+    {
+        return valueUsersSpan(id);
+    }
+
+    const AttributeValue *Graph::opAttr(OperationId id, std::string_view key) const
+    {
+        const auto attrs = opAttrs(id);
+        for (const auto &attr : attrs)
+        {
+            if (attr.key == key)
+            {
+                return &attr.value;
+            }
+        }
+        return nullptr;
+    }
+
     std::optional<SrcLoc> Graph::opSrcLoc(OperationId id) const
     {
         if (builder_)
@@ -3625,105 +3859,54 @@ namespace wolvrix::lib::grh
     {
         GraphBuilder &builder = ensureBuilder();
         builder.bindInputPort(name, value);
-        // Incremental update: sync cache directly
-        if (!portsCacheDirty_)
-        {
-            inputPortsCache_.clear();
-            inputPortsCache_ = builder.inputPorts_;
-        }
     }
 
     void Graph::bindOutputPort(std::string_view name, ValueId value)
     {
         GraphBuilder &builder = ensureBuilder();
         builder.bindOutputPort(name, value);
-        // Incremental update: sync cache directly
-        if (!portsCacheDirty_)
-        {
-            outputPortsCache_.clear();
-            outputPortsCache_ = builder.outputPorts_;
-        }
     }
 
     void Graph::bindInoutPort(std::string_view name, ValueId in, ValueId out, ValueId oe)
     {
         GraphBuilder &builder = ensureBuilder();
         builder.bindInoutPort(name, in, out, oe);
-        // Incremental update: sync cache directly
-        if (!portsCacheDirty_)
-        {
-            inoutPortsCache_.clear();
-            inoutPortsCache_ = builder.inoutPorts_;
-        }
     }
 
     void Graph::bindInputPorts(std::span<const Port> ports)
     {
         GraphBuilder &builder = ensureBuilder();
         builder.bindInputPorts(ports);
-        if (!portsCacheDirty_)
-        {
-            inputPortsCache_.clear();
-            inputPortsCache_ = builder.inputPorts_;
-        }
     }
 
     void Graph::bindOutputPorts(std::span<const Port> ports)
     {
         GraphBuilder &builder = ensureBuilder();
         builder.bindOutputPorts(ports);
-        if (!portsCacheDirty_)
-        {
-            outputPortsCache_.clear();
-            outputPortsCache_ = builder.outputPorts_;
-        }
     }
 
     void Graph::bindInoutPorts(std::span<const InoutPort> ports)
     {
         GraphBuilder &builder = ensureBuilder();
         builder.bindInoutPorts(ports);
-        if (!portsCacheDirty_)
-        {
-            inoutPortsCache_.clear();
-            inoutPortsCache_ = builder.inoutPorts_;
-        }
     }
 
     bool Graph::removeInputPort(std::string_view name)
     {
         GraphBuilder &builder = ensureBuilder();
-        bool removed = builder.removeInputPort(name);
-        if (removed && !portsCacheDirty_)
-        {
-            inputPortsCache_.clear();
-            inputPortsCache_ = builder.inputPorts_;
-        }
-        return removed;
+        return builder.removeInputPort(name);
     }
 
     bool Graph::removeOutputPort(std::string_view name)
     {
         GraphBuilder &builder = ensureBuilder();
-        bool removed = builder.removeOutputPort(name);
-        if (removed && !portsCacheDirty_)
-        {
-            outputPortsCache_.clear();
-            outputPortsCache_ = builder.outputPorts_;
-        }
-        return removed;
+        return builder.removeOutputPort(name);
     }
 
     bool Graph::removeInoutPort(std::string_view name)
     {
         GraphBuilder &builder = ensureBuilder();
-        bool removed = builder.removeInoutPort(name);
-        if (removed && !portsCacheDirty_)
-        {
-            inoutPortsCache_.clear();
-            inoutPortsCache_ = builder.inoutPorts_;
-        }
-        return removed;
+        return builder.removeInoutPort(name);
     }
 
     ValueId Graph::inputPortValue(std::string_view name) const noexcept
@@ -3788,6 +3971,13 @@ namespace wolvrix::lib::grh
     {
         GraphBuilder &builder = ensureBuilder();
         builder.replaceOperand(op, index, value);
+        // No cache invalidation needed - doesn't affect value/op/port lists
+    }
+
+    void Graph::setOperands(OperationId op, std::span<const ValueId> newOperands)
+    {
+        GraphBuilder &builder = ensureBuilder();
+        builder.setOperands(op, newOperands);
         // No cache invalidation needed - doesn't affect value/op/port lists
     }
 
@@ -4025,7 +4215,7 @@ namespace wolvrix::lib::grh
 
         writer.writeProperty("declaredSymbols");
         writer.startArray();
-        for (const auto sym : declaredSymbols_)
+        for (const auto sym : declaredSymbols())
         {
             writer.writeValue(requireSymbolText(sym, "Declared symbol"));
         }
@@ -4309,7 +4499,7 @@ namespace wolvrix::lib::grh
     void Graph::reserveDeclaredSymbolCapacity(std::size_t count)
     {
         declaredSymbols_.reserve(count);
-        declaredSymbolSet_.reserve(count);
+        declaredSymbolPos_.reserve(count);
     }
 
     void Graph::reserveValueCapacity(std::size_t count)
@@ -4619,7 +4809,7 @@ namespace wolvrix::lib::grh
             cloned.markAsTop(name);
         }
 
-        for (const auto sym : declaredSymbols_)
+        for (const auto sym : declaredSymbols())
         {
             if (!sym.valid())
             {
@@ -4634,6 +4824,74 @@ namespace wolvrix::lib::grh
             if (!dstSym.valid())
             {
                 throw std::runtime_error("Failed to clone design declared symbol: " + std::string(text));
+            }
+            cloned.addDeclaredSymbol(dstSym);
+        }
+
+        return cloned;
+    }
+
+    Design Design::cloneSubdesign(std::span<const std::string> graphNames) const
+    {
+        Design cloned;
+        std::vector<std::string> orderedUnique;
+        orderedUnique.reserve(graphNames.size());
+        std::unordered_set<std::string> seen;
+        for (const auto &name : graphNames)
+        {
+            if (seen.insert(name).second)
+            {
+                orderedUnique.push_back(name);
+            }
+        }
+
+        for (const auto &name : orderedUnique)
+        {
+            const Graph *source = findGraph(name);
+            if (!source)
+            {
+                throw std::runtime_error("Graph not found during subdesign clone: " + name);
+            }
+            Graph &dest = cloned.createGraph(name);
+            cloneGraphContents(*source, dest);
+        }
+
+        for (const auto &name : orderedUnique)
+        {
+            Graph *dest = cloned.findGraph(name);
+            if (!dest)
+            {
+                throw std::runtime_error("Graph missing during subdesign clone alias copy: " + name);
+            }
+            for (const auto &alias : aliasesForGraph(name))
+            {
+                cloned.registerGraphAlias(alias, *dest);
+            }
+        }
+
+        for (const auto &name : topGraphs_)
+        {
+            if (seen.contains(name))
+            {
+                cloned.markAsTop(name);
+            }
+        }
+
+        for (const auto sym : declaredSymbols())
+        {
+            if (!sym.valid())
+            {
+                continue;
+            }
+            std::string_view text = symbolText(sym);
+            if (text.empty())
+            {
+                throw std::runtime_error("Declared symbol text is empty during subdesign clone");
+            }
+            SymbolId dstSym = cloned.internSymbol(text);
+            if (!dstSym.valid())
+            {
+                throw std::runtime_error("Failed to clone subdesign declared symbol: " + std::string(text));
             }
             cloned.addDeclaredSymbol(dstSym);
         }
@@ -4694,6 +4952,34 @@ namespace wolvrix::lib::grh
         return designSymbols_.text(id);
     }
 
+    void Design::compactDeclaredSymbols() const noexcept
+    {
+        if (declaredSymbolsTombstones_ == 0)
+        {
+            return;
+        }
+        std::size_t write = 0;
+        for (std::size_t read = 0; read < declaredSymbols_.size(); ++read)
+        {
+            const SymbolId sym = declaredSymbols_[read];
+            if (!sym.valid())
+            {
+                continue;
+            }
+            if (write != read)
+            {
+                declaredSymbols_[write] = sym;
+                if (auto it = declaredSymbolPos_.find(sym.value); it != declaredSymbolPos_.end())
+                {
+                    it->second = write;
+                }
+            }
+            ++write;
+        }
+        declaredSymbols_.resize(write);
+        declaredSymbolsTombstones_ = 0;
+    }
+
     void Design::addDeclaredSymbol(SymbolId sym)
     {
         if (!sym.valid())
@@ -4704,7 +4990,7 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("Declared symbol is not in the design symbol table");
         }
-        if (declaredSymbolSet_.insert(sym.value).second)
+        if (declaredSymbolPos_.try_emplace(sym.value, declaredSymbols_.size()).second)
         {
             declaredSymbols_.push_back(sym);
         }
@@ -4720,15 +5006,18 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("Declared symbol is not in the design symbol table");
         }
-        if (declaredSymbolSet_.erase(sym.value) == 0)
+        auto it = declaredSymbolPos_.find(sym.value);
+        if (it == declaredSymbolPos_.end())
         {
             return false;
         }
-        auto it = std::remove_if(declaredSymbols_.begin(), declaredSymbols_.end(),
-                                 [&](SymbolId entry) { return entry == sym; });
-        if (it != declaredSymbols_.end())
+        const std::size_t pos = it->second;
+        declaredSymbolPos_.erase(it);
+        declaredSymbols_[pos] = SymbolId::invalid();
+        ++declaredSymbolsTombstones_;
+        if (declaredSymbolsTombstones_ >= 1024 && declaredSymbolsTombstones_ * 2 >= declaredSymbols_.size())
         {
-            declaredSymbols_.erase(it, declaredSymbols_.end());
+            compactDeclaredSymbols();
         }
         return true;
     }
@@ -4736,7 +5025,8 @@ namespace wolvrix::lib::grh
     void Design::clearDeclaredSymbols()
     {
         declaredSymbols_.clear();
-        declaredSymbolSet_.clear();
+        declaredSymbolPos_.clear();
+        declaredSymbolsTombstones_ = 0;
     }
 
     bool Design::isDeclaredSymbol(SymbolId sym) const noexcept
@@ -4745,11 +5035,15 @@ namespace wolvrix::lib::grh
         {
             return false;
         }
-        return declaredSymbolSet_.find(sym.value) != declaredSymbolSet_.end();
+        return declaredSymbolPos_.find(sym.value) != declaredSymbolPos_.end();
     }
 
     std::span<const SymbolId> Design::declaredSymbols() const noexcept
     {
+        if (declaredSymbolsTombstones_ != 0)
+        {
+            compactDeclaredSymbols();
+        }
         return std::span<const SymbolId>(declaredSymbols_.data(), declaredSymbols_.size());
     }
 

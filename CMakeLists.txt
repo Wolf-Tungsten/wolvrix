@@ -107,6 +107,7 @@ endif()
 set(WOLVRIX_LIB_SOURCES
     lib/core/diagnostics.cpp
     lib/core/grh.cpp
+    lib/core/grh_binary.cpp
     lib/core/load.cpp
     lib/core/emit.cpp
     lib/core/toposort.cpp
@@ -141,6 +142,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/instance_inline.cpp
     lib/transform/xmr_resolve.cpp
     lib/transform/latch_transparent_read.cpp
+    lib/transform/clock_gate_fold.cpp
     lib/transform/slice_index_const.cpp
     lib/transform/strip_debug.cpp
     lib/transform/repcut.cpp
@@ -756,6 +758,8 @@ target_compile_definitions(emit-grhsim-repcut-package PRIVATE
     WOLF_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
 )
 register_test_exe(emit-grhsim-repcut-package)
+add_test(NAME emit-grhsim-sender-multicast COMMAND emit-grhsim-repcut-package)
+set_tests_properties(emit-grhsim-sender-multicast PROPERTIES ENVIRONMENT "WOLVRIX_TEST_OUTPUT_DIRTY_TRACKING=1")
 
 # transform tests
 add_executable(transform-pass-manager

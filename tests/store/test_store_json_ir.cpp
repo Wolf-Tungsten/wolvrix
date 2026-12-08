@@ -21,7 +21,7 @@ namespace
 
     std::string readFile(const std::filesystem::path &path)
     {
-        std::ifstream stream(path);
+        std::ifstream stream(path, std::ios::binary);
         if (!stream.is_open())
         {
             return {};
@@ -103,6 +103,120 @@ int main()
     if (!parsed.findGraph("demo_ir"))
     {
         return fail("Parsed design missing demo_ir graph");
+    }
+
+    // Comprehensive lossless binary .grhb round-trip parity test
+    {
+        grh_ir::Design rich;
+        rich.addDeclaredSymbol(rich.internSymbol("global_decl_0"));
+        rich.addDeclaredSymbol(rich.internSymbol("global_decl_1"));
+
+        grh_ir::Graph &zGraph = rich.createGraph("z_top");
+        grh_ir::Graph &aGraph = rich.createGraph("a_sub");
+        rich.registerGraphAlias("z_alias", zGraph);
+        rich.markAsTop("z_top");
+
+        const auto declSym = zGraph.internSymbol("decl_only");
+        const auto sIn = zGraph.internSymbol("in_logic");
+        const auto sOut = zGraph.internSymbol("out_logic");
+        const auto sReal = zGraph.internSymbol("v_real");
+        const auto sStr = zGraph.internSymbol("v_str");
+        const auto sIoIn = zGraph.internSymbol("io_in");
+        const auto sIoOut = zGraph.internSymbol("io_out");
+        const auto sIoOe = zGraph.internSymbol("io_oe");
+        const auto sDead = zGraph.internSymbol("dead_val");
+        zGraph.addDeclaredSymbol(declSym);
+        zGraph.addDeclaredSymbol(sIn);
+
+        const auto vIn = zGraph.createValue(sIn, 16, true, ValueType::Logic);
+        const auto vOut = zGraph.createValue(sOut, 16, true, ValueType::Logic);
+        const auto vReal = zGraph.createValue(sReal, 1, false, ValueType::Real);
+        const auto vStr = zGraph.createValue(sStr, 1, false, ValueType::String);
+        const auto vIoIn = zGraph.createValue(sIoIn, 4, false, ValueType::Logic);
+        const auto vIoOut = zGraph.createValue(sIoOut, 4, false, ValueType::Logic);
+        const auto vIoOe = zGraph.createValue(sIoOe, 1, false, ValueType::Logic);
+        const auto vDead = zGraph.createValue(sDead, 8, false, ValueType::Logic);
+        zGraph.setValueSrcLoc(vIn, SrcLoc{"top.sv", 10, 2, 10, 12, "rtl", "ingest", "port"});
+        zGraph.setValueSrcLoc(vReal, SrcLoc{}); // empty SrcLoc -> normalized to nullopt
+        zGraph.eraseValue(vDead); // tombstone test
+
+        zGraph.bindInputPort("p_in", vIn);
+        zGraph.bindOutputPort("p_out", vOut);
+        zGraph.bindInoutPort("p_io", vIoIn, vIoOut, vIoOe);
+
+        const auto opDead = zGraph.createOperation(OperationKind::kAssign, zGraph.internSymbol("dead_op"));
+        zGraph.eraseOp(opDead);
+
+        const auto opMain = zGraph.createOperation(OperationKind::kAssign, zGraph.internSymbol("op_main"));
+        zGraph.addOperand(opMain, vIn);
+        zGraph.addResult(opMain, vOut); // vOut intentionally has nullopt SrcLoc while opMain has SrcLoc!
+        zGraph.setOpSrcLoc(opMain, SrcLoc{"top.sv", 20, 4, 21, 8, "gen", "simplify", "note"});
+        zGraph.setAttr(opMain, "a_bool", AttributeValue(true));
+        zGraph.setAttr(opMain, "b_int", AttributeValue(int64_t{-42}));
+        zGraph.setAttr(opMain, "c_dbl", AttributeValue(3.25));
+        zGraph.setAttr(opMain, "d_str", AttributeValue(std::string("hello_grhb")));
+        zGraph.setAttr(opMain, "e_vbool", AttributeValue(std::vector<bool>{true, false, true, true, false, false, false, false, true}));
+        zGraph.setAttr(opMain, "f_vint", AttributeValue(std::vector<int64_t>{-1, 0, 7, 9999999999LL}));
+        zGraph.setAttr(opMain, "g_vdbl", AttributeValue(std::vector<double>{0.5, -1.25}));
+        zGraph.setAttr(opMain, "h_vstr", AttributeValue(std::vector<std::string>{"", "foo", "bar"}));
+
+        const auto subVal = aGraph.createValue(aGraph.internSymbol("sub_v"), 1, false);
+        aGraph.bindInputPort("sub_in", subVal);
+        aGraph.freeze(); // mixed frozen + unfrozen graphs
+
+        StoreOptions jsonOpts;
+        jsonOpts.outputDir = std::string(WOLF_SV_EMIT_ARTIFACT_DIR);
+        jsonOpts.outputFilename = std::string("rich_ref.json");
+        const auto refJsonOpt = emitter.storeToString(rich, jsonOpts);
+        if (!refJsonOpt)
+        {
+            return fail("failed to serialize rich reference JSON");
+        }
+        const auto jsonRoundtrip = Design::fromJsonString(*refJsonOpt);
+        const auto refAfterJson = emitter.storeToString(jsonRoundtrip, jsonOpts);
+        if (!refAfterJson)
+        {
+            return fail("failed to re-serialize JSON roundtrip");
+        }
+
+        StoreOptions binOpts;
+        binOpts.outputDir = std::string(WOLF_SV_EMIT_ARTIFACT_DIR);
+        binOpts.outputFilename = std::string("rich_roundtrip.grhb");
+        const StoreResult binRes = emitter.store(rich, binOpts);
+        if (!binRes.success || binRes.artifacts.empty())
+        {
+            return fail("failed to store .grhb artifact");
+        }
+        const std::string binBytes = readFile(binRes.artifacts.front());
+        if (binBytes.size() < 16 || binBytes[0] != '\x89' || binBytes.substr(1, 4) != "GRHB")
+        {
+            return fail("stored .grhb missing binary magic header");
+        }
+        const Design fromBin = Design::fromJsonString(binBytes);
+        const auto jsonAfterBin = emitter.storeToString(fromBin, jsonOpts);
+        if (!jsonAfterBin)
+        {
+            return fail("failed to serialize design loaded from .grhb");
+        }
+        if (*jsonAfterBin != *refAfterJson)
+        {
+            return fail("JSON mismatch after .grhb roundtrip");
+        }
+
+        // Verify truncated .grhb throws cleanly
+        bool caughtTruncated = false;
+        try
+        {
+            (void)Design::fromJsonString(std::string_view(binBytes).substr(0, binBytes.size() - 5));
+        }
+        catch (const std::exception &)
+        {
+            caughtTruncated = true;
+        }
+        if (!caughtTruncated)
+        {
+            return fail("truncated .grhb did not throw");
+        }
     }
 
     return 0;

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -247,17 +248,13 @@ namespace wolvrix::lib::transform
             {
                 return false;
             }
-            const auto def = graph.getValue(valueId).definingOp();
-            if (!def.valid())
+            const auto def = graph.valueDef(valueId);
+            if (!def.valid() || graph.opKind(def) != wolvrix::lib::grh::OperationKind::kConstant)
             {
                 return false;
             }
-            const auto defOp = graph.getOperation(def);
-            if (defOp.kind() != wolvrix::lib::grh::OperationKind::kConstant)
-            {
-                return false;
-            }
-            auto literal = getAttr<std::string>(defOp, "constValue");
+            const auto *attr = graph.opAttr(def, "constValue");
+            const auto *literal = attr ? std::get_if<std::string>(attr) : nullptr;
             if (!literal)
             {
                 return false;
@@ -275,33 +272,40 @@ namespace wolvrix::lib::transform
             std::vector<wolvrix::lib::grh::OperationId> writePorts;
         };
 
-        MemoryRefs collectMemoryRefs(const wolvrix::lib::grh::Graph &graph,
-                                     std::string_view memSymbol)
+        std::unordered_map<std::string, MemoryRefs> collectAllMemoryRefs(
+            const wolvrix::lib::grh::Graph &graph,
+            const std::unordered_set<std::string> &targetSymbols)
         {
-            MemoryRefs refs;
+            std::unordered_map<std::string, MemoryRefs> refsBySymbol;
+            if (targetSymbols.empty())
+            {
+                return refsBySymbol;
+            }
+            refsBySymbol.reserve(targetSymbols.size());
             for (const auto opId : graph.operations())
             {
-                const auto op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kMemoryReadPort &&
-                    op.kind() != wolvrix::lib::grh::OperationKind::kMemoryWritePort)
+                const auto kind = graph.opKind(opId);
+                if (kind != wolvrix::lib::grh::OperationKind::kMemoryReadPort &&
+                    kind != wolvrix::lib::grh::OperationKind::kMemoryWritePort)
                 {
                     continue;
                 }
-                auto sym = getAttr<std::string>(op, "memSymbol");
-                if (!sym || *sym != memSymbol)
+                const auto *attr = graph.opAttr(opId, "memSymbol");
+                const auto *sym = attr ? std::get_if<std::string>(attr) : nullptr;
+                if (!sym || targetSymbols.find(*sym) == targetSymbols.end())
                 {
                     continue;
                 }
-                if (op.kind() == wolvrix::lib::grh::OperationKind::kMemoryReadPort)
+                if (kind == wolvrix::lib::grh::OperationKind::kMemoryReadPort)
                 {
-                    refs.readPorts.push_back(opId);
+                    refsBySymbol[*sym].readPorts.push_back(opId);
                 }
                 else
                 {
-                    refs.writePorts.push_back(opId);
+                    refsBySymbol[*sym].writePorts.push_back(opId);
                 }
             }
-            return refs;
+            return refsBySymbol;
         }
 
         bool buildInitMap(const wolvrix::lib::grh::Operation &memoryOp,
@@ -428,53 +432,80 @@ namespace wolvrix::lib::transform
         for (const auto &entry : design().graphs())
         {
             auto &graph = *entry.second;
-            std::vector<wolvrix::lib::grh::OperationId> memories;
+            struct CandidateMemory
+            {
+                wolvrix::lib::grh::OperationId memId;
+                std::string memSymbol;
+                int64_t width = 0;
+                int64_t row = 0;
+                bool isSigned = false;
+            };
+            std::vector<CandidateMemory> candidates;
+            std::unordered_set<std::string> candidateSymbols;
+
             for (const auto opId : graph.operations())
             {
-                const auto op = graph.getOperation(opId);
-                if (op.kind() == wolvrix::lib::grh::OperationKind::kMemory)
-                {
-                    memories.push_back(opId);
-                }
-            }
-
-            for (const auto memId : memories)
-            {
-                if (std::find(graph.operations().begin(), graph.operations().end(), memId) == graph.operations().end())
+                if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kMemory)
                 {
                     continue;
                 }
-
-                const auto memOp = graph.getOperation(memId);
                 ++totalStats.memoryTotal;
 
-                // Filter before collecting any port references. This keeps a targeted
-                // experiment from paying the whole-graph reference scan for unrelated RAMs.
-                const std::string memSymbol = std::string(memOp.symbolText());
+                const std::string memSymbol(graph.symbolText(graph.operationSymbol(opId)));
                 if (!selectAll && selectedSymbols.find(memSymbol) == selectedSymbols.end())
                 {
                     ++totalStats.skippedUnselected;
                     continue;
                 }
 
-                const auto widthOpt = getAttr<int64_t>(memOp, "width");
-                const auto rowOpt = getAttr<int64_t>(memOp, "row");
-                const bool isSigned = getAttr<bool>(memOp, "isSigned").value_or(false);
-                if (!widthOpt || !rowOpt || *widthOpt <= 0 || *rowOpt <= 0)
+                const auto *widthAttr = graph.opAttr(opId, "width");
+                const auto *rowAttr = graph.opAttr(opId, "row");
+                const auto *signedAttr = graph.opAttr(opId, "isSigned");
+                const auto *widthPtr = widthAttr ? std::get_if<int64_t>(widthAttr) : nullptr;
+                const auto *rowPtr = rowAttr ? std::get_if<int64_t>(rowAttr) : nullptr;
+                const bool isSigned = signedAttr && std::holds_alternative<bool>(*signedAttr)
+                                          ? std::get<bool>(*signedAttr)
+                                          : false;
+                if (!widthPtr || !rowPtr || *widthPtr <= 0 || *rowPtr <= 0)
                 {
                     ++totalStats.skippedMalformed;
                     continue;
                 }
 
-                const int64_t width = *widthOpt;
-                const int64_t row = *rowOpt;
+                const int64_t width = *widthPtr;
+                const int64_t row = *rowPtr;
                 if (row > options_.rowLimit)
                 {
                     ++totalStats.skippedRowLimit;
                     continue;
                 }
 
-                MemoryRefs refs = collectMemoryRefs(graph, memSymbol);
+                candidateSymbols.insert(memSymbol);
+                candidates.push_back(CandidateMemory{opId, memSymbol, width, row, isSigned});
+            }
+
+            auto refsBySymbol = collectAllMemoryRefs(graph, candidateSymbols);
+            std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash> erasedOps;
+
+            for (const auto &cand : candidates)
+            {
+                const auto memId = cand.memId;
+                if (erasedOps.find(memId) != erasedOps.end())
+                {
+                    continue;
+                }
+
+                const auto memOp = graph.getOperation(memId);
+                const std::string &memSymbol = cand.memSymbol;
+                const int64_t width = cand.width;
+                const int64_t row = cand.row;
+                const bool isSigned = cand.isSigned;
+
+                MemoryRefs refs;
+                if (auto refIt = refsBySymbol.find(memSymbol); refIt != refsBySymbol.end())
+                {
+                    refs = std::move(refIt->second);
+                }
 
                 bool eligible = true;
                 bool nonConstMask = false;
@@ -556,7 +587,7 @@ namespace wolvrix::lib::transform
 
                 for (const auto readId : refs.readPorts)
                 {
-                    if (std::find(graph.operations().begin(), graph.operations().end(), readId) == graph.operations().end())
+                    if (erasedOps.find(readId) != erasedOps.end())
                     {
                         continue;
                     }
@@ -637,12 +668,13 @@ namespace wolvrix::lib::transform
                         result.failed = true;
                         continue;
                     }
+                    erasedOps.insert(readId);
                     ++totalStats.readPortRewritten;
                 }
 
                 for (const auto writeId : refs.writePorts)
                 {
-                    if (std::find(graph.operations().begin(), graph.operations().end(), writeId) == graph.operations().end())
+                    if (erasedOps.find(writeId) != erasedOps.end())
                     {
                         continue;
                     }
@@ -709,6 +741,7 @@ namespace wolvrix::lib::transform
                         result.failed = true;
                         continue;
                     }
+                    erasedOps.insert(writeId);
                     ++totalStats.writePortRewritten;
                 }
 
@@ -718,6 +751,7 @@ namespace wolvrix::lib::transform
                     result.failed = true;
                     continue;
                 }
+                erasedOps.insert(memId);
 
                 ++totalStats.memoryConverted;
                 result.changed = true;

@@ -495,6 +495,10 @@ namespace wolvrix::lib::transform
                 {
                     options.reportPath = std::string(arg.substr(std::string_view("-report=").size()));
                 }
+                else if (arg.starts_with("-path="))
+                {
+                    options.path = std::string(arg.substr(std::string_view("-path=").size()));
+                }
                 else
                 {
                     error = "unknown accumulate-sink option";
@@ -2976,6 +2980,32 @@ namespace wolvrix::lib::transform
                 else if (arg.starts_with("-path="))
                 {
                     options.path = std::string(arg.substr(std::string_view("-path=").size()));
+                }
+                else if (arg == "-max-boundary-bundle-bits" || arg.starts_with("-max-boundary-bundle-bits="))
+                {
+                    std::string_view sizeText;
+                    if (arg == "-max-boundary-bundle-bits")
+                    {
+                        if (i + 1 >= args.size())
+                        {
+                            error = "missing -max-boundary-bundle-bits value";
+                            return nullptr;
+                        }
+                        sizeText = args[++i];
+                    }
+                    else
+                    {
+                        sizeText = arg.substr(arg.find('=') + 1);
+                    }
+                    std::uint32_t bits{};
+                    const auto parsed = std::from_chars(sizeText.data(), sizeText.data() + sizeText.size(), bits);
+                    if (sizeText.empty() || parsed.ec != std::errc{} || parsed.ptr != sizeText.data() + sizeText.size() ||
+                        bits > INT32_MAX)
+                    {
+                        error = "invalid -max-boundary-bundle-bits value";
+                        return nullptr;
+                    }
+                    options.maxBoundaryBundleBits = bits;
                 }
                 else if (arg == "-partition-count")
                 {

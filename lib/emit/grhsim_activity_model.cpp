@@ -240,7 +240,12 @@ namespace wolvrix::lib::emit
                                 const std::vector<OperationId> &operations, std::string_view prefix,
                                 const std::map<std::string, uint64_t> &features) {
             if (attribution == nullptr || features.empty()) return;
-            if (operations.empty()) throw std::invalid_argument("work site has no operation provenance");
+            if (operations.empty())
+            {
+                for (const auto &[name, count] : features)
+                    attribution->unattributedFeatures[mask][std::string(prefix) + name] += count;
+                return;
+            }
             Site site{kind, supernode, mask, operations, {}};
             for (const auto &[name, count] : features)
                 site.features[std::string(prefix) + name] = count;
@@ -447,12 +452,13 @@ namespace wolvrix::lib::emit
                 if (graph.valueWidth(value) != 1) break;
                 const auto id = graph.valueDef(value);
                 if (!id.valid()) break;
-                const auto op = graph.getOperation(id);
-                if (op.operands().size() != 1 || graph.valueWidth(op.operands()[0]) != 1) break;
-                if (op.kind() != OperationKind::kAssign && op.kind() != OperationKind::kNot &&
-                    op.kind() != OperationKind::kLogicNot) break;
-                if (op.kind() != OperationKind::kAssign) inverted = !inverted;
-                value = op.operands()[0];
+                const auto kind = graph.opKind(id);
+                if (kind != OperationKind::kAssign && kind != OperationKind::kNot &&
+                    kind != OperationKind::kLogicNot) break;
+                const auto ops = graph.opOperands(id);
+                if (ops.size() != 1 || graph.valueWidth(ops[0]) != 1) break;
+                if (kind != OperationKind::kAssign) inverted = !inverted;
+                value = ops[0];
             }
             resolved = false;
             return {kGrhSimUnknownActivity, kGrhSimUnknownActivity, kGrhSimUnknownActivity};
@@ -487,32 +493,90 @@ namespace wolvrix::lib::emit
         if (plan.inputFullpass || plan.posedgeFullpass || plan.activationOverlays)
             throw std::invalid_argument("activity envelope does not model fullpass/activation overlays");
         GrhSimActivityReport report;
+        const auto allValues = graph.values();
+        const auto allOps = graph.operations();
         std::size_t valueCount = 1, opCount = 1;
-        for (auto id : graph.values()) valueCount = std::max(valueCount, std::size_t(id.index) + 1);
-        for (auto id : graph.operations()) opCount = std::max(opCount, std::size_t(id.index) + 1);
+        for (auto id : allValues) valueCount = std::max(valueCount, std::size_t(id.index) + 1);
+        for (auto id : allOps) opCount = std::max(opCount, std::size_t(id.index) + 1);
+
         report.values.resize(valueCount);
-        report.operationMasks.resize(opCount);
-        report.eventMasks.resize(opCount);
-        report.writeMasks.resize(opCount);
-        std::vector<uint64_t> guards(opCount);
-        std::vector<bool> guarded(opCount), queued(opCount);
-        std::vector<std::vector<ValueId>> derivedEvents(opCount);
-        std::vector<const GrhSimExecutionPlan::Write *> writes(opCount);
-        std::unordered_map<std::string, std::vector<OperationId>> stateReaders;
-        for (auto id : graph.operations())
+        report.operationMasks.assign(opCount, 0);
+        report.eventMasks.assign(opCount, 0);
+        report.writeMasks.assign(opCount, 0);
+
+        std::vector<uint32_t> valWidths(valueCount, 1u);
+        for (auto id : allValues)
         {
-            const auto op = graph.getOperation(id);
-            if (const auto *key = stateKey(op.kind())) stateReaders[attr<std::string>(op, key)].push_back(id);
+            valWidths[id.index] = width(graph, id);
         }
+
+        std::vector<uint64_t> guards(opCount, 0);
+        std::vector<uint8_t> guarded(opCount, 0), queued(opCount, 0);
+        std::vector<std::vector<ValueId>> derivedEvents(opCount);
+        std::vector<const GrhSimExecutionPlan::Write *> writes(opCount, nullptr);
+        std::vector<uint32_t> opStateId(opCount, UINT32_MAX);
+        std::vector<uint32_t> writeStateId(opCount, UINT32_MAX);
+
+        std::unordered_map<std::string_view, uint32_t> stateIdByName;
+        stateIdByName.reserve(plan.writes.size() + plan.states.size() + 1024);
+        std::vector<std::string_view> stateNames;
+        stateNames.reserve(plan.writes.size() + plan.states.size() + 1024);
+        std::vector<std::vector<OperationId>> stateReadersById;
+        stateReadersById.reserve(plan.writes.size() + plan.states.size() + 1024);
+        auto internState = [&](std::string_view sym) -> uint32_t {
+            auto [it, inserted] = stateIdByName.try_emplace(sym, static_cast<uint32_t>(stateNames.size()));
+            if (inserted)
+            {
+                stateNames.push_back(sym);
+                stateReadersById.emplace_back();
+            }
+            return it->second;
+        };
+
+        for (auto id : allOps)
+        {
+            const auto kind = graph.opKind(id);
+            if (const auto *key = stateKey(kind))
+            {
+                std::string_view sym{};
+                if (const auto *a = graph.opAttr(id, key))
+                {
+                    if (const auto *s = std::get_if<std::string>(a)) sym = *s;
+                }
+                const uint32_t sid = internState(sym);
+                opStateId[id.index] = sid;
+                stateReadersById[sid].push_back(id);
+            }
+        }
+
+        // Memoized event resolution per ValueId
+        std::vector<int8_t> eventResState(valueCount, -1); // -1 uncached, 0 unresolved, 1 resolved
+        std::vector<GrhSimEventActivity> eventResVal(valueCount);
+        std::unordered_map<uint32_t, std::vector<OperationId>> derivedEventUsers;
         for (const auto &event : plan.events)
         {
             if (event.operation.graph != graph.id() || event.operation.index >= opCount ||
                 event.values.size() != event.edges.size()) throw std::invalid_argument("invalid event plan");
-            guarded[event.operation.index] = true;
+            guarded[event.operation.index] = 1;
             for (std::size_t i = 0; i < event.values.size(); ++i)
             {
+                const ValueId evVal = event.values[i];
                 bool resolved = false;
-                const auto e = resolveEvent(graph, event.values[i], seeds, resolved);
+                GrhSimEventActivity e{};
+                if (evVal.index < valueCount && eventResState[evVal.index] >= 0)
+                {
+                    resolved = (eventResState[evVal.index] == 1);
+                    e = eventResVal[evVal.index];
+                }
+                else
+                {
+                    e = resolveEvent(graph, evVal, seeds, resolved);
+                    if (evVal.index < valueCount)
+                    {
+                        eventResState[evVal.index] = resolved ? 1 : 0;
+                        eventResVal[evVal.index] = e;
+                    }
+                }
                 report.unresolvedEvents += !resolved;
                 if (!resolved && options.unseededEvents == GrhSimUnseededEvents::SeededRootsOnly)
                 {
@@ -521,7 +585,8 @@ namespace wolvrix::lib::emit
                 }
                 if (!resolved && options.unseededEvents == GrhSimUnseededEvents::ValueDependencies)
                 {
-                    derivedEvents[event.operation.index].push_back(event.values[i]);
+                    derivedEvents[event.operation.index].push_back(evVal);
+                    derivedEventUsers[evVal.index].push_back(event.operation);
                     ++report.derivedEventReferences;
                     continue;
                 }
@@ -537,17 +602,82 @@ namespace wolvrix::lib::emit
             // Event-less/latch writes remain conservative. Their absence of an
             // edge list is not a proof of inactivity or a zero enable value.
             if (!guarded[write.operation.index]) guards[write.operation.index] = kGrhSimUnknownActivity;
-            guarded[write.operation.index] = true;
+            guarded[write.operation.index] = 1;
             writes[write.operation.index] = &write;
+            writeStateId[write.operation.index] = internState(write.state);
             if (options.honorProvedWriteGuards &&
                 (write.enableProof == GrhSimExecutionPlan::Predicate::False ||
                  write.maskNonzeroProof == GrhSimExecutionPlan::Predicate::False)) ++report.provedDisabledWrites;
         }
+        for (const auto &state : plan.states)
+        {
+            internState(state.symbol);
+        }
+
+        // Validate flat unit invariant upfront (matches original check for all unguarded ops)
+        for (auto id : allOps)
+        {
+            if (!guarded[id.index])
+            {
+                const auto kind = graph.opKind(id);
+                if (kind == OperationKind::kInstance || kind == OperationKind::kBlackbox)
+                    throw std::invalid_argument("activity analysis requires a flat backend unit");
+            }
+        }
+
+        // Uniform-mask fast path: valIsUniform[v]==1 means either empty (union==0) or single range [0, w, union).
+        std::vector<uint64_t> valUnionMask(valueCount, 0);
+        std::vector<uint8_t> valIsUniform(valueCount, 1);
+        std::vector<GrhSimActivityRanges> valMultiRanges(valueCount);
+        std::vector<uint64_t> stateMasksById(stateNames.size(), 0);
+
+        auto rangeSliceOf = [&](uint32_t vIdx, uint32_t begin, uint32_t len, GrhSimActivityRanges &out) {
+            out.clear();
+            if (valIsUniform[vIdx])
+            {
+                const uint64_t m = valUnionMask[vIdx];
+                if (m == 0) return;
+                const uint64_t lo = begin;
+                const uint64_t hi = std::min<uint64_t>(valWidths[vIdx], uint64_t(begin) + len);
+                if (lo < hi) out.push_back({0, static_cast<uint32_t>(hi - lo), m});
+                return;
+            }
+            for (const auto &r : valMultiRanges[vIdx])
+            {
+                const uint64_t lo = std::max<uint64_t>(r.begin, begin);
+                const uint64_t hi = std::min<uint64_t>(r.end, uint64_t(begin) + len);
+                if (lo < hi) append(out, static_cast<uint32_t>(lo - begin), static_cast<uint32_t>(hi - begin), r.mask);
+            }
+        };
+
+        std::vector<OperationId> queue;
+        queue.reserve(allOps.size() / 4 + 256);
+        std::size_t qHead = 0;
+        const auto enqueue = [&](OperationId id) {
+            if (!queued[id.index])
+            {
+                queue.push_back(id);
+                queued[id.index] = 1;
+            }
+        };
+        const auto enqueueValueUsers = [&](ValueId val) {
+            for (const auto &user : graph.valueUsers(val)) enqueue(user.operation);
+            if (!derivedEventUsers.empty())
+            {
+                if (auto it = derivedEventUsers.find(val.index); it != derivedEventUsers.end())
+                {
+                    for (auto depOp : it->second) enqueue(depOp);
+                }
+            }
+        };
+
         for (const auto &input : plan.inputs)
         {
             const auto it = seeds.inputs.find(input.value);
-            auto &ranges = report.values.at(input.value.index);
-            const auto w = width(graph, input.value);
+            const uint32_t vIdx = input.value.index;
+            if (vIdx >= valueCount) throw std::out_of_range("input value index out of range");
+            const uint32_t w = valWidths[vIdx];
+            GrhSimActivityRanges ranges;
             if (it == seeds.inputs.end()) append(ranges, 0, w, kGrhSimUnknownActivity);
             else
             {
@@ -563,26 +693,66 @@ namespace wolvrix::lib::emit
             if (!preserveBitRanges)
             {
                 const auto mask = grhsimActivityInRange(ranges, 0, w);
-                ranges.clear(); append(ranges, 0, w, mask);
+                valIsUniform[vIdx] = 1;
+                valUnionMask[vIdx] = mask;
+            }
+            else if (ranges.empty())
+            {
+                valIsUniform[vIdx] = 1;
+                valUnionMask[vIdx] = 0;
+            }
+            else if (ranges.size() == 1 && ranges[0].begin == 0 && ranges[0].end == w)
+            {
+                valIsUniform[vIdx] = 1;
+                valUnionMask[vIdx] = ranges[0].mask;
+            }
+            else
+            {
+                uint64_t u = 0;
+                for (const auto &r : ranges) u |= r.mask;
+                valIsUniform[vIdx] = 0;
+                valUnionMask[vIdx] = u;
+                valMultiRanges[vIdx] = std::move(ranges);
+            }
+            if (valUnionMask[vIdx] != 0)
+            {
+                enqueueValueUsers(input.value);
             }
         }
-        std::deque<OperationId> queue;
-        const auto enqueue = [&](OperationId id) {
-            if (!queued[id.index]) { queue.push_back(id); queued[id.index] = true; }
-        };
-        for (auto id : graph.operations()) enqueue(id);
-        while (!queue.empty())
+
+        // Seed only initially-active root operations (exact least fixed point by monotonicity)
+        for (auto id : allOps)
         {
-            const auto id = queue.front(); queue.pop_front(); queued[id.index] = false;
+            if (guarded[id.index])
+            {
+                if (guards[id.index] != 0) enqueue(id);
+            }
+            else
+            {
+                const auto kind = graph.opKind(id);
+                if (kind == OperationKind::kSystemFunction || kind == OperationKind::kDpicCall ||
+                    kind == OperationKind::kSystemTask)
+                {
+                    enqueue(id);
+                }
+            }
+        }
+
+        GrhSimActivityRanges scratchRanges;
+        while (qHead < queue.size())
+        {
+            const auto id = queue[qHead++];
+            queued[id.index] = 0;
             ++report.worklistVisits;
-            const auto op = graph.getOperation(id);
-            const auto kind = op.kind();
+            const auto kind = graph.opKind(id);
+            const auto operands = graph.opOperands(id);
+            const auto results = graph.opResults(id);
             uint64_t mask = 0;
             if (guarded[id.index])
             {
                 mask = guards[id.index];
                 for (auto value : derivedEvents[id.index])
-                    mask |= grhsimActivityInRange(report.values[value.index], 0, width(graph, value));
+                    mask |= valUnionMask[value.index];
                 report.eventMasks[id.index] = mask;
                 if (const auto *write = writes[id.index])
                 {
@@ -590,11 +760,12 @@ namespace wolvrix::lib::emit
                         (write->enableProof == GrhSimExecutionPlan::Predicate::False ||
                          write->maskNonzeroProof == GrhSimExecutionPlan::Predicate::False)) mask = 0;
                     report.writeMasks[id.index] = mask;
-                    auto &stateMask = report.stateMasks[write->state];
+                    const uint32_t sid = writeStateId[id.index];
+                    uint64_t &stateMask = stateMasksById[sid];
                     if ((stateMask | mask) != stateMask)
                     {
                         stateMask |= mask;
-                        for (auto reader : stateReaders[write->state]) enqueue(reader);
+                        for (auto reader : stateReadersById[sid]) enqueue(reader);
                     }
                 }
             }
@@ -602,54 +773,155 @@ namespace wolvrix::lib::emit
                      kind == OperationKind::kLatch || kind == OperationKind::kMemory || kind == OperationKind::kDpicImport) {}
             else
             {
-                for (auto v : op.operands()) mask |= grhsimActivityInRange(report.values[v.index], 0, width(graph, v));
-                if (const auto *key = stateKey(kind)) mask |= report.stateMasks[attr<std::string>(op, key)];
+                for (auto v : operands) mask |= valUnionMask[v.index];
+                if (const uint32_t sid = opStateId[id.index]; sid != UINT32_MAX) mask |= stateMasksById[sid];
                 if (kind == OperationKind::kSystemFunction || kind == OperationKind::kDpicCall ||
                     kind == OperationKind::kSystemTask) mask |= kGrhSimUnknownActivity;
-                if (kind == OperationKind::kInstance || kind == OperationKind::kBlackbox)
-                    throw std::invalid_argument("activity analysis requires a flat backend unit");
             }
+
             // Range-preserving plumbing prevents unrelated bits of a boundary
             // bundle from making every slice appear active in every scenario.
-            for (auto result : op.results())
+            for (auto result : results)
             {
-                const auto w = width(graph, result);
-                GrhSimActivityRanges ranges;
+                const uint32_t rIdx = result.index;
+                const uint32_t w = valWidths[rIdx];
+                bool produceUniform = true;
+                uint64_t newUniformMask = mask;
+
                 if (preserveBitRanges && kind == OperationKind::kConcat)
                 {
+                    produceUniform = false;
+                    scratchRanges.clear();
                     uint64_t offset = 0;
-                    for (auto it = op.operands().rbegin(); it != op.operands().rend(); ++it)
+                    for (auto it = operands.rbegin(); it != operands.rend(); ++it)
                     {
-                        for (const auto &r : report.values[it->index])
-                            if (offset + r.begin < w)
-                                append(ranges, offset + r.begin, std::min<uint64_t>(w, offset + r.end), r.mask);
-                        offset += width(graph, *it);
+                        const uint32_t oIdx = it->index;
+                        const uint32_t ow = valWidths[oIdx];
+                        if (valIsUniform[oIdx])
+                        {
+                            const uint64_t om = valUnionMask[oIdx];
+                            if (om != 0 && offset < w)
+                            {
+                                append(scratchRanges, static_cast<uint32_t>(offset),
+                                       static_cast<uint32_t>(std::min<uint64_t>(w, offset + ow)), om);
+                            }
+                        }
+                        else
+                        {
+                            for (const auto &r : valMultiRanges[oIdx])
+                            {
+                                if (offset + r.begin < w)
+                                    append(scratchRanges, static_cast<uint32_t>(offset + r.begin),
+                                           static_cast<uint32_t>(std::min<uint64_t>(w, offset + r.end)), r.mask);
+                            }
+                        }
+                        offset += ow;
                     }
                 }
-                else if (preserveBitRanges && kind == OperationKind::kSliceStatic && op.operands().size() == 1)
+                else if (preserveBitRanges && kind == OperationKind::kSliceStatic && operands.size() == 1)
                 {
-                    const auto start = attr<int64_t>(op, "sliceStart", -1);
+                    int64_t start = -1;
+                    if (const auto *a = graph.opAttr(id, "sliceStart"))
+                    {
+                        if (const auto *p = std::get_if<int64_t>(a)) start = *p;
+                    }
                     if (start >= 0 && uint64_t(start) <= std::numeric_limits<uint32_t>::max())
-                        ranges = slice(report.values[op.operands()[0].index], start, w);
-                    else append(ranges, 0, w, mask);
+                    {
+                        const uint32_t sIdx = operands[0].index;
+                        if (valIsUniform[sIdx] && uint64_t(start) + w <= valWidths[sIdx])
+                        {
+                            newUniformMask = valUnionMask[sIdx];
+                        }
+                        else
+                        {
+                            produceUniform = false;
+                            rangeSliceOf(sIdx, static_cast<uint32_t>(start), w, scratchRanges);
+                        }
+                    }
                 }
                 else if (preserveBitRanges && (kind == OperationKind::kAssign || kind == OperationKind::kNot) &&
-                         op.operands().size() == 1 && w == width(graph, op.operands()[0]))
-                    ranges = report.values[op.operands()[0].index];
-                else append(ranges, 0, w, mask);
-                // Each transfer function is monotone; the graph may contain
-                // cycles, so changes enqueue users until the finite mask lattice settles.
-                if (ranges != report.values[result.index])
+                         operands.size() == 1 && w == valWidths[operands[0].index])
                 {
-                    report.values[result.index] = std::move(ranges);
-                    const auto value = graph.getValue(result);
-                    for (const auto &user : value.users()) enqueue(user.operation);
+                    const uint32_t sIdx = operands[0].index;
+                    if (valIsUniform[sIdx])
+                    {
+                        newUniformMask = valUnionMask[sIdx];
+                    }
+                    else
+                    {
+                        produceUniform = false;
+                        scratchRanges = valMultiRanges[sIdx];
+                    }
+                }
+
+                if (!produceUniform)
+                {
+                    if (scratchRanges.empty())
+                    {
+                        produceUniform = true;
+                        newUniformMask = 0;
+                    }
+                    else if (scratchRanges.size() == 1 && scratchRanges[0].begin == 0 && scratchRanges[0].end == w)
+                    {
+                        produceUniform = true;
+                        newUniformMask = scratchRanges[0].mask;
+                    }
+                }
+
+                bool changed = false;
+                if (produceUniform)
+                {
+                    if (!valIsUniform[rIdx] || valUnionMask[rIdx] != newUniformMask)
+                    {
+                        valIsUniform[rIdx] = 1;
+                        valUnionMask[rIdx] = newUniformMask;
+                        valMultiRanges[rIdx].clear();
+                        changed = true;
+                    }
+                }
+                else
+                {
+                    if (valIsUniform[rIdx] || scratchRanges != valMultiRanges[rIdx])
+                    {
+                        uint64_t u = 0;
+                        for (const auto &r : scratchRanges) u |= r.mask;
+                        valIsUniform[rIdx] = 0;
+                        valUnionMask[rIdx] = u;
+                        valMultiRanges[rIdx] = scratchRanges;
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    enqueueValueUsers(result);
                 }
             }
-            if (kind == OperationKind::kSliceStatic && !op.results().empty())
-                mask = grhsimActivityInRange(report.values[op.results()[0].index], 0, width(graph, op.results()[0]));
+            if (kind == OperationKind::kSliceStatic && !results.empty())
+                mask = valUnionMask[results[0].index];
             report.operationMasks[id.index] = mask;
         }
+
+        // Materialize report.values and report.stateMasks
+        for (auto id : allValues)
+        {
+            const uint32_t vIdx = id.index;
+            if (valIsUniform[vIdx])
+            {
+                if (valUnionMask[vIdx] != 0)
+                {
+                    report.values[vIdx].push_back({0, valWidths[vIdx], valUnionMask[vIdx]});
+                }
+            }
+            else
+            {
+                report.values[vIdx] = std::move(valMultiRanges[vIdx]);
+            }
+        }
+        for (std::size_t sid = 0; sid < stateNames.size(); ++sid)
+        {
+            report.stateMasks.emplace(std::string(stateNames[sid]), stateMasksById[sid]);
+        }
+
         for (const auto &group : plan.groups)
             report.computeGroupMasks.resize(std::max(report.computeGroupMasks.size(), group.activeId + 1));
         const auto activate = [&](uint32_t target, uint64_t mask) {
@@ -659,6 +931,8 @@ namespace wolvrix::lib::emit
         for (const auto &input : plan.inputs)
         {
             std::map<uint32_t, uint64_t> selected;
+            const uint32_t vIdx = input.value.index;
+            const uint32_t iw = valWidths[vIdx];
             for (const auto &bits : input.bitMasks)
             {
                 auto &mask = selected[bits.target];
@@ -667,23 +941,25 @@ namespace wolvrix::lib::emit
                 {
                     const auto bit = std::countr_zero(word);
                     const uint64_t pos = bits.word * UINT64_C(64) + bit;
-                    if (pos < width(graph, input.value))
-                        mask |= grhsimActivityInRange(report.values[input.value.index], pos, pos + 1);
+                    if (pos < iw)
+                        mask |= grhsimActivityInRange(report.values[vIdx], static_cast<uint32_t>(pos), static_cast<uint32_t>(pos + 1));
                     word &= word - 1;
                 }
             }
             for (auto target : input.targets)
-                activate(target, selected.contains(target) ? selected.at(target)
-                    : grhsimActivityInRange(report.values[input.value.index], 0, width(graph, input.value)));
+                activate(target, selected.contains(target) ? selected.at(target) : valUnionMask[vIdx]);
         }
         for (const auto &boundary : plan.boundaries)
             for (auto target : boundary.targets)
-                activate(target, grhsimActivityInRange(report.values[boundary.value.index], 0, width(graph, boundary.value)));
+                activate(target, valUnionMask[boundary.value.index]);
         for (const auto &state : plan.states)
-            for (auto target : state.targets) activate(target, report.stateMasks[state.symbol]);
+        {
+            const uint32_t sid = stateIdByName.at(state.symbol);
+            const uint64_t sm = stateMasksById[sid];
+            for (auto target : state.targets) activate(target, sm);
+        }
         for (const auto &events : derivedEvents) for (auto value : events)
-            report.derivedEventReferencesWithUnknown +=
-                (grhsimActivityInRange(report.values[value.index], 0, width(graph, value)) & kGrhSimUnknownActivity) != 0;
+            report.derivedEventReferencesWithUnknown += (valUnionMask[value.index] & kGrhSimUnknownActivity) != 0;
         return report;
     }
 }

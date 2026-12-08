@@ -10,6 +10,7 @@ namespace wolvrix::lib::transform
     {
         std::string outputKey;
         std::size_t sampleLimit = 16;
+        std::string path;
     };
 
     class DeadCodeElimPass : public Pass

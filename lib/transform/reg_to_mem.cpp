@@ -429,8 +429,7 @@ namespace wolvrix::lib::transform
             uses.reserve(ops.size() * 2);
             for (OperationId opId : ops)
             {
-                const Operation op = graph.getOperation(opId);
-                for (ValueId operand : op.operands())
+                for (ValueId operand : graph.opOperands(opId))
                 {
                     auto &info = uses[operand];
                     ++info.count;
@@ -452,11 +451,8 @@ namespace wolvrix::lib::transform
             RegisterReadIndex readsByReg;
             for (OperationId opId : graph.operations())
             {
+                if (graph.opKind(opId) != OperationKind::kRegisterReadPort) continue;
                 const Operation op = graph.getOperation(opId);
-                if (op.kind() != OperationKind::kRegisterReadPort)
-                {
-                    continue;
-                }
                 const auto regSymbol = getStringAttr(op, "regSymbol");
                 if (!regSymbol)
                 {
@@ -1825,6 +1821,8 @@ namespace wolvrix::lib::transform
             std::vector<AnchorCandidate> anchors;
             for (OperationId opId : graph.operations())
             {
+                const auto kind = graph.opKind(opId);
+                if (kind != OperationKind::kSliceArray && kind != OperationKind::kSliceDynamic) continue;
                 const Operation op = graph.getOperation(opId);
                 std::optional<AnchorCandidate> anchor;
                 if (op.kind() == OperationKind::kSliceArray)
@@ -1925,8 +1923,10 @@ namespace wolvrix::lib::transform
             std::vector<AnchorCandidate> anchors;
             for (OperationId concatOpId : graph.operations())
             {
+                if (graph.opKind(concatOpId) != OperationKind::kConcat ||
+                    graph.opOperands(concatOpId).size() < minElementCount) continue;
                 const Operation concatOp = graph.getOperation(concatOpId);
-                if (concatOp.kind() != OperationKind::kConcat || concatOp.results().size() != 1)
+                if (concatOp.results().size() != 1)
                 {
                     continue;
                 }
@@ -2315,8 +2315,9 @@ namespace wolvrix::lib::transform
             std::unordered_map<std::string, std::vector<WritePortInfo>> writesByReg;
             for (OperationId opId : graph.operations())
             {
+                if (graph.opKind(opId) != OperationKind::kRegisterWritePort) continue;
                 const Operation op = graph.getOperation(opId);
-                if (op.kind() != OperationKind::kRegisterWritePort || op.operands().size() < 4 || !op.results().empty())
+                if (op.operands().size() < 4 || !op.results().empty())
                 {
                     continue;
                 }
@@ -2350,7 +2351,8 @@ namespace wolvrix::lib::transform
                               const GroupProfileContext &context,
                               const std::unordered_map<std::string, std::vector<WritePortInfo>> &writesByReg,
                               std::string_view outcome,
-                              std::span<const std::size_t> overlappingGroups = {})
+                              std::span<const std::size_t> overlappingGroups = {},
+                              bool includeGroupSymbols = false)
         {
             slang::JsonWriter json;
             json.startObject();
@@ -2360,6 +2362,13 @@ namespace wolvrix::lib::transform
             json.writeValue(static_cast<uint64_t>(context.groupIndex));
             json.writeProperty("members");
             json.writeValue(static_cast<uint64_t>(group.regSymbols.size()));
+            if (includeGroupSymbols)
+            {
+                json.writeProperty(outcome == "converted" ? "converted_registers" : "candidate_registers");
+                json.startArray();
+                for (const auto &symbol : group.regSymbols) json.writeValue(symbol);
+                json.endArray();
+            }
             json.writeProperty("decoded_write");
             json.writeValue(group.decodedWriteStorage);
             json.writeProperty("outcome");
@@ -5423,66 +5432,16 @@ namespace wolvrix::lib::transform
                 }
             }
         }
-    } // namespace
+        using RegisterWrites = std::unordered_map<std::string, std::vector<WritePortInfo>>;
 
-    RegToMemPass::RegToMemPass()
-        : RegToMemPass(RegToMemOptions{})
-    {
-    }
-
-    RegToMemPass::RegToMemPass(RegToMemOptions options)
-        : Pass("reg-to-mem", "Reg-to-Mem", "Recover scalarized register arrays for GrhSIM"),
-          options_(std::move(options))
-    {
-    }
-
-    PassResult RegToMemPass::run()
-    {
-        PassResult result;
-
-        if (options_.minDecodedWriteAlternatives == 0)
+        GroupAnchorsResult discoverCandidateGroups(const Graph &graph, const RegToMemOptions &options,
+                                                  ValueUseIndex &valueUses, RegisterWrites &writesByReg,
+                                                  RegisterReadIndex &readsByReg, std::ofstream &report,
+                                                  RegToMemStats &stats, RegToMemProfile &profile,
+                                                  std::size_t graphIndex)
         {
-            error("min_decoded_write_alternatives must be positive");
-            result.failed = true;
-            return result;
-        }
-        std::ofstream report;
-        if (!options_.groupReportPath.empty())
-        {
-            report.open(options_.groupReportPath);
-            if (!report)
-            {
-                error("cannot open group report: " + options_.groupReportPath);
-                result.failed = true;
-                return result;
-            }
-        }
-
-        RegToMemStats stats;
-        RegToMemProfile profile;
-        const bool profileAllGroups = profileAllGroupsEnabled();
-        const bool profileBranchNotInUpdate = profileBranchNotInUpdateEnabled();
-        const auto passStart = ProfileClock::now();
-        profileLog("config profile_all_groups=" + std::to_string(profileAllGroups ? 1 : 0) +
-                   " profile_branch_not_in_update=" +
-                   std::to_string(profileBranchNotInUpdate ? 1 : 0));
-        std::size_t graphIndex = 0;
-        for (const auto &entry : design().graphs())
-        {
-            auto &graph = *entry.second;
-            std::vector<OperationId> guardOps;
-            ++stats.graphs;
-            ++graphIndex;
-            const auto graphStart = ProfileClock::now();
-            const std::size_t opCount = graph.operations().size();
-            const std::size_t valueCount = graph.values().size();
-            profileLog("graph_start index=" + std::to_string(graphIndex) +
-                       " symbol=" + graph.symbol() +
-                       " ops=" + std::to_string(opCount) +
-                       " values=" + std::to_string(valueCount));
-
             auto stageStart = ProfileClock::now();
-            const auto valueUses = buildValueUseIndex(graph);
+            valueUses = buildValueUseIndex(graph);
             const int64_t buildUsesMs = elapsedMs(stageStart);
             profile.buildUsesMs += buildUsesMs;
             profileLog("graph_stage index=" + std::to_string(graphIndex) +
@@ -5490,15 +5449,15 @@ namespace wolvrix::lib::transform
                        " use_values=" + std::to_string(valueUses.size()));
 
             stageStart = ProfileClock::now();
-            auto anchors = discoverIntentAnchors(graph, valueUses, options_.minElementCount);
-            auto trueOnlyAnchors = options_.enableTrueMerge
-                                       ? discoverTrueOnlyStorageAnchors(graph, valueUses, options_.minElementCount)
+            auto anchors = discoverIntentAnchors(graph, valueUses, options.minElementCount);
+            auto trueOnlyAnchors = options.enableTrueMerge
+                                       ? discoverTrueOnlyStorageAnchors(graph, valueUses, options.minElementCount)
                                        : std::vector<AnchorCandidate>{};
             const int64_t discoverAnchorsMs = elapsedMs(stageStart);
             profile.discoverAnchorsMs += discoverAnchorsMs;
 
             stageStart = ProfileClock::now();
-            const auto writesByReg = options_.enableTrueMerge || report.is_open()
+            writesByReg = options.enableTrueMerge || report.is_open()
                                          ? collectRegisterWrites(graph)
                                          : std::unordered_map<std::string, std::vector<WritePortInfo>>{};
             const int64_t collectWritesMs = elapsedMs(stageStart);
@@ -5508,11 +5467,11 @@ namespace wolvrix::lib::transform
                        " regs_with_writes=" + std::to_string(writesByReg.size()));
 
             stageStart = ProfileClock::now();
-            auto decodedWriteGroups = options_.enableTrueMerge && options_.enableDecodedWriteStorage
+            auto decodedWriteGroups = options.enableTrueMerge && options.enableDecodedWriteStorage
                                           ? discoverDecodedWriteStorageGroups(graph,
                                                                               writesByReg,
-                                                                              options_.minElementCount,
-                                                                              options_.minDecodedWriteAlternatives)
+                                                                              options.minElementCount,
+                                                                              options.minDecodedWriteAlternatives)
                                           : std::vector<GroupCandidate>{};
             const int64_t discoverDecodedWritesMs = elapsedMs(stageStart);
             profile.discoverAnchorsMs += discoverDecodedWritesMs;
@@ -5524,10 +5483,7 @@ namespace wolvrix::lib::transform
                        " decoded_write_groups=" + std::to_string(decodedWriteGroups.size()));
             if (anchors.empty() && trueOnlyAnchors.empty() && decodedWriteGroups.empty())
             {
-                profileLog("graph_done index=" + std::to_string(graphIndex) +
-                           " total_ms=" + std::to_string(elapsedMs(graphStart)) +
-                           " groups=0");
-                continue;
+                return {};
             }
 
             stageStart = ProfileClock::now();
@@ -5538,7 +5494,7 @@ namespace wolvrix::lib::transform
             stats.intentConflictGroups += groupedAnchors.conflictGroups;
             stats.intentConflictAnchors += groupedAnchors.conflictAnchors;
             stats.intentConflictMembers += groupedAnchors.conflictMembers;
-            auto groups = std::move(groupedAnchors.groups);
+            auto &groups = groupedAnchors.groups;
             auto trueOnlyGroups = groupTrueOnlyStorageAnchors(std::move(trueOnlyAnchors));
             std::unordered_set<std::string> intentGroupRegs;
             for (const GroupCandidate &group : groups)
@@ -5621,7 +5577,7 @@ namespace wolvrix::lib::transform
                        " conflict_anchors=" + std::to_string(groupedAnchors.conflictAnchors));
 
             stageStart = ProfileClock::now();
-            const auto readsByReg = options_.enableTrueMerge
+            readsByReg = options.enableTrueMerge
                                         ? buildRegisterReadIndex(graph)
                                         : RegisterReadIndex{};
             const int64_t buildReadIndexMs = elapsedMs(stageStart);
@@ -5630,6 +5586,74 @@ namespace wolvrix::lib::transform
                        " stage=build_read_index ms=" + std::to_string(buildReadIndexMs) +
                        " regs_with_reads=" + std::to_string(readsByReg.size()));
 
+            return groupedAnchors;
+        }
+    } // namespace
+
+    RegToMemPass::RegToMemPass()
+        : RegToMemPass(RegToMemOptions{})
+    {
+    }
+
+    RegToMemPass::RegToMemPass(RegToMemOptions options)
+        : Pass("reg-to-mem", "Reg-to-Mem", "Recover scalarized register arrays for GrhSIM"),
+          options_(std::move(options))
+    {
+    }
+
+    PassResult RegToMemPass::run()
+    {
+        PassResult result;
+
+        if (options_.minDecodedWriteAlternatives == 0)
+        {
+            error("min_decoded_write_alternatives must be positive");
+            result.failed = true;
+            return result;
+        }
+        std::ofstream report;
+        if (!options_.groupReportPath.empty())
+        {
+            report.open(options_.groupReportPath);
+            if (!report)
+            {
+                error("cannot open group report: " + options_.groupReportPath);
+                result.failed = true;
+                return result;
+            }
+        }
+
+        RegToMemStats stats;
+        RegToMemProfile profile;
+        const bool profileAllGroups = profileAllGroupsEnabled();
+        const bool profileBranchNotInUpdate = profileBranchNotInUpdateEnabled();
+        const auto passStart = ProfileClock::now();
+        profileLog("config profile_all_groups=" + std::to_string(profileAllGroups ? 1 : 0) +
+                   " profile_branch_not_in_update=" +
+                   std::to_string(profileBranchNotInUpdate ? 1 : 0));
+        std::size_t graphIndex = 0;
+        for (const auto &entry : design().graphs())
+        {
+            auto &graph = *entry.second;
+            std::vector<OperationId> guardOps;
+            ++stats.graphs;
+            ++graphIndex;
+            const auto graphStart = ProfileClock::now();
+            const std::size_t opCount = graph.operations().size();
+            const std::size_t valueCount = graph.values().size();
+            profileLog("graph_start index=" + std::to_string(graphIndex) +
+                       " symbol=" + graph.symbol() +
+                       " ops=" + std::to_string(opCount) +
+                       " values=" + std::to_string(valueCount));
+
+            ValueUseIndex valueUses;
+            RegisterWrites writesByReg;
+            RegisterReadIndex readsByReg;
+            auto groupedAnchors = discoverCandidateGroups(graph, options_, valueUses, writesByReg, readsByReg,
+                                                         report, stats, profile, graphIndex);
+            auto &groups = groupedAnchors.groups;
+            if (groups.empty()) continue;
+            auto stageStart = ProfileClock::now();
             std::size_t localGroupIndex = 0;
             std::size_t visitedGroups = 0;
             std::size_t graphTrueGroups = 0;
@@ -5655,7 +5679,7 @@ namespace wolvrix::lib::transform
                 const auto reportGroup = [&](std::string_view outcome) {
                     if (report.is_open())
                     {
-                        writeGroupReport(report, graph, group, groupProfile, writesByReg, outcome);
+                        writeGroupReport(report, graph, group, groupProfile, writesByReg, outcome, {}, options_.includeGroupSymbols);
                     }
                 };
                 if (group.anchors.empty() && !group.trueOnlyStorage)

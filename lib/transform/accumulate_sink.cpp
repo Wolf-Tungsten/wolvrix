@@ -64,6 +64,20 @@ namespace wolvrix::lib::transform
             return 0;
         }
 
+        std::size_t eventCountOp(const Graph &graph, OperationId opId)
+        {
+            const auto *attr = graph.opAttr(opId, "eventEdge");
+            if (!attr)
+            {
+                return 0;
+            }
+            if (const auto *edges = std::get_if<std::vector<std::string>>(attr))
+            {
+                return edges->size();
+            }
+            return 0;
+        }
+
         bool isConstant(const Graph &graph, ValueId value)
         {
             if (!value.valid())
@@ -76,11 +90,17 @@ namespace wolvrix::lib::transform
 
         std::optional<slang::SVInt> constantValue(const Graph &graph, ValueId value)
         {
-            if (!isConstant(graph, value))
+            if (!value.valid())
             {
                 return std::nullopt;
             }
-            auto literal = getAttr<std::string>(graph.getOperation(graph.valueDef(value)), "constValue");
+            const OperationId def = graph.valueDef(value);
+            if (!def.valid() || graph.opKind(def) != OperationKind::kConstant)
+            {
+                return std::nullopt;
+            }
+            const auto *attr = graph.opAttr(def, "constValue");
+            const auto *literal = attr ? std::get_if<std::string>(attr) : nullptr;
             if (!literal)
             {
                 return std::nullopt;
@@ -244,12 +264,11 @@ namespace wolvrix::lib::transform
             {
                 const ValueId valueId = pending.front();
                 pending.pop_front();
-                const Value value = graph.getValue(valueId);
-                if (value.isOutput() || value.isInout())
+                if (graph.valueIsOutput(valueId) || graph.valueIsInout(valueId))
                 {
                     return ConeResult::Escapes;
                 }
-                for (const ValueUser &user : value.users())
+                for (const ValueUser &user : graph.valueUsers(valueId))
                 {
                     const OperationId op = user.operation;
                     if (op == writeOp)
@@ -263,10 +282,10 @@ namespace wolvrix::lib::transform
                     const OperationKind kind = graph.opKind(op);
                     if (kind == OperationKind::kSystemTask)
                     {
-                        const Operation task = graph.getOperation(op);
-                        const std::size_t events = eventCount(task);
-                        if (task.operands().size() < events ||
-                            user.operandIndex >= task.operands().size() - events)
+                        const std::size_t events = eventCountOp(graph, op);
+                        const auto taskOperands = graph.opOperands(op);
+                        if (taskOperands.size() < events ||
+                            user.operandIndex >= taskOperands.size() - events)
                         {
                             return ConeResult::Escapes;
                         }
@@ -951,7 +970,8 @@ namespace wolvrix::lib::transform
             }
             else if (kind == OperationKind::kRegisterReadPort || kind == OperationKind::kRegisterWritePort)
             {
-                auto symbol = getAttr<std::string>(graph.getOperation(opId), "regSymbol");
+                const auto *symAttr = graph.opAttr(opId, "regSymbol");
+                const auto *symbol = symAttr ? std::get_if<std::string>(symAttr) : nullptr;
                 if (!symbol)
                 {
                     continue;
@@ -964,6 +984,18 @@ namespace wolvrix::lib::transform
                 (kind == OperationKind::kRegisterReadPort ? it->second.reads : it->second.writes).push_back(opId);
             }
         }
+
+        std::unordered_map<uint64_t, bool> allOnesCache;
+        auto isAllOnesCached = [&](ValueId v, int32_t w) -> bool {
+            if (!v.valid() || w <= 0) return false;
+            const uint64_t key = (static_cast<uint64_t>(v.index) << 32) | static_cast<uint32_t>(w);
+            auto [it, inserted] = allOnesCache.try_emplace(key, false);
+            if (inserted)
+            {
+                it->second = isAllOnesConstant(graph, v, w);
+            }
+            return it->second;
+        };
 
         std::unordered_map<std::string, std::pair<std::size_t, std::string>> otherShapes;
         std::vector<AccumulateSink> sinks;
@@ -987,15 +1019,14 @@ namespace wolvrix::lib::transform
             }
             const OperationId writeOp = ports.writes.front();
             const auto operands = graph.opOperands(writeOp);
-            const Operation write = graph.getOperation(writeOp);
-            const std::size_t events = eventCount(write);
+            const std::size_t events = eventCountOp(graph, writeOp);
             if (operands.size() != 3 + events || events == 0 || !operands[0].valid() || !operands[1].valid())
             {
                 ++local.writeShape;
                 continue;
             }
             const int32_t width = graph.valueWidth(operands[1]);
-            if (!isAllOnesConstant(graph, operands[2], width))
+            if (!isAllOnesCached(operands[2], width))
             {
                 ++local.writeShape;
                 continue;
@@ -1008,12 +1039,26 @@ namespace wolvrix::lib::transform
             sink.writeOp = writeOp;
             sink.readOps = ports.reads;
             sink.updateCond = operands[0];
-            const ConeResult cone = traceCone(graph, ports, writeOp, options.maxConeOps, sink.coneOps, sink.observers,
-                                              sink.observesCondition);
-            if (cone != ConeResult::Sink)
+
+            const bool bankFastPath =
+                (options.mode == AccumulateSinkOptions::Mode::Bank && options.reportPath.empty());
+            if (bankFastPath)
             {
-                ++(cone == ConeResult::Limit ? local.coneLimit : local.escapes);
-                continue;
+                // Bank mode only rewrites unsigned 64-bit non-intent registers
+                // with a valid `self + increment` mux tree. Check these O(1)
+                // invariants before walking up to 256 forward cone ops so large
+                // non-counter register islands (e.g. P00 FTQ/SRAM arrays) exit
+                // immediately with bit-identical banked output.
+                const auto *wAttr = graph.opAttr(ports.regOp, "width");
+                const auto *sAttr = graph.opAttr(ports.regOp, "isSigned");
+                if (width != 64 ||
+                    !wAttr || !std::holds_alternative<int64_t>(*wAttr) || std::get<int64_t>(*wAttr) != 64 ||
+                    !sAttr || !std::holds_alternative<bool>(*sAttr) || std::get<bool>(*sAttr) != false ||
+                    graph.opAttr(ports.regOp, "regToMem.intent.group") != nullptr)
+                {
+                    ++local.otherSinks;
+                    continue;
+                }
             }
 
             ValueSet reads;
@@ -1026,10 +1071,13 @@ namespace wolvrix::lib::transform
             }
             auto rejectShape = [&]() {
                 ++local.otherSinks;
-                auto &entry = otherShapes[shapeOf(graph, operands[1], reads, 3)];
-                if (entry.first++ == 0)
+                if (stats != nullptr && !bankFastPath)
                 {
-                    entry.second = symbol;
+                    auto &entry = otherShapes[shapeOf(graph, operands[1], reads, 3)];
+                    if (entry.first++ == 0)
+                    {
+                        entry.second = symbol;
+                    }
                 }
             };
             // Walk the mux tree. Leaves are the register itself (hold), a
@@ -1091,12 +1139,36 @@ namespace wolvrix::lib::transform
                     shapeOk = false;
                 }
             };
-            walk(walk, operands[1]);
-            if (!shapeOk || addLeaves != 1)
+
+            const bool walkFirst = bankFastPath || (stats == nullptr);
+            if (walkFirst)
             {
-                ++local.core;
-                rejectShape();
+                walk(walk, operands[1]);
+                if (!shapeOk || addLeaves != 1 || (bankFastPath && graph.valueSigned(sink.increment)))
+                {
+                    ++local.core;
+                    rejectShape();
+                    continue;
+                }
+            }
+
+            const ConeResult cone = traceCone(graph, ports, writeOp, options.maxConeOps, sink.coneOps, sink.observers,
+                                              sink.observesCondition);
+            if (cone != ConeResult::Sink)
+            {
+                ++(cone == ConeResult::Limit ? local.coneLimit : local.escapes);
                 continue;
+            }
+
+            if (!walkFirst)
+            {
+                walk(walk, operands[1]);
+                if (!shapeOk || addLeaves != 1)
+                {
+                    ++local.core;
+                    rejectShape();
+                    continue;
+                }
             }
 
             // The increment and every condition must be independent of the
@@ -1168,6 +1240,12 @@ namespace wolvrix::lib::transform
             result.failed = true;
             return result;
         }
+        if (!options_.path.empty() && design().findGraph(options_.path) == nullptr)
+        {
+            error("accumulate-sink target graph not found: " + options_.path);
+            result.failed = true;
+            return result;
+        }
 
         std::ofstream report;
         if (!options_.reportPath.empty())
@@ -1189,6 +1267,10 @@ namespace wolvrix::lib::transform
         bool banked = false;
         for (const auto &entry : design().graphs())
         {
+            if (!options_.path.empty() && entry.first != options_.path)
+            {
+                continue;
+            }
             Graph &graph = *entry.second;
             AccumulateSinkStats stats;
             const std::vector<AccumulateSink> found = findAccumulateSinks(graph, options_, &stats);
@@ -1464,7 +1546,9 @@ namespace wolvrix::lib::transform
                 this->log(level, tag, std::string(message));
             };
             PassManager cleanup(cleanupOptions);
-            cleanup.addPass(std::make_unique<DeadCodeElimPass>());
+            DeadCodeElimOptions dceOptions;
+            dceOptions.path = options_.path;
+            cleanup.addPass(std::make_unique<DeadCodeElimPass>(dceOptions));
             if (!cleanup.run(design(), diags()).success)
             {
                 result.failed = true;

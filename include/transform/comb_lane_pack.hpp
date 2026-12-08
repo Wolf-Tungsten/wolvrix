@@ -43,6 +43,9 @@ namespace wolvrix::lib::transform
         // Leave the write data of accumulate-sink registers unpacked so that
         // accumulate-sink can still rewrite them after simplification.
         bool skipAccumulateSinks = false;
+        // Run trailing DeadCodeElimPass after packing. Callers that run
+        // SimplifyPass immediately afterwards may disable this redundant sweep.
+        bool runDce = true;
         std::string outputKey;
     };
 

@@ -31,6 +31,9 @@ namespace wolvrix::lib::transform
 
     // Relative operation work, not bytes, instructions, cycles or activation frequency.
     RepcutOperationCost estimateRepcutOperationCost(
+        const grh::Graph &graph, grh::OperationId opId, RepcutCostModel model);
+
+    RepcutOperationCost estimateRepcutOperationCost(
         const grh::Graph &graph, const grh::Operation &op, RepcutCostModel model);
 }
 

@@ -37,10 +37,12 @@ namespace wolvrix::lib::transform
 
         struct AnalyzedNode
         {
-            bool valid = false;
-            bool internal = false;
-            std::string signature;
-            std::size_t nodeCount = 0;
+            uint8_t state = 0; // 0 = unvisited, 1 = invalid, 2 = leaf, 3 = internal
+            uint32_t sigId = 0;
+            uint32_t nodeCount = 0;
+
+            bool valid() const noexcept { return state >= 2; }
+            bool internal() const noexcept { return state == 3; }
         };
 
         struct RootCandidate
@@ -49,8 +51,8 @@ namespace wolvrix::lib::transform
             OperationId rootOp;
             OperationId anchorOp;
             std::size_t anchorIndex = 0;
-            std::string signature;
-            std::string rootSource;
+            uint32_t sigId = 0;
+            std::string_view rootSource;
             int32_t laneWidth = 0;
             bool isSigned = false;
             ValueType type = ValueType::Logic;
@@ -63,38 +65,109 @@ namespace wolvrix::lib::transform
             std::size_t anchorIndex = 0;
         };
 
+        struct InternalSigKey
+        {
+            uint8_t kind = 0;
+            uint8_t isSigned = 0;
+            uint8_t type = 0;
+            uint8_t arity = 0;
+            int32_t width = 0;
+            uint32_t attrSigId = 0;
+            std::array<uint32_t, 3> operands{0, 0, 0};
+
+            bool operator==(const InternalSigKey &other) const noexcept = default;
+        };
+
+        struct InternalSigKeyHash
+        {
+            std::size_t operator()(const InternalSigKey &k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.kind) |
+                                (static_cast<std::size_t>(k.isSigned) << 8) |
+                                (static_cast<std::size_t>(k.type) << 16) |
+                                (static_cast<std::size_t>(k.arity) << 24);
+                h ^= static_cast<std::size_t>(k.width) * 2654435761u;
+                h ^= static_cast<std::size_t>(k.attrSigId) * 2246822519u;
+                for (uint8_t i = 0; i < k.arity; ++i)
+                {
+                    h ^= static_cast<std::size_t>(k.operands[i]) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                }
+                return h;
+            }
+        };
+
         struct AnalyzeState
         {
             const Graph &graph;
             const CombLanePackOptions &options;
-            std::unordered_map<ValueId, AnalyzedNode, ValueIdHash> memo;
-            std::unordered_set<ValueId, ValueIdHash> stack;
+            std::vector<AnalyzedNode> memo;
+            std::vector<uint8_t> inStack;
+            std::unordered_map<uint64_t, uint32_t> leafSigIds;
+            std::unordered_map<std::string, uint32_t> attrSigIds;
+            std::unordered_map<InternalSigKey, uint32_t, InternalSigKeyHash> internalSigIds;
+            uint32_t nextSigId = 1;
+
+            AnalyzeState(const Graph &g, const CombLanePackOptions &opts)
+                : graph(g), options(opts)
+            {
+                std::size_t maxVal = 1;
+                for (ValueId v : g.values())
+                {
+                    if (v.valid() && static_cast<std::size_t>(v.index) + 1 > maxVal)
+                    {
+                        maxVal = static_cast<std::size_t>(v.index) + 1;
+                    }
+                }
+                memo.resize(maxVal);
+                inStack.resize(maxVal, 0);
+            }
+
+            void ensureCapacity(uint32_t valIdx)
+            {
+                if (valIdx >= memo.size())
+                {
+                    const std::size_t nextSize = static_cast<std::size_t>(valIdx) + 1;
+                    memo.resize(nextSize);
+                    inStack.resize(nextSize, 0);
+                }
+            }
+
+            uint32_t internLeaf(int32_t width, bool isSigned, ValueType type)
+            {
+                const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(width)) << 16) |
+                                     (static_cast<uint64_t>(isSigned ? 1u : 0u) << 8) |
+                                     static_cast<uint64_t>(static_cast<uint8_t>(type));
+                auto [it, inserted] = leafSigIds.try_emplace(key, nextSigId);
+                if (inserted)
+                {
+                    ++nextSigId;
+                }
+                return it->second;
+            }
+
+            uint32_t internInternal(const InternalSigKey &key)
+            {
+                auto [it, inserted] = internalSigIds.try_emplace(key, nextSigId);
+                if (inserted)
+                {
+                    ++nextSigId;
+                }
+                return it->second;
+            }
         };
 
-        std::optional<int64_t> getIntAttr(const Operation &op, std::string_view key)
+        std::optional<std::string_view> getStringAttrView(const Graph &graph,
+                                                          OperationId opId,
+                                                          std::string_view key)
         {
-            auto attr = op.attr(key);
+            const auto *attr = graph.opAttr(opId, key);
             if (!attr)
             {
                 return std::nullopt;
             }
-            if (const auto *value = std::get_if<int64_t>(&*attr))
+            if (const auto *value = std::get_if<std::string>(attr))
             {
-                return *value;
-            }
-            return std::nullopt;
-        }
-
-        std::optional<std::string> getStringAttr(const Operation &op, std::string_view key)
-        {
-            auto attr = op.attr(key);
-            if (!attr)
-            {
-                return std::nullopt;
-            }
-            if (const auto *value = std::get_if<std::string>(&*attr))
-            {
-                return *value;
+                return std::string_view(*value);
             }
             return std::nullopt;
         }
@@ -130,17 +203,17 @@ namespace wolvrix::lib::transform
         }
 
         bool isSupportedInternalOp(const Graph &graph,
-                                   const Operation &op,
-                                   const Value &result,
+                                   OperationKind kind,
+                                   std::span<const ValueId> operands,
+                                   int32_t resultWidth,
                                    const CombLanePackOptions &options) noexcept
         {
-            const auto operands = op.operands();
-            switch (op.kind())
+            switch (kind)
             {
             case OperationKind::kNot:
                 return operands.size() == 1 &&
                        operands[0].valid() &&
-                       graph.getValue(operands[0]).width() == result.width();
+                       graph.valueWidth(operands[0]) == resultWidth;
             case OperationKind::kAnd:
             case OperationKind::kOr:
             case OperationKind::kXor:
@@ -148,35 +221,27 @@ namespace wolvrix::lib::transform
                 return operands.size() == 2 &&
                        operands[0].valid() &&
                        operands[1].valid() &&
-                       graph.getValue(operands[0]).width() == result.width() &&
-                       graph.getValue(operands[1]).width() == result.width();
+                       graph.valueWidth(operands[0]) == resultWidth &&
+                       graph.valueWidth(operands[1]) == resultWidth;
             case OperationKind::kAssign:
                 return operands.size() == 1 &&
                        operands[0].valid() &&
-                       graph.getValue(operands[0]).width() == result.width();
+                       graph.valueWidth(operands[0]) == resultWidth;
             case OperationKind::kMux:
                 return options.enableMux &&
                        operands.size() == 3 &&
                        operands[0].valid() &&
                        operands[1].valid() &&
                        operands[2].valid() &&
-                       graph.getValue(operands[0]).width() == 1 &&
-                       graph.getValue(operands[1]).width() == result.width() &&
-                       graph.getValue(operands[2]).width() == result.width();
+                       graph.valueWidth(operands[0]) == 1 &&
+                       graph.valueWidth(operands[1]) == resultWidth &&
+                       graph.valueWidth(operands[2]) == resultWidth;
             default:
                 return false;
             }
         }
 
-        std::string makeLeafSignature(const Value &value)
-        {
-            std::ostringstream oss;
-            oss << "leaf(" << value.width() << "," << (value.isSigned() ? 1 : 0) << ","
-                << static_cast<int>(value.type()) << ")";
-            return oss.str();
-        }
-
-        void appendAttrs(std::ostringstream &oss, const Operation &op)
+        void appendAttrsSpan(std::ostringstream &oss, std::span<const AttrKV> rawAttrs)
         {
             auto appendAttrValue = [&](const auto &value) {
                 using T = std::decay_t<decltype(value)>;
@@ -201,7 +266,7 @@ namespace wolvrix::lib::transform
                     oss << "]";
                 }
             };
-            std::vector<AttrKV> attrs(op.attrs().begin(), op.attrs().end());
+            std::vector<AttrKV> attrs(rawAttrs.begin(), rawAttrs.end());
             std::sort(attrs.begin(), attrs.end(),
                       [](const AttrKV &lhs, const AttrKV &rhs) { return lhs.key < rhs.key; });
             oss << "{";
@@ -218,61 +283,114 @@ namespace wolvrix::lib::transform
             oss << "}";
         }
 
+        uint32_t internOpAttrs(const Graph &graph, OperationId opId, AnalyzeState &state)
+        {
+            const auto rawAttrs = graph.opAttrs(opId);
+            if (rawAttrs.empty())
+            {
+                return 0;
+            }
+            std::ostringstream oss;
+            appendAttrsSpan(oss, rawAttrs);
+            auto [it, inserted] = state.attrSigIds.try_emplace(std::move(oss).str(),
+                                                               static_cast<uint32_t>(state.attrSigIds.size() + 1));
+            return it->second;
+        }
+
+        std::string formatSignatureString(const Graph &graph, ValueId valueId, const AnalyzeState &state)
+        {
+            if (!valueId.valid() || valueId.index >= state.memo.size())
+            {
+                return {};
+            }
+            const AnalyzedNode &node = state.memo[valueId.index];
+            if (!node.valid())
+            {
+                return {};
+            }
+            const int32_t width = graph.valueWidth(valueId);
+            const bool isSigned = graph.valueSigned(valueId);
+            const ValueType type = graph.valueType(valueId);
+            std::ostringstream oss;
+            if (!node.internal())
+            {
+                oss << "leaf(" << width << "," << (isSigned ? 1 : 0) << "," << static_cast<int>(type) << ")";
+                return oss.str();
+            }
+            const OperationId defOpId = graph.valueDef(valueId);
+            oss << static_cast<int>(graph.opKind(defOpId)) << "("
+                << width << "," << (isSigned ? 1 : 0) << "," << static_cast<int>(type);
+            appendAttrsSpan(oss, graph.opAttrs(defOpId));
+            oss << ":";
+            const auto operands = graph.opOperands(defOpId);
+            for (std::size_t i = 0; i < operands.size(); ++i)
+            {
+                if (i != 0)
+                {
+                    oss << "|";
+                }
+                oss << formatSignatureString(graph, operands[i], state);
+            }
+            oss << ")";
+            return oss.str();
+        }
+
         AnalyzedNode analyzeValue(const Graph &graph,
                                   ValueId valueId,
                                   AnalyzeState &state)
         {
-            auto memoIt = state.memo.find(valueId);
-            if (memoIt != state.memo.end())
-            {
-                return memoIt->second;
-            }
-
-            AnalyzedNode node;
             if (!valueId.valid())
             {
-                state.memo.emplace(valueId, node);
-                return node;
+                return AnalyzedNode{1, 0, 0};
+            }
+            state.ensureCapacity(valueId.index);
+            if (state.memo[valueId.index].state != 0)
+            {
+                return state.memo[valueId.index];
             }
 
-            const Value value = graph.getValue(valueId);
-            const OperationId defOpId = value.definingOp();
+            const int32_t width = graph.valueWidth(valueId);
+            const bool isSigned = graph.valueSigned(valueId);
+            const ValueType type = graph.valueType(valueId);
+            const OperationId defOpId = graph.valueDef(valueId);
             if (!defOpId.valid())
             {
-                node.valid = true;
-                node.internal = false;
-                node.signature = makeLeafSignature(value);
-                node.nodeCount = 0;
-                state.memo.emplace(valueId, node);
+                AnalyzedNode node{2, state.internLeaf(width, isSigned, type), 0};
+                state.memo[valueId.index] = node;
                 return node;
             }
 
-            if (state.stack.find(valueId) != state.stack.end())
+            if (state.inStack[valueId.index])
             {
-                state.memo.emplace(valueId, node);
+                AnalyzedNode node{1, 0, 0};
+                state.memo[valueId.index] = node;
                 return node;
             }
 
-            const Operation defOp = graph.getOperation(defOpId);
-            if (!isSupportedInternalOp(graph, defOp, value, state.options))
+            const OperationKind kind = graph.opKind(defOpId);
+            const auto operands = graph.opOperands(defOpId);
+            if (!isSupportedInternalOp(graph, kind, operands, width, state.options))
             {
-                node.valid = true;
-                node.internal = false;
-                node.signature = makeLeafSignature(value);
-                node.nodeCount = 0;
-                state.memo.emplace(valueId, node);
+                AnalyzedNode node{2, state.internLeaf(width, isSigned, type), 0};
+                state.memo[valueId.index] = node;
                 return node;
             }
 
-            state.stack.insert(valueId);
-            std::vector<AnalyzedNode> operands;
-            operands.reserve(defOp.operands().size());
+            state.inStack[valueId.index] = 1;
+            InternalSigKey key;
+            key.kind = static_cast<uint8_t>(kind);
+            key.isSigned = isSigned ? 1 : 0;
+            key.type = static_cast<uint8_t>(type);
+            key.arity = static_cast<uint8_t>(operands.size());
+            key.width = width;
+            key.attrSigId = internOpAttrs(graph, defOpId, state);
+
             std::size_t nodeCount = 1;
             bool ok = true;
-            for (const ValueId operandId : defOp.operands())
+            for (std::size_t i = 0; i < operands.size(); ++i)
             {
-                AnalyzedNode operandNode = analyzeValue(graph, operandId, state);
-                if (!operandNode.valid)
+                const AnalyzedNode operandNode = analyzeValue(graph, operands[i], state);
+                if (!operandNode.valid())
                 {
                     ok = false;
                     break;
@@ -283,38 +401,19 @@ namespace wolvrix::lib::transform
                     ok = false;
                     break;
                 }
-                operands.push_back(std::move(operandNode));
+                key.operands[i] = operandNode.sigId;
             }
-            state.stack.erase(valueId);
+            state.inStack[valueId.index] = 0;
 
             if (!ok)
             {
-                state.memo.emplace(valueId, node);
+                AnalyzedNode node{1, 0, 0};
+                state.memo[valueId.index] = node;
                 return node;
             }
 
-            std::ostringstream oss;
-            oss << static_cast<int>(defOp.kind()) << "("
-                << value.width() << ","
-                << (value.isSigned() ? 1 : 0) << ","
-                << static_cast<int>(value.type());
-            appendAttrs(oss, defOp);
-            oss << ":";
-            for (std::size_t i = 0; i < operands.size(); ++i)
-            {
-                if (i != 0)
-                {
-                    oss << "|";
-                }
-                oss << operands[i].signature;
-            }
-            oss << ")";
-
-            node.valid = true;
-            node.internal = true;
-            node.signature = std::move(oss).str();
-            node.nodeCount = nodeCount;
-            state.memo.emplace(valueId, node);
+            AnalyzedNode node{3, state.internInternal(key), static_cast<uint32_t>(nodeCount)};
+            state.memo[valueId.index] = node;
             return node;
         }
 
@@ -323,68 +422,204 @@ namespace wolvrix::lib::transform
             std::size_t width = 0;
             for (ValueId lane : lanes)
             {
-                width += static_cast<std::size_t>(graph.getValue(lane).width());
+                width += static_cast<std::size_t>(graph.valueWidth(lane));
             }
             return width;
         }
 
-        bool dependsOnAnyOtherRoot(const Graph &graph,
-                                   ValueId start,
-                                   const std::unordered_set<ValueId, ValueIdHash> &roots,
-                                   ValueId self)
+        class CrossRootChecker
         {
-            std::vector<ValueId> stack{start};
-            std::unordered_set<ValueId, ValueIdHash> visited;
-            while (!stack.empty())
+        public:
+            explicit CrossRootChecker(const Graph &graph)
+                : graph_(graph)
             {
-                const ValueId current = stack.back();
-                stack.pop_back();
-                if (!current.valid())
+                const auto values = graph.values();
+                std::size_t maxVal = 1;
+                for (ValueId v : values)
                 {
-                    continue;
-                }
-                if (!visited.insert(current).second)
-                {
-                    continue;
-                }
-                if (current != self && roots.find(current) != roots.end())
-                {
-                    return true;
-                }
-                const OperationId defOpId = graph.getValue(current).definingOp();
-                if (!defOpId.valid())
-                {
-                    continue;
-                }
-                const Operation defOp = graph.getOperation(defOpId);
-                for (ValueId operand : defOp.operands())
-                {
-                    if (operand.valid())
+                    if (v.valid() && static_cast<std::size_t>(v.index) + 1 > maxVal)
                     {
-                        stack.push_back(operand);
+                        maxVal = static_cast<std::size_t>(v.index) + 1;
+                    }
+                }
+                topoRank_.assign(maxVal, UINT32_MAX);
+                rootStamp_.assign(maxVal, 0);
+                visitStamp_.assign(maxVal, 0);
+
+                std::vector<uint8_t> alive(maxVal, 0);
+                for (ValueId v : values)
+                {
+                    if (v.valid()) alive[v.index] = 1;
+                }
+                std::vector<uint32_t> outDeg(maxVal, 0);
+                std::vector<uint32_t> inDeg(maxVal, 0);
+                std::size_t totalEdges = 0;
+                const auto ops = graph.operations();
+                for (OperationId opId : ops)
+                {
+                    const auto operands = graph.opOperands(opId);
+                    const auto results = graph.opResults(opId);
+                    if (operands.empty() || results.empty()) continue;
+                    const uint32_t rCount = static_cast<uint32_t>(results.size());
+                    const uint32_t oCount = static_cast<uint32_t>(operands.size());
+                    for (ValueId opnd : operands)
+                    {
+                        if (opnd.valid()) outDeg[opnd.index] += rCount;
+                    }
+                    for (ValueId res : results)
+                    {
+                        if (res.valid()) inDeg[res.index] += oCount;
+                    }
+                    totalEdges += static_cast<std::size_t>(oCount) * static_cast<std::size_t>(rCount);
+                }
+                std::vector<std::size_t> head(maxVal + 1, 0);
+                for (std::size_t i = 0; i < maxVal; ++i)
+                {
+                    head[i + 1] = head[i] + outDeg[i];
+                }
+                std::vector<uint32_t> csrEdges(totalEdges);
+                std::vector<std::size_t> cursor(head.begin(), head.begin() + maxVal);
+                for (OperationId opId : ops)
+                {
+                    const auto operands = graph.opOperands(opId);
+                    const auto results = graph.opResults(opId);
+                    if (operands.empty() || results.empty()) continue;
+                    for (ValueId opnd : operands)
+                    {
+                        if (!opnd.valid()) continue;
+                        std::size_t &pos = cursor[opnd.index];
+                        for (ValueId res : results)
+                        {
+                            csrEdges[pos++] = res.valid() ? res.index : 0u;
+                        }
+                    }
+                }
+                std::vector<uint32_t> queue;
+                queue.reserve(values.size());
+                for (ValueId v : values)
+                {
+                    if (v.valid() && inDeg[v.index] == 0)
+                    {
+                        topoRank_[v.index] = 0;
+                        queue.push_back(v.index);
+                    }
+                }
+                for (std::size_t q = 0; q < queue.size(); ++q)
+                {
+                    const uint32_t u = queue[q];
+                    const uint32_t nextRank = topoRank_[u] + 1u;
+                    const std::size_t begin = head[u];
+                    const std::size_t end = head[u + 1];
+                    for (std::size_t e = begin; e < end; ++e)
+                    {
+                        const uint32_t w = csrEdges[e];
+                        if (w == 0 || !alive[w]) continue;
+                        if (topoRank_[w] == UINT32_MAX || nextRank > topoRank_[w])
+                        {
+                            // Store running max rank while inDeg > 0 using a separate vector or track directly.
+                            // Since topoRank_ starts at UINT32_MAX, use rankAcc via sentinel check.
+                        }
+                        if (--inDeg[w] == 0)
+                        {
+                            queue.push_back(w);
+                        }
+                    }
+                }
+                // Compute exact longest-path DAG rank in topological order for all peeled nodes.
+                // Unpeeled nodes retain topoRank_ == UINT32_MAX (conservative, never pruned).
+                for (uint32_t u : queue)
+                {
+                    topoRank_[u] = 0;
+                }
+                for (uint32_t u : queue)
+                {
+                    const uint32_t cand = topoRank_[u] + 1u;
+                    const std::size_t begin = head[u];
+                    const std::size_t end = head[u + 1];
+                    for (std::size_t e = begin; e < end; ++e)
+                    {
+                        const uint32_t w = csrEdges[e];
+                        if (w != 0 && inDeg[w] == 0 && cand > topoRank_[w])
+                        {
+                            topoRank_[w] = cand;
+                        }
                     }
                 }
             }
-            return false;
-        }
 
-        bool groupHasCrossRootDependency(const Graph &graph, std::span<const ValueId> roots)
-        {
-            std::unordered_set<ValueId, ValueIdHash> rootSet;
-            rootSet.reserve(roots.size());
-            for (ValueId root : roots)
+            bool hasCrossRootDependency(std::span<const ValueId> roots)
             {
-                rootSet.insert(root);
-            }
-            for (ValueId root : roots)
-            {
-                if (dependsOnAnyOtherRoot(graph, root, rootSet, root))
+                if (++rootEpoch_ == 0)
                 {
-                    return true;
+                    std::fill(rootStamp_.begin(), rootStamp_.end(), 0);
+                    rootEpoch_ = 1;
                 }
+                uint32_t minRank = UINT32_MAX;
+                for (ValueId r : roots)
+                {
+                    rootStamp_[r.index] = rootEpoch_;
+                    if (topoRank_[r.index] < minRank)
+                    {
+                        minRank = topoRank_[r.index];
+                    }
+                }
+                for (ValueId root : roots)
+                {
+                    const uint32_t rootRank = topoRank_[root.index];
+                    // If root is acyclic and at/below minRank, every strict ancestor has rank < minRank,
+                    // so it cannot possibly reach any other root in `roots`.
+                    if (rootRank != UINT32_MAX && rootRank <= minRank)
+                    {
+                        continue;
+                    }
+                    if (++visitEpoch_ == 0)
+                    {
+                        std::fill(visitStamp_.begin(), visitStamp_.end(), 0);
+                        visitEpoch_ = 1;
+                    }
+                    stack_.clear();
+                    stack_.push_back(root);
+                    visitStamp_[root.index] = visitEpoch_;
+                    while (!stack_.empty())
+                    {
+                        const ValueId current = stack_.back();
+                        stack_.pop_back();
+                        if (current != root && rootStamp_[current.index] == rootEpoch_)
+                        {
+                            return true;
+                        }
+                        const OperationId defOpId = graph_.valueDef(current);
+                        if (!defOpId.valid())
+                        {
+                            continue;
+                        }
+                        for (ValueId operand : graph_.opOperands(defOpId))
+                        {
+                            if (!operand.valid() || visitStamp_[operand.index] == visitEpoch_)
+                            {
+                                continue;
+                            }
+                            if (topoRank_[operand.index] < minRank)
+                            {
+                                continue;
+                            }
+                            visitStamp_[operand.index] = visitEpoch_;
+                            stack_.push_back(operand);
+                        }
+                    }
+                }
+                return false;
             }
-            return false;
-        }
+
+        private:
+            const Graph &graph_;
+            std::vector<uint32_t> topoRank_;
+            std::vector<uint32_t> rootStamp_;
+            std::vector<uint32_t> visitStamp_;
+            uint32_t rootEpoch_ = 0;
+            uint32_t visitEpoch_ = 0;
+            std::vector<ValueId> stack_;
+        };
 
         ValueId createConcat(Graph &graph, std::span<const ValueId> lanes, std::string_view note)
         {
@@ -392,12 +627,12 @@ namespace wolvrix::lib::transform
             {
                 return lanes.front();
             }
-            std::size_t width = totalPackedWidth(lanes, graph);
-            const Value first = graph.getValue(lanes.front());
+            const std::size_t width = totalPackedWidth(lanes, graph);
             const auto out = graph.createValue(static_cast<int32_t>(width),
-                                               first.isSigned(),
-                                               first.type());
+                                               graph.valueSigned(lanes.front()),
+                                               graph.valueType(lanes.front()));
             const auto op = graph.createOperation(OperationKind::kConcat);
+            graph.reserveOpOperandCapacity(op, lanes.size());
             for (std::size_t i = lanes.size(); i > 0; --i)
             {
                 graph.addOperand(op, lanes[i - 1]);
@@ -489,6 +724,10 @@ namespace wolvrix::lib::transform
 
         void rebindOutputPorts(Graph &graph, ValueId from, ValueId to)
         {
+            if (!graph.valueIsOutput(from))
+            {
+                return;
+            }
             std::vector<std::string> names;
             for (const auto &port : graph.outputPorts())
             {
@@ -506,8 +745,8 @@ namespace wolvrix::lib::transform
         class PackedBuilder
         {
         public:
-            PackedBuilder(Graph &graph, const CombLanePackOptions &options)
-                : graph_(graph), options_(options)
+            PackedBuilder(Graph &graph, const CombLanePackOptions &options, AnalyzeState &state)
+                : graph_(graph), options_(options), state_(state)
             {
             }
 
@@ -517,44 +756,45 @@ namespace wolvrix::lib::transform
                 {
                     return std::nullopt;
                 }
-                AnalyzeState state{graph_, options_};
-                const AnalyzedNode firstAnalysis = analyzeValue(graph_, lanes.front(), state);
-                if (!firstAnalysis.valid)
+                const AnalyzedNode firstAnalysis = analyzeValue(graph_, lanes.front(), state_);
+                if (!firstAnalysis.valid())
                 {
                     return std::nullopt;
                 }
 
-                const Value firstValue = graph_.getValue(lanes.front());
-                if (!firstAnalysis.internal)
+                const int32_t firstWidth = graph_.valueWidth(lanes.front());
+                const bool firstSigned = graph_.valueSigned(lanes.front());
+                const ValueType firstType = graph_.valueType(lanes.front());
+                if (!firstAnalysis.internal())
                 {
                     return createConcat(graph_, lanes, "pack-leaf");
                 }
 
-                std::vector<Operation> defs;
-                defs.reserve(lanes.size());
+                std::vector<OperationId> defIds;
+                defIds.reserve(lanes.size());
                 for (ValueId lane : lanes)
                 {
-                    const Value laneValue = graph_.getValue(lane);
-                    if (laneValue.width() != firstValue.width() ||
-                        laneValue.isSigned() != firstValue.isSigned() ||
-                        laneValue.type() != firstValue.type())
+                    if (graph_.valueWidth(lane) != firstWidth ||
+                        graph_.valueSigned(lane) != firstSigned ||
+                        graph_.valueType(lane) != firstType)
                     {
                         return std::nullopt;
                     }
-                    const AnalyzedNode laneAnalysis = analyzeValue(graph_, lane, state);
-                    if (!laneAnalysis.valid || laneAnalysis.signature != firstAnalysis.signature)
+                    const AnalyzedNode laneAnalysis = analyzeValue(graph_, lane, state_);
+                    if (!laneAnalysis.valid() || laneAnalysis.sigId != firstAnalysis.sigId)
                     {
                         return std::nullopt;
                     }
-                    defs.push_back(graph_.getOperation(laneValue.definingOp()));
+                    defIds.push_back(graph_.valueDef(lane));
                 }
 
-                const Operation &proto = defs.front();
-                const auto operands = proto.operands();
-                const std::size_t laneWidth = static_cast<std::size_t>(firstValue.width());
+                const OperationId protoId = defIds.front();
+                const OperationKind protoKind = graph_.opKind(protoId);
+                const std::size_t protoArity = graph_.opOperands(protoId).size();
+                const std::size_t laneWidth = static_cast<std::size_t>(firstWidth);
                 const std::size_t packedWidth = laneWidth * lanes.size();
 
-                if (proto.kind() == OperationKind::kMux)
+                if (protoKind == OperationKind::kMux)
                 {
                     std::vector<ValueId> conds;
                     std::vector<ValueId> whenTrue;
@@ -562,11 +802,12 @@ namespace wolvrix::lib::transform
                     conds.reserve(lanes.size());
                     whenTrue.reserve(lanes.size());
                     whenFalse.reserve(lanes.size());
-                    for (const Operation &def : defs)
+                    for (OperationId defId : defIds)
                     {
-                        conds.push_back(def.operands()[0]);
-                        whenTrue.push_back(def.operands()[1]);
-                        whenFalse.push_back(def.operands()[2]);
+                        const auto ops = graph_.opOperands(defId);
+                        conds.push_back(ops[0]);
+                        whenTrue.push_back(ops[1]);
+                        whenFalse.push_back(ops[2]);
                     }
                     auto packedTrue = build(whenTrue);
                     auto packedFalse = build(whenFalse);
@@ -586,41 +827,41 @@ namespace wolvrix::lib::transform
                                                         packedMask,
                                                         static_cast<int32_t>(packedWidth),
                                                         false,
-                                                        firstValue.type(),
+                                                        firstType,
                                                         "pack-mux-not");
                     const ValueId trueMasked = createBinary(graph_,
                                                             OperationKind::kAnd,
                                                             *packedTrue,
                                                             packedMask,
                                                             static_cast<int32_t>(packedWidth),
-                                                            firstValue.isSigned(),
-                                                            firstValue.type(),
+                                                            firstSigned,
+                                                            firstType,
                                                             "pack-mux-true");
                     const ValueId falseMasked = createBinary(graph_,
                                                              OperationKind::kAnd,
                                                              *packedFalse,
                                                              invMask,
                                                              static_cast<int32_t>(packedWidth),
-                                                             firstValue.isSigned(),
-                                                             firstValue.type(),
+                                                             firstSigned,
+                                                             firstType,
                                                              "pack-mux-false");
                     return createBinary(graph_,
                                         OperationKind::kOr,
                                         trueMasked,
                                         falseMasked,
                                         static_cast<int32_t>(packedWidth),
-                                        firstValue.isSigned(),
-                                        firstValue.type(),
+                                        firstSigned,
+                                        firstType,
                                         "pack-mux-or");
                 }
 
-                if (operands.size() == 1)
+                if (protoArity == 1)
                 {
                     std::vector<ValueId> childLanes;
                     childLanes.reserve(lanes.size());
-                    for (const Operation &def : defs)
+                    for (OperationId defId : defIds)
                     {
-                        childLanes.push_back(def.operands()[0]);
+                        childLanes.push_back(graph_.opOperands(defId)[0]);
                     }
                     auto packedChild = build(childLanes);
                     if (!packedChild)
@@ -628,24 +869,25 @@ namespace wolvrix::lib::transform
                         return std::nullopt;
                     }
                     return createUnary(graph_,
-                                       proto.kind(),
+                                       protoKind,
                                        *packedChild,
                                        static_cast<int32_t>(packedWidth),
-                                       firstValue.isSigned(),
-                                       firstValue.type(),
+                                       firstSigned,
+                                       firstType,
                                        "pack-unary");
                 }
 
-                if (operands.size() == 2 && isPointwiseBitwiseKind(proto.kind()))
+                if (protoArity == 2 && isPointwiseBitwiseKind(protoKind))
                 {
                     std::vector<ValueId> lhsLanes;
                     std::vector<ValueId> rhsLanes;
                     lhsLanes.reserve(lanes.size());
                     rhsLanes.reserve(lanes.size());
-                    for (const Operation &def : defs)
+                    for (OperationId defId : defIds)
                     {
-                        lhsLanes.push_back(def.operands()[0]);
-                        rhsLanes.push_back(def.operands()[1]);
+                        const auto ops = graph_.opOperands(defId);
+                        lhsLanes.push_back(ops[0]);
+                        rhsLanes.push_back(ops[1]);
                     }
                     auto packedLhs = build(lhsLanes);
                     auto packedRhs = build(rhsLanes);
@@ -654,12 +896,12 @@ namespace wolvrix::lib::transform
                         return std::nullopt;
                     }
                     return createBinary(graph_,
-                                        proto.kind(),
+                                        protoKind,
                                         *packedLhs,
                                         *packedRhs,
                                         static_cast<int32_t>(packedWidth),
-                                        firstValue.isSigned(),
-                                        firstValue.type(),
+                                        firstSigned,
+                                        firstType,
                                         "pack-binary");
                 }
 
@@ -669,34 +911,43 @@ namespace wolvrix::lib::transform
         private:
             Graph &graph_;
             const CombLanePackOptions &options_;
+            AnalyzeState &state_;
         };
 
         std::vector<CandidateGroup> collectCandidateGroups(Graph &graph,
-                                                           const CombLanePackOptions &options)
+                                                           const CombLanePackOptions &options,
+                                                           AnalyzeState &state)
         {
-            AnalyzeState state{graph, options};
-            std::unordered_map<OperationId, std::size_t, OperationIdHash> opIndex;
             const auto ops = graph.operations();
-            opIndex.reserve(ops.size());
+            std::size_t maxOpIdx = 1;
+            for (OperationId opId : ops)
+            {
+                if (opId.valid() && static_cast<std::size_t>(opId.index) + 1 > maxOpIdx)
+                {
+                    maxOpIdx = static_cast<std::size_t>(opId.index) + 1;
+                }
+            }
+            std::vector<std::size_t> opOrderIndex(maxOpIdx, 0);
             for (std::size_t i = 0; i < ops.size(); ++i)
             {
-                opIndex.emplace(ops[i], i);
+                opOrderIndex[ops[i].index] = i;
             }
 
-            std::unordered_set<OperationId, OperationIdHash> accumulateWrites;
+            std::vector<uint8_t> isAccumulateWrite;
             if (options.skipAccumulateSinks)
             {
+                isAccumulateWrite.assign(maxOpIdx, 0);
                 for (const AccumulateSink &sink : findAccumulateSinks(graph, AccumulateSinkOptions{}))
                 {
-                    if (!sink.observesCondition)
+                    if (!sink.observesCondition && sink.writeOp.valid() && sink.writeOp.index < maxOpIdx)
                     {
-                        accumulateWrites.insert(sink.writeOp);
+                        isAccumulateWrite[sink.writeOp.index] = 1;
                     }
                 }
             }
 
-            std::unordered_map<std::string, std::vector<RootCandidate>> buckets;
-            std::unordered_set<ValueId, ValueIdHash> seenRoots;
+            std::unordered_map<uint32_t, std::vector<RootCandidate>> buckets;
+            std::vector<uint8_t> seenRoots(state.memo.size(), 0);
             auto addCandidate = [&](ValueId rootValueId,
                                     OperationId anchorOpId,
                                     std::string_view rootSource,
@@ -705,33 +956,34 @@ namespace wolvrix::lib::transform
                 {
                     return;
                 }
-                const Value result = graph.getValue(rootValueId);
-                if (result.width() <= 0 || result.isInput() || result.isInout())
+                const int32_t width = graph.valueWidth(rootValueId);
+                if (width <= 0 || graph.valueIsInput(rootValueId) || graph.valueIsInout(rootValueId))
                 {
                     return;
                 }
                 if (requireDeclaredRoot &&
-                    !graph.isDeclaredSymbol(result.symbol()) &&
-                    !result.isOutput())
+                    !graph.isDeclaredSymbol(graph.valueSymbol(rootValueId)) &&
+                    !graph.valueIsOutput(rootValueId))
                 {
                     return;
                 }
-                const OperationId rootOpId = result.definingOp();
+                const OperationId rootOpId = graph.valueDef(rootValueId);
                 if (!rootOpId.valid())
                 {
                     return;
                 }
-                if (!seenRoots.insert(rootValueId).second)
+                if (rootValueId.index < seenRoots.size())
                 {
-                    return;
+                    if (seenRoots[rootValueId.index]) return;
+                    seenRoots[rootValueId.index] = 1;
                 }
                 const AnalyzedNode analyzed = analyzeValue(graph, rootValueId, state);
-                if (!analyzed.valid || !analyzed.internal)
+                if (!analyzed.valid() || !analyzed.internal())
                 {
                     return;
                 }
                 const std::size_t packedWidth =
-                    static_cast<std::size_t>(result.width()) * options.minGroupSize;
+                    static_cast<std::size_t>(width) * options.minGroupSize;
                 if (packedWidth < options.minPackedWidth ||
                     packedWidth > options.maxPackedWidth)
                 {
@@ -741,32 +993,36 @@ namespace wolvrix::lib::transform
                 candidate.value = rootValueId;
                 candidate.rootOp = rootOpId;
                 candidate.anchorOp = anchorOpId;
-                candidate.anchorIndex = opIndex.at(anchorOpId);
-                candidate.signature = analyzed.signature;
-                candidate.rootSource = std::string(rootSource);
-                candidate.laneWidth = result.width();
-                candidate.isSigned = result.isSigned();
-                candidate.type = result.type();
+                candidate.anchorIndex = opOrderIndex[anchorOpId.index];
+                candidate.sigId = analyzed.sigId;
+                candidate.rootSource = rootSource;
+                candidate.laneWidth = width;
+                candidate.isSigned = graph.valueSigned(rootValueId);
+                candidate.type = graph.valueType(rootValueId);
                 candidate.treeNodes = analyzed.nodeCount;
-                buckets[candidate.signature].push_back(std::move(candidate));
+                buckets[candidate.sigId].push_back(std::move(candidate));
             };
             for (OperationId opId : ops)
             {
-                const Operation op = graph.getOperation(opId);
-                if (options.enableDeclaredRoots && op.results().size() == 1)
+                if (options.enableDeclaredRoots)
                 {
-                    addCandidate(op.results()[0], opId, "declared", options.requireDeclaredRoots);
+                    const auto results = graph.opResults(opId);
+                    if (results.size() == 1)
+                    {
+                        addCandidate(results[0], opId, "declared", options.requireDeclaredRoots);
+                    }
                 }
                 if (!options.enableStorageDataRoots)
                 {
                     continue;
                 }
-                const auto dataOperandIndex = storageDataOperandIndex(op.kind());
-                if (!dataOperandIndex || accumulateWrites.find(opId) != accumulateWrites.end())
+                const auto dataOperandIndex = storageDataOperandIndex(graph.opKind(opId));
+                if (!dataOperandIndex ||
+                    (!isAccumulateWrite.empty() && isAccumulateWrite[opId.index]))
                 {
                     continue;
                 }
-                const auto operands = op.operands();
+                const auto operands = graph.opOperands(opId);
                 if (*dataOperandIndex >= operands.size())
                 {
                     continue;
@@ -775,10 +1031,19 @@ namespace wolvrix::lib::transform
             }
 
             std::vector<CandidateGroup> groups;
-
-            for (auto &[signature, candidates] : buckets)
+            if (buckets.empty())
             {
-                (void)signature;
+                return groups;
+            }
+            CrossRootChecker checker(graph);
+
+            for (auto &[sigId, candidates] : buckets)
+            {
+                (void)sigId;
+                if (candidates.size() < options.minGroupSize)
+                {
+                    continue;
+                }
                 std::sort(candidates.begin(), candidates.end(),
                           [](const RootCandidate &lhs, const RootCandidate &rhs) {
                               return lhs.anchorIndex < rhs.anchorIndex;
@@ -800,21 +1065,25 @@ namespace wolvrix::lib::transform
                         std::size_t limit = std::min<std::size_t>(end - cursor, options.maxGroupSize);
                         while (limit >= options.minGroupSize)
                         {
-                            CandidateGroup group;
-                            group.anchorIndex = candidates[cursor].anchorIndex;
-                            group.roots.reserve(limit);
                             std::vector<ValueId> groupValues;
                             groupValues.reserve(limit);
+                            std::size_t packedWidth = 0;
                             for (std::size_t i = 0; i < limit; ++i)
                             {
-                                group.roots.push_back(candidates[cursor + i]);
                                 groupValues.push_back(candidates[cursor + i].value);
+                                packedWidth += static_cast<std::size_t>(candidates[cursor + i].laneWidth);
                             }
-                            const std::size_t packedWidth = totalPackedWidth(groupValues, graph);
                             if (packedWidth >= options.minPackedWidth &&
                                 packedWidth <= options.maxPackedWidth &&
-                                !groupHasCrossRootDependency(graph, groupValues))
+                                !checker.hasCrossRootDependency(groupValues))
                             {
+                                CandidateGroup group;
+                                group.anchorIndex = candidates[cursor].anchorIndex;
+                                group.roots.reserve(limit);
+                                for (std::size_t i = 0; i < limit; ++i)
+                                {
+                                    group.roots.push_back(candidates[cursor + i]);
+                                }
                                 groups.push_back(std::move(group));
                                 cursor += limit;
                                 accepted = true;
@@ -841,8 +1110,12 @@ namespace wolvrix::lib::transform
 
         bool rewriteGroup(Graph &graph,
                           const CombLanePackOptions &options,
+                          AnalyzeState &state,
                           std::span<const RootCandidate> group,
-                          std::optional<CombLanePackReport> &reportOut)
+                          bool buildFullReport,
+                          std::optional<CombLanePackReport> &reportOut,
+                          std::size_t &rootsPackedOut,
+                          std::size_t &packedBitsOut)
         {
             if (group.size() < options.minGroupSize)
             {
@@ -854,36 +1127,38 @@ namespace wolvrix::lib::transform
             {
                 groupValues.push_back(candidate.value);
             }
-            PackedBuilder builder(graph, options);
+            PackedBuilder builder(graph, options, state);
             auto packedRoot = builder.build(groupValues);
             if (!packedRoot)
             {
                 return false;
             }
 
-            const Value first = graph.getValue(group.front().value);
-            const int64_t laneWidth = first.width();
+            const int64_t laneWidth = graph.valueWidth(group.front().value);
+            rootsPackedOut = group.size();
+            packedBitsOut = static_cast<std::size_t>(laneWidth) * group.size();
             CombLanePackReport report;
-            report.graphName = graph.symbol();
-            report.rootSource = group.front().rootSource;
-            report.groupSize = group.size();
-            report.laneWidth = static_cast<std::size_t>(laneWidth);
-            report.packedWidth = static_cast<std::size_t>(laneWidth) * group.size();
-            report.treeNodes = group.front().treeNodes;
-            report.rootKind =
-                std::string(wolvrix::lib::grh::toString(graph.getOperation(group.front().rootOp).kind()));
-            report.anchorKind =
-                std::string(wolvrix::lib::grh::toString(graph.getOperation(group.front().anchorOp).kind()));
-            report.signature = group.front().signature;
-            report.packedRootValueId = packedRoot->index;
-            report.rootSymbols.reserve(group.size());
-            report.anchorSymbols.reserve(group.size());
-            report.storageTargetSymbols.reserve(group.size());
+            if (buildFullReport)
+            {
+                report.graphName = graph.symbol();
+                report.rootSource = std::string(group.front().rootSource);
+                report.groupSize = group.size();
+                report.laneWidth = static_cast<std::size_t>(laneWidth);
+                report.packedWidth = packedBitsOut;
+                report.treeNodes = group.front().treeNodes;
+                report.rootKind =
+                    std::string(wolvrix::lib::grh::toString(graph.opKind(group.front().rootOp)));
+                report.anchorKind =
+                    std::string(wolvrix::lib::grh::toString(graph.opKind(group.front().anchorOp)));
+                report.signature = formatSignatureString(graph, group.front().value, state);
+                report.packedRootValueId = packedRoot->index;
+                report.rootSymbols.reserve(group.size());
+                report.anchorSymbols.reserve(group.size());
+                report.storageTargetSymbols.reserve(group.size());
+            }
             for (std::size_t lane = 0; lane < group.size(); ++lane)
             {
                 const ValueId oldValueId = group[lane].value;
-                const Value oldValue = graph.getValue(oldValueId);
-                const Operation anchorOp = graph.getOperation(group[lane].anchorOp);
                 const int64_t low = static_cast<int64_t>(lane) * laneWidth;
                 const int64_t high = low + laneWidth - 1;
                 const ValueId replacement =
@@ -891,71 +1166,82 @@ namespace wolvrix::lib::transform
                                       *packedRoot,
                                       low,
                                       high,
-                                      oldValue.isSigned(),
-                                      oldValue.type(),
+                                      graph.valueSigned(oldValueId),
+                                      graph.valueType(oldValueId),
                                       "pack-result-slice");
-                if (oldValue.srcLoc())
+                if (auto oldLoc = graph.valueSrcLoc(oldValueId))
                 {
-                    graph.setValueSrcLoc(replacement, *oldValue.srcLoc());
+                    graph.setValueSrcLoc(replacement, std::move(*oldLoc));
                 }
-                if (oldValue.symbol().valid())
+                const auto oldSymbol = graph.valueSymbol(oldValueId);
+                if (oldSymbol.valid())
                 {
-                    const auto oldSymbol = oldValue.symbol();
-                    report.rootSymbols.push_back(std::string(graph.symbolText(oldSymbol)));
+                    if (buildFullReport)
+                    {
+                        report.rootSymbols.push_back(std::string(graph.symbolText(oldSymbol)));
+                    }
                     graph.setValueSymbol(oldValueId, graph.makeInternalValSym());
                     graph.setValueSymbol(replacement, oldSymbol);
                 }
-                else
+                else if (buildFullReport)
                 {
                     report.rootSymbols.push_back("value#" + std::to_string(oldValueId.index));
                 }
-                if (!anchorOp.symbolText().empty())
+                if (buildFullReport)
                 {
-                    report.anchorSymbols.push_back(std::string(anchorOp.symbolText()));
-                }
-                else
-                {
-                    report.anchorSymbols.push_back("op#" + std::to_string(group[lane].anchorOp.index));
-                }
-                if (anchorOp.kind() == OperationKind::kRegisterWritePort)
-                {
-                    if (const auto regSymbol = getStringAttr(anchorOp, "regSymbol"))
+                    const auto anchorSym = graph.operationSymbol(group[lane].anchorOp);
+                    if (anchorSym.valid() && !graph.symbolText(anchorSym).empty())
                     {
-                        report.storageTargetSymbols.push_back(*regSymbol);
+                        report.anchorSymbols.push_back(std::string(graph.symbolText(anchorSym)));
                     }
                     else
                     {
-                        report.storageTargetSymbols.push_back({});
+                        report.anchorSymbols.push_back("op#" + std::to_string(group[lane].anchorOp.index));
                     }
-                }
-                else if (anchorOp.kind() == OperationKind::kMemoryWritePort)
-                {
-                    if (const auto memSymbol = getStringAttr(anchorOp, "memSymbol"))
+                    const auto anchorKind = graph.opKind(group[lane].anchorOp);
+                    if (anchorKind == OperationKind::kRegisterWritePort)
                     {
-                        report.storageTargetSymbols.push_back(*memSymbol);
+                        if (const auto regSymbol = getStringAttrView(graph, group[lane].anchorOp, "regSymbol"))
+                        {
+                            report.storageTargetSymbols.emplace_back(*regSymbol);
+                        }
+                        else
+                        {
+                            report.storageTargetSymbols.emplace_back();
+                        }
+                    }
+                    else if (anchorKind == OperationKind::kMemoryWritePort)
+                    {
+                        if (const auto memSymbol = getStringAttrView(graph, group[lane].anchorOp, "memSymbol"))
+                        {
+                            report.storageTargetSymbols.emplace_back(*memSymbol);
+                        }
+                        else
+                        {
+                            report.storageTargetSymbols.emplace_back();
+                        }
                     }
                     else
                     {
-                        report.storageTargetSymbols.push_back({});
+                        report.storageTargetSymbols.emplace_back();
                     }
-                }
-                else
-                {
-                    report.storageTargetSymbols.push_back({});
                 }
                 rebindOutputPorts(graph, oldValueId, replacement);
                 graph.replaceAllUses(oldValueId, replacement);
             }
-            std::ostringstream description;
-            description << "comb-lane-pack merged graph=" << report.graphName
-                        << " source=" << report.rootSource
-                        << " roots=" << report.groupSize
-                        << " lane-width=" << report.laneWidth
-                        << " packed-width=" << report.packedWidth
-                        << " root-kind=" << report.rootKind
-                        << " anchor-kind=" << report.anchorKind;
-            report.description = description.str();
-            reportOut = std::move(report);
+            if (buildFullReport)
+            {
+                std::ostringstream description;
+                description << "comb-lane-pack merged graph=" << report.graphName
+                            << " source=" << report.rootSource
+                            << " roots=" << report.groupSize
+                            << " lane-width=" << report.laneWidth
+                            << " packed-width=" << report.packedWidth
+                            << " root-kind=" << report.rootKind
+                            << " anchor-kind=" << report.anchorKind;
+                report.description = description.str();
+                reportOut = std::move(report);
+            }
             return true;
         }
     } // namespace
@@ -1011,21 +1297,31 @@ namespace wolvrix::lib::transform
         }
 
         bool anyChanged = false;
+        const bool buildFullReport = !options_.outputKey.empty();
         std::vector<CombLanePackReport> reports;
+        std::size_t totalGroupsPacked = 0;
+        std::size_t totalRoots = 0;
+        std::size_t totalPackedBits = 0;
         for (const auto &entry : design().graphs())
         {
             Graph &graph = *entry.second;
             std::size_t groupsPacked = 0;
-            const std::vector<CandidateGroup> groups = collectCandidateGroups(graph, options_);
+            AnalyzeState state(graph, options_);
+            const std::vector<CandidateGroup> groups = collectCandidateGroups(graph, options_, state);
             for (const CandidateGroup &group : groups)
             {
                 std::optional<CombLanePackReport> report;
-                if (!rewriteGroup(graph, options_, group.roots, report))
+                std::size_t groupRoots = 0;
+                std::size_t groupBits = 0;
+                if (!rewriteGroup(graph, options_, state, group.roots, buildFullReport, report, groupRoots, groupBits))
                 {
                     continue;
                 }
                 anyChanged = true;
                 ++groupsPacked;
+                ++totalGroupsPacked;
+                totalRoots += groupRoots;
+                totalPackedBits += groupBits;
                 if (report)
                 {
                     reports.push_back(std::move(*report));
@@ -1037,7 +1333,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        if (anyChanged)
+        if (anyChanged && options_.runDce)
         {
             PassManagerOptions pmOptions;
             pmOptions.stopOnError = true;
@@ -1059,16 +1355,9 @@ namespace wolvrix::lib::transform
         }
 
         result.changed = anyChanged;
-        std::string summary = "comb-lane-pack summary groups=" + std::to_string(reports.size());
-        if (!reports.empty())
+        std::string summary = "comb-lane-pack summary groups=" + std::to_string(totalGroupsPacked);
+        if (totalGroupsPacked != 0)
         {
-            std::size_t totalRoots = 0;
-            std::size_t totalPackedBits = 0;
-            for (const auto &report : reports)
-            {
-                totalRoots += report.groupSize;
-                totalPackedBits += report.packedWidth;
-            }
             summary.append(" roots=");
             summary.append(std::to_string(totalRoots));
             summary.append(" packed-width=");

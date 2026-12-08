@@ -12341,7 +12341,8 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return result;
             };
 
-            const ExprNode& node = lowering.values[id];
+            // Recursive projection appends nodes and can reallocate lowering.values.
+            const ExprNode node = lowering.values[id];
             if (!usesTarget(id))
             {
                 return finish(makeStaticSlice(id, low, width, currentWidth, node.location));
@@ -12625,7 +12626,8 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 replaceMemo[id] = id;
                 return id;
             }
-            const ExprNode& node = lowering.values[id];
+            // Recursive projection appends nodes and can reallocate lowering.values.
+            const ExprNode node = lowering.values[id];
             if (node.kind == ExprNodeKind::Symbol)
             {
                 if (node.symbol.index == target.index)
@@ -12985,7 +12987,8 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return result;
             };
 
-            const ExprNode& node = lowering.values[id];
+            // Recursive projection appends nodes and can reallocate lowering.values.
+            const ExprNode node = lowering.values[id];
             if (!usesTargets(id))
             {
                 return finish(makeStaticSlice(id, low, width, currentWidth, node.location));
@@ -13264,7 +13267,8 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 replaceMemo[id] = id;
                 return id;
             }
-            const ExprNode& node = lowering.values[id];
+            // Recursive projection appends nodes and can reallocate lowering.values.
+            const ExprNode node = lowering.values[id];
             if (node.kind == ExprNodeKind::Symbol)
             {
                 if (node.symbol.valid() &&

@@ -11659,7 +11659,9 @@ int main() {
             if ((mode == "off" || mode == "precedence") && files != defaults)
                 return fail("disabled bool-zero-group changed output: " + mode);
             const auto code = readFiles(collectSchedFiles(dir, "grhsim_top_sched_"));
-            if (countSubstring(code, "// Current-zero bool group:") != (enabled ? 3u : 0u))
+            // Direct state reads also make the shared snapshot_gate read eligible.
+            const unsigned expectedGroups = enabled ? (mode == "indirect-state" ? 3u : 4u) : 0u;
+            if (countSubstring(code, "// Current-zero bool group:") != expectedGroups)
                 return fail("bool-zero-group structural coverage mismatch: " + mode);
             if (mode == "off" || mode == "precedence" || mode == "environment") continue;
             const auto harness = dir / "harness.cpp";
@@ -17046,13 +17048,13 @@ int main()
                                                readFile(concatReductionDirs[variant] / "grhsim_top_eval.cpp") +
                                                concatReductionSchedSources[variant];
         }
-        if (concatReductionSources[0] != concatReductionSources[1])
+        if (concatReductionSources[0] != concatReductionSources[2])
         {
-            return fail("scalar-concat-reduction default and explicit zero output should match");
+            return fail("scalar-concat-reduction default and explicit enabled output should match");
         }
-        if (concatReductionSources[0] == concatReductionSources[2])
+        if (concatReductionSources[0] == concatReductionSources[1])
         {
-            return fail("scalar-concat-reduction enabled output should differ from default");
+            return fail("scalar-concat-reduction disabled output should differ from default");
         }
         // The enabled output must contain the integer aggregate path.  The
         // exact expression is intentionally structural rather than tied to a

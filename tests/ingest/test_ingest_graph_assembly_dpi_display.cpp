@@ -173,6 +173,7 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
     wolvrix::lib::grh::OperationId errorDisplayOpId = wolvrix::lib::grh::OperationId::invalid();
     std::unordered_map<std::string, wolvrix::lib::grh::OperationId> importOps;
     std::unordered_map<std::string, wolvrix::lib::grh::OperationId> callOps;
+    std::unordered_map<std::string, wolvrix::lib::grh::ValueId> registerWrites;
     std::vector<wolvrix::lib::grh::OperationId> cellReads, cellWrites;
 
     for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
@@ -183,6 +184,11 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
             break;
         case wolvrix::lib::grh::OperationKind::kMemoryWritePort:
             if (getAttrString(op, "memSymbol") == "cells") cellWrites.push_back(opId);
+            break;
+        case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
+            if (auto symbol = getAttrString(op, "regSymbol")) {
+                registerWrites.emplace(*symbol, op.operands()[1]);
+            }
             break;
         case wolvrix::lib::grh::OperationKind::kSystemTask:
             if (auto name = getAttrString(op, "name")) {
@@ -353,6 +359,29 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
     const auto capCallResults = captureCall.results();
     if (capCallResults.size() != 1) {
         return fail("dpi_capture call result count mismatch");
+    }
+    auto assignedValue = [&](std::string_view reg) {
+        auto value = registerWrites.at(std::string(reg));
+        auto source = graph->getValue(value).definingOp();
+        if (source.valid() && graph->getOperation(source).kind() == wolvrix::lib::grh::OperationKind::kAssign) {
+            return graph->getOperation(source).operands()[0];
+        }
+        return value;
+    };
+    if (assignedValue("sampled_y") != capCallResults[0]) {
+        return fail("subsequent NBA must sample the blocking DPI copy-out");
+    }
+    const auto exchange = graph->getOperation(callOps.at("dpi_exchange"));
+    const auto prior = graph->getOperation(graph->getValue(exchange.operands()[1]).definingOp());
+    if (getAttrString(prior, "regSymbol") != "temp" || exchange.results().size() != 2 ||
+        assignedValue("exchange_result") != exchange.results()[0] ||
+        assignedValue("sampled_temp") != exchange.results()[1]) {
+        return fail("DPI inputs must precede copy-out and the expression must use the separate return value");
+    }
+    const auto concat = graph->getOperation(graph->getValue(assignedValue("zero_extended")).definingOp());
+    if (concat.kind() != wolvrix::lib::grh::OperationKind::kConcat ||
+        graph->getValue(concat.operands()[1]).width() != 8) {
+        return fail("later reads must observe truncation to the actual output argument width");
     }
     if (graph->getValue(capCallResults[0]).symbolText().find("_val_") != 0) {
         return fail("dpi_capture call result mismatch");

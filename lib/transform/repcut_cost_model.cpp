@@ -14,23 +14,30 @@ namespace wolvrix::lib::transform
     {
         using grh::OperationKind;
 
-        bool legacyIsCombOp(const grh::Operation &op)
+        bool legacyIsCombOp(const grh::Graph &graph, grh::OperationId opId)
         {
-            const auto events = op.attr("eventEdge");
-            if (events)
+            const OperationKind kind = graph.opKind(opId);
+            const bool kindEligible =
+                kind == OperationKind::kSystemFunction ||
+                (kind >= OperationKind::kConstant && kind <= OperationKind::kSliceArray) ||
+                kind == OperationKind::kMemoryReadPort;
+            if (!kindEligible)
             {
-                if (const auto *edges = std::get_if<std::vector<std::string>>(&*events);
+                return false;
+            }
+            if (const auto *events = graph.opAttr(opId, "eventEdge"))
+            {
+                if (const auto *edges = std::get_if<std::vector<std::string>>(events);
                     edges && !edges->empty())
                     return false;
             }
-            if (op.kind() == OperationKind::kSystemFunction)
+            if (kind == OperationKind::kSystemFunction)
             {
-                const auto attr = op.attr("hasSideEffects");
-                const auto *sideEffects = attr ? std::get_if<bool>(&*attr) : nullptr;
+                const auto *attr = graph.opAttr(opId, "hasSideEffects");
+                const auto *sideEffects = attr ? std::get_if<bool>(attr) : nullptr;
                 return !sideEffects || !*sideEffects;
             }
-            return (op.kind() >= OperationKind::kConstant && op.kind() <= OperationKind::kSliceArray) ||
-                   op.kind() == OperationKind::kMemoryReadPort;
+            return true;
         }
 
         int32_t safeValueWidth(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::ValueId value)
@@ -43,24 +50,25 @@ namespace wolvrix::lib::transform
             return width > 0 ? width : 1;
         }
 
-        int32_t getResultWidth(const wolvrix::lib::grh::Graph &graph, const wolvrix::lib::grh::Operation &op)
+        int32_t getResultWidth(const wolvrix::lib::grh::Graph &graph, grh::OperationId opId)
         {
-            if (op.results().empty())
+            const auto results = graph.opResults(opId);
+            if (results.empty())
             {
                 return 1;
             }
             int32_t maxWidth = 1;
-            for (const auto value : op.results())
+            for (const auto value : results)
             {
                 maxWidth = std::max(maxWidth, safeValueWidth(graph, value));
             }
             return maxWidth;
         }
 
-        int32_t getMaxOperandWidth(const wolvrix::lib::grh::Graph &graph, const wolvrix::lib::grh::Operation &op)
+        int32_t getMaxOperandWidth(const wolvrix::lib::grh::Graph &graph, grh::OperationId opId)
         {
             int32_t maxWidth = 1;
-            for (const auto operand : op.operands())
+            for (const auto operand : graph.opOperands(opId))
             {
                 maxWidth = std::max(maxWidth, safeValueWidth(graph, operand));
             }
@@ -68,20 +76,22 @@ namespace wolvrix::lib::transform
         }
 
         int32_t getOperandWidth(const wolvrix::lib::grh::Graph &graph,
-                                const wolvrix::lib::grh::Operation &op,
+                                grh::OperationId opId,
                                 size_t operandIndex)
         {
-            if (operandIndex >= op.operands().size())
+            const auto operands = graph.opOperands(opId);
+            if (operandIndex >= operands.size())
             {
                 return 1;
             }
-            return safeValueWidth(graph, op.operands()[operandIndex]);
+            return safeValueWidth(graph, operands[operandIndex]);
         }
 
-        uint32_t legacyWeight(const grh::Graph &graph, const grh::Operation &op)
+        uint32_t legacyWeight(const grh::Graph &graph, grh::OperationId opId)
         {
+            const OperationKind kind = graph.opKind(opId);
             uint32_t weight = 1;
-            switch (op.kind())
+            switch (kind)
             {
             case wolvrix::lib::grh::OperationKind::kConstant:
                 weight = 1;
@@ -128,17 +138,17 @@ namespace wolvrix::lib::transform
             case wolvrix::lib::grh::OperationKind::kReduceNor:
             case wolvrix::lib::grh::OperationKind::kReduceNand:
             case wolvrix::lib::grh::OperationKind::kReduceXnor:
-                weight = (static_cast<uint32_t>(getResultWidth(graph, op)) + 63u) / 64u;
+                weight = (static_cast<uint32_t>(getResultWidth(graph, opId)) + 63u) / 64u;
                 weight = std::max(weight, 1u);
                 break;
             case wolvrix::lib::grh::OperationKind::kMux:
             {
-                const uint32_t nWords = (static_cast<uint32_t>(getResultWidth(graph, op)) + 63u) / 64u;
+                const uint32_t nWords = (static_cast<uint32_t>(getResultWidth(graph, opId)) + 63u) / 64u;
                 weight = std::max(1u, nWords * 6u);
                 break;
             }
             case wolvrix::lib::grh::OperationKind::kConcat:
-                weight = std::max<uint32_t>(1u, static_cast<uint32_t>(op.operands().size()));
+                weight = std::max<uint32_t>(1u, static_cast<uint32_t>(graph.opOperands(opId).size()));
                 break;
             case wolvrix::lib::grh::OperationKind::kReplicate:
                 weight = 2;
@@ -154,22 +164,22 @@ namespace wolvrix::lib::transform
             case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
             case wolvrix::lib::grh::OperationKind::kLatchWritePort:
             {
-                const uint32_t nWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 1)) + 63u) / 64u;
+                const uint32_t nWords = (static_cast<uint32_t>(getOperandWidth(graph, opId, 1)) + 63u) / 64u;
                 weight = std::max(2u, nWords + 1u);
                 break;
             }
             case wolvrix::lib::grh::OperationKind::kMemoryWritePort:
             {
-                const uint32_t wrEnWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 0)) + 63u) / 64u;
-                const uint32_t wrDataWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 1)) + 63u) / 64u;
+                const uint32_t wrEnWords = (static_cast<uint32_t>(getOperandWidth(graph, opId, 0)) + 63u) / 64u;
+                const uint32_t wrDataWords = (static_cast<uint32_t>(getOperandWidth(graph, opId, 1)) + 63u) / 64u;
                 weight = 1u + std::max(1u, wrEnWords) + std::max(1u, wrDataWords);
                 break;
             }
             default:
             {
-                if (legacyIsCombOp(op))
+                if (legacyIsCombOp(graph, opId))
                 {
-                    const uint32_t widthScaled = (static_cast<uint32_t>(getMaxOperandWidth(graph, op)) + 63u) / 64u;
+                    const uint32_t widthScaled = (static_cast<uint32_t>(getMaxOperandWidth(graph, opId)) + 63u) / 64u;
                     weight = std::max(1u, widthScaled);
                 }
                 else
@@ -180,21 +190,21 @@ namespace wolvrix::lib::transform
             }
             }
 
-            auto getResultFanout = [&](const wolvrix::lib::grh::Operation &curOp) -> std::size_t {
+            auto getResultFanout = [&](grh::OperationId curOpId) -> std::size_t {
                 std::size_t totalFanout = 0;
-                for (const auto resultValue : curOp.results())
+                for (const auto resultValue : graph.opResults(curOpId))
                 {
                     if (!resultValue.valid())
                     {
                         continue;
                     }
-                    totalFanout += graph.getValue(resultValue).users().size();
+                    totalFanout += graph.valueUsers(resultValue).size();
                 }
                 return totalFanout;
             };
 
-            auto isWideLogicSensitiveKind = [](wolvrix::lib::grh::OperationKind kind) noexcept {
-                switch (kind)
+            auto isWideLogicSensitiveKind = [](wolvrix::lib::grh::OperationKind k) noexcept {
+                switch (k)
                 {
                 case wolvrix::lib::grh::OperationKind::kEq:
                 case wolvrix::lib::grh::OperationKind::kNe:
@@ -227,9 +237,9 @@ namespace wolvrix::lib::transform
                 }
             };
 
-            const int32_t clampedResultWidth = std::max(1, getResultWidth(graph, op));
+            const int32_t clampedResultWidth = std::max(1, getResultWidth(graph, opId));
             const std::size_t resultWords = static_cast<std::size_t>((clampedResultWidth + 63) / 64);
-            double fanoutScale = 1.0 + 0.12 * std::log2(1.0 + static_cast<double>(getResultFanout(op)));
+            double fanoutScale = 1.0 + 0.12 * std::log2(1.0 + static_cast<double>(getResultFanout(opId)));
             double widthScale = 1.0;
             if (resultWords == 2)
             {
@@ -243,7 +253,7 @@ namespace wolvrix::lib::transform
             {
                 widthScale = 1.50;
             }
-            const double specialScale = isWideLogicSensitiveKind(op.kind()) ? widthScale : 1.0;
+            const double specialScale = isWideLogicSensitiveKind(kind) ? widthScale : 1.0;
             const double scaledWeight =
                 static_cast<double>(std::max(1u, weight)) * std::max(1.0, fanoutScale) * std::max(1.0, specialScale);
 
@@ -262,15 +272,16 @@ namespace wolvrix::lib::transform
         }
 
         std::optional<uint64_t> constantMaskOnes(
-            const grh::Graph &graph, const grh::Operation &op, std::size_t index, int32_t width)
+            const grh::Graph &graph, grh::OperationId opId, std::size_t index, int32_t width)
         {
-            if (index >= op.operands().size())
+            const auto operands = graph.opOperands(opId);
+            if (index >= operands.size())
                 return std::nullopt;
-            const auto def = graph.valueDef(op.operands()[index]);
+            const auto def = graph.valueDef(operands[index]);
             if (!def.valid() || graph.opKind(def) != OperationKind::kConstant)
                 return std::nullopt;
-            const auto attr = graph.getOperation(def).attr("constValue");
-            const auto *literal = attr ? std::get_if<std::string>(&*attr) : nullptr;
+            const auto *attr = graph.opAttr(def, "constValue");
+            const auto *literal = attr ? std::get_if<std::string>(attr) : nullptr;
             if (!literal)
                 return std::nullopt;
             if (*literal == "'0")
@@ -290,15 +301,16 @@ namespace wolvrix::lib::transform
         }
 
         std::optional<uint64_t> constantMaskRuns(
-            const grh::Graph &graph, const grh::Operation &op, std::size_t index, int32_t width)
+            const grh::Graph &graph, grh::OperationId opId, std::size_t index, int32_t width)
         {
-            if (index >= op.operands().size())
+            const auto operands = graph.opOperands(opId);
+            if (index >= operands.size())
                 return std::nullopt;
-            const auto def = graph.valueDef(op.operands()[index]);
+            const auto def = graph.valueDef(operands[index]);
             if (!def.valid() || graph.opKind(def) != OperationKind::kConstant)
                 return std::nullopt;
-            const auto attr = graph.getOperation(def).attr("constValue");
-            const auto *literal = attr ? std::get_if<std::string>(&*attr) : nullptr;
+            const auto *attr = graph.opAttr(def, "constValue");
+            const auto *literal = attr ? std::get_if<std::string>(attr) : nullptr;
             if (!literal || width <= 0)
                 return std::nullopt;
             if (*literal == "'0")
@@ -328,15 +340,16 @@ namespace wolvrix::lib::transform
         }
 
         std::optional<uint64_t> constantUnsignedValue(
-            const grh::Graph &graph, const grh::Operation &op, std::size_t index)
+            const grh::Graph &graph, grh::OperationId opId, std::size_t index)
         {
-            if (index >= op.operands().size())
+            const auto operands = graph.opOperands(opId);
+            if (index >= operands.size())
                 return std::nullopt;
-            const auto def = graph.valueDef(op.operands()[index]);
+            const auto def = graph.valueDef(operands[index]);
             if (!def.valid() || graph.opKind(def) != OperationKind::kConstant)
                 return std::nullopt;
-            const auto attr = graph.getOperation(def).attr("constValue");
-            const auto *literal = attr ? std::get_if<std::string>(&*attr) : nullptr;
+            const auto *attr = graph.opAttr(def, "constValue");
+            const auto *literal = attr ? std::get_if<std::string>(attr) : nullptr;
             if (!literal)
                 return std::nullopt;
             try
@@ -362,13 +375,14 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::optional<uint64_t> verilatorWeight(const grh::Graph &graph, const grh::Operation &op)
+        std::optional<uint64_t> verilatorWeight(const grh::Graph &graph, grh::OperationId opId)
         {
-            const auto resultWidth = getResultWidth(graph, op);
-            const auto operandWidth = getMaxOperandWidth(graph, op);
+            const OperationKind kind = graph.opKind(opId);
+            const auto resultWidth = getResultWidth(graph, opId);
+            const auto operandWidth = getMaxOperandWidth(graph, opId);
             const uint64_t outWords = workWords(resultWidth);
             const uint64_t inWords = workWords(operandWidth);
-            switch (op.kind())
+            switch (kind)
             {
             case OperationKind::kAdd:
             case OperationKind::kSub:
@@ -394,7 +408,7 @@ namespace wolvrix::lib::transform
             case OperationKind::kLogicOr:
             {
                 uint64_t words = 0;
-                for (const auto operand : op.operands())
+                for (const auto operand : graph.opOperands(opId))
                     words += workWords(safeValueWidth(graph, operand));
                 return words + 1u;
             }
@@ -412,7 +426,7 @@ namespace wolvrix::lib::transform
             case OperationKind::kMux:
                 return 1u + outWords;
             case OperationKind::kConcat:
-                return outWords + op.operands().size();
+                return outWords + graph.opOperands(opId).size();
             case OperationKind::kShl:
             case OperationKind::kLShr:
             case OperationKind::kAShr:
@@ -422,17 +436,17 @@ namespace wolvrix::lib::transform
             case OperationKind::kSliceDynamic:
             case OperationKind::kSliceArray:
                 // A narrow indexed select reads adjacent words, not the entire input.
-                return 2u + 2u * outWords + (op.kind() == OperationKind::kSliceArray ? 1u : 0u);
+                return 2u + 2u * outWords + (kind == OperationKind::kSliceArray ? 1u : 0u);
             case OperationKind::kRegisterWritePort:
             case OperationKind::kLatchWritePort:
             case OperationKind::kMemoryWritePort:
             {
-                const bool memory = op.kind() == OperationKind::kMemoryWritePort;
+                const bool memory = kind == OperationKind::kMemoryWritePort;
                 const auto dataIndex = memory ? 2u : 1u;
                 const auto maskIndex = memory ? 3u : 2u;
-                const int32_t width = getOperandWidth(graph, op, dataIndex);
+                const int32_t width = getOperandWidth(graph, opId, dataIndex);
                 const uint64_t words = workWords(width);
-                const auto ones = constantMaskOnes(graph, op, maskIndex, width);
+                const auto ones = constantMaskOnes(graph, opId, maskIndex, width);
                 if (ones && *ones == 0)
                     return 1u;
                 if (ones && *ones == static_cast<uint64_t>(width))
@@ -457,25 +471,26 @@ namespace wolvrix::lib::transform
             return (static_cast<uint64_t>(width) + 63u) / 64u;
         }
 
-        uint64_t grhsimBoundaryStorageWeight(const grh::Graph &graph, const grh::Operation &op)
+        uint64_t grhsimBoundaryStorageWeight(const grh::Graph &graph, grh::OperationId opId)
         {
             // Scheduling is not available before partitioning. Distinct
             // consumers are a structural proxy for a supernode boundary;
             // a staged-write operand definitely survives the compute phase.
             // Constants, aliases and direct state views do not create stores.
-            if (!legacyIsCombOp(op) || op.kind() == OperationKind::kConstant ||
-                op.kind() == OperationKind::kAssign)
+            const OperationKind kind = graph.opKind(opId);
+            if (kind == OperationKind::kConstant ||
+                kind == OperationKind::kAssign ||
+                !legacyIsCombOp(graph, opId))
                 return 0u;
             uint64_t weight = 0u;
-            for (const auto result : op.results())
+            for (const auto result : graph.opResults(opId))
             {
                 if (graph.valueType(result) != grh::ValueType::Logic)
                     continue;
                 grh::OperationId firstUser;
                 bool distinctConsumers = false;
                 bool staged = false;
-                const auto valueInfo = graph.getValue(result);
-                for (const auto &user : valueInfo.users())
+                for (const auto &user : graph.valueUsers(result))
                 {
                     if (!user.operation.valid())
                         continue;
@@ -483,10 +498,10 @@ namespace wolvrix::lib::transform
                         firstUser = user.operation;
                     else if (firstUser != user.operation)
                         distinctConsumers = true;
-                    const auto kind = graph.opKind(user.operation);
-                    staged |= kind == OperationKind::kRegisterWritePort ||
-                              kind == OperationKind::kLatchWritePort ||
-                              kind == OperationKind::kMemoryWritePort;
+                    const auto uKind = graph.opKind(user.operation);
+                    staged |= uKind == OperationKind::kRegisterWritePort ||
+                              uKind == OperationKind::kLatchWritePort ||
+                              uKind == OperationKind::kMemoryWritePort;
                     if (distinctConsumers)
                         break;
                 }
@@ -501,13 +516,14 @@ namespace wolvrix::lib::transform
             return weight;
         }
 
-        std::optional<uint64_t> grhsimWeight(const grh::Graph &graph, const grh::Operation &op)
+        std::optional<uint64_t> grhsimWeight(const grh::Graph &graph, grh::OperationId opId)
         {
             // Static work per activation, not a prediction of toggle frequency.
             // Do not charge per-bit SV staging or Verilator's 32-bit WData here.
-            const uint64_t outWords = grhsimWords(getResultWidth(graph, op));
-            const uint64_t inWords = grhsimWords(getMaxOperandWidth(graph, op));
-            switch (op.kind())
+            const OperationKind kind = graph.opKind(opId);
+            const uint64_t outWords = grhsimWords(getResultWidth(graph, opId));
+            const uint64_t inWords = grhsimWords(getMaxOperandWidth(graph, opId));
+            switch (kind)
             {
             case OperationKind::kConstant:
             case OperationKind::kRegister:
@@ -548,11 +564,12 @@ namespace wolvrix::lib::transform
             case OperationKind::kLogicOr:
             {
                 uint64_t words = 1u;
-                for (const auto value : op.operands())
+                for (const auto value : graph.opOperands(opId))
                 {
                     // Boolean inputs need no extra truth-value conversion.
-                    if (safeValueWidth(graph, value) > 1)
-                        words += grhsimWords(safeValueWidth(graph, value));
+                    const int32_t w = safeValueWidth(graph, value);
+                    if (w > 1)
+                        words += grhsimWords(w);
                 }
                 return words;
             }
@@ -572,7 +589,7 @@ namespace wolvrix::lib::transform
             case OperationKind::kConcat:
             {
                 uint64_t words = 0;
-                for (const auto value : op.operands())
+                for (const auto value : graph.opOperands(opId))
                     words += grhsimWords(safeValueWidth(graph, value));
                 // Word-wise insertion, not one iteration per result bit.
                 return outWords + words;
@@ -582,7 +599,7 @@ namespace wolvrix::lib::transform
             case OperationKind::kShl:
             case OperationKind::kLShr:
             case OperationKind::kAShr:
-                return constantUnsignedValue(graph, op, 1) ? outWords : 2u * outWords;
+                return constantUnsignedValue(graph, opId, 1) ? outWords : 2u * outWords;
             case OperationKind::kSliceDynamic:
             case OperationKind::kSliceArray:
                 return 2u + 2u * outWords;
@@ -592,10 +609,10 @@ namespace wolvrix::lib::transform
             case OperationKind::kLatchWritePort:
             case OperationKind::kMemoryWritePort:
             {
-                const bool memory = op.kind() == OperationKind::kMemoryWritePort;
-                const int32_t width = getOperandWidth(graph, op, memory ? 2u : 1u);
+                const bool memory = kind == OperationKind::kMemoryWritePort;
+                const int32_t width = getOperandWidth(graph, opId, memory ? 2u : 1u);
                 const uint64_t words = grhsimWords(width);
-                const auto ones = constantMaskOnes(graph, op, memory ? 3u : 2u, width);
+                const auto ones = constantMaskOnes(graph, opId, memory ? 3u : 2u, width);
                 if (ones && *ones == 0u)
                     return 1u;
                 // Staging, state comparison and commit copy, plus the shared
@@ -611,13 +628,12 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::optional<uint64_t> verilatorLoweredWeight(const grh::Graph &graph, const grh::Operation &op)
+        std::optional<uint64_t> verilatorLoweredWeight(const grh::Graph &graph, grh::OperationId opId)
         {
-            const auto resultWidth = getResultWidth(graph, op);
-            const auto operandWidth = getMaxOperandWidth(graph, op);
+            const OperationKind kind = graph.opKind(opId);
+            const auto resultWidth = getResultWidth(graph, opId);
             const uint64_t outWords = workWords(resultWidth);
-            const uint64_t inWords = workWords(operandWidth);
-            switch (op.kind())
+            switch (kind)
             {
             case OperationKind::kShl:
             case OperationKind::kLShr:
@@ -625,17 +641,17 @@ namespace wolvrix::lib::transform
                 // A constant shift is folded to a fixed shift/mask sequence by
                 // the generated-code compiler.  Keep one word of expression
                 // overhead instead of charging the dynamic-shift path twice.
-                return constantUnsignedValue(graph, op, 1) ? 1u + outWords : 2u * outWords;
+                return constantUnsignedValue(graph, opId, 1) ? 1u + outWords : 2u * outWords;
             case OperationKind::kRegisterWritePort:
             case OperationKind::kLatchWritePort:
             case OperationKind::kMemoryWritePort:
             {
-                const bool memory = op.kind() == OperationKind::kMemoryWritePort;
+                const bool memory = kind == OperationKind::kMemoryWritePort;
                 const auto dataIndex = memory ? 2u : 1u;
                 const auto maskIndex = memory ? 3u : 2u;
-                const int32_t width = getOperandWidth(graph, op, dataIndex);
+                const int32_t width = getOperandWidth(graph, opId, dataIndex);
                 const uint64_t words = workWords(width);
-                const auto runs = constantMaskRuns(graph, op, maskIndex, width);
+                const auto runs = constantMaskRuns(graph, opId, maskIndex, width);
                 if (!runs)
                 {
                     // Unknown/dynamic masks still use the conservative bit
@@ -655,7 +671,7 @@ namespace wolvrix::lib::transform
                 return 1u + *runs + words;
             }
             default:
-                return verilatorWeight(graph, op);
+                return verilatorWeight(graph, opId);
             }
         }
     }
@@ -673,37 +689,43 @@ namespace wolvrix::lib::transform
     }
 
     RepcutOperationCost estimateRepcutOperationCost(
-        const grh::Graph &graph, const grh::Operation &op, RepcutCostModel model)
+        const grh::Graph &graph, grh::OperationId opId, RepcutCostModel model)
     {
         if (model == RepcutCostModel::kLegacy)
-            return {legacyWeight(graph, op), false};
+            return {legacyWeight(graph, opId), false};
         if (model == RepcutCostModel::kGrhsimV1)
         {
-            if (const auto weight = grhsimWeight(graph, op))
+            if (const auto weight = grhsimWeight(graph, opId))
             {
                 return {static_cast<uint32_t>(std::clamp<uint64_t>(
-                            *weight + grhsimBoundaryStorageWeight(graph, op), 1u,
+                            *weight + grhsimBoundaryStorageWeight(graph, opId), 1u,
                             std::numeric_limits<uint32_t>::max() - 1u)), false};
             }
-            return {legacyWeight(graph, op), true};
+            return {legacyWeight(graph, opId), true};
         }
         if (model != RepcutCostModel::kVerilatorV1)
         {
             if (model != RepcutCostModel::kVerilatorLoweredV1)
                 throw std::invalid_argument("unknown repcut cost model");
-            if (const auto weight = verilatorLoweredWeight(graph, op))
+            if (const auto weight = verilatorLoweredWeight(graph, opId))
             {
                 return {static_cast<uint32_t>(std::clamp<uint64_t>(
                             *weight, 1u, std::numeric_limits<uint32_t>::max() - 1u)), false};
             }
-            return {legacyWeight(graph, op), true};
+            return {legacyWeight(graph, opId), true};
         }
-        if (const auto weight = verilatorWeight(graph, op))
+        if (const auto weight = verilatorWeight(graph, opId))
         {
             // UINT32_MAX is reserved by the caller as the uncomputed-cache sentinel.
             return {static_cast<uint32_t>(std::clamp<uint64_t>(
                         *weight, 1u, std::numeric_limits<uint32_t>::max() - 1u)), false};
         }
-        return {legacyWeight(graph, op), true};
+        return {legacyWeight(graph, opId), true};
+    }
+
+    RepcutOperationCost estimateRepcutOperationCost(
+        const grh::Graph &graph, const grh::Operation &op, RepcutCostModel model)
+    {
+        return estimateRepcutOperationCost(graph, op.id(), model);
     }
 }

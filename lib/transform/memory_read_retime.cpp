@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -448,39 +449,45 @@ namespace wolvrix::lib::transform
             GraphIndex index;
             for (const OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                switch (op.kind())
+                const auto kind = graph.opKind(opId);
+                switch (kind)
                 {
                 case OperationKind::kRegister:
-                    index.registerDecls.emplace(std::string(op.symbolText()), opId);
+                    index.registerDecls.emplace(std::string(graph.symbolText(graph.operationSymbol(opId))), opId);
                     break;
                 case OperationKind::kMemory:
-                    index.memoryDecls.emplace(std::string(op.symbolText()), opId);
+                    index.memoryDecls.emplace(std::string(graph.symbolText(graph.operationSymbol(opId))), opId);
                     break;
                 case OperationKind::kRegisterReadPort:
                 {
-                    auto regSymbol = getAttr<std::string>(op, "regSymbol");
-                    if (regSymbol)
+                    if (const auto *attr = graph.opAttr(opId, "regSymbol"))
                     {
-                        index.registerReadPorts[*regSymbol].push_back(opId);
+                        if (const auto *regSymbol = std::get_if<std::string>(attr))
+                        {
+                            index.registerReadPorts[*regSymbol].push_back(opId);
+                        }
                     }
                     break;
                 }
                 case OperationKind::kRegisterWritePort:
                 {
-                    auto regSymbol = getAttr<std::string>(op, "regSymbol");
-                    if (regSymbol)
+                    if (const auto *attr = graph.opAttr(opId, "regSymbol"))
                     {
-                        index.registerWritePorts[*regSymbol].push_back(opId);
+                        if (const auto *regSymbol = std::get_if<std::string>(attr))
+                        {
+                            index.registerWritePorts[*regSymbol].push_back(opId);
+                        }
                     }
                     break;
                 }
                 case OperationKind::kMemoryWritePort:
                 {
-                    auto memSymbol = getAttr<std::string>(op, "memSymbol");
-                    if (memSymbol)
+                    if (const auto *attr = graph.opAttr(opId, "memSymbol"))
                     {
-                        index.memoryWritePorts[*memSymbol].push_back(opId);
+                        if (const auto *memSymbol = std::get_if<std::string>(attr))
+                        {
+                            index.memoryWritePorts[*memSymbol].push_back(opId);
+                        }
                     }
                     break;
                 }
@@ -542,14 +549,12 @@ namespace wolvrix::lib::transform
             int64_t skipMalformed = 0;
         };
 
-        bool opStillAlive(const wolvrix::lib::grh::Graph &graph, OperationId opId)
-        {
-            const auto ops = graph.operations();
-            return std::find(ops.begin(), ops.end(), opId) != ops.end();
-        }
-
         void rebindOutputPorts(wolvrix::lib::grh::Graph &graph, ValueId from, ValueId to)
         {
+            if (!graph.valueIsOutput(from))
+            {
+                return;
+            }
             std::vector<std::string> names;
             for (const auto &port : graph.outputPorts())
             {
@@ -655,13 +660,10 @@ namespace wolvrix::lib::transform
                 ++stats.skipAddrFanout;
                 return std::nullopt;
             }
-            for (const auto &port : graph.outputPorts())
+            if (graph.valueIsOutput(addressValue))
             {
-                if (port.value == addressValue)
-                {
-                    ++stats.skipAddrFanout;
-                    return std::nullopt;
-                }
+                ++stats.skipAddrFanout;
+                return std::nullopt;
             }
 
             const auto regWriteIt = index.registerWritePorts.find(*addressRegSymbol);
@@ -976,8 +978,7 @@ namespace wolvrix::lib::transform
             std::vector<Candidate> candidates;
             for (const OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                if (op.kind() != OperationKind::kMemoryReadPort)
+                if (graph.opKind(opId) != OperationKind::kMemoryReadPort)
                 {
                     continue;
                 }
@@ -991,9 +992,10 @@ namespace wolvrix::lib::transform
                 candidates.push_back(std::move(*candidate));
             }
 
+            std::unordered_set<OperationId, wolvrix::lib::grh::OperationIdHash> erasedOps;
             for (const auto &candidate : candidates)
             {
-                if (!opStillAlive(graph, candidate.memoryReadOp))
+                if (erasedOps.find(candidate.memoryReadOp) != erasedOps.end())
                 {
                     continue;
                 }
@@ -1005,6 +1007,13 @@ namespace wolvrix::lib::transform
                     error(graph, graph.getOperation(candidate.memoryReadOp), "failed to rewrite candidate");
                     result.failed = true;
                     continue;
+                }
+                erasedOps.insert(candidate.memoryReadOp);
+                if (candidate.mode == Candidate::Mode::Rom)
+                {
+                    erasedOps.insert(candidate.addressReadOp);
+                    erasedOps.insert(candidate.addressWriteOp);
+                    erasedOps.insert(candidate.addressRegisterOp);
                 }
                 result.changed = true;
                 ++stats.retimed;

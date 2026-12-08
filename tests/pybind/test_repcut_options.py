@@ -86,6 +86,17 @@ class RepcutOptionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "communication_value_edge_weight_scale must be a non-negative integer"):
                     _compile_repcut_kwargs({"communication_value_edge_weight_scale": value})
 
+    def test_boundary_bundle_limit(self) -> None:
+        self.assertEqual(_compile_repcut_kwargs({"max_boundary_bundle_bits": None}), [])
+        for bits in (0, 17, 2048, 4096, 2**31 - 1):
+            with self.subTest(bits=bits):
+                self.assertEqual(_compile_repcut_kwargs({"max_boundary_bundle_bits": bits}),
+                                 ["-max-boundary-bundle-bits", str(bits)])
+        for bits in (-1, False, 2**31, 1.5, "2048"):
+            with self.subTest(bits=bits):
+                with self.assertRaisesRegex(ValueError, "max_boundary_bundle_bits"):
+                    _compile_repcut_kwargs({"max_boundary_bundle_bits": bits})
+
     def test_unknown_options_remain_strictly_rejected(self) -> None:
         with self.assertRaisesRegex(TypeError, "unknown_weight_option"):
             _compile_repcut_kwargs({"unknown_weight_option": "baseline"})

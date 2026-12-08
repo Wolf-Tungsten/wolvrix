@@ -73,12 +73,11 @@ inline BehaviorStateLayout behaviorStateLayout(const Graph& graph, const Operati
 inline void validateBehaviorOwnership(const Graph& graph) {
     std::unordered_set<std::string> owned;
     for (auto id:graph.operations()) {
+        if(graph.opKind(id)!=OperationKind::kBehaviorStateGroup) continue;
         auto op=graph.getOperation(id);
-        if(op.kind()==OperationKind::kBehaviorStateGroup) {
-            behaviorStateLayout(graph,op);
-            auto name=behaviorAttr<std::string>(op,"memSymbol");
-            if(!owned.insert(name).second) throw std::runtime_error("duplicate behavior state owner");
-        }
+        behaviorStateLayout(graph,op);
+        auto name=behaviorAttr<std::string>(op,"memSymbol");
+        if(!owned.insert(name).second) throw std::runtime_error("duplicate behavior state owner");
     }
     if(owned.empty()) return;
     struct ObserverState {
@@ -92,35 +91,53 @@ inline void validateBehaviorOwnership(const Graph& graph) {
     std::unordered_map<std::string, ObserverState> states;
     std::vector<ValueId> todo;
     for(auto id:graph.operations()) {
-        auto op=graph.getOperation(id);
-        if (op.kind()==OperationKind::kRegister || op.kind()==OperationKind::kLatch || op.kind()==OperationKind::kMemory)
+        const auto kind = graph.opKind(id);
+        switch (kind) {
+        case OperationKind::kRegister:
+        case OperationKind::kLatch:
+        case OperationKind::kMemory: {
+            auto op=graph.getOperation(id);
             states[std::string(op.symbolText())].allowed = isObserver(op);
-        const char* readSymbol = op.kind()==OperationKind::kRegisterReadPort ? "regSymbol" :
-            op.kind()==OperationKind::kLatchReadPort ? "latchSymbol" :
-            op.kind()==OperationKind::kMemoryReadPort ? "memSymbol" : nullptr;
-        if (readSymbol) {
-            auto& readers = states[behaviorAttr<std::string>(op, readSymbol)].reads;
-            readers.insert(readers.end(), op.results().begin(), op.results().end());
+            break;
         }
-        if(op.kind()==OperationKind::kMemoryReadPort && owned.contains(behaviorAttr<std::string>(op,"memSymbol")))
-            todo.insert(todo.end(),op.results().begin(),op.results().end());
-        if((op.kind()==OperationKind::kMemoryWritePort || op.kind()==OperationKind::kMemoryFillPort) &&
-            owned.contains(behaviorAttr<std::string>(op,"memSymbol")))
-            throw std::runtime_error("behavior backing store has an ordinary writer");
+        case OperationKind::kRegisterReadPort:
+        case OperationKind::kLatchReadPort:
+        case OperationKind::kMemoryReadPort: {
+            auto op=graph.getOperation(id);
+            const char* readSymbol = kind==OperationKind::kRegisterReadPort ? "regSymbol" :
+                kind==OperationKind::kLatchReadPort ? "latchSymbol" : "memSymbol";
+            auto sym = behaviorAttr<std::string>(op, readSymbol);
+            auto results = graph.opResults(id);
+            auto& readers = states[sym].reads;
+            readers.insert(readers.end(), results.begin(), results.end());
+            if(kind==OperationKind::kMemoryReadPort && owned.contains(sym))
+                todo.insert(todo.end(), results.begin(), results.end());
+            break;
+        }
+        case OperationKind::kMemoryWritePort:
+        case OperationKind::kMemoryFillPort: {
+            auto op=graph.getOperation(id);
+            if(owned.contains(behaviorAttr<std::string>(op,"memSymbol")))
+                throw std::runtime_error("behavior backing store has an ordinary writer");
+            break;
+        }
+        default:
+            break;
+        }
     }
     std::unordered_set<ValueId,ValueIdHash> seen;
     while(!todo.empty()) {
         auto value=todo.back();todo.pop_back();
         if(!seen.insert(value).second) continue;
-        const auto current = graph.getValue(value);
-        for(const auto& use:current.users()) {
-            auto op=graph.getOperation(use.operation);
-            if(op.kind()==OperationKind::kBehaviorStateGroup) continue;
-            switch(op.kind()) {
+        for(const auto& use:graph.valueUsers(value)) {
+            const auto kind = graph.opKind(use.operation);
+            if(kind==OperationKind::kBehaviorStateGroup) continue;
+            switch(kind) {
             case OperationKind::kRegisterWritePort: case OperationKind::kLatchWritePort:
             case OperationKind::kMemoryWritePort: case OperationKind::kMemoryFillPort: {
-                const char* attr = op.kind()==OperationKind::kRegisterWritePort ? "regSymbol" :
-                    op.kind()==OperationKind::kLatchWritePort ? "latchSymbol" : "memSymbol";
+                auto op=graph.getOperation(use.operation);
+                const char* attr = kind==OperationKind::kRegisterWritePort ? "regSymbol" :
+                    kind==OperationKind::kLatchWritePort ? "latchSymbol" : "memSymbol";
                 const auto& state = states.at(behaviorAttr<std::string>(op, attr));
                 if (!state.allowed) throw std::runtime_error("observer group feeds unowned state/effect");
                 // Continue across debug delay storage: a label must not hide a
@@ -128,15 +145,18 @@ inline void validateBehaviorOwnership(const Graph& graph) {
                 todo.insert(todo.end(), state.reads.begin(), state.reads.end());
                 break;
             }
-            case OperationKind::kDpicCall: case OperationKind::kSystemTask:
-                if (!isObserver(op) || !op.results().empty())
+            case OperationKind::kDpicCall: case OperationKind::kSystemTask: {
+                auto op=graph.getOperation(use.operation);
+                if (!isObserver(op) || !graph.opResults(use.operation).empty())
                     throw std::runtime_error("observer group feeds unowned state/effect");
                 break;
+            }
             case OperationKind::kXMRWrite:
                 throw std::runtime_error("observer group feeds unowned state/effect");
             default: break;
             }
-            todo.insert(todo.end(),op.results().begin(),op.results().end());
+            const auto results = graph.opResults(use.operation);
+            todo.insert(todo.end(),results.begin(),results.end());
         }
     }
 }

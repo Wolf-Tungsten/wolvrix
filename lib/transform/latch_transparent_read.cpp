@@ -70,6 +70,13 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
+                const auto kind = graph.opKind(opId);
+                if (kind != wolvrix::lib::grh::OperationKind::kLatch &&
+                    kind != wolvrix::lib::grh::OperationKind::kLatchWritePort &&
+                    kind != wolvrix::lib::grh::OperationKind::kLatchReadPort)
+                {
+                    continue;
+                }
                 const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
                 
                 if (op.kind() == wolvrix::lib::grh::OperationKind::kLatch)

@@ -1,4 +1,5 @@
 #include "core/load.hpp"
+#include "core/grh_binary.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -779,6 +780,10 @@ namespace wolvrix::lib::load
 
     wolvrix::lib::grh::Design LoadJson::load(std::string_view json)
     {
+        if (wolvrix::lib::store::isBinaryGrh(json))
+        {
+            return wolvrix::lib::store::deserializeDesignBinary(json);
+        }
         const bool timingEnabled = jsonTimingEnabled();
         const std::size_t progressStep = timingEnabled ? jsonTimingStep() : 0;
         TimingClock::time_point totalStart;

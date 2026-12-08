@@ -1,6 +1,7 @@
 #include "core/grh.hpp"
 #include "core/transform.hpp"
 #include "slang/numeric/SVInt.h"
+#include "slang/text/Json.h"
 #include "transform/comb_lane_pack.hpp"
 #include "transform/reg_to_mem.hpp"
 #include "transform/simplify.hpp"

@@ -180,26 +180,6 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        wolvrix::lib::grh::OperationId findInstanceOp(const wolvrix::lib::grh::Graph &graph,
-                                            std::string_view instanceName)
-        {
-            for (const auto opId : graph.operations())
-            {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance &&
-                    op.kind() != wolvrix::lib::grh::OperationKind::kBlackbox)
-                {
-                    continue;
-                }
-                auto name = getAttrString(op, "instanceName");
-                if (name && *name == instanceName)
-                {
-                    return opId;
-                }
-            }
-            return wolvrix::lib::grh::OperationId::invalid();
-        }
-
         int32_t normalizeWidth(int32_t width)
         {
             return width > 0 ? width : 1;
@@ -433,35 +413,166 @@ namespace wolvrix::lib::transform
             return value;
         };
 
+        struct InstanceRef
+        {
+            wolvrix::lib::grh::Graph *graph = nullptr;
+            wolvrix::lib::grh::OperationId opId = wolvrix::lib::grh::OperationId::invalid();
+        };
+
+        struct InstanceKey
+        {
+            const wolvrix::lib::grh::Graph *graph = nullptr;
+            uint32_t opIdx = 0;
+            bool operator==(const InstanceKey &other) const noexcept
+            {
+                return graph == other.graph && opIdx == other.opIdx;
+            }
+        };
+
+        struct InstanceKeyHash
+        {
+            std::size_t operator()(const InstanceKey &key) const noexcept
+            {
+                return std::hash<const void *>{}(key.graph) ^ (static_cast<std::size_t>(key.opIdx) * 2654435761u);
+            }
+        };
+
+        struct InstancePortCacheEntry
+        {
+            wolvrix::lib::grh::Graph *graph = nullptr;
+            wolvrix::lib::grh::OperationId opId = wolvrix::lib::grh::OperationId::invalid();
+            std::vector<std::string> outputNames;
+            std::unordered_map<std::string, wolvrix::lib::grh::ValueId> outputPorts;
+            std::vector<std::string> inputNames;
+            std::unordered_map<std::string, wolvrix::lib::grh::ValueId> inputPorts;
+            std::size_t inoutCount = 0;
+            bool outputDirty = false;
+            bool inputDirty = false;
+        };
+
+        std::unordered_map<const wolvrix::lib::grh::Graph *,
+                           std::unordered_map<std::string, wolvrix::lib::grh::OperationId>>
+            instanceNameIndex;
+        std::unordered_map<std::string, std::vector<InstanceRef>> instancesByModule;
+        instanceNameIndex.reserve(graphCount);
+        for (auto &graphEntry : design().graphs())
+        {
+            wolvrix::lib::grh::Graph &g = *graphEntry.second;
+            auto &byName = instanceNameIndex[&g];
+            for (const auto opId : g.operations())
+            {
+                const auto kind = g.opKind(opId);
+                if (kind != wolvrix::lib::grh::OperationKind::kInstance &&
+                    kind != wolvrix::lib::grh::OperationKind::kBlackbox)
+                {
+                    continue;
+                }
+                if (const auto *instAttr = g.opAttr(opId, "instanceName"))
+                {
+                    if (const auto *instName = std::get_if<std::string>(instAttr); instName && !instName->empty())
+                    {
+                        byName.try_emplace(*instName, opId);
+                    }
+                }
+                if (const auto *modAttr = g.opAttr(opId, "moduleName"))
+                {
+                    if (const auto *modName = std::get_if<std::string>(modAttr); modName && !modName->empty())
+                    {
+                        instancesByModule[*modName].push_back(InstanceRef{&g, opId});
+                    }
+                }
+            }
+        }
+
+        auto lookupInstanceOp = [&](const wolvrix::lib::grh::Graph &graph,
+                                    const std::string &instanceName) -> wolvrix::lib::grh::OperationId {
+            auto gIt = instanceNameIndex.find(&graph);
+            if (gIt == instanceNameIndex.end())
+            {
+                return wolvrix::lib::grh::OperationId::invalid();
+            }
+            auto it = gIt->second.find(instanceName);
+            return it != gIt->second.end() ? it->second : wolvrix::lib::grh::OperationId::invalid();
+        };
+
+        std::unordered_map<InstanceKey, InstancePortCacheEntry, InstanceKeyHash> instancePortCache;
+        auto getInstancePortCache = [&](wolvrix::lib::grh::Graph &graph,
+                                        wolvrix::lib::grh::OperationId opId) -> InstancePortCacheEntry & {
+            const InstanceKey key{&graph, opId.index};
+            auto [it, inserted] = instancePortCache.try_emplace(key);
+            if (inserted)
+            {
+                auto &entry = it->second;
+                entry.graph = &graph;
+                entry.opId = opId;
+                if (const auto *a = graph.opAttr(opId, "outputPortName"))
+                {
+                    if (const auto *v = std::get_if<std::vector<std::string>>(a))
+                    {
+                        entry.outputNames = *v;
+                    }
+                }
+                if (const auto *a = graph.opAttr(opId, "inputPortName"))
+                {
+                    if (const auto *v = std::get_if<std::vector<std::string>>(a))
+                    {
+                        entry.inputNames = *v;
+                    }
+                }
+                if (const auto *a = graph.opAttr(opId, "inoutPortName"))
+                {
+                    if (const auto *v = std::get_if<std::vector<std::string>>(a))
+                    {
+                        entry.inoutCount = v->size();
+                    }
+                }
+                const auto resultsSpan = graph.opResults(opId);
+                const std::size_t outLim = std::min(entry.outputNames.size(), resultsSpan.size());
+                entry.outputPorts.reserve(outLim);
+                for (std::size_t i = 0; i < outLim; ++i)
+                {
+                    entry.outputPorts.try_emplace(entry.outputNames[i], resultsSpan[i]);
+                }
+                const auto operandsSpan = graph.opOperands(opId);
+                const std::size_t inLim = std::min(entry.inputNames.size(), operandsSpan.size());
+                entry.inputPorts.reserve(inLim);
+                for (std::size_t i = 0; i < inLim; ++i)
+                {
+                    entry.inputPorts.try_emplace(entry.inputNames[i], operandsSpan[i]);
+                }
+            }
+            return it->second;
+        };
+
         auto ensureInstanceOutput = [&](wolvrix::lib::grh::Graph &graph,
                                         wolvrix::lib::grh::OperationId opId,
                                         const std::string &portName,
                                         int32_t width,
                                         bool isSigned) -> wolvrix::lib::grh::ValueId {
-            const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-            auto names = getAttrStrings(op, "outputPortName");
-            const auto inoutNames = getAttrStrings(op, "inoutPortName");
-            const auto resultsSpan = op.results();
-            const std::size_t limit = std::min(names.size(), resultsSpan.size());
-            for (std::size_t i = 0; i < limit; ++i)
+            auto &cache = getInstancePortCache(graph, opId);
+            if (auto it = cache.outputPorts.find(portName); it != cache.outputPorts.end())
             {
-                if (names[i] == portName)
-                {
-                    return resultsSpan[i];
-                }
+                return it->second;
             }
             wolvrix::lib::grh::SymbolId sym = makeInternalValueSymbol(graph);
             wolvrix::lib::grh::ValueId value =
                 createValue(graph, sym, normalizeWidth(width), isSigned,
                             wolvrix::lib::grh::ValueType::Logic, "instance_out");
-            const std::size_t inoutCount = inoutNames.size();
-            const std::size_t resultCount = resultsSpan.size();
+            const std::size_t resultCount = graph.opResults(opId).size();
             const std::size_t outputLimit =
-                resultCount > inoutCount * 2 ? resultCount - inoutCount * 2 : 0U;
-            const std::size_t insertIndex = std::min(names.size(), outputLimit);
-            graph.insertResult(opId, insertIndex, value);
-            names.push_back(portName);
-            graph.setAttr(opId, "outputPortName", names);
+                resultCount > cache.inoutCount * 2 ? resultCount - cache.inoutCount * 2 : 0U;
+            const std::size_t insertIndex = std::min(cache.outputNames.size(), outputLimit);
+            if (insertIndex == resultCount)
+            {
+                graph.addResult(opId, value);
+            }
+            else
+            {
+                graph.insertResult(opId, insertIndex, value);
+            }
+            cache.outputNames.push_back(portName);
+            cache.outputPorts.emplace(portName, value);
+            cache.outputDirty = true;
             result.changed = true;
             return value;
         };
@@ -470,30 +581,30 @@ namespace wolvrix::lib::transform
                                        wolvrix::lib::grh::OperationId opId,
                                        const std::string &portName,
                                        wolvrix::lib::grh::ValueId value) -> wolvrix::lib::grh::ValueId {
-            const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-            auto names = getAttrStrings(op, "inputPortName");
-            const auto inoutNames = getAttrStrings(op, "inoutPortName");
-            const auto operandsSpan = op.operands();
-            const std::size_t limit = std::min(names.size(), operandsSpan.size());
-            for (std::size_t i = 0; i < limit; ++i)
+            auto &cache = getInstancePortCache(graph, opId);
+            if (auto it = cache.inputPorts.find(portName); it != cache.inputPorts.end())
             {
-                if (names[i] == portName)
+                if (it->second != value)
                 {
-                    if (operandsSpan[i] != value)
-                    {
-                        warning(graph, op, "XMR input port already connected; keeping existing operand");
-                    }
-                    return operandsSpan[i];
+                    warning(graph, graph.getOperation(opId), "XMR input port already connected; keeping existing operand");
                 }
+                return it->second;
             }
-            const std::size_t inoutCount = inoutNames.size();
-            const std::size_t operandCount = operandsSpan.size();
+            const std::size_t operandCount = graph.opOperands(opId).size();
             const std::size_t inputLimit =
-                operandCount > inoutCount ? operandCount - inoutCount : 0U;
-            const std::size_t insertIndex = std::min(names.size(), inputLimit);
-            graph.insertOperand(opId, insertIndex, value);
-            names.push_back(portName);
-            graph.setAttr(opId, "inputPortName", names);
+                operandCount > cache.inoutCount ? operandCount - cache.inoutCount : 0U;
+            const std::size_t insertIndex = std::min(cache.inputNames.size(), inputLimit);
+            if (insertIndex == operandCount)
+            {
+                graph.addOperand(opId, value);
+            }
+            else
+            {
+                graph.insertOperand(opId, insertIndex, value);
+            }
+            cache.inputNames.push_back(portName);
+            cache.inputPorts.emplace(portName, value);
+            cache.inputDirty = true;
             result.changed = true;
             return value;
         };
@@ -619,15 +730,15 @@ namespace wolvrix::lib::transform
             for (std::size_t i = 0; i + 1 < segments.size(); ++i)
             {
                 const std::string &instName = segments[i];
-                wolvrix::lib::grh::OperationId instOp = findInstanceOp(*current, instName);
+                wolvrix::lib::grh::OperationId instOp = lookupInstanceOp(*current, instName);
                 if (!instOp.valid())
                 {
                     warning(root, root.getOperation(opId),
                             "XMR read instance not found: " + instName);
                     return std::nullopt;
                 }
-                const wolvrix::lib::grh::Operation op = current->getOperation(instOp);
-                auto moduleName = getAttrString(op, "moduleName");
+                const auto *modAttr = current->opAttr(instOp, "moduleName");
+                const std::string *moduleName = modAttr ? std::get_if<std::string>(modAttr) : nullptr;
                 if (!moduleName || moduleName->empty())
                 {
                     warning(root, root.getOperation(opId),
@@ -683,16 +794,15 @@ namespace wolvrix::lib::transform
                 bool newPort = false;
                 propagated = ensureOutputPort(*childGraph, portName, propagated, &newPort);
 
-                const wolvrix::lib::grh::Value childValue = childGraph->getValue(propagated);
+                const int32_t childWidth = childGraph->valueWidth(propagated);
+                const bool childSigned = childGraph->valueSigned(propagated);
                 if (newPort)
                 {
                     pendingOutputPorts.push_back(
-                        PendingPort{childGraph->symbol(), portName,
-                                    childValue.width(), childValue.isSigned()});
+                        PendingPort{childGraph->symbol(), portName, childWidth, childSigned});
                 }
                 wolvrix::lib::grh::ValueId parentValue =
-                    ensureInstanceOutput(*parentGraph, instOp, portName,
-                                         childValue.width(), childValue.isSigned());
+                    ensureInstanceOutput(*parentGraph, instOp, portName, childWidth, childSigned);
                 propagated = parentValue;
             }
 
@@ -738,15 +848,15 @@ namespace wolvrix::lib::transform
             for (std::size_t i = 0; i + 1 < segments.size(); ++i)
             {
                 const std::string &instName = segments[i];
-                wolvrix::lib::grh::OperationId instOp = findInstanceOp(*current, instName);
+                wolvrix::lib::grh::OperationId instOp = lookupInstanceOp(*current, instName);
                 if (!instOp.valid())
                 {
                     warning(root, root.getOperation(opId),
                             "XMR write instance not found: " + instName);
                     return false;
                 }
-                const wolvrix::lib::grh::Operation op = current->getOperation(instOp);
-                auto moduleName = getAttrString(op, "moduleName");
+                const auto *modAttr = current->opAttr(instOp, "moduleName");
+                const std::string *moduleName = modAttr ? std::get_if<std::string>(modAttr) : nullptr;
                 if (!moduleName || moduleName->empty())
                 {
                     warning(root, root.getOperation(opId),
@@ -949,13 +1059,13 @@ namespace wolvrix::lib::transform
             std::vector<wolvrix::lib::grh::OperationId> xmrOps;
             for (const auto opId : graph.operations())
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                if (op.kind() == wolvrix::lib::grh::OperationKind::kXMRRead ||
-                    op.kind() == wolvrix::lib::grh::OperationKind::kXMRWrite)
+                const auto kind = graph.opKind(opId);
+                if (kind == wolvrix::lib::grh::OperationKind::kXMRRead ||
+                    kind == wolvrix::lib::grh::OperationKind::kXMRWrite)
                 {
                     xmrOps.push_back(opId);
                     ++xmrOpCount;
-                    if (op.kind() == wolvrix::lib::grh::OperationKind::kXMRRead)
+                    if (kind == wolvrix::lib::grh::OperationKind::kXMRRead)
                     {
                         ++xmrReadCount;
                     }
@@ -1033,46 +1143,6 @@ namespace wolvrix::lib::transform
 
         if (!pendingOutputPorts.empty() || !pendingInputPorts.empty())
         {
-            auto instanceHasInput = [&](const wolvrix::lib::grh::Operation &op,
-                                        std::string_view portName) -> bool {
-                const auto names = getAttrStrings(op, "inputPortName");
-                for (const auto &name : names)
-                {
-                    if (name == portName)
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            };
-
-            struct InstanceRef
-            {
-                wolvrix::lib::grh::Graph *graph = nullptr;
-                wolvrix::lib::grh::OperationId opId = wolvrix::lib::grh::OperationId::invalid();
-            };
-
-            std::unordered_map<std::string, std::vector<InstanceRef>> instancesByModule;
-            for (auto &graphEntry : design().graphs())
-            {
-                wolvrix::lib::grh::Graph &graph = *graphEntry.second;
-                for (const auto opId : graph.operations())
-                {
-                    const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                    if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance &&
-                        op.kind() != wolvrix::lib::grh::OperationKind::kBlackbox)
-                    {
-                        continue;
-                    }
-                    const auto moduleName = getAttrString(op, "moduleName");
-                    if (!moduleName || moduleName->empty())
-                    {
-                        continue;
-                    }
-                    instancesByModule[*moduleName].push_back(InstanceRef{&graph, opId});
-                }
-            }
-
             std::unordered_map<std::string, std::vector<const PendingPort *>> pendingOutputsByModule;
             pendingOutputsByModule.reserve(pendingOutputPorts.size());
             for (const auto &pending : pendingOutputPorts)
@@ -1138,10 +1208,10 @@ namespace wolvrix::lib::transform
                 const auto &pendingPorts = entry.second;
                 for (const auto &inst : instances)
                 {
+                    auto &cache = getInstancePortCache(*inst.graph, inst.opId);
                     for (const PendingPort *pending : pendingPorts)
                     {
-                        const wolvrix::lib::grh::Operation op = inst.graph->getOperation(inst.opId);
-                        if (instanceHasInput(op, pending->portName))
+                        if (cache.inputPorts.find(pending->portName) != cache.inputPorts.end())
                         {
                             continue;
                         }
@@ -1153,6 +1223,19 @@ namespace wolvrix::lib::transform
                 ++moduleIndex;
             }
             logDebug("xmr pending ports end");
+        }
+
+        // Flush batched instance port name attributes once per modified instance.
+        for (auto &[key, entry] : instancePortCache)
+        {
+            if (entry.outputDirty)
+            {
+                entry.graph->setAttr(entry.opId, "outputPortName", std::move(entry.outputNames));
+            }
+            if (entry.inputDirty)
+            {
+                entry.graph->setAttr(entry.opId, "inputPortName", std::move(entry.inputNames));
+            }
         }
 
         std::string message = "xmr ops=" + std::to_string(xmrOpCount);

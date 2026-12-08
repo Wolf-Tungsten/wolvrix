@@ -1449,6 +1449,178 @@ int main()
         return fail("expected child_repcut_part0 graph after path-mode repcut");
     }
 
+    // Verify 1-bit ClockGate latch replication (including cascaded outer->inner clock gates)
+    // eliminates cross-partition latch cuts while routing posedge enable registers cleanly.
+    {
+        using Kind = wolvrix::lib::grh::OperationKind;
+        wolvrix::lib::grh::Design cgDesign;
+        auto &cgTop = cgDesign.createGraph("cg_top");
+        cgDesign.markAsTop("cg_top");
+
+        const auto clk = makeValue(cgTop, "clock", 1);
+        const auto inD = makeValue(cgTop, "in_d", 8);
+        cgTop.bindInputPort("clock", clk);
+        cgTop.bindInputPort("in_d", inD);
+
+        const auto one1 = makeValue(cgTop, "one1", 1);
+        {
+            const auto cOp = cgTop.createOperation(Kind::kConstant, cgTop.internSymbol("c_one1"));
+            cgTop.setAttr(cOp, "constValue", std::string("1'b1"));
+            cgTop.addResult(cOp, one1);
+        }
+
+        auto makePosedgeReg = [&](const std::string &name, int32_t w,
+                                  wolvrix::lib::grh::ValueId clockVal,
+                                  wolvrix::lib::grh::ValueId enVal,
+                                  wolvrix::lib::grh::ValueId dVal) {
+            const auto rDecl = cgTop.createOperation(Kind::kRegister, cgTop.internSymbol(name));
+            cgTop.setAttr(rDecl, "width", static_cast<int64_t>(w));
+            cgTop.setAttr(rDecl, "isSigned", false);
+            const auto maskVal = (w == 1) ? one1 : [&]() {
+                const auto mv = makeValue(cgTop, name + "_mask", w);
+                const auto mop = cgTop.createOperation(Kind::kConstant, cgTop.internSymbol(name + "_mask_op"));
+                cgTop.setAttr(mop, "constValue", std::to_string(w) + "'hff");
+                cgTop.addResult(mop, mv);
+                return mv;
+            }();
+            const auto rWr = cgTop.createOperation(Kind::kRegisterWritePort, cgTop.internSymbol(name + "_wr"));
+            cgTop.setAttr(rWr, "regSymbol", name);
+            cgTop.setAttr(rWr, "eventEdge", std::vector<std::string>{"posedge"});
+            cgTop.addOperand(rWr, enVal);
+            cgTop.addOperand(rWr, dVal);
+            cgTop.addOperand(rWr, maskVal);
+            cgTop.addOperand(rWr, clockVal);
+            const auto qVal = makeValue(cgTop, name + "_q", w);
+            const auto rRd = cgTop.createOperation(Kind::kRegisterReadPort, cgTop.internSymbol(name + "_rd"));
+            cgTop.setAttr(rRd, "regSymbol", name);
+            cgTop.addResult(rRd, qVal);
+            return qVal;
+        };
+
+        // Sink 0 (Part 0): posedge enable register en_reg0
+        const auto en0Slice = makeValue(cgTop, "in_d_bit0", 1);
+        {
+            const auto sl = cgTop.createOperation(Kind::kSliceStatic, cgTop.internSymbol("sl_bit0"));
+            cgTop.setAttr(sl, "sliceStart", int64_t{0});
+            cgTop.setAttr(sl, "sliceEnd", int64_t{0});
+            cgTop.addOperand(sl, inD);
+            cgTop.addResult(sl, en0Slice);
+        }
+        const auto enReg0Q = makePosedgeReg("en_reg0", 1, clk, one1, en0Slice);
+
+        // Sink 1 (Part 0): outer 1-bit ClockGate latch cg_outer (if (!clk) cg_outer = en_reg0)
+        const auto notClk0 = makeValue(cgTop, "not_clk0", 1);
+        {
+            const auto nOp = cgTop.createOperation(Kind::kNot, cgTop.internSymbol("not_clk0_op"));
+            cgTop.addOperand(nOp, clk);
+            cgTop.addResult(nOp, notClk0);
+        }
+        {
+            const auto lDecl = cgTop.createOperation(Kind::kLatch, cgTop.internSymbol("cg_outer"));
+            cgTop.setAttr(lDecl, "width", int64_t{1});
+            cgTop.setAttr(lDecl, "isSigned", false);
+            const auto lWr = cgTop.createOperation(Kind::kLatchWritePort, cgTop.internSymbol("cg_outer_wr"));
+            cgTop.setAttr(lWr, "latchSymbol", std::string("cg_outer"));
+            cgTop.addOperand(lWr, notClk0);
+            cgTop.addOperand(lWr, enReg0Q);
+            cgTop.addOperand(lWr, one1);
+        }
+        const auto cgOuterEn = makeValue(cgTop, "cg_outer_en", 1);
+        {
+            const auto lRd = cgTop.createOperation(Kind::kLatchReadPort, cgTop.internSymbol("cg_outer_rd"));
+            cgTop.setAttr(lRd, "latchSymbol", std::string("cg_outer"));
+            cgTop.addResult(lRd, cgOuterEn);
+        }
+        const auto gclkOuter = makeValue(cgTop, "gclk_outer", 1);
+        makeBinaryOp(cgTop, Kind::kAnd, "and_gclk_outer", clk, cgOuterEn, gclkOuter);
+
+        // Sink 2 (Part 1): inner cascaded 1-bit ClockGate latch cg_inner (if (!gclk_outer) cg_inner = en_reg0)
+        const auto notGclkOuter = makeValue(cgTop, "not_gclk_outer", 1);
+        {
+            const auto nOp = cgTop.createOperation(Kind::kNot, cgTop.internSymbol("not_gclk_outer_op"));
+            cgTop.addOperand(nOp, gclkOuter);
+            cgTop.addResult(nOp, notGclkOuter);
+        }
+        {
+            const auto lDecl = cgTop.createOperation(Kind::kLatch, cgTop.internSymbol("cg_inner"));
+            cgTop.setAttr(lDecl, "width", int64_t{1});
+            cgTop.setAttr(lDecl, "isSigned", false);
+            const auto lWr = cgTop.createOperation(Kind::kLatchWritePort, cgTop.internSymbol("cg_inner_wr"));
+            cgTop.setAttr(lWr, "latchSymbol", std::string("cg_inner"));
+            cgTop.addOperand(lWr, notGclkOuter);
+            cgTop.addOperand(lWr, enReg0Q);
+            cgTop.addOperand(lWr, one1);
+        }
+        const auto cgInnerEn = makeValue(cgTop, "cg_inner_en", 1);
+        {
+            const auto lRd = cgTop.createOperation(Kind::kLatchReadPort, cgTop.internSymbol("cg_inner_rd"));
+            cgTop.setAttr(lRd, "latchSymbol", std::string("cg_inner"));
+            cgTop.addResult(lRd, cgInnerEn);
+        }
+        const auto gclkInner = makeValue(cgTop, "gclk_inner", 1);
+        makeBinaryOp(cgTop, Kind::kAnd, "and_gclk_inner", gclkOuter, cgInnerEn, gclkInner);
+
+        // Sink 3 (Part 2): payload register clocked by cascaded gclk_inner!
+        const auto payloadQ = makePosedgeReg("payload_reg", 8, gclkInner, one1, inD);
+        // Sink 4 (output): top output
+        cgTop.bindOutputPort("out_q", payloadQ);
+
+        SessionStore cgSession;
+        RepcutReplayAssignment cgReplay;
+        // 5 sinks in order: en_reg0_wr (0), cg_outer_wr (0), cg_inner_wr (1), payload_reg_wr (2), out_q (2)
+        cgReplay.atomPartitions = {0, 0, 1, 2, 2};
+        cgSession.emplace("cg_top.repcut.replay_assignment",
+                          std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(std::move(cgReplay)));
+
+        PassManager cgMgr;
+        cgMgr.options().session = &cgSession;
+        cgMgr.options().verbosity = PassVerbosity::Debug;
+        RepcutOptions cgOpts;
+        cgOpts.path = "cg_top";
+        cgOpts.partitionCount = 3;
+        cgOpts.partitioner = "assignment-replay";
+        cgOpts.fastReplayMaterializeOnly = true;
+        cgOpts.replicateClockGateLatches = true;
+        cgOpts.workDir = (pathOutDir / "cg_rep").string();
+        cgMgr.addPass(std::make_unique<RepcutPass>(cgOpts));
+
+        PassDiagnostics cgDiags;
+        const auto cgRes = cgMgr.run(cgDesign, cgDiags);
+        if (!cgRes.success || cgDiags.hasError())
+        {
+            return fail("cascaded clock-gate replication repcut failed");
+        }
+        if (!diagnosticsContain(cgDiags, "clock_gate_latch_replication eligible=2 replicated_symbols=2"))
+        {
+            return fail("expected clock_gate_latch_replication diagnostic for both outer and inner latches");
+        }
+        // Part 1 should now have zero outgoing cross-partition ports (cg_inner was replicated locally into Part 2),
+        // and Part 2 must contain local clones of BOTH cg_outer and cg_inner!
+        wolvrix::lib::grh::Graph *cgPart1 = cgDesign.findGraph("cg_top_repcut_part1");
+        wolvrix::lib::grh::Graph *cgPart2 = cgDesign.findGraph("cg_top_repcut_part2");
+        if (cgPart1 == nullptr || cgPart2 == nullptr)
+        {
+            return fail("missing cg_top_repcut_part1 or cg_top_repcut_part2 graph");
+        }
+        if (!cgPart1->outputPorts().empty())
+        {
+            return fail("expected cg_top_repcut_part1 to have 0 output ports after latch replication");
+        }
+        std::size_t part2LatchCount = 0;
+        for (const auto opId : cgPart2->operations())
+        {
+            if (cgPart2->opKind(opId) == Kind::kLatch)
+            {
+                ++part2LatchCount;
+            }
+        }
+        if (part2LatchCount != 2)
+        {
+            return fail("expected Part 2 to contain local clones of both cascaded clock-gate latches, got " +
+                        std::to_string(part2LatchCount));
+        }
+    }
+
     return 0;
 #endif
 }

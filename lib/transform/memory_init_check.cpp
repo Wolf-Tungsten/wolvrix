@@ -71,11 +71,11 @@ namespace wolvrix::lib::transform
 
             for (const auto opId : graph.operations())
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kMemory)
+                if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kMemory)
                 {
                     continue;
                 }
+                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
 
                 if (!hasAnyInitAttrs(op))
                 {

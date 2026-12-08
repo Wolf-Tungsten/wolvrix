@@ -1,4 +1,5 @@
 #include "core/grh.hpp"
+#include "transform/clock_gate_fold.hpp"
 #include "core/transform.hpp"
 #include "transform/latch_transparent_read.hpp"
 
@@ -322,8 +323,58 @@ int testMultipleReadPorts()
     return 0;
 }
 
+int testDistinctConstantGate()
+{
+    Design design;
+    auto &g = design.createGraph("top");
+    auto clk = g.createValue(1, false);
+    g.bindInputPort("clk", clk);
+    auto expr = [&](OperationKind k, const char *name, std::initializer_list<ValueId> args) {
+        auto op = g.createOperation(k, g.internSymbol(name));
+        for (auto v : args) g.addOperand(op, v);
+        auto result = g.createValue(1, false);
+        g.addResult(op, result);
+        return result;
+    };
+    auto a = expr(OperationKind::kConstant, "enable", {});
+    auto b = expr(OperationKind::kConstant, "transparent_enable", {});
+    for (auto v : {a, b}) g.setAttr(g.valueDef(v), "constValue", std::string("1'b1"));
+    auto low = expr(OperationKind::kLogicNot, "low", {clk});
+    auto latch = g.createOperation(OperationKind::kLatch, g.internSymbol("gate"));
+    g.setAttr(latch, "width", int64_t{1});
+    auto w = g.createOperation(OperationKind::kLatchWritePort, g.internSymbol("gate_w"));
+    g.setAttr(w, "latchSymbol", std::string("gate"));
+    g.addOperand(w, low);
+    g.addOperand(w, a);
+    auto q = expr(OperationKind::kLatchReadPort, "read", {});
+    g.setAttr(g.valueDef(q), "latchSymbol", std::string("gate"));
+    auto transparent = expr(OperationKind::kMux, "transparent", {low, b, q});
+    auto event = expr(OperationKind::kAnd, "event", {clk, transparent});
+    auto reg = g.createOperation(OperationKind::kRegister, g.internSymbol("state"));
+    g.setAttr(reg, "width", int64_t{1});
+    auto wr = g.createOperation(OperationKind::kRegisterWritePort, g.internSymbol("state_w"));
+    g.setAttr(wr, "regSymbol", std::string("state"));
+    g.setAttr(wr, "eventEdge", std::vector<std::string>{"posedge"});
+    for (auto v : {a, b, a, event}) g.addOperand(wr, v);
+    PassDiagnostics diags;
+    PassManager pm;
+    pm.addPass(std::make_unique<ClockGateFoldPass>());
+    if (!pm.run(design, diags).success) return fail("gate fold failed");
+    bool rewroteEvent = false;
+    for (auto op : g.operations()) {
+        auto k = g.opKind(op);
+        if (k == OperationKind::kRegisterWritePort)
+            rewroteEvent = g.opOperands(op).back() == g.inputPorts().front().value;
+        if (k == OperationKind::kLogicNot || k == OperationKind::kLatch ||
+            k == OperationKind::kLatchReadPort || k == OperationKind::kLatchWritePort)
+            return fail("gate latch survived folding");
+    }
+    return rewroteEvent ? 0 : fail("gate event did not fold");
+}
+
 int main()
 {
+    if (testDistinctConstantGate()) return 1;
     std::cout << "=== LatchTransparentRead Pass Tests ===" << std::endl;
     
     if (int rc = testBasicLatchTransparentRead()) return rc;

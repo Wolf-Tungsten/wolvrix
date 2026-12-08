@@ -478,6 +478,7 @@ public:
     void insertOperand(OperationId op, std::size_t index, ValueId value);
     void insertResult(OperationId op, std::size_t index, ValueId value);
     void replaceOperand(OperationId op, std::size_t index, ValueId value);
+    void setOperands(OperationId op, std::span<const ValueId> newOperands);
     void replaceResult(OperationId op, std::size_t index, ValueId value);
     void replaceAllUses(ValueId from, ValueId to);
     bool eraseOperand(OperationId op, std::size_t index);
@@ -557,16 +558,17 @@ private:
     void validateSymbol(SymbolId sym, std::string_view context) const;
     void bindSymbol(SymbolId sym, SymbolKind kind, uint32_t index, std::string_view context);
     void unbindSymbol(SymbolId sym, SymbolKind kind, uint32_t index);
-    void bindPort(std::vector<Port>& ports, std::string_view name, ValueId value, std::string_view context);
+    void bindPort(std::vector<Port>& ports, std::string_view name, ValueId value, std::string_view context, bool isInput);
     void bindInoutPort(std::vector<InoutPort>& ports, std::string_view name, ValueId in, ValueId out,
                        ValueId oe, std::string_view context);
-    bool removePort(std::vector<Port>& ports, std::string_view name, std::string_view context);
+    bool removePort(std::vector<Port>& ports, std::string_view name, std::string_view context, bool isInput);
     bool removeInoutPort(std::vector<InoutPort>& ports, std::string_view name, std::string_view context);
 
     GraphId graphId_;
     GraphSymbolTable* symbols_ = nullptr;
     std::vector<ValueData> values_;
     std::vector<std::vector<ValueUser>> valueUsers_;
+    std::unordered_map<std::size_t, std::unordered_map<uint64_t, uint32_t>> highFanoutUserPos_;
     std::vector<OperationData> operations_;
     std::vector<Port> inputPorts_;
     std::vector<Port> outputPorts_;
@@ -730,11 +732,13 @@ public:
     bool valueIsOutput(ValueId value) const;
     bool valueIsInout(ValueId value) const;
     OperationId valueDef(ValueId value) const;
+    std::span<const ValueUser> valueUsers(ValueId value) const noexcept;
     std::optional<SrcLoc> valueSrcLoc(ValueId value) const;
     OperationKind opKind(OperationId op) const;
     std::span<const ValueId> opOperands(OperationId op) const;
     std::span<const ValueId> opResults(OperationId op) const;
     std::span<const AttrKV> opAttrs(OperationId op) const;
+    const AttributeValue* opAttr(OperationId op, std::string_view key) const;
     std::optional<SrcLoc> opSrcLoc(OperationId op) const;
     Value getValue(ValueId id) const;
     Operation getOperation(OperationId id) const;
@@ -756,6 +760,7 @@ public:
     void insertOperand(OperationId op, std::size_t index, ValueId value);
     void insertResult(OperationId op, std::size_t index, ValueId value);
     void replaceOperand(OperationId op, std::size_t index, ValueId value);
+    void setOperands(OperationId op, std::span<const ValueId> newOperands);
     void replaceResult(OperationId op, std::size_t index, ValueId value);
     void replaceAllUses(ValueId from, ValueId to);
     bool eraseOperand(OperationId op, std::size_t index);
@@ -797,14 +802,17 @@ private:
     Operation operationFromBuilder(OperationId id) const;
     std::span<const ValueUser> valueUsersSpan(ValueId id) const noexcept;
 
+    void compactDeclaredSymbols() const noexcept;
+
     Design* owner_;
     std::string symbol_;
     GraphId graphId_{};
     GraphSymbolTable symbols_;
     std::optional<GraphView> view_;
     std::optional<GraphBuilder> builder_;
-    std::vector<SymbolId> declaredSymbols_;
-    std::unordered_set<uint32_t> declaredSymbolSet_;
+    mutable std::vector<SymbolId> declaredSymbols_;
+    mutable std::unordered_map<uint32_t, std::size_t> declaredSymbolPos_;
+    mutable std::size_t declaredSymbolsTombstones_ = 0;
     mutable std::vector<ValueId> valuesCache_;
     mutable std::vector<OperationId> operationsCache_;
     mutable std::vector<Port> inputPortsCache_;
@@ -829,6 +837,7 @@ public:
     Graph& cloneGraph(std::string_view sourceName, std::string newName);
     bool deleteGraph(std::string_view name);
     Design clone() const;
+    Design cloneSubdesign(std::span<const std::string> graphNames) const;
     Graph* findGraph(std::string_view name) noexcept;
     const Graph* findGraph(std::string_view name) const noexcept;
     SymbolId internSymbol(std::string_view text);
@@ -854,14 +863,16 @@ public:
 private:
     Graph& addGraphInternal(std::unique_ptr<Graph> graph);
     void resetGraphOwners();
+    void compactDeclaredSymbols() const noexcept;
 
     DesignSymbolTable designSymbols_;
     std::unordered_map<std::string, std::unique_ptr<Graph>> graphs_;
     std::unordered_map<std::string, std::string> graphAliasBySymbol_;
     std::vector<std::string> graphOrder_;
     std::vector<std::string> topGraphs_;
-    std::vector<SymbolId> declaredSymbols_;
-    std::unordered_set<uint32_t> declaredSymbolSet_;
+    mutable std::vector<SymbolId> declaredSymbols_;
+    mutable std::unordered_map<uint32_t, std::size_t> declaredSymbolPos_;
+    mutable std::size_t declaredSymbolsTombstones_ = 0;
 };
 
 } // namespace wolvrix::lib::grh

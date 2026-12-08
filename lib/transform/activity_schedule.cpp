@@ -6,6 +6,8 @@
 #include "activity_shared_components.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cstddef>
@@ -14,6 +16,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -21,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <cstdio>
 #include <fstream>
@@ -288,6 +292,47 @@ namespace wolvrix::lib::transform
             return !isStorageDeclOpKind(kind) && !isHierLikeOpKind(kind);
         }
 
+        std::optional<std::string_view> getAttrStringView(const wolvrix::lib::grh::Graph &graph,
+                                                          wolvrix::lib::grh::OperationId opId,
+                                                          std::string_view key)
+        {
+            const auto *attr = graph.opAttr(opId, key);
+            if (!attr)
+            {
+                return std::nullopt;
+            }
+            if (const auto *value = std::get_if<std::string>(attr))
+            {
+                return std::string_view(*value);
+            }
+            return std::nullopt;
+        }
+
+        template <typename T>
+        const T *getAttrPtr(const wolvrix::lib::grh::Graph &graph,
+                            wolvrix::lib::grh::OperationId opId,
+                            std::string_view key)
+        {
+            const auto *attr = graph.opAttr(opId, key);
+            return attr ? std::get_if<T>(attr) : nullptr;
+        }
+
+        std::optional<std::string_view> stateSymbolForReadOpFast(const wolvrix::lib::grh::Graph &graph,
+                                                                 wolvrix::lib::grh::OperationId opId)
+        {
+            switch (graph.opKind(opId))
+            {
+            case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
+                return getAttrStringView(graph, opId, "regSymbol");
+            case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+                return getAttrStringView(graph, opId, "latchSymbol");
+            case wolvrix::lib::grh::OperationKind::kMemoryReadPort:
+                return getAttrStringView(graph, opId, "memSymbol");
+            default:
+                return std::nullopt;
+            }
+        }
+
         std::optional<std::string> stateSymbolForReadOp(const wolvrix::lib::grh::Operation &op)
         {
             switch (op.kind())
@@ -316,6 +361,25 @@ namespace wolvrix::lib::transform
             ActivityScheduleSupernodeKinds supernodeKinds;
             ActivityScheduleComputeNodesBySupernode computeNodesBySupernode;
         };
+
+        bool isRegToMemIntentSliceFast(const wolvrix::lib::grh::Graph &graph,
+                                       wolvrix::lib::grh::OperationId opId)
+        {
+            using wolvrix::lib::grh::OperationKind;
+            const auto kind = graph.opKind(opId);
+            if (kind != OperationKind::kSliceArray && kind != OperationKind::kSliceDynamic)
+            {
+                return false;
+            }
+            const auto *group = getAttrPtr<std::string>(graph, opId, "regToMem.intent.group");
+            if (!group || group->empty())
+            {
+                return false;
+            }
+            const auto *role = getAttrPtr<std::string>(graph, opId, "regToMem.intent.role");
+            const auto *mode = getAttrPtr<std::string>(graph, opId, "regToMem.intent.mode");
+            return role && *role == "slice" && mode && *mode == "array-index";
+        }
 
         bool isRegToMemIntentSlice(const wolvrix::lib::grh::Operation &op);
 
@@ -488,7 +552,7 @@ namespace wolvrix::lib::transform
                 rewrite.stats.computeNodeBoundaryExistingCommonOwnerByWidthBucket;
             stats.computeNodeBoundaryExistingCommonOwnerByFanoutBucket =
                 rewrite.stats.computeNodeBoundaryExistingCommonOwnerByFanoutBucket;
-            stats.topoEdges = opData.topoEdges.size();
+            stats.topoEdges = opData.topoEdgeCount;
             stats.graphOps = graph.operations().size();
             stats.graphValues = graph.values().size();
             for (const auto kind : build.supernodeKinds)
@@ -506,6 +570,10 @@ namespace wolvrix::lib::transform
             {
                 stats.dagEdges += succs.size();
             }
+            std::array<std::size_t, 128> edgesByKind{};
+            std::array<std::size_t, 128> valuesByKind{};
+            std::size_t unknownKindEdges = 0;
+            std::size_t unknownKindValues = 0;
             for (std::size_t valueIndex = 0; valueIndex < build.valueFanout.size(); ++valueIndex)
             {
                 const auto &fanout = build.valueFanout[valueIndex];
@@ -515,12 +583,27 @@ namespace wolvrix::lib::transform
                 }
                 ++stats.boundaryValues;
                 stats.boundaryActivationEdges += fanout.size();
-                const std::string sourceKindName =
-                    valueIndex + 1 < build.valueSourceKind.size()
-                        ? std::string(wolvrix::lib::grh::toString(build.valueSourceKind[valueIndex + 1]))
-                        : std::string("unknown");
-                stats.activationEdgesBySourceKind[sourceKindName] += fanout.size();
-                stats.activationSourceValuesBySourceKind[sourceKindName] += 1;
+                if (valueIndex + 1 < build.valueSourceKind.size())
+                {
+                    const auto srcKind = build.valueSourceKind[valueIndex + 1];
+                    const auto kIdx = static_cast<std::size_t>(srcKind);
+                    if (kIdx < edgesByKind.size())
+                    {
+                        edgesByKind[kIdx] += fanout.size();
+                        valuesByKind[kIdx] += 1;
+                    }
+                    else
+                    {
+                        const std::string sourceKindName(wolvrix::lib::grh::toString(srcKind));
+                        stats.activationEdgesBySourceKind[sourceKindName] += fanout.size();
+                        stats.activationSourceValuesBySourceKind[sourceKindName] += 1;
+                    }
+                }
+                else
+                {
+                    unknownKindEdges += fanout.size();
+                    unknownKindValues += 1;
+                }
                 if (valueIndex + 1 < build.valueSourceKind.size())
                 {
                     switch (build.valueSourceKind[valueIndex + 1])
@@ -595,6 +678,21 @@ namespace wolvrix::lib::transform
                     }
                 }
             }
+            for (std::size_t k = 0; k < edgesByKind.size(); ++k)
+            {
+                if (valuesByKind[k] != 0)
+                {
+                    const std::string name(
+                        wolvrix::lib::grh::toString(static_cast<wolvrix::lib::grh::OperationKind>(k)));
+                    stats.activationEdgesBySourceKind[name] += edgesByKind[k];
+                    stats.activationSourceValuesBySourceKind[name] += valuesByKind[k];
+                }
+            }
+            if (unknownKindValues != 0)
+            {
+                stats.activationEdgesBySourceKind["unknown"] += unknownKindEdges;
+                stats.activationSourceValuesBySourceKind["unknown"] += unknownKindValues;
+            }
             stats.otherComputeUniqueSupernodePairs = otherComputeUniquePairs.size();
             if (stats.otherComputeActivationEdges >= stats.otherComputeUniqueSupernodePairs)
             {
@@ -606,10 +704,7 @@ namespace wolvrix::lib::transform
         struct ActivityOpData
         {
             std::vector<wolvrix::lib::grh::OperationId> topoOps;
-            std::vector<wolvrix::lib::grh::SymbolId> topoSymbols;
-            std::vector<wolvrix::lib::grh::OperationKind> topoKinds;
-            std::vector<uint8_t> topoSinkOnly;
-            std::vector<std::pair<uint32_t, uint32_t>> topoEdges;
+            std::size_t topoEdgeCount = 0;
             std::vector<uint32_t> topoPosByOpIndex;
             std::size_t maxOpIndex = 0;
         };
@@ -880,104 +975,146 @@ namespace wolvrix::lib::transform
                 return data;
             }
 
-            std::vector<uint8_t> eligibleByOpIndex(data.maxOpIndex + 1, 0);
-            for (const auto opId : eligibleOps)
+            const std::size_t nodeCount = eligibleOps.size();
+            std::vector<uint32_t> opIndexToDense(data.maxOpIndex + 1, kInvalidActivitySupernodeId);
+            for (std::size_t i = 0; i < nodeCount; ++i)
             {
-                eligibleByOpIndex[opId.index] = 1;
+                opIndexToDense[eligibleOps[i].index] = static_cast<uint32_t>(i);
             }
 
-            wolvrix::lib::toposort::TopoDag<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash> topoDag;
-            topoDag.reserveNodes(eligibleOps.size());
-            for (const auto opId : eligibleOps)
-            {
-                topoDag.addNode(opId);
-            }
+            // 2-pass dense CSR Kahn toposort (strictly ascending colIndices per row,
+            // bit-exact with TopoDag<OperationId>::toposort()).
+            std::vector<uint64_t> rowOffsets(nodeCount + 1, 0);
+            std::vector<uint32_t> indegree(nodeCount, 0);
+            std::vector<uint32_t> predStamp(nodeCount, 0);
+            uint64_t uniqueEdgeCount = 0;
+            uint32_t stamp = 0;
 
-            std::vector<std::pair<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationId>> opEdges;
-            opEdges.reserve(eligibleOps.size() * 2);
-            for (const auto opId : eligibleOps)
+            for (std::size_t to = 0; to < nodeCount; ++to)
             {
+                if (++stamp == 0)
+                {
+                    std::fill(predStamp.begin(), predStamp.end(), 0);
+                    stamp = 1;
+                }
+                const auto opId = eligibleOps[to];
                 for (const auto operand : graph.opOperands(opId))
                 {
                     const auto defOp = graph.valueDef(operand);
-                    if (!defOp.valid())
+                    if (!defOp.valid() || defOp.index >= opIndexToDense.size())
                     {
                         continue;
                     }
-                    if (defOp.index >= eligibleByOpIndex.size() || eligibleByOpIndex[defOp.index] == 0)
+                    const uint32_t from = opIndexToDense[defOp.index];
+                    if (from == kInvalidActivitySupernodeId || predStamp[from] == stamp)
                     {
                         continue;
                     }
-                    topoDag.addEdge(defOp, opId);
-                    opEdges.emplace_back(defOp, opId);
+                    predStamp[from] = stamp;
+                    ++rowOffsets[static_cast<std::size_t>(from) + 1];
+                    ++indegree[to];
+                    ++uniqueEdgeCount;
                 }
             }
 
-            try
+            for (std::size_t i = 1; i <= nodeCount; ++i)
             {
-                const auto layers = topoDag.toposort();
-                for (const auto &layer : layers)
+                rowOffsets[i] += rowOffsets[i - 1];
+            }
+
+            std::vector<uint64_t> writeOffsets = rowOffsets;
+            std::vector<uint32_t> colIndices(static_cast<std::size_t>(uniqueEdgeCount), 0);
+            for (std::size_t to = 0; to < nodeCount; ++to)
+            {
+                if (++stamp == 0)
                 {
-                    data.topoOps.insert(data.topoOps.end(), layer.begin(), layer.end());
+                    std::fill(predStamp.begin(), predStamp.end(), 0);
+                    stamp = 1;
+                }
+                const auto opId = eligibleOps[to];
+                for (const auto operand : graph.opOperands(opId))
+                {
+                    const auto defOp = graph.valueDef(operand);
+                    if (!defOp.valid() || defOp.index >= opIndexToDense.size())
+                    {
+                        continue;
+                    }
+                    const uint32_t from = opIndexToDense[defOp.index];
+                    if (from == kInvalidActivitySupernodeId || predStamp[from] == stamp)
+                    {
+                        continue;
+                    }
+                    predStamp[from] = stamp;
+                    colIndices[writeOffsets[from]++] = static_cast<uint32_t>(to);
                 }
             }
-            catch (const std::exception &ex)
+
+            std::vector<uint32_t> frontier;
+            frontier.reserve(nodeCount);
+            for (uint32_t id = 0; id < nodeCount; ++id)
             {
-                error = std::string("activity-schedule topo failed: ") + ex.what();
-                return data;
+                if (indegree[id] == 0)
+                {
+                    frontier.push_back(id);
+                }
             }
 
-            if (data.topoOps.size() != eligibleOps.size())
+            std::vector<uint32_t> nextFrontier;
+            nextFrontier.reserve(nodeCount);
+            data.topoOps.reserve(nodeCount);
+
+            while (!frontier.empty())
             {
-                error = "activity-schedule topo failed: combinational dependency cycle detected";
+                nextFrontier.clear();
+                for (const uint32_t denseId : frontier)
+                {
+                    data.topoOps.push_back(eligibleOps[denseId]);
+                }
+                for (const uint32_t denseId : frontier)
+                {
+                    const uint64_t begin = rowOffsets[denseId];
+                    const uint64_t end = rowOffsets[static_cast<std::size_t>(denseId) + 1];
+                    for (uint64_t edgeIdx = begin; edgeIdx < end; ++edgeIdx)
+                    {
+                        const uint32_t target = colIndices[edgeIdx];
+                        if (--indegree[target] == 0)
+                        {
+                            nextFrontier.push_back(target);
+                        }
+                    }
+                }
+                frontier.swap(nextFrontier);
+            }
+
+            if (data.topoOps.size() != nodeCount)
+            {
+                error = "activity-schedule topo failed: graph contains a cycle";
                 data.topoOps.clear();
                 return data;
             }
 
-            data.topoSymbols.reserve(data.topoOps.size());
-            data.topoKinds.reserve(data.topoOps.size());
-            data.topoSinkOnly.reserve(data.topoOps.size());
             for (std::size_t pos = 0; pos < data.topoOps.size(); ++pos)
             {
-                const auto opId = data.topoOps[pos];
-                data.topoPosByOpIndex[opId.index] = static_cast<uint32_t>(pos);
-                data.topoSymbols.push_back(graph.operationSymbol(opId));
-                data.topoKinds.push_back(graph.opKind(opId));
-                data.topoSinkOnly.push_back(isSinkPartitionOp(graph.getOperation(opId)) ? 1U : 0U);
+                data.topoPosByOpIndex[data.topoOps[pos].index] = static_cast<uint32_t>(pos);
             }
-
-            data.topoEdges.reserve(opEdges.size());
-            for (const auto &[srcOp, dstOp] : opEdges)
-            {
-                const uint32_t srcPos = data.topoPosByOpIndex[srcOp.index];
-                const uint32_t dstPos = data.topoPosByOpIndex[dstOp.index];
-                if (srcPos == kInvalidActivitySupernodeId || dstPos == kInvalidActivitySupernodeId)
-                {
-                    continue;
-                }
-                data.topoEdges.emplace_back(srcPos, dstPos);
-            }
-            std::sort(data.topoEdges.begin(), data.topoEdges.end());
-            data.topoEdges.erase(std::unique(data.topoEdges.begin(), data.topoEdges.end()),
-                                 data.topoEdges.end());
+            data.topoEdgeCount = static_cast<std::size_t>(uniqueEdgeCount);
 
             return data;
         }
 
-        std::string normalizedSinkEventKey(const wolvrix::lib::grh::Graph &graph,
-                                           const wolvrix::lib::grh::Operation &op,
-                                           const ValueCanonicalMap *canonicalValues)
+        std::string normalizedSinkEventKeyFast(const wolvrix::lib::grh::Graph &graph,
+                                               wolvrix::lib::grh::OperationId opId,
+                                               const ValueCanonicalMap *canonicalValues)
         {
-            const auto edges =
-                getAttrValue<std::vector<std::string>>(op, "eventEdge").value_or(std::vector<std::string>{});
-            if (edges.empty())
+            const auto *edges = getAttrPtr<std::vector<std::string>>(graph, opId, "eventEdge");
+            if (!edges || edges->empty())
             {
                 return "none";
             }
 
-            const auto operands = op.operands();
+            const auto operands = graph.opOperands(opId);
             std::size_t eventStart = operands.size();
-            switch (op.kind())
+            switch (graph.opKind(opId))
             {
             case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
             case wolvrix::lib::grh::OperationKind::kLatchWritePort:
@@ -989,41 +1126,62 @@ namespace wolvrix::lib::transform
             case wolvrix::lib::grh::OperationKind::kBehaviorStateGroup:
             case wolvrix::lib::grh::OperationKind::kSystemTask:
             case wolvrix::lib::grh::OperationKind::kDpicCall:
-                eventStart = operands.size() >= edges.size() ? operands.size() - edges.size() : operands.size();
+                eventStart = operands.size() >= edges->size() ? operands.size() - edges->size() : operands.size();
                 break;
             default:
                 return "opaque";
             }
 
             const std::size_t safeStart = std::min(eventStart, operands.size());
-            const std::size_t eventCount = std::min(edges.size(), operands.size() - safeStart);
+            const std::size_t eventCount = std::min(edges->size(), operands.size() - safeStart);
             if (eventCount == 0)
             {
                 return "none";
+            }
+
+            if (eventCount == 1)
+            {
+                const std::string_view edge = (*edges)[0].empty() ? std::string_view("any") : std::string_view((*edges)[0]);
+                const auto canonicalValue = canonicalActivityValue(operands[safeStart], canonicalValues);
+                std::string key;
+                key.reserve(4 + edge.size() + 12);
+                key.append("ev|");
+                key.append(edge);
+                key.push_back(':');
+                key.append(std::to_string(canonicalValue.index));
+                return key;
             }
 
             std::vector<std::string> parts;
             parts.reserve(eventCount);
             for (std::size_t i = 0; i < eventCount; ++i)
             {
-                std::string edge = edges[i];
-                if (edge.empty())
-                {
-                    edge = "any";
-                }
+                const std::string_view edge = (*edges)[i].empty() ? std::string_view("any") : std::string_view((*edges)[i]);
                 const auto canonicalValue = canonicalActivityValue(operands[safeStart + i], canonicalValues);
-                parts.push_back(edge + ":" + std::to_string(canonicalValue.index));
+                std::string part;
+                part.reserve(edge.size() + 12);
+                part.append(edge);
+                part.push_back(':');
+                part.append(std::to_string(canonicalValue.index));
+                parts.push_back(std::move(part));
             }
             std::sort(parts.begin(), parts.end());
             parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
 
-            std::ostringstream key;
-            key << "ev";
+            std::string key = "ev";
             for (const auto &part : parts)
             {
-                key << "|" << part;
+                key.push_back('|');
+                key.append(part);
             }
-            return key.str();
+            return key;
+        }
+
+        std::string normalizedSinkEventKey(const wolvrix::lib::grh::Graph &graph,
+                                           const wolvrix::lib::grh::Operation &op,
+                                           const ValueCanonicalMap *canonicalValues)
+        {
+            return normalizedSinkEventKeyFast(graph, op.id(), canonicalValues);
         }
 
         struct MemoryWritePriority
@@ -1044,6 +1202,28 @@ namespace wolvrix::lib::transform
             return MemoryWritePriority{.group = *group, .priority = *priority};
         }
 
+        struct MemoryWritePriorityView
+        {
+            std::string_view group;
+            int64_t priority = 0;
+        };
+
+        std::optional<MemoryWritePriorityView> memoryWritePriorityFast(
+            const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::OperationId opId)
+        {
+            const auto *group = getAttrPtr<std::string>(graph, opId, wolvrix::lib::grh::kMemoryWritePriorityGroupAttr);
+            if (!group)
+            {
+                return std::nullopt;
+            }
+            const auto *priority = getAttrPtr<int64_t>(graph, opId, wolvrix::lib::grh::kMemoryWritePriorityAttr);
+            if (!priority)
+            {
+                return std::nullopt;
+            }
+            return MemoryWritePriorityView{.group = *group, .priority = *priority};
+        }
+
         bool validateMemoryWritePriorityGroups(const wolvrix::lib::grh::Graph &graph,
                                                std::string &error)
         {
@@ -1056,26 +1236,31 @@ namespace wolvrix::lib::transform
             std::unordered_map<std::string, GroupInfo> groups;
             for (const auto opId : graph.operations())
             {
-                const auto op = graph.getOperation(opId);
-                const auto group = getAttrString(op, wolvrix::lib::grh::kMemoryWritePriorityGroupAttr);
-                const auto priority = getAttrValue<int64_t>(op, wolvrix::lib::grh::kMemoryWritePriorityAttr);
+                const auto *groupAttr = graph.opAttr(opId, wolvrix::lib::grh::kMemoryWritePriorityGroupAttr);
+                const auto *priorityAttr = graph.opAttr(opId, wolvrix::lib::grh::kMemoryWritePriorityAttr);
+                if (!groupAttr && !priorityAttr)
+                {
+                    continue;
+                }
+                const auto *group = groupAttr ? std::get_if<std::string>(groupAttr) : nullptr;
+                const auto *priority = priorityAttr ? std::get_if<int64_t>(priorityAttr) : nullptr;
                 if (!group && !priority)
                 {
                     continue;
                 }
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kMemoryWritePort ||
+                if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kMemoryWritePort ||
                     !group || group->empty() || !priority || *priority < 0)
                 {
                     error = "activity-schedule invalid ordered memory write attrs: " + describeOp(graph, opId);
                     return false;
                 }
-                const auto memSymbol = getAttrString(op, "memSymbol");
+                const auto *memSymbol = getAttrPtr<std::string>(graph, opId, "memSymbol");
                 if (!memSymbol || memSymbol->empty())
                 {
                     error = "activity-schedule ordered memory write missing memSymbol: " + describeOp(graph, opId);
                     return false;
                 }
-                const std::string eventKey = normalizedSinkEventKey(graph, op, nullptr);
+                const std::string eventKey = normalizedSinkEventKeyFast(graph, opId, nullptr);
                 auto [it, inserted] = groups.try_emplace(*group);
                 if (inserted)
                 {
@@ -1118,12 +1303,11 @@ namespace wolvrix::lib::transform
                 uint32_t topoPosition = 0;
                 int64_t priority = 0;
             };
-            std::unordered_map<std::string, std::vector<Entry>> entriesByGroup;
+            std::unordered_map<std::string_view, std::vector<Entry>> entriesByGroup;
             for (std::size_t slot = 0; slot < positions.size(); ++slot)
             {
                 const uint32_t topoPosition = positions[slot];
-                const auto op = graph.getOperation(opData.topoOps[topoPosition]);
-                const auto ordered = memoryWritePriority(op);
+                const auto ordered = memoryWritePriorityFast(graph, opData.topoOps[topoPosition]);
                 if (!ordered)
                 {
                     continue;
@@ -1162,11 +1346,10 @@ namespace wolvrix::lib::transform
             const ActivityOpData &opData,
             const std::vector<uint32_t> &positions)
         {
-            std::unordered_map<std::string, std::vector<uint32_t>> orderedGroups;
+            std::unordered_map<std::string_view, std::vector<uint32_t>> orderedGroups;
             for (const uint32_t topoPosition : positions)
             {
-                const auto op = graph.getOperation(opData.topoOps[topoPosition]);
-                if (const auto ordered = memoryWritePriority(op))
+                if (const auto ordered = memoryWritePriorityFast(graph, opData.topoOps[topoPosition]))
                 {
                     orderedGroups[ordered->group].push_back(topoPosition);
                 }
@@ -1179,11 +1362,10 @@ namespace wolvrix::lib::transform
 
             std::vector<std::vector<uint32_t>> units;
             units.reserve(positions.size());
-            std::unordered_set<std::string> emittedGroups;
+            std::unordered_set<std::string_view> emittedGroups;
             for (const uint32_t topoPosition : positions)
             {
-                const auto op = graph.getOperation(opData.topoOps[topoPosition]);
-                const auto ordered = memoryWritePriority(op);
+                const auto ordered = memoryWritePriorityFast(graph, opData.topoOps[topoPosition]);
                 if (!ordered)
                 {
                     units.push_back(std::vector<uint32_t>{topoPosition});
@@ -1198,9 +1380,10 @@ namespace wolvrix::lib::transform
             return units;
         }
 
-        std::optional<wolvrix::lib::grh::ValueId> sinkUpdateCondValue(const wolvrix::lib::grh::Operation &op)
+        std::optional<wolvrix::lib::grh::ValueId> sinkUpdateCondValueFast(
+            const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::OperationId opId)
         {
-            switch (op.kind())
+            switch (graph.opKind(opId))
             {
             case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
             case wolvrix::lib::grh::OperationKind::kLatchWritePort:
@@ -1211,7 +1394,7 @@ namespace wolvrix::lib::transform
                 return std::nullopt;
             }
 
-            const auto operands = op.operands();
+            const auto operands = graph.opOperands(opId);
             if (operands.empty())
             {
                 return std::nullopt;
@@ -1219,33 +1402,42 @@ namespace wolvrix::lib::transform
             return operands[0];
         }
 
-        std::string normalizedSinkEventGuardKey(const wolvrix::lib::grh::Graph &graph,
-                                                const wolvrix::lib::grh::Operation &op,
-                                                wolvrix::lib::grh::OperationId opId,
-                                                const ValueCanonicalMap *canonicalValues)
+        std::string normalizedSinkEventGuardKeyWithEvent(const wolvrix::lib::grh::Graph &graph,
+                                                         wolvrix::lib::grh::OperationId opId,
+                                                         std::string_view eventKey,
+                                                         const ValueCanonicalMap *canonicalValues)
         {
-            std::ostringstream key;
-            key << normalizedSinkEventKey(graph, op, canonicalValues);
-            if (const auto ordered = memoryWritePriority(op))
+            std::string key;
+            key.reserve(eventKey.size() + 32);
+            key.append(eventKey);
+            if (const auto ordered = memoryWritePriorityFast(graph, opId))
             {
-                key << "|ordered:" << ordered->group.size() << ':' << ordered->group;
-                return key.str();
+                key.append("|ordered:");
+                key.append(std::to_string(ordered->group.size()));
+                key.push_back(':');
+                key.append(ordered->group);
+                return key;
             }
-            const auto updateCond = sinkUpdateCondValue(op);
+            const auto updateCond = sinkUpdateCondValueFast(graph, opId);
             if (!updateCond)
             {
-                key << "|guard:opaque:" << static_cast<int>(op.kind());
-                if (!op.symbolText().empty())
+                key.append("|guard:opaque:");
+                key.append(std::to_string(static_cast<int>(graph.opKind(opId))));
+                const std::string_view symText = graph.symbolText(graph.operationSymbol(opId));
+                if (!symText.empty())
                 {
-                    key << ":" << op.symbolText();
+                    key.push_back(':');
+                    key.append(symText);
                 }
-                key << ":" << opId.index;
-                return key.str();
+                key.push_back(':');
+                key.append(std::to_string(opId.index));
+                return key;
             }
 
             const auto canonicalCond = canonicalActivityValue(*updateCond, canonicalValues);
-            key << "|guard:" << canonicalCond.index;
-            return key.str();
+            key.append("|guard:");
+            key.append(std::to_string(canonicalCond.index));
+            return key;
         }
 
         SinkPartition buildEventClusteredSinkPartition(const wolvrix::lib::grh::Graph &graph,
@@ -1303,9 +1495,8 @@ namespace wolvrix::lib::transform
                 for (const uint32_t topoPos : topoPositions)
                 {
                     const auto opId = opData.topoOps[topoPos];
-                    const auto op = graph.getOperation(opId);
-                    const std::string eventKey = normalizedSinkEventKey(graph, op, canonicalValues);
-                    const std::string guardKey = normalizedSinkEventGuardKey(graph, op, opId, canonicalValues);
+                    const std::string eventKey = normalizedSinkEventKeyFast(graph, opId, canonicalValues);
+                    const std::string guardKey = normalizedSinkEventGuardKeyWithEvent(graph, opId, eventKey, canonicalValues);
 
                     auto [eventIt, eventInserted] = bucketsByEvent.try_emplace(eventKey);
                     if (eventInserted)
@@ -1916,10 +2107,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const ValueId sourceValue = results.front();
-                const auto sourceValueInfo = graph.getValue(sourceValue);
-                const std::vector<ValueUser> users(sourceValueInfo.users().begin(),
-                                                   sourceValueInfo.users().end());
-                for (const auto &user : users)
+                for (const auto &user : graph.valueUsers(sourceValue))
                 {
                     if (!user.operation.valid() || user.operation.index >= opClasses.size())
                     {
@@ -1933,11 +2121,72 @@ namespace wolvrix::lib::transform
                 }
             }
 
+            canonicalValues.reserve(canonicalValues.size() + rewrites.size());
+            if (!rewrites.empty())
+            {
+                opClasses.reserve(opClasses.size() + rewrites.size() + 1);
+            }
+
+            // Cache source metadata across contiguous clones of the same sourceOp.
+            OperationId cachedSourceOp = OperationId::invalid();
+            wolvrix::lib::grh::OperationKind cachedKind = wolvrix::lib::grh::OperationKind::kConstant;
+            std::optional<wolvrix::lib::grh::SrcLoc> cachedOpSrcLoc;
+            std::vector<wolvrix::lib::grh::AttrKV> cachedAttrs;
+            std::vector<ValueId> cachedOperands;
+            int32_t cachedWidth = 1;
+            bool cachedSigned = false;
+            wolvrix::lib::grh::ValueType cachedType = wolvrix::lib::grh::ValueType::Logic;
+            std::optional<wolvrix::lib::grh::SrcLoc> cachedValSrcLoc;
+
             for (const auto &rewrite : rewrites)
             {
+                if (rewrite.sourceOp != cachedSourceOp)
+                {
+                    cachedSourceOp = rewrite.sourceOp;
+                    cachedKind = graph.opKind(cachedSourceOp);
+                    cachedOpSrcLoc = graph.opSrcLoc(cachedSourceOp);
+                    const auto attrsSpan = graph.opAttrs(cachedSourceOp);
+                    cachedAttrs.assign(attrsSpan.begin(), attrsSpan.end());
+                    const auto opsSpan = graph.opOperands(cachedSourceOp);
+                    cachedOperands.assign(opsSpan.begin(), opsSpan.end());
+                    cachedWidth = graph.valueWidth(rewrite.sourceValue);
+                    cachedSigned = graph.valueSigned(rewrite.sourceValue);
+                    cachedType = graph.valueType(rewrite.sourceValue);
+                    cachedValSrcLoc = graph.valueSrcLoc(rewrite.sourceValue);
+                }
                 ValueId cloneValue;
-                const auto cloneOp =
-                    cloneSingleResultSourceOp(graph, rewrite.sourceOp, rewrite.sourceValue, cloneValue, error);
+                OperationId cloneOp = OperationId::invalid();
+                try
+                {
+                    cloneOp = graph.createOperation(cachedKind, graph.makeInternalOpSym());
+                    if (cachedOpSrcLoc)
+                    {
+                        graph.setOpSrcLoc(cloneOp, *cachedOpSrcLoc);
+                    }
+                    for (const auto &attr : cachedAttrs)
+                    {
+                        graph.setAttr(cloneOp, attr.key, attr.value);
+                    }
+                    for (const auto operand : cachedOperands)
+                    {
+                        graph.addOperand(cloneOp, operand);
+                    }
+                    cloneValue = graph.createValue(graph.makeInternalValSym(),
+                                                   cachedWidth,
+                                                   cachedSigned,
+                                                   cachedType);
+                    if (cachedValSrcLoc)
+                    {
+                        graph.setValueSrcLoc(cloneValue, *cachedValSrcLoc);
+                    }
+                    graph.addResult(cloneOp, cloneValue);
+                }
+                catch (const std::exception &ex)
+                {
+                    error = "activity-schedule source clone failed source=" +
+                            describeOp(graph, rewrite.sourceOp) + ": " + ex.what();
+                    return false;
+                }
                 if (!cloneOp.valid())
                 {
                     return false;
@@ -2236,6 +2485,42 @@ namespace wolvrix::lib::transform
             return symbols;
         }
 
+        bool hasMultipleSemanticConsumers(const wolvrix::lib::grh::Graph &graph,
+                                          wolvrix::lib::grh::ValueId value,
+                                          const std::vector<ActivityOpClass> &opClasses,
+                                          uint32_t currentNode,
+                                          const std::vector<uint32_t> &nodeOfOp)
+        {
+            uint64_t firstKey = 0;
+            bool haveFirst = false;
+            for (const auto &user : graph.valueUsers(value))
+            {
+                if (!user.operation.valid() || user.operation.index >= opClasses.size())
+                {
+                    continue;
+                }
+                const ActivityOpClass opClass = opClasses[user.operation.index];
+                if (opClass != ActivityOpClass::Compute && opClass != ActivityOpClass::Sink)
+                {
+                    continue;
+                }
+                const uint64_t key =
+                    (user.operation.index < nodeOfOp.size() && nodeOfOp[user.operation.index] == currentNode)
+                        ? ((static_cast<uint64_t>(currentNode) << 32) | static_cast<uint64_t>(user.operation.index))
+                        : static_cast<uint64_t>(user.operation.index);
+                if (!haveFirst)
+                {
+                    firstKey = key;
+                    haveFirst = true;
+                }
+                else if (key != firstKey)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         std::size_t semanticConsumerCount(const wolvrix::lib::grh::Graph &graph,
                                           wolvrix::lib::grh::ValueId value,
                                           const std::vector<ActivityOpClass> &opClasses,
@@ -2243,8 +2528,7 @@ namespace wolvrix::lib::transform
                                           const std::vector<uint32_t> &nodeOfOp)
         {
             std::unordered_set<uint64_t> consumers;
-            const auto valueInfo = graph.getValue(value);
-            for (const auto &user : valueInfo.users())
+            for (const auto &user : graph.valueUsers(value))
             {
                 if (!user.operation.valid() || user.operation.index >= opClasses.size())
                 {
@@ -2281,10 +2565,8 @@ namespace wolvrix::lib::transform
             {
                 return false;
             }
-            uint32_t bestPos = kInvalidActivitySupernodeId;
-            wolvrix::lib::grh::OperationId bestOp = wolvrix::lib::grh::OperationId::invalid();
-            const auto valueInfo = graph.getValue(value);
-            for (const auto &user : valueInfo.users())
+            bool sawCandidate = false;
+            for (const auto &user : graph.valueUsers(value))
             {
                 if (!user.operation.valid() || user.operation.index >= opClasses.size() ||
                     user.operation.index >= opData.topoPosByOpIndex.size())
@@ -2301,52 +2583,51 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                if (bestOp == wolvrix::lib::grh::OperationId::invalid() ||
-                    userPos < bestPos ||
-                    (userPos == bestPos && user.operation.index < bestOp.index))
+                if (user.operation == candidate)
                 {
-                    bestPos = userPos;
-                    bestOp = user.operation;
+                    sawCandidate = true;
+                    continue;
+                }
+                if (userPos < candidatePos ||
+                    (userPos == candidatePos && user.operation.index < candidate.index))
+                {
+                    return false;
                 }
             }
-            return bestOp == candidate;
+            return sawCandidate;
         }
 
-        bool otherSemanticConsumerCanReachNode(const wolvrix::lib::grh::Graph &graph,
-                                               wolvrix::lib::grh::ValueId value,
-                                               wolvrix::lib::grh::OperationId currentConsumer,
-                                               const std::vector<wolvrix::lib::grh::OperationId> &nodeOps,
-                                               const std::vector<ActivityOpClass> &opClasses,
-                                               const ActivityOpData &opData)
+        bool otherSemanticConsumerCanReachNodeFast(const wolvrix::lib::grh::Graph &graph,
+                                                   wolvrix::lib::grh::ValueId value,
+                                                   wolvrix::lib::grh::OperationId currentConsumer,
+                                                   uint32_t targetNodeId,
+                                                   uint32_t maxTargetPos,
+                                                   bool haveTarget,
+                                                   const std::vector<uint32_t> &computeNodeOfOp,
+                                                   const std::vector<uint8_t> &opInNodeOps,
+                                                   const std::vector<ActivityOpClass> &opClasses,
+                                                   const ActivityOpData &opData,
+                                                   std::vector<uint32_t> &seenStamp,
+                                                   uint32_t &seenEpoch,
+                                                   std::vector<wolvrix::lib::grh::OperationId> &stack)
         {
-            std::unordered_set<wolvrix::lib::grh::OperationId,
-                               wolvrix::lib::grh::OperationIdHash>
-                targets;
-            targets.reserve(nodeOps.size());
-            uint32_t maxTargetPos = 0;
-            bool haveTarget = false;
-            for (const auto opId : nodeOps)
-            {
-                if (!opId.valid() || opId.index >= opData.topoPosByOpIndex.size())
-                {
-                    continue;
-                }
-                const uint32_t pos = opData.topoPosByOpIndex[opId.index];
-                if (pos == kInvalidActivitySupernodeId)
-                {
-                    continue;
-                }
-                targets.insert(opId);
-                maxTargetPos = haveTarget ? std::max(maxTargetPos, pos) : pos;
-                haveTarget = true;
-            }
             if (!haveTarget)
             {
                 return false;
             }
 
             constexpr std::size_t kMaxReachabilityVisits = 4096;
-            const auto canFollow = [&](wolvrix::lib::grh::OperationId opId)
+            const auto isTarget = [&](wolvrix::lib::grh::OperationId opId) noexcept -> bool
+            {
+                return opId.valid() &&
+                       opId.index < computeNodeOfOp.size() &&
+                       computeNodeOfOp[opId.index] == targetNodeId &&
+                       opId.index < opInNodeOps.size() &&
+                       opInNodeOps[opId.index] != 0 &&
+                       opId.index < opData.topoPosByOpIndex.size() &&
+                       opData.topoPosByOpIndex[opId.index] != kInvalidActivitySupernodeId;
+            };
+            const auto canFollow = [&](wolvrix::lib::grh::OperationId opId) noexcept -> bool
             {
                 if (!opId.valid() || opId.index >= opClasses.size() ||
                     opId.index >= opData.topoPosByOpIndex.size())
@@ -2362,22 +2643,26 @@ namespace wolvrix::lib::transform
                 return pos != kInvalidActivitySupernodeId && pos <= maxTargetPos;
             };
 
-            const auto valueInfo = graph.getValue(value);
-            for (const auto &user : valueInfo.users())
+            for (const auto &user : graph.valueUsers(value))
             {
                 const auto start = user.operation;
-                if (start == currentConsumer || targets.find(start) != targets.end() ||
-                    !canFollow(start))
+                if (start == currentConsumer || isTarget(start) || !canFollow(start))
                 {
                     continue;
                 }
 
-                std::vector<wolvrix::lib::grh::OperationId> stack;
-                std::unordered_set<wolvrix::lib::grh::OperationId,
-                                   wolvrix::lib::grh::OperationIdHash>
-                    seen;
+                if (++seenEpoch == 0)
+                {
+                    std::fill(seenStamp.begin(), seenStamp.end(), 0);
+                    seenEpoch = 1;
+                }
+                stack.clear();
                 stack.push_back(start);
-                seen.insert(start);
+                if (start.index >= seenStamp.size())
+                {
+                    seenStamp.resize(start.index + 1, 0);
+                }
+                seenStamp[start.index] = seenEpoch;
                 std::size_t visits = 0;
                 while (!stack.empty())
                 {
@@ -2389,11 +2674,10 @@ namespace wolvrix::lib::transform
                     }
                     for (const auto result : graph.opResults(opId))
                     {
-                        const auto resultInfo = graph.getValue(result);
-                        for (const auto &nextUser : resultInfo.users())
+                        for (const auto &nextUser : graph.valueUsers(result))
                         {
                             const auto next = nextUser.operation;
-                            if (targets.find(next) != targets.end())
+                            if (isTarget(next))
                             {
                                 return true;
                             }
@@ -2401,8 +2685,13 @@ namespace wolvrix::lib::transform
                             {
                                 continue;
                             }
-                            if (seen.insert(next).second)
+                            if (next.index >= seenStamp.size())
                             {
+                                seenStamp.resize(next.index + 1, 0);
+                            }
+                            if (seenStamp[next.index] != seenEpoch)
+                            {
+                                seenStamp[next.index] = seenEpoch;
                                 stack.push_back(next);
                             }
                         }
@@ -2472,8 +2761,11 @@ namespace wolvrix::lib::transform
                   opData_(opData),
                   opClasses_(opClasses),
                   build_(build),
-                  error_(error)
+                  error_(error),
+                  opInNodeOps_(build.computeNodeOfOp.size(), 0),
+                  reachSeenStamp_(opData.maxOpIndex + 1, 0)
             {
+                reachStack_.reserve(256);
                 if (!stage_trace::directory().empty()) {
                     decisions_ = stage_trace::open("shared-decisions.bin");
                 }
@@ -2486,15 +2778,15 @@ namespace wolvrix::lib::transform
                     return kInvalidActivitySupernodeId;
                 }
                 ensureOpCapacity(opId);
-                uint32_t &owner = build_.computeNodeOfOp[opId.index];
-                if (owner != kInvalidActivitySupernodeId)
+                const uint32_t existing = build_.computeNodeOfOp[opId.index];
+                if (existing != kInvalidActivitySupernodeId)
                 {
-                    return owner;
+                    return existing;
                 }
-                owner = newNode(false);
-                build_.computeNodes[owner].ops.push_back(opId);
-                processOperandsBounded(owner, opId);
-                return owner;
+                const uint32_t nodeId = newNode(false);
+                addOpToNode(nodeId, opId);
+                processOperandsBounded(nodeId, opId);
+                return nodeId;
             }
 
             uint32_t ensureComputeNodeForOp(wolvrix::lib::grh::OperationId opId, bool commonExpr)
@@ -2504,14 +2796,14 @@ namespace wolvrix::lib::transform
                     return kInvalidActivitySupernodeId;
                 }
                 ensureOpCapacity(opId);
-                uint32_t &owner = build_.computeNodeOfOp[opId.index];
-                if (owner != kInvalidActivitySupernodeId)
+                const uint32_t existing = build_.computeNodeOfOp[opId.index];
+                if (existing != kInvalidActivitySupernodeId)
                 {
-                    return owner;
+                    return existing;
                 }
-                owner = newNode(commonExpr);
-                absorbOp(owner, opId);
-                return owner;
+                const uint32_t nodeId = newNode(commonExpr);
+                absorbOp(nodeId, opId);
+                return nodeId;
             }
 
             std::optional<uint32_t> createIntentGroupNode(std::string group,
@@ -2557,9 +2849,7 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    ensureOpCapacity(opId);
-                    node.ops.push_back(opId);
-                    build_.computeNodeOfOp[opId.index] = nodeId;
+                    addOpToNode(nodeId, opId);
                 }
                 return nodeId;
             }
@@ -2589,9 +2879,33 @@ namespace wolvrix::lib::transform
                 {
                     build_.computeNodeOfOp.resize(opId.index + 1, kInvalidActivitySupernodeId);
                 }
+                if (opId.index >= opInNodeOps_.size())
+                {
+                    opInNodeOps_.resize(opId.index + 1, 0);
+                }
                 if (opId.index >= opClasses_.size())
                 {
                     opClasses_.resize(opId.index + 1, ActivityOpClass::Unsupported);
+                }
+            }
+
+            void addOpToNode(uint32_t nodeId, wolvrix::lib::grh::OperationId opId)
+            {
+                ensureOpCapacity(opId);
+                build_.computeNodes[nodeId].ops.push_back(opId);
+                build_.computeNodeOfOp[opId.index] = nodeId;
+                opInNodeOps_[opId.index] = 1;
+                if (opId.index < opData_.topoPosByOpIndex.size())
+                {
+                    const uint32_t pos = opData_.topoPosByOpIndex[opId.index];
+                    if (pos != kInvalidActivitySupernodeId)
+                    {
+                        if (!nodeHasValidTopoPos_[nodeId] || pos > nodeMaxTopoPos_[nodeId])
+                        {
+                            nodeMaxTopoPos_[nodeId] = pos;
+                            nodeHasValidTopoPos_[nodeId] = 1;
+                        }
+                    }
                 }
             }
 
@@ -2601,6 +2915,8 @@ namespace wolvrix::lib::transform
                 ComputeNode node;
                 node.commonExpr = commonExpr;
                 build_.computeNodes.push_back(std::move(node));
+                nodeMaxTopoPos_.push_back(0);
+                nodeHasValidTopoPos_.push_back(0);
                 if (commonExpr)
                 {
                     ++build_.stats.commonExprComputeNodes;
@@ -2623,7 +2939,28 @@ namespace wolvrix::lib::transform
                     return;
                 }
                 auto &inputs = build_.computeNodes[nodeId].boundaryInputs;
-                if (!vectorContainsValue(inputs, value))
+                if (inputs.size() < 16)
+                {
+                    if (!vectorContainsValue(inputs, value))
+                    {
+                        inputs.push_back(value);
+                    }
+                    return;
+                }
+                if (nodeId >= boundarySets_.size())
+                {
+                    boundarySets_.resize(build_.computeNodes.size());
+                }
+                auto &bset = boundarySets_[nodeId];
+                if (bset.empty())
+                {
+                    bset.reserve(32);
+                    for (const auto existing : inputs)
+                    {
+                        bset.insert(existing.index);
+                    }
+                }
+                if (bset.insert(value.index).second)
                 {
                     inputs.push_back(value);
                 }
@@ -2635,11 +2972,10 @@ namespace wolvrix::lib::transform
                 ++build_.stats.computeNodeBoundaryInputExistingCommonOwner;
                 build_.stats.computeNodeBoundaryExistingCommonOwnerByKind[
                     std::string(wolvrix::lib::grh::toString(graph_.opKind(defOp)))]++;
-                const auto valueInfo = graph_.getValue(value);
                 build_.stats.computeNodeBoundaryExistingCommonOwnerByWidthBucket[
-                    widthBucket(valueInfo.width())]++;
+                    widthBucket(graph_.valueWidth(value))]++;
                 build_.stats.computeNodeBoundaryExistingCommonOwnerByFanoutBucket[
-                    fanoutBucket(valueInfo.users().size())]++;
+                    fanoutBucket(graph_.valueUsers(value).size())]++;
             }
 
             void absorbOp(uint32_t nodeId, wolvrix::lib::grh::OperationId opId)
@@ -2648,12 +2984,10 @@ namespace wolvrix::lib::transform
                 {
                     return;
                 }
-                auto &node = build_.computeNodes[nodeId];
-                if (std::find(node.ops.begin(), node.ops.end(), opId) == node.ops.end())
+                ensureOpCapacity(opId);
+                if (opInNodeOps_[opId.index] == 0 || build_.computeNodeOfOp[opId.index] != nodeId)
                 {
-                    node.ops.push_back(opId);
-                    ensureOpCapacity(opId);
-                    build_.computeNodeOfOp[opId.index] = nodeId;
+                    addOpToNode(nodeId, opId);
                 }
                 processOperandsBounded(nodeId, opId);
             }
@@ -2670,14 +3004,7 @@ namespace wolvrix::lib::transform
                 {
                     return existingOwner == nodeId;
                 }
-                auto &node = build_.computeNodes[nodeId];
-                if (std::find(node.ops.begin(), node.ops.end(), opId) != node.ops.end())
-                {
-                    build_.computeNodeOfOp[opId.index] = nodeId;
-                    return true;
-                }
-                node.ops.push_back(opId);
-                build_.computeNodeOfOp[opId.index] = nodeId;
+                addOpToNode(nodeId, opId);
                 processOperandsBounded(nodeId, opId);
                 return true;
             }
@@ -2724,27 +3051,24 @@ namespace wolvrix::lib::transform
                         nodeId < build_.computeNodes.size() && build_.computeNodes[nodeId].indivisible;
                     const bool nodeIsIntentGroup =
                         nodeId < build_.computeNodes.size() && !build_.computeNodes[nodeId].intentGroup.empty();
-                    const auto originalOperands = graph_.opOperands(opId);
-                    std::vector<wolvrix::lib::grh::ValueId> operands(originalOperands.begin(), originalOperands.end());
-                    if (nodeIsIntentGroup)
+                    std::span<const wolvrix::lib::grh::ValueId> operands = graph_.opOperands(opId);
+                    wolvrix::lib::grh::ValueId singleIntentOperand = wolvrix::lib::grh::ValueId::invalid();
+                    if (nodeIsIntentGroup && isRegToMemIntentSliceFast(graph_, opId))
                     {
                         const auto op = graph_.getOperation(opId);
-                        if (isRegToMemIntentSlice(op))
+                        if (const auto indexValue = regToMemIntentSliceIndexValue(graph_, op))
                         {
-                            operands.clear();
-                            if (const auto indexValue = regToMemIntentSliceIndexValue(graph_, op))
-                            {
-                                operands.push_back(*indexValue);
-                            }
+                            singleIntentOperand = *indexValue;
+                            operands = std::span<const wolvrix::lib::grh::ValueId>(&singleIntentOperand, 1);
+                        }
+                        else
+                        {
+                            operands = {};
                         }
                     }
                     const std::size_t operandCount = operands.size();
                     for (std::size_t operandIndex = 0; operandIndex < operandCount; ++operandIndex)
                     {
-                    if (operandIndex >= operands.size())
-                    {
-                        return;
-                    }
                     const auto operand = operands[operandIndex];
                     const bool declaredCut =
                         options_.declaredValueComputeNodeBoundary &&
@@ -2838,11 +3162,11 @@ namespace wolvrix::lib::transform
                     if (declaredCut)
                     {
                         const bool common =
-                            semanticConsumerCount(graph_,
-                                                  operand,
-                                                  opClasses_,
-                                                  kInvalidActivitySupernodeId,
-                                                  build_.computeNodeOfOp) > 1;
+                            hasMultipleSemanticConsumers(graph_,
+                                                         operand,
+                                                         opClasses_,
+                                                         kInvalidActivitySupernodeId,
+                                                         build_.computeNodeOfOp);
                         ensureComputeNodeForOp(defOp, common);
                         if (!error_.empty())
                         {
@@ -2887,11 +3211,11 @@ namespace wolvrix::lib::transform
                     if (nodeIsIntentGroup)
                     {
                         const bool common =
-                            semanticConsumerCount(graph_,
-                                                  operand,
-                                                  opClasses_,
-                                                  kInvalidActivitySupernodeId,
-                                                  build_.computeNodeOfOp) > 1;
+                            hasMultipleSemanticConsumers(graph_,
+                                                         operand,
+                                                         opClasses_,
+                                                         kInvalidActivitySupernodeId,
+                                                         build_.computeNodeOfOp);
                         ensureComputeNodeForOp(defOp, common);
                         if (!error_.empty())
                         {
@@ -2905,11 +3229,11 @@ namespace wolvrix::lib::transform
                     if (nodeIndivisible)
                     {
                         const bool common =
-                            semanticConsumerCount(graph_,
-                                                  operand,
-                                                  opClasses_,
-                                                  kInvalidActivitySupernodeId,
-                                                  build_.computeNodeOfOp) > 1;
+                            hasMultipleSemanticConsumers(graph_,
+                                                         operand,
+                                                         opClasses_,
+                                                         kInvalidActivitySupernodeId,
+                                                         build_.computeNodeOfOp);
                         ensureComputeNodeForOp(defOp, common);
                         if (!error_.empty())
                         {
@@ -2921,9 +3245,9 @@ namespace wolvrix::lib::transform
                         continue;
                     }
 
-                    const std::size_t consumers =
-                        semanticConsumerCount(graph_, operand, opClasses_, nodeId, build_.computeNodeOfOp);
-                    const bool shared = consumers > 1;
+                    const bool shared = decisions_.is_open()
+                                            ? (semanticConsumerCount(graph_, operand, opClasses_, nodeId, build_.computeNodeOfOp) > 1)
+                                            : hasMultipleSemanticConsumers(graph_, operand, opClasses_, nodeId, build_.computeNodeOfOp);
                     if (shared)
                     {
                         // Keep the original short-circuit evaluation order. A failed
@@ -2933,9 +3257,13 @@ namespace wolvrix::lib::transform
                         else if (nodeId >= build_.computeNodes.size()) reason = 2;
                         else if (build_.computeNodes[nodeId].commonExpr) reason = 3;
                         else if (!isEarliestSemanticConsumer(graph_, operand, opId, opClasses_, opData_)) reason = 4;
-                        else if (otherSemanticConsumerCanReachNode(graph_, operand, opId,
-                                     build_.computeNodes[nodeId].ops, opClasses_, opData_)) reason = 5;
+                        else if (otherSemanticConsumerCanReachNodeFast(graph_, operand, opId,
+                                     nodeId, nodeMaxTopoPos_[nodeId], nodeHasValidTopoPos_[nodeId] != 0,
+                                     build_.computeNodeOfOp, opInNodeOps_, opClasses_, opData_,
+                                     reachSeenStamp_, reachEpoch_, reachStack_)) reason = 5;
                         if (decisions_.is_open()) {
+                            const std::size_t consumers =
+                                semanticConsumerCount(graph_, operand, opClasses_, nodeId, build_.computeNodeOfOp);
                             for (uint32_t value : {nodeId, opId.index, defOp.index, operand.index,
                                                    static_cast<uint32_t>(consumers), reason}) {
                                 stage_trace::word(decisions_, value);
@@ -2983,6 +3311,13 @@ namespace wolvrix::lib::transform
             std::size_t operandProcessDepth_ = 0;
             bool drainingPendingOperands_ = false;
             std::vector<std::pair<uint32_t, wolvrix::lib::grh::OperationId>> pendingOperandProcesses_;
+            std::vector<uint8_t> opInNodeOps_;
+            std::vector<uint32_t> nodeMaxTopoPos_;
+            std::vector<uint8_t> nodeHasValidTopoPos_;
+            std::vector<std::unordered_set<uint32_t>> boundarySets_;
+            std::vector<uint32_t> reachSeenStamp_;
+            uint32_t reachEpoch_ = 0;
+            std::vector<wolvrix::lib::grh::OperationId> reachStack_;
         };
 
         struct RegToMemIntentComputeGroup
@@ -3060,25 +3395,30 @@ namespace wolvrix::lib::transform
 
             for (const auto sliceOpId : graph.operations())
             {
+                const auto sliceKind = graph.opKind(sliceOpId);
+                if (sliceKind != OperationKind::kSliceArray &&
+                    sliceKind != OperationKind::kSliceDynamic)
+                {
+                    continue;
+                }
+                const auto *groupPtr = getAttrPtr<std::string>(graph, sliceOpId, "regToMem.intent.group");
+                if (!groupPtr || groupPtr->empty())
+                {
+                    continue;
+                }
+                const auto *rolePtr = getAttrPtr<std::string>(graph, sliceOpId, "regToMem.intent.role");
+                const auto *modePtr = getAttrPtr<std::string>(graph, sliceOpId, "regToMem.intent.mode");
+                if (!rolePtr || *rolePtr != "slice" || !modePtr || *modePtr != "array-index")
+                {
+                    continue;
+                }
                 const auto sliceOp = graph.getOperation(sliceOpId);
-                if (sliceOp.kind() != OperationKind::kSliceArray &&
-                    sliceOp.kind() != OperationKind::kSliceDynamic)
-                {
-                    continue;
-                }
-                const auto group = getAttrString(sliceOp, "regToMem.intent.group");
-                const auto role = getAttrString(sliceOp, "regToMem.intent.role");
-                const auto mode = getAttrString(sliceOp, "regToMem.intent.mode");
-                if (!group || group->empty() || role.value_or(std::string()) != "slice" ||
-                    mode.value_or(std::string()) != "array-index")
-                {
-                    continue;
-                }
-                auto [it, inserted] = indexByGroup.emplace(*group, builders.size());
+                const std::string &groupStr = *groupPtr;
+                auto [it, inserted] = indexByGroup.emplace(groupStr, builders.size());
                 if (inserted)
                 {
                     GroupBuild build;
-                    build.group = *group;
+                    build.group = groupStr;
                     builders.push_back(std::move(build));
                 }
                 GroupBuild &build = builders[it->second];
@@ -3086,7 +3426,7 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                if (!validateCommonAttrs(sliceOp, *group, "slice", build))
+                if (!validateCommonAttrs(sliceOp, groupStr, "slice", build))
                 {
                     build.valid = false;
                     continue;
@@ -3116,7 +3456,7 @@ namespace wolvrix::lib::transform
                 const auto concatOp = graph.getOperation(concatOpId);
                 if (concatOp.kind() != OperationKind::kConcat ||
                     concatOp.results().size() != 1 ||
-                    !validateCommonAttrs(concatOp, *group, "concat", build))
+                    !validateCommonAttrs(concatOp, groupStr, "concat", build))
                 {
                     build.valid = false;
                     continue;
@@ -3124,7 +3464,7 @@ namespace wolvrix::lib::transform
                 const auto regSymbols = getAttrValue<std::vector<std::string>>(concatOp, "regToMem.intent.regSymbols");
                 const auto operandRows = getAttrValue<std::vector<int64_t>>(concatOp, "regToMem.intent.operandRows");
                 const auto storageGroup =
-                    getAttrString(concatOp, "regToMem.intent.storageGroup").value_or(*group);
+                    getAttrString(concatOp, "regToMem.intent.storageGroup").value_or(groupStr);
                 const auto storageRowOffset =
                     getAttrValue<int64_t>(concatOp, "regToMem.intent.storageRowOffset").value_or(0);
                 const auto storageElementCount =
@@ -3160,7 +3500,7 @@ namespace wolvrix::lib::transform
                     const auto readRow = getAttrValue<int64_t>(readOp, "regToMem.intent.row");
                     const auto readStorageGroup = getAttrString(readOp, "regToMem.intent.storageGroup");
                     const auto readStorageRow = getAttrValue<int64_t>(readOp, "regToMem.intent.storageRow");
-                    const bool readLocalMatch = readGroup && *readGroup == *group && readRow && *readRow == row;
+                    const bool readLocalMatch = readGroup && *readGroup == groupStr && readRow && *readRow == row;
                     const bool readStorageMatch = readStorageGroup && *readStorageGroup == storageGroup &&
                                                   readStorageRow &&
                                                   *readStorageRow == row + storageRowOffset;
@@ -3256,42 +3596,80 @@ namespace wolvrix::lib::transform
         std::vector<uint32_t> topoOrderForDag(const std::vector<std::vector<uint32_t>> &dag,
                                               const std::vector<std::size_t> *layerOrderKeys = nullptr)
         {
-            wolvrix::lib::toposort::TopoDag<uint32_t> topoDag;
-            topoDag.reserveNodes(dag.size());
-            for (uint32_t node = 0; node < dag.size(); ++node)
+            const std::size_t nodeCount = dag.size();
+            if (nodeCount == 0)
             {
-                topoDag.addNode(node);
+                return {};
             }
-            for (uint32_t node = 0; node < dag.size(); ++node)
+
+            std::vector<uint32_t> indegree(nodeCount, 0);
+            for (uint32_t node = 0; node < nodeCount; ++node)
             {
-                for (const auto succ : dag[node])
+                for (const uint32_t succ : dag[node])
                 {
-                    topoDag.addEdge(node, succ);
+                    if (succ < nodeCount)
+                    {
+                        ++indegree[succ];
+                    }
                 }
             }
-            std::vector<uint32_t> out;
-            const auto layers = topoDag.toposort();
-            for (const auto &layer : layers)
+
+            std::vector<uint32_t> frontier;
+            frontier.reserve(nodeCount);
+            for (uint32_t node = 0; node < nodeCount; ++node)
             {
-                std::vector<uint32_t> ordered(layer.begin(), layer.end());
-                std::sort(ordered.begin(),
-                          ordered.end(),
-                          [&](uint32_t lhs, uint32_t rhs)
-                          {
-                              if (layerOrderKeys != nullptr &&
-                                  lhs < layerOrderKeys->size() &&
-                                  rhs < layerOrderKeys->size())
-                              {
-                                  const std::size_t lhsKey = (*layerOrderKeys)[lhs];
-                                  const std::size_t rhsKey = (*layerOrderKeys)[rhs];
-                                  if (lhsKey != rhsKey)
-                                  {
-                                      return lhsKey < rhsKey;
-                                  }
-                              }
-                              return lhs < rhs;
-                          });
-                out.insert(out.end(), ordered.begin(), ordered.end());
+                if (indegree[node] == 0)
+                {
+                    frontier.push_back(node);
+                }
+            }
+
+            auto layerLess = [&](uint32_t lhs, uint32_t rhs)
+            {
+                if (layerOrderKeys != nullptr &&
+                    lhs < layerOrderKeys->size() &&
+                    rhs < layerOrderKeys->size())
+                {
+                    const std::size_t lhsKey = (*layerOrderKeys)[lhs];
+                    const std::size_t rhsKey = (*layerOrderKeys)[rhs];
+                    if (lhsKey != rhsKey)
+                    {
+                        return lhsKey < rhsKey;
+                    }
+                }
+                return lhs < rhs;
+            };
+
+            std::vector<uint32_t> nextFrontier;
+            nextFrontier.reserve(nodeCount);
+            std::vector<uint32_t> out;
+            out.reserve(nodeCount);
+
+            while (!frontier.empty())
+            {
+                std::sort(frontier.begin(), frontier.end(), layerLess);
+                out.insert(out.end(), frontier.begin(), frontier.end());
+                nextFrontier.clear();
+                for (const uint32_t node : frontier)
+                {
+                    for (const uint32_t succ : dag[node])
+                    {
+                        if (succ >= nodeCount)
+                        {
+                            continue;
+                        }
+                        if (--indegree[succ] == 0)
+                        {
+                            nextFrontier.push_back(succ);
+                        }
+                    }
+                }
+                frontier.swap(nextFrontier);
+            }
+
+            if (out.size() != nodeCount)
+            {
+                throw std::runtime_error("toposort failed: graph contains a cycle");
             }
             return out;
         }
@@ -3541,40 +3919,49 @@ namespace wolvrix::lib::transform
         std::vector<uint32_t> topoOrderForDagValueLocal(const std::vector<std::vector<uint32_t>> &dag,
                                                         const ClusterValueEdges *valueEdges)
         {
-            std::vector<uint32_t> indegree(dag.size(), 0);
-            for (uint32_t node = 0; node < dag.size(); ++node)
+            const std::size_t nodeCount = dag.size();
+            std::vector<uint32_t> indegree(nodeCount, 0);
+            for (uint32_t node = 0; node < nodeCount; ++node)
             {
                 for (const auto succ : dag[node])
                 {
-                    if (succ < indegree.size())
+                    if (succ < nodeCount)
                     {
                         ++indegree[succ];
                     }
                 }
             }
 
-            std::set<uint32_t> ready;
-            for (uint32_t node = 0; node < indegree.size(); ++node)
+            std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>> readyHeap;
+            std::vector<uint8_t> inReady(nodeCount, 0);
+            std::size_t readyCount = 0;
+            for (uint32_t node = 0; node < nodeCount; ++node)
             {
                 if (indegree[node] == 0)
                 {
-                    ready.insert(node);
+                    readyHeap.push(node);
+                    inReady[node] = 1;
+                    ++readyCount;
                 }
             }
 
             std::vector<uint32_t> out;
-            out.reserve(dag.size());
+            out.reserve(nodeCount);
             uint32_t previous = kInvalidActivitySupernodeId;
-            while (!ready.empty())
+            while (readyCount > 0)
             {
-                uint32_t node = *ready.begin();
+                while (!readyHeap.empty() && !inReady[readyHeap.top()])
+                {
+                    readyHeap.pop();
+                }
+                uint32_t node = readyHeap.top();
                 if (valueEdges != nullptr && previous != kInvalidActivitySupernodeId &&
                     previous < valueEdges->outgoing.size())
                 {
                     std::size_t bestWeight = 0;
                     for (const auto &[candidate, weight] : valueEdges->outgoing[previous])
                     {
-                        if (ready.find(candidate) == ready.end())
+                        if (candidate >= inReady.size() || !inReady[candidate])
                         {
                             continue;
                         }
@@ -3586,11 +3973,16 @@ namespace wolvrix::lib::transform
                     }
                 }
 
-                ready.erase(node);
+                inReady[node] = 0;
+                --readyCount;
+                if (!readyHeap.empty() && readyHeap.top() == node)
+                {
+                    readyHeap.pop();
+                }
                 out.push_back(node);
                 previous = node;
 
-                if (node >= dag.size())
+                if (node >= nodeCount)
                 {
                     continue;
                 }
@@ -3603,11 +3995,13 @@ namespace wolvrix::lib::transform
                     --indegree[succ];
                     if (indegree[succ] == 0)
                     {
-                        ready.insert(succ);
+                        readyHeap.push(succ);
+                        inReady[succ] = 1;
+                        ++readyCount;
                     }
                 }
             }
-            if (out.size() != dag.size())
+            if (out.size() != nodeCount)
             {
                 throw std::runtime_error("toposort failed: graph contains cycle");
             }
@@ -3618,19 +4012,21 @@ namespace wolvrix::lib::transform
                              const std::vector<uint32_t> &nodeOfOpByIndex,
                              const wolvrix::lib::grh::Graph &graph)
         {
-            build.computeDag.assign(build.computeNodes.size(), {});
+            const std::size_t nodeCount = build.computeNodes.size();
+            build.computeDag.assign(nodeCount, {});
             build.stats.computeNodeBoundaryValues = 0;
             build.stats.computeNodeBoundaryDeclaredValues = 0;
             build.stats.computeNodeBoundaryDeclaredEdges = 0;
-            std::unordered_set<uint64_t> seen;
+            std::vector<uint32_t> lastToForFrom(nodeCount, kInvalidActivitySupernodeId);
             std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> seenDeclaredValues;
             std::unordered_set<uint64_t> seenDeclaredEdges;
-            for (uint32_t nodeId = 0; nodeId < build.computeNodes.size(); ++nodeId)
+            const bool checkDeclared = build.declaredValueComputeNodeBoundary;
+            for (uint32_t nodeId = 0; nodeId < nodeCount; ++nodeId)
             {
                 for (const auto boundary : build.computeNodes[nodeId].boundaryInputs)
                 {
                     const bool declaredBoundary =
-                        build.declaredValueComputeNodeBoundary &&
+                        checkDeclared &&
                         isDeclaredCutValue(graph, build.canonicalValues, boundary);
                     if (declaredBoundary && seenDeclaredValues.insert(boundary).second)
                     {
@@ -3646,21 +4042,21 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    const uint64_t packed = (static_cast<uint64_t>(pred) << 32) | nodeId;
-                    if (seen.insert(packed).second)
+                    if (lastToForFrom[pred] != nodeId)
                     {
+                        lastToForFrom[pred] = nodeId;
                         build.computeDag[pred].push_back(nodeId);
                         ++build.stats.computeNodeBoundaryValues;
                     }
-                    if (declaredBoundary && seenDeclaredEdges.insert(packed).second)
+                    if (declaredBoundary)
                     {
-                        ++build.stats.computeNodeBoundaryDeclaredEdges;
+                        const uint64_t packed = (static_cast<uint64_t>(pred) << 32) | nodeId;
+                        if (seenDeclaredEdges.insert(packed).second)
+                        {
+                            ++build.stats.computeNodeBoundaryDeclaredEdges;
+                        }
                     }
                 }
-            }
-            for (auto &succs : build.computeDag)
-            {
-                std::sort(succs.begin(), succs.end());
             }
         }
 
@@ -3719,9 +4115,16 @@ namespace wolvrix::lib::transform
                     build.computeNodeOfOp[opId.index] = nodeId;
                 }
             }
+            std::vector<uint32_t> seenValStamp;
+            uint32_t seenValEpoch = 0;
             for (uint32_t nodeId = 0; nodeId < build.computeNodes.size(); ++nodeId)
             {
                 auto &node = build.computeNodes[nodeId];
+                if (++seenValEpoch == 0)
+                {
+                    std::fill(seenValStamp.begin(), seenValStamp.end(), 0);
+                    seenValEpoch = 1;
+                }
                 for (const auto opId : node.ops)
                 {
                     for (const auto operand : graph.opOperands(opId))
@@ -3730,8 +4133,13 @@ namespace wolvrix::lib::transform
                         if (!defOp.valid() || defOp.index >= build.computeNodeOfOp.size() ||
                             build.computeNodeOfOp[defOp.index] != nodeId)
                         {
-                            if (!vectorContainsValue(node.boundaryInputs, operand))
+                            if (operand.index >= seenValStamp.size())
                             {
+                                seenValStamp.resize(operand.index + 1, 0);
+                            }
+                            if (seenValStamp[operand.index] != seenValEpoch)
+                            {
+                                seenValStamp[operand.index] = seenValEpoch;
                                 node.boundaryInputs.push_back(operand);
                             }
                         }
@@ -4140,38 +4548,141 @@ namespace wolvrix::lib::transform
             return view;
         }
 
+        struct PrecomputedComputeBoundaries
+        {
+            struct Entry
+            {
+                uint32_t valueIndex = 0;
+                uint32_t predNode = 0;
+            };
+            std::vector<uint32_t> nodeOffsets;
+            std::vector<Entry> entries;
+            std::vector<uint8_t> externalActivatedByValueIndex;
+            std::size_t maxValueIndex = 0;
+        };
+
+        PrecomputedComputeBoundaries buildPrecomputedComputeBoundaries(
+            const ComputeRewriteBuild &rewrite,
+            const wolvrix::lib::grh::Graph &graph)
+        {
+            PrecomputedComputeBoundaries out;
+            const std::size_t nodeCount = rewrite.computeNodes.size();
+            out.nodeOffsets.resize(nodeCount + 1, 0);
+
+            std::size_t maxValIdx = 0;
+            if (!graph.values().empty())
+            {
+                maxValIdx = graph.values().back().index;
+            }
+
+            std::size_t totalBoundaries = 0;
+            for (const auto &node : rewrite.computeNodes)
+            {
+                totalBoundaries += node.boundaryInputs.size();
+            }
+            out.entries.reserve(totalBoundaries);
+
+            for (std::size_t nodeId = 0; nodeId < nodeCount; ++nodeId)
+            {
+                out.nodeOffsets[nodeId] = static_cast<uint32_t>(out.entries.size());
+                for (const auto boundary : rewrite.computeNodes[nodeId].boundaryInputs)
+                {
+                    if (boundary.index > maxValIdx)
+                    {
+                        maxValIdx = boundary.index;
+                    }
+                    const auto defOp = graph.valueDef(boundary);
+                    if (!defOp.valid() || defOp.index >= rewrite.computeNodeOfOp.size())
+                    {
+                        continue;
+                    }
+                    const uint32_t predNode = rewrite.computeNodeOfOp[defOp.index];
+                    if (predNode == kInvalidActivitySupernodeId || predNode >= nodeCount)
+                    {
+                        continue;
+                    }
+                    out.entries.push_back(PrecomputedComputeBoundaries::Entry{boundary.index, predNode});
+                }
+            }
+            out.nodeOffsets[nodeCount] = static_cast<uint32_t>(out.entries.size());
+
+            out.externalActivatedByValueIndex.assign(maxValIdx + 1, 0);
+            for (const auto &node : rewrite.computeNodes)
+            {
+                for (const auto opId : node.ops)
+                {
+                    if (!isRegToMemIntentSliceFast(graph, opId))
+                    {
+                        continue;
+                    }
+                    const auto op = graph.getOperation(opId);
+                    const auto indexValue = regToMemIntentSliceIndexValue(graph, op);
+                    if (indexValue && !graph.valueDef(*indexValue).valid())
+                    {
+                        if (indexValue->index > maxValIdx)
+                        {
+                            maxValIdx = indexValue->index;
+                            out.externalActivatedByValueIndex.resize(maxValIdx + 1, 0);
+                        }
+                        out.externalActivatedByValueIndex[indexValue->index] = 1;
+                    }
+                }
+            }
+            out.maxValueIndex = maxValIdx;
+            return out;
+        }
+
         ClusterValueEdges buildClusterValueEdges(const NodeClusterView &view,
                                                  const ComputeRewriteBuild &rewrite,
-                                                 const wolvrix::lib::grh::Graph &graph)
+                                                 const wolvrix::lib::grh::Graph &graph,
+                                                 const PrecomputedComputeBoundaries *precomp = nullptr)
         {
             ClusterValueEdges out;
             out.outgoing.resize(view.members.size());
             out.sourceValuesByCluster.resize(view.members.size());
             out.targetValuesByCluster.resize(view.members.size());
             out.commitSuccsByCluster.resize(view.members.size());
-            std::unordered_map<wolvrix::lib::grh::ValueId,
-                               uint32_t,
-                               wolvrix::lib::grh::ValueIdHash>
-                valueToFanout;
-            std::unordered_set<wolvrix::lib::grh::ValueId,
-                               wolvrix::lib::grh::ValueIdHash>
-                externalActivatedValues;
-            for (const auto &node : rewrite.computeNodes)
+
+            std::size_t maxValIdx = precomp != nullptr ? precomp->maxValueIndex : 0;
+            if (precomp == nullptr && !graph.values().empty())
             {
-                for (const auto opId : node.ops)
+                maxValIdx = graph.values().back().index;
+            }
+
+            std::vector<uint8_t> localExternalActivated;
+            const std::vector<uint8_t> *externalActivatedPtr = nullptr;
+            if (precomp != nullptr)
+            {
+                externalActivatedPtr = &precomp->externalActivatedByValueIndex;
+            }
+            else
+            {
+                localExternalActivated.assign(maxValIdx + 1, 0);
+                for (const auto &node : rewrite.computeNodes)
                 {
-                    const auto op = graph.getOperation(opId);
-                    if (!isRegToMemIntentSlice(op))
+                    for (const auto opId : node.ops)
                     {
-                        continue;
-                    }
-                    const auto indexValue = regToMemIntentSliceIndexValue(graph, op);
-                    if (indexValue && !graph.valueDef(*indexValue).valid())
-                    {
-                        externalActivatedValues.insert(*indexValue);
+                        if (!isRegToMemIntentSliceFast(graph, opId))
+                        {
+                            continue;
+                        }
+                        const auto op = graph.getOperation(opId);
+                        const auto indexValue = regToMemIntentSliceIndexValue(graph, op);
+                        if (indexValue && !graph.valueDef(*indexValue).valid())
+                        {
+                            if (indexValue->index >= localExternalActivated.size())
+                            {
+                                localExternalActivated.resize(indexValue->index + 1, 0);
+                            }
+                            localExternalActivated[indexValue->index] = 1;
+                        }
                     }
                 }
+                externalActivatedPtr = &localExternalActivated;
+                maxValIdx = std::max(maxValIdx, localExternalActivated.size() > 0 ? localExternalActivated.size() - 1 : 0);
             }
+
+            std::vector<uint32_t> valueToFanout(maxValIdx + 1, kInvalidActivitySupernodeId);
             for (uint32_t toCluster = 0; toCluster < view.members.size(); ++toCluster)
             {
                 for (const auto nodeId : view.members[toCluster])
@@ -4186,7 +4697,8 @@ namespace wolvrix::lib::transform
                         uint32_t fromCluster = kInvalidActivitySupernodeId;
                         if (!defOp.valid())
                         {
-                            if (!externalActivatedValues.contains(boundary))
+                            if (boundary.index >= externalActivatedPtr->size() ||
+                                (*externalActivatedPtr)[boundary.index] == 0)
                             {
                                 continue;
                             }
@@ -4209,10 +4721,15 @@ namespace wolvrix::lib::transform
                         {
                             continue;
                         }
-                        auto [it, inserted] =
-                            valueToFanout.emplace(boundary, static_cast<uint32_t>(out.valueFanouts.size()));
-                        if (inserted)
+                        if (boundary.index >= valueToFanout.size())
                         {
+                            valueToFanout.resize(boundary.index + 1, kInvalidActivitySupernodeId);
+                        }
+                        uint32_t fanoutId = valueToFanout[boundary.index];
+                        if (fanoutId == kInvalidActivitySupernodeId)
+                        {
+                            fanoutId = static_cast<uint32_t>(out.valueFanouts.size());
+                            valueToFanout[boundary.index] = fanoutId;
                             ClusterValueEdges::ValueFanout fanout;
                             fanout.sourceCluster = fromCluster;
                             out.valueFanouts.push_back(std::move(fanout));
@@ -4220,11 +4737,12 @@ namespace wolvrix::lib::transform
                             if (fromCluster != kInvalidActivitySupernodeId &&
                                 fromCluster < out.sourceValuesByCluster.size())
                             {
-                                out.sourceValuesByCluster[fromCluster].push_back(it->second);
+                                out.sourceValuesByCluster[fromCluster].push_back(fanoutId);
                             }
                         }
-                        auto &targets = out.valueFanouts[it->second].targetClusters;
-                        if (std::find(targets.begin(), targets.end(), toCluster) == targets.end())
+                        auto &targets = out.valueFanouts[fanoutId].targetClusters;
+                        // toCluster iterates in strictly ascending order.
+                        if (targets.empty() || targets.back() != toCluster)
                         {
                             targets.push_back(toCluster);
                             if (fromCluster != kInvalidActivitySupernodeId)
@@ -4233,7 +4751,7 @@ namespace wolvrix::lib::transform
                             }
                             if (toCluster < out.targetValuesByCluster.size())
                             {
-                                out.targetValuesByCluster[toCluster].push_back(it->second);
+                                out.targetValuesByCluster[toCluster].push_back(fanoutId);
                             }
                         }
                     }
@@ -4243,6 +4761,7 @@ namespace wolvrix::lib::transform
             for (uint32_t commitId = 0; commitId < rewrite.commitNodes.size(); ++commitId)
             {
                 const auto &commit = rewrite.commitNodes[commitId];
+                const uint32_t commitTarget = commitBase + commitId;
                 for (const auto input : commit.inputValues)
                 {
                     const auto defOp = graph.valueDef(input);
@@ -4262,27 +4781,16 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    out.commitSuccsByCluster[fromCluster].push_back(commitBase + commitId);
+                    auto &succs = out.commitSuccsByCluster[fromCluster];
+                    if (succs.empty() || succs.back() != commitTarget)
+                    {
+                        succs.push_back(commitTarget);
+                    }
                 }
-            }
-            for (auto &fanout : out.valueFanouts)
-            {
-                std::sort(fanout.targetClusters.begin(), fanout.targetClusters.end());
-            }
-            for (auto &values : out.sourceValuesByCluster)
-            {
-                std::sort(values.begin(), values.end());
-                values.erase(std::unique(values.begin(), values.end()), values.end());
             }
             for (auto &values : out.targetValuesByCluster)
             {
                 std::sort(values.begin(), values.end());
-                values.erase(std::unique(values.begin(), values.end()), values.end());
-            }
-            for (auto &succs : out.commitSuccsByCluster)
-            {
-                std::sort(succs.begin(), succs.end());
-                succs.erase(std::unique(succs.begin(), succs.end()), succs.end());
             }
             for (const auto &[packed, weight] : out.weights)
             {
@@ -4483,6 +4991,8 @@ namespace wolvrix::lib::transform
             std::size_t maxSucc = 0;
             std::vector<std::size_t> opSizes;
             opSizes.reserve(view.members.size());
+            std::array<std::size_t, 128> defKindCounts{};
+            std::array<std::size_t, 128> useKindCounts{};
             ActivityScheduleSummaryStats::KindCountMap boundaryDefKinds;
             ActivityScheduleSummaryStats::KindCountMap boundaryUseKinds;
 
@@ -4525,6 +5035,10 @@ namespace wolvrix::lib::transform
                         continue;
                     }
                     const auto &computeNode = rewrite.computeNodes[nodeId];
+                    const bool hasUseKind = !computeNode.ops.empty();
+                    const auto useKind = hasUseKind ? graph.opKind(computeNode.ops.front())
+                                                    : wolvrix::lib::grh::OperationKind::kConstant;
+                    const auto useKindIdx = static_cast<std::size_t>(useKind);
                     for (const auto boundary : computeNode.boundaryInputs)
                     {
                         const auto defOp = graph.valueDef(boundary);
@@ -4539,13 +5053,43 @@ namespace wolvrix::lib::transform
                         {
                             continue;
                         }
-                        ++boundaryDefKinds[std::string(wolvrix::lib::grh::toString(graph.opKind(defOp)))];
-                        if (!computeNode.ops.empty())
+                        const auto defKind = graph.opKind(defOp);
+                        const auto defKindIdx = static_cast<std::size_t>(defKind);
+                        if (defKindIdx < defKindCounts.size())
                         {
-                            ++boundaryUseKinds[
-                                std::string(wolvrix::lib::grh::toString(graph.opKind(computeNode.ops.front())))];
+                            ++defKindCounts[defKindIdx];
+                        }
+                        else
+                        {
+                            ++boundaryDefKinds[std::string(wolvrix::lib::grh::toString(defKind))];
+                        }
+                        if (hasUseKind)
+                        {
+                            if (useKindIdx < useKindCounts.size())
+                            {
+                                ++useKindCounts[useKindIdx];
+                            }
+                            else
+                            {
+                                ++boundaryUseKinds[std::string(wolvrix::lib::grh::toString(useKind))];
+                            }
                         }
                     }
+                }
+            }
+            for (std::size_t k = 0; k < defKindCounts.size(); ++k)
+            {
+                if (defKindCounts[k] != 0)
+                {
+                    boundaryDefKinds[std::string(
+                        wolvrix::lib::grh::toString(static_cast<wolvrix::lib::grh::OperationKind>(k)))] +=
+                        defKindCounts[k];
+                }
+                if (useKindCounts[k] != 0)
+                {
+                    boundaryUseKinds[std::string(
+                        wolvrix::lib::grh::toString(static_cast<wolvrix::lib::grh::OperationKind>(k)))] +=
+                        useKindCounts[k];
                 }
             }
 
@@ -4706,20 +5250,21 @@ namespace wolvrix::lib::transform
                 return false;
             }
 
-            std::unordered_map<uint32_t, uint32_t> rootToCluster;
+            std::vector<uint32_t> rootToCluster(view.members.size(), kInvalidActivitySupernodeId);
             std::vector<std::vector<uint32_t>> out;
             out.reserve(view.members.size());
             for (uint32_t clusterId = 0; clusterId < view.members.size(); ++clusterId)
             {
                 const uint32_t root = dsu.find(clusterId);
-                auto [it, inserted] = rootToCluster.emplace(root, static_cast<uint32_t>(out.size()));
-                if (inserted)
+                uint32_t &dst = rootToCluster[root];
+                if (dst == kInvalidActivitySupernodeId)
                 {
+                    dst = static_cast<uint32_t>(out.size());
                     out.push_back({});
                 }
-                out[it->second].insert(out[it->second].end(),
-                                       view.members[clusterId].begin(),
-                                       view.members[clusterId].end());
+                out[dst].insert(out[dst].end(),
+                                view.members[clusterId].begin(),
+                                view.members[clusterId].end());
             }
             out = canonicalizeNodeClusters(std::move(out), nodeTopoPos);
             if (!orderNodeClustersTopologically(out, nodeDag, nodeCount, &rewrite, &graph))
@@ -4737,10 +5282,72 @@ namespace wolvrix::lib::transform
                               const std::vector<uint32_t> &nodeOpSizes,
                               std::size_t maxOps,
                               const ComputeRewriteBuild &rewrite,
-                              const wolvrix::lib::grh::Graph &graph)
+                              const wolvrix::lib::grh::Graph &graph,
+                              const PrecomputedComputeBoundaries &precomp,
+                              std::vector<uint32_t> &valueSeenStamp,
+                              uint32_t &valueSeenEpoch)
         {
             const auto view = buildNodeClusterView(clusters, nodeDag, nodeCount);
-            const auto valueEdges = buildClusterValueEdges(view, rewrite, graph);
+            const std::size_t clusterCount = view.members.size();
+            std::vector<uint32_t> singleSuccOf(clusterCount, kInvalidActivitySupernodeId);
+            std::vector<uint8_t> isTargetOfOut1(clusterCount, 0);
+            std::size_t out1Count = 0;
+            for (uint32_t id = 0; id < clusterCount; ++id)
+            {
+                if (view.succs[id].size() == 1)
+                {
+                    const uint32_t succ = view.succs[id].front();
+                    singleSuccOf[id] = succ;
+                    if (succ < clusterCount)
+                    {
+                        isTargetOfOut1[succ] = 1;
+                    }
+                    ++out1Count;
+                }
+            }
+            if (out1Count == 0)
+            {
+                return false;
+            }
+
+            std::vector<std::size_t> out1Weight(clusterCount, 0);
+            for (uint32_t toCluster = 0; toCluster < clusterCount; ++toCluster)
+            {
+                if (!isTargetOfOut1[toCluster])
+                {
+                    continue;
+                }
+                if (++valueSeenEpoch == 0)
+                {
+                    std::fill(valueSeenStamp.begin(), valueSeenStamp.end(), 0);
+                    valueSeenEpoch = 1;
+                }
+                for (const uint32_t nodeId : view.members[toCluster])
+                {
+                    if (nodeId + 1 >= precomp.nodeOffsets.size())
+                    {
+                        continue;
+                    }
+                    const uint32_t begin = precomp.nodeOffsets[nodeId];
+                    const uint32_t end = precomp.nodeOffsets[nodeId + 1];
+                    for (uint32_t e = begin; e < end; ++e)
+                    {
+                        const auto &entry = precomp.entries[e];
+                        const uint32_t fromCluster = view.clusterOfNode[entry.predNode];
+                        if (fromCluster == toCluster || fromCluster >= clusterCount ||
+                            singleSuccOf[fromCluster] != toCluster)
+                        {
+                            continue;
+                        }
+                        if (valueSeenStamp[entry.valueIndex] != valueSeenEpoch)
+                        {
+                            valueSeenStamp[entry.valueIndex] = valueSeenEpoch;
+                            ++out1Weight[fromCluster];
+                        }
+                    }
+                }
+            }
+
             struct Candidate
             {
                 uint32_t from = 0;
@@ -4748,20 +5355,15 @@ namespace wolvrix::lib::transform
                 std::size_t weight = 0;
             };
             std::vector<Candidate> candidates;
-            candidates.reserve(view.members.size());
-            for (uint32_t id = 0; id < view.members.size(); ++id)
+            candidates.reserve(out1Count);
+            for (uint32_t id = 0; id < clusterCount; ++id)
             {
-                if (view.succs[id].size() != 1)
-                {
-                    continue;
-                }
-                const uint32_t succ = view.succs[id].front();
-                const std::size_t weight = clusterEdgeWeight(valueEdges, id, succ);
+                const std::size_t weight = out1Weight[id];
                 if (weight == 0)
                 {
                     continue;
                 }
-                candidates.push_back(Candidate{id, succ, weight});
+                candidates.push_back(Candidate{id, singleSuccOf[id], weight});
             }
             std::sort(candidates.begin(),
                       candidates.end(),
@@ -4777,9 +5379,9 @@ namespace wolvrix::lib::transform
                           }
                           return lhs.to < rhs.to;
                       });
-            DisjointSet dsu(view.members.size());
-            std::vector<std::size_t> sizes(view.members.size(), 0);
-            for (uint32_t id = 0; id < view.members.size(); ++id)
+            DisjointSet dsu(clusterCount);
+            std::vector<std::size_t> sizes(clusterCount, 0);
+            for (uint32_t id = 0; id < clusterCount; ++id)
             {
                 sizes[id] = clusterOpSize(view.members[id], nodeOpSizes);
             }
@@ -4803,17 +5405,19 @@ namespace wolvrix::lib::transform
             {
                 return false;
             }
-            std::unordered_map<uint32_t, uint32_t> rootToCluster;
+            std::vector<uint32_t> rootToCluster(clusterCount, kInvalidActivitySupernodeId);
             std::vector<std::vector<uint32_t>> out;
-            for (uint32_t id = 0; id < view.members.size(); ++id)
+            out.reserve(clusterCount);
+            for (uint32_t id = 0; id < clusterCount; ++id)
             {
                 const uint32_t root = dsu.find(id);
-                auto [it, inserted] = rootToCluster.emplace(root, static_cast<uint32_t>(out.size()));
-                if (inserted)
+                uint32_t &dst = rootToCluster[root];
+                if (dst == kInvalidActivitySupernodeId)
                 {
+                    dst = static_cast<uint32_t>(out.size());
                     out.push_back({});
                 }
-                out[it->second].insert(out[it->second].end(), view.members[id].begin(), view.members[id].end());
+                out[dst].insert(out[dst].end(), view.members[id].begin(), view.members[id].end());
             }
             out = canonicalizeNodeClusters(std::move(out), nodeTopoPos);
             if (!orderNodeClustersTopologically(out, nodeDag, nodeCount, &rewrite, &graph))
@@ -4831,10 +5435,13 @@ namespace wolvrix::lib::transform
                              const std::vector<uint32_t> &nodeOpSizes,
                              std::size_t maxOps,
                              const ComputeRewriteBuild &rewrite,
-                             const wolvrix::lib::grh::Graph &graph)
+                             const wolvrix::lib::grh::Graph &graph,
+                             const PrecomputedComputeBoundaries &precomp,
+                             std::vector<uint32_t> &valueSeenStamp,
+                             uint32_t &valueSeenEpoch)
         {
             const auto view = buildNodeClusterView(clusters, nodeDag, nodeCount);
-            const auto valueEdges = buildClusterValueEdges(view, rewrite, graph);
+            const std::size_t clusterCount = view.members.size();
             struct Candidate
             {
                 uint32_t from = 0;
@@ -4842,20 +5449,51 @@ namespace wolvrix::lib::transform
                 std::size_t weight = 0;
             };
             std::vector<Candidate> candidates;
-            candidates.reserve(view.members.size());
-            for (uint32_t id = 0; id < view.members.size(); ++id)
+            candidates.reserve(clusterCount);
+            for (uint32_t id = 0; id < clusterCount; ++id)
             {
                 if (view.preds[id].size() != 1)
                 {
                     continue;
                 }
                 const uint32_t pred = view.preds[id].front();
-                const std::size_t weight = clusterEdgeWeight(valueEdges, pred, id);
+                if (++valueSeenEpoch == 0)
+                {
+                    std::fill(valueSeenStamp.begin(), valueSeenStamp.end(), 0);
+                    valueSeenEpoch = 1;
+                }
+                std::size_t weight = 0;
+                for (const uint32_t nodeId : view.members[id])
+                {
+                    if (nodeId + 1 >= precomp.nodeOffsets.size())
+                    {
+                        continue;
+                    }
+                    const uint32_t begin = precomp.nodeOffsets[nodeId];
+                    const uint32_t end = precomp.nodeOffsets[nodeId + 1];
+                    for (uint32_t e = begin; e < end; ++e)
+                    {
+                        const auto &entry = precomp.entries[e];
+                        if (view.clusterOfNode[entry.predNode] != pred)
+                        {
+                            continue;
+                        }
+                        if (valueSeenStamp[entry.valueIndex] != valueSeenEpoch)
+                        {
+                            valueSeenStamp[entry.valueIndex] = valueSeenEpoch;
+                            ++weight;
+                        }
+                    }
+                }
                 if (weight == 0)
                 {
                     continue;
                 }
                 candidates.push_back(Candidate{pred, id, weight});
+            }
+            if (candidates.empty())
+            {
+                return false;
             }
             std::sort(candidates.begin(),
                       candidates.end(),
@@ -4871,9 +5509,9 @@ namespace wolvrix::lib::transform
                           }
                           return lhs.to < rhs.to;
                       });
-            DisjointSet dsu(view.members.size());
-            std::vector<std::size_t> sizes(view.members.size(), 0);
-            for (uint32_t id = 0; id < view.members.size(); ++id)
+            DisjointSet dsu(clusterCount);
+            std::vector<std::size_t> sizes(clusterCount, 0);
+            for (uint32_t id = 0; id < clusterCount; ++id)
             {
                 sizes[id] = clusterOpSize(view.members[id], nodeOpSizes);
             }
@@ -4897,17 +5535,19 @@ namespace wolvrix::lib::transform
             {
                 return false;
             }
-            std::unordered_map<uint32_t, uint32_t> rootToCluster;
+            std::vector<uint32_t> rootToCluster(clusterCount, kInvalidActivitySupernodeId);
             std::vector<std::vector<uint32_t>> out;
-            for (uint32_t id = 0; id < view.members.size(); ++id)
+            out.reserve(clusterCount);
+            for (uint32_t id = 0; id < clusterCount; ++id)
             {
                 const uint32_t root = dsu.find(id);
-                auto [it, inserted] = rootToCluster.emplace(root, static_cast<uint32_t>(out.size()));
-                if (inserted)
+                uint32_t &dst = rootToCluster[root];
+                if (dst == kInvalidActivitySupernodeId)
                 {
+                    dst = static_cast<uint32_t>(out.size());
                     out.push_back({});
                 }
-                out[it->second].insert(out[it->second].end(), view.members[id].begin(), view.members[id].end());
+                out[dst].insert(out[dst].end(), view.members[id].begin(), view.members[id].end());
             }
             out = canonicalizeNodeClusters(std::move(out), nodeTopoPos);
             if (!orderNodeClustersTopologically(out, nodeDag, nodeCount, &rewrite, &graph))
@@ -7577,92 +8217,158 @@ namespace wolvrix::lib::transform
             return out;
         }
 
+        struct LocalTopoScratch
+        {
+            std::vector<uint32_t> opIndexToLocal;
+            std::vector<wolvrix::lib::grh::OperationId> uniqueOps;
+            std::vector<std::vector<uint32_t>> outEdges;
+            std::vector<uint32_t> indegree;
+            std::vector<uint32_t> frontier;
+            std::vector<uint32_t> nextFrontier;
+        };
+
+        bool topoSortLocalOpsFast(const wolvrix::lib::grh::Graph &graph,
+                                  const std::vector<wolvrix::lib::grh::OperationId> &ops,
+                                  std::vector<wolvrix::lib::grh::OperationId> &out,
+                                  LocalTopoScratch &scratch,
+                                  std::string &error)
+        {
+            out.clear();
+            if (ops.empty())
+            {
+                return true;
+            }
+            scratch.uniqueOps.clear();
+            scratch.uniqueOps.reserve(ops.size());
+            for (const auto opId : ops)
+            {
+                if (opId.index >= scratch.opIndexToLocal.size())
+                {
+                    scratch.opIndexToLocal.resize(opId.index + 1, kInvalidActivitySupernodeId);
+                }
+                if (scratch.opIndexToLocal[opId.index] == kInvalidActivitySupernodeId)
+                {
+                    scratch.opIndexToLocal[opId.index] = static_cast<uint32_t>(scratch.uniqueOps.size());
+                    scratch.uniqueOps.push_back(opId);
+                }
+            }
+            const std::size_t n = scratch.uniqueOps.size();
+            if (n < 2)
+            {
+                for (const auto opId : scratch.uniqueOps)
+                {
+                    scratch.opIndexToLocal[opId.index] = kInvalidActivitySupernodeId;
+                }
+                out = scratch.uniqueOps;
+                return true;
+            }
+
+            if (scratch.outEdges.size() < n)
+            {
+                scratch.outEdges.resize(n);
+            }
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                scratch.outEdges[i].clear();
+            }
+            scratch.indegree.assign(n, 0);
+
+            for (uint32_t to = 0; to < n; ++to)
+            {
+                const auto opId = scratch.uniqueOps[to];
+                for (const auto operand : graph.opOperands(opId))
+                {
+                    const auto defOp = graph.valueDef(operand);
+                    if (!defOp.valid() || defOp.index >= scratch.opIndexToLocal.size())
+                    {
+                        continue;
+                    }
+                    const uint32_t from = scratch.opIndexToLocal[defOp.index];
+                    if (from == kInvalidActivitySupernodeId || from == to)
+                    {
+                        continue;
+                    }
+                    auto &adj = scratch.outEdges[from];
+                    if (adj.empty() || adj.back() != to)
+                    {
+                        adj.push_back(to);
+                        ++scratch.indegree[to];
+                    }
+                }
+            }
+
+            for (const auto opId : scratch.uniqueOps)
+            {
+                scratch.opIndexToLocal[opId.index] = kInvalidActivitySupernodeId;
+            }
+
+            scratch.frontier.clear();
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                if (scratch.indegree[i] == 0)
+                {
+                    scratch.frontier.push_back(i);
+                }
+            }
+
+            out.reserve(n);
+            while (!scratch.frontier.empty())
+            {
+                std::sort(scratch.frontier.begin(),
+                          scratch.frontier.end(),
+                          [&](uint32_t lhs, uint32_t rhs)
+                          {
+                              return scratch.uniqueOps[lhs].index < scratch.uniqueOps[rhs].index;
+                          });
+                scratch.nextFrontier.clear();
+                for (const uint32_t u : scratch.frontier)
+                {
+                    out.push_back(scratch.uniqueOps[u]);
+                    for (const uint32_t v : scratch.outEdges[u])
+                    {
+                        if (--scratch.indegree[v] == 0)
+                        {
+                            scratch.nextFrontier.push_back(v);
+                        }
+                    }
+                }
+                scratch.frontier.swap(scratch.nextFrontier);
+            }
+
+            if (out.size() == n)
+            {
+                return true;
+            }
+
+            std::ostringstream oss;
+            oss << "activity-schedule local op topo failed: graph contains a cycle"
+                << " ops=" << n;
+            const std::size_t limit = std::min<std::size_t>(n, 12);
+            oss << " sample=[";
+            for (std::size_t i = 0; i < limit; ++i)
+            {
+                if (i != 0)
+                {
+                    oss << ",";
+                }
+                oss << describeOp(graph, scratch.uniqueOps[i]);
+            }
+            if (n > limit)
+            {
+                oss << ",...";
+            }
+            oss << "]";
+            error = oss.str();
+            return false;
+        }
+
         bool topoSortLocalOps(const wolvrix::lib::grh::Graph &graph,
                               const std::vector<wolvrix::lib::grh::OperationId> &ops,
                               std::vector<wolvrix::lib::grh::OperationId> &out,
                               std::string &error)
         {
-            out.clear();
-            const std::vector<wolvrix::lib::grh::OperationId> uniqueOps =
-                uniqueOpsPreservingOrder(ops);
-            if (uniqueOps.size() < 2)
-            {
-                out = uniqueOps;
-                return true;
-            }
-
-            std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash> local;
-            local.reserve(uniqueOps.size());
-            for (const auto opId : uniqueOps)
-            {
-                local.insert(opId);
-            }
-
-            wolvrix::lib::toposort::TopoDag<wolvrix::lib::grh::OperationId,
-                                            wolvrix::lib::grh::OperationIdHash>
-                dag;
-            dag.reserveNodes(uniqueOps.size());
-            for (const auto opId : uniqueOps)
-            {
-                dag.addNode(opId);
-            }
-            for (const auto opId : uniqueOps)
-            {
-                for (const auto operand : graph.opOperands(opId))
-                {
-                    const auto defOp = graph.valueDef(operand);
-                    if (defOp.valid() && local.find(defOp) != local.end() && defOp != opId)
-                    {
-                        dag.addEdge(defOp, opId);
-                    }
-                }
-            }
-
-            try
-            {
-                const auto layers = dag.toposort();
-                out.reserve(uniqueOps.size());
-                for (const auto &layer : layers)
-                {
-                    std::vector<wolvrix::lib::grh::OperationId> ordered(layer.begin(), layer.end());
-                    std::sort(ordered.begin(),
-                              ordered.end(),
-                              [](const auto lhs, const auto rhs)
-                              {
-                                  return lhs.index < rhs.index;
-                    });
-                    out.insert(out.end(), ordered.begin(), ordered.end());
-                }
-                if (out.size() == uniqueOps.size())
-                {
-                    return true;
-                }
-                error = "activity-schedule local op topo failed: missing ops";
-                return false;
-            }
-            catch (const std::exception &ex)
-            {
-                std::ostringstream oss;
-                oss << "activity-schedule local op topo failed: " << ex.what()
-                    << " ops=" << uniqueOps.size();
-                const std::size_t limit = std::min<std::size_t>(uniqueOps.size(), 12);
-                oss << " sample=[";
-                for (std::size_t i = 0; i < limit; ++i)
-                {
-                    if (i != 0)
-                    {
-                        oss << ",";
-                    }
-                    oss << describeOp(graph, uniqueOps[i]);
-                }
-                if (uniqueOps.size() > limit)
-                {
-                    oss << ",...";
-                }
-                oss << "]";
-                error = oss.str();
-                return false;
-            }
+            LocalTopoScratch scratch;
+            return topoSortLocalOpsFast(graph, ops, out, scratch, error);
         }
 
         bool buildComputeNodeRewrite(wolvrix::lib::grh::Graph &graph,
@@ -7738,12 +8444,19 @@ namespace wolvrix::lib::transform
                 }
                 std::unordered_set<OperationId, OperationIdHash> copiedSinkOps;
                 copiedSinkOps.reserve(candidateSinkOps.size());
+                std::vector<uint32_t> seenInputStamp;
+                uint32_t seenInputEpoch = 0;
                 for (std::size_t nodeIndex = 0;
                      nodeIndex < fixedCommitPartition->commitNodes.size();
                      ++nodeIndex)
                 {
                     const auto &copied = fixedCommitPartition->commitNodes[nodeIndex];
                     std::vector<wolvrix::lib::grh::ValueId> rebuiltInputs;
+                    if (++seenInputEpoch == 0)
+                    {
+                        std::fill(seenInputStamp.begin(), seenInputStamp.end(), 0);
+                        seenInputEpoch = 1;
+                    }
                     for (const OperationId opId : copied.ops)
                     {
                         if (!opId.valid() || opId.graph != graph.id() ||
@@ -7764,8 +8477,13 @@ namespace wolvrix::lib::transform
                         }
                         for (const auto operand : graph.opOperands(opId))
                         {
-                            if (!vectorContainsValue(rebuiltInputs, operand))
+                            if (operand.index >= seenInputStamp.size())
                             {
+                                seenInputStamp.resize(operand.index + 1, 0);
+                            }
+                            if (seenInputStamp[operand.index] != seenInputEpoch)
+                            {
+                                seenInputStamp[operand.index] = seenInputEpoch;
                                 rebuiltInputs.push_back(operand);
                             }
                         }
@@ -7845,22 +8563,35 @@ namespace wolvrix::lib::transform
                     uniqueEventKeys.reserve(sinkTopoPositions.size());
                     for (const auto topoPos : sinkTopoPositions)
                     {
-                        const auto op = graph.getOperation(opData.topoOps[topoPos]);
-                        uniqueEventKeys.insert(normalizedSinkEventKey(graph, op, &canonicalValues));
+                        uniqueEventKeys.insert(
+                            normalizedSinkEventKeyFast(graph, opData.topoOps[topoPos], &canonicalValues));
                     }
                     out.stats.commitEventKeys = uniqueEventKeys.size();
                 }
+                std::vector<uint32_t> seenInputStamp;
+                uint32_t seenInputEpoch = 0;
                 for (const auto &cluster : sinkPartition.clusters)
                 {
                     CommitNode commit;
+                    commit.ops.reserve(cluster.size());
+                    if (++seenInputEpoch == 0)
+                    {
+                        std::fill(seenInputStamp.begin(), seenInputStamp.end(), 0);
+                        seenInputEpoch = 1;
+                    }
                     for (const auto topoPos : cluster)
                     {
                         const auto sinkOp = opData.topoOps[topoPos];
                         commit.ops.push_back(sinkOp);
                         for (const auto operand : graph.opOperands(sinkOp))
                         {
-                            if (!vectorContainsValue(commit.inputValues, operand))
+                            if (operand.index >= seenInputStamp.size())
                             {
+                                seenInputStamp.resize(operand.index + 1, 0);
+                            }
+                            if (seenInputStamp[operand.index] != seenInputEpoch)
+                            {
+                                seenInputStamp[operand.index] = seenInputEpoch;
                                 commit.inputValues.push_back(operand);
                                 ++out.stats.commitInputRootValues;
                             }
@@ -9960,11 +10691,15 @@ namespace wolvrix::lib::transform
 
             stage_trace::groups(clusters, "clusters-before-coarsen");
             const auto coarsenStart = std::chrono::steady_clock::now();
+            const PrecomputedComputeBoundaries precompBoundaries =
+                buildPrecomputedComputeBoundaries(rewrite, graph);
             if (options.enableCoarsen)
             {
                 const std::size_t coarsenMaxOps = initialTarget;
                 bool changed = true;
                 std::size_t tailIterations = 0;
+                std::vector<uint32_t> valueSeenStamp(precompBoundaries.maxValueIndex + 1, 0);
+                uint32_t valueSeenEpoch = 0;
                 while (changed)
                 {
                     const auto iterStart = std::chrono::steady_clock::now();
@@ -9983,7 +10718,10 @@ namespace wolvrix::lib::transform
                                                        nodeOpSizes,
                                                        coarsenMaxOps,
                                                        rewrite,
-                                                       graph);
+                                                       graph,
+                                                       precompBoundaries,
+                                                       valueSeenStamp,
+                                                       valueSeenEpoch);
                         stage_trace::groups(clusters, "clusters-" + std::to_string(perf->coarsenIterations) + "-out1");
                         if (out1Changed && perf)
                         {
@@ -10001,7 +10739,10 @@ namespace wolvrix::lib::transform
                                                      nodeOpSizes,
                                                      coarsenMaxOps,
                                                      rewrite,
-                                                     graph);
+                                                     graph,
+                                                     precompBoundaries,
+                                                     valueSeenStamp,
+                                                     valueSeenEpoch);
                         stage_trace::groups(clusters, "clusters-" + std::to_string(perf->coarsenIterations) + "-in1");
                         if (in1Changed && perf)
                         {
@@ -10092,17 +10833,7 @@ namespace wolvrix::lib::transform
             {
                 perf->coarsenMs = elapsedMs(coarsenStart);
                 perf->clustersAfterCoarsen = clusters.size();
-            }
-
-            const auto topoAfterStart = std::chrono::steady_clock::now();
-            if (!orderNodeClustersTopologically(clusters, rewrite.computeDag, rewrite.computeNodes.size(), &rewrite, &graph))
-            {
-                error = "activity-schedule compute-node cluster topo failed after coarsen";
-                return false;
-            }
-            if (perf)
-            {
-                perf->topoAfterCoarsenMs = elapsedMs(topoAfterStart);
+                perf->topoAfterCoarsenMs = 0;
             }
 
             stage_trace::groups(clusters, "clusters-after-coarsen-topo");
@@ -10120,7 +10851,8 @@ namespace wolvrix::lib::transform
                          coarsenShape.c_str());
 
             const auto dpSegmentStart = std::chrono::steady_clock::now();
-            ClusterValueEdges clusterValueEdges = buildClusterValueEdges(clusterView, rewrite, graph);
+            ClusterValueEdges clusterValueEdges =
+                buildClusterValueEdges(clusterView, rewrite, graph, &precompBoundaries);
             recordInitialComputeSupernodeStats(clusterView,
                                                clusterValueEdges,
                                                rewrite,
@@ -10196,11 +10928,15 @@ namespace wolvrix::lib::transform
             std::vector<uint32_t> splitOwnerComputeNodeBySupernode;
             std::vector<uint32_t> splitOrdinalBySupernode;
             std::vector<uint32_t> splitCountByComputeNode(rewrite.computeNodes.size(), 0);
+            std::vector<uint32_t> slotsNeedingLocalTopo;
+            slotsNeedingLocalTopo.reserve(computeSupernodes.size());
             auto noteNonSplitSupernode = [&]()
             {
                 splitOwnerComputeNodeBySupernode.push_back(kInvalidActivitySupernodeId);
                 splitOrdinalBySupernode.push_back(kInvalidActivitySupernodeId);
             };
+            LocalTopoScratch splitScratch;
+            splitScratch.opIndexToLocal.assign(opData.maxOpIndex + 1, kInvalidActivitySupernodeId);
             for (uint32_t segmentId = 0; segmentId < computeSupernodes.size(); ++segmentId)
             {
                 std::vector<wolvrix::lib::grh::OperationId> ops;
@@ -10211,15 +10947,12 @@ namespace wolvrix::lib::transform
                     {
                         return true;
                     }
-                    std::vector<wolvrix::lib::grh::OperationId> orderedOps;
-                    if (!topoSortLocalOps(graph, ops, orderedOps, error))
-                    {
-                        return false;
-                    }
-                    build.supernodeToOps.push_back(std::move(orderedOps));
+                    const uint32_t slot = static_cast<uint32_t>(build.supernodeToOps.size());
+                    build.supernodeToOps.push_back(std::move(ops));
                     build.supernodeKinds.push_back(ActivityScheduleSupernodeKind::Compute);
-                    build.computeNodesBySupernode.push_back(supernodeComputeNodes);
+                    build.computeNodesBySupernode.push_back(std::move(supernodeComputeNodes));
                     noteNonSplitSupernode();
+                    slotsNeedingLocalTopo.push_back(slot);
                     ops.clear();
                     supernodeComputeNodes.clear();
                     return true;
@@ -10237,7 +10970,7 @@ namespace wolvrix::lib::transform
                         nodeOps.size() > maxOpsPerSplitComputeNode)
                     {
                         std::vector<wolvrix::lib::grh::OperationId> orderedNodeOps;
-                        if (!topoSortLocalOps(graph, nodeOps, orderedNodeOps, error))
+                        if (!topoSortLocalOpsFast(graph, nodeOps, orderedNodeOps, splitScratch, error))
                         {
                             return false;
                         }
@@ -10270,6 +11003,77 @@ namespace wolvrix::lib::transform
                     return false;
                 }
             }
+            {
+                const std::size_t hwThreads =
+                    std::max<std::size_t>(1u, static_cast<std::size_t>(std::thread::hardware_concurrency()));
+                const std::size_t sortThreads = std::min<std::size_t>(16u, hwThreads);
+                if (sortThreads <= 1 || slotsNeedingLocalTopo.size() < 256)
+                {
+                    std::vector<wolvrix::lib::grh::OperationId> orderedOps;
+                    for (const uint32_t slot : slotsNeedingLocalTopo)
+                    {
+                        if (!topoSortLocalOpsFast(graph, build.supernodeToOps[slot], orderedOps, splitScratch, error))
+                        {
+                            return false;
+                        }
+                        build.supernodeToOps[slot].swap(orderedOps);
+                    }
+                }
+                else
+                {
+                    // Ensure graph internal caches are materialized on the main thread before spawning workers.
+                    (void)graph.operations();
+                    std::atomic<std::size_t> nextIdx{0};
+                    std::atomic<bool> failed{false};
+                    std::mutex errMu;
+                    std::string firstError;
+                    std::vector<std::thread> workers;
+                    workers.reserve(sortThreads);
+                    for (std::size_t t = 0; t < sortThreads; ++t)
+                    {
+                        workers.emplace_back([&]() {
+                            LocalTopoScratch localScratch;
+                            localScratch.opIndexToLocal.assign(opData.maxOpIndex + 1, kInvalidActivitySupernodeId);
+                            std::vector<wolvrix::lib::grh::OperationId> orderedOps;
+                            std::string localErr;
+                            constexpr std::size_t kChunk = 64;
+                            while (!failed.load(std::memory_order_relaxed))
+                            {
+                                const std::size_t begin = nextIdx.fetch_add(kChunk, std::memory_order_relaxed);
+                                if (begin >= slotsNeedingLocalTopo.size())
+                                {
+                                    break;
+                                }
+                                const std::size_t end = std::min(slotsNeedingLocalTopo.size(), begin + kChunk);
+                                for (std::size_t i = begin; i < end; ++i)
+                                {
+                                    const uint32_t slot = slotsNeedingLocalTopo[i];
+                                    if (!topoSortLocalOpsFast(graph, build.supernodeToOps[slot], orderedOps, localScratch, localErr))
+                                    {
+                                        std::lock_guard<std::mutex> lock(errMu);
+                                        if (firstError.empty())
+                                        {
+                                            firstError = std::move(localErr);
+                                        }
+                                        failed.store(true, std::memory_order_relaxed);
+                                        return;
+                                    }
+                                    build.supernodeToOps[slot].swap(orderedOps);
+                                }
+                            }
+                        });
+                    }
+                    for (auto &w : workers)
+                    {
+                        w.join();
+                    }
+                    if (failed.load(std::memory_order_relaxed))
+                    {
+                        error = std::move(firstError);
+                        return false;
+                    }
+                }
+            }
             const uint32_t commitBase = static_cast<uint32_t>(build.supernodeToOps.size());
             for (const auto &commit : rewrite.commitNodes)
             {
@@ -10291,7 +11095,8 @@ namespace wolvrix::lib::transform
             }
             build.opToSupernode.assign(maxOpIndex, kInvalidActivitySupernodeId);
             std::vector<uint32_t> supernodeOfOp(maxOpIndex + 1, kInvalidActivitySupernodeId);
-            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
+            const std::size_t totalSupernodes = build.supernodeToOps.size();
+            for (uint32_t supernodeId = 0; supernodeId < totalSupernodes; ++supernodeId)
             {
                 for (const auto opId : build.supernodeToOps[supernodeId])
                 {
@@ -10304,7 +11109,7 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            build.dag.assign(build.supernodeToOps.size(), {});
+            build.dag.assign(totalSupernodes, {});
             if (!graph.values().empty())
             {
                 build.valueFanout.assign(graph.values().back().index, {});
@@ -10328,20 +11133,30 @@ namespace wolvrix::lib::transform
                     }
                 }
             }
-            std::unordered_set<uint64_t> seenEdges;
+            std::vector<uint32_t> lastToForFrom(totalSupernodes, kInvalidActivitySupernodeId);
+            const auto addValueFanoutMonotonic = [&](wolvrix::lib::grh::ValueId value, uint32_t to) {
+                if (value.index > 0 && value.index <= build.valueFanout.size())
+                {
+                    auto &vf = build.valueFanout[value.index - 1];
+                    if (vf.empty() || vf.back() != to)
+                    {
+                        vf.push_back(to);
+                    }
+                }
+            };
             const auto addValueDependency = [&](wolvrix::lib::grh::ValueId value,
                                                 uint32_t to,
                                                 bool skipDagEdge = false) {
-                if (!value.valid() || to >= build.supernodeToOps.size())
+                if (!value.valid() || to >= totalSupernodes)
                 {
                     return;
                 }
                 const auto defOp = graph.valueDef(value);
                 if (!defOp.valid())
                 {
-                    if (!skipDagEdge && value.index > 0 && value.index <= build.valueFanout.size())
+                    if (!skipDagEdge)
                     {
-                        build.valueFanout[value.index - 1].push_back(to);
+                        addValueFanoutMonotonic(value, to);
                     }
                     return;
                 }
@@ -10361,23 +11176,24 @@ namespace wolvrix::lib::transform
                 }
                 if (!skipDagEdge)
                 {
-                    const uint64_t packed = (static_cast<uint64_t>(from) << 32) | to;
-                    if (seenEdges.insert(packed).second)
+                    if (lastToForFrom[from] != to)
                     {
+                        lastToForFrom[from] = to;
                         build.dag[from].push_back(to);
                     }
-                }
-                if (!skipDagEdge && value.index > 0 && value.index <= build.valueFanout.size())
-                {
-                    build.valueFanout[value.index - 1].push_back(to);
+                    addValueFanoutMonotonic(value, to);
                 }
             };
-            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
+            const std::size_t computeNodeOfOpSize = rewrite.computeNodeOfOp.size();
+            const bool hasSplitSupernodes = perf != nullptr && perf->splitOversizeComputeNodes != 0;
+            for (uint32_t supernodeId = 0; supernodeId < totalSupernodes; ++supernodeId)
             {
                 for (const auto toOpId : build.supernodeToOps[supernodeId])
                 {
-                    const auto toOp = graph.getOperation(toOpId);
-                    for (const auto operand : toOp.operands())
+                    const uint32_t useComputeNode =
+                        (toOpId.index < computeNodeOfOpSize) ? rewrite.computeNodeOfOp[toOpId.index]
+                                                             : kInvalidActivitySupernodeId;
+                    for (const auto operand : graph.opOperands(toOpId))
                     {
                         const auto defOp = graph.valueDef(operand);
                         if (!defOp.valid() || defOp.index >= supernodeOfOp.size())
@@ -10385,29 +11201,7 @@ namespace wolvrix::lib::transform
                             continue;
                         }
                         const uint32_t from = supernodeOfOp[defOp.index];
-                        const uint32_t to = supernodeId;
-                        bool skipDagEdge = false;
-                        if (defOp.index < rewrite.computeNodeOfOp.size() &&
-                            toOpId.index < rewrite.computeNodeOfOp.size())
-                        {
-                            const uint32_t defComputeNode = rewrite.computeNodeOfOp[defOp.index];
-                            const uint32_t useComputeNode = rewrite.computeNodeOfOp[toOpId.index];
-                            if (defComputeNode != kInvalidActivitySupernodeId &&
-                                defComputeNode == useComputeNode &&
-                                from != to)
-                            {
-                                const bool splitForward =
-                                    from < splitOwnerComputeNodeBySupernode.size() &&
-                                    to < splitOwnerComputeNodeBySupernode.size() &&
-                                    splitOwnerComputeNodeBySupernode[from] == defComputeNode &&
-                                    splitOwnerComputeNodeBySupernode[to] == defComputeNode &&
-                                    from < splitOrdinalBySupernode.size() &&
-                                    to < splitOrdinalBySupernode.size() &&
-                                    splitOrdinalBySupernode[from] < splitOrdinalBySupernode[to];
-                                skipDagEdge = !splitForward;
-                            }
-                        }
-                        if (from == kInvalidActivitySupernodeId || from == to)
+                        if (from == kInvalidActivitySupernodeId || from == supernodeId)
                         {
                             continue;
                         }
@@ -10416,37 +11210,41 @@ namespace wolvrix::lib::transform
                         {
                             continue;
                         }
+                        bool skipDagEdge = false;
+                        if (useComputeNode != kInvalidActivitySupernodeId &&
+                            defOp.index < computeNodeOfOpSize &&
+                            rewrite.computeNodeOfOp[defOp.index] == useComputeNode)
+                        {
+                            const bool splitForward =
+                                hasSplitSupernodes &&
+                                from < splitOwnerComputeNodeBySupernode.size() &&
+                                supernodeId < splitOwnerComputeNodeBySupernode.size() &&
+                                splitOwnerComputeNodeBySupernode[from] == useComputeNode &&
+                                splitOwnerComputeNodeBySupernode[supernodeId] == useComputeNode &&
+                                from < splitOrdinalBySupernode.size() &&
+                                supernodeId < splitOrdinalBySupernode.size() &&
+                                splitOrdinalBySupernode[from] < splitOrdinalBySupernode[supernodeId];
+                            skipDagEdge = !splitForward;
+                        }
                         if (!skipDagEdge)
                         {
-                            const uint64_t packed = (static_cast<uint64_t>(from) << 32) | to;
-                            if (seenEdges.insert(packed).second)
+                            if (lastToForFrom[from] != supernodeId)
                             {
-                                build.dag[from].push_back(to);
+                                lastToForFrom[from] = supernodeId;
+                                build.dag[from].push_back(supernodeId);
                             }
-                        }
-                        if (!skipDagEdge && operand.index > 0 && operand.index <= build.valueFanout.size())
-                        {
-                            build.valueFanout[operand.index - 1].push_back(to);
+                            addValueFanoutMonotonic(operand, supernodeId);
                         }
                     }
-                    if (isRegToMemIntentSlice(toOp))
+                    if (isRegToMemIntentSliceFast(graph, toOpId))
                     {
+                        const auto toOp = graph.getOperation(toOpId);
                         if (const auto indexValue = regToMemIntentSliceIndexValue(graph, toOp))
                         {
                             addValueDependency(*indexValue, supernodeId);
                         }
                     }
                 }
-            }
-            for (auto &succs : build.dag)
-            {
-                std::sort(succs.begin(), succs.end());
-                succs.erase(std::unique(succs.begin(), succs.end()), succs.end());
-            }
-            for (auto &fanout : build.valueFanout)
-            {
-                std::sort(fanout.begin(), fanout.end());
-                fanout.erase(std::unique(fanout.begin(), fanout.end()), fanout.end());
             }
             if ((perf->postDpRefineEvaluated || perf->kahnLevelPackEvaluated) &&
                 perf->splitOversizeComputeNodes == 0)
@@ -10497,7 +11295,7 @@ namespace wolvrix::lib::transform
             }
 
             const auto buildStateReadSetsStart = std::chrono::steady_clock::now();
-            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
+            for (uint32_t supernodeId = 0; supernodeId < totalSupernodes; ++supernodeId)
             {
                 if (supernodeId < build.supernodeKinds.size() &&
                     build.supernodeKinds[supernodeId] == ActivityScheduleSupernodeKind::Commit)
@@ -10506,25 +11304,28 @@ namespace wolvrix::lib::transform
                 }
                 for (const auto opId : build.supernodeToOps[supernodeId])
                 {
-                    const auto stateSymbol = stateSymbolForReadOp(graph.getOperation(opId));
-                    if (stateSymbol && !stateSymbol->empty())
+                    if (const auto stateSymbol = stateSymbolForReadOpFast(graph, opId);
+                        stateSymbol && !stateSymbol->empty())
                     {
-                        build.stateReadSupernodes[*stateSymbol].push_back(supernodeId);
+                        auto &vec = build.stateReadSupernodes[std::string(*stateSymbol)];
+                        if (vec.empty() || vec.back() != supernodeId)
+                        {
+                            vec.push_back(supernodeId);
+                        }
                     }
-                    const auto op = graph.getOperation(opId);
-                    if (isRegToMemIntentSlice(op))
+                    if (isRegToMemIntentSliceFast(graph, opId))
                     {
+                        const auto op = graph.getOperation(opId);
                         for (const auto &storageSymbol : regToMemIntentSliceStorageReadSymbols(graph, op))
                         {
-                            build.stateReadSupernodes[storageSymbol].push_back(supernodeId);
+                            auto &vec = build.stateReadSupernodes[storageSymbol];
+                            if (vec.empty() || vec.back() != supernodeId)
+                            {
+                                vec.push_back(supernodeId);
+                            }
                         }
                     }
                 }
-            }
-            for (auto &[_, supernodes] : build.stateReadSupernodes)
-            {
-                std::sort(supernodes.begin(), supernodes.end());
-                supernodes.erase(std::unique(supernodes.begin(), supernodes.end()), supernodes.end());
             }
             if (perf)
             {
@@ -15989,20 +16790,25 @@ namespace wolvrix::lib::transform
         }
 
         bool graphChanged = false;
+        // Canonicalize valueUsers order once upfront before reading/cloning if graph is unfrozen.
+        if (!graph->frozen())
+        {
+            graph->freeze();
+        }
         std::vector<wolvrix::lib::grh::OperationId> opsNeedingSymbol;
         opsNeedingSymbol.reserve(graph->operations().size());
         for (const auto opId : graph->operations())
         {
-            const auto op = graph->getOperation(opId);
-            if (isHierLikeOpKind(op.kind()))
+            const auto kind = graph->opKind(opId);
+            if (isHierLikeOpKind(kind))
             {
                 error(*graph,
-                      op,
+                      graph->getOperation(opId),
                       "activity-schedule guard: target graph must not contain hierarchical ops kind=" +
-                          std::string(wolvrix::lib::grh::toString(op.kind())));
+                          std::string(wolvrix::lib::grh::toString(kind)));
                 result.failed = true;
             }
-            if (!graph->operationSymbol(opId).valid() && isPartitionableOpKind(op.kind()))
+            if (!graph->operationSymbol(opId).valid() && isPartitionableOpKind(kind))
             {
                 opsNeedingSymbol.push_back(opId);
             }
@@ -16020,7 +16826,6 @@ namespace wolvrix::lib::transform
 
         const auto buildOpDataStart = std::chrono::steady_clock::now();
         logInfo("activity-schedule progress: build_op_data start graph=" + *targetGraphName);
-        graph->freeze();
         std::string buildError;
         ActivityOpData opData = buildActivityOpData(*graph, buildError);
         const std::uint64_t buildOpDataMs = elapsedMs(buildOpDataStart);
@@ -16032,7 +16837,7 @@ namespace wolvrix::lib::transform
         }
         logInfo("activity-schedule progress: build_op_data done ops=" +
                 std::to_string(opData.topoOps.size()) +
-                " topo_edges=" + std::to_string(opData.topoEdges.size()) +
+                " topo_edges=" + std::to_string(opData.topoEdgeCount) +
                 " elapsed_ms=" + std::to_string(buildOpDataMs));
 
         stage_trace::graph(*graph, opData, ValueCanonicalMap{}, "before-clone");
@@ -16073,8 +16878,12 @@ namespace wolvrix::lib::transform
             opClasses = buildOpClasses(*graph, opData.maxOpIndex);
             logInfo("activity-schedule progress: source_clone_refreeze done ops=" +
                     std::to_string(opData.topoOps.size()) +
-                    " topo_edges=" + std::to_string(opData.topoEdges.size()) +
+                    " topo_edges=" + std::to_string(opData.topoEdgeCount) +
                     " elapsed_ms=" + std::to_string(elapsedMs(refreezeStart)));
+        }
+        else if (!graph->frozen())
+        {
+            graph->freeze();
         }
         stage_trace::graph(*graph, opData, canonicalValues, "after-clone");
         ComputeRewriteBuild rewrite;
@@ -17467,39 +18276,10 @@ namespace wolvrix::lib::transform
         const std::string keyPrefix = options_.path + ".activity_schedule.";
         const auto exportStart = std::chrono::steady_clock::now();
         logInfo("activity-schedule progress: export_session start");
-        setSessionValue(keyPrefix + "supernode_to_ops",
-                        build.supernodeToOps,
-                        "activity-schedule.supernode-to-ops");
-        setSessionValue(keyPrefix + "op_to_supernode",
-                        build.opToSupernode,
-                        "activity-schedule.op-to-supernode");
-        setSessionValue(keyPrefix + "commit_locality_group_by_op",
-                        rewrite.commitLocalityGroupByOp,
-                        "activity-schedule.commit-locality-group-by-op");
-        setSessionValue(keyPrefix + "commit_locality_group_order",
-                        commitLocalityGroupOrder,
-                        "activity-schedule.commit-locality-group-order");
-        setSessionValue(keyPrefix + "dag", build.dag, "activity-schedule.dag");
-        setSessionValue(keyPrefix + "supernode_kind",
-                        build.supernodeKinds,
-                        "activity-schedule.supernode-kind");
-        setSessionValue(keyPrefix + "compute_nodes_by_supernode",
-                        build.computeNodesBySupernode,
-                        "activity-schedule.compute-nodes-by-supernode");
-        setSessionValue(keyPrefix + "value_fanout", build.valueFanout, "activity-schedule.value-fanout");
-        setSessionValue(keyPrefix + "topo_order", build.topoOrder, "activity-schedule.topo-order");
-        setSessionValue(keyPrefix + "state_read_supernodes",
-                        build.stateReadSupernodes,
-                        "activity-schedule.state-read-supernodes");
         const ActivityScheduleSummaryStats summaryStats =
             buildActivityScheduleSummaryStats(build, rewrite, opData, *graph);
-        setSessionValue(keyPrefix + "summary_stats",
-                        encodeActivityScheduleSummaryStatsJson(summaryStats),
-                        "stats");
-        const std::uint64_t exportMs = elapsedMs(exportStart);
-        logInfo("activity-schedule progress: export_session done elapsed_ms=" +
-                std::to_string(exportMs));
-
+        const std::size_t totalSupernodeCount = build.supernodeToOps.size();
+        const std::size_t stateReadSetCount = build.stateReadSupernodes.size();
         const std::size_t computeSupernodes =
             std::count(build.supernodeKinds.begin(),
                        build.supernodeKinds.end(),
@@ -17508,6 +18288,36 @@ namespace wolvrix::lib::transform
             std::count(build.supernodeKinds.begin(),
                        build.supernodeKinds.end(),
                        ActivityScheduleSupernodeKind::Commit);
+        setSessionValue(keyPrefix + "supernode_to_ops",
+                        std::move(build.supernodeToOps),
+                        "activity-schedule.supernode-to-ops");
+        setSessionValue(keyPrefix + "op_to_supernode",
+                        std::move(build.opToSupernode),
+                        "activity-schedule.op-to-supernode");
+        setSessionValue(keyPrefix + "commit_locality_group_by_op",
+                        std::move(rewrite.commitLocalityGroupByOp),
+                        "activity-schedule.commit-locality-group-by-op");
+        setSessionValue(keyPrefix + "commit_locality_group_order",
+                        std::move(commitLocalityGroupOrder),
+                        "activity-schedule.commit-locality-group-order");
+        setSessionValue(keyPrefix + "dag", std::move(build.dag), "activity-schedule.dag");
+        setSessionValue(keyPrefix + "supernode_kind",
+                        std::move(build.supernodeKinds),
+                        "activity-schedule.supernode-kind");
+        setSessionValue(keyPrefix + "compute_nodes_by_supernode",
+                        std::move(build.computeNodesBySupernode),
+                        "activity-schedule.compute-nodes-by-supernode");
+        setSessionValue(keyPrefix + "value_fanout", std::move(build.valueFanout), "activity-schedule.value-fanout");
+        setSessionValue(keyPrefix + "topo_order", std::move(build.topoOrder), "activity-schedule.topo-order");
+        setSessionValue(keyPrefix + "state_read_supernodes",
+                        std::move(build.stateReadSupernodes),
+                        "activity-schedule.state-read-supernodes");
+        setSessionValue(keyPrefix + "summary_stats",
+                        encodeActivityScheduleSummaryStatsJson(summaryStats),
+                        "stats");
+        const std::uint64_t exportMs = elapsedMs(exportStart);
+        logInfo("activity-schedule progress: export_session done elapsed_ms=" +
+                std::to_string(exportMs));
 
         logInfo("activity-schedule timing(ms): build_op_data=" + std::to_string(buildOpDataMs) +
                 " compute_node_build=" + std::to_string(computeNodeMs) +
@@ -17772,7 +18582,7 @@ namespace wolvrix::lib::transform
                 " commit_event_keys=" + std::to_string(rewrite.stats.commitEventKeys) +
                 " compute_supernodes=" + std::to_string(computeSupernodes) +
                 " commit_supernodes=" + std::to_string(commitSupernodes) +
-                " topo_edges=" + std::to_string(opData.topoEdges.size()) +
+                " topo_edges=" + std::to_string(opData.topoEdgeCount) +
                 " graph_ops=" + std::to_string(graph->operations().size()) +
                 " graph_values=" + std::to_string(graph->values().size()));
         logInfo("activity-schedule compute-node existing common owner detail: by_kind_top=" +
@@ -17785,14 +18595,14 @@ namespace wolvrix::lib::transform
         std::ostringstream summary;
         summary << "activity-schedule: path=" << options_.path
                 << " graph=" << graph->symbol()
-                << " supernodes=" << build.supernodeToOps.size()
+                << " supernodes=" << totalSupernodeCount
                 << " compute_supernodes=" << computeSupernodes
                 << " commit_supernodes=" << commitSupernodes
                 << " compute_nodes=" << rewrite.stats.computeNodes
                 << " source_clones=" << rewrite.stats.sourceClonesInComputeNodes
                 << " local_shared_compute_clones=" << rewrite.stats.localSharedComputeClonesInComputeNodes
                 << " eligible_ops=" << opData.topoOps.size()
-                << " state_read_sets=" << build.stateReadSupernodes.size()
+                << " state_read_sets=" << stateReadSetCount
                 << " final_topo_policy=" << options_.finalTopoPolicy
                 << " graph_changed=" << (graphChanged ? "true" : "false");
         logInfo(summary.str());

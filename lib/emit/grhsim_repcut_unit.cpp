@@ -1,6 +1,7 @@
 #include "grhsim_repcut_unit.hpp"
 
 #include "emit/grhsim_cpp.hpp"
+#include "transform/accumulate_sink.hpp"
 #include "transform/activity_schedule.hpp"
 
 #include <algorithm>
@@ -174,9 +175,28 @@ namespace wolvrix::lib::emit::detail
                 modelMembers.push_back(std::move(member));
             }
 
+            const auto accumulateBankIt = options.attributes.find("accumulate_bank");
+            const char *accumulateBankEnv = std::getenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
+            const bool accumulateBank = accumulateBankIt != options.attributes.end()
+                ? (accumulateBankIt->second == "1" || accumulateBankIt->second == "true" ||
+                   accumulateBankIt->second == "yes" || accumulateBankIt->second == "on")
+                : (accumulateBankEnv == nullptr ||
+                   (std::string_view(accumulateBankEnv) != "0" &&
+                    std::string_view(accumulateBankEnv) != "false" &&
+                    std::string_view(accumulateBankEnv) != "no" &&
+                    std::string_view(accumulateBankEnv) != "off"));
+
             wolvrix::lib::transform::SessionStore session;
             wolvrix::lib::transform::PassManager manager;
             manager.options().session = &session;
+            if (accumulateBank)
+            {
+                manager.options().keepDeclaredSymbols = false;
+                wolvrix::lib::transform::AccumulateSinkOptions bankOptions;
+                bankOptions.mode = wolvrix::lib::transform::AccumulateSinkOptions::Mode::Bank;
+                bankOptions.path = modelName;
+                manager.addPass(std::make_unique<wolvrix::lib::transform::AccumulateSinkPass>(bankOptions));
+            }
             wolvrix::lib::transform::ActivityScheduleOptions scheduleOptions;
             scheduleOptions.path = modelName;
             manager.addPass(std::make_unique<wolvrix::lib::transform::ActivitySchedulePass>(scheduleOptions));
@@ -191,6 +211,7 @@ namespace wolvrix::lib::emit::detail
 
             const auto modelDir = packageDir / "grhsim" / adapterName;
             EmitOptions modelOptions = options;
+            modelOptions.attributes.erase("accumulate_bank");
             modelOptions.outputDir = modelDir.string();
             modelOptions.outputFilename.reset();
             modelOptions.topOverrides = {modelName};
@@ -214,22 +235,83 @@ namespace wolvrix::lib::emit::detail
                 }
                 modelOptions.attributes["tracked_input_ports"] = canonical;
             }
+            std::size_t trackedOutputCount = 0;
+            std::string canonicalOutputs;
+            if (const auto it = options.attributes.find("tracked_output_ports"); it != options.attributes.end())
+            {
+                std::istringstream list(it->second);
+                std::string member;
+                while (std::getline(list, member, ','))
+                {
+                    const auto port = std::find_if(ports.begin(), ports.end(), [&](const auto &entry) {
+                        return !entry.input && entry.memberName == member;
+                    });
+                    if (port == ports.end()) throw std::runtime_error("invalid tracked output: " + member);
+                    if (!canonicalOutputs.empty()) canonicalOutputs += ',';
+                    canonicalOutputs += modelMembers.at(static_cast<std::size_t>(port - ports.begin()));
+                    ++trackedOutputCount;
+                }
+            }
+            modelOptions.attributes["tracked_output_ports"] = canonicalOutputs;
+            modelOptions.attributes.erase("fused_posedge_clock_port");
+            bool hasFusedPosedgeClock = false;
+            if (const auto clockIt = options.attributes.find("fused_posedge_clock_port");
+                clockIt != options.attributes.end() && !clockIt->second.empty())
+            {
+                const auto port = std::find_if(ports.begin(), ports.end(), [&](const auto &entry) {
+                    return entry.input && entry.memberName == clockIt->second;
+                });
+                if (port == ports.end())
+                {
+                    throw std::runtime_error("invalid fused_posedge_clock_port: " + clockIt->second);
+                }
+                modelOptions.attributes["fused_posedge_clock_port"] =
+                    modelMembers.at(static_cast<std::size_t>(port - ports.begin()));
+                hasFusedPosedgeClock = true;
+            }
             EmitGrhSimCpp emitter(diagnostics);
             result = emitter.emit(clonedDesign, modelOptions);
             if (!result.success) return result;
 
             // grhsim.mk tracks sources at package root. Names include the
             // unique adapter/model stem, so independent units cannot collide.
-            // Copy only artifacts from this emit, never stale directory entries.
+            // Move only artifacts from this emit (with copy fallback on EXDEV),
+            // eliminating ~1.6 GB of duplicate source writes and disk usage.
             for (auto &artifact : result.artifacts)
             {
                 const std::filesystem::path path(artifact);
                 if (path.extension() != ".cpp" && path.extension() != ".hpp") continue;
                 const auto flatPath = packageDir / path.filename();
-                std::filesystem::copy_file(path, flatPath,
-                                           std::filesystem::copy_options::overwrite_existing);
+                std::error_code ec;
+                std::filesystem::rename(path, flatPath, ec);
+                if (ec)
+                {
+                    std::filesystem::copy_file(path, flatPath,
+                                               std::filesystem::copy_options::overwrite_existing);
+                    std::filesystem::remove(path, ec);
+                }
                 artifact = flatPath.string();
             }
+
+            const auto parseBoolFlag = [&](std::string_view attrKey, const char *envName)
+            {
+                if (const auto it = options.attributes.find(std::string(attrKey)); it != options.attributes.end())
+                {
+                    return it->second == "1" || it->second == "true" ||
+                           it->second == "yes" || it->second == "on";
+                }
+                const char *env = std::getenv(envName);
+                return env != nullptr &&
+                       (std::string_view(env) == "1" || std::string_view(env) == "true" ||
+                        std::string_view(env) == "yes" || std::string_view(env) == "on");
+            };
+            const bool skipEmptyUpdate =
+                parseBoolFlag("repcut_skip_empty_update", "WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE");
+            const bool repcutInputSummary =
+                parseBoolFlag("repcut_input_summary", "WOLVRIX_REPCUT_INPUT_SUMMARY");
+            const bool compactInputChanges =
+                parseBoolFlag("compact_input_changes", "WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES");
+            const std::size_t inputChangeStride = compactInputChanges ? 1u : 64u;
 
             const auto headerPath = packageDir / (std::string(adapterName) + ".h");
             const auto sourcePath = packageDir / (std::string(adapterName) + ".cpp");
@@ -240,7 +322,8 @@ namespace wolvrix::lib::emit::detail
             {
                 throw std::runtime_error("cannot open GrhSIM RepCut adapter outputs");
             }
-            header << "#pragma once\n\n#include <array>\n#include <cstdint>\n#include <memory>\n\n";
+            header << "#pragma once\n\n#include <array>\n";
+            header << "#include <cstdint>\n#include <memory>\n\n";
             header << "class " << modelClass << ";\n\n";
             header << "class " << adapterName << " final {\n";
             header << "  std::unique_ptr<" << modelClass << "> model_;\npublic:\n";
@@ -251,6 +334,25 @@ namespace wolvrix::lib::emit::detail
             if (inputDirtyTracking)
             {
                 header << "  void eval_tracked();\n";
+                if (repcutInputSummary)
+                {
+                    header << "  void eval_tracked_repcut(bool anyChanged);\n";
+                    if (hasFusedPosedgeClock)
+                    {
+                        header << "  void eval_fused_posedge_repcut(bool anyChanged);\n";
+                    }
+                }
+            }
+            if (skipEmptyUpdate)
+            {
+                if (trackedOutputCount)
+                {
+                    header << "  [[nodiscard]] bool any_output_changed() const noexcept;\n";
+                }
+                else
+                {
+                    header << "  [[nodiscard]] bool any_output_changed() const noexcept { return false; }\n";
+                }
             }
             header << "  void set_runtime_profile_enabled(bool enabled);\n";
             header << "  void dump_runtime_profile() const;\n";
@@ -258,9 +360,12 @@ namespace wolvrix::lib::emit::detail
             {
                 header << "  " << portType(port.width) << " &" << port.memberName << ";\n";
             }
+            if (trackedOutputCount)
+                header << "  const std::array<std::uint8_t, " << trackedOutputCount << ">& output_changes_;\n";
             if (inputDirtyTracking)
             {
-                header << "  alignas(64) std::array<std::int8_t, " << trackedPorts.size() * 64u
+                header << "  alignas(64) std::array<std::int8_t, "
+                       << trackedPorts.size() * inputChangeStride
                        << "> input_changes_{};\n";
             }
             header << "};\n";
@@ -273,6 +378,7 @@ namespace wolvrix::lib::emit::detail
             {
                 implementation << ",\n      " << ports[i].memberName << "(model_->" << modelMembers[i] << ")";
             }
+            if (trackedOutputCount) implementation << ",\n      output_changes_(model_->output_changes_)";
             implementation << " {\n  model_->init();\n";
             implementation << "}\n\n";
             implementation << adapterName << "::~" << adapterName << "() = default;\n\n";
@@ -286,10 +392,59 @@ namespace wolvrix::lib::emit::detail
             if (inputDirtyTracking)
             {
                 implementation << "void " << adapterName << "::eval_tracked() {\n"
-                               << "  model_->eval_with_input_changes(input_changes_.data());\n"
-                               << "  for (std::size_t i = 0; i < input_changes_.size(); i += 64u)\n"
-                               << "    if (input_changes_[i]) input_changes_[i] = 0;\n"
-                               << "}\n";
+                               << "  model_->eval_with_input_changes(input_changes_.data());\n";
+                if (compactInputChanges)
+                {
+                    implementation << "  input_changes_.fill(0);\n";
+                }
+                else
+                {
+                    implementation << "  for (std::size_t i = 0; i < input_changes_.size(); i += 64u) {\n"
+                                   << "    if (input_changes_[i]) input_changes_[i] = 0;\n"
+                                   << "  }\n";
+                }
+                implementation << "}\n";
+                if (repcutInputSummary)
+                {
+                    implementation << "void " << adapterName << "::eval_tracked_repcut(bool anyChanged) {\n"
+                                   << "  model_->eval_with_input_changes(input_changes_.data(), anyChanged);\n"
+                                   << "  if (anyChanged) {\n";
+                    if (compactInputChanges)
+                    {
+                        implementation << "    input_changes_.fill(0);\n";
+                    }
+                    else
+                    {
+                        implementation << "    for (std::size_t i = 0; i < input_changes_.size(); i += 64u) {\n"
+                                       << "      if (input_changes_[i]) input_changes_[i] = 0;\n"
+                                       << "    }\n";
+                    }
+                    implementation << "  }\n"
+                                   << "}\n";
+                    if (hasFusedPosedgeClock)
+                    {
+                        implementation << "void " << adapterName << "::eval_fused_posedge_repcut(bool anyChanged) {\n"
+                                       << "  model_->eval_with_fused_posedge(input_changes_.data(), anyChanged);\n"
+                                       << "  if (anyChanged) {\n";
+                        if (compactInputChanges)
+                        {
+                            implementation << "    input_changes_.fill(0);\n";
+                        }
+                        else
+                        {
+                            implementation << "    for (std::size_t i = 0; i < input_changes_.size(); i += 64u) {\n"
+                                           << "      if (input_changes_[i]) input_changes_[i] = 0;\n"
+                                           << "    }\n";
+                        }
+                        implementation << "  }\n"
+                                       << "}\n";
+                    }
+                }
+            }
+            if (skipEmptyUpdate && trackedOutputCount)
+            {
+                implementation << "bool " << adapterName
+                               << "::any_output_changed() const noexcept { return model_->any_output_changed_; }\n";
             }
             implementation << "void " << adapterName
                            << "::set_runtime_profile_enabled(bool enabled) { model_->set_runtime_profile_enabled(enabled); }\n";

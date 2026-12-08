@@ -63,6 +63,7 @@
 |------|--------|------|
 | `-path` | 无 | 目标路径，必填 |
 | `-partition-count` | `2` | 分区数，必须 `>= 2` |
+| `-max-boundary-bundle-bits` | `2048` | 每个跨分区物理包的最大位数。0 恢复不限宽打包，同一 ASC 分配可以重放不同块宽。Python 参数为 `max_boundary_bundle_bits`。 |
 | `-imbalance-factor` | `0.015` | 分区不平衡因子 |
 | `-work-dir` | `.` | 中间文件输出目录 |
 | `-partitioner` | `mt-kahypar` | 分区后端 |

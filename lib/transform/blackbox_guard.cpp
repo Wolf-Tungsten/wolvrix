@@ -185,11 +185,11 @@ namespace wolvrix::lib::transform
             const wolvrix::lib::grh::Graph &graph = *entry.second;
             for (const auto opId : graph.operations())
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kBlackbox)
+                if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kBlackbox)
                 {
                     continue;
                 }
+                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
                 const std::string context = opContext(graph, opId);
                 auto moduleName = getAttrString(op, "moduleName");
                 if (!moduleName || moduleName->empty())
@@ -339,12 +339,12 @@ namespace wolvrix::lib::transform
                 wolvrix::lib::grh::Graph &graph = *entry.second;
                 for (const auto opId : graph.operations())
                 {
-                    const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                    if (op.kind() != wolvrix::lib::grh::OperationKind::kBlackbox)
+                    if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kBlackbox)
                     {
                         continue;
                     }
-                    auto moduleName = getAttrString(op, "moduleName");
+                    const auto *attr = graph.opAttr(opId, "moduleName");
+                    const auto *moduleName = attr ? std::get_if<std::string>(attr) : nullptr;
                     if (!moduleName || moduleName->empty())
                     {
                         continue;

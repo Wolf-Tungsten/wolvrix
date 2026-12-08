@@ -725,6 +725,11 @@ def _compile_repcut_kwargs(named: dict[str, Any]) -> list[str]:
     partition_count = _pop_named(local, "partition_count", None)
     if partition_count is not None:
         out.extend(["-partition-count", str(partition_count)])
+    max_boundary_bundle_bits = _pop_named(local, "max_boundary_bundle_bits", None)
+    if max_boundary_bundle_bits is not None:
+        if type(max_boundary_bundle_bits) is not int or not 0 <= max_boundary_bundle_bits <= 2**31 - 1:
+            raise ValueError("max_boundary_bundle_bits must be an integer between 0 and 2147483647")
+        out.extend(["-max-boundary-bundle-bits", str(max_boundary_bundle_bits)])
     imbalance_factor = _pop_named(local, "imbalance_factor", None)
     if imbalance_factor is not None:
         out.extend(["-imbalance-factor", str(imbalance_factor)])

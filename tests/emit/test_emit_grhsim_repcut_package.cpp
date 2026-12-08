@@ -667,6 +667,102 @@ int main(int argc, char **argv) {
 }
 )cpp";
 
+    int runSenderMulticastCase(const std::filesystem::path &root, const std::string &compiler)
+    {
+        Design design;
+        auto &src = design.createGraph("Sender");
+        auto clk = input(src, "clock", 1);
+        auto d = input(src, "data", 64);
+        auto low = constant(src, "zero", 1, "1'b0");
+        auto high = constant(src, "one", 1, "1'b1");
+        auto word = reg(src, "hold", 64, clk, low, high, d);
+        auto port = binary(src, "bundle", 65, OperationKind::kConcat, high, word);
+        src.bindOutputPort("q", port);
+        src.bindOutputPort("zflag", clk);
+        auto &alias = design.createGraph("AliasedFlag");
+        auto flag = input(alias, "a", 1);
+        alias.bindInputPort("b", flag);
+        alias.bindOutputPort("seen", flag);
+        auto &echo = design.createGraph("FlagReceiver");
+        echo.bindOutputPort("seen", input(echo, "flag", 1));
+        auto &sink = design.createGraph("Receiver");
+        auto bus = input(sink, "bus", 65);
+        sink.bindOutputPort("seen", bus);
+        auto &top = design.createGraph("Multicast");
+        auto clock = input(top, "clock", 1);
+        auto data = input(top, "data", 64);
+        auto link = value(top, "link", 65);
+        auto flagLink = value(top, "flag_link", 1);
+        instance(top, "src", "Sender", {clock, data}, {link, flagLink}, {"clock", "data"}, {"q", "zflag"});
+        auto aliasSeen = value(top, "aliased_flag", 1);
+        auto echoSeen = value(top, "unique_flag", 1);
+        instance(top, "alias", "AliasedFlag", {flagLink, flagLink}, {aliasSeen}, {"a", "b"}, {"seen"});
+        instance(top, "echo", "FlagReceiver", {flagLink}, {echoSeen}, {"flag"}, {"seen"});
+        top.bindOutputPort("alias_seen", aliasSeen);
+        top.bindOutputPort("echo_seen", echoSeen);
+        for (const std::string n : {"left","right"})
+        {
+            auto observed = value(top,n+"_observed",65);
+            instance(top,n,"Receiver",{link},{observed},{"bus"},{"seen"});
+            top.bindOutputPort(n,observed);
+        }
+        design.markAsTop(top.symbol());
+        auto pkg = root/"multicast";
+        EmitOptions options;
+        options.outputDir = pkg.string();
+        options.topOverrides = {"Multicast"};
+        options.attributes["input_dirty_tracking"] = "1";
+        options.attributes["output_dirty_tracking"] = "1";
+        EmitDiagnostics diag;
+        EmitGrhSimRepCutPackage emitter(&diag);
+        if (!emitter.emit(design,options).success) return fail(diagnosticsSummary(diag));
+        const auto update = readFile(pkg/"wolvi_repcut_grhsim_sim_update_0.cpp");
+        const std::string guard = "if (unit_src_->output_changes_[0u])";
+        if (update.find(guard) == std::string::npos || update.find(guard) != update.rfind(guard))
+            return fail("multicast should share one sender gate");
+        const auto harness = root/"sender-probe.cpp";
+        std::ofstream file(harness);
+        file << R"cpp(#include "Gsrc.h"
+#include "grhsim_Multicast.hpp"
+#include <array>
+int main() {
+    Gsrc src;
+    GrhSIM_Multicast sim;
+    using Wide = std::array<std::uint64_t,2>;
+    for (unsigned epoch=0; epoch<3; ++epoch) {
+        src.init(); sim.init();
+        src.in_0=false; src.in_1=19+epoch;
+        src.eval();
+        if (src.output_changes_[0]!=2 || src.out_0!=Wide{0,1}) return 1;
+        src.eval();
+        if (src.output_changes_[0]) return 2;
+        src.in_0=true; src.eval();
+        if (src.output_changes_[0]!=1 || src.out_0!=Wide{19+epoch,1}) return 3;
+        src.in_0=false; src.in_1=100; src.eval();
+        if (src.output_changes_[0]) return 4;
+        sim.clock=false; sim.data=19+epoch; sim.eval(); sim.eval();
+        if (sim.left!=Wide{0,1} || sim.right!=sim.left || sim.echo_seen || sim.alias_seen) return 5;
+        sim.clock=true; sim.eval(); sim.eval();
+        if (sim.left!=Wide{19+epoch,1} || sim.right!=sim.left || !sim.echo_seen || !sim.alias_seen) return 6;
+        sim.clock=false; sim.data=31; sim.eval(); sim.eval();
+        if (sim.right!=Wide{19+epoch,1} || sim.left!=sim.right || sim.echo_seen || sim.alias_seen) return 7;
+    }
+}
+)cpp";
+        file.close();
+        const auto log = root/"sender-probe.log";
+        const auto exe = root/"sender-probe";
+        const auto build = "make -s -j4 -C " + shellQuote(pkg.string()) + " CXX=" + shellQuote(compiler) +
+            " CXXFLAGS='-std=c++20 -O0' > " + shellQuote(log.string()) + " 2>&1 && " + shellQuote(compiler) +
+            " -std=c++20 -pthread -I" + shellQuote(pkg.string()) + " " + shellQuote(harness.string()) + " " +
+            shellQuote((pkg/"libgrhsim_Multicast.a").string()) + " -o " + shellQuote(exe.string());
+        if (std::system(build.c_str()) != 0) return fail("sender probe build: " + readFile(log));
+        for (unsigned n : {1u,2u})
+            if (std::system(("XS_EMU_THREADS="+std::to_string(n)+" "+shellQuote(exe.string())).c_str())!=0)
+                return fail("sender baseline, multicast, reinit or falling-edge check failed");
+        return 0;
+    }
+
     unsigned availableCpuCount();
 
     int runInputDirtyTrackingCase(const std::filesystem::path &artifactRoot,
@@ -862,6 +958,372 @@ int main() {
         return 0;
     }
 
+    int runAccumulateBankCase(const std::filesystem::path &artifactRoot,
+                              const std::string &compiler)
+    {
+        Design design;
+        auto addConst = [&](Graph &g, const std::string &name, int32_t w, const std::string &lit) {
+            const auto v = value(g, name, w);
+            const auto op = g.createOperation(OperationKind::kConstant, g.internSymbol(name + "_op"));
+            g.addResult(op, v);
+            g.setAttr(op, "constValue", lit);
+            return v;
+        };
+        auto addCounter = [&](Graph &g, const std::string &name, ValueId clk, ValueId clean, ValueId step,
+                              ValueId one, ValueId zero, ValueId mask) {
+            const auto reg = g.createOperation(OperationKind::kRegister, g.internSymbol(name));
+            g.setAttr(reg, "width", static_cast<int64_t>(64));
+            g.setAttr(reg, "isSigned", false);
+            const auto q = value(g, name + "_q", 64);
+            const auto read = g.createOperation(OperationKind::kRegisterReadPort, g.internSymbol(name + "_r"));
+            g.addResult(read, q);
+            g.setAttr(read, "regSymbol", name);
+            const auto sum = value(g, name + "_sum", 64);
+            g.addDeclaredSymbol(g.getValue(sum).symbol());
+            const auto add = g.createOperation(OperationKind::kAdd, g.internSymbol(name + "_add"));
+            g.addOperand(add, q);
+            g.addOperand(add, step);
+            g.addResult(add, sum);
+            const auto next = value(g, name + "_next", 64);
+            const auto mux = g.createOperation(OperationKind::kMux, g.internSymbol(name + "_mux"));
+            g.addOperand(mux, clean);
+            g.addOperand(mux, zero);
+            g.addOperand(mux, sum);
+            g.addResult(mux, next);
+            const auto write = g.createOperation(OperationKind::kRegisterWritePort, g.internSymbol(name + "_w"));
+            g.setAttr(write, "regSymbol", name);
+            g.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
+            g.addOperand(write, one);
+            g.addOperand(write, next);
+            g.addOperand(write, mask);
+            g.addOperand(write, clk);
+            return std::pair{q, sum};
+        };
+
+        // Part A owns one local print-only counter (eligible for banking) and one
+        // cross-partition counter whose value escapes via an output port to Part B.
+        auto &partA = design.createGraph("BankPartA");
+        const auto aClk = input(partA, "clock", 1);
+        const auto aClean = input(partA, "clean", 1);
+        const auto aDump = input(partA, "dump", 1);
+        const auto aStep0 = input(partA, "step0", 64);
+        const auto aStep1 = input(partA, "step1", 64);
+        const auto aOne = addConst(partA, "one", 1, "1'b1");
+        const auto aZero = addConst(partA, "zero", 64, "64'h0");
+        const auto aMask = addConst(partA, "mask", 64, "64'hffffffffffffffff");
+        const auto aFmt = partA.createValue(partA.internSymbol("fmt"), 0, false, ValueType::String);
+        const auto aFmtOp = partA.createOperation(OperationKind::kConstant, partA.internSymbol("fmt_op"));
+        partA.setAttr(aFmtOp, "constValue", std::string("\"LOCAL=%0d\""));
+        partA.addResult(aFmtOp, aFmt);
+        const auto localCnt = addCounter(partA, "local_cnt", aClk, aClean, aStep0, aOne, aZero, aMask);
+        const auto escapedCnt = addCounter(partA, "escaped_cnt", aClk, aClean, aStep1, aOne, aZero, aMask);
+        partA.bindOutputPort("escaped_out", escapedCnt.first);
+        const auto printA = partA.createOperation(OperationKind::kSystemTask, partA.internSymbol("print_local"));
+        partA.setAttr(printA, "name", std::string("display"));
+        partA.setAttr(printA, "procKind", std::string("always_ff"));
+        partA.setAttr(printA, "hasTiming", false);
+        partA.setAttr(printA, "hasSideEffects", true);
+        partA.setAttr(printA, "eventEdge", std::vector<std::string>{"posedge"});
+        for (ValueId v : {aDump, aFmt, localCnt.second, aClk}) partA.addOperand(printA, v);
+
+        auto &partB = design.createGraph("BankPartB");
+        const auto bClk = input(partB, "clock", 1);
+        const auto bDump = input(partB, "dump", 1);
+        const auto bEscaped = input(partB, "escaped_in", 64);
+        const auto bFmt = partB.createValue(partB.internSymbol("fmt"), 0, false, ValueType::String);
+        const auto bFmtOp = partB.createOperation(OperationKind::kConstant, partB.internSymbol("fmt_op"));
+        partB.setAttr(bFmtOp, "constValue", std::string("\"ESCAPED=%0d\""));
+        partB.addResult(bFmtOp, bFmt);
+        const auto printB = partB.createOperation(OperationKind::kSystemTask, partB.internSymbol("print_escaped"));
+        partB.setAttr(printB, "name", std::string("display"));
+        partB.setAttr(printB, "procKind", std::string("always_ff"));
+        partB.setAttr(printB, "hasTiming", false);
+        partB.setAttr(printB, "hasSideEffects", true);
+        partB.setAttr(printB, "eventEdge", std::vector<std::string>{"posedge"});
+        for (ValueId v : {bDump, bFmt, bEscaped, bClk}) partB.addOperand(printB, v);
+
+        auto &top = design.createGraph("BankTop");
+        design.markAsTop("BankTop");
+        const auto tClk = input(top, "clock", 1);
+        const auto tClean = input(top, "clean", 1);
+        const auto tDump = input(top, "dump", 1);
+        const auto tStep0 = input(top, "step0", 64);
+        const auto tStep1 = input(top, "step1", 64);
+        const auto wireEsc = value(top, "wire_esc", 64);
+        instance(top, "u_a", "BankPartA", {tClk, tClean, tDump, tStep0, tStep1}, {wireEsc},
+                 {"clock", "clean", "dump", "step0", "step1"}, {"escaped_out"});
+        instance(top, "u_b", "BankPartB", {tClk, tDump, wireEsc}, {},
+                 {"clock", "dump", "escaped_in"}, {});
+
+        const auto caseRoot = artifactRoot / "accumulate_bank";
+        std::filesystem::create_directories(caseRoot);
+        const auto harnessPath = caseRoot / "harness.cpp";
+        {
+            std::ofstream h(harnessPath);
+            h << R"cpp(
+#include "grhsim_BankTop.hpp"
+int main() {
+    GrhSIM_BankTop sim;
+    sim.init();
+    auto tick = [&](bool clean, bool dump, uint64_t s0, uint64_t s1) {
+        sim.clock = false; sim.clean = clean; sim.dump = dump; sim.step0 = s0; sim.step1 = s1;
+        sim.eval();
+        sim.clock = true;
+        sim.eval();
+    };
+    tick(true, false, 99, 99);
+    tick(false, false, 3, 10);
+    tick(false, false, 4, 20);
+    tick(false, true, 5, 30);
+    return 0;
+}
+)cpp";
+        }
+
+        std::string baselineOut;
+        for (const bool enableBank : {false, true})
+        {
+            const std::string tag = enableBank ? "on" : "off";
+            const auto pkg = caseRoot / tag;
+            EmitOptions options;
+            options.outputDir = pkg.string();
+            options.topOverrides = {"BankTop"};
+            options.attributes["accumulate_bank"] = enableBank ? "1" : "0";
+            EmitDiagnostics diagnostics;
+            EmitGrhSimRepCutPackage emitter(&diagnostics);
+            if (!emitter.emit(design, options).success || diagnostics.hasError())
+                return fail("accumulate_bank " + tag + " emit failed: " + diagnosticsSummary(diagnostics));
+            const auto hdrA = readFile(pkg / "grhsim_Gu_a_model.hpp");
+            const bool hasBankA = hdrA.find("state_reg_to_mem_grhsim_accumulate_bank_") != std::string::npos;
+            if (hasBankA != enableBank)
+                return fail("accumulate_bank " + tag + " unexpected bank presence in Gu_a");
+            if (readFile(pkg / "grhsim_Gu_b_model.hpp").find("state_reg_to_mem_grhsim_accumulate_bank_") != std::string::npos)
+                return fail("accumulate_bank " + tag + " unexpectedly banked Gu_b");
+
+            const auto log = caseRoot / (tag + ".log");
+            const auto out = caseRoot / (tag + ".out");
+            const auto exe = caseRoot / (tag + "_exe");
+            const auto cmd = "timeout 120s make -C " + shellQuote(pkg.string()) + " -j2 CXX=" + shellQuote(compiler) +
+                " CXXFLAGS='-std=c++20 -O2' > " + shellQuote(log.string()) + " 2>&1 && " + shellQuote(compiler) +
+                " -std=c++20 -O2 -pthread -I" + shellQuote(pkg.string()) + " " + shellQuote(harnessPath.string()) +
+                " " + shellQuote((pkg / "libgrhsim_BankTop.a").string()) + " -o " + shellQuote(exe.string()) +
+                " >> " + shellQuote(log.string()) + " 2>&1 && XS_EMU_THREADS=1 " + shellQuote(exe.string()) +
+                " > " + shellQuote(out.string()) + " 2>> " + shellQuote(log.string());
+            if (std::system(cmd.c_str()) != 0)
+                return fail("accumulate_bank " + tag + " build/run failed:\n" + readFile(log));
+            const auto text = readFile(out);
+            if (text.find("LOCAL=12") == std::string::npos || text.find("ESCAPED=30") == std::string::npos)
+                return fail("accumulate_bank " + tag + " wrong printed values:\n" + text);
+            if (!enableBank) baselineOut = text;
+            else if (text != baselineOut)
+                return fail("accumulate_bank on disagrees with off:\n" + text + "\nvs\n" + baselineOut);
+        }
+        return 0;
+    }
+
+    int runMux1HTableReadCase(const std::filesystem::path &artifactRoot, const std::string &compiler)
+    {
+        Design design;
+        auto addConst = [&](Graph &g, const std::string &name, int32_t width, const std::string &lit) {
+            const auto v = value(g, name, width);
+            const auto op = g.createOperation(OperationKind::kConstant, g.internSymbol(name + "_op"));
+            g.setAttr(op, "constValue", lit);
+            g.addResult(op, v);
+            return v;
+        };
+
+        // Unit A builds 24 materialized 1-bit selectors (3 contiguous 8-bool chunks) and
+        // reads 4 circular 8-bit outputs sharing those 24 selectors (like StdFreeList),
+        // including zero-hot, one-hot, and multi-hot stimulus.
+        auto &partA = design.createGraph("Mux1HPartA");
+        const auto aClk = input(partA, "clock", 1);
+        const auto aSelMask = input(partA, "sel_mask", 24);
+        const auto aSeed = input(partA, "seed", 8);
+        const auto aOne = addConst(partA, "one", 1, "1'b1");
+        const auto aZero8 = addConst(partA, "zero8", 8, "8'h0");
+        const auto aMask32 = addConst(partA, "mask32", 32, "32'hffffffff");
+
+        std::vector<ValueId> sels;
+        std::vector<ValueId> entries;
+        for (int i = 0; i < 24; ++i)
+        {
+            const auto sel = value(partA, "sel_" + std::to_string(i), 1);
+            partA.addDeclaredSymbol(partA.getValue(sel).symbol());
+            const auto sl = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("sl_" + std::to_string(i)));
+            partA.setAttr(sl, "sliceStart", static_cast<int64_t>(i));
+            partA.setAttr(sl, "sliceEnd", static_cast<int64_t>(i));
+            partA.addOperand(sl, aSelMask);
+            partA.addResult(sl, sel);
+            sels.push_back(sel);
+
+            const auto cIdx = addConst(partA, "c_" + std::to_string(i), 8, "8'd" + std::to_string(i * 7 + 3));
+            const auto ent = value(partA, "ent_" + std::to_string(i), 8);
+            partA.addDeclaredSymbol(partA.getValue(ent).symbol());
+            const auto addOp = partA.createOperation(OperationKind::kAdd, partA.internSymbol("ent_add_" + std::to_string(i)));
+            partA.addOperand(addOp, aSeed);
+            partA.addOperand(addOp, cIdx);
+            partA.addResult(addOp, ent);
+            entries.push_back(ent);
+        }
+
+        std::vector<ValueId> roots;
+        for (int k = 0; k < 4; ++k)
+        {
+            ValueId acc = ValueId::invalid();
+            // Intentionally reverse leaf order on odd k to verify canonical selector sorting.
+            for (int step = 0; step < 24; ++step)
+            {
+                const int i = (k % 2 == 0) ? step : (23 - step);
+                const ValueId data = entries[(i + k) % 24];
+                const auto leafVal = value(partA, "leaf_" + std::to_string(k) + "_" + std::to_string(step), 8);
+                const auto muxOp = partA.createOperation(OperationKind::kMux,
+                    partA.internSymbol("mux_" + std::to_string(k) + "_" + std::to_string(step)));
+                partA.addOperand(muxOp, sels[i]);
+                partA.addOperand(muxOp, data);
+                partA.addOperand(muxOp, aZero8);
+                partA.addResult(muxOp, leafVal);
+
+                if (!acc.valid())
+                {
+                    acc = leafVal;
+                }
+                else
+                {
+                    const auto orVal = value(partA, "or_" + std::to_string(k) + "_" + std::to_string(step), 8);
+                    const auto orOp = partA.createOperation(OperationKind::kOr,
+                        partA.internSymbol("or_op_" + std::to_string(k) + "_" + std::to_string(step)));
+                    partA.addOperand(orOp, acc);
+                    partA.addOperand(orOp, leafVal);
+                    partA.addResult(orOp, orVal);
+                    acc = orVal;
+                }
+            }
+            roots.push_back(acc);
+        }
+
+        const auto packed = value(partA, "packed_candidates", 32);
+        const auto catOp = partA.createOperation(OperationKind::kConcat, partA.internSymbol("cat_candidates"));
+        for (int k = 3; k >= 0; --k) partA.addOperand(catOp, roots[k]);
+        partA.addResult(catOp, packed);
+
+        const auto regSym = std::string("latched_out");
+        const auto regOp = partA.createOperation(OperationKind::kRegister, partA.internSymbol(regSym));
+        partA.setAttr(regOp, "width", static_cast<int64_t>(32));
+        partA.setAttr(regOp, "isSigned", false);
+        const auto regW = partA.createOperation(OperationKind::kRegisterWritePort, partA.internSymbol("latched_w"));
+        partA.setAttr(regW, "regSymbol", regSym);
+        partA.setAttr(regW, "eventEdge", std::vector<std::string>{"posedge"});
+        partA.addOperand(regW, aOne);
+        partA.addOperand(regW, packed);
+        partA.addOperand(regW, aMask32);
+        partA.addOperand(regW, aClk);
+
+        const auto regQ = value(partA, "latched_q", 32);
+        const auto regR = partA.createOperation(OperationKind::kRegisterReadPort, partA.internSymbol("latched_r"));
+        partA.setAttr(regR, "regSymbol", regSym);
+        partA.addResult(regR, regQ);
+        partA.bindOutputPort("candidates_out", regQ);
+
+        auto &top = design.createGraph("Mux1HTop");
+        design.markAsTop("Mux1HTop");
+        const auto tClk = input(top, "clock", 1);
+        const auto tSel = input(top, "sel_mask", 24);
+        const auto tSeed = input(top, "seed", 8);
+        const auto tOut = value(top, "candidates_wire", 32);
+        instance(top, "u_mux1h", "Mux1HPartA", {tClk, tSel, tSeed}, {tOut},
+                 {"clock", "sel_mask", "seed"}, {"candidates_out"});
+        top.bindOutputPort("result", tOut);
+
+        const auto caseRoot = artifactRoot / "mux1h_table_read";
+        std::filesystem::create_directories(caseRoot);
+        const auto harnessPath = caseRoot / "harness.cpp";
+        {
+            std::ofstream h(harnessPath);
+            h << R"cpp(
+#include "grhsim_Mux1HTop.hpp"
+#include <cstdint>
+#include <iostream>
+int main() {
+    GrhSIM_Mux1HTop sim;
+    sim.init();
+    const std::uint32_t masks[] = {
+        0u,
+        1u << 0, 1u << 7, 1u << 8, 1u << 15, 1u << 16, 1u << 23,
+        (1u << 2) | (1u << 5),
+        (1u << 0) | (1u << 9) | (1u << 22),
+        0xFFFFFFu
+    };
+    for (unsigned i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i) {
+        sim.clock = false;
+        sim.sel_mask = masks[i];
+        sim.seed = static_cast<std::uint8_t>(i * 13u + 5u);
+        sim.eval();
+        sim.clock = true;
+        sim.eval();
+        std::cout << i << ":" << std::hex << sim.result << "\n";
+    }
+    return 0;
+}
+)cpp";
+        }
+
+        std::string baselineOut;
+        for (const bool enableMux1H : {false, true})
+        {
+            const std::string tag = enableMux1H ? "on" : "off";
+            const auto pkg = caseRoot / tag;
+            EmitOptions options;
+            options.outputDir = pkg.string();
+            options.topOverrides = {"Mux1HTop"};
+            options.attributes["mux1h_table_read"] = enableMux1H ? "1" : "0";
+            EmitDiagnostics diagnostics;
+            EmitGrhSimRepCutPackage emitter(&diagnostics);
+            if (!emitter.emit(design, options).success || diagnostics.hasError())
+            {
+                return fail("mux1h_table_read " + tag + " emit failed: " + diagnosticsSummary(diagnostics));
+            }
+
+            bool foundFamilyComment = false;
+            for (const auto &entry : std::filesystem::directory_iterator(pkg))
+            {
+                if (entry.path().extension() == ".cpp" &&
+                    entry.path().filename().string().find("grhsim_Gu_mux1h_model_sched_") == 0)
+                {
+                    if (readFile(entry.path()).find("Mux1H table read family: 24 selectors, 4 outputs.") != std::string::npos)
+                    {
+                        foundFamilyComment = true;
+                    }
+                }
+            }
+            if (foundFamilyComment != enableMux1H)
+            {
+                return fail("mux1h_table_read " + tag + " unexpected family emission state");
+            }
+
+            const auto log = caseRoot / (tag + ".log");
+            const auto out = caseRoot / (tag + ".out");
+            const auto exe = caseRoot / (tag + "_exe");
+            const auto cmd = "timeout 120s make -C " + shellQuote(pkg.string()) + " -j2 CXX=" + shellQuote(compiler) +
+                " CXXFLAGS='-std=c++20 -O2' > " + shellQuote(log.string()) + " 2>&1 && " +
+                shellQuote(compiler) + " -std=c++20 -O2 -pthread -I" + shellQuote(pkg.string()) + " " +
+                shellQuote(harnessPath.string()) + " " + shellQuote((pkg / "libgrhsim_Mux1HTop.a").string()) +
+                " -o " + shellQuote(exe.string()) + " >> " + shellQuote(log.string()) +
+                " 2>&1 && XS_EMU_THREADS=1 " + shellQuote(exe.string()) + " > " + shellQuote(out.string()) +
+                " 2>> " + shellQuote(log.string());
+            if (std::system(cmd.c_str()) != 0)
+            {
+                return fail("mux1h_table_read " + tag + " build/run failed:\n" + readFile(log));
+            }
+            const auto text = readFile(out);
+            if (!enableMux1H) baselineOut = text;
+            else if (text != baselineOut)
+            {
+                return fail("mux1h_table_read on disagrees with off:\n" + text + "\nvs\n" + baselineOut);
+            }
+        }
+        return 0;
+    }
+
     unsigned availableCpuCount()
     {
 #if defined(__linux__)
@@ -874,6 +1336,806 @@ int main() {
 #endif
         return 1;
     }
+
+    int runRuntimeFastpathCase(const std::filesystem::path &artifactRoot,
+                               const std::string &compiler,
+                               const std::string &referenceTranscript)
+    {
+        const Design design = buildDesign();
+        const auto caseRoot = artifactRoot / "runtime_fastpath";
+        const auto pkg = caseRoot / "package";
+        std::filesystem::create_directories(pkg);
+
+        EmitOptions options;
+        options.outputDir = pkg.string();
+        options.topOverrides = {"RepCutTop"};
+        options.attributes["input_dirty_tracking"] = "1";
+        options.attributes["output_dirty_tracking"] = "1";
+        options.attributes["repcut_fuse_load_epoch"] = "1";
+        options.attributes["repcut_skip_empty_update"] = "1";
+        options.attributes["sparse_batch_dispatch"] = "1";
+        options.attributes["repcut_input_summary"] = "1";
+        EmitDiagnostics diagnostics;
+        EmitGrhSimRepCutPackage emitter(&diagnostics);
+        if (!emitter.emit(design, options).success || diagnostics.hasError())
+        {
+            return fail("runtime_fastpath emit failed: " + diagnosticsSummary(diagnostics));
+        }
+        if (std::filesystem::exists(pkg / "wolvi_repcut_grhsim_sim_load_0.cpp"))
+        {
+            return fail("runtime_fastpath should fuse top-input loads into eval and omit load TUs");
+        }
+        const auto commonSrc = readFile(pkg / "wolvi_repcut_grhsim_sim_common.cpp");
+        if (commonSrc.find("broadcast_phase_.epoch") == std::string::npos ||
+            commonSrc.find("if (anyFinalUpdate)") == std::string::npos ||
+            commonSrc.find("normal_inputs_dirty_") == std::string::npos ||
+            commonSrc.find("refresh_final_top_outputs_()") == std::string::npos)
+        {
+            return fail("runtime_fastpath common runtime missing epoch broadcast, input summary, or empty-update skip");
+        }
+        const auto part1Hdr = readFile(pkg / "Gpart_1.h");
+        if (part1Hdr.find("eval_tracked_repcut(bool anyChanged)") == std::string::npos ||
+            part1Hdr.find("mark_input_changed") != std::string::npos ||
+            part1Hdr.find("any_output_changed()") == std::string::npos)
+        {
+            return fail("runtime_fastpath Gpart_1 adapter missing zero-RFO fastpath hooks");
+        }
+
+        const auto harnessPath = caseRoot / "harness.cpp";
+        {
+            std::ofstream h(harnessPath);
+            h << kHarness;
+            if (!h) return fail("cannot write runtime_fastpath harness");
+        }
+        const auto buildLog = caseRoot / "build.log";
+        const auto exe = caseRoot / "harness";
+        const auto cmd = "timeout 180s make -C " + shellQuote(pkg.string()) + " -j2 CXX=" + shellQuote(compiler) +
+            " CXXFLAGS='-std=c++20 -O2' > " + shellQuote(buildLog.string()) + " 2>&1 && " + shellQuote(compiler) +
+            " -std=c++20 -O2 -pthread -I" + shellQuote(pkg.string()) + " " + shellQuote(harnessPath.string()) +
+            " " + shellQuote((pkg / "libgrhsim_RepCutTop.a").string()) + " -o " + shellQuote(exe.string()) +
+            " >> " + shellQuote(buildLog.string()) + " 2>&1";
+        if (std::system(cmd.c_str()) != 0)
+        {
+            return fail("runtime_fastpath build failed:\n" + readFile(buildLog));
+        }
+
+        std::vector<unsigned> threadCounts{1};
+        if (availableCpuCount() >= 2) threadCounts.push_back(2);
+        if (availableCpuCount() >= 3) threadCounts.push_back(3);
+        for (const unsigned threads : threadCounts)
+        {
+            const std::vector<bool> waitPolicies = threads == 3 ? std::vector<bool>{false, true}
+                                                                : std::vector<bool>{false};
+            for (const bool useCv : waitPolicies)
+            {
+                for (const auto *api : {"wrapper", "facade"})
+                {
+                    const std::string name = std::string("fast_") + api + "_n" + std::to_string(threads) +
+                                             (useCv ? "_cv" : "");
+                    const auto out = caseRoot / (name + ".out");
+                    const auto log = caseRoot / (name + ".log");
+                    const auto jsonl = caseRoot / (name + ".jsonl");
+                    const auto run =
+                        "timeout 30s env -u WOLVI_REPCUT_PIN_THREADS -u WOLVI_REPCUT_HOST_LANE "
+                        "-u WOLVI_REPCUT_HOST_SPIN_US -u WOLVI_REPCUT_WORKER_SPIN_US "
+                        "WOLVI_REPCUT_TIMING_JSONL=" + shellQuote(jsonl.string()) + " " +
+                        std::string(useCv ? "WOLVI_REPCUT_HOST_SPIN_US=0 WOLVI_REPCUT_WORKER_SPIN_US=0 " : "") +
+                        (threads == 3 ? "WOLVI_REPCUT_HOST_LANE=0 " : "") +
+                        "XS_EMU_THREADS=" + std::to_string(threads) + " " +
+                        shellQuote(exe.string()) + " " + api +
+                        " > " + shellQuote(out.string()) + " 2> " + shellQuote(log.string());
+                    if (std::system(run.c_str()) != 0)
+                    {
+                        return fail(name + " failed:\n" + readFile(log));
+                    }
+                    const auto transcript = readFile(out);
+                    if (!referenceTranscript.empty() && transcript != referenceTranscript)
+                    {
+                        return fail(name + " transcript differs from baseline");
+                    }
+                    const auto jsonlText = readFile(jsonl);
+                    if (jsonlText.find("\"phase\":\"input_load\"") == std::string::npos ||
+                        jsonlText.find("\"phase\":\"part_eval\"") == std::string::npos ||
+                        jsonlText.find("\"phase\":\"global_update\"") == std::string::npos)
+                    {
+                        return fail(name + " timing JSONL schema incomplete:\n" + jsonlText);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    int runDeferNegedgeFusionCase(const std::filesystem::path &artifactRoot,
+                                  const std::string &compiler)
+    {
+        Design design;
+        auto unary = [&](Graph &g, const std::string &name, int32_t w, OperationKind kind, ValueId src) {
+            const auto res = value(g, name, w);
+            const auto op = g.createOperation(kind, g.internSymbol(name + "_op"));
+            g.addOperand(op, src);
+            g.addResult(op, res);
+            return res;
+        };
+        auto sliceStatic = [&](Graph &g, const std::string &name, ValueId src, int64_t lo, int64_t hi) {
+            const auto res = value(g, name, static_cast<int32_t>(hi - lo + 1));
+            const auto op = g.createOperation(OperationKind::kSliceStatic, g.internSymbol(name + "_op"));
+            g.setAttr(op, "sliceStart", lo);
+            g.setAttr(op, "sliceEnd", hi);
+            g.addOperand(op, src);
+            g.addResult(op, res);
+            return res;
+        };
+
+        // Part 0: owns posedge register, active-low ClockGate kLatch, negedge register,
+        // a 67-bit bundle carrying an async reset, gated clock and ordinary data, and a 130-bit combinational feedthrough.
+        auto &p0 = design.createGraph("DeferPart0");
+        const auto p0Clk = input(p0, "clock", 1);
+        const auto p0Rst = input(p0, "reset", 1);
+        const auto p0En = input(p0, "latch_en", 1);
+        const auto p0AsyncReq = input(p0, "async_req", 1);
+        const auto p0In64 = input(p0, "in64", 64);
+        const auto p0WideFromP1 = input(p0, "wide_from_p1", 130);
+        const auto p0One1 = constant(p0, "one1", 1, "1'b1");
+
+        const auto p0PosQ = reg(p0, "pos_reg", 64, p0Clk, p0Rst, p0One1, p0In64);
+        const auto p0AsyncSyncQ = reg(p0, "async_sync_reg", 1, p0Clk, p0Rst, p0One1, p0AsyncReq);
+        const auto p0LowBit = sliceStatic(p0, "pos_low0", p0PosQ, 0, 0);
+        const auto ctlLow = binary(p0, "ctl_low", 2, OperationKind::kConcat, p0AsyncSyncQ, p0LowBit);
+        const auto ctlMiddle = binary(p0, "ctl_middle", 66, OperationKind::kConcat, p0PosQ, ctlLow);
+        const auto gate = binary(p0, "ctl_gate", 1, OperationKind::kAnd, p0Clk, p0En);
+        const auto p0CtrlBundle = binary(p0, "ctrl_bundle", 67, OperationKind::kConcat, gate, ctlMiddle);
+
+        // Active-low latch: if (!clock) gate_latch <= latch_en
+        {
+            const auto latStorage = p0.createOperation(OperationKind::kLatch, p0.internSymbol("gate_latch"));
+            p0.setAttr(latStorage, "width", static_cast<int64_t>(1));
+            p0.setAttr(latStorage, "isSigned", false);
+            p0.setAttr(latStorage, "initValue", std::string("1'h0"));
+            const auto notClk = unary(p0, "not_clk", 1, OperationKind::kLogicNot, p0Clk);
+            const auto lw = p0.createOperation(OperationKind::kLatchWritePort, p0.internSymbol("gate_latch_w"));
+            p0.setAttr(lw, "latchSymbol", std::string("gate_latch"));
+            p0.addOperand(lw, notClk);
+            p0.addOperand(lw, p0En);
+            p0.addOperand(lw, p0One1);
+        }
+        const auto p0LatchQ = value(p0, "gate_latch_q", 1);
+        {
+            const auto lr = p0.createOperation(OperationKind::kLatchReadPort, p0.internSymbol("gate_latch_r"));
+            p0.setAttr(lr, "latchSymbol", std::string("gate_latch"));
+            p0.addResult(lr, p0LatchQ);
+        }
+
+        // Negedge register
+        const auto p0NegQ = value(p0, "neg_reg_q", 64);
+        {
+            const auto negStorage = p0.createOperation(OperationKind::kRegister, p0.internSymbol("neg_reg"));
+            p0.setAttr(negStorage, "width", static_cast<int64_t>(64));
+            p0.setAttr(negStorage, "isSigned", false);
+            p0.setAttr(negStorage, "initValue", std::string("64'h0"));
+            const auto nr = p0.createOperation(OperationKind::kRegisterReadPort, p0.internSymbol("neg_reg_r"));
+            p0.setAttr(nr, "regSymbol", std::string("neg_reg"));
+            p0.addResult(nr, p0NegQ);
+            const auto nw = p0.createOperation(OperationKind::kRegisterWritePort, p0.internSymbol("neg_reg_w"));
+            p0.setAttr(nw, "regSymbol", std::string("neg_reg"));
+            p0.setAttr(nw, "eventEdge", std::vector<std::string>{"negedge"});
+            p0.addOperand(nw, p0One1);
+            p0.addOperand(nw, p0PosQ);
+            p0.addOperand(nw, constant(p0, "mask64", 64, "64'hffffffffffffffff"));
+            p0.addOperand(nw, p0Clk);
+        }
+
+        const auto p0WideSalt = constant(p0, "wide_salt", 130, "130'h2" "fedcba9876543210" "0123456789abcdef");
+        const auto p0WideXor = binary(p0, "wide_comb", 130, OperationKind::kXor, p0WideFromP1, p0WideSalt);
+        const auto p0SelBit = sliceStatic(p0, "sel_bit0", p0PosQ, 0, 0);
+        const auto p0Mask130 = value(p0, "mask130", 130);
+        {
+            const auto repOp = p0.createOperation(OperationKind::kReplicate, p0.internSymbol("rep_mask130"));
+            p0.setAttr(repOp, "rep", static_cast<int64_t>(130));
+            p0.addOperand(repOp, p0SelBit);
+            p0.addResult(repOp, p0Mask130);
+        }
+        const auto p0NotMask130 = unary(p0, "not_mask130", 130, OperationKind::kNot, p0Mask130);
+        const auto p0WideArmT = binary(p0, "wide_arm_t", 130, OperationKind::kAnd, p0WideXor, p0Mask130);
+        const auto p0WideArmF = binary(p0, "wide_arm_f", 130, OperationKind::kAnd, p0WideSalt, p0NotMask130);
+        const auto p0WideCombOut = binary(p0, "wide_bitmux_out", 130, OperationKind::kOr, p0WideArmT, p0WideArmF);
+
+        p0.bindOutputPort("pos_out", p0PosQ);
+        p0.bindOutputPort("ctrl_bundle", p0CtrlBundle);
+        p0.bindOutputPort("latch_out", p0LatchQ);
+        p0.bindOutputPort("neg_out", p0NegQ);
+        p0.bindOutputPort("wide_comb_out", p0WideCombOut);
+
+        // Part 1: receives latch_out to form gated clock (clock & latch_out),
+        // receives ctrl_bundle[1] as posedge async_reset, and drives 130-bit wide posedge reg back to Part 0.
+        auto &p1 = design.createGraph("DeferPart1");
+        const auto p1Clk = input(p1, "clock", 1);
+        const auto p1Rst = input(p1, "reset", 1);
+        const auto p1PosIn = input(p1, "pos_in", 64);
+        const auto p1CtrlIn = input(p1, "ctrl_in", 67);
+        const auto p1LatchIn = input(p1, "latch_in", 1);
+        const auto p1WideSeed = input(p1, "wide_seed", 130);
+        const auto p1One1 = constant(p1, "one1", 1, "1'b1");
+        const auto p1Mask64 = constant(p1, "mask64", 64, "64'hffffffffffffffff");
+        const auto p1Zero64 = constant(p1, "zero64", 64, "64'h0");
+
+        // The gated event arrives in the high bit of a mixed data bundle.
+        const auto p1Zero1 = constant(p1, "zero1", 1, "1'b0");
+        const auto p1GatedClk = value(p1, "gated_clk", 1);
+        {
+            const auto dftMux = p1.createOperation(OperationKind::kMux, p1.internSymbol("dft_clk_mux"));
+            p1.addOperand(dftMux, p1Zero1);
+            p1.addOperand(dftMux, p1Zero1);
+            p1.addOperand(dftMux, sliceStatic(p1, "packed_clock", p1CtrlIn, 66, 66));
+            p1.addResult(dftMux, p1GatedClk);
+        }
+        const auto p1GatedQ = reg(p1, "gated_reg", 64, p1GatedClk, p1Rst, p1One1, p1PosIn);
+
+        // Async-reset register triggered by (posedge clock, posedge ctrl_in[1])
+        const auto p1AsyncRstBit = sliceStatic(p1, "async_rst_bit", p1CtrlIn, 1, 1);
+        const auto guardLo = sliceStatic(p1, "guard_low", p1CtrlIn, 4, 4);
+        const auto guardHi = sliceStatic(p1, "guard_high", p1CtrlIn, 65, 65);
+        const auto p1AsyncQ = value(p1, "async_reg_q", 64);
+        {
+            const auto st = p1.createOperation(OperationKind::kRegister, p1.internSymbol("async_reg"));
+            p1.setAttr(st, "width", static_cast<int64_t>(64));
+            p1.setAttr(st, "isSigned", false);
+            p1.setAttr(st, "initValue", std::string("64'h0"));
+            const auto ar = p1.createOperation(OperationKind::kRegisterReadPort, p1.internSymbol("async_reg_r"));
+            p1.setAttr(ar, "regSymbol", std::string("async_reg"));
+            p1.addResult(ar, p1AsyncQ);
+            const auto sum = binary(p1, "async_sum", 64, OperationKind::kAdd, p1AsyncQ, p1PosIn);
+            const auto nxt = value(p1, "async_nxt", 64);
+            const auto mx = p1.createOperation(OperationKind::kMux, p1.internSymbol("async_mux"));
+            p1.addOperand(mx, p1AsyncRstBit);
+            p1.addOperand(mx, p1Zero64);
+            p1.addOperand(mx, sum);
+            p1.addResult(mx, nxt);
+            const auto aw = p1.createOperation(OperationKind::kRegisterWritePort, p1.internSymbol("async_reg_w"));
+            p1.setAttr(aw, "regSymbol", std::string("async_reg"));
+            p1.setAttr(aw, "eventEdge", std::vector<std::string>{"posedge", "posedge"});
+            p1.addOperand(aw, p1One1);
+            p1.addOperand(aw, nxt);
+            p1.addOperand(aw, p1Mask64);
+            p1.addOperand(aw, p1Clk);
+            p1.addOperand(aw, p1AsyncRstBit);
+        }
+
+        const auto p1WideQ = reg(p1, "wide_reg", 130, p1Clk, p1Rst, p1One1, p1WideSeed);
+        const auto p1MixOut = binary(p1, "mix_out", 64, OperationKind::kXor, p1GatedQ, p1AsyncQ);
+        p1.bindOutputPort("mix_out", p1MixOut);
+        p1.bindOutputPort("wide_out", p1WideQ);
+        p1.bindOutputPort("guard_bits", binary(p1, "guard_bits", 2, OperationKind::kConcat, guardHi, guardLo));
+        // Keep a posedge $fwrite on Part 1 and Part 2 to verify posedge kSystemTask stays compatible with defer_negedge!
+        {
+            const auto fd = constant(p1, "p1_stderr_fd", 32, "32'h80000002");
+            const auto fmt = p1.createValue(p1.internSymbol("p1_fmt"), 0, false, ValueType::String);
+            const auto fmtOp = p1.createOperation(OperationKind::kConstant, p1.internSymbol("p1_fmt_op"));
+            p1.setAttr(fmtOp, "constValue", std::string("\"[LOGPERF][P1] v0=%016x v1=%016x\\n\""));
+            p1.addResult(fmtOp, fmt);
+            const auto task = p1.createOperation(OperationKind::kSystemTask, p1.internSymbol("p1_fwrite"));
+            p1.setAttr(task, "name", std::string("fwrite"));
+            p1.setAttr(task, "procKind", std::string("always"));
+            p1.setAttr(task, "hasTiming", true);
+            p1.setAttr(task, "hasSideEffects", true);
+            p1.setAttr(task, "eventEdge", std::vector<std::string>{"posedge"});
+            p1.addOperand(task, p1One1);
+            p1.addOperand(task, fd);
+            p1.addOperand(task, fmt);
+            p1.addOperand(task, p1GatedQ);
+            p1.addOperand(task, p1AsyncQ);
+            p1.addOperand(task, p1Clk);
+        }
+
+        // Part 2: observes Part 0's neg_out, latch_out, wide_comb_out and Part 1's mix_out into posedge top outputs.
+        auto &p2 = design.createGraph("DeferPart2");
+        const auto p2Clk = input(p2, "clock", 1);
+        const auto p2Rst = input(p2, "reset", 1);
+        const auto p2LatchIn = input(p2, "latch_in", 1);
+        const auto p2NegIn = input(p2, "neg_in", 64);
+        const auto p2MixIn = input(p2, "mix_in", 64);
+        const auto p2WideCombIn = input(p2, "wide_comb_in", 130);
+        const auto p2One1 = constant(p2, "one1", 1, "1'b1");
+        const auto p2LatExt = binary(p2, "lat_ext", 64, OperationKind::kConcat,
+                                     constant(p2, "z63", 63, "63'h0"), p2LatchIn);
+        const auto p2Xor0 = binary(p2, "xor0", 64, OperationKind::kXor, p2NegIn, p2MixIn);
+        const auto p2Xor1 = binary(p2, "xor1", 64, OperationKind::kXor, p2Xor0, p2LatExt);
+        const auto p2FinalScalar = reg(p2, "final_scalar_reg", 64, p2Clk, p2Rst, p2One1, p2Xor1);
+        const auto p2FinalWide = reg(p2, "final_wide_reg", 130, p2Clk, p2Rst, p2One1, p2WideCombIn);
+        p2.bindOutputPort("obs_scalar", p2FinalScalar);
+        p2.bindOutputPort("obs_wide", p2FinalWide);
+        {
+            const auto fd = constant(p2, "p2_stderr_fd", 32, "32'h80000002");
+            const auto fmt = p2.createValue(p2.internSymbol("p2_fmt"), 0, false, ValueType::String);
+            const auto fmtOp = p2.createOperation(OperationKind::kConstant, p2.internSymbol("p2_fmt_op"));
+            p2.setAttr(fmtOp, "constValue", std::string("\"[LOGPERF][P2] v0=%016x v1=%016x\\n\""));
+            p2.addResult(fmtOp, fmt);
+            const auto task = p2.createOperation(OperationKind::kSystemTask, p2.internSymbol("p2_fwrite"));
+            p2.setAttr(task, "name", std::string("fwrite"));
+            p2.setAttr(task, "procKind", std::string("always"));
+            p2.setAttr(task, "hasTiming", true);
+            p2.setAttr(task, "hasSideEffects", true);
+            p2.setAttr(task, "eventEdge", std::vector<std::string>{"posedge"});
+            p2.addOperand(task, p2One1);
+            p2.addOperand(task, fd);
+            p2.addOperand(task, fmt);
+            p2.addOperand(task, p2FinalScalar);
+            p2.addOperand(task, p2Xor1);
+            p2.addOperand(task, p2Clk);
+        }
+
+        auto &top = design.createGraph("DeferNegTop");
+        design.markAsTop("DeferNegTop");
+        const auto tClk = input(top, "clock", 1);
+        const auto tRst = input(top, "reset", 1);
+        const auto tLatEn = input(top, "latch_en", 1);
+        const auto tAsyncReq = input(top, "async_req", 1);
+        const auto tIn64 = input(top, "in64", 64);
+        const auto tWideSeed = input(top, "wide_seed", 130);
+
+        const auto wPos = value(top, "w_pos", 64);
+        const auto wCtrl = value(top, "w_ctrl", 67);
+        const auto wLatch = value(top, "w_latch", 1);
+        const auto wNeg = value(top, "w_neg", 64);
+        const auto wWideComb = value(top, "w_wide_comb", 130);
+        const auto wMix = value(top, "w_mix", 64);
+        const auto wWide = value(top, "w_wide", 130);
+        const auto tGuard = value(top, "guard_bits", 2);
+        top.bindOutputPort("guard_bits", tGuard);
+        const auto tObsScalar = value(top, "obs_scalar", 64);
+        const auto tObsWide = value(top, "obs_wide", 130);
+        top.bindOutputPort("obs_scalar", tObsScalar);
+        top.bindOutputPort("obs_wide", tObsWide);
+
+        instance(top, "part_0", "DeferPart0",
+                 {tClk, tRst, tLatEn, tAsyncReq, tIn64, wWide},
+                 {wPos, wCtrl, wLatch, wNeg, wWideComb},
+                 {"clock", "reset", "latch_en", "async_req", "in64", "wide_from_p1"},
+                 {"pos_out", "ctrl_bundle", "latch_out", "neg_out", "wide_comb_out"});
+        instance(top, "part_1", "DeferPart1",
+                 {tClk, tRst, wPos, wCtrl, wLatch, tWideSeed},
+                 {wMix, wWide, tGuard},
+                 {"clock", "reset", "pos_in", "ctrl_in", "latch_in", "wide_seed"},
+                 {"mix_out", "wide_out", "guard_bits"});
+        instance(top, "part_2", "DeferPart2",
+                 {tClk, tRst, wLatch, wNeg, wMix, wWideComb},
+                 {tObsScalar, tObsWide},
+                 {"clock", "reset", "latch_in", "neg_in", "mix_in", "wide_comb_in"},
+                 {"obs_scalar", "obs_wide"});
+
+        const auto caseRoot = artifactRoot / "defer_negedge_fusion";
+        std::filesystem::create_directories(caseRoot);
+        const auto harnessPath = caseRoot / "harness.cpp";
+        {
+            std::ofstream h(harnessPath);
+            h << R"cpp(#include "grhsim_DeferNegTop.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#if defined(__linux__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+int main() {
+    GrhSIM_DeferNegTop sim;
+    const char *forkChildOut = std::getenv("WOLVRIX_TEST_FORK_CHILD_OUT");
+    pid_t childPid = -1;
+    bool isForkChild = false;
+    auto dump = [&](const char* tag, unsigned stepIdx) {
+        std::printf("%s:%u:%x:%llx:%llx:%llx:%llx\n",
+                    tag, stepIdx, static_cast<unsigned>(sim.guard_bits),
+                    (unsigned long long)sim.obs_scalar,
+                    (unsigned long long)sim.obs_wide[0],
+                    (unsigned long long)sim.obs_wide[1],
+                    (unsigned long long)sim.obs_wide[2]);
+    };
+    for (unsigned epoch = 0; epoch < 2; ++epoch) {
+        sim.init();
+        unsigned s = 0;
+        // Reset sequence
+        for (unsigned c = 0; c < 3; ++c) {
+            sim.reset = (c < 2);
+            sim.latch_en = true;
+            sim.async_req = false;
+            sim.in64 = 0x100 + c;
+            sim.wide_seed = {0x1111ULL + c, 0x2222ULL + c, c & 3ULL};
+            sim.clock = true; sim.eval(); dump("rst_hi", s++);
+            sim.clock = false; sim.eval(); dump("rst_lo", s++);
+        }
+        // Main mixed stimulus exercising fused cycles, mid-cycle top-input changes,
+        // mid-run async_req slice-guard pulses, and repeated low/high clock steps.
+        for (unsigned c = 0; c < 48; ++c) {
+            sim.reset = (c == 33);
+            sim.latch_en = (c % 3) != 0;
+            sim.async_req = (c == 11 || c == 12 || c == 27);
+            sim.in64 = 0x9e3779b97f4a7c15ULL ^ (0x100000001b3ULL * (c + epoch * 97u));
+            sim.wide_seed = {
+                0xdeadbeefcafebabeULL ^ (0x0102030405060708ULL * c),
+                0x0123456789abcdefULL + c * 17u,
+                (c + epoch) & 3ULL
+            };
+            sim.clock = true;
+            sim.eval();
+            dump("pos", s++);
+            if (c == 19) {
+                // Repeated high-clock eval
+                sim.eval();
+                dump("pos_hold", s++);
+            }
+            if (c == 7 || c == 23) {
+                // Change non-clock top input BEFORE falling edge -> forces non-deferred fallback
+                sim.latch_en = !sim.latch_en;
+            }
+            sim.clock = false;
+            sim.eval();
+            dump("neg", s++);
+            if (c == 15) {
+                // Repeated low-clock eval while previous negedge may be deferred
+                sim.eval();
+                dump("neg_hold", s++);
+            }
+            if (c == 31) {
+                // Explicit host-boundary flush (snapshot / waveform / teardown hook)
+                sim.flush_deferred_step();
+            }
+            if (c == 39) {
+                // Exercise dump_runtime_profile() while a deferred negedge is pending
+                sim.dump_runtime_profile();
+            }
+#if defined(__linux__)
+            if (forkChildOut && *forkChildOut && !isForkChild && childPid < 0 && epoch == 1 && c == 20) {
+                std::fflush(stdout);
+                std::fflush(stderr);
+                childPid = ::fork();
+                if (childPid < 0) {
+                    return 2;
+                }
+                if (childPid == 0) {
+                    isForkChild = true;
+                    if (!std::freopen(forkChildOut, "w", stdout)) {
+                        std::_Exit(3);
+                    }
+                    sim.atClone();
+                }
+            }
+#endif
+        }
+        // On epoch 0, re-init immediately after a falling edge (deferred_negedge_pending_ == true).
+        // On epoch 1, flush_deferred_step() and destructor settle trailing negedge cleanly.
+    }
+    sim.flush_deferred_step();
+#if defined(__linux__)
+    if (childPid > 0) {
+        int status = 0;
+        if (::waitpid(childPid, &status, 0) != childPid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            return 4;
+        }
+    }
+#endif
+    return 0;
+}
+)cpp";
+        }
+
+        struct ModeSpec
+        {
+            const char *name;
+            bool deferNegedge;
+            bool tscTiming;
+            bool receiverPull;
+        };
+        const ModeSpec modes[] = {
+            {"baseline", false, false, false},
+            {"tsc_only", false, true, false},
+            {"defer_only", true, false, false},
+            {"defer_tsc", true, true, false},
+            {"pull_unfused", false, true, true},
+            {"pull_defer_tsc", true, true, true},
+        };
+
+        std::string referenceOut;
+        for (const auto &mode : modes)
+        {
+            const auto pkg = caseRoot / mode.name;
+            std::filesystem::create_directories(pkg);
+            EmitOptions options;
+            options.outputDir = pkg.string();
+            options.topOverrides = {"DeferNegTop"};
+            options.attributes["input_dirty_tracking"] = "1";
+            options.attributes["output_dirty_tracking"] = "1";
+            options.attributes["repcut_fuse_load_epoch"] = "1";
+            options.attributes["repcut_skip_empty_update"] = "1";
+            options.attributes["sparse_batch_dispatch"] = "1";
+            options.attributes["repcut_input_summary"] = "1";
+            options.attributes["repcut_defer_negedge"] = mode.deferNegedge ? "1" : "0";
+            options.attributes["repcut_tsc_timing"] = mode.tscTiming ? "1" : "0";
+            options.attributes["repcut_receiver_pull"] = mode.receiverPull ? "1" : "0";
+            ::setenv("WOLVRIX_GRHSIM_MUX1H_TABLE_READ", "1", 1);
+
+            EmitDiagnostics diagnostics;
+            EmitGrhSimRepCutPackage emitter(&diagnostics);
+            const bool emitOk = emitter.emit(design, options).success && !diagnostics.hasError();
+            ::unsetenv("WOLVRIX_GRHSIM_MUX1H_TABLE_READ");
+            if (!emitOk)
+            {
+                return fail(std::string("defer_negedge ") + mode.name + " emit failed: " + diagnosticsSummary(diagnostics));
+            }
+            const auto eval0Text = readFile(pkg / "grhsim_Gpart_0_model_eval.cpp");
+            if (eval0Text.find("if (!external_input_changes)") == std::string::npos)
+            {
+                return fail(std::string("defer_negedge ") + mode.name + " missing prev_in_ fallback-only gating");
+            }
+            bool foundWideBitmaskMux = false;
+            for (const auto &entry : std::filesystem::recursive_directory_iterator(pkg))
+            {
+                if (entry.is_regular_file() &&
+                    entry.path().filename().string().starts_with("grhsim_Gpart_0_model_sched_") &&
+                    entry.path().extension() == ".cpp" &&
+                    readFile(entry.path()).find("// Wide priority mux chain:") != std::string::npos)
+                {
+                    foundWideBitmaskMux = true;
+                    break;
+                }
+            }
+            if (!foundWideBitmaskMux)
+            {
+                return fail(std::string("defer_negedge ") + mode.name + " missing Wide priority mux chain lowering");
+            }
+            const bool hasFusedTu = std::filesystem::exists(pkg / "wolvi_repcut_grhsim_sim_fused_eval_0.cpp");
+            if (hasFusedTu != mode.deferNegedge)
+            {
+                return fail(std::string("defer_negedge ") + mode.name + " unexpected fused TU presence");
+            }
+            const bool hasUpdateTu = std::filesystem::exists(pkg / "wolvi_repcut_grhsim_sim_update_0.cpp");
+            if (hasUpdateTu == mode.receiverPull)
+            {
+                return fail(std::string("defer_negedge ") + mode.name + " unexpected update TU presence");
+            }
+            if (mode.receiverPull)
+            {
+                const auto diagText = diagnosticsSummary(diagnostics);
+                if (diagText.find("GrhSIM RepCut receiver-pull: enabled=1 compact_input_changes=1 units=3") == std::string::npos)
+                {
+                    return fail(std::string("defer_negedge ") + mode.name + " missing receiver-pull summary: " + diagText);
+                }
+                const auto gpart2Hdr = readFile(pkg / "Gpart_2.h");
+                if (gpart2Hdr.find("input_changes_") == std::string::npos ||
+                    gpart2Hdr.find("64>") != std::string::npos ||
+                    gpart2Hdr.find("128>") != std::string::npos)
+                {
+                    return fail(std::string("defer_negedge ") + mode.name + " expected compact 1-byte input_changes_ in Gpart_2.h:\n" + gpart2Hdr);
+                }
+            }
+            if (mode.deferNegedge)
+            {
+                const auto diagText = diagnosticsSummary(diagnostics);
+                if (diagText.find("slice_guards=3 port_guards=0 word_guards=2 guarded_u2u_edges=1") == std::string::npos)
+                    return fail(std::string("unexpected packed guard counts: ") + diagText);
+                const auto header = readFile(pkg / "wolvi_repcut_grhsim_sim.h");
+                if ((header.find("last_pos_slice_guards_") == std::string::npos) != mode.receiverPull)
+                    return fail("unexpected guard snapshot storage");
+                if (diagText.find("GrhSIM RepCut defer-negedge: enabled=1 clock=clock units=3") == std::string::npos)
+                {
+                    return fail(std::string("defer_negedge ") + mode.name + " missing expected analyzer summary: " + diagText);
+                }
+            }
+
+            const auto buildLog = caseRoot / (std::string(mode.name) + "_build.log");
+            const auto exe = caseRoot / (std::string(mode.name) + "_exe");
+            const auto cmd = "timeout 180s make -C " + shellQuote(pkg.string()) + " -j4 CXX=" + shellQuote(compiler) +
+                " CXXFLAGS='-std=c++20 -O2' > " + shellQuote(buildLog.string()) + " 2>&1 && " + shellQuote(compiler) +
+                " -std=c++20 -O2 -pthread -I" + shellQuote(pkg.string()) + " " + shellQuote(harnessPath.string()) +
+                " " + shellQuote((pkg / "libgrhsim_DeferNegTop.a").string()) + " -o " + shellQuote(exe.string()) +
+                " >> " + shellQuote(buildLog.string()) + " 2>&1";
+            if (std::system(cmd.c_str()) != 0)
+            {
+                return fail(std::string("defer_negedge ") + mode.name + " build failed:\n" + readFile(buildLog));
+            }
+
+            std::vector<unsigned> threadCounts{1};
+            if (availableCpuCount() >= 2) threadCounts.push_back(2);
+            if (availableCpuCount() >= 3) threadCounts.push_back(3);
+            for (const unsigned threads : threadCounts)
+            {
+                const std::vector<bool> waitPolicies = threads == 3 ? std::vector<bool>{false, true}
+                                                                    : std::vector<bool>{false};
+                for (const bool useCv : waitPolicies)
+                {
+                    const std::string runTag = std::string(mode.name) + "_n" + std::to_string(threads) +
+                                               (useCv ? "_cv" : "");
+                    const auto out = caseRoot / (runTag + ".out");
+                    const auto log = caseRoot / (runTag + ".log");
+                    const auto jsonl = caseRoot / (runTag + ".jsonl");
+                    const auto run =
+                        "timeout 30s env -u WOLVI_REPCUT_PIN_THREADS -u WOLVI_REPCUT_HOST_LANE "
+                        "-u WOLVI_REPCUT_HOST_SPIN_US -u WOLVI_REPCUT_WORKER_SPIN_US "
+                        "WOLVI_REPCUT_TIMING_JSONL=" + shellQuote(jsonl.string()) + " " +
+                        std::string(useCv ? "WOLVI_REPCUT_HOST_SPIN_US=0 WOLVI_REPCUT_WORKER_SPIN_US=0 " : "") +
+                        "XS_EMU_THREADS=" + std::to_string(threads) + " " +
+                        shellQuote(exe.string()) + " > " + shellQuote(out.string()) +
+                        " 2> " + shellQuote(log.string());
+                    if (std::system(run.c_str()) != 0)
+                    {
+                        return fail(runTag + " execution failed:\n" + readFile(log));
+                    }
+                    const auto text = readFile(out);
+                    if (referenceOut.empty())
+                    {
+                        referenceOut = text;
+                    }
+                    else if (text != referenceOut)
+                    {
+                        return fail(runTag + " output transcript differs from baseline");
+                    }
+                    // Epoch 1 runs 3*2 + 48*2 + 2 = 104 steps, including trailing deferred negedge flush.
+                    const auto jsonlText = readFile(jsonl);
+                    if (jsonlText.find("\"record_type\":\"step_timing_summary\",\"schema_version\":1,\"steps\":104,") == std::string::npos ||
+                        jsonlText.find("\"part_name\":\"part_0\",\"steps\":104,") == std::string::npos)
+                    {
+                        return fail(runTag + " unexpected step count or JSONL timing output:\n" + jsonlText);
+                    }
+                    // Verify concurrent multi-partition stderr $fwrite lines are never interleaved across threads.
+                    const auto errText = readFile(log);
+                    if (threads >= 2)
+                    {
+                        const char *expectedUpdateMode =
+                            mode.receiverPull ? "\"update_mode\":\"pull\"" : "\"update_mode\":\"push\"";
+                        if (errText.find(expectedUpdateMode) == std::string::npos)
+                        {
+                            return fail(runTag + " missing expected update_mode in runtime-config:\n" + errText);
+                        }
+                    }
+                    std::size_t logperfLines = 0;
+                    std::size_t linePos = 0;
+                    while (linePos < errText.size())
+                    {
+                        const std::size_t nl = errText.find('\n', linePos);
+                        const std::string_view sv = nl == std::string::npos
+                            ? std::string_view(errText).substr(linePos)
+                            : std::string_view(errText).substr(linePos, nl - linePos);
+                        if (sv.find("[LOGPERF]") != std::string_view::npos)
+                        {
+                            // Exact length of "[LOGPERF][Px] v0=0123456789abcdef v1=0123456789abcdef" is 53 chars
+                            if (sv.size() != 53 || !sv.starts_with("[LOGPERF][P") ||
+                                sv.find("] v0=") != 12 || sv.find(" v1=") != 33)
+                            {
+                                return fail(runTag + " interleaved or malformed concurrent $fwrite line: " + std::string(sv));
+                            }
+                            ++logperfLines;
+                        }
+                        if (nl == std::string::npos) break;
+                        linePos = nl + 1;
+                    }
+                    if (logperfLines < 200 || (logperfLines % 2u) != 0u)
+                    {
+                        return fail(runTag + " unexpected [LOGPERF] line count: " + std::to_string(logperfLines));
+                    }
+                    if (mode.deferNegedge)
+                    {
+                        const bool expectFusion = (threads == 3 && !useCv);
+                        if (!expectFusion)
+                        {
+                            if (jsonlText.find("\"barrier_dispatches\":104,\"fused_pairs\":0,") == std::string::npos)
+                            {
+                                return fail(runTag + " serial/non-all-spin mode should not defer-then-flush:\n" + jsonlText);
+                            }
+                        }
+                        else
+                        {
+                            if (jsonlText.find("\"fused_pairs\":0,") != std::string::npos)
+                            {
+                                return fail(runTag + " 3-thread all-spin mode did not fuse any negedge+posedge pairs:\n" + jsonlText);
+                            }
+#if defined(__linux__)
+                            // Also verify LightSSS fork() + atClone() mid-simulation while deferred_negedge_pending_ is active!
+                            const auto forkParentOut = caseRoot / (runTag + "_fork_parent.out");
+                            const auto forkChildOut = caseRoot / (runTag + "_fork_child.out");
+                            const auto forkLog = caseRoot / (runTag + "_fork.log");
+                            const auto forkRun =
+                                "timeout 30s env -u WOLVI_REPCUT_PIN_THREADS -u WOLVI_REPCUT_HOST_LANE "
+                                "-u WOLVI_REPCUT_HOST_SPIN_US -u WOLVI_REPCUT_WORKER_SPIN_US "
+                                "-u WOLVI_REPCUT_TIMING_JSONL "
+                                "WOLVRIX_TEST_FORK_CHILD_OUT=" + shellQuote(forkChildOut.string()) + " "
+                                "XS_EMU_THREADS=3 " +
+                                shellQuote(exe.string()) + " > " + shellQuote(forkParentOut.string()) +
+                                " 2> " + shellQuote(forkLog.string());
+                            if (std::system(forkRun.c_str()) != 0)
+                            {
+                                return fail(runTag + " fork()+atClone() execution failed:\n" + readFile(forkLog));
+                            }
+                            const auto parentTranscript = readFile(forkParentOut);
+                            const auto childSuffix = readFile(forkChildOut);
+                            if (parentTranscript != referenceOut || childSuffix.empty() ||
+                                !parentTranscript.ends_with(childSuffix))
+                            {
+                                return fail(runTag + " fork()+atClone() child transcript diverged from parent");
+                            }
+#endif
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify buildDeferNegedgePlan rejects output-less negedge kSystemTask and output-less negedge void kDpicCall.
+        for (int rejectKind = 0; rejectKind < 2; ++rejectKind)
+        {
+            Design negDesign;
+            auto &u0 = negDesign.createGraph("NegHazardPart");
+            const auto uClk = input(u0, "clock", 1);
+            const auto uRst = input(u0, "reset", 1);
+            const auto uIn = input(u0, "in8", 8);
+            const auto uOne = constant(u0, "one1", 1, "1'b1");
+            u0.bindOutputPort("out8", reg(u0, "r8", 8, uClk, uRst, uOne, uIn));
+            if (rejectKind == 0)
+            {
+                const auto txt = u0.createValue(u0.internSymbol("neg_msg"), 0, false, ValueType::String);
+                const auto txtOp = u0.createOperation(OperationKind::kConstant, u0.internSymbol("neg_msg_op"));
+                u0.setAttr(txtOp, "constValue", std::string("\"neg-hazard\""));
+                u0.addResult(txtOp, txt);
+                const auto st = u0.createOperation(OperationKind::kSystemTask, u0.internSymbol("neg_sys_task"));
+                u0.setAttr(st, "name", std::string("display"));
+                u0.setAttr(st, "procKind", std::string("always"));
+                u0.setAttr(st, "hasTiming", true);
+                u0.setAttr(st, "hasSideEffects", true);
+                u0.setAttr(st, "eventEdge", std::vector<std::string>{"negedge"});
+                u0.addOperand(st, uOne);
+                u0.addOperand(st, txt);
+                u0.addOperand(st, uClk);
+            }
+            else
+            {
+                const auto imp = u0.createOperation(OperationKind::kDpicImport, u0.internSymbol("neg_void_dpi"));
+                u0.setAttr(imp, "argsDirection", std::vector<std::string>{"input"});
+                u0.setAttr(imp, "argsWidth", std::vector<int64_t>{8});
+                u0.setAttr(imp, "argsName", std::vector<std::string>{"x"});
+                u0.setAttr(imp, "argsSigned", std::vector<bool>{false});
+                u0.setAttr(imp, "argsType", std::vector<std::string>{"logic"});
+                u0.setAttr(imp, "hasReturn", false);
+                const auto call = u0.createOperation(OperationKind::kDpicCall, u0.internSymbol("neg_void_dpi_call"));
+                u0.setAttr(call, "targetImportSymbol", std::string("neg_void_dpi"));
+                u0.setAttr(call, "eventEdge", std::vector<std::string>{"negedge"});
+                u0.setAttr(call, "inArgName", std::vector<std::string>{"x"});
+                u0.setAttr(call, "outArgName", std::vector<std::string>{});
+                u0.setAttr(call, "hasReturn", false);
+                u0.addOperand(call, uOne);
+                u0.addOperand(call, uIn);
+                u0.addOperand(call, uClk);
+            }
+            auto &negTop = negDesign.createGraph("NegHazardTop");
+            negDesign.markAsTop("NegHazardTop");
+            const auto ntClk = input(negTop, "clock", 1);
+            const auto ntRst = input(negTop, "reset", 1);
+            const auto ntIn = input(negTop, "in8", 8);
+            const auto ntOut = value(negTop, "out8", 8);
+            negTop.bindOutputPort("out8", ntOut);
+            instance(negTop, "u0", "NegHazardPart", {ntClk, ntRst, ntIn}, {ntOut},
+                     {"clock", "reset", "in8"}, {"out8"});
+            const auto negPkg = caseRoot / ("reject_kind_" + std::to_string(rejectKind));
+            std::filesystem::create_directories(negPkg);
+            EmitOptions opts;
+            opts.outputDir = negPkg.string();
+            opts.topOverrides = {"NegHazardTop"};
+            opts.attributes["input_dirty_tracking"] = "1";
+            opts.attributes["output_dirty_tracking"] = "1";
+            opts.attributes["repcut_fuse_load_epoch"] = "1";
+            opts.attributes["repcut_skip_empty_update"] = "1";
+            opts.attributes["repcut_input_summary"] = "1";
+            opts.attributes["repcut_defer_negedge"] = "1";
+            EmitDiagnostics diag;
+            EmitGrhSimRepCutPackage em(&diag);
+            if (!em.emit(negDesign, opts).success || diag.hasError())
+            {
+                return fail("reject_kind_" + std::to_string(rejectKind) + " emit failed: " + diagnosticsSummary(diag));
+            }
+            if (std::filesystem::exists(negPkg / "wolvi_repcut_grhsim_sim_fused_eval_0.cpp"))
+            {
+                return fail("reject_kind_" + std::to_string(rejectKind) +
+                            " unexpectedly enabled defer_negedge on output-less negedge side effect!");
+            }
+        }
+        return 0;
+    }
 }
 
 #ifndef WOLF_SV_EMIT_ARTIFACT_DIR
@@ -882,6 +2144,24 @@ int main() {
 
 int main()
 {
+    if (std::getenv("WOLVRIX_TEST_DEFER_NEGEDGE"))
+    {
+        const auto root = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "defer_negedge_focused";
+        std::filesystem::create_directories(root);
+        return runDeferNegedgeFusionCase(root, WOLF_TEST_CXX_COMPILER);
+    }
+    if (std::getenv("WOLVRIX_TEST_ACCUMULATE_BANK"))
+    {
+        const auto root = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "accumulate_bank_focused";
+        std::filesystem::create_directories(root);
+        return runAccumulateBankCase(root, WOLF_TEST_CXX_COMPILER);
+    }
+    if (std::getenv("WOLVRIX_TEST_OUTPUT_DIRTY_TRACKING"))
+    {
+        const auto root = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "sender_dirty_multicast";
+        std::filesystem::create_directories(root);
+        return runSenderMulticastCase(root, WOLF_TEST_CXX_COMPILER);
+    }
     if (std::getenv("WOLVRIX_TEST_INPUT_DIRTY_TRACKING"))
     {
 #ifdef WOLF_TEST_CXX_COMPILER
@@ -1258,6 +2538,10 @@ int main()
     // The first case combines private clone, runtime-header, and model/adapter
     // name collisions. The second isolates a facade/adapter class collision.
     if (runInputDirtyTrackingCase(artifactRoot, compiler) != 0 ||
+        runAccumulateBankCase(artifactRoot, compiler) != 0 ||
+        runMux1HTableReadCase(artifactRoot, compiler) != 0 ||
+        runRuntimeFastpathCase(artifactRoot, compiler, reference) != 0 ||
+        runDeferNegedgeFusionCase(artifactRoot, compiler) != 0 ||
         runNameCollisionCase(artifactRoot, compiler, "Gpart_0_model_runtime",
                              {"part_0", "foo", "rhSIM_Gfoo_model"}) != 0 ||
         runNameCollisionCase(artifactRoot, compiler, "Top", {"rhSIM_Top"}) != 0)

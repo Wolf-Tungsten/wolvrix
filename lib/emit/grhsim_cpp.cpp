@@ -92,6 +92,25 @@ namespace wolvrix::lib::emit
             return std::nullopt;
         }
 
+        template <typename T>
+        const T *getOpAttrPtr(const Graph &graph, OperationId opId, std::string_view key) noexcept
+        {
+            for (const auto &kv : graph.opAttrs(opId))
+            {
+                if (kv.key == key)
+                {
+                    return std::get_if<T>(&kv.value);
+                }
+            }
+            return nullptr;
+        }
+
+        bool opHasSideEffectsFast(const Graph &graph, OperationId opId) noexcept
+        {
+            const auto *flag = getOpAttrPtr<bool>(graph, opId, "hasSideEffects");
+            return flag != nullptr && *flag;
+        }
+
         std::string sanitizeIdentifier(std::string_view text)
         {
             std::string out;
@@ -2333,6 +2352,91 @@ namespace wolvrix::lib::emit
             int32_t width = 0;
         };
         enum class ReductionMaskLayout { Original, Reorder, ReadEight };
+        struct PackedConcatMaskInfo
+        {
+            std::uint64_t mask = 0;
+            bool andFamily = false;
+            bool shortWord = false;
+        };
+        struct PlaLutRegistry
+        {
+            std::ostringstream decls;
+            std::unordered_set<std::string> emittedNames;
+
+            std::string getOrEmitChunk(std::span<const std::uint64_t> masks)
+            {
+                const std::size_t L = masks.size();
+                auto mix64 = [](std::uint64_t z) noexcept {
+                    z = (z ^ (z >> 30u)) * UINT64_C(0xbf58476d1ce4e5b9);
+                    z = (z ^ (z >> 27u)) * UINT64_C(0x94d049bb133111eb);
+                    return z ^ (z >> 31u);
+                };
+                std::uint64_t h1 = mix64(UINT64_C(0x9e3779b97f4a7c15) ^ L);
+                std::uint64_t h2 = mix64(UINT64_C(0x517cc1b727220a95) ^ L);
+                std::uint64_t unionMask = 0;
+                for (std::size_t i = 0; i < L; ++i)
+                {
+                    h1 = mix64(h1 ^ mix64(masks[i] + i * UINT64_C(0x9e3779b97f4a7c15)));
+                    h2 = mix64(h2 ^ mix64((masks[i] ^ UINT64_C(0xa5a5a5a5a5a5a5a5)) + i * UINT64_C(0x85ebca6b)));
+                    unionMask |= masks[i];
+                }
+                char hexBuf[48];
+                std::snprintf(hexBuf, sizeof(hexBuf), "match_%016llx_%016llx",
+                              static_cast<unsigned long long>(h1),
+                              static_cast<unsigned long long>(h2));
+                std::string fnName(hexBuf);
+                if (emittedNames.insert(fnName).second)
+                {
+                    std::vector<unsigned> activeBytes;
+                    for (unsigned b = 0; b < 8u; ++b)
+                    {
+                        if (((unionMask >> (8u * b)) & UINT64_C(0xff)) != 0)
+                            activeBytes.push_back(b);
+                    }
+                    const bool useU32 = L <= 32u;
+                    const char *elemType = useU32 ? "std::uint32_t" : "std::uint64_t";
+                    const char *litPrefix = useU32 ? "UINT32_C(" : "UINT64_C(";
+                    decls << "inline bool " << fnName << "(std::uint64_t x) noexcept {\n";
+                    if (activeBytes.empty())
+                    {
+                        decls << "    (void)x; return true;\n}\n";
+                    }
+                    else
+                    {
+                        decls << "    static constexpr " << elemType << " kLut[" << activeBytes.size() << "][256] = {\n";
+                        for (std::size_t bi = 0; bi < activeBytes.size(); ++bi)
+                        {
+                            const unsigned shift = 8u * activeBytes[bi];
+                            decls << "        {";
+                            for (unsigned v = 0; v < 256u; ++v)
+                            {
+                                if ((v % 8u) == 0u) decls << "\n            ";
+                                std::uint64_t entry = 0;
+                                for (std::size_t m = 0; m < L; ++m)
+                                {
+                                    const unsigned req = static_cast<unsigned>((masks[m] >> shift) & UINT64_C(0xff));
+                                    if ((v & req) == req) entry |= (UINT64_C(1) << m);
+                                }
+                                decls << litPrefix << entry << ")" << (v + 1u == 256u ? "" : ", ");
+                            }
+                            decls << "\n        }" << (bi + 1u == activeBytes.size() ? "\n" : ",\n");
+                        }
+                        decls << "    };\n    return (";
+                        for (std::size_t bi = 0; bi < activeBytes.size(); ++bi)
+                        {
+                            if (bi != 0u) decls << " &\n            ";
+                            const unsigned shift = 8u * activeBytes[bi];
+                            if (shift == 0u)
+                                decls << "kLut[" << bi << "u][x & 0xffu]";
+                            else
+                                decls << "kLut[" << bi << "u][(x >> " << shift << "u) & 0xffu]";
+                        }
+                        decls << ") != 0u;\n}\n";
+                    }
+                }
+                return "grhsim_pla_lut::" + fnName;
+            }
+        };
         struct SupernodeLocalExprContext
         {
             std::unordered_map<ValueId, SupernodeLocalExpr, ValueIdHash> byValue;
@@ -2354,6 +2458,8 @@ namespace wolvrix::lib::emit
             std::uint64_t packedScalarConcatReadStarts = 0;
             std::uint64_t packedShortConcatReadStarts = 0;
             std::unordered_map<ValueId, std::string, ValueIdHash> packedShortConcatReductions;
+            std::unordered_map<ValueId, PackedConcatMaskInfo, ValueIdHash> packedConcatMaskInfoByValue;
+            PlaLutRegistry *plaLutRegistry = nullptr;
             std::unordered_map<ValueId, OperationId, ValueIdHash> indexedConcatSlices;
             std::unordered_set<ValueId, ValueIdHash> preserveLocalSnapshot;
             std::unordered_set<ValueId, ValueIdHash> stablePackedArrayIndices;
@@ -2746,21 +2852,38 @@ namespace wolvrix::lib::emit
                 const unsigned value = std::thread::hardware_concurrency();
                 return value == 0 ? 1u : static_cast<std::size_t>(value);
             };
+            auto parsePositive = [](const std::string &text) -> std::optional<std::size_t>
+            {
+                if (text.empty())
+                {
+                    return std::nullopt;
+                }
+                try
+                {
+                    const std::size_t parsed = static_cast<std::size_t>(std::stoull(text));
+                    return parsed == 0 ? std::nullopt : std::optional<std::size_t>(parsed);
+                }
+                catch (const std::exception &)
+                {
+                    return std::nullopt;
+                }
+            };
 
-            auto it = options.attributes.find("emit_parallelism");
-            if (it == options.attributes.end())
+            if (auto it = options.attributes.find("emit_parallelism"); it != options.attributes.end())
             {
-                return fallback();
+                if (auto parsed = parsePositive(it->second))
+                {
+                    return *parsed;
+                }
             }
-            try
+            if (const char *env = std::getenv("WOLVRIX_GRHSIM_EMIT_PARALLELISM"); env != nullptr && *env != '\0')
             {
-                const std::size_t parsed = static_cast<std::size_t>(std::stoull(it->second));
-                return parsed == 0 ? fallback() : parsed;
+                if (auto parsed = parsePositive(std::string(env)))
+                {
+                    return *parsed;
+                }
             }
-            catch (const std::exception &)
-            {
-                return fallback();
-            }
+            return fallback();
         }
 
         bool parseBooleanEmitOption(const EmitOptions &options,
@@ -3800,11 +3923,12 @@ namespace wolvrix::lib::emit
                                      std::vector<std::optional<InitExprCode>> &rowExprs,
                                      std::string &error)
         {
-            rowExprs.assign(static_cast<std::size_t>(rowCount), std::nullopt);
             if (!hasAnyMemoryInitAttrs(memoryOp))
             {
+                rowExprs.clear();
                 return true;
             }
+            rowExprs.assign(static_cast<std::size_t>(rowCount), std::nullopt);
 
             auto kindsOpt = getAttribute<std::vector<std::string>>(memoryOp, "initKind");
             auto filesOpt = getAttribute<std::vector<std::string>>(memoryOp, "initFile");
@@ -4061,9 +4185,9 @@ namespace wolvrix::lib::emit
             return out.empty() ? std::string("none") : out;
         }
 
-        bool isCommitPhaseOp(const Operation &op)
+        bool isCommitPhaseOpKind(OperationKind kind) noexcept
         {
-            switch (op.kind())
+            switch (kind)
             {
             case OperationKind::kRegisterWritePort:
             case OperationKind::kLatchWritePort:
@@ -4074,6 +4198,11 @@ namespace wolvrix::lib::emit
             default:
                 return false;
             }
+        }
+
+        bool isCommitPhaseOp(const Operation &op)
+        {
+            return isCommitPhaseOpKind(op.kind());
         }
 
         struct ScheduleBatch
@@ -4734,7 +4863,9 @@ namespace wolvrix::lib::emit
             std::unordered_map<ValueId, std::size_t, ValueIdHash> inputChangeIndexByValue;
             std::unordered_map<ValueId, std::string, ValueIdHash> valueFieldByValue;
             std::unordered_map<ValueId, std::string, ValueIdHash> staticConstStringFieldByValue;
-            std::unordered_map<ValueId, std::string, ValueIdHash> localValueNameByValue;
+            std::vector<uint8_t> isLocalValueByIndex;
+            std::vector<uint32_t> opSupernodeByIndex;
+            std::vector<std::size_t> estimatedLinesBySupernode;
             std::unordered_map<ValueId, PackedArrayLaneView, ValueIdHash> packedArrayLaneViewByValue;
             std::unordered_map<ValueId, ValueId, ValueIdHash> packedArrayLaneTargetBySourceValue;
             std::unordered_map<ValueId, std::string, ValueIdHash> packedArrayLaneFieldByValue;
@@ -4753,6 +4884,7 @@ namespace wolvrix::lib::emit
             std::unordered_set<std::string> provedZeroWideSlots;
             std::size_t provedZeroWideSlotCount = 0;
             std::size_t provedZeroValueCount = 0;
+            std::unordered_set<ValueId, ValueIdHash> allBitsEqualValues;
             std::unordered_map<ValueId, std::size_t, ValueIdHash> valueRealSlotByValue;
             std::unordered_map<ValueId, std::size_t, ValueIdHash> valueStringSlotByValue;
             std::unordered_set<ValueId, ValueIdHash> materializedValues;
@@ -4804,6 +4936,53 @@ namespace wolvrix::lib::emit
             std::unordered_set<OperationId, OperationIdHash> accumulateBypassOps;
             std::unordered_map<ValueId, std::string, ValueIdHash> accumulateInlineExprByValue;
             std::size_t accumulateIncrementSlotBase = kInvalidIndex;
+            bool decoupleColdEventSinks = false;
+            bool coldAssertDpiImportsExplicit = false;
+            std::unordered_set<std::string> coldAssertDpiImports;
+            std::vector<OperationId> orderedColdEventSinkOps;
+            std::unordered_set<OperationId, OperationIdHash> coldEventSinkOps;
+            std::unordered_set<uint32_t> emptyComputeSupernodes;
+            struct ColdEventSinkChunk
+            {
+                std::size_t index = 0;
+                std::string methodName;
+                std::string eventExpr;
+                std::vector<std::string> distinctCondExprs;
+                std::vector<OperationId> ops;
+            };
+            std::vector<ColdEventSinkChunk> coldEventSinkChunks;
+            bool sparseCommitDirty = false;
+            struct SparseCommitAlwaysChunk
+            {
+                std::size_t wordIndex = 0;
+                unsigned bitIndex = 0;
+                std::uint64_t bitMask = 0;
+                std::vector<std::size_t> posIndices;
+            };
+            struct SparseCommitGatedGroup
+            {
+                std::size_t guardGroupIndex = 0;
+                std::size_t wordIndex = 0;
+                unsigned bitIndex = 0;
+            };
+            struct SparseCommitRunPlan
+            {
+                std::size_t alwaysGuardGroupIndex = kInvalidIndex;
+                std::vector<std::size_t> untrackedAlwaysPosIndices;
+                std::vector<SparseCommitAlwaysChunk> alwaysChunks;
+                std::vector<SparseCommitGatedGroup> gatedGuardGroups;
+                std::unordered_set<std::size_t> handledGuardGroupIndices;
+            };
+            std::size_t commitAlwaysDirtyWordCount = 0;
+            std::size_t commitGuardWordCount = 0;
+            std::vector<std::uint64_t> commitEnActiveInitWords;
+            std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>
+                commitAlwaysDirtyMasksByDataValue;
+            std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>
+                commitGroupDirtyMasksByDataValue;
+            std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>
+                commitEnActiveMasksByEnValue;
+            std::unordered_map<std::uint64_t, SparseCommitRunPlan> sparseCommitRunByAnchor;
             std::unordered_map<std::string, std::vector<uint32_t>> stateHeadSupernodesBySymbol;
             std::unordered_map<std::string, std::size_t> stateWriteCountBySymbol;
             std::unordered_map<std::string, std::size_t> memoryRowReaderActivationBySymbol;
@@ -4894,6 +5073,7 @@ namespace wolvrix::lib::emit
             bool inputFullpassSpecialization = false;
             bool inputBitActivation = false;
             bool inputDirtyTracking = false;
+            std::unordered_map<uint32_t, std::map<std::size_t, uint64_t>> outputTouchesBySupernode;
             bool posedgeFullpassSpecialization = false;
             bool changeSitePgo = false;
             bool commitStateChangeUnlikely = false;
@@ -4915,6 +5095,10 @@ namespace wolvrix::lib::emit
             bool batchTriggerSupernodeAccumulate = false;
             std::vector<std::size_t> batchIndexByActiveId;
             bool computeBatchDispatchGuard = false;
+            bool repcutSkipEmptyUpdate = false;
+            bool sparseBatchDispatch = false;
+            bool repcutInputSummary = false;
+            bool compactInputChanges = false;
             bool oneBitBitwiseBytes = false;
             bool boolEagerLogic = false;
             // Logical AND/OR whose two scalar operand expressions are at most
@@ -4981,6 +5165,7 @@ namespace wolvrix::lib::emit
             bool wideStateReadRefs = false;
             bool localComputeUseOrder = false;
             bool priorityMuxChains = false;
+            bool mux1hTableRead = false;
             bool priorityMuxCommitDemand = false;
             bool priorityMuxConstantBitmaps = false;
             std::size_t priorityMuxMinChainLength = 128u;
@@ -5072,6 +5257,40 @@ namespace wolvrix::lib::emit
                                 lastCoveredBatch[inputIndex] = batchOrdinal;
                                 ++coveredBatches[inputIndex];
                             }
+                        }
+                    }
+                }
+            }
+            if (!model.orderedColdEventSinkOps.empty())
+            {
+                const std::size_t coldVirtualBatch = scheduleBatches.size();
+                for (OperationId opId : model.orderedColdEventSinkOps)
+                {
+                    const auto sampleIt = model.eventSamplesByOp.find(opId);
+                    if (sampleIt == model.eventSamplesByOp.end())
+                    {
+                        continue;
+                    }
+                    const EventSampleDecl &samples = sampleIt->second;
+                    for (std::size_t sampleIndex = 0;
+                         sampleIndex < samples.values.size() && sampleIndex < samples.edges.size();
+                         ++sampleIndex)
+                    {
+                        if (samples.edges[sampleIndex] != "posedge")
+                        {
+                            continue;
+                        }
+                        const auto inputIt = inputIndexByValue.find(samples.values[sampleIndex]);
+                        if (inputIt == inputIndexByValue.end())
+                        {
+                            continue;
+                        }
+                        const std::size_t inputIndex = inputIt->second;
+                        ++posedgeUses[inputIndex];
+                        if (lastCoveredBatch[inputIndex] != coldVirtualBatch)
+                        {
+                            lastCoveredBatch[inputIndex] = coldVirtualBatch;
+                            ++coveredBatches[inputIndex];
                         }
                     }
                 }
@@ -5283,6 +5502,10 @@ namespace wolvrix::lib::emit
             activeIds.reserve(model.computeSupernodeIds.size());
             for (uint32_t supernodeId : model.computeSupernodeIds)
             {
+                if (model.emptyComputeSupernodes.contains(supernodeId))
+                {
+                    continue;
+                }
                 if (isSameBatchActivationCohortStrictFollower(model, supernodeId))
                 {
                     continue;
@@ -5308,6 +5531,10 @@ namespace wolvrix::lib::emit
             std::uint8_t dispatchMask = UINT8_C(0);
             for (uint32_t supernodeId : word.supernodeIds)
             {
+                if (model.emptyComputeSupernodes.contains(supernodeId))
+                {
+                    continue;
+                }
                 const std::size_t activeId =
                     supernodeId < model.activeIdBySupernode.size() ? model.activeIdBySupernode[supernodeId]
                                                                    : kInvalidIndex;
@@ -5329,6 +5556,10 @@ namespace wolvrix::lib::emit
             std::uint8_t clearMask = UINT8_C(0);
             for (uint32_t supernodeId : word.supernodeIds)
             {
+                if (model.emptyComputeSupernodes.contains(supernodeId))
+                {
+                    continue;
+                }
                 const std::size_t activeId =
                     supernodeId < model.activeIdBySupernode.size() ? model.activeIdBySupernode[supernodeId]
                                                                    : kInvalidIndex;
@@ -5848,68 +6079,75 @@ namespace wolvrix::lib::emit
             }
             for (OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                const auto version = getAttribute<int64_t>(op, "svPackedArray.version").value_or(0);
-                if (version != 1)
+                const auto *versionPtr = getOpAttrPtr<int64_t>(graph, opId, "svPackedArray.version");
+                if (versionPtr == nullptr || *versionPtr != 1)
                 {
                     continue;
                 }
                 ++model.packedArrayLaneEmitStats.svPackedArrayAttrDefops;
-                if (op.kind() == OperationKind::kConcat)
+                if (graph.opKind(opId) == OperationKind::kConcat)
                 {
                     ++model.packedArrayLaneEmitStats.svPackedArrayAttrConcatDefops;
                 }
             }
+            if (model.packedArrayLaneEmitStats.svPackedArrayAttrDefops == 0u)
+            {
+                return;
+            }
+
             for (ValueId valueId : graph.values())
             {
                 if (waveformValueIds.contains(valueId) || publicReadValues.contains(valueId))
                 {
                     continue;
                 }
+                const OperationId defOpId = graph.valueDef(valueId);
+                if (!defOpId.valid())
+                {
+                    continue;
+                }
+                const auto *directVer = getOpAttrPtr<int64_t>(graph, defOpId, "svPackedArray.version");
+                const bool hasDirectPackedArrayAttr = directVer != nullptr && *directVer == 1;
+                bool hasAssignWrappedPackedArrayAttr = false;
+                if (!hasDirectPackedArrayAttr && graph.opKind(defOpId) == OperationKind::kAssign)
+                {
+                    const auto operands = graph.opOperands(defOpId);
+                    if (operands.size() == 1u)
+                    {
+                        const OperationId sourceOpId = graph.valueDef(operands.front());
+                        if (sourceOpId.valid())
+                        {
+                            const auto *srcVer = getOpAttrPtr<int64_t>(graph, sourceOpId, "svPackedArray.version");
+                            hasAssignWrappedPackedArrayAttr = srcVer != nullptr && *srcVer == 1;
+                        }
+                    }
+                }
+                if (!hasDirectPackedArrayAttr && !hasAssignWrappedPackedArrayAttr)
+                {
+                    continue;
+                }
                 auto view = buildPackedArrayLaneViewForValue(graph, valueId);
                 if (!view)
                 {
-                    const OperationId defOpId = graph.valueDef(valueId);
-                    if (defOpId.valid())
-                    {
-                        const Operation defOp = graph.getOperation(defOpId);
-                        const bool hasDirectPackedArrayAttr =
-                            getAttribute<int64_t>(defOp, "svPackedArray.version").value_or(0) == 1;
-                        const bool hasAssignWrappedPackedArrayAttr =
-                            defOp.kind() == OperationKind::kAssign && defOp.operands().size() == 1 &&
-                            [&]() {
-                                const OperationId sourceOpId = graph.valueDef(defOp.operands().front());
-                                if (!sourceOpId.valid())
-                                {
-                                    return false;
-                                }
-                                return getAttribute<int64_t>(graph.getOperation(sourceOpId), "svPackedArray.version")
-                                           .value_or(0) == 1;
-                            }();
-                        if (hasDirectPackedArrayAttr || hasAssignWrappedPackedArrayAttr)
-                        {
-                            ++model.packedArrayLaneEmitStats.packedArrayLaneEmitFallbackInvalidShape;
-                        }
-                    }
+                    ++model.packedArrayLaneEmitStats.packedArrayLaneEmitFallbackInvalidShape;
                     continue;
                 }
                 if (view->value == view->sourceValue && singleAssignWrapperConsumer(graph, valueId))
                 {
                     continue;
                 }
-                const Value valueInfo = graph.getValue(view->value);
-                for (const auto &user : valueInfo.users())
+                for (const auto &user : graph.valueUsers(view->value))
                 {
                     if (!user.operation.valid())
                     {
                         continue;
                     }
-                    const Operation userOp = graph.getOperation(user.operation);
-                    if (userOp.kind() == OperationKind::kSliceArray)
+                    const OperationKind userKind = graph.opKind(user.operation);
+                    if (userKind == OperationKind::kSliceArray)
                     {
                         ++model.packedArrayLaneEmitStats.packedArraySliceArrayUsers;
                     }
-                    else if (userOp.kind() == OperationKind::kSliceDynamic)
+                    else if (userKind == OperationKind::kSliceDynamic)
                     {
                         ++model.packedArrayLaneEmitStats.packedArraySliceDynamicLegacyUsers;
                     }
@@ -6065,6 +6303,7 @@ namespace wolvrix::lib::emit
                                          .graphOrder = graphOrder++,
                                      });
             }
+
             for (ValueId valueId : graph.values())
             {
                 if (!model.materializedValues.contains(valueId) || graph.valueType(valueId) != ValueType::Logic)
@@ -6258,6 +6497,7 @@ namespace wolvrix::lib::emit
                 signature.demand += demand;
             };
 
+            const bool hasDirectReads = !model.directStateReadSymbolByValue.empty();
             for (const ScheduleBatch &batch : scheduleBatches)
             {
                 for (uint32_t supernodeId : batch.supernodeIds)
@@ -6268,8 +6508,8 @@ namespace wolvrix::lib::emit
                     }
                     for (OperationId opId : supernodeToOps[supernodeId])
                     {
-                        const Operation op = graph.getOperation(opId);
-                        const bool commitPhaseOp = isCommitPhaseOp(op);
+                        const OperationKind opKind = graph.opKind(opId);
+                        const bool commitPhaseOp = isCommitPhaseOpKind(opKind);
                         if ((batch.phase == ScheduleBatch::Phase::kCompute &&
                              commitPhaseOp) ||
                             (batch.phase == ScheduleBatch::Phase::kCommit &&
@@ -6278,28 +6518,32 @@ namespace wolvrix::lib::emit
                             continue;
                         }
 
-                        for (ValueId operand : op.operands())
+                        if (hasDirectReads)
                         {
-                            const auto directIt =
-                                model.directStateReadSymbolByValue.find(operand);
-                            if (directIt !=
-                                model.directStateReadSymbolByValue.end())
+                            for (ValueId operand : graph.opOperands(opId))
                             {
-                                noteReference(directIt->second,
-                                              batch,
-                                              supernodeId,
-                                              1u);
+                                const auto directIt =
+                                    model.directStateReadSymbolByValue.find(operand);
+                                if (directIt !=
+                                    model.directStateReadSymbolByValue.end())
+                                {
+                                    noteReference(directIt->second,
+                                                  batch,
+                                                  supernodeId,
+                                                  1u);
+                                }
                             }
                         }
 
-                        if (op.kind() == OperationKind::kRegisterReadPort ||
-                            op.kind() == OperationKind::kLatchReadPort)
+                        if (opKind == OperationKind::kRegisterReadPort ||
+                            opKind == OperationKind::kLatchReadPort)
                         {
-                            if (op.results().size() != 1u)
+                            const auto results = graph.opResults(opId);
+                            if (results.size() != 1u)
                             {
                                 continue;
                             }
-                            const ValueId resultValue = op.results().front();
+                            const ValueId resultValue = results.front();
                             if (model.directStateReadSymbolByValue.contains(
                                     resultValue) ||
                                 model.materializedValueAliasByValue.contains(
@@ -6308,11 +6552,11 @@ namespace wolvrix::lib::emit
                                 continue;
                             }
                             const char *symbolAttr =
-                                op.kind() == OperationKind::kRegisterReadPort
+                                opKind == OperationKind::kRegisterReadPort
                                     ? "regSymbol"
                                     : "latchSymbol";
-                            if (const auto stateSymbol =
-                                    getAttribute<std::string>(op, symbolAttr))
+                            if (const auto *stateSymbol =
+                                    getOpAttrPtr<std::string>(graph, opId, symbolAttr))
                             {
                                 noteReference(*stateSymbol,
                                               batch,
@@ -6322,7 +6566,7 @@ namespace wolvrix::lib::emit
                             continue;
                         }
 
-                        if (isWritePortKind(op.kind()))
+                        if (isWritePortKind(opKind))
                         {
                             if (const auto writeIt = model.writeByOp.find(opId);
                                 writeIt != model.writeByOp.end())
@@ -6716,6 +6960,8 @@ namespace wolvrix::lib::emit
             model.valueWideSlotCountsByWords.clear();
             model.valueRealSlotCount = 0;
             model.valueStringSlotCount = 0;
+            model.valueFieldByValue.reserve(orderedValues.size());
+            model.valueScalarSlotByValue.reserve(orderedValues.size());
             assignAccumulateIncrementSlots(model);
 
             for (ValueId valueId : orderedValues)
@@ -6870,8 +7116,18 @@ namespace wolvrix::lib::emit
                 std::size_t graphOrder = kInvalidIndex;
             };
 
-            std::unordered_map<ValueId, ValueReadOrder, ValueIdHash> orderByValue;
-            orderByValue.reserve(model.materializedValues.size());
+            std::size_t maxValueIndex = 0u;
+            for (ValueId valueId : graph.values())
+            {
+                if (valueId.index > maxValueIndex)
+                {
+                    maxValueIndex = valueId.index;
+                }
+            }
+            std::vector<ValueReadOrder> orderByValIdx(maxValueIndex + 1u);
+            std::vector<uint8_t> isMatValIdx(maxValueIndex + 1u, 0u);
+            std::vector<ValueId> matValues;
+            matValues.reserve(model.materializedValues.size());
             std::vector<std::size_t> stateAnchorBySupernode(supernodeToOps.size(), kInvalidIndex);
 
             std::size_t graphOrder = 0;
@@ -6882,13 +7138,14 @@ namespace wolvrix::lib::emit
                     ++graphOrder;
                     continue;
                 }
-                orderByValue.emplace(valueId,
-                                     ValueReadOrder{
-                                         .stateAnchor = kInvalidIndex,
-                                         .firstReadSequence = kInvalidIndex,
-                                         .totalReads = 0,
-                                         .graphOrder = graphOrder,
-                                     });
+                isMatValIdx[valueId.index] = 1u;
+                orderByValIdx[valueId.index] = ValueReadOrder{
+                    .stateAnchor = kInvalidIndex,
+                    .firstReadSequence = kInvalidIndex,
+                    .totalReads = 0,
+                    .graphOrder = graphOrder,
+                };
+                matValues.push_back(valueId);
                 ++graphOrder;
             }
 
@@ -6904,12 +7161,12 @@ namespace wolvrix::lib::emit
                 std::size_t stateAnchor = kInvalidIndex;
                 for (const OperationId opId : supernodeToOps[supernodeId])
                 {
-                    const Operation op = graph.getOperation(opId);
-                    if (op.kind() == OperationKind::kRegisterReadPort || op.kind() == OperationKind::kLatchReadPort)
+                    const OperationKind kind = graph.opKind(opId);
+                    if (kind == OperationKind::kRegisterReadPort || kind == OperationKind::kLatchReadPort)
                     {
-                        const std::string attrName =
-                            op.kind() == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol";
-                        if (const auto symbol = getAttribute<std::string>(op, attrName))
+                        const char *attrName =
+                            kind == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol";
+                        if (const auto *symbol = getOpAttrPtr<std::string>(graph, opId, attrName))
                         {
                             if (const auto stateIt = model.stateBySymbol.find(*symbol);
                                 stateIt != model.stateBySymbol.end())
@@ -6919,7 +7176,7 @@ namespace wolvrix::lib::emit
                         }
                         continue;
                     }
-                    if (!isWritePortKind(op.kind()))
+                    if (!isWritePortKind(kind))
                     {
                         continue;
                     }
@@ -6940,17 +7197,22 @@ namespace wolvrix::lib::emit
             std::size_t commitOpCount = 0;
             uint32_t maxCommitLocalityGroup = 0;
             bool haveCommitLocalityGroup = false;
+            std::size_t maxOpIndex = 0u;
             if (useCommitLocalityGroups)
             {
                 for (const OperationId opId : graph.operations())
                 {
+                    if (opId.index > maxOpIndex)
+                    {
+                        maxOpIndex = opId.index;
+                    }
                     if (opId.index == 0 || opId.index > commitLocalityGroupByOp->size())
                     {
                         useCommitLocalityGroups = false;
                         break;
                     }
                     const uint32_t group = (*commitLocalityGroupByOp)[opId.index - 1];
-                    if (!isCommitPhaseOp(graph.getOperation(opId)))
+                    if (!isCommitPhaseOpKind(graph.opKind(opId)))
                     {
                         if (group != wolvrix::lib::transform::kInvalidActivitySupernodeId)
                         {
@@ -6999,7 +7261,7 @@ namespace wolvrix::lib::emit
                 for (const OperationId opId : graph.operations())
                 {
                     if (!useCommitLocalityGroups ||
-                        !isCommitPhaseOp(graph.getOperation(opId)))
+                        !isCommitPhaseOpKind(graph.opKind(opId)))
                     {
                         continue;
                     }
@@ -7039,10 +7301,10 @@ namespace wolvrix::lib::emit
                 kInvalidIndex);
             std::vector<std::vector<OperationId>> commitOpsByLocalityGroup(
                 commitLocalityGroupCount);
-            std::unordered_set<OperationId, OperationIdHash> seenCommitOps;
             if (useCommitLocalityGroups)
             {
-                seenCommitOps.reserve(commitOpCount);
+                std::vector<uint8_t> seenCommitOpIdx(maxOpIndex + 1u, 0u);
+                std::size_t seenCommitCount = 0u;
                 for (const ScheduleBatch &batch : scheduleBatches)
                 {
                     for (const uint32_t supernodeId : batch.supernodeIds)
@@ -7054,12 +7316,15 @@ namespace wolvrix::lib::emit
                         }
                         for (const OperationId opId : supernodeToOps[supernodeId])
                         {
-                            if (!isCommitPhaseOp(graph.getOperation(opId)) ||
-                                !seenCommitOps.insert(opId).second)
+                            if (!isCommitPhaseOpKind(graph.opKind(opId)) ||
+                                opId.index >= seenCommitOpIdx.size() ||
+                                seenCommitOpIdx[opId.index] != 0u)
                             {
                                 useCommitLocalityGroups = false;
                                 break;
                             }
+                            seenCommitOpIdx[opId.index] = 1u;
+                            ++seenCommitCount;
                             const uint32_t group = (*commitLocalityGroupByOp)[opId.index - 1];
                             if (group >= commitOpsByLocalityGroup.size())
                             {
@@ -7088,7 +7353,7 @@ namespace wolvrix::lib::emit
                         break;
                     }
                 }
-                if (seenCommitOps.size() != commitOpCount)
+                if (seenCommitCount != commitOpCount)
                 {
                     useCommitLocalityGroups = false;
                 }
@@ -7097,25 +7362,25 @@ namespace wolvrix::lib::emit
             std::size_t readSequence = 0;
             const auto noteOperationReads = [&](OperationId opId, std::size_t stateAnchor)
             {
-                const Operation op = graph.getOperation(opId);
-                for (ValueId operand : op.operands())
+                for (ValueId operand : graph.opOperands(opId))
                 {
-                    auto it = orderByValue.find(operand);
-                    if (it == orderByValue.end())
+                    if (!operand.valid() || operand.index >= isMatValIdx.size() ||
+                        isMatValIdx[operand.index] == 0u)
                     {
                         continue;
                     }
-                    if (it->second.firstReadSequence == kInvalidIndex)
+                    ValueReadOrder &info = orderByValIdx[operand.index];
+                    if (info.firstReadSequence == kInvalidIndex)
                     {
-                        it->second.firstReadSequence = readSequence++;
+                        info.firstReadSequence = readSequence++;
                     }
                     if (stateAnchor != kInvalidIndex)
                     {
-                        it->second.stateAnchor = it->second.stateAnchor == kInvalidIndex
-                                                    ? stateAnchor
-                                                    : std::max(it->second.stateAnchor, stateAnchor);
+                        info.stateAnchor = info.stateAnchor == kInvalidIndex
+                                               ? stateAnchor
+                                               : std::max(info.stateAnchor, stateAnchor);
                     }
-                    ++it->second.totalReads;
+                    ++info.totalReads;
                 }
             };
             if (useCommitLocalityGroups)
@@ -7162,20 +7427,24 @@ namespace wolvrix::lib::emit
                 }
             }
 
-            std::vector<ValueId> orderedValues;
-            orderedValues.reserve(model.materializedValues.size());
-            for (const auto &[valueId, _] : orderByValue)
+            struct SortEntry
             {
-                (void)_;
-                orderedValues.push_back(valueId);
+                ValueId valueId;
+                ValueReadOrder order;
+            };
+            std::vector<SortEntry> entries;
+            entries.reserve(matValues.size());
+            for (const ValueId valueId : matValues)
+            {
+                entries.push_back(SortEntry{.valueId = valueId, .order = orderByValIdx[valueId.index]});
             }
 
-            std::sort(orderedValues.begin(),
-                      orderedValues.end(),
-                      [&](ValueId lhs, ValueId rhs)
+            std::sort(entries.begin(),
+                      entries.end(),
+                      [](const SortEntry &lhs, const SortEntry &rhs)
                       {
-                          const ValueReadOrder &lhsInfo = orderByValue.at(lhs);
-                          const ValueReadOrder &rhsInfo = orderByValue.at(rhs);
+                          const ValueReadOrder &lhsInfo = lhs.order;
+                          const ValueReadOrder &rhsInfo = rhs.order;
                           if (lhsInfo.stateAnchor != rhsInfo.stateAnchor)
                           {
                               if (lhsInfo.stateAnchor == kInvalidIndex)
@@ -7198,6 +7467,12 @@ namespace wolvrix::lib::emit
                           }
                           return lhsInfo.graphOrder < rhsInfo.graphOrder;
                       });
+            std::vector<ValueId> orderedValues;
+            orderedValues.reserve(entries.size());
+            for (const SortEntry &entry : entries)
+            {
+                orderedValues.push_back(entry.valueId);
+            }
             return orderedValues;
         }
 
@@ -7789,8 +8064,8 @@ namespace wolvrix::lib::emit
 
             for (const OperationId opId : supernodeOps)
             {
-                const Operation op = graph.getOperation(opId);
-                const bool commitPhaseOp = isCommitPhaseOp(op);
+                const OperationKind kind = graph.opKind(opId);
+                const bool commitPhaseOp = isCommitPhaseOpKind(kind);
                 if ((phase == ScheduleBatch::Phase::kCompute && commitPhaseOp) ||
                     (phase == ScheduleBatch::Phase::kCommit && !commitPhaseOp))
                 {
@@ -7800,26 +8075,27 @@ namespace wolvrix::lib::emit
                 {
                     continue;
                 }
-                if (op.kind() == OperationKind::kRegisterReadPort && op.results().size() == 1 &&
-                    model.directStateReadSymbolByValue.contains(op.results().front()))
+                const auto results = graph.opResults(opId);
+                if (kind == OperationKind::kRegisterReadPort && results.size() == 1 &&
+                    model.directStateReadSymbolByValue.contains(results.front()))
                 {
                     continue;
                 }
 
-                for (ValueId operand : op.operands())
+                for (ValueId operand : graph.opOperands(opId))
                 {
                     noteValue(operand);
                 }
-                for (ValueId result : op.results())
+                for (ValueId result : results)
                 {
                     noteValue(result, valueNeedsTrackedChange(model, result) ? 3u : 1u);
                 }
 
-                if (op.kind() == OperationKind::kRegisterReadPort || op.kind() == OperationKind::kLatchReadPort)
+                if (kind == OperationKind::kRegisterReadPort || kind == OperationKind::kLatchReadPort)
                 {
-                    const std::string attrName =
-                        op.kind() == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol";
-                    if (const auto symbol = getAttribute<std::string>(op, attrName))
+                    const char *attrName =
+                        kind == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol";
+                    if (const auto *symbol = getOpAttrPtr<std::string>(graph, opId, attrName))
                     {
                         const auto stateIt = model.stateBySymbol.find(*symbol);
                         if (stateIt != model.stateBySymbol.end())
@@ -7830,7 +8106,7 @@ namespace wolvrix::lib::emit
                     continue;
                 }
 
-                if (!isWritePortKind(op.kind()))
+                if (!isWritePortKind(kind))
                 {
                     continue;
                 }
@@ -8328,6 +8604,85 @@ namespace wolvrix::lib::emit
             emitChangedValuePropagation(stream, model, resultValue, indent, context);
         }
 
+        bool hasSparseCommitWatch(const EmitModel &model, ValueId value) noexcept
+        {
+            if (!model.sparseCommitDirty || !value.valid() ||
+                model.materializedValueAliasByValue.contains(value))
+            {
+                return false;
+            }
+            return model.commitAlwaysDirtyMasksByDataValue.contains(value) ||
+                   model.commitGroupDirtyMasksByDataValue.contains(value) ||
+                   model.commitEnActiveMasksByEnValue.contains(value);
+        }
+
+        void emitSparseCommitWatchEffects(std::ostream &stream,
+                                          const EmitModel &model,
+                                          ValueId resultValue,
+                                          std::string_view newBoolExpr,
+                                          std::string_view conditionExpr,
+                                          std::string_view indent)
+        {
+            if (!hasSparseCommitWatch(model, resultValue))
+            {
+                return;
+            }
+            const bool unconditional = (conditionExpr == "true");
+            const std::string condMaskExpr =
+                unconditional
+                    ? std::string{}
+                    : ("(UINT64_C(0) - static_cast<std::uint64_t>(static_cast<bool>(" +
+                       std::string(conditionExpr) + ")))");
+            if (const auto it = model.commitAlwaysDirtyMasksByDataValue.find(resultValue);
+                it != model.commitAlwaysDirtyMasksByDataValue.end())
+            {
+                for (const auto &[w, mask] : it->second)
+                {
+                    if (unconditional)
+                    {
+                        stream << indent << "commit_always_dirty_words_[" << w << "u] |= UINT64_C(" << mask << ");\n";
+                    }
+                    else
+                    {
+                        stream << indent << "commit_always_dirty_words_[" << w << "u] |= " << condMaskExpr
+                               << " & UINT64_C(" << mask << ");\n";
+                    }
+                }
+            }
+            if (const auto it = model.commitGroupDirtyMasksByDataValue.find(resultValue);
+                it != model.commitGroupDirtyMasksByDataValue.end())
+            {
+                for (const auto &[w, mask] : it->second)
+                {
+                    if (unconditional)
+                    {
+                        stream << indent << "commit_group_dirty_words_[" << w << "u] |= UINT64_C(" << mask << ");\n";
+                    }
+                    else
+                    {
+                        stream << indent << "commit_group_dirty_words_[" << w << "u] |= " << condMaskExpr
+                               << " & UINT64_C(" << mask << ");\n";
+                    }
+                }
+            }
+            if (const auto it = model.commitEnActiveMasksByEnValue.find(resultValue);
+                it != model.commitEnActiveMasksByEnValue.end())
+            {
+                const std::string boolSrc =
+                    !newBoolExpr.empty()
+                        ? ("static_cast<bool>(" + std::string(newBoolExpr) + ")")
+                        : ("static_cast<bool>(" + valueRef(model, resultValue) + ")");
+                const std::string valMaskExpr =
+                    "(UINT64_C(0) - static_cast<std::uint64_t>(" + boolSrc + "))";
+                for (const auto &[w, mask] : it->second)
+                {
+                    stream << indent << "commit_en_active_words_[" << w << "u] = (commit_en_active_words_[" << w
+                           << "u] & ~UINT64_C(" << mask << ")) | (" << valMaskExpr << " & UINT64_C(" << mask
+                           << "));\n";
+                }
+            }
+        }
+
         void emitChangedValueEffectsForCondition(std::ostream &stream,
                                                  const EmitModel &model,
                                                  ValueId resultValue,
@@ -8338,6 +8693,7 @@ namespace wolvrix::lib::emit
                                                  const ActivationEmitContext *context = nullptr,
                                                  DeferredActivationEmitContext *deferredContext = nullptr)
         {
+            emitSparseCommitWatchEffects(stream, model, resultValue, newExpr, conditionExpr, indent);
             emitConditionalMuxChangeCacheMarks(stream, model, resultValue, conditionExpr, indent, context,
                                                 deferredContext != nullptr && deferredContext->groups != nullptr);
             if (const auto eventIt = model.eventEdgeFieldByValue.find(resultValue);
@@ -11418,11 +11774,14 @@ namespace wolvrix::lib::emit
                                     std::string_view group,
                                     int64_t elementWidth,
                                     int64_t elementCount);
+        std::optional<ValueId> regToMemIntentSliceIndexValueFast(const Graph &graph, OperationId opId);
         std::optional<ValueId> regToMemIntentSliceIndexValue(const Graph &graph, const Operation &op);
 
         bool isRegToMemIntentBypassOp(const EmitModel &model, OperationId opId) noexcept
         {
-            return model.regToMemIntentBypassOps.contains(opId) || model.accumulateBypassOps.contains(opId);
+            return model.regToMemIntentBypassOps.contains(opId) ||
+                   model.accumulateBypassOps.contains(opId) ||
+                   model.coldEventSinkOps.contains(opId);
         }
 
         struct RegToMemIntentConcatInfo
@@ -11573,10 +11932,18 @@ namespace wolvrix::lib::emit
             model.regToMemIntentConcatGroupByOp.clear();
             model.regToMemIntentReadGroupByOp.clear();
             model.regToMemIntentBypassOps.clear();
+            if (model.regToMemIntentStorageByGroup.empty())
+            {
+                return;
+            }
 
             std::unordered_map<OperationId, RegToMemIntentConcatInfo, OperationIdHash> concatInfoByOp;
             for (OperationId opId : graph.operations())
             {
+                if (graph.opKind(opId) != OperationKind::kConcat)
+                {
+                    continue;
+                }
                 const Operation op = graph.getOperation(opId);
                 if (auto concatInfo = regToMemIntentConcatInfo(graph, model, op))
                 {
@@ -11661,8 +12028,25 @@ namespace wolvrix::lib::emit
             }
         }
 
+        bool opNeedsWordLogicEmitFast(const Graph &graph, OperationId opId) noexcept;
         bool opNeedsWordLogicEmit(const Graph &graph, const Operation &op) noexcept;
         std::string valueRef(const EmitModel &model, ValueId value);
+
+        std::optional<slang::SVInt> parseConstLiteralCached(const std::string &literal)
+        {
+            thread_local std::unordered_map<std::string, std::optional<slang::SVInt>> cache;
+            if (cache.size() >= 65536u)
+            {
+                cache.clear();
+            }
+            if (const auto it = cache.find(literal); it != cache.end())
+            {
+                return it->second;
+            }
+            auto parsed = parseConstLiteral(literal);
+            cache.emplace(literal, parsed);
+            return parsed;
+        }
 
         std::optional<slang::SVInt> constLogicValue(const Graph &graph, ValueId value, int32_t width)
         {
@@ -11671,21 +12055,16 @@ namespace wolvrix::lib::emit
                 return std::nullopt;
             }
             const OperationId defOpId = graph.valueDef(value);
-            if (!defOpId.valid())
+            if (!defOpId.valid() || graph.opKind(defOpId) != OperationKind::kConstant)
             {
                 return std::nullopt;
             }
-            const Operation defOp = graph.getOperation(defOpId);
-            if (defOp.kind() != OperationKind::kConstant)
+            const auto *literal = getOpAttrPtr<std::string>(graph, defOpId, "constValue");
+            if (literal == nullptr)
             {
                 return std::nullopt;
             }
-            auto literal = getAttribute<std::string>(defOp, "constValue");
-            if (!literal)
-            {
-                return std::nullopt;
-            }
-            auto parsed = parseConstLiteral(*literal);
+            auto parsed = parseConstLiteralCached(*literal);
             if (!parsed)
             {
                 return std::nullopt;
@@ -11766,6 +12145,66 @@ namespace wolvrix::lib::emit
             return opGroup && *opGroup == group &&
                    opElementWidth && *opElementWidth == elementWidth &&
                    opElementCount && *opElementCount == elementCount;
+        }
+
+        std::optional<ValueId> regToMemIntentSliceIndexValueFast(const Graph &graph, OperationId opId)
+        {
+            const OperationKind kind = graph.opKind(opId);
+            if (kind != OperationKind::kSliceArray && kind != OperationKind::kSliceDynamic)
+            {
+                return std::nullopt;
+            }
+            const auto operands = graph.opOperands(opId);
+            if (operands.size() != 2u)
+            {
+                return std::nullopt;
+            }
+            const auto *role = getOpAttrPtr<std::string>(graph, opId, "regToMem.intent.role");
+            if (role == nullptr || *role != "slice")
+            {
+                return std::nullopt;
+            }
+            const auto *group = getOpAttrPtr<std::string>(graph, opId, "regToMem.intent.group");
+            const auto *mode = getOpAttrPtr<std::string>(graph, opId, "regToMem.intent.mode");
+            if (group == nullptr || group->empty() || mode == nullptr || *mode != "array-index")
+            {
+                return std::nullopt;
+            }
+            if (kind == OperationKind::kSliceArray)
+            {
+                return operands[1];
+            }
+            const auto *elementWidth = getOpAttrPtr<int64_t>(graph, opId, "regToMem.intent.elementWidth");
+            if (elementWidth == nullptr || *elementWidth <= 0)
+            {
+                return std::nullopt;
+            }
+            if (*elementWidth == 1)
+            {
+                return operands[1];
+            }
+            const OperationId startDefId = graph.valueDef(operands[1]);
+            if (!startDefId.valid() || graph.opKind(startDefId) != OperationKind::kMul)
+            {
+                return std::nullopt;
+            }
+            const auto startOperands = graph.opOperands(startDefId);
+            if (startOperands.size() != 2u)
+            {
+                return std::nullopt;
+            }
+            const std::size_t width = static_cast<std::size_t>(*elementWidth);
+            const auto lhsConst = constLogicIndexValue(graph, startOperands[0], width + 1u);
+            if (lhsConst && *lhsConst == width)
+            {
+                return startOperands[1];
+            }
+            const auto rhsConst = constLogicIndexValue(graph, startOperands[1], width + 1u);
+            if (rhsConst && *rhsConst == width)
+            {
+                return startOperands[0];
+            }
+            return std::nullopt;
         }
 
         std::optional<ValueId> regToMemIntentSliceIndexValue(const Graph &graph, const Operation &op)
@@ -12739,15 +13178,19 @@ namespace wolvrix::lib::emit
                 std::unordered_map<std::string, ValueId> canonicalValueByState;
                 for (OperationId opId : schedule.supernodeToOps[supernodeId])
                 {
-                    const Operation op = graph.getOperation(opId);
-                    if ((op.kind() != OperationKind::kRegisterReadPort &&
-                         op.kind() != OperationKind::kLatchReadPort) ||
-                        op.results().size() != 1 || isRegToMemIntentBypassOp(model, opId))
+                    const OperationKind kind = graph.opKind(opId);
+                    if (kind != OperationKind::kRegisterReadPort &&
+                        kind != OperationKind::kLatchReadPort)
+                    {
+                        continue;
+                    }
+                    const auto results = graph.opResults(opId);
+                    if (results.size() != 1 || isRegToMemIntentBypassOp(model, opId))
                     {
                         continue;
                     }
 
-                    const ValueId resultValue = op.results().front();
+                    const ValueId resultValue = results.front();
                     if (!model.materializedValues.contains(resultValue) ||
                         graph.valueType(resultValue) != ValueType::Logic ||
                         isWideLogicValue(graph, resultValue) ||
@@ -12759,9 +13202,9 @@ namespace wolvrix::lib::emit
                     }
 
                     const char *symbolAttr =
-                        op.kind() == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol";
-                    const auto targetSymbol = getAttribute<std::string>(op, symbolAttr);
-                    if (!targetSymbol)
+                        kind == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol";
+                    const auto *targetSymbol = getOpAttrPtr<std::string>(graph, opId, symbolAttr);
+                    if (targetSymbol == nullptr)
                     {
                         continue;
                     }
@@ -12809,22 +13252,7 @@ namespace wolvrix::lib::emit
             }
 
             constexpr uint32_t kNoSupernode = std::numeric_limits<uint32_t>::max();
-            std::vector<uint32_t> supernodeByOp;
-            if (!graph.operations().empty())
-            {
-                supernodeByOp.assign(graph.operations().back().index + 1u, kNoSupernode);
-            }
-            for (uint32_t supernodeId = 0; supernodeId < schedule.supernodeToOps.size(); ++supernodeId)
-            {
-                for (OperationId opId : schedule.supernodeToOps[supernodeId])
-                {
-                    if (opId.index >= supernodeByOp.size())
-                    {
-                        supernodeByOp.resize(opId.index + 1u, kNoSupernode);
-                    }
-                    supernodeByOp[opId.index] = supernodeId;
-                }
-            }
+            const std::vector<uint32_t> &supernodeByOp = model.opSupernodeByIndex;
 
             std::unordered_map<std::string, std::size_t> registerWriteCountBySymbol;
             for (const WriteDecl &write : model.writes)
@@ -12878,13 +13306,12 @@ namespace wolvrix::lib::emit
                 }
                 for (OperationId opId : schedule.supernodeToOps[supernodeId])
                 {
-                    const Operation op = graph.getOperation(opId);
-                    if (op.kind() != OperationKind::kRegisterReadPort)
+                    if (graph.opKind(opId) != OperationKind::kRegisterReadPort)
                     {
                         continue;
                     }
-                    const auto targetSymbol = getAttribute<std::string>(op, "regSymbol");
-                    if (!targetSymbol)
+                    const auto *targetSymbol = getOpAttrPtr<std::string>(graph, opId, "regSymbol");
+                    if (targetSymbol == nullptr)
                     {
                         continue;
                     }
@@ -12894,12 +13321,13 @@ namespace wolvrix::lib::emit
                         continue;
                     }
                     ++sourceGroupsByState[*targetSymbol][supernodeId].readCount;
-                    if (op.results().size() != 1)
+                    const auto results = graph.opResults(opId);
+                    if (results.size() != 1)
                     {
                         continue;
                     }
 
-                    const ValueId resultValue = op.results().front();
+                    const ValueId resultValue = results.front();
                     const StateDecl &state = stateIt->second;
                     bool rawEligible =
                         state.kind == StateDecl::Kind::Register &&
@@ -12923,8 +13351,7 @@ namespace wolvrix::lib::emit
                     if (rawEligible)
                     {
                         std::vector<uint32_t> userActiveIds;
-                        const auto usersOwner_resultValue = graph.getValue(resultValue);
-                        for (const auto &user : usersOwner_resultValue.users())
+                        for (const auto &user : graph.valueUsers(resultValue))
                         {
                             const OperationId userOpId = user.operation;
                             const uint32_t userSupernode =
@@ -13176,12 +13603,16 @@ namespace wolvrix::lib::emit
             std::unordered_set<ValueId, ValueIdHash> increments;
             for (OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                if (op.kind() != OperationKind::kRegisterWritePort ||
-                    !getAttribute<bool>(op, "accumulate").value_or(false))
+                if (graph.opKind(opId) != OperationKind::kRegisterWritePort)
                 {
                     continue;
                 }
+                const auto *accFlag = getOpAttrPtr<bool>(graph, opId, "accumulate");
+                if (accFlag == nullptr || !*accFlag)
+                {
+                    continue;
+                }
+                const Operation op = graph.getOperation(opId);
                 const auto symbol = getAttribute<std::string>(op, "regSymbol");
                 const auto edges =
                     getAttribute<std::vector<std::string>>(op, "eventEdge").value_or(std::vector<std::string>{});
@@ -13356,7 +13787,8 @@ namespace wolvrix::lib::emit
                         const std::vector<ScheduleBatch> &scheduleBatches,
                         const std::unordered_set<ValueId, ValueIdHash> &waveformValueIds,
                         EmitModel &model,
-                        std::string &error)
+                        std::string &error,
+                        bool deferInitialMaterializedStorage = false)
         {
             (void)scheduleBatches;
             model.stateBySymbol.clear();
@@ -13385,10 +13817,16 @@ namespace wolvrix::lib::emit
             model.inputHeadSupernodesByValue.clear();
             model.inputChangeIndexByValue.clear();
             model.commitInputValues.clear();
-            model.localValueNameByValue.clear();
+            model.isLocalValueByIndex.clear();
+            model.opSupernodeByIndex.clear();
+            model.estimatedLinesBySupernode.clear();
             model.materializedValues.clear();
             model.materializedValueAliasByValue.clear();
             model.directStateReadSymbolByValue.clear();
+            model.orderedColdEventSinkOps.clear();
+            model.coldEventSinkOps.clear();
+            model.emptyComputeSupernodes.clear();
+            model.coldEventSinkChunks.clear();
             model.sameSupernodeStateReadSlotAliasCount = 0;
             model.sameSupernodeStateReadSlotAliasGroupCount = 0;
             model.eventEdgeFieldByValue.clear();
@@ -13455,13 +13893,14 @@ namespace wolvrix::lib::emit
 
             for (OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                switch (op.kind())
+                const OperationKind kind = graph.opKind(opId);
+                switch (kind)
                 {
                 case OperationKind::kRegister:
                 case OperationKind::kLatch:
                 case OperationKind::kMemory:
                 {
+                    const Operation op = graph.getOperation(opId);
                     auto width = getAttribute<int64_t>(op, "width");
                     auto isSigned = getAttribute<bool>(op, "isSigned");
                     if (!width || !isSigned)
@@ -13651,11 +14090,13 @@ namespace wolvrix::lib::emit
                                                         state.cppType + "{};");
                     }
                     model.stateOrder.push_back(state.symbol);
-                    model.stateBySymbol.insert_or_assign(state.symbol, state);
+                    const std::string symKey = state.symbol;
+                    model.stateBySymbol.insert_or_assign(symKey, std::move(state));
                     break;
                 }
                 case OperationKind::kDpicImport:
                 {
+                    const Operation op = graph.getOperation(opId);
                     DpiImportDecl decl;
                     decl.symbol = std::string(op.symbolText());
                     decl.argsDirection = getAttribute<std::vector<std::string>>(op, "argsDirection").value_or(std::vector<std::string>{});
@@ -13804,8 +14245,28 @@ namespace wolvrix::lib::emit
 
             for (OperationId opId : graph.operations())
             {
+                const OperationKind kind = graph.opKind(opId);
+                switch (kind)
+                {
+                case OperationKind::kDecodeTable:
+                case OperationKind::kBehaviorComputeGroup:
+                case OperationKind::kCountTrailingZeros:
+                case OperationKind::kCountOnes:
+                case OperationKind::kGrayDecode:
+                case OperationKind::kSystemTask:
+                case OperationKind::kSystemFunction:
+                case OperationKind::kDpicCall:
+                case OperationKind::kRegisterWritePort:
+                case OperationKind::kLatchWritePort:
+                case OperationKind::kMemoryWritePort:
+                case OperationKind::kMemoryFillPort:
+                case OperationKind::kBehaviorStateGroup:
+                    break;
+                default:
+                    continue;
+                }
                 const Operation op = graph.getOperation(opId);
-                if (op.kind() == OperationKind::kDecodeTable) {
+                if (kind == OperationKind::kDecodeTable) {
                     try {
                         auto attr=getAttribute<std::string>(op,"decode.table");
                         if (!attr) throw std::runtime_error("missing payload");
@@ -14081,8 +14542,8 @@ namespace wolvrix::lib::emit
 
             for (OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                switch (op.kind())
+                const OperationKind kind = graph.opKind(opId);
+                switch (kind)
                 {
                 case OperationKind::kRegisterWritePort:
                 case OperationKind::kLatchWritePort:
@@ -14091,7 +14552,7 @@ namespace wolvrix::lib::emit
                 case OperationKind::kBehaviorStateGroup:
                 case OperationKind::kSystemTask:
                 case OperationKind::kDpicCall:
-                    registerEventSamples(opId, op);
+                    registerEventSamples(opId, graph.getOperation(opId));
                     break;
                 default:
                     break;
@@ -14131,8 +14592,7 @@ namespace wolvrix::lib::emit
                 {
                     for (OperationId opId : schedule.supernodeToOps[supernodeId])
                     {
-                        const Operation op = graph.getOperation(opId);
-                        if (isCommitPhaseOp(op))
+                        if (isCommitPhaseOpKind(graph.opKind(opId)))
                         {
                             hasCommitOp = true;
                         }
@@ -14157,6 +14617,70 @@ namespace wolvrix::lib::emit
                 if (hasCommitOp)
                 {
                     model.commitSupernodeIds.push_back(supernodeId);
+                }
+            }
+
+            if (model.decoupleColdEventSinks)
+            {
+                for (uint32_t supernodeId : model.computeSupernodeIds)
+                {
+                    if (supernodeId >= schedule.supernodeToOps.size())
+                    {
+                        continue;
+                    }
+                    for (OperationId opId : schedule.supernodeToOps[supernodeId])
+                    {
+                        const OperationKind kind = graph.opKind(opId);
+                        if (kind != OperationKind::kSystemTask && kind != OperationKind::kDpicCall)
+                        {
+                            continue;
+                        }
+                        if (isRegToMemIntentBypassOp(model, opId) ||
+                            !graph.opResults(opId).empty() || graph.opOperands(opId).empty())
+                        {
+                            continue;
+                        }
+                        const auto sampleIt = model.eventSamplesByOp.find(opId);
+                        if (sampleIt == model.eventSamplesByOp.end() ||
+                            sampleIt->second.values.size() != 1u ||
+                            sampleIt->second.edges.size() != 1u ||
+                            !sampleIt->second.completedFieldName.empty())
+                        {
+                            continue;
+                        }
+                        const std::string &edge = sampleIt->second.edges.front();
+                        if (edge != "posedge" && edge != "negedge")
+                        {
+                            continue;
+                        }
+                        const Operation op = graph.getOperation(opId);
+                        bool eligibleSink = false;
+                        if (kind == OperationKind::kSystemTask)
+                        {
+                            eligibleSink = !systemTaskIsFinal(op) &&
+                                           !systemTaskRunsOnlyOnInitialEval(op) &&
+                                           !systemTaskRunsOnceAfterTimedTrigger(op);
+                        }
+                        else if (op.kind() == OperationKind::kDpicCall)
+                        {
+                            const bool hasReturn = getAttribute<bool>(op, "hasReturn").value_or(false);
+                            const auto outArgName =
+                                getAttribute<std::vector<std::string>>(op, "outArgName")
+                                    .value_or(std::vector<std::string>{});
+                            const auto inoutArgName =
+                                getAttribute<std::vector<std::string>>(op, "inoutArgName")
+                                    .value_or(std::vector<std::string>{});
+                            const auto targetImport =
+                                getAttribute<std::string>(op, "targetImportSymbol").value_or(std::string{});
+                            eligibleSink = !hasReturn && outArgName.empty() && inoutArgName.empty() &&
+                                           model.coldAssertDpiImports.contains(targetImport);
+                        }
+                        if (eligibleSink)
+                        {
+                            model.orderedColdEventSinkOps.push_back(opId);
+                            model.coldEventSinkOps.insert(opId);
+                        }
+                    }
                 }
             }
 
@@ -14202,11 +14726,16 @@ namespace wolvrix::lib::emit
             std::unordered_set<ValueId, ValueIdHash> regToMemIntentIndexValues;
             {
                 constexpr uint32_t kNoSupernode = std::numeric_limits<uint32_t>::max();
-                std::vector<uint32_t> opSupernode;
-                if (!graph.operations().empty())
+                std::size_t maxOpIdx = 0u;
+                for (const OperationId opId : graph.operations())
                 {
-                    opSupernode.assign(graph.operations().back().index + 1u, kNoSupernode);
+                    if (opId.index > maxOpIdx)
+                    {
+                        maxOpIdx = opId.index;
+                    }
                 }
+                model.opSupernodeByIndex.assign(maxOpIdx + 1u, kNoSupernode);
+                auto &opSupernode = model.opSupernodeByIndex;
                 for (uint32_t supernodeId = 0; supernodeId < schedule.supernodeToOps.size(); ++supernodeId)
                 {
                     for (const OperationId opId : schedule.supernodeToOps[supernodeId])
@@ -14238,8 +14767,7 @@ namespace wolvrix::lib::emit
                 {
                     for (const OperationId opId : schedule.supernodeToOps[supernodeId])
                     {
-                        const Operation op = graph.getOperation(opId);
-                        const auto indexValue = regToMemIntentSliceIndexValue(graph, op);
+                        const auto indexValue = regToMemIntentSliceIndexValueFast(graph, opId);
                         if (!indexValue)
                         {
                             continue;
@@ -14261,16 +14789,21 @@ namespace wolvrix::lib::emit
                     (void)valueId;
                     sortUniqueVector(fanout);
                 }
-                if (!model.accumulateBypassOps.empty())
+                if (!model.accumulateBypassOps.empty() || !model.coldEventSinkOps.empty())
                 {
-                    // A supernode that reads a value only through accumulate
-                    // operations has nothing to recompute when it changes.
+                    // A supernode that reads a value only through accumulate or decoupled
+                    // cold event-sink operations has nothing to recompute when it changes.
                     std::unordered_set<ValueId, ValueIdHash> bypassOperands;
                     for (OperationId opId : model.accumulateBypassOps)
                     {
-                        // Keep the operation alive: operands() points into it.
-                        const Operation op = graph.getOperation(opId);
-                        for (ValueId operand : op.operands())
+                        for (ValueId operand : graph.opOperands(opId))
+                        {
+                            bypassOperands.insert(operand);
+                        }
+                    }
+                    for (OperationId opId : model.coldEventSinkOps)
+                    {
+                        for (ValueId operand : graph.opOperands(opId))
                         {
                             bypassOperands.insert(operand);
                         }
@@ -14283,10 +14816,10 @@ namespace wolvrix::lib::emit
                             continue;
                         }
                         std::vector<uint32_t> readers;
-                        const Value valueInfo = graph.getValue(valueId);
-                        for (const auto &user : valueInfo.users())
+                        for (const auto &user : graph.valueUsers(valueId))
                         {
                             if (model.accumulateBypassOps.contains(user.operation) ||
+                                model.coldEventSinkOps.contains(user.operation) ||
                                 user.operation.index >= opSupernode.size())
                             {
                                 continue;
@@ -14318,8 +14851,6 @@ namespace wolvrix::lib::emit
 
             discoverPackedArrayLaneViews(graph, waveformValueIds, model);
 
-            std::unordered_set<ValueId, ValueIdHash> persistentValues;
-            persistentValues.reserve(graph.values().size());
             enum PersistentValueReason : uint32_t
             {
                 kPersistentOutput = 1u << 0u,
@@ -14335,22 +14866,65 @@ namespace wolvrix::lib::emit
                 kPersistentRegToMemIntentIndex = 1u << 10u,
                 kPersistentAccumulateDemand = 1u << 11u,
             };
-            std::unordered_map<ValueId, uint32_t, ValueIdHash> persistentReasonByValue;
-            persistentReasonByValue.reserve(graph.values().size());
-            std::unordered_set<OperationId, OperationIdHash> validOperationIds;
-            validOperationIds.reserve(graph.operations().size());
+            std::size_t maxValIdx = 0u;
+            for (ValueId valueId : graph.values())
+            {
+                if (valueId.index > maxValIdx)
+                {
+                    maxValIdx = valueId.index;
+                }
+            }
+            for (const auto &[valueId, _] : model.inputFieldByValue)
+            {
+                (void)_;
+                if (valueId.index > maxValIdx)
+                {
+                    maxValIdx = valueId.index;
+                }
+            }
+            std::vector<uint8_t> isInputValIdx(maxValIdx + 1u, 0u);
+            for (const auto &[valueId, _] : model.inputFieldByValue)
+            {
+                (void)_;
+                if (valueId.valid() && valueId.index < isInputValIdx.size())
+                {
+                    isInputValIdx[valueId.index] = 1u;
+                }
+            }
+            std::vector<uint32_t> persistentReasonByIdx(maxValIdx + 1u, 0u);
+            std::size_t persistentCount = 0u;
+
+            std::size_t maxValidOpIdx = model.opSupernodeByIndex.size();
             for (OperationId opId : graph.operations())
             {
-                validOperationIds.insert(opId);
+                if (opId.index + 1u > maxValidOpIdx)
+                {
+                    maxValidOpIdx = opId.index + 1u;
+                }
+            }
+            constexpr uint32_t kInvalidOpGen = std::numeric_limits<uint32_t>::max();
+            std::vector<uint32_t> opValidGenByIndex(maxValidOpIdx, kInvalidOpGen);
+            std::vector<uint8_t> opIsCommitByIndex(maxValidOpIdx, 0u);
+            for (OperationId opId : graph.operations())
+            {
+                opValidGenByIndex[opId.index] = opId.generation;
+                if (isCommitPhaseOpKind(graph.opKind(opId)))
+                {
+                    opIsCommitByIndex[opId.index] = 1u;
+                }
             }
 
             auto markPersistent = [&](ValueId valueId, uint32_t reason) {
-                if (!valueId.valid() || model.inputFieldByValue.contains(valueId))
+                if (!valueId.valid() || valueId.index >= persistentReasonByIdx.size() ||
+                    isInputValIdx[valueId.index] != 0u)
                 {
                     return;
                 }
-                persistentValues.insert(valueId);
-                persistentReasonByValue[valueId] |= reason;
+                if (persistentReasonByIdx[valueId.index] == 0u)
+                {
+                    ++persistentCount;
+                }
+                persistentReasonByIdx[valueId.index] |= reason;
             };
 
             for (const auto &port : graph.outputPorts())
@@ -14382,12 +14956,11 @@ namespace wolvrix::lib::emit
             }
             for (OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                if (!isCommitPhaseOp(op))
+                if (opIsCommitByIndex[opId.index] == 0u)
                 {
                     continue;
                 }
-                for (ValueId operand : op.operands())
+                for (ValueId operand : graph.opOperands(opId))
                 {
                     markPersistent(operand, kPersistentCommitOperand);
                 }
@@ -14396,25 +14969,37 @@ namespace wolvrix::lib::emit
             {
                 // An on-demand operation is evaluated inside the task that
                 // prints it, so its inputs must be stored, not supernode-local.
-                const Operation op = graph.getOperation(opId);
-                if (isCommitPhaseOp(op))
+                if (isCommitPhaseOpKind(graph.opKind(opId)))
                 {
                     continue;
                 }
-                for (ValueId operand : op.operands())
+                for (ValueId operand : graph.opOperands(opId))
                 {
                     const OperationId def = operand.valid() ? graph.valueDef(operand) : OperationId{};
                     if (def.valid() && !model.accumulateBypassOps.contains(def) &&
-                        graph.getOperation(def).kind() != OperationKind::kConstant)
+                        graph.opKind(def) != OperationKind::kConstant)
                     {
                         markPersistent(operand, kPersistentAccumulateDemand);
                     }
                 }
             }
 
+            for (OperationId opId : model.coldEventSinkOps)
+            {
+                for (ValueId operand : graph.opOperands(opId))
+                {
+                    const OperationId def = operand.valid() ? graph.valueDef(operand) : OperationId{};
+                    if (def.valid() && model.accumulateBypassOps.contains(def))
+                    {
+                        continue;
+                    }
+                    markPersistent(operand, kPersistentCommitOperand);
+                }
+            }
+
             for (ValueId valueId : graph.values())
             {
-                if (model.inputFieldByValue.find(valueId) != model.inputFieldByValue.end())
+                if (isInputValIdx[valueId.index] != 0u)
                 {
                     continue;
                 }
@@ -14430,21 +15015,21 @@ namespace wolvrix::lib::emit
                 }
                 if (defOpId.valid())
                 {
-                    const OperationKind defKind = graph.getOperation(defOpId).kind();
+                    const OperationKind defKind = graph.opKind(defOpId);
                     if (defKind == OperationKind::kDpicCall || defKind == OperationKind::kSystemFunction)
                     {
                         markPersistent(valueId, kPersistentSideEffectResult);
                     }
-                    const bool defCommitPhase = isCommitPhaseOp(graph.getOperation(defOpId));
-                    const Value valueInfo = graph.getValue(valueId);
-                    for (const auto &user : valueInfo.users())
+                    const bool defCommitPhase = isCommitPhaseOpKind(defKind);
+                    for (const auto &user : graph.valueUsers(valueId))
                     {
                         const OperationId userOpId = user.operation;
-                        if (!userOpId.valid() || !validOperationIds.contains(userOpId))
+                        if (!userOpId.valid() || userOpId.index >= opValidGenByIndex.size() ||
+                            opValidGenByIndex[userOpId.index] != userOpId.generation)
                         {
                             continue;
                         }
-                        const bool userCommitPhase = isCommitPhaseOp(graph.getOperation(userOpId));
+                        const bool userCommitPhase = opIsCommitByIndex[userOpId.index] != 0u;
                         if (userCommitPhase != defCommitPhase)
                         {
                             markPersistent(valueId, kPersistentPhaseCrossing);
@@ -14455,19 +15040,18 @@ namespace wolvrix::lib::emit
             }
 
             std::vector<ValueId> materializedValueOrder;
-            materializedValueOrder.reserve(persistentValues.size());
-            std::unordered_set<ValueId, ValueIdHash> queuedMaterializedValues;
-            queuedMaterializedValues.reserve(persistentValues.size());
+            materializedValueOrder.reserve(persistentCount);
+            std::vector<uint8_t> queuedByIdx(maxValIdx + 1u, 0u);
 
             auto queueMaterializedValue = [&](ValueId valueId) {
-                if (!valueId.valid() || model.inputFieldByValue.contains(valueId) || !persistentValues.contains(valueId))
+                if (!valueId.valid() || valueId.index >= persistentReasonByIdx.size() ||
+                    isInputValIdx[valueId.index] != 0u ||
+                    persistentReasonByIdx[valueId.index] == 0u ||
+                    queuedByIdx[valueId.index] != 0u)
                 {
                     return;
                 }
-                if (!queuedMaterializedValues.insert(valueId).second)
-                {
-                    return;
-                }
+                queuedByIdx[valueId.index] = 1u;
                 materializedValueOrder.push_back(valueId);
             };
 
@@ -14478,12 +15062,11 @@ namespace wolvrix::lib::emit
                 }
                 for (const OperationId opId : schedule.supernodeToOps[supernodeId])
                 {
-                    const Operation op = graph.getOperation(opId);
-                    for (const ValueId operand : op.operands())
+                    for (const ValueId operand : graph.opOperands(opId))
                     {
                         queueMaterializedValue(operand);
                     }
-                    for (const ValueId result : op.results())
+                    for (const ValueId result : graph.opResults(opId))
                     {
                         queueMaterializedValue(result);
                     }
@@ -14499,13 +15082,14 @@ namespace wolvrix::lib::emit
                 queueSupernodeValues(supernodeId);
             }
 
+            model.isLocalValueByIndex.assign(maxValIdx + 1u, 0u);
             for (ValueId valueId : graph.values())
             {
-                if (model.inputFieldByValue.find(valueId) != model.inputFieldByValue.end())
+                if (isInputValIdx[valueId.index] != 0u)
                 {
                     continue;
                 }
-                if (!persistentValues.contains(valueId))
+                if (persistentReasonByIdx[valueId.index] == 0u)
                 {
                     if (isPackedArrayLaneValue(model, valueId))
                     {
@@ -14516,13 +15100,14 @@ namespace wolvrix::lib::emit
                     }
                     else
                     {
-                        model.localValueNameByValue.emplace(valueId, localValueName(graph, valueId));
+                        model.isLocalValueByIndex[valueId.index] = 1u;
                     }
                     continue;
                 }
                 queueMaterializedValue(valueId);
             }
 
+            model.materializedValues.reserve(materializedValueOrder.size());
             for (ValueId valueId : materializedValueOrder)
             {
                 model.materializedValues.insert(valueId);
@@ -14541,11 +15126,12 @@ namespace wolvrix::lib::emit
                 std::size_t localWideLogicValues = 0;
                 for (ValueId valueId : graph.values())
                 {
-                    if (model.inputFieldByValue.contains(valueId))
+                    if (isInputValIdx[valueId.index] != 0u)
                     {
                         continue;
                     }
-                    if (!persistentValues.contains(valueId))
+                    const uint32_t reasons = persistentReasonByIdx[valueId.index];
+                    if (reasons == 0u)
                     {
                         ++localValueCount;
                         if (graph.valueType(valueId) == ValueType::Logic)
@@ -14561,7 +15147,6 @@ namespace wolvrix::lib::emit
                         }
                         continue;
                     }
-                    const uint32_t reasons = persistentReasonByValue[valueId];
                     ++reasonCounts[persistentReasonSummary(reasons)];
                     const OperationId defOpId = graph.valueDef(valueId);
                     const std::string sourceKind =
@@ -14609,7 +15194,7 @@ namespace wolvrix::lib::emit
                              graph.values().size(),
                              model.inputFieldByValue.size(),
                              materializedValueOrder.size(),
-                             persistentValues.size(),
+                             persistentCount,
                              localValueCount,
                              localScalarLogicValues,
                              localWideLogicValues,
@@ -14623,7 +15208,10 @@ namespace wolvrix::lib::emit
                 emitTopCounts("reason", reasonCounts);
                 emitTopCounts("source_kind", sourceKindCounts);
             }
-            rebuildMaterializedValueStorage(graph, materializedValueOrder, model);
+            if (!deferInitialMaterializedStorage)
+            {
+                rebuildMaterializedValueStorage(graph, materializedValueOrder, model);
+            }
 
             for (const auto &[stateSymbol, supernodes] : schedule.stateReadSupernodes)
             {
@@ -14644,38 +15232,99 @@ namespace wolvrix::lib::emit
 
             for (uint32_t supernodeId = 0; supernodeId < schedule.supernodeToOps.size(); ++supernodeId)
             {
+                const bool isCommit = isCommitSupernode(model, supernodeId);
+                const bool isCompute = !isCommit && isComputeSupernode(model, supernodeId);
+                if (!isCommit && !isCompute)
+                {
+                    continue;
+                }
+                const std::size_t activeId =
+                    supernodeId < model.activeIdBySupernode.size() ? model.activeIdBySupernode[supernodeId] : kInvalidIndex;
                 for (const auto opId : schedule.supernodeToOps[supernodeId])
                 {
-                    if (isCommitSupernode(model, supernodeId))
+                    if (isCommit)
                     {
-                        const Operation op = graph.getOperation(opId);
-                        for (const ValueId operand : op.operands())
+                        for (const ValueId operand : graph.opOperands(opId))
                         {
-                            if (model.inputFieldByValue.find(operand) != model.inputFieldByValue.end())
+                            if (operand.valid() && operand.index < isInputValIdx.size() &&
+                                isInputValIdx[operand.index] != 0u)
                             {
                                 model.commitInputValues.push_back(operand);
                             }
                         }
                         continue;
                     }
-                    if (!isComputeSupernode(model, supernodeId))
+                    if (model.coldEventSinkOps.contains(opId))
+                    {
+                        if (const auto sampleIt = model.eventSamplesByOp.find(opId);
+                            sampleIt != model.eventSamplesByOp.end())
+                        {
+                            for (const ValueId evVal : sampleIt->second.values)
+                            {
+                                if (evVal.valid() && evVal.index < isInputValIdx.size() &&
+                                    isInputValIdx[evVal.index] != 0u)
+                                {
+                                    model.commitInputValues.push_back(evVal);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (isRegToMemIntentBypassOp(model, opId))
                     {
                         continue;
                     }
-                    const Operation op = graph.getOperation(opId);
-                    for (const ValueId operand : op.operands())
+                    if (activeId == kInvalidIndex)
                     {
-                        if (model.inputFieldByValue.find(operand) != model.inputFieldByValue.end())
+                        continue;
+                    }
+                    for (const ValueId operand : graph.opOperands(opId))
+                    {
+                        if (operand.valid() && operand.index < isInputValIdx.size() &&
+                            isInputValIdx[operand.index] != 0u)
                         {
-                            if (supernodeId < model.activeIdBySupernode.size() &&
-                                model.activeIdBySupernode[supernodeId] != kInvalidIndex)
-                            {
-                                model.inputHeadSupernodesByValue[operand].push_back(
-                                    static_cast<uint32_t>(model.activeIdBySupernode[supernodeId]));
-                            }
+                            model.inputHeadSupernodesByValue[operand].push_back(static_cast<uint32_t>(activeId));
                         }
                     }
                 }
+            }
+            if (!model.coldEventSinkOps.empty() || !model.accumulateBypassOps.empty())
+            {
+                // Prune any inputHeadSupernodesByValue entries seeded from schedule.valueFanout
+                // if all input readers in that supernode are bypassed / cold-sink ops.
+                std::unordered_map<ValueId, std::vector<uint32_t>, ValueIdHash> liveInputHeads;
+                for (uint32_t supernodeId : model.computeSupernodeIds)
+                {
+                    if (supernodeId >= schedule.supernodeToOps.size() ||
+                        supernodeId >= model.activeIdBySupernode.size() ||
+                        model.activeIdBySupernode[supernodeId] == kInvalidIndex)
+                    {
+                        continue;
+                    }
+                    const auto activeId = static_cast<uint32_t>(model.activeIdBySupernode[supernodeId]);
+                    for (const OperationId opId : schedule.supernodeToOps[supernodeId])
+                    {
+                        if (isCommitPhaseOpKind(graph.opKind(opId)) || isRegToMemIntentBypassOp(model, opId))
+                        {
+                            continue;
+                        }
+                        for (const ValueId operand : graph.opOperands(opId))
+                        {
+                            if (operand.valid() && operand.index < isInputValIdx.size() &&
+                                isInputValIdx[operand.index] != 0u)
+                            {
+                                liveInputHeads[operand].push_back(activeId);
+                            }
+                        }
+                        if (const auto idxVal = regToMemIntentSliceIndexValueFast(graph, opId);
+                            idxVal && idxVal->valid() && idxVal->index < isInputValIdx.size() &&
+                            isInputValIdx[idxVal->index] != 0u)
+                        {
+                            liveInputHeads[*idxVal].push_back(activeId);
+                        }
+                    }
+                }
+                model.inputHeadSupernodesByValue = std::move(liveInputHeads);
             }
 
             for (auto &[value, supernodes] : model.inputHeadSupernodesByValue)
@@ -14690,6 +15339,67 @@ namespace wolvrix::lib::emit
             }
             buildDirectSingleWriterStateReads(graph, schedule, waveformValueIds, model);
             buildDirectBoolStateViews(graph, schedule, waveformValueIds, model);
+            if (!model.coldEventSinkOps.empty())
+            {
+                std::unordered_set<uint32_t> emptyActiveIds;
+                for (uint32_t supernodeId : model.computeSupernodeIds)
+                {
+                    if (supernodeId >= schedule.supernodeToOps.size())
+                    {
+                        continue;
+                    }
+                    bool hasRuntimeOp = false;
+                    for (const OperationId opId : schedule.supernodeToOps[supernodeId])
+                    {
+                        const OperationKind kind = graph.opKind(opId);
+                        if (isCommitPhaseOpKind(kind) || isRegToMemIntentBypassOp(model, opId) ||
+                            kind == OperationKind::kConstant)
+                        {
+                            continue;
+                        }
+                        const auto results = graph.opResults(opId);
+                        if (kind == OperationKind::kRegisterReadPort && results.size() == 1u &&
+                            model.directStateReadSymbolByValue.contains(results.front()))
+                        {
+                            continue;
+                        }
+                        hasRuntimeOp = true;
+                        break;
+                    }
+                    if (!hasRuntimeOp)
+                    {
+                        model.emptyComputeSupernodes.insert(supernodeId);
+                        if (supernodeId < model.activeIdBySupernode.size() &&
+                            model.activeIdBySupernode[supernodeId] != kInvalidIndex)
+                        {
+                            emptyActiveIds.insert(static_cast<uint32_t>(model.activeIdBySupernode[supernodeId]));
+                        }
+                    }
+                }
+                if (!emptyActiveIds.empty())
+                {
+                    auto eraseEmptyActiveIds = [&](auto &mapByKey) {
+                        for (auto it = mapByKey.begin(); it != mapByKey.end();)
+                        {
+                            auto &vec = it->second;
+                            vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                                     [&](uint32_t id) { return emptyActiveIds.contains(id); }),
+                                      vec.end());
+                            if (vec.empty())
+                            {
+                                it = mapByKey.erase(it);
+                            }
+                            else
+                            {
+                                ++it;
+                            }
+                        }
+                    };
+                    eraseEmptyActiveIds(model.inputHeadSupernodesByValue);
+                    eraseEmptyActiveIds(model.stateHeadSupernodesBySymbol);
+                    eraseEmptyActiveIds(model.boundaryFanoutByValue);
+                }
+            }
 
             struct MemoryReaderActivationCandidate
             {
@@ -14709,13 +15419,17 @@ namespace wolvrix::lib::emit
                 const uint32_t activeId = static_cast<uint32_t>(model.activeIdBySupernode[supernodeId]);
                 for (OperationId opId : schedule.supernodeToOps[supernodeId])
                 {
-                    const Operation op = graph.getOperation(opId);
-                    if (op.kind() != OperationKind::kMemoryReadPort || op.operands().empty())
+                    if (graph.opKind(opId) != OperationKind::kMemoryReadPort)
                     {
                         continue;
                     }
-                    const auto memSymbol = getAttribute<std::string>(op, "memSymbol");
-                    if (!memSymbol)
+                    const auto operands = graph.opOperands(opId);
+                    if (operands.empty())
+                    {
+                        continue;
+                    }
+                    const auto *memSymbol = getOpAttrPtr<std::string>(graph, opId, "memSymbol");
+                    if (memSymbol == nullptr)
                     {
                         continue;
                     }
@@ -14729,7 +15443,7 @@ namespace wolvrix::lib::emit
 
                     auto &candidate = activationCandidates[*memSymbol];
                     candidate.representedActiveIds.push_back(activeId);
-                    const ValueId addrValue = op.operands().front();
+                    const ValueId addrValue = operands.front();
                     const int32_t addrWidth = graph.valueWidth(addrValue);
                     const auto constAddr = constLogicValue(graph, addrValue, addrWidth);
                     if (!constAddr)
@@ -15102,9 +15816,10 @@ namespace wolvrix::lib::emit
             {
                 return it->second;
             }
-            if (auto it = model.localValueNameByValue.find(value); it != model.localValueNameByValue.end())
+            if (value.valid() && value.index < model.isLocalValueByIndex.size() &&
+                model.isLocalValueByIndex[value.index] != 0u)
             {
-                return it->second;
+                return "grhsim_v" + std::to_string(value.index) + "_" + std::to_string(value.generation);
             }
             if (auto it = model.localPackedArrayLaneNameByValue.find(value);
                 it != model.localPackedArrayLaneNameByValue.end())
@@ -15203,37 +15918,42 @@ namespace wolvrix::lib::emit
             model.sharedEqualityDecodes.clear();
             model.sharedEqualityFamilyAnchors.clear();
             if (!model.sharedEqualityDecode || model.localComputeUseOrder || model.priorityMuxChains ||
-                model.boolProducerReduce || model.boolZeroGroupGuard) return;
+                model.mux1hTableRead || model.boolProducerReduce || model.boolZeroGroupGuard) return;
             std::unordered_map<std::size_t, std::size_t> slotOwners;
             for (const auto &[value, slot] : model.valueScalarSlotByValue)
                 if (slot.kind == ValueSlotScalarKind::kBool) ++slotOwners[slot.slotIndex];
             const auto entry = [&](OperationId id, SharedEqualityDecode &group, bool allowLocal = false) -> bool {
-                const auto op = graph.getOperation(id);
-                if (op.kind() != OperationKind::kEq || op.operands().size() != 2 || op.results().size() != 1 ||
-                    getAttribute<bool>(op, "hasSideEffects").value_or(false) || isRegToMemIntentBypassOp(model, id)) return false;
+                if (graph.opKind(id) != OperationKind::kEq) return false;
+                const auto operands = graph.opOperands(id);
+                const auto results = graph.opResults(id);
+                if (operands.size() != 2u || results.size() != 1u ||
+                    opHasSideEffectsFast(graph, id) || isRegToMemIntentBypassOp(model, id)) return false;
                 ValueId source, constant;
                 for (unsigned i = 0; i < 2; ++i)
                 {
-                    const auto def = graph.valueDef(op.operands()[i]);
-                    if (def.valid() && graph.getOperation(def).kind() == OperationKind::kConstant)
-                    { constant = op.operands()[i]; source = op.operands()[1u - i]; break; }
+                    const auto def = graph.valueDef(operands[i]);
+                    if (def.valid() && graph.opKind(def) == OperationKind::kConstant)
+                    { constant = operands[i]; source = operands[1u - i]; break; }
                 }
                 if (!source.valid() || !constant.valid() || !isScalarLogicValue(graph, source) ||
                     graph.valueWidth(source) < 2 || graph.valueWidth(source) > 12 ||
                     graph.valueType(constant) != ValueType::Logic || graph.valueWidth(constant) != graph.valueWidth(source) ||
                     isEventValue(model, source) ||
                     (!allowLocal && !model.inputFieldByValue.contains(source) && !isMaterializedValue(model, source))) return false;
-                const auto result = op.results()[0];
+                const auto result = results[0];
                 const auto slot = model.valueScalarSlotByValue.find(result);
+                const auto ownerIt = slot == model.valueScalarSlotByValue.end()
+                    ? slotOwners.end() : slotOwners.find(slot->second.slotIndex);
                 if (graph.valueWidth(result) != 1 || graph.valueType(result) != ValueType::Logic ||
                     isEventValue(model, result) || !isMaterializedValue(model, result) ||
                     canonicalMaterializedStorageValue(model, result) != result ||
                     slot == model.valueScalarSlotByValue.end() || slot->second.kind != ValueSlotScalarKind::kBool ||
-                    slotOwners[slot->second.slotIndex] != 1 || model.directStateReadSymbolByValue.contains(result) ||
+                    ownerIt == slotOwners.end() || ownerIt->second != 1 ||
+                    model.directStateReadSymbolByValue.contains(result) ||
                     model.directInvertedBoolStateValues.contains(result)) return false;
-                const auto literal = getAttribute<std::string>(graph.getOperation(graph.valueDef(constant)), "constValue");
-                if (!literal) return false;
-                auto parsed = parseConstLiteral(*literal);
+                const auto *literal = getOpAttrPtr<std::string>(graph, graph.valueDef(constant), "constValue");
+                if (literal == nullptr) return false;
+                auto parsed = parseConstLiteralCached(*literal);
                 if (!parsed || parsed->hasUnknown()) return false;
                 *parsed = parsed->resize(static_cast<slang::bitwidth_t>(graph.valueWidth(source)));
                 parsed->setSigned(false);
@@ -15243,18 +15963,26 @@ namespace wolvrix::lib::emit
                 group.source = source; group.ops.push_back(id); group.results.push_back(result); group.constants.push_back(*number);
                 return true;
             };
-            for (const auto sid : model.computeSupernodeIds)
+            struct PerSupernodeDecodes
             {
+                std::vector<std::pair<OperationId, SharedEqualityDecode>> familyDecodes;
+                std::vector<std::pair<OperationId, SharedEqualityDecode>> contiguousDecodes;
+            };
+            const auto processOne = [&](uint32_t sid) -> PerSupernodeDecodes {
+                PerSupernodeDecodes out;
                 const auto &ops = schedule.supernodeToOps[sid];
+                if (ops.size() < 16u) return out;
+                std::unordered_set<OperationId, OperationIdHash> localFamilyAnchors;
                 if (model.sharedEqualityFamilies && std::none_of(ops.begin(), ops.end(), [&](OperationId id) {
-                        const auto op = graph.getOperation(id);
-                        return getAttribute<bool>(op, "hasSideEffects").value_or(false) ||
+                        const OperationKind kind = graph.opKind(id);
+                        return opHasSideEffectsFast(graph, id) ||
                             isRegToMemIntentBypassOp(model, id) ||
-                            (op.kind() != OperationKind::kRegisterReadPort &&
-                             !isDeferredActivationForwardPureKind(op.kind()));
+                            (kind != OperationKind::kRegisterReadPort &&
+                             !isDeferredActivationForwardPureKind(kind));
                     }))
                 {
                     std::unordered_map<OperationId, std::size_t, OperationIdHash> positions;
+                    positions.reserve(ops.size());
                     for (std::size_t i = 0; i < ops.size(); ++i) positions.emplace(ops[i], i);
                     std::unordered_map<ValueId, std::size_t, ValueIdHash> bySource;
                     std::vector<SharedEqualityDecode> families;
@@ -15284,23 +16012,66 @@ namespace wolvrix::lib::emit
                         const std::set<uint64_t> distinct(family.constants.begin(), family.constants.end());
                         if (family.ops.size() < 16 || family.ops.size() > 256 || distinct.size() != family.ops.size()) continue;
                         const auto anchor = family.ops.front();
-                        for (const auto id : family.ops) model.sharedEqualityFamilyAnchors.emplace(id, anchor);
-                        family.cacheIndex = model.sharedEqualityDecodes.size();
-                        model.sharedEqualityDecodes.emplace(anchor, std::move(family));
+                        for (const auto id : family.ops) localFamilyAnchors.insert(id);
+                        out.familyDecodes.emplace_back(anchor, std::move(family));
                     }
                 }
                 for (std::size_t begin = 0; begin < ops.size();)
                 {
                     SharedEqualityDecode group;
                     std::size_t end = begin;
-                    while (end < ops.size() && !model.sharedEqualityFamilyAnchors.contains(ops[end]) &&
+                    while (end < ops.size() && !localFamilyAnchors.contains(ops[end]) &&
                            group.ops.size() < 256 && entry(ops[end], group)) ++end;
                     if (group.ops.size() >= 16)
                     {
-                        group.cacheIndex = model.sharedEqualityDecodes.size();
-                        model.sharedEqualityDecodes.emplace(ops[begin], std::move(group));
+                        out.contiguousDecodes.emplace_back(ops[begin], std::move(group));
                     }
                     begin = std::max(begin + 1, end);
+                }
+                return out;
+            };
+            const std::size_t n = model.computeSupernodeIds.size();
+            std::vector<PerSupernodeDecodes> perNode(n);
+            const unsigned hw = std::thread::hardware_concurrency();
+            const std::size_t numThreads = n >= 256u ? std::min<std::size_t>(std::max<unsigned>(1u, hw), 16u) : 1u;
+            if (numThreads <= 1u)
+            {
+                for (std::size_t idx = 0; idx < n; ++idx) perNode[idx] = processOne(model.computeSupernodeIds[idx]);
+            }
+            else
+            {
+                std::atomic<std::size_t> nextIdx{0u};
+                std::vector<std::thread> workers;
+                workers.reserve(numThreads);
+                for (std::size_t t = 0; t < numThreads; ++t)
+                {
+                    workers.emplace_back([&]() {
+                        while (true)
+                        {
+                            const std::size_t begin = nextIdx.fetch_add(64u, std::memory_order_relaxed);
+                            if (begin >= n) break;
+                            const std::size_t end = std::min(begin + 64u, n);
+                            for (std::size_t idx = begin; idx < end; ++idx)
+                            {
+                                perNode[idx] = processOne(model.computeSupernodeIds[idx]);
+                            }
+                        }
+                    });
+                }
+                for (auto &w : workers) w.join();
+            }
+            for (auto &res : perNode)
+            {
+                for (auto &[anchor, family] : res.familyDecodes)
+                {
+                    for (const auto id : family.ops) model.sharedEqualityFamilyAnchors.emplace(id, anchor);
+                    family.cacheIndex = model.sharedEqualityDecodes.size();
+                    model.sharedEqualityDecodes.emplace(anchor, std::move(family));
+                }
+                for (auto &[anchor, group] : res.contiguousDecodes)
+                {
+                    group.cacheIndex = model.sharedEqualityDecodes.size();
+                    model.sharedEqualityDecodes.emplace(anchor, std::move(group));
                 }
             }
         }
@@ -15310,36 +16081,47 @@ namespace wolvrix::lib::emit
             model.localEqualityDecodes.clear();
             model.localEqualityLookup.clear();
             if (!model.sharedEqualityDecode || !model.localEqualityDecode || model.localComputeUseOrder ||
-                model.priorityMuxChains || model.boolProducerReduce || model.boolZeroGroupGuard) return;
+                model.priorityMuxChains || model.mux1hTableRead ||
+                model.boolProducerReduce || model.boolZeroGroupGuard) return;
+            std::array<std::unordered_map<std::size_t, std::size_t>,
+                       static_cast<std::size_t>(ValueSlotScalarKind::kCount)> slotOwnersByKind;
+            for (const auto &[value, slot] : model.valueScalarSlotByValue)
+            {
+                (void)value;
+                ++slotOwnersByKind[static_cast<std::size_t>(slot.kind)][slot.slotIndex];
+            }
             for (const auto sid : model.computeSupernodeIds)
             {
                 const auto &ops = schedule.supernodeToOps[sid];
+                if (ops.size() < 16u) continue;
                 // The source is sampled at region entry. No effect, transparent
                 // storage or alternate writer may change it during this body.
                 if (std::any_of(ops.begin(), ops.end(), [&](OperationId id) {
-                        const auto op = graph.getOperation(id);
-                        return getAttribute<bool>(op, "hasSideEffects").value_or(false) ||
+                        const OperationKind kind = graph.opKind(id);
+                        return opHasSideEffectsFast(graph, id) ||
                             isRegToMemIntentBypassOp(model, id) ||
-                            (op.kind() != OperationKind::kRegisterReadPort &&
-                             !isDeferredActivationForwardPureKind(op.kind()));
+                            (kind != OperationKind::kRegisterReadPort &&
+                             !isDeferredActivationForwardPureKind(kind));
                     })) continue;
                 const std::unordered_set<OperationId, OperationIdHash> members(ops.begin(), ops.end());
                 std::vector<LocalEqualityDecode> candidates;
                 std::unordered_map<ValueId, std::size_t, ValueIdHash> bySource;
                 for (const auto id : ops)
                 {
-                    const auto op = graph.getOperation(id);
-                    if (op.kind() != OperationKind::kEq || op.operands().size() != 2 || op.results().size() != 1)
+                    if (graph.opKind(id) != OperationKind::kEq) continue;
+                    const auto operands = graph.opOperands(id);
+                    const auto results = graph.opResults(id);
+                    if (operands.size() != 2u || results.size() != 1u)
                         continue;
-                    const auto result = op.results()[0];
+                    const auto result = results[0];
                     if (isMaterializedValue(model, result) || isEventValue(model, result) ||
                         graph.valueType(result) != ValueType::Logic || graph.valueWidth(result) != 1) continue;
                     ValueId source, constant;
                     for (unsigned i = 0; i < 2; ++i)
                     {
-                        const auto def = graph.valueDef(op.operands()[i]);
-                        if (def.valid() && graph.getOperation(def).kind() == OperationKind::kConstant)
-                        { constant = op.operands()[i]; source = op.operands()[1u - i]; break; }
+                        const auto def = graph.valueDef(operands[i]);
+                        if (def.valid() && graph.opKind(def) == OperationKind::kConstant)
+                        { constant = operands[i]; source = operands[1u - i]; break; }
                     }
                     if (!source.valid() || !isScalarLogicValue(graph, source) || isEventValue(model, source) ||
                         graph.valueWidth(source) < 2 || graph.valueWidth(source) > 12 ||
@@ -15351,14 +16133,15 @@ namespace wolvrix::lib::emit
                         const auto slot = model.valueScalarSlotByValue.find(source);
                         if (slot == model.valueScalarSlotByValue.end() ||
                             canonicalMaterializedStorageValue(model, source) != source ||
-                            model.directStateReadSymbolByValue.contains(source) ||
-                            std::count_if(model.valueScalarSlotByValue.begin(), model.valueScalarSlotByValue.end(),
-                                [&](const auto &entry) { return entry.second.kind == slot->second.kind &&
-                                    entry.second.slotIndex == slot->second.slotIndex; }) != 1) continue;
+                            model.directStateReadSymbolByValue.contains(source))
+                            continue;
+                        const auto &kindOwners = slotOwnersByKind[static_cast<std::size_t>(slot->second.kind)];
+                        const auto ownerIt = kindOwners.find(slot->second.slotIndex);
+                        if (ownerIt == kindOwners.end() || ownerIt->second != 1u) continue;
                     }
-                    const auto literal = getAttribute<std::string>(graph.getOperation(graph.valueDef(constant)), "constValue");
-                    if (!literal) continue;
-                    auto parsed = parseConstLiteral(*literal);
+                    const auto *literal = getOpAttrPtr<std::string>(graph, graph.valueDef(constant), "constValue");
+                    if (literal == nullptr) continue;
+                    auto parsed = parseConstLiteralCached(*literal);
                     if (!parsed || parsed->hasUnknown()) continue;
                     *parsed = parsed->resize(static_cast<slang::bitwidth_t>(graph.valueWidth(source)));
                     parsed->setSigned(false);
@@ -15471,17 +16254,22 @@ namespace wolvrix::lib::emit
             PackedScalarSlices group;
             for (std::size_t i = 0; i < 8u; ++i)
             {
-                const Operation op = graph.getOperation(ops[begin + i]);
-                if (op.kind() != OperationKind::kSliceStatic || op.operands().size() != 1u ||
-                    op.results().size() != 1u || getAttribute<bool>(op, "hasSideEffects").value_or(false) ||
-                    isRegToMemIntentBypassOp(model, op.id())) return std::nullopt;
-                const ValueId source = op.operands()[0], result = op.results()[0];
-                const auto bit = getAttribute<int64_t>(op, "sliceStart").value_or(0);
+                const OperationId sliceOpId = ops[begin + i];
+                if (graph.opKind(sliceOpId) != OperationKind::kSliceStatic) return std::nullopt;
+                const auto operands = graph.opOperands(sliceOpId);
+                const auto results = graph.opResults(sliceOpId);
+                if (operands.size() != 1u || results.size() != 1u ||
+                    opHasSideEffectsFast(graph, sliceOpId) ||
+                    isRegToMemIntentBypassOp(model, sliceOpId)) return std::nullopt;
+                const ValueId source = operands[0], result = results[0];
+                const auto *bitPtr = getOpAttrPtr<int64_t>(graph, sliceOpId, "sliceStart");
+                const int64_t bit = bitPtr != nullptr ? *bitPtr : 0;
+                const auto *endPtr = getOpAttrPtr<int64_t>(graph, sliceOpId, "sliceEnd");
                 if (!isScalarLogicValue(graph, source) || graph.valueWidth(source) < 8 ||
                     isEventValue(model, source) || graph.valueWidth(result) != 1 ||
                     graph.valueType(result) != ValueType::Logic || isEventValue(model, result) ||
                     bit < 0 || bit >= graph.valueWidth(source) ||
-                    getAttribute<int64_t>(op, "sliceEnd").value_or(bit) != bit ||
+                    (endPtr != nullptr ? *endPtr : bit) != bit ||
                     !isMaterializedValue(model, result) || canonicalMaterializedStorageValue(model, result) != result ||
                     model.directStateReadSymbolByValue.contains(result) ||
                     model.directInvertedBoolStateValues.contains(result)) return std::nullopt;
@@ -15515,13 +16303,14 @@ namespace wolvrix::lib::emit
                         local->expr == resolvedStoredValueRefExpr(model, value, &context)) continue;
                     const auto def = graph.valueDef(value);
                     if (!def.valid()) return std::nullopt;
-                    const Operation producer = graph.getOperation(def);
-                    if (getAttribute<bool>(producer, "hasSideEffects").value_or(false)) return std::nullopt;
-                    if (producer.kind() == OperationKind::kRegisterReadPort ||
-                        producer.kind() == OperationKind::kLatchReadPort) continue;
-                    if (!isDeferredActivationForwardPureKind(producer.kind()) ||
-                        producer.kind() == OperationKind::kBehaviorComputeGroup) return std::nullopt;
-                    pending.insert(pending.end(), producer.operands().begin(), producer.operands().end());
+                    const OperationKind prodKind = graph.opKind(def);
+                    if (opHasSideEffectsFast(graph, def)) return std::nullopt;
+                    if (prodKind == OperationKind::kRegisterReadPort ||
+                        prodKind == OperationKind::kLatchReadPort) continue;
+                    if (!isDeferredActivationForwardPureKind(prodKind) ||
+                        prodKind == OperationKind::kBehaviorComputeGroup) return std::nullopt;
+                    const auto prodOperands = graph.opOperands(def);
+                    pending.insert(pending.end(), prodOperands.begin(), prodOperands.end());
                 }
                 const std::string expr = resolvedScheduleValueExpr(model, source, &context);
                 if (i == 0) group.sourceExpr = expr;
@@ -15546,13 +16335,17 @@ namespace wolvrix::lib::emit
             for (std::size_t i = 0; i < 8u; ++i) stream << (i ? ", " : "") << group.bits[i] << "u";
             stream << ">(value_bool_slots_.data() + " << group.firstSlot << "u, static_cast<std::uint64_t>("
                    << group.sourceExpr << "));\n";
+            const bool anyCommitWatch = std::any_of(group.results.begin(), group.results.end(),
+                [&](ValueId value) { return hasSparseCommitWatch(model, value); });
             const bool tracked = std::any_of(group.results.begin(), group.results.end(),
                 [&](ValueId value) { return valueNeedsTrackedChange(model, value, &context); });
-            if (!tracked || context.suppressComputePropagation) return;
+            if ((!tracked || context.suppressComputePropagation) && !anyCommitWatch) return;
             stream << "        if (" << changed << " != UINT64_C(0)) {\n";
             for (std::size_t i = 0; i < 8u; ++i)
             {
-                if (!valueNeedsTrackedChange(model, group.results[i], &context)) continue;
+                const bool itemTracked =
+                    !context.suppressComputePropagation && valueNeedsTrackedChange(model, group.results[i], &context);
+                if (!itemTracked && !hasSparseCommitWatch(model, group.results[i])) continue;
                 const std::string condition = "((" + changed + " & UINT64_C(" +
                     std::to_string(UINT64_C(0xff) << (i * 8u)) + ")) != UINT64_C(0))";
                 emitChangedValueEffectsForCondition(stream, model, group.results[i], "", "", condition,
@@ -15708,7 +16501,8 @@ namespace wolvrix::lib::emit
             if (groups.empty()) return plan;
             const auto boolSlot = [&](ValueId value, bool readOnlyLeaf = false) -> std::optional<std::uint32_t> {
                 if (graph.valueType(value) != ValueType::Logic || graph.valueWidth(value) != 1 ||
-                    !isMaterializedValue(model, value) || (!readOnlyLeaf && isEventValue(model, value)) ||
+                    !isMaterializedValue(model, value) ||
+                    (!readOnlyLeaf && (isEventValue(model, value) || hasSparseCommitWatch(model, value))) ||
                     model.inputFieldByValue.contains(value) || model.directStateReadSymbolByValue.contains(value))
                     return std::nullopt;
                 const auto it = model.valueScalarSlotByValue.find(canonicalMaterializedStorageValue(model, value));
@@ -16099,13 +16893,19 @@ template<class Index>
             {
                 return false;
             }
-            std::size_t useCount = graph.getValue(value).users().size();
+            std::size_t useCount = 0;
+            bool foundUseCount = false;
             if (context != nullptr)
             {
                 if (auto it = context->useCountByValue.find(value); it != context->useCountByValue.end())
                 {
                     useCount = it->second;
+                    foundUseCount = true;
                 }
+            }
+            if (!foundUseCount)
+            {
+                useCount = graph.valueUsers(value).size();
             }
             if (useCount != 1)
             {
@@ -17934,6 +18734,179 @@ template<class Index>
                          model.valueWideSlotByValue.size());
         }
 
+        void buildAllBitsEqualValues(const Graph &graph, EmitModel &model)
+        {
+            model.allBitsEqualValues.clear();
+            std::size_t maxValIdx = 0u;
+            for (const ValueId v : graph.values())
+            {
+                if (v.index > maxValIdx) maxValIdx = v.index;
+            }
+            // 255 = unseen, 1 = visiting, 0 = false, 2 = true
+            std::vector<std::uint8_t> memo(maxValIdx + 1u, 255u);
+            const auto sameWidth = [&](ValueId a, ValueId b) {
+                return graph.valueWidth(a) > 0 && graph.valueWidth(a) == graph.valueWidth(b);
+            };
+            const auto prove = [&](ValueId root, const auto &self) -> bool {
+                if (!root.valid() || graph.valueType(root) != ValueType::Logic || isEventValue(model, root))
+                {
+                    return false;
+                }
+                const int32_t width = graph.valueWidth(root);
+                if (width <= 0)
+                {
+                    return false;
+                }
+                if (width == 1)
+                {
+                    return true;
+                }
+                if (root.index >= memo.size())
+                {
+                    return false;
+                }
+                const std::uint8_t cached = memo[root.index];
+                if (cached != 255u)
+                {
+                    return cached == 2u;
+                }
+                memo[root.index] = 1u;
+                bool ok = false;
+                const OperationId def = graph.valueDef(root);
+                if (!graph.valueIsInput(root) && !graph.valueIsInout(root) && def.valid() &&
+                    !model.directStateReadSymbolByValue.contains(root) &&
+                    !model.coveredStateViews.contains(root))
+                {
+                    const auto operands = graph.opOperands(def);
+                    const auto results = graph.opResults(def);
+                    if (results.size() == 1u && !opHasSideEffectsFast(graph, def))
+                    {
+                        switch (graph.opKind(def))
+                        {
+                        case OperationKind::kConstant:
+                            ok = isConstLogicAllZero(graph, root, width) ||
+                                 isConstLogicAllOnes(graph, root, width);
+                            break;
+                        case OperationKind::kAssign:
+                        case OperationKind::kNot:
+                            ok = operands.size() == 1u && sameWidth(operands[0], root) &&
+                                 self(operands[0], self);
+                            break;
+                        case OperationKind::kAnd:
+                        case OperationKind::kOr:
+                        case OperationKind::kXor:
+                        case OperationKind::kXnor:
+                            ok = !operands.empty() &&
+                                 std::all_of(operands.begin(), operands.end(), [&](ValueId v) {
+                                     return sameWidth(v, root) && self(v, self);
+                                 });
+                            break;
+                        case OperationKind::kMux:
+                            ok = operands.size() == 3u &&
+                                 graph.valueWidth(operands[0]) == 1 &&
+                                 sameWidth(operands[1], root) &&
+                                 sameWidth(operands[2], root) &&
+                                 self(operands[1], self) &&
+                                 self(operands[2], self);
+                            break;
+                        case OperationKind::kReplicate:
+                            if (operands.size() == 1u && graph.valueWidth(operands[0]) > 0)
+                            {
+                                const auto *repPtr = getOpAttrPtr<int64_t>(graph, def, "rep");
+                                const auto *cntPtr = repPtr ? nullptr : getOpAttrPtr<int64_t>(graph, def, "count");
+                                const int64_t rep = repPtr ? *repPtr : (cntPtr ? *cntPtr : (width / graph.valueWidth(operands[0])));
+                                ok = rep > 0 &&
+                                     rep * static_cast<int64_t>(graph.valueWidth(operands[0])) ==
+                                         static_cast<int64_t>(width) &&
+                                     self(operands[0], self);
+                            }
+                            break;
+                        case OperationKind::kSliceStatic:
+                            if (operands.size() == 1u)
+                            {
+                                const auto *startPtr = getOpAttrPtr<int64_t>(graph, def, "sliceStart");
+                                const int64_t start = startPtr ? *startPtr : -1;
+                                ok = start >= 0 &&
+                                     start + width <= graph.valueWidth(operands[0]) &&
+                                     self(operands[0], self);
+                            }
+                            break;
+                        case OperationKind::kConcat:
+                            if (!operands.empty())
+                            {
+                                int64_t sumWidth = 0;
+                                bool sameSrc = true;
+                                for (ValueId v : operands)
+                                {
+                                    sumWidth += graph.valueWidth(v);
+                                    if (v != operands[0])
+                                    {
+                                        sameSrc = false;
+                                    }
+                                }
+                                ok = sameSrc && sumWidth == width && self(operands[0], self);
+                            }
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+                }
+                memo[root.index] = ok ? 2u : 0u;
+                return ok;
+            };
+
+            struct WideSlotKey
+            {
+                std::size_t wordCount = 0;
+                std::size_t slotIndex = 0;
+                bool operator==(const WideSlotKey &other) const noexcept = default;
+            };
+            struct WideSlotKeyHash
+            {
+                std::size_t operator()(const WideSlotKey &k) const noexcept
+                {
+                    return std::hash<std::size_t>{}(k.wordCount) ^ (std::hash<std::size_t>{}(k.slotIndex) * 0x9e3779b97f4a7c15ULL);
+                }
+            };
+            std::unordered_map<WideSlotKey, std::vector<ValueId>, WideSlotKeyHash> wideValuesBySlot;
+            wideValuesBySlot.reserve(model.valueWideSlotByValue.size());
+            for (const auto &[value, slot] : model.valueWideSlotByValue)
+            {
+                wideValuesBySlot[WideSlotKey{slot.wordCount, slot.slotIndex}].push_back(value);
+            }
+            std::unordered_set<WideSlotKey, WideSlotKeyHash> uniformWideSlots;
+            for (const auto &[slotKey, values] : wideValuesBySlot)
+            {
+                if (!values.empty() &&
+                    std::all_of(values.begin(), values.end(), [&](ValueId v) { return prove(v, prove); }))
+                {
+                    uniformWideSlots.insert(slotKey);
+                }
+            }
+            for (const OperationId opId : graph.operations())
+            {
+                for (ValueId result : graph.opResults(opId))
+                {
+                    if (graph.valueWidth(result) <= 1 || !prove(result, prove))
+                    {
+                        continue;
+                    }
+                    if (isWideLogicValue(graph, result) && isMaterializedValue(model, result))
+                    {
+                        const ValueId canon = canonicalMaterializedStorageValue(model, result);
+                        const auto slotIt = model.valueWideSlotByValue.find(canon);
+                        if (slotIt == model.valueWideSlotByValue.end() ||
+                            !uniformWideSlots.contains(WideSlotKey{slotIt->second.wordCount, slotIt->second.slotIndex}))
+                        {
+                            continue;
+                        }
+                    }
+                    model.allBitsEqualValues.insert(result);
+                }
+            }
+        }
+
         bool isProvedZeroWideValue(const EmitModel &model, ValueId value)
         {
             return model.provedZeroValues.contains(value);
@@ -18112,14 +19085,10 @@ template<class Index>
             return valueFanout[resultValue.index - 1].size();
         }
 
-        std::size_t estimateCommitWriteEmitLines(const Graph &graph,
-                                                 const EmitModel &model,
-                                                 uint32_t supernodeId,
-                                                 OperationId opId,
-                                                 const Operation &op)
+        std::size_t estimateCommitWriteEmitLinesFast(const EmitModel &model,
+                                                     uint32_t supernodeId,
+                                                     OperationId opId)
         {
-            (void)graph;
-            (void)op;
             const auto writeIt = model.writeByOp.find(opId);
             if (writeIt == model.writeByOp.end())
             {
@@ -18176,15 +19145,16 @@ template<class Index>
             return total;
         }
 
-        std::size_t estimateOperationEmitLines(const Graph &graph,
-                                               const EmitModel &model,
-                                               const ActivityScheduleValueFanout &valueFanout,
-                                               uint32_t supernodeId,
-                                               OperationId opId,
-                                               const Operation &op)
+        std::size_t estimateOperationEmitLinesFast(const Graph &graph,
+                                                   const EmitModel &model,
+                                                   const ActivityScheduleValueFanout &valueFanout,
+                                                   uint32_t supernodeId,
+                                                   OperationId opId)
         {
-            if (op.kind() == OperationKind::kRegisterReadPort && op.results().size() == 1 &&
-                model.directStateReadSymbolByValue.contains(op.results().front()))
+            const OperationKind kind = graph.opKind(opId);
+            const auto results = graph.opResults(opId);
+            if (kind == OperationKind::kRegisterReadPort && results.size() == 1 &&
+                model.directStateReadSymbolByValue.contains(results.front()))
             {
                 return 1;
             }
@@ -18192,20 +19162,20 @@ template<class Index>
             {
                 return 1;
             }
-            if (isCommitPhaseOp(op) &&
-                (op.kind() == OperationKind::kRegisterWritePort ||
-                 op.kind() == OperationKind::kLatchWritePort ||
-                 op.kind() == OperationKind::kMemoryWritePort))
+            if (isCommitPhaseOpKind(kind) &&
+                (kind == OperationKind::kRegisterWritePort ||
+                 kind == OperationKind::kLatchWritePort ||
+                 kind == OperationKind::kMemoryWritePort))
             {
-                return estimateCommitWriteEmitLines(graph, model, supernodeId, opId, op);
+                return estimateCommitWriteEmitLinesFast(model, supernodeId, opId);
             }
 
             std::size_t changedValueEffectLines = 0;
-            if (!op.results().empty())
+            if (!results.empty())
             {
-                changedValueEffectLines = estimateChangedValueEffectLines(valueFanout, op.results().front());
+                changedValueEffectLines = estimateChangedValueEffectLines(valueFanout, results.front());
             }
-            switch (op.kind())
+            switch (kind)
             {
             case OperationKind::kConstant:
             case OperationKind::kRegisterReadPort:
@@ -18265,17 +19235,17 @@ template<class Index>
             case OperationKind::kSliceDynamic:
             case OperationKind::kSliceArray:
             case OperationKind::kSystemFunction:
-                return (opNeedsWordLogicEmit(graph, op) ? 8 : 5) + changedValueEffectLines;
+                return (opNeedsWordLogicEmitFast(graph, opId) ? 8 : 5) + changedValueEffectLines;
             default:
                 return 2;
             }
         }
 
-        std::size_t estimateSupernodeEmitLines(const Graph &graph,
-                                               const EmitModel &model,
-                                               const ActivityScheduleValueFanout &valueFanout,
-                                               const ActivityScheduleSupernodeToOps &supernodeToOps,
-                                               uint32_t supernodeId)
+        std::size_t estimateSupernodeEmitLinesCompute(const Graph &graph,
+                                                      const EmitModel &model,
+                                                      const ActivityScheduleValueFanout &valueFanout,
+                                                      const ActivityScheduleSupernodeToOps &supernodeToOps,
+                                                      uint32_t supernodeId)
         {
             std::size_t total = 8;
             if (supernodeId >= supernodeToOps.size())
@@ -18284,10 +19254,61 @@ template<class Index>
             }
             for (OperationId opId : supernodeToOps[supernodeId])
             {
-                total += estimateOperationEmitLines(
-                    graph, model, valueFanout, supernodeId, opId, graph.getOperation(opId));
+                total += estimateOperationEmitLinesFast(graph, model, valueFanout, supernodeId, opId);
             }
             return total;
+        }
+
+        void precomputeSupernodeEmitLines(const Graph &graph,
+                                          EmitModel &model,
+                                          const ScheduleRefs &schedule)
+        {
+            const std::size_t count = schedule.supernodeToOps.size();
+            model.estimatedLinesBySupernode.assign(count, 8u);
+            const unsigned hw = std::thread::hardware_concurrency();
+            const std::size_t numThreads = count >= 512u ? std::min<std::size_t>(std::max<unsigned>(1u, hw), 16u) : 1u;
+            if (numThreads <= 1u)
+            {
+                for (std::size_t sid = 0; sid < count; ++sid)
+                {
+                    model.estimatedLinesBySupernode[sid] = estimateSupernodeEmitLinesCompute(
+                        graph, model, schedule.valueFanout, schedule.supernodeToOps, static_cast<uint32_t>(sid));
+                }
+                return;
+            }
+            std::atomic<std::size_t> nextSid{0u};
+            std::vector<std::thread> workers;
+            workers.reserve(numThreads);
+            for (std::size_t t = 0; t < numThreads; ++t)
+            {
+                workers.emplace_back([&]() {
+                    while (true)
+                    {
+                        const std::size_t begin = nextSid.fetch_add(128u, std::memory_order_relaxed);
+                        if (begin >= count) break;
+                        const std::size_t end = std::min(begin + 128u, count);
+                        for (std::size_t sid = begin; sid < end; ++sid)
+                        {
+                            model.estimatedLinesBySupernode[sid] = estimateSupernodeEmitLinesCompute(
+                                graph, model, schedule.valueFanout, schedule.supernodeToOps, static_cast<uint32_t>(sid));
+                        }
+                    }
+                });
+            }
+            for (auto &w : workers) w.join();
+        }
+
+        std::size_t estimateSupernodeEmitLines(const Graph &graph,
+                                               const EmitModel &model,
+                                               const ActivityScheduleValueFanout &valueFanout,
+                                               const ActivityScheduleSupernodeToOps &supernodeToOps,
+                                               uint32_t supernodeId)
+        {
+            if (supernodeId < model.estimatedLinesBySupernode.size())
+            {
+                return model.estimatedLinesBySupernode[supernodeId];
+            }
+            return estimateSupernodeEmitLinesCompute(graph, model, valueFanout, supernodeToOps, supernodeId);
         }
 
         std::vector<ScheduleBatch> buildScheduleBatches(const Graph &graph,
@@ -18312,6 +19333,11 @@ template<class Index>
             activeWords.reserve((orderedSupernodeIds.size() + kActiveFlagBitsPerWord - 1u) / kActiveFlagBitsPerWord);
             for (uint32_t supernodeId : orderedSupernodeIds)
             {
+                if (phase == ScheduleBatch::Phase::kCompute &&
+                    model.emptyComputeSupernodes.contains(supernodeId))
+                {
+                    continue;
+                }
                 if (supernodeId >= activeIdBySupernode.size() || activeIdBySupernode[supernodeId] == kInvalidIndex)
                 {
                     continue;
@@ -18567,6 +19593,25 @@ template<class Index>
             (void)graph;
             (void)schedule;
             (void)scheduleBatches;
+        }
+
+        bool opNeedsWordLogicEmitFast(const Graph &graph, OperationId opId) noexcept
+        {
+            for (ValueId value : graph.opOperands(opId))
+            {
+                if (isWideLogicValue(graph, value))
+                {
+                    return true;
+                }
+            }
+            for (ValueId value : graph.opResults(opId))
+            {
+                if (isWideLogicValue(graph, value))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         bool opNeedsWordLogicEmit(const Graph &graph, const Operation &op) noexcept
@@ -18933,6 +19978,13 @@ template<class Index>
                     emitScalarChangedValueAssign(
                         stream, model, resultValue, lhs, "next_value", "            ", activationContext, deferredContext);
                 }
+                else if (hasSparseCommitWatch(model, resultValue))
+                {
+                    stream << "            if (" << lhs << " != next_value) {\n";
+                    emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "                ");
+                    stream << "                " << lhs << " = next_value;\n";
+                    stream << "            }\n";
+                }
                 else
                 {
                     stream << "            " << lhs << " = next_value;\n";
@@ -19003,6 +20055,15 @@ template<class Index>
                 emitScalarChangedValueAssign(
                     stream, model, resultValue, lhs, "next_value", "            ", activationContext, deferredContext);
             }
+            else if (hasSparseCommitWatch(model, resultValue))
+            {
+                emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
+                                                   lhs + " != next_value", "            ", activationContext);
+                stream << "            if (" << lhs << " != next_value) {\n";
+                emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "                ");
+                stream << "                " << lhs << " = next_value;\n";
+                stream << "            }\n";
+            }
             else
             {
                 emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
@@ -19063,6 +20124,15 @@ template<class Index>
             {
                 emitScalarChangedValueAssign(
                     stream, model, resultValue, lhs, "next_value", "            ", activationContext, deferredContext);
+            }
+            else if (hasSparseCommitWatch(model, resultValue))
+            {
+                emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
+                                                   lhs + " != next_value", "            ", activationContext);
+                stream << "            if (" << lhs << " != next_value) {\n";
+                emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "                ");
+                stream << "                " << lhs << " = next_value;\n";
+                stream << "            }\n";
             }
             else
             {
@@ -19186,6 +20256,96 @@ template<class Index>
             return "(" + joinStrings(terms, " | ") + ")";
         }
 
+        bool canScalarConcatReduce(
+            const Graph &graph,
+            const EmitModel &model,
+            OperationId opId,
+            const SupernodeLocalExprContext &context)
+        {
+            if (graph.opKind(opId) != OperationKind::kConcat)
+            {
+                return false;
+            }
+            const auto results = graph.opResults(opId);
+            const auto opOperands = graph.opOperands(opId);
+            if (results.size() != 1u || opOperands.size() < 2u || opHasSideEffectsFast(graph, opId))
+            {
+                return false;
+            }
+            const ValueId result = results.front();
+            const int32_t resultWidth = graph.valueWidth(result);
+            if (resultWidth <= 1 || (resultWidth > 64 && !model.wideConcatReduction))
+            {
+                return false;
+            }
+            std::size_t totalWidth = 0u;
+            for (ValueId operand : opOperands)
+            {
+                if (!isScalarLogicValue(graph, operand) || isEventValue(model, operand))
+                {
+                    return false;
+                }
+                const int32_t width = graph.valueWidth(operand);
+                if (width <= 0 || width > 64)
+                {
+                    return false;
+                }
+                totalWidth += static_cast<std::size_t>(width);
+            }
+            if (totalWidth != static_cast<std::size_t>(resultWidth))
+            {
+                return false;
+            }
+            const auto producer = context.demandedBitComputePositions.find(opId);
+            if (graph.valueIsInput(result) || graph.valueIsOutput(result) || graph.valueIsInout(result) ||
+                producer == context.demandedBitComputePositions.end())
+            {
+                return false;
+            }
+            int family = -1;
+            for (const auto &use : graph.valueUsers(result))
+            {
+                const auto position = context.demandedBitComputePositions.find(use.operation);
+                if (!use.operation.valid() || position == context.demandedBitComputePositions.end() ||
+                    position->second <= producer->second)
+                {
+                    return false;
+                }
+                const auto consOperands = graph.opOperands(use.operation);
+                const auto consResults = graph.opResults(use.operation);
+                if (consOperands.size() != 1u || consOperands.front() != result ||
+                    consResults.size() != 1u ||
+                    !isScalarLogicValue(graph, consResults.front()) ||
+                    graph.valueWidth(consResults.front()) != 1 ||
+                    isEventValue(model, consResults.front()) ||
+                    opHasSideEffectsFast(graph, use.operation))
+                {
+                    return false;
+                }
+                int currentFamily = -1;
+                switch (graph.opKind(use.operation))
+                {
+                case OperationKind::kReduceAnd:
+                case OperationKind::kReduceNand:
+                    currentFamily = 0;
+                    break;
+                case OperationKind::kReduceOr:
+                case OperationKind::kReduceNor:
+                    currentFamily = 1;
+                    break;
+                default:
+                    return false;
+                }
+                if (graph.valueWidth(consOperands.front()) != resultWidth ||
+                    (family >= 0 && family != currentFamily))
+                {
+                    return false;
+                }
+                family = currentFamily;
+            }
+            return family >= 0;
+        }
+
         std::optional<std::string> scalarConcatReductionExpr(
             const Graph &graph,
             const EmitModel &model,
@@ -19286,6 +20446,85 @@ template<class Index>
                 it != context.packedScalarConcatReductions.end())
             {
                 return it->second;
+            }
+
+            if (family == 1 && context.plaLutRegistry != nullptr && op.operands().size() >= 16u)
+            {
+                std::vector<std::uint64_t> shortMasks;
+                std::vector<std::uint64_t> fullMasks;
+                std::vector<std::size_t> residualIndices;
+                for (std::size_t i = 0; i < op.operands().size(); ++i)
+                {
+                    const ValueId operandVal = op.operands()[i];
+                    bool matchedMinterm = false;
+                    if (graph.valueWidth(operandVal) == 1 && !isMaterializedValue(model, operandVal) &&
+                        !valueNeedsTrackedChange(model, operandVal))
+                    {
+                        const OperationId defId = graph.valueDef(operandVal);
+                        const auto defPos = context.demandedBitComputePositions.find(defId);
+                        if (defId.valid() && defPos != context.demandedBitComputePositions.end() &&
+                            defPos->second < producer->second)
+                        {
+                            const Operation defOp = graph.getOperation(defId);
+                            if (defOp.kind() == OperationKind::kReduceAnd && defOp.operands().size() == 1u)
+                            {
+                                const auto infoIt = context.packedConcatMaskInfoByValue.find(defOp.operands()[0]);
+                                if (infoIt != context.packedConcatMaskInfoByValue.end() &&
+                                    infoIt->second.andFamily && infoIt->second.mask != 0)
+                                {
+                                    if (infoIt->second.shortWord)
+                                        shortMasks.push_back(infoIt->second.mask);
+                                    else
+                                        fullMasks.push_back(infoIt->second.mask);
+                                    matchedMinterm = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!matchedMinterm)
+                    {
+                        residualIndices.push_back(i);
+                    }
+                }
+                auto dedupMasks = [](std::vector<std::uint64_t> &v) {
+                    std::sort(v.begin(), v.end());
+                    v.erase(std::unique(v.begin(), v.end()), v.end());
+                };
+                dedupMasks(shortMasks);
+                dedupMasks(fullMasks);
+                if (shortMasks.size() >= 16u || fullMasks.size() >= 16u)
+                {
+                    std::vector<std::string> boolTerms;
+                    auto emitMaskSet = [&](const std::vector<std::uint64_t> &masks, std::string_view inputVar) {
+                        std::size_t pos = 0;
+                        while (pos + 12u <= masks.size())
+                        {
+                            const std::size_t chunkLen = std::min<std::size_t>(64u, masks.size() - pos);
+                            const std::string fn = context.plaLutRegistry->getOrEmitChunk(
+                                std::span<const std::uint64_t>(masks.data() + pos, chunkLen));
+                            boolTerms.push_back(fn + "(" + std::string(inputVar) + ")");
+                            pos += chunkLen;
+                        }
+                        for (; pos < masks.size(); ++pos)
+                        {
+                            const std::string lit = "UINT64_C(" + std::to_string(masks[pos]) + ")";
+                            boolTerms.push_back("((" + std::string(inputVar) + " & " + lit + ") == " + lit + ")");
+                        }
+                    };
+                    emitMaskSet(shortMasks, "grhsim_short_reduction_inputs");
+                    emitMaskSet(fullMasks, "grhsim_reduction_inputs");
+                    for (std::size_t idx : residualIndices)
+                    {
+                        const std::size_t w = static_cast<std::size_t>(graph.valueWidth(op.operands()[idx]));
+                        const std::string mask = scalarMaskExpr(w);
+                        const std::string val = "static_cast<std::uint64_t>(" + maskedScalarBitsExpr(operands[idx]) + ")";
+                        boolTerms.push_back("((" + val + " & " + mask + ") != UINT64_C(0))");
+                    }
+                    if (!boolTerms.empty())
+                    {
+                        return "(" + joinStrings(boolTerms, " || ") + ")";
+                    }
+                }
             }
 
             std::vector<std::string> terms;
@@ -19444,18 +20683,19 @@ template<class Index>
             std::size_t possiblePredicates = 0;
             for (OperationId id : ops)
             {
-                const auto op = graph.getOperation(id);
-                if (op.kind() == OperationKind::kConcat && op.operands().size() >= minFields &&
-                    op.operands().size() <= maxFields && ++possiblePredicates == minPredicates)
-                    break;
+                if (graph.opKind(id) == OperationKind::kConcat)
+                {
+                    const std::size_t nOps = graph.opOperands(id).size();
+                    if (nOps >= minFields && nOps <= maxFields && ++possiblePredicates == minPredicates)
+                        break;
+                }
             }
             if (possiblePredicates < minPredicates) return;
             std::unordered_set<ValueId, ValueIdHash> written;
             std::unordered_set<std::size_t> writtenBoolSlots;
             for (OperationId id : ops)
             {
-                const auto operation = graph.getOperation(id);
-                for (ValueId result : operation.results())
+                for (ValueId result : graph.opResults(id))
                 {
                     const auto value = canonicalMaterializedStorageValue(model, result);
                     written.insert(value);
@@ -19482,25 +20722,25 @@ template<class Index>
             bool effectsSeen = false;
             for (OperationId id : ops)
             {
-                const Operation op = graph.getOperation(id);
+                const OperationKind kind = graph.opKind(id);
                 // Unknown effects must not move a read ahead of its snapshot.
-                effectsSeen |= getAttribute<bool>(op, "hasSideEffects").value_or(false) ||
-                               op.kind() == OperationKind::kDpicCall || op.kind() == OperationKind::kSystemTask;
-                if (effectsSeen || op.kind() != OperationKind::kConcat ||
-                    op.results().size() != 1u || op.operands().size() < minFields ||
-                    op.operands().size() > maxFields || isEventValue(model, op.results()[0]) ||
-                    isMaterializedValue(model, op.results()[0]) || valueNeedsTrackedChange(model, op.results()[0]) ||
-                    context.storedValueRefByValue.contains(op.results()[0]) ||
-                    !std::ranges::all_of(op.operands(), stableBool))
+                effectsSeen |= opHasSideEffectsFast(graph, id) ||
+                               kind == OperationKind::kDpicCall || kind == OperationKind::kSystemTask;
+                if (effectsSeen || kind != OperationKind::kConcat) continue;
+                const auto results = graph.opResults(id);
+                const auto opOperands = graph.opOperands(id);
+                if (results.size() != 1u || opOperands.size() < minFields ||
+                    opOperands.size() > maxFields || isEventValue(model, results[0]) ||
+                    isMaterializedValue(model, results[0]) || valueNeedsTrackedChange(model, results[0]) ||
+                    context.storedValueRefByValue.contains(results[0]) ||
+                    !std::ranges::all_of(opOperands, stableBool))
                     continue;
                 // Reuse the complete reduction-only use proof, including scope,
                 // ordering, widths and rejection of mixed AND/OR families.
-                const std::vector<std::string> dummy(op.operands().size(), "false");
-                if (!scalarConcatReductionExpr(graph, model, op, dummy, context,
-                                               model.scalarConcatReductionMinFields))
+                if (!canScalarConcatReduce(graph, model, id, context))
                     continue;
                 candidates.push_back(id);
-                for (ValueId value : op.operands())
+                for (ValueId value : opOperands)
                 {
                     if (bitByValue.emplace(value, inputs.size()).second)
                         inputs.push_back(value);
@@ -19514,11 +20754,10 @@ template<class Index>
             predicates.reserve(candidates.size());
             for (OperationId id : candidates)
             {
-                const Operation op = graph.getOperation(id);
                 std::uint64_t mask = 0;
-                for (ValueId value : op.operands()) mask |= UINT64_C(1) << bitByValue.at(value);
-                const Value result = graph.getValue(op.results()[0]);
-                const auto kind = graph.getOperation(result.users().front().operation).kind();
+                for (ValueId value : graph.opOperands(id)) mask |= UINT64_C(1) << bitByValue.at(value);
+                const ValueId resVal = graph.opResults(id)[0];
+                const auto kind = graph.opKind(graph.valueUsers(resVal).front().operation);
                 const bool andFamily = kind == OperationKind::kReduceAnd || kind == OperationKind::kReduceNand;
                 predicates.emplace_back(mask, andFamily);
                 distinctPredicates.emplace(mask, andFamily);
@@ -19559,6 +20798,9 @@ template<class Index>
                     "((" + std::string(shortFields ? "grhsim_short_reduction_inputs" : "grhsim_reduction_inputs") +
                     " & " + literal + ") != " +
                     (andFamily ? literal : "UINT64_C(0)") + ")");
+                context.packedConcatMaskInfoByValue.emplace(
+                    op.results()[0],
+                    PackedConcatMaskInfo{.mask = mask, .andFamily = andFamily, .shortWord = shortFields});
             }
         }
 
@@ -20415,10 +21657,10 @@ template<class Index>
             const auto &positions = context.demandedBitComputePositions;
             for (OperationId id : ops)
             {
-                const Operation concat = graph.getOperation(id);
-                if (concat.kind() != OperationKind::kConcat || concat.results().size() != 1u ||
-                    !positions.contains(id) || getAttribute<bool>(concat, "hasSideEffects").value_or(false)) continue;
-                const ValueId value = concat.results()[0];
+                if (graph.opKind(id) != OperationKind::kConcat) continue;
+                const auto concatResults = graph.opResults(id);
+                if (concatResults.size() != 1u || !positions.contains(id) || opHasSideEffectsFast(graph, id)) continue;
+                const ValueId value = concatResults[0];
                 // At least four words: a scalar slice needs at most two of them.
                 // Escaping, tracked and already-specialized representations keep
                 // their ordinary snapshot. No graph or activation edges change.
@@ -20426,23 +21668,26 @@ template<class Index>
                     isEventValue(model, value) || valueNeedsTrackedChange(model, value) ||
                     packedArrayLaneViewForSourceValue(model, value) != nullptr ||
                     context.storedValueRefByValue.contains(value)) continue;
-                const Value info = graph.getValue(value);
-                if (info.users().size() != 1u) continue;
-                const OperationId sliceId = info.users()[0].operation;
+                const auto users = graph.valueUsers(value);
+                if (users.size() != 1u) continue;
+                const OperationId sliceId = users[0].operation;
                 const auto use = positions.find(sliceId);
                 if (use == positions.end() || use->second <= positions.at(id)) continue;
-                const Operation slice = graph.getOperation(sliceId);
-                if (slice.kind() != OperationKind::kSliceDynamic || slice.operands().size() != 2u ||
-                    slice.operands()[0] != value || slice.results().size() != 1u ||
-                    !isScalarLogicValue(graph, slice.results()[0]) || isEventValue(model, slice.results()[0]) ||
-                    getAttribute<bool>(slice, "hasSideEffects").value_or(false) ||
-                    getAttribute<int64_t>(slice, "sliceWidth").value_or(1) != graph.valueWidth(slice.results()[0])) continue;
+                if (graph.opKind(sliceId) != OperationKind::kSliceDynamic) continue;
+                const auto sliceOperands = graph.opOperands(sliceId);
+                const auto sliceResults = graph.opResults(sliceId);
+                const auto *sliceWidthPtr = getOpAttrPtr<int64_t>(graph, sliceId, "sliceWidth");
+                if (sliceOperands.size() != 2u ||
+                    sliceOperands[0] != value || sliceResults.size() != 1u ||
+                    !isScalarLogicValue(graph, sliceResults[0]) || isEventValue(model, sliceResults[0]) ||
+                    opHasSideEffectsFast(graph, sliceId) ||
+                    (sliceWidthPtr != nullptr ? *sliceWidthPtr : 1) != graph.valueWidth(sliceResults[0])) continue;
 
                 bool safe = true;
                 std::size_t width = 0;
                 std::unordered_set<std::string> storage;
                 std::vector<ValueId> snapshots;
-                for (ValueId input : concat.operands())
+                for (ValueId input : graph.opOperands(id))
                 {
                     if (isEventValue(model, input) || model.directStateReadSymbolByValue.contains(input))
                     { safe = false; break; }
@@ -20451,8 +21696,7 @@ template<class Index>
                     {
                         if (!model.indexedConcatWideConstants) { safe = false; break; }
                         const auto bits = constLogicValue(graph, input, graph.valueWidth(input));
-                        if (!bits || getAttribute<bool>(graph.getOperation(graph.valueDef(input)),
-                                                        "hasSideEffects").value_or(false))
+                        if (!bits || opHasSideEffectsFast(graph, graph.valueDef(input)))
                         { safe = false; break; }
                         // Known wide padding is sliced at emit time. It never
                         // becomes a captured array or a deferred computation.
@@ -20468,7 +21712,7 @@ template<class Index>
                     {
                         const OperationId def = graph.valueDef(input);
                         if (!def.valid()) { safe = false; break; }
-                        if (graph.getOperation(def).kind() == OperationKind::kConstant) continue;
+                        if (graph.opKind(def) == OperationKind::kConstant) continue;
                         const auto pos = positions.find(def);
                         if (pos == positions.end() || pos->second >= positions.at(id)) { safe = false; break; }
                         // A local expression may otherwise reread mutable leaves.
@@ -20479,11 +21723,11 @@ template<class Index>
                 if (!safe || width != static_cast<std::size_t>(graph.valueWidth(value))) continue;
                 for (std::size_t i = positions.at(id) + 1u; safe && i < use->second; ++i)
                 {
-                    const Operation op = graph.getOperation(ops[i]);
-                    if (!positions.contains(ops[i]) || !isDeferredActivationForwardPureKind(op.kind()) ||
-                        op.kind() == OperationKind::kBehaviorComputeGroup ||
-                        getAttribute<bool>(op, "hasSideEffects").value_or(false)) { safe = false; break; }
-                    for (ValueId result : op.results())
+                    const OperationKind midKind = graph.opKind(ops[i]);
+                    if (!positions.contains(ops[i]) || !isDeferredActivationForwardPureKind(midKind) ||
+                        midKind == OperationKind::kBehaviorComputeGroup ||
+                        opHasSideEffectsFast(graph, ops[i])) { safe = false; break; }
+                    for (ValueId result : graph.opResults(ops[i]))
                     {
                         if (isEventValue(model, result) || (isMaterializedValue(model, result) &&
                             storage.contains(valueRef(model, canonicalMaterializedStorageValue(model, result)))))
@@ -20494,7 +21738,7 @@ template<class Index>
                 context.indexedConcatSlices.emplace(value, sliceId);
                 context.preserveLocalSnapshot.insert(snapshots.begin(), snapshots.end());
                 // The slice itself must not move past a later store either.
-                context.preserveLocalSnapshot.insert(slice.results()[0]);
+                context.preserveLocalSnapshot.insert(sliceResults[0]);
             }
         }
 
@@ -21078,6 +22322,7 @@ template<class Index>
             ValueId condition;
             ValueId selected;
             bool selectOnTrue = true;
+            bool conditionIsMaskWord0 = false;
         };
 
         struct PriorityMuxChain
@@ -21099,12 +22344,156 @@ template<class Index>
             std::unordered_set<OperationId, OperationIdHash> absorbed;
         };
 
+        struct BroadcastMaskSelectorCond
+        {
+            ValueId value;
+            bool selectOnTrue = true;
+            bool isMaskWord0 = false;
+        };
+
+        BroadcastMaskSelectorCond peelBroadcastMaskSelector(
+            const Graph &graph,
+            const EmitModel &model,
+            const std::unordered_map<OperationId, std::size_t, OperationIdHash> &position,
+            ValueId maskVal,
+            std::size_t consumerPos)
+        {
+            bool selectOnTrue = true;
+            ValueId cur = maskVal;
+            std::size_t beforePos = consumerPos;
+            while (true)
+            {
+                if (graph.valueWidth(cur) == 1)
+                {
+                    return BroadcastMaskSelectorCond{.value = cur, .selectOnTrue = selectOnTrue, .isMaskWord0 = false};
+                }
+                if (isMaterializedValue(model, cur) || valueNeedsTrackedChange(model, cur) ||
+                    model.coveredStateViews.contains(cur) || model.directInvertedBoolStateValues.contains(cur))
+                {
+                    break;
+                }
+                const OperationId defId = graph.valueDef(cur);
+                const auto posIt = position.find(defId);
+                if (!defId.valid() || posIt == position.end() || posIt->second >= beforePos)
+                {
+                    break;
+                }
+                const Operation defOp = graph.getOperation(defId);
+                const auto opsSpan = defOp.operands();
+                if ((defOp.kind() == OperationKind::kAssign || defOp.kind() == OperationKind::kReplicate ||
+                     defOp.kind() == OperationKind::kSliceStatic) &&
+                    opsSpan.size() == 1u)
+                {
+                    beforePos = posIt->second;
+                    cur = opsSpan[0];
+                    continue;
+                }
+                if (defOp.kind() == OperationKind::kNot && opsSpan.size() == 1u)
+                {
+                    selectOnTrue = !selectOnTrue;
+                    beforePos = posIt->second;
+                    cur = opsSpan[0];
+                    continue;
+                }
+                if (defOp.kind() == OperationKind::kConcat && !opsSpan.empty() &&
+                    std::all_of(opsSpan.begin(), opsSpan.end(), [&](ValueId v) { return v == opsSpan[0]; }))
+                {
+                    beforePos = posIt->second;
+                    cur = opsSpan[0];
+                    continue;
+                }
+                if (defOp.kind() == OperationKind::kMux && opsSpan.size() == 3u &&
+                    graph.valueWidth(opsSpan[0]) == 1)
+                {
+                    const int32_t w = graph.valueWidth(cur);
+                    if (isConstLogicAllOnes(graph, opsSpan[1], w) && isConstLogicAllZero(graph, opsSpan[2], w))
+                    {
+                        return BroadcastMaskSelectorCond{
+                            .value = opsSpan[0], .selectOnTrue = selectOnTrue, .isMaskWord0 = false};
+                    }
+                    if (isConstLogicAllZero(graph, opsSpan[1], w) && isConstLogicAllOnes(graph, opsSpan[2], w))
+                    {
+                        return BroadcastMaskSelectorCond{
+                            .value = opsSpan[0], .selectOnTrue = !selectOnTrue, .isMaskWord0 = false};
+                    }
+                }
+                break;
+            }
+            return BroadcastMaskSelectorCond{.value = cur, .selectOnTrue = selectOnTrue, .isMaskWord0 = true};
+        }
+
+        void absorbDeadLocalChainOps(
+            const Graph &graph,
+            const EmitModel &model,
+            const std::vector<OperationId> &ops,
+            const std::unordered_map<OperationId, std::size_t, OperationIdHash> &position,
+            const std::unordered_set<OperationId, OperationIdHash> &rootOps,
+            const std::unordered_set<ValueId, ValueIdHash> &rootLiveOperands,
+            std::unordered_set<OperationId, OperationIdHash> &absorbed)
+        {
+            if (rootOps.empty())
+            {
+                return;
+            }
+            std::unordered_set<ValueId, ValueIdHash> liveValues = rootLiveOperands;
+            for (std::size_t idx = ops.size(); idx-- > 0;)
+            {
+                const OperationId opId = ops[idx];
+                if (rootOps.contains(opId) || absorbed.contains(opId))
+                {
+                    continue;
+                }
+                const Operation op = graph.getOperation(opId);
+                bool canAbsorb = isDeferredActivationForwardPureKind(op.kind()) &&
+                                 !getAttribute<bool>(op, "hasSideEffects").value_or(false) &&
+                                 op.results().size() == 1u;
+                if (canAbsorb)
+                {
+                    const ValueId res = op.results()[0];
+                    const Value valInfo = graph.getValue(res);
+                    if (liveValues.contains(res) || valInfo.isOutput() || valInfo.isInout() ||
+                        isMaterializedValue(model, res) || valueNeedsTrackedChange(model, res) ||
+                        model.coveredStateViews.contains(res) || model.directInvertedBoolStateValues.contains(res))
+                    {
+                        canAbsorb = false;
+                    }
+                    else
+                    {
+                        for (const auto &user : valInfo.users())
+                        {
+                            if (!position.contains(user.operation) ||
+                                (!absorbed.contains(user.operation) && !rootOps.contains(user.operation)))
+                            {
+                                canAbsorb = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (canAbsorb)
+                {
+                    absorbed.insert(opId);
+                }
+                else
+                {
+                    for (ValueId operand : op.operands())
+                    {
+                        liveValues.insert(operand);
+                    }
+                }
+            }
+        }
+
         PriorityMuxPlan collectPriorityMuxChains(const Graph &graph,
                                                  const EmitModel &model,
-                                                 const std::vector<OperationId> &ops)
+                                                 const std::vector<OperationId> &ops,
+                                                 bool allowWideAndBitmask = false,
+                                                 bool onlyWideOrBitmask = false)
         {
             PriorityMuxPlan plan;
             std::unordered_map<ValueId, std::size_t, ValueIdHash> producer;
+            std::map<std::pair<ValueSlotScalarKind, std::size_t>, std::vector<std::size_t>> scalarSlotWritePositions;
+            std::unordered_map<std::string, std::vector<std::size_t>> wideSlotWritePositions;
             std::unordered_map<OperationId, std::size_t, OperationIdHash> position;
             for (std::size_t i = 0; i < ops.size(); ++i)
             {
@@ -21120,39 +22509,185 @@ template<class Index>
                 position.emplace(ops[i], i);
                 for (ValueId result : op.results())
                 {
-                    if (graph.valueType(result) != ValueType::Logic || isEventValue(model, result) ||
-                        !producer.emplace(canonicalMaterializedStorageValue(model, result), i).second)
+                    const ValueId canon = canonicalMaterializedStorageValue(model, result);
+                    if (graph.valueType(result) != ValueType::Logic ||
+                        !producer.emplace(canon, i).second)
                     {
                         return {};
                     }
+                    if (const auto slotIt = model.valueScalarSlotByValue.find(canon);
+                        slotIt != model.valueScalarSlotByValue.end())
+                    {
+                        scalarSlotWritePositions[{slotIt->second.kind, slotIt->second.slotIndex}].push_back(i);
+                    }
+                    if (const auto wSlotIt = model.valueWideSlotByValue.find(canon);
+                        wSlotIt != model.valueWideSlotByValue.end())
+                    {
+                        wideSlotWritePositions[provedZeroWideSlotKey(wSlotIt->second)].push_back(i);
+                    }
                 }
             }
-            // Delay only reads whose storage is not overwritten in between.
-            // This rejects old-value reads and aliases with multiple writers.
-            for (std::size_t i = 0; i < ops.size(); ++i)
-            {
-                const Operation op = graph.getOperation(ops[i]);
-                for (ValueId operand : op.operands())
+            // Delay only candidate reads whose storage is produced beforehand and not overwritten before the root.
+            const auto canReadValueAt = [&](ValueId operand, std::size_t readPos) -> bool {
+                if (graph.valueType(operand) != ValueType::Logic || isEventValue(model, operand))
                 {
-                    if (graph.valueType(operand) != ValueType::Logic || isEventValue(model, operand))
+                    return false;
+                }
+                const OperationId rawDef = graph.valueDef(operand);
+                if (rawDef.valid())
+                {
+                    const auto posIt = position.find(rawDef);
+                    if (posIt != position.end() && posIt->second >= readPos)
                     {
-                        return {};
-                    }
-                    const auto it = producer.find(canonicalMaterializedStorageValue(model, operand));
-                    if (it != producer.end() && it->second >= i)
-                    {
-                        return {};
+                        return false;
                     }
                 }
-            }
-            const auto eligibleMux = [&](OperationId opId, int32_t width) {
+                const ValueId canon = canonicalMaterializedStorageValue(model, operand);
+                const auto prodIt = producer.find(canon);
+                if (prodIt != producer.end() && prodIt->second >= readPos)
+                {
+                    return false;
+                }
+                const bool producedHere = (prodIt != producer.end());
+                const std::size_t minPos = producedHere ? prodIt->second : 0u;
+                const auto hasClobber = [&](const std::vector<std::size_t> &writes) {
+                    return std::any_of(writes.begin(), writes.end(), [&](std::size_t wPos) {
+                        return producedHere ? (wPos > minPos && wPos <= readPos) : (wPos <= readPos);
+                    });
+                };
+                if (const auto slotIt = model.valueScalarSlotByValue.find(canon);
+                    slotIt != model.valueScalarSlotByValue.end())
+                {
+                    const auto writesIt = scalarSlotWritePositions.find({slotIt->second.kind, slotIt->second.slotIndex});
+                    if (writesIt != scalarSlotWritePositions.end() && hasClobber(writesIt->second))
+                    {
+                        return false;
+                    }
+                }
+                if (const auto wSlotIt = model.valueWideSlotByValue.find(canon);
+                    wSlotIt != model.valueWideSlotByValue.end())
+                {
+                    const auto writesIt = wideSlotWritePositions.find(provedZeroWideSlotKey(wSlotIt->second));
+                    if (writesIt != wideSlotWritePositions.end() && hasClobber(writesIt->second))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            struct ParsedMuxStage
+            {
+                BroadcastMaskSelectorCond cond;
+                ValueId trueVal;
+                ValueId falseVal;
+                std::vector<OperationId> internalOps;
+                bool isBitmaskMux = false;
+            };
+            const auto parseMuxStage = [&](OperationId opId, int32_t width) -> std::optional<ParsedMuxStage> {
                 const Operation op = graph.getOperation(opId);
-                return op.kind() == OperationKind::kMux && op.results().size() == 1u &&
-                       op.operands().size() == 3u &&
-                       isScalarLogicValue(graph, op.operands()[0]) &&
-                       graph.valueWidth(op.results()[0]) == width &&
-                       graph.valueWidth(op.operands()[1]) == width &&
-                       graph.valueWidth(op.operands()[2]) == width;
+                if (op.results().size() != 1u || graph.valueWidth(op.results()[0]) != width)
+                {
+                    return std::nullopt;
+                }
+                const auto operands = op.operands();
+                if (op.kind() == OperationKind::kMux && operands.size() == 3u &&
+                    isScalarLogicValue(graph, operands[0]) &&
+                    graph.valueWidth(operands[1]) == width &&
+                    graph.valueWidth(operands[2]) == width)
+                {
+                    return ParsedMuxStage{
+                        .cond = BroadcastMaskSelectorCond{
+                            .value = operands[0], .selectOnTrue = true, .isMaskWord0 = false},
+                        .trueVal = operands[1],
+                        .falseVal = operands[2],
+                        .internalOps = {},
+                        .isBitmaskMux = false,
+                    };
+                }
+                if (!allowWideAndBitmask || width < 2 || op.kind() != OperationKind::kOr || operands.size() != 2u)
+                {
+                    return std::nullopt;
+                }
+                const auto canAbsorbTemp = [&](ValueId v, OperationId expectedUser) -> OperationId {
+                    if (isMaterializedValue(model, v) || valueNeedsTrackedChange(model, v) ||
+                        model.coveredStateViews.contains(v) || model.directInvertedBoolStateValues.contains(v) ||
+                        graph.valueWidth(v) != width)
+                    {
+                        return OperationId::invalid();
+                    }
+                    const Value vInfo = graph.getValue(v);
+                    if (vInfo.isOutput() || vInfo.isInout() || vInfo.users().size() != 1u ||
+                        vInfo.users()[0].operation != expectedUser)
+                    {
+                        return OperationId::invalid();
+                    }
+                    const OperationId def = graph.valueDef(v);
+                    if (!def.valid() || !position.contains(def) || plan.absorbed.contains(def))
+                    {
+                        return OperationId::invalid();
+                    }
+                    return def;
+                };
+                const OperationId andId0 = canAbsorbTemp(operands[0], opId);
+                const OperationId andId1 = canAbsorbTemp(operands[1], opId);
+                if (!andId0.valid() || !andId1.valid() || andId0 == andId1)
+                {
+                    return std::nullopt;
+                }
+                const Operation andOp0 = graph.getOperation(andId0);
+                const Operation andOp1 = graph.getOperation(andId1);
+                if (andOp0.kind() != OperationKind::kAnd || andOp0.operands().size() != 2u ||
+                    andOp1.kind() != OperationKind::kAnd || andOp1.operands().size() != 2u)
+                {
+                    return std::nullopt;
+                }
+                const auto tryMatchArms = [&](OperationId posAndId, const Operation &posAnd,
+                                              OperationId negAndId, const Operation &negAnd)
+                    -> std::optional<ParsedMuxStage>
+                {
+                    for (std::size_t mIdx = 0; mIdx < 2u; ++mIdx)
+                    {
+                        const ValueId maskVal = posAnd.operands()[mIdx];
+                        const ValueId trueVal = posAnd.operands()[1u - mIdx];
+                        if (!model.allBitsEqualValues.contains(maskVal) || graph.valueWidth(trueVal) != width)
+                        {
+                            continue;
+                        }
+                        for (std::size_t nIdx = 0; nIdx < 2u; ++nIdx)
+                        {
+                            const ValueId notMaskVal = negAnd.operands()[nIdx];
+                            const ValueId falseVal = negAnd.operands()[1u - nIdx];
+                            if (graph.valueWidth(falseVal) != width)
+                            {
+                                continue;
+                            }
+                            const OperationId notId = canAbsorbTemp(notMaskVal, negAndId);
+                            if (!notId.valid())
+                            {
+                                continue;
+                            }
+                            const Operation notOp = graph.getOperation(notId);
+                            if (notOp.kind() == OperationKind::kNot && notOp.operands().size() == 1u &&
+                                notOp.operands()[0] == maskVal)
+                            {
+                                return ParsedMuxStage{
+                                    .cond = peelBroadcastMaskSelector(
+                                        graph, model, position, maskVal, position.at(posAndId)),
+                                    .trueVal = trueVal,
+                                    .falseVal = falseVal,
+                                    .internalOps = {posAndId, negAndId, notId},
+                                    .isBitmaskMux = true,
+                                };
+                            }
+                        }
+                    }
+                    return std::nullopt;
+                };
+                if (auto matched = tryMatchArms(andId0, andOp0, andId1, andOp1))
+                {
+                    return matched;
+                }
+                return tryMatchArms(andId1, andOp1, andId0, andOp0);
             };
             std::unordered_map<ValueId, std::optional<std::uint64_t>, ValueIdHash> constantChoices;
             const auto constantChoice = [&](ValueId value) {
@@ -21198,65 +22733,123 @@ template<class Index>
                 return constant;
             };
             std::unordered_set<OperationId, OperationIdHash> constantChains;
+            std::unordered_set<OperationId, OperationIdHash> rootSet;
+            std::unordered_set<ValueId, ValueIdHash> rootLiveOperands;
             for (std::size_t i = ops.size(); i-- > 0;)
             {
                 const Operation root = graph.getOperation(ops[i]);
-                if (plan.absorbed.contains(ops[i]) || constantChains.contains(ops[i]) || root.results().size() != 1u ||
-                    !isScalarLogicValue(graph, root.results()[0]))
+                if (plan.absorbed.contains(ops[i]) || constantChains.contains(ops[i]) || root.results().size() != 1u)
                 {
                     continue;
                 }
-                const int32_t width = graph.valueWidth(root.results()[0]);
-                if (!eligibleMux(ops[i], width))
+                const ValueId rootResult = root.results()[0];
+                if (onlyWideOrBitmask)
+                {
+                    if (!allowWideAndBitmask || !isWideLogicValue(graph, rootResult))
+                    {
+                        continue;
+                    }
+                }
+                else if (!isScalarLogicValue(graph, rootResult) &&
+                         (!allowWideAndBitmask || !isWideLogicValue(graph, rootResult)))
                 {
                     continue;
                 }
-                PriorityMuxChain chain{.result = root.results()[0], .fallback = {}, .arms = {}, .constantValues = {}, .computedValues = {}};
+                if (isEventValue(model, rootResult) ||
+                    model.coveredStateViews.contains(rootResult) ||
+                    model.directInvertedBoolStateValues.contains(rootResult))
+                {
+                    continue;
+                }
+                const int32_t width = graph.valueWidth(rootResult);
+                auto firstStage = parseMuxStage(ops[i], width);
+                if (!firstStage)
+                {
+                    continue;
+                }
+                PriorityMuxChain chain{.result = rootResult, .fallback = {}, .arms = {}, .constantValues = {}, .computedValues = {}};
                 std::vector<OperationId> members;
+                std::vector<OperationId> stageInternals;
+                bool anyBitmaskStage = false;
                 OperationId current = ops[i];
+                std::optional<ParsedMuxStage> stage = std::move(firstStage);
                 while (true)
                 {
                     members.push_back(current);
+                    anyBitmaskStage |= stage->isBitmaskMux;
+                    stageInternals.insert(stageInternals.end(), stage->internalOps.begin(), stage->internalOps.end());
                     const Operation op = graph.getOperation(current);
                     for (ValueId result : op.results())
                     {
                         chain.computedValues.push_back(result);
                     }
-                    const auto operands = op.operands();
-                    OperationId continuation = OperationId::invalid();
-                    std::size_t continuationArm = 2u;
-                    for (std::size_t arm : {2u, 1u})
+                    for (OperationId intId : stage->internalOps)
                     {
-                        const ValueId value = operands[arm];
+                        for (ValueId res : graph.getOperation(intId).results())
+                        {
+                            chain.computedValues.push_back(res);
+                        }
+                    }
+                    const std::array<ValueId, 2> armValues{stage->trueVal, stage->falseVal};
+                    OperationId continuation = OperationId::invalid();
+                    std::optional<ParsedMuxStage> nextStage;
+                    std::size_t continuationIdx = 1u;
+                    for (std::size_t idxChoice : {1u, 0u})
+                    {
+                        const ValueId value = armValues[idxChoice];
                         const OperationId def = graph.valueDef(value);
                         if (isMaterializedValue(model, value) || valueNeedsTrackedChange(model, value) ||
+                            model.coveredStateViews.contains(value) || model.directInvertedBoolStateValues.contains(value) ||
                             graph.getValue(value).users().size() != 1u || !position.contains(def) ||
-                            plan.absorbed.contains(def) || !eligibleMux(def, width))
+                            plan.absorbed.contains(def))
+                        {
+                            continue;
+                        }
+                        auto parsedNext = parseMuxStage(def, width);
+                        if (!parsedNext)
                         {
                             continue;
                         }
                         continuation = def;
-                        continuationArm = arm;
+                        nextStage = std::move(parsedNext);
+                        continuationIdx = idxChoice;
                         break;
                     }
-                    chain.arms.push_back({.condition = operands[0],
-                                          .selected = operands[3u - continuationArm],
-                                          .selectOnTrue = continuationArm == 2u});
+                    const bool selectTrueBranch = (continuationIdx == 1u);
+                    chain.arms.push_back({
+                        .condition = stage->cond.value,
+                        .selected = armValues[1u - continuationIdx],
+                        .selectOnTrue = selectTrueBranch ? stage->cond.selectOnTrue : !stage->cond.selectOnTrue,
+                        .conditionIsMaskWord0 = stage->cond.isMaskWord0,
+                    });
                     if (!continuation.valid())
                     {
-                        chain.fallback = operands[continuationArm];
+                        chain.fallback = armValues[continuationIdx];
                         break;
                     }
                     current = continuation;
+                    stage = std::move(nextStage);
                 }
-                if (members.size() < model.priorityMuxMinChainLength)
+                const bool wideMuxAccept = allowWideAndBitmask && width > 64 &&
+                                           (anyBitmaskStage || members.size() >= 2u);
+                if (onlyWideOrBitmask)
+                {
+                    if (!wideMuxAccept)
+                    {
+                        continue;
+                    }
+                }
+                else if (!wideMuxAccept && members.size() < model.priorityMuxMinChainLength)
                 {
                     continue;
                 }
                 // Constant choices do not benefit from a branch per candidate.
                 // Keep selects unless grouped bitmaps are explicitly enabled.
                 // Either leaf arm can be the fallback, including a dynamic one.
-                if (std::all_of(chain.arms.begin(), chain.arms.end() - 1,
+                if (width <= 64 &&
+                    std::all_of(chain.arms.begin(), chain.arms.end(),
+                                [&](const PriorityMuxArm &arm) { return !arm.conditionIsMaskWord0; }) &&
+                    std::all_of(chain.arms.begin(), chain.arms.end() - 1,
                                 [&](const PriorityMuxArm &arm) { return constantChoice(arm.selected).has_value(); }) &&
                     (constantChoice(chain.arms.back().selected) || constantChoice(chain.fallback)))
                 {
@@ -21277,11 +22870,30 @@ template<class Index>
                         chain.constantValues.push_back(*constantChoice(arm.selected));
                     }
                 }
+                if (!canReadValueAt(chain.fallback, i) ||
+                    !std::all_of(chain.arms.begin(), chain.arms.end(), [&](const PriorityMuxArm &arm) {
+                        return canReadValueAt(arm.condition, i) && canReadValueAt(arm.selected, i);
+                    }))
+                {
+                    continue;
+                }
                 for (std::size_t j = 1; j < members.size(); ++j)
                 {
                     plan.absorbed.insert(members[j]);
                 }
+                plan.absorbed.insert(stageInternals.begin(), stageInternals.end());
+                rootSet.insert(ops[i]);
+                rootLiveOperands.insert(chain.fallback);
+                for (const auto &arm : chain.arms)
+                {
+                    rootLiveOperands.insert(arm.condition);
+                    rootLiveOperands.insert(arm.selected);
+                }
                 plan.roots.emplace(ops[i], std::move(chain));
+            }
+            if (allowWideAndBitmask)
+            {
+                absorbDeadLocalChainOps(graph, model, ops, position, rootSet, rootLiveOperands, plan.absorbed);
             }
             return plan;
         }
@@ -21295,13 +22907,53 @@ template<class Index>
                                   DeferredActivationEmitContext &deferredContext,
                                   bool suppressChangePropagation = false)
         {
+            const auto armCondExpr = [&](const PriorityMuxArm &arm) -> std::string {
+                if (!arm.conditionIsMaskWord0)
+                {
+                    return truthyLogicValueExpr(graph, model, arm.condition, &context);
+                }
+                const std::string raw = resolvedScheduleValueExpr(model, arm.condition, &context);
+                if (isWideLogicValue(graph, arm.condition))
+                {
+                    return "((" + raw + "[0] & UINT64_C(1)) != UINT64_C(0))";
+                }
+                return "((" + raw + " & UINT64_C(1)) != UINT64_C(0))";
+            };
+            const int32_t resultWidth = graph.valueWidth(chain.result);
+            if (isWideLogicValue(graph, chain.result))
+            {
+                const std::string type = wordsArrayTypeForWidth(resultWidth);
+                const std::string name = "priority_mux_" + std::to_string(chain.result.index);
+                stream << "        // Wide priority mux chain: " << chain.arms.size() << " ordered choices.\n";
+                stream << "        " << type << " " << name << ";\n";
+                stream << "        do {\n";
+                for (const auto &arm : chain.arms)
+                {
+                    const std::string cond = armCondExpr(arm);
+                    stream << "            if (" << (arm.selectOnTrue ? "(" : "!(") << cond << ")) {\n";
+                    stream << "                " << name << " = "
+                           << resolvedScheduleValueExpr(model, arm.selected, &context) << ";\n";
+                    stream << "                break;\n";
+                    stream << "            }\n";
+                }
+                stream << "            " << name << " = "
+                       << resolvedScheduleValueExpr(model, chain.fallback, &context) << ";\n";
+                stream << "        } while (false);\n";
+                if ((static_cast<std::uint32_t>(resultWidth) % 64u) != 0u)
+                {
+                    stream << "        grhsim_trunc_words(" << name << ", " << resultWidth << "u);\n";
+                }
+                emitLogicAssignFromWideWordsExpr(
+                    stream, graph, model, chain.result, name, &context, &activationContext, &deferredContext);
+                return;
+            }
             const std::string type = cppTypeForValue(graph, chain.result);
             const std::string name = "priority_mux_" + std::to_string(chain.result.index);
             const auto selectedExpr = [&](ValueId value) {
                 return "static_cast<" + type + ">(" +
                        scalarTruncExpr("static_cast<std::uint64_t>(" +
                                            resolvedScheduleValueExpr(model, value, &context) + ")",
-                                       static_cast<std::size_t>(graph.valueWidth(chain.result))) + ")";
+                                       static_cast<std::size_t>(resultWidth)) + ")";
             };
             if (!chain.constantValues.empty())
             {
@@ -21324,7 +22976,7 @@ template<class Index>
                     for (std::size_t i = begin; i < end; ++i)
                     {
                         const auto &arm = chain.arms[i];
-                        const std::string cond = truthyLogicValueExpr(graph, model, arm.condition, &context);
+                        const std::string cond = armCondExpr(arm);
                         stream << "                (static_cast<std::uint64_t>("
                                << (arm.selectOnTrue ? "(" : "!(") << cond << ")) << " << i - begin << "u)"
                                << (i + 1u == end ? ";\n" : " |\n");
@@ -21358,7 +23010,7 @@ template<class Index>
             stream << "        do {\n";
             for (const auto &arm : chain.arms)
             {
-                const std::string cond = truthyLogicValueExpr(graph, model, arm.condition, &context);
+                const std::string cond = armCondExpr(arm);
                 stream << "            if (" << (arm.selectOnTrue ? "(" : "!(") << cond << ")) {\n";
                 stream << "                " << name << " = " << selectedExpr(arm.selected) << ";\n";
                 stream << "                break;\n";
@@ -21377,6 +23029,668 @@ template<class Index>
                                           &deferredContext,
                                           false,
                                           suppressChangePropagation);
+        }
+
+        struct Mux1HSelectorDesc
+        {
+            ValueId selector;
+            std::optional<std::size_t> boolSlotIndex;
+            bool selectOnTrue = true;
+            bool isMaskWord0 = false;
+        };
+
+        struct Mux1HRootMember
+        {
+            OperationId rootOp;
+            ValueId result;
+            std::vector<ValueId> choices;
+        };
+
+        struct Mux1HTableReadFamily
+        {
+            std::vector<Mux1HSelectorDesc> selectors;
+            std::vector<Mux1HRootMember> members;
+        };
+
+        struct Mux1HTableReadPlan
+        {
+            std::unordered_map<OperationId, std::size_t, OperationIdHash> roots;
+            std::unordered_set<OperationId, OperationIdHash> absorbed;
+            std::vector<Mux1HTableReadFamily> families;
+        };
+
+        Mux1HTableReadPlan collectMux1HTableReads(const Graph &graph,
+                                                  const EmitModel &model,
+                                                  const std::vector<OperationId> &ops,
+                                                  const PriorityMuxPlan &priorityMuxPlan)
+        {
+            Mux1HTableReadPlan plan;
+            std::unordered_map<ValueId, std::size_t, ValueIdHash> producer;
+            std::map<std::pair<ValueSlotScalarKind, std::size_t>, std::vector<std::size_t>> slotWritePositions;
+            std::unordered_map<std::string, std::vector<std::size_t>> wideSlotWritePositions;
+            std::unordered_map<OperationId, std::size_t, OperationIdHash> position;
+            for (std::size_t i = 0; i < ops.size(); ++i)
+            {
+                const Operation op = graph.getOperation(ops[i]);
+                if (isRegToMemIntentBypassOp(model, ops[i]) ||
+                    getAttribute<bool>(op, "hasSideEffects").value_or(false) ||
+                    (op.kind() != OperationKind::kRegisterReadPort &&
+                     op.kind() != OperationKind::kLatchReadPort &&
+                     !isDeferredActivationForwardPureKind(op.kind())))
+                {
+                    return {};
+                }
+                position.emplace(ops[i], i);
+                for (ValueId result : op.results())
+                {
+                    if (graph.valueType(result) != ValueType::Logic ||
+                        !producer.emplace(canonicalMaterializedStorageValue(model, result), i).second)
+                    {
+                        return {};
+                    }
+                    const ValueId canon = canonicalMaterializedStorageValue(model, result);
+                    if (const auto slotIt = model.valueScalarSlotByValue.find(canon);
+                        slotIt != model.valueScalarSlotByValue.end())
+                    {
+                        slotWritePositions[{slotIt->second.kind, slotIt->second.slotIndex}].push_back(i);
+                    }
+                    if (const auto wSlotIt = model.valueWideSlotByValue.find(canon);
+                        wSlotIt != model.valueWideSlotByValue.end())
+                    {
+                        wideSlotWritePositions[provedZeroWideSlotKey(wSlotIt->second)].push_back(i);
+                    }
+                }
+            }
+            const auto canReadValueAt = [&](ValueId operand, std::size_t readPos) -> bool {
+                if (graph.valueType(operand) != ValueType::Logic || isEventValue(model, operand))
+                {
+                    return false;
+                }
+                const OperationId rawDef = graph.valueDef(operand);
+                if (rawDef.valid())
+                {
+                    const auto posIt = position.find(rawDef);
+                    if (posIt != position.end() && posIt->second >= readPos)
+                    {
+                        return false;
+                    }
+                }
+                const ValueId canon = canonicalMaterializedStorageValue(model, operand);
+                const auto prodIt = producer.find(canon);
+                if (prodIt != producer.end() && prodIt->second >= readPos)
+                {
+                    return false;
+                }
+                const bool producedHere = (prodIt != producer.end());
+                const std::size_t minPos = producedHere ? prodIt->second : 0u;
+                const auto hasClobber = [&](const std::vector<std::size_t> &writes) {
+                    return std::any_of(writes.begin(), writes.end(), [&](std::size_t wPos) {
+                        return producedHere ? (wPos > minPos && wPos <= readPos) : (wPos <= readPos);
+                    });
+                };
+                if (const auto slotIt = model.valueScalarSlotByValue.find(canon);
+                    slotIt != model.valueScalarSlotByValue.end())
+                {
+                    const auto writesIt = slotWritePositions.find({slotIt->second.kind, slotIt->second.slotIndex});
+                    if (writesIt != slotWritePositions.end() && hasClobber(writesIt->second))
+                    {
+                        return false;
+                    }
+                }
+                if (const auto wSlotIt = model.valueWideSlotByValue.find(canon);
+                    wSlotIt != model.valueWideSlotByValue.end())
+                {
+                    const auto writesIt = wideSlotWritePositions.find(provedZeroWideSlotKey(wSlotIt->second));
+                    if (writesIt != wideSlotWritePositions.end() && hasClobber(writesIt->second))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            const auto isZeroChoice = [&](ValueId value) {
+                std::size_t before = ops.size();
+                while (true)
+                {
+                    if (model.provedZeroValues.contains(value))
+                    {
+                        return true;
+                    }
+                    const OperationId def = graph.valueDef(value);
+                    if (!def.valid())
+                    {
+                        return false;
+                    }
+                    const Operation op = graph.getOperation(def);
+                    if (op.kind() == OperationKind::kConstant)
+                    {
+                        return isConstLogicAllZero(graph, value, graph.valueWidth(value));
+                    }
+                    const auto pos = position.find(def);
+                    if (op.kind() != OperationKind::kAssign || op.operands().size() != 1u ||
+                        op.results().size() != 1u || pos == position.end() || pos->second >= before ||
+                        graph.valueWidth(op.operands()[0]) != graph.valueWidth(value))
+                    {
+                        return false;
+                    }
+                    before = pos->second;
+                    value = op.operands()[0];
+                }
+            };
+
+            const auto resolveBoolSlot = [&](ValueId sel) -> std::optional<std::size_t> {
+                if (graph.valueType(sel) != ValueType::Logic || graph.valueWidth(sel) != 1 ||
+                    isEventValue(model, sel) || !isMaterializedValue(model, sel) ||
+                    model.inputFieldByValue.contains(sel) ||
+                    model.directStateReadSymbolByValue.contains(sel) ||
+                    model.directInvertedBoolStateValues.contains(sel))
+                {
+                    return std::nullopt;
+                }
+                const ValueId canon = canonicalMaterializedStorageValue(model, sel);
+                const auto it = model.valueScalarSlotByValue.find(canon);
+                if (it == model.valueScalarSlotByValue.end() || it->second.kind != ValueSlotScalarKind::kBool)
+                {
+                    return std::nullopt;
+                }
+                return it->second.slotIndex;
+            };
+
+            struct RawTreeCandidate
+            {
+                OperationId rootOp;
+                std::size_t rootPos;
+                ValueId result;
+                std::vector<Mux1HSelectorDesc> selectors;
+                std::vector<ValueId> choices;
+                std::vector<OperationId> internalOps;
+            };
+
+            std::vector<RawTreeCandidate> candidates;
+            std::unordered_set<OperationId, OperationIdHash> claimedInternal;
+
+            for (std::size_t i = ops.size(); i-- > 0;)
+            {
+                const OperationId rootId = ops[i];
+                if (priorityMuxPlan.absorbed.contains(rootId) || priorityMuxPlan.roots.contains(rootId) ||
+                    claimedInternal.contains(rootId))
+                {
+                    continue;
+                }
+                const Operation root = graph.getOperation(rootId);
+                if (root.kind() != OperationKind::kOr || root.operands().size() != 2u ||
+                    root.results().size() != 1u || graph.valueType(root.results()[0]) != ValueType::Logic)
+                {
+                    continue;
+                }
+                const ValueId rootResult = root.results()[0];
+                const int32_t width = graph.valueWidth(rootResult);
+                if (width < 1 ||
+                    isEventValue(model, rootResult) ||
+                    model.coveredStateViews.contains(rootResult) ||
+                    model.directInvertedBoolStateValues.contains(rootResult))
+                {
+                    continue;
+                }
+
+                std::vector<ValueId> worklist{root.operands()[1], root.operands()[0]};
+                std::vector<OperationId> treeInternalOps;
+                std::unordered_set<OperationId, OperationIdHash> visitedOps;
+                struct LeafPair
+                {
+                    Mux1HSelectorDesc sel;
+                    ValueId data;
+                    std::optional<ValueId> altSel1Bit;
+                };
+                std::vector<LeafPair> leaves;
+                bool ok = true;
+
+                while (!worklist.empty())
+                {
+                    const ValueId v = worklist.back();
+                    worklist.pop_back();
+                    const OperationId defId = graph.valueDef(v);
+                    if (!defId.valid() || !position.contains(defId) || visitedOps.contains(defId) ||
+                        priorityMuxPlan.absorbed.contains(defId) || priorityMuxPlan.roots.contains(defId) ||
+                        claimedInternal.contains(defId) ||
+                        isMaterializedValue(model, v) || valueNeedsTrackedChange(model, v) ||
+                        model.coveredStateViews.contains(v) || model.directInvertedBoolStateValues.contains(v) ||
+                        graph.getValue(v).users().size() != 1u ||
+                        graph.valueType(v) != ValueType::Logic || graph.valueWidth(v) != width)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    const Operation defOp = graph.getOperation(defId);
+                    if (defOp.kind() == OperationKind::kOr && defOp.operands().size() == 2u &&
+                        defOp.results().size() == 1u)
+                    {
+                        visitedOps.insert(defId);
+                        treeInternalOps.push_back(defId);
+                        worklist.push_back(defOp.operands()[1]);
+                        worklist.push_back(defOp.operands()[0]);
+                    }
+                    else if (defOp.kind() == OperationKind::kMux && defOp.operands().size() == 3u &&
+                             defOp.results().size() == 1u &&
+                             isScalarLogicValue(graph, defOp.operands()[0]) &&
+                             graph.valueWidth(defOp.operands()[0]) == 1 &&
+                             graph.valueType(defOp.operands()[1]) == ValueType::Logic &&
+                             graph.valueWidth(defOp.operands()[1]) == width &&
+                             graph.valueWidth(defOp.operands()[2]) == width &&
+                             isZeroChoice(defOp.operands()[2]))
+                    {
+                        visitedOps.insert(defId);
+                        treeInternalOps.push_back(defId);
+                        leaves.push_back(LeafPair{
+                            .sel = Mux1HSelectorDesc{
+                                .selector = defOp.operands()[0],
+                                .boolSlotIndex = resolveBoolSlot(defOp.operands()[0]),
+                                .selectOnTrue = true,
+                                .isMaskWord0 = false,
+                            },
+                            .data = defOp.operands()[1],
+                            .altSel1Bit = std::nullopt,
+                        });
+                    }
+                    else if (width == 1 && defOp.kind() == OperationKind::kAnd && defOp.operands().size() == 2u &&
+                             defOp.results().size() == 1u &&
+                             graph.valueWidth(defOp.operands()[0]) == 1 &&
+                             graph.valueWidth(defOp.operands()[1]) == 1)
+                    {
+                        visitedOps.insert(defId);
+                        treeInternalOps.push_back(defId);
+                        const ValueId op0 = defOp.operands()[0];
+                        const ValueId op1 = defOp.operands()[1];
+                        const auto s0 = resolveBoolSlot(op0);
+                        const auto s1 = resolveBoolSlot(op1);
+                        const bool preferOp1 = !s0.has_value() && s1.has_value();
+                        const ValueId primary = preferOp1 ? op1 : op0;
+                        const ValueId secondary = preferOp1 ? op0 : op1;
+                        leaves.push_back(LeafPair{
+                            .sel = Mux1HSelectorDesc{
+                                .selector = primary,
+                                .boolSlotIndex = preferOp1 ? s1 : s0,
+                                .selectOnTrue = true,
+                                .isMaskWord0 = false,
+                            },
+                            .data = secondary,
+                            .altSel1Bit = (s0.has_value() && s1.has_value())
+                                              ? std::optional<ValueId>(secondary)
+                                              : std::nullopt,
+                        });
+                    }
+                    else if (width > 1 && defOp.kind() == OperationKind::kAnd && defOp.operands().size() == 2u &&
+                             defOp.results().size() == 1u &&
+                             graph.valueWidth(defOp.operands()[0]) == width &&
+                             graph.valueWidth(defOp.operands()[1]) == width)
+                    {
+                        std::optional<std::size_t> maskIdx;
+                        if (model.allBitsEqualValues.contains(defOp.operands()[1]))
+                            maskIdx = 1u;
+                        else if (model.allBitsEqualValues.contains(defOp.operands()[0]))
+                            maskIdx = 0u;
+                        if (!maskIdx.has_value())
+                        {
+                            ok = false;
+                            break;
+                        }
+                        const ValueId maskVal = defOp.operands()[*maskIdx];
+                        const ValueId dataVal = defOp.operands()[1u - *maskIdx];
+                        const auto peeled = peelBroadcastMaskSelector(
+                            graph, model, position, maskVal, position.at(defId));
+                        visitedOps.insert(defId);
+                        treeInternalOps.push_back(defId);
+                        leaves.push_back(LeafPair{
+                            .sel = Mux1HSelectorDesc{
+                                .selector = peeled.value,
+                                .boolSlotIndex = (!peeled.isMaskWord0 && peeled.selectOnTrue)
+                                                     ? resolveBoolSlot(peeled.value)
+                                                     : std::nullopt,
+                                .selectOnTrue = peeled.selectOnTrue,
+                                .isMaskWord0 = peeled.isMaskWord0,
+                            },
+                            .data = dataVal,
+                            .altSel1Bit = std::nullopt,
+                        });
+                    }
+                    else
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+
+                if (!ok || leaves.size() < 16u)
+                {
+                    continue;
+                }
+
+                if (width == 1)
+                {
+                    std::vector<std::size_t> allSlots;
+                    allSlots.reserve(leaves.size() * 2u);
+                    for (const auto &leaf : leaves)
+                    {
+                        if (leaf.sel.boolSlotIndex.has_value())
+                            allSlots.push_back(*leaf.sel.boolSlotIndex);
+                        if (leaf.altSel1Bit.has_value())
+                        {
+                            if (const auto sAlt = resolveBoolSlot(*leaf.altSel1Bit))
+                                allSlots.push_back(*sAlt);
+                        }
+                    }
+                    std::sort(allSlots.begin(), allSlots.end());
+                    const auto neighborScore = [&](std::size_t slot) {
+                        const std::size_t lo = slot >= 7u ? slot - 7u : 0u;
+                        const std::size_t hi = slot + 7u;
+                        return static_cast<std::size_t>(
+                            std::upper_bound(allSlots.begin(), allSlots.end(), hi) -
+                            std::lower_bound(allSlots.begin(), allSlots.end(), lo));
+                    };
+                    for (auto &leaf : leaves)
+                    {
+                        if (!leaf.altSel1Bit.has_value()) continue;
+                        const auto sAlt = resolveBoolSlot(*leaf.altSel1Bit);
+                        if (!sAlt.has_value() || !leaf.sel.boolSlotIndex.has_value()) continue;
+                        if (neighborScore(*sAlt) > neighborScore(*leaf.sel.boolSlotIndex))
+                        {
+                            std::swap(leaf.sel.selector, leaf.data);
+                            leaf.sel.boolSlotIndex = sAlt;
+                        }
+                    }
+                }
+
+                std::sort(leaves.begin(), leaves.end(), [](const LeafPair &a, const LeafPair &b) {
+                    const bool aHas = a.sel.boolSlotIndex.has_value();
+                    const bool bHas = b.sel.boolSlotIndex.has_value();
+                    if (aHas != bHas) return aHas > bHas;
+                    if (aHas && *a.sel.boolSlotIndex != *b.sel.boolSlotIndex)
+                        return *a.sel.boolSlotIndex < *b.sel.boolSlotIndex;
+                    if (a.sel.selector.index != b.sel.selector.index)
+                        return a.sel.selector.index < b.sel.selector.index;
+                    return a.sel.selectOnTrue > b.sel.selectOnTrue;
+                });
+
+                bool uniqueSelectors = true;
+                for (std::size_t j = 1; j < leaves.size(); ++j)
+                {
+                    if (leaves[j].sel.selector == leaves[j - 1].sel.selector &&
+                        leaves[j].sel.selectOnTrue == leaves[j - 1].sel.selectOnTrue &&
+                        leaves[j].sel.isMaskWord0 == leaves[j - 1].sel.isMaskWord0)
+                    {
+                        uniqueSelectors = false;
+                        break;
+                    }
+                }
+                if (!uniqueSelectors ||
+                    !std::all_of(leaves.begin(), leaves.end(), [&](const LeafPair &leaf) {
+                        return canReadValueAt(leaf.sel.selector, i) && canReadValueAt(leaf.data, i);
+                    }))
+                {
+                    continue;
+                }
+
+                RawTreeCandidate cand{
+                    .rootOp = rootId,
+                    .rootPos = i,
+                    .result = rootResult,
+                    .selectors = {},
+                    .choices = {},
+                    .internalOps = std::move(treeInternalOps),
+                };
+                cand.selectors.reserve(leaves.size());
+                cand.choices.reserve(leaves.size());
+                for (const auto &leaf : leaves)
+                {
+                    cand.selectors.push_back(leaf.sel);
+                    cand.choices.push_back(leaf.data);
+                }
+                claimedInternal.insert(cand.internalOps.begin(), cand.internalOps.end());
+                claimedInternal.insert(rootId);
+                candidates.push_back(std::move(cand));
+            }
+
+            std::reverse(candidates.begin(), candidates.end());
+            std::unordered_set<OperationId, OperationIdHash> mux1hRootSet;
+            std::unordered_set<ValueId, ValueIdHash> mux1hLiveOperands;
+            for (const auto &[rootOpId, chain] : priorityMuxPlan.roots)
+            {
+                mux1hRootSet.insert(rootOpId);
+                mux1hLiveOperands.insert(chain.fallback);
+                for (const auto &arm : chain.arms)
+                {
+                    mux1hLiveOperands.insert(arm.condition);
+                    mux1hLiveOperands.insert(arm.selected);
+                }
+            }
+            for (auto &cand : candidates)
+            {
+                const auto sameSelectors = [&](const Mux1HTableReadFamily &fam) {
+                    if (fam.selectors.size() != cand.selectors.size()) return false;
+                    for (std::size_t j = 0; j < fam.selectors.size(); ++j)
+                    {
+                        if (fam.selectors[j].selector != cand.selectors[j].selector ||
+                            fam.selectors[j].selectOnTrue != cand.selectors[j].selectOnTrue ||
+                            fam.selectors[j].isMaskWord0 != cand.selectors[j].isMaskWord0)
+                            return false;
+                    }
+                    return true;
+                };
+
+                std::optional<std::size_t> matchedFamily;
+                for (std::size_t f = 0; f < plan.families.size(); ++f)
+                {
+                    if (!sameSelectors(plan.families[f])) continue;
+                    const std::size_t anchorPos = position.at(plan.families[f].members.front().rootOp);
+                    const bool allChoicesReadyAtAnchor = std::all_of(
+                        cand.choices.begin(), cand.choices.end(), [&](ValueId ch) {
+                            return canReadValueAt(ch, anchorPos);
+                        });
+                    if (allChoicesReadyAtAnchor)
+                    {
+                        matchedFamily = f;
+                        break;
+                    }
+                }
+
+                for (const auto &s : cand.selectors) mux1hLiveOperands.insert(s.selector);
+                for (const ValueId ch : cand.choices) mux1hLiveOperands.insert(ch);
+                mux1hRootSet.insert(cand.rootOp);
+
+                std::size_t famIdx = 0;
+                if (matchedFamily.has_value())
+                {
+                    famIdx = *matchedFamily;
+                    plan.families[famIdx].members.push_back(Mux1HRootMember{
+                        .rootOp = cand.rootOp,
+                        .result = cand.result,
+                        .choices = std::move(cand.choices),
+                    });
+                }
+                else
+                {
+                    famIdx = plan.families.size();
+                    Mux1HTableReadFamily fam;
+                    fam.selectors = std::move(cand.selectors);
+                    fam.members.push_back(Mux1HRootMember{
+                        .rootOp = cand.rootOp,
+                        .result = cand.result,
+                        .choices = std::move(cand.choices),
+                    });
+                    plan.families.push_back(std::move(fam));
+                }
+
+                plan.roots.emplace(cand.rootOp, famIdx);
+                plan.absorbed.insert(cand.internalOps.begin(), cand.internalOps.end());
+            }
+            if (!plan.roots.empty())
+            {
+                std::unordered_set<OperationId, OperationIdHash> combinedAbsorbed = priorityMuxPlan.absorbed;
+                combinedAbsorbed.insert(plan.absorbed.begin(), plan.absorbed.end());
+                absorbDeadLocalChainOps(graph, model, ops, position, mux1hRootSet, mux1hLiveOperands, combinedAbsorbed);
+                for (OperationId opId : combinedAbsorbed)
+                {
+                    if (!priorityMuxPlan.absorbed.contains(opId))
+                    {
+                        plan.absorbed.insert(opId);
+                    }
+                }
+            }
+
+            return plan;
+        }
+
+        void emitMux1HTableReadScan(std::ostream &stream,
+                                    const Graph &graph,
+                                    const EmitModel &model,
+                                    const Mux1HTableReadFamily &family,
+                                    SupernodeLocalExprContext &context)
+        {
+            stream << "        // Mux1H table read family: " << family.selectors.size()
+                   << " selectors, " << family.members.size() << " outputs.\n";
+            for (const auto &member : family.members)
+            {
+                const int32_t mWidth = graph.valueWidth(member.result);
+                if (isWideLogicValue(graph, member.result))
+                {
+                    stream << "        " << wordsArrayTypeForWidth(mWidth)
+                           << " mux1h_acc_" << member.result.index << "{};\n";
+                }
+                else
+                {
+                    const std::string type = cppTypeForValue(graph, member.result);
+                    stream << "        " << type << " mux1h_acc_" << member.result.index << " = 0;\n";
+                }
+            }
+            stream << "        {\n";
+            const auto selectorCondExpr = [&](const Mux1HSelectorDesc &selDesc) -> std::string {
+                std::string baseCond;
+                if (!selDesc.isMaskWord0)
+                {
+                    baseCond = truthyLogicValueExpr(graph, model, selDesc.selector, &context);
+                }
+                else
+                {
+                    const std::string raw = resolvedScheduleValueExpr(model, selDesc.selector, &context);
+                    baseCond = isWideLogicValue(graph, selDesc.selector)
+                                   ? "((" + raw + "[0] & UINT64_C(1)) != UINT64_C(0))"
+                                   : "((" + raw + " & UINT64_C(1)) != UINT64_C(0))";
+                }
+                return selDesc.selectOnTrue ? baseCond : "!(" + baseCond + ")";
+            };
+            const auto emitArmBody = [&](std::size_t j, std::string_view indent) {
+                for (const auto &member : family.members)
+                {
+                    const int32_t mWidth = graph.valueWidth(member.result);
+                    if (isWideLogicValue(graph, member.result))
+                    {
+                        const std::size_t words = logicWordCount(mWidth);
+                        const std::string chExpr = resolvedScheduleValueExpr(model, member.choices[j], &context);
+                        stream << indent << "{\n";
+                        stream << indent << "    const auto &mux1h_ch_ = " << chExpr << ";\n";
+                        stream << indent << "    for (std::size_t w_ = 0; w_ < " << words << "u; ++w_)\n";
+                        stream << indent << "        mux1h_acc_" << member.result.index << "[w_] |= mux1h_ch_[w_];\n";
+                        stream << indent << "}\n";
+                    }
+                    else
+                    {
+                        const std::string type = cppTypeForValue(graph, member.result);
+                        const std::string valExpr =
+                            "static_cast<" + type + ">(" +
+                            scalarTruncExpr("static_cast<std::uint64_t>(" +
+                                                resolvedScheduleValueExpr(model, member.choices[j], &context) + ")",
+                                            static_cast<std::size_t>(mWidth)) + ")";
+                        stream << indent << "mux1h_acc_" << member.result.index
+                               << " = static_cast<" << type << ">(mux1h_acc_" << member.result.index
+                               << " | " << valExpr << ");\n";
+                    }
+                }
+            };
+
+            const std::size_t count = family.selectors.size();
+            std::size_t idx = 0;
+            while (idx < count)
+            {
+                if (idx + 8u <= count && family.selectors[idx].boolSlotIndex.has_value())
+                {
+                    const std::size_t base = *family.selectors[idx].boolSlotIndex;
+                    bool contiguous8 = true;
+                    for (std::size_t b = 1; b < 8u; ++b)
+                    {
+                        if (!family.selectors[idx + b].boolSlotIndex.has_value() ||
+                            *family.selectors[idx + b].boolSlotIndex != base + b)
+                        {
+                            contiguous8 = false;
+                            break;
+                        }
+                    }
+                    if (contiguous8)
+                    {
+                        const std::string wName = "mux1h_sel8_" + std::to_string(idx);
+                        stream << "            std::uint64_t " << wName << " = UINT64_C(0);\n";
+                        stream << "            __builtin_memcpy(&" << wName << ", &this->value_bool_slots_[" << base << "u], 8u);\n";
+                        stream << "            if (unlikely(" << wName << " != UINT64_C(0))) {\n";
+                        for (std::size_t b = 0; b < 8u; ++b)
+                        {
+                            const std::string cond = selectorCondExpr(family.selectors[idx + b]);
+                            stream << "                if (" << cond << ") {\n";
+                            emitArmBody(idx + b, "                    ");
+                            stream << "                }\n";
+                        }
+                        stream << "            }\n";
+                        idx += 8u;
+                        continue;
+                    }
+                }
+                if (idx + 4u <= count && family.selectors[idx].boolSlotIndex.has_value())
+                {
+                    const std::size_t base = *family.selectors[idx].boolSlotIndex;
+                    bool contiguous4 = true;
+                    for (std::size_t b = 1; b < 4u; ++b)
+                    {
+                        if (!family.selectors[idx + b].boolSlotIndex.has_value() ||
+                            *family.selectors[idx + b].boolSlotIndex != base + b)
+                        {
+                            contiguous4 = false;
+                            break;
+                        }
+                    }
+                    if (contiguous4)
+                    {
+                        const std::string wName = "mux1h_sel4_" + std::to_string(idx);
+                        stream << "            std::uint32_t " << wName << " = UINT32_C(0);\n";
+                        stream << "            __builtin_memcpy(&" << wName << ", &this->value_bool_slots_[" << base << "u], 4u);\n";
+                        stream << "            if (unlikely(" << wName << " != UINT32_C(0))) {\n";
+                        for (std::size_t b = 0; b < 4u; ++b)
+                        {
+                            const std::string cond = selectorCondExpr(family.selectors[idx + b]);
+                            stream << "                if (" << cond << ") {\n";
+                            emitArmBody(idx + b, "                    ");
+                            stream << "                }\n";
+                        }
+                        stream << "            }\n";
+                        idx += 4u;
+                        continue;
+                    }
+                }
+                const std::string cond = selectorCondExpr(family.selectors[idx]);
+                stream << "            if (unlikely(" << cond << ")) {\n";
+                emitArmBody(idx, "                ");
+                stream << "            }\n";
+                ++idx;
+            }
+            for (const auto &member : family.members)
+            {
+                const int32_t mWidth = graph.valueWidth(member.result);
+                if (isWideLogicValue(graph, member.result) &&
+                    (static_cast<std::uint32_t>(mWidth) % 64u) != 0u)
+                {
+                    stream << "            grhsim_trunc_words(mux1h_acc_" << member.result.index
+                           << ", " << mWidth << "u);\n";
+                }
+            }
+            stream << "        }\n";
         }
 
         bool canReferenceWideStateInSupernode(const Graph &graph,
@@ -21757,70 +24071,10 @@ template<class Index>
             const Graph &graph,
             const std::vector<OperationId> &opIds)
         {
-            std::unordered_map<ScalarConcatPrefixCacheKey, ScalarConcatPrefixCacheDecl, ScalarConcatPrefixCacheKeyHash>
-                declsByKey;
-            for (std::size_t opIndex = 0; opIndex < opIds.size(); ++opIndex)
-            {
-                const Operation op = graph.getOperation(opIds[opIndex]);
-                if (!scalarConcatPrefixCacheable(graph, op))
-                {
-                    continue;
-                }
-                const auto operands = op.operands();
-                const ScalarConcatPrefixCacheKey key{
-                    .lhs = operands[0],
-                    .lhsWidth = graph.valueWidth(operands[0]),
-                    .rhsWidth = graph.valueWidth(operands[1]),
-                };
-                auto [it, inserted] = declsByKey.emplace(
-                    key,
-                    ScalarConcatPrefixCacheDecl{
-                        .key = key,
-                        .totalWidth = graph.valueWidth(op.results().front()),
-                        .firstUseIndex = opIndex,
-                        .useCount = 0,
-                        .tempName = {},
-                    });
-                if (inserted)
-                {
-                    it->second.firstUseIndex = opIndex;
-                }
-                it->second.useCount += 1;
-            }
-
-            std::vector<ScalarConcatPrefixCacheDecl> decls;
-            decls.reserve(declsByKey.size());
-            for (auto &[key, decl] : declsByKey)
-            {
-                if (decl.useCount >= 4)
-                {
-                    decls.push_back(decl);
-                }
-            }
-            std::sort(decls.begin(),
-                      decls.end(),
-                      [](const ScalarConcatPrefixCacheDecl &lhs, const ScalarConcatPrefixCacheDecl &rhs) {
-                          if (lhs.firstUseIndex != rhs.firstUseIndex)
-                          {
-                              return lhs.firstUseIndex < rhs.firstUseIndex;
-                          }
-                          const std::size_t lhsIdHash = ValueIdHash{}(lhs.key.lhs);
-                          const std::size_t rhsIdHash = ValueIdHash{}(rhs.key.lhs);
-                          if (lhsIdHash != rhsIdHash)
-                          {
-                              return lhsIdHash < rhsIdHash;
-                          }
-                          if (lhs.key.lhsWidth != rhs.key.lhsWidth)
-                          {
-                              return lhs.key.lhsWidth < rhs.key.lhsWidth;
-                          }
-                          return lhs.key.rhsWidth < rhs.key.rhsWidth;
-                      });
-            for (std::size_t i = 0; i < decls.size(); ++i)
-            {
-                decls[i].tempName = "catp_" + std::to_string(i);
-            }
-            return decls;
+            (void)graph;
+            (void)opIds;
+            // scalarConcatPrefixCacheable unconditionally returns false.
+            return {};
         }
 
         ScalarLogicExpr scalarAssignmentExpr(OperationKind kind,
@@ -23427,7 +25681,8 @@ template<class Index>
                     if (!context.byValue.contains(value))
                     {
                         return model.inputFieldByValue.contains(value) || model.valueFieldByValue.contains(value) ||
-                               model.localValueNameByValue.contains(value);
+                               (value.valid() && value.index < model.isLocalValueByIndex.size() &&
+                                model.isLocalValueByIndex[value.index] != 0u);
                     }
                     if (!def.valid())
                     {
@@ -23929,7 +26184,7 @@ template<class Index>
             ConditionalMuxPlan plan;
             // These lowerings own overlapping operation ranges. Keep their
             // existing contracts until their plans can explicitly compose.
-            if (!model.conditionalMuxCones || model.priorityMuxChains ||
+            if (!model.conditionalMuxCones || model.priorityMuxChains || model.mux1hTableRead ||
                 model.boolProducerReduce || model.boolZeroGroupGuard) return plan;
             std::unordered_map<OperationId, std::size_t, OperationIdHash> positions;
             std::unordered_map<ValueId, std::size_t, ValueIdHash> producers;
@@ -24165,7 +26420,8 @@ template<class Index>
         {
             LocalPredicatePlan plan;
             if (!model.localPredicateSets || model.localEqualityDecode || model.localComputeUseOrder ||
-                model.priorityMuxChains || model.boolProducerReduce || model.boolZeroGroupGuard) return plan;
+                model.priorityMuxChains || model.mux1hTableRead ||
+                model.boolProducerReduce || model.boolZeroGroupGuard) return plan;
             std::unordered_set<OperationId, OperationIdHash> members(ops.begin(), ops.end());
             std::unordered_map<OperationId, std::size_t, OperationIdHash> positions;
             for (std::size_t i = 0; i < ops.size(); ++i) positions.emplace(ops[i], i);
@@ -24377,7 +26633,8 @@ template<class Index>
             model.conditionalMuxChangeByState.clear();
             if ((!model.conditionalMuxInputCache && !model.conditionalMuxChangeCache) ||
                 !model.conditionalMuxCones || model.localComputeUseOrder ||
-                model.priorityMuxChains || model.boolProducerReduce || model.boolZeroGroupGuard) return;
+                model.priorityMuxChains || model.mux1hTableRead ||
+                model.boolProducerReduce || model.boolZeroGroupGuard) return;
             std::map<std::pair<ValueSlotScalarKind, std::size_t>, std::size_t> owners;
             for (const auto &[value, slot] : model.valueScalarSlotByValue) ++owners[{slot.kind, slot.slotIndex}];
             for (const auto sid : model.computeSupernodeIds)
@@ -24916,7 +27173,7 @@ template<class Index>
             if (!model.coveredStateViewNotifications || model.inputFullpassSpecialization ||
                 model.posedgeFullpassSpecialization || model.emitRuntimeProfile || model.emitWaveform || model.directBoolStateViews ||
                 model.conditionalMuxChangeCache || model.producerDirtyWords || model.provedZeroValueElision ||
-                model.localComputeUseOrder || model.priorityMuxChains ||
+                model.localComputeUseOrder || model.priorityMuxChains || model.mux1hTableRead ||
                 model.boolProducerReduce || model.boolZeroGroupGuard) return;
             std::unordered_map<OperationId, uint32_t, OperationIdHash> owners;
             std::unordered_map<OperationId, std::size_t, OperationIdHash> positions;
@@ -25546,6 +27803,15 @@ template<class Index>
             return demand;
         }
 
+        bool isConfiguredColdAssertDpiImport(const EmitModel &model, std::string_view symbol)
+        {
+            if (model.coldAssertDpiImportsExplicit)
+            {
+                return model.coldAssertDpiImports.contains(std::string(symbol));
+            }
+            return symbol == "xs_assert_v2";
+        }
+
         bool isNestableAssertionSideEffectPair(const Graph &graph,
                                                  const EmitModel &model,
                                                  OperationId systemTaskOpId,
@@ -25569,7 +27835,7 @@ template<class Index>
                 getAttribute<std::string>(dpicOp, "targetImportSymbol");
             const auto outputNames =
                 getAttribute<std::vector<std::string>>(dpicOp, "outArgName");
-            if (!targetImport || *targetImport != "xs_assert_v2" ||
+            if (!targetImport || !isConfiguredColdAssertDpiImport(model, *targetImport) ||
                 getAttribute<bool>(dpicOp, "hasReturn").value_or(false) ||
                 !dpicOp.results().empty() ||
                 (outputNames && !outputNames->empty()))
@@ -25710,8 +27976,26 @@ template<class Index>
                                                            const SupernodeLocalExprContext *context = nullptr)
         {
             const auto operands = op.operands();
-            const std::string condExpr =
-                operands.empty() ? "true" : truthyLogicValueExpr(graph, model, operands[0], context);
+            std::string condExpr;
+            if (model.sparseCommitDirty && !operands.empty())
+            {
+                const ValueId condVal = operands[0];
+                const int32_t condWidth = graph.valueWidth(condVal);
+                if (const auto cVal = constLogicValue(graph, condVal, condWidth))
+                {
+                    const std::uint64_t *words = cVal->getRawPtr();
+                    const bool anyNonzero = std::any_of(
+                        words,
+                        words + logicWordCount(condWidth),
+                        [](std::uint64_t w) { return w != UINT64_C(0); });
+                    condExpr = anyNonzero ? "true" : "false";
+                }
+            }
+            if (condExpr.empty())
+            {
+                condExpr =
+                    operands.empty() ? "true" : truthyLogicValueExpr(graph, model, operands[0], context);
+            }
             const auto eventExpr = exactEventExpr(graph, model, opId, op);
             if (!eventExpr)
             {
@@ -25728,15 +28012,12 @@ template<class Index>
         {
             std::vector<CommitWriteGuardGroup> groups;
             groups.reserve(guardKeys.size());
+            std::unordered_map<std::string_view, std::size_t> groupIndexByCond;
+            groupIndexByCond.reserve(guardKeys.size());
             for (std::size_t keyIndex = 0; keyIndex < guardKeys.size(); ++keyIndex)
             {
-                auto groupIt = std::find_if(groups.begin(),
-                                            groups.end(),
-                                            [&](const CommitWriteGuardGroup &group)
-                                            {
-                                                return group.condExpr == guardKeys[keyIndex].condExpr;
-                                            });
-                if (groupIt == groups.end())
+                const auto [it, inserted] = groupIndexByCond.emplace(guardKeys[keyIndex].condExpr, groups.size());
+                if (inserted)
                 {
                     groups.push_back(CommitWriteGuardGroup{
                         .condExpr = guardKeys[keyIndex].condExpr,
@@ -25744,7 +28025,7 @@ template<class Index>
                     });
                     continue;
                 }
-                groupIt->runIndices.push_back(keyIndex);
+                groups[it->second].runIndices.push_back(keyIndex);
             }
             return groups;
         }
@@ -26042,11 +28323,11 @@ template<class Index>
             bool sawCommitOp = false;
             for (const OperationId opId : supernodeToOps[supernodeId])
             {
-                const Operation op = graph.getOperation(opId);
-                if (!isCommitPhaseOp(op))
+                if (!isCommitPhaseOpKind(graph.opKind(opId)))
                 {
                     continue;
                 }
+                const Operation op = graph.getOperation(opId);
                 const auto eventExpr = exactEventExpr(graph, model, opId, op);
                 if (!eventExpr)
                 {
@@ -26113,6 +28394,10 @@ template<class Index>
             if (batch.phase != ScheduleBatch::Phase::kCommit) return clusters;
             for (uint32_t supernodeId : word.supernodeIds)
             {
+                if (model.emptyComputeSupernodes.contains(supernodeId))
+                {
+                    continue;
+                }
                 const std::size_t activeId = supernodeId < model.activeIdBySupernode.size()
                     ? model.activeIdBySupernode[supernodeId] : kInvalidIndex;
                 if (activeId == kInvalidIndex) continue;
@@ -26221,6 +28506,10 @@ template<class Index>
                 bool pure = true;
                 for (OperationId opId : supernodeToOps[supernodeId])
                 {
+                    if (model.coldEventSinkOps.contains(opId) || model.accumulateBypassOps.contains(opId))
+                    {
+                        continue;
+                    }
                     const Operation op = graph.getOperation(opId);
                     // Include unmaterialized operations: their expressions can
                     // read inputs inside another operation's emitted expression.
@@ -26602,33 +28891,42 @@ template<class Index>
                 return activeId < schedule.topoOrder.size() &&
                        isComputeSupernode(model, schedule.topoOrder[activeId]);
             };
-            std::unordered_map<OperationId, uint32_t, OperationIdHash> supernodeByOp;
-            supernodeByOp.reserve(graph.operations().size());
+            constexpr uint32_t kNoSupernode = std::numeric_limits<uint32_t>::max();
+            std::size_t maxOpIdx = 0u;
+            for (OperationId opId : graph.operations())
+            {
+                if (opId.index > maxOpIdx) maxOpIdx = opId.index;
+            }
+            std::vector<uint32_t> supernodeByOp(maxOpIdx + 1u, kNoSupernode);
             for (std::size_t supernodeId = 0;
                  supernodeId < schedule.supernodeToOps.size();
                  ++supernodeId)
             {
                 for (OperationId opId : schedule.supernodeToOps[supernodeId])
                 {
-                    if (!supernodeByOp.emplace(
-                            opId, static_cast<uint32_t>(supernodeId)).second)
+                    if (opId.index >= supernodeByOp.size())
+                    {
+                        supernodeByOp.resize(opId.index + 1u, kNoSupernode);
+                    }
+                    if (supernodeByOp[opId.index] != kNoSupernode)
                     {
                         return false;
                     }
+                    supernodeByOp[opId.index] = static_cast<uint32_t>(supernodeId);
                 }
             }
 
             for (const auto &[valueId, targetActiveIds] : model.boundaryFanoutByValue)
             {
                 const OperationId defOpId = graph.valueDef(valueId);
-                const auto sourceIt = supernodeByOp.find(defOpId);
-                if (!defOpId.valid() || sourceIt == supernodeByOp.end() ||
-                    !isComputeSupernode(model, sourceIt->second))
+                if (!defOpId.valid() || defOpId.index >= supernodeByOp.size() ||
+                    supernodeByOp[defOpId.index] == kNoSupernode ||
+                    !isComputeSupernode(model, supernodeByOp[defOpId.index]))
                 {
                     return false;
                 }
                 const std::size_t sourceActiveId =
-                    model.activeIdBySupernode[sourceIt->second];
+                    model.activeIdBySupernode[supernodeByOp[defOpId.index]];
                 for (uint32_t targetActiveId : targetActiveIds)
                 {
                     if (targetActiveId <= sourceActiveId ||
@@ -28465,6 +30763,7 @@ template<class Index>
             }
             stream << innerIndent << "if (" << changeCondition << ") {\n";
             std::vector<std::pair<std::string, std::string>> dirtyStates;
+            std::vector<uint32_t> combinedReaderHeads;
             for (const std::size_t runIndex : group.runIndices)
             {
                 const Operation op = graph.getOperation(runOpIds[runIndex]);
@@ -28488,22 +30787,35 @@ template<class Index>
                     stream, model, innerIndent + "    ", "touchedWriteCount");
                 const auto headIt =
                     model.stateHeadSupernodesBySymbol.find(writeIt->second.symbol);
-                if (headIt == model.stateHeadSupernodesBySymbol.end() ||
-                    headIt->second.empty())
+                if (headIt != model.stateHeadSupernodesBySymbol.end() &&
+                    !headIt->second.empty())
                 {
-                    continue;
+                    combinedReaderHeads.insert(combinedReaderHeads.end(),
+                                               headIt->second.begin(),
+                                               headIt->second.end());
                 }
+            }
+            if (!combinedReaderHeads.empty())
+            {
+                std::sort(combinedReaderHeads.begin(), combinedReaderHeads.end());
+                combinedReaderHeads.erase(
+                    std::unique(combinedReaderHeads.begin(), combinedReaderHeads.end()),
+                    combinedReaderHeads.end());
                 if (trackCommitActivation)
                 {
                     stream << innerIndent
                            << "    commit_activated_readers_ = true;\n";
                 }
-                emitStateReaderActivationStatements(
+                emitActivationStatements(
                     stream,
-                    model,
-                    writeIt->second.symbol,
+                    "supernode_active_curr_",
+                    "active_count_",
+                    combinedReaderHeads,
                     innerIndent + "    ",
-                    activationContext);
+                    activationContext,
+                    nullptr,
+                    model.activeMaskGapPackProbe,
+                    ActiveMaskGapPackSite::kGeneric);
             }
             emitProducerDirtyGroupMarks(stream, model, dirtyStates, innerIndent + "    ");
             stream << innerIndent << "}\n";
@@ -29006,6 +31318,7 @@ template<class Index>
                                        uint32_t supernode, const std::vector<OperationId> &ops,
                                        const SupernodeLocalExprContext &context,
                                        const ConditionalMuxPlan &conditional, const PriorityMuxPlan &priority,
+                                       const Mux1HTableReadPlan &mux1h,
                                        const LocalPredicatePlan &predicate, const BoolProducerReducePlan *reduce)
         {
             using namespace bool_lanes;
@@ -29066,6 +31379,7 @@ template<class Index>
                 if (auto it = arms.find(id); it != arms.end())
                     row.arm = it->second;
                 bool owned = priority.absorbed.contains(id) || priority.roots.contains(id) ||
+                             mux1h.absorbed.contains(id) || mux1h.roots.contains(id) ||
                              predicate.absorbed.contains(id) || predicate.roots.contains(id) ||
                              loopMembers.contains(id) ||
                              (reduce && (reduce->roots.contains(id) || reduce->absorbed.contains(id)));
@@ -29134,6 +31448,837 @@ template<class Index>
             return emission;
         }
 
+        std::uint64_t sparseCommitRunAnchorKey(uint32_t supernodeId, std::size_t opIndex) noexcept
+        {
+            return (static_cast<std::uint64_t>(supernodeId) << 32u) |
+                   static_cast<std::uint64_t>(opIndex);
+        }
+
+        void buildSparseCommitDirtyPlan(
+            const Graph &graph,
+            EmitModel &model,
+            const ScheduleRefs &schedule,
+            const PriorityMuxCommitDemandPlan &priorityMuxCommitDemandPlan,
+            bool eventQualifiedBitmapContinuation)
+        {
+            model.commitAlwaysDirtyWordCount = 0;
+            model.commitGuardWordCount = 0;
+            model.commitEnActiveInitWords.clear();
+            model.commitAlwaysDirtyMasksByDataValue.clear();
+            model.commitGroupDirtyMasksByDataValue.clear();
+            model.commitEnActiveMasksByEnValue.clear();
+            model.sparseCommitRunByAnchor.clear();
+            if (!model.sparseCommitDirty)
+            {
+                return;
+            }
+
+            std::unordered_set<ValueId, ValueIdHash> demandEvaluatedValues;
+            for (const auto &[writeOpId, chain] : priorityMuxCommitDemandPlan.chainsByWrite)
+            {
+                (void)writeOpId;
+                demandEvaluatedValues.insert(chain.result);
+                demandEvaluatedValues.insert(canonicalMaterializedStorageValue(model, chain.result));
+            }
+
+            const auto isWatchedProducerKind = [&](ValueId v) -> bool
+            {
+                const OperationId defId = graph.valueDef(v);
+                if (!defId.valid())
+                {
+                    return false;
+                }
+                const OperationKind kind = graph.getOperation(defId).kind();
+                return isPureEventComputeProducerKind(kind) &&
+                       kind != OperationKind::kConstant &&
+                       kind != OperationKind::kBehaviorComputeGroup;
+            };
+
+            const auto resolveWatchedScalarCanon =
+                [&](ValueId val, bool requireBool) -> std::optional<ValueId>
+            {
+                if (!val.valid() || !isMaterializedValue(model, val) ||
+                    model.directStateReadSymbolByValue.contains(val) ||
+                    model.directInvertedBoolStateValues.contains(val) ||
+                    model.inputFieldByValue.contains(val) ||
+                    model.accumulateInlineExprByValue.contains(val) ||
+                    demandEvaluatedValues.contains(val))
+                {
+                    return std::nullopt;
+                }
+                const ValueId canon = canonicalMaterializedStorageValue(model, val);
+                if (!canon.valid() ||
+                    demandEvaluatedValues.contains(canon) ||
+                    model.coveredStateViews.contains(val) ||
+                    model.coveredStateViews.contains(canon))
+                {
+                    return std::nullopt;
+                }
+                const auto slotIt = model.valueScalarSlotByValue.find(canon);
+                if (slotIt == model.valueScalarSlotByValue.end())
+                {
+                    return std::nullopt;
+                }
+                if (requireBool &&
+                    (graph.valueWidth(val) != 1 ||
+                     graph.valueWidth(canon) != 1 ||
+                     slotIt->second.kind != ValueSlotScalarKind::kBool))
+                {
+                    return std::nullopt;
+                }
+                if (!isWatchedProducerKind(val) || !isWatchedProducerKind(canon))
+                {
+                    return std::nullopt;
+                }
+                return canon;
+            };
+
+            const auto resolveEligibleSingleScalarRegWriteData =
+                [&](OperationId wId, const Operation &wOp) -> std::optional<ValueId>
+            {
+                if (wOp.kind() != OperationKind::kRegisterWritePort ||
+                    !isCommitPhaseOp(wOp) ||
+                    isRegToMemIntentBypassOp(model, wId) ||
+                    isCompressibleScalarStateWrite(model, wId) ||
+                    priorityMuxCommitDemandPlan.chainsByWrite.contains(wId))
+                {
+                    return std::nullopt;
+                }
+                const auto writeIt = model.writeByOp.find(wId);
+                if (writeIt == model.writeByOp.end())
+                {
+                    return std::nullopt;
+                }
+                const WriteDecl &write = writeIt->second;
+                const auto countIt = model.stateWriteCountBySymbol.find(write.symbol);
+                if (countIt == model.stateWriteCountBySymbol.end() ||
+                    countIt->second != 1u ||
+                    model.stateShadowBySymbol.contains(write.symbol))
+                {
+                    return std::nullopt;
+                }
+                const auto stateIt = model.stateBySymbol.find(write.symbol);
+                if (stateIt == model.stateBySymbol.end())
+                {
+                    return std::nullopt;
+                }
+                const StateDecl &state = stateIt->second;
+                if (state.kind != StateDecl::Kind::Register ||
+                    state.regToMemIntentStorage ||
+                    state.width <= 0 ||
+                    isWideLogicWidth(state.width) ||
+                    state.logicSlotIndex == kInvalidIndex)
+                {
+                    return std::nullopt;
+                }
+                const auto operands = wOp.operands();
+                if (operands.size() < 3u || !isConstLogicAllOnes(graph, operands[2], state.width))
+                {
+                    return std::nullopt;
+                }
+                return resolveWatchedScalarCanon(operands[1], false);
+            };
+
+            constexpr std::size_t kMaxMaskWordsPerWatchedValue = 4u;
+            constexpr std::size_t kMaxWritesPerAlwaysChunk = 16u;
+
+            using MaskVecMap =
+                std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>;
+            const auto canAddMaskWord = [&](const MaskVecMap &maskMap,
+                                            ValueId canon,
+                                            std::size_t wordIdx) -> bool
+            {
+                const auto it = maskMap.find(canon);
+                if (it == maskMap.end())
+                {
+                    return true;
+                }
+                for (const auto &[w, m] : it->second)
+                {
+                    (void)m;
+                    if (w == wordIdx)
+                    {
+                        return true;
+                    }
+                }
+                return it->second.size() < kMaxMaskWordsPerWatchedValue;
+            };
+
+            const auto addMaskBit = [](MaskVecMap &maskMap,
+                                       ValueId canon,
+                                       std::size_t wordIdx,
+                                       std::uint64_t bitMask)
+            {
+                auto &vec = maskMap[canon];
+                for (auto &[w, m] : vec)
+                {
+                    if (w == wordIdx)
+                    {
+                        m |= bitMask;
+                        return;
+                    }
+                }
+                vec.emplace_back(wordIdx, bitMask);
+            };
+
+            std::size_t alwaysWordCount = 0u;
+            std::size_t curAlwaysWord = kInvalidIndex;
+            std::size_t curAlwaysNextBit = 64u;
+            std::string curAlwaysWordEvent;
+
+            std::size_t guardWordCount = 0u;
+            std::size_t curGuardWord = kInvalidIndex;
+            std::size_t curGuardNextBit = 64u;
+            std::string curGuardWordEvent;
+
+            const auto allocAlwaysBit = [&](const std::string &eventExpr) -> std::pair<std::size_t, std::size_t>
+            {
+                if (curAlwaysWord == kInvalidIndex || curAlwaysNextBit >= 64u ||
+                    curAlwaysWordEvent != eventExpr)
+                {
+                    curAlwaysWord = alwaysWordCount++;
+                    curAlwaysNextBit = 0u;
+                    curAlwaysWordEvent = eventExpr;
+                }
+                return {curAlwaysWord, curAlwaysNextBit++};
+            };
+
+            const auto allocGuardBit = [&](const std::string &eventExpr) -> std::pair<std::size_t, std::size_t>
+            {
+                if (curGuardWord == kInvalidIndex || curGuardNextBit >= 64u ||
+                    curGuardWordEvent != eventExpr)
+                {
+                    curGuardWord = guardWordCount++;
+                    curGuardNextBit = 0u;
+                    curGuardWordEvent = eventExpr;
+                }
+                return {curGuardWord, curGuardNextBit++};
+            };
+
+            std::size_t totalPlannedRuns = 0u;
+            std::size_t totalAlwaysChunks = 0u;
+            std::size_t totalAlwaysWrites = 0u;
+            std::size_t totalGatedGroups = 0u;
+            std::size_t totalGatedWrites = 0u;
+
+            for (uint32_t supernodeId : model.commitSupernodeIds)
+            {
+                if (supernodeId >= schedule.supernodeToOps.size() ||
+                    model.emptyComputeSupernodes.contains(supernodeId))
+                {
+                    continue;
+                }
+                const auto &supernodeOps = schedule.supernodeToOps[supernodeId];
+                const auto commitEventInfo =
+                    analyzeCommitSupernodeEvent(graph, model, schedule.supernodeToOps, supernodeId);
+                if (!commitEventInfo)
+                {
+                    continue;
+                }
+                const bool mixedResults = std::any_of(
+                    supernodeOps.begin(),
+                    supernodeOps.end(),
+                    [&](OperationId opId)
+                    {
+                        const Operation op = graph.getOperation(opId);
+                        return isCommitPhaseOp(op) && !isWritePortKind(op.kind()) && !op.results().empty();
+                    });
+                if (mixedResults)
+                {
+                    continue;
+                }
+
+                SupernodeLocalExprContext localExprContext;
+                if (emitStorageRefAliasesEnabled())
+                {
+                    for (const auto &alias : collectSupernodeStorageRefAliases(
+                             graph, model, supernodeOps, ScheduleBatch::Phase::kCommit))
+                    {
+                        bindSupernodeStorageRefAlias(alias, localExprContext, model.boolEagerLogic);
+                    }
+                }
+                for (OperationId useOpId : supernodeOps)
+                {
+                    const Operation useOp = graph.getOperation(useOpId);
+                    if (isCommitPhaseOp(useOp) && !isRegToMemIntentBypassOp(model, useOpId))
+                    {
+                        for (ValueId operand : useOp.operands())
+                        {
+                            ++localExprContext.useCountByValue[operand];
+                        }
+                    }
+                }
+
+                const std::vector<ScalarConcatPrefixCacheDecl> concatPrefixCacheDecls =
+                    collectScalarConcatPrefixCaches(graph, supernodeOps);
+                std::size_t nextConcatPrefixDecl = 0u;
+                std::size_t opIndex = 0u;
+                while (opIndex < supernodeOps.size())
+                {
+                    while (nextConcatPrefixDecl < concatPrefixCacheDecls.size() &&
+                           concatPrefixCacheDecls[nextConcatPrefixDecl].firstUseIndex == opIndex)
+                    {
+                        ++nextConcatPrefixDecl;
+                    }
+                    const OperationId opId = supernodeOps[opIndex];
+                    const Operation op = graph.getOperation(opId);
+                    if (!isCommitPhaseOp(op) ||
+                        model.accumulateSectionByAnchor.contains(opId) ||
+                        isRegToMemIntentBypassOp(model, opId) ||
+                        !isWritePortKind(op.kind()))
+                    {
+                        ++opIndex;
+                        continue;
+                    }
+                    const auto eventExpr = exactEventExpr(graph, model, opId, op);
+                    if (!eventExpr)
+                    {
+                        break;
+                    }
+                    if (isCompressibleScalarStateWrite(model, opId))
+                    {
+                        std::size_t runEnd = opIndex + 1u;
+                        while (runEnd < supernodeOps.size())
+                        {
+                            if (nextConcatPrefixDecl < concatPrefixCacheDecls.size() &&
+                                concatPrefixCacheDecls[nextConcatPrefixDecl].firstUseIndex == runEnd)
+                            {
+                                break;
+                            }
+                            const Operation nextOp = graph.getOperation(supernodeOps[runEnd]);
+                            if (!isWritePortKind(nextOp.kind()) ||
+                                !isCompressibleScalarStateWrite(model, supernodeOps[runEnd]))
+                            {
+                                break;
+                            }
+                            const auto nextEventExpr =
+                                exactEventExpr(graph, model, supernodeOps[runEnd], nextOp);
+                            if (!nextEventExpr || *nextEventExpr != *eventExpr)
+                            {
+                                break;
+                            }
+                            ++runEnd;
+                        }
+                        opIndex = runEnd;
+                        continue;
+                    }
+
+                    const std::size_t runLimit =
+                        nextConcatPrefixDecl < concatPrefixCacheDecls.size()
+                            ? concatPrefixCacheDecls[nextConcatPrefixDecl].firstUseIndex
+                            : supernodeOps.size();
+                    OperationId errorOp;
+                    const auto runPlan = buildCommitWriteRunPlan(
+                        graph, model, supernodeOps, opIndex, runLimit, *eventExpr, localExprContext, errorOp);
+                    if (!runPlan)
+                    {
+                        break;
+                    }
+                    const std::size_t runEnd = runPlan->end;
+                    if (*eventExpr == "true")
+                    {
+                        opIndex = runEnd;
+                        continue;
+                    }
+
+                    const std::span<const OperationId> runOpIds(
+                        supernodeOps.data() + opIndex, runEnd - opIndex);
+                    const auto &guardGroups = runPlan->guards;
+                    const std::vector<OrderedMemoryWriteAffineGroup> orderedAffineGroups =
+                        buildOrderedMemoryWriteAffineGroups(
+                            graph,
+                            model,
+                            runOpIds,
+                            std::span<const CommitWriteGuardGroup>(guardGroups.data(), guardGroups.size()));
+
+                    std::unordered_set<std::size_t> affineGuardIndices;
+                    for (const auto &affineGroup : orderedAffineGroups)
+                    {
+                        for (std::size_t k = 0u; k < affineGroup.opIds.size(); ++k)
+                        {
+                            affineGuardIndices.insert(affineGroup.firstGuardGroupIndex + k);
+                        }
+                    }
+
+                    EmitModel::SparseCommitRunPlan sparsePlan;
+                    for (std::size_t gIdx = 0u; gIdx < guardGroups.size(); ++gIdx)
+                    {
+                        if (affineGuardIndices.contains(gIdx))
+                        {
+                            continue;
+                        }
+                        const CommitWriteGuardGroup &guardGroup = guardGroups[gIdx];
+                        if (guardGroup.runIndices.empty())
+                        {
+                            continue;
+                        }
+
+                        if (guardGroup.condExpr == "true")
+                        {
+                            sparsePlan.alwaysGuardGroupIndex = gIdx;
+                            sparsePlan.handledGuardGroupIndices.insert(gIdx);
+
+                            const std::vector<LockstepCommitScalarStateWriteGroup> lockstepGroups =
+                                eventQualifiedBitmapContinuation
+                                    ? buildLockstepCommitScalarStateWriteGroups(
+                                          graph, model, runOpIds, guardGroup, &localExprContext)
+                                    : std::vector<LockstepCommitScalarStateWriteGroup>{};
+                            std::vector<std::size_t> lockstepGroupByRunIndex(
+                                runEnd - opIndex, kInvalidIndex);
+                            for (std::size_t lgIdx = 0u; lgIdx < lockstepGroups.size(); ++lgIdx)
+                            {
+                                for (std::size_t relIdx : lockstepGroups[lgIdx].runIndices)
+                                {
+                                    lockstepGroupByRunIndex[relIdx] = lgIdx;
+                                }
+                            }
+                            const auto sameReaderGroups = buildSameReaderCommitScalarWriteGroups(
+                                graph, model, runOpIds, guardGroup, lockstepGroupByRunIndex);
+                            std::unordered_map<std::size_t, std::size_t> sameReaderGroupByRunIndex;
+                            for (std::size_t srIdx = 0u; srIdx < sameReaderGroups.size(); ++srIdx)
+                            {
+                                for (std::size_t relIdx : sameReaderGroups[srIdx].runIndices)
+                                {
+                                    sameReaderGroupByRunIndex.emplace(relIdx, srIdx);
+                                }
+                            }
+
+                            std::size_t chunkOpenIdx = kInvalidIndex;
+                            std::size_t chunkOpenWriteCount = 0u;
+                            for (std::size_t pos = 0u; pos < guardGroup.runIndices.size(); ++pos)
+                            {
+                                const std::size_t relIdx = guardGroup.runIndices[pos];
+                                std::vector<std::size_t> memberRelIndices;
+                                if (lockstepGroupByRunIndex[relIdx] != kInvalidIndex)
+                                {
+                                    const auto &lg = lockstepGroups[lockstepGroupByRunIndex[relIdx]];
+                                    if (relIdx != lg.runIndices.front())
+                                    {
+                                        continue;
+                                    }
+                                    memberRelIndices = lg.runIndices;
+                                }
+                                else if (const auto srIt = sameReaderGroupByRunIndex.find(relIdx);
+                                         srIt != sameReaderGroupByRunIndex.end())
+                                {
+                                    const auto &srg = sameReaderGroups[srIt->second];
+                                    if (relIdx != srg.runIndices.front())
+                                    {
+                                        continue;
+                                    }
+                                    memberRelIndices = srg.runIndices;
+                                }
+                                else
+                                {
+                                    memberRelIndices.push_back(relIdx);
+                                }
+
+                                std::vector<ValueId> memberDataCanons;
+                                memberDataCanons.reserve(memberRelIndices.size());
+                                bool allMembersEligible = true;
+                                for (std::size_t mRelIdx : memberRelIndices)
+                                {
+                                    const OperationId mOpId = supernodeOps[opIndex + mRelIdx];
+                                    const Operation mOp = graph.getOperation(mOpId);
+                                    const auto dataCanon = resolveEligibleSingleScalarRegWriteData(mOpId, mOp);
+                                    if (!dataCanon)
+                                    {
+                                        allMembersEligible = false;
+                                        break;
+                                    }
+                                    memberDataCanons.push_back(*dataCanon);
+                                }
+                                if (!allMembersEligible)
+                                {
+                                    sparsePlan.untrackedAlwaysPosIndices.push_back(pos);
+                                    continue;
+                                }
+
+                                const std::size_t itemWriteCount = memberRelIndices.size();
+                                if (chunkOpenIdx != kInvalidIndex &&
+                                    chunkOpenWriteCount + itemWriteCount > kMaxWritesPerAlwaysChunk)
+                                {
+                                    chunkOpenIdx = kInvalidIndex;
+                                    chunkOpenWriteCount = 0u;
+                                }
+
+                                if (chunkOpenIdx != kInvalidIndex)
+                                {
+                                    const std::size_t wIdx = sparsePlan.alwaysChunks[chunkOpenIdx].wordIndex;
+                                    const bool fitsCap = std::all_of(
+                                        memberDataCanons.begin(),
+                                        memberDataCanons.end(),
+                                        [&](ValueId c)
+                                        { return canAddMaskWord(model.commitAlwaysDirtyMasksByDataValue, c, wIdx); });
+                                    if (!fitsCap)
+                                    {
+                                        sparsePlan.untrackedAlwaysPosIndices.push_back(pos);
+                                        continue;
+                                    }
+                                }
+                                else
+                                {
+                                    const std::size_t previewWord =
+                                        (curAlwaysWord == kInvalidIndex || curAlwaysNextBit >= 64u ||
+                                         curAlwaysWordEvent != *eventExpr)
+                                            ? alwaysWordCount
+                                            : curAlwaysWord;
+                                    const bool fitsCap = std::all_of(
+                                        memberDataCanons.begin(),
+                                        memberDataCanons.end(),
+                                        [&](ValueId c)
+                                        {
+                                            return canAddMaskWord(
+                                                model.commitAlwaysDirtyMasksByDataValue, c, previewWord);
+                                        });
+                                    if (!fitsCap)
+                                    {
+                                        sparsePlan.untrackedAlwaysPosIndices.push_back(pos);
+                                        continue;
+                                    }
+                                    const auto [wIdx, bIdx] = allocAlwaysBit(*eventExpr);
+                                    chunkOpenIdx = sparsePlan.alwaysChunks.size();
+                                    chunkOpenWriteCount = 0u;
+                                    sparsePlan.alwaysChunks.push_back(EmitModel::SparseCommitAlwaysChunk{
+                                        .wordIndex = wIdx,
+                                        .bitIndex = static_cast<unsigned>(bIdx),
+                                    });
+                                    ++totalAlwaysChunks;
+                                }
+
+                                auto &activeChunk = sparsePlan.alwaysChunks[chunkOpenIdx];
+                                activeChunk.posIndices.push_back(pos);
+                                chunkOpenWriteCount += itemWriteCount;
+                                totalAlwaysWrites += itemWriteCount;
+                                const std::uint64_t bitMask = UINT64_C(1) << activeChunk.bitIndex;
+                                for (ValueId c : memberDataCanons)
+                                {
+                                    addMaskBit(model.commitAlwaysDirtyMasksByDataValue,
+                                               c,
+                                               activeChunk.wordIndex,
+                                               bitMask);
+                                }
+                            }
+                            if (sparsePlan.alwaysChunks.empty())
+                            {
+                                sparsePlan.alwaysGuardGroupIndex = kInvalidIndex;
+                                sparsePlan.untrackedAlwaysPosIndices.clear();
+                                sparsePlan.handledGuardGroupIndices.erase(gIdx);
+                            }
+                        }
+                        else if (guardGroup.condExpr != "false")
+                        {
+                            std::optional<ValueId> sharedEnCanon;
+                            std::vector<ValueId> groupDataCanons;
+                            groupDataCanons.reserve(guardGroup.runIndices.size());
+                            bool groupEligible = true;
+                            for (std::size_t relIdx : guardGroup.runIndices)
+                            {
+                                const OperationId mOpId = supernodeOps[opIndex + relIdx];
+                                const Operation mOp = graph.getOperation(mOpId);
+                                const auto operands = mOp.operands();
+                                if (operands.empty())
+                                {
+                                    groupEligible = false;
+                                    break;
+                                }
+                                const auto enCanon = resolveWatchedScalarCanon(operands[0], true);
+                                const auto dataCanon = resolveEligibleSingleScalarRegWriteData(mOpId, mOp);
+                                if (!enCanon || !dataCanon)
+                                {
+                                    groupEligible = false;
+                                    break;
+                                }
+                                if (!sharedEnCanon)
+                                {
+                                    sharedEnCanon = *enCanon;
+                                }
+                                else if (*sharedEnCanon != *enCanon)
+                                {
+                                    groupEligible = false;
+                                    break;
+                                }
+                                groupDataCanons.push_back(*dataCanon);
+                            }
+                            if (!groupEligible || !sharedEnCanon)
+                            {
+                                continue;
+                            }
+
+                            const std::size_t previewWord =
+                                (curGuardWord == kInvalidIndex || curGuardNextBit >= 64u ||
+                                 curGuardWordEvent != *eventExpr)
+                                    ? guardWordCount
+                                    : curGuardWord;
+                            const bool fitsCap =
+                                canAddMaskWord(model.commitEnActiveMasksByEnValue, *sharedEnCanon, previewWord) &&
+                                std::all_of(
+                                    groupDataCanons.begin(),
+                                    groupDataCanons.end(),
+                                    [&](ValueId c)
+                                    { return canAddMaskWord(model.commitGroupDirtyMasksByDataValue, c, previewWord); });
+                            if (!fitsCap)
+                            {
+                                continue;
+                            }
+
+                            const auto [wIdx, bIdx] = allocGuardBit(*eventExpr);
+                            const std::uint64_t bitMask = UINT64_C(1) << bIdx;
+                            addMaskBit(model.commitEnActiveMasksByEnValue, *sharedEnCanon, wIdx, bitMask);
+                            for (ValueId c : groupDataCanons)
+                            {
+                                addMaskBit(model.commitGroupDirtyMasksByDataValue, c, wIdx, bitMask);
+                            }
+                            sparsePlan.gatedGuardGroups.push_back(EmitModel::SparseCommitGatedGroup{
+                                .guardGroupIndex = gIdx,
+                                .wordIndex = wIdx,
+                                .bitIndex = static_cast<unsigned>(bIdx),
+                            });
+                            sparsePlan.handledGuardGroupIndices.insert(gIdx);
+                            ++totalGatedGroups;
+                            totalGatedWrites += guardGroup.runIndices.size();
+                        }
+                    }
+
+                    if (!sparsePlan.alwaysChunks.empty() || !sparsePlan.gatedGuardGroups.empty())
+                    {
+                        model.sparseCommitRunByAnchor.emplace(
+                            sparseCommitRunAnchorKey(supernodeId, opIndex),
+                            std::move(sparsePlan));
+                        ++totalPlannedRuns;
+                    }
+                    opIndex = runEnd;
+                }
+            }
+
+            model.commitAlwaysDirtyWordCount = alwaysWordCount;
+            model.commitGuardWordCount = guardWordCount;
+            model.commitEnActiveInitWords.assign(guardWordCount, UINT64_C(0));
+            std::fprintf(stderr,
+                         "[GRHSIM_SPARSE_COMMIT_DIRTY] enabled=1 runs=%zu always_chunks=%zu always_writes=%zu always_words=%zu gated_groups=%zu gated_writes=%zu guard_words=%zu\n",
+                         totalPlannedRuns,
+                         totalAlwaysChunks,
+                         totalAlwaysWrites,
+                         alwaysWordCount,
+                         totalGatedGroups,
+                         totalGatedWrites,
+                         guardWordCount);
+        }
+
+        bool buildColdEventSinkChunks(const Graph &graph,
+                                      EmitModel &model,
+                                      std::string &error)
+        {
+            model.coldEventSinkChunks.clear();
+            if (model.orderedColdEventSinkOps.empty())
+            {
+                return true;
+            }
+            constexpr std::size_t kMaxOpsPerColdSinkChunk = 256u;
+            SupernodeLocalExprContext emptyLocalCtx{};
+            std::unordered_set<std::string> chunkCondSet;
+            for (OperationId opId : model.orderedColdEventSinkOps)
+            {
+                const Operation op = graph.getOperation(opId);
+                const auto eventExpr = exactEventExpr(graph, model, opId, op);
+                if (!eventExpr || *eventExpr == "true")
+                {
+                    error = "unsupported cold event-sink exact event expression: " + std::string(op.symbolText());
+                    return false;
+                }
+                const auto operands = op.operands();
+                const std::string condExpr =
+                    operands.empty() ? std::string("true")
+                                     : truthyLogicValueExpr(graph, model, operands[0], &emptyLocalCtx);
+                if (model.coldEventSinkChunks.empty() ||
+                    model.coldEventSinkChunks.back().eventExpr != *eventExpr ||
+                    model.coldEventSinkChunks.back().ops.size() >= kMaxOpsPerColdSinkChunk)
+                {
+                    const std::size_t idx = model.coldEventSinkChunks.size();
+                    model.coldEventSinkChunks.push_back(EmitModel::ColdEventSinkChunk{
+                        .index = idx,
+                        .methodName = "eval_cold_event_sinks_chunk_" + std::to_string(idx) + "_",
+                        .eventExpr = *eventExpr,
+                    });
+                    chunkCondSet.clear();
+                }
+                auto &chunk = model.coldEventSinkChunks.back();
+                chunk.ops.push_back(opId);
+                if (chunkCondSet.insert(condExpr).second)
+                {
+                    chunk.distinctCondExprs.push_back(condExpr);
+                }
+            }
+            return true;
+        }
+
+        std::optional<std::string> emitColdEventSinkFile(
+            const std::filesystem::path &coldPath,
+            const std::filesystem::path &headerPath,
+            const std::string &className,
+            const Graph &graph,
+            const EmitModel &model,
+            std::span<const EmitModel::ColdEventSinkChunk> chunks,
+            std::uint64_t maxOutputFileBytes)
+        {
+            if (auto error = ensureOutputDirectory(coldPath))
+            {
+                return error;
+            }
+            LimitedOutputStream stream(coldPath, maxOutputFileBytes);
+            if (!stream.isOpen())
+            {
+                return "failed to open output file: " + coldPath.string();
+            }
+            stream << "#include \"" << headerPath.filename().string() << "\"\n\n";
+            stream << "#include <cstdlib>\n\n";
+            for (const auto &decl : model.dpiDecls)
+            {
+                stream << decl << '\n';
+            }
+            if (!model.dpiDecls.empty())
+            {
+                stream << '\n';
+            }
+            SupernodeLocalExprContext emptyLocalCtx{};
+            for (const auto &chunk : chunks)
+            {
+                stream << "#if defined(__GNUC__) || defined(__clang__)\n"
+                       << "__attribute__((noinline, cold))\n"
+                       << "#endif\n"
+                       << "void " << className << "::" << chunk.methodName << "()\n{\n";
+                std::size_t idx = 0;
+                while (idx < chunk.ops.size())
+                {
+                    const OperationId firstOpId = chunk.ops[idx];
+                    const Operation firstOp = graph.getOperation(firstOpId);
+                    const auto firstOperands = firstOp.operands();
+                    const std::string runCondExpr =
+                        firstOperands.empty()
+                            ? std::string("true")
+                            : truthyLogicValueExpr(graph, model, firstOperands[0], &emptyLocalCtx);
+                    std::size_t runEnd = idx + 1u;
+                    while (runEnd < chunk.ops.size())
+                    {
+                        const Operation nextOp = graph.getOperation(chunk.ops[runEnd]);
+                        const auto nextOperands = nextOp.operands();
+                        const std::string nextCondExpr =
+                            nextOperands.empty()
+                                ? std::string("true")
+                                : truthyLogicValueExpr(graph, model, nextOperands[0], &emptyLocalCtx);
+                        if (nextCondExpr != runCondExpr)
+                        {
+                            break;
+                        }
+                        ++runEnd;
+                    }
+                    const bool guardedRun = (runCondExpr != "true");
+                    const std::string bodyIndent = guardedRun ? "        " : "    ";
+                    if (guardedRun)
+                    {
+                        stream << "    if (unlikely(" << runCondExpr << ")) {\n";
+                    }
+                    for (std::size_t k = idx; k < runEnd; ++k)
+                    {
+                        const OperationId opId = chunk.ops[k];
+                        const Operation op = graph.getOperation(opId);
+                        const auto operands = op.operands();
+                        if (op.kind() == OperationKind::kSystemTask)
+                        {
+                            if (operands.empty())
+                            {
+                                continue;
+                            }
+                            const auto name =
+                                getAttribute<std::string>(op, "name").value_or(std::string("display"));
+                            const std::size_t eventCount =
+                                getAttribute<std::vector<std::string>>(op, "eventEdge")
+                                    .value_or(std::vector<std::string>{})
+                                    .size();
+                            const std::size_t argEnd =
+                                operands.size() >= eventCount ? operands.size() - eventCount : operands.size();
+                            const auto taskArgs =
+                                argEnd <= 1
+                                    ? std::span<const ValueId>()
+                                    : std::span<const ValueId>(operands.data() + 1, argEnd - 1);
+                            if (canUseDirectScalarFormatSystemTask(graph, model, name, taskArgs, false))
+                            {
+                                emitDirectScalarFormatSystemTaskCall(
+                                    stream, graph, model, bodyIndent, name, taskArgs, &emptyLocalCtx);
+                            }
+                            else if (canUseScalarFormatSystemTask(graph, model, name, taskArgs, false))
+                            {
+                                emitScalarFormatSystemTaskCall(
+                                    stream, graph, model, bodyIndent, name, taskArgs, &emptyLocalCtx);
+                            }
+                            else
+                            {
+                                emitSystemTaskCall(stream,
+                                                   bodyIndent,
+                                                   name,
+                                                   taskArgs.size(),
+                                                   [&](std::size_t argIndex)
+                                                   {
+                                                       return systemTaskArgExpr(
+                                                           graph, model, taskArgs[argIndex], &emptyLocalCtx);
+                                                   });
+                            }
+                        }
+                        else if (op.kind() == OperationKind::kDpicCall)
+                        {
+                            const auto targetImport = getAttribute<std::string>(op, "targetImportSymbol");
+                            if (!targetImport)
+                            {
+                                return "kDpicCall missing targetImportSymbol";
+                            }
+                            const auto importIt = model.dpiImportBySymbol.find(*targetImport);
+                            if (importIt == model.dpiImportBySymbol.end())
+                            {
+                                return "kDpicCall target import not found: " + *targetImport;
+                            }
+                            const DpiImportDecl &decl = importIt->second;
+                            const auto inArgName =
+                                getAttribute<std::vector<std::string>>(op, "inArgName")
+                                    .value_or(std::vector<std::string>{});
+                            std::vector<std::string> callArgs;
+                            callArgs.reserve(decl.argsDirection.size());
+                            for (std::size_t i = 0; i < decl.argsDirection.size(); ++i)
+                            {
+                                const std::string &formalName = decl.argsName[i];
+                                const std::string_view argType =
+                                    i < decl.argsType.size() ? std::string_view(decl.argsType[i])
+                                                             : std::string_view("logic");
+                                const int64_t argWidth = i < decl.argsWidth.size() ? decl.argsWidth[i] : 1;
+                                const bool argSigned = i < decl.argsSigned.size() ? decl.argsSigned[i] : false;
+                                const int inputIndex = findNameIndex(inArgName, formalName);
+                                if (inputIndex < 0)
+                                {
+                                    return "kDpicCall missing matching input arg: " + formalName;
+                                }
+                                callArgs.push_back(
+                                    dpiValueExpr(graph,
+                                                 model,
+                                                 operands[1 + static_cast<std::size_t>(inputIndex)],
+                                                 argType,
+                                                 argWidth,
+                                                 argSigned,
+                                                 &emptyLocalCtx));
+                            }
+                            stream << bodyIndent << sanitizeIdentifier(decl.symbol)
+                                   << "(" << joinStrings(callArgs, ", ") << ");\n";
+                        }
+                    }
+                    if (guardedRun)
+                    {
+                        stream << "    }\n";
+                    }
+                    idx = runEnd;
+                }
+                stream << "}\n\n";
+            }
+            return finalizeOutputFile(stream, coldPath);
+        }
+
         std::optional<std::string> emitSchedBatchFile(const std::filesystem::path &schedPath,
                                                       const std::filesystem::path &headerPath,
                                                       const std::string &className,
@@ -29158,8 +32303,8 @@ template<class Index>
                 if (!laneAudit) return "cannot open Boolean lane audit for " + schedPath.string();
                 laneAudit.exceptions(std::ios::badbit | std::ios::failbit);
             }
-            LimitedOutputStream stream(schedPath, maxOutputFileBytes);
-            if (!stream.isOpen())
+            LimitedOutputStream outFileStream(schedPath, maxOutputFileBytes);
+            if (!outFileStream.isOpen())
             {
                 return "failed to open output file: " + schedPath.string();
             }
@@ -29173,17 +32318,18 @@ template<class Index>
                 return std::string(message) + ": " + std::string(detail);
             };
 
-            stream << "#include \"" << headerPath.filename().string() << "\"\n\n";
-            stream << "#include <cstdlib>\n";
-            stream << "#include <iostream>\n\n";
+            outFileStream << "#include \"" << headerPath.filename().string() << "\"\n\n";
+            outFileStream << "#include <cstdlib>\n\n";
             for (const auto &decl : model.dpiDecls)
             {
-                stream << decl << '\n';
+                outFileStream << decl << '\n';
             }
             if (!model.dpiDecls.empty())
             {
-                stream << '\n';
+                outFileStream << '\n';
             }
+            PlaLutRegistry plaLutRegistry;
+            std::ostringstream stream;
 
             std::unordered_map<uint32_t, BoolProducerReducePlan> boolReducePlans;
             if (model.boolProducerReduce)
@@ -29643,6 +32789,12 @@ template<class Index>
                     {
                         stream << "            std::array<std::uint64_t, kBatchBitmapWordCount> batch_trigger_pending{};\n";
                     }
+                if (auto touched = model.outputTouchesBySupernode.find(supernodeId);
+                    touched != model.outputTouchesBySupernode.end())
+                {
+                    for (const auto &[word, mask] : touched->second)
+                        stream << "            output_touched_[" << word << "] |= UINT64_C(" << mask << ");\n";
+                }
                 const auto &originalSupernodeOps = schedule.supernodeToOps[supernodeId];
                 const std::vector<OperationId> useOrderedOps =
                     model.localComputeUseOrder && batch.phase == ScheduleBatch::Phase::kCompute
@@ -29650,14 +32802,19 @@ template<class Index>
                         : std::vector<OperationId>{};
                 const auto &supernodeOps = useOrderedOps.empty() ? originalSupernodeOps : useOrderedOps;
                 const PriorityMuxPlan priorityMuxPlan =
-                    model.priorityMuxChains && batch.phase == ScheduleBatch::Phase::kCompute
-                        ? collectPriorityMuxChains(graph, model, supernodeOps)
+                    (model.priorityMuxChains || model.mux1hTableRead) && batch.phase == ScheduleBatch::Phase::kCompute
+                        ? collectPriorityMuxChains(graph, model, supernodeOps, true, !model.priorityMuxChains)
                         : PriorityMuxPlan{};
+                const Mux1HTableReadPlan mux1hPlan =
+                    model.mux1hTableRead && batch.phase == ScheduleBatch::Phase::kCompute
+                        ? collectMux1HTableReads(graph, model, supernodeOps, priorityMuxPlan)
+                        : Mux1HTableReadPlan{};
                 const std::vector<ScalarConcatPrefixCacheDecl> concatPrefixCacheDecls =
                     collectScalarConcatPrefixCaches(graph, supernodeOps);
                 std::unordered_map<ScalarConcatPrefixCacheKey, std::string, ScalarConcatPrefixCacheKeyHash>
                     concatPrefixTemps;
                 SupernodeLocalExprContext localExprContext;
+                localExprContext.plaLutRegistry = &plaLutRegistry;
                 emitSupernodeStorageRefAliases(stream,
                                                collectSupernodeStorageRefAliases(graph,
                                                                                  model,
@@ -29759,7 +32916,8 @@ template<class Index>
                                     op.kind() == OperationKind::kRegisterReadPort ||
                                     op.kind() == OperationKind::kLatchReadPort;
                                 if (!scalarProducer || getAttribute<bool>(op, "hasSideEffects").value_or(false) ||
-                                    isRegToMemIntentBypassOp(model, id) || priorityMuxPlan.absorbed.contains(id))
+                                    isRegToMemIntentBypassOp(model, id) || priorityMuxPlan.absorbed.contains(id) ||
+                                    mux1hPlan.absorbed.contains(id))
                                 {
                                     continue;
                                 }
@@ -29928,7 +33086,8 @@ template<class Index>
                     {
                         const auto id = supernodeOps[i];
                         if (!isCommitPhaseOp(graph.getOperation(id)) &&
-                            !isRegToMemIntentBypassOp(model, id) && !priorityMuxPlan.absorbed.contains(id))
+                            !isRegToMemIntentBypassOp(model, id) && !priorityMuxPlan.absorbed.contains(id) &&
+                            !mux1hPlan.absorbed.contains(id))
                             localExprContext.demandedBitComputePositions.emplace(id, i);
                     }
                     collectDemandedBitSourceCacheCandidates(graph, model, supernodeOps, localExprContext);
@@ -29976,15 +33135,15 @@ template<class Index>
                 {
                     if (boolReducePlan)
                         collectScopedPackedArrays(graph, model, supernodeOps, localExprContext,
-                                                  priorityMuxPlan, conditionalMuxPlan, predicatePlan, *boolReducePlan);
+                                                  priorityMuxPlan, mux1hPlan, conditionalMuxPlan, predicatePlan, *boolReducePlan);
                     else
                         collectScopedPackedArrays(graph, model, supernodeOps, localExprContext,
-                                                  priorityMuxPlan, conditionalMuxPlan, predicatePlan);
+                                                  priorityMuxPlan, mux1hPlan, conditionalMuxPlan, predicatePlan);
                 }
                 BoolLaneEmission boolLanes;
                 if ((model.boolLaneAudit || model.boolLanePack) && batch.phase == ScheduleBatch::Phase::kCompute && !fullpassVariant)
                     boolLanes = planBoolLanes(model.boolLaneAudit ? &laneAudit : nullptr, graph, model, supernodeId,
-                        supernodeOps, localExprContext, conditionalMuxPlan, priorityMuxPlan, predicatePlan, boolReducePlan);
+                        supernodeOps, localExprContext, conditionalMuxPlan, priorityMuxPlan, mux1hPlan, predicatePlan, boolReducePlan);
                 if (batch.phase == ScheduleBatch::Phase::kCommit)
                 {
                     const auto commitEventInfo =
@@ -30081,7 +33240,8 @@ template<class Index>
                                        << " mode=" << (view->second.inlineValue ? "inline" : "notify") << "\n";
                             if (view->second.inlineValue) { ++opIndex; continue; }
                         }
-                    if (priorityMuxPlan.absorbed.contains(opId) || conditionalMuxPlan.absorbed.contains(opId) ||
+                    if (priorityMuxPlan.absorbed.contains(opId) || mux1hPlan.absorbed.contains(opId) ||
+                        conditionalMuxPlan.absorbed.contains(opId) ||
                         predicatePlan.absorbed.contains(opId))
                     {
                         ++opIndex;
@@ -30147,6 +33307,43 @@ template<class Index>
                         emitOpComment(stream, op, "            ");
                         emitPriorityMuxChain(stream, graph, model, chain->second, localExprContext,
                                              activationContext, deferredActivationContext);
+                        ++opIndex;
+                        continue;
+                    }
+                    if (const auto mux1hIt = mux1hPlan.roots.find(opId); mux1hIt != mux1hPlan.roots.end())
+                    {
+                        const auto &family = mux1hPlan.families[mux1hIt->second];
+                        if (family.members.front().rootOp == opId)
+                        {
+                            emitMux1HTableReadScan(stream, graph, model, family, localExprContext);
+                        }
+                        emitOpComment(stream, op, "            ");
+                        const std::string accName = "mux1h_acc_" + std::to_string(op.results()[0].index);
+                        if (isWideLogicValue(graph, op.results()[0]))
+                        {
+                            emitLogicAssignFromWideWordsExpr(
+                                stream,
+                                graph,
+                                model,
+                                op.results()[0],
+                                accName,
+                                &localExprContext,
+                                &activationContext,
+                                &deferredActivationContext);
+                        }
+                        else
+                        {
+                            emitLogicAssignFromScalarExpr(
+                                stream,
+                                graph,
+                                model,
+                                op.results()[0],
+                                accName,
+                                true,
+                                &localExprContext,
+                                &activationContext,
+                                &deferredActivationContext);
+                        }
                         ++opIndex;
                         continue;
                     }
@@ -30423,71 +33620,24 @@ template<class Index>
                                 stream << "            if (" << effectiveEventExpr << ") {\n";
                             }
                             const auto runOps = std::span(supernodeOps).subspan(opIndex, runEnd - opIndex);
-                            std::size_t enableBlockEnd = 0;
-                            std::size_t guardGroupIndex = 0;
-                            while (guardGroupIndex < guardGroups.size())
+                            const std::span<const OperationId> runOpIds(
+                                supernodeOps.data() + opIndex,
+                                runEnd - opIndex);
+                            const auto emitGuardGroupPosSubset =
+                                [&](const CommitWriteGuardGroup &guardGroup,
+                                    const std::unordered_set<std::size_t> *allowedLeaderPos,
+                                    const std::string &baseIndent,
+                                    bool allowDataCompareBlocks,
+                                    bool countLockstepStats) -> std::optional<std::string>
                             {
-                                const auto orderedGroupIt = std::find_if(
-                                    orderedAffineGroups.begin(),
-                                    orderedAffineGroups.end(),
-                                    [&](const OrderedMemoryWriteAffineGroup &candidate)
-                                    {
-                                        return candidate.firstGuardGroupIndex == guardGroupIndex;
-                                    });
-                                if (orderedGroupIt != orderedAffineGroups.end())
+                                if (allowedLeaderPos == nullptr)
                                 {
-                                    if (auto error = emitOrderedMemoryWriteAffineGroup(stream,
-                                                                                       graph,
-                                                                                       model,
-                                                                                       *orderedGroupIt,
-                                                                                       "            ",
-                                                                                       &activationContext,
-                                                                                       &localExprContext,
-                                                                                       trackCommitActivation))
+                                    for (const std::size_t relativeRunIndex : guardGroup.runIndices)
                                     {
-                                        return emitError(*error, orderedGroupIt->stateSymbol);
-                                    }
-                                    guardGroupIndex += orderedGroupIt->opIds.size();
-                                    continue;
-                                }
-                                const CommitWriteGuardGroup &guardGroup = guardGroups[guardGroupIndex];
-                                if (model.commitCompareBlocks && guardGroupIndex >= enableBlockEnd)
-                                {
-                                    if (const auto block = commitEnableBlockAt(graph, model, runOps,
-                                            std::span(guardGroups).subspan(guardGroupIndex), localExprContext))
-                                    {
-                                        const auto count = block->count;
-                                        enableBlockEnd = guardGroupIndex + count;
-                                        stream << "            // Commit enable block: " << count << " guards\n"
-                                               << "            if (unlikely(std::memcmp(value_bool_slots_.data() + "
-                                               << block->firstSlot << "u, grhsim_disabled_commit_guards.data(), "
-                                               << count << "u * sizeof(bool)) != 0)) {\n";
+                                        emitPriorityMuxCommitDemand(
+                                            supernodeOps[opIndex + relativeRunIndex]);
                                     }
                                 }
-                                const bool needCondGuard = guardGroup.condExpr != "true";
-                                if (needCondGuard)
-                                {
-                                    stream << "            if (";
-                                    if (coldLargeCommitGuardRun &&
-                                        (isColdRegisterWriteGuardGroup(guardGroup) ||
-                                         isColdSingletonMemoryWriteGuard(guardGroup)))
-                                    {
-                                        stream << "unlikely(" << guardGroup.condExpr << ")";
-                                    }
-                                    else
-                                    {
-                                        stream << guardGroup.condExpr;
-                                    }
-                                    stream << ") {\n";
-                                }
-                                for (const std::size_t relativeRunIndex : guardGroup.runIndices)
-                                {
-                                    emitPriorityMuxCommitDemand(
-                                        supernodeOps[opIndex + relativeRunIndex]);
-                                }
-                                const std::span<const OperationId> runOpIds(
-                                    supernodeOps.data() + opIndex,
-                                    runEnd - opIndex);
                                 const std::vector<LockstepCommitScalarStateWriteGroup>
                                     lockstepGroups =
                                         eventQualifiedBitmapContinuation
@@ -30499,7 +33649,8 @@ template<class Index>
                                                   &localExprContext)
                                             : std::vector<
                                                   LockstepCommitScalarStateWriteGroup>{};
-                                if (!lockstepGroups.empty() && commitExactEventStats != nullptr)
+                                if (countLockstepStats && !lockstepGroups.empty() &&
+                                    commitExactEventStats != nullptr)
                                 {
                                     std::size_t lockstepWriteCount = 0u;
                                     for (const auto &lockstepGroup : lockstepGroups)
@@ -30534,10 +33685,13 @@ template<class Index>
                                         sameReaderGroupByRunIndex.emplace(runIndex, index);
                                     }
                                 }
-                                const std::string baseIndent = needCondGuard ? "                " : "            ";
                                 std::size_t dataBlockEnd = 0;
                                 for (std::size_t pos = 0; pos < guardGroup.runIndices.size(); ++pos)
                                 {
+                                    if (allowedLeaderPos != nullptr && !allowedLeaderPos->contains(pos))
+                                    {
+                                        continue;
+                                    }
                                     const std::size_t relativeRunIndex = guardGroup.runIndices[pos];
                                     const std::size_t lockstepGroupIndex =
                                         lockstepGroupByRunIndex[relativeRunIndex];
@@ -30557,9 +33711,7 @@ template<class Index>
                                                     model,
                                                     runOpIds,
                                                     lockstepGroup,
-                                                    needCondGuard
-                                                        ? "                "
-                                                        : "            ",
+                                                    baseIndent,
                                                     &activationContext,
                                                     &localExprContext,
                                                     trackCommitActivation))
@@ -30578,12 +33730,12 @@ template<class Index>
                                         {
                                             emitSameReaderCommitScalarWriteGroup(
                                                 stream, graph, model, runOpIds, group,
-                                                needCondGuard ? "                " : "            ",
+                                                baseIndent,
                                                 activationContext, localExprContext, trackCommitActivation);
                                         }
                                         continue;
                                     }
-                                    if (model.commitCompareBlocks && pos >= dataBlockEnd)
+                                    if (allowDataCompareBlocks && model.commitCompareBlocks && pos >= dataBlockEnd)
                                     {
                                         if (const auto block = commitDataBlockAt(graph, model, runOps,
                                                 std::span(guardGroup.runIndices).subspan(pos), lockstepGroupByRunIndex,
@@ -30592,6 +33744,11 @@ template<class Index>
                                             emitCommitCompareGuard(stream, block->first, block->last, block->count, baseIndent);
                                             dataBlockEnd = pos + block->count;
                                         }
+                                    }
+                                    if (allowedLeaderPos != nullptr)
+                                    {
+                                        emitPriorityMuxCommitDemand(
+                                            supernodeOps[opIndex + relativeRunIndex]);
                                     }
                                     const std::size_t guardRunIndex = opIndex + relativeRunIndex;
                                     const auto guardRunOpId = supernodeOps[guardRunIndex];
@@ -30611,12 +33768,253 @@ template<class Index>
                                     }
                                     if (pos + 1 == dataBlockEnd) stream << baseIndent << "}\n";
                                 }
+                                return std::nullopt;
+                            };
+
+                            const auto sparseRunIt = model.sparseCommitRunByAnchor.find(
+                                sparseCommitRunAnchorKey(supernodeId, opIndex));
+                            const bool hasSparseRunPlan =
+                                sparseRunIt != model.sparseCommitRunByAnchor.end();
+                            if (hasSparseRunPlan)
+                            {
+                                const auto &sparsePlan = sparseRunIt->second;
+                                if (sparsePlan.alwaysGuardGroupIndex != kInvalidIndex &&
+                                    !sparsePlan.alwaysChunks.empty())
+                                {
+                                    const CommitWriteGuardGroup &alwaysGroup =
+                                        guardGroups[sparsePlan.alwaysGuardGroupIndex];
+                                    bool countedAlwaysLockstep = false;
+                                    if (!sparsePlan.untrackedAlwaysPosIndices.empty())
+                                    {
+                                        std::unordered_set<std::size_t> untrackedSet(
+                                            sparsePlan.untrackedAlwaysPosIndices.begin(),
+                                            sparsePlan.untrackedAlwaysPosIndices.end());
+                                        if (auto error = emitGuardGroupPosSubset(
+                                                alwaysGroup, &untrackedSet, "            ", false, true))
+                                        {
+                                            return error;
+                                        }
+                                        countedAlwaysLockstep = true;
+                                    }
+                                    std::map<std::size_t, std::vector<std::size_t>> chunksByWord;
+                                    for (std::size_t cIdx = 0u; cIdx < sparsePlan.alwaysChunks.size(); ++cIdx)
+                                    {
+                                        chunksByWord[sparsePlan.alwaysChunks[cIdx].wordIndex].push_back(cIdx);
+                                    }
+                                    for (const auto &[wIdx, cIndices] : chunksByWord)
+                                    {
+                                        std::uint64_t wordMask = UINT64_C(0);
+                                        for (std::size_t cIdx : cIndices)
+                                        {
+                                            wordMask |= UINT64_C(1) << sparsePlan.alwaysChunks[cIdx].bitIndex;
+                                        }
+                                        stream << "            if (std::uint64_t grhsim_always_dirty = commit_always_dirty_words_["
+                                               << wIdx << "u] & UINT64_C(" << wordMask
+                                               << "); unlikely(grhsim_always_dirty != UINT64_C(0))) {\n";
+                                        stream << "                commit_always_dirty_words_[" << wIdx
+                                               << "u] &= ~UINT64_C(" << wordMask << ");\n";
+                                        if (cIndices.size() == 1u)
+                                        {
+                                            const auto &chunk = sparsePlan.alwaysChunks[cIndices.front()];
+                                            std::unordered_set<std::size_t> posSet(
+                                                chunk.posIndices.begin(), chunk.posIndices.end());
+                                            if (auto error = emitGuardGroupPosSubset(
+                                                    alwaysGroup, &posSet, "                ", false, !countedAlwaysLockstep))
+                                            {
+                                                return error;
+                                            }
+                                            countedAlwaysLockstep = true;
+                                        }
+                                        else if (cIndices.size() <= 3u)
+                                        {
+                                            for (std::size_t cIdx : cIndices)
+                                            {
+                                                const auto &chunk = sparsePlan.alwaysChunks[cIdx];
+                                                stream << "                if ((grhsim_always_dirty & UINT64_C("
+                                                       << (UINT64_C(1) << chunk.bitIndex) << ")) != UINT64_C(0)) {\n";
+                                                std::unordered_set<std::size_t> posSet(
+                                                    chunk.posIndices.begin(), chunk.posIndices.end());
+                                                if (auto error = emitGuardGroupPosSubset(
+                                                        alwaysGroup, &posSet, "                    ", false, !countedAlwaysLockstep))
+                                                {
+                                                    return error;
+                                                }
+                                                countedAlwaysLockstep = true;
+                                                stream << "                }\n";
+                                            }
+                                        }
+                                        else
+                                        {
+                                            stream << "                do {\n";
+                                            stream << "                    const unsigned grhsim_bit = static_cast<unsigned>(__builtin_ctzll(grhsim_always_dirty));\n";
+                                            stream << "                    grhsim_always_dirty &= (grhsim_always_dirty - UINT64_C(1));\n";
+                                            stream << "                    switch (grhsim_bit) {\n";
+                                            for (std::size_t cIdx : cIndices)
+                                            {
+                                                const auto &chunk = sparsePlan.alwaysChunks[cIdx];
+                                                stream << "                    case " << chunk.bitIndex << "u: {\n";
+                                                std::unordered_set<std::size_t> posSet(
+                                                    chunk.posIndices.begin(), chunk.posIndices.end());
+                                                if (auto error = emitGuardGroupPosSubset(
+                                                        alwaysGroup, &posSet, "                        ", false, !countedAlwaysLockstep))
+                                                {
+                                                    return error;
+                                                }
+                                                countedAlwaysLockstep = true;
+                                                stream << "                        break;\n                    }\n";
+                                            }
+                                            stream << "                    default: __builtin_unreachable();\n";
+                                            stream << "                    }\n";
+                                            stream << "                } while (grhsim_always_dirty != UINT64_C(0));\n";
+                                        }
+                                        stream << "            }\n";
+                                    }
+                                }
+
+                                if (!sparsePlan.gatedGuardGroups.empty())
+                                {
+                                    std::map<std::size_t, std::vector<std::size_t>> groupsByWord;
+                                    for (std::size_t idx = 0u; idx < sparsePlan.gatedGuardGroups.size(); ++idx)
+                                    {
+                                        groupsByWord[sparsePlan.gatedGuardGroups[idx].wordIndex].push_back(idx);
+                                    }
+                                    for (const auto &[wIdx, gIndices] : groupsByWord)
+                                    {
+                                        std::uint64_t wordMask = UINT64_C(0);
+                                        for (std::size_t idx : gIndices)
+                                        {
+                                            wordMask |= UINT64_C(1) << sparsePlan.gatedGuardGroups[idx].bitIndex;
+                                        }
+                                        stream << "            if (std::uint64_t grhsim_exec_mask = (commit_en_active_words_["
+                                               << wIdx << "u] & commit_group_dirty_words_[" << wIdx
+                                               << "u]) & UINT64_C(" << wordMask
+                                               << "); unlikely(grhsim_exec_mask != UINT64_C(0))) {\n";
+                                        stream << "                commit_group_dirty_words_[" << wIdx
+                                               << "u] &= ~grhsim_exec_mask;\n";
+                                        if (gIndices.size() == 1u)
+                                        {
+                                            const auto &entry = sparsePlan.gatedGuardGroups[gIndices.front()];
+                                            if (auto error = emitGuardGroupPosSubset(
+                                                    guardGroups[entry.guardGroupIndex], nullptr, "                ", true, true))
+                                            {
+                                                return error;
+                                            }
+                                        }
+                                        else if (gIndices.size() <= 3u)
+                                        {
+                                            for (std::size_t idx : gIndices)
+                                            {
+                                                const auto &entry = sparsePlan.gatedGuardGroups[idx];
+                                                stream << "                if ((grhsim_exec_mask & UINT64_C("
+                                                       << (UINT64_C(1) << entry.bitIndex) << ")) != UINT64_C(0)) {\n";
+                                                if (auto error = emitGuardGroupPosSubset(
+                                                        guardGroups[entry.guardGroupIndex], nullptr, "                    ", true, true))
+                                                {
+                                                    return error;
+                                                }
+                                                stream << "                }\n";
+                                            }
+                                        }
+                                        else
+                                        {
+                                            stream << "                do {\n";
+                                            stream << "                    const unsigned grhsim_bit = static_cast<unsigned>(__builtin_ctzll(grhsim_exec_mask));\n";
+                                            stream << "                    grhsim_exec_mask &= (grhsim_exec_mask - UINT64_C(1));\n";
+                                            stream << "                    switch (grhsim_bit) {\n";
+                                            for (std::size_t idx : gIndices)
+                                            {
+                                                const auto &entry = sparsePlan.gatedGuardGroups[idx];
+                                                stream << "                    case " << entry.bitIndex << "u: {\n";
+                                                if (auto error = emitGuardGroupPosSubset(
+                                                        guardGroups[entry.guardGroupIndex], nullptr, "                        ", true, true))
+                                                {
+                                                    return error;
+                                                }
+                                                stream << "                        break;\n                    }\n";
+                                            }
+                                            stream << "                    default: __builtin_unreachable();\n";
+                                            stream << "                    }\n";
+                                            stream << "                } while (grhsim_exec_mask != UINT64_C(0));\n";
+                                        }
+                                        stream << "            }\n";
+                                    }
+                                }
+                            }
+
+                            std::size_t enableBlockEnd = 0;
+                            std::size_t guardGroupIndex = 0;
+                            while (guardGroupIndex < guardGroups.size())
+                            {
+                                if (hasSparseRunPlan &&
+                                    sparseRunIt->second.handledGuardGroupIndices.contains(guardGroupIndex))
+                                {
+                                    ++guardGroupIndex;
+                                    continue;
+                                }
+                                const auto orderedGroupIt = std::find_if(
+                                    orderedAffineGroups.begin(),
+                                    orderedAffineGroups.end(),
+                                    [&](const OrderedMemoryWriteAffineGroup &candidate)
+                                    {
+                                        return candidate.firstGuardGroupIndex == guardGroupIndex;
+                                    });
+                                if (orderedGroupIt != orderedAffineGroups.end())
+                                {
+                                    if (auto error = emitOrderedMemoryWriteAffineGroup(stream,
+                                                                                       graph,
+                                                                                       model,
+                                                                                       *orderedGroupIt,
+                                                                                       "            ",
+                                                                                       &activationContext,
+                                                                                       &localExprContext,
+                                                                                       trackCommitActivation))
+                                    {
+                                        return emitError(*error, orderedGroupIt->stateSymbol);
+                                    }
+                                    guardGroupIndex += orderedGroupIt->opIds.size();
+                                    continue;
+                                }
+                                const CommitWriteGuardGroup &guardGroup = guardGroups[guardGroupIndex];
+                                if (!hasSparseRunPlan && model.commitCompareBlocks && guardGroupIndex >= enableBlockEnd)
+                                {
+                                    if (const auto block = commitEnableBlockAt(graph, model, runOps,
+                                            std::span(guardGroups).subspan(guardGroupIndex), localExprContext))
+                                    {
+                                        const auto count = block->count;
+                                        enableBlockEnd = guardGroupIndex + count;
+                                        stream << "            // Commit enable block: " << count << " guards\n"
+                                               << "            if (unlikely(std::memcmp(value_bool_slots_.data() + "
+                                               << block->firstSlot << "u, grhsim_disabled_commit_guards.data(), "
+                                               << count << "u * sizeof(bool)) != 0)) {\n";
+                                    }
+                                }
+                                const bool needCondGuard = guardGroup.condExpr != "true";
+                                if (needCondGuard)
+                                {
+                                    stream << "            if (";
+                                    if (coldLargeCommitGuardRun &&
+                                        (isColdRegisterWriteGuardGroup(guardGroup) ||
+                                         isColdSingletonMemoryWriteGuard(guardGroup)))
+                                    {
+                                        stream << "unlikely(" << guardGroup.condExpr << ")";
+                                    }
+                                    else
+                                    {
+                                        stream << guardGroup.condExpr;
+                                    }
+                                    stream << ") {\n";
+                                }
+                                const std::string baseIndent = needCondGuard ? "                " : "            ";
+                                if (auto error = emitGuardGroupPosSubset(guardGroup, nullptr, baseIndent, true, true))
+                                {
+                                    return error;
+                                }
                                 if (needCondGuard)
                                 {
                                     stream << "            }\n";
                                 }
                                 ++guardGroupIndex;
-                                if (guardGroupIndex == enableBlockEnd) stream << "            }\n";
+                                if (!hasSparseRunPlan && guardGroupIndex == enableBlockEnd) stream << "            }\n";
                             }
                             if (effectiveEventExpr != "true")
                             {
@@ -30886,6 +34284,16 @@ template<class Index>
                                     }
                                 }
                             }
+                            else if (hasSparseCommitWatch(model, resultValue))
+                            {
+                                emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
+                                                                   lhs + " != " + stateExpr, "            ", &activationContext);
+                                stream << "            if (" << lhs << " != " << stateExpr << ") {\n";
+                                emitSparseCommitWatchEffects(
+                                    stream, model, resultValue, stateExpr, "true", "                ");
+                                stream << "                " << lhs << " = " << stateExpr << ";\n";
+                                stream << "            }\n";
+                            }
                             else
                             {
                                 emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
@@ -31022,6 +34430,16 @@ template<class Index>
                                            << defaultInitExprForLogicWidth(graph.valueWidth(op.results().front())) << ";\n";
                                     stream << "                    }\n";
                                 }
+                                else if (hasSparseCommitWatch(model, resultValue))
+                                {
+                                    const std::string zeroInit =
+                                        defaultInitExprForLogicWidth(graph.valueWidth(op.results().front()));
+                                    stream << "                    if (" << lhs << " != " << zeroInit << ") {\n";
+                                    emitSparseCommitWatchEffects(
+                                        stream, model, resultValue, zeroInit, "true", "                        ");
+                                    stream << "                        " << lhs << " = " << zeroInit << ";\n";
+                                    stream << "                    }\n";
+                                }
                                 else
                                 {
                                     stream << "                    " << lhs << " = "
@@ -31045,6 +34463,14 @@ template<class Index>
                                                                     "                    ",
                                                                     &activationContext,
                                                                     &deferredActivationContext);
+                                stream << "                        " << lhs << " = next_value;\n";
+                                stream << "                    }\n";
+                            }
+                            else if (hasSparseCommitWatch(model, resultValue))
+                            {
+                                stream << "                    if (" << lhs << " != next_value) {\n";
+                                emitSparseCommitWatchEffects(
+                                    stream, model, resultValue, "next_value", "true", "                        ");
                                 stream << "                        " << lhs << " = next_value;\n";
                                 stream << "                    }\n";
                             }
@@ -31503,7 +34929,8 @@ template<class Index>
                             (commitEventHandledByDispatch || outerCommitEventExpr.has_value());
                         stream << "            // DPIC calls may produce side effects and output values, so they stay as explicit schedule boundaries.\n";
                         const bool coldAssertionSideEffect =
-                            !closesNestedAssertionPair && *targetImport == "xs_assert_v2" && !hasReturn &&
+                            !closesNestedAssertionPair &&
+                            isConfiguredColdAssertDpiImport(model, *targetImport) && !hasReturn &&
                             op.results().empty() && outArgName.empty();
                         stream << "            if (";
                         if (coldAssertionSideEffect)
@@ -32205,7 +35632,14 @@ template<class Index>
                 }
             }
             }
-            if (auto error = finalizeOutputFile(stream, schedPath))
+            if (!plaLutRegistry.decls.str().empty())
+            {
+                outFileStream << "namespace grhsim_pla_lut {\n"
+                              << plaLutRegistry.decls.str()
+                              << "} // namespace grhsim_pla_lut\n\n";
+            }
+            outFileStream << stream.str();
+            if (auto error = finalizeOutputFile(outFileStream, schedPath))
             {
                 return *error + ": " + schedPath.string();
             }
@@ -32233,15 +35667,73 @@ template<class Index>
                 }
                 return;
             }
+            enum EnabledCounter : std::size_t
+            {
+                kEnBehaviorGroupUpdatesUpper = 0,
+                kEnChangeOrTerms,
+                kEnElidedZeroMaskMemoryBodies,
+                kEnFillRowIterations,
+                kEnMaskMergeWords,
+                kEnMemoryRowAddresses,
+                kEnOrderedWriterIterationsUpper,
+                kEnPackedFillSliceWords,
+                kEnRowBoundsChecks,
+                kEnScalarComparisons,
+                kEnScalarNextValues,
+                kEnUnconditionalWordStores,
+                kEnWordComparisonsUpper,
+                kEnWordNextValues,
+                kEnCount,
+            };
+            static constexpr std::array<std::string_view, kEnCount> kEnabledNames = {
+                "behavior_group_updates_upper",
+                "change_or_terms",
+                "elided_zero_mask_memory_bodies",
+                "fill_row_iterations",
+                "mask_merge_words",
+                "memory_row_addresses",
+                "ordered_writer_iterations_upper",
+                "packed_fill_slice_words",
+                "row_bounds_checks",
+                "scalar_comparisons",
+                "scalar_next_values",
+                "unconditional_word_stores",
+                "word_comparisons_upper",
+                "word_next_values",
+            };
+            enum ChangedCounter : std::size_t
+            {
+                kChChangedRowScanIterations = 0,
+                kChProducerDirtyBankOrSites,
+                kChReaderActivationCallsUpper,
+                kChReaderTargetsUpper,
+                kChRowSelectiveActivationCallsUpper,
+                kChScalarStoreSlotsUpper,
+                kChCount,
+            };
+            static constexpr std::array<std::string_view, kChCount> kChangedNames = {
+                "changed_row_scan_iterations",
+                "producer_dirty_bank_or_sites",
+                "reader_activation_calls_upper",
+                "reader_targets_upper",
+                "row_selective_activation_calls_upper",
+                "scalar_store_slots_upper",
+            };
+            std::array<uint64_t, kEnCount> enCounts{};
+            std::array<uint64_t, kChCount> chCounts{};
+
+            const bool hasProducerDirty = !model.producerDirtyBitsByState.empty();
             std::set<std::size_t> sharedDirtyBanks;
             for (std::size_t index = 0; index < body.operations.size(); ++index)
             {
-                const auto op = graph.getOperation(body.operations[index]);
-                const auto &write = model.writeByOp.at(op.id());
+                const OperationId opId = body.operations[index];
+                const OperationKind opKind = graph.opKind(opId);
+                const auto &write = model.writeByOp.at(opId);
                 const auto &state = model.stateBySymbol.at(write.symbol);
-                const auto operands = op.operands();
-                if (op.kind() == OperationKind::kBehaviorStateGroup) {
-                    enabled["behavior_group_updates_upper"] += (operands.size()-3)/3;
+                const auto operands = graph.opOperands(opId);
+                if (opKind == OperationKind::kBehaviorStateGroup)
+                {
+                    enCounts[kEnBehaviorGroupUpdatesUpper] += (operands.size() - 3) / 3;
                     body.unmodeledWork = "behavior group: use diagnostic counters for enabled/touched rows";
                     continue;
                 }
@@ -32251,7 +35743,7 @@ template<class Index>
                 const uint64_t rows = write.isMemoryFill ? static_cast<uint64_t>(state.rowCount) : 1;
                 if (memory && !write.isMemoryFill && write.memoryMaskMode == WriteDecl::MemoryMaskMode::kConstZero)
                 {
-                    ++enabled["elided_zero_mask_memory_bodies"];
+                    ++enCounts[kEnElidedZeroMaskMemoryBodies];
                     continue;
                 }
                 if (!memory && !wide && !lockstep && !sameReader && model.commitScalarEagerMaxActivationWrites != 0)
@@ -32261,31 +35753,32 @@ template<class Index>
                     : isConstLogicAllOnes(graph, operands[2], state.width));
                 if (memory && !write.isMemoryFill)
                 {
-                    ++enabled["memory_row_addresses"];
+                    ++enCounts[kEnMemoryRowAddresses];
                     if (!ordered)
                     {
                         const auto row = memoryRowAccessExpr(graph, operands[1], "address", state.rowCount);
-                        enabled["row_bounds_checks"] += !row.alwaysInRange;
+                        enCounts[kEnRowBoundsChecks] += !row.alwaysInRange;
                     }
                 }
                 if (write.isMemoryFill)
                 {
-                    enabled["fill_row_iterations"] += rows;
+                    enCounts[kEnFillRowIterations] += rows;
                     const auto dataWidth = graph.valueWidth(operands[1]);
                     if (dataWidth != state.width && dataWidth == static_cast<int64_t>(state.width) * state.rowCount)
-                        enabled["packed_fill_slice_words"] += rows * words;
+                        enCounts[kEnPackedFillSliceWords] += rows * words;
                 }
                 if (!lockstep || index == 0)
                 {
-                    enabled[wide ? "word_next_values" : "scalar_next_values"] += rows * (wide ? words : 1);
+                    const uint64_t units = rows * (wide ? words : 1);
+                    enCounts[wide ? kEnWordNextValues : kEnScalarNextValues] += units;
                     // Generic wide helpers can short-circuit later comparisons.
-                    enabled[wide ? "word_comparisons_upper" : "scalar_comparisons"] += rows * (wide ? words : 1);
-                    if (!fullMask) enabled["mask_merge_words"] += rows * words;
+                    enCounts[wide ? kEnWordComparisonsUpper : kEnScalarComparisons] += units;
+                    if (!fullMask) enCounts[kEnMaskMergeWords] += rows * words;
                 }
                 // assign_words and apply_masked_words write every live word,
                 // even if unchanged. Scalar stores are inside the change guard.
-                if (wide) enabled["unconditional_word_stores"] += rows * words;
-                else changed["scalar_store_slots_upper"] += rows;
+                if (wide) enCounts[kEnUnconditionalWordStores] += rows * words;
+                else chCounts[kChScalarStoreSlotsUpper] += rows;
 
                 const auto readers = model.stateHeadSupernodesBySymbol.find(write.symbol);
                 if (readers != model.stateHeadSupernodesBySymbol.end() && !readers->second.empty() &&
@@ -32295,60 +35788,163 @@ template<class Index>
                     // stores. Row-selective readers are conservatively bounded.
                     const uint64_t calls = ordered
                         ? std::min<uint64_t>(state.rowCount, body.operations.size()) : 1;
-                    changed["reader_activation_calls_upper"] += calls;
-                    changed["reader_targets_upper"] += calls * readers->second.size();
-                    changed["row_selective_activation_calls_upper"] +=
-                        memory && !write.isMemoryFill && model.memoryRowReaderActivationBySymbol.contains(write.symbol)
-                            ? calls : 0;
-                    if (ordered) changed["changed_row_scan_iterations"] += state.rowCount;
+                    chCounts[kChReaderActivationCallsUpper] += calls;
+                    chCounts[kChReaderTargetsUpper] += calls * readers->second.size();
+                    if (memory && !write.isMemoryFill && model.memoryRowReaderActivationBySymbol.contains(write.symbol))
+                        chCounts[kChRowSelectiveActivationCallsUpper] += calls;
+                    if (ordered) chCounts[kChChangedRowScanIterations] += state.rowCount;
                 }
                 // Ordered-memory lowering has its own changed-row accumulator.
                 // Other shared bodies OR each bank once, with per-state change
                 // terms for same-reader groups and one condition for lockstep.
-                if (!ordered)
+                if (!ordered && hasProducerDirty)
                     if (const auto dirty = model.producerDirtyBitsByState.find(write.symbol);
                         dirty != model.producerDirtyBitsByState.end())
                         for (const auto bit : dirty->second) sharedDirtyBanks.insert(bit.bank);
             }
-            changed["producer_dirty_bank_or_sites"] += sharedDirtyBanks.size();
-            if (sameReader) enabled["change_or_terms"] += body.operations.size();
-            if (ordered) enabled["ordered_writer_iterations_upper"] += body.operations.size();
+            chCounts[kChProducerDirtyBankOrSites] += sharedDirtyBanks.size();
+            if (sameReader) enCounts[kEnChangeOrTerms] += body.operations.size();
+            if (ordered) enCounts[kEnOrderedWriterIterationsUpper] += body.operations.size();
             // Zero entries are omitted to keep the read-only snapshot compact.
-            std::erase_if(enabled, [](const auto &entry) { return entry.second == 0; });
-            std::erase_if(changed, [](const auto &entry) { return entry.second == 0; });
+            for (std::size_t idx = 0; idx < kEnCount; ++idx)
+            {
+                if (enCounts[idx] != 0)
+                    enabled.emplace_hint(enabled.end(), std::string(kEnabledNames[idx]), enCounts[idx]);
+            }
+            for (std::size_t idx = 0; idx < kChCount; ++idx)
+            {
+                if (chCounts[idx] != 0)
+                    changed.emplace_hint(changed.end(), std::string(kChangedNames[idx]), chCounts[idx]);
+            }
+        }
+
+        std::string_view computeOpFeatureName(OperationKind kind)
+        {
+            static const auto table = []() {
+                std::array<std::string, 256> arr{};
+                for (std::size_t i = 0; i < arr.size(); ++i)
+                {
+                    arr[i] = std::string("op.") + std::string(toString(static_cast<OperationKind>(i)));
+                }
+                return arr;
+            }();
+            const std::size_t idx = static_cast<std::size_t>(kind);
+            if (idx < table.size()) return table[idx];
+            return "op.unknown";
+        }
+
+        std::string_view wideHelperFeatureName(OperationKind kind)
+        {
+            static const auto table = []() {
+                std::array<std::string, 256> arr{};
+                for (std::size_t i = 0; i < arr.size(); ++i)
+                {
+                    arr[i] = std::string("wide.helper.") + std::string(toString(static_cast<OperationKind>(i)));
+                }
+                return arr;
+            }();
+            const std::size_t idx = static_cast<std::size_t>(kind);
+            if (idx < table.size()) return table[idx];
+            return "wide.helper.unknown";
         }
 
         void snapshotComputeLowering(const Graph &graph, const EmitModel &model, const ScheduleRefs &schedule,
                                      const PriorityMuxCommitDemandPlan &demand, GrhSimExecutionPlan &plan)
         {
+            const bool storageRefAliasesEnabled = emitStorageRefAliasesEnabled();
+            // Force one-time static initialization on main thread before spawning workers.
+            (void)computeOpFeatureName(OperationKind::kAssign);
+            (void)wideHelperFeatureName(OperationKind::kAssign);
+
+            std::vector<uint32_t> computeIds;
+            computeIds.reserve(schedule.topoOrder.size());
             for (auto id : schedule.topoOrder)
             {
-                if (isCommitSupernode(model, id)) continue;
+                if (!isCommitSupernode(model, id))
+                {
+                    computeIds.push_back(id);
+                }
+            }
+            plan.computeLowering.resize(computeIds.size());
+            if (computeIds.empty())
+            {
+                return;
+            }
+
+            struct StoredResultFeatureNames
+            {
+                std::string_view materialized;
+                std::string_view changeDetect;
+                std::string_view untrackedStore;
+                std::string_view temporary;
+            };
+            static constexpr StoredResultFeatureNames kSideEffectResultFeatures{
+                "side_effect.result.materialized", "side_effect.result.change_detect",
+                "side_effect.result.untracked_store", "side_effect.result.temporary"};
+            static constexpr StoredResultFeatureNames kConstantResultFeatures{
+                "constant.result.materialized", "constant.result.change_detect",
+                "constant.result.untracked_store", "constant.result.temporary"};
+            static constexpr StoredResultFeatureNames kStateReadResultFeatures{
+                "state_read.result.materialized", "state_read.result.change_detect",
+                "state_read.result.untracked_store", "state_read.result.temporary"};
+            static constexpr StoredResultFeatureNames kMemoryReadResultFeatures{
+                "memory_read.result.materialized", "memory_read.result.change_detect",
+                "memory_read.result.untracked_store", "memory_read.result.temporary"};
+            static constexpr StoredResultFeatureNames kWideResultFeatures{
+                "wide.result.materialized", "wide.result.change_detect",
+                "wide.result.untracked_store", "wide.result.temporary"};
+            static constexpr StoredResultFeatureNames kScalarResultFeatures{
+                "scalar.result.materialized", "scalar.result.change_detect",
+                "scalar.result.untracked_store", "scalar.result.temporary"};
+
+            const auto processComputeSupernode = [&](uint32_t id) -> GrhSimExecutionPlan::ComputeLowering
+            {
                 GrhSimExecutionPlan::ComputeLowering entry;
                 entry.supernode = id;
                 if (plan.activationOverlays || plan.inputFullpass || plan.posedgeFullpass)
                 {
                     entry.unmodeledWork = "nonordinary dispatch/activation variant";
                     for (auto op : schedule.supernodeToOps.at(id))
-                        if (!isCommitPhaseOp(graph.getOperation(op))) entry.genericOperations.push_back(op);
-                    plan.computeLowering.push_back(std::move(entry));
-                    continue;
+                        if (!isCommitPhaseOpKind(graph.opKind(op))) entry.genericOperations.push_back(op);
+                    return entry;
                 }
                 const auto &original = schedule.supernodeToOps.at(id);
                 const auto reordered = model.localComputeUseOrder
                     ? orderLocalComputeByUse(graph, model, original) : std::vector<OperationId>{};
                 const auto &ops = reordered.empty() ? original : reordered;
-                const auto priority = model.priorityMuxChains
-                    ? collectPriorityMuxChains(graph, model, ops) : PriorityMuxPlan{};
+                const auto priority = (model.priorityMuxChains || model.mux1hTableRead)
+                    ? collectPriorityMuxChains(graph, model, ops, true, !model.priorityMuxChains) : PriorityMuxPlan{};
+                const auto mux1h = model.mux1hTableRead
+                    ? collectMux1HTableReads(graph, model, ops, priority) : Mux1HTableReadPlan{};
                 const auto reduce = buildSupernodeBoolReducePlan(graph, model, schedule, id);
-                std::map<std::string, uint64_t> features;
+
+                using FeaturePair = std::pair<std::string_view, uint64_t>;
+                std::vector<FeaturePair> siteFeatures;
+                siteFeatures.reserve(24u);
+                std::vector<FeaturePair> entryFeaturesVec;
+                entryFeaturesVec.reserve(64u);
+                const auto addToVec = [](std::vector<FeaturePair> &vec, std::string_view name, uint64_t count) {
+                    for (auto &kv : vec)
+                    {
+                        if (kv.first == name)
+                        {
+                            kv.second += count;
+                            return;
+                        }
+                    }
+                    vec.emplace_back(name, count);
+                };
+                const auto addShape = [&](std::string_view name, uint64_t count = 1u) {
+                    addToVec(siteFeatures, name, count);
+                };
+
                 // Reconstruct the same local expression context used by the
                 // emitter. This is deliberately a planner-only pass: no C++
                 // is written, but alias bindings, use counts, demanded-bit
                 // positions and concat-prefix cache keys are identical to the
                 // normal lowering context.
                 SupernodeLocalExprContext localContext;
-                if (emitStorageRefAliasesEnabled())
+                if (storageRefAliasesEnabled)
                 {
                     for (const auto &alias : collectSupernodeStorageRefAliases(
                              graph, model, original, ScheduleBatch::Phase::kCompute))
@@ -32363,18 +35959,20 @@ template<class Index>
                     collectStablePackedArrayIndices(graph, model, ops, localContext);
                 localContext.stableWideStateReadRefs = model.wideStateReadRefs &&
                     canReferenceWideStateInSupernode(graph, model, ops);
+                localContext.useCountByValue.reserve(ops.size() * 2u);
                 for (auto opId : ops)
                 {
-                    const auto op = graph.getOperation(opId);
-                    if (!isCommitPhaseOp(op) && !isRegToMemIntentBypassOp(model, opId))
-                        for (auto value : op.operands()) ++localContext.useCountByValue[value];
+                    if (!isCommitPhaseOpKind(graph.opKind(opId)) && !isRegToMemIntentBypassOp(model, opId))
+                        for (auto value : graph.opOperands(opId)) ++localContext.useCountByValue[value];
                 }
                 if (model.localShiftDemandedBit || model.scalarConcatReduction || model.indexedConcatSlice)
                 {
+                    localContext.demandedBitComputePositions.reserve(ops.size());
                     for (std::size_t i = 0; i < ops.size(); ++i)
                     {
-                        if (!isCommitPhaseOp(graph.getOperation(ops[i])) &&
-                            !isRegToMemIntentBypassOp(model, ops[i]) && !priority.absorbed.contains(ops[i]))
+                        if (!isCommitPhaseOpKind(graph.opKind(ops[i])) &&
+                            !isRegToMemIntentBypassOp(model, ops[i]) && !priority.absorbed.contains(ops[i]) &&
+                            !mux1h.absorbed.contains(ops[i]))
                             localContext.demandedBitComputePositions.emplace(ops[i], i);
                     }
                     collectDemandedBitSourceCacheCandidates(graph, model, ops, localContext);
@@ -32384,45 +35982,72 @@ template<class Index>
                 }
                 const auto conditional = collectConditionalMuxCones(graph, model, schedule, id, ops, localContext);
                 const auto predicates = collectLocalPredicateSets(graph, model, schedule, id, ops, localContext, conditional);
-                collectScopedPackedArrays(graph, model, ops, localContext, priority, conditional, predicates, reduce);
+                collectScopedPackedArrays(graph, model, ops, localContext, priority, mux1h, conditional, predicates, reduce);
                 if (model.boolLanePack)
                 {
                     const auto lanes = planBoolLanes(nullptr, graph, model, id, ops, localContext,
-                                                     conditional, priority, predicates, &reduce);
+                                                     conditional, priority, mux1h, predicates, &reduce);
                     // This is an overlay on the scalar reference inventory.
                     // Conditional-arm membership is already reported under its owning mux.
                     for (const auto &pack : lanes.plan.packs)
                     {
-                        ++entry.features["bool_lane_pack.packs"];
-                        entry.features["bool_lane_pack.member_ops"] += pack.members.size();
-                        entry.features["bool_lane_pack.scalar_exits"] += pack.extracts;
-                        entry.features["bool_lane_pack.gather_ops"] += pack.gatherOps;
+                        addToVec(entryFeaturesVec, "bool_lane_pack.packs", 1u);
+                        addToVec(entryFeaturesVec, "bool_lane_pack.member_ops", pack.members.size());
+                        addToVec(entryFeaturesVec, "bool_lane_pack.scalar_exits", pack.extracts);
+                        addToVec(entryFeaturesVec, "bool_lane_pack.gather_ops", pack.gatherOps);
                     }
                 }
+                std::vector<FeaturePair> sharedFeatures;
                 if (!localContext.scopedPackedSlicesByConcat.empty())
                 {
-                    features["packed_array.scoped_selects"] = localContext.scopedPackedSlicesByConcat.size() -
-                        localContext.selectedPackedStateFieldsByConcat.size();
-                    features["packed_array.state_selects"] = localContext.selectedPackedStateFieldsByConcat.size();
+                    addToVec(sharedFeatures, "packed_array.scoped_selects",
+                             localContext.scopedPackedSlicesByConcat.size() -
+                                 localContext.selectedPackedStateFieldsByConcat.size());
+                    addToVec(sharedFeatures, "packed_array.state_selects",
+                             localContext.selectedPackedStateFieldsByConcat.size());
                 }
+                if (!localContext.packedScalarConcatInputs.empty())
+                {
+                    addToVec(sharedFeatures, "scalar.concat_reduction_input_packs", 1u);
+                    addToVec(sharedFeatures, "scalar.concat_reduction_input_bits",
+                             localContext.packedScalarConcatInputs.size());
+                }
+                if (!localContext.packedShortConcatInputs.empty())
+                {
+                    addToVec(sharedFeatures, "scalar.short_reduction_input_packs", 1u);
+                    addToVec(sharedFeatures, "scalar.short_reduction_input_bits",
+                             localContext.packedShortConcatInputs.size());
+                }
+                std::unordered_set<OperationId, OperationIdHash> sharedFeatureOwners;
+                if (!sharedFeatures.empty() ||
+                    !localContext.scopedPackedSlicesByConcat.empty() ||
+                    !localContext.selectedPackedStateFieldsByConcat.empty() ||
+                    !localContext.packedScalarConcatReductions.empty() ||
+                    !localContext.packedShortConcatReductions.empty())
+                {
+                    std::unordered_set<OperationId, OperationIdHash> opsSet(ops.begin(), ops.end());
+                    const auto addOperationOwner = [&](OperationId owner) {
+                        if (owner.valid() && opsSet.contains(owner) &&
+                            !isCommitPhaseOpKind(graph.opKind(owner)))
+                            sharedFeatureOwners.insert(owner);
+                    };
+                    for (const auto &[concat, _] : localContext.scopedPackedSlicesByConcat)
+                        addOperationOwner(concat);
+                    for (const auto &[concat, _] : localContext.selectedPackedStateFieldsByConcat)
+                        addOperationOwner(concat);
+                    for (const auto &[value, _] : localContext.packedScalarConcatReductions)
+                        addOperationOwner(graph.valueDef(value));
+                    for (const auto &[value, _] : localContext.packedShortConcatReductions)
+                        addOperationOwner(graph.valueDef(value));
+                }
+                if (!sharedFeatures.empty() && sharedFeatureOwners.empty())
+                    throw std::invalid_argument("shared compute feature has no operation provenance");
+
                 const std::size_t activeId = model.activeIdBySupernode.at(id);
                 const ActivationEmitContext staticActivationContext{
                     .currentWordIndex = activeId / kActiveFlagBitsPerWord,
                     .currentActiveId = activeId,
                     .localActiveExpr = "activeWordFlags"};
-                const auto addShape = [&](std::string_view name, uint64_t count = 1) {
-                    features[std::string(name)] += count;
-                };
-                if (!localContext.packedScalarConcatInputs.empty())
-                {
-                    addShape("scalar.concat_reduction_input_packs");
-                    addShape("scalar.concat_reduction_input_bits", localContext.packedScalarConcatInputs.size());
-                }
-                if (!localContext.packedShortConcatInputs.empty())
-                {
-                    addShape("scalar.short_reduction_input_packs");
-                    addShape("scalar.short_reduction_input_bits", localContext.packedShortConcatInputs.size());
-                }
                 const auto operandWidthBits = [&](std::span<const ValueId> values) {
                     uint64_t bits = 0;
                     for (const auto value : values)
@@ -32455,25 +36080,28 @@ template<class Index>
                     }
                     return count;
                 };
-                const auto classifyStoredResult = [&](ValueId result, std::string_view prefix) {
+                const auto classifyStoredResult = [&](ValueId result, const StoredResultFeatureNames &names) {
                     if (isMaterializedValue(model, result))
                     {
-                        addShape(std::string(prefix) + ".materialized");
+                        addShape(names.materialized);
                         if (valueNeedsTrackedChange(model, result, &staticActivationContext))
-                            addShape(std::string(prefix) + ".change_detect");
+                            addShape(names.changeDetect);
                         else
-                            addShape(std::string(prefix) + ".untracked_store");
+                            addShape(names.untrackedStore);
                     }
                     else
                     {
-                        addShape(std::string(prefix) + ".temporary");
+                        addShape(names.temporary);
                     }
                 };
-                const auto canWordwiseWideConcat = [&](const Operation &op) {
-                    if (!model.wordwiseWideConcat || op.kind() != OperationKind::kConcat || op.results().empty()) return false;
-                    const ValueId result = op.results().front();
+                const auto canWordwiseWideConcat = [&](OperationId concatOpId) {
+                    if (!model.wordwiseWideConcat || graph.opKind(concatOpId) != OperationKind::kConcat) return false;
+                    const auto concatResults = graph.opResults(concatOpId);
+                    if (concatResults.empty()) return false;
+                    const ValueId result = concatResults.front();
                     const ValueId storage = canonicalMaterializedStorageValue(model, result);
-                    std::vector<ValueId> pending(op.operands().begin(), op.operands().end());
+                    const auto concatOperands = graph.opOperands(concatOpId);
+                    std::vector<ValueId> pending(concatOperands.begin(), concatOperands.end());
                     std::unordered_set<ValueId, ValueIdHash> visited;
                     std::size_t totalWidth = 0;
                     while (!pending.empty())
@@ -32485,210 +36113,272 @@ template<class Index>
                             model.directStateReadSymbolByValue.contains(value)) continue;
                         const OperationId def = graph.valueDef(value);
                         if (!def.valid()) continue;
-                        const Operation producer = graph.getOperation(def);
-                        if (producer.kind() != OperationKind::kMemoryReadPort &&
-                            producer.kind() != OperationKind::kRegisterReadPort &&
-                            producer.kind() != OperationKind::kLatchReadPort &&
-                            !isDeferredActivationForwardPureKind(producer.kind())) return false;
-                        pending.insert(pending.end(), producer.operands().begin(), producer.operands().end());
+                        const OperationKind prodKind = graph.opKind(def);
+                        if (prodKind != OperationKind::kMemoryReadPort &&
+                            prodKind != OperationKind::kRegisterReadPort &&
+                            prodKind != OperationKind::kLatchReadPort &&
+                            !isDeferredActivationForwardPureKind(prodKind)) return false;
+                        const auto prodOperands = graph.opOperands(def);
+                        pending.insert(pending.end(), prodOperands.begin(), prodOperands.end());
                     }
-                    for (auto value : op.operands())
+                    for (auto value : concatOperands)
                     {
                         if (graph.valueWidth(value) <= 0) return false;
                         totalWidth += static_cast<std::size_t>(graph.valueWidth(value));
                     }
                     return totalWidth == static_cast<std::size_t>(graph.valueWidth(result));
                 };
+
+                entry.sites.reserve(ops.size());
+                entry.genericOperations.reserve(ops.size());
                 std::size_t siteBegin = 0;
                 const auto finishSite = [&](std::size_t end) {
-                    if (features.empty()) return;
+                    const bool hasSharedOwner = !sharedFeatureOwners.empty() &&
+                        std::any_of(ops.begin() + siteBegin, ops.begin() + end,
+                                    [&](OperationId op) { return sharedFeatureOwners.contains(op); });
+                    if (siteFeatures.empty() && !(hasSharedOwner && !sharedFeatures.empty())) return;
                     GrhSimExecutionPlan::ComputeLowering::Site site;
+                    site.operations.reserve(end - siteBegin);
                     for (std::size_t at = siteBegin; at < end; ++at)
-                        if (!isCommitPhaseOp(graph.getOperation(ops[at])))
+                        if (!isCommitPhaseOpKind(graph.opKind(ops[at])))
                             site.operations.push_back(ops[at]);
-                    for (const auto &[name, count] : features) entry.features[name] += count;
-                    site.features.swap(features);
+                    if (hasSharedOwner)
+                    {
+                        for (const auto &[name, count] : sharedFeatures)
+                            addToVec(siteFeatures, name, count);
+                        sharedFeatures.clear();
+                    }
+                    std::sort(siteFeatures.begin(), siteFeatures.end(),
+                              [](const FeaturePair &a, const FeaturePair &b) { return a.first < b.first; });
+                    for (const auto &[name, count] : siteFeatures)
+                    {
+                        site.features.emplace_hint(site.features.end(), std::string(name), count);
+                        addToVec(entryFeaturesVec, name, count);
+                    }
+                    siteFeatures.clear();
                     entry.sites.push_back(std::move(site));
                 };
+
+                std::vector<std::string> operandExprs;
+                std::size_t prefixCursor = 0;
                 for (std::size_t i = 0; i < ops.size();)
                 {
                     finishSite(i);
                     siteBegin = i;
-                    const auto op = graph.getOperation(ops[i]);
-                    if (isCommitPhaseOp(op)) { ++i; continue; }
-                    const auto lowered = [&](const char *feature) {
-                        ++features[feature]; entry.loweredOperations.push_back(op.id()); ++i;
+                    const OperationId opId = ops[i];
+                    const OperationKind opKind = graph.opKind(opId);
+                    if (isCommitPhaseOpKind(opKind)) { ++i; continue; }
+                    const auto lowered = [&](std::string_view feature) {
+                        addShape(feature); entry.loweredOperations.push_back(opId); ++i;
                     };
-                    if (isRegToMemIntentBypassOp(model, op.id())) { lowered("bypassed_operations"); continue; }
-                    if (!model.priorityMuxChains && demand.roots.contains(op.id()))
+                    if (isRegToMemIntentBypassOp(model, opId)) { lowered("bypassed_operations"); continue; }
+                    if (!model.priorityMuxChains && demand.roots.contains(opId))
                     {
                         entry.unmodeledWork = "terminal mux inputs evaluated under a commit guard";
                         lowered("commit_demand_roots");
                         continue;
                     }
-                    if (op.results().size() == 1 && model.coveredStateViews.contains(op.results()[0]))
+                    const auto opResults = graph.opResults(opId);
+                    if (opResults.size() == 1 && !model.coveredStateViews.empty() &&
+                        model.coveredStateViews.contains(opResults[0]))
                     {
-                        ++features["covered_state_view_notifications"];
-                        const auto &view = model.coveredStateViews.at(op.results()[0]);
-                        if (view.composed) ++features["covered_state_view_composition"];
+                        addShape("covered_state_view_notifications");
+                        const auto &view = model.coveredStateViews.at(opResults[0]);
+                        if (view.composed) addShape("covered_state_view_composition");
                         if (view.inlineValue) { lowered("covered_state_view_inlined_definitions"); continue; }
                     }
-                    if (priority.absorbed.contains(op.id())) { lowered("priority_absorbed_operations"); continue; }
-                    if (conditional.absorbed.contains(op.id())) { lowered("conditional_mux_absorbed_operations"); continue; }
-                    if (predicates.absorbed.contains(op.id())) { lowered("local_predicate_set_dead_operations"); continue; }
-                    if (const auto predicate = predicates.roots.find(op.id()); predicate != predicates.roots.end())
+                    if (!priority.absorbed.empty() && priority.absorbed.contains(opId)) { lowered("priority_absorbed_operations"); continue; }
+                    if (!mux1h.absorbed.empty() && mux1h.absorbed.contains(opId)) { lowered("mux1h_absorbed_operations"); continue; }
+                    if (!conditional.absorbed.empty() && conditional.absorbed.contains(opId)) { lowered("conditional_mux_absorbed_operations"); continue; }
+                    if (!predicates.absorbed.empty() && predicates.absorbed.contains(opId)) { lowered("local_predicate_set_dead_operations"); continue; }
+                    if (!predicates.roots.empty())
                     {
-                        for (const auto &family : predicate->second.families)
+                        if (const auto predicate = predicates.roots.find(opId); predicate != predicates.roots.end())
                         {
-                            features["local_predicate_set_constants"] += family.constants;
-                            features["local_predicate_set_intervals"] += family.intervals.size();
+                            for (const auto &family : predicate->second.families)
+                            {
+                                addShape("local_predicate_set_constants", family.constants);
+                                addShape("local_predicate_set_intervals", family.intervals.size());
+                            }
+                            entry.unmodeledWork = "local predicate consumer intervals; no generic per-op cost";
+                            lowered("local_predicate_set_roots"); continue;
                         }
-                        entry.unmodeledWork = "local predicate consumer intervals; no generic per-op cost";
-                        lowered("local_predicate_set_roots"); continue;
                     }
-                    if (const auto cone = conditional.roots.find(op.id()); cone != conditional.roots.end())
+                    if (!conditional.roots.empty())
                     {
-                        entry.unmodeledWork = "conditional mux cones have selector-dependent execution";
-                        features["conditional_mux_true_operations_upper"] += cone->second.arms[0].size();
-                        features["conditional_mux_false_operations_upper"] += cone->second.arms[1].size();
-                        for (const auto &arm : cone->second.sharedArms)
-                            if (model.conditionalMuxSharedArm)
-                                features["conditional_mux_shared_arm_added_operations_upper"] += arm.additions.size();
-                        for (const auto &arm : cone->second.arms)
-                            for (auto member : arm)
-                                if (opNeedsWordLogicEmit(graph, graph.getOperation(member)))
-                                    ++features["conditional_mux_wide_operations_upper"];
-                        if (const auto cache = model.conditionalMuxInputCaches.find(op.id()); cache != model.conditionalMuxInputCaches.end())
+                        if (const auto cone = conditional.roots.find(opId); cone != conditional.roots.end())
                         {
-                            ++features["conditional_mux_input_cache_roots"];
-                            features["conditional_mux_input_cache_keys"] += cache->second.inputs.size();
-                            entry.unmodeledWork = "conditional mux cache has input-change-dependent execution";
+                            entry.unmodeledWork = "conditional mux cones have selector-dependent execution";
+                            addShape("conditional_mux_true_operations_upper", cone->second.arms[0].size());
+                            addShape("conditional_mux_false_operations_upper", cone->second.arms[1].size());
+                            for (const auto &arm : cone->second.sharedArms)
+                                if (model.conditionalMuxSharedArm)
+                                    addShape("conditional_mux_shared_arm_added_operations_upper", arm.additions.size());
+                            for (const auto &arm : cone->second.arms)
+                                for (auto member : arm)
+                                    if (opNeedsWordLogicEmitFast(graph, member))
+                                        addShape("conditional_mux_wide_operations_upper");
+                            if (const auto cache = model.conditionalMuxInputCaches.find(opId); cache != model.conditionalMuxInputCaches.end())
+                            {
+                                addShape("conditional_mux_input_cache_roots");
+                                addShape("conditional_mux_input_cache_keys", cache->second.inputs.size());
+                                entry.unmodeledWork = "conditional mux cache has input-change-dependent execution";
+                            }
+                            if (const auto cache = model.conditionalMuxChangeCaches.find(opId); cache != model.conditionalMuxChangeCaches.end())
+                            {
+                                addShape("conditional_mux_change_cache_roots");
+                                addShape("conditional_mux_change_cache_sources", cache->second.sources.size());
+                                entry.unmodeledWork = "conditional mux change-trigger cache has producer-change-dependent execution";
+                            }
+                            lowered("conditional_mux_roots"); continue;
                         }
-                        if (const auto cache = model.conditionalMuxChangeCaches.find(op.id()); cache != model.conditionalMuxChangeCaches.end())
-                        {
-                            ++features["conditional_mux_change_cache_roots"];
-                            features["conditional_mux_change_cache_sources"] += cache->second.sources.size();
-                            entry.unmodeledWork = "conditional mux change-trigger cache has producer-change-dependent execution";
-                        }
-                        lowered("conditional_mux_roots"); continue;
                     }
-                    if (op.results().size() == 1 && model.directInvertedBoolStateValues.contains(op.results()[0]))
+                    if (opResults.size() == 1 && !model.directInvertedBoolStateValues.empty() &&
+                        model.directInvertedBoolStateValues.contains(opResults[0]))
                     { lowered("inverted_state_view_operations"); continue; }
-                    if (const auto loop = reduce.loops.find(i); loop != reduce.loops.end())
+                    if (!reduce.loops.empty())
                     {
-                        ++features["bool_reduce_regions"];
-                        const auto count = loop->second.indices.size();
-                        features["bool_reduce_iterations"] += count;
-                        features["bool_reduce_scalar_comparisons"] += count;
-                        features["bool_reduce_unconditional_stores"] += count;
-                        features["bool_reduce_and_ops"] += count;
-                        features["bool_reduce_or_ops"] += 2 * count;
-                        for (; i < loop->second.end; ++i) entry.loweredOperations.push_back(ops[i]);
-                        continue;
-                    }
-                    if (reduce.absorbed.contains(op.id())) { lowered("bool_reduce_absorbed_operations"); continue; }
-                    if (const auto root = reduce.roots.find(op.id()); root != reduce.roots.end())
-                    {
-                        features["bool_reduce_root_terms"] += root->second.reductions.size() + root->second.residuals.size();
-                        lowered("bool_reduce_roots"); continue;
-                    }
-                    if (const auto chain = priority.roots.find(op.id()); chain != priority.roots.end())
-                    {
-                        if (model.priorityMuxCommitDemand)
-                            entry.unmodeledWork = "commit-demand mux transfer not priced";
-                        features["priority_condition_terms_upper"] += chain->second.arms.size();
-                        if (!chain->second.constantValues.empty())
+                        if (const auto loop = reduce.loops.find(i); loop != reduce.loops.end())
                         {
-                            ++features["priority_bitmap_roots"];
-                            features["priority_bitmap_groups_upper"] += (chain->second.arms.size() + 63) / 64;
-                            features["priority_table_entries"] += chain->second.constantValues.size();
+                            addShape("bool_reduce_regions");
+                            const auto count = loop->second.indices.size();
+                            addShape("bool_reduce_iterations", count);
+                            addShape("bool_reduce_scalar_comparisons", count);
+                            addShape("bool_reduce_unconditional_stores", count);
+                            addShape("bool_reduce_and_ops", count);
+                            addShape("bool_reduce_or_ops", 2 * count);
+                            for (; i < loop->second.end; ++i) entry.loweredOperations.push_back(ops[i]);
+                            continue;
                         }
-                        else ++features["priority_branch_roots"];
-                        lowered("priority_roots"); continue;
                     }
-                    const auto prefix = std::find_if(prefixDecls.begin(), prefixDecls.end(),
-                        [&](const auto &decl) { return decl.firstUseIndex > i; });
-                    const std::size_t sliceLimit = prefix == prefixDecls.end() ? ops.size() : prefix->firstUseIndex;
-                    if (const auto member = model.sharedEqualityFamilyAnchors.find(op.id());
-                        member != model.sharedEqualityFamilyAnchors.end())
+                    if (!reduce.absorbed.empty() && reduce.absorbed.contains(opId)) { lowered("bool_reduce_absorbed_operations"); continue; }
+                    if (!reduce.roots.empty())
                     {
-                        if (member->second == op.id())
+                        if (const auto root = reduce.roots.find(opId); root != reduce.roots.end())
                         {
-                            ++features["shared_equality_family_groups"];
-                            ++features["shared_equality_decode_groups"];
+                            addShape("bool_reduce_root_terms", root->second.reductions.size() + root->second.residuals.size());
+                            lowered("bool_reduce_roots"); continue;
                         }
-                        ++features["shared_equality_decode_predicates"];
-                        entry.unmodeledWork = "shared equality family has address-dependent sparse updates";
-                        lowered("shared_equality_family_predicates"); continue;
                     }
-                    if (const auto local = model.localEqualityLookup.find(op.id()); local != model.localEqualityLookup.end())
+                    if (!priority.roots.empty())
                     {
-                        const auto &decode = model.localEqualityDecodes[local->second.first];
-                        if (decode.ops.front() == op.id())
+                        if (const auto chain = priority.roots.find(opId); chain != priority.roots.end())
                         {
-                            ++features["local_equality_decode_groups"];
-                            features["local_equality_decode_table_entries"] += decode.entries;
+                            if (model.priorityMuxCommitDemand)
+                                entry.unmodeledWork = "commit-demand mux transfer not priced";
+                            addShape("priority_condition_terms_upper", chain->second.arms.size());
+                            if (!chain->second.constantValues.empty())
+                            {
+                                addShape("priority_bitmap_roots");
+                                addShape("priority_bitmap_groups_upper", (chain->second.arms.size() + 63) / 64);
+                                addShape("priority_table_entries", chain->second.constantValues.size());
+                            }
+                            else addShape("priority_branch_roots");
+                            lowered("priority_roots"); continue;
                         }
-                        entry.unmodeledWork = "local equality decode has source-dependent sparse updates";
-                        lowered("local_equality_decode_predicates"); continue;
                     }
-                    if (const auto *decode = sharedEqualityDecodeAt(model, ops, i, sliceLimit))
+                    if (!mux1h.roots.empty())
                     {
-                        ++features["shared_equality_decode_groups"];
-                        features["shared_equality_decode_predicates"] += decode->ops.size();
-                        entry.unmodeledWork = "shared equality decode has address-dependent sparse updates";
-                        for (std::size_t n = 0; n < decode->ops.size(); ++n) entry.loweredOperations.push_back(ops[i++]);
-                        continue;
+                        if (const auto mux1hIt = mux1h.roots.find(opId); mux1hIt != mux1h.roots.end())
+                        {
+                            const auto &family = mux1h.families[mux1hIt->second];
+                            if (family.members.front().rootOp == opId)
+                            {
+                                addShape("mux1h_families");
+                                addShape("mux1h_selectors_upper", family.selectors.size());
+                            }
+                            lowered("mux1h_roots"); continue;
+                        }
                     }
-                    if (const auto slices = findPackedScalarSlices(graph, model, ops, i, sliceLimit, localContext))
+                    while (prefixCursor < prefixDecls.size() && prefixDecls[prefixCursor].firstUseIndex <= i) ++prefixCursor;
+                    const std::size_t sliceLimit = prefixCursor == prefixDecls.size() ? ops.size() : prefixDecls[prefixCursor].firstUseIndex;
+                    if (!model.sharedEqualityFamilyAnchors.empty())
                     {
-                        ++features["packed_scalar_slice_groups"];
-                        features["packed_scalar_slice_values"] += 8u;
-                        for (std::size_t n = 0; n < 8u; ++n) entry.loweredOperations.push_back(ops[i++]);
-                        continue;
+                        if (const auto member = model.sharedEqualityFamilyAnchors.find(opId);
+                            member != model.sharedEqualityFamilyAnchors.end())
+                        {
+                            if (member->second == opId)
+                            {
+                                addShape("shared_equality_family_groups");
+                                addShape("shared_equality_decode_groups");
+                            }
+                            addShape("shared_equality_decode_predicates");
+                            entry.unmodeledWork = "shared equality family has address-dependent sparse updates";
+                            lowered("shared_equality_family_predicates"); continue;
+                        }
+                    }
+                    if (!model.localEqualityLookup.empty())
+                    {
+                        if (const auto local = model.localEqualityLookup.find(opId); local != model.localEqualityLookup.end())
+                        {
+                            const auto &decode = model.localEqualityDecodes[local->second.first];
+                            if (decode.ops.front() == opId)
+                            {
+                                addShape("local_equality_decode_groups");
+                                addShape("local_equality_decode_table_entries", decode.entries);
+                            }
+                            entry.unmodeledWork = "local equality decode has source-dependent sparse updates";
+                            lowered("local_equality_decode_predicates"); continue;
+                        }
+                    }
+                    if (!model.sharedEqualityDecodes.empty())
+                    {
+                        if (const auto *decode = sharedEqualityDecodeAt(model, ops, i, sliceLimit))
+                        {
+                            addShape("shared_equality_decode_groups");
+                            addShape("shared_equality_decode_predicates", decode->ops.size());
+                            entry.unmodeledWork = "shared equality decode has address-dependent sparse updates";
+                            for (std::size_t n = 0; n < decode->ops.size(); ++n) entry.loweredOperations.push_back(ops[i++]);
+                            continue;
+                        }
+                    }
+                    if (model.packedScalarSlices && opKind == OperationKind::kSliceStatic)
+                    {
+                        if (const auto slices = findPackedScalarSlices(graph, model, ops, i, sliceLimit, localContext))
+                        {
+                            addShape("packed_scalar_slice_groups");
+                            addShape("packed_scalar_slice_values", 8u);
+                            for (std::size_t n = 0; n < 8u; ++n) entry.loweredOperations.push_back(ops[i++]);
+                            continue;
+                        }
                     }
                     // The following cases mirror the order in emitWordLogic
                     // and the scalar assignment path. They record the chosen
                     // backend shape while leaving generic operation membership
                     // unchanged for coverage accounting.
-                    const auto result = op.results().empty() ? ValueId::invalid() : op.results().front();
+                    const auto result = opResults.empty() ? ValueId::invalid() : opResults.front();
                     bool classified = false;
                     // Side-effecting operations are schedule boundaries rather
-                    // than scalar expressions.  The normal emitter handles
-                    // their event guard/call ABI in dedicated cases below;
-                    // classify that same boundary explicitly so a DPIC or
-                    // system-task node is not reported as an unmodeled
-                    // "empty scalar expression".  A system-function result
-                    // is likewise lowered by its special file/error path,
-                    // not by scalarAssignmentExpr.
-                    if (op.kind() == OperationKind::kDpicCall || op.kind() == OperationKind::kSystemTask)
+                    // than scalar expressions.
+                    if (opKind == OperationKind::kDpicCall || opKind == OperationKind::kSystemTask)
                     {
-                        addShape(op.kind() == OperationKind::kDpicCall
+                        addShape(opKind == OperationKind::kDpicCall
                             ? "side_effect.dpic_call" : "side_effect.system_task");
-                        for (auto value : op.results())
+                        for (auto value : opResults)
                             if (graph.valueType(value) == ValueType::Logic)
-                                classifyStoredResult(value, "side_effect.result");
+                                classifyStoredResult(value, kSideEffectResultFeatures);
                         classified = true;
                     }
-                    else if (op.kind() == OperationKind::kSystemFunction)
+                    else if (opKind == OperationKind::kSystemFunction)
                     {
                         addShape("side_effect.system_function");
-                        for (auto value : op.results())
+                        for (auto value : opResults)
                             if (graph.valueType(value) == ValueType::Logic)
-                                classifyStoredResult(value, "side_effect.result");
+                                classifyStoredResult(value, kSideEffectResultFeatures);
                         classified = true;
                     }
-                    const auto operands = op.operands();
+                    const auto operands = graph.opOperands(opId);
                     const uint64_t operandBits = operandWidthBits(operands);
                     const uint64_t operandWords = operandWordCount(operands);
-                    features["generic_operand_bits"] += operandBits;
-                    features["generic_operand_words"] += operandWords;
-                    if (result.valid() && op.kind() == OperationKind::kConstant)
+                    addShape("generic_operand_bits", operandBits);
+                    addShape("generic_operand_words", operandWords);
+                    if (result.valid() && opKind == OperationKind::kConstant)
                     {
                         if (isMaterializedValue(model, result)) addShape("constant.init_only");
                         else if (isWideLogicValue(graph, result)) addShape("constant.wide_temporary");
                         else
                         {
+                            const Operation op = graph.getOperation(opId);
                             const auto expr = constantExpr(graph, op, result);
                             const bool inlineable = expr && canInlineSingleUserLocalValue(
                                 graph, model, result, *expr, SupernodeLocalExprKind::kScalarInline, &localContext);
@@ -32697,12 +36387,14 @@ template<class Index>
                                 recordSupernodeLocalExprRef(graph, result, *expr,
                                     SupernodeLocalExprKind::kScalarInline, &localContext);
                         }
-                        classifyStoredResult(result, "constant.result");
+                        classifyStoredResult(result, kConstantResultFeatures);
                         classified = true;
                     }
-                    if (result.valid() && (op.kind() == OperationKind::kRegisterReadPort ||
-                                           op.kind() == OperationKind::kLatchReadPort))
+                    if (result.valid() && (opKind == OperationKind::kRegisterReadPort ||
+                                           opKind == OperationKind::kLatchReadPort))
                     {
+                        const char *symAttr = opKind == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol";
+                        const auto *symbol = getOpAttrPtr<std::string>(graph, opId, symAttr);
                         if (model.directStateReadSymbolByValue.contains(result))
                             addShape("state_read.direct_visible");
                         else if (!isMaterializedValue(model, result) && isWideLogicValue(graph, result) &&
@@ -32710,116 +36402,111 @@ template<class Index>
                             addShape("state_read.wide_alias");
                         else
                         {
-                            const auto symbol = getAttribute<std::string>(op,
-                                op.kind() == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol");
                             const bool tracked = valueNeedsTrackedChange(model, result, &staticActivationContext);
-                            const bool reused = tracked && symbol &&
+                            const bool reused = tracked && symbol != nullptr &&
                                 localContext.scalarStateReadChangedBySymbol.contains(*symbol) &&
                                 !isEventValue(model, result);
                             addShape(reused ? "state_read.scalar_change_reuse" :
                                 (tracked ? "state_read.scalar_change_new" : "state_read.scalar_untracked"));
-                            if (tracked && symbol && !reused && !isEventValue(model, result))
+                            if (tracked && symbol != nullptr && !reused && !isEventValue(model, result))
                                 localContext.scalarStateReadChangedBySymbol.emplace(*symbol,
                                     "grhsim_changed_" + std::to_string(result.index));
                         }
-                        classifyStoredResult(result, "state_read.result");
+                        classifyStoredResult(result, kStateReadResultFeatures);
                         if (!isMaterializedValue(model, result) && isScalarLogicValue(graph, result) &&
-                            !model.directStateReadSymbolByValue.contains(result))
+                            !model.directStateReadSymbolByValue.contains(result) &&
+                            symbol != nullptr)
                         {
-                            const auto symbol = getAttribute<std::string>(op,
-                                op.kind() == OperationKind::kRegisterReadPort ? "regSymbol" : "latchSymbol");
-                            if (symbol && model.stateBySymbol.contains(*symbol))
+                            if (const auto stateIt = model.stateBySymbol.find(*symbol); stateIt != model.stateBySymbol.end())
                                 tryRecordSupernodeInlineExpr(graph, model, result,
                                     renderScalarAssignedExpr(graph, result, "static_cast<std::uint64_t>(" +
-                                        resolvedStateRefExpr(model.stateBySymbol.at(*symbol), &localContext) + ")", true, false),
+                                        resolvedStateRefExpr(stateIt->second, &localContext) + ")", true, false),
                                     SupernodeLocalExprKind::kScalarInline, &localContext);
                         }
                         classified = true;
                     }
-                    if (result.valid() && op.kind() == OperationKind::kMemoryReadPort && !op.operands().empty())
+                    if (result.valid() && opKind == OperationKind::kMemoryReadPort && !operands.empty())
                     {
-                        auto mem = getAttribute<std::string>(op, "memSymbol");
-                        auto state = mem ? model.stateBySymbol.find(*mem) : model.stateBySymbol.end();
+                        const auto *mem = getOpAttrPtr<std::string>(graph, opId, "memSymbol");
+                        auto state = mem != nullptr ? model.stateBySymbol.find(*mem) : model.stateBySymbol.end();
                         if (state != model.stateBySymbol.end())
                         {
-                            const auto row = memoryRowAccessExpr(graph, op.operands()[0], "address", state->second.rowCount);
+                            const auto row = memoryRowAccessExpr(graph, operands[0], "address", state->second.rowCount);
                             addShape(isWideLogicValue(graph, result) ? "memory_read.wide" : "memory_read.scalar");
                             addShape(row.alwaysInRange ? "memory_read.no_bounds_check" : "memory_read.bounds_check");
                         }
-                        classifyStoredResult(result, "memory_read.result");
+                        classifyStoredResult(result, kMemoryReadResultFeatures);
                         classified = true;
                     }
                     if (!classified && result.valid() && graph.valueType(result) == ValueType::Logic)
                     {
-                        std::vector<std::string> operandExprs;
-                        operandExprs.reserve(operands.size());
-                        for (auto value : operands) operandExprs.push_back(resolvedScheduleValueExpr(model, value, &localContext));
                         const bool wideConcatCandidate = model.scalarConcatReduction && model.wideConcatReduction &&
-                            op.kind() == OperationKind::kConcat && isWideLogicValue(graph, result) &&
+                            opKind == OperationKind::kConcat && isWideLogicValue(graph, result) &&
                             packedArrayLaneViewForSourceValue(model, result) == nullptr &&
                             !isEventValue(model, result) && !isMaterializedValue(model, result) &&
                             !valueNeedsTrackedChange(model, result, &staticActivationContext) &&
                             !localContext.storedValueRefByValue.contains(result);
-                        if (op.kind() == OperationKind::kConcat && localContext.indexedConcatSlices.contains(result))
+                        if (opKind == OperationKind::kConcat && localContext.indexedConcatSlices.contains(result))
                         {
                             addShape("wide.indexed_concat_view");
+                            const Operation op = graph.getOperation(opId);
                             if (indexedConcatSnapshotLaneWidth(graph, model, op, localContext))
                             {
                                 addShape("wide.indexed_concat_snapshot_array");
-                                addShape("wide.indexed_concat_snapshot_lanes", op.operands().size());
+                                addShape("wide.indexed_concat_snapshot_lanes", operands.size());
                             }
                         }
-                        else if (op.kind() == OperationKind::kSliceDynamic && operands.size() == 2u &&
+                        else if (opKind == OperationKind::kSliceDynamic && operands.size() == 2u &&
                                  localContext.indexedConcatSlices.contains(operands[0]))
                         {
                             addShape("scalar.indexed_concat_slice");
-                            classifyStoredResult(result, "scalar.result");
+                            classifyStoredResult(result, kScalarResultFeatures);
                         }
-                        else if (op.kind() == OperationKind::kConcat && localContext.packedShortConcatReductions.contains(result))
+                        else if (opKind == OperationKind::kConcat && localContext.packedShortConcatReductions.contains(result))
                         {
                             addShape("scalar.short_reduction_concat_elided");
                         }
                         else if (operands.size() == 1u && localContext.packedShortConcatReductions.contains(operands.front()))
                         {
                             addShape("scalar.short_reduction_mask");
-                            classifyStoredResult(result, "scalar.result");
+                            classifyStoredResult(result, kScalarResultFeatures);
                         }
-                        else if (wideConcatCandidate && scalarConcatReductionExpr(graph, model, op, operandExprs,
-                                localContext, model.scalarConcatReductionMinFields))
+                        else if (wideConcatCandidate && canScalarConcatReduce(graph, model, opId, localContext))
                         {
                             addShape("wide.concat_reduction");
                             localContext.reducedScalarConcatValues.insert(result);
-                            classifyStoredResult(result, "scalar.result");
+                            classifyStoredResult(result, kScalarResultFeatures);
                         }
                         else if (operands.size() == 1u && isWideLogicValue(graph, operands.front()) &&
                                  localContext.reducedScalarConcatValues.contains(operands.front()))
                         {
                             addShape("wide.concat_reduced_consumer");
-                            classifyStoredResult(result, "scalar.result");
+                            classifyStoredResult(result, kScalarResultFeatures);
                         }
-                        else if (isWideLogicValue(graph, result) || opNeedsWordLogicEmit(graph, op))
+                        else if (isWideLogicValue(graph, result) || opNeedsWordLogicEmitFast(graph, opId))
                         {
                             addShape("wide.operand_words", operandWords);
+                            const Operation op = graph.getOperation(opId);
                             if (const auto bit = localShiftDemandedBit(graph, model, op, localContext))
                             {
                                 addShape("wide.demanded_bit"); localContext.demandedBitByWideValue.emplace(result, *bit);
                             }
-                            else if (op.kind() == OperationKind::kSliceStatic && operands.size() == 1 &&
+                            else if (opKind == OperationKind::kSliceStatic && operands.size() == 1 &&
                                      localContext.demandedBitByWideValue.contains(operands.front()))
                             {
                                 addShape("wide.demanded_bit_slice");
                             }
-                            else if (op.kind() == OperationKind::kConcat &&
+                            else if (opKind == OperationKind::kConcat &&
                                      packedArrayLaneViewForSourceValue(model, result) != nullptr)
                             {
                                 addShape("wide.packed_lane_concat");
                             }
-                            else if (op.kind() == OperationKind::kAssign &&
+                            else if (opKind == OperationKind::kAssign &&
                                      packedArrayLaneViewForValue(model, result) != nullptr)
                             {
                                 addShape("wide.packed_lane_assign");
                             }
-                            else if (op.kind() == OperationKind::kSliceArray && operands.size() == 2 &&
+                            else if (opKind == OperationKind::kSliceArray && operands.size() == 2 &&
                                      packedArrayLaneViewForValue(model, operands.front()) != nullptr)
                             {
                                 addShape("wide.packed_lane_slice");
@@ -32835,7 +36522,7 @@ template<class Index>
                                 const bool producerDirty = model.producerDirtyWords &&
                                     isMaterializedValue(model, result) &&
                                     model.producerDirtyWordBitsByValue.contains(result);
-                                const bool wordwise = canWordwiseWideConcat(op);
+                                const bool wordwise = canWordwiseWideConcat(opId);
                                 addShape(producerDirty ? "wide.concat_producer_dirty" :
                                     (wordwise ? "wide.concat_wordwise" : "wide.concat_insert"));
                                 if (wordwise || producerDirty) addShape("wide.concat_destination_words",
@@ -32843,28 +36530,24 @@ template<class Index>
                             }
                             else
                             {
-                                addShape(std::string("wide.helper.") + std::string(toString(op.kind())));
+                                addShape(wideHelperFeatureName(opKind));
                                 addShape("wide.helper_operand_words", operandWords);
                                 const uint64_t resultWords = graph.valueWidth(result) > 0
                                     ? logicWordCount(graph.valueWidth(result)) : 0;
                                 addShape("wide.helper_output_words", isWideLogicValue(graph, result)
                                     ? resultWords : 1);
-                                // grhsim_slice_words iterates over destination
-                                // words, including scalar results. A narrow
-                                // slice does not scan the entire source bus.
-                                // Keep input shape and cross-word/index work
-                                // separate from this helper's loop bound.
                                 const bool outputWordLoop = isWideLogicValue(graph, result) ||
-                                    op.kind() == OperationKind::kSliceStatic ||
-                                    op.kind() == OperationKind::kSliceDynamic ||
-                                    op.kind() == OperationKind::kSliceArray;
+                                    opKind == OperationKind::kSliceStatic ||
+                                    opKind == OperationKind::kSliceDynamic ||
+                                    opKind == OperationKind::kSliceArray;
                                 addShape("wide.helper_word_iterations",
                                     outputWordLoop ? resultWords : operandWords);
-                                switch (op.kind())
+                                switch (opKind)
                                 {
                                 case OperationKind::kSliceStatic:
                                 {
-                                    const auto start = getAttribute<int64_t>(op, "sliceStart").value_or(0);
+                                    const auto *startPtr = getOpAttrPtr<int64_t>(graph, opId, "sliceStart");
+                                    const int64_t start = startPtr != nullptr ? *startPtr : 0;
                                     if (resultWords != 0 && (start & 63) != 0)
                                         addShape("wide.helper_cross_word_merges", resultWords);
                                     break;
@@ -32872,23 +36555,20 @@ template<class Index>
                                 case OperationKind::kSliceDynamic:
                                 case OperationKind::kSliceArray:
                                 {
-                                    bool constantIndex = false;
+                                    std::optional<std::size_t> start;
                                     if (operands.size() == 2)
                                     {
-                                        constantIndex = constLogicIndexValue(
-                                            graph, operands[1], static_cast<std::size_t>(graph.valueWidth(operands[0]))).has_value();
+                                        start = constLogicIndexValue(
+                                            graph, operands[1], static_cast<std::size_t>(graph.valueWidth(operands[0])));
                                     }
-                                    if (!constantIndex)
+                                    if (!start)
                                     {
                                         addShape("wide.helper.index_normalizations");
                                         if (resultWords != 0) addShape("wide.helper.cross_word_merges", resultWords);
                                     }
-                                    else if (resultWords != 0)
+                                    else if (resultWords != 0 && (*start & 63u) != 0u)
                                     {
-                                        const auto start = constLogicIndexValue(
-                                            graph, operands[1], static_cast<std::size_t>(graph.valueWidth(operands[0])));
-                                        if (start && (*start & 63u) != 0u)
-                                            addShape("wide.helper.cross_word_merges", resultWords);
+                                        addShape("wide.helper.cross_word_merges", resultWords);
                                     }
                                     break;
                                 }
@@ -32917,7 +36597,8 @@ template<class Index>
                                     break;
                                 case OperationKind::kReplicate:
                                 {
-                                    const auto rep = getAttribute<int64_t>(op, "rep").value_or(1);
+                                    const auto *repPtr = getOpAttrPtr<int64_t>(graph, opId, "rep");
+                                    const int64_t rep = repPtr != nullptr ? *repPtr : 1;
                                     const auto width = graph.valueWidth(operands.empty() ? result : operands.front());
                                     const uint64_t lanes = rep > 0 && width > 0
                                         ? std::min<uint64_t>(static_cast<uint64_t>(rep),
@@ -32930,29 +36611,25 @@ template<class Index>
                                     break;
                                 }
                                 addShape(isWideLogicValue(graph, result) ? "wide.result_words" : "wide.to_scalar_result");
-                                if (op.kind() == OperationKind::kConcat && graph.valueWidth(result) > 64 &&
+                                if (opKind == OperationKind::kConcat && graph.valueWidth(result) > 64 &&
                                     preferLoopedScalarConcatEmit(graph, op))
                                     addShape("wide.concat_scalar_loop");
                             }
-                            classifyStoredResult(result, "wide.result");
+                            classifyStoredResult(result, kWideResultFeatures);
                         }
                         else
                         {
                             addShape("scalar.operand_bits", operandBits);
-                            if (op.kind() == OperationKind::kConcat && model.scalarConcatReduction)
+                            if (opKind == OperationKind::kConcat && model.scalarConcatReduction &&
+                                canScalarConcatReduce(graph, model, opId, localContext))
                             {
-                                const auto reduction = scalarConcatReductionExpr(
-                                    graph, model, op, operandExprs, localContext, model.scalarConcatReductionMinFields);
-                                if (reduction)
-                                {
-                                    addShape("scalar.concat_reduction");
-                                    if (localContext.packedScalarConcatReductions.contains(result))
-                                        addShape("scalar.concat_reduction_mask");
-                                    localContext.reducedScalarConcatValues.insert(result);
-                                }
+                                addShape("scalar.concat_reduction");
+                                if (localContext.packedScalarConcatReductions.contains(result))
+                                    addShape("scalar.concat_reduction_mask");
+                                localContext.reducedScalarConcatValues.insert(result);
                             }
-                            const bool staged = model.stagedScalarConcat && op.kind() == OperationKind::kConcat &&
-                                op.operands().size() >= 16 && graph.valueWidth(result) > 0 && graph.valueWidth(result) <= 64 &&
+                            const bool staged = model.stagedScalarConcat && opKind == OperationKind::kConcat &&
+                                operands.size() >= 16 && graph.valueWidth(result) > 0 && graph.valueWidth(result) <= 64 &&
                                 !isEventValue(model, result) && std::all_of(operands.begin(), operands.end(), [&](ValueId value) {
                                     return isScalarLogicValue(graph, value) && !isEventValue(model, value);
                                 });
@@ -32962,8 +36639,12 @@ template<class Index>
                                 addShape("scalar.concat_reduced_value");
                             else
                             {
+                                operandExprs.clear();
+                                operandExprs.reserve(operands.size());
+                                for (auto value : operands) operandExprs.push_back(resolvedScheduleValueExpr(model, value, &localContext));
+                                const Operation op = graph.getOperation(opId);
                                 const auto rhs = scalarAssignmentExpr(
-                                    op.kind(), operandExprs, op, graph, &prefixTemps, model.oneBitBitwiseBytes,
+                                    opKind, operandExprs, op, graph, &prefixTemps, model.oneBitBitwiseBytes,
                                     model.boolEagerLogic, nullptr,
                                     model.scalarLeafMuxUnpredictable && isScalarLeafOrMux(graph, model, op, localContext),
                                     model.logicEagerOperandChars);
@@ -32977,45 +36658,135 @@ template<class Index>
                                     addShape("scalar.helper_call_sites", helperCalls);
                                     addShape("scalar.expression_ternary_terms",
                                         static_cast<uint64_t>(std::count(rhs.expr.begin(), rhs.expr.end(), '?')));
-                                    const bool inlineable = !isMaterializedValue(model, result) &&
-                                        canInlineSingleUserLocalValue(graph, model, result, rhs.expr,
-                                            SupernodeLocalExprKind::kScalarInline, &localContext);
+                                    const bool materializedResult = isMaterializedValue(model, result);
+                                    bool singleUserLocal = false;
+                                    if (!materializedResult && !localContext.preserveLocalSnapshot.contains(result))
+                                    {
+                                        std::size_t useCount = 0;
+                                        if (const auto ucIt = localContext.useCountByValue.find(result);
+                                            ucIt != localContext.useCountByValue.end())
+                                        {
+                                            useCount = ucIt->second;
+                                        }
+                                        else
+                                        {
+                                            useCount = graph.valueUsers(result).size();
+                                        }
+                                        singleUserLocal = (useCount == 1u);
+                                    }
+                                    const bool inlineable = singleUserLocal && isCheapScalarInlineExpr(rhs.expr);
                                     addShape(inlineable ? "scalar.inline" :
-                                        (isMaterializedValue(model, result) ? "scalar.materialized" : "scalar.temporary"));
-                                    // Storage aliases and local variables also
-                                    // use grhsim_ names. Only calls identify a
-                                    // helper expression; names alone must not
-                                    // make ordinary operators disappear.
+                                        (materializedResult ? "scalar.materialized" : "scalar.temporary"));
                                     addShape(rhs.byteBitResult ? "scalar.byte_bool" :
                                         (helperCalls != 0 ? "scalar.helper_expr" : "scalar.native_expr"));
-                                    // Later packed-slice matching must see the
-                                    // same inlined expression leaves as codegen.
-                                    if (!isMaterializedValue(model, result))
-                                        tryRecordSupernodeInlineExpr(graph, model, result,
-                                            renderScalarAssignedExpr(graph, result, rhs.expr,
-                                                rhs.alreadyBoundedToResultWidth, rhs.byteBitResult),
-                                            SupernodeLocalExprKind::kScalarInline, &localContext);
+                                    if (singleUserLocal && (inlineable || rhs.expr.size() > 1024u))
+                                    {
+                                        std::string rendered = renderScalarAssignedExpr(
+                                            graph, result, rhs.expr,
+                                            rhs.alreadyBoundedToResultWidth, rhs.byteBitResult);
+                                        if (rendered.size() <= 1024u &&
+                                            (inlineable || isCheapScalarInlineExpr(rendered)))
+                                        {
+                                            localContext.byValue[result] = SupernodeLocalExpr{
+                                                .expr = std::move(rendered),
+                                                .kind = SupernodeLocalExprKind::kScalarInline,
+                                                .width = graph.valueWidth(result),
+                                            };
+                                        }
+                                    }
                                 }
                             }
-                            classifyStoredResult(result, "scalar.result");
+                            classifyStoredResult(result, kScalarResultFeatures);
                         }
-                        addShape(std::string("op.") + std::string(toString(op.kind())));
+                        addShape(computeOpFeatureName(opKind));
                     }
-                    entry.genericOperations.push_back(op.id());
-                    ++features["generic_operations"];
-                    for (auto value : op.results())
+                    entry.genericOperations.push_back(opId);
+                    addShape("generic_operations");
+                    for (auto value : opResults)
                     {
                         if (graph.valueType(value) != ValueType::Logic) continue;
                         const auto width = graph.valueWidth(value);
-                        features["generic_result_words"] += logicWordCount(width);
-                        if (model.directStateReadSymbolByValue.contains(value)) ++features["generic_direct_state_views"];
-                        else if (isMaterializedValue(model, value)) ++features["generic_materialized_results"];
-                        else ++features["generic_local_results"];
+                        addShape("generic_result_words", logicWordCount(width));
+                        if (model.directStateReadSymbolByValue.contains(value)) addShape("generic_direct_state_views");
+                        else if (isMaterializedValue(model, value)) addShape("generic_materialized_results");
+                        else addShape("generic_local_results");
                     }
                     ++i;
                 }
                 finishSite(ops.size());
-                plan.computeLowering.push_back(std::move(entry));
+                if (!sharedFeatures.empty())
+                    throw std::invalid_argument("shared compute feature was not assigned to its operation site");
+                std::sort(entryFeaturesVec.begin(), entryFeaturesVec.end(),
+                          [](const FeaturePair &a, const FeaturePair &b) { return a.first < b.first; });
+                for (const auto &[name, count] : entryFeaturesVec)
+                {
+                    entry.features.emplace_hint(entry.features.end(), std::string(name), count);
+                }
+                return entry;
+            };
+
+            const unsigned hw = std::thread::hardware_concurrency();
+            const std::size_t numThreads = computeIds.size() >= 64u
+                ? std::min<std::size_t>(std::max<unsigned>(1u, hw), 32u) : 1u;
+            if (numThreads <= 1u)
+            {
+                for (std::size_t idx = 0; idx < computeIds.size(); ++idx)
+                {
+                    plan.computeLowering[idx] = processComputeSupernode(computeIds[idx]);
+                }
+                return;
+            }
+
+            // LPT order: schedule largest compute supernodes first to eliminate tail stragglers.
+            std::vector<std::size_t> workOrder(computeIds.size());
+            std::iota(workOrder.begin(), workOrder.end(), std::size_t{0});
+            std::sort(workOrder.begin(), workOrder.end(), [&](std::size_t a, std::size_t b) {
+                const std::size_t sa = schedule.supernodeToOps.at(computeIds[a]).size();
+                const std::size_t sb = schedule.supernodeToOps.at(computeIds[b]).size();
+                return sa != sb ? sa > sb : a < b;
+            });
+
+            std::atomic<std::size_t> nextWork{0u};
+            std::mutex errMutex;
+            std::size_t firstErrIdx = std::numeric_limits<std::size_t>::max();
+            std::exception_ptr firstErr;
+            std::vector<std::thread> workers;
+            workers.reserve(numThreads);
+            for (std::size_t t = 0; t < numThreads; ++t)
+            {
+                workers.emplace_back([&]() {
+                    while (true)
+                    {
+                        const std::size_t cur = nextWork.load(std::memory_order_relaxed);
+                        if (cur >= workOrder.size()) break;
+                        const std::size_t step = cur < 512u ? 1u : 16u;
+                        const std::size_t begin = nextWork.fetch_add(step, std::memory_order_relaxed);
+                        if (begin >= workOrder.size()) break;
+                        const std::size_t end = std::min(begin + step, workOrder.size());
+                        for (std::size_t w = begin; w < end; ++w)
+                        {
+                            const std::size_t idx = workOrder[w];
+                            try
+                            {
+                                plan.computeLowering[idx] = processComputeSupernode(computeIds[idx]);
+                            }
+                            catch (...)
+                            {
+                                std::lock_guard<std::mutex> lock(errMutex);
+                                if (idx < firstErrIdx)
+                                {
+                                    firstErrIdx = idx;
+                                    firstErr = std::current_exception();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto &w : workers) w.join();
+            if (firstErr)
+            {
+                std::rethrow_exception(firstErr);
             }
         }
 
@@ -33023,14 +36794,107 @@ template<class Index>
                                   const std::vector<ScheduleBatch> &batches, GrhSimExecutionPlan &plan)
         {
             using Body = GrhSimExecutionPlan::CommitWriteBody;
+            const bool storageRefAliasesEnabled = emitStorageRefAliasesEnabled();
+
+            std::vector<uint32_t> commitIds;
+            commitIds.reserve(schedule.topoOrder.size());
+            for (auto id : schedule.topoOrder)
+            {
+                if (isCommitSupernode(model, id))
+                {
+                    commitIds.push_back(id);
+                }
+            }
+
+            // Phase A: precompute commit supernode event info in parallel (also reused by Phase B & C).
+            std::vector<std::optional<CommitEventClusterInfo>> eventInfoBySupernode(schedule.supernodeToOps.size());
+            std::vector<uint8_t> eventInfoComputed(schedule.supernodeToOps.size(), 0u);
+            std::vector<uint32_t> eventSupernodes;
+            eventSupernodes.reserve(commitIds.size());
+            auto noteEventSupernode = [&](uint32_t sid) {
+                if (sid < eventInfoComputed.size() && eventInfoComputed[sid] == 0u)
+                {
+                    eventInfoComputed[sid] = 1u;
+                    eventSupernodes.push_back(sid);
+                }
+            };
+            for (const auto &batch : batches)
+            {
+                if (batch.phase != ScheduleBatch::Phase::kCommit) continue;
+                for (const auto &word : batch.words)
+                    for (uint32_t sid : word.supernodeIds)
+                        if (!model.emptyComputeSupernodes.contains(sid))
+                            noteEventSupernode(sid);
+            }
+            for (uint32_t sid : commitIds) noteEventSupernode(sid);
+
+            const unsigned hw = std::thread::hardware_concurrency();
+            const std::size_t eventThreads = eventSupernodes.size() >= 128u
+                ? std::min<std::size_t>(std::max<unsigned>(1u, hw), 32u) : 1u;
+            if (eventThreads <= 1u)
+            {
+                for (uint32_t sid : eventSupernodes)
+                {
+                    eventInfoBySupernode[sid] = analyzeCommitSupernodeEvent(graph, model, schedule.supernodeToOps, sid);
+                }
+            }
+            else
+            {
+                std::atomic<std::size_t> nextEv{0u};
+                std::vector<std::thread> workers;
+                workers.reserve(eventThreads);
+                for (std::size_t t = 0; t < eventThreads; ++t)
+                {
+                    workers.emplace_back([&]() {
+                        while (true)
+                        {
+                            const std::size_t begin = nextEv.fetch_add(64u, std::memory_order_relaxed);
+                            if (begin >= eventSupernodes.size()) break;
+                            const std::size_t end = std::min(begin + 64u, eventSupernodes.size());
+                            for (std::size_t i = begin; i < end; ++i)
+                            {
+                                const uint32_t sid = eventSupernodes[i];
+                                eventInfoBySupernode[sid] = analyzeCommitSupernodeEvent(
+                                    graph, model, schedule.supernodeToOps, sid);
+                            }
+                        }
+                    });
+                }
+                for (auto &w : workers) w.join();
+            }
+
+            // Phase B: build plan.commitEventChecks serially in exact batch/word order reusing eventInfoBySupernode.
             for (const auto &batch : batches)
             {
                 if (batch.phase != ScheduleBatch::Phase::kCommit) continue;
                 for (const auto &word : batch.words)
                 {
-                    const auto clusters = buildCommitEventWordClusters(graph, model, schedule, batch, word);
-                    if (!clusters) continue;
-                    for (const auto &cluster : *clusters)
+                    std::vector<CommitEventWordCluster> clusters;
+                    bool ok = true;
+                    for (uint32_t supernodeId : word.supernodeIds)
+                    {
+                        if (model.emptyComputeSupernodes.contains(supernodeId))
+                        {
+                            continue;
+                        }
+                        const std::size_t activeId = supernodeId < model.activeIdBySupernode.size()
+                            ? model.activeIdBySupernode[supernodeId] : kInvalidIndex;
+                        if (activeId == kInvalidIndex) continue;
+                        const std::optional<CommitEventClusterInfo> fallbackEvent =
+                            supernodeId < eventInfoBySupernode.size()
+                                ? std::optional<CommitEventClusterInfo>{}
+                                : analyzeCommitSupernodeEvent(graph, model, schedule.supernodeToOps, supernodeId);
+                        const auto &event = supernodeId < eventInfoBySupernode.size()
+                            ? eventInfoBySupernode[supernodeId] : fallbackEvent;
+                        if (!event) { ok = false; break; }
+                        const auto bit = static_cast<std::uint8_t>(UINT8_C(1) << (activeId % kActiveFlagBitsPerWord));
+                        auto it = std::find_if(clusters.begin(), clusters.end(),
+                            [&](const auto &entry) { return entry.eventExpr == event->dispatchExpr; });
+                        if (it == clusters.end()) clusters.push_back({event->dispatchExpr, bit});
+                        else it->mask = static_cast<std::uint8_t>(it->mask | bit);
+                    }
+                    if (!ok) continue;
+                    for (const auto &cluster : clusters)
                     {
                         GrhSimExecutionPlan::CommitEventCheck check;
                         check.batch = batch.index; check.activeWord = word.activeFlagWordIndex;
@@ -33042,53 +36906,62 @@ template<class Index>
                     }
                 }
             }
-            for (auto id : schedule.topoOrder)
+
+            // Phase C: analyze each commit supernode into per-index buffers (parallelized with LPT).
+            struct CommitSupernodeResult
             {
-                if (!isCommitSupernode(model, id)) continue;
+                std::vector<GrhSimExecutionPlan::CommitWriteRun> runs;
+                std::vector<OperationId> unmodeled;
+            };
+            const auto processCommitSupernode = [&](uint32_t id) -> CommitSupernodeResult
+            {
+                CommitSupernodeResult out;
                 const auto &ops = schedule.supernodeToOps.at(id);
-                const auto eventInfo = analyzeCommitSupernodeEvent(graph, model, schedule.supernodeToOps, id);
-                // A result-producing effect can alter local expression bindings.
-                // Do not silently approximate such mixed groups in this snapshot.
+                const auto &eventInfo = eventInfoBySupernode[id];
                 const bool mixedResults = std::any_of(ops.begin(), ops.end(), [&](auto opId) {
-                    const auto op = graph.getOperation(opId);
-                    return isCommitPhaseOp(op) && !isWritePortKind(op.kind()) && !op.results().empty();
+                    const OperationKind kind = graph.opKind(opId);
+                    return isCommitPhaseOpKind(kind) && !isWritePortKind(kind) && !graph.opResults(opId).empty();
                 });
                 SupernodeLocalExprContext context;
-                if (emitStorageRefAliasesEnabled())
+                if (storageRefAliasesEnabled)
                     for (const auto &alias : collectSupernodeStorageRefAliases(
                              graph, model, ops, ScheduleBatch::Phase::kCommit))
                         bindSupernodeStorageRefAlias(alias, context, model.boolEagerLogic);
+                context.useCountByValue.reserve(ops.size() * 2u);
                 for (auto opId : ops)
                 {
-                    const auto op = graph.getOperation(opId);
-                    if (isCommitPhaseOp(op) && !isRegToMemIntentBypassOp(model, opId))
-                        for (auto v : op.operands()) ++context.useCountByValue[v];
+                    if (isCommitPhaseOpKind(graph.opKind(opId)) && !isRegToMemIntentBypassOp(model, opId))
+                        for (auto v : graph.opOperands(opId)) ++context.useCountByValue[v];
                 }
                 const auto prefixes = collectScalarConcatPrefixCaches(graph, ops);
                 std::size_t prefix = 0;
                 for (std::size_t i = 0; i < ops.size();)
                 {
                     while (prefix < prefixes.size() && prefixes[prefix].firstUseIndex <= i) ++prefix;
-                    const auto op = graph.getOperation(ops[i]);
-                    if (!isCommitPhaseOp(op) || !isWritePortKind(op.kind()) || isRegToMemIntentBypassOp(model, op.id()))
+                    const OperationId opId = ops[i];
+                    const OperationKind opKind = graph.opKind(opId);
+                    if (!isCommitPhaseOpKind(opKind) || !isWritePortKind(opKind) || isRegToMemIntentBypassOp(model, opId))
                     { ++i; continue; }
-                    const auto event = exactEventExpr(graph, model, op.id(), op);
+                    const auto op = graph.getOperation(opId);
+                    const auto event = exactEventExpr(graph, model, opId, op);
                     if (!eventInfo || !event || mixedResults || plan.activationOverlays ||
-                        isCompressibleScalarStateWrite(model, op.id()))
-                    { plan.unmodeledCommitWrites.push_back(op.id()); ++i; continue; }
+                        isCompressibleScalarStateWrite(model, opId))
+                    { out.unmodeled.push_back(opId); ++i; continue; }
                     OperationId errorOp;
                     const auto run = buildCommitWriteRunPlan(graph, model, ops, i,
                         prefix < prefixes.size() ? prefixes[prefix].firstUseIndex : ops.size(), *event, context, errorOp);
-                    if (!run) { plan.unmodeledCommitWrites.push_back(op.id()); ++i; continue; }
+                    if (!run) { out.unmodeled.push_back(opId); ++i; continue; }
                     GrhSimExecutionPlan::CommitWriteRun entry;
                     entry.supernode = id; entry.begin = i; entry.end = run->end;
                     entry.eventExpression = *event; entry.eventHandledByDispatch = eventInfo->homogeneous;
                     const std::span<const OperationId> runOps(ops.data() + i, run->end - i);
+                    entry.enables.reserve(run->guards.size());
                     for (const auto &guard : run->guards)
                     {
                         GrhSimExecutionPlan::CommitEnableGroup group;
                         group.expression = guard.condExpr;
-                        group.representativeEnable = graph.getOperation(runOps[guard.runIndices.front()]).operands()[0];
+                        group.representativeEnable = graph.opOperands(runOps[guard.runIndices.front()])[0];
+                        group.operations.reserve(guard.runIndices.size());
                         for (auto index : guard.runIndices) group.operations.push_back(runOps[index]);
                         entry.enables.push_back(std::move(group));
                     }
@@ -33126,6 +36999,7 @@ template<class Index>
                             for (auto index : sameReader[n].runIndices) sameByIndex.emplace(index, n);
                         const auto appendBody = [&](Body::Kind kind, const auto &indices) {
                             Body body; body.kind = kind;
+                            body.operations.reserve(indices.size());
                             for (auto index : indices) body.operations.push_back(runOps[index]);
                             entry.bodies.push_back(std::move(body));
                         };
@@ -33142,22 +37016,74 @@ template<class Index>
                             const auto index = indices.front();
                             if (lockstepByIndex[index] != kInvalidIndex)
                             {
-                                const auto &indices = lockstep[lockstepByIndex[index]].runIndices;
-                                if (index == indices.front()) appendBody(Body::Kind::Lockstep, indices);
+                                const auto &groupIndices = lockstep[lockstepByIndex[index]].runIndices;
+                                if (index == groupIndices.front()) appendBody(Body::Kind::Lockstep, groupIndices);
                             }
                             else if (const auto it = sameByIndex.find(index); it != sameByIndex.end())
                             {
-                                const auto &indices = sameReader[it->second].runIndices;
-                                if (index == indices.front()) appendBody(Body::Kind::SameReader, indices);
+                                const auto &groupIndices = sameReader[it->second].runIndices;
+                                if (index == groupIndices.front()) appendBody(Body::Kind::SameReader, groupIndices);
                             }
                             else entry.bodies.push_back({Body::Kind::Single, {runOps[index]}});
                         }
                         ++g;
                     }
                     for (auto &body : entry.bodies) snapshotCommitBodyWork(graph, model, body);
-                    plan.commitWriteRuns.push_back(std::move(entry));
+                    out.runs.push_back(std::move(entry));
                     i = run->end;
                 }
+                return out;
+            };
+
+            std::vector<CommitSupernodeResult> results(commitIds.size());
+            const std::size_t commitThreads = commitIds.size() >= 64u
+                ? std::min<std::size_t>(std::max<unsigned>(1u, hw), 32u) : 1u;
+            if (commitThreads <= 1u)
+            {
+                for (std::size_t k = 0; k < commitIds.size(); ++k)
+                {
+                    results[k] = processCommitSupernode(commitIds[k]);
+                }
+            }
+            else
+            {
+                std::vector<std::size_t> workOrder(commitIds.size());
+                std::iota(workOrder.begin(), workOrder.end(), std::size_t{0});
+                std::sort(workOrder.begin(), workOrder.end(), [&](std::size_t a, std::size_t b) {
+                    const std::size_t sa = schedule.supernodeToOps.at(commitIds[a]).size();
+                    const std::size_t sb = schedule.supernodeToOps.at(commitIds[b]).size();
+                    return sa != sb ? sa > sb : a < b;
+                });
+                std::atomic<std::size_t> nextWork{0u};
+                std::vector<std::thread> workers;
+                workers.reserve(commitThreads);
+                for (std::size_t t = 0; t < commitThreads; ++t)
+                {
+                    workers.emplace_back([&]() {
+                        while (true)
+                        {
+                            const std::size_t cur = nextWork.load(std::memory_order_relaxed);
+                            if (cur >= workOrder.size()) break;
+                            const std::size_t step = cur < 256u ? 1u : 16u;
+                            const std::size_t begin = nextWork.fetch_add(step, std::memory_order_relaxed);
+                            if (begin >= workOrder.size()) break;
+                            const std::size_t end = std::min(begin + step, workOrder.size());
+                            for (std::size_t w = begin; w < end; ++w)
+                            {
+                                const std::size_t k = workOrder[w];
+                                results[k] = processCommitSupernode(commitIds[k]);
+                            }
+                        }
+                    });
+                }
+                for (auto &w : workers) w.join();
+            }
+
+            // Phase D: assemble results in exact commitIds (topoOrder) order.
+            for (auto &res : results)
+            {
+                for (auto &run : res.runs) plan.commitWriteRuns.push_back(std::move(run));
+                for (auto opId : res.unmodeled) plan.unmodeledCommitWrites.push_back(opId);
             }
         }
 
@@ -33223,6 +37149,7 @@ template<class Index>
             plan.sharedDeferredActivation = model.sharedDeferredActivation;
             const auto inputBitMasks = model.inputBitActivation
                 ? buildInputBitActivationMasks(graph, model, schedule.supernodeToOps) : InputBitActivationMasks{};
+            plan.groups.reserve(schedule.topoOrder.size());
             for (uint32_t id : schedule.topoOrder)
             {
                 plan.groups.push_back({id, model.activeIdBySupernode.at(id),
@@ -33231,6 +37158,7 @@ template<class Index>
                     estimateSupernodeEmitLines(graph, model, schedule.valueFanout, schedule.supernodeToOps, id),
                     schedule.supernodeToOps.at(id)});
             }
+            plan.batches.reserve(batches.size());
             for (const auto &batch : batches)
             {
                 GrhSimExecutionPlan::Batch copy;
@@ -33289,7 +37217,8 @@ template<class Index>
                     const auto &write = it->second;
                     plan.writes.push_back({id, write.symbol, write.shadowIndex != kInvalidIndex,
                                            write.kind == StateDecl::Kind::Memory});
-                    const auto op = graph.getOperation(id);
+                    const auto operands = graph.opOperands(id);
+                    const OperationKind opKind = graph.opKind(id);
                     auto &entry = plan.writes.back();
                     const auto nonzero = [&](ValueId value) {
                         const auto bits = constLogicValue(graph, value, graph.valueWidth(value));
@@ -33298,16 +37227,16 @@ template<class Index>
                             if (bits->getRawPtr()[i] != 0) return GrhSimExecutionPlan::Predicate::True;
                         return GrhSimExecutionPlan::Predicate::False;
                     };
-                    entry.enable = op.operands()[0];
+                    entry.enable = operands[0];
                     entry.enableProof = nonzero(entry.enable);
                     entry.dataWidth = static_cast<uint32_t>(model.stateBySymbol.at(write.symbol).width);
-                    if (write.isMemoryFill || op.kind() == OperationKind::kBehaviorStateGroup)
+                    if (write.isMemoryFill || opKind == OperationKind::kBehaviorStateGroup)
                     {
                         entry.maskNonzeroProof = GrhSimExecutionPlan::Predicate::True;
                     }
                     else
                     {
-                        entry.mask = op.operands()[write.kind == StateDecl::Kind::Memory ? 3 : 2];
+                        entry.mask = operands[write.kind == StateDecl::Kind::Memory ? 3 : 2];
                         entry.maskNonzeroProof = nonzero(entry.mask);
                     }
                 }
@@ -33558,6 +37487,65 @@ template<class Index>
             parseBooleanEmitOption(options,
                                    "compute_batch_dispatch_guard",
                                    "WOLVRIX_GRHSIM_COMPUTE_BATCH_DISPATCH_GUARD");
+        const bool repcutSkipEmptyUpdate =
+            parseBooleanEmitOption(options,
+                                   "repcut_skip_empty_update",
+                                   "WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE");
+        const bool sparseBatchDispatch =
+            parseBooleanEmitOption(options,
+                                   "sparse_batch_dispatch",
+                                   "WOLVRIX_GRHSIM_SPARSE_BATCH_DISPATCH");
+        const bool repcutInputSummary =
+            parseBooleanEmitOption(options,
+                                   "repcut_input_summary",
+                                   "WOLVRIX_REPCUT_INPUT_SUMMARY");
+        const bool compactInputChanges =
+            parseBooleanEmitOption(options,
+                                   "compact_input_changes",
+                                   "WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES");
+        const bool decoupleColdEventSinks =
+            plan == nullptr &&
+            parseBooleanEmitOption(options,
+                                   "decouple_cold_event_sinks",
+                                   "WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS");
+        bool coldAssertDpiImportsExplicit = false;
+        std::unordered_set<std::string> coldAssertDpiImports;
+        {
+            const char *rawCsvPtr = nullptr;
+            std::string rawCsv;
+            if (const auto attrIt = options.attributes.find("cold_assert_dpi_imports");
+                attrIt != options.attributes.end())
+            {
+                coldAssertDpiImportsExplicit = true;
+                rawCsv = attrIt->second;
+                rawCsvPtr = rawCsv.c_str();
+            }
+            else if (const char *envCsv = std::getenv("WOLVRIX_GRHSIM_COLD_ASSERT_DPI_IMPORTS");
+                     envCsv != nullptr)
+            {
+                coldAssertDpiImportsExplicit = true;
+                rawCsvPtr = envCsv;
+            }
+            if (rawCsvPtr != nullptr)
+            {
+                std::string_view sv(rawCsvPtr);
+                std::size_t pos = 0;
+                while (pos <= sv.size())
+                {
+                    const std::size_t comma = sv.find(',', pos);
+                    std::string_view tok =
+                        (comma == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, comma - pos);
+                    while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+                    while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+                    if (!tok.empty())
+                    {
+                        coldAssertDpiImports.emplace(tok);
+                    }
+                    if (comma == std::string_view::npos) break;
+                    pos = comma + 1u;
+                }
+            }
+        }
         const bool oneBitBitwiseBytes =
             parseBooleanEmitOption(options,
                                    "one_bit_bitwise_bytes",
@@ -33601,6 +37589,26 @@ template<class Index>
             parseBooleanEmitOption(options,
                                    "input_dirty_tracking",
                                    "WOLVRIX_GRHSIM_INPUT_DIRTY_TRACKING");
+        std::vector<ValueId> trackedOutputValues;
+        std::unordered_map<std::string, std::size_t> trackedOutputIndex;
+        if (auto it = options.attributes.find("tracked_output_ports"); it != options.attributes.end())
+        {
+            std::istringstream list(it->second);
+            std::string name;
+            while (std::getline(list, name, ','))
+            {
+                const auto value = graph.outputPortValue(name);
+                if (!value.valid() || !trackedOutputIndex.emplace(name, trackedOutputValues.size()).second)
+                {
+                    reportError("invalid tracked_output_ports entry: " + name, graph.symbol());
+                    result.success = false;
+                    return result;
+                }
+                trackedOutputValues.push_back(value);
+            }
+        }
+        const bool senderChangeTracking = options.attributes.contains("sender_change_tracking") &&
+                                          options.attributes.at("sender_change_tracking") == "1";
         std::vector<ValueId> trackedInputValues;
         if (inputDirtyTracking)
         {
@@ -33613,15 +37621,34 @@ template<class Index>
                 {
                     const auto value = graph.inputPortValue(name);
                     if (!value.valid() || graph.valueType(value) != ValueType::Logic ||
-                        graph.valueWidth(value) <= 64 ||
+                        (!senderChangeTracking && graph.valueWidth(value) <= 64) ||
                         std::find(trackedInputValues.begin(), trackedInputValues.end(), value) != trackedInputValues.end())
                     {
-                        reportError("invalid or aliased tracked_input_ports entry: " + name);
+                        reportError("invalid or aliased tracked_input_ports entry: " + name +
+                                    " (width=" + std::to_string(value.valid() ? graph.valueWidth(value) : 0) +
+                                    ", sender tracking=" + (senderChangeTracking ? "on)" : "off)"), graph.symbol());
                         result.success = false;
                         return result;
                     }
                     trackedInputValues.push_back(value);
                 }
+            }
+        }
+        std::optional<ValueId> fusedPosedgeClockValue;
+        if (inputDirtyTracking && repcutInputSummary)
+        {
+            if (const auto clkIt = options.attributes.find("fused_posedge_clock_port");
+                clkIt != options.attributes.end() && !clkIt->second.empty())
+            {
+                const ValueId clkVal = graph.inputPortValue(clkIt->second);
+                if (!clkVal.valid() || graph.valueType(clkVal) != ValueType::Logic ||
+                    graph.valueWidth(clkVal) != 1)
+                {
+                    reportError("invalid fused_posedge_clock_port entry: " + clkIt->second, graph.symbol());
+                    result.success = false;
+                    return result;
+                }
+                fusedPosedgeClockValue = clkVal;
             }
         }
         const bool scalarLeafMuxUnpredictable =
@@ -33811,6 +37838,10 @@ template<class Index>
             parseBooleanEmitOption(options,
                                    "priority_mux_chains",
                                    "WOLVRIX_GRHSIM_PRIORITY_MUX_CHAINS");
+        const bool mux1hTableRead =
+            parseBooleanEmitOption(options,
+                                   "mux1h_table_read",
+                                   "WOLVRIX_GRHSIM_MUX1H_TABLE_READ");
         const bool priorityMuxCommitDemand =
             parseBooleanEmitOption(options,
                                    "priority_mux_commit_demand",
@@ -34062,6 +38093,12 @@ template<class Index>
                 configuredModel.inputChangeIndexByValue.emplace(trackedInputValues[i], i);
             }
             configuredModel.posedgeFullpassSpecialization = posedgeFullpassSpecialization;
+            configuredModel.sparseCommitDirty =
+                plan == nullptr &&
+                (!options.attributes.contains("commit_blocks") ||
+                 options.attributes.contains("sparse_commit_dirty")) &&
+                parseBooleanEmitOption(
+                    options, "sparse_commit_dirty", "WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY");
             configuredModel.changeSitePgo = parseBooleanEmitOption(
                 options, "change_site_pgo", "WOLVRIX_GRHSIM_CHANGE_SITE_PGO");
             configuredModel.commitStateChangeUnlikely = commitStateChangeUnlikely;
@@ -34069,6 +38106,7 @@ template<class Index>
             configuredModel.commitScalarSameReaderGroups = commitScalarSameReaderGroups;
             configuredModel.commitCompareMaxLanes = *commitCompareMaxLanes;
             configuredModel.commitCompareBlocks = commitCompareBlocks && !priorityMuxChains &&
+                                                   !mux1hTableRead &&
                                                    *commitScalarEagerMaxActivationWrites == 0u;
             configuredModel.fullActiveWordConsume = fullActiveWordConsume;
             configuredModel.fullActiveWordProfile = fullActiveWordProfile;
@@ -34080,6 +38118,10 @@ template<class Index>
             configuredModel.batchTriggerSupernodeUnion = batchTriggerSupernodeUnion;
             configuredModel.batchTriggerSupernodeAccumulate = batchTriggerSupernodeAccumulate;
             configuredModel.computeBatchDispatchGuard = computeBatchDispatchGuard;
+            configuredModel.repcutSkipEmptyUpdate = repcutSkipEmptyUpdate;
+            configuredModel.sparseBatchDispatch = sparseBatchDispatch;
+            configuredModel.repcutInputSummary = repcutInputSummary;
+            configuredModel.compactInputChanges = compactInputChanges;
             configuredModel.oneBitBitwiseBytes = oneBitBitwiseBytes;
             configuredModel.boolEagerLogic = boolEagerLogic;
             configuredModel.logicEagerOperandChars = *logicEagerOperandChars;
@@ -34140,6 +38182,7 @@ template<class Index>
             configuredModel.wideStateReadRefs = wideStateReadRefs;
             configuredModel.localComputeUseOrder = localComputeUseOrder;
             configuredModel.priorityMuxChains = priorityMuxChains;
+            configuredModel.mux1hTableRead = mux1hTableRead;
             configuredModel.priorityMuxCommitDemand = priorityMuxCommitDemand;
             configuredModel.priorityMuxConstantBitmaps = priorityMuxConstantBitmaps;
             configuredModel.priorityMuxMinChainLength = *priorityMuxMinChainLength;
@@ -34147,20 +38190,29 @@ template<class Index>
             configuredModel.localComputeUseOrderMinReductionPercent = *localComputeUseOrderMinReductionPercent;
             configuredModel.pureEventComputeWordBypass = pureEventComputeWordBypass;
             configuredModel.pureEventComputeWordProfile = pureEventComputeWordProfile;
+            configuredModel.coldAssertDpiImportsExplicit = coldAssertDpiImportsExplicit;
+            configuredModel.coldAssertDpiImports = coldAssertDpiImports;
         };
 
         EmitModel model;
         model.directSingleWriterStateReads = directSingleWriterStateReads;
         model.provedZeroValueElision = provedZeroValueElision;
         model.directBoolStateViews = directBoolStateViews;
+        model.decoupleColdEventSinks = decoupleColdEventSinks;
+        model.coldAssertDpiImportsExplicit = coldAssertDpiImportsExplicit;
+        model.coldAssertDpiImports = coldAssertDpiImports;
+        const bool deferInitialMaterializedStorage =
+            !producerDirtyWords && !emitRuntimeProfile && !commitCompareBlocks &&
+            *pureEventWordPackPolicy == PureEventWordPackPolicy::kOff;
         std::string buildError;
-        if (!buildModel(graph, schedule, {}, waveformValueIds, model, buildError))
+        if (!buildModel(graph, schedule, {}, waveformValueIds, model, buildError, deferInitialMaterializedStorage))
         {
             reportError(buildError, graph.symbol());
             result.success = false;
             return result;
         }
         configureModel(model);
+        precomputeSupernodeEmitLines(graph, model, schedule);
         if (!buildProducerDirtyWordPlan(graph, model))
         {
             reportError("failed to build producer dirty-word plan", graph.symbol());
@@ -34244,6 +38296,9 @@ template<class Index>
                 rebuiltModel.directSingleWriterStateReads = directSingleWriterStateReads;
                 rebuiltModel.provedZeroValueElision = provedZeroValueElision;
                 rebuiltModel.directBoolStateViews = directBoolStateViews;
+                rebuiltModel.decoupleColdEventSinks = decoupleColdEventSinks;
+                rebuiltModel.coldAssertDpiImportsExplicit = coldAssertDpiImportsExplicit;
+                rebuiltModel.coldAssertDpiImports = coldAssertDpiImports;
                 std::string rebuildError;
                 if (!buildModel(graph, schedule, {}, waveformValueIds, rebuiltModel, rebuildError))
                 {
@@ -34252,6 +38307,7 @@ template<class Index>
                     return result;
                 }
                 configureModel(rebuiltModel);
+                precomputeSupernodeEmitLines(graph, rebuiltModel, schedule);
                 if (!buildProducerDirtyWordPlan(graph, rebuiltModel))
                 {
                     reportError("failed to build producer dirty-word plan for rebuilt model", graph.symbol());
@@ -34368,6 +38424,38 @@ template<class Index>
                          pureEventWordPackStats.frozenBatchRebuiltEstimatedLines,
                          pureEventWordPackStats.frozenBatchMaxAbsEstimatedLineDelta);
         }
+        // Only a scheduled, materialized producer may gate publication. State views, inputs,
+        // constants and aliases use an exact sender-local comparison at the end of eval.
+        std::vector<bool> outputHasProducer(trackedOutputValues.size());
+        if (!trackedOutputValues.empty())
+        {
+            std::unordered_map<OperationId, std::vector<std::size_t>, OperationIdHash> portsByProducer;
+            for (std::size_t i = 0; i < trackedOutputValues.size(); ++i)
+            {
+                const auto value = trackedOutputValues[i];
+                const auto op = graph.valueDef(value);
+                if (!op.valid() || !isMaterializedValue(model, value) ||
+                    canonicalMaterializedStorageValue(model, value) != value) continue;
+                if (model.inputFieldByValue.contains(value) || model.accumulateInlineExprByValue.contains(value) ||
+                    (model.coveredStateViewInline && model.coveredStateViews.contains(value))) continue;
+                const auto kind = graph.getOperation(op).kind();
+                if (kind == OperationKind::kConcat || kind == OperationKind::kSliceStatic)
+                    portsByProducer[op].push_back(i);
+            }
+            for (uint32_t id = 0; id < schedule.supernodeToOps.size(); ++id)
+            {
+                for (auto op : schedule.supernodeToOps[id])
+                {
+                    const auto found = portsByProducer.find(op);
+                    if (found == portsByProducer.end()) continue;
+                    for (auto i : found->second)
+                    {
+                        outputHasProducer[i] = true;
+                        model.outputTouchesBySupernode[id][i / 64] |= uint64_t{1} << (i % 64);
+                    }
+                }
+            }
+        }
         if (model.batchTriggerProfile || model.batchTriggerBitmap)
         {
             model.batchIndexByActiveId.assign(model.activeIdBySupernode.size(), kInvalidIndex);
@@ -34427,6 +38515,10 @@ template<class Index>
             orderCommitEnableSlots(graph, schedule, model, batchReadLocalityValueOrder);
         rebuildMaterializedValueStorage(graph, batchReadLocalityValueOrder, model);
         buildProvedZeroWideStorage(graph, model);
+        if (model.priorityMuxChains || model.mux1hTableRead || model.priorityMuxCommitDemand)
+        {
+            buildAllBitsEqualValues(graph, model);
+        }
         buildSharedEqualityDecodes(graph, schedule, model);
         buildLocalEqualityDecodes(graph, schedule, model);
         buildConditionalMuxInputCaches(graph, schedule, model);
@@ -34447,10 +38539,25 @@ template<class Index>
             orderCommitStateFields(graph, model);
         buildReductionFactorGuards(graph, schedule, model);
         {
+            const std::size_t prevAccumulateBypassSize = model.accumulateBypassOps.size();
             std::string accumulateError;
             if (!finalizeAccumulateBank(graph, model, accumulateError))
             {
                 reportError(accumulateError, graph.symbol());
+                result.success = false;
+                return result;
+            }
+            if (model.accumulateBypassOps.size() != prevAccumulateBypassSize)
+            {
+                precomputeSupernodeEmitLines(graph, model, schedule);
+            }
+        }
+        if (model.decoupleColdEventSinks)
+        {
+            std::string coldSinkError;
+            if (!buildColdEventSinkChunks(graph, model, coldSinkError))
+            {
+                reportError(coldSinkError, graph.symbol());
                 result.success = false;
                 return result;
             }
@@ -34570,11 +38677,11 @@ template<class Index>
         }
         for (OperationId opId : graph.operations())
         {
-            const Operation op = graph.getOperation(opId);
-            if (op.kind() != OperationKind::kSystemFunction)
+            if (graph.opKind(opId) != OperationKind::kSystemFunction)
             {
                 continue;
             }
+            const Operation op = graph.getOperation(opId);
             const std::string name = getAttribute<std::string>(op, "name").value_or(std::string());
             if (name == "fopen" && !systemFunctionRunsOnlyOnInitialEval(op))
             {
@@ -34633,6 +38740,16 @@ template<class Index>
         for (std::size_t batchIndex = 0; batchIndex < scheduleBatches.size(); ++batchIndex)
         {
             schedPaths.push_back(schedOutputPaths[batchIndex / schedBatchesPerCpp]);
+        }
+        constexpr std::size_t kColdSinkChunksPerCpp = 4u;
+        const std::size_t coldSinkFileCount =
+            (model.coldEventSinkChunks.size() + kColdSinkChunksPerCpp - 1u) / kColdSinkChunksPerCpp;
+        std::vector<std::filesystem::path> coldSinkOutputPaths;
+        coldSinkOutputPaths.reserve(coldSinkFileCount);
+        for (std::size_t fileIdx = 0; fileIdx < coldSinkFileCount; ++fileIdx)
+        {
+            coldSinkOutputPaths.push_back(
+                outDir / (prefix + "_cold_sinks_" + std::to_string(fileIdx) + ".cpp"));
         }
         std::vector<DeferredActivationCofirePair> deferredActivationCofirePairs;
         if (*deferredActivationForwardPolicy != DeferredActivationForwardPolicy::kOff)
@@ -34744,6 +38861,8 @@ template<class Index>
         const std::string_view commitExactEventFallback = commitContinuationFallback(
             graph, model, schedule, *commitExactEventPolicy, commitExactEventProfileConflict);
         const bool eventQualifiedBitmapContinuation = commitExactEventFallback == "none";
+        buildSparseCommitDirtyPlan(
+            graph, model, schedule, priorityMuxCommitDemandPlan, eventQualifiedBitmapContinuation);
         CommitExactEventStats commitExactEventStats;
         const std::string_view pendingEvalRoundExpr =
             eventQualifiedBitmapContinuation
@@ -35363,7 +39482,7 @@ template<class Index>
                 *stream << "#include <fstream>\n";
                 *stream << "#include <iomanip>\n";
                 *stream << "#include <initializer_list>\n";
-                *stream << "#include <iostream>\n";
+                *stream << "#include <ostream>\n";
                 *stream << "#include <span>\n";
                 *stream << "#include <sstream>\n";
                 *stream << "#include <string_view>\n";
@@ -38462,7 +42581,14 @@ GRHSIM_ALWAYS_INLINE bool grhsim_lshr_bit(
             *stream << "}\n";
             if (model.needsSystemTaskRuntime)
             {
+                *stream << "#include <mutex>\n#include <sstream>\n";
                 *stream << R"CPP(
+
+inline std::mutex &grhsim_shared_stdio_mutex() noexcept
+{
+    static std::mutex m;
+    return m;
+}
 
 enum class grhsim_task_arg_kind {
     Logic,
@@ -39230,9 +43356,30 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    [[nodiscard]] bool dumpvars_enabled() const;\n";
             }
             *stream << "    void eval();\n";
+            *stream << "    void flush_deferred_step() {}\n";
+            *stream << "    void atClone() {}\n";
             if (model.inputDirtyTracking)
             {
-                *stream << "    void eval_with_input_changes(const std::int8_t *input_changes);\n";
+                if (model.repcutInputSummary)
+                {
+                    *stream << "    void eval_with_input_changes(const std::int8_t *input_changes, bool any_external_input_changed = true);\n";
+                    if (fusedPosedgeClockValue.has_value())
+                    {
+                        *stream << "    void eval_with_fused_posedge(const std::int8_t *input_changes, bool any_external_input_changed = true);\n";
+                    }
+                }
+                else
+                {
+                    *stream << "    void eval_with_input_changes(const std::int8_t *input_changes);\n";
+                }
+            }
+            if (!trackedOutputValues.empty())
+            {
+                *stream << "    std::array<std::uint8_t, " << trackedOutputValues.size() << "> output_changes_{};\n";
+                if (model.repcutSkipEmptyUpdate)
+                {
+                    *stream << "    bool any_output_changed_{false};\n";
+                }
             }
             for (const auto &decl : model.publicPortDecls)
             {
@@ -39335,6 +43482,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "                                      std::size_t localWordIndex,\n";
                 *stream << "                                      std::uint8_t localLaterMask,\n";
                 *stream << "                                      std::uint8_t *localActive);\n";
+            }
+            for (const auto &coldChunk : model.coldEventSinkChunks)
+            {
+                *stream << "    void " << coldChunk.methodName << "();\n";
             }
             if (model.needsSystemTaskRuntime)
             {
@@ -39563,6 +43714,9 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "                               std::string text,\n";
                 *stream << "                               bool deferred);\n\n";
             }
+            if (!model.outputTouchesBySupernode.empty())
+                *stream << "    std::array<std::uint64_t, " << (trackedOutputValues.size()+63)/64
+                        << "> output_touched_{};\n";
             *stream << "    bool first_eval_ = true;\n";
             if (!model.conditionalMuxInputCaches.empty())
             {
@@ -39590,6 +43744,18 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
                 *stream << "    std::array<std::uint64_t, " << model.producerDirtyWordBankCount
                         << "> producer_dirty_words_{};\n";
+            }
+            if (model.commitAlwaysDirtyWordCount != 0)
+            {
+                *stream << "    std::array<std::uint64_t, " << model.commitAlwaysDirtyWordCount
+                        << "> commit_always_dirty_words_{};\n";
+            }
+            if (model.commitGuardWordCount != 0)
+            {
+                *stream << "    std::array<std::uint64_t, " << model.commitGuardWordCount
+                        << "> commit_en_active_words_{};\n";
+                *stream << "    std::array<std::uint64_t, " << model.commitGuardWordCount
+                        << "> commit_group_dirty_words_{};\n";
             }
             if (model.needsSystemTaskRuntime)
             {
@@ -40198,7 +44364,12 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
             *stream << "#include \"" << headerPath.filename().string() << "\"\n";
             *stream << "#include <cstdlib>\n";
-            *stream << "#include <cstdio>\n\n";
+            *stream << "#include <cstdio>\n";
+            if (model.needsSystemTaskRuntime)
+            {
+                *stream << "#include <iostream>\n";
+            }
+            *stream << '\n';
             if (runtimeProfileCompiled)
             {
                 *stream << "#include <filesystem>\n";
@@ -42175,11 +46346,18 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    if (out == nullptr) {\n";
                 *stream << "        return;\n";
                 *stream << "    }\n";
-                *stream << "    (*out) << text;\n";
                 *stream << "    if (newline) {\n";
-                *stream << "        (*out) << '\\n';\n";
+                *stream << "        text.push_back('\\n');\n";
                 *stream << "    }\n";
-                *stream << "    if (useHandle && handle > UINT64_C(2)) {\n";
+                *stream << "    if (!text.empty()) {\n";
+                *stream << "        if (out == &std::cout || out == &std::cerr) {\n";
+                *stream << "            std::lock_guard<std::mutex> stdioLock(grhsim_shared_stdio_mutex());\n";
+                *stream << "            out->write(text.data(), static_cast<std::streamsize>(text.size()));\n";
+                *stream << "        } else {\n";
+                *stream << "            out->write(text.data(), static_cast<std::streamsize>(text.size()));\n";
+                *stream << "        }\n";
+                *stream << "    }\n";
+                *stream << "    if (useHandle && handle > UINT64_C(2) && handle != UINT64_C(0x80000001) && handle != UINT64_C(0x80000002)) {\n";
                 *stream << "        clear_file_error(handle);\n";
                 *stream << "    }\n";
                 *stream << "}\n\n";
@@ -42221,8 +46399,11 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    }\n";
                 *stream << "    if (name == \"fflush\") {\n";
                 *stream << "        if (items.empty()) {\n";
-                *stream << "            std::cout.flush();\n";
-                *stream << "            std::cerr.flush();\n";
+                *stream << "            {\n";
+                *stream << "                std::lock_guard<std::mutex> stdioLock(grhsim_shared_stdio_mutex());\n";
+                *stream << "                std::cout.flush();\n";
+                *stream << "                std::cerr.flush();\n";
+                *stream << "            }\n";
                 *stream << "            for (auto &[handle, entry] : file_handles_) {\n";
                 *stream << "                if (entry.canWrite) {\n";
                 *stream << "                    entry.stream.flush();\n";
@@ -42232,11 +46413,13 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "            return;\n";
                 *stream << "        }\n";
                 *stream << "        const std::uint64_t handle = grhsim_task_arg_u64(items.front());\n";
-                *stream << "        if (handle == UINT64_C(1)) {\n";
+                *stream << "        if (handle == UINT64_C(1) || handle == UINT64_C(0x80000001)) {\n";
+                *stream << "            std::lock_guard<std::mutex> stdioLock(grhsim_shared_stdio_mutex());\n";
                 *stream << "            std::cout.flush();\n";
                 *stream << "            return;\n";
                 *stream << "        }\n";
-                *stream << "        if (handle == UINT64_C(2)) {\n";
+                *stream << "        if (handle == UINT64_C(2) || handle == UINT64_C(0x80000002)) {\n";
+                *stream << "            std::lock_guard<std::mutex> stdioLock(grhsim_shared_stdio_mutex());\n";
                 *stream << "            std::cerr.flush();\n";
                 *stream << "            return;\n";
                 *stream << "        }\n";
@@ -42355,14 +46538,24 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    if (out == nullptr) {\n";
                 *stream << "        return;\n";
                 *stream << "    }\n";
+                *stream << "    std::ostringstream formatted;\n";
                 *stream << "    va_list args;\n";
                 *stream << "    va_start(args, format);\n";
-                *stream << "    grhsim_format_scalar_task_message_direct(*out, format, args);\n";
+                *stream << "    grhsim_format_scalar_task_message_direct(formatted, format, args);\n";
                 *stream << "    va_end(args);\n";
                 *stream << "    if (newline) {\n";
-                *stream << "        (*out) << '\\n';\n";
+                *stream << "        formatted.put('\\n');\n";
                 *stream << "    }\n";
-                *stream << "    if (useHandle && handle > UINT64_C(2)) {\n";
+                *stream << "    const std::string rendered = std::move(formatted).str();\n";
+                *stream << "    if (!rendered.empty()) {\n";
+                *stream << "        if (out == &std::cout || out == &std::cerr) {\n";
+                *stream << "            std::lock_guard<std::mutex> stdioLock(grhsim_shared_stdio_mutex());\n";
+                *stream << "            out->write(rendered.data(), static_cast<std::streamsize>(rendered.size()));\n";
+                *stream << "        } else {\n";
+                *stream << "            out->write(rendered.data(), static_cast<std::streamsize>(rendered.size()));\n";
+                *stream << "        }\n";
+                *stream << "    }\n";
+                *stream << "    if (useHandle && handle > UINT64_C(2) && handle != UINT64_C(0x80000001) && handle != UINT64_C(0x80000002)) {\n";
                 *stream << "        clear_file_error(handle);\n";
                 *stream << "    }\n";
                 *stream << "}\n\n";
@@ -42441,10 +46634,105 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
             *stream << "void " << className << "::refresh_outputs()\n{\n";
             *stream << "    // Publish the latest value fields to the public outputs.\n";
-            for (const auto &port : graph.outputPorts())
+            if (model.repcutSkipEmptyUpdate && !trackedOutputValues.empty())
             {
-                const std::string name = sanitizeIdentifier(port.name);
-                *stream << "    " << name << " = " << valueRef(model, port.value) << ";\n";
+                struct TrackedOutputEntry
+                {
+                    std::string name;
+                    std::string source;
+                    std::size_t index;
+                };
+                std::vector<TrackedOutputEntry> untrackedProducerOutputs;
+                std::map<std::size_t, std::vector<TrackedOutputEntry>> producerOutputsByWord;
+                std::vector<TrackedOutputEntry> allTrackedOutputs;
+                allTrackedOutputs.reserve(trackedOutputValues.size());
+                for (const auto &port : graph.outputPorts())
+                {
+                    const std::string name = sanitizeIdentifier(port.name);
+                    const auto tracked = trackedOutputIndex.find(port.name);
+                    const auto source = valueRef(model, port.value);
+                    if (tracked == trackedOutputIndex.end())
+                    {
+                        *stream << "    " << name << " = " << source << ";\n";
+                        continue;
+                    }
+                    const std::size_t index = tracked->second;
+                    TrackedOutputEntry entry{name, source, index};
+                    allTrackedOutputs.push_back(entry);
+                    if (outputHasProducer[index])
+                    {
+                        producerOutputsByWord[index / 64u].push_back(std::move(entry));
+                    }
+                    else
+                    {
+                        untrackedProducerOutputs.push_back(std::move(entry));
+                    }
+                }
+                *stream << "    if (any_output_changed_) {\n"
+                        << "        output_changes_.fill(0);\n"
+                        << "        any_output_changed_ = false;\n"
+                        << "    }\n";
+                *stream << "    if (unlikely(first_eval_)) {\n";
+                for (const auto &entry : allTrackedOutputs)
+                {
+                    *stream << "        " << entry.name << " = " << entry.source << ";\n"
+                            << "        output_changes_[" << entry.index << "] = 2;\n";
+                }
+                *stream << "        any_output_changed_ = true;\n";
+                if (!model.outputTouchesBySupernode.empty())
+                {
+                    *stream << "        output_touched_.fill(0);\n";
+                }
+                *stream << "    } else {\n";
+                for (const auto &entry : untrackedProducerOutputs)
+                {
+                    *stream << "        if (" << entry.name << " != " << entry.source << ") {\n"
+                            << "            " << entry.name << " = " << entry.source << ";\n"
+                            << "            output_changes_[" << entry.index << "] = 1;\n"
+                            << "            any_output_changed_ = true;\n"
+                            << "        }\n";
+                }
+                for (const auto &[wordIndex, entries] : producerOutputsByWord)
+                {
+                    *stream << "        if (const std::uint64_t touched_word = output_touched_[" << wordIndex
+                            << "u]; unlikely(touched_word != UINT64_C(0))) {\n"
+                            << "            output_touched_[" << wordIndex << "u] = UINT64_C(0);\n";
+                    for (const auto &entry : entries)
+                    {
+                        const std::uint64_t bitMask = UINT64_C(1) << (entry.index % 64u);
+                        *stream << "            if ((touched_word & UINT64_C(" << bitMask << ")) && "
+                                << entry.name << " != " << entry.source << ") {\n"
+                                << "                " << entry.name << " = " << entry.source << ";\n"
+                                << "                output_changes_[" << entry.index << "] = 1;\n"
+                                << "                any_output_changed_ = true;\n"
+                                << "            }\n";
+                    }
+                    *stream << "        }\n";
+                }
+                *stream << "    }\n";
+            }
+            else
+            {
+                for (const auto &port : graph.outputPorts())
+                {
+                    const std::string name = sanitizeIdentifier(port.name);
+                    const auto tracked = trackedOutputIndex.find(port.name);
+                    const auto source = valueRef(model, port.value);
+                    if (tracked == trackedOutputIndex.end())
+                    {
+                        *stream << "    " << name << " = " << source << ";\n";
+                        continue;
+                    }
+                    const auto index = tracked->second;
+                    *stream << "    if (first_eval_ || (";
+                    if (outputHasProducer[index])
+                        *stream << "(output_touched_[" << index/64 << "] & UINT64_C(" << (uint64_t{1} << (index%64)) << ")) && ";
+                    *stream << name << " != " << source << ")) {\n"
+                            << "        " << name << " = " << source << ";\n"
+                            << "        output_changes_[" << index << "] = first_eval_ ? 2 : 1;\n"
+                            << "    } else { output_changes_[" << index << "] = 0; }\n";
+                }
+                if (!model.outputTouchesBySupernode.empty()) *stream << "    output_touched_.fill(0);\n";
             }
             for (const auto &port : graph.inoutPorts())
             {
@@ -42748,6 +47036,23 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    // Reset per-eval scheduling state.\n";
                 *stream << "    supernode_active_curr_.fill(0);\n";
                 *stream << "    commit_activated_readers_ = false;\n";
+                if (model.commitAlwaysDirtyWordCount != 0)
+                {
+                    *stream << "    commit_always_dirty_words_.fill(UINT64_MAX);\n";
+                }
+                if (model.commitGuardWordCount != 0)
+                {
+                    *stream << "    commit_en_active_words_.fill(UINT64_C(0));\n";
+                    for (std::size_t wIdx = 0u; wIdx < model.commitEnActiveInitWords.size(); ++wIdx)
+                    {
+                        if (model.commitEnActiveInitWords[wIdx] != UINT64_C(0))
+                        {
+                            *stream << "    commit_en_active_words_[" << wIdx << "u] = UINT64_C("
+                                    << model.commitEnActiveInitWords[wIdx] << ");\n";
+                        }
+                    }
+                    *stream << "    commit_group_dirty_words_.fill(UINT64_MAX);\n";
+                }
                 if (!model.stateShadows.empty())
                 {
                     *stream << "    touched_state_shadow_indices_.fill(0);\n";
@@ -42835,6 +47140,15 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 }
                 if (!model.reductionFactorGuards.empty())
                     *stream << "    reduction_factor_blocked_.fill(false);\n";
+                if (!trackedOutputValues.empty())
+                {
+                    *stream << "    output_changes_.fill(2);\n";
+                    if (model.repcutSkipEmptyUpdate)
+                    {
+                        *stream << "    any_output_changed_ = true;\n";
+                    }
+                }
+                if (!model.outputTouchesBySupernode.empty()) *stream << "    output_touched_.fill(0);\n";
                 *stream << "    first_eval_ = true;\n";
                 if (!model.conditionalMuxInputCaches.empty())
                     *stream << "    for (auto &keys : conditional_mux_cache_inputs_) keys.fill(UINT64_C(0));\n"
@@ -42971,15 +47285,24 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
                 *stream << "#include <chrono>\n";
             }
-            *stream << "\n";
+            if (model.sparseBatchDispatch || model.inputDirtyTracking)
+            {
+                *stream << "#include <cstring>\n";
+            }
             if (model.inputDirtyTracking)
             {
+                *stream << "#include <bit>\n";
                 *stream << "#include <stdexcept>\n\n";
+            }
+            else
+            {
+                *stream << "\n";
             }
             const auto inputBitMasks = buildInputBitActivationMasks(graph, model, schedule.supernodeToOps);
             std::unordered_map<ValueId, std::vector<std::size_t>, ValueIdHash> trackedSnapshotWords;
             for (ValueId value : trackedInputValues)
             {
+                if (graph.valueWidth(value) <= 64) continue;
                 // Event classification reads the previous value itself. Other
                 // old-input reads are limited to the generated bit deltas;
                 // full-width change tests use the external result instead.
@@ -43006,7 +47329,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 std::sort(words.begin(), words.end());
                 words.erase(std::unique(words.begin(), words.end()), words.end());
                 const auto wordCount = (static_cast<std::size_t>(graph.valueWidth(value)) + 63u) / 64u;
-                if (wordCount >= 128u && words.size() * 4u <= wordCount)
+                if ((senderChangeTracking || wordCount >= 128u) && words.size() * 4u <= wordCount)
                 {
                     trackedSnapshotWords.emplace(value, std::move(words));
                 }
@@ -43088,15 +47411,45 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 return std::find_if(sparseInputWords.begin(), sparseInputWords.end(),
                                     [&](const auto &entry) { return entry.first == value; });
             };
+            const std::size_t inputChangeStride = model.compactInputChanges ? 1u : 64u;
             const auto emitTrackedSnapshot = [&](ValueId value, const std::string &field, std::string_view indent)
             {
                 const auto selected = trackedSnapshotWords.find(value);
-                if (selected == trackedSnapshotWords.end()) return false;
                 const auto &previous = model.prevInputFieldByValue.at(value);
+                const auto tracked = model.inputChangeIndexByValue.find(value);
+                const bool isInputEvent =
+                    std::find(model.inputEventValues.begin(), model.inputEventValues.end(), value) !=
+                    model.inputEventValues.end();
+                if (senderChangeTracking && tracked != model.inputChangeIndexByValue.end() && !isInputEvent)
+                {
+                    const bool needsPrevOnTrackedPath =
+                        graph.valueWidth(value) > 64 && model.inputBitActivation && inputBitMasks.contains(value);
+                    if (!needsPrevOnTrackedPath)
+                    {
+                        *stream << indent << "if (!external_input_changes) " << previous << " = " << field << ";\n";
+                        return true;
+                    }
+                }
+                if (selected == trackedSnapshotWords.end())
+                {
+                    if (!senderChangeTracking || tracked == model.inputChangeIndexByValue.end() || graph.valueWidth(value) <= 64)
+                        return false;
+                    *stream << indent << "if (initial_eval || !external_input_changes || external_input_changes["
+                            << tracked->second * inputChangeStride << "u]) " << previous << " = " << field << ";\n";
+                    return true;
+                }
                 *stream << indent << "if (!external_input_changes) {\n"
                         << indent << "    " << previous << " = " << field << ";\n"
-                        << indent << "} else {\n";
+                        << indent << "}";
                 const auto &words = selected->second;
+                if (senderChangeTracking && tracked != model.inputChangeIndexByValue.end())
+                {
+                    *stream << " else if (initial_eval || external_input_changes[" << tracked->second * inputChangeStride << "u]) {\n";
+                }
+                else
+                {
+                    *stream << " else {\n";
+                }
                 for (std::size_t i = 0; i < words.size();)
                 {
                     std::size_t end = i + 1;
@@ -43133,7 +47486,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     tracked != model.inputChangeIndexByValue.end())
                 {
                     return "(external_input_changes ? external_input_changes[" +
-                           std::to_string(tracked->second * 64u) + "u] != 0 : " + fallback + ")";
+                           std::to_string(tracked->second * inputChangeStride) + "u] != 0 : " + fallback + ")";
                 }
                 return fallback;
             };
@@ -43183,21 +47536,9 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 }
                 *stream << "}\n\n";
             }
-            if (model.inputDirtyTracking)
+            const auto emitEvalMethodBody = [&](std::optional<ValueId> fusedClockOpt)
             {
-                *stream << "void " << className << "::eval()\n{\n";
-                *stream << "    eval_with_input_changes(nullptr);\n";
-                *stream << "}\n\n";
-                *stream << "void " << className
-                        << "::eval_with_input_changes(const std::int8_t *external_input_changes)\n{\n";
-                *stream << "    if (first_eval_) input_change_tracking_mode_ = external_input_changes != nullptr;\n";
-                *stream << "    else if (input_change_tracking_mode_ != (external_input_changes != nullptr))\n";
-                *stream << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n";
-            }
-            else
-            {
-                *stream << "void " << className << "::eval()\n{\n";
-            }
+            const bool isFusedPosedge = fusedClockOpt.has_value();
             *stream << "    // Direct-dispatch eval: call compute/commit batches in schedule order.\n";
             const auto emitDirectPhaseDispatch =
                 [&](const std::vector<ScheduleBatch> &phaseBatches,
@@ -43205,6 +47546,182 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     std::string_view perfCounterField,
                     bool accumulateBatchUs)
             {
+                const bool useSparseBatchDispatch =
+                    model.sparseBatchDispatch && !model.emitPerf && !model.batchActivityProfile &&
+                    !model.sameBatchActivationCohortProbe && !model.fullActiveWordProfile &&
+                    !model.pureEventComputeWordProfile && !model.batchTriggerBitmap &&
+                    !model.computeBatchDispatchGuard;
+                if (useSparseBatchDispatch && phaseName == "compute")
+                {
+                    struct ComputeBatchEntry
+                    {
+                        const ScheduleBatch *batch = nullptr;
+                        std::vector<std::pair<std::size_t, std::uint8_t>> masks;
+                    };
+                    std::vector<ComputeBatchEntry> entries;
+                    entries.reserve(phaseBatches.size());
+                    for (const auto &batch : phaseBatches)
+                    {
+                        std::map<std::size_t, std::uint8_t> masksByWord;
+                        for (const ScheduleBatch::Word &word : batch.words)
+                        {
+                            const std::uint8_t wordMask = scheduleBatchWordDispatchMask(model, word);
+                            if (wordMask != UINT8_C(0))
+                            {
+                                masksByWord[word.activeFlagWordIndex] = static_cast<std::uint8_t>(
+                                    masksByWord[word.activeFlagWordIndex] | wordMask);
+                            }
+                        }
+                        if (!masksByWord.empty())
+                        {
+                            ComputeBatchEntry entry;
+                            entry.batch = &batch;
+                            entry.masks.assign(masksByWord.begin(), masksByWord.end());
+                            entries.push_back(std::move(entry));
+                        }
+                    }
+                    const auto byteCheckExpr = [](std::size_t wordIdx, std::uint8_t mask) -> std::string
+                    {
+                        if (mask == UINT8_C(0xff))
+                        {
+                            return "supernode_active_curr_[" + std::to_string(wordIdx) + "u] != UINT8_C(0)";
+                        }
+                        return "(supernode_active_curr_[" + std::to_string(wordIdx) +
+                               "u] & UINT8_C(" + std::to_string(static_cast<unsigned>(mask)) + ")) != UINT8_C(0)";
+                    };
+                    std::size_t idx = 0;
+                    while (idx < entries.size())
+                    {
+                        std::size_t runLen = 0;
+                        if (entries[idx].masks.size() == 1u)
+                        {
+                            const std::size_t baseWord = entries[idx].masks.front().first;
+                            runLen = 1u;
+                            while (idx + runLen < entries.size() &&
+                                   entries[idx + runLen].masks.size() == 1u &&
+                                   entries[idx + runLen].masks.front().first == baseWord + runLen)
+                            {
+                                ++runLen;
+                            }
+                        }
+                        if (runLen >= 2u)
+                        {
+                            const std::size_t chunkLen = runLen >= 8u ? 8u : (runLen >= 4u ? 4u : 2u);
+                            const std::size_t baseWord = entries[idx].masks.front().first;
+                            std::uint64_t groupMask = 0;
+                            bool allFullByteMasks = true;
+                            for (std::size_t offset = 0; offset < chunkLen; ++offset)
+                            {
+                                const std::uint8_t byteMask = entries[idx + offset].masks.front().second;
+                                if (byteMask != UINT8_C(0xff))
+                                {
+                                    allFullByteMasks = false;
+                                }
+                                groupMask |= static_cast<std::uint64_t>(byteMask) << (offset * 8u);
+                            }
+                            const char *uintType =
+                                chunkLen == 8u ? "std::uint64_t" : (chunkLen == 4u ? "std::uint32_t" : "std::uint16_t");
+                            *stream << "        if constexpr (std::endian::native == std::endian::little) {\n"
+                                    << "            " << uintType << " active_group = 0;\n"
+                                    << "            std::memcpy(&active_group, &supernode_active_curr_["
+                                    << baseWord << "u], sizeof(active_group));\n";
+                            if (allFullByteMasks)
+                            {
+                                *stream << "            if (unlikely(active_group != 0)) {\n";
+                            }
+                            else
+                            {
+                                *stream << "            if (unlikely((active_group & static_cast<" << uintType
+                                        << ">(UINT64_C(" << groupMask << "))) != 0)) {\n";
+                            }
+                            for (std::size_t offset = 0; offset < chunkLen; ++offset)
+                            {
+                                const auto &[wIdx, wMask] = entries[idx + offset].masks.front();
+                                *stream << "                if (" << byteCheckExpr(wIdx, wMask) << ") {\n"
+                                        << "                    this->" << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
+                                        << "                }\n";
+                            }
+                            *stream << "            }\n"
+                                    << "        } else {\n";
+                            for (std::size_t offset = 0; offset < chunkLen; ++offset)
+                            {
+                                const auto &[wIdx, wMask] = entries[idx + offset].masks.front();
+                                *stream << "            if (unlikely(" << byteCheckExpr(wIdx, wMask) << ")) {\n"
+                                        << "                this->" << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
+                                        << "            }\n";
+                            }
+                            *stream << "        }\n";
+                            idx += chunkLen;
+                            continue;
+                        }
+                        std::vector<std::string> guards;
+                        guards.reserve(entries[idx].masks.size());
+                        for (const auto &[wIdx, wMask] : entries[idx].masks)
+                        {
+                            guards.push_back(byteCheckExpr(wIdx, wMask));
+                        }
+                        *stream << "        if (unlikely(" << joinStrings(guards, " || ") << ")) {\n"
+                                << "            this->" << scheduleBatchMethodName(*entries[idx].batch) << "();\n"
+                                << "        }\n";
+                        ++idx;
+                    }
+                    return;
+                }
+                if (useSparseBatchDispatch && phaseName == "commit")
+                {
+                    for (const auto &batch : phaseBatches)
+                    {
+                        bool unconditional = false;
+                        std::vector<std::string> commitExprs;
+                        for (const ScheduleBatch::Word &word : batch.words)
+                        {
+                            const auto clusters = buildCommitEventWordClusters(graph, model, schedule, batch, word);
+                            if (!clusters)
+                            {
+                                unconditional = true;
+                                break;
+                            }
+                            for (const auto &cluster : *clusters)
+                            {
+                                if (cluster.mask == UINT8_C(0))
+                                {
+                                    continue;
+                                }
+                                if (cluster.eventExpr == "true")
+                                {
+                                    unconditional = true;
+                                    break;
+                                }
+                                if (std::find(commitExprs.begin(), commitExprs.end(), cluster.eventExpr) ==
+                                    commitExprs.end())
+                                {
+                                    commitExprs.push_back(cluster.eventExpr);
+                                }
+                            }
+                            if (unconditional)
+                            {
+                                break;
+                            }
+                        }
+                        if (unconditional)
+                        {
+                            *stream << "        this->" << scheduleBatchMethodName(batch) << "();\n";
+                        }
+                        else if (!commitExprs.empty())
+                        {
+                            std::vector<std::string> wrappedExprs;
+                            wrappedExprs.reserve(commitExprs.size());
+                            for (const auto &expr : commitExprs)
+                            {
+                                wrappedExprs.push_back(commitExprs.size() == 1u ? expr : "(" + expr + ")");
+                            }
+                            *stream << "        if (" << joinStrings(wrappedExprs, " || ") << ") {\n"
+                                    << "            this->" << scheduleBatchMethodName(batch) << "();\n"
+                                    << "        }\n";
+                        }
+                    }
+                    return;
+                }
                 for (const auto &batch : phaseBatches)
                 {
                     const std::string batchBeginTimeName = "batch_begin_time_" + std::to_string(batch.index);
@@ -43303,7 +47820,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             };
             const std::vector<ActiveMaskEntry> initialComputeActiveMasks =
                 buildComputeSupernodeActiveMaskEntries(model);
-            if (model.activeMaskGapPackProbe != nullptr && !initialComputeActiveMasks.empty())
+            if (!isFusedPosedge && model.activeMaskGapPackProbe != nullptr && !initialComputeActiveMasks.empty())
             {
                 model.activeMaskGapPackProbe->exclude(ActiveMaskGapPackSite::kSeed,
                                                       1u,
@@ -43387,11 +47904,11 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    const std::uint64_t eval_id = ++eval_invocation_count_;\n";
             }
             *stream << "    std::uint64_t fixed_point_round_count = UINT64_C(0);\n";
-            *stream << "    bool pending_eval_round = initial_eval;\n";
+            *stream << "    bool pending_eval_round = " << (isFusedPosedge ? "true" : "initial_eval") << ";\n";
             if (model.inputFullpassSpecialization)
             {
                 *stream << "    bool input_fullpass_candidate = false;\n";
-                *stream << "    bool input_fullpass_blocked = initial_eval;\n";
+                *stream << "    bool input_fullpass_blocked = " << (isFusedPosedge ? "true" : "initial_eval") << ";\n";
             }
             *stream << "    register_write_conflict_ = false;\n";
             if (model.batchTriggerBitmap)
@@ -43435,7 +47952,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 .currentActiveId = kInvalidIndex,
                 .localActiveExpr = {},
                 .suppressComputePropagation = false,
-                .activeMaskGapPackProbe = model.activeMaskGapPackProbe,
+                .activeMaskGapPackProbe = isFusedPosedge ? nullptr : model.activeMaskGapPackProbe,
                 .boundaryFanoutByValue = nullptr,
                 .batchTriggerProfileExpr = model.batchTriggerProfile
                                                ? "batch_trigger_profile_target_activations_"
@@ -43446,10 +47963,26 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 .batchIndexByActiveId = model.batchTriggerProfile || model.batchTriggerBitmap
                                             ? &model.batchIndexByActiveId
                                             : nullptr};
+            if (isFusedPosedge)
+            {
+                if (const auto clkHeadIt = model.inputHeadSupernodesByValue.find(*fusedClockOpt);
+                    clkHeadIt != model.inputHeadSupernodesByValue.end() && !clkHeadIt->second.empty())
+                {
+                    *stream << "    if (!initial_eval) {\n";
+                    emitActivationStatements(*stream, "supernode_active_curr_", "active_count_", clkHeadIt->second,
+                                             "        ", &seedActivationContext, nullptr,
+                                             nullptr, ActiveMaskGapPackSite::kSeed);
+                    *stream << "    }\n";
+                }
+            }
             std::map<std::vector<uint32_t>, std::vector<std::string>> inputSeedGroups;
             std::map<std::vector<uint32_t>, std::vector<ValueId>> inputSeedValues;
             for (const auto &port : graph.inputPorts())
             {
+                if (isFusedPosedge && port.value == *fusedClockOpt)
+                {
+                    continue;
+                }
                 const auto it = model.inputHeadSupernodesByValue.find(port.value);
                 if (it == model.inputHeadSupernodesByValue.end())
                 {
@@ -43473,19 +48006,39 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 inputSeedValues[it->second].push_back(port.in);
             }
             std::size_t inputSeedGroupIndex = 0;
-            for (const auto &[supernodes, conditions] : inputSeedGroups)
+            const auto emitOneInputSeedGroup =
+                [&](const std::vector<uint32_t> &supernodes,
+                    const std::vector<std::string> &conditions,
+                    std::string_view baseIndent,
+                    bool initialEvalAlreadyChecked)
             {
-                *stream << "    if (!initial_eval && (" << joinStrings(conditions, " || ") << ")) {\n";
+                if (initialEvalAlreadyChecked)
+                {
+                    *stream << baseIndent << "if (" << joinStrings(conditions, " || ") << ") {\n";
+                }
+                else
+                {
+                    *stream << baseIndent << "if (!initial_eval && (" << joinStrings(conditions, " || ") << ")) {\n";
+                }
+                const std::string bodyIndent = std::string(baseIndent) + "    ";
+                const std::string innerIndent = std::string(baseIndent) + "        ";
                 const auto emitSeed = [&](const std::vector<uint32_t> &heads, const std::string &indent)
                 {
                     emitActivationStatements(*stream, "supernode_active_curr_", "active_count_", heads,
                                              indent, &seedActivationContext, nullptr,
-                                             model.activeMaskGapPackProbe, ActiveMaskGapPackSite::kSeed);
+                                             isFusedPosedge ? nullptr : model.activeMaskGapPackProbe, ActiveMaskGapPackSite::kSeed);
                 };
                 std::vector<uint32_t> wholeInputHeads;
                 std::vector<std::pair<std::string, std::vector<uint32_t>>> conditionalHeads;
                 std::unordered_map<std::string, std::size_t> conditionIndex;
-                std::vector<std::pair<std::string, std::string>> deltas;
+                struct InputDeltaItem
+                {
+                    ValueId input;
+                    std::size_t word = 0;
+                    std::string name;
+                    std::string expression;
+                };
+                std::vector<InputDeltaItem> deltas;
                 std::unordered_set<std::string> deltaNames;
                 const auto &inputs = inputSeedValues.at(supernodes);
                 if (model.conditionalMuxChangeCache)
@@ -43494,11 +48047,11 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     {
                         const auto dirty = model.conditionalMuxChangeByInput.find(input);
                         if (dirty == model.conditionalMuxChangeByInput.end()) continue;
-                        *stream << "        if (" << inputChangedExpr(input, model.inputFieldByValue.at(input),
-                                                                       model.prevInputFieldByValue.at(input)) << ") {\n";
+                        *stream << bodyIndent << "if (" << inputChangedExpr(input, model.inputFieldByValue.at(input),
+                                                                            model.prevInputFieldByValue.at(input)) << ") {\n";
                         for (const std::size_t index : dirty->second)
-                            *stream << "            conditional_mux_change_dirty_[" << index << "u] = true;\n";
-                        *stream << "        }\n";
+                            *stream << innerIndent << "conditional_mux_change_dirty_[" << index << "u] = true;\n";
+                        *stream << bodyIndent << "}\n";
                     }
                 }
                 const auto maskFor = [&](ValueId input, uint32_t head) -> const InputBitMask *
@@ -43547,7 +48100,12 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                             if (deltaNames.insert(name).second)
                             {
                                 const auto subscript = "[" + std::to_string(word) + "u]";
-                                deltas.emplace_back(name, field + subscript + " ^ " + previous + subscript);
+                                deltas.push_back(InputDeltaItem{
+                                    .input = input,
+                                    .word = word,
+                                    .name = name,
+                                    .expression = field + subscript + " ^ " + previous + subscript,
+                                });
                             }
                             terms.push_back(bits == UINT64_MAX ? name :
                                 "(" + name + " & UINT64_C(" + std::to_string(bits) + "))");
@@ -43559,26 +48117,111 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     if (inserted) conditionalHeads.emplace_back(condition, std::vector<uint32_t>{});
                     conditionalHeads[it->second].second.push_back(head);
                 }
-                for (const auto &[name, expression] : deltas)
+                if (!model.inputDirtyTracking || inputs.size() <= 1u)
                 {
-                    *stream << "        const std::uint64_t " << name << " = " << expression << ";\n";
+                    for (const auto &item : deltas)
+                    {
+                        *stream << bodyIndent << "const std::uint64_t " << item.name
+                                << " = " << item.expression << ";\n";
+                    }
+                }
+                else
+                {
+                    std::vector<ValueId> deltaInputOrder;
+                    std::unordered_map<ValueId, std::vector<const InputDeltaItem *>, ValueIdHash> deltasByInput;
+                    for (const auto &item : deltas)
+                    {
+                        auto &vec = deltasByInput[item.input];
+                        if (vec.empty())
+                        {
+                            deltaInputOrder.push_back(item.input);
+                        }
+                        vec.push_back(&item);
+                    }
+                    for (ValueId input : deltaInputOrder)
+                    {
+                        const auto &groupItems = deltasByInput.at(input);
+                        const auto tracked = model.inputChangeIndexByValue.find(input);
+                        if (tracked == model.inputChangeIndexByValue.end())
+                        {
+                            for (const auto *item : groupItems)
+                            {
+                                *stream << bodyIndent << "const std::uint64_t " << item->name
+                                        << " = " << item->expression << ";\n";
+                            }
+                            continue;
+                        }
+                        for (const auto *item : groupItems)
+                        {
+                            *stream << bodyIndent << "std::uint64_t " << item->name << " = UINT64_C(0);\n";
+                        }
+                        const std::size_t slot = tracked->second * inputChangeStride;
+                        *stream << bodyIndent << "if (!external_input_changes || external_input_changes["
+                                << slot << "u] != 0) {\n";
+                        for (const auto *item : groupItems)
+                        {
+                            *stream << innerIndent << item->name << " = " << item->expression << ";\n";
+                        }
+                        *stream << bodyIndent << "}\n";
+                    }
                 }
                 // OR only this input group's contribution. Never clear a flag
                 // supplied by another input, state change, or fixed-point round.
-                emitSeed(wholeInputHeads, "        ");
+                emitSeed(wholeInputHeads, bodyIndent);
                 for (const auto &[condition, heads] : conditionalHeads)
                 {
-                    *stream << "        if (" << condition << ") {\n";
-                    emitSeed(heads, "            ");
-                    *stream << "        }\n";
+                    *stream << bodyIndent << "if (" << condition << ") {\n";
+                    emitSeed(heads, innerIndent);
+                    *stream << bodyIndent << "}\n";
                 }
-                *stream << "        pending_eval_round = true;\n";
+                *stream << bodyIndent << "pending_eval_round = true;\n";
                 if (model.inputFullpassSpecialization)
                 {
-                    *stream << "        input_fullpass_candidate = true;\n";
+                    *stream << bodyIndent << "input_fullpass_candidate = true;\n";
                 }
-                *stream << "    }\n";
+                *stream << baseIndent << "}\n";
                 ++inputSeedGroupIndex;
+            };
+            // Note: emitSeed already uses seedActivationContext (which suppresses gap-pack probe on fused duplicate).
+            if (model.repcutInputSummary && model.inputDirtyTracking)
+            {
+                std::vector<std::pair<const std::vector<uint32_t> *, const std::vector<std::string> *>> untrackedSeedGroups;
+                std::vector<std::pair<const std::vector<uint32_t> *, const std::vector<std::string> *>> pureTrackedSeedGroups;
+                for (const auto &[supernodes, conditions] : inputSeedGroups)
+                {
+                    const auto &inputs = inputSeedValues.at(supernodes);
+                    const bool allTracked = !inputs.empty() && std::all_of(
+                        inputs.begin(), inputs.end(),
+                        [&](ValueId v) { return model.inputChangeIndexByValue.find(v) != model.inputChangeIndexByValue.end(); });
+                    if (allTracked)
+                    {
+                        pureTrackedSeedGroups.emplace_back(&supernodes, &conditions);
+                    }
+                    else
+                    {
+                        untrackedSeedGroups.emplace_back(&supernodes, &conditions);
+                    }
+                }
+                for (const auto &[supernodesPtr, conditionsPtr] : untrackedSeedGroups)
+                {
+                    emitOneInputSeedGroup(*supernodesPtr, *conditionsPtr, "    ", false);
+                }
+                if (!pureTrackedSeedGroups.empty())
+                {
+                    *stream << "    if (!initial_eval && (!external_input_changes || any_external_input_changed)) {\n";
+                    for (const auto &[supernodesPtr, conditionsPtr] : pureTrackedSeedGroups)
+                    {
+                        emitOneInputSeedGroup(*supernodesPtr, *conditionsPtr, "        ", true);
+                    }
+                    *stream << "    }\n";
+                }
+            }
+            else
+            {
+                for (const auto &[supernodes, conditions] : inputSeedGroups)
+                {
+                    emitOneInputSeedGroup(supernodes, conditions, "    ", false);
+                }
             }
             if (model.inputFullpassSpecialization)
             {
@@ -43599,32 +48242,67 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     *stream << "    }\n";
                 }
             }
-            if (!model.commitInputValues.empty())
+            if (!isFusedPosedge && !model.commitInputValues.empty())
             {
-                std::vector<std::string> commitInputConditions;
-                std::vector<std::string> nonEventCommitInputConditions;
-                commitInputConditions.reserve(model.commitInputValues.size());
-                for (ValueId value : model.commitInputValues)
+                if (model.repcutInputSummary && model.inputDirtyTracking && !model.inputFullpassSpecialization)
                 {
-                    const std::string condition =
-                        inputChangedExpr(value, model.inputFieldByValue.at(value),
-                                         model.prevInputFieldByValue.at(value));
-                    commitInputConditions.push_back(condition);
-                    if (std::find(model.inputEventValues.begin(), model.inputEventValues.end(), value) ==
-                        model.inputEventValues.end())
+                    std::vector<std::string> untrackedCommitConditions;
+                    std::vector<std::string> trackedCommitConditions;
+                    for (ValueId value : model.commitInputValues)
                     {
-                        nonEventCommitInputConditions.push_back(condition);
+                        const std::string condition =
+                            inputChangedExpr(value, model.inputFieldByValue.at(value),
+                                             model.prevInputFieldByValue.at(value));
+                        if (model.inputChangeIndexByValue.find(value) != model.inputChangeIndexByValue.end())
+                        {
+                            trackedCommitConditions.push_back(condition);
+                        }
+                        else
+                        {
+                            untrackedCommitConditions.push_back(condition);
+                        }
+                    }
+                    if (!untrackedCommitConditions.empty())
+                    {
+                        *stream << "    if (!initial_eval && (" << joinStrings(untrackedCommitConditions, " || ") << ")) {\n";
+                        *stream << "        pending_eval_round = true;\n";
+                        *stream << "    }\n";
+                    }
+                    if (!trackedCommitConditions.empty())
+                    {
+                        *stream << "    if (!initial_eval && (!external_input_changes || any_external_input_changed) && ("
+                                << joinStrings(trackedCommitConditions, " || ") << ")) {\n";
+                        *stream << "        pending_eval_round = true;\n";
+                        *stream << "    }\n";
                     }
                 }
-                *stream << "    if (!initial_eval && (" << joinStrings(commitInputConditions, " || ") << ")) {\n";
-                *stream << "        pending_eval_round = true;\n";
-                *stream << "    }\n";
-                if (model.inputFullpassSpecialization && !nonEventCommitInputConditions.empty())
+                else
                 {
-                    *stream << "    if (!initial_eval && ("
-                            << joinStrings(nonEventCommitInputConditions, " || ") << ")) {\n";
-                    *stream << "        input_fullpass_blocked = true;\n";
+                    std::vector<std::string> commitInputConditions;
+                    std::vector<std::string> nonEventCommitInputConditions;
+                    commitInputConditions.reserve(model.commitInputValues.size());
+                    for (ValueId value : model.commitInputValues)
+                    {
+                        const std::string condition =
+                            inputChangedExpr(value, model.inputFieldByValue.at(value),
+                                             model.prevInputFieldByValue.at(value));
+                        commitInputConditions.push_back(condition);
+                        if (std::find(model.inputEventValues.begin(), model.inputEventValues.end(), value) ==
+                            model.inputEventValues.end())
+                        {
+                            nonEventCommitInputConditions.push_back(condition);
+                        }
+                    }
+                    *stream << "    if (!initial_eval && (" << joinStrings(commitInputConditions, " || ") << ")) {\n";
+                    *stream << "        pending_eval_round = true;\n";
                     *stream << "    }\n";
+                    if (model.inputFullpassSpecialization && !nonEventCommitInputConditions.empty())
+                    {
+                        *stream << "    if (!initial_eval && ("
+                                << joinStrings(nonEventCommitInputConditions, " || ") << ")) {\n";
+                        *stream << "        input_fullpass_blocked = true;\n";
+                        *stream << "    }\n";
+                    }
                 }
             }
             if (!model.inputEventValues.empty())
@@ -43634,10 +48312,20 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 for (ValueId value : model.inputEventValues)
                 {
                     const std::string &eventEdgeField = model.eventEdgeFieldByValue.at(value);
-                    *stream << "    " << eventEdgeField << " = "
-                            << eventClassifyExpr(model.prevInputFieldByValue.at(value),
-                                                 model.inputFieldByValue.at(value))
-                            << ";\n";
+                    if (isFusedPosedge && value == *fusedClockOpt)
+                    {
+                        *stream << "    " << eventEdgeField << " = initial_eval ? ("
+                                << eventClassifyExpr(model.prevInputFieldByValue.at(value),
+                                                     model.inputFieldByValue.at(value))
+                                << ") : grhsim_event_edge_kind::posedge;\n";
+                    }
+                    else
+                    {
+                        *stream << "    " << eventEdgeField << " = "
+                                << eventClassifyExpr(model.prevInputFieldByValue.at(value),
+                                                     model.inputFieldByValue.at(value))
+                                << ";\n";
+                    }
                     if (model.directHotInputEventValue == value)
                     {
                         *stream << "    hot_event_posedge_ = " << eventEdgeField
@@ -43703,6 +48391,22 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                                 i < samples.edges.size() ? samples.edges[i] : std::string{};
                             appendCommitEventBlockCondition(samples.values[i], edge);
                         }
+                    }
+                }
+                for (OperationId opId : model.orderedColdEventSinkOps)
+                {
+                    const auto sampleIt = model.eventSamplesByOp.find(opId);
+                    if (sampleIt == model.eventSamplesByOp.end() || sampleIt->second.values.empty())
+                    {
+                        blockAllInputFullpass = true;
+                        continue;
+                    }
+                    const EventSampleDecl &samples = sampleIt->second;
+                    for (std::size_t i = 0; i < samples.values.size(); ++i)
+                    {
+                        const std::string edge =
+                            i < samples.edges.size() ? samples.edges[i] : std::string{};
+                        appendCommitEventBlockCondition(samples.values[i], edge);
                     }
                 }
                 std::sort(commitEventBlockConditions.begin(), commitEventBlockConditions.end());
@@ -43779,6 +48483,103 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << ";\n";
             }
             *stream << '\n';
+            const auto emitInputBaselineSnapshots = [&](std::string_view indent)
+            {
+                const auto emitSinglePortSnapshot = [&](ValueId value, const std::string &field, std::string_view portIndent)
+                {
+                    if (emitTrackedSnapshot(value, field, portIndent)) return;
+                    const auto sparseIt = sparseInputIt(value);
+                    if (sparseIt != sparseInputWords.end())
+                    {
+                        *stream << portIndent << sparseInputName(value, "copy") << "("
+                                << field << ", " << model.prevInputFieldByValue.at(value) << ");\n";
+                    }
+                    else
+                    {
+                        *stream << portIndent << model.prevInputFieldByValue.at(value) << " = "
+                                << field << ";\n";
+                    }
+                };
+                if (model.repcutInputSummary && model.inputDirtyTracking)
+                {
+                    std::vector<std::pair<ValueId, std::string>> trackedPortsToSnapshot;
+                    for (const auto &port : graph.inputPorts())
+                    {
+                        const std::string field = sanitizeIdentifier(port.name);
+                        if (model.inputChangeIndexByValue.find(port.value) != model.inputChangeIndexByValue.end())
+                        {
+                            trackedPortsToSnapshot.emplace_back(port.value, field);
+                        }
+                        else
+                        {
+                            emitSinglePortSnapshot(port.value, field, indent);
+                        }
+                    }
+                    for (const auto &port : graph.inoutPorts())
+                    {
+                        const std::string field = sanitizeIdentifier(port.name) + ".in";
+                        if (model.inputChangeIndexByValue.find(port.in) != model.inputChangeIndexByValue.end())
+                        {
+                            trackedPortsToSnapshot.emplace_back(port.in, field);
+                        }
+                        else
+                        {
+                            emitSinglePortSnapshot(port.in, field, indent);
+                        }
+                    }
+                    if (!trackedPortsToSnapshot.empty())
+                    {
+                        std::vector<std::pair<ValueId, std::string>> fallbackOnlyTracked;
+                        std::vector<std::pair<ValueId, std::string>> activeTracked;
+                        for (const auto &[val, field] : trackedPortsToSnapshot)
+                        {
+                            const bool isInputEvent =
+                                std::find(model.inputEventValues.begin(), model.inputEventValues.end(), val) !=
+                                model.inputEventValues.end();
+                            const bool needsPrevOnTrackedPath =
+                                isInputEvent ||
+                                (graph.valueWidth(val) > 64 && model.inputBitActivation && inputBitMasks.contains(val));
+                            if (senderChangeTracking && !needsPrevOnTrackedPath)
+                            {
+                                fallbackOnlyTracked.emplace_back(val, field);
+                            }
+                            else
+                            {
+                                activeTracked.emplace_back(val, field);
+                            }
+                        }
+                        const std::string innerIndent = std::string(indent) + "    ";
+                        if (!fallbackOnlyTracked.empty())
+                        {
+                            *stream << indent << "if (!external_input_changes) {\n";
+                            for (const auto &[val, field] : fallbackOnlyTracked)
+                            {
+                                *stream << innerIndent << model.prevInputFieldByValue.at(val)
+                                        << " = " << field << ";\n";
+                            }
+                            *stream << indent << "}\n";
+                        }
+                        if (!activeTracked.empty())
+                        {
+                            *stream << indent << "if (initial_eval || !external_input_changes || any_external_input_changed) {\n";
+                            for (const auto &[val, field] : activeTracked)
+                            {
+                                emitSinglePortSnapshot(val, field, innerIndent);
+                            }
+                            *stream << indent << "}\n";
+                        }
+                    }
+                    return;
+                }
+                for (const auto &port : graph.inputPorts())
+                {
+                    emitSinglePortSnapshot(port.value, sanitizeIdentifier(port.name), indent);
+                }
+                for (const auto &port : graph.inoutPorts())
+                {
+                    emitSinglePortSnapshot(port.in, sanitizeIdentifier(port.name) + ".in", indent);
+                }
+            };
             const auto emitEvalEpilogue = [&](std::string_view indent)
             {
                 *stream << indent << "// Refresh public outputs after the final visible state of this eval is known.\n";
@@ -43788,38 +48589,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     *stream << indent << "dump_waveform(eval_id);\n\n";
                 }
                 *stream << indent << "// Publish current inputs as the previous-eval baseline for the next call.\n";
-                for (const auto &port : graph.inputPorts())
-                {
-                    const std::string field = sanitizeIdentifier(port.name);
-                    if (emitTrackedSnapshot(port.value, field, indent)) continue;
-                    const auto sparseIt = sparseInputIt(port.value);
-                    if (sparseIt != sparseInputWords.end())
-                    {
-                        *stream << indent << sparseInputName(port.value, "copy") << "("
-                                << field << ", " << model.prevInputFieldByValue.at(port.value) << ");\n";
-                    }
-                    else
-                    {
-                        *stream << indent << model.prevInputFieldByValue.at(port.value) << " = "
-                                << field << ";\n";
-                    }
-                }
-                for (const auto &port : graph.inoutPorts())
-                {
-                    const std::string field = sanitizeIdentifier(port.name) + ".in";
-                    if (emitTrackedSnapshot(port.in, field, indent)) continue;
-                    const auto sparseIt = sparseInputIt(port.in);
-                    if (sparseIt != sparseInputWords.end())
-                    {
-                        *stream << indent << sparseInputName(port.in, "copy") << "("
-                                << field << ", " << model.prevInputFieldByValue.at(port.in) << ");\n";
-                    }
-                    else
-                    {
-                        *stream << indent << model.prevInputFieldByValue.at(port.in) << " = "
-                                << field << ";\n";
-                    }
-                }
+                emitInputBaselineSnapshots(indent);
                 *stream << indent << "event_baseline_initialized_ = true;\n";
                 *stream << indent << "first_eval_ = false;\n";
             };
@@ -43854,6 +48624,38 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 for (const auto &batch : computeScheduleBatches)
                 {
                     *stream << "        this->" << scheduleBatchMethodName(batch) << "();\n";
+                }
+                if (!model.coldEventSinkChunks.empty())
+                {
+                    std::size_t cIdx = 0;
+                    while (cIdx < model.coldEventSinkChunks.size())
+                    {
+                        const std::string &evExpr = model.coldEventSinkChunks[cIdx].eventExpr;
+                        *stream << "        if (" << evExpr << ") {\n";
+                        while (cIdx < model.coldEventSinkChunks.size() &&
+                               model.coldEventSinkChunks[cIdx].eventExpr == evExpr)
+                        {
+                            const auto &chunk = model.coldEventSinkChunks[cIdx];
+                            const bool alwaysTrue =
+                                std::find(chunk.distinctCondExprs.begin(),
+                                          chunk.distinctCondExprs.end(),
+                                          "true") != chunk.distinctCondExprs.end();
+                            if (alwaysTrue || chunk.distinctCondExprs.empty())
+                            {
+                                *stream << "            this->" << chunk.methodName << "();\n";
+                            }
+                            else
+                            {
+                                *stream << "            if (unlikely(("
+                                        << joinStrings(chunk.distinctCondExprs, ") || (")
+                                        << "))) {\n"
+                                        << "                this->" << chunk.methodName << "();\n"
+                                        << "            }\n";
+                            }
+                            ++cIdx;
+                        }
+                        *stream << "        }\n";
+                    }
                 }
                 *stream << "        // Compute propagation bits are irrelevant to edge-scanned event commits.\n";
                 *stream << "        supernode_active_curr_.fill(0);\n";
@@ -43970,6 +48772,38 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "        const auto round_touched_write_base = perf_counters_.touchedWriteCount;\n";
                 *stream << "        // Run compute-phase batches in direct schedule order.\n";
                 emitDirectPhaseDispatch(computeScheduleBatches, "compute", "computeBatchExecCount", true);
+                if (!model.coldEventSinkChunks.empty())
+                {
+                    std::size_t cIdx = 0;
+                    while (cIdx < model.coldEventSinkChunks.size())
+                    {
+                        const std::string &evExpr = model.coldEventSinkChunks[cIdx].eventExpr;
+                        *stream << "        if (" << evExpr << ") {\n";
+                        while (cIdx < model.coldEventSinkChunks.size() &&
+                               model.coldEventSinkChunks[cIdx].eventExpr == evExpr)
+                        {
+                            const auto &chunk = model.coldEventSinkChunks[cIdx];
+                            const bool alwaysTrue =
+                                std::find(chunk.distinctCondExprs.begin(),
+                                          chunk.distinctCondExprs.end(),
+                                          "true") != chunk.distinctCondExprs.end();
+                            if (alwaysTrue || chunk.distinctCondExprs.empty())
+                            {
+                                *stream << "            this->" << chunk.methodName << "();\n";
+                            }
+                            else
+                            {
+                                *stream << "            if (unlikely(("
+                                        << joinStrings(chunk.distinctCondExprs, ") || (")
+                                        << "))) {\n"
+                                        << "                this->" << chunk.methodName << "();\n"
+                                        << "            }\n";
+                            }
+                            ++cIdx;
+                        }
+                        *stream << "        }\n";
+                    }
+                }
                 *stream << "        // Run sink supernodes after compute has reached the current round boundary.\n";
                 *stream << "        const auto commit_begin_time =\n";
                 *stream << "            trace_this_eval ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};\n";
@@ -44070,6 +48904,38 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "        pending_eval_round = false;\n";
                 *stream << "        // Run compute-phase batches in direct schedule order.\n";
                 emitDirectPhaseDispatch(computeScheduleBatches, "compute", "computeBatchExecCount", true);
+                if (!model.coldEventSinkChunks.empty())
+                {
+                    std::size_t cIdx = 0;
+                    while (cIdx < model.coldEventSinkChunks.size())
+                    {
+                        const std::string &evExpr = model.coldEventSinkChunks[cIdx].eventExpr;
+                        *stream << "        if (" << evExpr << ") {\n";
+                        while (cIdx < model.coldEventSinkChunks.size() &&
+                               model.coldEventSinkChunks[cIdx].eventExpr == evExpr)
+                        {
+                            const auto &chunk = model.coldEventSinkChunks[cIdx];
+                            const bool alwaysTrue =
+                                std::find(chunk.distinctCondExprs.begin(),
+                                          chunk.distinctCondExprs.end(),
+                                          "true") != chunk.distinctCondExprs.end();
+                            if (alwaysTrue || chunk.distinctCondExprs.empty())
+                            {
+                                *stream << "            this->" << chunk.methodName << "();\n";
+                            }
+                            else
+                            {
+                                *stream << "            if (unlikely(("
+                                        << joinStrings(chunk.distinctCondExprs, ") || (")
+                                        << "))) {\n"
+                                        << "                this->" << chunk.methodName << "();\n"
+                                        << "            }\n";
+                            }
+                            ++cIdx;
+                        }
+                        *stream << "        }\n";
+                    }
+                }
                 *stream << "        commit_activated_readers_ = false;\n";
                 *stream << "        // Then commit sink supernodes in direct schedule order.\n";
                 emitDirectPhaseDispatch(commitScheduleBatches, "commit", "commitBatchExecCount", false);
@@ -44092,39 +48958,47 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    dump_waveform(eval_id);\n\n";
             }
             *stream << "    // Publish current inputs as the previous-eval baseline for the next call.\n";
-            for (const auto &port : graph.inputPorts())
-            {
-                const std::string field = sanitizeIdentifier(port.name);
-                if (emitTrackedSnapshot(port.value, field, "    ")) continue;
-                if (sparseInputIt(port.value) != sparseInputWords.end())
-                {
-                    *stream << "    " << sparseInputName(port.value, "copy") << "("
-                            << field << ", " << model.prevInputFieldByValue.at(port.value) << ");\n";
-                }
-                else
-                {
-                    *stream << "    " << model.prevInputFieldByValue.at(port.value) << " = "
-                            << field << ";\n";
-                }
-            }
-            for (const auto &port : graph.inoutPorts())
-            {
-                const std::string field = sanitizeIdentifier(port.name) + ".in";
-                if (emitTrackedSnapshot(port.in, field, "    ")) continue;
-                if (sparseInputIt(port.in) != sparseInputWords.end())
-                {
-                    *stream << "    " << sparseInputName(port.in, "copy") << "("
-                            << field << ", " << model.prevInputFieldByValue.at(port.in) << ");\n";
-                }
-                else
-                {
-                    *stream << "    " << model.prevInputFieldByValue.at(port.in) << " = "
-                            << field << ";\n";
-                }
-            }
+            emitInputBaselineSnapshots("    ");
             *stream << "    event_baseline_initialized_ = true;\n";
             *stream << "    first_eval_ = false;\n";
-            *stream << "}\n";
+            };
+            if (model.inputDirtyTracking)
+            {
+                *stream << "void " << className << "::eval()\n{\n";
+                *stream << "    eval_with_input_changes(nullptr);\n";
+                *stream << "}\n\n";
+                if (model.repcutInputSummary)
+                {
+                    *stream << "void " << className
+                            << "::eval_with_input_changes(const std::int8_t *external_input_changes, bool any_external_input_changed)\n{\n";
+                }
+                else
+                {
+                    *stream << "void " << className
+                            << "::eval_with_input_changes(const std::int8_t *external_input_changes)\n{\n";
+                }
+                *stream << "    if (first_eval_) input_change_tracking_mode_ = external_input_changes != nullptr;\n";
+                *stream << "    else if (input_change_tracking_mode_ != (external_input_changes != nullptr))\n";
+                *stream << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n";
+                emitEvalMethodBody(std::nullopt);
+                *stream << "}\n";
+                if (model.repcutInputSummary && fusedPosedgeClockValue.has_value())
+                {
+                    *stream << "\nvoid " << className
+                            << "::eval_with_fused_posedge(const std::int8_t *external_input_changes, bool any_external_input_changed)\n{\n";
+                    *stream << "    if (first_eval_) input_change_tracking_mode_ = external_input_changes != nullptr;\n";
+                    *stream << "    else if (input_change_tracking_mode_ != (external_input_changes != nullptr))\n";
+                    *stream << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n";
+                    emitEvalMethodBody(fusedPosedgeClockValue);
+                    *stream << "}\n";
+                }
+            }
+            else
+            {
+                *stream << "void " << className << "::eval()\n{\n";
+                emitEvalMethodBody(std::nullopt);
+                *stream << "}\n";
+            }
             if (auto error = finalizeOutputFile(*stream, evalPath))
             {
                 reportError(*error, evalPath.string());
@@ -44167,38 +49041,63 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
         }
         else
         {
-            struct PendingSchedEmit
-            {
-                std::size_t groupIndex = 0;
-                std::future<std::optional<std::string>> future;
-            };
+            const std::size_t workerCount = std::min(emitParallelism, schedOutputPaths.size());
+            std::vector<std::optional<std::string>> groupErrors(schedOutputPaths.size());
+            std::atomic<std::size_t> nextGroup{0};
+            std::atomic<bool> stopRequested{false};
 
-            std::vector<PendingSchedEmit> pending;
-            pending.reserve(emitParallelism);
-
-            auto launchGroup = [&](std::size_t groupIndex)
+            auto runSchedWorker = [&]()
             {
-                pending.push_back(PendingSchedEmit{
-                    .groupIndex = groupIndex,
-                    .future = std::async(std::launch::async,
-                                         [&, groupIndex]() -> std::optional<std::string>
-                                         {
-                                             return emitSchedGroup(groupIndex);
-                                         }),
-                });
-            };
-
-            std::size_t launched = 0;
-            while (launched < schedOutputPaths.size() || !pending.empty())
-            {
-                while (launched < schedOutputPaths.size() && pending.size() < emitParallelism)
+                for (;;)
                 {
-                    launchGroup(launched++);
+                    if (stopRequested.load(std::memory_order_relaxed))
+                    {
+                        return;
+                    }
+                    const std::size_t groupIndex = nextGroup.fetch_add(1, std::memory_order_relaxed);
+                    if (groupIndex >= schedOutputPaths.size())
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        if (auto error = emitSchedGroup(groupIndex))
+                        {
+                            groupErrors[groupIndex] = std::move(error);
+                            stopRequested.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    catch (const std::exception &ex)
+                    {
+                        groupErrors[groupIndex] = std::string(ex.what());
+                        stopRequested.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    catch (...)
+                    {
+                        groupErrors[groupIndex] = "unknown exception during schedule batch emission";
+                        stopRequested.store(true, std::memory_order_relaxed);
+                        return;
+                    }
                 }
+            };
 
-                PendingSchedEmit task = std::move(pending.front());
-                pending.erase(pending.begin());
-                if (auto error = task.future.get())
+            std::vector<std::thread> workers;
+            workers.reserve(workerCount > 1 ? workerCount - 1 : 0);
+            for (std::size_t t = 1; t < workerCount; ++t)
+            {
+                workers.emplace_back(runSchedWorker);
+            }
+            runSchedWorker();
+            for (auto &w : workers)
+            {
+                w.join();
+            }
+
+            for (const auto &error : groupErrors)
+            {
+                if (error)
                 {
                     reportError(*error, graph.symbol());
                     result.success = false;
@@ -44250,6 +49149,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             for (const auto &schedPath : schedOutputPaths)
             {
                 *stream << ' ' << schedPath.filename().string();
+            }
+            for (const auto &coldSinkPath : coldSinkOutputPaths)
+            {
+                *stream << ' ' << coldSinkPath.filename().string();
             }
             *stream << "\n";
             *stream << "OBJS := $(SRCS:.cpp=.o)\n\n";
@@ -44336,6 +49239,27 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
         for (const auto &schedPath : schedOutputPaths)
         {
             result.artifacts.push_back(schedPath.string());
+        }
+        for (std::size_t fileIdx = 0; fileIdx < coldSinkOutputPaths.size(); ++fileIdx)
+        {
+            const std::size_t beginChunk = fileIdx * kColdSinkChunksPerCpp;
+            const std::size_t endChunk =
+                std::min(model.coldEventSinkChunks.size(), beginChunk + kColdSinkChunksPerCpp);
+            if (auto error = emitColdEventSinkFile(
+                    coldSinkOutputPaths[fileIdx],
+                    headerPath,
+                    className,
+                    graph,
+                    model,
+                    std::span<const EmitModel::ColdEventSinkChunk>(
+                        model.coldEventSinkChunks.data() + beginChunk, endChunk - beginChunk),
+                    maxOutputFileBytes))
+            {
+                reportError(*error, graph.symbol());
+                result.success = false;
+                return result;
+            }
+            result.artifacts.push_back(coldSinkOutputPaths[fileIdx].string());
         }
         result.artifacts.push_back(makefilePath.string());
         std::fprintf(stderr,

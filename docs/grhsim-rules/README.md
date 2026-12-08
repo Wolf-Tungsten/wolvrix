@@ -71,7 +71,7 @@
 | --- | --- | --- | --- |
 | `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `-sample-signatures` | 空，GRHSIM 驱动读取 `GRHSIM_GUIDE_SAMPLE_PREFIX` | 加载分图指导模型的旁表 | `grhsim-guide` |
-| `-same-activity` | 关，GRHSIM 驱动读取 `GRHSIM_PARTITION_SAME_ACTIVITY` | 启用采样指导日程第 1 步，P-26 | `grhsim-partition-merge` |
+| `-same-activity` | pass 关，staged 驱动开，`GRHSIM_PARTITION_SAME_ACTIVITY=0` 可关闭 | 启用采样指导日程第 1 步，P-26 | `grhsim-partition-merge` |
 | `-split-activity`、`-split-activity-min-members` | 关、4，GRHSIM 驱动读取 `GRHSIM_PARTITION_SPLIT_ACTIVITY` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 启用采样指导日程第 5 步并设置拆分分组下限，P-27 | `grhsim-partition-merge` |
 | `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
@@ -79,7 +79,7 @@
 | `-in-memory` | 直接 pass 关，完整驱动开 | 优先在会话中保存阶段二调度 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify}`、`grhsim-stats -part=partition` |
 | `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动默认开 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
 | `-partition-mode`、`-partition-profile` | `legacy`，画像默认空 | 组合合并及画像，P-01、P-04、P-05 | `grhsim-partition-merge` |
-| `-capacity`／`--capacity`、`-unbounded-same-source`、`-unbounded-writes` | 64，两项放宽均关 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12 | `grhsim-partition-merge` |
+| `-capacity`／`--capacity`、`-unbounded-same-source`、`-unbounded-writes` | pass 64，staged 驱动 192，两项放宽均关 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12 | `grhsim-partition-merge` |
 | `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
 | `-epsilon`、`-max-members`、`-decisions-output`／`--duplicate-decisions` | 0、4、空，驱动默认关闭决定表 | 复制预算占图内运算总数的比例、生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
 | `-widths`、`-cse`、`-dead`、`-selects`、`-loads`、`-known-bits`、`-wide-slices`、`-aggregates`、`-effect-nodes` | 均开 | 节点内改写和读写计划，P-13、S-11、S-13、S-14、S-16、S-23、S-24 | `grhsim-partition-local` |

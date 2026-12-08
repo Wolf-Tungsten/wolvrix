@@ -103,7 +103,7 @@
 
   | 控制 | 入口与默认 |
   | --- | --- |
-  | 容量 | `-capacity=N` 取 `1…INT64_MAX`，`partition.py`、`emit.py`、`reference.py --capacity`、`GRHSIM_EVENT_PARTITION_CAPACITY` 缺省均为 64。整机 `--max-supernode-nodes` 省略时用 64，显式值为 `1…2147483647`。根 Make 的 `xs_firrtl_grhsim` staged 路径优先用 `GRHSIM_EVENT_PARTITION_CAPACITY`，空时用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35）。检查点容量 0 在 `Schedule::capacityLimit()` 解释为 `size_t` 上限。 |
+  | 容量 | `-capacity=N` 取 `1…INT64_MAX`，`partition.py`、`emit.py`、`reference.py --capacity`、`GRHSIM_EVENT_PARTITION_CAPACITY` 缺省均为 192，直接调用 pass 的默认容量为 64。整机 staged 入口的 `--max-supernode-nodes` 省略时用 192，显式值为 `1…2147483647`。根 Make 的 `xs_firrtl_grhsim` staged 路径优先用 `GRHSIM_EVENT_PARTITION_CAPACITY`，空时用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35）。检查点容量 0 在 `Schedule::capacityLimit()` 解释为 `size_t` 上限。 |
   | 同源容量豁免 | `-unbounded-same-source`、`--unbounded-same-source`、整机 `--event-staged-unbounded-same-source` 默认关。`GRHSIM_PARTITION_UNBOUNDED_SAME_SOURCE` 默认 `0`，取 `1` 转发。只放宽初始同源合并。 |
 
   `minDecodeRows=8`，恰满 8 行即够。直接解码 pass 支持 `-top=NAME`、正整数 `-threads=N`，扫描串行。选图依次取显式名称、图模式已选图、设计的全部顶层，仅有一图时回退到该图。GRHSIM Python 驱动在化简循环后调用一次，早于化简校验、检查点、`grhsim-guide` 和定锥。无专用 Make 变量。
@@ -563,7 +563,7 @@
 - **改什么** 两个普通 Compute 组合单元之间有直接的 SSA 生产者到使用者边，且两边全部成员的采样 `need` 逐位相同，则收缩为一个组合单元。原 SSA 定义、使用及运算身份保留。全零是有效的采样签名。
 - **是否合法** 保护外部效果和原子解码族，保留效果区间及已有容量限制。若两个单元之间还有经过第三个单元的依赖路径，收缩会造成环，候选不适用。完整调度仍由 `grhsim-partition-verify` 独立复核归属、依赖顺序、状态读写、效果和边界。
 - **值不值** 相同签名在采样相位中没有由两边活动差异造成的陪跑。合法候选无条件应用。
-- **参数** `grhsim-partition-merge -same-activity` 默认关。脚本用 `--same-activity`，整机 staged 入口用 `--event-staged-same-activity`，Make／环境用 `GRHSIM_PARTITION_SAME_ACTIVITY=1`。必须有真实采样，零样本模型下跳过。
+- **参数** 直接调用 `grhsim-partition-merge` 时默认关，staged 脚本与 Make 默认开。脚本用 `--same-activity` 或 `--no-same-activity`，整机 staged 入口用 `--event-staged-same-activity` 或 `--no-event-staged-same-activity`，Make／环境用 `GRHSIM_PARTITION_SAME_ACTIVITY`（默认 1，设为 0 关闭）。签名提供样本，零样本模型下跳过。
 - **统计** 记录本步前后的节点数、Compute 直接相连且 `need` 相同的运算对数、初始同节点对数及本步归并对数。终轮按节点对去重，依次归入保护节点、内部签名混杂、跨效果区间、超容量或存在替代路径。
 - **例子** A 产出 `v`，B 读取 `v`，两者的采样 `need` 都是 `00101100`，合法时同处一个单元。若 A 至 B 还经过 C，则须保留能使 C 正确定序的边界。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`sameActivityMerge`、`CandidateGraph::prepare`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`。
@@ -616,7 +616,7 @@
 | `checkpoint-dir` | 整机 `--checkpoint-dir` 缺省为最终 GRH 的父目录下 `event-staged/`，设置检查点、统计及计时的上级目录。 |
 | `GRHSIM_TRACK_PROVENANCE` | 环境值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集分图各 pass 的来源覆盖，按注册名标记 pass，指导模型用 `grhsim-guide`，统计用 `grhsim-stats/partition`。复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
 | `-sample-signatures=PREFIX`、`GRHSIM_GUIDE_SAMPLE_PREFIX` | 默认空。驱动将绝对文件前缀传给 `grhsim-guide`。采样前缀应与当前化简图对应。 |
-| `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-26。另需采样前缀。 |
+| `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 直接调用 pass 时默认关，staged 脚本与 Make 默认开，可设为 `0` 关闭。执行 P-26 需要采样签名前缀。 |
 | `-split-activity`、`GRHSIM_PARTITION_SPLIT_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-27。另需采样前缀。 |
 | `-split-activity-min-members=N`、`GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 默认 4，设置 P-27 的最小签名组成员数。 |
 

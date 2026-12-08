@@ -1,6 +1,7 @@
 #include "dialect/grh/ops.hpp"
 #include "transform/grhsim-guide/model.hpp"
 #include "transform/grhsim-guide/size.hpp"
+#include "transform/grhsim-partition/partition.hpp"
 #include "transform/pass_factory.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -22,6 +24,7 @@ namespace core = wolvrix::lib::core;
 namespace grh = wolvrix::lib::dialect::grh;
 namespace transform = wolvrix::lib::transform;
 namespace guide = transform::guide;
+namespace partition = transform::partition;
 
 void require(bool condition, std::string_view message)
 {
@@ -154,7 +157,7 @@ public:
     void writeSizes() const
     {
         std::ofstream output(prefix().string() + ".size.tsv");
-        output << "kind\twidth\tsize\ngrh.bitNot\t1\t2\n";
+        output << "kind\twidth\tsize\ngrh.bitNot\t1\t2\ngrh.bitXor\t1\t2\ngrh.mux\t1\t3\n";
         output.close();
         require(output.good(), "Cannot write test sizes");
     }
@@ -231,6 +234,79 @@ void testSampledGuidePass()
     require(rejected, "Expected a key-count mismatch to reject the model");
 }
 
+void testSameActivityPartition()
+{
+    core::Design design;
+    auto& graph = design.createGraph("top");
+    const core::LogicalType bit{core::ValueType::Logic, 1, false, core::LogicDomain::TwoState, {}};
+    const auto input = [&](std::string_view name) {
+        const auto value = graph.createValue(graph.internSymbol(name), bit);
+        graph.bindInputPort(name, value);
+        return value;
+    };
+    const auto x = input("x");
+    const auto y = input("y");
+    const auto z = input("z");
+    const auto r = input("r");
+    const auto s = input("s");
+    const auto t = input("t");
+    const auto output = [&](core::OperationKind kind, std::string_view name,
+                            std::initializer_list<core::ValueId> operands) {
+        const auto operation = graph.createTemporaryOperation(kind);
+        for (const auto operand : operands)
+            graph.addOperand(operation, operand);
+        const auto value = graph.createTemporaryValue(bit);
+        graph.addResult(operation, value);
+        graph.bindOutputPort(name, value);
+        return value;
+    };
+    const auto a = output(grh::op::bitNot, "a", {x});
+    const auto b = output(grh::op::bitXor, "b", {a, y});
+    const auto c = output(grh::op::mux, "c", {z, a, b});
+    const auto d = output(grh::op::bitXor, "d", {a, r});
+    const auto e = output(grh::op::bitXor, "e", {d, s});
+    const auto f = output(grh::op::bitNot, "f", {t});
+
+    const SampleFixture fixture;
+    fixture.writeRows(".signatures.bin", {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    fixture.writeRows(".need.signatures.bin", {0b0011, 0b0101, 0b0011, 0b0011, 0b0011, 0b0011});
+    fixture.writeRows(".tru.signatures.bin", {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1});
+    fixture.writeSizes();
+    const auto model = guide::Model::load(graph, fixture.prefix());
+
+    const auto run = [&](bool enabled, const guide::Model& guideModel) {
+        partition::Schedule schedule;
+        schedule.sameActivity = enabled;
+        schedule.partitionMode = partition::PartitionMode::Equal;
+        schedule.cones = partition::classifyCones(graph, 1, true);
+        partition::coarsenGraph(graph, schedule, 1);
+        partition::partitionGraph(graph, schedule, 1, nullptr, guideModel);
+        partition::orderGraph(graph, schedule, 1);
+        const auto errors = partition::verifySchedule(graph, schedule, 1);
+        require(errors.empty(), errors.empty() ? "" : errors.front());
+        return schedule;
+    };
+    const auto inactive = run(false, model);
+    const auto unsampled = run(true, guide::Model{});
+    require(inactive.nodes.size() == 6 && unsampled.nodes.size() == 6 &&
+                !inactive.partitionMetrics.sameActivity && !unsampled.partitionMetrics.sameActivity,
+            "Same-activity merging must be disabled without both the option and samples");
+
+    const auto active = run(true, model);
+    const auto& metrics = active.partitionMetrics.sameActivity.value();
+    require(metrics.before == 6 && metrics.after == 4 && metrics.adjacentPairs == 3 &&
+                metrics.alreadyTogether == 0 && metrics.broughtTogether == 2 && metrics.alternatePath == 1,
+            "Expected two same-activity contractions and one alternate-path refusal");
+    const auto hasNode = [&](std::initializer_list<core::ValueId> results) {
+        return std::ranges::any_of(active.nodes, [&](const partition::Node& node) {
+            return std::ranges::equal(node.members, results, {}, std::identity{},
+                                      [&](core::ValueId value) { return graph.valueDef(value); });
+        });
+    };
+    require(hasNode({a, d, e}) && hasNode({b}) && hasNode({c}) && hasNode({f}),
+            "Same-activity merging must respect exact signatures, direct edges and alternate paths");
+}
+
 } // namespace
 
 int main()
@@ -241,6 +317,7 @@ int main()
         testStaticSizes();
         testGuidePass();
         testSampledGuidePass();
+        testSameActivityPartition();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

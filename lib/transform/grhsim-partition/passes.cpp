@@ -49,6 +49,7 @@ struct Options {
     std::size_t capacity = defaultCapacity;
     bool unboundedSameSource = false;
     bool unboundedWrites = false;
+    bool sameActivity = false;
     std::size_t boundaryCost = 0;
     std::size_t wakeCost = defaultWakeCost;
     std::size_t fixedCost = 0;
@@ -214,6 +215,7 @@ public:
                     schedule.capacity = options_.capacity;
                     schedule.unboundedSameSource = options_.unboundedSameSource;
                     schedule.unboundedWrites = options_.unboundedWrites;
+                    schedule.sameActivity = options_.sameActivity;
                     schedule.boundaryCost = options_.boundaryCost;
                     schedule.wakeCost = options_.wakeCost;
                     schedule.fixedCost = options_.fixedCost;
@@ -233,6 +235,19 @@ public:
                                 " units=" + std::to_string(metrics.units) +
                                 " operands=" + std::to_string(metrics.dependencyOperands) +
                                 " source_bytes=" + std::to_string(metrics.sourceBytes));
+                    if (const auto& activity = metrics.sameActivity) {
+                        info(graph, "partition same activity: nodes=" + std::to_string(activity->before) +
+                                    "->" + std::to_string(activity->after) +
+                                    " adjacent_op_pairs=" + std::to_string(activity->adjacentPairs) +
+                                    " already_together_op_pairs=" + std::to_string(activity->alreadyTogether) +
+                                    " brought_together_op_pairs=" + std::to_string(activity->broughtTogether));
+                        info(graph, "partition same activity blocked owner pairs: protected=" +
+                                    std::to_string(activity->protectedOwner) +
+                                    " mixed_need=" + std::to_string(activity->mixedNeed) +
+                                    " effect_interval=" + std::to_string(activity->effectInterval) +
+                                    " capacity=" + std::to_string(activity->capacity) +
+                                    " alternate_path=" + std::to_string(activity->alternatePath));
+                    }
                     std::size_t comparisons = 0;
                     for (const auto& family : schedule.decodeFamilies)
                         comparisons += family.rows.size();
@@ -599,6 +614,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             seen.insert(key).second) {
             if (argument == "-unbounded-same-source") options.unboundedSameSource = true;
             else options.unboundedWrites = true;
+            continue;
+        }
+        if (argument == "-same-activity" && options.step == Step::Partition && seen.insert(key).second) {
+            options.sameActivity = true;
             continue;
         }
         const auto value = separator == std::string_view::npos ? std::string_view{} : argument.substr(separator + 1);

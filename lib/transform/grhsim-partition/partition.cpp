@@ -8,10 +8,12 @@
 #include <bit>
 #include <cmath>
 #include <istream>
+#include <limits>
 #include <numeric>
 #include <queue>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace wolvrix::lib::transform::partition {
@@ -335,7 +337,7 @@ public:
 
     uint32_t rank(uint32_t node) const { return ranks_[node]; }
 
-    bool prepare(uint32_t left, uint32_t right)
+    bool prepare(uint32_t left, uint32_t right, std::size_t searchBudget = 256)
     {
         earlier_.clear();
         later_.clear();
@@ -358,9 +360,8 @@ public:
         }
 
         // Collect affected ancestors and descendants inside the rank interval.
-        // Any intersection is an alternate path through a third node. Bound
-        // work for each candidate; a search beyond the budget leaves it alone.
-        constexpr std::size_t searchBudget = 256;
+        // Any intersection is an alternate path through a third node. A
+        // search beyond the caller's budget leaves the candidate alone.
         std::size_t remaining = searchBudget;
         generation_ += 2;
         const auto visit = [&](auto& affected, const auto& edges, uint32_t root,
@@ -444,6 +445,7 @@ private:
 enum class PartitionStep {
     InitialCombinational,
     InitialEffects,
+    SameActivity,
     PrivateProducers,
     RebuildCombinational,
     AdjacentCost,
@@ -453,6 +455,7 @@ enum class PartitionStep {
 
 constexpr std::string_view decodeFamilyAction = "decodeFamilyMerge";
 constexpr std::string_view sameSourceAction = "sameSourceMerge";
+constexpr std::string_view sameActivityAction = "sameActivityMerge";
 constexpr std::string_view privateProducerAction = "privateProducerMerge";
 constexpr std::string_view adjacentCostAction = "adjacentCostMerge";
 constexpr std::string_view graphCostAction = "graphCostMerge";
@@ -460,6 +463,7 @@ constexpr std::string_view writeGroupAction = "writeGroup";
 constexpr std::string_view callSingletonAction = "callSingleton";
 constexpr std::string_view initialActions[] = {decodeFamilyAction, sameSourceAction};
 constexpr std::string_view effectActions[] = {writeGroupAction, callSingletonAction};
+constexpr std::string_view sameActivityActions[] = {sameActivityAction};
 constexpr std::string_view privateActions[] = {privateProducerAction};
 constexpr std::string_view adjacentActions[] = {adjacentCostAction};
 constexpr std::string_view graphActions[] = {graphCostAction};
@@ -467,6 +471,7 @@ constexpr std::string_view graphActions[] = {graphCostAction};
 constexpr AgendaStep<PartitionStep> partitionAgenda[] = {
     {PartitionStep::InitialCombinational, initialActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::InitialEffects, effectActions, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::SameActivity, sameActivityActions, CandidateSelection::All, AgendaStop::NoApplicableCandidate},
     {PartitionStep::PrivateProducers, privateActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::RebuildCombinational, {}, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::AdjacentCost, adjacentActions, CandidateSelection::All, AgendaStop::AfterScan},
@@ -591,6 +596,15 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     };
     const auto fits = [&](std::size_t left, std::size_t right) {
         return fitsCapacity(capacity, left, right);
+    };
+    using MergePair = std::pair<uint32_t, uint32_t>;
+    const auto mergeCombinationalNodes = [&](uint32_t left, uint32_t right) {
+        auto& destination = schedule.nodes[left].members;
+        auto& current = schedule.nodes[right].members;
+        destination.insert(destination.end(), current.begin(), current.end());
+        std::vector<OperationId>{}.swap(current);
+        weights[left] += weights[right];
+        includeSources(nodeSources[left], nodeSources[right]);
     };
     const ActionContext context{schedule, model};
     using Step = AgendaStep<PartitionStep>;
@@ -717,6 +731,131 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         }
     };
 
+    const auto sameActivity = [&](const Step& step) {
+        if (!schedule.sameActivity || !model.sampleCount())
+            return;
+
+        auto& activity = metrics.sameActivity.emplace();
+        activity.before = activity.after = schedule.nodes.size();
+        const auto combCount = std::ranges::find_if(schedule.nodes, [](const Node& node) {
+            return node.kind != NodeKind::Combinational;
+        }) - schedule.nodes.begin();
+        std::vector<uint32_t> initialOwners(units.size());
+        std::vector<std::span<const uint64_t>> needs;
+        needs.reserve(units.size());
+        for (const auto unit : units)
+            needs.push_back(model.need(unit).words);
+        const auto equalNeed = [&](uint32_t left, uint32_t right) {
+            return std::ranges::equal(needs[left], needs[right]);
+        };
+        std::vector<uint8_t> protectedOwner(schedule.nodes.size());
+        std::vector<uint8_t> uniformNeed(schedule.nodes.size());
+        for (uint32_t owner = 0; owner < schedule.nodes.size(); ++owner) {
+            const auto& node = schedule.nodes[owner];
+            const auto first = positions[node.members.front().index];
+            protectedOwner[owner] = node.kind != NodeKind::Combinational || node.decodeFamily ||
+                                    rows[first].external;
+            uniformNeed[owner] = true;
+            for (const auto member : node.members) {
+                const auto unit = positions[member.index];
+                initialOwners[unit] = owner;
+                uniformNeed[owner] &= equalNeed(first, unit);
+            }
+        }
+
+        std::vector<std::vector<uint32_t>> dependenciesByOwner(combCount);
+        std::vector<MergePair> adjacent;
+        for (uint32_t right = 0; right < units.size(); ++right) {
+            const auto operation = units[right];
+            auto operands = graph.opOperands(operation);
+            if (isDelayedDisplay(graph, operation))
+                operands = operands.first(2);
+            for (const auto operand : operands) {
+                const auto left = positions[graph.valueDef(operand).index];
+                if (left == noUnit)
+                    continue;
+                const auto before = initialOwners[left];
+                const auto after = initialOwners[right];
+                if (before != after && before < combCount && after < combCount)
+                    dependenciesByOwner[before].push_back(after);
+                if (equalNeed(left, right))
+                    adjacent.emplace_back(left, right);
+            }
+        }
+        sortUnique(adjacent);
+        activity.adjacentPairs = adjacent.size();
+
+        // Initial combinational IDs are topological. Writes have no value
+        // results, and the effect interval separates the owners of calls.
+        std::vector<uint32_t> topological(combCount);
+        std::iota(topological.begin(), topological.end(), 0u);
+        Owners merged(schedule.nodes.size());
+        CandidateGraph dependencies(std::move(dependenciesByOwner), topological, merged);
+        enum class Refusal { None, ProtectedOwner, MixedNeed, EffectInterval, Capacity, AlternatePath };
+        const auto refusal = [&](const MergePair& candidate) {
+            const auto [left, right] = candidate;
+            if (protectedOwner[left] || protectedOwner[right])
+                return Refusal::ProtectedOwner;
+            if (!uniformNeed[left] || !uniformNeed[right])
+                return Refusal::MixedNeed;
+            if (nodeComponents[left] != nodeComponents[right])
+                return Refusal::EffectInterval;
+            if (!fits(weights[left], weights[right]))
+                return Refusal::Capacity;
+            if (!dependencies.prepare(left, right, std::numeric_limits<std::size_t>::max()))
+                return Refusal::AlternatePath;
+            return Refusal::None;
+        };
+        const auto ownerKey = [](const MergePair& candidate) {
+            const auto [left, right] = candidate;
+            return (static_cast<uint64_t>(left) << 32) | right;
+        };
+        std::unordered_map<uint64_t, Refusal> checked;
+        const Action sameActivityMerge{
+            sameActivityAction,
+            [&](const ActionContext&, const MergePair& candidate) {
+                const auto reason = refusal(candidate);
+                checked.emplace(ownerKey(candidate), reason);
+                return reason == Refusal::None;
+            },
+            alwaysWorthwhile,
+            [&](const MergePair& candidate) {
+                const auto [left, right] = candidate;
+                dependencies.contract(left, right);
+                mergeCombinationalNodes(left, right);
+                --activity.after;
+            },
+        };
+        runCandidates<MergePair>(step, context, sameActivityMerge, [&](auto consider) {
+            checked.clear();
+            for (const auto [left, right] : adjacent) {
+                const MergePair candidate{merged.find(initialOwners[left]), merged.find(initialOwners[right])};
+                if (candidate.first != candidate.second && !checked.contains(ownerKey(candidate)))
+                    consider(candidate);
+            }
+        });
+        // The final scan found no more contractions. Count the remaining
+        // refusals once per ordered owner pair in that partition.
+        for (const auto& [key, reason] : checked) {
+            switch (reason) {
+            case Refusal::ProtectedOwner: ++activity.protectedOwner; break;
+            case Refusal::MixedNeed: ++activity.mixedNeed; break;
+            case Refusal::EffectInterval: ++activity.effectInterval; break;
+            case Refusal::Capacity: ++activity.capacity; break;
+            case Refusal::AlternatePath: ++activity.alternatePath; break;
+            case Refusal::None: break;
+            }
+        }
+        for (const auto [left, right] : adjacent) {
+            const auto before = initialOwners[left];
+            const auto after = initialOwners[right];
+            if (before == after)
+                ++activity.alreadyTogether;
+            else if (merged.find(before) == merged.find(after))
+                ++activity.broughtTogether;
+        }
+    };
+
     // Reverse order moves a private producer to its common consumer without
     // inserting an alternate path between the two nodes. Outside-Compute and
     // phase-visible users still require the value to be published.
@@ -837,7 +976,6 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     std::vector<ProfileNodes> profileNodes;
     std::optional<Owners> unions;
     std::vector<uint32_t> matched;
-    using MergePair = std::pair<uint32_t, uint32_t>;
     const auto validCostPair = [&](uint32_t left, uint32_t right) {
         return movable[left] && movable[right] && nodeComponents[left] == nodeComponents[right] &&
                fits(weights[left], weights[right]);
@@ -862,12 +1000,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         return profitableCostMerge(schedule, frequency, weights[left], weights[right], saved);
     };
     const auto mergeMembers = [&](uint32_t left, uint32_t right) {
-        auto& destination = schedule.nodes[left].members;
-        auto& current = schedule.nodes[right].members;
-        destination.insert(destination.end(), current.begin(), current.end());
-        std::vector<OperationId>{}.swap(current);
-        weights[left] += weights[right];
-        includeSources(nodeSources[left], nodeSources[right]);
+        mergeCombinationalNodes(left, right);
         if (profile)
             mergeProfiles(profileNodes[left], profileNodes[right]);
         ++metrics.beneficialMerges;
@@ -1000,6 +1133,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         switch (step.work) {
         case PartitionStep::InitialCombinational: initialCombinational(step); break;
         case PartitionStep::InitialEffects: initialEffects(step); break;
+        case PartitionStep::SameActivity: sameActivity(step); break;
         case PartitionStep::PrivateProducers: privateProducers(step); break;
         case PartitionStep::RebuildCombinational: rebuildCombinational(); break;
         case PartitionStep::AdjacentCost: adjacentCost(step); break;

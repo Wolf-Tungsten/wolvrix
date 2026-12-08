@@ -3,9 +3,9 @@
 | 规则表 | 范围 | 条数 | 含待迁移内容 |
 | --- | --- | ---: | ---: |
 | [化简表](simplify-rules.md) | 导入、规范化、全图和节点内的等价改写 | 25 | 3 |
-| [分图表](partition-rules.md) | 定锥、合并、复制、定序及发射前的结构规划 | 25 | 0 |
+| [分图表](partition-rules.md) | 定锥、合并、复制、定序及发射前的结构规划 | 26 | 0 |
 | [发射表](emit-rules.md) | 将计划映射为 C++ 模型、清单和辅助文件 | 25 | 0 |
-| 跨表去重合计 | | 75 | 3 |
+| 跨表去重合计 | | 76 | 3 |
 
 [调度模型](scheduling-model.md) 定义求值相序、活动位、就地写与 NBA 的正确性条款。[编号对应表](rule-id-map.md) 提供历次报告和提交中旧编号的去向。各表末尾单列校验。
 
@@ -34,6 +34,7 @@
 | `coarsenGraph` | `grhsim-partition-coarsen` | P-02 | 从外部效果根发起 SSA 遍历，再扫其余操作 | 扫尽外层操作，遇环报错 | 单运算 Compute 单元 |
 | `InitialCombinational` | `grhsim-partition-merge` | P-01，`decodeFamilyMerge`、`sameSourceMerge` | 按效果区间、指纹、原单位序扫描，依次试专用族、同源合并、单置 | 扫尽组合单元 | 同源可解除容量限制 |
 | `InitialEffects` | `grhsim-partition-merge` | P-03，`writeGroup`、`callSingleton` | 按原单位序交错处理写口共组和调用单置 | 扫尽效果单元 | 写按状态与规范门共组 |
+| `SameActivity` | `grhsim-partition-merge` | P-26，`sameActivityMerge` | 应用所有有直接数据依赖且全部成员采样 `need` 相同的合法候选 | 无可应用候选 | 默认关，使用真实采样签名 |
 | `PrivateProducers` | `grhsim-partition-merge` | P-04，`privateProducerMerge` | 逆组合单位序，按当前 owner 找唯一合法读者 | 单趟扫描结束 | — |
 | `RebuildCombinational` | `grhsim-partition-merge` | P-04 | 按原单位序重填，拓扑同次就绪时取小节点号 | 排完存活组合节点，遇环报错 | `legacy` 且固定代价为 0 时沿用原指纹 |
 | `AdjacentCost` | `grhsim-partition-merge` | P-05，`adjacentCostMerge` | 按组合拓扑序试相邻项，保留合并前项 | 单趟扫描结束 | `legacy`、`adjacent`、`graph` |
@@ -69,6 +70,7 @@
 | --- | --- | --- | --- |
 | `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `-sample-signatures` | 空，GRHSIM 驱动读取 `GRHSIM_GUIDE_SAMPLE_PREFIX` | 加载分图指导模型的旁表 | `grhsim-guide` |
+| `-same-activity` | 关，GRHSIM 驱动读取 `GRHSIM_PARTITION_SAME_ACTIVITY` | 启用采样指导日程第 1 步，P-26 | `grhsim-partition-merge` |
 | `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
 | `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups` | 均开 | 写口、声明及写组，S-18～S-22 | `grhsim-simplify-state` |

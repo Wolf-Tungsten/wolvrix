@@ -29,6 +29,7 @@
 | P-23 | 按规模切分连续语句、超节点和调用 | 按同一规模上限规划连续函数段、帧和阶段调用批次。 |
 | P-24 | 按资源预算分片活动表及划分翻译单元 | 用共同的表项预算决定活动表片界，再按函数或表的资源预算连续装箱。 |
 | P-25 | 规划 Compute 活动字的扫描与调用 | 为每个 Compute 活动字选择扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。 |
+| P-26 | 合并相邻的同活动单元 | 由真实采样的 `need` 匹配直接相连的组合单元，收缩合法的候选直至稳定。 |
 
 ## Pass 清单
 
@@ -37,7 +38,7 @@
 | `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp`、`passes.cpp` | 标注解码候选，供化简校验及初始组合分图读取 | P-01 |
 | `grhsim-partition-cones` | `lib/transform/grhsim-partition/cones.cpp` | 划定执行锥及可见值 | P-02 |
 | `grhsim-partition-coarsen` | `lib/transform/grhsim-partition/partition.cpp`、`order.cpp` | 建立 Compute 单运算单位 | P-02 |
-| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp` | 建初始节点并合并组合节点 | P-01、P-03～P-05 |
+| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp` | 建初始节点并合并组合节点 | P-01、P-03～P-05、P-26 |
 | `grhsim-partition-duplicate` | `lib/transform/grhsim-partition/duplicate.cpp` | 复制或吸收小生产者并统计边界 | P-06 |
 | `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp` | 剥离 NBA，定序、优化写组并物化边界 | P-07～P-12 |
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 独立核对调度，通过后可保存检查点 | [校验清单](#校验清单) |
@@ -54,9 +55,13 @@
 
 `partitionAgenda`、`duplicateAgenda`、`orderAgenda`、`orderedGraphAgenda`、`localAgenda`、`shapeAgenda` 和 `skeletonAgenda` 交给 `runAgenda`。v0 的有序单趟动作用 `CandidateSelection::All` 和 `AgendaStop::AfterScan`，组合与效果各自在同一步交错使用其适用动作。成环剥离用 `CandidateSelection::Best` 和 `AgendaStop::NoApplicableCandidate`，每次用状态优先键选择。分图与发射共同使用[调度模型](scheduling-model.md)的相位和正确性条款。
 
+| 采样指导日程 | 启用动作 | 挑选方式 | 停止条件 |
+| --- | --- | --- | --- |
+| 1 · `SameActivity` | P-26，`sameActivityMerge`，位于初始节点建立和私有生产者并入之间 | 按生产者、使用者的原单位序扫描直接边，按当前节点归属判断并应用所有合法候选 | 一趟扫描未发生收缩 |
+
 ## 分图指导模型
 
-`grhsim-guide` 将只读模型交给分图会话。接口以图内值 ID 查询 `chg(v)`、`tru(c)`，以运算 ID 查询 `need(o)`，另提供静态发射分量 `size(o)`。分图动作沿用本表判据。
+`grhsim-guide` 将只读模型交给分图会话。接口以图内值 ID 查询 `chg(v)`、`tru(c)`，以运算 ID 查询 `need(o)`，另提供静态发射分量 `size(o)`。P-26 用完整的采样 `need` 判断同活动。
 
 | 查询 | 定义 |
 | --- | --- |
@@ -551,6 +556,16 @@
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `planComputeWord`、`straightGroupEnd`、`planStraightBit`、`planStraightGroup`、`isSmallComputeNode`、`InlineBudget::fits`、`fitsStraightInline`、`planLocalComputeBody`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `gate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`ActivityPlan::markComputeActive`。
 
+### P-26 合并相邻的同活动单元
+
+- **改什么** 两个普通 Compute 组合单元之间有直接的 SSA 生产者到使用者边，且两边全部成员的采样 `need` 逐位相同，则收缩为一个组合单元。原 SSA 定义、使用及运算身份保留。全零是有效的采样签名。
+- **是否合法** 保护外部效果和原子解码族，保留效果区间及已有容量限制。若两个单元之间还有经过第三个单元的依赖路径，收缩会造成环，候选不适用。完整调度仍由 `grhsim-partition-verify` 独立复核归属、依赖顺序、状态读写、效果和边界。
+- **值不值** 相同签名在采样相位中没有由两边活动差异造成的陪跑。合法候选无条件应用。
+- **参数** `grhsim-partition-merge -same-activity` 默认关。脚本用 `--same-activity`，整机 staged 入口用 `--event-staged-same-activity`，Make／环境用 `GRHSIM_PARTITION_SAME_ACTIVITY=1`。必须有真实采样，零样本模型下跳过。
+- **统计** 记录本步前后的节点数、Compute 直接相连且 `need` 相同的运算对数、初始同节点对数及本步归并对数。终轮按节点对去重，依次归入保护节点、内部签名混杂、跨效果区间、超容量或存在替代路径。
+- **例子** A 产出 `v`，B 读取 `v`，两者的采样 `need` 都是 `00101100`，合法时同处一个单元。若 A 至 B 还经过 C，则须保留能使 C 正确定序的边界。
+- **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`sameActivityMerge`、`CandidateGraph::prepare`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`。
+
 ## 分图结构统计
 
 `collectStats` 对定序后每个有超节点生产者的边界值累计其不同 Compute 消费节点数，得到边数 `e`。例如节点 A 产出 `v`，B 和 C 读取它，输出端口也接 `v`，则 `v` 贡献两条边。
@@ -589,6 +604,7 @@
 | `checkpoint-dir` | 整机 `--checkpoint-dir` 缺省为最终 GRH 的父目录下 `event-staged/`，设置检查点、统计及计时的上级目录。 |
 | `GRHSIM_TRACK_PROVENANCE` | 环境值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集分图各 pass 的来源覆盖，按注册名标记 pass，指导模型用 `grhsim-guide`，统计用 `grhsim-stats/partition`。复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
 | `-sample-signatures=PREFIX`、`GRHSIM_GUIDE_SAMPLE_PREFIX` | 默认空。驱动将绝对文件前缀传给 `grhsim-guide`。采样前缀应与当前化简图对应。 |
+| `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-26。另需采样前缀。 |
 
 ## 校验清单
 

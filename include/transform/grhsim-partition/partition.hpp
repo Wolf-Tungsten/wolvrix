@@ -72,6 +72,19 @@ void addSource(WakeSources& set, uint32_t index, bool state);
 void includeSources(WakeSources& into, const WakeSources& from);
 std::size_t sourceWeight(const WakeSources& left, const WakeSources& right);
 
+struct SameActivityMetrics {
+    std::size_t before = 0;
+    std::size_t after = 0;
+    std::size_t adjacentPairs = 0;
+    std::size_t alreadyTogether = 0;
+    std::size_t broughtTogether = 0;
+    std::size_t protectedOwner = 0;
+    std::size_t mixedNeed = 0;
+    std::size_t effectInterval = 0;
+    std::size_t capacity = 0;
+    std::size_t alternatePath = 0;
+};
+
 struct PartitionMetrics {
     std::size_t sourceMerges = 0;
     std::size_t privateMerges = 0;
@@ -79,6 +92,7 @@ struct PartitionMetrics {
     std::size_t units = 0;
     std::size_t dependencyOperands = 0;
     std::size_t sourceBytes = 0;
+    std::optional<SameActivityMetrics> sameActivity;
 };
 
 struct DuplicateOptions {
@@ -116,6 +130,7 @@ struct Schedule {
     std::size_t capacity = defaultCapacity;
     PartitionMode partitionMode = PartitionMode::Legacy;
     bool unboundedSameSource = false;
+    bool sameActivity = false;
     double epsilon = 0.0;
     std::size_t boundaryCost = defaultBoundaryCost;
     std::size_t wakeCost = defaultWakeCost;

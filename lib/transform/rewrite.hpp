@@ -21,8 +21,6 @@ using namespace core;
 
 inline void verifyBaseOperations(const Graph& graph, std::string_view pass)
 {
-    if (const auto problem = rtlGraphProblem(graph); !problem.empty())
-        throw std::invalid_argument(std::string(pass) + ": " + problem);
     for (const OperationId op : graph.operations()) {
         if (const auto problem = rtlOperationProblem(graph, op); !problem.empty())
             throw std::invalid_argument(std::string(pass) + ": " + problem);

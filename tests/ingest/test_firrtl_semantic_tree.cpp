@@ -420,7 +420,6 @@ circuit top :
     };
     runPass("xmr-resolve");
     runPass("hier-flatten");
-    runPass("event-exemption", {"-top=top", "-clock=clock", "-reset=reset"});
     runPass("remove-singleton-state-axis");
     runPass("comb-loop-elim", {"-fail-on-true-loop"});
     runPass("split-static-array");

@@ -1598,15 +1598,14 @@ private:
         return value;
     }
 
-    Child addChild(NodeSplit& split, Range range, ValueId value, bool anchor = true)
+    Child addChild(NodeSplit& split, Range range, ValueId value)
     {
         const auto parentPath = graph_.semanticTree()->node(split.parent).parent;
         const auto name = childName(split.parent, range);
-        const auto child = graph_.addSemanticNode({0, parentPath, name, {},
-                                                  anchor ? std::vector<ValueId>{value} : std::vector<ValueId>{}});
+        const auto child = graph_.addSemanticNode({0, parentPath, name, {}, {value}});
         splitChildIds_.insert(child);
         graph_.recordSemanticNodeBitSlice(split.parent, child, range.low, range.high - range.low);
-        if (anchor) claimCone(value, child, split.parent, rootForward(split.source, range));
+        claimCone(value, child, split.parent, rootForward(split.source, range));
         split.children.push_back({range, child, value, split.parent});
         return split.children.back();
     }
@@ -1955,7 +1954,6 @@ private:
 
     bool splitRegisters()
     {
-        const bool singleClock = graph_.metadata("grhsim.model") == AttributeValue(std::string("single-clock"));
         std::map<std::string, RegisterFamily> families;
         const std::vector<OperationId> operations(graph_.operations().begin(), graph_.operations().end());
         for (const auto operation : operations) if (graph_.opKind(operation) == ::wolvrix::lib::dialect::grh::op::registerDecl) {
@@ -2176,17 +2174,13 @@ private:
                     for (const auto owner : owners) {
                         auto& split = semanticSplits_.at(owner);
                         auto child = std::find_if(split.children.begin(), split.children.end(), [&](const Child& item) { return item.range == range; });
-                        // A single-clock write owns the effect and its input
-                        // references. The shared RHS has a combinational owner.
                         const auto childId = child == split.children.end()
-                            ? addChild(split, range, operands[1], !singleClock).id : child->id;
+                            ? addChild(split, range, operands[1]).id : child->id;
                         claimOperation(member, childId);
                         for (std::size_t slot = 0; slot < operands.size(); ++slot) {
                             if (operands[slot] == arguments[slot])
                                 claimCone(operands[slot], childId, owner, operandOrigin(writer, slot),
                                     member, static_cast<uint32_t>(slot));
-                            else if (singleClock && slot == 1)
-                                claimCone(operands[slot], childId, owner, rootForward(split.source, range), member, 1);
                             else claimCone(operands[slot], childId, owner);
                         }
                     }

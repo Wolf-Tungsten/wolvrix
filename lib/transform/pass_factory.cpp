@@ -9,7 +9,6 @@
 #include "transform/constant_analysis.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/demo_stats.hpp"
-#include "transform/event_exemption.hpp"
 #include "transform/hier_flatten.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-guide/model.hpp"
@@ -97,7 +96,6 @@ namespace wolvrix::lib::transform
             "grhsim-partition-verify-plan",
             "grhsim-partition-skeleton",
             "grhsim-emit",
-            "event-exemption",
             "split-event-output",
             "activity-partition",
             "event-free-activity-partition",
@@ -273,18 +271,6 @@ namespace wolvrix::lib::transform
             if (normalized == "pattern-detect") return std::make_unique<PatternDetectPass>(PatternDetectOptions{top, twoState});
             if (normalized == "common-expr") return std::make_unique<CommonExprPass>(CommonExprOptions{top});
             throw std::logic_error("unreachable GRH transform factory branch");
-        }
-        if (normalized == "event-exemption")
-        {
-            EventExemptionOptions options;
-            for (const auto argument : args)
-            {
-                if (argument.starts_with("-top=")) options.top = argument.substr(5);
-                else if (argument.starts_with("-clock=")) options.clockPort = argument.substr(7);
-                else if (argument.starts_with("-reset=")) options.resetPort = argument.substr(7);
-                else { error = "Unknown event-exemption option: " + std::string(argument); return nullptr; }
-            }
-            return std::make_unique<EventExemptionPass>(std::move(options));
         }
         if (normalized == "grh-to-grhsim")
         {

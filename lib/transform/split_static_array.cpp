@@ -412,20 +412,6 @@ namespace wolvrix::lib::transform
                 graph_.setOpSemanticIds(operation, ids);
             }
 
-            void writerInputs(OperationId writer, std::span<const SemanticId> original, int64_t element)
-            {
-                for (const auto parent : original) {
-                    const auto found = members_.find(parent);
-                    if (found == members_.end()) continue;
-                    const auto member = found->second.at(static_cast<std::size_t>(element));
-                    const bool hasIncoming = incoming_.contains(parent);
-                    for (const auto input : graph_.opOperands(writer)) {
-                        buildMemberCone(parent, member, input, hasIncoming);
-                        if (hasIncoming) migrateIncoming(parent, member, input);
-                    }
-                }
-            }
-
             SemanticId directScalarSource(SemanticId parent, ValueId value) const
             {
                 const auto incoming = incoming_.find(parent);
@@ -3247,8 +3233,7 @@ namespace wolvrix::lib::transform
         public:
             StateSplitter(Graph &graph, GraphSplitter &splitter, SplitStaticArrayPass::Stats &stats,
                           bool keepDeclared, SemanticArrayNodes &nodes, GraphEvolutionTrace *trace = nullptr)
-                : graph_(graph), splitter_(splitter), stats_(stats), keepDeclared_(keepDeclared), trace_(trace), nodes_(nodes),
-                  singleClock_(graph.metadata("grhsim.model") == wolvrix::lib::core::AttributeValue(std::string("single-clock")))
+                : graph_(graph), splitter_(splitter), stats_(stats), keepDeclared_(keepDeclared), trace_(trace), nodes_(nodes)
             {
             }
 
@@ -4266,8 +4251,7 @@ namespace wolvrix::lib::transform
                     nodes_.operation(target, ownerIds, element);
                     // A FIRRTL write Node owns its write operations. A data
                     // operand can also feed named combinational consumers.
-                    if (singleClock_) nodes_.writerInputs(target, ownerIds, element);
-                    else nodes_.anchor(data, ownerIds, element);
+                    nodes_.anchor(data, ownerIds, element);
                     if (trace_) trace_->step("rewrite", "static_state_write_selected",
                         {GraphEvolutionTrace::ref(port.op), GraphEvolutionTrace::ref(family.declaration),
                          GraphEvolutionTrace::ref(dataBase)},
@@ -4326,8 +4310,7 @@ namespace wolvrix::lib::transform
                     registerPortsBySymbol_[family.memberNames[static_cast<std::size_t>(i)]].push_back(target);
                     bindMemberWriter(family, op, target, data, i);
                     nodes_.operation(target, semantics, i);
-                    if (singleClock_) nodes_.writerInputs(target, semantics, i);
-                    else nodes_.anchor(data, semantics, i);
+                    nodes_.anchor(data, semantics, i);
                     if (trace_) trace_->step("split", "whole_state_writer_projected",
                         {GraphEvolutionTrace::ref(op), GraphEvolutionTrace::ref(dataBase)},
                         {GraphEvolutionTrace::ref(target), GraphEvolutionTrace::ref(data)},
@@ -4343,7 +4326,6 @@ namespace wolvrix::lib::transform
             bool keepDeclared_ = false;
             GraphEvolutionTrace *trace_ = nullptr;
             SemanticArrayNodes &nodes_;
-            bool singleClock_;
             bool changed_ = false;
             std::vector<StateFamily> families_;
             std::unordered_map<ValueId, std::vector<SemanticBinding>, ValueIdHash> readBindings_;

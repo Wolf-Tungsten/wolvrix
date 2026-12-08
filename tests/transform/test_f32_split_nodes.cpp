@@ -1817,10 +1817,9 @@ void namedOneBitConcatSource()
         "alias-analysis did not retire the sign-bit child while keeping its named Mux");
 }
 
-void repeatedConcatChildWitnesses(bool slicedUsers, bool stateUsers = false, bool singleClock = false)
+void repeatedConcatChildWitnesses(bool slicedUsers, bool stateUsers = false)
 {
     Fixture f(true);
-    if (singleClock) f.graph.setMetadata("grhsim.model", std::string("single-clock"));
     f.staticReaders = 1;
     const auto high = f.input("h", 128), comparison = f.input("c", 256);
     const auto clock = stateUsers ? f.input("clock", 1) : ValueId{};
@@ -1909,13 +1908,6 @@ void repeatedConcatChildWitnesses(bool slicedUsers, bool stateUsers = false, boo
                             (connection.source == relation.after || connection.source == f.graph.valueSemanticIds(clock).front());
                     }), "state projection confused independent same-value source siblings");
                 const auto members = f.graph.semanticNodeOperations(stateChild->after);
-                if (singleClock) {
-                    require(f.graph.semanticNodeAnchors(stateChild->after).empty(),
-                        "single-clock write child claimed the shared combinational RHS anchor");
-                    require(std::any_of(members.begin(), members.end(), [&](const auto operation) {
-                        return f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::registerWritePort;
-                    }), "single-clock write child lost its register write operation");
-                }
                 require(std::none_of(members.begin(), members.end(), [&](const auto operation) {
                     return f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::concat;
                 }), "repeated source state child retained the whole reconstruction");
@@ -3175,8 +3167,6 @@ int main()
         repeatedConcatChildWitnesses(true);
         activeCase = "same-value split sibling state reconstruction witnesses";
         repeatedConcatChildWitnesses(false, true);
-        activeCase = "single-clock writer keeps projected RHS on the producer";
-        repeatedConcatChildWitnesses(false, true, true);
         activeCase = "co-anchor array static/dynamic reader demand";
         coanchorArrayStaticAndDynamic(false);
         activeCase = "co-anchor four-state array static/dynamic reader demand";

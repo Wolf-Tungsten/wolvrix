@@ -3,7 +3,6 @@
 
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
-#include "transform/grhsim/validation.hpp"
 
 namespace wolvrix::lib::transform::detail {
 
@@ -26,21 +25,11 @@ inline std::string rtlOperationProblem(const core::Graph& graph, core::Operation
     if (!definition || definition->dialect != "grh")
         return "Cannot process " + std::string(core::toString(kind)) + " (" +
             graph.operationDisplayName(operation) + ")";
-    if (graph.opAttrRange(operation).find(grhsim::kPartition))
-        return "requires unpartitioned GRH input";
-    return {};
-}
-
-inline std::string rtlGraphProblem(const core::Graph& graph)
-{
-    if (graph.metadata("grhsim.logicDomain"))
-        return "requires GRH input before dialect translation";
     return {};
 }
 
 inline std::string validateRtlInput(const core::Graph& graph)
 {
-    if (auto problem = rtlGraphProblem(graph); !problem.empty()) return problem;
     for (const auto operation : graph.operations()) {
         if (auto problem = rtlOperationProblem(graph, operation); !problem.empty()) return problem;
     }
@@ -51,7 +40,6 @@ inline std::string validateRtlInputWithoutSemanticPartitions(const core::Graph& 
 {
     if (graph.semanticTree())
         return "SemanticTree Node membership is not supported";
-    if (auto problem = rtlGraphProblem(graph); !problem.empty()) return problem;
     for (const auto operation : graph.operations()) {
         if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate)
             return "Cannot process grh.combArrayUpdate (" + graph.operationDisplayName(operation) + ")";

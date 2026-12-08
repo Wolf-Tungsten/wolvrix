@@ -2,7 +2,6 @@
 
 #include "dialect/grh/ops.hpp"
 #include "event-partition.hpp"
-#include "transform/event_exemption.hpp"
 
 #include <compare>
 #include <deque>
@@ -710,7 +709,7 @@ private:
         if (!singleClock_ || !gate || graph_.opKind(gate) != dialect::grh::op::bitAnd) return enable;
         const auto inputs = graph_.opOperands(gate);
         if (inputs.size() != 2) return enable;
-        if (owner(gate) == id && core::readAttribute<bool>(graph_, gate, kFirrtlClockGate).value_or(false)) {
+        if (owner(gate) == id && core::readAttribute<bool>(graph_, gate, "firrtl.clockGate").value_or(false)) {
             const auto condition = graph_.valueDef(inputs[1]);
             if (const auto from = owner(condition); from && *from != id &&
                 graph_.opKind(condition) != dialect::grh::op::constant)

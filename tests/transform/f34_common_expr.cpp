@@ -2138,33 +2138,6 @@ void namedAssignmentsWithResolvedInputs()
     }
 }
 
-void partitionOwnersAreRejected()
-{
-    Fixture f;
-    const auto input = f.input("input", 257);
-    const auto first = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 257, {input});
-    const auto second = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 257, {input});
-    const auto firstOp = f.graph.valueDef(first);
-    const auto secondOp = f.graph.valueDef(second);
-    const auto firstNode = f.own("first", first);
-    const auto secondNode = f.own("second", second);
-    f.graph.setAttr(firstOp, "grhsim.partition", std::vector<std::string>{"left"});
-    f.graph.setAttr(secondOp, "grhsim.partition", std::vector<std::string>{"right"});
-    const auto firstState = f.graph.semanticNodeState(firstNode);
-    const auto secondState = f.graph.semanticNodeState(secondNode);
-    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(f.graph);
-    ::wolvrix::lib::core::PassManager manager;
-    manager.addPass(std::make_unique<transform::CommonExprPass>());
-    ::wolvrix::lib::core::PassDiagnostics diagnostics;
-    const auto result = manager.run(f.design, diagnostics);
-    require(!result.success && stamp.matches(f.graph), "CSE accepted or mutated a partitioned graph");
-    require(diagnostics.hasError() && diagnostics.messages().size() == 1 &&
-            diagnostics.messages().front().message.find("requires unpartitioned GRH input") != std::string::npos,
-            "CSE did not report unsupported execution ownership");
-    require(f.graph.semanticNodeState(firstNode) == firstState &&
-            f.graph.semanticNodeState(secondNode) == secondState,
-            "CSE changed memberships from different execution owners");
-}
 } // namespace
 
 int main()
@@ -2207,7 +2180,6 @@ int main()
         sharedConstantDoesNotInventNamedDependency();
         equivalentArrayCoordinates();
         namedAssignmentsWithResolvedInputs();
-        partitionOwnersAreRejected();
     } catch (const std::exception& error) {
         std::cerr << "[f34-common-expr] " << error.what() << '\n';
         return 1;

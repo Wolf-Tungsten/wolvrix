@@ -23,7 +23,7 @@ struct StructureCrossValuePacking {
     };
 
     struct Node {
-        std::size_t membersThrough;
+        std::size_t capacityThrough;
         uint32_t interval;
         uint32_t run;
         uint32_t box;
@@ -33,6 +33,7 @@ struct StructureCrossValuePacking {
 
     std::vector<Operation> operations;
     std::vector<Node> nodes;
+    std::vector<std::vector<uint32_t>> inlineReaders;
 };
 
 bool crossValueStructureEnabled();

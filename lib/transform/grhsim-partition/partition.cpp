@@ -8,6 +8,8 @@
 #include "transform/grhsim-partition/agenda.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
+#include "../grhsim-simplify/local-rules.hpp"
+
 #include <bit>
 #include <cmath>
 #include <istream>
@@ -15,6 +17,7 @@
 #include <limits>
 #include <numeric>
 #include <queue>
+#include <ranges>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -127,6 +130,74 @@ struct Operand {
     uint32_t producer;
     uint32_t value;
 };
+
+namespace op = dialect::grh::op;
+
+bool foldsIntoStaticSlice(const Graph& graph, OperationId producer, OperationId reader, ValueId result)
+{
+    // S-14: restrict to scalar concatenation and NOT, with a native result
+    // so that a known constant in the reader also makes the producer dead.
+    if (graph.valueWidth(result) <= 64 || graph.opKind(reader) != op::sliceStatic)
+        return false;
+    const auto sliced = graph.opResults(reader).front();
+    if (!simplify::nativeScalar(graph, sliced))
+        return false;
+    const auto low = readAttribute<int64_t>(graph, reader, "sliceStart").value();
+    const auto width = graph.valueWidth(sliced);
+    if (low < 0 || low >= graph.valueWidth(result) || width > graph.valueWidth(result) - low)
+        return false;
+    const auto args = graph.opOperands(producer);
+    if (!std::ranges::all_of(args, [&](ValueId value) { return simplify::scalarLogic(graph, value); }))
+        return false;
+    if (graph.opKind(producer) == op::bitNot)
+        return graph.valueWidth(args.front()) >= low + width;
+    if (graph.opKind(producer) != op::concat)
+        return false;
+    int64_t offset = 0;
+    for (const auto value : args | std::views::reverse) {
+        const auto next = offset + graph.valueWidth(value);
+        if (offset <= low && low + width <= next)
+            return true;
+        offset = next;
+    }
+    return false;
+}
+
+uint32_t inlineReader(const Graph& graph, OperationId producer, std::span<const uint32_t> positions,
+                      const simplify::LocalValueSet& protectedValues)
+{
+    const auto kind = graph.opKind(producer);
+    if (kind != op::assign && kind != op::concat && kind != op::bitNot)
+        return noUnit;
+    const auto results = graph.opResults(producer);
+    if (results.size() != 1)
+        return noUnit;
+    const auto result = results.front();
+    if (operationEffect(graph, producer) != OpEffect::Pure ||
+        !simplify::scalarLogic(graph, result) || protectedValues.contains(result) ||
+        graph.valueIsInput(result) || graph.valueIsOutput(result) || graph.valueIsInout(result) ||
+        graph.isDeclaredSymbol(graph.valueSymbol(result)) ||
+        graph.isDeclaredSymbol(graph.operationSymbol(producer)))
+        return noUnit;
+    const auto users = graph.valueUsers(result);
+    if (users.empty())
+        return noUnit;
+    const auto reader = users.front().operation;
+    const auto position = positions[reader.index];
+    if (position == noUnit || graph.opKind(reader) == simplify::fixedPoint ||
+        operationEffect(graph, reader) != OpEffect::Pure ||
+        !std::ranges::all_of(users, [&](const ValueUser& user) { return user.operation == reader; }))
+        return noUnit;
+    if (kind == op::assign) {
+        // S-16: a native same-type copy becomes a local value alias.
+        const auto arg = graph.opOperands(producer).front();
+        if (simplify::nativeScalar(graph, result) && graph.sameValueType(arg, result))
+            return position;
+    } else if (users.size() == 1 && foldsIntoStaticSlice(graph, producer, reader, result)) {
+        return position;
+    }
+    return noUnit;
+}
 
 template <typename SourceCost>
 bool profitableLegacyMerge(const Graph& graph, const Schedule& schedule, const Node& left, const Node& right,
@@ -592,6 +663,8 @@ struct TopoBox {
 
 void chooseTopoBoxes(const Graph& graph, std::span<const Node> run, uint32_t first,
                      std::span<const uint32_t> positions, std::span<const uint32_t> owners,
+                     std::span<const std::size_t> nodeCapacity,
+                     std::span<const std::vector<uint32_t>> inlineReaders,
                      std::size_t capacity, std::vector<TopoBox>& boxes)
 {
     if (run.size() == 1) {
@@ -599,10 +672,18 @@ void chooseTopoBoxes(const Graph& graph, std::span<const Node> run, uint32_t fir
         return;
     }
     const auto end = first + static_cast<uint32_t>(run.size());
+    const auto cost = [&](uint32_t i) {
+        return nodeCapacity.empty() ? run[i].members.size() : nodeCapacity[first + i];
+    };
     std::size_t totalMembers = 0;
-    for (const auto& node : run)
-        totalMembers += node.members.size();
-    if (totalMembers <= capacity) {
+    std::size_t totalCost = 0;
+    for (uint32_t i = 0; i < run.size(); ++i) {
+        totalMembers += run[i].members.size();
+        totalCost += cost(i);
+        if (!inlineReaders.empty())
+            totalCost -= std::ranges::lower_bound(inlineReaders[first + i], end) - inlineReaders[first + i].begin();
+    }
+    if (totalCost <= capacity) {
         boxes.push_back({first, end, totalMembers});
         return;
     }
@@ -644,16 +725,30 @@ void chooseTopoBoxes(const Graph& graph, std::span<const Node> run, uint32_t fir
     std::size_t windowBegin = 0;
     std::size_t windowMembers = 0;
     std::vector<std::size_t> internal(run.size());
+    std::vector<std::size_t> internalInline(inlineReaders.empty() ? 0 : run.size());
     for (uint32_t j = 1; j <= run.size(); ++j) {
-        const auto added = run[j - 1].members.size();
-        while (!fitsCapacity(capacity, windowMembers, added))
-            windowMembers -= run[windowBegin++].members.size();
-        windowMembers += added;
+        if (inlineReaders.empty()) {
+            windowMembers += cost(j - 1);
+            while (windowMembers > capacity)
+                windowMembers -= cost(windowBegin++);
+        }
         auto& current = best[j];
         current.boxCount = noUnit;
         std::size_t members = 0;
+        std::size_t boxCost = 0;
         std::size_t saved = 0;
         for (uint32_t i = j; i-- > windowBegin;) {
+            if (!inlineReaders.empty()) {
+                const auto& readers = inlineReaders[first + i];
+                auto& count = internalInline[i];
+                while (count < readers.size() && readers[count] < first + j)
+                    ++count;
+                // Prepending a node only discounts its own members. Extending
+                // the right edge can also discount earlier members.
+                boxCost += cost(i) - count;
+                if (boxCost > capacity)
+                    break;
+            }
             members += run[i].members.size();
             const auto& readers = lastReaders[i];
             auto& count = internal[i];
@@ -1496,13 +1591,56 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         uint32_t destination;
     };
     std::vector<uint32_t> owners;
+    std::vector<uint32_t> inlineReaders;
+    std::vector<std::size_t> capacityWeights;
     const auto privateProducers = [&](const Step& step) {
         owners.resize(units.size(), noUnit);
         for (uint32_t node = 0; node < schedule.nodes.size(); ++node)
             for (const auto member : schedule.nodes[node].members)
                 owners[positions[member.index]] = node;
-        const std::unordered_set<ValueId, ValueIdHash> visible(schedule.cones.visible.begin(),
-                                                              schedule.cones.visible.end());
+        const simplify::LocalValueSet visible(schedule.cones.visible.begin(), schedule.cones.visible.end());
+        if (schedule.inlineCapacity) {
+            auto protectedValues = simplify::externalPortValues(graph);
+            protectedValues.insert(visible.begin(), visible.end());
+            // Local planning skips a whole node containing a fixed point.
+            // Guard its effect component even if a later contraction can
+            // bring the fixed point and an otherwise eligible pair together.
+            std::vector<uint8_t> fixedPointComponents(component + 1);
+            for (uint32_t i = 0; i < units.size(); ++i) {
+                if (graph.opKind(units[i]) == simplify::fixedPoint)
+                    fixedPointComponents[rows[i].component] = 1;
+            }
+            inlineReaders.resize(units.size(), noUnit);
+            simplify::parallelFor(units.size(), threads, [&](std::size_t i) {
+                if (rows[i].kind == NodeKind::Combinational && !rows[i].external &&
+                    !fixedPointComponents[rows[i].component])
+                    inlineReaders[i] = inlineReader(graph, units[i], positions, protectedValues);
+            });
+            capacityWeights = weights;
+            for (uint32_t i = 0; i < units.size(); ++i) {
+                const auto reader = inlineReaders[i];
+                if (reader != noUnit && owners[i] == owners[reader] && movable[owners[i]])
+                    --capacityWeights[owners[i]];
+            }
+        }
+        const auto inlineInputs = [&](uint32_t unit, uint32_t owner) {
+            std::size_t count = 0;
+            for (auto j = offsets[unit]; j < offsets[unit + 1]; ++j) {
+                const auto producer = inputs[j].producer;
+                if (producer == noUnit || inlineReaders[producer] != unit || owners[producer] != owner)
+                    continue;
+                // Only copies can be read more than once by their sole reader.
+                const auto earlier = std::span(inputs).subspan(offsets[unit], j - offsets[unit]);
+                count += std::ranges::find(earlier, producer, &Operand::producer) == earlier.end();
+            }
+            return count;
+        };
+        const auto targetCapacity = [&](const PrivateProducer& candidate) {
+            const auto [i, source, destination] = candidate;
+            const auto reader = inlineReaders[i];
+            return capacityWeights[destination] + rows[i].weight -
+                   (reader != noUnit && owners[reader] == destination) - inlineInputs(i, destination);
+        };
         const auto uniqueConsumer = [&](OperationId operation) {
             uint32_t destination = noUnit;
             for (const auto value : graph.opResults(operation)) {
@@ -1528,7 +1666,8 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 return PrivateDecision::DestinationProtected;
             if (nodeComponents[destination] != nodeComponents[source])
                 return PrivateDecision::EffectInterval;
-            if (!fits(weights[destination], rows[i].weight))
+            if (inlineReaders.empty() ? !fits(weights[destination], rows[i].weight)
+                                      : targetCapacity(candidate) > capacity)
                 return PrivateDecision::Capacity;
             return PrivateDecision::Moved;
         };
@@ -1543,6 +1682,13 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             alwaysWorthwhile,
             [&](const PrivateProducer& candidate) {
                 const auto [i, source, destination] = candidate;
+                if (!inlineReaders.empty()) {
+                    capacityWeights[destination] = targetCapacity(candidate);
+                    const auto reader = inlineReaders[i];
+                    capacityWeights[source] += inlineInputs(i, source) +
+                        (reader != noUnit && owners[reader] == source);
+                    capacityWeights[source] -= rows[i].weight;
+                }
                 owners[i] = destination;
                 weights[source] -= rows[i].weight;
                 weights[destination] += rows[i].weight;
@@ -1634,9 +1780,20 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     std::vector<ProfileNodes> profileNodes;
     std::optional<Owners> unions;
     std::vector<uint32_t> matched;
+    const auto mergedCapacity = [&](uint32_t left, uint32_t right) {
+        auto weight = capacityWeights[left] + capacityWeights[right];
+        // All edges go forward in the current topological order.
+        for (const auto member : schedule.nodes[left].members) {
+            const auto reader = inlineReaders[positions[member.index]];
+            if (reader != noUnit && unions->find(owners[reader]) == right)
+                --weight;
+        }
+        return weight;
+    };
     const auto validCostPair = [&](uint32_t left, uint32_t right) {
         return movable[left] && movable[right] && nodeComponents[left] == nodeComponents[right] &&
-               fits(weights[left], weights[right]);
+               (inlineReaders.empty() ? fits(weights[left], weights[right])
+                                      : mergedCapacity(left, right) <= capacity);
     };
     const auto profitable = [&](const ActionContext& current, const MergePair& candidate) {
         const auto [left, right] = candidate;
@@ -1703,6 +1860,8 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             profitable,
             [&](const MergePair& candidate) {
                 const auto [left, right] = candidate;
+                if (!inlineReaders.empty())
+                    capacityWeights[left] = mergedCapacity(left, right);
                 unions->join(left, right);
                 mergeMembers(left, right);
             },
@@ -1768,6 +1927,8 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             profitable,
             [&](const MergePair& candidate) {
                 const auto [left, right] = candidate;
+                if (!inlineReaders.empty())
+                    capacityWeights[left] = mergedCapacity(left, right);
                 dependencies.contract(left, right);
                 mergeMembers(left, right);
             },
@@ -1824,9 +1985,29 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             for (const auto member : schedule.nodes[node].members)
                 owners[positions[member.index]] = node;
 
+        std::vector<std::size_t> topoCapacity;
+        std::vector<std::vector<uint32_t>> topoInlineReaders;
+        if (!inlineReaders.empty()) {
+            topoCapacity.resize(topoMovable.size());
+            topoInlineReaders.resize(topoMovable.size());
+            for (uint32_t node = 0; node < topoMovable.size(); ++node) {
+                for (const auto member : schedule.nodes[node].members) {
+                    const auto i = positions[member.index];
+                    const auto reader = inlineReaders[i];
+                    const auto target = reader == noUnit ? noUnit : owners[reader];
+                    topoCapacity[node] += target != node;
+                    if (target != noUnit && target != node)
+                        topoInlineReaders[node].push_back(target);
+                }
+                std::ranges::sort(topoInlineReaders[node]);
+            }
+        }
+        const auto packingWeight = [&](uint32_t node) {
+            return topoCapacity.empty() ? schedule.nodes[node].members.size() : topoCapacity[node];
+        };
         const auto runInterval = [&](uint32_t node) {
             const auto& members = schedule.nodes[node].members;
-            if (!topoMovable[node] || members.size() > capacity)
+            if (!topoMovable[node] || packingWeight(node) > capacity)
                 return noUnit;
             const auto first = intervals[positions[members.front().index]];
             return std::ranges::all_of(members, [&](OperationId op) {
@@ -1836,13 +2017,13 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         std::vector<TopoBox> boxes;
         if (structurePacking) {
             structurePacking->nodes.resize(topoMovable.size());
-            std::size_t membersThrough = 0;
+            std::size_t capacityThrough = 0;
             for (uint32_t node = 0; node < topoMovable.size(); ++node) {
                 const auto& members = schedule.nodes[node].members;
                 const auto& firstRow = rows[positions[members.front().index]];
-                membersThrough += members.size();
+                capacityThrough += packingWeight(node);
                 auto& evidence = structurePacking->nodes[node];
-                evidence.membersThrough = membersThrough;
+                evidence.capacityThrough = capacityThrough;
                 evidence.interval = intervals[positions[members.front().index]];
                 using Protection = StructureCrossValuePacking::Protection;
                 evidence.protection = Protection::None;
@@ -1884,10 +2065,11 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 for (auto node = first; node < end; ++node)
                     structurePacking->nodes[node].run = first;
             chooseTopoBoxes(graph, std::span(schedule.nodes).subspan(first, end - first), first,
-                            positions, owners, capacity, boxes);
+                            positions, owners, topoCapacity, topoInlineReaders, capacity, boxes);
             first = end;
         }
         if (structurePacking) {
+            structurePacking->inlineReaders = std::move(topoInlineReaders);
             for (const auto& box : boxes)
                 for (auto node = box.first; node < box.end; ++node)
                     structurePacking->nodes[node].box = box.first;

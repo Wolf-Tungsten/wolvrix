@@ -3,6 +3,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-partition/local.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/pass_factory.hpp"
@@ -413,6 +414,57 @@ void testTopoMinCut()
                 "mincut membership changed with thread count");
 }
 
+void testInlineCapacity()
+{
+    Fixture f;
+    auto& graph = f.graph;
+    const auto input = f.input("in");
+    auto makeCopy = [&](ValueId source) {
+        const auto operation = graph.createTemporaryOperation(grh::op::assign);
+        graph.addOperand(operation, source);
+        graph.addResult(operation, graph.createTemporaryValue(f.bit));
+        return operation;
+    };
+    const auto first = makeCopy(input);
+    const auto second = makeCopy(f.value(first));
+    const auto named = makeCopy(f.value(second));
+    const auto namedValue = f.value(named);
+    const auto symbol = graph.internSymbol("named");
+    graph.setValueSymbol(namedValue, symbol);
+    graph.addDeclaredSymbol(symbol);
+    const auto reader = f.add(grh::op::bitXor, "reader", {namedValue, f.value(second)});
+    graph.bindOutputPort("out", f.value(reader));
+
+    const auto run = [&](bool enabled) {
+        partition::Schedule schedule;
+        schedule.capacity = 1;
+        schedule.partitionMode = partition::PartitionMode::Equal;
+        schedule.topoMinCut = true;
+        schedule.inlineCapacity = enabled;
+        schedule.cones = partition::classifyCones(graph, 1, true);
+        partition::coarsenGraph(graph, schedule, 1);
+        partition::partitionGraph(graph, schedule, 1);
+        partition::orderGraph(graph, schedule, 1);
+        const auto issues = partition::verifySchedule(graph, schedule, 1);
+        require(issues.empty(), issues.empty() ? "" : issues.front());
+        return schedule;
+    };
+    const auto baseline = run(false);
+    const auto enabled = run(true);
+    require(ownerOf(baseline, first) != ownerOf(baseline, second) &&
+            ownerOf(enabled, first) == ownerOf(enabled, second),
+            "a private same-type copy must be free once it shares its reader's node");
+    require(ownerOf(enabled, second) != ownerOf(enabled, named) &&
+            ownerOf(enabled, named) != ownerOf(enabled, reader),
+            "multi-reader and named copies must retain their capacity weight");
+    const auto local = partition::buildLocalPlan(graph, enabled, {}, 1);
+    const auto owner = ownerOf(enabled, first);
+    const auto& members = enabled.nodes[owner].members;
+    const auto position = std::ranges::find(members, first) - members.begin();
+    require(local.nodes[owner].members[position].omit,
+            "the local plan must omit a private copy exempted from capacity");
+}
+
 void testExactWakeSources()
 {
     Fixture f;
@@ -633,6 +685,7 @@ int main()
         testExactWakeSources();
         testFixedWakeCost();
         testTopoMinCut();
+        testInlineCapacity();
         testUnlimitedSameSources();
         testIndependentWriteCapacity();
         testCostAbsorbsSmallNode();

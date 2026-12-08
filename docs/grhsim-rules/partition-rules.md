@@ -159,13 +159,14 @@
   | 候选合法 | 搬移原件、更新 owner 与两侧权重。整趟后按原单位序重填成员。只从非 External 组合消费者收集操作数边，External 组合运算也可作为生产者。剔除节点内边，来自其他组合节点的多条操作数边各计入度。按最小就绪原节点号拓扑排序，只排非空组合节点。 |
   | `legacy` 且固定代价为 0 | 沿用初始节点的唤醒源。其余模式和代价组合先清空唤醒源，再逐成员将指纹按位或进新 owner，精确模式则取并集。 |
 
-- **参数** `-capacity=N` 默认 64。`-unbounded-same-source` 的容量豁免只用于初始同源合并。
+- **参数** `-capacity=N` 默认 64。`-unbounded-same-source` 的容量豁免只用于初始同源合并。`-inline-capacity` 默认关，Make 和 GRHSIM Python 驱动用 `GRHSIM_PARTITION_INLINE_CAPACITY=1` 启用。开启时，检验搬移后目标节点的容量，对已同节点的合格生产者免计 1，并随搬移更新两侧容量。
+- **免计条件** 生产者是单结果纯组合运算，结果为无形状二态 Logic，所有使用都来自同一纯组合 Compute 运算。端口、外部实例端口、声明符号和阶段可见值保留计量。覆盖 S-16 的同宽同符号 ≤64 位复制，以及 S-14 的 >64 位标量拼接或按位非被唯一静态切片吸收的子集。切片限 ≤64 位无形状二态、位段完全在源内，拼接要求单一操作数覆盖全段，按位非要求输入覆盖全段。含固定点的效果区间和其他依赖局部事实的改写保留计量。
 - **例子** `A:[t=xor(a,b)]`、`B:[v=and(t,c)]`，同区间且仅 `v` 接输出 → `B:[t,v]`，空 A 随分区压实移除。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionGraph`、`PrivateProducers`、`uniqueConsumer`、`privateProducerMerge`、`fitsCapacity`、`RebuildCombinational`、`includeSources`；`lib/transform/grhsim-partition/cones.cpp` · `classifyCones`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`。
 
 ### P-05 按活动代价收缩组合节点
 
-- **做什么** `AdjacentCost` 和 `GraphCost` 以节省值发布和节点进入的收益权衡额外执行代价。收缩后保留左侧代表，合并成员、权重、唤醒源与画像集合。`TopoMinCut` 按压实后的组合拓扑序做容量内的最小割装箱，仅使用图结构和成员数。
+- **做什么** `AdjacentCost` 和 `GraphCost` 以节省值发布和节点进入的收益权衡额外执行代价。收缩后保留左侧代表，合并成员、权重、唤醒源与画像集合。`TopoMinCut` 按压实后的组合拓扑序做容量内的最小割装箱，使用图结构和容量计量。
 - **何时适用** `AdjacentCost` 和 `GraphCost` 要求两节点可移动、同效果区间、合计权重 `≤K`。设 `U(X,Y)=sourceWeight(X,Y)`。P-01 精确模式取 `U(X,Y)=|X∖Y|`，默认指纹则每通道令 `o=popcount(Y)`、`u=popcount(X&~Y)`。任一通道 `o+u=64` 时 `U=256`，否则取四通道 `log1p(u/(64−o−u)) / −log1p(−1/64)` 的平均再四舍五入。`B/F/W` 分别为边界发布、节点进入、唤醒的代价权重，`WL/WR` 为左右节点权重。
 - **选择候选**
 
@@ -177,7 +178,7 @@
   | 上一项不适用，右侧所有外部前驱早于左秩 | 收缩到左秩，保留较早秩的节点为代表。 |
   | 仍需查替代路径 | 在两秩间沿左侧后继、右侧前驱搜索。两侧相交或达到上限后还须访问一条邻接记录时拒绝该对，否则前驱、合并节点、后继按序重占原秩槽。 |
   | `CompactPartition` | 图模式按更新后的秩排列组合节点，并按原单位位置重排各节点成员。使用本日程的模式最后按组合拓扑压实非空节点，再按原编号追加效果节点。 |
-  | `TopoMinCut` | 压实后、活动拆分前，取拓扑序中连续的可移动组合节点。以 `-capacity` 限制成员运算总数。按原单位顺序的写口、调用和外部效果划分区间，保护节点、跨区间的既有节点和超容量的既有节点单置。 |
+  | `TopoMinCut` | 压实后、活动拆分前，取拓扑序中连续的可移动组合节点。以 `-capacity` 限制各箱容量。按原单位顺序的写口、调用和外部效果划分区间，保护节点、跨区间的既有节点和超容量的既有节点单置。 |
 
   双向搜索合计处理至多 256 条邻接记录，包含随后跳过的项。检查第 257 条前拒绝该对。
 
@@ -199,6 +200,7 @@
   | --- | --- |
   | 模式 | `-partition-mode=MODE` 默认 `legacy`。独立驱动 `--partition-mode`、整机 `--event-staged-partition-mode` 默认 `None`，`GRHSIM_PARTITION_MODE` 默认空，缺省省略转发。 |
   | 拓扑最小割 | `-topo-mincut` 默认关。GRHSIM 驱动读取 `GRHSIM_PARTITION_TOPO_MINCUT`，设为 `1` 时启用。 |
+  | 折叠容量 | `-inline-capacity` 默认关，环境和 Make 的 `GRHSIM_PARTITION_INLINE_CAPACITY=1` 启用。相邻／图边收缩的容量计合并后节点，装箱容量计整个箱，均按 P-04 的条件对已内化的生产者免计 1。沿用原有收益权重、最小割目标及并列判据。 |
   | 画像 | `-partition-profile=PATH` 默认空，独立驱动 `--partition-profile`、整机 `--event-staged-partition-profile` 默认 `None`，`GRHSIM_PARTITION_FREQUENCY_PROFILE` 默认空。只允许 `adjacent`、`graph`。文件为空白分隔的头 `evals N` 与 `opOrdinal nodeId executions` 行，`N>0`，序号 `opOrdinal` 按 `graph.operations()` 从 1 起，不超过图内运算总数且不得重复，`nodeId` 是 32 位无符号旧节点 ID，`0≤executions≤N`，同一 ID 的执行率须相同。 |
   | 容量及代价 | `K` 见 P-01。`legacy` 的 `B/F/W` 默认 `4/0/1`，其余模式解析为 `8/40/1`。`-boundary-cost=N`、`-wake-cost=N` 为正整数，`-fixed-cost=N` 为非负整数，三者上限 `INT64_MAX`。`--boundary-cost` 和整机 `--event-staged-boundary-cost` 默认 `None`，`GRHSIM_PARTITION_BOUNDARY_COST` 默认空。`--fixed-cost` 与整机 `--event-staged-fixed-cost` 默认 0，只有非零值转发。香山专用及 ROB 包装读取 `GRHSIM_PARTITION_FIXED_COST`，默认为 0。`legacy` 分图 pass 缺省 `-fixed-cost` 时也读取该环境变量，`0` 或未设时关闭无值边收缩，`1` 用最小正进入代价启用，显式 pass 参数优先。无外围 `wake-cost` 入口。 |
 - **例子** 两个已进入 `AdjacentCost` 的相邻组合节点各有 17 个成员，唤醒指纹相同且未超过饱和限制，没有跨节点值边，此时 `overlap=1`、`extra=0`、`saved=0`。`F=0` 保留两节点，`F=1` 在其他合法条件通过时收缩为一节点。相邻 `[and(a,b)]` 和 `[mux(a,b,c)]` 的三源互异且指纹无碰撞时，`overlap=2/3`、`extra=1`、`saved=0`，`F=1` 仍保留两节点。
@@ -639,6 +641,7 @@
 | `-sample-signatures=PREFIX`、`GRHSIM_GUIDE_SAMPLE_PREFIX` | 默认空。驱动将绝对文件前缀传给 `grhsim-guide`。采样前缀应与当前化简图对应。 |
 | `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 直接调用 pass 时默认关，staged 脚本与 Make 默认开，可设为 `0` 关闭。执行 P-26 需要采样签名前缀。 |
 | `-topo-mincut`、`GRHSIM_PARTITION_TOPO_MINCUT` | 默认关，环境或 Make 取 `1` 时开启 P-05 的拓扑最小割装箱。 |
+| `-inline-capacity`、`GRHSIM_PARTITION_INLINE_CAPACITY` | 默认关，环境或 Make 取 `1` 时在 P-04 和 P-05 的容量中免计合格的已内化生产者。 |
 | `-split-activity`、`GRHSIM_PARTITION_SPLIT_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-27。另需采样前缀。 |
 | `-split-activity-min-members=N`、`GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 默认 4，设置 P-27 的最小签名组成员数。 |
 

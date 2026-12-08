@@ -234,12 +234,25 @@ public:
         using Protection = StructureCrossValuePacking::Protection;
         if (first.protection != Protection::None || last.protection != Protection::None)
             return "protected";
-        const auto before = [&](uint32_t node) { return node ? nodes[node - 1].membersThrough : 0; };
-        const auto endpointMembers = first.membersThrough - before(left) + last.membersThrough - before(right);
-        if (endpointMembers > capacity_)
+        const auto weight = [&](uint32_t node) {
+            return nodes[node].capacityThrough - (node ? nodes[node - 1].capacityThrough : 0);
+        };
+        const auto& readers = packing_->inlineReaders;
+        const auto discount = readers.empty() ? 0 : std::ranges::equal_range(readers[left], right).size();
+        if (weight(left) + weight(right) - discount > capacity_)
             return "capacity";
-        if (first.run == last.run && last.membersThrough - before(left) <= capacity_)
-            return "pack_cut";
+        if (first.run == last.run) {
+            std::size_t spanWeight = last.capacityThrough - (left ? nodes[left - 1].capacityThrough : 0);
+            if (!readers.empty()) {
+                spanWeight = 0;
+                for (auto node = right + 1; node-- > left && spanWeight <= capacity_;) {
+                    spanWeight += weight(node);
+                    spanWeight -= std::ranges::upper_bound(readers[node], right) - readers[node].begin();
+                }
+            }
+            if (spanWeight <= capacity_)
+                return "pack_cut";
+        }
         const auto pair = (static_cast<uint64_t>(left) << 32) | right;
         auto [entry, inserted] = searched_.try_emplace(pair);
         if (inserted)

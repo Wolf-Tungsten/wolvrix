@@ -54,6 +54,7 @@ struct Options {
     bool exactWakeSources = false;
     bool sameSourceAdjacent = false;
     bool topoMinCut = false;
+    bool inlineCapacity = false;
     bool unboundedWrites = false;
     bool sameActivity = false;
     bool splitActivity = false;
@@ -228,6 +229,7 @@ public:
                     schedule.exactWakeSources = options_.exactWakeSources;
                     schedule.sameSourceAdjacent = options_.sameSourceAdjacent;
                     schedule.topoMinCut = options_.topoMinCut;
+                    schedule.inlineCapacity = options_.inlineCapacity;
                     schedule.unboundedWrites = options_.unboundedWrites;
                     schedule.sameActivity = options_.sameActivity;
                     schedule.splitActivity = options_.splitActivity;
@@ -688,6 +690,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         }
         if (argument == "-topo-mincut" && options.step == Step::Partition && seen.insert(key).second) {
             options.topoMinCut = true;
+            continue;
+        }
+        if (argument == "-inline-capacity" && options.step == Step::Partition && seen.insert(key).second) {
+            options.inlineCapacity = true;
             continue;
         }
         if (argument == "-same-activity" && options.step == Step::Partition && seen.insert(key).second) {

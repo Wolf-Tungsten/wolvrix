@@ -2,6 +2,7 @@
 
 #include "../grhsim-event-session.hpp"
 #include "../grhsim-stats.hpp"
+#include "structure-phases.hpp"
 #include "structure.hpp"
 #include "core/attributes.hpp"
 #include "transform/grhsim-partition/decode.hpp"
@@ -353,6 +354,7 @@ public:
                     return result;
                 case Step::Stats: {
                     const auto stats = collectStats(graph, schedule);
+                    StructurePhases{graph}.recordFinal(schedule);
                     info(graph, std::string(statsVersion) + " edges=" + std::to_string(stats.edges));
                     if (!options_.statsOutput.empty()) {
                         writeStats(options_.statsOutput, schedule, stats, options_.crossNodeValues);

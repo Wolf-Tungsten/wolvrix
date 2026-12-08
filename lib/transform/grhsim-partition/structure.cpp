@@ -1,4 +1,5 @@
 #include "structure.hpp"
+#include "structure-phases.hpp"
 
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/detail/rewrite_provenance.hpp"
@@ -6,8 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <fstream>
 #include <map>
+#include <numeric>
+#include <ranges>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -51,84 +55,71 @@ std::string symbolInstance(std::string_view name, std::string_view top)
     return separator == std::string_view::npos ? std::string{} : relativeInstance(name.substr(0, separator), top);
 }
 
-struct Origin {
-    std::string instance;
-    std::string name;
-};
-
-Origin operationOrigin(const Graph& graph, OperationId operation)
+std::string operationInstance(const Graph& graph, OperationId operation)
 {
-    Origin origin;
     const auto attrs = graph.opAttrRange(operation);
     // The pooled provenance gives actual module instances even when a value
     // is an aggregate leaf or a synthesized operation has no symbol.
     if (const auto provenance = attrs.find(detail::firrtlProvenanceKey)) {
         const auto sources = provenance->value().asStringList();
         if (sources.size() >= 5 && !sources[2].empty())
-            origin.instance = relativeInstance(sources[2], graph.symbol());
+            return relativeInstance(sources[2], graph.symbol());
     }
-    if (origin.instance.empty()) {
-        if (const auto instance = attrs.find(detail::firrtlInstanceKey)) {
-            const auto path = instance->value().asString();
-            const auto separator = path.find('\n');
-            if (separator != std::string_view::npos)
-                origin.instance = relativeInstance(path.substr(separator + 1), graph.symbol());
-        }
+    if (const auto instance = attrs.find(detail::firrtlInstanceKey)) {
+        const auto path = instance->value().asString();
+        const auto separator = path.find('\n');
+        if (separator != std::string_view::npos)
+            return relativeInstance(path.substr(separator + 1), graph.symbol());
     }
-    if (origin.instance.empty()) {
-        if (const auto modules = attrs.find(detail::kOriginModulesKey)) {
-            const auto paths = modules->value().asStringList();
-            if (!paths.empty() && !paths[0].empty())
-                origin.instance = relativeInstance(paths[0], graph.symbol());
-        }
+    if (const auto modules = attrs.find(detail::kOriginModulesKey)) {
+        const auto paths = modules->value().asStringList();
+        if (!paths.empty() && !paths[0].empty())
+            return relativeInstance(paths[0], graph.symbol());
     }
+    if (auto instance = symbolInstance(graph.symbolText(graph.operationSymbol(operation)), graph.symbol());
+        !instance.empty())
+        return instance;
+    for (const auto value : graph.opResults(operation))
+        if (auto instance = symbolInstance(graph.symbolText(graph.valueSymbol(value)), graph.symbol());
+            !instance.empty())
+            return instance;
+    return std::string(unattributed);
+}
+
+std::string operationName(const Graph& graph, OperationId operation)
+{
+    std::string name;
     if (const auto* tree = graph.semanticTree()) {
         for (const auto id : graph.opSemanticIds(operation)) {
             if (tree->contains(id)) {
-                origin.name = tree->qualifiedName(id);
+                name = tree->qualifiedName(id);
                 break;
             }
         }
-        if (origin.name.empty()) {
+        if (name.empty()) {
             for (const auto value : graph.opResults(operation)) {
                 for (const auto id : graph.valueSemanticIds(value)) {
                     if (tree->contains(id)) {
-                        origin.name = tree->qualifiedName(id);
+                        name = tree->qualifiedName(id);
                         break;
                     }
                 }
-                if (!origin.name.empty()) break;
+                if (!name.empty()) break;
             }
         }
+        if (!name.empty()) return name;
     }
-    if (origin.name.empty()) {
-        if (const auto sources = attrs.find(simplify::sourceAttr)) {
-            const auto paths = sources->value().asStringList();
-            if (!paths.empty()) origin.name = paths[0];
-        }
+    const auto attrs = graph.opAttrRange(operation);
+    if (const auto sources = attrs.find(simplify::sourceAttr)) {
+        const auto paths = sources->value().asStringList();
+        if (!paths.empty() && !paths[0].empty())
+            return std::string(paths[0]);
     }
-    if (origin.name.empty()) {
-        for (const auto value : graph.opResults(operation)) {
-            const auto name = graph.symbolText(graph.valueSymbol(value));
-            if (!name.empty()) {
-                origin.name = normalizePath(name);
-                break;
-            }
-        }
-    }
-    if (origin.name.empty())
-        origin.name = normalizePath(graph.symbolText(graph.operationSymbol(operation)));
-    if (origin.instance.empty()) {
-        origin.instance = symbolInstance(graph.symbolText(graph.operationSymbol(operation)), graph.symbol());
-        for (const auto value : graph.opResults(operation)) {
-            if (!origin.instance.empty()) break;
-            origin.instance = symbolInstance(graph.symbolText(graph.valueSymbol(value)), graph.symbol());
-        }
-        if (origin.instance.empty()) origin.instance = unattributed;
-    }
-    if (origin.name.empty())
-        origin.name = graph.operationDisplayName(operation);
-    return origin;
+    for (const auto value : graph.opResults(operation))
+        if (const auto symbol = graph.symbolText(graph.valueSymbol(value)); !symbol.empty())
+            return normalizePath(symbol);
+    name = normalizePath(graph.symbolText(graph.operationSymbol(operation)));
+    return name.empty() ? graph.operationDisplayName(operation) : name;
 }
 
 std::string_view kindName(NodeKind kind)
@@ -222,6 +213,303 @@ std::size_t histogramIndex(std::size_t size)
 
 } // namespace
 
+struct StructurePhases::Instances {
+    struct Scope {
+        std::string_view name;
+        std::vector<std::size_t> containedBy;
+        std::size_t votes = 0;
+    };
+
+    struct PhaseCounts {
+        std::size_t members = 0;
+        std::size_t majority = 0;
+        std::size_t pure = 0;
+        std::size_t cross = 0;
+        std::size_t nodeMembers = 0;
+    };
+
+    static constexpr uint32_t unknownScope = UINT32_MAX;
+    const Graph& graph;
+    std::vector<std::string> paths;
+    std::ofstream counts;
+    std::ofstream examples;
+    std::map<std::string, uint32_t, std::less<>> scopeIds;
+    std::vector<Scope> scopes;
+    std::vector<uint32_t> operationScopes;
+
+    Instances(const Graph& graph, const char* countsPath, const char* examplesPath) : graph(graph)
+    {
+        const char* configuredPaths = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_INSTANCES");
+        std::string_view rest = configuredPaths ? configuredPaths : "";
+        for (;;) {
+            const auto comma = rest.find(',');
+            const auto path = rest.substr(0, comma);
+            if (path.empty() || std::ranges::find(paths, path) != paths.end())
+                throw std::invalid_argument("Expected distinct instance paths in WOLVRIX_GRHSIM_STRUCTURE_INSTANCES");
+            paths.emplace_back(path);
+            if (comma == std::string_view::npos) break;
+            rest.remove_prefix(comma + 1);
+        }
+        if (countsPath) {
+            counts.open(countsPath, std::ios::app);
+            requireOutput(counts, countsPath);
+            if (counts.tellp() == 0)
+                counts << "phase\tinstance_path\tnodes_majority\tnodes_pure\tnodes_cross\tnodes_touched\tmembers\n";
+        }
+        if (examplesPath) {
+            examples.open(examplesPath, std::ios::app);
+            requireOutput(examples, examplesPath);
+            if (examples.tellp() == 0)
+                examples << "phase\toperation_id\tsupernode_id\tnode_members\ttype\twidth\tname\tinstance_path"
+                            "\teffect_interval\twake_source_0\twake_source_1\twake_source_2\twake_source_3"
+                            "\tdecode_family\tnode_kind\n";
+        }
+        const auto operations = graph.operations();
+        const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
+        operationScopes.resize(static_cast<std::size_t>(maxIndex) + 1, unknownScope);
+    }
+
+    uint32_t scopeFor(OperationId operation)
+    {
+        // Writer legalization can create additional operations between snapshots.
+        if (operation.index >= operationScopes.size())
+            operationScopes.resize(static_cast<std::size_t>(operation.index) + 1, unknownScope);
+        auto& cached = operationScopes[operation.index];
+        if (cached != unknownScope)
+            return cached;
+        const auto [entry, inserted] = scopeIds.try_emplace(operationInstance(graph, operation), scopes.size());
+        if (inserted) {
+            auto& scope = scopes.emplace_back(Scope{entry->first, {}});
+            for (std::size_t i = 0; i < paths.size(); ++i) {
+                const std::string_view path = paths[i];
+                if (path == "*" || scope.name == path ||
+                    (scope.name.starts_with(path) && scope.name[path.size()] == '.'))
+                    scope.containedBy.push_back(i);
+            }
+        }
+        return cached = entry->second;
+    }
+
+    void writeCounts(std::string_view phase, const std::vector<PhaseCounts>& totals)
+    {
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            counts << phase << '\t';
+            writeTsvField(counts, paths[i]);
+            const auto& row = totals[i];
+            counts << '\t' << row.majority << '\t' << row.pure << '\t' << row.cross
+                   << '\t' << row.pure + row.cross << '\t' << row.members << '\n';
+        }
+        counts.flush();
+        if (!counts)
+            throw std::runtime_error("Cannot write partition instance phase counts");
+    }
+
+    template <class Operations>
+    void recordOperations(std::string_view phase, Operations operations)
+    {
+        if (!counts.is_open()) return;
+        std::vector<PhaseCounts> totals(paths.size());
+        for (const auto operation : operations)
+            for (const auto instance : scopes[scopeFor(operation)].containedBy) {
+                ++totals[instance].members;
+                ++totals[instance].majority;
+                ++totals[instance].pure;
+            }
+        writeCounts(phase, totals);
+    }
+
+    template <class Members>
+    void recordNodes(std::string_view phase, std::size_t nodeCount, const Members& members)
+    {
+        if (!counts.is_open()) return;
+        std::vector<PhaseCounts> totals(paths.size());
+        std::vector<uint32_t> voted;
+        std::vector<std::size_t> touched;
+        for (NodeId node = 0; node < nodeCount; ++node) {
+            const auto operations = members(node);
+            if (operations.empty()) continue;
+            voted.clear();
+            touched.clear();
+            for (const auto operation : operations) {
+                const auto scope = scopeFor(operation);
+                if (!scopes[scope].votes++)
+                    voted.push_back(scope);
+            }
+            auto majority = voted.front();
+            for (const auto scopeId : voted) {
+                const auto& scope = scopes[scopeId];
+                const auto& previous = scopes[majority];
+                if (scope.votes > previous.votes || (scope.votes == previous.votes && scope.name < previous.name))
+                    majority = scopeId;
+                for (const auto instance : scope.containedBy) {
+                    auto& total = totals[instance];
+                    if (!total.nodeMembers) touched.push_back(instance);
+                    total.nodeMembers += scope.votes;
+                }
+            }
+            for (const auto instance : scopes[majority].containedBy)
+                ++totals[instance].majority;
+            for (const auto instance : touched) {
+                auto& total = totals[instance];
+                total.members += total.nodeMembers;
+                if (total.nodeMembers == operations.size())
+                    ++total.pure;
+                else
+                    ++total.cross;
+                total.nodeMembers = 0;
+            }
+            for (const auto scope : voted)
+                scopes[scope].votes = 0;
+        }
+        writeCounts(phase, totals);
+    }
+
+    template <class Members>
+    void recordExamples(std::string_view phase, std::span<const Node> nodes, const Members& members,
+                        bool detailed = false, const std::function<InitialSource(OperationId)>& source = {})
+    {
+        if (!examples.is_open()) return;
+        for (NodeId nodeId = 0; nodeId < nodes.size(); ++nodeId) {
+            const auto& node = nodes[nodeId];
+            const auto operations = members(nodeId);
+            for (const auto operation : operations) {
+                const auto& scope = scopes[scopeFor(operation)];
+                if (scope.containedBy.empty()) continue;
+                examples << phase << '\t' << operation.index << '\t' << nodeId << '\t' << operations.size();
+                if (detailed) {
+                    examples << '\t' << toString(graph.opKind(operation)) << '\t'
+                             << operationWidth(graph, operation) << '\t';
+                    writeTsvField(examples, operationName(graph, operation));
+                    examples << '\t';
+                    writeTsvField(examples, scope.name);
+                    if (source) {
+                        const auto initial = source(operation);
+                        examples << '\t' << initial.interval;
+                        for (const auto lane : initial.fingerprint)
+                            examples << '\t' << lane;
+                    } else {
+                        examples << "\t\t\t\t\t";
+                    }
+                    examples << '\t';
+                    if (node.decodeFamily) examples << *node.decodeFamily;
+                } else {
+                    examples << "\t\t\t\t\t\t\t\t\t\t";
+                }
+                examples << '\t' << kindName(node.kind) << '\n';
+            }
+        }
+        examples.flush();
+        if (!examples)
+            throw std::runtime_error("Cannot write partition phase examples");
+    }
+};
+
+StructurePhases::StructurePhases(const Graph& graph)
+{
+    if (const char* path = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_PHASES"); path && *path) {
+        output_.open(path, std::ios::app);
+        if (!output_)
+            throw std::runtime_error("Cannot open partition structure phase output");
+    }
+    const auto* counts = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_INSTANCE_PHASES");
+    const auto* examples = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_EXAMPLES");
+    if (counts && !*counts) counts = nullptr;
+    if (examples && !*examples) examples = nullptr;
+    if (counts || examples)
+        instances_ = std::make_unique<Instances>(graph, counts, examples);
+}
+
+StructurePhases::~StructurePhases() = default;
+
+void StructurePhases::record(std::string_view phase, std::size_t count)
+{
+    if (output_.is_open()) {
+        output_ << phase << '\t' << count << '\n';
+        output_.flush();
+        if (!output_)
+            throw std::runtime_error("Cannot write partition structure phase output");
+    }
+}
+
+void StructurePhases::record(std::string_view phase, const Schedule& schedule)
+{
+    record(phase, schedule.nodes);
+}
+
+void StructurePhases::record(std::string_view phase, std::span<const Node> nodes)
+{
+    if (output_.is_open())
+        record(phase, std::ranges::count_if(nodes, [](const Node& node) { return !node.members.empty(); }));
+    if (instances_)
+        instances_->recordNodes(phase, nodes.size(), [&](NodeId node) {
+            return std::span<const OperationId>(nodes[node].members);
+        });
+}
+
+void StructurePhases::record(std::string_view phase, std::span<const OperationId> operations)
+{
+    record(phase, operations.size());
+    if (instances_) instances_->recordOperations(phase, operations);
+}
+
+void StructurePhases::recordCones(const Cones& cones)
+{
+    const auto compute = [](const auto& entry) { return entry.second == Cone::Compute; };
+    if (output_.is_open())
+        record("classifyCones", std::ranges::count_if(cones.operations, compute));
+    if (instances_) {
+        instances_->recordOperations("partitionInput", instances_->graph.operations());
+        instances_->recordOperations("classifyCones",
+            cones.operations | std::views::filter(compute) | std::views::keys);
+    }
+}
+
+void StructurePhases::recordOwned(std::string_view phase, const Schedule& schedule, std::span<const uint32_t> owners)
+{
+    if (output_.is_open()) {
+        std::vector<bool> live(schedule.nodes.size());
+        for (const auto owner : owners)
+            live[owner] = true;
+        record(phase, std::ranges::count(live, true));
+    }
+    if (!instances_) return;
+    // PrivateProducers updates owners before the next step rebuilds member lists.
+    std::vector<std::size_t> offsets(schedule.nodes.size() + 1);
+    for (const auto owner : owners)
+        ++offsets[owner];
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    std::vector<OperationId> operations(owners.size());
+    for (std::size_t i = owners.size(); i > 0; --i)
+        operations[--offsets[owners[i - 1]]] = schedule.units[i - 1];
+    const auto members = [&](NodeId node) {
+        return std::span<const OperationId>(operations).subspan(offsets[node], offsets[node + 1] - offsets[node]);
+    };
+    instances_->recordNodes(phase, schedule.nodes.size(), members);
+    instances_->recordExamples(phase, schedule.nodes, members);
+}
+
+bool StructurePhases::hasExamples() const
+{
+    return instances_ && instances_->examples.is_open();
+}
+
+void StructurePhases::recordInitialExamples(const Schedule& schedule,
+                                           const std::function<InitialSource(OperationId)>& source)
+{
+    if (hasExamples())
+        instances_->recordExamples("InitialCombinational", schedule.nodes, [&](NodeId node) {
+            return std::span<const OperationId>(schedule.nodes[node].members);
+        }, true, source);
+}
+
+void StructurePhases::recordFinal(const Schedule& schedule)
+{
+    if (!instances_) return;
+    const auto members = [&](NodeId node) { return std::span<const OperationId>(schedule.nodes[node].members); };
+    instances_->recordNodes("collectStats", schedule.nodes.size(), members);
+    instances_->recordExamples("collectStats", schedule.nodes, members);
+}
+
 void writeStructureStats(const std::filesystem::path& directory, const Graph& graph,
                          const Schedule& schedule, const Stats& stats,
                          std::size_t prefixDepth, std::string_view retainedInstance)
@@ -264,8 +552,8 @@ void writeStructureStats(const std::filesystem::path& directory, const Graph& gr
         votes.clear();
         bool hasWrite = false, hasCall = false;
         for (const auto operation : node.members) {
-            const auto origin = operationOrigin(graph, operation);
-            const auto scope = scopeId(origin.instance);
+            const auto instance = operationInstance(graph, operation);
+            const auto scope = scopeId(instance);
             operationScopes[operation.index] = scope;
             ++scopes[scope].members;
             ++votes[scope];
@@ -276,9 +564,9 @@ void writeStructureStats(const std::filesystem::path& directory, const Graph& gr
             ++types[type];
             members << operation.index << '\t' << nodeId << '\t' << type << '\t'
                     << operationWidth(graph, operation) << '\t';
-            writeTsvField(members, origin.name);
+            writeTsvField(members, operationName(graph, operation));
             members << '\t';
-            writeTsvField(members, origin.instance);
+            writeTsvField(members, instance);
             members << '\t' << kindName(node.kind) << '\n';
         }
         writeNodes += hasWrite;
@@ -321,8 +609,7 @@ void writeStructureStats(const std::filesystem::path& directory, const Graph& gr
         ++values.state;
         valueReaders.state += state.readers.size();
         directed.state += state.readers.size();
-        const auto origin = operationOrigin(graph, state.declaration);
-        ++scopes[scopeId(origin.instance)].values.state;
+        ++scopes[scopeId(operationInstance(graph, state.declaration))].values.state;
     }
 
     std::map<std::string, ModuleCounts> buckets;

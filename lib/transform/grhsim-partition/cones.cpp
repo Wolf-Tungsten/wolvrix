@@ -288,7 +288,7 @@ Cones classifyCones(const Graph& graph, std::size_t threads, bool activityDriven
         if (producer && region[compute][producer.index] && external[value.index])
             result.visible.push_back(value);
     }
-    StructurePhases{}.record("classifyCones", result);
+    StructurePhases{graph}.recordCones(result);
     return result;
 }
 

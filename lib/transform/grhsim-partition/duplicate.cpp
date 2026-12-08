@@ -220,7 +220,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         *decisions << "producer_members,removed,destination_members,new_wake_sources,copied_members\n";
     // The default path preserves the previous partition and checkpoint format.
     if (!schedule.epsilon && !decisions) {
-        StructurePhases{}.record("DuplicateProducers", schedule);
+        StructurePhases{graph}.record("DuplicateProducers", schedule);
         return;
     }
 
@@ -234,7 +234,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         schedule.nodes.swap(boundaries.nodes);
         if (!schedule.epsilon) {
             schedule.duplicateMetrics->after = schedule.duplicateMetrics->before;
-            StructurePhases{}.record("DuplicateProducers", schedule);
+            StructurePhases{graph}.record("DuplicateProducers", schedule);
             return;
         }
     }
@@ -405,7 +405,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     metrics.after = census(schedule);
     metrics.after.nodes -= metrics.removedNodes;
     schedule.boundaries.clear();
-    StructurePhases{}.record("DuplicateProducers", schedule);
+    StructurePhases{graph}.record("DuplicateProducers", schedule);
 }
 
 } // namespace wolvrix::lib::transform::partition

@@ -594,6 +594,10 @@
 
 模块实例以 FIRRTL 来源路径为先，其次取保留的模块层次符号（$ 分隔），缺失时单列 `(unattributed)`。按实际实例最多成员的归属统计节点，并列按实例路径排序。跨实例节点按完整实例路径判定。跨节点值按生产者实例归属。层次前缀使用 `-structure-depth=N`（默认 4），`-structure-retained-instance=PATH` 可保留指定实例整行。启用 `WOLVRIX_GRHSIM_STRUCTURE_PHASES` 时另记录分图日程各步骤计数到该环境变量指定的文件。实现见同目录 `structure.cpp`、`structure-phases.hpp`。
 
+设置 `WOLVRIX_GRHSIM_STRUCTURE_INSTANCE_PHASES` 指定实例分步 TSV。以 `WOLVRIX_GRHSIM_STRUCTURE_INSTANCES` 传入逗号分隔的实例路径，以图顶层为参照，`*` 表示全图。每步记录该子树的多数归属节点数、纯子树节点数、内外混合节点数、触及节点数及成员数。先在完整实例路径上做多数归属及平票处理，再汇总到所选子树。化简后所有运算列在 `partitionInput`，`classifyCones` 和 `coarsenGraph` 只计 Compute 运算，这三行按每个运算一个成员统计。
+
+设置 `WOLVRIX_GRHSIM_STRUCTURE_EXAMPLES` 可另存所选子树的成员明细，含初始组合节点、私用生产者移入后的节点及最终节点。初始记录附来源名称、运算类型和位宽、效果区间、唤醒源指纹和原子解码族。Pack 模式无效果区间及唤醒源指纹记录。定序后由 `grhsim-stats -part=partition` 记录最终节点。两份 TSV 默认关闭，启用时追加到指定文件，独立于原有结构输出。
+
 ## 调度在 pass 之间的保存
 
 从定锥开始，pass 要求化简导入标记 `grhsim.simplify.imported=true` 与 `grhsim.model=event-staged`。选图依次尝试显式 `-top`、图核的唯一图、设计的唯一顶层或唯一图。内存模式下，cones 清除旧会话条目及图元数据后建立 `SessionSchedule`，后续分图 pass 按设计实例、图 ID 和修订匹配会话，除 stats 外处理前清除已验证标记，verify 成功后重新设置。元数据模式读图上已发布的调度。

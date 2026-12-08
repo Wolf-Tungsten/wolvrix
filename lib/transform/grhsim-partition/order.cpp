@@ -905,7 +905,7 @@ WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, 
     };
 
     using Step = AgendaStep<OrderStep>;
-    StructurePhases phases;
+    StructurePhases phases(graph);
     runAgenda(std::span<const Step>{orderAgenda}, [&](const Step& step) {
         switch (step.work) {
         case OrderStep::PrepareStateAccess: prepareStateAccess(); break;
@@ -1250,7 +1250,7 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
         stats.readBeforeWriteNodes = std::ranges::count(blockedWrites, true);
     };
 
-    StructurePhases phases;
+    StructurePhases phases(graph);
     runAgenda(std::span<const Step>{orderedGraphAgenda}, [&](const Step& step) {
         switch (step.work) {
         case OrderedGraphStep::AnalyzeOrderedGraph: analyzeOrderedGraph(); break;
@@ -1261,7 +1261,7 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
         }
         const auto phase = orderedGraphPhaseNames[static_cast<std::size_t>(step.work)];
         if (step.work == OrderedGraphStep::ContractAdjacentWrites)
-            phases.record(phase, compacted.size());
+            phases.record(phase, compacted);
         else
             phases.record(phase, schedule);
     });

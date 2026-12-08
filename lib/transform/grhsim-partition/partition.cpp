@@ -46,7 +46,7 @@ void coarsenGraph(const Graph& graph, Schedule& schedule, std::size_t, const gui
         return schedule.cones.operations.at(op) != Cone::Compute;
     });
     schedule.units = std::move(units);
-    StructurePhases{}.record("coarsenGraph", schedule.units.size());
+    StructurePhases{graph}.record("coarsenGraph", schedule.units);
 }
 
 namespace {
@@ -751,7 +751,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     schedule.epsilon = 0.0;
     auto& metrics = schedule.partitionMetrics;
     metrics = {.units = units.size()};
-    StructurePhases phases;
+    StructurePhases phases(graph);
     if (units.empty())
         return;
     if (units.size() >= noUnit)
@@ -895,6 +895,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     if (schedule.partitionMode == PartitionMode::Pack) {
         packCombinational();
         phases.record("InitialCombinational", schedule);
+        phases.recordInitialExamples(schedule);
         const Step effects{PartitionStep::InitialEffects, effectActions, CandidateSelection::All, AgendaStop::AfterScan};
         initialEffects(effects);
         phases.record("InitialEffects", schedule);
@@ -1504,15 +1505,15 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         }
         const auto phase = partitionPhaseNames[static_cast<std::size_t>(step.work)];
         if (step.work == PartitionStep::PrivateProducers) {
-            // The owners have changed, but member lists are rebuilt in the next step.
-            if (phases.enabled()) {
-                std::vector<bool> live(schedule.nodes.size());
-                for (const auto owner : owners)
-                    live[owner] = true;
-                phases.record(phase, std::ranges::count(live, true));
-            }
+            phases.recordOwned(phase, schedule, owners);
         } else {
             phases.record(phase, schedule);
+        }
+        if (step.work == PartitionStep::InitialCombinational && phases.hasExamples()) {
+            phases.recordInitialExamples(schedule, [&](OperationId operation) {
+                const auto position = positions[operation.index];
+                return StructurePhases::InitialSource{rows[position].component, sources[position]};
+            });
         }
     });
 }

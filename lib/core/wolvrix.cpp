@@ -2332,25 +2332,34 @@ namespace wolvrix::lib::core
             throw std::runtime_error(std::string(context) + " name is empty");
         }
         const std::size_t valIdx = valueIndex(value);
-        if (!values_[valIdx].alive)
+        const auto row = values_[valIdx];
+        if (!row.alive)
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
-        bool updated = false;
+        if (row.isInout)
+        {
+            throw std::runtime_error("Inout port references value bound as input/output");
+        }
         for (auto &port : ports)
         {
             if (port.name == name)
             {
                 port.value = value;
-                updated = true;
-                break;
+                recomputePortFlags();
+                return;
             }
         }
-        if (!updated)
+        ports.push_back(Port{std::string(name), value});
+        // Appending a port only changes the flags of its bound value.
+        if (&ports == &inputPorts_)
         {
-            ports.push_back(Port{std::string(name), value});
+            row.isInput = true;
         }
-        recomputePortFlags();
+        else
+        {
+            row.isOutput = true;
+        }
     }
 
     void GraphStore::bindInputPorts(std::span<const Port> ports)

@@ -39,6 +39,7 @@ struct ShapeOptions {
     bool activityWordRegisters = emit::defaultActivityWordRegisters;
     bool elidePerfCounters = emit::defaultElidePerfCounters;
     bool segmentLargeSupernodes = false;
+    bool sampleState = false;
 };
 
 struct Options {
@@ -412,7 +413,7 @@ private:
         plan.shape = planShape(design(), graph, plan.schedule, options_.threads, options.maxFunctionOps,
                                options.dynamicCounts, plan.local ? &*plan.local : nullptr,
                                options.preciseRoundContinuation, options.activityWordRegisters,
-                               options.elidePerfCounters, options.segmentLargeSupernodes);
+                               options.elidePerfCounters, options.segmentLargeSupernodes, options.sampleState);
     }
 
     event_staged::SessionPlan& requirePlan(const Graph& graph)
@@ -537,6 +538,7 @@ bool applyShapeOption(ShapeOptions& options, std::string_view key, std::string_v
     if (key == "-activity-word-registers") setting = &options.activityWordRegisters;
     if (key == "-elide-perf-counters") setting = &options.elidePerfCounters;
     if (key == "-segment-large-supernodes") setting = &options.segmentLargeSupernodes;
+    if (key == "-sample-state") setting = &options.sampleState;
     if (!setting) return false;
     *setting = value == "1";
     return true;

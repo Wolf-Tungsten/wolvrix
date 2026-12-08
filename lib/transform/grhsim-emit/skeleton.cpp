@@ -9,9 +9,12 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <cctype>
 #include <iterator>
 #include <map>
 #include <tuple>
+
+#include "shape-internal.hpp"
 
 namespace wolvrix::lib::transform::emit {
 namespace {
@@ -767,6 +770,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         init.push_back("grh_count_changed_.fill(0);");
         init.push_back("grh_count_attempts_ = grh_count_transitions_ = 0;");
     }
+    if (model.sampleState) {
+        model.privateMembers.push_back("grh_sampling::Runtime grh_sample_;");
+        init.push_back("grh_sample_.reset();");
+    }
     addFunction(model.functions, "void", "init", "", std::move(init), true);
     Code eval{
         "runtime_.beginEval();",
@@ -815,6 +822,123 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     addFunction(model.functions, "void", "configure_waveform", "bool enabled, const char* path",
                 {"if (enabled) throw std::logic_error(\"GRH waveform capture is unsupported\");"}, true, "", "enabled, path");
     addFunction(model.functions, "bool", "waveform_enabled", "", {"return false;"}, true, " const");
+}
+
+namespace {
+
+void resolveSampleTags(std::string& code, bool sampled)
+{
+    using shape_detail::sampleBegin;
+    using shape_detail::sampleEnd;
+    std::size_t offset = 0;
+    while ((offset = code.find(sampleBegin, offset)) != std::string::npos) {
+        const auto end = code.find(sampleEnd, offset + sampleBegin.size());
+        if (end == std::string::npos)
+            throw std::logic_error("Unclosed generated GRHSIM sample fragment");
+        if (sampled) {
+            code.erase(end, sampleEnd.size());
+            code.erase(offset, sampleBegin.size());
+            continue;
+        }
+        const auto newlines = std::count(code.begin() + offset, code.begin() + end, '\n');
+        code.replace(offset, end + sampleEnd.size() - offset, newlines, '\n');
+        offset += newlines;
+    }
+}
+
+void visitModelCalls(std::string_view code, const auto& visit)
+{
+    const auto identifier = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+    for (std::size_t offset = 0; offset < code.size();) {
+        const auto first = offset++;
+        const auto ch = code[first];
+        if (ch == '"' || ch == '\'') {
+            while (offset < code.size()) {
+                if (code[offset] == ch) {
+                    ++offset;
+                    break;
+                }
+                if (code[offset++] == '\\' && offset < code.size()) ++offset;
+            }
+            continue;
+        }
+        if (!identifier(static_cast<unsigned char>(ch))) continue;
+        while (offset < code.size() && identifier(static_cast<unsigned char>(code[offset]))) ++offset;
+        if (offset < code.size() && code[offset] == '(' &&
+            (first == 0 || (code[first - 1] != ':' && code[first - 1] != '.')))
+            visit(first, code.substr(first, offset - first));
+    }
+}
+
+} // namespace
+
+void addSampling(Skeleton& model, Shape& shape, const SkeletonOptions& options)
+{
+    if (!model.sampleState) return;
+    auto& functions = model.functions;
+    auto& sampling = *shape.sampling;
+    const auto capture = [&](const std::string& name, std::vector<Statement>& statements) {
+        for (auto& statement : statements) resolveSampleTags(statement.code, true);
+        addPhase(functions, name, statements, options.maxFunctionOps, model.provenanceGraph);
+    };
+
+    const auto originalCount = functions.size();
+    std::unordered_map<std::string_view, std::size_t> names;
+    for (std::size_t i = 0; i < originalCount; ++i)
+        names.emplace(functions[i].name, i);
+    const auto eval = names.at("eval");
+    std::vector<std::vector<std::size_t>> callers(originalCount);
+    std::vector<bool> sampled(originalCount);
+    std::vector<std::size_t> work;
+    const auto require = [&](std::size_t function) {
+        if (sampled[function]) return;
+        sampled[function] = true;
+        work.push_back(function);
+    };
+    require(eval);
+    for (std::size_t i = 0; i < originalCount; ++i) {
+        for (const auto& statement : functions[i].statements) {
+            if (statement.code.find(shape_detail::sampleBegin) != std::string::npos) require(i);
+            visitModelCalls(statement.code, [&](std::size_t, std::string_view name) {
+                const auto found = names.find(name);
+                if (found != names.end()) callers[found->second].push_back(i);
+            });
+        }
+    }
+    for (std::size_t i = 0; i < work.size(); ++i)
+        for (const auto caller : callers[work[i]]) require(caller);
+
+    // Keep the original call tree free of sampler calls and branches.
+    std::vector<ModelFunction> variants;
+    for (std::size_t i = 0; i < originalCount; ++i) {
+        if (!sampled[i]) continue;
+        auto variant = functions[i];
+        variant.name.insert(0, "sampled_");
+        variant.isPublic = false;
+        for (auto& statement : variant.statements) {
+            resolveSampleTags(statement.code, true);
+            std::vector<std::size_t> replacements;
+            visitModelCalls(statement.code, [&](std::size_t offset, std::string_view name) {
+                const auto found = names.find(name);
+                if (found != names.end() && sampled[found->second]) replacements.push_back(offset);
+            });
+            for (auto offset = replacements.rbegin(); offset != replacements.rend(); ++offset)
+                statement.code.insert(*offset, "sampled_");
+        }
+        if (i == eval) {
+            auto& body = variant.statements;
+            body.insert(body.begin(), "if (grh_sample_.first()) p_sample_baseline();");
+            body.insert(std::ranges::find(body, "        runtime_.endEval();", &ModelStatement::code),
+                        {"        p_sample_final();", "        grh_sample_.end();"});
+        }
+        variants.push_back(std::move(variant));
+        for (auto& statement : functions[i].statements) resolveSampleTags(statement.code, false);
+    }
+    functions[eval].statements.insert(functions[eval].statements.begin(),
+                                      "if (grh_sample_.begin()) return sampled_eval();");
+    appendFunctions(functions, std::move(variants));
+    capture("p_sample_baseline", sampling.baselines);
+    capture("p_sample_final", sampling.finalStates);
 }
 
 } // namespace skeleton_detail
@@ -978,6 +1102,8 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.maxNativeWidth = shape.maxNativeWidth;
     model.usesLargeBits = shape.usesLargeBits;
     model.dynamicCounts = options.dynamicCounts;
+    model.sampleState = shape.sampling.has_value();
+    if (model.sampleState) model.sampleObjects = std::move(shape.sampling->objects);
     model.activityDrivenOutputs = schedule.cones.activityDrivenOutputs;
     model.publications = shape.activity.publications;
     model.preciseRoundContinuation = shape.activity.preciseRoundContinuation;

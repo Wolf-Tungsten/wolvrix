@@ -139,6 +139,25 @@ struct DecodeShape {
     std::vector<Branch> branches;
 };
 
+struct SampleObject {
+    std::string category;
+    int32_t bits;
+    int32_t leafBits;
+    std::string key;
+    std::string name;
+    std::string reason;
+};
+
+struct SamplingShape {
+    std::vector<SampleObject> objects;
+    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> states;
+    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> effects;
+    std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash> inputs;
+    std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash> sources;
+    std::vector<Statement> baselines;
+    std::vector<Statement> finalStates;
+};
+
 struct Shape {
     struct NodeSegments {
         std::vector<std::size_t> ends; // Statement offsets, in execution order.
@@ -190,6 +209,7 @@ struct Shape {
     std::vector<core::ValueId> boundaryValues; // Stage-two boundary order.
     std::vector<FixedPointShape> fixedPoints;
     std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
+    std::optional<SamplingShape> sampling;
     ActivityPlan activity;
     int32_t maxNativeWidth = 0;
     bool usesLargeBits = false;

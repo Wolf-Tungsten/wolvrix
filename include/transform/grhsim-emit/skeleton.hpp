@@ -74,6 +74,8 @@ struct Skeleton {
     bool usesLargeBits = false;
     bool dynamicCounts = false;
     bool activityDrivenOutputs = false;
+    bool sampleState = false;
+    std::vector<SampleObject> sampleObjects;
     const core::Graph* provenanceGraph = nullptr;
     std::vector<core::detail::FirrtlProvenance> nodeProvenance;
     std::vector<partition::NodeId> computeProvenanceSlots;

@@ -4,6 +4,7 @@
 
 #include "core/attributes.hpp"
 #include "core/detail/firrtl_provenance.hpp"
+#include "core/detail/serialization_ids.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
@@ -917,6 +918,39 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
     return assembly;
 }
 
+std::string sampleOnly(std::string code) {
+    return std::string(sampleBegin) + std::move(code) + std::string(sampleEnd);
+}
+
+std::string sampleObserve(std::size_t id, std::string_view value, int32_t leafBits, SampleKind kind) {
+    const auto args = number(id) + ", " + number(leafBits) + ", " + std::string(value);
+    if (kind == SampleKind::Source) return sampleOnly("grh_sample_.source(" + args + ");\n");
+    return sampleOnly("grh_sample_.value(" + args + (kind == SampleKind::Input ? ", true);\n" : ");\n"));
+}
+
+std::string Lowering::sampleWrite(OperationId state) const {
+    if (!sampling_) return {};
+    const auto found = sampling_->states.find(state);
+    if (found == sampling_->states.end() || !sampling_->objects[found->second].reason.empty()) return {};
+    return sampleOnly("grh_sample_.write(" + number(found->second) + ");\n");
+}
+
+std::string Lowering::sampleSource(ValueId result) const {
+    if (!sampling_) return {};
+    const auto found = sampling_->sources.find(result);
+    if (found == sampling_->sources.end()) return {};
+    const auto& object = sampling_->objects[found->second];
+    if (!object.reason.empty()) return {};
+    return sampleObserve(found->second, storage(result), object.leafBits, SampleKind::Source);
+}
+
+std::string Lowering::sampleEffect(OperationId operation) const {
+    if (!sampling_) return {};
+    const auto found = sampling_->effects.find(operation);
+    if (found == sampling_->effects.end()) return {};
+    return sampleOnly("grh_sample_.source(" + number(found->second) + ");\n");
+}
+
 std::string Lowering::write(OperationId op, bool nba, std::span<const std::string> operands,
                             std::string_view preparation, bool sharedEnable, bool direct) const {
     const auto kind = graph_.opKind(op);
@@ -954,6 +988,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
                          : "grh_runtime::any(" + maskValue + ")");
     const auto dataStorage = storageType(graph_, args[dataSlot], elements_);
     const auto maskStorage = masked ? storageType(graph_, args.back(), elements_) : LogicalType{};
+    const auto preparationWithSample = std::string(preparation) + sampleWrite(declaration);
     const auto difference = [&](const std::string& destination, const std::string& dataOffset,
                                 const std::string& maskOffset) {
         auto call = "grh_runtime::stateDiffers<" + number(leaf.width) + ", " + number(dataStorage.leafWidth());
@@ -969,10 +1004,10 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
             : data;
         if (useBitRangeWrite(leaf, false)) {
             const auto next = masked ? clean(replacement, leaf) : data;
-            return scoped(guard, std::string(preparation) +
+            return scoped(guard, preparationWithSample +
                 guarded(difference(state.member, "0", "0"), state.member + " = " + next + ";\n" + scalarNotify));
         }
-        return scoped(guard, std::string(preparation) + "const auto next = " + clean(replacement, leaf) + ";\n" +
+        return scoped(guard, preparationWithSample + "const auto next = " + clean(replacement, leaf) + ";\n" +
             guarded("next != " + state.member, state.member + " = next;\n" + scalarNotify));
     }
 
@@ -988,7 +1023,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     if (direct) {
         const auto next = masked ? clean("((cell & ~(" + maskValue + ")) | (" + data + " & " +
                                           maskValue + "))", leaf) : data;
-        return scoped(guard, std::string(preparation) +
+        return scoped(guard, preparationWithSample +
             "auto& cell = " + state.member + "[" + access.offset + "];\n" +
             "const auto& next = " + next + ";\n" + guarded("next != cell", "cell = next;\n" + notify));
     }
@@ -1023,12 +1058,12 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     };
     if (cells == 1) {
         if (!dataStorage.shape.empty() || (masked && !maskStorage.shape.empty()))
-            return scoped(guard, std::string(preparation) + "constexpr std::size_t i = 0;\n" +
+            return scoped(guard, preparationWithSample + "constexpr std::size_t i = 0;\n" +
                 "auto& cell = " + state.member + "[" + access.offset + "];\n" + withChangeCheck(notify));
-        return scoped(guard, std::string(preparation) +
+        return scoped(guard, preparationWithSample +
             "auto& cell = " + state.member + "[" + access.offset + "];\n" + withChangeCheck(notify));
     }
-    return scoped(guard, std::string(preparation) + "bool write_changed = false;\n" +
+    return scoped(guard, preparationWithSample + "bool write_changed = false;\n" +
         "const std::size_t base = " + access.offset + " * " + number(cells) + ";\n"
         "for (std::size_t i = 0; i < " + number(cells) + "; ++i) {\n" +
         "auto& cell = " + state.member + "[base + i];\n" +
@@ -1211,6 +1246,7 @@ std::string Lowering::systemFunction(OperationId op, ValueId result) const {
     else if (name == "fopen") body = publish(result, "runtime_.open(" + a(0) +
         (args.size() > 1 ? ", " + a(1) : "") + ")");
     else throw std::invalid_argument("Unsupported stage-three system function $" + name);
+    body += sampleSource(result);
     if (effect != "sample") return body;
     const auto epoch = sampleEpoch(op);
     return guarded(epoch + " != runtime_.evaluationCount()",
@@ -1314,7 +1350,10 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
         guard += " && !" + once;
         body = once + " = true;\n" + body;
     } else body += rearm();
-    return guarded(guard, body);
+    auto sample = sampleEffect(op);
+    if (!sample.empty() && (name == "finish" || name == "stop" || name == "fatal"))
+        sample += sampleOnly("grh_sample_.terminate();\n");
+    return guarded(guard, sample + body);
 }
 
 std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
@@ -1408,13 +1447,16 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
         body += "const auto return_value = " + call + ";\n";
         body += publish(results[0], "return_value");
     } else body += call + ";\n";
-    body += publishResults + rearm();
+    body += publishResults;
+    for (const auto result : results)
+        body += sampleSource(result);
+    body += rearm();
     auto guard = condition(value(args[1]));
     if (readAttribute<std::string>(graph_, op, "procKind") == "initial") {
         guard += " && !" + initialSite(op);
         body = initialSite(op) + " = true;\n" + body;
     }
-    return {std::move(declaration), guarded(guard, body)};
+    return {std::move(declaration), guarded(guard, sampleEffect(op) + body)};
 }
 
 Statement Lowering::make(OperationId op, bool nba, const partition::LocalMember* local) const {
@@ -1434,7 +1476,7 @@ Statement Lowering::make(OperationId op, bool nba, const partition::LocalMember*
             if (mode == "posedge") pulse = "!" + history + " && current";
             else if (mode == "negedge") pulse = history + " && !current";
             return {op, "{\nconst bool current = " + condition(current) + ";\n" +
-                publish(result, pulse) + history + " = current;\n}\n"};
+                publish(result, pulse) + sampleWrite(op) + history + " = current;\n}\n"};
         }
         return {op, pure(op, result, local)};
     } catch (const std::exception& error) {
@@ -1593,6 +1635,99 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         : "grh_runtime::dumpArray(stream, " + quoteCpp(name) + ", " + state.member + ", " +
             number(leaf.width) + ");\n";
     shape.dumpState.push_back({op, std::move(dump)});
+}
+
+void planSamples(Shape& shape, const Graph& graph, const States& states,
+                 const ValueNames& compute, const ValueNames& event, const ValueNames& output,
+                 const ElementWidths& elements) {
+    auto& sampling = shape.sampling.emplace();
+    const auto add = [&](std::string category, const LogicalType& type, const LogicalType& storage,
+                         std::string key, std::string name, std::string reason) {
+        if (type.kind == ValueType::String)
+            reason = "variable_width_string";
+        else if (type.kind == ValueType::Logic && largeWidth(storage.leafWidth()))
+            reason = "non_native_wide_value";
+        const auto index = sampling.objects.size();
+        if (index > UINT32_MAX)
+            throw std::invalid_argument("GRHSIM sample object IDs exceed 32 bits");
+        const auto bits = type.kind == ValueType::String ? 0 :
+                          type.kind == ValueType::Real ? 64 : type.width;
+        const auto leafBits = type.kind == ValueType::Logic ? storage.leafWidth() : bits;
+        sampling.objects.push_back({std::move(category), bits, leafBits, std::move(key),
+                                    std::move(name), std::move(reason)});
+        return index;
+    };
+    const auto sampleState = [&](OperationId op, std::size_t index, std::string_view storage) {
+        sampling.states.emplace(op, index);
+        const auto& object = sampling.objects[index];
+        if (!object.reason.empty()) return;
+        sampling.baselines.push_back({op, sampleObserve(index, storage, object.leafBits, SampleKind::State)});
+        sampling.finalStates.push_back({op, sampleObserve(index, storage, object.leafBits, SampleKind::State)});
+    };
+    const auto external = [&](OperationId op) {
+        return operationEffect(graph, op) == OpEffect::External;
+    };
+    // Stage two appends only pure operations and values. It preserves the
+    // serialized ordinals of the simplify checkpoint entries.
+    detail::forEachSerializedOperation(graph, [&](uint32_t serial, OperationId op) {
+        const auto kind = graph.opKind(op);
+        if (kind == grh::op::registerDecl || kind == grh::op::latch) {
+            const auto type = grh::stateLogicalType(graph, op);
+            const auto state = states.find(op);
+            const auto reason = state == states.end() ? "no_emitted_storage" : "";
+            const auto index = add(type.shape.empty() ? "register" : "memory", type, type,
+                                   "o:" + number(serial), graph.operationDisplayName(op), reason);
+            if (state != states.end()) sampleState(op, index, state->second.member);
+        } else if (kind == sim::op::edgeDetect) {
+            const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
+            const auto index = add("register", bit, bit, "o:" + number(serial) + ":history",
+                                   graph.operationDisplayName(op), "");
+            sampleState(op, index, edgeHistory(op));
+        } else if (external(op) && graph.opResults(op).empty()) {
+            const auto index = sampling.objects.size();
+            if (index > UINT32_MAX)
+                throw std::invalid_argument("GRHSIM sample object IDs exceed 32 bits");
+            sampling.objects.push_back({"external", 0, 0, "o:" + number(serial) + ":effect",
+                                        graph.operationDisplayName(op), {}});
+            sampling.effects.emplace(op, index);
+        }
+    });
+    std::unordered_set<ValueId, ValueIdHash> inputs;
+    for (const auto& port : graph.inputPorts()) inputs.insert(port.value);
+    for (const auto& port : graph.inoutPorts()) inputs.insert(port.in);
+    detail::forEachSerializedValue(graph, [&](uint32_t serial, ValueId value) {
+        const auto isInput = inputs.contains(value);
+        const auto def = graph.valueDef(value);
+        if (!isInput && (!def || !external(def))) return;
+        const auto type = graph.valueLogicalType(value);
+        const auto storage = isInput ? type : storageType(graph, value, &elements);
+        const auto lookup = [&]() -> const std::string* {
+            for (const auto* names : {&compute, &event, &output})
+                if (const auto it = names->find(value); it != names->end()) return &it->second;
+            return nullptr;
+        };
+        const auto* name = lookup();
+        const auto index = add(isInput ? "input" : "external", type, storage, "v:" + number(serial),
+                               graph.valueDisplayName(value), name ? "" : "no_emitted_storage");
+        if (isInput) {
+            sampling.inputs.emplace(value, index);
+        } else {
+            sampling.sources.emplace(value, index);
+            const auto& object = sampling.objects[index];
+            if (name && object.reason.empty())
+                sampling.baselines.push_back({def, sampleObserve(index, *name, object.leafBits, SampleKind::State)});
+        }
+    });
+    std::unordered_set<ValueId, ValueIdHash> seen;
+    for (auto it = shape.input.rbegin(); it != shape.input.rend(); ++it) {
+        auto& statement = *it;
+        const auto value = statement.servedValue;
+        if (!value || !seen.insert(value).second) continue;
+        const auto id = sampling.inputs.at(value);
+        const auto& object = sampling.objects[id];
+        if (object.reason.empty())
+            statement.code += sampleObserve(id, compute.at(value), object.leafBits, SampleKind::Input);
+    }
 }
 
 void addScopedValues(Shape& shape, const Graph& graph, std::span<const OperationId> operations,

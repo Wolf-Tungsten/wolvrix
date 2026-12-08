@@ -55,6 +55,15 @@ void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, s
 void activateSampleNode(Shape& shape, std::size_t slot);
 void requireTwoState(const LogicalType& type, std::string_view where);
 void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state);
+void planSamples(Shape& shape, const Graph& graph, const States& states,
+                 const ValueNames& compute, const ValueNames& event, const ValueNames& output,
+                 const ElementWidths& elements);
+// Raw control bytes cannot appear in escaped source literals.
+inline constexpr std::string_view sampleBegin = "\x1eGRH_SAMPLE_BEGIN\x1e";
+inline constexpr std::string_view sampleEnd = "\x1eGRH_SAMPLE_END\x1e";
+std::string sampleOnly(std::string code);
+enum class SampleKind { State, Input, Source };
+std::string sampleObserve(std::size_t id, std::string_view value, int32_t leafBits, SampleKind kind);
 std::string activation(const ActivityPlan& activity, const Boundaries& boundaries, ValueId value);
 std::string inputCode(const std::string& port, const std::string& destination,
                       const LogicalType& type, std::string notify,
@@ -170,6 +179,11 @@ public:
         if (split) scope.frame_ = "frame.";
         return scope;
     }
+    Lowering withSamples(const std::optional<SamplingShape>& samples) const {
+        auto scope = *this;
+        if (samples) scope.sampling_ = &*samples;
+        return scope;
+    }
     Statement groupWrite(OperationId operation, bool direct) const;
 
 private:
@@ -185,6 +199,9 @@ private:
                               const partition::LocalExpression& expression, int32_t expressionWidth) const;
     std::string systemFunction(OperationId operation, ValueId result) const;
     std::string argument(ValueId id) const;
+    std::string sampleWrite(OperationId state) const;
+    std::string sampleSource(ValueId result) const;
+    std::string sampleEffect(OperationId operation) const;
     std::string taskArgumentTable(std::span<const ValueId> args,
                                   const std::optional<std::string>& format,
                                   std::string_view name, bool monitor) const;
@@ -218,6 +235,7 @@ private:
     const ValueNames* conditions_;
     ReadShapeStats* readStats_ = nullptr;
     const OutputPublications* outputPublications_ = nullptr;
+    const SamplingShape* sampling_ = nullptr;
     std::string frame_;
 };
 

@@ -1,6 +1,7 @@
 #include "emit/grhsim-emit/writer.hpp"
 
 #include "runtime_text.hpp"
+#include "window_runtime_text.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -396,6 +397,7 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
         << "#include <span>\n#include <stdexcept>\n#include <string_view>\n#include <utility>\n";
     if (model.activityDrivenOutputs) out << "#include <bit>\n";
     if (model.dynamicCounts) out << "#include <string>\n";
+    if (model.sampleState) out << "#include \"" << model.fileStem << "_sampling.hpp\"\n";
     out << '\n';
 
     for (const auto& declaration : model.declarations)
@@ -690,6 +692,8 @@ void renderManifest(std::ostream& out, const Skeleton& model, std::string_view a
         << "  \"provenance_map\": \"provenance.tsv\",\n"
         << "  \"provenance_sites\": \"provenance\",\n"
         << "  \"provenance_dispatch\": \"provenance-dispatch.tsv\",\n";
+    if (model.sampleState) out
+        << "  \"sample_objects\": \"sample-objects.tsv\",\n";
     out << "  \"cpp_lines\": " << lines << ",\n"
         << "  \"cpp_bytes\": " << bytes << ",\n"
         << "  \"cpp_files\": " << sources.size() + headers.size() << "\n}\n";
@@ -783,6 +787,7 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     std::vector<File> headers{{model.fileStem + ".hpp"}, {model.fileStem + "_runtime.hpp"},
                               {model.fileStem + "_internal.hpp"}, {model.fileStem + "_tables.hpp"}};
     if (model.usesLargeBits) headers.push_back({model.fileStem + "_large_bits.hpp"});
+    if (model.sampleState) headers.push_back({model.fileStem + "_sampling.hpp"});
     const auto& header = headers[0].path;
     const auto& runtime = headers[1].path;
     const auto& internal = headers[2].path;
@@ -797,6 +802,20 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     writeFile(output, headers[3], [&](auto& out) { renderTableHeader(out, model.tables); });
     if (model.usesLargeBits)
         writeFile(output, headers[4], [&](auto& out) { out << largeBitsHeader; });
+    if (model.sampleState) {
+        writeFile(output, headers.back(), [&](auto& out) { out << windowRuntimeText; });
+        File objects{"sample-objects.tsv"};
+        writeFile(output, objects, [&](auto& out) {
+            out << "id\tclass\tbits\tleaf_bits\tkey\tname\treason\n";
+            for (std::size_t id = 0; id < model.sampleObjects.size(); ++id) {
+                const auto& object = model.sampleObjects[id];
+                out << id << '\t' << object.category << '\t' << object.bits << '\t'
+                    << object.leafBits << '\t' << object.key << '\t';
+                writeField(out, object.name);
+                out << '\t' << object.reason << '\n';
+            }
+        });
+    }
 
     std::vector<File> sources(functionBatches + tableBatches + 2);
     const auto renderSource = [&](std::size_t i, ProvenanceWriter* provenance) {

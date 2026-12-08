@@ -204,8 +204,12 @@
 
 - **参数** `-dynamic-counts`、`--dynamic-counts`、`--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS` 默认 0。`-elide-perf-counters`、`--elide-perf-counters`、`--event-staged-elide-perf-counters`、`GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 直接 pass 默认 0，GRHSIM Python 驱动默认不传，Make 空。运行时 `WOLVRIX_GRHSIM_COUNTS_PATH` 默认空，`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET` 默认 0，`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` 默认 1。环境数字须完整解析为无符号十进制数，失败取默认，实际步长至少为 1。
 - **例子** 在路径前缀 `run/counts`、offset 为 98、stride 为 2 时成功收敛到 `evalCount=16098` → 周期 8000，同次写 `run/counts.8000.bin` 和 `run/counts.latest.bin`。
+- **窗口采样** `GRHSIM_EVENT_SAMPLE=1` 给形态规划和发射 pass 传 `-sample-state=1`，两处默认 0，取值须一致。开启时从求值入口选择普通调用路径或采样调用路径，后者记录化简图对象的窗口期初值、取值变化、守卫通过的写入及外部调用。稳定对象键、位宽及未覆盖原因写入 `sample-objects.tsv`。关闭时沿用原模型文件。
+- **窗口参数** `GRHSIM_SAMPLE_PATH` 指定二进制记录路径，空路径关闭运行时记录。`GRHSIM_SAMPLE_START` 的零基起始周期默认 0，`GRHSIM_SAMPLE_LENGTH` 的窗口长度默认 0，`GRHSIM_SAMPLE_COUNT` 的窗口数默认 1，`GRHSIM_SAMPLE_INTERVAL` 的起点间隔默认等于长度，非空窗口要求间隔至少等于长度。`GRHSIM_SAMPLE_EVALS_PER_CYCLE` 默认 1，独立 ROB 回放传 2，先低相位再高相位。
+- **窗口内终止** 进入 `$finish`、`$stop` 或 `$fatal` 时先写调用记录，再以 `T` 刷出当前未收敛的求值。正常收敛以 `X` 结束并包含期末状态。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `addActivity`、`takeComputeBody`、`addPublicApi`、`addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`ActivityPlan::markActive`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`、`lowerDecoder`；`lib/transform/grhsim-emit/passes.cpp` · `writeDynamicCountMetadata`、`EmitPass::run`；`lib/emit/grhsim-emit/writer.cpp` · `renderDynamicCounts`、`renderApi`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planShape`。
+- **采样代码** `lib/transform/grhsim-emit/shape.cpp` · `planSamples`；`lib/transform/grhsim-emit/skeleton.cpp` · `addSampling`；`lib/emit/grhsim-emit/window_runtime_text.hpp` · `Runtime`；`lib/emit/grhsim-emit/writer.cpp` · `writeModel`。
 
 ## 超节点函数体里的操作映射
 

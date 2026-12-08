@@ -478,6 +478,7 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addNba(skeleton, shape, options, threads);
             render::addOutput(skeleton, shape, options.maxFunctionOps);
             render::addFixedPoints(skeleton, shape, options, threads);
+            render::addSampling(skeleton, shape, options);
             break;
         }
         case SkeletonStep::PlanTranslationUnits:

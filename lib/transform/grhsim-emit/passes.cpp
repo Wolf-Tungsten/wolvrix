@@ -30,6 +30,7 @@ struct Options {
     std::filesystem::path statsOutput;
     std::filesystem::path output;
     bool dynamicCounts = false;
+    bool sampleState = false;
 };
 
 void makeParentDirectory(const std::filesystem::path& path)
@@ -220,12 +221,16 @@ public:
                     throw std::invalid_argument("Run grhsim-partition-skeleton in this session first");
                 if (plan->skeleton->dynamicCounts != options_.dynamicCounts)
                     throw std::invalid_argument("F54 skeleton and emit dynamic counting options must agree");
+                if (plan->skeleton->sampleState != options_.sampleState)
+                    throw std::invalid_argument("GRHSIM shape and emit sampling options must agree");
                 if (options_.dynamicCounts) {
                     const auto path = options_.output / "dynamic-count-nodes.tsv";
                     writeDynamicCountMetadata(path, graph, plan->schedule);
                     result.artifacts.push_back(path.string());
                 }
                 writeModel(*plan->skeleton, options_.output, options_.threads);
+                if (options_.sampleState)
+                    result.artifacts.push_back((options_.output / "sample-objects.tsv").string());
                 result.artifacts.push_back(options_.output.string());
             }
         } catch (const std::exception& exception) {
@@ -280,6 +285,10 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
     }
     if (key == "-dynamic-counts" && options.step == Step::Emit) {
         options.dynamicCounts = value == "1";
+        return value == "0" || value == "1";
+    }
+    if (key == "-sample-state" && options.step == Step::Emit) {
+        options.sampleState = value == "1";
         return value == "0" || value == "1";
     }
     return false;

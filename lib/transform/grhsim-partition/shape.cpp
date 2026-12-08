@@ -653,7 +653,8 @@ std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
 Shape planStorageAndScopes(const Design& design, const Graph& graph, const Schedule& schedule,
                            std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
                            const LocalPlan* localPlan, bool preciseRoundContinuation,
-                           bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes) {
+                           bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
+                           bool sampleState) {
     if (maxFunctionOps == 0) throw std::invalid_argument("F54 function operation limit must be positive");
     Shape shape;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
@@ -835,6 +836,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     if (!schedule.decodeFamilies.empty())
         addDecoderSelection(shape, schedule.decodeFamilies.size());
     for (const auto& [id, name] : eventNames) computeNames.try_emplace(id, name);
+    if (sampleState) planSamples(shape, graph, states, computeNames, eventNames, outputNames, elements);
     // Only actual Event-only values use Event storage from within Compute.
     // Shared Event and Compute operations own two independently sampled values.
     const auto event = Lowering(graph, Phase::Event, eventNames, computeNames, states, boundaries, shape.activity,
@@ -842,8 +844,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     const auto output = Lowering(graph, Phase::Output, outputNames, computeNames, states, boundaries, shape.activity,
                                  partition::noNode, false, nullptr, &elements).withOutputPublications(publications);
     lowerDeferredOutputs(shape, graph, output, publications, dirtyOutputs);
-    const Lowering nba(graph, Phase::Compute, computeNames, computeNames, states, boundaries, shape.activity,
-                       partition::noNode, false, nullptr, &elements);
+    const auto nba = Lowering(graph, Phase::Compute, computeNames, computeNames, states, boundaries,
+                             shape.activity, partition::noNode, false, nullptr, &elements)
+                             .withSamples(shape.sampling);
     partition::LocalValues persistentValues;
     for (const auto& [value, name] : computeNames)
         persistentValues.emplace(value);
@@ -1085,7 +1088,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                        phase == Phase::Event ? "grh_el_" : "grh_ol_", batch.statements, elements);
         const Lowering scope(graph, phase, persistent, computeNames, states, boundaries, shape.activity, partition::noNode,
                              false, &local, &elements);
-        const auto counted = scope.withReadStats(batch.reads).withOutputPublications(publications);
+        const auto counted = scope.withReadStats(batch.reads).withOutputPublications(publications)
+                                  .withSamples(shape.sampling);
         for (const auto operation : members)
             append(batch, lower(counted, operation, phase));
     };
@@ -1185,7 +1189,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
             shape.nodeGates[slot] = gate(graph, event, node.gate);
             const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)
-                                      .withSegmentFrame(splitNode);
+                                      .withSegmentFrame(splitNode).withSamples(shape.sampling);
             const auto cacheStatements = lowerWrites(scope, node.members, batch, false, guards, rewrite,
                 &loads, &conditions, &omitted, splitNode ? &segmentLocals : nullptr, splitNode ? &ends : nullptr);
             shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - cacheStatements;
@@ -1229,14 +1233,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
 Shape planShape(const Design& design, const Graph& graph, const Schedule& schedule,
                 std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
                 const LocalPlan* localPlan, bool preciseRoundContinuation,
-                bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes) {
+                bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
+                bool sampleState) {
     Shape shape;
     runAgenda(std::span<const AgendaStep<ShapeStep>>{shapeAgenda}, [&](const auto& step) {
         switch (step.work) {
         case ShapeStep::PlanStorageAndScopes:
             shape = planStorageAndScopes(design, graph, schedule, threads, maxFunctionOps, dynamicCounts,
                                          localPlan, preciseRoundContinuation, activityWordRegisters,
-                                         elidePerfCounters, segmentLargeSupernodes);
+                                         elidePerfCounters, segmentLargeSupernodes, sampleState);
             break;
         }
     });

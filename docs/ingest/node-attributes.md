@@ -1,14 +1,14 @@
 # FIRRTL node attributes
 
 `ingest/node_attributes.hpp` defines optional source associations on ordinary
-GRH ops. Associations provide partition hints and provenance for diagnostics.
+GRH ops. Associations provide source provenance for diagnostics and rewrite tracking.
 
 | Attribute | Type | Meaning |
 | --- | --- | --- |
 | `firrtl.node.members` | string[] | Direct source-node associations for this op |
 | `firrtl.node.roots` | string[] | Optional source-result associations still mapped accurately |
 | `firrtl.node.rootResults` | int[] | Corresponding zero-based result indices |
-| `firrtl.node.origins` | string[] | Diagnostic history, excluded from partition affinity |
+| `firrtl.node.origins` | string[] | Diagnostic history |
 
 A key is canonical JSON
 `[sourceUnit,circuit,module,instancePath,nodeName,fieldPath]`; paths are arrays.
@@ -20,16 +20,13 @@ For `node n = and(eq(a,b),or(c,d))`, eq takes `[a,b]`, or takes `[c,d]`, and and
 takes their results. All three start with member N; only and has root `(N,0)`.
 Referencing n does not recursively label its upstream ops. After ordinary CSE
 of `xor(and(a,b),c)` and `or(and(a,b),d)`, the shared and can have `{N1,N2}`;
-xor/or each retain their own member. These overlapping sets are not must-link
-components and are never transitively unioned by the partitioner.
+xor/or each retain their own member.
 
 ## Optimization transparency
 
-Functional CSE signatures exclude node attrs and `grhsim.nodeClone`. Ordinary
-CSE shares across source nodes and SV, independently of the whole-node option.
-Inlining/reassociation, constant/alias propagation, mux recovery, packing,
-write normalization and DCE use ordinary functional constraints. Actual complete
-execution owners, types, state/effects and declarations retain their constraints.
+Functional CSE signatures exclude source node attributes. Constant and alias
+propagation, mux recovery, write normalization and DCE preserve the constraints
+of types, state, effects and declarations.
 
 Equivalent ops union direct associations. New/replaced ops inherit bounded
 associations from ops involved in the rewrite. Roots move only with an exact
@@ -42,9 +39,8 @@ declaration/port view can still require one under unannotated rules.
 `firrtl.nodeHintDegraded`, without rejecting the functional rewrite. No upstream
 provenance closure is built. `inspect` checks attribute names and types,
 canonical/sorted/unique keys, paired root arrays and result bounds. Missing
-roots, duplicate source roots, partial/nonconvex regions and phase copies are
-valid. `grhsim.nodeClone=true` is diagnostic only. Representation corruption is
-a verifier error; incomplete source regions are not.
+roots, duplicate source roots and partial or nonconvex regions are valid.
+Malformed association data is a verifier error.
 
 `scanAttributeErrors` performs the same validation and returns the complete
 ordered diagnostic list without building `inspect`'s node/member/root census.
@@ -64,12 +60,9 @@ dead/constant/alias/shared/fragment identities, missing roots and key bytes.
 Missing identities are diagnostic and never keep computation alive or fail a
 legal optimization. Categories overlap.
 
-[Compute partitioning](../transform/grhsim-transforms.md#phase-extraction-and-partitioning)
-uses the surviving SemanticTree members after optimization and phase extraction.
-
 Playground validation targets: `test_firrtl_node_attributes`,
 `test_wolvrix`. Transparency tests optimize annotated and stripped copies of
-one graph and compare normalized functional structure/sharing plus independent
-behavior. `inspect_firrtl_node_retention` / `inspect_firrtl_partitions` measure a
-real hierarchy, metadata/JSON bytes and wall/RSS. Their stripped copy is only a
-size census, never a resumable checkpoint.
+one graph and compare normalized functional structure and sharing.
+`inspect_firrtl_node_retention` reports SemanticTree counts, checkpoint bytes,
+and operation counts through GRH preprocessing. The metadata-stripped copy is
+used to measure serialization size.

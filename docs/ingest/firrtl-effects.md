@@ -13,10 +13,7 @@ Effects use ordinary GRH `grh.systemTask` operands
 sample old state. Source ordering is retained through the existing scheduler.
 The condition includes enclosing when guards.
 
-The base GRH printf format remains an ordinary String constant operand.
-Simulation conversion can move a direct constant into the task's
-[`grhsim.literalFormat`](../grh/grhsim-dialect.md#tasks-functions-and-dpi)
-attribute before partitioning, preserving the frontend/SV operand contract.
+The GRH printf format is an ordinary String constant operand.
 
 | FIRRTL | Task | Condition and arguments |
 | --- | --- | --- |
@@ -111,11 +108,7 @@ make test_firrtl_effects
 make test_firrtl_target
 ```
 
-Compiled drivers check exact output, old-state sampling, edge/enable behavior,
-repeated eval, order, hit traces and process termination. Syntax/semantic tests
-cover Probe aggregates/arrays/aliases, layer selection/boundaries, annotation
-preservation and located rejection. Target validation executes original
-JtagBypassChain with Verification.Assert enabled, legal traces and an illegal
-combination that must terminate. Models live under
-`build/artifacts/firrtl-effects/` and `firrtl-target/`; logs under playground
-`ptmp/firrtl-ingest/F06/`.
+Tests cover the lowered GRH effect operands, Probe aggregates, arrays and aliases,
+layer selection and boundaries, annotation preservation and located rejection.
+The optional frozen-input test checks that the original JtagBypassChain retains
+its verification intrinsic with Verification.Assert enabled.

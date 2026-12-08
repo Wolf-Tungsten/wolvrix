@@ -21,8 +21,6 @@
 3. **数组状态的存储形态**：带 shape 的变量在时序域被写或为数组视图时，统一落成
    grh.registerDecl + shape + 端口族（grh.registerReadArrayPort / WritePort / WriteMaskPort /
    WriteArrayPort / WriteArrayMaskPort / FillPort，多索引、部分索引=子数组）。
-   "reg 还是 mem" 不再是 ingest 的决策——regLatch/mem 分类全部由 grhsim 后端按
-   规模 / 访问模式推导。
 4. **数组端口不再平化**：端口 value 带 shape；struct 端口同样字段级拆分为叶子端口。
 5. **动态 / 关联数组、队列**：报错。union 报错（字段重叠与拆分不兼容）。
    Real/String 的任何数组化报错。

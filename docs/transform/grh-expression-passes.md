@@ -1,81 +1,46 @@
-# GRH-based GrhSIM transforms
+# GRH expression analysis and rewrites
 
-These passes run through the ordinary PassManager on one flattened top Graph.
-They use the [GrhSIM dialect](../grh/grhsim-dialect.md) on the same GRH design.
-Conversion, unpartitioned optimization, all four split/partition passes and
-the [C++ emitter](../emit/grhsim-cpu-st-cpp.md) form the production route.
-The independent model, pass registry and CPU mapping have been removed.
-See the [simulation workflow](../grhsim.md) for standard entries and evidence.
-
-## Pipeline and options
-
-Run the GRH frontend and ordinary GRH transforms first. The F22/F23 boundary is
-explicit and stays before conversion:
+The passes work on GRH graphs, including graphs with FIRRTL SemanticTree
+annotations. They can run independently through the pass manager. The
+XiangShan FIRRTL preprocessing pipeline uses the following sequence after
+hierarchy flattening, combinational-loop checks and static array splitting.
 
 ```text
-dead-code-elim (keep_declared_symbols=false)
+dead-code-elim
   → expr-opt → used-bits → split-nodes
-  → dead-code-elim (keep_declared_symbols=false)
-  → constant-analysis
-  → dead-code-elim (keep_declared_symbols=false)
-  → alias-analysis → pattern-detect → common-expr
-  → dead-code-elim (keep_declared_symbols=false)
-  → grh-to-grhsim
-  → split-event-output
-  → activity-partition
-  → split-compute-nba
-  → emit/grhsim/cpu-st-cpp.cpp
+  → dead-code-elim → constant-analysis → dead-code-elim
+  → alias-analysis → pattern-detect → common-expr → dead-code-elim
 ```
+
+The sequence explicitly sets `keep_declared_symbols=False` on DCE.
+Factory arguments use `-key=value`. With no `-top`, a design must have a
+single top graph.
 
 | Pass | Options | Defaults |
 | --- | --- | --- |
-| `grh-to-grhsim` | `-top`, `-logic-domain=2state|4state` | the unique top, 2state |
 | `expr-opt` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `used-bits` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `split-nodes` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `constant-analysis` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
-| `alias-analysis` | `-top` | the unique top; declaration anchors off |
+| `alias-analysis` | `-top`, `-trace-alias-migrations`, `-trace-input-sha256` | the unique top; declaration anchors off |
 | `pattern-detect` | `-top`, `-semantics=2state|4state` | the unique top, 4state, declaration anchors off |
 | `common-expr` | `-top` | the unique top; declaration anchors off |
-| `split-event-output` | `-top` | the unique top |
-| `activity-partition` | `-top`, `-max-supernode-nodes`, `-merge-when-size`, `-merge-trace`, `-absorb-state-reads` | the unique top, 35, 5, no trace, 1 |
-| `split-compute-nba` | `-top` | the unique top |
-
-Factory arguments use `-key=value`, as with other ordinary passes. An explicitly selected top must
-exist; without `-top` there must be exactly one top. Reports are diagnostics,
-not executable plans.
-
-## grh-to-grhsim
-
-Conversion replaces the six writers and task/function/DPI calls in place,
-preserving result identities, declarations, common computation and arrays.
-It creates detectors for raw events and joins multiple pulses with one-bit OR.
-The original operations retain their SemanticTree membership. Explicit event
-boundaries follow their raw values to the detectors, and data boundaries follow
-the writer operand slots. An extracted literal format keeps its named source
-boundary without an operand slot.
-Writer priority, process/timing data, call effects and sample identities become
-explicit. Logic-domain selection updates real types/constants/InitSpec rather
-than leaving a hidden emitter projection.
-
-The result records `grhsim.logicDomain` and has no virtual ownership or session
-artifact. Event/Output extraction keeps system calls in Compute. Repeating conversion on a valid
-converted graph with the same domain is a no-op. Unsupported source contracts
-are checked before mutation. An unexpected failure after mutation records a
-workflow failure, which prevents resumption into optimization or emission.
 
 ## expr-opt
 
 This standalone pass is the GRH counterpart of GSIM's first `ExprOpt`. It
-operates on an unpartitioned ordinary GRH graph before `grh-to-grhsim` and
-performs the same-arm MUX expression rewrite. The caller runs
+performs the same-arm mux rewrite on a GRH graph. The caller runs
 `dead-code-elim` before this pass, matching GSIM's explicit
 `RemoveDeadNodes → ExprOpt` boundary. ExprOpt itself does not run DCE or
 semantic-tree pruning. It uses an empty declaration anchor set by default and
 leaves any newly dead alias rows for the caller's next explicit DCE.
 
-F32 preserves the mux result's original Node and each arm's independent Node;
-it does not union their identities to implement an expression rewrite. Removing
+For example, `y = mux(c, a, a)` becomes `y = assign(a)` when the
+result's type and observable name require an explicit view. A structurally
+equivalent pair of arms can also share the surviving expression. The pass
+walks the matching expression subtrees to preserve source bindings.
+
+The pass preserves the mux result's original Node and each arm's independent Node. Removing
 the discarded arm and condition transports the surviving source boundary to the
 assignment operand slot. Structural equality checks ordered operands, complete
 types and functional attributes (including `grh.combArrayUpdate` update groups).
@@ -85,10 +50,9 @@ deep shared expression DAGs without recursive expansion.
 
 `-semantics=2state` compares constant payloads after X/Z-to-zero interpretation.
 The default `4state` mode compares the retained four-state payloads; true
-TwoState values already have that type's two-state interpretation. F32 capture,
-`grhsim_flow.py` and the FIRRTL canonical pipeline explicitly select `2state`
-for ExprOpt, UsedBits and SplitNodes without changing frontend type labels or
-source provenance. Current F32 behavior acceptance uses that binary mode;
+TwoState values already have that type's two-state interpretation. The FIRRTL
+preprocessing pipeline uses `2state` for ExprOpt, UsedBits and SplitNodes
+while preserving frontend type labels and source provenance. Current F32 behavior acceptance uses that binary mode;
 historical four-state evidence retains its original scope. F32 closed on
 2026-11-18 with preliminary user acceptance of the current result and performance.
 The retained package-v31 passed the combined 20-test regression. Full five-boundary
@@ -100,17 +64,23 @@ gate remain unmet; this acceptance does not broaden the supported pass window.
 
 This standalone pass is the GRH counterpart of GSIM's `UsedBits`. It runs
 backward demand analysis and state/value prefix narrowing on the whole
-ordinary GRH graph before conversion; DCE remains the caller's explicit pass. Declared symbols and
+GRH graph. Run DCE explicitly to reclaim dead operations. Declared symbols and
 generate-group members are ignored as liveness roots by default; ports,
 state/effect roots, and externally used values remain observable. SemanticTree
 IDs are preserved on surviving operations and values; the pass does not prune
 the semantic tree.
 
+Scalar demand is a low prefix `[0, k)` of the value. For example, an
+eight-bit addition with only its low three result bits observed can compute a
+three-bit sum under two-state semantics. A comparison consumes its operands at
+full width. A static slice beginning at bit five and exposing two bits demands
+the prefix through bit six while an indexed selection also demands its index.
+
 Indexed state reads demand every bit of each index operand, independently of
 the bits demanded from the selected row. Arithmetic prefix narrowing for
 `add`, `sub` and `mul` requires TwoState operands and results, or explicit
 `-semantics=2state` on `used-bits` and `split-nodes`. This option selects the
-simulation X/Z-to-zero interpretation without relabeling original FIRRTL types
+X/Z-to-zero interpretation without relabeling original FIRRTL types
 or source provenance. The default (`-semantics=4state`) preserves unknown high
 input bits, which can make even the low arithmetic result bits unknown.
 F32 capture explicitly selects `2state` and records `window_semantics`;
@@ -280,10 +250,8 @@ also stores the final order, so the traversal visits each operation and edge
 once without rescanning a high-fanin consumer's complete operand list.
 
 The pass does not remove dead operations, run `simplify`, or reclaim
-SemanticTree rows. A following explicit `dead-code-elim` owns that liveness
-boundary; this keeps constant propagation independently measurable and lets
-callers choose declaration retention explicitly. It requires an unpartitioned
-ordinary GRH graph; use `-top=<graph>` when a design has more than one top
+SemanticTree rows. A following `dead-code-elim` reclaims unused rows with the caller's
+chosen declaration retention policy. The pass requires a GRH graph. Use `-top=<graph>` when a design has more than one top
 graph and choose the explicit semantics option above. Declarations, writers
 and effects remain present after constant propagation; the explicit DCE owns
 their liveness boundary.
@@ -356,47 +324,7 @@ one operation count as one consumer, matching GSIM's distinct downstream nodes.
 Array updates act as value-identity leaves in expression keys. Sharing requires
 a common execution owner and retains the first eligible representative.
 
-These three passes accept unpartitioned SemanticTree and `grh.combArrayUpdate`
-graphs through the fourth explicit DCE. Conversion preserves the SemanticTree. The F34 Make entry points cover native
-regressions, GSIM stops, reference collection, and R0–R4 capture.
+Alias analysis, pattern detection, common-expression sharing and the following
+DCE support GRH graphs with a SemanticTree and `grh.combArrayUpdate`. The F34 Make
+entry points cover native regressions, GSIM stops, reference collection and R0–R4 capture.
 [F34 plan and results](../../../pdocs/firrtl-ingest/F34-post-third-dce-alignment-plan.md)
-
-Bit-level narrowing and structural splitting are performed by the ordinary-GRH
-`used-bits` and `split-nodes` passes before conversion. No converted-graph
-bit-register packing pass is part of this pipeline.
-
-## Phase extraction and partitioning
-
-`split-event-output` follows use-def dependencies from the Event and Output
-roots. It moves exclusive computations and makes copies for shared pure/read
-dependencies. State declarations and external call identities remain shared.
-Compute owns system calls, including the scheduling of deferred output.
-`activity-partition` uses SemanticTree membership and anchors to build the Node
-graph. Writers to one state with an equivalent normalized event gate belong to
-one write node. A gate is either unconditional or the disjunction of a sorted,
-deduplicated list of edge detector pulses. Distinct gates within one state
-follow `writerOrder`. If a gate recurs in nonadjacent writer groups, all
-writers to the state move to NBA.
-
-Compute supernodes use one gate each. A write or void call supernode exposes no
-results. A result call supernode may expose the held DPI results. Shared
-computations stay in combination supernodes. A private predecessor can join
-the event supernode that consumes it. The optional `-merge-trace` TSV records
-semantic members, dependency edges, contractions, and order.
-
-`split-compute-nba` adds ordering constraints from each Compute state read to
-every in-place write to that state in a different supernode. It uses strongly
-connected components to identify conflicting states and moves their writers
-to NBA. NBA consumes published Compute operands and local constants. Writers
-to overlapping parts of the same state follow `writerOrder`. The final Compute
-order schedules each ready write supernode as soon as its dependencies permit.
-
-## Checkpoints and validation
-
-Wolvrix IR JSON preserves phase owners, event gate membership, and the Activity
-graph. Compute paths have the form `[compute, supernode, node]`. Event, Output,
-and NBA each use a single-component path. After loading an `nba-partitioned`
-checkpoint, run `split-compute-nba` to rebuild the current session's
-`NbaSchedule`. A changed graph revision invalidates the resolved schedule.
-Validation checks operation ownership, published values, event gates, writer
-order and acyclic execution dependencies.

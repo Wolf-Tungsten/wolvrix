@@ -35,8 +35,7 @@ zero. The graph records `firrtl.initPolicy` independently of `firrtl.invalidPoli
 A regreset's reset value is not its simulation initial value. Invalidation and
 out-of-bounds reads follow invalidPolicy; out-of-bounds writes do nothing.
 Initial GRH values and state retain FourState regardless of either choice.
-The existing `grh-to-grhsim` pass performs its explicit TwoState projection,
-where X becomes zero. These FIRRTL options do not modify SV input behavior.
+These options apply to FIRRTL inputs.
 
 The XiangShan FIRRTL pipeline runs `remove-singleton-state-axis` after
 `hier-flatten`. It rewrites an internal ordinary register with shape `[1]`
@@ -132,32 +131,16 @@ of that register: events=[clock,reset], eventEdge=[posedge,posedge]. This shares
 one event domain and implements both clock updates and reset assertion without
 letting normal data write on reset edges. Reset deassertion is not an event.
 
-Node calculations retain attributes across reads of old state, simplification,
-JSON and phase extraction. State declarations, state read ports and writers stay
-outside node ownership. The General and Output copies of a calculation retain
-the same source identity and distinct execution owners, with explicit clone
-provenance as defined in [node-attributes.md](node-attributes.md). Labels do not
-move calculations across state sampling or event phases.
+Node calculations retain source attributes across reads of old state, supported
+GRH transforms and JSON round trips. State declarations, read ports and writers
+stay outside node ownership. See [node attributes](node-attributes.md).
 
 ## Verification
 
 Run `make test_firrtl_state` through the playground Makefile. It checks semantic
 errors, reset inference, init/invalid policies, signed extension, self-reset,
-conditional declaration semantics, empty state and node ownership. It compares
-ordinary GRH, JSON reload and simplify against equivalent SV and independent
-multi-cycle scoreboards. Both FIRRTL and SV models are then converted, partitioned,
-emitted, compiled and run against those scoreboards for three init/eval epochs.
+conditional declaration semantics, empty state and node ownership. The suite also
+checks writer order, event geometry, aggregate shape and checkpoint round trips.
 
-RenameTable covers 384 cycles x 4 phases; priority covers 512 cycles x 5 phases.
-The latter includes asynchronous assertion without a clock edge, deassertion at
-high clock, held reset, old-state indices, nested aggregate geometry and both
-whole/partial priority directions. SV reference outputs explicitly concatenate
-array slots into packed observation ports because direct SV aggregate state
-forwarding currently leaves the aggregate output undriven. The reference state
-and all writes remain arrays; tests reject undriven reference outputs.
-
-Fixtures: `tests/ingest/data/firrtl/state/`. Generated models and checkpoints:
-`build/artifacts/firrtl-state/`. Playground logs: `ptmp/firrtl-ingest/F05/`.
-Memory/effects are documented in [firrtl-memory.md](firrtl-memory.md) and
-[firrtl-effects.md](firrtl-effects.md); mixed-language linking and Python options are F07;
-whole-node CSE and node-aware nonsink grouping remain F08/F09.
+Fixtures live in `tests/ingest/data/firrtl/state/`. See [FIRRTL memories](firrtl-memory.md),
+[FIRRTL effects](firrtl-effects.md) and [mixed ingestion](mixed.md).

@@ -17,10 +17,6 @@
 - 展开最终 `computeSupernode` / `commitSupernode` 调度模型
 - 将 schedule 写入 session，供普通 GRH 调度分析使用
 
-历史运行时映射见 [旧 GrhSIM Scheduling](../emit/grhsim-scheduling.md)。
-当前生产仿真使用 [GrhSIM transforms](grhsim-transforms.md) 与独立的 typed
-NbaSchedule，由 `split-compute-nba` 写入仿真 session。
-
 ## 路径语义
 
 `-path` 的解析规则和其他 path-based pass 一致。

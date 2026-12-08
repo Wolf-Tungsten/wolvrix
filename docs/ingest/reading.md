@@ -130,12 +130,12 @@ Run validation through the playground Makefile:
 make test_wolvrix
 make py_install
 make test_ingest_session SKIP_PY_INSTALL=1
-make test_grhsim_flow SKIP_PY_INSTALL=1
+make test_ingest_python SKIP_PY_INSTALL=1
 make run_hdlbits_test DUT=001 SKIP_PY_INSTALL=1
 ```
 
 The CTest `ingest-driver` case exercises SV dispatch, ownership after releasing
 the original result, owned error locations, FIRRTL scanning and staged rejection
 of unsupported constructs. The FIRRTL suites also exercise actual combinational/state
-lowering and generated GrhSIM execution. The session
+lowering and GRH checkpoint round trips. The session
 tests cover failed replacement, diagnostics, clone/copy and argument-only reads.

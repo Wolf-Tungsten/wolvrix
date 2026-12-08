@@ -150,8 +150,7 @@ For combinational partial writes with static indices, the frontend splices the
 updated slice between the unchanged high and low slices. A conditional static
 write selects only that slice before splicing it; untouched bits do not depend
 on its guard. For example, reading `m[1]` to conditionally update `m[0]` does not
-make `m[1]` depend on that condition. This also avoids selecting the full array
-for each static partial write in the generated simulator.
+make `m[1]` depend on that condition. The lowered expression selects only the updated slice.
 Consecutive static partial writes share a packed accumulator, avoiding repeated
 conversion of every array element. The final assign restores the declaration's
 shape; CHIRRTL memory write data restores its leaf shape at the memory boundary.
@@ -223,7 +222,7 @@ dependencies are checked by the shared range analysis there. For example
 `m[0][1] = a < b; m[1][0] = not(m[0][1])` has no element cycle; range analysis
 removes the apparent whole-array cycle while preserving the public array shape.
 A mutual dependency between both elements is rejected by `comb-loop-elim` with
-`fail_on_true_loop=True` before simulation conversion.
+`fail_on_true_loop=True` after hierarchy flattening.
 
 ## Logic domain and SemanticTree Nodes
 
@@ -242,9 +241,6 @@ The selected invalid-value policy applies where lowering still needs a concrete
 fallback, including fully invalid connections, out-of-bounds reads and division
 by zero. `FirrtlInvalidPolicy::Unknown` yields X and `Zero` yields zero. The graph
 records `firrtl.invalidPolicy` along with the source unit and language version.
-The existing `grh-to-grhsim` pass performs the later TwoState projection. Compare
-SV and FIRRTL simulation with a fixed, recorded invalid-value policy.
-
 With `nodeAnnotations` enabled, lowering records `firrtl.nodeAnnotations=true`
 and publishes one SemanticTree. Internal entries are Paths;
 every named Node is a leaf containing actual GRH operation references and any
@@ -313,16 +309,13 @@ make test_firrtl_widths
 make test_f28_semantic_tree
 make test_array_create
 make test_transform_shape_mapping
-make test_grhsim_cpu_st_cpp
 make test_wolvrix
 ```
 
 The FIRRTL suites compare ordinary GRH with independent arithmetic and geometric
 expectations and JSON reload. The dedicated F28 suite checks annotated Node
-membership through ingest, XMR and flatten; execution suites explicitly opt out
-of annotations for later simplify and GrhSIM conversion. They also check source
-locations, staged errors, resets, zero widths, port selection and failed-read
-atomicity. `test_firrtl_comb` emits, compiles and executes three GrhSIM models:
-basic node/when logic, Bundle/Vector dynamic accesses and writes, and signed
-arithmetic. Generated models live in `build/artifacts/firrtl-comb`; build and test
-logs use playground `ptmp/firrtl-ingest/F04`.
+membership through ingest, XMR and flatten. Tests also check source locations,
+staged errors, resets, zero widths, port selection and failed-read atomicity.
+`test_firrtl_comb` covers basic node and when logic, Bundle and Vector dynamic
+accesses and writes, and signed arithmetic. The playground target uses
+`ptmp/firrtl-ingest/F04` for temporary files.

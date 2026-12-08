@@ -93,8 +93,7 @@ an additional frontend comparison. Undefined memories leave these reads ungated,
 backend's safe array-read result is the selected don't-care value. Unknown remains
 FourState GRH X where invalid policy applies; Zero is an explicit deterministic
 policy. `FirrtlInitPolicy` independently controls memory and pipeline startup.
-Both policies persist in graph metadata. The existing `grh-to-grhsim` pass
-performs later explicit TwoState projection. No random initialization is invented.
+Both policies persist in graph metadata.
 
 ## Validation
 
@@ -104,13 +103,10 @@ make test_transform_memory_read_retime
 make test_firrtl_target
 ```
 
-Tests cover ordinary GRH, JSON, the production transforms and compiled CPU
-models: latency/policy matrices, independent and aliased clocks, aggregate masks,
-inferred dynamic partial writes, Bundle mport mode, depth-one readwriters, bounds, held enables, repeated
-eval, initialization epochs, and FourState unknown observations. The optional
-target test executes original Xiangshan Queue2 and masked 138-bit SRAM modules
-from the full frozen file without blackboxes.
+GRH and JSON checks cover latency and policy matrices, independent and aliased
+clocks, aggregate masks, inferred dynamic partial writes, Bundle mport mode,
+depth-one readwriters and bounds. The optional target test ingests the original
+XiangShan Queue2 and masked 138-bit SRAM modules from the frozen design and
+checks that no unresolved implementations remain.
 
-Fixtures: `tests/ingest/data/firrtl/memory/`. Models: `build/artifacts/firrtl-memory/`
-and `firrtl-target/`. Logs: playground `ptmp/firrtl-ingest/F06/`. Whole-design
-module linking remains F07.
+Fixtures live in `tests/ingest/data/firrtl/memory/`.

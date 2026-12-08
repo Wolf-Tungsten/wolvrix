@@ -1,8 +1,6 @@
 # Wolvrix IR JSON 规范（StoreJson）
 
-GRH 和 GRHSIM 方言共用本格式。JSON 保存注册的 op 名称、完整类型和图属性。
-仿真图的虚拟归属保存在 op 属性中。CommitSchedule 和 emitter 私有布局在加载图后
-重新构建，见 [仿真流程](../grhsim.md#python-and-checkpoints)。
+JSON 保存注册的 op 名称、完整类型和图属性。JSON 加载器会拒绝旧的仿真检查点。
 
 StoreJson 输出 Wolvrix IR 设计的紧凑 JSON 表示，供 CLI 和测试使用。默认写入 `grh.json`（位于 `StoreOptions::outputDir`，缺省为当前工作目录），并通过 `StoreOptions::jsonMode` 控制排版：
 - `Compact`: 单行最紧凑格式。
@@ -105,13 +103,10 @@ Node ID 必须为本 Graph 实际存在的正 uint32；instance 或 blackbox 端
 
 唯一叶 Node 的正常转换边界已扩展至
 ingest-firrtl→xmr-resolve→hier-flatten→comb-loop-elim→split-static-array→dead-code-elim
-→expr-opt→used-bits→split-nodes→dead-code-elim，
-也支持 grh.verify、stats、memory-init-check 和 multidriven-guard 只读检查。
-带 SemanticTree 的 Graph 进入尚未迁移的后续 pass 或 GrhSIM 转换/分区时，
-PassManager 在该 pass 修改图之前明确拒绝，不自动删除 SemanticTree。
-`grh.combArrayUpdate` 同样只支持上述前序边界；即使没有 SemanticTree，尚未迁移的
-后续 pass 和 emitter 也应明确拒绝，不把它默认为已有位运算。
-没有 SemanticTree 且没有新操作的 Graph 继续执行原有变换流程。
+→expr-opt→used-bits→split-nodes→dead-code-elim，并可继续执行
+[GRH 表达式分析](../transform/grh-expression-passes.md)中的常量、别名与公共表达式优化。
+图也支持 grh.verify、stats、memory-init-check 和 multidriven-guard 检查。
+各 pass 对 SemanticTree 和 `grh.combArrayUpdate` 的输入约束由各自的验证器执行。
 
 生产环境默认省略全部 `def/users` 和 `loc`。加载后以 operation 的 `in/out` 边重建拓扑；`def/users`
 存在时仍校验与 operation 边一致。省略 `loc` 不影响电路或 SemanticTree，但被省略的源码位置在重新加载后不可恢复。
@@ -233,7 +228,6 @@ Python `Session.semantic_stats` 直接遍历已加载 Graph，返回 `trees/root
 
 - 文件使用当前结构和已注册的 op 名称。加载通过 `OpDefination` 解析并验证这些 op。加载创建新的设计实例。
 - 属性对象使用 `{t,v}` 或 `{t,vs}`。图级 metadata 使用同一编码。
-- GRHSIM 使用 `grhsim.edgeDetect` 等注册 op 名称，op 的 `grhsim.partition:string[]` 保存其分区归属。仿真流程检查转换结果和虚拟归属，并从执行配置恢复运行边界。
 - 状态的完整类型使用声明 attrs 的 `width/isSigned/valueType/domain/shape`。
   typed InitSpec 保存为等长数组 `initSpecKinds/Values/Files/Formats/Starts/Counts/Seeds/HasSeeds/Random`，
   数组完整键名均带 `initSpec` 前缀。kind 是 const/fill/readmem/random；start/count=-1

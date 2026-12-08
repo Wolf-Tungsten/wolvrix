@@ -2,7 +2,6 @@
 
 Wolvrix IR 提供基于 SSA 的通用图框架。第 1 至 5 节介绍其数据结构，
 第 6 节介绍 GRH（Graph RTL Hierarchy）方言的 RTL 操作。
-GRHSIM 扩展仿真所需的操作，同一张图可以同时容纳两个方言。
 
 # 目录
 
@@ -237,8 +236,8 @@ width=1、unsigned、FourState。状态声明通过同一 LogicalType 接口访�
 有序 InitSpec 访问初始化；声明、读口及写入数据的 kind/domain 必须一致。
 
 Wolvrix IR 图容器通过 `OpDefination` 注册各方言的 op。每种 op 的派生类提供名称、
-effect、复制和合并许可，以及操作数、结果和属性的校验规则。GRH 与 GRHSIM op 的
-类型标识分别声明在 `dialect/grh/ops.hpp` 和 `dialect/grhsim/ops.hpp`。
+effect、复制和合并许可，以及操作数、结果和属性的校验规则。GRH op 的类型标识
+声明在 `dialect/grh/ops.hpp`。
 
 GRH 的 Value 原生支持**单一元素类型、一维到多维、每维长度编译期确定**的数组，类型记作
 `UInt8[x][y]` 形式（元素类型 + 维度表 `[x, y]`）。数组 Value 仍服从 SSA：一个数组 Value
@@ -271,8 +270,7 @@ shape 恒对应 "canonical index 0 = 最低元素地址" 的布局；SV 源中�
 位布局与 SV 完全一致：如 `b[i]` = `bits[8i+7 : 8i]`，`b[0]` 是最低字节。
 
 **ingest 视角**（stage-04）：声明层的数组维度全部进 shape（unpacked 前导、packed 内层、
-最内层 packed 维为元素位宽）；数组状态统一为 grh.registerDecl+shape 与端口族（"reg 还是 mem"
-由 grhsim 后端分类，与 ingest 无关）。struct 一律字段级拆分（SoA，`c__DOT__a` 命名、
+最内层 packed 维为元素位宽）；数组状态统一为带 shape 的 grh.registerDecl 与端口族。struct 一律字段级拆分（SoA，`c__DOT__a` 命名、
 维度迁移到叶子字段），永不成为 GRH value；struct 端口同样拆分。规则细节见
 `docs/ingest/aggregate-types.md`。
 
@@ -382,7 +380,7 @@ Operation 的核心特性：
 
 ## 3.3 Operation 分类
 
-第 6 节列出 GRH 操作。 [GRHSIM 方言](grhsim-dialect.md)
+第 6 节列出 GRH 操作。
 
 ---
 
@@ -577,15 +575,6 @@ Graph 额外维护 **Generate Group** 列表（`generateGroups()`），作为 De
 - generateGroups 随 declared 身份同路径传播：组的 `scope` 叠加实例路径前缀（如 `gen_loop` → `u_inst$gen_loop`，嵌套实例逐级叠加），`name` 保持裸声明名不变，组内成员重映射到克隆/改名后的新符号（成员名形如 `u_inst$gen_loop$i$sig`）。
 - 同一模块的多实例产生各自独立的组（`scope` 前缀不同）；成员符号在内联中被丢弃时（如子图端口名被父图名取代）相应地从组中移除；组变空则不写入主图。
 - flatten 对已展平图是幂等的：前缀只在内联 `grh.instance` 时叠加，而实例 op 随内联被删除，重复执行不会二次加前缀。
-
-**转换为仿真方言后的去向**：
-
-`grh-to-grhsim` 在同一个 Wolvrix IR Graph 上替换写口、事件和调用。
-declaredSymbols、generateGroups、完整类型和来源继续使用原有结构。
-状态打包保留原声明的 typed view，合并计算的来源采用
-有序去重 union，不能覆盖已有来源。统一 JSON 保存这些图事实，FST 和模块归属
-工具通过最终图与生成 manifest 绑定读取。见 [仿真方言](grhsim-dialect.md)及
-[标准流程](../grhsim.md)。
 
 ---
 
@@ -1103,9 +1092,7 @@ always_latch
 ## 6.4 寄存器
 
 GRH IR 使用**声明 + 端口族**的组合建模全部时序状态。数组状态（含原"存储器"形态）
-统一由带 `shape` 的 grh.registerDecl 声明承接——**IR 层不存在独立的 memory 概念**；reg/mem 的
-存储分类（双缓冲逐行检测 vs 边界采样原地提交）是仿真后端的实现策略，由 grhsim 的
-A7 select-state-stores 重新推导，不属于 IR 语义。
+统一由带 `shape` 的 `grh.registerDecl` 和配套的数组读写端口表示。
 
 ### grh.registerDecl
 

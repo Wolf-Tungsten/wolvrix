@@ -184,8 +184,7 @@ are not cryptographic integrity checks. `firrtl.boundExternalAnnotations` record
 used payloads and `firrtl.pendingExternalAnnotations` retains unused payloads.
 
 Node member/root attributes survive imports and hierarchy flattening, retaining
-individual instance path components. Full GSIM-style node CSE and nonsink node
-consumption remain F08/F09 work. Hierarchical DontTouch and unsupported source
+individual instance path components. Hierarchical DontTouch and unsupported source
 semantics fail explicitly.
 
 Hierarchy flattening collects qualified node inventories and eliminated roots
@@ -194,57 +193,29 @@ to the pass manager's retention census. The batch owns its keys so source
 graphs can be released first. An explicit failed-pass return also publishes
 imports for the attempted expansion; it does not certify that partial graph.
 Inventory imports without a source node policy remain a no-op. Per-operation
-node attributes and the generated simulator's operations are unchanged.
+node attributes remain available for subsequent GRH analysis.
 
 FIRRTL array element connections can form apparent cycles at whole-value
 granularity. Publication preserves `firrtl.pendingCombLoopCheck` and the graph
-for the post-flatten analysis instead of rejecting them during ingest. The
-simulation flow runs `hier-flatten` followed by `comb-loop-elim` with
+for the post-flatten analysis instead of rejecting them during ingest. GRH
+preprocessing runs `hier-flatten` followed by `comb-loop-elim` with
 `fail_on_true_loop=True`, so range analysis resolves false loops and rejects
 real cycles after all cross-module dependencies are visible.
 
-## Node annotations and bounded bringup
+## XiangShan input manifests
 
-The XiangShan Make entry defaults `XS_FIRRTL_NODE_ANNOTATIONS=on` and records
-`node_annotations=true` in the sources manifest. Explicit `off` omits optional
-source node associations and their policy, inventory and retention metadata.
-External implementation annotations such as BlackBox records, source locations,
-and type, linking and semantic checks continue to apply.
+`make xs_firrtl_inputs` records the versioned Chisel FIRRTL input, explicit SV
+resources and ingest options. Use `XS_FIRRTL_INPUT` to select frozen FIRRTL or
+`XS_FIRRTL_SOURCES_MANIFEST` to supply a prepared request with its own options
+and external bindings. The default manifest records `node_annotations=true`;
+set `XS_FIRRTL_NODE_ANNOTATIONS=off` to omit optional source node associations.
+External implementation annotations, source locations and type, linking and
+semantic checks continue to apply.
 
-The default pipeline profile remains `full`; downstream defaults remain
-functional bringup can disable source annotations together with both consumers:
-
-```sh
-XS_GRHSIM_PIPELINE_PROFILE=bringup make xs_firrtl_grhsim \
-  XS_FIRRTL_INPUT=ptmp/xs/rtl/rtl/SimTop.fir \
-  XS_FIRRTL_BUILD=ptmp/firrtl-ingest/functional-bringup \
-  XS_FIRRTL_NODE_ANNOTATIONS=off \
-  XS_GRHSIM_FIRRTL_NODES=off
-```
-
-Use the SV resources, include paths and harness configuration belonging to the
-frozen input. The separate output directory distinguishes this attempt from
-the full profile. The two downstream settings disable source node CSE and
-nonsink source hints respectively; the upstream annotation switch alone does
-not select both downstream policies.
-
-The bringup ordinary GRH pipeline contains exactly nine stages, in order:
-`xmr-resolve`, `multidriven-guard`, `blackbox-guard`, `latch-transparent-read`,
-`hier-flatten`, `comb-loop-elim`, `split-static-array`, `dead-code-elim`, and
-`memory-init-check`. The static array split and independent DCE use
-`keep_declared_symbols=False`; other production passes retain their explicit declaration policy.
-The profile omits ordinary GRH `simplify` and its two surrounding explicit `grh.verify` calls. Conversion still
-runs complete structural verification before and after `grh-to-grhsim`; later
-GrhSIM optimization, partitioning and emit follow the shared pipeline.
-
-The Make target bounds the complete FIRRTL-to-C++ producer with
-`timeout --signal=KILL 20m`. Starting at producer launch, FIRRTL input, ingest,
-all GRH passes, checkpoints, conversion, partitioning and C++ emit share that
-single deadline. Expiry sends SIGKILL immediately; checkpoints and profiles do
-not reset the budget. This documents a bringup configuration, without claiming
-completed full-chip generation, simulation or equivalence. The original
-annotated full-profile/prefer validation and performance comparisons remain
-separate work.
+`make xs_firrtl_pipeline_manifest` records the ordered GRH preprocessing stages
+for the selected top. `make xs_firrtl_harness_inputs` snapshots the generated
+DiffTest harness inputs associated with the selected FIRRTL. The source and
+pipeline manifests can be prepared from an explicit input without generating SV.
 
 ## Generated source identity
 
@@ -301,10 +272,9 @@ publication and diagnostic order.
 ## Validation
 
 Use playground Make targets `test_ingest_mixed`, `test_ingest_python`,
-`test_firrtl_target`, `test_wolvrix` and `test_grhsim_flow`. Compiled fixtures
-cover both alternating directions, typed parameters, aggregate/flip/array ABI,
-macros/includes, all three blackbox transports and edge-sensitive DPI effects.
-Negative cases require no design publication. The frozen target executes original
-XiangShan `MbistClockGateCell` with its inline SV `ClockGate` latch, alongside
-queue/SRAM/JTAG scoreboards. This establishes neither full-chip equivalence
-nor a simulation speedup.
+`test_firrtl_target` and `test_wolvrix`. The fixtures cover both mixed-language
+directions, typed parameters, aggregate/flip/array ABI, macros and includes,
+all three blackbox transports and DPI effect lowering. Negative cases check
+that ingest publishes no partial design. The optional frozen test checks the
+original XiangShan `MbistClockGateCell` with its inline SV `ClockGate` latch,
+alongside Queue2, SRAM and JTAG modules.

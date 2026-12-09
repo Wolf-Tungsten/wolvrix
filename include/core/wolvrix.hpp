@@ -1421,6 +1421,8 @@ public:
                                                                        SemanticId target) const;
     void reserveSemanticBoundaryUses(std::size_t count);
     void addSemanticBoundaryUse(SemanticBoundaryUse use);
+    // Storage imports retain repeated evidence created by graph redirects.
+    void appendSemanticBoundaryUse(SemanticBoundaryUse use);
     void replaceSemanticBoundaryUsesForNode(SemanticId target, std::span<const SemanticBoundaryUse> uses);
     void replaceSemanticBoundarySource(SemanticId source, SemanticId replacement, ValueId value,
                                        std::span<const SemanticId> targets);
@@ -1707,6 +1709,7 @@ private:
         BoundaryOperationIndex = 1u << 3,
     };
     void indexSemanticBoundaryUses(uint8_t mask) const;
+    void insertSemanticBoundaryUse(SemanticBoundaryUse use, bool deduplicate);
     void eraseSemanticBoundaryUse(std::size_t index);
     void eraseSemanticBoundaryUses(SemanticId node);
     void eraseSemanticBoundaryUses(ValueId value);

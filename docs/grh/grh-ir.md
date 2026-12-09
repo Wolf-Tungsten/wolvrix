@@ -397,6 +397,10 @@ Graph 是 Wolvrix IR 的模块级容器。SV ingest 用它表示 SystemVerilog �
 - **符号表**：管理 Value 和 Operation 的符号名
 - **SemanticTree**：记录语义分区的层次及 op 成员关系，随图持久化。改写图的 pass 负责维护相关成员关系。
 
+GRHB v3 保存 SemanticTree 的 Path/Node ID 及分配水位、值与操作成员关系、边界记录和源绑定。
+成员、边界与绑定中的操作和值使用图内检查点编号，加载后关联到恢复的实体。
+没有 SemanticTree 的设计继续使用 GRHB v2。读取端支持 v2 和 v3。
+
 ## 4.2 端口系统
 
 Graph 支持三种端口类型，对应 SystemVerilog 的端口方向：

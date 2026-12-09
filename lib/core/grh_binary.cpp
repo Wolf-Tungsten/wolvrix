@@ -1,5 +1,4 @@
 #include "core/grh_binary.hpp"
-#include "core/detail/serialization_ids.hpp"
 #include "core/op_definition.hpp"
 
 #include <algorithm>
@@ -28,7 +27,8 @@ namespace wolvrix::lib::store
 
         constexpr std::string_view magic("\x89" "GRHB\r\n\x1a", 8);
         constexpr std::string_view footer("GRHBEND\0", 8);
-        constexpr uint32_t formatVersion = 2;
+        constexpr uint32_t plainVersion = 2;
+        constexpr uint32_t semanticVersion = 3;
         static_assert(sizeof(double) == sizeof(uint64_t) && std::numeric_limits<double>::is_iec559);
         static_assert(std::endian::native == std::endian::little ||
                       std::endian::native == std::endian::big);
@@ -38,7 +38,7 @@ namespace wolvrix::lib::store
             throw std::runtime_error("GRHB: " + std::string(message));
         }
 
-        // The v2 wire layout uses little-endian fixed-width scalars. Variable
+        // The wire layout uses little-endian fixed-width scalars. Variable
         // fields and dense graph-local references have uint32_t lengths/IDs.
         class Writer
         {
@@ -397,36 +397,38 @@ namespace wolvrix::lib::store
             invalid("unknown value type");
         }
 
-        class ValueReferences
+        template<typename EntityId>
+        class EntityReferences
         {
         public:
-            explicit ValueReferences(const Graph &graph) : liveValues_(graph.values())
+            explicit EntityReferences(std::span<const EntityId> entities) : live_(entities)
             {
                 uint32_t largestIndex = 0;
-                for (const auto value : liveValues_) {
-                    largestIndex = std::max(largestIndex, value.index);
+                for (const auto entity : live_) {
+                    largestIndex = std::max(largestIndex, entity.index);
                 }
-                values_.resize(static_cast<std::size_t>(largestIndex) + 1);
-                detail::forEachSerializedValue(graph, [&](uint32_t index, ValueId value) {
-                    values_[value.index] = index;
-                });
+                indices_.resize(static_cast<std::size_t>(largestIndex) + 1);
+                uint32_t ordinal = 0;
+                for (const auto entity : live_) {
+                    indices_[entity.index] = ++ordinal;
+                }
             }
 
-            uint32_t get(ValueId value) const
+            uint32_t get(EntityId entity) const
             {
-                if (value.index >= values_.size()) {
-                    invalid("value reference is outside the graph's live values");
+                if (entity.index >= indices_.size()) {
+                    invalid("reference is outside the graph's live entities");
                 }
-                const auto index = values_[value.index];
-                if (index == 0 || liveValues_[index - 1] != value) {
-                    invalid("value reference is outside the graph's live values");
+                const auto index = indices_[entity.index];
+                if (index == 0 || live_[index - 1] != entity) {
+                    invalid("reference is outside the graph's live entities");
                 }
                 return index;
             }
 
         private:
-            std::span<const ValueId> liveValues_;
-            std::vector<uint32_t> values_;
+            std::span<const EntityId> live_;
+            std::vector<uint32_t> indices_;
         };
 
         class OperationKinds
@@ -434,19 +436,7 @@ namespace wolvrix::lib::store
         public:
             void collect(const Graph &graph)
             {
-                if (graph.semanticTree() || !graph.semanticBindings().empty() ||
-                    !graph.semanticBoundaryUses().empty()) {
-                    invalid("semantic trees and bindings are not supported by version 2");
-                }
-                for (const auto value : graph.values()) {
-                    if (!graph.valueSemanticIds(value).empty()) {
-                        invalid("semantic value ownership is not supported by version 2");
-                    }
-                }
                 for (const auto op : graph.operations()) {
-                    if (!graph.opSemanticIds(op).empty()) {
-                        invalid("semantic operation ownership is not supported by version 2");
-                    }
                     const auto kind = graph.opKind(op);
                     if (ids_.contains(kind)) {
                         continue;
@@ -478,10 +468,104 @@ namespace wolvrix::lib::store
             std::vector<std::string_view> names_;
         };
 
-        void writeGraph(Writer &writer, const Graph &graph, const OperationKinds &kinds)
+        template<typename EntityId>
+        EntityId readEntityRef(Reader &reader, std::span<const EntityId> entities, bool allowEmpty = false)
+        {
+            const auto index = reader.number<uint32_t>();
+            if (index == 0 && allowEmpty) {
+                return {};
+            }
+            if (index == 0 || index > entities.size()) {
+                invalid("unknown graph entity reference");
+            }
+            return entities[index - 1];
+        }
+
+        void writeSemantics(Writer &writer, WriteStrings &strings, const Graph &graph,
+                            const EntityReferences<ValueId> &valueRefs)
+        {
+            const auto *tree = graph.semanticTree();
+            writer.number(static_cast<uint8_t>(tree != nullptr));
+            if (!tree) {
+                return;
+            }
+            const auto errors = graph.validateSemanticTree();
+            if (!errors.empty()) {
+                invalid("invalid SemanticTree in " + graph.symbol() + ": " + errors.front());
+            }
+            writer.string(tree->sourceUnit());
+            writer.string(tree->circuit());
+            writer.string(tree->pathName(tree->root()));
+            writer.number(static_cast<uint8_t>(tree->namesFlattened()));
+
+            // Slot order keeps Path and Node IDs stable. An empty name marks
+            // a hole. Each table extends to its allocation watermark.
+            writer.count(tree->pathCapacity() - 2);
+            for (SemanticPathId id = 2; id < tree->pathCapacity(); ++id) {
+                const bool present = tree->pathContains(id);
+                writer.string(present ? tree->pathName(id) : std::string_view{});
+                if (present) {
+                    writer.number(tree->pathEntry(id).parent);
+                }
+            }
+            writer.count(tree->nextNodeId() - 1);
+            for (SemanticId id = 1; id < tree->nextNodeId(); ++id) {
+                const bool present = tree->contains(id);
+                writer.string(present ? tree->name(id) : std::string_view{});
+                if (present) {
+                    writer.number(tree->node(id).parent);
+                }
+            }
+
+            const auto writeOwners = [&](std::span<const SemanticId> owners) {
+                writer.count(owners.size());
+                for (const auto id : owners) writer.number(id);
+            };
+            for (const auto value : graph.values()) writeOwners(graph.valueSemanticIds(value));
+            for (const auto op : graph.operations()) writeOwners(graph.opSemanticIds(op));
+
+            const EntityReferences opRefs(graph.operations());
+            const auto writeValueRef = [&](ValueId id) { writer.number(id ? valueRefs.get(id) : 0); };
+            const auto writeOpRef = [&](OperationId id) { writer.number(id ? opRefs.get(id) : 0); };
+            const auto boundaries = graph.semanticBoundaryUses();
+            writer.count(std::ranges::count_if(boundaries, [](const SemanticBoundaryUse &use) {
+                return use.source && use.target;
+            }));
+            for (const auto &use : boundaries) {
+                if (!use.source || !use.target) continue;
+                writer.number(use.source);
+                writer.number(use.target);
+                writeValueRef(use.value);
+                writeOpRef(use.user);
+                writer.number(use.operandIndex);
+                strings.write(writer, requireName(use.kind));
+            }
+
+            const auto writeIntList = [&](std::span<const int64_t> items) {
+                writer.count(items.size());
+                for (const auto item : items) writer.number(item);
+            };
+            const auto bindings = graph.semanticBindings();
+            writer.count(bindings.size());
+            for (const auto &binding : bindings) {
+                writer.number(binding.semantic);
+                strings.write(writer, toString(binding.role));
+                writeValueRef(binding.value);
+                writeOpRef(binding.operation);
+                writeIntList(binding.projection);
+                writeIntList(binding.shape);
+                writeIntList(binding.shapeFieldDepths);
+                writer.number(binding.sourceWidth);
+                writer.number(static_cast<uint8_t>(binding.sourceSigned));
+                writer.number(binding.sourceBitOffset);
+                writer.number(binding.sourceBitWidth);
+            }
+        }
+
+        void writeGraph(Writer &writer, const Graph &graph, const OperationKinds &kinds, uint32_t version)
         {
             WriteStrings strings;
-            const ValueReferences refs(graph);
+            const EntityReferences refs(graph.values());
             writer.string(requireName(graph.symbol()));
             writer.count(graph.values().size());
             writer.count(graph.operations().size());
@@ -566,6 +650,9 @@ namespace wolvrix::lib::store
                 writer.number(refs.get(port.out));
                 writer.number(refs.get(port.oe));
             }
+            if (version >= semanticVersion) {
+                writeSemantics(writer, strings, graph, refs);
+            }
         }
 
         template<typename ReadEntry>
@@ -582,7 +669,124 @@ namespace wolvrix::lib::store
             }
         }
 
-        Graph &readGraph(Reader &reader, Design &design, std::span<const OperationKind> kinds)
+        void readSemanticPaths(Reader &reader, SemanticTree &tree)
+        {
+            struct PathRecord {
+                std::string_view name;
+                SemanticPathId parent = 0;
+                bool visited = false;
+            };
+            const auto count = reader.count(4);
+            if (count > std::numeric_limits<SemanticPathId>::max() - 2) {
+                invalid("too many semantic Path slots");
+            }
+            std::vector<PathRecord> paths(static_cast<std::size_t>(count) + 2);
+            for (SemanticPathId id = 2; id < paths.size(); ++id) {
+                auto &path = paths[id];
+                path.name = reader.string();
+                if (!path.name.empty()) path.parent = reader.number<SemanticPathId>();
+            }
+            // Parent IDs can be greater than their child IDs. Restore each
+            // chain in root-to-leaf order and reject detached paths and cycles.
+            std::vector<SemanticPathId> pending;
+            for (SemanticPathId id = 2; id < paths.size(); ++id) {
+                if (paths[id].name.empty()) continue;
+                auto current = id;
+                while (!tree.pathContains(current)) {
+                    if (current < 2 || current >= paths.size() || paths[current].name.empty()) {
+                        invalid("semantic Path has an unknown parent");
+                    }
+                    auto &path = paths[current];
+                    if (path.visited) invalid("semantic Path cycle");
+                    path.visited = true;
+                    pending.push_back(current);
+                    current = path.parent;
+                }
+                while (!pending.empty()) {
+                    const auto child = pending.back();
+                    pending.pop_back();
+                    tree.importPath(child, paths[child].parent, paths[child].name);
+                }
+            }
+            tree.setNextPathId(count + 2);
+        }
+
+        void readSemantics(Reader &reader, ReadStrings &strings, Graph &graph, std::span<const ValueId> values)
+        {
+            if (!reader.boolean()) {
+                return;
+            }
+            std::string sourceUnit(reader.string());
+            std::string circuit(reader.string());
+            std::string module(requireName(reader.string()));
+            const bool flattened = reader.boolean();
+            auto &tree = graph.getOrCreateSemanticTree(std::move(sourceUnit), std::move(circuit), std::move(module));
+            readSemanticPaths(reader, tree);
+            const auto nodeSlots = reader.count(4);
+            if (nodeSlots == std::numeric_limits<SemanticId>::max()) {
+                invalid("too many semantic Node slots");
+            }
+            for (SemanticId id = 1; id <= nodeSlots; ++id) {
+                const auto name = reader.string();
+                if (!name.empty()) tree.importNode(id, reader.number<SemanticPathId>(), name);
+            }
+            tree.setNextNodeId(nodeSlots + 1);
+            tree.setNamesFlattened(flattened);
+
+            std::vector<SemanticId> owners;
+            const auto readOwners = [&](auto entity, auto setIds, auto getIds) {
+                const auto count = reader.count(4);
+                if (!count) return;
+                owners.clear();
+                owners.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) owners.push_back(reader.number<SemanticId>());
+                (graph.*setIds)(entity, owners);
+                if ((graph.*getIds)(entity).size() != count) invalid("duplicate semantic owner");
+            };
+            for (const auto value : values) readOwners(value, &Graph::setValueSemanticIds, &Graph::valueSemanticIds);
+            const auto operations = graph.operations();
+            for (const auto op : operations) readOwners(op, &Graph::setOpSemanticIds, &Graph::opSemanticIds);
+
+            const auto boundaries = reader.count(24);
+            graph.reserveSemanticBoundaryUses(boundaries);
+            for (uint32_t i = 0; i < boundaries; ++i) {
+                SemanticBoundaryUse use;
+                use.source = reader.number<SemanticId>();
+                use.target = reader.number<SemanticId>();
+                use.value = readEntityRef(reader, values, true);
+                use.user = readEntityRef(reader, operations, true);
+                use.operandIndex = reader.number<uint32_t>();
+                use.kind = requireName(strings.read(reader));
+                graph.appendSemanticBoundaryUse(std::move(use));
+            }
+            const auto readIntList = [&] {
+                return readVector<int64_t>(reader.count(8), [&] { return reader.number<int64_t>(); });
+            };
+            const auto bindings = reader.count(41);
+            for (uint32_t i = 0; i < bindings; ++i) {
+                SemanticBinding binding;
+                binding.semantic = reader.number<SemanticId>();
+                const auto role = parseSemanticBindingRole(strings.read(reader));
+                if (!role) invalid("unknown semantic binding role");
+                binding.role = *role;
+                binding.value = readEntityRef(reader, values, true);
+                binding.operation = readEntityRef(reader, operations, true);
+                binding.projection = readIntList();
+                binding.shape = readIntList();
+                binding.shapeFieldDepths = readIntList();
+                binding.sourceWidth = reader.number<int32_t>();
+                binding.sourceSigned = reader.boolean();
+                binding.sourceBitOffset = reader.number<int32_t>();
+                binding.sourceBitWidth = reader.number<int32_t>();
+                graph.addSemanticBinding(std::move(binding));
+            }
+            const auto errors = graph.validateSemanticTree();
+            if (!errors.empty()) {
+                invalid("invalid SemanticTree in " + graph.symbol() + ": " + errors.front());
+            }
+        }
+
+        Graph &readGraph(Reader &reader, Design &design, std::span<const OperationKind> kinds, uint32_t version)
         {
             ReadStrings strings;
             const auto name = requireName(reader.string());
@@ -657,13 +861,8 @@ namespace wolvrix::lib::store
                 values.push_back(value);
             }
 
-            auto valueRef = [&]() {
-                const auto index = reader.number<uint32_t>();
-                if (index == 0 || index > values.size()) {
-                    invalid("unknown graph value reference");
-                }
-                return values[index - 1];
-            };
+            const std::span<const ValueId> valueTable(values);
+            const auto valueRef = [&] { return readEntityRef(reader, valueTable); };
             for (uint32_t i = 0; i < opCount; ++i) {
                 const auto name = reader.string();
                 const auto kind = reader.number<uint16_t>();
@@ -719,6 +918,9 @@ namespace wolvrix::lib::store
             if (!inouts.empty()) {
                 graph.bindInoutPorts(inouts);
             }
+            if (version >= semanticVersion) {
+                readSemantics(reader, strings, graph, valueTable);
+            }
             return graph;
         }
 
@@ -731,16 +933,18 @@ namespace wolvrix::lib::store
             }
 
             OperationKinds kinds;
+            auto version = plainVersion;
             for (const auto *graph : graphs) {
                 kinds.collect(*graph);
+                if (graph->semanticTree()) version = semanticVersion;
             }
 
             writer.bytes(magic);
-            writer.number(formatVersion);
+            writer.number(version);
             kinds.write(writer);
             writer.count(graphs.size());
             for (const auto *graph : graphs) {
-                writeGraph(writer, *graph, kinds);
+                writeGraph(writer, *graph, kinds, version);
             }
 
             writer.count(design.declaredSymbols().size());
@@ -785,7 +989,7 @@ namespace wolvrix::lib::store
                 invalid("invalid signature");
             }
             const auto version = header.number<uint32_t>();
-            if (version != formatVersion) {
+            if (version != plainVersion && version != semanticVersion) {
                 invalid("unsupported version " + std::to_string(version));
             }
             if (data.size() < magic.size() + sizeof(version) + footer.size() || !data.ends_with(footer)) {
@@ -817,7 +1021,7 @@ namespace wolvrix::lib::store
             std::vector<Graph *> graphs;
             graphs.reserve(graphCount);
             for (uint32_t i = 0; i < graphCount; ++i) {
-                graphs.push_back(&readGraph(reader, design, kinds));
+                graphs.push_back(&readGraph(reader, design, kinds, version));
             }
             const auto declaredCount = reader.count(4);
             for (uint32_t i = 0; i < declaredCount; ++i) {

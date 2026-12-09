@@ -111,6 +111,7 @@ public:
     SemanticId nextNodeId() const noexcept { return static_cast<SemanticId>(nodes_.size()); }
     void setNextNodeId(SemanticId next);
     std::size_t pathCapacity() const noexcept { return paths_.size(); }
+    void setNextPathId(SemanticPathId next);
     std::size_t nameBytes() const noexcept { return names_.size(); }
     bool contains(SemanticId id) const noexcept { return id && id < nodes_.size() && nodes_[id].nameSize; }
     bool pathContains(SemanticPathId id) const noexcept { return id && id < paths_.size() && paths_[id].nameSize; }

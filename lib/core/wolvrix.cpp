@@ -3781,19 +3781,32 @@ namespace wolvrix::lib::core
 
     void Graph::addSemanticBoundaryUse(SemanticBoundaryUse use)
     {
+        insertSemanticBoundaryUse(std::move(use), true);
+    }
+
+    void Graph::appendSemanticBoundaryUse(SemanticBoundaryUse use)
+    {
+        insertSemanticBoundaryUse(std::move(use), false);
+    }
+
+    void Graph::insertSemanticBoundaryUse(SemanticBoundaryUse use, bool deduplicate)
+    {
         if (!semanticTree_ || !semanticTree_->contains(use.source) || !semanticTree_->contains(use.target) ||
             use.kind.empty()) throw std::invalid_argument("Semantic boundary refers to an invalid Node");
         if (use.value) { use.value.assertGraph(id()); if (!store_->valueAlive(use.value))
             throw std::invalid_argument("Semantic boundary value is not live"); }
         if (use.user) { use.user.assertGraph(id()); if (!store_->opAlive(use.user))
             throw std::invalid_argument("Semantic boundary user is not live"); }
-        indexSemanticBoundaryUses(BoundaryTargetIndex);
-        if (use.target < semanticBoundaryTargets_.size())
-            for (const auto row : semanticBoundaryTargets_[use.target])
-                if (semanticBoundaryUses_[row] == use) return;
+        if (deduplicate) {
+            indexSemanticBoundaryUses(BoundaryTargetIndex);
+            if (use.target < semanticBoundaryTargets_.size())
+                for (const auto row : semanticBoundaryTargets_[use.target])
+                    if (semanticBoundaryUses_[row] == use) return;
+        }
         if (semanticExchangeObserver_) semanticExchangeObserver_->touch(use.target, false);
         const auto index = semanticBoundaryUses_.size();
-        appendIndexedRow(semanticBoundaryTargets_, semanticBoundaryTargetSlots_, use.target, index);
+        if ((semanticBoundaryIndexMask_ & BoundaryTargetIndex) != 0)
+            appendIndexedRow(semanticBoundaryTargets_, semanticBoundaryTargetSlots_, use.target, index);
         if ((semanticBoundaryIndexMask_ & BoundarySourceIndex) != 0)
             appendIndexedRow(semanticBoundarySources_, semanticBoundarySourceSlots_, use.source, index);
         if ((semanticBoundaryIndexMask_ & BoundaryValueIndex) != 0 && use.value)

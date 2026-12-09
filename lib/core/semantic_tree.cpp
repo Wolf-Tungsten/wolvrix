@@ -99,6 +99,11 @@ void SemanticTree::setNextNodeId(SemanticId next) {
     nodes_.resize(next);
     sealedNodeIds_ = next;
 }
+void SemanticTree::setNextPathId(SemanticPathId next) {
+    if (next < paths_.size())
+        throw std::invalid_argument("Semantic Path ID watermark precedes allocated identities");
+    paths_.resize(next);
+}
 SemanticPathId SemanticTree::addPath(SemanticPathId parent, std::string_view name) {
     if (!pathContains(parent)) throw std::invalid_argument("Semantic Path parent is invalid");
     const auto found = pathIndex_.find(pathHash(parent, name));

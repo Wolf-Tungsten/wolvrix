@@ -93,6 +93,7 @@ endif()
 add_library(wolvrix-grh-core-objects OBJECT
     lib/core/allocator.cpp
     lib/core/diagnostics.cpp
+    lib/core/grh_binary.cpp
     lib/core/wolvrix.cpp
     lib/core/semantic_tree.cpp
     lib/core/op_definition.cpp
@@ -594,6 +595,11 @@ target_compile_definitions(store-json-ir
 )
 
 register_test_exe(store-json-ir)
+
+add_executable(store-grh-binary tests/store/test_grh_binary.cpp)
+target_link_libraries(store-grh-binary PRIVATE wolvrix-lib)
+target_compile_definitions(store-grh-binary PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(store-grh-binary)
 
 add_executable(store-load-origin-attrs
     tests/store/test_store_load_origin_attrs.cpp

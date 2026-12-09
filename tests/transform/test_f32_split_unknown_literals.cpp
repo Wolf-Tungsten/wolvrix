@@ -1,3 +1,5 @@
+#include "../../lib/transform/logic_eval.hpp"
+#include "../../lib/transform/rewrite.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
@@ -84,6 +86,55 @@ void run(Fixture& fixture, bool dce)
         fixture.graph.validateUseLists().empty(), "unknown-literal split left invalid references");
 }
 
+slang::SVInt evaluateInitialValue(const Graph& graph, ValueId value)
+{
+    namespace grh = wolvrix::lib::dialect::grh;
+    namespace transform = wolvrix::lib::transform;
+    require(bool(value), "unknown-literal fixture lost an output");
+    const auto operation = graph.valueDef(value);
+    require(bool(operation), "unknown-literal fixture lost a definition");
+    if (const auto bits = transform::detail::constantBits(graph, value)) {
+        return *bits;
+    }
+    const auto kind = graph.opKind(operation);
+    if (kind == grh::op::registerReadPort) {
+        const auto symbol = readAttribute<std::string>(graph, operation, "regSymbol");
+        require(symbol.has_value(), "unknown-literal register read lost its symbol");
+        const auto declaration = graph.findOperation(*symbol);
+        require(declaration && graph.opKind(declaration) == grh::op::registerDecl,
+                "unknown-literal register read lost its declaration");
+        const auto type = grh::stateLogicalType(graph, declaration);
+        require(type == graph.valueLogicalType(value), "unknown-literal register read changed type");
+        const auto init = grh::stateInitSpec(graph, declaration);
+        require(init.size() == 1 && init.front().kind == grh::InitKind::Constant,
+                "unknown-literal register lost its constant initializer");
+        if (init.front().value == "x") {
+            return slang::SVInt::createFillX(type.width, type.isSigned);
+        }
+        return slang::SVInt::fromString(init.front().value).resize(type.width);
+    }
+
+    std::vector<slang::SVInt> operands;
+    for (const auto operand : graph.opOperands(operation)) {
+        operands.push_back(evaluateInitialValue(graph, operand));
+    }
+    const auto bits = transform::detail::evaluateLogicOperation(graph, operation, operands, kind);
+    require(bits.has_value(), "unexpected unknown-literal operation " + std::string(toString(kind)));
+    return *bits;
+}
+
+void checkBits(const Graph& graph, const std::string& pattern, const std::string& stage)
+{
+    // This fixture has no writers, so every output observes the initial value.
+    for (std::size_t bit = 0; bit < pattern.size(); ++bit) {
+        const auto name = "bit" + std::to_string(bit);
+        const auto expected = slang::SVInt::fromString(std::string("1'b") + pattern[pattern.size() - bit - 1]);
+        const auto actual = evaluateInitialValue(graph, graph.outputPortValue(name));
+        require(actual.getBitWidth() == 1 && exactlyEqual(actual, expected),
+                stage + " " + name + " expected " + expected.toString() + " but was " + actual.toString());
+    }
+}
+
 void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern, bool defaultInit = false)
 {
     Fixture fixture(nodes);
@@ -120,6 +171,7 @@ void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern, boo
             }
         }
     }
+    checkBits(graph, pattern, "before SplitNodes");
     run(fixture, false);
     if (nodes) {
         require(!graph.semanticTree()->contains(parent), "unknown-literal parent did not retire");
@@ -135,7 +187,9 @@ void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern, boo
         }
         require(members == 2, "unknown initializer was not materialized into state members");
     }
+    checkBits(graph, pattern, "after SplitNodes");
     run(fixture, true);
+    checkBits(graph, pattern, "after DCE");
 }
 } // namespace
 

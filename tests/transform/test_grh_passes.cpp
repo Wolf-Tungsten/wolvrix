@@ -1,3 +1,4 @@
+#include "../../lib/transform/logic_eval.hpp"
 #include "../../lib/transform/rewrite.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "core/store.hpp"
@@ -27,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -107,6 +109,59 @@ bool run(::wolvrix::lib::core::Design& design, std::unique_ptr<::wolvrix::lib::c
     const auto json = store.storeToString(design); require(json.has_value(), "checkpoint store failed");
     auto loaded = ::wolvrix::lib::core::Design::fromJsonString(*json);
     require(run(loaded, std::make_unique<transform::GrhVerifyPass>()), "checkpoint verify failed"); return loaded;
+}
+
+using F24Inputs = std::unordered_map<::wolvrix::lib::core::ValueId, uint64_t,
+                                     ::wolvrix::lib::core::ValueIdHash>;
+
+slang::SVInt evaluateF24Value(const ::wolvrix::lib::core::Graph& graph,
+                             ::wolvrix::lib::core::ValueId value, const F24Inputs& inputs) {
+    namespace core = wolvrix::lib::core;
+    namespace grh = wolvrix::lib::dialect::grh;
+    require(bool(value), "F24 fixture references a missing value");
+    const auto width = graph.valueWidth(value);
+    const auto isSigned = graph.valueSigned(value);
+    if (const auto input = inputs.find(value); input != inputs.end()) {
+        return slang::SVInt(width, input->second, isSigned);
+    }
+    const auto operation = graph.valueDef(value);
+    require(bool(operation), "F24 fixture has an unbound input");
+    if (const auto bits = transform::detail::constantBits(graph, value)) {
+        return *bits;
+    }
+    std::vector<slang::SVInt> operands;
+    for (const auto operand : graph.opOperands(operation)) {
+        operands.push_back(evaluateF24Value(graph, operand, inputs));
+    }
+    const auto kind = graph.opKind(operation);
+    if (kind == grh::op::registerReadArrayPort) {
+        // The indexed-read fixture observes a one-dimensional register's initial value.
+        const auto symbol = core::readAttribute<std::string>(graph, operation, "regSymbol");
+        const auto declaration = symbol ? graph.findOperation(*symbol) : core::OperationId{};
+        require(bool(declaration), "F24 indexed read lost its register");
+        const auto type = grh::stateLogicalType(graph, declaration);
+        require(type.shape.size() == 1 && operands.size() == 1 && width * type.shape.front() == type.width,
+                "F24 indexed read has unexpected geometry");
+        const auto address = operands.front().as<int64_t>();
+        require(address && *address >= 0 && *address < type.shape.front(),
+                "F24 indexed read has an out-of-bounds address");
+        const auto init = grh::stateInitSpec(graph, declaration);
+        require(init.size() == 1 && init.front().kind == grh::InitKind::Constant,
+                "F24 indexed read lost its literal initializer");
+        const auto start = static_cast<slang::bitwidth_t>(*address * width);
+        auto row = slang::SVInt::fromString(init.front().value).slice(start + width - 1, start);
+        row.setSigned(isSigned);
+        return row;
+    }
+    const auto bits = transform::detail::evaluateLogicOperation(graph, operation, operands, kind);
+    require(bits.has_value(), "F24 fixture cannot evaluate " + std::string(core::toString(kind)));
+    return *bits;
+}
+
+void checkF24Output(const ::wolvrix::lib::core::Graph& graph, std::string_view port, const F24Inputs& inputs,
+                    const slang::SVInt& expected, const std::string& message) {
+    const auto actual = evaluateF24Value(graph, graph.outputPortValue(port), inputs);
+    require(actual.getBitWidth() == expected.getBitWidth() && exactlyEqual(actual, expected), message);
 }
 
 void testOperandReplacement() {
@@ -287,6 +342,17 @@ void testF24UsedBitsIndexedReadKeepsFullIndex() {
     b.output("selected", b.read(state, {indexView}));
     b.output("index_low", b.slice(computedIndex, 0, 1));
     roundTrip(b.design);
+    const auto checkReads = [&](std::string_view stage) {
+        for (uint64_t index = 0; index < 16; ++index) {
+            const F24Inputs inputs{{rawIndex, index}};
+            checkF24Output(b.graph, "selected", inputs, slang::SVInt(8, index, false),
+                           "F24 indexed read selected the wrong row at address " + std::to_string(index) +
+                               " " + std::string(stage));
+            checkF24Output(b.graph, "index_low", inputs, slang::SVInt(1, index & 1, false),
+                           "F24 indexed read changed the low address bit " + std::string(stage));
+        }
+    };
+    checkReads("before UsedBits");
 
     // The low-bit output alone would narrow computedIndex to one bit. The
     // indexed read must demand all four address bits through the assign view.
@@ -296,10 +362,12 @@ void testF24UsedBitsIndexedReadKeepsFullIndex() {
             "F24 UsedBits narrowed an observable indexed-read address");
     require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
             "F24 UsedBits left a live invalid assign before the DCE boundary");
+    checkReads("after UsedBits");
     require(run(b.design, std::make_unique<transform::DeadCodeElimPass>(), nullptr, false),
             "F24 explicit DCE failed after indexed-read demand propagation");
     require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
             "F24 indexed-read fixture became invalid after explicit DCE");
+    checkReads("after DCE");
 }
 
 void testF24UsedBitsPreservesFourStateArithmetic() {
@@ -314,6 +382,12 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
         const auto result = b.compute(kind, b.type(multiply ? 16 : 9), {lhs, rhs});
         b.output("low", b.slice(result, 0, 4));
         auto reference = roundTrip(b.design);
+        const auto allX = slang::SVInt::createFillX(4, false);
+        const auto checkUnknowns = [&](const ::wolvrix::lib::core::Graph& graph, std::string_view stage) {
+            checkF24Output(graph, "low", {}, allX, "F24 high-X arithmetic lost unknown low bits " +
+                           std::string(stage));
+        };
+        checkUnknowns(*reference.findGraph("top"), "before UsedBits");
         require(run(b.design, std::make_unique<transform::UsedBitsPass>(), nullptr, false),
                 "F24 FourState arithmetic UsedBits failed");
         require(b.graph.valueWidth(packed) == 8 && b.graph.valueWidth(lhs) == (multiply ? 8 : 9) &&
@@ -321,14 +395,18 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
                 "F24 UsedBits narrowed FourState arithmetic or its operand cone");
         require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
                 "F24 FourState arithmetic became invalid before explicit DCE");
+        checkUnknowns(b.graph, "after UsedBits");
         require(run(b.design, std::make_unique<transform::DeadCodeElimPass>(), nullptr, false),
                 "F24 explicit DCE failed after FourState arithmetic UsedBits");
         require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
                 "F24 FourState arithmetic became invalid after explicit DCE");
+        checkUnknowns(b.graph, "after DCE");
 
         require(run(reference, std::make_unique<transform::ConstantAnalysisPass>()) &&
                     run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "F24 high-X arithmetic constant analysis failed");
+        checkUnknowns(*reference.findGraph("top"), "after constant analysis on the original graph");
+        checkUnknowns(b.graph, "after constant analysis on the rewritten graph");
     }
 
     // TwoState arithmetic retains the modular low-prefix optimization.
@@ -348,6 +426,17 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
                 "F24 UsedBits stopped narrowing TwoState arithmetic");
         require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
                 "F24 TwoState arithmetic became invalid after UsedBits");
+        for (uint64_t lhsBits = 0; lhsBits < 256; ++lhsBits) {
+            const uint64_t rhsBits = 255 - lhsBits;
+            uint64_t expected = lhsBits * rhsBits;
+            if (kind == ::wolvrix::lib::dialect::grh::op::add) {
+                expected = lhsBits + rhsBits;
+            } else if (kind == ::wolvrix::lib::dialect::grh::op::sub) {
+                expected = lhsBits - rhsBits;
+            }
+            checkF24Output(b.graph, "low", {{lhs, lhsBits}, {rhs, rhsBits}}, slang::SVInt(4, expected & 15, false),
+                           "F24 UsedBits changed the low arithmetic bits for lhs " + std::to_string(lhsBits));
+        }
     }
 }
 
@@ -461,6 +550,11 @@ void testF24SplitNodesShapedInputView() {
         require(b.graph.opKind(view) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
                     b.graph.opOperands(view)[0] == input,
                 "SplitNodes did not preserve the shaped source of the scalar slice");
+        for (uint64_t bits = 0; bits < 256; ++bits) {
+            const uint64_t packed = bits * 0x010101u;
+            checkF24Output(b.graph, "selected", {{input, packed}}, slang::SVInt(5, (packed >> 9) & 31, false),
+                           "F24 SplitNodes changed the slice of a shaped input with byte " + std::to_string(bits));
+        }
     }
 }
 
@@ -496,6 +590,18 @@ void testF24SplitNodesRecursiveOperandsAndAttributes() {
                     ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(b.graph, clone, "originModules") ==
                         std::vector<std::string>{"top$source"},
                 "SplitNodes did not preserve source attributes across graph pool growth");
+    }
+    for (uint64_t bits = 0; bits < 512; ++bits) {
+        const uint64_t aBits = (bits * 0x0101u) & 0xffffu;
+        const uint64_t cBits = (bits * 0x132du) & 0xffffu;
+        const uint64_t selectBit = bits & 1;
+        // The 32 XOR operations cancel, and repeated AND with the same mask is idempotent.
+        const uint64_t expected = selectBit ? aBits : (cBits & aBits);
+        const F24Inputs inputs{{a, aBits}, {c, cBits}, {select, selectBit}};
+        checkF24Output(b.graph, "low", inputs, slang::SVInt(3, expected & 7, false),
+                       "F24 SplitNodes changed the low mux slice at input " + std::to_string(bits));
+        checkF24Output(b.graph, "high", inputs, slang::SVInt(5, (expected >> 9) & 31, false),
+                       "F24 SplitNodes changed the high mux slice at input " + std::to_string(bits));
     }
 }
 

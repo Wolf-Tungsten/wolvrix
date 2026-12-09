@@ -1,6 +1,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "emit/system_verilog.hpp"
+#include "firrtl_four_state_fixture.hpp"
 #include "firrtl_grhsim_fixture.hpp"
 #include "slang/numeric/SVInt.h"
 #include "transform/pass_factory.hpp"
@@ -296,6 +297,7 @@ int main() {
 }
 )CPP";
     const auto output = artifact("firrtl-array-update");
+    const auto base = slang::SVInt::fromString("72'h654321abcdef123456");
     for (const auto& [source, variant] : {std::pair{&*result.design, "original"},
                                           std::pair{&restored, "json"}}) {
         auto* graph = source->findGraph("top");
@@ -303,13 +305,29 @@ int main() {
         const auto operation = updates(*graph)[0];
         const auto payload = graph->valueDef(graph->opOperands(operation).back());
         require(graph->opKind(payload) == ::wolvrix::lib::dialect::grh::op::constant, "invalid write payload is not an explicit constant");
-        const auto literal = std::get<std::string>(*graph->getOperation(payload).attr("constValue"));
-        require(exactlyEqual(slang::SVInt::fromString(literal), slang::SVInt::createFillX(24, false)),
-                "FIRRTL invalidate lost the unknown payload");
-        // The runtime maps X and Z to zero. Check that only the selected lane changes.
-        simulate(*source, output / (std::string("unknown-") + variant + "-x"), driver);
-        graph->setAttr(payload, "constValue", std::string("24'bz"));
-        simulate(*source, output / (std::string("unknown-") + variant + "-z"), driver);
+        const FourStateFixture trace(*graph);
+        const auto input = graph->inputPortValue("i");
+        const auto outputValue = graph->outputPortValue("y");
+        require(input && outputValue, "four-state array fixture has a missing port");
+        for (const bool highImpedance : {false, true}) {
+            if (highImpedance) graph->setAttr(payload, "constValue", std::string("24'bz"));
+            const auto unknown = highImpedance ? slang::SVInt::createFillZ(24, false)
+                                               : slang::SVInt::createFillX(24, false);
+            const auto name = std::string("unknown-") + variant + (highImpedance ? "-z" : "-x");
+            for (unsigned index = 0; index <= 3; ++index) {
+                const auto actual = trace.evaluate(outputValue, {{input, index}});
+                for (int32_t lane = 0; lane < 3; ++lane) {
+                    const auto low = lane * 24;
+                    const auto expected = index == static_cast<unsigned>(lane) ? unknown
+                                                                               : base.slice(low + 23, low);
+                    require(exactlyEqual(actual.slice(low + 23, low), expected),
+                            name + ": wrong bit pattern at index " + std::to_string(index) +
+                                ", lane " + std::to_string(lane));
+                }
+            }
+            // The generated model checks the corresponding two-state projection.
+            simulate(*source, output / name, driver);
+        }
     }
 }
 

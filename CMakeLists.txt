@@ -564,6 +564,23 @@ add_executable(emit-grhsim-activity-model tests/emit/test_grhsim_activity_model.
 target_link_libraries(emit-grhsim-activity-model PRIVATE wolvrix-lib)
 register_test_exe(emit-grhsim-activity-model)
 
+add_executable(emit-grhsim-bool-lane-planner tests/emit/test_grhsim_bool_lane_planner.cpp)
+target_link_libraries(emit-grhsim-bool-lane-planner PRIVATE wolvrix-lib)
+register_test_exe(emit-grhsim-bool-lane-planner)
+
+add_executable(emit-grhsim-state-layout tests/emit/test_grhsim_state_layout.cpp)
+target_link_libraries(emit-grhsim-state-layout PRIVATE wolvrix-lib)
+register_test_exe(emit-grhsim-state-layout)
+
+add_executable(grhsim-compiler-compat tests/emit/test_grhsim_compiler_compat.cpp)
+target_compile_definitions(grhsim-compiler-compat PRIVATE
+    WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}"
+    WOLF_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+    WOLF_CLANG_REDUCTION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/emit/data/grhsim_clang_sse2_reduction.cpp"
+    WOLF_CLANG_CHANGE_REDUCTION_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/emit/data/grhsim_clang_change_reduction.cpp"
+)
+register_test_exe(grhsim-compiler-compat)
+
 add_executable(store-json
     tests/store/test_store_json.cpp
 )

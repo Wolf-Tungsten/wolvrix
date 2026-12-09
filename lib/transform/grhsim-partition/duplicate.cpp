@@ -412,7 +412,9 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         throw std::invalid_argument("Stage-two duplication requires epsilon in [0, 1] and positive max-members");
     if (!schedule.compute.empty() || !schedule.copies.empty() || schedule.duplicateMetrics)
         throw std::invalid_argument("Stage-two duplication requires a fresh, unordered partition");
-    schedule.epsilon = schedule.partitionMode == PartitionMode::Pack ? 0.0 : options.epsilon;
+    const bool fixedMembership = schedule.partitionMode == PartitionMode::Pack ||
+                                 schedule.partitionMode == PartitionMode::Semantic;
+    schedule.epsilon = fixedMembership ? 0.0 : options.epsilon;
     if (decisions)
         *decisions << "producer_members,removed,destination_members,new_wake_sources,copied_members\n";
     // The default path preserves the previous partition and checkpoint format.

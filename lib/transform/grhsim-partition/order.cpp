@@ -1,5 +1,6 @@
 #include "transform/grhsim-partition/agenda.hpp"
 
+#include "../grhsim-degree-one.hpp"
 #include "structure-phases.hpp"
 
 #include "core/attributes.hpp"
@@ -10,7 +11,11 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <limits>
+#include <map>
+#include <numeric>
 #include <queue>
 #include <set>
 #include <stdexcept>
@@ -112,7 +117,7 @@ struct StateInfo {
     bool peeled = false;
 };
 
-enum class EdgeKind : uint8_t { Data, State, Effect };
+enum class EdgeKind : uint8_t { Data, State, Effect, TerminalCommit };
 
 struct Dependency {
     NodeId to;
@@ -270,6 +275,11 @@ std::vector<NodeId> peelWriters(Graph& graph, Schedule& schedule, Owners& owners
             graph.addOperand(operation, use.value);
             graph.addResult(operation, value);
             schedule.cones.operations.emplace(operation, Cone::Compute);
+            if (schedule.partitionMode == PartitionMode::Semantic) {
+                if (schedule.units.size() >= UINT32_MAX)
+                    throw std::invalid_argument("Too many semantic partition units");
+                schedule.semanticOwners.push_back(static_cast<uint32_t>(schedule.units.size()));
+            }
             schedule.units.push_back(operation);
             owners.set(operation, schedule.nodes.size());
             touched.push_back(schedule.nodes.size());
@@ -378,7 +388,7 @@ public:
             updateWriters(state, states[state], owners);
     }
 
-    const Dependencies& outgoing() const { return outgoing_; }
+    Dependencies& outgoing() { return outgoing_; }
     std::vector<State> takeAccess() { return std::move(access_); }
 
 private:
@@ -434,7 +444,7 @@ private:
     std::vector<std::vector<NodeId>> stateSources_;
 };
 
-std::vector<NodeId> computeOrder(const std::vector<Node>& nodes, const Dependencies& dependencies)
+std::vector<NodeId> writeFirstOrder(const std::vector<Node>& nodes, const Dependencies& dependencies)
 {
     std::vector<std::size_t> indegree(nodes.size());
     for (const auto& source : dependencies)
@@ -462,6 +472,309 @@ std::vector<NodeId> computeOrder(const std::vector<Node>& nodes, const Dependenc
                 enqueue(edge.to);
     }
     return order;
+}
+
+bool isTerminatingTask(const Graph& graph, OperationId operation)
+{
+    if (graph.opKind(operation) != sim::op::systemTask)
+        return false;
+    const auto attr = readAttribute<std::string>(graph, operation, "name").value_or("");
+    auto name = std::string_view(attr);
+    if (name.starts_with('$'))
+        name.remove_prefix(1);
+    return name == "finish" || name == "stop" || name == "fatal";
+}
+
+bool constrainTerminalCommits(const Graph& graph, const std::vector<Node>& nodes,
+                              const Owners& owners, std::span<const OperationId> effects,
+                              std::span<const NodeId> order, Dependencies& dependencies)
+{
+    const auto terminates = [&](OperationId effect) { return isTerminatingTask(graph, effect); };
+    if (std::ranges::none_of(effects, terminates))
+        return false;
+
+    std::vector<std::size_t> lastEffect(nodes.size());
+    std::vector<std::pair<std::size_t, NodeId>> terminals;
+    for (std::size_t i = 0; i < effects.size(); ++i) {
+        const auto node = owners.find(effects[i]);
+        if (node == noNode)
+            continue;
+        lastEffect[node] = i + 1;
+        if (terminates(effects[i]))
+            terminals.emplace_back(i + 1, node);
+    }
+    std::vector<std::size_t> positions(nodes.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const auto node = order[i];
+        positions[node] = i;
+        for (const auto edge : dependencies[node])
+            lastEffect[edge.to] = std::max(lastEffect[edge.to], lastEffect[node]);
+    }
+
+    // A terminal callback observes committed state, while data dependencies
+    // still capture old values. Fence only writes whose prerequisite effects
+    // precede the terminal. The new edges strictly advance the effect order.
+    std::vector<std::pair<NodeId, NodeId>> fences;
+    bool needsOrder = false;
+    for (const auto node : order) {
+        if (nodes[node].kind != NodeKind::Write)
+            continue;
+        const auto next = std::ranges::upper_bound(terminals, lastEffect[node], {},
+                                                   &std::pair<std::size_t, NodeId>::first);
+        if (next != terminals.end()) {
+            fences.emplace_back(node, next->second);
+            needsOrder |= positions[node] > positions[next->second];
+        }
+    }
+    if (needsOrder) {
+        for (const auto& [before, terminal] : fences)
+            dependencies[before].push_back({terminal, noState, EdgeKind::TerminalCommit});
+    }
+    return needsOrder;
+}
+
+std::vector<NodeId> computeOrder(const Graph& graph, const std::vector<Node>& nodes,
+                                 const Owners& owners, std::span<const OperationId> effects,
+                                 Dependencies& dependencies, PartitionMode mode)
+{
+    auto order = writeFirstOrder(nodes, dependencies);
+    if (mode == PartitionMode::Semantic) {
+        if (constrainTerminalCommits(graph, nodes, owners, effects, order, dependencies))
+            order = writeFirstOrder(nodes, dependencies);
+        // A call can expose committed state, even when it has no SSA dependency
+        // on the write. Preserve its position relative to every state update.
+        // A write with outgoing dependencies is a barrier for the same reason
+        // that its successors must remain after it.
+        const auto isExpression = [&](NodeId id) { return nodes[id].kind != NodeKind::Write; };
+        auto first = order.begin();
+        for (auto it = first; it != order.end(); ++it) {
+            const auto id = *it;
+            const auto& node = nodes[id];
+            if (node.kind == NodeKind::Write) {
+                if (std::ranges::none_of(dependencies[id], [&](const Dependency& edge) {
+                        // A terminal already bounds its own commit fence.
+                        return edge.kind != EdgeKind::TerminalCommit && nodes[edge.to].kind != NodeKind::Write;
+                    }))
+                    continue;
+            } else if (node.kind != NodeKind::Call && std::ranges::none_of(node.members, [&](OperationId op) {
+                           return operationEffect(graph, op) == OpEffect::External;
+                       })) {
+                continue;
+            }
+            std::stable_partition(first, it, isExpression);
+            first = it + 1;
+        }
+        std::stable_partition(first, order.end(), isExpression);
+    }
+    return order;
+}
+
+struct SemanticDegreeOneOptions {
+    bool enabled = false;
+    bool oversized = false;
+    std::size_t maxOperations = std::numeric_limits<std::size_t>::max();
+};
+
+SemanticDegreeOneOptions semanticDegreeOneOptions()
+{
+    const auto* value = std::getenv("GRHSIM_SEMANTIC_DEGREE_ONE");
+    const std::string_view mode = value ? value : "";
+    if (mode.empty() || mode == "off")
+        return {};
+    if (mode != "strict" && mode != "coarse")
+        throw std::invalid_argument("GRHSIM_SEMANTIC_DEGREE_ONE must be off, strict, or coarse");
+    SemanticDegreeOneOptions options{.enabled = true, .oversized = mode == "coarse"};
+    if (const auto* text = std::getenv("GRHSIM_SEMANTIC_DEGREE_ONE_RAW_MAX")) {
+        const auto end = text + std::char_traits<char>::length(text);
+        const auto parsed = std::from_chars(text, end, options.maxOperations);
+        if (parsed.ptr != end || parsed.ec != std::errc{} || options.maxOperations == 0)
+            throw std::invalid_argument("GRHSIM_SEMANTIC_DEGREE_ONE_RAW_MAX must be positive");
+    }
+    return options;
+}
+
+std::vector<std::size_t> coarsenSemanticDegreeOne(const Graph& graph, Schedule& schedule,
+                                                 const Dependencies& dependencies, std::span<const NodeId> compact,
+                                                 const SemanticDegreeOneOptions& options)
+{
+    // The edge label identifies SSA adjacency. The presence of an entry includes
+    // every kind of ordering constraint, even when the same pair also has data.
+    using Arcs = std::map<NodeId, bool>;
+    struct Cluster {
+        Arcs before;
+        Arcs after;
+        std::vector<NodeId> roots;
+        std::size_t operations = 0;
+        bool movable = false;
+        bool pure = false;
+        bool externalInput = false;
+    };
+    const auto count = schedule.nodes.size();
+    const auto& order = schedule.compute;
+    const Owners owners(graph, schedule.nodes);
+    const std::unordered_set<ValueId, ValueIdHash> visible(schedule.cones.visible.begin(), schedule.cones.visible.end());
+    std::vector<Cluster> clusters(count);
+    std::vector<std::size_t> position(count);
+    std::vector<NodeId> representative(count);
+    std::iota(representative.begin(), representative.end(), NodeId{0});
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const auto id = order[i];
+        const auto& node = schedule.nodes[id];
+        auto& cluster = clusters[id];
+        position[id] = i;
+        cluster.roots.push_back(id);
+        cluster.operations = node.members.size();
+        cluster.pure = node.kind == NodeKind::Combinational;
+        cluster.movable = cluster.pure && !node.decodeFamily;
+        if (!cluster.movable)
+            continue;
+        for (const auto operation : node.members) {
+            const auto effect = operationEffect(graph, operation);
+            const auto kind = graph.opKind(operation);
+            cluster.pure &= effect == OpEffect::Pure;
+            cluster.movable &= (effect == OpEffect::Pure || effect == OpEffect::ReadState) &&
+                kind != simplify::fixedPoint;
+            for (const auto operand : computeOperands(graph, operation)) {
+                const auto definition = graph.valueDef(operand);
+                cluster.externalInput |= (!definition || owners.find(definition) == noNode) &&
+                    (!definition || graph.opKind(definition) != grh::op::constant);
+            }
+            for (const auto value : graph.opResults(operation)) {
+                cluster.movable &= !graph.valueIsOutput(value) && !graph.valueIsInout(value) && !visible.contains(value);
+                cluster.movable &= std::ranges::all_of(graph.valueUsers(value), [&](const auto& use) {
+                    return owners.find(use.operation) != noNode &&
+                        (use.operandIndex < 2 || !isDelayedDisplay(graph, use.operation));
+                });
+            }
+        }
+    }
+
+    const auto addArc = [&](NodeId from, NodeId to, bool data) {
+        clusters[from].after[to] |= data;
+        clusters[to].before[from] |= data;
+    };
+    for (NodeId before = 0; before < dependencies.size(); ++before) {
+        if (compact[before] == noNode)
+            continue;
+        for (const auto& edge : dependencies[before])
+            if (compact[edge.to] != noNode)
+                addArc(compact[before], compact[edge.to], edge.kind == EdgeKind::Data);
+    }
+
+    const auto find = [&](NodeId node) {
+        while (representative[node] != node) {
+            representative[node] = representative[representative[node]];
+            node = representative[node];
+        }
+        return node;
+    };
+    const auto onlyWriteData = [&](NodeId source, NodeId target) {
+        if (!clusters[source].pure)
+            return false;
+        for (const auto root : clusters[source].roots) {
+            for (const auto operation : schedule.nodes[root].members) {
+                for (const auto value : graph.opResults(operation)) {
+                    for (const auto& use : graph.valueUsers(value)) {
+                        const auto reader = find(owners.at(use.operation));
+                        if (reader == source)
+                            continue;
+                        if (reader != target || use.operandIndex != 2 ||
+                            graph.opKind(use.operation) != sim::op::registerWritePort)
+                            return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+    const auto tryMerge = [&](NodeId source, bool sink) {
+        auto& from = clusters[source];
+        if (from.roots.empty() || !from.movable || (!sink && from.externalInput))
+            return;
+        const auto& arcs = sink ? from.after : from.before;
+        NodeId target = noNode;
+        for (const auto& [other, data] : arcs) {
+            if (!data) continue;
+            if (target != noNode) return;
+            target = other;
+        }
+        if (target == noNode)
+            return;
+        auto& into = clusters[target];
+        const auto& fromNode = schedule.nodes[source];
+        const auto& intoNode = schedule.nodes[target];
+        if ((!options.oversized && from.roots.size() + into.roots.size() > schedule.capacityLimit()) ||
+            from.operations + into.operations > options.maxOperations)
+            return;
+        if (!degree_one::respectsOrder(arcs | std::views::keys, target, sink,
+                                      [&](NodeId node) { return position[node]; }))
+            return;
+        if (intoNode.kind == NodeKind::Write ? (!sink || !onlyWriteData(source, target)) :
+            (!into.movable || fromNode.gate != intoNode.gate))
+            return;
+
+        for (const auto& [before, data] : from.before) {
+            clusters[before].after.erase(source);
+            if (before != target) addArc(before, target, data);
+        }
+        for (const auto& [after, data] : from.after) {
+            clusters[after].before.erase(source);
+            if (after != target) addArc(target, after, data);
+        }
+        representative[source] = target;
+        into.roots.insert(into.roots.end(), from.roots.begin(), from.roots.end());
+        into.operations += from.operations;
+        into.pure &= from.pure;
+        into.externalInput |= from.externalInput;
+        from = {};
+    };
+    degree_one::visit(order, true, [&](NodeId node) { tryMerge(node, true); });
+    degree_one::visit(order, false, [&](NodeId node) { tryMerge(node, false); });
+
+    // Order the quotient stably by its anchors, and then restore the original
+    // legal member order in each cluster. All protected relative orders survive.
+    std::vector<std::size_t> indegree(count);
+    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<>> ready;
+    std::vector<std::size_t> rootWeights(count);
+    std::size_t live = 0;
+    for (const auto id : order) {
+        const auto& cluster = clusters[id];
+        if (cluster.roots.empty()) continue;
+        ++live;
+        rootWeights[id] = cluster.roots.size();
+        indegree[id] = cluster.before.size();
+        if (!indegree[id]) ready.push(position[id]);
+    }
+    std::vector<NodeId> coarsened;
+    coarsened.reserve(live);
+    while (!ready.empty()) {
+        const auto id = order[ready.top()];
+        ready.pop();
+        coarsened.push_back(id);
+        for (const auto& [after, data] : clusters[id].after)
+            if (--indegree[after] == 0) ready.push(position[after]);
+    }
+    if (coarsened.size() != live || !std::ranges::is_sorted(coarsened, {}, [&](NodeId node) { return position[node]; }))
+        throw std::logic_error("degree-one contraction lost the legal semantic order");
+    for (const auto id : coarsened) {
+        auto& cluster = clusters[id];
+        if (cluster.roots.size() == 1) continue;
+        std::ranges::sort(cluster.roots, {}, [&](NodeId node) { return position[node]; });
+        std::vector<OperationId> members;
+        members.reserve(cluster.operations);
+        for (const auto root : cluster.roots) {
+            auto& operations = schedule.nodes[root].members;
+            members.insert(members.end(), operations.begin(), operations.end());
+            operations.clear();
+        }
+        schedule.nodes[id].members = std::move(members);
+    }
+    for (auto& state : schedule.states) {
+        for (auto& node : state.readers) node = find(node);
+        for (auto& node : state.writers) node = find(node);
+    }
+    schedule.compute = std::move(coarsened);
+    return rootWeights;
 }
 
 // Start from a valid topological order. A write bundle can wait for more
@@ -508,15 +821,7 @@ WriteGrouping groupWrites(const Graph& graph, Schedule& schedule, Owners& owners
         positions[schedule.compute[i]] = i;
     std::vector<NodeId> ordered;
     ordered.reserve(schedule.compute.size());
-    const auto terminal = [&](OperationId operation) {
-        if (graph.opKind(operation) != sim::op::systemTask)
-            return false;
-        const auto attr = readAttribute<std::string>(graph, operation, "name").value_or("");
-        auto name = std::string_view(attr);
-        if (name.starts_with('$'))
-            name.remove_prefix(1);
-        return name == "finish" || name == "stop" || name == "fatal";
-    };
+    const auto terminal = [&](OperationId operation) { return isTerminatingTask(graph, operation); };
     // Emitted terminal tasks can expose the committed state by exiting
     // immediately. Keep writes on the same side of those calls.
     auto nextTerminal = noNode;
@@ -750,7 +1055,7 @@ std::vector<OperationId> effectTopologicalOperations(const Graph& graph)
     return operationOrder(graph).all;
 }
 
-WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, const guide::Model&)
+WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, const guide::Model& model)
 {
     std::vector<StateInfo> states;
     std::unordered_map<OperationId, StateId, OperationIdHash> stateIds;
@@ -828,12 +1133,15 @@ WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, 
     };
 
     const auto computeTopologicalOrder = [&] {
-        schedule.compute = computeOrder(schedule.nodes, dependencies->outgoing());
+        schedule.compute = computeOrder(graph, schedule.nodes, owners, operationsByOrder.effects,
+                                        dependencies->outgoing(), schedule.partitionMode);
         schedule.states = dependencies->takeAccess();
     };
 
     WriteGrouping grouping;
     const auto groupAnnotatedWrites = [&] {
+        if (schedule.partitionMode == PartitionMode::Semantic)
+            return;
         grouping = groupWrites(graph, schedule, owners, dependencies->outgoing());
         if (grouping.mergedNodes) {
             // Before private sinking, the merged nodes contain only write ports.
@@ -901,6 +1209,15 @@ WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, 
                 return key(left) < key(right);
             });
         });
+        if (schedule.partitionMode == PartitionMode::Semantic) {
+            std::vector<std::size_t> rootWeights;
+            const auto options = semanticDegreeOneOptions();
+            if (options.enabled) {
+                rootWeights = coarsenSemanticDegreeOne(graph, schedule, dependencies->outgoing(), remap, options);
+                StructurePhases{graph}.record("SemanticDegreeOne", schedule);
+            }
+            packOrderedSemanticNodes(graph, schedule, model, rootWeights);
+        }
         buildBoundaries(graph, schedule, threads);
     };
 

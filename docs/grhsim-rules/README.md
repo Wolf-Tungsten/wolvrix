@@ -11,13 +11,13 @@
 
 ## 四段流水线与 pass 清单
 
-**化简 → 分图指导模型 → 分图 → 发射**，共 22 个 pass。指导模型发布可选的采样签名和静态发射分量，见[分图指导模型](partition-rules.md#分图指导模型)。分图生成调度、局部计划、形态及骨架，发射写出已定模型。
+**化简 → 分图指导模型 → 分图 → 发射**，共 23 个 pass。指导模型发布可选的采样签名和静态发射分量，见[分图指导模型](partition-rules.md#分图指导模型)。分图生成调度、局部计划、形态及骨架，发射写出已定模型。
 
 | 归属 | 数量 | pass |
 | --- | ---: | --- |
 | 化简 | 8 | `grhsim-simplify-two-state`、`grhsim-simplify-import`、`grhsim-simplify-normalize`、`grhsim-simplify-fold`、`grhsim-simplify-share`、`grhsim-simplify-cheapen`、`grhsim-simplify-state`、`grhsim-simplify-verify` |
 | 分图指导模型 | 1 | `grhsim-guide` |
-| 分图 | 11 | `grhsim-partition-decode`、`grhsim-partition-cones`、`grhsim-partition-coarsen`、`grhsim-partition-merge`、`grhsim-partition-duplicate`、`grhsim-partition-order`、`grhsim-partition-verify`、`grhsim-partition-local`、`grhsim-partition-shape`、`grhsim-partition-verify-plan`、`grhsim-partition-skeleton` |
+| 分图 | 12 | `grhsim-partition-decode`、`grhsim-partition-cones`、`grhsim-partition-coarsen`、`grhsim-partition-merge`、`grhsim-partition-duplicate`、`grhsim-partition-order`、`grhsim-partition-verify`、`grhsim-partition-verify-events`、`grhsim-partition-local`、`grhsim-partition-shape`、`grhsim-partition-verify-plan`、`grhsim-partition-skeleton` |
 | 发射 | 1 | `grhsim-emit` |
 | 结构统计 | 1 | `grhsim-stats`，以 `-part` 选择 `simplify`、`partition` 或 `emit` |
 
@@ -48,7 +48,7 @@
 | `PeelInterleavedWriters` | `grhsim-partition-order` | P-07 | 按状态序及写口序收集交错门状态的全部写口 | 一次整批剥离 | — |
 | `BuildDependencies` | `grhsim-partition-order` | P-07 | 枚举跨节点数据、状态访问和效果的先后约束 | 建完依赖图 | — |
 | `PeelCyclicWriters` | `grhsim-partition-order` | P-07 | 在环中按标量优先、位宽、状态 ID 选取可剥离状态 | 依赖无环，若无可剥离状态则报错 | 每次剥离一个状态并增量更新 |
-| `ComputeTopologicalOrder` | `grhsim-partition-order` | P-08 | 就绪写优先，同类按节点号 | 就绪队列耗尽 | — |
+| `ComputeTopologicalOrder` | `grhsim-partition-order` | P-08 | 就绪写优先，同类按节点号；语义装箱只在效果与依赖允许的区间内推迟写 | 就绪队列耗尽并完成区间定序 | — |
 | `GroupAnnotatedWrites` | `grhsim-partition-order` | P-09 | 正向扫描同标注同门写，按依赖及效果期限发出组 | 扫描和待发组清理完成 | 可解除写组的容量限制 |
 | `LegalizeAndOrder` | `grhsim-partition-order` | P-10 | 重映射顺序和副本，按原拓扑和写序排列节点成员 | 定序、映射和边界完成 | — |
 | `AnalyzeOrderedGraph` | `grhsim-partition-order` | P-11、P-12 | 收集成员权重、纯度、使用者和状态访问 | 扫尽成员 | — |
@@ -80,14 +80,15 @@
 | `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
 | `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups` | 均开 | 写口、声明及写组，S-18～S-22 | `grhsim-simplify-state` |
-| `-in-memory` | 直接 pass 关，完整驱动开 | 优先在会话中保存阶段二调度 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify}`、`grhsim-stats -part=partition` |
+| `-in-memory` | 直接 pass 关，完整驱动开 | 优先在会话中保存阶段二调度。事件校验默认优先读取会话，传此参数时要求从会话读取 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify,verify-events}`、`grhsim-stats -part=partition` |
 | `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动默认开 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
-| `-partition-mode`、`-partition-profile` | `legacy`，画像默认空 | 组合合并及画像，P-01、P-04、P-05 | `grhsim-partition-merge` |
+| `-partition-mode`、`-partition-profile` | `legacy`，画像默认空 | 组合合并及画像，P-01、P-04、P-05。`semantic` 先形成语义节点，定序后按每箱语义节点数限制容量 | `grhsim-partition-merge` |
 | `-capacity`／`--capacity`、`-unbounded-same-source`、`-unbounded-writes` | pass 64，staged 驱动 12,288，两项放宽均关 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12 | `grhsim-partition-merge` |
 | `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | 用精确集合判定唤醒源相同，P-01 | `grhsim-partition-merge` |
 | `-same-source-adjacent` | 关，`GRHSIM_PARTITION_SAME_SOURCE_ADJACENT=1` 开启 | 精确模式下要求初始同源合并双方有直接数据依赖，P-01 | `grhsim-partition-merge` |
 | `-topo-mincut` | 关，`GRHSIM_PARTITION_TOPO_MINCUT=1` 开启 | 容量内按拓扑序做最小割装箱，P-05 | `grhsim-partition-merge` |
 | `-inline-capacity` | 关，`GRHSIM_PARTITION_INLINE_CAPACITY=1` 开启 | 容量中免计合格的已内化生产者，P-04、P-05 | `grhsim-partition-merge` |
+| `GRHSIM_PARTITION_EXPRESSION_CAPACITY` | 关，环境或 Make 取 `1` 开启 | 按单用途表达式给已内化的组合生产者免计容量，P-05 | — |
 | `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
 | `-epsilon`、`-max-members`、`-decisions-output`／`--duplicate-decisions` | 0、4、空，驱动可读 `GRHSIM_PARTITION_DUPLICATE_EPSILON`、`GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS`、`GRHSIM_PARTITION_DUPLICATE_DECISIONS` | 复制预算占图内运算总数的比例、生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
 | `GRHSIM_PARTITION_SPLIT_SHARED`、`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET`、`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS` | 0、0.01、0 | 分组前拆开共享值、限制新增运算比例、统计候选锥大小，P-06 | — |
@@ -105,6 +106,16 @@
 | `-model-output` | 路径空 | 写出结构统计 JSON | `grhsim-stats` |
 | `-cross-node-values` | 默认关 | 附加跨节点值统计，完整驱动可用 `WOLVRIX_GRHSIM_CROSS_NODE_VALUES=1` 开启 | `grhsim-stats -part=partition` |
 | `-structure-output`、`-structure-depth`、`-structure-retained-instance` | 路径空、4、实例路径空 | 额外输出 F56 分图结构三口径及模块、成员清单 | `grhsim-stats -part=partition` |
+| `-event-census-output`、`-event-census-only` | 路径空、默认关 | 写出只读 Compute 事件普查，可在定锥后单独执行 | `grhsim-stats -part=partition` |
+| `--event-census-output`、`--structure-output` | 路径均为空 | `partition.py run` 可输出定锥后的事件普查和定序后的结构统计 | — |
+| `-event-census-canonical-roots` | 关 | 按边沿种类与采样值的 SSA 根重算事件普查 | `grhsim-stats -part=partition` |
+| `--event-census-canonical-roots`、`F58_EVENT_CANONICAL_ROOTS` | 关 | 分别在 `partition.py run` 和 `f58_event_census` 启用规范根普查 | — |
+| `-effect-census-output` | 路径空 | 写出只读效果聚合、依赖与收缩统计 | `grhsim-stats -part=partition` |
+| `--effect-census-output`、`F58_EFFECT_CENSUS` | 路径空、默认关 | 分别在 `partition.py run` 和 `f58_event_census` 启用效果普查 | — |
+| `grhsim-partition-verify-events` | 默认关 | 显式调用以核对 F57 事件调度规则 | — |
+| `-diagnostic-limit=N` | 无上限 | 每一违例原因保留至多 N 条诊断，计数覆盖所有违例 | `grhsim-partition-verify-events` |
+| `--verify-events`、`F58_VERIFY_EVENTS` | 默认关 | 在 `partition.py run` 或 `f58_event_census` 分图完成后调用事件校验 | — |
+| `--verify-events-diagnostic-limit`、`F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT` | 驱动无上限，Make 缺省 2 | 设置每一违例原因的诊断样本上限 | — |
 | `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints` | pass 路径空，驱动按入口决定是否写 | 校验通过时保存检查点 | `grhsim-simplify-verify`、`grhsim-partition-verify`、`grhsim-partition-verify-plan` |
 | `-output`、香山 `--emit-cpp-dir` | pass 必填，香山脚本可推导 | 模型发射和发布目录，E-23 | `grhsim-emit` |
 | `GRHSIM_TRACK_PROVENANCE`、`LOGPERF_PROVENANCE` | 默认关，LogPerf 包装默认开 | FIRRTL 来源、覆盖与旁表，E-24 | — |

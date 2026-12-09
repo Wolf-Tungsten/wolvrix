@@ -88,6 +88,7 @@ void finish(Graph& graph, staged::Schedule& schedule) {
 }
 
 staged::Schedule partitionGraph(Graph& graph, std::size_t capacity = staged::defaultCapacity,
+                          staged::PartitionMode mode = staged::PartitionMode::Legacy,
                           staged::PartitionImprovement* improvement = nullptr,
                           double duplicateEpsilon = staged::defaultDuplicateEpsilon,
                           std::ostream* duplicateDecisions = nullptr,
@@ -95,6 +96,7 @@ staged::Schedule partitionGraph(Graph& graph, std::size_t capacity = staged::def
                           std::size_t duplicateWakeCost = staged::defaultWakeCost) {
     staged::Schedule schedule;
     schedule.capacity = capacity;
+    schedule.partitionMode = mode;
     schedule.cones = staged::classifyCones(graph, 1);
     staged::coarsenGraph(graph, schedule, 1);
     staged::partitionGraph(graph, schedule, 1);
@@ -104,7 +106,8 @@ staged::Schedule partitionGraph(Graph& graph, std::size_t capacity = staged::def
                            {.epsilon = duplicateEpsilon, .maxMembers = capacity,
                             .wakeCost = duplicateWakeCost}, 1, duplicateDecisions);
     finish(graph, schedule);
-    const auto stats = staged::optimizeOrderedGraph(graph, schedule, 4);
+    const auto stats = mode == staged::PartitionMode::Semantic
+        ? staged::PartitionImprovement{} : staged::optimizeOrderedGraph(graph, schedule, 4);
     if (improvement) *improvement = stats;
     const auto diagnostics = staged::verifySchedule(graph, schedule, 4);
     require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());
@@ -189,7 +192,7 @@ void testPartitionDuplicateConsumers()
     auto candidateDesign = referenceDesign.clone();
     auto& candidateGraph = *candidateDesign.findGraph("top");
     std::ostringstream decisions;
-    const auto schedule = partitionGraph(candidateGraph, 4, nullptr, 1.0, &decisions,
+    const auto schedule = partitionGraph(candidateGraph, 4, staged::PartitionMode::Legacy, nullptr, 1.0, &decisions,
         [&](staged::Schedule& partition) { makeDuplicatePartition(candidateGraph, partition, false); });
     const auto duplicateStats = schedule.duplicateMetrics ?
         " before_nodes=" + std::to_string(schedule.duplicateMetrics->before.nodes) +
@@ -254,7 +257,7 @@ void testPartitionDuplicateCapacity()
     auto candidateDesign = referenceDesign.clone();
     auto& candidateGraph = *candidateDesign.findGraph("top");
     std::ostringstream decisions;
-    const auto schedule = partitionGraph(candidateGraph, 3, nullptr, 1.0, &decisions,
+    const auto schedule = partitionGraph(candidateGraph, 3, staged::PartitionMode::Legacy, nullptr, 1.0, &decisions,
         [&](staged::Schedule& partition) { makeDuplicatePartition(candidateGraph, partition, true); });
     const auto capacityStats = schedule.duplicateMetrics ?
         " nodes=" + std::to_string(schedule.duplicateMetrics->before.nodes) +
@@ -371,7 +374,7 @@ void addCalls(Graph& graph, ValueId clk, ValueId en, ValueId data, ValueId displ
     graph.setAttr(voidDpi, "targetImportSymbol", std::string("foreign_void"));
 }
 
-void testSequential() {
+void testSequential(staged::PartitionMode mode) {
     Design design;
     auto& graph = design.createGraph("top");
     design.markAsTop("top");
@@ -418,7 +421,7 @@ void testSequential() {
     graph.bindOutputPort("latched", l);
     addCalls(graph, clk, enable, data, q);
     simplifyGraph(graph);
-    const auto schedule = partitionGraph(graph, 3);
+    const auto schedule = partitionGraph(graph, 3, mode);
     Oracle oracle(graph, probes(graph), nullptr, true, &design);
     ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
     std::map<std::string, unsigned> counts;
@@ -556,7 +559,7 @@ void testCoalescedPrivateCones() {
     graph.bindOutputPort("visible_out", visible);
     simplifyGraph(graph);
     staged::PartitionImprovement stats;
-    const auto schedule = partitionGraph(graph, 64, &stats);
+    const auto schedule = partitionGraph(graph, 64, staged::PartitionMode::Legacy, &stats);
     const auto owner = [&](OperationId operation) {
         for (staged::NodeId node = 0; node < schedule.nodes.size(); ++node)
             if (std::ranges::find(schedule.nodes[node].members, operation) != schedule.nodes[node].members.end())
@@ -622,6 +625,70 @@ void testPrivateReadBarrier() {
         compare(oracle, interpreter,
                 {{"clk", index % 2}, {"other_clk", index % 2}, {"en", 1}, {"data", index * 11}},
                 "private read barrier eval " + std::to_string(index));
+    }
+}
+
+void testSemanticPrivateStateReads() {
+    for (const auto capacity : {1, 15}) {
+        Design design;
+        auto& graph = design.createGraph("top");
+        design.markAsTop("top");
+        const auto clk = input(graph, "clk");
+        const auto data = input(graph, "data", 8);
+        const auto x = input(graph, "x", 8);
+        const auto index = input(graph, "index");
+        const auto zeroIndex = constant(graph, "word_zero", 1, "1'b0");
+        const auto enable = constant(graph, "enable", 1, "1'b1");
+        state(graph, "q", logic(8), "8'h00");
+        state(graph, "r", logic(8), "8'h00");
+        state(graph, "bank", logic(16, {2}), "16'h0903");
+
+        const auto q = read(graph, "q", logic(8));
+        const auto nextR = graph.createTemporaryValue(logic(8));
+        const auto combine = op(graph, grh::op::bitXor, "next_r", {q, x}, {nextR});
+        const auto selected = read(graph, "bank", logic(8), false, {index});
+        const auto inverted = graph.createTemporaryValue(logic(8));
+        const auto invert = op(graph, grh::op::bitNot, "invert_word", {selected}, {inverted});
+        write(graph, "write_q", "q", 0, {enable, data, clk});
+        write(graph, "write_r", "r", 0, {enable, nextR, clk});
+        write(graph, "write_zero", "bank", 0, {enable, zeroIndex, data, clk}, grh::op::registerWriteArrayPort);
+        graph.bindOutputPort("derived", nextR);
+        graph.bindOutputPort("word", inverted);
+        simplifyGraph(graph);
+
+        staged::Schedule schedule;
+        schedule.partitionMode = staged::PartitionMode::Semantic;
+        schedule.capacity = capacity;
+        schedule.cones = staged::classifyCones(graph, 1, true);
+        staged::coarsenGraph(graph, schedule, 1);
+        staged::partitionGraph(graph, schedule, 1);
+        finish(graph, schedule);
+        const auto semanticOwner = [&](OperationId operation) {
+            const auto it = std::ranges::find(schedule.units, operation);
+            require(it != schedule.units.end(), "Private state read fixture needs a Compute operation");
+            return schedule.semanticOwners.at(it - schedule.units.begin());
+        };
+        require(semanticOwner(graph.valueDef(q)) == semanticOwner(combine) &&
+                semanticOwner(graph.valueDef(selected)) == semanticOwner(invert),
+                "Scalar and indexed reads must belong to their private expressions");
+
+        Oracle oracle(graph, probes(graph), nullptr, true, &design);
+        ScheduleInterpreter interpreter(design, graph, schedule, probes(graph), true, 256,
+                                        ScheduleInterpreter::RepeatPolicy::Publications);
+        const auto check = [&](const Inputs& inputs, unsigned captured, unsigned derived, unsigned word) {
+            const auto observed = compare(oracle, interpreter, inputs, "semantic private state reads");
+            require(slang::SVInt::fromString(observed.states.at("r")).as<unsigned>() == captured &&
+                    slang::SVInt::fromString(observed.outputs.at("derived")).as<unsigned>() == derived &&
+                    slang::SVInt::fromString(observed.outputs.at("word")).as<unsigned>() == word,
+                    "Captured state or live read expression differs after an input or state change");
+        };
+        check({{"clk", 0}, {"data", 0x10}, {"x", 1}, {"index", 0}}, 0, 1, 0xfc);
+        check({{"clk", 1}}, 1, 0x11, 0xef);  // r captured the old q. Both expressions now see the writes.
+        check({{"index", 1}}, 1, 0x11, 0xf6);
+        check({{"x", 2}}, 1, 0x12, 0xf6);
+        check({{"clk", 0}, {"data", 0x22}}, 1, 0x12, 0xf6);
+        check({{"clk", 1}}, 0x12, 0x20, 0xf6);  // Word zero changed while word one was selected.
+        check({{"index", 0}}, 0x12, 0x20, 0xdd);
     }
 }
 
@@ -802,11 +869,13 @@ int main(int argc, char** argv) {
         if (argc == 1) {
             testPartitionDuplicateConsumers();
             testPartitionDuplicateCapacity();
-            testSequential();
+            testSequential(staged::PartitionMode::Legacy);
+            testSequential(staged::PartitionMode::Semantic);
             testFourStateLatch();
             testPrivateReads();
             testCoalescedPrivateCones();
             testPrivateReadBarrier();
+            testSemanticPrivateStateReads();
             testInterleavedWriteCoalescing();
             testHeldNba();
             testFixedPoint();

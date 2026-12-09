@@ -1,4 +1,5 @@
 #include "transform/grhsim/activity-partition.hpp"
+#include "../grhsim-degree-one.hpp"
 
 #include "dialect/grh/ops.hpp"
 #include "event-partition.hpp"
@@ -832,20 +833,14 @@ void mergeDegreeOne(Supergraph& graph, bool outgoing, Trace& trace) {
             return;
         }
         const auto& dependencies = outgoing ? source.depNext : source.depPrev;
-        const bool obstructed = std::any_of(dependencies.begin(), dependencies.end(), [&](SuperId other) {
-            return outgoing ? ordinal[other] < ordinal[target] : ordinal[other] > ordinal[target];
-        });
-        if (obstructed) {
+        if (!degree_one::respectsOrder(dependencies, target, outgoing, [&](SuperId node) { return ordinal[node]; })) {
             trace.decision(rule, graph, id, target, "dependency-order");
             return;
         }
         trace.decision(rule, graph, id, target, "merge", outgoing);
         graph.merge(id, target, outgoing);
     };
-    if (outgoing)
-        for (auto it = graph.order.rbegin(); it != graph.order.rend(); ++it) visit(*it);
-    else
-        for (const auto id : graph.order) visit(id);
+    degree_one::visit(graph.order, outgoing, visit);
     graph.compact();
 }
 

@@ -2,8 +2,11 @@
 
 #include "../grhsim-event-session.hpp"
 #include "../grhsim-stats.hpp"
+#include "effect-census.hpp"
+#include "event-census.hpp"
 #include "structure-phases.hpp"
 #include "structure.hpp"
+#include "verify-events.hpp"
 #include "core/attributes.hpp"
 #include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-partition/shape.hpp"
@@ -24,13 +27,14 @@ namespace wolvrix::lib::transform::partition {
 namespace {
 using namespace core;
 
-enum class Step { Decode, Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local, Shape, VerifyPlan, Skeleton };
+enum class Step { Decode, Cones, Coarsen, Partition, Duplicate, Order, Verify, VerifyEvents, Stats, Local, Shape, VerifyPlan, Skeleton };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-partition-decode", Step::Decode},
     {"grhsim-partition-cones", Step::Cones}, {"grhsim-partition-coarsen", Step::Coarsen},
     {"grhsim-partition-merge", Step::Partition}, {"grhsim-partition-duplicate", Step::Duplicate},
     {"grhsim-partition-order", Step::Order}, {"grhsim-partition-verify", Step::Verify},
+    {"grhsim-partition-verify-events", Step::VerifyEvents},
     {"grhsim-partition-local", Step::Local},
     {"grhsim-partition-shape", Step::Shape}, {"grhsim-partition-verify-plan", Step::VerifyPlan},
     {"grhsim-partition-skeleton", Step::Skeleton},
@@ -56,6 +60,7 @@ struct Options {
     bool sameSourceAdjacent = false;
     bool topoMinCut = false;
     bool inlineCapacity = false;
+    bool expressionCapacity = false;
     bool unboundedWrites = false;
     bool sameActivity = false;
     bool activityReservePrivate = false;
@@ -77,10 +82,20 @@ struct Options {
     std::filesystem::path checkpoint;
     std::filesystem::path statsOutput;
     std::filesystem::path structureOutput;
+    std::filesystem::path eventCensusOutput;
+    std::filesystem::path effectCensusOutput;
+    bool eventCensusOnly = false;
+    bool eventCensusCanonicalRoots = false;
+    std::size_t eventDiagnosticLimit = std::numeric_limits<std::size_t>::max();
     std::size_t structureDepth = 4;
     std::string structureRetainedInstance;
     std::filesystem::path decisionsOutput;
     std::filesystem::path partitionProfile;
+};
+
+struct SessionEffectCensus {
+    std::filesystem::path path;
+    EffectCensusSnapshot snapshot;
 };
 
 void writeStats(const std::filesystem::path& path, const Schedule& schedule, const Stats& stats,
@@ -198,6 +213,16 @@ public:
             if (options_.inMemory && !session())
                 throw std::invalid_argument("Stage two requires a session for -in-memory");
             const auto key = scheduleSessionKey(graph);
+            if (options_.step == Step::VerifyEvents) {
+                const auto* cached = getSessionValue<SessionSchedule>(key);
+                if (options_.inMemory && (!cached || !cached->matches(graph)))
+                    throw std::invalid_argument("Run stage-two order on the current graph in this session first");
+                if (cached && cached->matches(graph))
+                    runVerifyEvents(graph, cached->schedule, result);
+                else
+                    runVerifyEvents(graph, readSchedule(graph), result);
+                return result;
+            }
             const guide::Model emptyModel;
             auto* sessionModel = getSessionValue<guide::Model>(guide::modelSessionKey(graph));
             const auto& guideModel = sessionModel ? *sessionModel : emptyModel;
@@ -206,6 +231,7 @@ public:
                 schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel);
                 eraseSessionValue(key);
                 if (options_.inMemory) {
+                    eraseSessionValue(key + "/effect-census");
                     graph.eraseMetadata(checkpointMetadata);
                     setSessionValue(key, SessionSchedule{design().instanceId(), graph.id(),
                                     design().revision(), std::move(schedule)}, "grhsim.partition.schedule");
@@ -234,6 +260,7 @@ public:
                     schedule.sameSourceAdjacent = options_.sameSourceAdjacent;
                     schedule.topoMinCut = options_.topoMinCut;
                     schedule.inlineCapacity = options_.inlineCapacity;
+                    schedule.expressionCapacity = options_.expressionCapacity;
                     schedule.unboundedWrites = options_.unboundedWrites;
                     schedule.sameActivity = options_.sameActivity;
                     schedule.activityReservePrivate = options_.activityReservePrivate;
@@ -251,7 +278,8 @@ public:
                     }
                     if (options_.splitSharedBudget && profile.is_open())
                         throw std::invalid_argument("Stage-two shared value splitting requires a partition without a partition-frequency profile");
-                    if (options_.splitSharedBudget || options_.splitSharedCensus) {
+                    if (schedule.partitionMode != PartitionMode::Semantic &&
+                        (options_.splitSharedBudget || options_.splitSharedCensus)) {
                         const auto split = splitSharedValues(graph, schedule, options_.splitSharedBudget, sessionModel);
                         const auto& cones = split.coneSizes;
                         const auto& safe = split.effectSafeConeSizes;
@@ -282,6 +310,10 @@ public:
                                 " units=" + std::to_string(metrics.units) +
                                 " operands=" + std::to_string(metrics.dependencyOperands) +
                                 " source_bytes=" + std::to_string(metrics.sourceBytes));
+                    if (schedule.expressionCapacity)
+                        info(graph, "partition expression capacity: candidates=" +
+                                    std::to_string(metrics.expressionCandidates) + " credits=" +
+                                    std::to_string(metrics.expressionCredits));
                     if (const auto& activity = metrics.sameActivity) {
                         info(graph, "partition same activity: nodes=" + std::to_string(activity->before) +
                                     "->" + std::to_string(activity->after) +
@@ -356,7 +388,7 @@ public:
                                 " capacity_splits=" + std::to_string(grouping.capacitySplits) +
                                 " dependency_splits=" + std::to_string(grouping.dependencySplits) +
                                 " terminal_splits=" + std::to_string(grouping.terminalSplits));
-                    if (schedule.partitionMode == PartitionMode::Pack)
+                    if (schedule.partitionMode == PartitionMode::Pack || schedule.partitionMode == PartitionMode::Semantic)
                         break;
                     const auto improvement = optimizeOrderedGraph(graph, schedule, options_.threads, guideModel);
                     info(graph, "partition private cones: moved=" + std::to_string(improvement.privateMembers) +
@@ -393,6 +425,46 @@ public:
                     }
                     return result;
                 case Step::Stats: {
+                    const bool censusOnly = options_.eventCensusOnly ||
+                        (!options_.effectCensusOutput.empty() && options_.statsOutput.empty() &&
+                         options_.structureOutput.empty() && !options_.crossNodeValues);
+                    if (!options_.effectCensusOutput.empty() && censusOnly) {
+                        const auto capture = [&](const Cones& cones) {
+                            return writeEffectCensus(options_.effectCensusOutput, graph, cones, cached != nullptr);
+                        };
+                        auto snapshot = schedule.cones.activityDrivenOutputs
+                            ? capture(classifyConesForAnalysis(graph, options_.threads, false))
+                            : capture(schedule.cones);
+                        if (cached) {
+                            setSessionValue(key + "/effect-census",
+                                            SessionEffectCensus{options_.effectCensusOutput, std::move(snapshot)});
+                        }
+                        result.artifacts.push_back(options_.effectCensusOutput.string());
+                    }
+                    if (!options_.eventCensusOutput.empty()) {
+                        if (schedule.cones.activityDrivenOutputs) {
+                            const auto cones = classifyConesForAnalysis(graph, options_.threads, false);
+                            writeEventCensus(options_.eventCensusOutput, graph, cones,
+                                             options_.eventCensusCanonicalRoots);
+                        } else {
+                            writeEventCensus(options_.eventCensusOutput, graph, schedule.cones,
+                                             options_.eventCensusCanonicalRoots);
+                        }
+                        result.artifacts.push_back(options_.eventCensusOutput.string());
+                    }
+                    if (censusOnly)
+                        return result;
+                    if (!options_.effectCensusOutput.empty()) {
+                        const auto censusKey = key + "/effect-census";
+                        const auto* census = cached && cached->verified
+                            ? getSessionValue<SessionEffectCensus>(censusKey) : nullptr;
+                        if (!census || census->path != options_.effectCensusOutput)
+                            throw std::invalid_argument("Run the effect census after cones in this session before comparing the verified schedule");
+                        const auto path = writeEffectCensusBaseline(options_.effectCensusOutput, graph, schedule,
+                                                                    census->snapshot);
+                        result.artifacts.push_back(path.string());
+                        eraseSessionValue(censusKey);
+                    }
                     const auto stats = collectStats(graph, schedule);
                     StructurePhases{graph}.recordFinal(schedule);
                     info(graph, std::string(statsVersion) + " edges=" + std::to_string(stats.edges));
@@ -416,6 +488,7 @@ public:
                 case Step::Local:
                 case Step::Shape:
                 case Step::VerifyPlan:
+                case Step::VerifyEvents:
                 case Step::Skeleton:
                     break;
             }
@@ -436,6 +509,32 @@ public:
     }
 
 private:
+    void runVerifyEvents(const Graph& graph, const Schedule& schedule, PassResult& result)
+    {
+        auto verification = verifyScheduleEvents(graph, schedule, options_.eventDiagnosticLimit);
+        for (auto& diagnostic : verification.diagnostics)
+            error(graph, std::move(diagnostic));
+        for (const auto& [key, count] : verification.reasons) {
+            const auto& [check, reason] = key;
+            info(graph, "event verification reason: check=" + std::string(eventCheckName(check)) +
+                        " reason=" + reason + " count=" + std::to_string(count));
+        }
+        info(graph, "event verification coverage: top_to_gate=" + std::to_string(verification.topToGate) +
+                    " legacy_top_to_gate=" + std::to_string(verification.legacyTopToGate) +
+                    " legacy_top_to_gate_violations=" + std::to_string(verification.legacyTopToGateViolations) +
+                    " semantic=" + (verification.hasSemanticOwnership ? "checked" : "absent"));
+        std::string summary = "event verification summary:";
+        for (std::size_t i = 0; i < verification.counts.size(); ++i) {
+            summary += " " + std::string(eventCheckName(static_cast<EventCheck>(i))) +
+                       "=" + std::to_string(verification.counts[i]);
+            result.failed |= verification.counts[i] != 0;
+        }
+        if (result.failed)
+            error(graph, std::move(summary));
+        else
+            info(graph, std::move(summary));
+    }
+
     void annotateDecoders(PassResult& result)
     {
         for (auto* graph : selectDecodeGraphs()) {
@@ -705,6 +804,14 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             options.crossNodeValues = true;
             continue;
         }
+        if (argument == "-event-census-only" && options.step == Step::Stats && seen.insert(key).second) {
+            options.eventCensusOnly = true;
+            continue;
+        }
+        if (argument == "-event-census-canonical-roots" && options.step == Step::Stats && seen.insert(key).second) {
+            options.eventCensusCanonicalRoots = true;
+            continue;
+        }
         if (options.step == Step::Partition &&
             (argument == "-unbounded-same-source" || argument == "-unbounded-writes") &&
             seen.insert(key).second) {
@@ -748,6 +855,9 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(INT64_MAX);
             if (key == "-threads" && parsePositive(value, options.threads, maxThreads))
                 continue;
+            if (key == "-diagnostic-limit" && options.step == Step::VerifyEvents &&
+                parseNonnegative(value, options.eventDiagnosticLimit, std::numeric_limits<std::size_t>::max()))
+                continue;
             if (options.step == Step::Local && applyLocalOption(options.local, key, value))
                 continue;
             if (options.step == Step::Shape && applyShapeOption(options.shape, key, value))
@@ -768,7 +878,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 constexpr std::pair<std::string_view, PartitionMode> modes[] = {
                     {"legacy", PartitionMode::Legacy}, {"equal", PartitionMode::Equal},
                     {"adjacent", PartitionMode::Adjacent}, {"graph", PartitionMode::Graph},
-                    {"pack", PartitionMode::Pack},
+                    {"pack", PartitionMode::Pack}, {"semantic", PartitionMode::Semantic},
                 };
                 const auto mode = std::ranges::find_if(modes, [&](const auto& entry) { return entry.first == value; });
                 if (mode != std::end(modes)) {
@@ -817,6 +927,14 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 continue;
             }
             if (options.step == Step::Stats) {
+                if (key == "-event-census-output" && !value.empty()) {
+                    options.eventCensusOutput = value;
+                    continue;
+                }
+                if (key == "-effect-census-output" && !value.empty()) {
+                    options.effectCensusOutput = value;
+                    continue;
+                }
                 if (key == "-structure-output") {
                     options.structureOutput = value;
                     continue;
@@ -832,6 +950,16 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
         return nullptr;
     }
+    if (options.eventCensusOnly && (options.eventCensusOutput.empty() ||
+                                     !options.statsOutput.empty() || !options.structureOutput.empty() ||
+                                     options.crossNodeValues)) {
+        error = "-event-census-only requires -event-census-output without other statistics outputs";
+        return nullptr;
+    }
+    if (options.eventCensusCanonicalRoots && options.eventCensusOutput.empty()) {
+        error = "-event-census-canonical-roots requires -event-census-output";
+        return nullptr;
+    }
     if (options.step == Step::Partition) {
         const auto enabled = [](const char* name) {
             const auto* value = std::getenv(name);
@@ -843,6 +971,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         };
         try {
             options.activityReservePrivate = enabled("GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE");
+            options.expressionCapacity = enabled("GRHSIM_PARTITION_EXPRESSION_CAPACITY");
             options.splitSharedCensus = enabled("GRHSIM_PARTITION_SPLIT_SHARED_CENSUS");
             if (enabled("GRHSIM_PARTITION_SPLIT_SHARED")) {
                 auto budget = defaultSplitSharedBudget;

@@ -92,6 +92,7 @@ namespace wolvrix::lib::transform
             "grhsim-partition-duplicate",
             "grhsim-partition-order",
             "grhsim-partition-verify",
+            "grhsim-partition-verify-events",
             "grhsim-partition-local",
             "grhsim-partition-shape",
             "grhsim-partition-verify-plan",

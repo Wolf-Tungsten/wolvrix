@@ -1,5 +1,6 @@
 #include "transform/grhsim-partition/partition.hpp"
 
+#include "effect-census.hpp"
 #include "structure-phases.hpp"
 #include "structure.hpp"
 
@@ -197,6 +198,25 @@ uint32_t inlineReader(const Graph& graph, OperationId producer, std::span<const 
         return position;
     }
     return noUnit;
+}
+
+bool nativeExpression(const Graph& graph, OperationId operation)
+{
+    const auto results = graph.opResults(operation);
+    return results.size() == 1 && graph.opKind(operation) != simplify::fixedPoint &&
+           operationEffect(graph, operation) == OpEffect::Pure && simplify::nativeScalar(graph, results.front());
+}
+
+uint32_t expressionReader(const Graph& graph, OperationId producer, std::span<const uint32_t> positions,
+                          const simplify::LocalValueSet& protectedValues)
+{
+    const auto result = graph.opResults(producer).front();
+    if (protectedValues.contains(result) || graph.valueIsInput(result) || graph.valueIsOutput(result) ||
+        graph.valueIsInout(result) || graph.isDeclaredSymbol(graph.valueSymbol(result)) ||
+        graph.isDeclaredSymbol(graph.operationSymbol(producer)))
+        return noUnit;
+    const auto users = graph.valueUsers(result);
+    return users.size() == 1 ? positions[users.front().operation.index] : noUnit;
 }
 
 template <typename SourceCost>
@@ -665,7 +685,8 @@ void chooseTopoBoxes(const Graph& graph, std::span<const Node> run, uint32_t fir
                      std::span<const uint32_t> positions, std::span<const uint32_t> owners,
                      std::span<const std::size_t> nodeCapacity,
                      std::span<const std::vector<uint32_t>> inlineReaders,
-                     std::size_t capacity, std::vector<TopoBox>& boxes)
+                     std::size_t capacity, std::vector<TopoBox>& boxes,
+                     std::span<const uint32_t> activityChanges = {})
 {
     if (run.size() == 1) {
         boxes.push_back({first, first + 1, run.front().members.size()});
@@ -718,6 +739,7 @@ void chooseTopoBoxes(const Graph& graph, std::span<const Node> run, uint32_t fir
         uint32_t boxCount;
         uint32_t previous;
         std::size_t members;
+        std::size_t mixedBoundaries;
     };
     // For a box ending at j, count the values internalized by each extra
     // producer brought into the window. Charge each value at its producer.
@@ -757,10 +779,14 @@ void chooseTopoBoxes(const Graph& graph, std::span<const Node> run, uint32_t fir
             saved += count;
             const auto candidate = best[i].saved + saved;
             const auto boxCount = best[i].boxCount + 1;
+            // With equal publications and box count, prefer cutting between different needs.
+            const auto mixed = best[i].mixedBoundaries +
+                (activityChanges.empty() ? 0 : activityChanges[first + j - 1] - activityChanges[first + i]);
             if (candidate > current.saved ||
-                (candidate == current.saved && boxCount <= current.boxCount)) {
+                (candidate == current.saved && (boxCount < current.boxCount ||
+                 (boxCount == current.boxCount && mixed <= current.mixedBoundaries)))) {
                 // The scan visits smaller predecessors last.
-                current = {candidate, boxCount, i, members};
+                current = {candidate, boxCount, i, members, mixed};
             }
         }
     }
@@ -1052,7 +1078,211 @@ SplitActivityMetrics splitActivity(const Graph& graph, Schedule& schedule, const
     return metrics;
 }
 
+void formSemanticNodes(const Graph& graph, Schedule& schedule, std::span<const uint32_t> positions,
+                       std::span<const ValueId> visibleValues, bool buildNodes = true)
+{
+    const auto& units = schedule.units;
+    auto& roots = schedule.semanticOwners;
+    roots.resize(units.size());
+    std::iota(roots.begin(), roots.end(), 0u);
+    std::vector<uint32_t> intervals(units.size());
+    std::vector<uint8_t> expression(units.size());
+    uint32_t interval = 0;
+    for (uint32_t i = 0; i < units.size(); ++i) {
+        const auto operation = units[i];
+        const auto effect = operationEffect(graph, operation);
+        intervals[i] = interval;
+        expression[i] = (effect == OpEffect::Pure || effect == OpEffect::ReadState) &&
+                        graph.opKind(operation) != simplify::fixedPoint;
+        if (!expression[i])
+            ++interval;
+    }
+
+    // A decode family with one common input and literal comparisons is an
+    // indivisible semantic result bank. Its literals stay outside the bank.
+    std::vector<uint32_t> decoder(units.size(), noUnit);
+    for (auto& family : readDecodeFamilies(graph)) {
+        const auto first = positions[family.rows.front().operation.index];
+        if (first == noUnit || !std::ranges::all_of(family.rows, [&](const auto& row) {
+                const auto at = positions[row.operation.index];
+                return at != noUnit && intervals[at] == intervals[first];
+            }))
+            continue;
+        for (const auto& row : family.rows) {
+            const auto at = positions[row.operation.index];
+            roots[at] = first;
+            expression[at] = false;
+            decoder[at] = static_cast<uint32_t>(schedule.decodeFamilies.size());
+        }
+        schedule.decodeFamilies.push_back(std::move(family));
+    }
+
+    // All ports updating one state on the same gate implement one update.
+    std::map<uint32_t, std::map<Gate, uint32_t, GateLess>> updates;
+    for (uint32_t i = 0; i < units.size(); ++i) {
+        if (isWrite(graph.opKind(units[i]))) {
+            auto& gates = updates[stateDeclaration(graph, units[i]).index];
+            roots[i] = gates.try_emplace(eventGate(graph, units[i]), i).first->second;
+        }
+    }
+
+    // Reverse topological order resolves the destination of an entire
+    // expression in one pass. Multiple direct readers are private when their
+    // results already belong to the same downstream semantic node.
+    const simplify::LocalValueSet visible(visibleValues.begin(), visibleValues.end());
+    for (uint32_t i = static_cast<uint32_t>(units.size()); i-- > 0;) {
+        const auto operation = units[i];
+        const auto results = graph.opResults(operation);
+        if (!expression[i] || results.size() != 1)
+            continue;
+        const auto result = results.front();
+        const auto users = graph.valueUsers(result);
+        if (visible.contains(result) || graph.valueIsOutput(result) || graph.valueIsInout(result) ||
+            users.empty())
+            continue;
+        uint32_t destination = noUnit;
+        for (const auto& use : users) {
+            const auto at = positions[use.operation.index];
+            if (at == noUnit || at <= i || !expression[at] || intervals[i] != intervals[at] ||
+                (destination != noUnit && destination != roots[at])) {
+                destination = noUnit;
+                break;
+            }
+            destination = roots[at];
+        }
+        if (destination != noUnit)
+            roots[i] = destination;
+    }
+
+    if (!buildNodes)
+        return;
+
+    std::vector<uint32_t> nodes(units.size(), noUnit);
+    for (uint32_t i = 0; i < units.size(); ++i) {
+        const auto root = roots[i];
+        if (nodes[root] == noUnit) {
+            const auto op = units[root];
+            const auto kind = graph.opKind(op);
+            Node node;
+            if (isWrite(kind) || isCall(kind)) {
+                node.kind = isWrite(kind) ? NodeKind::Write : NodeKind::Call;
+                node.gate = eventGate(graph, op);
+            }
+            if (decoder[i] != noUnit)
+                node.decodeFamily = decoder[i];
+            nodes[root] = static_cast<uint32_t>(schedule.nodes.size());
+            schedule.nodes.push_back(std::move(node));
+        }
+        schedule.nodes[nodes[root]].members.push_back(units[i]);
+    }
+}
+
 } // namespace
+
+std::vector<std::uint32_t> collectSemanticOwnersForCensus(const Graph& graph, const Cones& cones)
+{
+    const auto operations = graph.operations();
+    if (operations.empty())
+        return {};
+    Schedule analysis;
+    analysis.units = effectTopologicalOperations(graph);
+    std::erase_if(analysis.units, [&](auto operation) { return cones.operations.at(operation) != Cone::Compute; });
+    if (analysis.units.size() >= noUnit)
+        throw std::invalid_argument("Too many semantic partition units");
+    const auto maxOp = std::ranges::max(operations, {}, &OperationId::index).index;
+    std::vector<uint32_t> positions(static_cast<std::size_t>(maxOp) + 1, noUnit);
+    for (uint32_t i = 0; i < analysis.units.size(); ++i)
+        positions[analysis.units[i].index] = i;
+    formSemanticNodes(graph, analysis, positions, cones.visible, false);
+    for (uint32_t i = 0; i < analysis.units.size(); ++i)
+        positions[analysis.units[i].index] = analysis.units[analysis.semanticOwners[i]].index;
+    return positions;
+}
+
+void packOrderedSemanticNodes(const Graph& graph, Schedule& schedule, const guide::Model& model,
+                              std::span<const std::size_t> rootWeights)
+{
+    if (schedule.nodes.empty())
+        return;
+    // The legalizer has already decided NBA independently of K. Consecutive
+    // vertices in its final order can be contracted without introducing a cycle.
+    const auto& units = schedule.units;
+    const auto operations = graph.operations();
+    const auto maxOp = std::ranges::max(operations, {}, &OperationId::index).index;
+    std::vector<uint32_t> positions(static_cast<std::size_t>(maxOp) + 1, noUnit);
+    for (uint32_t i = 0; i < units.size(); ++i)
+        positions[units[i].index] = i;
+    std::vector<uint32_t> owners(units.size(), noUnit);
+    std::vector<Node> ordered;
+    ordered.reserve(schedule.compute.size());
+    std::vector<uint8_t> packable;
+    std::vector<std::size_t> unitCost;
+    unitCost.reserve(schedule.compute.size());
+    std::vector<uint32_t> activityChanges;
+    if (model.sampleCount())
+        activityChanges.reserve(schedule.compute.size());
+    guide::BitView previous;
+    for (const auto id : schedule.compute) {
+        auto& node = schedule.nodes[id];
+        const auto roots = rootWeights.empty() ? 1 : rootWeights[id];
+        unitCost.push_back(roots);
+        if (roots > schedule.capacityLimit())
+            node.oversizedSemanticRoots = roots;
+        bool ordinary = !node.decodeFamily && node.kind != NodeKind::Call && !node.oversizedSemanticRoots;
+        for (const auto member : node.members) {
+            owners[positions[member.index]] = static_cast<uint32_t>(ordered.size());
+            if (node.kind == NodeKind::Combinational && operationEffect(graph, member) == OpEffect::External)
+                ordinary = false;
+        }
+        if (model.sampleCount()) {
+            const auto root = schedule.semanticOwners[positions[node.members.front().index]];
+            const auto need = model.need(units[root]);
+            const bool change = !activityChanges.empty() && !std::ranges::equal(previous.words, need.words);
+            activityChanges.push_back(activityChanges.empty() ? 0u : activityChanges.back() + change);
+            previous = need;
+        }
+        packable.push_back(ordinary);
+        ordered.push_back(std::move(node));
+    }
+
+    std::vector<TopoBox> boxes;
+    for (uint32_t first = 0; first < ordered.size();) {
+        auto end = first + 1;
+        while (packable[first] && end < ordered.size() && packable[end] &&
+               ordered[first].kind == ordered[end].kind && ordered[first].gate == ordered[end].gate)
+            ++end;
+        chooseTopoBoxes(graph, std::span(ordered).subspan(first, end - first), first, positions, owners,
+                        unitCost, {}, schedule.capacityLimit(), boxes, activityChanges);
+        first = end;
+    }
+
+    std::vector<NodeId> remap(schedule.nodes.size());
+    schedule.nodes.clear();
+    for (const auto& box : boxes) {
+        auto node = std::move(ordered[box.first]);
+        if (box.end > box.first + 1) {
+            node.members.reserve(box.members);
+            for (auto i = box.first + 1; i < box.end; ++i)
+                node.members.insert(node.members.end(), ordered[i].members.begin(), ordered[i].members.end());
+        }
+        for (auto i = box.first; i < box.end; ++i)
+            remap[schedule.compute[i]] = schedule.nodes.size();
+        schedule.nodes.push_back(std::move(node));
+    }
+    for (auto& state : schedule.states) {
+        const auto update = [&](std::vector<NodeId>& nodes) {
+            for (auto& node : nodes)
+                node = remap[node];
+            std::ranges::sort(nodes);
+            nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+        };
+        update(state.readers);
+        update(state.writers);
+    }
+    schedule.compute.resize(schedule.nodes.size());
+    std::iota(schedule.compute.begin(), schedule.compute.end(), NodeId{0});
+    StructurePhases{graph}.record("SemanticPacking", schedule);
+}
 
 void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads, std::istream* profileInput,
                     const guide::Model& model)
@@ -1062,6 +1292,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     const bool exact = schedule.exactWakeSources;
     const auto& units = schedule.units;
     schedule.nodes.clear();
+    schedule.semanticOwners.clear();
     schedule.compute.clear();
     schedule.states.clear();
     schedule.boundaries.clear();
@@ -1082,6 +1313,11 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     std::vector<uint32_t> positions(static_cast<std::size_t>(maxOp) + 1, noUnit);
     for (uint32_t i = 0; i < units.size(); ++i)
         positions[units[i].index] = i;
+    if (schedule.partitionMode == PartitionMode::Semantic) {
+        formSemanticNodes(graph, schedule, positions, schedule.cones.visible);
+        phases.record("SemanticNodes", schedule);
+        return;
+    }
     std::shared_ptr<StructureCrossValuePacking> structurePacking;
     if (schedule.topoMinCut && crossValueStructureEnabled()) {
         structurePacking = std::make_shared<StructureCrossValuePacking>();
@@ -1460,6 +1696,16 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     const auto movablePrivateProducer = [&](OperationId operation, uint32_t source) {
         return movable[source] && graph.opKind(operation) != simplify::fixedPoint;
     };
+    const auto effectIntervals = [&] {
+        std::vector<uint32_t> intervals(units.size());
+        uint32_t interval = 0;
+        for (uint32_t i = 0; i < units.size(); ++i) {
+            intervals[i] = interval;
+            if (rows[i].kind != NodeKind::Combinational || rows[i].external)
+                ++interval;
+        }
+        return intervals;
+    };
     const auto uniqueConsumer = [&](OperationId operation, std::span<const uint32_t> owners,
                                     const simplify::LocalValueSet& visible) {
         uint32_t destination = noUnit;
@@ -1644,23 +1890,42 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             for (const auto member : schedule.nodes[node].members)
                 owners[positions[member.index]] = node;
         const simplify::LocalValueSet visible(schedule.cones.visible.begin(), schedule.cones.visible.end());
-        if (schedule.inlineCapacity) {
+        if (schedule.inlineCapacity || schedule.expressionCapacity) {
             auto protectedValues = simplify::externalPortValues(graph);
             protectedValues.insert(visible.begin(), visible.end());
-            // Local planning skips a whole node containing a fixed point.
-            // Guard its effect component even if a later contraction can
-            // bring the fixed point and an otherwise eligible pair together.
-            std::vector<uint8_t> fixedPointComponents(component + 1);
-            for (uint32_t i = 0; i < units.size(); ++i) {
-                if (graph.opKind(units[i]) == simplify::fixedPoint)
-                    fixedPointComponents[rows[i].component] = 1;
-            }
             inlineReaders.resize(units.size(), noUnit);
-            simplify::parallelFor(units.size(), threads, [&](std::size_t i) {
-                if (rows[i].kind == NodeKind::Combinational && !rows[i].external &&
-                    !fixedPointComponents[rows[i].component])
-                    inlineReaders[i] = inlineReader(graph, units[i], positions, protectedValues);
-            });
+            if (schedule.expressionCapacity) {
+                const auto intervals = effectIntervals();
+                std::vector<uint8_t> native(units.size());
+                simplify::parallelFor(units.size(), threads, [&](std::size_t i) {
+                    native[i] = owners[i] < movable.size() && movable[owners[i]] &&
+                                nativeExpression(graph, units[i]);
+                });
+                simplify::parallelFor(units.size(), threads, [&](std::size_t i) {
+                    if (!native[i])
+                        return;
+                    const auto reader = expressionReader(graph, units[i], positions, protectedValues);
+                    if (reader != noUnit && native[reader] && intervals[i] == intervals[reader])
+                        inlineReaders[i] = reader;
+                });
+                metrics.expressionCandidates = std::ranges::count_if(inlineReaders, [](uint32_t reader) {
+                    return reader != noUnit;
+                });
+            } else {
+                // Local planning skips a whole node containing a fixed point.
+                // Guard its effect component even if a later contraction can
+                // bring the fixed point and an otherwise eligible pair together.
+                std::vector<uint8_t> fixedPointComponents(component + 1);
+                for (uint32_t i = 0; i < units.size(); ++i) {
+                    if (graph.opKind(units[i]) == simplify::fixedPoint)
+                        fixedPointComponents[rows[i].component] = 1;
+                }
+                simplify::parallelFor(units.size(), threads, [&](std::size_t i) {
+                    if (rows[i].kind == NodeKind::Combinational && !rows[i].external &&
+                        !fixedPointComponents[rows[i].component])
+                        inlineReaders[i] = inlineReader(graph, units[i], positions, protectedValues);
+                });
+            }
             capacityWeights = weights;
             for (uint32_t i = 0; i < units.size(); ++i) {
                 const auto reader = inlineReaders[i];
@@ -2005,13 +2270,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     const auto topoMinCut = [&] {
         // The compact order contains the combinational DAG, followed by the
         // write and call nodes. Recover their boundaries from the unit order.
-        std::vector<uint32_t> intervals(units.size());
-        uint32_t interval = 0;
-        for (uint32_t i = 0; i < units.size(); ++i) {
-            intervals[i] = interval;
-            if (rows[i].kind != NodeKind::Combinational || rows[i].external)
-                ++interval;
-        }
+        const auto intervals = effectIntervals();
         for (uint32_t node = 0; node < schedule.nodes.size(); ++node)
             for (const auto member : schedule.nodes[node].members)
                 owners[positions[member.index]] = node;
@@ -2173,6 +2432,15 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             }, [&](OperationId op) { return positions[op.index]; });
         }
     });
+    if (schedule.expressionCapacity) {
+        for (uint32_t node = 0; node < schedule.nodes.size(); ++node)
+            for (const auto member : schedule.nodes[node].members)
+                owners[positions[member.index]] = node;
+        for (uint32_t i = 0; i < inlineReaders.size(); ++i) {
+            const auto reader = inlineReaders[i];
+            metrics.expressionCredits += reader != noUnit && owners[i] == owners[reader];
+        }
+    }
     if (exact)
         metrics.sourceBytes += exactSources.capacity() * sizeof(WakeSourceSetId) +
                                exactNodeSources.capacity() * sizeof(WakeSourceSetId) + sourceSets->bytes();

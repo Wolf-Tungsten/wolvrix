@@ -175,6 +175,57 @@ void checkSameStateGate(const Facts& facts, Issues& issues)
     }
 }
 
+void checkSemanticOwnership(const Facts& facts, Issues& issues)
+{
+    const auto& schedule = facts.schedule;
+    if (schedule.semanticOwners.size() != schedule.units.size()) {
+        issues.push_back("Semantic ownership does not cover all partition units");
+        return;
+    }
+    const auto operations = facts.graph.operations();
+    const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
+    std::vector<uint8_t> seen(static_cast<std::size_t>(maxIndex) + 1);
+    std::vector<std::size_t> sizes(schedule.nodes.size());
+    for (std::size_t i = 0; i < schedule.units.size(); ++i) {
+        const auto op = schedule.units[i];
+        const auto location = facts.locations.find(op);
+        if (location == facts.locations.end() || location->second.cone != Cone::Compute || seen[op.index]++) {
+            issues.push_back("Invalid or repeated semantic unit " + facts.describe(op));
+            return;
+        }
+        const auto root = schedule.semanticOwners[i];
+        if (root >= schedule.units.size() || schedule.semanticOwners[root] != root) {
+            issues.push_back("Invalid semantic root for " + facts.describe(schedule.units[i]));
+            return;
+        }
+        const auto& here = location->second;
+        const auto target = facts.locations.find(schedule.units[root]);
+        if (target == facts.locations.end() || here.node != target->second.node ||
+            here.nbaState != target->second.nbaState) {
+            issues.push_back("Semantic node split across scheduling boundaries at " + facts.describe(schedule.units[i]));
+            return;
+        }
+        if (i == root && here.node != noNode)
+            ++sizes[here.node];
+    }
+    for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
+        const auto weight = sizes[node];
+        const auto& box = schedule.nodes[node];
+        if (box.oversizedSemanticRoots ?
+            (weight != box.oversizedSemanticRoots || weight <= schedule.capacityLimit() ||
+             box.kind == NodeKind::Call || box.decodeFamily.has_value()) : weight > schedule.capacityLimit()) {
+            issues.push_back("Invalid semantic supernode capacity at " + facts.describe(box.members.front(), node));
+            return;
+        }
+    }
+    for (const auto& [op, location] : facts.locations) {
+        if (location.cone == Cone::Compute && !seen[op.index]) {
+            issues.push_back("Missing semantic owner for " + facts.describe(op));
+            return;
+        }
+    }
+}
+
 void checkNodeEffects(const Facts& facts, Issues& writeIssues, Issues& gateIssues, Issues& callIssues,
                       Issues& roleIssues, NodeId id)
 {
@@ -581,6 +632,8 @@ std::vector<std::string> verifySchedule(const Graph& graph, const Schedule& sche
             checkNodeEffects(facts, nodes[i][0], nodes[i][1], nodes[i][2], nodes[i][3], i);
     });
     Issues issues;
+    if (schedule.partitionMode == PartitionMode::Semantic)
+        checkSemanticOwnership(facts, issues);
     const auto append = [&](Issues& notes) {
         issues.insert(issues.end(), std::make_move_iterator(notes.begin()), std::make_move_iterator(notes.end()));
     };

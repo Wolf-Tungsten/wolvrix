@@ -31,13 +31,14 @@ inline constexpr std::string_view statsVersion = "grhsim-partition-stats-v1";
 
 enum class Cone { Declaration, Event, Output, Compute };
 enum class NodeKind { Combinational, Write, Call };
-enum class PartitionMode { Legacy, Equal, Adjacent, Graph, Pack };
+enum class PartitionMode { Legacy, Equal, Adjacent, Graph, Pack, Semantic };
 
 struct Node {
     NodeKind kind = NodeKind::Combinational;
     Gate gate; // Empty denotes the always-true gate.
     std::vector<core::OperationId> members; // Execution order after orderGraph.
     std::optional<std::size_t> decodeFamily = std::nullopt;
+    std::size_t oversizedSemanticRoots = 0; // One oversized pre-pack cluster, or zero.
 };
 
 struct Cones {
@@ -110,6 +111,8 @@ struct PartitionMetrics {
     std::size_t units = 0;
     std::size_t dependencyOperands = 0;
     std::size_t sourceBytes = 0;
+    std::size_t expressionCandidates = 0;
+    std::size_t expressionCredits = 0;
     std::optional<SameActivityMetrics> sameActivity;
     std::optional<SplitActivityMetrics> splitActivityCensus;
     std::optional<SplitActivityMetrics> splitActivity;
@@ -152,6 +155,8 @@ struct StructureCrossValuePacking;
 struct Schedule {
     Cones cones;
     std::vector<core::OperationId> units;
+    // Each unit's semantic root is an index into units, independent of box capacity.
+    std::vector<uint32_t> semanticOwners;
     std::vector<Node> nodes;
     std::vector<NodeId> compute;
     std::vector<State> states; // Declaration order.
@@ -165,6 +170,7 @@ struct Schedule {
     bool sameSourceAdjacent = false;
     bool topoMinCut = false;
     bool inlineCapacity = false;
+    bool expressionCapacity = false;
     bool sameActivity = false;
     bool activityReservePrivate = false;
     bool splitActivity = false;
@@ -252,10 +258,13 @@ std::vector<core::OperationId> effectTopologicalOperations(const core::Graph& gr
 std::vector<core::OperationId> orderedEffects(const core::Graph& graph);
 Cones classifyCones(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs = false,
                     const guide::Model& model = {});
+Cones classifyConesForAnalysis(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs);
 void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                   const guide::Model& model = {});
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                     std::istream* profile = nullptr, const guide::Model& model = {});
+void packOrderedSemanticNodes(const core::Graph& graph, Schedule& schedule, const guide::Model& model,
+                              std::span<const std::size_t> rootWeights = {});
 SplitSharedMetrics splitSharedValues(core::Graph& graph, Schedule& schedule,
                                      std::optional<double> budget, guide::Model* model = nullptr);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
@@ -268,6 +277,24 @@ PartitionImprovement optimizeOrderedGraph(const core::Graph& graph, Schedule& sc
 void buildBoundaries(const core::Graph& graph, Schedule& schedule, std::size_t threads);
 std::vector<std::string> verifySchedule(const core::Graph& graph, const Schedule& schedule,
                                         std::size_t threads);
+
+enum class EventCheck { Ownership, Rule1, Rule2, Rule3, Activation, TwoLayer };
+
+struct EventVerification {
+    std::array<std::size_t, 6> counts{};
+    std::map<std::pair<EventCheck, std::string>, std::size_t> reasons;
+    std::vector<std::string> diagnostics;
+    std::size_t topToGate = 0;
+    std::size_t legacyTopToGate = 0;
+    std::size_t legacyTopToGateViolations = 0;
+    std::size_t diagnosticLimit = std::numeric_limits<std::size_t>::max();
+    bool hasSemanticOwnership = false;
+
+    void add(EventCheck check, std::string_view reason, std::string detail);
+};
+
+EventVerification verifyScheduleEvents(const core::Graph& graph, const Schedule& schedule,
+                                       std::size_t diagnosticLimit = std::numeric_limits<std::size_t>::max());
 Stats collectStats(const core::Graph& graph, const Schedule& schedule);
 
 Schedule readSchedule(const core::Graph& graph);

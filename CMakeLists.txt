@@ -170,6 +170,14 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-guide/size.cpp
     lib/transform/grhsim-partition/checkpoint.cpp
     lib/transform/grhsim-partition/cones.cpp
+    lib/transform/grhsim-partition/events.cpp
+    lib/transform/grhsim-partition/verify-events.cpp
+    lib/transform/grhsim-partition/verify-events-order.cpp
+    lib/transform/grhsim-partition/event-census.cpp
+    lib/transform/grhsim-partition/event-census-diagnostics.cpp
+    lib/transform/grhsim-partition/effect-census.cpp
+    lib/transform/grhsim-partition/effect-census-aggregation.cpp
+    lib/transform/grhsim-partition/effect-census-dag.cpp
     lib/transform/grhsim-partition/decode.cpp
     lib/transform/grhsim-partition/duplicate.cpp
     lib/transform/grhsim-partition/order.cpp
@@ -524,6 +532,10 @@ register_test_exe(grhsim-partition-order-test)
 add_executable(grhsim-partition-verify-test tests/transform/test_grhsim_partition_verify.cpp)
 target_link_libraries(grhsim-partition-verify-test PRIVATE wolvrix-lib)
 register_test_exe(grhsim-partition-verify-test)
+
+add_executable(grhsim-partition-verify-events-test tests/transform/test_grhsim_partition_verify_events.cpp)
+target_link_libraries(grhsim-partition-verify-events-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-verify-events-test)
 
 add_executable(grhsim-partition-interpreter-test tests/transform/test_grhsim_partition_interpreter.cpp)
 target_link_libraries(grhsim-partition-interpreter-test PRIVATE wolvrix-lib)

@@ -1,8 +1,10 @@
 #include "core/op_definition.hpp"
+#include "core/store.hpp"
 #include "../../lib/transform/grhsim-event-session.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-partition/events.hpp"
 #include "transform/grhsim-partition/local.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-partition/partition.hpp"
@@ -10,8 +12,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -152,6 +159,419 @@ void testCones()
     schedule.cones = cones;
     partition::publishSchedule(g, schedule);
     require(!partition::readSchedule(g).cones.activityDrivenOutputs, "legacy cones must clear the mode");
+}
+
+struct EventFixture : Fixture {
+    const ValueId enable = input("enable");
+    const ValueId data = input("data");
+    const OperationId clk = edge("posedge_clk", input("clk"));
+    const OperationId rst = edge("posedge_rst", input("rst"));
+    int64_t writerOrder = 0;
+
+    EventFixture()
+    {
+        declareRegister("reg");
+    }
+
+    void declareRegister(std::string_view name)
+    {
+        grh::setStateLogicalType(graph, add(grh::op::registerDecl, name, {}, false), bit);
+    }
+
+    OperationId read(std::string_view name, std::string_view state)
+    {
+        const auto op = add(grh::op::registerReadPort, name, {});
+        graph.setAttr(op, "regSymbol", std::string(state));
+        return op;
+    }
+
+    OperationId edge(std::string_view name, ValueId signal, std::string_view polarity = "posedge")
+    {
+        const auto detector = add(sim::op::edgeDetect, name, {signal});
+        graph.setAttr(detector, "edge", std::string(polarity));
+        graph.setAttr(detector, "prevInit", std::string("1'h0"));
+        graph.setAttr(detector, "sampleScope", std::string("event-round"));
+        graph.setAttr(detector, "historyUpdate", std::string("unconditional"));
+        return detector;
+    }
+
+    OperationId write(std::string_view name, OperationId fire, OperationId dataOp)
+    {
+        return write(name, "reg", fire, enable, value(dataOp), writerOrder++);
+    }
+
+    OperationId write(std::string_view name, std::string_view state, OperationId fire,
+                      ValueId condition, ValueId dataValue, int64_t order = 0)
+    {
+        const auto op = add(sim::op::registerWritePort, name, {value(fire), condition, dataValue}, false);
+        graph.setAttr(op, "regSymbol", std::string(state));
+        graph.setAttr(op, "writerOrder", order);
+        return op;
+    }
+
+    OperationId invert(std::string_view name, ValueId input)
+    {
+        return add(grh::op::bitNot, name, {input});
+    }
+
+    OperationId task(std::string_view name, std::string taskName, OperationId fire, OperationId arg, bool gated)
+    {
+        const auto op = add(sim::op::systemTask, name, {value(fire), enable, value(arg)}, false);
+        graph.setAttr(op, "name", std::move(taskName));
+        graph.setAttr(op, "procKind", std::string("always"));
+        graph.setAttr(op, "hasTiming", gated);
+        graph.setAttr(op, "eventDriven", gated);
+        return op;
+    }
+};
+
+using partition::EventKind;
+using partition::TopReason;
+
+const partition::OperationEvents& requireEvents(const EventFixture& f, const partition::EventAnalysis& events,
+                                                OperationId op, EventKind selfKind, EventKind userKind,
+                                                const partition::Gate& detectors = {})
+{
+    const auto label = f.graph.operationDisplayName(op);
+    const auto* annotation = events.find(op);
+    require(annotation != nullptr, label + " has no Compute annotation");
+    const auto& self = events.event(annotation->selfEvent);
+    const auto& user = events.event(annotation->userEvent);
+    require(self.kind == selfKind && (selfKind == EventKind::Gate ? self.detectors == detectors : self.detectors.empty()),
+            label + " has the wrong self event");
+    require(user.kind == userKind && user.detectors == detectors, label + " has the wrong user event");
+    return *annotation;
+}
+
+void requireEventReasons(const EventFixture& f, const partition::EventAnalysis& events, OperationId op,
+                         std::initializer_list<TopReason> reasons)
+{
+    const auto& annotation = requireEvents(f, events, op, EventKind::Empty, EventKind::Top);
+    for (const auto reason : partition::topReasonKinds) {
+        require(annotation.hasTopReason(reason) == (std::ranges::find(reasons, reason) != reasons.end()),
+                f.graph.operationDisplayName(op) + " has the wrong Top reasons");
+    }
+}
+
+void testEventAnnotationGates()
+{
+    EventFixture f;
+    const auto read = f.add(grh::op::registerReadPort, "read", {});
+    f.graph.setAttr(read, "regSymbol", std::string("reg"));
+    const auto clkOnly = f.invert("clk_only", f.value(read));
+    const auto clkWriter = f.write("write_clk", f.clk, clkOnly);
+    const auto shared = f.invert("two_clock_users", f.data);
+    f.write("write_shared_clk", f.clk, shared);
+    const auto rstWriter = f.write("write_shared_rst", f.rst, shared);
+    const auto orFire = f.add(grh::op::bitOr, "or_fire", {f.value(f.rst), f.value(f.clk)});
+    const auto repeatedFire = f.add(grh::op::bitOr, "repeated_fire", {f.value(orFire), f.value(f.rst)});
+    const auto repeatedWriter = f.write("write_repeated", repeatedFire, f.invert("multi_fire_data", f.data));
+    const auto dead = f.invert("no_users", f.data);
+    const auto earlyWriter = f.write("write_before_data", f.clk, dead);
+    const auto lateData = f.invert("data_after_write", f.data);
+    f.graph.replaceOperand(earlyWriter, 2, f.value(lateData));
+    const auto pure = f.add(sim::op::systemFunction, "pure", {f.data});
+    f.graph.setAttr(pure, "name", std::string("onehot"));
+    f.graph.setAttr(pure, "effect", std::string("pure"));
+    f.write("write_pure_result", f.clk, pure);
+
+    const auto events = partition::analyzeEvents(f.graph, partition::classifyCones(f.graph, 1));
+    requireEvents(f, events, read, EventKind::Empty, EventKind::Gate, {f.clk});
+    requireEvents(f, events, clkOnly, EventKind::Empty, EventKind::Gate, {f.clk});
+    requireEvents(f, events, clkWriter, EventKind::Gate, EventKind::Gate, {f.clk});
+    requireEvents(f, events, shared, EventKind::Empty, EventKind::Gate, {f.clk, f.rst});
+    requireEvents(f, events, rstWriter, EventKind::Gate, EventKind::Gate, {f.rst});
+    requireEvents(f, events, repeatedWriter, EventKind::Gate, EventKind::Gate, {f.clk, f.rst});
+    requireEvents(f, events, dead, EventKind::Empty, EventKind::Empty);
+    requireEvents(f, events, lateData, EventKind::Empty, EventKind::Gate, {f.clk});
+    requireEvents(f, events, pure, EventKind::Empty, EventKind::Gate, {f.clk});
+}
+
+void testCanonicalEventAnnotation()
+{
+    EventFixture f;
+    auto& graph = f.graph;
+    const auto clock = graph.opOperands(f.clk).front();
+    const auto moduleAClock = f.add(grh::op::assign, "copy_a_clock", {clock});
+    graph.setValueSymbol(f.value(moduleAClock), graph.internSymbol("module_a$clock"));
+    const auto forwarded = f.add(grh::op::assign, "forward_clock", {clock});
+    const auto moduleBClock = f.add(grh::op::assign, "copy_b_clock", {f.value(forwarded)});
+    graph.setValueSymbol(f.value(moduleBClock), graph.internSymbol("module_b$clock"));
+    const auto gatedClock = f.add(grh::op::bitAnd, "gate_clock", {f.value(moduleBClock), f.enable});
+    const auto moduleCClock = f.add(grh::op::assign, "copy_c_clock", {f.value(gatedClock)});
+    graph.setValueSymbol(f.value(moduleCClock), graph.internSymbol("module_c$clock"));
+
+    const auto posedgeA = f.edge("posedge_a", f.value(moduleAClock));
+    const auto posedgeB = f.edge("posedge_b", f.value(moduleBClock));
+    const auto gatedEdge = f.edge("posedge_c", f.value(moduleCClock));
+    const auto negedgeA = f.edge("negedge_a", f.value(moduleAClock), "negedge");
+    const auto either = f.add(grh::op::bitOr, "either_posedge", {f.value(posedgeA), f.value(posedgeB)});
+    const auto shared = f.invert("shared_data", f.data);
+    const auto writeA = f.write("write_a", posedgeA, shared);
+    const auto writeB = f.write("write_b", posedgeB, shared);
+    const auto writeEither = f.write("write_either", either, shared);
+    const auto writeGated = f.write("write_c", gatedEdge, f.invert("gated_data", f.data));
+    const auto writeNegedge = f.write("write_negedge", negedgeA, f.invert("negedge_data", f.data));
+
+    const auto cones = partition::classifyCones(graph, 1);
+    const auto raw = partition::analyzeEvents(graph, cones);
+    requireEvents(f, raw, writeA, EventKind::Gate, EventKind::Gate, {posedgeA});
+    requireEvents(f, raw, writeB, EventKind::Gate, EventKind::Gate, {posedgeB});
+    requireEvents(f, raw, writeEither, EventKind::Gate, EventKind::Gate, {posedgeA, posedgeB});
+    requireEvents(f, raw, shared, EventKind::Empty, EventKind::Gate, {posedgeA, posedgeB});
+
+    const auto identities = partition::collectDetectorIdentities(graph);
+    const auto* edgeA = identities.find(posedgeA);
+    const auto* edgeB = identities.find(posedgeB);
+    const auto* edgeC = identities.find(gatedEdge);
+    require(edgeA && edgeB && edgeA->root == clock && edgeB->root == clock,
+            "Both module clocks must trace to the top-level port");
+    require(edgeC && edgeC->root == f.value(gatedClock),
+            "Clock tracing must stop at the AND gate");
+    const auto canonical = partition::analyzeEvents(graph, cones, &identities);
+    requireEvents(f, canonical, writeA, EventKind::Gate, EventKind::Gate, {f.clk});
+    requireEvents(f, canonical, writeB, EventKind::Gate, EventKind::Gate, {f.clk});
+    requireEvents(f, canonical, writeEither, EventKind::Gate, EventKind::Gate, {f.clk});
+    requireEvents(f, canonical, shared, EventKind::Empty, EventKind::Gate, {f.clk});
+    requireEvents(f, canonical, writeGated, EventKind::Gate, EventKind::Gate, {gatedEdge});
+    requireEvents(f, canonical, writeNegedge, EventKind::Gate, EventKind::Gate, {negedgeA});
+}
+
+void testEventAnnotationOutsideCompute()
+{
+    EventFixture f;
+    const auto shared = f.invert("shared_ancestor", f.data);
+    const auto eventInput = f.invert("event_input", f.value(shared));
+    const auto eventUser = f.edge("event_user", f.value(eventInput));
+    const auto outputInput = f.invert("output_input", f.value(shared));
+    const auto outputUser = f.invert("output_user", f.value(outputInput));
+    const auto portInput = f.invert("port_input", f.value(shared));
+    f.graph.bindOutputPort("via_output_cone", f.value(outputUser));
+    f.graph.bindOutputPort("direct_port", f.value(portInput));
+    const auto delayedInput = f.invert("delayed_input", f.value(shared));
+    const auto delayedUser = f.invert("delayed_user", f.value(delayedInput));
+    const auto delayedTask = f.task("strobe", "$strobe", f.rst, delayedUser, true);
+    const auto directDelayed = f.invert("direct_delayed_input", f.value(shared));
+    f.task("direct_strobe", "$strobe", f.rst, directDelayed, true);
+    f.write("write_event_input", f.clk, eventInput);
+    f.write("write_output_input", f.clk, outputInput);
+    f.write("write_port_input", f.clk, portInput);
+    f.write("write_delayed_input", f.clk, delayedInput);
+    f.write("write_direct_delayed_input", f.clk, directDelayed);
+
+    const auto cones = partition::classifyCones(f.graph, 1);
+    const auto events = partition::analyzeEvents(f.graph, cones);
+    for (const auto op : {eventUser, outputUser, delayedUser})
+        require(!events.find(op), "Non-Compute operation has an event annotation");
+    requireEventReasons(f, events, eventInput, {TopReason::EventCone});
+    requireEventReasons(f, events, outputInput, {TopReason::OutputConeOrPort});
+    requireEventReasons(f, events, portInput, {TopReason::OutputConeOrPort});
+    requireEventReasons(f, events, delayedInput, {TopReason::DelayedDisplay});
+    requireEventReasons(f, events, directDelayed, {TopReason::DelayedDisplay});
+    requireEventReasons(f, events, shared, {TopReason::EventCone, TopReason::OutputConeOrPort, TopReason::DelayedDisplay});
+    requireEvents(f, events, delayedTask, EventKind::Gate, EventKind::Gate, {f.rst});
+    for (const auto op : {shared, eventInput, outputInput, portInput, delayedInput, directDelayed}) {
+        const auto& compute = events.event(events.find(op)->computeUserEvent);
+        require(compute.kind == EventKind::Gate && compute.detectors == partition::Gate{f.clk},
+                "Removing outside users must leave only the Compute writer's clock");
+    }
+    const auto census = partition::collectEventCensus(f.graph, events);
+    require(census.outputOnly == 2 && census.outputOnlyReturningToGate == 2 && census.returnsToGate == 6,
+            "Wrong census of operations restored to a detector set");
+    require(census.invariantCheckedEdges > 0 && census.invariantViolations == 0,
+            "An annotated pure operation does not cover its users' events");
+}
+
+void testEventAnnotationEffects()
+{
+    EventFixture f;
+    const auto one = f.add(grh::op::constant, "one", {});
+    f.graph.setAttr(one, "constValue", std::string("1'h1"));
+    grh::setStateLogicalType(f.graph, f.add(grh::op::latch, "latch", {}, false), f.bit);
+    const auto latchArg = f.invert("latch_arg", f.data);
+    const auto latch = f.add(sim::op::latchWritePort, "latch_write", {f.enable, f.value(latchArg), f.value(one)}, false);
+    f.graph.setAttr(latch, "latchSymbol", std::string("latch"));
+    f.graph.setAttr(latch, "writerOrder", int64_t{0});
+    const auto taskArg = f.invert("task_arg", f.data);
+    const auto ungated = f.task("ungated_task", "$display", one, taskArg, false);
+    const auto ungatedDpiArg = f.invert("ungated_dpi_arg", f.data);
+    const auto ungatedDpi = f.add(sim::op::dpicCall, "ungated_dpi", {f.value(one), f.enable, f.value(ungatedDpiArg)}, false);
+    f.graph.setAttr(ungatedDpi, "eventDriven", false);
+    const auto sampleArg = f.invert("sample_arg", f.data);
+    const auto sample = f.add(sim::op::systemFunction, "sample", {f.value(sampleArg)});
+    const auto externalArg = f.invert("external_arg", f.data);
+    const auto external = f.add(sim::op::systemFunction, "external", {f.value(externalArg)});
+    f.graph.setAttr(sample, "name", std::string("urandom_range"));
+    f.graph.setAttr(sample, "effect", std::string("sample"));
+    f.graph.setAttr(external, "name", std::string("fopen"));
+    f.graph.setAttr(external, "effect", std::string("external"));
+    const auto dpiArg = f.invert("dpi_arg", f.data);
+    const auto dpi = f.add(sim::op::dpicCall, "held_dpi", {f.value(f.clk), f.enable, f.value(dpiArg)});
+    f.graph.setAttr(dpi, "eventDriven", true);
+    const auto heldUser = f.invert("held_result_user", f.value(dpi));
+    f.write("write_held_result", f.rst, heldUser);
+    f.graph.bindOutputPort("held_result_out", f.value(heldUser));
+
+    const auto events = partition::analyzeEvents(f.graph, partition::classifyCones(f.graph, 1));
+    for (const auto op : {latch, ungated, ungatedDpi, sample, external})
+        requireEvents(f, events, op, EventKind::Top, EventKind::Top);
+    requireEventReasons(f, events, latchArg, {TopReason::LatchWrite});
+    requireEventReasons(f, events, taskArg, {TopReason::UngatedCall});
+    requireEventReasons(f, events, ungatedDpiArg, {TopReason::UngatedCall});
+    requireEventReasons(f, events, sampleArg, {TopReason::SystemFunction});
+    requireEventReasons(f, events, externalArg, {TopReason::SystemFunction});
+    requireEventReasons(f, events, heldUser, {TopReason::OutputConeOrPort});
+    requireEvents(f, events, dpiArg, EventKind::Empty, EventKind::Gate, {f.clk});
+    requireEvents(f, events, dpi, EventKind::Gate, EventKind::Gate, {f.clk});
+}
+
+void testEventCensusStatsOutput()
+{
+    EventFixture f;
+    const auto combinational = f.invert("combinational", f.data);
+    f.write("write_clk", f.clk, combinational);
+    const auto outputOnly = f.invert("output_only", f.data);
+    f.graph.bindOutputPort("port", f.value(outputOnly));
+    constexpr std::string_view conesArgs[]{"-threads=1", "-activity-driven-outputs=1"};
+    f.runPass("grhsim-partition-cones", conesArgs);
+    require(partition::readSchedule(f.graph).cones.operations.at(outputOnly) == partition::Cone::Compute,
+            "The partition fixture must include the output-only operation in Compute");
+
+    StoreJson store;
+    const auto before = store.storeToString(f.design);
+    require(before.has_value(), "Cannot serialize the graph before the event census");
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() / ("grhsim-event-census-" + std::to_string(nonce) + ".json");
+    const auto output = "-event-census-output=" + path.string();
+    const std::string_view censusArgs[]{"-threads=1", "-part=partition", "-event-census-only", output};
+    f.runPass("grhsim-stats", censusArgs);
+    std::ifstream input(path);
+    require(input.is_open(), "grhsim-stats did not write the event census");
+    std::string contents(std::istreambuf_iterator<char>{input}, {});
+    input.close();
+    std::filesystem::remove(path);
+
+    require(store.storeToString(f.design) == before, "The event census changed the checkpoint");
+    std::erase_if(contents, [](unsigned char character) { return std::isspace(character) != 0; });
+    require(contents.find(R"("compute_operations":2,)") != std::string::npos,
+            "The event census must exclude output-only operations from Compute");
+    require(contents.find(R"("op_self_event":{"empty":1,"gate":1,"top":0})") != std::string::npos,
+            "The event census did not serialize the expected self event counts");
+    require(contents.find(R"("op_user_event":{"empty":0,"top":0,"distinct_gates":1,)") != std::string::npos &&
+            contents.find(R"("detector":"posedge_clk","edge":"posedge","signal":"clk")") != std::string::npos,
+            "The event census did not serialize the expected user events and detector names");
+    require(contents.find(R"("invariant":{"checked_edges":1,"violations":0})") != std::string::npos,
+            "The event census did not report the expected invariant result");
+
+    std::string error;
+    constexpr std::string_view missingOutput[]{"-part=partition", "-event-census-only"};
+    require(!transform::makePass("grhsim-stats", missingOutput, error),
+            "Event census only requires an output path");
+    constexpr std::string_view emptyOutput[]{"-part=partition", "-event-census-output="};
+    require(!transform::makePass("grhsim-stats", emptyOutput, error), "The event census accepted an empty path");
+    constexpr std::string_view missingCanonicalOutput[]{"-part=partition", "-event-census-canonical-roots"};
+    require(!transform::makePass("grhsim-stats", missingCanonicalOutput, error),
+            "Canonical event census requires an output path");
+}
+
+std::string effectCensus(EventFixture& f, std::string_view label)
+{
+    f.pass("grhsim-partition-cones", "-threads=1");
+    StoreJson store;
+    const auto before = store.storeToString(f.design);
+    require(before.has_value(), "Cannot serialize the graph before the effect census");
+
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("grhsim-effect-census-" + std::string(label) + "-" + std::to_string(nonce) + ".json");
+    const auto output = "-effect-census-output=" + path.string();
+    const std::string_view args[]{"-threads=1", "-part=partition", output};
+    f.runPass("grhsim-stats", args);
+    std::ifstream input(path);
+    require(input.is_open(), "grhsim-stats did not write the effect census");
+    std::string contents(std::istreambuf_iterator<char>{input}, {});
+    input.close();
+    std::filesystem::remove(path);
+
+    require(store.storeToString(f.design) == before, "The effect census changed the checkpoint");
+    std::erase_if(contents, [](unsigned char character) { return std::isspace(character) != 0; });
+    return contents;
+}
+
+bool censusHas(std::string_view census, std::initializer_list<std::string_view> fragments)
+{
+    return std::ranges::all_of(fragments, [&](std::string_view fragment) {
+        return census.find(fragment) != std::string_view::npos;
+    });
+}
+
+void testEffectCensusCanonicalGuard()
+{
+    EventFixture f;
+    f.declareRegister("b");
+    const auto alias = f.add(grh::op::assign, "guard_alias", {f.enable});
+    const auto clockAlias = f.add(grh::op::assign, "clock_alias", {f.graph.opOperands(f.clk).front()});
+    const auto alternateDetector = f.edge("same_clock", f.value(clockAlias));
+    f.write("write_a", "reg", f.clk, f.enable, f.data);
+    f.write("write_b", "b", alternateDetector, f.value(alias), f.data);
+
+    const auto census = effectCensus(f, "same-guard");
+    require(censusHas(census, {R"("same_guard":{"groups":1,)", R"("write":1,)", R"("acyclic":true)"}),
+            "Canonical clock and guard aliases must put both states in one write node");
+}
+
+void testEffectCensusOppositeWriteOrders()
+{
+    EventFixture f;
+    f.declareRegister("b");
+    const auto otherGuard = f.input("other_guard");
+    f.write("a_first", "reg", f.clk, f.enable, f.data, 0);
+    f.write("b_first", "b", f.rst, otherGuard, f.data, 0);
+    f.write("a_last", "reg", f.rst, otherGuard, f.data, 1);
+    f.write("b_last", "b", f.clk, f.enable, f.data, 1);
+
+    const auto census = effectCensus(f, "opposite-write-orders");
+    require(censusHas(census, {R"("rejected":{"count":1,)", R"("write":3,)", R"("acyclic":true)"}),
+            "Only one of the two guards can group states with opposite write orders");
+}
+
+void testEffectCensusExternalStateCone()
+{
+    EventFixture f;
+    f.declareRegister("b");
+    const auto ownsB = f.input("enable_b");
+    const auto selfRead = f.read("read_a_for_a", "reg");
+    const auto selfData = f.invert("update_a", f.value(selfRead));
+    f.write("write_a", f.clk, selfData);
+    const auto externalRead = f.read("read_a_for_b", "reg");
+    const auto intermediate = f.invert("intermediate_b", f.value(externalRead));
+    const auto externalData = f.add(grh::op::bitXor, "update_b", {f.value(intermediate), f.data});
+    f.write("write_b", "b", f.clk, ownsB, f.value(externalData));
+
+    const auto census = effectCensus(f, "external-state-cone");
+    require(censusHas(census, {R"("absorbed_operations":2,)", R"("retained_cones":1,)",
+                               R"("retained_operations":3,)"}),
+            "A self-read cone must be absorbed and a cone reading another state must remain intact outside");
+}
+
+void testEffectCensusMutualStateReads()
+{
+    EventFixture f;
+    f.declareRegister("b");
+    const auto enableB = f.input("enable_b");
+    const auto readA = f.read("read_a", "reg");
+    const auto readB = f.read("read_b", "b");
+    const auto nextA = f.invert("next_a", f.value(readB));
+    const auto nextB = f.invert("next_b", f.value(readA));
+    f.write("write_a", f.clk, nextA);
+    f.write("write_b", "b", f.clk, enableB, f.value(nextB));
+
+    const auto census = effectCensus(f, "mutual-state-reads");
+    require(censusHas(census, {R"("acyclic":true)", R"("accepted_expression_nodes":1,)",
+                               R"("accepted_effect_nodes":1,)", R"("internalized_values":1,)",
+                               R"("cross_node_values":2,)", R"("rejected_rule2":0,)",
+                               R"("rejected_rule3_read_before_write":1,)", R"("rejected_rule3_other":0,)"}),
+            "A reciprocal read pair must allow one contraction and reject the other via a read-before-write cycle");
 }
 
 void testPartitionStatsAndRegistration()
@@ -538,6 +958,51 @@ void testInlineCapacity()
             "the local plan must omit a private copy exempted from capacity");
 }
 
+void testExpressionCapacity()
+{
+    Fixture f;
+    auto& graph = f.graph;
+    const auto a = f.input("a");
+    const auto b = f.input("b");
+    const auto c = f.input("c");
+    const auto producer = f.add(grh::op::bitXor, "producer", {a, b});
+    const auto reader = f.add(grh::op::bitAnd, "reader", {f.value(producer), c});
+    const auto repeated = f.add(grh::op::bitOr, "repeated", {a, c});
+    const auto repeatReader = f.add(grh::op::bitXor, "repeat_reader", {f.value(repeated), f.value(repeated)});
+    const auto visible = f.add(grh::op::bitAnd, "visible", {a, b});
+    const auto visibleReader = f.add(grh::op::bitOr, "visible_reader", {f.value(visible), c});
+    graph.bindOutputPort("out", f.value(reader));
+    graph.bindOutputPort("out_repeat", f.value(repeatReader));
+    graph.bindOutputPort("out_visible", f.value(visible));
+    graph.bindOutputPort("out_visible_reader", f.value(visibleReader));
+
+    const auto run = [&](bool enabled) {
+        partition::Schedule schedule;
+        schedule.capacity = 1;
+        schedule.partitionMode = partition::PartitionMode::Equal;
+        schedule.topoMinCut = true;
+        schedule.expressionCapacity = enabled;
+        schedule.cones = partition::classifyCones(graph, 1, true);
+        partition::coarsenGraph(graph, schedule, 1);
+        partition::partitionGraph(graph, schedule, 1);
+        partition::orderGraph(graph, schedule, 1);
+        const auto issues = partition::verifySchedule(graph, schedule, 1);
+        require(issues.empty(), issues.empty() ? "" : issues.front());
+        return schedule;
+    };
+    const auto baseline = run(false);
+    const auto enabled = run(true);
+    require(ownerOf(baseline, producer) != ownerOf(baseline, reader) &&
+            ownerOf(enabled, producer) == ownerOf(enabled, reader),
+            "A private expression must fit in its reader's full node");
+    require(ownerOf(enabled, repeated) != ownerOf(enabled, repeatReader) &&
+            ownerOf(enabled, visible) != ownerOf(enabled, visibleReader),
+            "Repeated SSA slots and visible values must retain a separate capacity charge");
+    require(graph.operations().size() == 6 && enabled.partitionMetrics.expressionCandidates == 1 &&
+            enabled.partitionMetrics.expressionCredits == 1,
+            "Expression capacity must discount a single operation in an unmodified graph");
+}
+
 void testExactWakeSources()
 {
     Fixture f;
@@ -659,6 +1124,336 @@ void testIndependentWriteCapacity()
     require(writeNodes("-unbounded-writes") == 1, "unbounded writes did not survive checkpointing");
 }
 
+partition::Schedule runSemanticPartition(Fixture& fixture, std::string_view capacity)
+{
+    constexpr std::string_view cones[]{"-activity-driven-outputs=1"};
+    const std::string_view merge[]{"-partition-mode=semantic", capacity};
+    fixture.runPass("grhsim-partition-cones", cones);
+    fixture.pass("grhsim-partition-coarsen");
+    fixture.runPass("grhsim-partition-merge", merge);
+    fixture.pass("grhsim-partition-duplicate");
+    fixture.pass("grhsim-partition-order");
+    fixture.pass("grhsim-partition-verify");
+    return partition::readSchedule(fixture.graph);
+}
+
+void testSemanticPartition()
+{
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto a = fixture.input("a");
+    const auto b = fixture.input("b");
+    const auto private1 = fixture.add(grh::op::bitXor, "private1", {a, b});
+    const auto private2 = fixture.add(grh::op::bitNot, "private2", {fixture.value(private1)});
+    const auto shared = fixture.add(grh::op::bitAnd, "shared", {fixture.value(private2), a});
+    const auto visible = fixture.add(grh::op::bitNot, "visible", {fixture.value(shared)});
+    const auto right = fixture.add(grh::op::bitXor, "right", {fixture.value(shared), b});
+    const auto last = fixture.add(grh::op::bitOr, "last", {fixture.value(visible), fixture.value(right)});
+    graph.bindOutputPort("tap", fixture.value(visible));
+    graph.bindOutputPort("out", fixture.value(last));
+
+    const auto one = runSemanticPartition(fixture, "-capacity=1");
+    require(ownerOf(one, private1) == ownerOf(one, shared) &&
+            ownerOf(one, private2) == ownerOf(one, shared),
+            "A private expression must remain intact even at capacity one");
+    require(ownerOf(one, shared) != ownerOf(one, visible) && ownerOf(one, shared) != ownerOf(one, right),
+            "A shared result must remain available to both readers");
+    require(ownerOf(one, visible) != ownerOf(one, last),
+            "An output port must preserve its intermediate semantic result");
+    require(ownerOf(one, right) == ownerOf(one, last),
+            "A private branch feeding an observable expression must stay inside that expression");
+    const auto two = runSemanticPartition(fixture, "-capacity=2");
+    require(one.partitionMode == partition::PartitionMode::Semantic &&
+            two.partitionMode == partition::PartitionMode::Semantic &&
+            one.units == two.units && one.semanticOwners.size() == one.units.size() &&
+            one.semanticOwners == two.semanticOwners,
+            "Changing supernode capacity changed the checkpointed semantic ownership");
+    require(two.nodes.size() < one.nodes.size(),
+            "Packing two connected semantic nodes must exercise the second layer");
+    for (const auto& group : one.nodes) {
+        const auto packed = ownerOf(two, group.members.front());
+        for (const auto op : group.members)
+            require(ownerOf(two, op) == packed, "Packing must keep every semantic node whole");
+    }
+    for (const auto& packed : two.nodes) {
+        std::vector<partition::NodeId> roots;
+        for (const auto op : packed.members) {
+            const auto root = ownerOf(one, op);
+            if (std::ranges::find(roots, root) == roots.end())
+                roots.push_back(root);
+        }
+        require(roots.size() <= 2, "Final supernode exceeds its semantic-node capacity");
+    }
+    for (std::size_t unit = 0; unit < one.units.size(); ++unit) {
+        const auto root = one.semanticOwners.at(unit);
+        require(root < one.units.size() && one.semanticOwners[root] == root &&
+                ownerOf(one, one.units[unit]) == ownerOf(one, one.units[root]),
+                "Serialized semantic root does not own this operation at capacity one");
+    }
+}
+
+void testSemanticReconvergence()
+{
+    for (const bool exportLeft : {false, true}) {
+        Fixture f;
+        const auto a = f.input("a");
+        const auto b = f.input("b");
+        const auto fork = f.add(grh::op::bitXor, "fork", {a, b});
+        const auto left = f.add(grh::op::bitAnd, "left", {f.value(fork), f.value(fork)});
+        const auto right = f.add(grh::op::bitNot, "right", {f.value(fork)});
+        const auto join = f.add(grh::op::bitOr, "join", {f.value(left), f.value(right)});
+        f.graph.bindOutputPort("out", f.value(join));
+        if (exportLeft)
+            f.graph.bindOutputPort("tap", f.value(left));
+
+        const auto one = runSemanticPartition(f, "-capacity=1");
+        const auto sink = ownerOf(one, join);
+        require(ownerOf(one, right) == sink, "The private right branch belongs to the join");
+        if (exportLeft) {
+            require(ownerOf(one, left) != sink && ownerOf(one, fork) != sink &&
+                    ownerOf(one, fork) != ownerOf(one, left),
+                    "The tapped branch and producer serving both roots need distinct semantic nodes");
+        } else {
+            require(ownerOf(one, fork) == sink && ownerOf(one, left) == sink,
+                    "All uses reconverge at one observable result, including repeated operands");
+        }
+        const auto fifteen = runSemanticPartition(f, "-capacity=15");
+        require(one.units == fifteen.units && one.semanticOwners == fifteen.semanticOwners,
+                "Supernode capacity changed ownership in a reconvergent expression");
+    }
+}
+
+void testSemanticEffectBoundaries()
+{
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto a = fixture.input("a");
+    const auto b = fixture.input("b");
+    const auto sharedPhase = fixture.add(grh::op::bitAnd, "shared_phase", {a, b});
+    const auto edge = fixture.add(sim::op::edgeDetect, "event", {fixture.value(sharedPhase)});
+    graph.setAttr(edge, "edge", std::string("posedge"));
+    graph.setAttr(edge, "prevInit", std::string("1'h0"));
+    graph.setAttr(edge, "sampleScope", std::string("event-round"));
+    graph.setAttr(edge, "historyUpdate", std::string("unconditional"));
+    const auto reader = fixture.add(grh::op::bitNot, "compute_reader", {fixture.value(sharedPhase)});
+    graph.bindOutputPort("out", fixture.value(reader));
+    std::vector<OperationId> writes;
+    for (int i = 0; i < 3; ++i) {
+        const auto name = "q" + std::to_string(i);
+        const auto state = fixture.add(grh::op::registerDecl, name, {}, false);
+        grh::setStateLogicalType(graph, state, fixture.bit);
+        const auto write = fixture.add(sim::op::registerWritePort, "write_" + name,
+                                       {fixture.value(edge), a, b}, false);
+        graph.setAttr(write, "regSymbol", name);
+        graph.setAttr(write, "writerOrder", int64_t{0});
+        graph.setAttr(write, simplify::writeGroupAttr, int64_t{1});
+        writes.push_back(write);
+    }
+    const auto call = fixture.add(sim::op::systemTask, "display", {fixture.value(edge), a, b}, false);
+    graph.setAttr(call, "name", std::string("$display"));
+    graph.setAttr(call, "procKind", std::string("always"));
+    graph.setAttr(call, "hasTiming", true);
+    graph.setAttr(call, "eventDriven", true);
+    const auto one = runSemanticPartition(fixture, "-capacity=1");
+    require(std::ranges::find(one.cones.visible, fixture.value(sharedPhase)) != one.cones.visible.end() &&
+            ownerOf(one, sharedPhase) != ownerOf(one, reader),
+            "Compute must publish a result also observed by Event");
+    require(one.nodes[ownerOf(one, call)].kind == partition::NodeKind::Call,
+            "An event-driven call must preserve its scheduling effect");
+    for (const auto write : writes)
+        require(one.nodes[ownerOf(one, write)].members == std::vector{write},
+                "Grouping annotated writes after ordering must respect semantic capacity one");
+}
+
+void testSemanticStateRead()
+{
+    Fixture f;
+    const auto data = f.input("data");
+    const auto edge = f.add(sim::op::edgeDetect, "edge", {f.input("clk")});
+    f.graph.setAttr(edge, "edge", std::string("posedge"));
+    f.graph.setAttr(edge, "prevInit", std::string("1'h0"));
+    f.graph.setAttr(edge, "sampleScope", std::string("event-round"));
+    f.graph.setAttr(edge, "historyUpdate", std::string("unconditional"));
+    const auto state = f.add(grh::op::registerDecl, "q", {}, false);
+    grh::setStateLogicalType(f.graph, state, f.bit);
+    const auto read = [&](std::string_view name) {
+        const auto op = f.add(grh::op::registerReadPort, name, {});
+        f.graph.setAttr(op, "regSymbol", std::string("q"));
+        return op;
+    };
+    const auto observe = [&](std::string_view name, OperationId op) {
+        const auto consumer = f.add(grh::op::bitXor, name, {f.value(op), data});
+        f.graph.bindOutputPort(name, f.value(consumer));
+        return consumer;
+    };
+
+    const auto privateRead = read("private_read");
+    const auto privateUse = observe("private_use", privateRead);
+    const auto tappedRead = read("tapped_read");
+    f.graph.bindOutputPort("tap", f.value(tappedRead));
+    const auto tappedUse = observe("tapped_use", tappedRead);
+    const auto sharedRead = read("shared_read");
+    const auto firstUse = observe("first_use", sharedRead);
+    const auto secondUse = observe("second_use", sharedRead);
+    const auto acrossWrite = read("before_write");
+    const auto write = f.add(sim::op::registerWritePort, "write_q", {f.value(edge), data, data}, false);
+    f.graph.setAttr(write, "regSymbol", std::string("q"));
+    f.graph.setAttr(write, "writerOrder", int64_t{0});
+    const auto laterUse = observe("after_write", acrossWrite);
+
+    const auto one = runSemanticPartition(f, "-capacity=1");
+    require(ownerOf(one, privateRead) == ownerOf(one, privateUse),
+            "An expression must own its private round-entry state read");
+    require(ownerOf(one, tappedRead) != ownerOf(one, tappedUse) &&
+            ownerOf(one, sharedRead) != ownerOf(one, firstUse) && ownerOf(one, sharedRead) != ownerOf(one, secondUse),
+            "A tapped or independently shared state read must retain its semantic boundary");
+    require(ownerOf(one, acrossWrite) != ownerOf(one, laterUse),
+            "A state read must keep its boundary across a write to its declaration");
+    require(one.states.size() == 1 && one.states.front().declaration == state &&
+            std::ranges::find(one.states.front().readers, ownerOf(one, privateUse)) != one.states.front().readers.end(),
+            "The expression containing the private state read must receive state changes");
+    const auto fifteen = runSemanticPartition(f, "-capacity=15");
+    require(one.units == fifteen.units && one.semanticOwners == fifteen.semanticOwners,
+            "Supernode capacity changed the semantic ownership of a state read");
+}
+
+void testSemanticReadyOrder()
+{
+    Fixture f;
+    const auto data = f.input("data");
+    const auto latch = f.add(grh::op::latch, "q", {}, false);
+    grh::setStateLogicalType(f.graph, latch, f.bit);
+    const auto first = f.add(grh::op::bitNot, "first", {data});
+    f.graph.bindOutputPort("out_first", f.value(first));
+    const auto write = f.add(sim::op::latchWritePort, "write_q", {data, f.value(first)}, false);
+    f.graph.setAttr(write, "latchSymbol", std::string("q"));
+    f.graph.setAttr(write, "writerOrder", int64_t{0});
+    const auto second = f.add(grh::op::bitXor, "second", {data, f.value(first)});
+    f.graph.bindOutputPort("out_second", f.value(second));
+
+    const auto one = runSemanticPartition(f, "-capacity=1");
+    require(ownerOf(one, first) < ownerOf(one, second) && ownerOf(one, second) < ownerOf(one, write),
+            "Two ready readers of first should schedule its dependent expression before the write");
+    const auto two = runSemanticPartition(f, "-capacity=2");
+    require(one.semanticOwners == two.semanticOwners && ownerOf(two, first) == ownerOf(two, second) &&
+            ownerOf(two, first) < ownerOf(two, write),
+            "The two visible expression roots should share a box before their dependent write");
+}
+
+void testSemanticDegreeOne()
+{
+    Fixture fixture;
+    const auto a = fixture.input("a");
+    const auto b = fixture.input("b");
+    const auto producer = fixture.add(grh::op::bitNot, "producer", {a});
+    const auto left = fixture.add(grh::op::bitNot, "left", {fixture.value(producer)});
+    const auto right = fixture.add(grh::op::bitNot, "right", {fixture.value(producer)});
+    const auto extra = fixture.add(grh::op::bitXor, "extra_input", {fixture.value(producer), b});
+    const auto observe = [&](std::string name, OperationId op) {
+        const auto first = fixture.add(grh::op::bitAnd, name + "_and", {fixture.value(op), a});
+        const auto second = fixture.add(grh::op::bitOr, name + "_or", {fixture.value(op), b});
+        fixture.graph.bindOutputPort(name + "_one", fixture.value(first));
+        fixture.graph.bindOutputPort(name + "_two", fixture.value(second));
+    };
+    observe("left", left);
+    observe("right", right);
+    observe("extra", extra);
+    for (unsigned index = 0; index < 14; ++index) {
+        const auto name = "child" + std::to_string(index);
+        observe(name, fixture.add(grh::op::bitNot, name, {fixture.value(producer)}));
+    }
+
+    const auto run = [&](const char* mode, const char* capacity) {
+        const ScopedEnvironment selected("GRHSIM_SEMANTIC_DEGREE_ONE", mode);
+        return runSemanticPartition(fixture, capacity);
+    };
+    const auto off = run("off", "-capacity=1");
+    const auto strict = run("strict", "-capacity=2");
+    const auto coarse = run("coarse", "-capacity=2");
+    const auto strict15 = run("strict", "-capacity=15");
+    const auto coarse15 = run("coarse", "-capacity=15");
+    const auto strictBox = ownerOf(strict, producer);
+    const auto coarseBox = ownerOf(coarse, producer);
+    require(off.semanticOwners == strict.semanticOwners && off.semanticOwners == coarse.semanticOwners &&
+            off.semanticOwners == strict15.semanticOwners && off.semanticOwners == coarse15.semanticOwners,
+            "Coarsening changed first-layer ownership");
+    require((ownerOf(strict, left) == strictBox) != (ownerOf(strict, right) == strictBox) &&
+            strict.nodes[strictBox].oversizedSemanticRoots == 0, "Strict capacity accepted three roots");
+    require(ownerOf(coarse, left) == coarseBox && ownerOf(coarse, right) == coarseBox &&
+            ownerOf(coarse, extra) != coarseBox && coarse.nodes[coarseBox].members.size() == 17 &&
+            coarse.nodes[coarseBox].oversizedSemanticRoots == 17,
+            "The one-input fanout should form one oversized box, excluding a branch with another input");
+    const auto& capped = strict15.nodes[ownerOf(strict15, producer)];
+    const auto& oversized = coarse15.nodes[ownerOf(coarse15, producer)];
+    require(capped.members.size() == 15 && capped.oversizedSemanticRoots == 0 &&
+            oversized.members.size() == 17 && oversized.oversizedSemanticRoots == 17,
+            "The K=15 policies counted a cluster differently from its original semantic roots");
+}
+
+void testSemanticTerminalCommits()
+{
+    Fixture f;
+    auto& graph = f.graph;
+    const auto edge = f.add(sim::op::edgeDetect, "edge", {f.input("clk")});
+    const auto enable = f.input("enable");
+    const auto data = f.input("data");
+    graph.setAttr(edge, "edge", std::string("posedge"));
+    graph.setAttr(edge, "prevInit", std::string("1'h0"));
+    graph.setAttr(edge, "sampleScope", std::string("event-round"));
+    graph.setAttr(edge, "historyUpdate", std::string("unconditional"));
+
+    const auto terminal = f.add(sim::op::systemTask, "stop", {f.value(edge), enable}, false);
+    graph.setAttr(terminal, "name", std::string("$stop"));
+    graph.setAttr(terminal, "procKind", std::string("always"));
+    graph.setAttr(terminal, "hasTiming", true);
+    graph.setAttr(terminal, "eventDriven", true);
+    const auto import = f.add(grh::op::dpicImport, "foreign", {}, false);
+    graph.setAttr(import, "argsName", std::vector<std::string>{"d"});
+    graph.setAttr(import, "argsDirection", std::vector<std::string>{"input"});
+    graph.setAttr(import, "argsWidth", std::vector<int64_t>{1});
+    graph.setAttr(import, "argsSigned", std::vector<bool>{false});
+    graph.setAttr(import, "hasReturn", true);
+    graph.setAttr(import, "returnWidth", int64_t{1});
+    graph.setAttr(import, "returnSigned", false);
+    const auto call = f.add(sim::op::dpicCall, "later_call", {f.value(edge), enable, data});
+    graph.setAttr(call, "targetImportSymbol", std::string("foreign"));
+    graph.setAttr(call, "procKind", std::string("always"));
+    graph.setAttr(call, "hasTiming", true);
+    graph.setAttr(call, "eventDriven", true);
+
+    const auto writer = [&](std::string_view name, ValueId value) {
+        const auto declaration = f.add(grh::op::registerDecl, name, {}, false);
+        grh::setStateLogicalType(graph, declaration, f.bit);
+        const auto write = f.add(sim::op::registerWritePort, std::string(name) + "_write",
+                                 {f.value(edge), enable, value}, false);
+        graph.setAttr(write, "regSymbol", std::string(name));
+        graph.setAttr(write, "writerOrder", int64_t{0});
+        return write;
+    };
+    const auto prerequisite = f.add(grh::op::bitNot, "write_data", {data});
+    const auto before = writer("before", f.value(prerequisite));
+    const auto after = writer("after", f.value(call));
+    const auto publicValue = f.add(grh::op::bitNot, "public_write_data", {data});
+    graph.bindOutputPort("public_data", f.value(publicValue));
+    const auto visibleWrite = writer("visible", f.value(publicValue));
+
+    const auto schedule = runSemanticPartition(f, "-capacity=15");
+    require(ownerOf(schedule, before) < ownerOf(schedule, terminal) &&
+            ownerOf(schedule, terminal) < ownerOf(schedule, call) &&
+            ownerOf(schedule, call) < ownerOf(schedule, after),
+            "Commit writes with ready inputs before stop, and preserve a later call's write dependency");
+    for (const auto* mode : {"strict", "coarse"}) {
+        const ScopedEnvironment selected("GRHSIM_SEMANTIC_DEGREE_ONE", mode);
+        const auto candidate = runSemanticPartition(f, "-capacity=15");
+        require(ownerOf(candidate, prerequisite) == ownerOf(candidate, before) &&
+                ownerOf(candidate, publicValue) != ownerOf(candidate, visibleWrite) &&
+                ownerOf(candidate, before) < ownerOf(candidate, terminal) &&
+                ownerOf(candidate, terminal) < ownerOf(candidate, call) &&
+                ownerOf(candidate, call) < ownerOf(candidate, after),
+                "Degree-one contraction disturbed terminal or held-result dependencies");
+    }
+}
+
 void testCostAbsorbsSmallNode()
 {
     Fixture fixture;
@@ -752,6 +1547,15 @@ int main()
 {
     try {
         testCones();
+        testEventAnnotationGates();
+        testCanonicalEventAnnotation();
+        testEventAnnotationOutsideCompute();
+        testEventAnnotationEffects();
+        testEventCensusStatsOutput();
+        testEffectCensusCanonicalGuard();
+        testEffectCensusOppositeWriteOrders();
+        testEffectCensusExternalStateCone();
+        testEffectCensusMutualStateReads();
         testPartitionStatsAndRegistration();
         testFixedPointCapacity();
         testWakeSources();
@@ -760,8 +1564,16 @@ int main()
         testTopoMinCut();
         testSplitSharedValues();
         testInlineCapacity();
+        testExpressionCapacity();
         testUnlimitedSameSources();
         testIndependentWriteCapacity();
+        testSemanticPartition();
+        testSemanticReconvergence();
+        testSemanticEffectBoundaries();
+        testSemanticStateRead();
+        testSemanticReadyOrder();
+        testSemanticDegreeOne();
+        testSemanticTerminalCommits();
         testCostAbsorbsSmallNode();
         testGraphContraction();
         testWriteGroupDependency();

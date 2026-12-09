@@ -882,13 +882,22 @@ void writeStructureStats(const std::filesystem::path& directory, const Graph& gr
     const auto membersPath = directory / "members.tsv";
     std::ofstream members(membersPath);
     requireOutput(members, membersPath);
-    members << "operation_id\tsupernode_id\ttype\twidth\tname\tinstance_path\tnode_kind\n";
+    const bool semantic = schedule.partitionMode == PartitionMode::Semantic;
+    members << "operation_id\tsupernode_id\ttype\twidth\tname\tinstance_path\tnode_kind";
+    if (semantic) members << "\tsemantic_node_id";
+    members << '\n';
 
     // Cache compact instance IDs for member producers and aggregate at full
     // instance granularity before collapsing to the shared prefix depth.
     const auto operations = graph.operations();
     const auto maxOperation = operations.empty() ? 0 :
         std::ranges::max(operations, {}, &OperationId::index).index;
+    std::vector<OperationId> semanticRoots;
+    if (semantic) {
+        semanticRoots.resize(static_cast<std::size_t>(maxOperation) + 1);
+        for (std::size_t i = 0; i < schedule.units.size(); ++i)
+            semanticRoots[schedule.units[i].index] = schedule.units.at(schedule.semanticOwners.at(i));
+    }
     std::vector<uint32_t> operationScopes(static_cast<std::size_t>(maxOperation) + 1);
     std::map<std::string, uint32_t, std::less<>> scopeIds;
     std::vector<std::string_view> scopeNames;
@@ -931,7 +940,9 @@ void writeStructureStats(const std::filesystem::path& directory, const Graph& gr
             writeTsvField(members, operationName(graph, operation));
             members << '\t';
             writeTsvField(members, instance);
-            members << '\t' << kindName(node.kind) << '\n';
+            members << '\t' << kindName(node.kind);
+            if (semantic) members << '\t' << semanticRoots[operation.index].index;
+            members << '\n';
         }
         writeNodes += hasWrite;
         callNodes += hasCall;

@@ -17,6 +17,8 @@ constexpr std::string_view decodeKey = "grhsim.partition.decode-families";
 constexpr std::string_view activityDrivenOutputsKey = "grhsim.partition.activity-driven-outputs";
 constexpr std::string_view unboundedWritesKey = "grhsim.partition.unbounded-writes";
 constexpr std::string_view packKey = "grhsim.partition.pack";
+constexpr std::string_view semanticKey = "grhsim.partition.semantic-owners";
+constexpr std::string_view semanticOversizedKey = "grhsim.partition.semantic-oversized";
 
 struct LocalIds {
     explicit LocalIds(const Graph& graph)
@@ -240,6 +242,21 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         graph.setMetadata(packKey, true);
     else
         graph.eraseMetadata(packKey);
+    if (schedule.partitionMode == PartitionMode::Semantic)
+        graph.setMetadata(semanticKey, Rows(schedule.semanticOwners.begin(), schedule.semanticOwners.end()));
+    else
+        graph.eraseMetadata(semanticKey);
+    Rows oversized;
+    for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
+        if (const auto weight = schedule.nodes[node].oversizedSemanticRoots) {
+            oversized.push_back(encodeNode(node));
+            oversized.push_back(static_cast<int64_t>(weight));
+        }
+    }
+    if (oversized.empty())
+        graph.eraseMetadata(semanticOversizedKey);
+    else
+        graph.setMetadata(semanticOversizedKey, std::move(oversized));
     graph.setMetadata(checkpointMetadata, std::move(rows));
 }
 
@@ -311,12 +328,42 @@ Schedule readSchedule(const Graph& graph)
             throw std::invalid_argument("Stage-two coarsening unit must contain one operation");
         return reader.operation();
     });
+    for (const auto& attr : metadata) {
+        if (attr.key != semanticKey)
+            continue;
+        const auto* roots = std::get_if<Rows>(&attr.value);
+        if (!roots || roots->size() != result.units.size() || result.partitionMode == PartitionMode::Pack)
+            throw std::invalid_argument("Invalid stage-two semantic ownership");
+        result.partitionMode = PartitionMode::Semantic;
+        result.semanticOwners.reserve(roots->size());
+        for (const auto root : *roots) {
+            if (root < 0 || static_cast<uint64_t>(root) >= roots->size() ||
+                root >= UINT32_MAX || (*roots)[root] != root)
+                throw std::invalid_argument("Invalid stage-two semantic root");
+            result.semanticOwners.push_back(static_cast<uint32_t>(root));
+        }
+    }
     result.nodes = reader.list<Node>([&] {
         const auto kind = reader.size();
         if (kind > static_cast<std::size_t>(NodeKind::Call))
             throw std::invalid_argument("Invalid stage-two node kind");
         return Node{static_cast<NodeKind>(kind), readOperations(), readOperations()};
     });
+    if (const auto setting = graph.metadata(semanticOversizedKey)) {
+        const auto* weights = std::get_if<Rows>(&*setting);
+        if (!weights || weights->empty() || weights->size() % 2 != 0 ||
+            result.partitionMode != PartitionMode::Semantic)
+            throw std::invalid_argument("Invalid stage-two oversized semantic clusters");
+        Reader clusters(graph, *weights);
+        for (std::size_t i = 0; i < weights->size(); i += 2) {
+            const auto node = clusters.node();
+            const auto weight = clusters.size();
+            if (node >= result.nodes.size() || result.nodes[node].oversizedSemanticRoots ||
+                weight <= result.capacityLimit() || weight > result.nodes[node].members.size())
+                throw std::invalid_argument("Invalid stage-two oversized semantic cluster");
+            result.nodes[node].oversizedSemanticRoots = weight;
+        }
+    }
     result.compute = reader.list<NodeId>(readNode);
     result.states = reader.list<State>([&] {
         return State{readOperation(), reader.list<NodeId>(readNode), reader.list<NodeId>(readNode),

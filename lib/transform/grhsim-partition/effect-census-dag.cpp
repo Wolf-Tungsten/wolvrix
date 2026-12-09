@@ -1,17 +1,22 @@
 #include "effect-census.hpp"
+#include "event-semantic-nodes.hpp"
 
 #include "../grhsim-degree-one.hpp"
+#include "core/attributes.hpp"
 #include "core/op_definition.hpp"
+#include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 
 #include "slang/text/Json.h"
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <numeric>
 #include <ranges>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -37,11 +42,7 @@ constexpr std::array<std::pair<EdgeMask, std::string_view>, 4> edgeKinds{{
     {writerOrder, "writer_order"}, {effectOrder, "effect_order"},
 }};
 
-struct Arc {
-    CensusNode to;
-    EdgeMask kinds;
-    uint32_t stateReader = kNoCensusNode;
-};
+using Arc = EffectArc;
 
 struct Step {
     CensusNode from;
@@ -179,8 +180,8 @@ struct Frame {
     std::size_t next = 0;
 };
 
-void writeCyclicComponents(slang::JsonWriter& writer, const Dag& dag,
-                           const std::vector<CensusNode>& ordered)
+template <typename Visit>
+void visitCyclicComponents(const Dag& dag, std::span<const CensusNode> ordered, Visit visit)
 {
     const auto nodes = dag.outgoing.size();
     std::vector<uint8_t> visited(nodes);
@@ -212,13 +213,7 @@ void writeCyclicComponents(slang::JsonWriter& writer, const Dag& dag,
         }
     }
 
-    struct Counts {
-        std::size_t components = 0, nodes = 0, largest = 0;
-        EdgeCounts edges{};
-    };
-    std::map<EdgeMask, Counts> categories;
     std::vector<CensusNode> components(nodes, kNoCensusNode), members;
-    std::size_t cyclicNodes = 0, cyclicComponents = 0;
     for (auto it = finished.rbegin(); it != finished.rend(); ++it) {
         const auto root = *it;
         if (components[root] != kNoCensusNode)
@@ -233,8 +228,21 @@ void writeCyclicComponents(slang::JsonWriter& writer, const Dag& dag,
                 members.push_back(predecessor);
             }
         }
-        if (members.size() == 1)
-            continue;
+        if (members.size() > 1 && !visit(root, members, components))
+            return;
+    }
+}
+
+void writeCyclicComponents(slang::JsonWriter& writer, const Dag& dag,
+                           const std::vector<CensusNode>& ordered)
+{
+    struct Counts {
+        std::size_t components = 0, nodes = 0, largest = 0;
+        EdgeCounts edges{};
+    };
+    std::map<EdgeMask, Counts> categories;
+    std::size_t cyclicNodes = 0, cyclicComponents = 0;
+    visitCyclicComponents(dag, ordered, [&](auto root, const auto& members, const auto& components) {
         EdgeMask kinds = 0;
         EdgeCounts edges{};
         for (const auto member : members) {
@@ -253,7 +261,8 @@ void writeCyclicComponents(slang::JsonWriter& writer, const Dag& dag,
             counts.edges[i] += edges[i];
         ++cyclicComponents;
         cyclicNodes += members.size();
-    }
+        return true;
+    });
     field(writer, "cyclic_components", cyclicComponents);
     field(writer, "cyclic_nodes", cyclicNodes);
     writer.writeProperty("cycle_categories");
@@ -471,6 +480,84 @@ struct Candidate {
     ValueId value;
 };
 
+struct DagEvidence {
+    DagEvidence(std::size_t effects, std::size_t nodes) : candidates(effects), readExamples(nodes) {}
+
+    std::vector<std::vector<Candidate>> candidates;
+    std::vector<OperationId> readExamples;
+    std::vector<OperationId> stateReaders;
+    std::vector<ValueId> crossValues;
+    std::size_t writeEffectCount = 0;
+};
+
+Dag buildDag(const Graph& graph, const EventAnalysis& analysis, const EffectAggregation& aggregation,
+             std::span<const CensusNode> owners, std::size_t nodeCount, DagEvidence* evidence = nullptr)
+{
+    auto dag = Dag(nodeCount);
+    const auto opOwner = [&](OperationId operation) {
+        return operation ? owners[operation.index] : kNoCensusNode;
+    };
+
+    std::unordered_map<OperationId, std::vector<CensusNode>, OperationIdHash> writersByState;
+    for (CensusNode effect = 0; effect < aggregation.nodes.size(); ++effect) {
+        bool writes = false;
+        for (const auto operation : aggregation.nodes[effect].effects) {
+            if (!isWrite(graph.opKind(operation)))
+                continue;
+            writes = true;
+            auto& stateWriters = writersByState[stateDeclaration(graph, operation)];
+            if (stateWriters.empty() || stateWriters.back() != effect)
+                stateWriters.push_back(effect);
+        }
+        if (evidence)
+            evidence->writeEffectCount += writes;
+    }
+
+    for (const auto operation : graph.operations()) {
+        const auto node = opOwner(operation);
+        if (node == kNoCensusNode)
+            continue;
+        const auto kind = graph.opKind(operation);
+        if (isRead(kind)) {
+            if (evidence && !evidence->readExamples[node])
+                evidence->readExamples[node] = operation;
+            const auto it = writersByState.find(stateDeclaration(graph, operation));
+            if (it != writersByState.end()) {
+                auto readerIndex = kNoCensusNode;
+                if (evidence) {
+                    readerIndex = static_cast<uint32_t>(evidence->stateReaders.size());
+                    evidence->stateReaders.push_back(operation);
+                }
+                for (const auto effect : it->second)
+                    dag.add(node, effect, readBeforeWrite, readerIndex);
+            }
+        }
+        const auto operands = graph.opOperands(operation);
+        const bool write = isWrite(kind);
+        const std::size_t firstWriteOperand = kind == sim::op::latchWritePort ? 0 : 1;
+        for (std::size_t i = 0; i < operands.size(); ++i) {
+            if (!analysis.isComputeUse(operation, i))
+                continue;
+            const auto value = operands[i];
+            const auto producer = opOwner(graph.valueDef(value));
+            if (producer == kNoCensusNode || producer == node)
+                continue;
+            dag.add(producer, node, data);
+            if (evidence && producer >= aggregation.nodes.size() && node < aggregation.nodes.size()) {
+                evidence->crossValues.push_back(value);
+                if (write && i >= firstWriteOperand)
+                    evidence->candidates[node].push_back({producer, operation, value});
+            }
+        }
+    }
+    for (const auto& [before, after] : aggregation.writerOrder)
+        dag.add(opOwner(before), opOwner(after), writerOrder);
+    for (const auto& [before, after] : aggregation.callOrder)
+        dag.add(opOwner(before), opOwner(after), effectOrder);
+
+    return dag;
+}
+
 struct ValueCounts {
     std::size_t crossNode = 0;
     std::size_t internalized = 0;
@@ -577,7 +664,339 @@ void writeExamples(slang::JsonWriter& writer, std::string_view name, const Graph
     writer.endArray();
 }
 
+using WriterGroups = std::map<uint32_t, std::vector<OperationId>>;
+
+auto writerKey(const Graph& graph, OperationId op)
+{
+    return std::pair{readAttribute<int64_t>(graph, op, "writerOrder").value(), op.index};
+}
+
+WriterGroups collectWriterGroups(const Graph& graph, const Schedule& schedule)
+{
+    WriterGroups groups;
+    for (const auto op : schedule.units)
+        if (isWrite(graph.opKind(op)))
+            groups[stateDeclaration(graph, op).index].push_back(op);
+    for (auto& [state, writes] : groups)
+        std::ranges::sort(writes, {}, [&](OperationId op) { return writerKey(graph, op); });
+    return groups;
+}
+
+std::vector<std::vector<OperationId>> extendNba(const Graph& graph, const Dag& dag,
+                                               std::span<const CensusNode> ordered,
+                                               std::span<const CensusNode> owners,
+                                               const WriterGroups& writers,
+                                               const std::vector<OperationId>& nba)
+{
+    std::vector<std::vector<OperationId>> candidates;
+    visitCyclicComponents(dag, ordered, [&](auto root, const auto&, const auto& components) {
+        for (const auto& [state, ports] : writers) {
+            OperationId last;
+            bool touchesCycle = false;
+            for (const auto op : ports) {
+                const auto node = owners[op.index];
+                if (node == kNoCensusNode)
+                    break;
+                last = op;
+                touchesCycle |= components[node] == root;
+            }
+            if (touchesCycle) {
+                auto next = nba;
+                next.insert(std::ranges::lower_bound(next, last.index, {}, &OperationId::index), last);
+                candidates.push_back(std::move(next));
+            }
+        }
+        // A surviving cycle must be changed before the schedule can succeed.
+        return false;
+    });
+    if (candidates.empty() && nba.empty())
+        throw std::invalid_argument("Event partition dependency cycle has no writer in " + graph.symbol());
+    return candidates;
+}
+
+std::vector<EventId> collectNodeEvents(const Graph& graph, const Schedule& schedule,
+                                      EventAnalysis& analysis, const EffectAggregation& aggregation,
+                                      const EventNodeOwnership& ownership, const Dag& dag,
+                                      std::span<const CensusNode> order, std::span<const OperationId> nba)
+{
+    const auto effectCount = aggregation.nodes.size();
+    std::vector<EventId> events(dag.outgoing.size(), emptyEvent);
+    for (CensusNode node = 0; node < effectCount; ++node)
+        events[node] = aggregation.nodes[node].event;
+    const auto inheritOutside = [&](ValueId value) {
+        const auto producer = graph.valueDef(value);
+        if (producer) {
+            const auto node = ownership.ownerByOp[producer.index];
+            if (node != kNoCensusNode && node >= effectCount)
+                events[node] = topEvent;
+        }
+    };
+    for (const auto value : schedule.cones.visible)
+        inheritOutside(value);
+    for (const auto& port : graph.outputPorts())
+        inheritOutside(port.value);
+    for (const auto& port : graph.inoutPorts()) {
+        inheritOutside(port.out);
+        inheritOutside(port.oe);
+    }
+    std::vector<std::pair<std::size_t, EventId>> nbaDemand;
+    for (const auto op : nba) {
+        for (const auto value : graph.opOperands(op)) {
+            const auto producer = graph.valueDef(value);
+            if (!producer)
+                continue;
+            const auto source = ownership.ownerByOp[producer.index];
+            if (source != kNoCensusNode && source >= effectCount)
+                nbaDemand.emplace_back(source, analysis.find(op)->selfEvent);
+        }
+    }
+    analysis.joinEvents(nbaDemand, events);
+
+    std::vector<std::vector<NodeId>> consumers(dag.outgoing.size());
+    std::vector<NodeId> pureReverseOrder;
+    for (const auto node : order | std::views::reverse) {
+        if (node < effectCount)
+            continue;
+        pureReverseOrder.push_back(node);
+        for (const auto arc : dag.outgoing[node])
+            if (arc.kinds & data)
+                consumers[node].push_back(arc.to);
+    }
+    analysis.propagateEvents(pureReverseOrder, events, consumers);
+    return events;
+}
+
+std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId> events,
+                                        std::span<const uint32_t> originalOrder)
+{
+    using RankedNode = std::pair<uint32_t, CensusNode>;
+    std::map<EventId, std::set<RankedNode>> ready;
+    std::set<RankedNode> heads;
+    const auto insert = [&](CensusNode node) {
+        auto& group = ready[events[node]];
+        const RankedNode rank{originalOrder[node], node};
+        if (group.empty()) {
+            heads.insert(rank);
+        } else if (rank < *group.begin()) {
+            heads.erase(*group.begin());
+            heads.insert(rank);
+        }
+        group.insert(rank);
+    };
+    std::vector<uint32_t> indegree(dag.outgoing.size());
+    for (const auto& arcs : dag.outgoing)
+        for (const auto arc : arcs)
+            ++indegree[arc.to];
+    for (CensusNode node = 0; node < indegree.size(); ++node)
+        if (indegree[node] == 0)
+            insert(node);
+
+    std::vector<CensusNode> ordered;
+    ordered.reserve(indegree.size());
+    while (!ready.empty()) {
+        const auto previous = ordered.empty() ? kNoCensusNode : ordered.back();
+        const auto same = previous == kNoCensusNode ? ready.end() : ready.find(events[previous]);
+        RankedNode selected = same == ready.end() ? *heads.begin() : *same->second.begin();
+        if (previous != kNoCensusNode) {
+            RankedNode successor{UINT32_MAX, kNoCensusNode};
+            for (const auto arc : dag.outgoing[previous])
+                if ((arc.kinds & data) && indegree[arc.to] == 0 &&
+                    (same == ready.end() || events[arc.to] == same->first))
+                    successor = std::min(successor, RankedNode{originalOrder[arc.to], arc.to});
+            if (successor.second != kNoCensusNode)
+                selected = successor;
+        }
+        const auto node = selected.second;
+        auto group = ready.find(events[node]);
+        auto& groupReady = group->second;
+        heads.erase(*groupReady.begin());
+        groupReady.erase(selected);
+        if (groupReady.empty())
+            ready.erase(group);
+        else
+            heads.insert(*groupReady.begin());
+        ordered.push_back(node);
+        for (const auto arc : dag.outgoing[node])
+            if (--indegree[arc.to] == 0)
+                insert(arc.to);
+    }
+    return ordered;
+}
+
+void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& box,
+                       std::span<const CensusNode> owners, CensusNode node,
+                       std::span<uint32_t> position)
+{
+    if (box.members.size() < 2)
+        return;
+    const auto write = [&](OperationId op) { return isWrite(graph.opKind(op)); };
+    const auto read = [&](OperationId op) { return isRead(graph.opKind(op)); };
+    const auto firstWrite = std::stable_partition(box.members.begin(), box.members.end(),
+                                                 [&](OperationId op) { return !write(op); });
+    std::stable_sort(firstWrite, box.members.end(),
+                     [&](OperationId a, OperationId b) { return writerKey(graph, a) < writerKey(graph, b); });
+    const auto computeCount = static_cast<uint32_t>(firstWrite - box.members.begin());
+    // The unit order is already SSA-topological. Move reads first except when
+    // a read needs an in-node expression (for example, a dynamic array index).
+    const auto needsIndex = [&](OperationId op) {
+        return read(op) && std::ranges::any_of(graph.opOperands(op), [&](ValueId operand) {
+            const auto producer = graph.valueDef(operand);
+            return producer && owners[producer.index] == node && !read(producer);
+        });
+    };
+    if (std::ranges::none_of(box.members.begin(), firstWrite, needsIndex)) {
+        std::stable_partition(box.members.begin(), firstWrite, read);
+        return;
+    }
+    std::vector<std::vector<uint32_t>> users(computeCount);
+    std::vector<uint32_t> pending(computeCount);
+    for (uint32_t i = 0; i < computeCount; ++i)
+        position[box.members[i].index] = i;
+    std::set<std::pair<bool, uint32_t>> ready;
+    for (uint32_t i = 0; i < computeCount; ++i) {
+        const auto op = box.members[i];
+        const auto operands = graph.opOperands(op);
+        for (std::size_t j = 0; j < operands.size(); ++j) {
+            const auto producer = graph.valueDef(operands[j]);
+            if (!producer || owners[producer.index] != node || !analysis.isComputeUse(op, j))
+                continue;
+            users[position[producer.index]].push_back(i);
+            ++pending[i];
+        }
+        if (pending[i] == 0)
+            ready.emplace(!read(op), i);
+    }
+    std::vector<OperationId> ordered;
+    ordered.reserve(computeCount);
+    while (!ready.empty()) {
+        const auto i = ready.begin()->second;
+        ready.erase(ready.begin());
+        ordered.push_back(box.members[i]);
+        for (const auto user : users[i])
+            if (--pending[user] == 0)
+                ready.emplace(!read(box.members[user]), user);
+    }
+    if (ordered.size() != computeCount)
+        throw std::logic_error("Event partition members contain an SSA cycle");
+    std::ranges::copy(ordered, box.members.begin());
+}
+
+void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalysis& analysis,
+                       const EffectAggregation& aggregation, const EventNodeOwnership& ownership,
+                       std::span<const CensusNode> order, std::span<const EventId> events,
+                       std::span<const OperationId> nba)
+{
+    schedule.capacity = 1;
+    auto& metrics = schedule.partitionMetrics;
+    metrics.effectNodes = aggregation.nodes.size();
+    metrics.absorbedOperations = aggregation.absorbedOperations;
+    metrics.peeledWriters = nba.size();
+
+    const auto& representatives = ownership.representatives;
+    std::vector<uint32_t> position(ownership.ownerByOp.size());
+    for (uint32_t i = 0; i < schedule.units.size(); ++i)
+        position[schedule.units[i].index] = i;
+    schedule.semanticOwners.resize(schedule.units.size(), noSemanticOwner);
+    for (const auto op : nba)
+        schedule.semanticOwners[position[op.index]] = position[op.index];
+    std::vector<NodeId> boxByNode(order.size());
+    schedule.nodes.resize(order.size());
+    schedule.compute.resize(order.size());
+    std::iota(schedule.compute.begin(), schedule.compute.end(), NodeId{0});
+    for (NodeId boxId = 0; boxId < order.size(); ++boxId) {
+        const auto node = order[boxId];
+        boxByNode[node] = boxId;
+        auto& box = schedule.nodes[boxId];
+        const auto representative = representatives[node];
+        const auto kind = graph.opKind(representative);
+        if (isWrite(kind) || isCall(kind)) {
+            box.kind = isWrite(kind) ? NodeKind::Write : NodeKind::Call;
+            box.gate = eventGate(graph, representative);
+        }
+        if (ownership.decodeFamilyByNode[node] != kNoCensusNode)
+            box.decodeFamily = ownership.decodeFamilyByNode[node];
+        box.snEvent = analysis.event(events[node]);
+    }
+    for (uint32_t i = 0; i < schedule.units.size(); ++i) {
+        const auto op = schedule.units[i];
+        const auto node = ownership.ownerByOp[op.index];
+        if (node == kNoCensusNode)
+            continue;
+        schedule.semanticOwners[i] = position[representatives[node].index];
+        schedule.nodes[boxByNode[node]].members.push_back(op);
+    }
+
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> stateIndex;
+    for (const auto op : graph.operations()) {
+        const auto kind = graph.opKind(op);
+        if (kind != dialect::grh::op::registerDecl && kind != dialect::grh::op::latch)
+            continue;
+        stateIndex.emplace(op, schedule.states.size());
+        schedule.states.push_back(State{.declaration = op});
+    }
+    for (const auto op : nba)
+        schedule.states[stateIndex.at(stateDeclaration(graph, op))].nba.push_back(op);
+    for (auto& state : schedule.states)
+        std::ranges::sort(state.nba, {}, [&](OperationId op) { return writerKey(graph, op); });
+    for (NodeId boxId = 0; boxId < order.size(); ++boxId) {
+        auto& box = schedule.nodes[boxId];
+        orderEventMembers(graph, analysis, box, ownership.ownerByOp, order[boxId], position);
+        for (const auto op : box.members) {
+            const auto kind = graph.opKind(op);
+            if (!isRead(kind) && !isWrite(kind))
+                continue;
+            auto& state = schedule.states[stateIndex.at(stateDeclaration(graph, op))];
+            auto& entries = isRead(kind) ? state.readers : state.writers;
+            if (entries.empty() || entries.back() != boxId)
+                entries.push_back(boxId);
+        }
+    }
+}
+
 } // namespace
+
+void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads)
+{
+    const auto identities = collectDetectorIdentities(graph);
+    auto analysis = analyzeEvents(graph, schedule.cones, &identities);
+    std::optional<WriterGroups> writers;
+    std::deque<std::vector<OperationId>> pending(1);
+    const auto byIndices = [](const auto& left, const auto& right) {
+        return std::ranges::lexicographical_compare(left, right, {}, &OperationId::index, &OperationId::index);
+    };
+    std::set<std::vector<OperationId>, decltype(byIndices)> tried;
+    // Search writer suffixes in increasing size. The acyclic case only builds
+    // one graph. With a cycle, one more writer is moved per candidate.
+    while (!pending.empty()) {
+        auto nba = std::move(pending.front());
+        pending.pop_front();
+        const auto aggregation = collectEffectAggregation(graph, schedule.cones, analysis, nullptr, nba);
+        const auto ownership = formEventNodes(graph, schedule, analysis, aggregation, nba);
+        auto dag = buildDag(graph, analysis, aggregation, ownership.ownerByOp, ownership.representatives.size());
+        dag.coalesce();
+        const auto order = dag.topologicalOrder();
+        if (order.size() != dag.outgoing.size()) {
+            if (!writers)
+                writers = collectWriterGroups(graph, schedule);
+            for (auto& extended : extendNba(graph, dag, order, ownership.ownerByOp, *writers, nba))
+                if (tried.insert(extended).second)
+                    pending.push_back(std::move(extended));
+            continue;
+        }
+        const auto events = collectNodeEvents(graph, schedule, analysis, aggregation, ownership, dag, order, nba);
+        std::vector<uint32_t> originalOrder(order.size(), UINT32_MAX);
+        for (uint32_t i = 0; i < schedule.units.size(); ++i) {
+            const auto node = ownership.ownerByOp[schedule.units[i].index];
+            if (node != kNoCensusNode)
+                originalOrder[node] = std::min(originalOrder[node], i);
+        }
+        const auto finalOrder = orderEventNodes(dag, events, originalOrder);
+        publishEventBoxes(graph, schedule, analysis, aggregation, ownership, finalOrder, events, nba);
+        buildBoundaries(graph, schedule, threads);
+        return;
+    }
+    throw std::invalid_argument("Event partition dependency cycle has no legal writer suffix in " + graph.symbol());
+}
 
 std::vector<uint32_t> writeEffectDag(slang::JsonWriter& writer, const Graph& graph, const Cones& cones,
                                      const EventAnalysis& analysis, const EffectAggregation& aggregation,
@@ -614,69 +1033,13 @@ std::vector<uint32_t> writeEffectDag(slang::JsonWriter& writer, const Graph& gra
         }
         owners[operation.index] = owner;
     }
+    DagEvidence evidence(effectCount, representatives.size());
+    auto dag = buildDag(graph, analysis, aggregation, owners, representatives.size(), &evidence);
     const auto nodeCount = representatives.size();
-    auto dag = Dag(nodeCount);
+    auto& [candidates, readExamples, stateReaders, crossValues, writeEffectCount] = evidence;
     const auto opOwner = [&](OperationId operation) {
         return operation ? owners[operation.index] : kNoCensusNode;
     };
-
-    std::unordered_map<OperationId, std::vector<CensusNode>, OperationIdHash> writersByState;
-    std::size_t writeEffectCount = 0;
-    for (CensusNode effect = 0; effect < effectCount; ++effect) {
-        bool writes = false;
-        for (const auto operation : aggregation.nodes[effect].effects) {
-            if (!isWrite(graph.opKind(operation)))
-                continue;
-            writes = true;
-            auto& stateWriters = writersByState[stateDeclaration(graph, operation)];
-            if (stateWriters.empty() || stateWriters.back() != effect)
-                stateWriters.push_back(effect);
-        }
-        writeEffectCount += writes;
-    }
-
-    std::vector<std::vector<Candidate>> candidates(effectCount);
-    std::vector<OperationId> readExamples(nodeCount);
-    std::vector<OperationId> stateReaders;
-    std::vector<ValueId> crossValues;
-    for (const auto operation : operations) {
-        const auto node = opOwner(operation);
-        if (node == kNoCensusNode)
-            continue;
-        const auto kind = graph.opKind(operation);
-        if (isRead(kind)) {
-            if (!readExamples[node])
-                readExamples[node] = operation;
-            const auto it = writersByState.find(stateDeclaration(graph, operation));
-            if (it != writersByState.end()) {
-                const auto readerIndex = static_cast<uint32_t>(stateReaders.size());
-                stateReaders.push_back(operation);
-                for (const auto effect : it->second)
-                    dag.add(node, effect, readBeforeWrite, readerIndex);
-            }
-        }
-        const auto operands = graph.opOperands(operation);
-        const bool write = isWrite(kind);
-        const std::size_t firstWriteOperand = kind == sim::op::latchWritePort ? 0 : 1;
-        for (std::size_t i = 0; i < operands.size(); ++i) {
-            if (!analysis.isComputeUse(operation, i))
-                continue;
-            const auto value = operands[i];
-            const auto producer = opOwner(graph.valueDef(value));
-            if (producer == kNoCensusNode || producer == node)
-                continue;
-            dag.add(producer, node, data);
-            if (producer >= effectCount && node < effectCount) {
-                crossValues.push_back(value);
-                if (write && i >= firstWriteOperand)
-                    candidates[node].push_back({producer, operation, value});
-            }
-        }
-    }
-    for (const auto& [before, after] : aggregation.writerOrder)
-        dag.add(opOwner(before), opOwner(after), writerOrder);
-    for (const auto& [before, after] : aggregation.callOrder)
-        dag.add(opOwner(before), opOwner(after), effectOrder);
 
     const auto counts = dag.coalesce();
     const auto order = dag.topologicalOrder();

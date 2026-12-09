@@ -398,7 +398,7 @@ void writeRejections(slang::JsonWriter& writer, const Graph& graph, const std::v
     writer.endObject();
 }
 
-void absorbPrivateCones(slang::JsonWriter& writer, const Graph& graph, const Cones& cones,
+void absorbPrivateCones(slang::JsonWriter* writer, const Graph& graph, const Cones& cones,
                         const EventAnalysis& analysis, EffectAggregation& result)
 {
     auto privateOwner = result.ownerByOp;
@@ -494,7 +494,7 @@ void absorbPrivateCones(slang::JsonWriter& writer, const Graph& graph, const Con
     std::size_t retainedOperations = 0;
     std::size_t absorbedOperations = 0;
     std::unordered_set<ValueId, ValueIdHash> retainedRoots;
-    for (uint32_t id = 0; id < result.nodes.size(); ++id) {
+    for (uint32_t id = 0; writer && id < result.nodes.size(); ++id) {
         for (const auto effect : result.nodes[id].effects) {
             if (!isWrite(graph.opKind(effect)))
                 continue;
@@ -520,28 +520,35 @@ void absorbPrivateCones(slang::JsonWriter& writer, const Graph& graph, const Con
             ++absorbedOperations;
         }
     }
-    writer.writeProperty("private_cones");
-    writer.startObject();
-    field(writer, "absorbed_operations", absorbedOperations);
-    field(writer, "retained_cones", retainedCones);
-    field(writer, "retained_operations", retainedOperations);
-    field(writer, "retained_overlap_components", retainedComponents);
-    writer.endObject();
+    result.absorbedOperations = absorbedOperations;
+    if (writer) {
+        writer->writeProperty("private_cones");
+        writer->startObject();
+        field(*writer, "absorbed_operations", absorbedOperations);
+        field(*writer, "retained_cones", retainedCones);
+        field(*writer, "retained_operations", retainedOperations);
+        field(*writer, "retained_overlap_components", retainedComponents);
+        writer->endObject();
+    }
 }
 } // namespace
 
-EffectAggregation collectEffectAggregation(slang::JsonWriter& writer, const Graph& graph,
-                                           const Cones& cones, const EventAnalysis& analysis)
+EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cones,
+                                           const EventAnalysis& analysis, slang::JsonWriter* writer,
+                                           std::span<const OperationId> nba)
 {
     const auto operations = graph.operations();
     const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
     EffectAggregation result;
     result.ownerByOp.resize(static_cast<std::size_t>(maxIndex) + 1, kNoCensusNode);
+    const std::unordered_set<OperationId, OperationIdHash> peeled(nba.begin(), nba.end());
     std::vector<Effect> effects;
     Group writers;
     std::size_t declaredStates = 0;
     for (const auto operation : operations) {
         const auto kind = graph.opKind(operation);
+        if (!peeled.empty() && peeled.contains(operation))
+            continue;
         const auto* event = analysis.find(operation);
         if (!event || analysis.event(event->selfEvent).kind == EventKind::Empty) {
             declaredStates += kind == dialect::grh::op::registerDecl || kind == dialect::grh::op::latch;
@@ -656,34 +663,37 @@ EffectAggregation collectEffectAggregation(slang::JsonWriter& writer, const Grap
         callNodes += isCall(kind);
     }
 
-    writer.writeProperty("aggregation");
-    writer.startObject();
-    writer.writeProperty("same_state");
-    writer.startObject();
-    field(writer, "declared_states", declaredStates);
-    field(writer, "states", states);
-    field(writer, "ports", writers.size());
-    field(writer, "groups", stateGroups.size());
-    field(writer, "multi_event_states", multiEventStates);
-    writer.endObject();
-    writeGuardGroups(writer, graph, effects, analysis, guardGroups);
-    writer.writeProperty("calls");
-    writer.startObject();
-    field(writer, "ports", calls);
-    field(writer, "groups", callGroups.size());
-    field(writer, "returning_singletons", returningCalls);
-    writeSizes(writer, callGroups);
-    writer.endObject();
-    writeRejections(writer, graph, effects, attempts, grouping.rejection());
-    writer.writeProperty("effect_nodes");
-    writer.startObject();
-    field(writer, "total", result.nodes.size());
-    field(writer, "write", writeNodes);
-    field(writer, "call", callNodes);
-    field(writer, "other", result.nodes.size() - writeNodes - callNodes);
-    writer.endObject();
+    if (writer) {
+        writer->writeProperty("aggregation");
+        writer->startObject();
+        writer->writeProperty("same_state");
+        writer->startObject();
+        field(*writer, "declared_states", declaredStates);
+        field(*writer, "states", states);
+        field(*writer, "ports", writers.size());
+        field(*writer, "groups", stateGroups.size());
+        field(*writer, "multi_event_states", multiEventStates);
+        writer->endObject();
+        writeGuardGroups(*writer, graph, effects, analysis, guardGroups);
+        writer->writeProperty("calls");
+        writer->startObject();
+        field(*writer, "ports", calls);
+        field(*writer, "groups", callGroups.size());
+        field(*writer, "returning_singletons", returningCalls);
+        writeSizes(*writer, callGroups);
+        writer->endObject();
+        writeRejections(*writer, graph, effects, attempts, grouping.rejection());
+        writer->writeProperty("effect_nodes");
+        writer->startObject();
+        field(*writer, "total", result.nodes.size());
+        field(*writer, "write", writeNodes);
+        field(*writer, "call", callNodes);
+        field(*writer, "other", result.nodes.size() - writeNodes - callNodes);
+        writer->endObject();
+    }
     absorbPrivateCones(writer, graph, cones, analysis, result);
-    writer.endObject();
+    if (writer)
+        writer->endObject();
     return result;
 }
 

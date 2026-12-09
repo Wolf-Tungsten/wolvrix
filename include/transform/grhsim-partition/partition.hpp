@@ -31,7 +31,18 @@ inline constexpr std::string_view statsVersion = "grhsim-partition-stats-v1";
 
 enum class Cone { Declaration, Event, Output, Compute };
 enum class NodeKind { Combinational, Write, Call };
-enum class PartitionMode { Legacy, Equal, Adjacent, Graph, Pack, Semantic };
+enum class PartitionMode { Legacy, Equal, Adjacent, Graph, Pack, Semantic, EventTwoLayer };
+
+enum class EventKind { Empty, Gate, Top };
+
+struct Event {
+    EventKind kind;
+    Gate detectors;
+
+    bool operator==(const Event&) const = default;
+};
+
+inline constexpr uint32_t noSemanticOwner = UINT32_MAX;
 
 struct Node {
     NodeKind kind = NodeKind::Combinational;
@@ -39,6 +50,7 @@ struct Node {
     std::vector<core::OperationId> members; // Execution order after orderGraph.
     std::optional<std::size_t> decodeFamily = std::nullopt;
     std::size_t oversizedSemanticRoots = 0; // One oversized pre-pack cluster, or zero.
+    std::optional<Event> snEvent = std::nullopt;
 };
 
 struct Cones {
@@ -113,6 +125,9 @@ struct PartitionMetrics {
     std::size_t sourceBytes = 0;
     std::size_t expressionCandidates = 0;
     std::size_t expressionCredits = 0;
+    std::size_t effectNodes = 0;
+    std::size_t absorbedOperations = 0;
+    std::size_t peeledWriters = 0;
     std::optional<SameActivityMetrics> sameActivity;
     std::optional<SplitActivityMetrics> splitActivityCensus;
     std::optional<SplitActivityMetrics> splitActivity;
@@ -155,7 +170,7 @@ struct StructureCrossValuePacking;
 struct Schedule {
     Cones cones;
     std::vector<core::OperationId> units;
-    // Each unit's semantic root is an index into units, independent of box capacity.
+    // Roots index units. EventTwoLayer uses noSemanticOwner for empty-demand units.
     std::vector<uint32_t> semanticOwners;
     std::vector<Node> nodes;
     std::vector<NodeId> compute;

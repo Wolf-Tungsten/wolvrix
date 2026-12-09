@@ -3,9 +3,9 @@
 | 规则表 | 范围 | 条数 | 含待迁移内容 |
 | --- | --- | ---: | ---: |
 | [化简表](simplify-rules.md) | 导入、规范化、全图和节点内的等价改写 | 25 | 3 |
-| [分图表](partition-rules.md) | 定锥、合并、拆分、复制、定序及发射前的结构规划 | 27 | 0 |
+| [分图表](partition-rules.md) | 定锥、合并、拆分、复制、定序及发射前的结构规划 | 30 | 0 |
 | [发射表](emit-rules.md) | 将计划映射为 C++ 模型、清单和辅助文件 | 25 | 0 |
-| 跨表去重合计 | | 77 | 3 |
+| 跨表去重合计 | | 80 | 3 |
 
 [调度模型](scheduling-model.md) 定义求值相序、活动位、就地写与 NBA 的正确性条款。[编号对应表](rule-id-map.md) 提供历次报告和提交中旧编号的去向。各表末尾单列校验。
 
@@ -21,7 +21,7 @@
 | 发射 | 1 | `grhsim-emit` |
 | 结构统计 | 1 | `grhsim-stats`，以 `-part` 选择 `simplify`、`partition` 或 `emit` |
 
-完整驱动在化简迭代后先标注解码候选，再校验化简并记化简统计，随后启动指导模型和定锥。`pack` 跳过指导模型。分图定序后依次执行调度校验、分图统计、局部规划、形态规划、计划校验、发射统计和骨架规划，然后发射。
+完整驱动在化简迭代后先标注解码候选，再校验化简并记化简统计，随后启动指导模型和定锥。`pack` 跳过指导模型。分图定序后依次执行调度校验、分图统计、局部规划、形态规划、计划校验、发射统计和骨架规划，然后发射。独立分图的 `event-two-layer` 从定锥进入分组，在 `merge` 中形成已定序的调度，再执行事件校验与分图统计。
 
 ## 分图日程
 
@@ -82,7 +82,7 @@
 | `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups` | 均开 | 写口、声明及写组，S-18～S-22 | `grhsim-simplify-state` |
 | `-in-memory` | 直接 pass 关，完整驱动开 | 优先在会话中保存阶段二调度。事件校验默认优先读取会话，传此参数时要求从会话读取 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify,verify-events}`、`grhsim-stats -part=partition` |
 | `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动默认开 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
-| `-partition-mode`、`-partition-profile` | `legacy`，画像默认空 | 组合合并及画像，P-01、P-04、P-05。`semantic` 先形成语义节点，定序后按每箱语义节点数限制容量 | `grhsim-partition-merge` |
+| `-partition-mode`、`-partition-profile` | `legacy`，画像默认空 | 组合合并及画像，P-01、P-04、P-05。`semantic` 先形成语义节点，定序后按每箱语义节点数限制容量。独立分图的 `--partition-mode event-two-layer` 或 `GRHSIM_PARTITION_MODE=event-two-layer` 启用实验规则 P-28～P-30 | `grhsim-partition-merge` |
 | `-capacity`／`--capacity`、`-unbounded-same-source`、`-unbounded-writes` | pass 64，staged 驱动 12,288，两项放宽均关 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12 | `grhsim-partition-merge` |
 | `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | 用精确集合判定唤醒源相同，P-01 | `grhsim-partition-merge` |
 | `-same-source-adjacent` | 关，`GRHSIM_PARTITION_SAME_SOURCE_ADJACENT=1` 开启 | 精确模式下要求初始同源合并双方有直接数据依赖，P-01 | `grhsim-partition-merge` |
@@ -112,11 +112,12 @@
 | `--event-census-canonical-roots`、`F58_EVENT_CANONICAL_ROOTS` | 关 | 分别在 `partition.py run` 和 `f58_event_census` 启用规范根普查 | — |
 | `-effect-census-output` | 路径空 | 写出只读效果聚合、依赖与收缩统计 | `grhsim-stats -part=partition` |
 | `--effect-census-output`、`F58_EFFECT_CENSUS` | 路径空、默认关 | 分别在 `partition.py run` 和 `f58_event_census` 启用效果普查 | — |
-| `grhsim-partition-verify-events` | 默认关 | 显式调用以核对 F57 事件调度规则 | — |
+| `grhsim-partition-verify-events` | 默认关 | `event-two-layer` 自动调用，也可显式调用以核对 F57 事件调度规则 | — |
 | `-diagnostic-limit=N` | 无上限 | 每一违例原因保留至多 N 条诊断，计数覆盖所有违例 | `grhsim-partition-verify-events` |
 | `--verify-events`、`F58_VERIFY_EVENTS` | 默认关 | 在 `partition.py run` 或 `f58_event_census` 分图完成后调用事件校验 | — |
 | `--verify-events-diagnostic-limit`、`F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT` | 驱动无上限，Make 缺省 2 | 设置每一违例原因的诊断样本上限 | — |
-| `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints` | pass 路径空，驱动按入口决定是否写 | 校验通过时保存检查点 | `grhsim-simplify-verify`、`grhsim-partition-verify`、`grhsim-partition-verify-plan` |
+| `--legacy-verifier-report`、`F58_LEGACY_VERIFIER_REPORT` | 路径空、默认关 | 保存旧校验器的错误计数和样本 | — |
+| `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints` | pass 路径空，驱动按入口决定是否写 | 校验通过时保存检查点 | `grhsim-simplify-verify`、`grhsim-partition-verify`、`grhsim-partition-verify-events`、`grhsim-partition-verify-plan` |
 | `-output`、香山 `--emit-cpp-dir` | pass 必填，香山脚本可推导 | 模型发射和发布目录，E-23 | `grhsim-emit` |
 | `GRHSIM_TRACK_PROVENANCE`、`LOGPERF_PROVENANCE` | 默认关，LogPerf 包装默认开 | FIRRTL 来源、覆盖与旁表，E-24 | — |
 | `--from-partition`、`--resume-from-flat-grh`、`--[no-]roundtrip-verify` | 默认关 | 检查点重放、扁平 GRH 恢复及往返核对，见[计划校验](emit-rules.md#校验清单) | — |

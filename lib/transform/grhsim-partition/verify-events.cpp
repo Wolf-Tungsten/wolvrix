@@ -57,7 +57,8 @@ std::string_view outsideReason(TopReasons reasons)
 void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const EventScheduleView& view,
                             EventVerification& result)
 {
-    result.hasSemanticOwnership = schedule.partitionMode == PartitionMode::Semantic ||
+    const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
+    result.hasSemanticOwnership = eventTwoLayer || schedule.partitionMode == PartitionMode::Semantic ||
                                   !schedule.semanticOwners.empty();
     if (!result.hasSemanticOwnership)
         return;
@@ -82,6 +83,11 @@ void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const 
         }
         seen[op.index] = true;
         const auto root = schedule.semanticOwners[i];
+        if (eventTwoLayer && view.analysis.find(op)->userEvent == emptyEvent) {
+            if (root != noSemanticOwner)
+                result.add(EventCheck::TwoLayer, "empty_demand_has_root", describe(op));
+            continue;
+        }
         if (root >= count || schedule.semanticOwners[root] != root ||
             !view.analysis.find(schedule.units[root])) {
             result.add(EventCheck::TwoLayer, "invalid_root", describe(op) +
@@ -107,7 +113,8 @@ void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const 
         const auto roots = rootCounts[node];
         const auto limit = schedule.capacityLimit();
         const auto cluster = box.oversizedSemanticRoots;
-        if (cluster ? (roots != cluster || roots <= limit) : roots > limit) {
+        if (eventTwoLayer ? (roots != 1 || limit != 1 || cluster != 0) :
+                           (cluster ? (roots != cluster || roots <= limit) : roots > limit)) {
             const auto first = box.members.empty() ? OperationId{} : box.members.front();
             result.add(EventCheck::TwoLayer, "box_capacity",
                        describeMember(graph, view, node, first) +
@@ -289,6 +296,15 @@ EventVerification verifyScheduleEvents(const Graph& graph, const Schedule& sched
             previous = nodeEvents;
             analysis.propagateEvents(cyclic, nodeEvents, readers);
         } while (nodeEvents != previous);
+    }
+    if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
+        for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
+            const auto& box = schedule.nodes[node];
+            if (!box.snEvent || *box.snEvent != analysis.event(nodeEvents[node]) || nodeEvents[node] == emptyEvent) {
+                const auto first = box.members.empty() ? OperationId{} : box.members.front();
+                result.add(EventCheck::Rule1, "stored_sn_event", describeMember(graph, view, node, first));
+            }
+        }
     }
 
     for (const auto& [node, op] : invalidMembers)

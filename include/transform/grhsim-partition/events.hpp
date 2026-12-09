@@ -19,13 +19,6 @@ using TopReasons = std::uint8_t;
 inline constexpr EventId emptyEvent = 0;
 inline constexpr EventId topEvent = 1;
 
-enum class EventKind { Empty, Gate, Top };
-
-struct Event {
-    EventKind kind;
-    Gate detectors;
-};
-
 enum class DetectorRootKind { InputPort, RegisterRead, LatchRead, Constant, Combinational, Other };
 
 struct DetectorIdentity {

@@ -1304,6 +1304,13 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     auto& metrics = schedule.partitionMetrics;
     metrics = {.units = units.size()};
     StructurePhases phases(graph);
+    if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
+        if (units.size() >= noUnit)
+            throw std::invalid_argument("Too many stage-two partition units");
+        partitionEventNodes(graph, schedule, threads);
+        phases.record("EventTwoLayer", schedule);
+        return;
+    }
     if (units.empty())
         return;
     if (units.size() >= noUnit)

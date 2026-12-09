@@ -1,3 +1,4 @@
+#include "core/load.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
 #include "../../lib/transform/grhsim-event-session.hpp"
@@ -1137,6 +1138,242 @@ partition::Schedule runSemanticPartition(Fixture& fixture, std::string_view capa
     return partition::readSchedule(fixture.graph);
 }
 
+partition::Schedule runEventTwoLayerPartition(Fixture& fixture)
+{
+    constexpr std::string_view merge[]{"-partition-mode=event-two-layer", "-capacity=1"};
+    fixture.pass("grhsim-partition-cones");
+    fixture.pass("grhsim-partition-coarsen");
+    fixture.runPass("grhsim-partition-merge", merge);
+    fixture.pass("grhsim-partition-order");
+    fixture.runPass("grhsim-partition-verify-events", {});
+
+    auto schedule = partition::readSchedule(fixture.graph);
+    require(schedule.partitionMode == partition::PartitionMode::EventTwoLayer && schedule.capacity == 1 &&
+            schedule.compute.size() == schedule.nodes.size() && schedule.copies.empty(),
+            "The event-two-layer checkpoint must retain K=1 and schedule each box without duplication");
+    require(schedule.semanticOwners.size() == schedule.units.size(),
+            "The event-two-layer checkpoint must retain unit ownership");
+    for (const auto& node : schedule.nodes) {
+        require(!node.members.empty() && node.oversizedSemanticRoots == 0 &&
+                node.snEvent && node.snEvent->kind != EventKind::Empty,
+                "Each event-two-layer box must have a live event and one unit of capacity");
+        const auto roots = std::ranges::count_if(node.members, [&](const auto operation) {
+            const auto unit = std::ranges::find(schedule.units, operation);
+            require(unit != schedule.units.end(), "A scheduled operation is missing from the unit table");
+            const auto index = static_cast<std::size_t>(unit - schedule.units.begin());
+            return schedule.semanticOwners.at(index) == index;
+        });
+        require(roots == 1, "Each K=1 event-two-layer box must contain exactly one semantic root");
+    }
+    return schedule;
+}
+
+void requireBoxEvent(const partition::Schedule& schedule, OperationId operation, EventKind kind,
+                     const partition::Gate& detectors = {})
+{
+    const auto& event = schedule.nodes.at(ownerOf(schedule, operation)).snEvent;
+    require(event && event->kind == kind && event->detectors == detectors,
+            "Wrong scheduling event after checkpoint reload");
+}
+
+void requireUnscheduled(const partition::Schedule& schedule, OperationId operation)
+{
+    const auto unit = std::ranges::find(schedule.units, operation);
+    require(unit != schedule.units.end() && schedule.semanticOwners.at(unit - schedule.units.begin()) ==
+            partition::noSemanticOwner, "An empty-demand operation must remain unscheduled");
+    require(std::ranges::none_of(schedule.nodes, [&](const auto& node) {
+                return std::ranges::find(node.members, operation) != node.members.end();
+            }), "An empty-demand operation acquired a box and an activity bit");
+}
+
+void testEventTwoLayerWriteGroups()
+{
+    EventFixture f;
+    f.declareRegister("b");
+    f.declareRegister("c");
+    const auto alternateGuard = f.input("alternate_guard");
+    const auto clockAlias = f.add(grh::op::assign, "clock_alias", {f.graph.opOperands(f.clk).front()});
+    const auto sameClock = f.edge("same_clock", f.value(clockAlias));
+    const auto later = f.write("a_late", "reg", f.clk, alternateGuard, f.data, 1);
+    const auto earlier = f.write("a_early", "reg", sameClock, f.enable, f.data, 0);
+    const auto guardAlias = f.add(grh::op::assign, "guard_alias", {f.enable});
+    const auto writeB = f.write("write_b", "b", f.clk, f.enable, f.data);
+    const auto writeC = f.write("write_c", "c", sameClock, f.value(guardAlias), f.data);
+
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto sameStateBox = ownerOf(schedule, earlier);
+    const auto sameGuardBox = ownerOf(schedule, writeB);
+    require(schedule.nodes[sameStateBox].members == std::vector{earlier, later},
+            "Same-state writes must share a node in writerOrder despite having different guards");
+    require(sameStateBox != sameGuardBox && sameGuardBox == ownerOf(schedule, writeC),
+            "Homogeneous guards must group across states without merging a mixed-guard node");
+    requireBoxEvent(schedule, earlier, EventKind::Gate, {f.clk});
+    requireBoxEvent(schedule, writeC, EventKind::Gate, {f.clk});
+}
+
+void testEventTwoLayerPrivateCones()
+{
+    EventFixture f;
+    f.declareRegister("b");
+    const auto selfRead = f.read("read_a_for_a", "reg");
+    const auto selfData = f.invert("update_a", f.value(selfRead));
+    const auto writeA = f.write("write_a", f.clk, selfData);
+    const auto externalRead = f.read("read_a_for_b", "reg");
+    const auto intermediate = f.invert("intermediate_b", f.value(externalRead));
+    const auto externalData = f.add(grh::op::bitXor, "update_b", {f.value(intermediate), f.data});
+    const auto writeB = f.write("write_b", "b", f.clk, f.input("enable_b"), f.value(externalData));
+    const auto deadRead = f.read("dead_read", "reg");
+    const auto deadCalc = f.add(grh::op::bitOr, "dead_calc", {f.value(deadRead), f.value(selfData)});
+
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto selfBox = ownerOf(schedule, writeA);
+    const auto externalBox = ownerOf(schedule, externalData);
+    const auto externalWriteBox = ownerOf(schedule, writeB);
+    require(schedule.nodes[selfBox].members == std::vector{selfRead, selfData, writeA},
+            "The private self-read cone must be absorbed in read, compute, write order");
+    require(schedule.nodes[externalBox].members == std::vector{externalRead, intermediate, externalData} &&
+            schedule.nodes[externalWriteBox].members == std::vector{writeB},
+            "The entire private cone that reads another state belongs to an expression node");
+    const auto position = [&](auto box) { return std::ranges::find(schedule.compute, box); };
+    require(position(externalBox) < position(selfBox) && position(externalBox) < position(externalWriteBox),
+            "The read-before-write and data edges must both leave the external expression node");
+    const auto state = std::ranges::find(schedule.states, f.graph.findOperation("reg"), &partition::State::declaration);
+    require(state != schedule.states.end() && std::ranges::is_permutation(state->readers, std::vector{selfBox, externalBox}),
+            "Only live boxes that read the state belong in its activation set");
+    requireUnscheduled(schedule, deadRead);
+    requireUnscheduled(schedule, deadCalc);
+
+    const auto checkpoint = StoreJson().storeToString(f.design);
+    require(checkpoint.has_value(), "Cannot store the event-two-layer checkpoint");
+    auto reloaded = LoadJson().load(*checkpoint);
+    const auto& graph = *reloaded.findGraph("top");
+    const auto restored = partition::readSchedule(graph);
+    require(restored.partitionMode == schedule.partitionMode && restored.compute == schedule.compute &&
+            restored.semanticOwners == schedule.semanticOwners, "Checkpoint round trip changed semantic ownership");
+    requireBoxEvent(restored, graph.findOperation("update_b"), EventKind::Gate, {graph.findOperation("posedge_clk")});
+    const auto verification = partition::verifyScheduleEvents(graph, restored);
+    require(verification.hasSemanticOwnership && std::ranges::all_of(verification.counts, [](auto n) { return n == 0; }),
+            "The reloaded event-two-layer checkpoint must pass every event verification check");
+}
+
+void testEventTwoLayerReconvergence()
+{
+    for (const bool exportLeft : {false, true}) {
+        EventFixture f;
+        f.declareRegister("b");
+        const auto read = f.read("read_a", "reg");
+        const auto fork = f.add(grh::op::bitXor, "fork", {f.value(read), f.data});
+        const auto left = f.add(grh::op::bitAnd, "left", {f.value(fork), f.value(fork)});
+        const auto right = f.invert("right", f.value(fork));
+        const auto join = f.add(grh::op::bitOr, "join", {f.value(left), f.value(right)});
+        const auto privateRead = f.read("private_read_a", "reg");
+        const auto update = f.add(grh::op::bitXor, "update", {f.value(join), f.value(privateRead)});
+        const auto write = f.write("write_b", "b", f.clk, f.enable, f.value(update));
+        if (exportLeft)
+            f.graph.bindOutputPort("tap", f.value(left));
+
+        const auto schedule = runEventTwoLayerPartition(f);
+        const auto joinBox = ownerOf(schedule, join);
+        const auto leftBox = ownerOf(schedule, left);
+        const auto forkBox = ownerOf(schedule, fork);
+        require(joinBox != ownerOf(schedule, write) && joinBox == ownerOf(schedule, right) &&
+                joinBox == ownerOf(schedule, privateRead) && joinBox == ownerOf(schedule, update),
+                "The private branch must belong to the write's external expression result");
+        if (exportLeft) {
+            require(leftBox != joinBox && forkBox != leftBox && forkBox != joinBox,
+                    "A visible branch and its producer serving multiple results must stay independent");
+            requireBoxEvent(schedule, left, EventKind::Top);
+            requireBoxEvent(schedule, fork, EventKind::Top);
+        } else {
+            require(forkBox == joinBox && leftBox == joinBox && ownerOf(schedule, read) == joinBox,
+                    "Branches, repeated operands and a private state read must follow one reconvergent result");
+        }
+        requireBoxEvent(schedule, join, EventKind::Gate, {f.clk});
+    }
+}
+
+void testEventTwoLayerCalls()
+{
+    EventFixture f;
+    const auto arg = f.invert("arg", f.data);
+    const auto first = f.task("first", "$display", f.clk, arg, true);
+    const auto second = f.task("second", "$display", f.clk, arg, true);
+    const auto other = f.task("other_condition", "$display", f.clk, arg, true);
+    f.graph.replaceOperand(other, 1, f.input("other_enable"));
+    const auto last = f.task("last", "$display", f.clk, arg, true);
+    const auto sample = f.add(sim::op::systemFunction, "sample", {f.value(arg)});
+    f.graph.setAttr(sample, "name", std::string("urandom_range"));
+    f.graph.setAttr(sample, "effect", std::string("sample"));
+    const auto external = f.add(sim::op::systemFunction, "external", {f.value(sample)});
+    f.graph.setAttr(external, "name", std::string("fopen"));
+    f.graph.setAttr(external, "effect", std::string("external"));
+
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto firstBox = ownerOf(schedule, first);
+    const auto otherBox = ownerOf(schedule, other);
+    const auto lastBox = ownerOf(schedule, last);
+    require(firstBox == ownerOf(schedule, second) && firstBox != otherBox &&
+            otherBox != lastBox && firstBox != lastBox,
+            "Only adjacent calls with the same event and condition may share a semantic node");
+    for (const auto function : {sample, external}) {
+        require(schedule.nodes[ownerOf(schedule, function)].members == std::vector{function},
+                "Each sample and external system function must preserve its own node");
+        requireBoxEvent(schedule, function, EventKind::Top);
+    }
+}
+
+void testEventTwoLayerDecodeFamily()
+{
+    EventFixture f;
+    const LogicalType indexType{ValueType::Logic, 3, false, LogicDomain::TwoState, {}};
+    const auto index = f.graph.createValue(f.graph.internSymbol("index"), indexType);
+    f.graph.bindInputPort("index", index);
+    std::vector<OperationId> rows;
+    for (std::size_t i = 0; i < partition::minDecodeRows; ++i) {
+        const auto name = std::to_string(i);
+        const auto literal = f.add(grh::op::constant, "literal_" + name, {}, false);
+        const auto value = f.graph.createTemporaryValue(indexType);
+        f.graph.addResult(literal, value);
+        f.graph.setAttr(literal, "constValue", "3'd" + name);
+        rows.push_back(f.add(grh::op::eq, "row_" + name, {index, value}));
+    }
+    const auto selected = f.add(grh::op::bitOr, "selected", {f.value(rows.front()), f.value(rows.back())});
+    const auto write = f.write("write", f.clk, selected);
+    f.pass("grhsim-partition-decode");
+    require(partition::readDecodeFamilies(f.graph).size() == 1, "The fixture must annotate a decode family");
+
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto decodeBox = ownerOf(schedule, rows.front());
+    require(schedule.decodeFamilies.size() == 1 && schedule.nodes[decodeBox].decodeFamily == 0 &&
+            decodeBox != ownerOf(schedule, write) &&
+            std::ranges::is_permutation(schedule.nodes[decodeBox].members, std::vector{rows.front(), rows.back()}),
+            "The scheduled decoder rows must share one intact semantic node");
+    requireBoxEvent(schedule, rows.front(), EventKind::Gate, {f.clk});
+    for (std::size_t i = 1; i + 1 < rows.size(); ++i)
+        requireUnscheduled(schedule, rows[i]);
+}
+
+void testEventTwoLayerNbaSuffix()
+{
+    EventFixture f;
+    const auto early = f.write("early", "reg", f.clk, f.enable, f.data, 0);
+    const auto selfRead = f.read("self_read", "reg");
+    const auto update = f.invert("update", f.value(selfRead));
+    const auto late = f.write("late", "reg", f.rst, f.enable, f.value(update), 1);
+
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto earlyBox = ownerOf(schedule, early);
+    const auto updateBox = ownerOf(schedule, update);
+    require(schedule.states.size() == 1 && schedule.states.front().writers == std::vector{earlyBox} &&
+            schedule.states.front().nba == std::vector{late},
+            "Breaking the read-before-write cycle must peel only the later writer to NBA");
+    require(schedule.nodes[updateBox].members == std::vector{selfRead, update} &&
+            std::ranges::find(schedule.compute, updateBox) < std::ranges::find(schedule.compute, earlyBox),
+            "The peeled writer's expression must read the state before its remaining Compute writer");
+    requireBoxEvent(schedule, early, EventKind::Gate, {f.clk});
+    requireBoxEvent(schedule, update, EventKind::Gate, {f.rst});
+}
+
 void testSemanticPartition()
 {
     Fixture fixture;
@@ -1567,6 +1804,12 @@ int main()
         testExpressionCapacity();
         testUnlimitedSameSources();
         testIndependentWriteCapacity();
+        testEventTwoLayerWriteGroups();
+        testEventTwoLayerPrivateCones();
+        testEventTwoLayerReconvergence();
+        testEventTwoLayerCalls();
+        testEventTwoLayerDecodeFamily();
+        testEventTwoLayerNbaSuffix();
         testSemanticPartition();
         testSemanticReconvergence();
         testSemanticEffectBoundaries();

@@ -8,10 +8,14 @@
 #include "structure.hpp"
 #include "verify-events.hpp"
 #include "core/attributes.hpp"
+#include "core/op_definition.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-partition/skeleton.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
+
+#include "slang/text/Json.h"
 
 #include <charconv>
 #include <cmath>
@@ -20,6 +24,7 @@
 #include <fstream>
 #include <iomanip>
 #include <numeric>
+#include <ranges>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -98,7 +103,67 @@ struct SessionEffectCensus {
     EffectCensusSnapshot snapshot;
 };
 
-void writeStats(const std::filesystem::path& path, const Schedule& schedule, const Stats& stats,
+void writeEventStats(std::ostream& output, const Graph& graph, const Schedule& schedule)
+{
+    const auto gateLess = [](const Gate& left, const Gate& right) {
+        return std::ranges::lexicographical_compare(left, right, {}, &OperationId::index, &OperationId::index);
+    };
+    std::map<Gate, std::size_t, decltype(gateLess)> gates;
+    std::size_t top = 0, empty = 0, effects = 0, absorbed = 0;
+    for (const auto& node : schedule.nodes) {
+        const auto& event = node.snEvent.value();
+        top += event.kind == EventKind::Top;
+        empty += event.kind == EventKind::Empty;
+        if (event.kind == EventKind::Gate)
+            ++gates[event.detectors];
+        std::size_t effectOps = 0;
+        for (const auto op : node.members) {
+            const auto kind = graph.opKind(op);
+            effectOps += isWrite(kind) || isCall(kind) ||
+                         (kind == dialect::grhsim::op::systemFunction &&
+                          operationEffect(graph, op) == OpEffect::External);
+        }
+        effects += effectOps != 0;
+        if (node.kind == NodeKind::Write)
+            absorbed += node.members.size() - effectOps;
+    }
+    const auto stateReads = std::ranges::count_if(schedule.states, [](const State& state) {
+        return !state.readers.empty();
+    });
+    const auto nba = std::accumulate(schedule.states.begin(), schedule.states.end(), std::size_t{0},
+                                     [](std::size_t count, const State& state) { return count + state.nba.size(); });
+    std::vector<decltype(gates)::const_iterator> ranked;
+    for (auto gate = gates.cbegin(); gate != gates.cend(); ++gate)
+        ranked.push_back(gate);
+    std::ranges::stable_sort(ranked, std::greater{}, [](auto gate) { return gate->second; });
+
+    output << ",\n  \"event_two_layer\": {\n    \"effect_nodes\": " << effects
+           << ",\n    \"expression_nodes\": " << schedule.nodes.size() - effects
+           << ",\n    \"absorbed_operations\": " << absorbed << ",\n    \"peeled_writers\": " << nba
+           << ",\n    \"state_read_values\": " << stateReads
+           << ",\n    \"top_nodes\": " << top << ",\n    \"empty_nodes\": " << empty
+           << ",\n    \"distinct_gate_events\": " << gates.size() << ",\n    \"top_gate_events\": ";
+    slang::JsonWriter events;
+    events.startArray();
+    for (const auto entry : ranked | std::views::take(10)) {
+        events.startObject();
+        events.writeProperty("nodes");
+        events.writeValue(static_cast<uint64_t>(entry->second));
+        events.writeProperty("event");
+        events.startArray();
+        for (const auto detector : entry->first) {
+            const auto edge = readAttribute<std::string>(graph, detector, "edge").value();
+            const auto root = canonicalCopyRoot(graph, graph.opOperands(detector).front());
+            events.writeValue(edge + " " + graph.valueDisplayName(root));
+        }
+        events.endArray();
+        events.endObject();
+    }
+    events.endArray();
+    output << events.view() << "\n  }";
+}
+
+void writeStats(const std::filesystem::path& path, const Graph& graph, const Schedule& schedule, const Stats& stats,
                 bool crossNodeValues)
 {
     if (!path.parent_path().empty())
@@ -135,7 +200,7 @@ void writeStats(const std::filesystem::path& path, const Schedule& schedule, con
         }
     }
     output << ",\n  \"published_values\": " << published;
-    if (crossNodeValues)
+    if (crossNodeValues || schedule.partitionMode == PartitionMode::EventTwoLayer)
         output << ",\n  \"cross_node_values\": " << count;
     if (const auto& metrics = schedule.duplicateMetrics) {
         const auto writeCensus = [&](std::string_view name, const DuplicateCensus& census) {
@@ -166,6 +231,8 @@ void writeStats(const std::filesystem::path& path, const Schedule& schedule, con
     };
     writeSizes("size_distribution", stats.sizes);
     writeSizes("write_size_distribution", stats.writeSizes);
+    if (schedule.partitionMode == PartitionMode::EventTwoLayer)
+        writeEventStats(output, graph, schedule);
     output << "\n}\n";
     output.close();
     if (!output)
@@ -214,13 +281,21 @@ public:
                 throw std::invalid_argument("Stage two requires a session for -in-memory");
             const auto key = scheduleSessionKey(graph);
             if (options_.step == Step::VerifyEvents) {
-                const auto* cached = getSessionValue<SessionSchedule>(key);
+                auto* cached = getSessionValue<SessionSchedule>(key);
                 if (options_.inMemory && (!cached || !cached->matches(graph)))
                     throw std::invalid_argument("Run stage-two order on the current graph in this session first");
                 if (cached && cached->matches(graph))
                     runVerifyEvents(graph, cached->schedule, result);
                 else
                     runVerifyEvents(graph, readSchedule(graph), result);
+                if (!result.failed && !options_.checkpoint.empty()) {
+                    if (cached && cached->matches(graph)) {
+                        publishSchedule(graph, cached->schedule);
+                        cached->revision = design().revision();
+                    }
+                    simplify::writeCheckpoint(design(), {graph.symbol()}, options_.checkpoint);
+                    result.artifacts.push_back(options_.checkpoint.string());
+                }
                 return result;
             }
             const guide::Model emptyModel;
@@ -279,6 +354,7 @@ public:
                     if (options_.splitSharedBudget && profile.is_open())
                         throw std::invalid_argument("Stage-two shared value splitting requires a partition without a partition-frequency profile");
                     if (schedule.partitionMode != PartitionMode::Semantic &&
+                        schedule.partitionMode != PartitionMode::EventTwoLayer &&
                         (options_.splitSharedBudget || options_.splitSharedCensus)) {
                         const auto split = splitSharedValues(graph, schedule, options_.splitSharedBudget, sessionModel);
                         const auto& cones = split.coneSizes;
@@ -304,6 +380,13 @@ public:
                     partitionGraph(graph, schedule, options_.threads,
                                    profile.is_open() ? &profile : nullptr, guideModel);
                     const auto& metrics = schedule.partitionMetrics;
+                    if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
+                        info(graph, "partition event-two-layer: effects=" + std::to_string(metrics.effectNodes) +
+                                    " expressions=" + std::to_string(schedule.nodes.size() - metrics.effectNodes) +
+                                    " absorbed=" + std::to_string(metrics.absorbedOperations) +
+                                    " nba_writers=" + std::to_string(metrics.peeledWriters));
+                        break;
+                    }
                     info(graph, "partition wake partition: equal=" + std::to_string(metrics.sourceMerges) +
                                 " private=" + std::to_string(metrics.privateMerges) +
                                 " beneficial=" + std::to_string(metrics.beneficialMerges) +
@@ -361,6 +444,8 @@ public:
                     break;
                 }
                 case Step::Duplicate: {
+                    if (schedule.partitionMode == PartitionMode::EventTwoLayer)
+                        break;
                     std::ofstream decisions;
                     if (!options_.decisionsOutput.empty()) {
                         decisions.open(options_.decisionsOutput);
@@ -383,6 +468,8 @@ public:
                     break;
                 }
                 case Step::Order: {
+                    if (schedule.partitionMode == PartitionMode::EventTwoLayer)
+                        break;
                     const auto grouping = orderGraph(graph, schedule, options_.threads, guideModel);
                     info(graph, "partition write grouping: merged_nodes=" + std::to_string(grouping.mergedNodes) +
                                 " capacity_splits=" + std::to_string(grouping.capacitySplits) +
@@ -469,7 +556,7 @@ public:
                     StructurePhases{graph}.recordFinal(schedule);
                     info(graph, std::string(statsVersion) + " edges=" + std::to_string(stats.edges));
                     if (!options_.statsOutput.empty()) {
-                        writeStats(options_.statsOutput, schedule, stats, options_.crossNodeValues);
+                        writeStats(options_.statsOutput, graph, schedule, stats, options_.crossNodeValues);
                         result.artifacts.push_back(options_.statsOutput.string());
                     }
                     if (!options_.structureOutput.empty()) {
@@ -879,6 +966,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                     {"legacy", PartitionMode::Legacy}, {"equal", PartitionMode::Equal},
                     {"adjacent", PartitionMode::Adjacent}, {"graph", PartitionMode::Graph},
                     {"pack", PartitionMode::Pack}, {"semantic", PartitionMode::Semantic},
+                    {"event-two-layer", PartitionMode::EventTwoLayer},
                 };
                 const auto mode = std::ranges::find_if(modes, [&](const auto& entry) { return entry.first == value; });
                 if (mode != std::end(modes)) {
@@ -918,7 +1006,8 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                     continue;
                 }
             }
-            if (key == "-checkpoint" && (options.step == Step::Verify || options.step == Step::VerifyPlan)) {
+            if (key == "-checkpoint" && (options.step == Step::Verify || options.step == Step::VerifyEvents ||
+                                        options.step == Step::VerifyPlan)) {
                 options.checkpoint = value;
                 continue;
             }

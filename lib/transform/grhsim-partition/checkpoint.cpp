@@ -19,6 +19,7 @@ constexpr std::string_view unboundedWritesKey = "grhsim.partition.unbounded-writ
 constexpr std::string_view packKey = "grhsim.partition.pack";
 constexpr std::string_view semanticKey = "grhsim.partition.semantic-owners";
 constexpr std::string_view semanticOversizedKey = "grhsim.partition.semantic-oversized";
+constexpr std::string_view nodeEventsKey = "grhsim.partition.sn-events";
 
 struct LocalIds {
     explicit LocalIds(const Graph& graph)
@@ -242,10 +243,22 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         graph.setMetadata(packKey, true);
     else
         graph.eraseMetadata(packKey);
-    if (schedule.partitionMode == PartitionMode::Semantic)
+    const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
+    if (schedule.partitionMode == PartitionMode::Semantic || eventTwoLayer)
         graph.setMetadata(semanticKey, Rows(schedule.semanticOwners.begin(), schedule.semanticOwners.end()));
     else
         graph.eraseMetadata(semanticKey);
+    if (eventTwoLayer) {
+        Rows events{static_cast<int64_t>(schedule.nodes.size())};
+        for (const auto& node : schedule.nodes) {
+            const auto& event = node.snEvent.value();
+            events.push_back(static_cast<int64_t>(event.kind));
+            appendList(events, event.detectors, operation);
+        }
+        graph.setMetadata(nodeEventsKey, std::move(events));
+    } else {
+        graph.eraseMetadata(nodeEventsKey);
+    }
     Rows oversized;
     for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
         if (const auto weight = schedule.nodes[node].oversizedSemanticRoots) {
@@ -328,15 +341,26 @@ Schedule readSchedule(const Graph& graph)
             throw std::invalid_argument("Stage-two coarsening unit must contain one operation");
         return reader.operation();
     });
+    const auto nodeEvents = std::ranges::find(metadata, nodeEventsKey, &AttrKV::key);
+    if (nodeEvents != metadata.end()) {
+        if (result.partitionMode == PartitionMode::Pack || result.capacity != 1)
+            throw std::invalid_argument("Invalid stage-two event partition capacity or mode");
+        result.partitionMode = PartitionMode::EventTwoLayer;
+    }
     for (const auto& attr : metadata) {
         if (attr.key != semanticKey)
             continue;
         const auto* roots = std::get_if<Rows>(&attr.value);
         if (!roots || roots->size() != result.units.size() || result.partitionMode == PartitionMode::Pack)
             throw std::invalid_argument("Invalid stage-two semantic ownership");
-        result.partitionMode = PartitionMode::Semantic;
+        if (result.partitionMode != PartitionMode::EventTwoLayer)
+            result.partitionMode = PartitionMode::Semantic;
         result.semanticOwners.reserve(roots->size());
         for (const auto root : *roots) {
+            if (result.partitionMode == PartitionMode::EventTwoLayer && root == noSemanticOwner) {
+                result.semanticOwners.push_back(noSemanticOwner);
+                continue;
+            }
             if (root < 0 || static_cast<uint64_t>(root) >= roots->size() ||
                 root >= UINT32_MAX || (*roots)[root] != root)
                 throw std::invalid_argument("Invalid stage-two semantic root");
@@ -349,6 +373,24 @@ Schedule readSchedule(const Graph& graph)
             throw std::invalid_argument("Invalid stage-two node kind");
         return Node{static_cast<NodeKind>(kind), readOperations(), readOperations()};
     });
+    if (nodeEvents != metadata.end()) {
+        const auto* eventRows = std::get_if<Rows>(&nodeEvents->value);
+        if (!eventRows || result.semanticOwners.size() != result.units.size())
+            throw std::invalid_argument("Invalid stage-two supernode events or ownership");
+        Reader events(graph, *eventRows);
+        if (events.listSize() != result.nodes.size())
+            throw std::invalid_argument("Invalid stage-two supernode event count");
+        for (auto& node : result.nodes) {
+            const auto kind = events.size();
+            if (kind > static_cast<std::size_t>(EventKind::Top))
+                throw std::invalid_argument("Invalid stage-two supernode event kind");
+            auto detectors = events.list<OperationId>([&] { return events.operation(); });
+            if ((kind == static_cast<std::size_t>(EventKind::Gate)) != !detectors.empty())
+                throw std::invalid_argument("Invalid stage-two supernode event detectors");
+            node.snEvent = Event{static_cast<EventKind>(kind), std::move(detectors)};
+        }
+        events.finish();
+    }
     if (const auto setting = graph.metadata(semanticOversizedKey)) {
         const auto* weights = std::get_if<Rows>(&*setting);
         if (!weights || weights->empty() || weights->size() % 2 != 0 ||
@@ -400,7 +442,8 @@ Schedule readSchedule(const Graph& graph)
             DecodeFamily family{.input = decode.value(), .rows = decode.list<DecodeRow>([&] {
                 return DecodeRow{std::bit_cast<uint64_t>(decode.next()), decode.operation(), decode.value()};
             })};
-            if (family.rows.size() < minDecodeRows ||
+            const auto minimumRows = result.partitionMode == PartitionMode::EventTwoLayer ? 1 : minDecodeRows;
+            if (family.rows.size() < minimumRows ||
                 family.rows.size() != result.nodes[node].members.size() ||
                 std::ranges::adjacent_find(family.rows, std::greater_equal{}, &DecodeRow::constant) != family.rows.end())
                 throw std::invalid_argument("Invalid stage-two decoder rows");

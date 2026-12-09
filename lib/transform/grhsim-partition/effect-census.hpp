@@ -46,15 +46,6 @@ struct EffectArc {
     }
 };
 
-struct EffectDag {
-    std::vector<std::vector<EffectArc>> outgoing;
-    std::vector<std::uint32_t> topological;
-    std::vector<std::uint32_t> ownerByOp;
-    std::vector<core::OperationId> nba;
-    std::size_t effectNodes = 0;
-    std::size_t absorbedOperations = 0;
-};
-
 struct EffectCensusSnapshot {
     struct OperandRow {
         std::uint32_t generation = 0;
@@ -73,7 +64,7 @@ std::vector<std::uint32_t> collectSemanticOwnersForCensus(const core::Graph& gra
 EffectAggregation collectEffectAggregation(const core::Graph& graph, const Cones& cones,
                                            const EventAnalysis& analysis, slang::JsonWriter* writer = nullptr,
                                            std::span<const core::OperationId> nba = {});
-EffectDag formEventDag(const core::Graph& graph, Schedule& schedule, const EventAnalysis& analysis);
+void partitionEventNodes(const core::Graph& graph, Schedule& schedule, std::size_t threads);
 std::vector<std::uint32_t> writeEffectDag(slang::JsonWriter& writer, const core::Graph& graph,
                                          const Cones& cones, const EventAnalysis& analysis,
                                          const EffectAggregation& aggregation,

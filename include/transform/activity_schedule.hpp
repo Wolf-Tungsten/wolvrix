@@ -33,6 +33,8 @@ namespace wolvrix::lib::transform
         std::string path;
         std::size_t maxOpInComputeSupernode = 128;
         std::size_t maxOpInComputeNode = 8192;
+        // With guard/event buckets, a larger cap combines same-event locality
+        // groups while retaining the original groups for emitter placement.
         std::size_t maxOpInCommitSupernode = 4096;
         std::size_t localSharedComputeMaxFanout = 4;
         std::size_t localSharedComputeMaxWidth = 256;
@@ -57,6 +59,10 @@ namespace wolvrix::lib::transform
 
     using ActivityScheduleSupernodeToOps = std::vector<std::vector<wolvrix::lib::core::OperationId>>;
     using ActivityScheduleOpToSupernode = std::vector<uint32_t>;
+    // Indexed by OperationId::index - 1. Non-commit operations are ungrouped.
+    using ActivityScheduleCommitLocalityGroupByOp = std::vector<uint32_t>;
+    // Placement order of locality groups, independent of state writerOrder.
+    using ActivityScheduleCommitLocalityGroupOrder = std::vector<uint32_t>;
     using ActivityScheduleDag = std::vector<std::vector<uint32_t>>;
     using ActivityScheduleValueFanout = std::vector<std::vector<uint32_t>>;
     using ActivityScheduleTopoOrder = std::vector<uint32_t>;

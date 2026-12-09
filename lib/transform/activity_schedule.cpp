@@ -608,6 +608,8 @@ namespace wolvrix::lib::transform
         struct SinkPartition
         {
             std::vector<std::vector<uint32_t>> clusters;
+            ActivityScheduleCommitLocalityGroupByOp localityGroupByOp;
+            uint32_t localityGroupCount = 0;
         };
 
         struct ComputeNodeMaterializePerfStats
@@ -940,22 +942,62 @@ namespace wolvrix::lib::transform
             return key.str();
         }
 
-        std::vector<std::vector<uint32_t>> buildAtomicSinkUnits(
+        void orderWritersInCluster(
             const wolvrix::lib::core::Graph &graph,
             const ActivityOpData &opData,
-            const std::vector<uint32_t> &positions)
+            std::vector<uint32_t> &positions)
         {
-            // Writer groups are ordered by explicit writerOrder in the backend;
-            // activity scheduling keeps every sink as its own atomic unit.
-            (void)graph;
-            (void)opData;
-            std::vector<std::vector<uint32_t>> units;
-            units.reserve(positions.size());
-            for (const uint32_t topoPosition : positions)
+            if (positions.size() < 2)
             {
-                units.push_back(std::vector<uint32_t>{topoPosition});
+                return;
             }
-            return units;
+            struct Writer
+            {
+                std::size_t slot;
+                uint32_t topoPosition;
+                int64_t order;
+            };
+            std::unordered_map<std::string_view, std::vector<Writer>> writersByState;
+            for (std::size_t slot = 0; slot < positions.size(); ++slot)
+            {
+                const uint32_t topoPosition = positions[slot];
+                const auto op = opData.topoOps[topoPosition];
+                const auto attrs = graph.opAttrRange(op);
+                const auto orderAttr = attrs.find("writerOrder");
+                const bool latch = graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::latchWritePort;
+                const auto symbolAttr = attrs.find(latch ? "latchSymbol" : "regSymbol");
+                if (!orderAttr || !symbolAttr)
+                {
+                    continue;
+                }
+                const auto order = orderAttr->value().get<int64_t>();
+                const auto symbol = symbolAttr->value().get<std::string>();
+                if (order && symbol)
+                {
+                    writersByState[*symbol].push_back({slot, topoPosition, *order});
+                }
+            }
+            for (auto &[_, writers] : writersByState)
+            {
+                if (writers.size() < 2)
+                {
+                    continue;
+                }
+                std::vector<std::size_t> slots;
+                slots.reserve(writers.size());
+                for (const Writer &writer : writers)
+                {
+                    slots.push_back(writer.slot);
+                }
+                std::stable_sort(writers.begin(), writers.end(), [](const Writer &lhs, const Writer &rhs)
+                {
+                    return lhs.order < rhs.order;
+                });
+                for (std::size_t i = 0; i < slots.size(); ++i)
+                {
+                    positions[slots[i]] = writers[i].topoPosition;
+                }
+            }
         }
 
         std::optional<wolvrix::lib::core::ValueId> sinkUpdateCondValue(const wolvrix::lib::core::Operation &op)
@@ -1016,6 +1058,16 @@ namespace wolvrix::lib::transform
             {
                 return partition;
             }
+            partition.localityGroupByOp.assign(opData.maxOpIndex, kInvalidActivitySupernodeId);
+            const auto recordLocalityGroup = [&](const std::vector<uint32_t> &positions)
+            {
+                const uint32_t group = partition.localityGroupCount++;
+                for (const uint32_t topoPosition : positions)
+                {
+                    const auto op = opData.topoOps[topoPosition];
+                    partition.localityGroupByOp[op.index - 1] = group;
+                }
+            };
 
             const std::size_t chunkSize = maxSize == 0 ? topoPositions.size() : maxSize;
 
@@ -1067,6 +1119,7 @@ namespace wolvrix::lib::transform
                         continue;
                     }
                     const auto &eventBuckets = eventIt->second;
+                    std::vector<std::vector<uint32_t>> localityGroups;
                     std::vector<uint32_t> positions;
                     auto flushPositions = [&]()
                     {
@@ -1074,7 +1127,7 @@ namespace wolvrix::lib::transform
                         {
                             return;
                         }
-                        partition.clusters.push_back(std::move(positions));
+                        localityGroups.push_back(std::move(positions));
                         positions = {};
                     };
                     for (const auto &guardKey : eventBuckets.guardOrder)
@@ -1092,7 +1145,7 @@ namespace wolvrix::lib::transform
                         if (guardPositions.size() > mergeLimit)
                         {
                             flushPositions();
-                            partition.clusters.emplace_back(guardPositions.begin(), guardPositions.end());
+                            localityGroups.push_back(std::move(guardPositions));
                             continue;
                         }
                         if (!positions.empty() && positions.size() + guardPositions.size() > mergeLimit)
@@ -1102,6 +1155,42 @@ namespace wolvrix::lib::transform
                         positions.insert(positions.end(), guardPositions.begin(), guardPositions.end());
                     }
                     flushPositions();
+
+                    for (const auto &group : localityGroups)
+                    {
+                        recordLocalityGroup(group);
+                    }
+                    if (maxSize <= mergeLimit)
+                    {
+                        for (auto &group : localityGroups)
+                        {
+                            orderWritersInCluster(graph, opData, group);
+                            partition.clusters.push_back(std::move(group));
+                        }
+                        continue;
+                    }
+                    for (auto &group : localityGroups)
+                    {
+                        if (!positions.empty() && positions.size() + group.size() > maxSize)
+                        {
+                            orderWritersInCluster(graph, opData, positions);
+                            partition.clusters.push_back(std::move(positions));
+                            positions = {};
+                        }
+                        if (positions.empty())
+                        {
+                            positions = std::move(group);
+                        }
+                        else
+                        {
+                            positions.insert(positions.end(), group.begin(), group.end());
+                        }
+                    }
+                    if (!positions.empty())
+                    {
+                        orderWritersInCluster(graph, opData, positions);
+                        partition.clusters.push_back(std::move(positions));
+                    }
                 }
 
                 return partition;
@@ -1134,31 +1223,16 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                std::vector<uint32_t> cluster;
-                auto flushCluster = [&]()
+                const auto &positions = it->second;
+                for (std::size_t start = 0; start < positions.size();)
                 {
-                    if (cluster.empty())
-                    {
-                        return;
-                    }
+                    const std::size_t end = start + std::min(chunkSize, positions.size() - start);
+                    std::vector<uint32_t> cluster(positions.begin() + start, positions.begin() + end);
+                    recordLocalityGroup(cluster);
+                    orderWritersInCluster(graph, opData, cluster);
                     partition.clusters.push_back(std::move(cluster));
-                    cluster = {};
-                };
-                for (auto &unit : buildAtomicSinkUnits(graph, opData, it->second))
-                {
-                    if (unit.size() > chunkSize)
-                    {
-                        flushCluster();
-                        partition.clusters.push_back(std::move(unit));
-                        continue;
-                    }
-                    if (!cluster.empty() && cluster.size() + unit.size() > chunkSize)
-                    {
-                        flushCluster();
-                    }
-                    cluster.insert(cluster.end(), unit.begin(), unit.end());
+                    start = end;
                 }
-                flushCluster();
             }
 
             return partition;
@@ -1226,6 +1300,8 @@ namespace wolvrix::lib::transform
             std::vector<std::vector<uint32_t>> computeDag;
             std::vector<uint32_t> computeTopoOrder;
             std::vector<uint32_t> computeNodeOfOp;
+            ActivityScheduleCommitLocalityGroupByOp commitLocalityGroupByOp;
+            uint32_t commitLocalityGroupCount = 0;
             ValueCanonicalMap canonicalValues;
             bool declaredValueComputeNodeBoundary = false;
             ComputeNodeRewriteStats stats;
@@ -1538,10 +1614,7 @@ namespace wolvrix::lib::transform
                 {
                     graph.addOperand(cloneOp, operand);
                 }
-                cloneValue = graph.createValue(graph.makeInternalValSym(),
-                                               sourceInfo.width(),
-                                               sourceInfo.isSigned(),
-                                               sourceInfo.type());
+                cloneValue = graph.createValue(graph.makeInternalValSym(), sourceInfo.logicalType());
                 if (sourceInfo.srcLoc())
                 {
                     graph.setValueSrcLoc(cloneValue, *sourceInfo.srcLoc());
@@ -2362,6 +2435,70 @@ namespace wolvrix::lib::transform
                 out.insert(out.end(), ordered.begin(), ordered.end());
             }
             return out;
+        }
+
+        ActivityScheduleCommitLocalityGroupOrder buildCommitLocalityGroupOrder(
+            const wolvrix::lib::core::Graph &graph,
+            const ActivityScheduleBuild &build,
+            const ActivityScheduleCommitLocalityGroupByOp &groupByOp,
+            uint32_t groupCount)
+        {
+            if (groupCount == 0)
+            {
+                return {};
+            }
+            // Rebuild the unmerged DAG for the placement order. A late input
+            // in one locality group should not delay its sibling groups here.
+            const auto firstCommit = std::find(build.supernodeKinds.begin(),
+                                               build.supernodeKinds.end(),
+                                               ActivityScheduleSupernodeKind::Commit);
+            const auto computeCount = static_cast<uint32_t>(firstCommit - build.supernodeKinds.begin());
+            ActivityScheduleDag localityDag(static_cast<std::size_t>(computeCount) + groupCount);
+            for (uint32_t from = 0; from < computeCount; ++from)
+            {
+                for (const uint32_t to : build.dag[from])
+                {
+                    if (to < computeCount)
+                    {
+                        localityDag[from].push_back(to);
+                    }
+                }
+            }
+            for (std::size_t node = computeCount; node < build.supernodeToOps.size(); ++node)
+            {
+                for (const auto op : build.supernodeToOps[node])
+                {
+                    const uint32_t to = computeCount + groupByOp[op.index - 1];
+                    for (const auto operand : graph.opOperands(op))
+                    {
+                        const auto def = graph.valueDef(operand);
+                        if (!def.valid() || def.index > build.opToSupernode.size())
+                        {
+                            continue;
+                        }
+                        const uint32_t from = build.opToSupernode[def.index - 1];
+                        if (from < computeCount)
+                        {
+                            localityDag[from].push_back(to);
+                        }
+                    }
+                }
+            }
+            for (auto &successors : localityDag)
+            {
+                std::sort(successors.begin(), successors.end());
+                successors.erase(std::unique(successors.begin(), successors.end()), successors.end());
+            }
+            ActivityScheduleCommitLocalityGroupOrder order;
+            order.reserve(groupCount);
+            for (const uint32_t node : topoOrderForDag(localityDag))
+            {
+                if (node >= computeCount)
+                {
+                    order.push_back(node - computeCount);
+                }
+            }
+            return order;
         }
 
         std::vector<std::size_t> minOpIndexBySupernode(const ActivityScheduleBuild &build)
@@ -4075,6 +4212,8 @@ namespace wolvrix::lib::transform
                                                  maxCommitOps,
                                                  &canonicalValues,
                                                  options.commitGuardEventBuckets);
+            out.commitLocalityGroupByOp = std::move(sinkPartition.localityGroupByOp);
+            out.commitLocalityGroupCount = sinkPartition.localityGroupCount;
             out.stats.commitSinkOps = sinkTopoPositions.size();
             out.stats.commitEventKeyRuns = sinkPartition.clusters.size();
             {
@@ -5265,6 +5404,24 @@ namespace wolvrix::lib::transform
                 std::to_string(build.supernodeToOps.size()) +
                 " elapsed_ms=" + std::to_string(materializeMs));
 
+        ActivityScheduleCommitLocalityGroupOrder commitLocalityGroupOrder;
+        rewrite.commitLocalityGroupByOp.resize(build.opToSupernode.size(), kInvalidActivitySupernodeId);
+        if (options_.finalTopoPolicy == "level-id")
+        {
+            try
+            {
+                commitLocalityGroupOrder = buildCommitLocalityGroupOrder(*graph, build,
+                                                                        rewrite.commitLocalityGroupByOp,
+                                                                        rewrite.commitLocalityGroupCount);
+            }
+            catch (const std::exception &ex)
+            {
+                error(*graph, std::string("activity-schedule commit locality order failed: ") + ex.what());
+                result.failed = true;
+                return result;
+            }
+        }
+
         const std::string keyPrefix = options_.path + ".activity_schedule.";
         const auto exportStart = std::chrono::steady_clock::now();
         logInfo("activity-schedule progress: export_session start");
@@ -5274,6 +5431,12 @@ namespace wolvrix::lib::transform
         setSessionValue(keyPrefix + "op_to_supernode",
                         build.opToSupernode,
                         "activity-schedule.op-to-supernode");
+        setSessionValue(keyPrefix + "commit_locality_group_by_op",
+                        std::move(rewrite.commitLocalityGroupByOp),
+                        "activity-schedule.commit-locality-group-by-op");
+        setSessionValue(keyPrefix + "commit_locality_group_order",
+                        std::move(commitLocalityGroupOrder),
+                        "activity-schedule.commit-locality-group-order");
         setSessionValue(keyPrefix + "dag", build.dag, "activity-schedule.dag");
         setSessionValue(keyPrefix + "supernode_kind",
                         build.supernodeKinds,

@@ -1,7 +1,9 @@
 #include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/activity_schedule.hpp"
+#include "transform/pass_factory.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -918,6 +920,53 @@ int main()
     }
 
     {
+        currentCase = "shaped source clone";
+        namespace grh = ::wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("shaped_source_clone");
+        design.markAsTop(graph.symbol());
+        const LogicalType arrayType{ValueType::Logic, 48, false, LogicDomain::TwoState, {2, 3}};
+        const LogicalType rowType{ValueType::Logic, 24, false, LogicDomain::TwoState, {3}};
+        const auto index = graph.createValue(graph.internSymbol("row_index"), 1, false,
+                                             ValueType::Logic, {}, LogicDomain::TwoState);
+        graph.bindInputPort("row_index", index);
+        const auto decl = graph.createOperation(grh::op::registerDecl, graph.internSymbol("state"));
+        grh::setStateLogicalType(graph, decl, arrayType);
+        const auto read = graph.createOperation(grh::op::registerReadPort);
+        const auto array = graph.createValue(arrayType);
+        graph.setAttr(read, "regSymbol", std::string("state"));
+        graph.addResult(read, array);
+        const auto slice = graph.createOperation(grh::op::sliceArray);
+        const auto row = graph.createValue(rowType);
+        graph.addOperand(slice, array);
+        graph.addOperand(slice, index);
+        graph.addResult(slice, row);
+        graph.bindOutputPort("row", row);
+
+        SessionStore session;
+        PassManager manager;
+        manager.options().session = &session;
+        manager.addPass(std::make_unique<ActivitySchedulePass>(ActivityScheduleOptions{.path = graph.symbol()}));
+        std::string error;
+        auto verify = makePass("grh.verify", {}, error);
+        if (!verify)
+        {
+            return fail(error);
+        }
+        manager.addPass(std::move(verify));
+        PassDiagnostics diags;
+        if (!manager.run(design, diags).success)
+        {
+            return fail("Expected graph verification after scheduling a shaped source");
+        }
+        const auto cloned = graph.opOperands(slice).front();
+        if (cloned == array || graph.valueLogicalType(cloned) != arrayType)
+        {
+            return fail("Expected source clone to retain shape and two-state domain");
+        }
+    }
+
+    {
         currentCase = "common_expr";
         wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("common_expr");
@@ -1716,11 +1765,9 @@ int main()
         graph.setAttr(memory, "isSigned", false);
         graph.setAttr(memory, "shape", std::vector<int64_t>{4});
 
-        // stage-03: same-register write ports form one implicit group whose
-        // application order is the op declaration order (later write wins), so
-        // the lower-priority data is declared first.
         const auto addWrite = [&](std::string_view name,
-                                  wolvrix::lib::core::ValueId data)
+                                  wolvrix::lib::core::ValueId data,
+                                  int64_t writerOrder)
         {
             const auto write = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
                                                      graph.internSymbol(name));
@@ -1731,10 +1778,11 @@ int main()
             graph.addOperand(write, clk);
             graph.setAttr(write, "regSymbol", std::string("mem"));
             graph.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
+            graph.setAttr(write, "writerOrder", writerOrder);
             return write;
         };
-        const auto lowWrite = addWrite("low_write", lowData);
-        const auto highWrite = addWrite("high_write", highData);
+        const auto highWrite = addWrite("high_write", highData, 20);
+        const auto lowWrite = addWrite("low_write", lowData, 10);
 
         SessionStore session;
         PassManager manager;
@@ -1773,7 +1821,105 @@ int main()
         const auto highIt = std::find(commitOps.begin(), commitOps.end(), highWrite);
         if (lowIt == commitOps.end() || highIt == commitOps.end() || lowIt >= highIt)
         {
-            return fail("Array writes were not scheduled in declaration order");
+            return fail("Array writes were not scheduled in ascending writerOrder");
+        }
+    }
+
+    {
+        currentCase = "commit_locality_same_event_merge";
+        using namespace ::wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("commit_locality");
+        design.markAsTop(graph.symbol());
+
+        const auto clk = makeValue(graph, "clk", 1);
+        const auto otherClock = makeValue(graph, "other_clk", 1);
+        const auto enable = makeValue(graph, "enable", 1);
+        const auto otherEnable = makeValue(graph, "other_enable", 1);
+        const auto data = makeValue(graph, "data", 8);
+        graph.bindInputPort("clk", clk);
+        graph.bindInputPort("other_clk", otherClock);
+        graph.bindInputPort("enable", enable);
+        graph.bindInputPort("other_enable", otherEnable);
+        graph.bindInputPort("data", data);
+        const auto computedData = makeValue(graph, "computed_data", 8);
+        const auto compute = graph.createOperation(op::assign);
+        graph.addOperand(compute, data);
+        graph.addResult(compute, computedData);
+        for (const std::string_view name : {"filler", "target"})
+        {
+            const auto reg = graph.createOperation(op::registerDecl, graph.internSymbol(name));
+            graph.setAttr(reg, "width", int64_t{8});
+            graph.setAttr(reg, "isSigned", false);
+        }
+
+        const auto addWrite = [&](std::string state, ValueId guard, ValueId next, ValueId clock, int64_t order)
+        {
+            const auto write = graph.createOperation(op::registerWritePort);
+            graph.addOperand(write, guard);
+            graph.addOperand(write, next);
+            graph.addOperand(write, clock);
+            graph.setAttr(write, "regSymbol", std::move(state));
+            graph.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
+            graph.setAttr(write, "writerOrder", order);
+            return write;
+        };
+        const auto first = addWrite("filler", enable, computedData, clk, 0);
+        for (int64_t order = 1; order < 4095; ++order)
+        {
+            addWrite("filler", enable, data, clk, order);
+        }
+        const auto high = addWrite("target", enable, data, clk, 20);
+        const auto low = addWrite("target", otherEnable, data, clk, 10);
+        const auto otherEvent = addWrite("target", otherEnable, data, otherClock, 30);
+
+        const std::string prefix = graph.symbol() + ".activity_schedule.";
+        for (const std::size_t cap : {4096, 8192})
+        {
+            SessionStore session;
+            PassManager manager;
+            manager.options().session = &session;
+            manager.addPass(std::make_unique<ActivitySchedulePass>(ActivityScheduleOptions{
+                .path = graph.symbol(),
+                .maxOpInCommitSupernode = cap,
+            }));
+            PassDiagnostics diags;
+            if (!manager.run(design, diags).success || diags.hasError())
+            {
+                return fail("Expected commit locality schedule to succeed");
+            }
+            const auto schedule = loadSchedule(session, graph.symbol());
+            if (const int rc = validateCommonScheduleShape(graph, schedule); rc != 0)
+            {
+                return rc;
+            }
+            const auto *locality = getSessionValue<ActivityScheduleCommitLocalityGroupByOp>(
+                session, prefix + "commit_locality_group_by_op");
+            const auto *order = getSessionValue<ActivityScheduleCommitLocalityGroupOrder>(
+                session, prefix + "commit_locality_group_order");
+            if (!locality || locality->size() != schedule.opToSupernode->size() ||
+                !order || *order != ActivityScheduleCommitLocalityGroupOrder{1, 2, 0} ||
+                locality->at(first.index - 1) != 0 || locality->at(high.index - 1) != 0 ||
+                locality->at(low.index - 1) != 1 || locality->at(otherEvent.index - 1) != 2 ||
+                locality->at(compute.index - 1) != kInvalidActivitySupernodeId)
+            {
+                return fail("Expected baseline locality groups to survive both commit caps");
+            }
+            const auto firstNode = schedule.opToSupernode->at(first.index - 1);
+            const auto lowNode = schedule.opToSupernode->at(low.index - 1);
+            const auto otherNode = schedule.opToSupernode->at(otherEvent.index - 1);
+            if ((firstNode == lowNode) != (cap == 8192) || firstNode == otherNode ||
+                lowNode == otherNode || firstNode != schedule.opToSupernode->at(high.index - 1))
+            {
+                return fail("Expected larger cap to merge same-event commit groups only");
+            }
+            const auto &commitOps = schedule.supernodeToOps->at(lowNode);
+            const auto lowPos = std::find(commitOps.begin(), commitOps.end(), low);
+            const auto highPos = std::find(commitOps.begin(), commitOps.end(), high);
+            if (cap == 8192 && (commitOps.size() != 4097 || highPos == commitOps.end() || lowPos >= highPos))
+            {
+                return fail("Expected locality merge to preserve writerOrder within the commit node");
+            }
         }
     }
 

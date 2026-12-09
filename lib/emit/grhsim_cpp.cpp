@@ -8,6 +8,7 @@
 #include "grhsim_bool_lane_pack.hpp"
 
 #include "transform/activity_schedule.hpp"
+#include "transform/repcut_pgo_identity.hpp"
 
 #include "slang/numeric/SVInt.h"
 
@@ -8208,6 +8209,14 @@ namespace wolvrix::lib::emit
                            std::string_view indent)
         {
             stream << indent << "// op " << op.symbolText() << " [" << toString(op.kind()) << "]";
+            if (const auto identity = getAttribute<int64_t>(op, transform::repcut_pgo::kOperationIdentityAttr))
+            {
+                stream << " pgo_op=" << std::bit_cast<uint64_t>(*identity);
+            }
+            if (const auto identity = getAttribute<int64_t>(op, transform::repcut_pgo::kValueIdentityAttr))
+            {
+                stream << " pgo_value=" << std::bit_cast<uint64_t>(*identity);
+            }
             auto emitTargetAttr = [&](std::string_view label, std::string_view attrName)
             {
                 if (const auto target = getAttribute<std::string>(op, attrName))
@@ -8240,6 +8249,10 @@ namespace wolvrix::lib::emit
 
         bool shouldEmitScheduleOpComment(const Graph &graph, const EmitModel &model, const Operation &op)
         {
+            if (getAttribute<int64_t>(op, transform::repcut_pgo::kValueIdentityAttr))
+            {
+                return true;
+            }
             switch (op.kind())
             {
             case grhOp::registerReadPort:
@@ -32891,7 +32904,12 @@ template<class Index>
                             }
                             const bool eventAlreadyHandled =
                                 commitEventHandledByDispatch || outerCommitEventExpr.has_value();
-                            emitOpComment(stream, op, "            ");
+                            // The bank section uses the original write as its anchor.
+                            // Its clear and increment work cannot sample that write's enable.
+                            if (!getAttribute<int64_t>(op, transform::repcut_pgo::kOperationIdentityAttr))
+                            {
+                                emitOpComment(stream, op, "            ");
+                            }
                             if (auto error = emitAccumulateBankSection(
                                     stream, graph, model, model.accumulateSections[sectionIt->second],
                                     eventAlreadyHandled ? std::string("true") : *eventExpr, &localExprContext))

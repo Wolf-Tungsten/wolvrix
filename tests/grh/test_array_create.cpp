@@ -1,3 +1,4 @@
+#include "core/detail/repcut_pgo_provenance.hpp"
 #include "core/wolvrix.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -51,6 +52,8 @@ void contractsAndRoundTrips() {
             const auto array = ::wolvrix::lib::dialect::grh::createArray(graph, elements);
             const auto singleton = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{elements[0]});
             const auto nested = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{array, array});
+            graph.setAttr(graph.valueDef(array), core::detail::repcut_pgo::kOperationIdentityAttr, int64_t{123});
+            graph.setAttr(graph.valueDef(nested), core::detail::repcut_pgo::kValueIdentityAttr, int64_t{-456});
             graph.bindOutputPort("array", array);
             graph.bindOutputPort("singleton", singleton);
             graph.bindOutputPort("nested", nested);
@@ -75,7 +78,7 @@ void contractsAndRoundTrips() {
 
 void invalidModels() {
     // Bypass the inferred constructor to independently exercise the verifier.
-    for (unsigned bad = 0; bad < 14; ++bad) {
+    for (unsigned bad = 0; bad < 16; ++bad) {
         ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("invalid_array");
         ::wolvrix::lib::core::LogicalType byte{::wolvrix::lib::core::ValueType::Logic, 8, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}};
@@ -97,6 +100,8 @@ void invalidModels() {
         graph.addResult(op, graph.createValue(resultType));
         if (bad == 1) graph.addResult(op, graph.createValue(resultType));
         if (bad == 13) graph.setAttr(op, "unexpected", int64_t{1});
+        if (bad == 14) graph.setAttr(op, core::detail::repcut_pgo::kOperationIdentityAttr, true);
+        if (bad == 15) graph.setAttr(op, core::detail::repcut_pgo::kValueIdentityAttr, std::string("bad"));
         if (verifyGrh(design))
             throw std::runtime_error("invalid arrayCreate case " + std::to_string(bad) + " passed GRH verifier");
     }

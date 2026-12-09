@@ -5,10 +5,12 @@
 #include "input_validation.hpp"
 #include "transform/repcut_boundary_bundle.hpp"
 #include "transform/repcut_partition_set.hpp"
+#include "transform/repcut_pgo_identity.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -390,6 +392,7 @@ namespace wolvrix::lib::transform
             case ::wolvrix::lib::dialect::grh::op::assign:
             case ::wolvrix::lib::dialect::grh::op::concat:
             case ::wolvrix::lib::dialect::grh::op::arrayCreate:
+            case ::wolvrix::lib::dialect::grh::op::combArrayUpdate:
             case ::wolvrix::lib::dialect::grh::op::replicate:
             case ::wolvrix::lib::dialect::grh::op::sliceStatic:
             case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
@@ -5181,13 +5184,13 @@ namespace wolvrix::lib::transform
     } // namespace
 
     RepcutPass::RepcutPass()
-        : core::Pass("repcut", "repcut", "Partition a single graph via RepCut hypergraph partitioning", detail::validateRtlInputWithoutSemanticPartitions),
+        : core::Pass("repcut", "repcut", "Partition a single graph via RepCut hypergraph partitioning", detail::validateRtlInput),
           options_({})
     {
     }
 
     RepcutPass::RepcutPass(RepcutOptions options)
-        : core::Pass("repcut", "repcut", "Partition a single graph via RepCut hypergraph partitioning", detail::validateRtlInputWithoutSemanticPartitions),
+        : core::Pass("repcut", "repcut", "Partition a single graph via RepCut hypergraph partitioning", detail::validateRtlInput),
           options_(std::move(options))
     {
     }
@@ -7307,6 +7310,21 @@ namespace wolvrix::lib::transform
             const std::string partName =
                 uniqueGraphName(design(), graph->symbol() + "_repcut_part" + std::to_string(p));
             wolvrix::lib::core::Graph &partGraph = design().createGraph(partName);
+            if (const auto *sourceTree = graph->semanticTree())
+            {
+                auto &tree = partGraph.getOrCreateSemanticTree(sourceTree->sourceUnit(), sourceTree->circuit(),
+                    std::string(sourceTree->pathName(sourceTree->root())));
+                for (const auto path : sourceTree->pathIds())
+                    if (path != sourceTree->root())
+                        tree.importPath(path, sourceTree->pathEntry(path).parent, sourceTree->pathName(path));
+                for (const auto node : sourceTree->nodeIds())
+                    tree.importNode(node, sourceTree->node(node).parent, sourceTree->name(node));
+                tree.setNextNodeId(sourceTree->nextNodeId());
+                tree.setNamesFlattened(sourceTree->namesFlattened());
+                for (const auto &slice : graph->semanticNodeBitSlices())
+                    if (tree.contains(slice.after))
+                        partGraph.recordSemanticNodeBitSlice(slice.before, slice.after, slice.low, slice.width);
+            }
             const std::size_t symbolReserveCount = sourceValues.size() + sourceOps.size() + 32;
             partGraph.reserveSymbolCapacity(symbolReserveCount);
             partGraph.reserveDeclaredSymbolCapacity(symbolReserveCount);
@@ -7316,6 +7334,9 @@ namespace wolvrix::lib::transform
             std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash>
                 valueMap;
             valueMap.reserve(sourceValues.size());
+            std::unordered_map<core::OperationId, core::OperationId, core::OperationIdHash> semanticOps;
+            if (partGraph.semanticTree())
+                semanticOps.reserve(sourceOps.size());
             std::unordered_map<uint32_t, wolvrix::lib::core::SymbolId> symbolMap;
             symbolMap.reserve(symbolReserveCount);
 
@@ -7423,6 +7444,11 @@ namespace wolvrix::lib::transform
                         partGraph.addOperand(sliceOp, bundleValue);
                         partGraph.setAttr(sliceOp, "sliceStart", memberInfo.sliceStart);
                         partGraph.setAttr(sliceOp, "sliceEnd", memberInfo.sliceEnd);
+                        if (options_.capturePgoOrigins)
+                        {
+                            partGraph.setAttr(sliceOp, repcut_pgo::kValueIdentityAttr,
+                                              std::bit_cast<int64_t>(repcut_pgo::valueIdentity(*graph, valueId)));
+                        }
                         const auto memberValue = cloneValue(valueId);
                         partGraph.addResult(sliceOp, memberValue);
                         valueMap[valueId] = memberValue;
@@ -7442,6 +7468,11 @@ namespace wolvrix::lib::transform
                 const auto join = partGraph.createOperation(dialect::grh::op::concat,
                     internUniqueSymbol(partGraph, "repcut_join_" + std::to_string(index)));
                 for (auto it = fragments.rbegin(); it != fragments.rend(); ++it) partGraph.addOperand(join, *it);
+                if (options_.capturePgoOrigins)
+                {
+                    partGraph.setAttr(join, repcut_pgo::kValueIdentityAttr,
+                                      std::bit_cast<int64_t>(repcut_pgo::valueIdentity(*graph, valueId)));
+                }
                 const auto restored = cloneValue(valueId);
                 partGraph.addResult(join, restored);
                 valueMap.emplace(valueId, restored);
@@ -7456,10 +7487,15 @@ namespace wolvrix::lib::transform
                     : partGraph.createTemporaryOperation(srcOp.kind());
                 partGraph.reserveOpOperandCapacity(dstOp, srcOp.operands().size());
                 partGraph.reserveOpResultCapacity(dstOp, srcOp.results().size());
-                partGraph.reserveOpAttrCapacity(dstOp, srcOp.attrs().size());
+                partGraph.reserveOpAttrCapacity(dstOp, srcOp.attrs().size() + options_.capturePgoOrigins);
                 for (const auto &attr : srcOp.attrs())
                 {
                     partGraph.setAttr(dstOp, attr.key, attr.value);
+                }
+                if (options_.capturePgoOrigins)
+                {
+                    partGraph.setAttr(dstOp, repcut_pgo::kOperationIdentityAttr,
+                                      std::bit_cast<int64_t>(repcut_pgo::operationIdentity(*graph, sourceOpId)));
                 }
                 for (const auto operand : srcOp.operands())
                 {
@@ -7490,6 +7526,50 @@ namespace wolvrix::lib::transform
                 if (srcOp.srcLoc())
                 {
                     partGraph.setOpSrcLoc(dstOp, *srcOp.srcLoc());
+                }
+                if (partGraph.semanticTree())
+                {
+                    partGraph.setOpSemanticIds(dstOp, graph->opSemanticIds(sourceOpId));
+                    semanticOps.emplace(sourceOpId, dstOp);
+                }
+            }
+
+            if (partGraph.semanticTree())
+            {
+                for (const auto &[source, target] : valueMap)
+                    partGraph.setValueSemanticIds(target, graph->valueSemanticIds(source));
+                for (auto binding : graph->semanticBindings())
+                {
+                    if (binding.value)
+                    {
+                        const auto found = valueMap.find(binding.value);
+                        if (found == valueMap.end()) continue;
+                        binding.value = found->second;
+                    }
+                    if (binding.operation)
+                    {
+                        const auto found = semanticOps.find(binding.operation);
+                        if (found == semanticOps.end()) continue;
+                        binding.operation = found->second;
+                    }
+                    partGraph.addSemanticBinding(std::move(binding));
+                }
+                for (auto use : graph->semanticBoundaryUses())
+                {
+                    if (use.source == 0 || use.target == 0) continue;
+                    if (use.value)
+                    {
+                        const auto found = valueMap.find(use.value);
+                        if (found == valueMap.end()) continue;
+                        use.value = found->second;
+                    }
+                    if (use.user)
+                    {
+                        const auto found = semanticOps.find(use.user);
+                        if (found == semanticOps.end()) continue;
+                        use.user = found->second;
+                    }
+                    partGraph.addSemanticBoundaryUse(std::move(use));
                 }
             }
 

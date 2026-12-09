@@ -194,7 +194,7 @@ namespace wolvrix::lib::emit::detail
             core::SessionStore session;
             core::PassManager manager;
             manager.options().session = &session;
-            if (accumulateBank)
+            if (accumulateBank && !graph.semanticTree())
             {
                 manager.options().keepDeclaredSymbols = false;
                 wolvrix::lib::transform::AccumulateSinkOptions bankOptions;

@@ -38,6 +38,7 @@ namespace wolvrix::lib::transform
         double initialCoreImbalanceFactor = 0.05;
         // Materialize safe one-bit latch cones in their consumer partitions.
         bool replicateClockGateLatches = false;
+        bool capturePgoOrigins = false;
     };
 
     // Supply one partition label per ASC of the exact input graph under

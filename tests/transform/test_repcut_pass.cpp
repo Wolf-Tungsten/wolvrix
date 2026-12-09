@@ -1,7 +1,9 @@
 #include "core/wolvrix.hpp"
 #include "dialect/grh/builders.hpp"
+#include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
+#include "transform/activity_schedule.hpp"
 #include "transform/repcut.hpp"
 #include "transform/verify.hpp"
 
@@ -283,7 +285,16 @@ namespace
             const auto index = input("index", {ValueType::Logic, 2, false, LogicDomain::TwoState, {}});
             const auto data = input("data", byte);
             const auto dataRow = grh::createArray(graph, std::array{data, data, data});
-            const auto values = grh::createArray(graph, std::array{dataRow, dataRow});
+            const auto base = grh::createArray(graph, std::array{dataRow, dataRow});
+            const std::array indices{index, index};
+            const auto values = grh::createCombArrayUpdate(graph, base,
+                std::array{grh::CombArrayUpdateEntry{enable, indices, data}});
+            auto &tree = graph.getOrCreateSemanticTree("firrtl-fixture", "replay", "replay");
+            const auto semantic = tree.addNode(tree.root(), "updated");
+            graph.setValueSemanticIds(values, std::array{semantic});
+            graph.setOpSemanticIds(graph.valueDef(values), std::array{semantic});
+            graph.addSemanticBinding({.semantic = semantic, .role = SemanticBindingRole::Value,
+                .value = values, .operation = graph.valueDef(values), .shape = {2, 3}, .sourceWidth = 8});
             const auto decl = graph.createOperation(grh::op::registerDecl, graph.internSymbol("shaped"));
             grh::setStateLogicalType(graph, decl, array);
             grh::setStateInitSpec(graph, decl, {{grh::InitKind::Fill, "8'h42"}});
@@ -374,7 +385,7 @@ namespace
                 for (const auto &message : diagnostics.messages()) std::cerr << message.message << '\n';
                 return fail("typed assignment replay did not produce a verified design");
             }
-            const Graph *owner = design.findGraph("replay_repcut_part0");
+            Graph *owner = design.findGraph("replay_repcut_part0");
             const Graph *reader = design.findGraph("replay_repcut_part1");
             if (owner == nullptr || reader == nullptr ||
                 !graphHasOpSymbol(*owner, "whole_write") ||
@@ -387,6 +398,26 @@ namespace
                 graphHasOpSymbol(*reader, "shaped"))
             {
                 return fail("replayed assignment split a state's writers or misplaced the reader");
+            }
+            if (!owner->semanticTree() || owner->semanticBindings().size() != 1 ||
+                !owner->validateSemanticTree().empty() || !owner->validateSemanticBindings().empty())
+            {
+                return fail("replayed shaped state lost its semantic binding");
+            }
+            const auto &binding = owner->semanticBindings().front();
+            if (owner->opKind(binding.operation) != grh::op::combArrayUpdate ||
+                owner->valueDef(binding.value) != binding.operation)
+            {
+                return fail("semantic binding did not follow the cloned combinational array update");
+            }
+            PassManager scheduling;
+            scheduling.options().session = &session;
+            scheduling.addPass(std::make_unique<ActivitySchedulePass>(
+                ActivityScheduleOptions{.path = owner->symbol()}));
+            if (!scheduling.run(design, diagnostics).success ||
+                !owner->validateSemanticTree().empty() || !owner->validateSemanticBindings().empty())
+            {
+                return fail("activity scheduling changed a partition's semantic endpoint");
             }
             const auto *wrapper = design.findGraph("replay");
             const auto remoteSlice = reader->findOperation("remote_slice");

@@ -3,6 +3,7 @@
 #include "core/attributes.hpp"
 #include "core/detail/attribute_keys.hpp"
 #include "core/detail/firrtl_provenance.hpp"
+#include "core/detail/repcut_pgo_provenance.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
@@ -705,6 +706,11 @@ public:
         shape.insert(shape.begin(), static_cast<int64_t>(operands.size()));
         for (const auto attr : graph.opAttrRange(op)) {
             const auto name = attr.key();
+            if (detail::repcut_pgo::isIdentityAttribute(name)) {
+                if (attr.value().kind() != AttrValueKind::Int)
+                    return "Wrong attribute type for " + std::string(name);
+                continue;
+            }
             if (name == "grhsim.simplify.source" || detail::isFirrtlProvenanceKey(name))
                 continue;
             if (!name.starts_with("firrtl.node.") && name != "originModules" &&
@@ -1420,6 +1426,8 @@ struct GrhOpRegistration {
         };
         registerOpDefinations(definitions);
         constexpr std::string_view keys[]{
+            detail::repcut_pgo::kOperationIdentityAttr,
+            detail::repcut_pgo::kValueIdentityAttr,
             "argsDirection",
             "argsName",
             "argsSigned",

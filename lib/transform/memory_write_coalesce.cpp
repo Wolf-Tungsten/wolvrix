@@ -6,6 +6,7 @@
 #include "dialect/grh/ops.hpp"
 #include "input_validation.hpp"
 #include "slang/numeric/SVInt.h"
+#include "transform/repcut_pgo_identity.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -46,6 +47,8 @@ namespace wolvrix::lib::transform {
         {
             for (const auto &item : op.attrs()) {
                 if (item.key != core::detail::kOriginModulesKey &&
+                    item.key != repcut_pgo::kOperationIdentityAttr &&
+                    item.key != repcut_pgo::kValueIdentityAttr &&
                     std::find(allowed.begin(), allowed.end(), item.key) == allowed.end()) {
                     return false;
                 }

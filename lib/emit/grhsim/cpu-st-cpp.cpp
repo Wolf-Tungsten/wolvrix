@@ -762,7 +762,7 @@ private:
     void dpi(std::vector<Code>& code, OperationId op, bool enableTest);
     void task(std::vector<Code>& code, OperationId op, std::span<const OperationId> guardedArguments,
               bool enableTest);
-    void rearmEventCall(std::vector<Code>& code, OperationId op);
+    void reactivateEventCall(std::vector<Code>& code, OperationId op);
     void emitTaskCall(std::vector<Code>& code, OperationId op);
     bool isConstantTaskFormat(ValueId value) const;
     bool isLiteralFatalExitCode(ValueId value) const;
@@ -3638,7 +3638,7 @@ void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op, bool enableT
         publish(body, result, normalized);
     }
     if (!scheduleEffect_.empty()) body.push_back(scheduleCount(scheduleEffect_ + " = true;"));
-    rearmEventCall(body, op);
+    reactivateEventCall(body, op);
     if (enableTest) {
         const auto condition = nba_ ? readSource(args[1]) : fireExpression(args[0]) + " && " + readSource(args[1]);
         code.push_back(Code::block("if (" + condition + ")", std::move(body)));
@@ -3676,7 +3676,7 @@ void CpuStEmitContext::task(std::vector<Code>& code, OperationId op,
         emitTaskCall(body, op);
     }
     if (once) body.push_back(Code::line(fieldRef(kSystemState, this->name(op)) + " = true;"));
-    else rearmEventCall(body, op);
+    else reactivateEventCall(body, op);
     if (!scheduleEffect_.empty()) body.push_back(scheduleCount(scheduleEffect_ + " = true;"));
     if (!scheduleChanged_.empty() && (once || name == "strobe"))
         body.push_back(scheduleCount(scheduleChanged_ + " = true;"));
@@ -3684,7 +3684,7 @@ void CpuStEmitContext::task(std::vector<Code>& code, OperationId op,
     else code.insert(code.end(), std::make_move_iterator(body.begin()), std::make_move_iterator(body.end()));
 }
 
-void CpuStEmitContext::rearmEventCall(std::vector<Code>& code, OperationId op) {
+void CpuStEmitContext::reactivateEventCall(std::vector<Code>& code, OperationId op) {
     if (nba_ && core::readAttribute<bool>(graph_, op, "eventDriven").value_or(false))
         activate(code, {ordinal_.at(owner_)});
 }

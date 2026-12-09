@@ -1148,7 +1148,7 @@ PublicationStats countPublications(const core::Graph& graph, const partition::Sc
                        (kind != dialect::grhsim::op::systemTask ||
                         core::readAttribute<std::string>(graph, op, "procKind") != "initial")) {
                 countPublication(stats, 0, 1, false);
-                ++stats.rearmSites;
+                ++stats.reactivateSites;
             }
         }
     }

@@ -439,7 +439,7 @@ void testSequential(staged::PartitionMode mode) {
         if (index == 2 || index == 4) {
             const auto& resetValue = observation.states.at("reset_q");
             require(slang::SVInt::fromString(resetValue).as<uint64_t>() == (index == 2 ? 17 : 0),
-                    "reset writer was not rearmed by the other write node at eval " + std::to_string(index) + ": " + resetValue);
+                    "reset writer was not reactivated by the other write node at eval " + std::to_string(index) + ": " + resetValue);
         }
     }
     require(counts == std::map<std::string, unsigned>{{"comb_display", 2}, {"comb_dpi", 2},

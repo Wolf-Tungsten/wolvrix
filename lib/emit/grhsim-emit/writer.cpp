@@ -705,7 +705,7 @@ void renderManifest(std::ostream& out, const Skeleton& model, std::string_view a
         << "    \"backward_targets\": " << model.publications.backwardTargets << ",\n"
         << "    \"event_resample_sites\": " << model.publications.eventResampleSites << ",\n"
         << "    \"backward_state_sites\": " << model.publications.backwardStateSites << ",\n"
-        << "    \"rearm_sites\": " << model.publications.rearmSites << "\n  },\n";
+        << "    \"reactivate_sites\": " << model.publications.reactivateSites << "\n  },\n";
     if (model.provenanceGraph) out
         << "  \"provenance_file\": \"" << provenanceFile << "\",\n"
         << "  \"provenance_map\": \"provenance.tsv\",\n"

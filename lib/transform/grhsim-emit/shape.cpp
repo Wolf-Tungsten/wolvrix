@@ -1349,7 +1349,7 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
         const auto once = initialSite(op);
         guard += " && !" + once;
         body = once + " = true;\n" + body;
-    } else body += rearm();
+    } else body += reactivate();
     auto sample = sampleEffect(op);
     if (!sample.empty() && (name == "finish" || name == "stop" || name == "fatal"))
         sample += sampleOnly("grh_sample_.terminate();\n");
@@ -1450,7 +1450,7 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
     body += publishResults;
     for (const auto result : results)
         body += sampleSource(result);
-    body += rearm();
+    body += reactivate();
     auto guard = condition(value(args[1]));
     if (readAttribute<std::string>(graph_, op, "procKind") == "initial") {
         guard += " && !" + initialSite(op);

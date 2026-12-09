@@ -205,7 +205,7 @@ private:
     std::string taskArgumentTable(std::span<const ValueId> args,
                                   const std::optional<std::string>& format,
                                   std::string_view name, bool monitor) const;
-    std::string rearm() const {
+    std::string reactivate() const {
         if (!eventGated_) return "";
         if (!activity_.activityWordRegisters &&
             (!activity_.preciseRoundContinuation || activity_.observableEventPulses))

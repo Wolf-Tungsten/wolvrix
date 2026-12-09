@@ -25,7 +25,7 @@ struct PublicationStats {
     std::size_t backwardTargets = 0;
     std::size_t eventResampleSites = 0;
     std::size_t backwardStateSites = 0;
-    std::size_t rearmSites = 0;
+    std::size_t reactivateSites = 0;
 };
 
 struct ActivityPlan {

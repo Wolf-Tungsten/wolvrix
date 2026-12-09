@@ -2469,7 +2469,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             // Between these rising edges the DPI enable and argument stay constant.
             // The second call depends on the first call reactivating its own slot.
             require(effects.find("DPI foreign 60\n") != std::string::npos,
-                    "Event-gated DPI call did not rearm itself");
+                    "Event-gated DPI call did not reactivate itself");
         }
         expected << effects;
         if (wordDispatch) {

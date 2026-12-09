@@ -1,5 +1,6 @@
 #include "transform/pass_factory.hpp"
 
+#include "transform/accumulate_sink.hpp"
 #include "transform/activity_schedule.hpp"
 #include "transform/alias_analysis.hpp"
 #include "transform/blackbox_guard.hpp"
@@ -55,6 +56,7 @@ namespace wolvrix::lib::transform
     std::vector<std::string> availableTransformPasses()
     {
         return {
+            "accumulate-sink",
             "blackbox-guard",
             "comb-lane-pack",
             "comb-loop-elim",
@@ -93,6 +95,29 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
+        if (normalized == "accumulate-sink")
+        {
+            AccumulateSinkOptions options;
+            for (const auto arg : args)
+            {
+                if (arg == "-mode=audit")
+                    options.mode = AccumulateSinkOptions::Mode::Audit;
+                else if (arg == "-mode=drop")
+                    options.mode = AccumulateSinkOptions::Mode::Drop;
+                else if (arg == "-mode=bank")
+                    options.mode = AccumulateSinkOptions::Mode::Bank;
+                else if (arg.starts_with("-report="))
+                    options.reportPath = arg.substr(std::string_view("-report=").size());
+                else if (arg.starts_with("-path="))
+                    options.path = arg.substr(std::string_view("-path=").size());
+                else
+                {
+                    error = "unknown accumulate-sink option: " + std::string(arg);
+                    return nullptr;
+                }
+            }
+            return std::make_unique<AccumulateSinkPass>(std::move(options));
+        }
         if (normalized == "comb-lane-pack")
         {
             CombLanePackOptions options;

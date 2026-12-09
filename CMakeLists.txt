@@ -114,6 +114,7 @@ add_library(wolvrix::grh-core ALIAS wolvrix-grh-core)
 set(WOLVRIX_LIB_SOURCES
     lib/dialect/grh/builders.cpp
     lib/dialect/grh/ops.cpp
+    lib/emit/grhsim_activity_model.cpp
     lib/emit/system_verilog.cpp
     lib/emit/verilator_repcut_package.cpp
     lib/ingest/sv.cpp
@@ -129,6 +130,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/ingest/firrtl/annotations.cpp
     lib/ingest/firrtl/lower.cpp
     lib/transform/pass_factory.cpp
+    lib/transform/accumulate_sink.cpp
     lib/transform/activity_schedule.cpp
     lib/transform/expr_opt.cpp
     lib/transform/used_bits.cpp
@@ -473,6 +475,10 @@ add_executable(transform-comb-lane-pack tests/transform/test_comb_lane_pack_pass
 target_link_libraries(transform-comb-lane-pack PRIVATE wolvrix-lib)
 register_test_exe(transform-comb-lane-pack)
 
+add_executable(transform-accumulate-sink tests/transform/test_accumulate_sink_pass.cpp)
+target_link_libraries(transform-accumulate-sink PRIVATE wolvrix-lib)
+register_test_exe(transform-accumulate-sink)
+
 add_executable(transform-mem-to-reg-selection tests/transform/test_mem_to_reg_selection.cpp)
 target_link_libraries(transform-mem-to-reg-selection PRIVATE wolvrix-lib)
 register_test_exe(transform-mem-to-reg-selection)
@@ -553,6 +559,10 @@ target_compile_definitions(emit-base
 )
 
 register_test_exe(emit-base)
+
+add_executable(emit-grhsim-activity-model tests/emit/test_grhsim_activity_model.cpp)
+target_link_libraries(emit-grhsim-activity-model PRIVATE wolvrix-lib)
+register_test_exe(emit-grhsim-activity-model)
 
 add_executable(store-json
     tests/store/test_store_json.cpp

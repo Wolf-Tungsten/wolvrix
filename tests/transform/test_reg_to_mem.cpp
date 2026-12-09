@@ -1,4 +1,5 @@
 #include "core/attributes.hpp"
+#include "core/detail/repcut_pgo_provenance.hpp"
 #include "core/grh_binary.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -336,6 +337,33 @@ void testProtection()
     check(analyze(fixture.design, false).front().selectedGroups == 0, "XMR target was grouped");
 }
 
+void testPgoProvenance()
+{
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    constexpr auto key = wolvrix::lib::core::detail::repcut_pgo::kOperationIdentityAttr;
+    for (std::size_t row = 0; row < 4; ++row) {
+        const auto declaration = graph.findOperation("row_" + std::to_string(row));
+        graph.addDeclaredSymbol(graph.operationSymbol(declaration));
+        graph.setAttr(declaration, key, static_cast<int64_t>(row));
+    }
+    const auto packed = graph.valueDef(fixture.packed);
+    const auto lookup = graph.valueDef(fixture.lookup);
+    graph.setAttr(packed, key, int64_t{91});
+    graph.setAttr(lookup, key, int64_t{92});
+    graph.setAttr(fixture.second, key, int64_t{93});
+
+    const auto report = analyze(fixture.design, false, true);
+    check(report.front().selectedGroups == 1 && report.front().selectedRows == 4 &&
+          report.front().indexedLookups == 2, "PGO identity blocked declared storage conversion");
+    check(graph.opKind(packed) == ops::registerReadPort && graph.opKind(lookup) == ops::registerReadArrayPort &&
+          graph.opKind(fixture.second) == ops::registerWriteArrayMaskPort &&
+          readAttribute<int64_t>(graph, packed, key) == 91 && readAttribute<int64_t>(graph, lookup, key) == 92 &&
+          readAttribute<int64_t>(graph, fixture.second, key) == 93, "converted operation lost its PGO identity");
+    const auto storage = graph.findOperation(readAttribute<std::string>(graph, packed, "regSymbol").value());
+    check(!graph.opAttrRange(storage).find(key), "merged state inherited a scalar declaration identity");
+}
+
 void inventory(const std::filesystem::path& path, bool rewrite)
 {
     auto design = wolvrix::lib::store::loadDesignBinaryFile(path);
@@ -361,6 +389,7 @@ int main(int argc, char** argv)
             inventory(argv[1], rewrite);
         } else {
             testProtection();
+            testPgoProvenance();
             testRewrite();
         }
     } catch (const std::exception& error) {

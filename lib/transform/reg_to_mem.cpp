@@ -2,6 +2,7 @@
 
 #include "constant_index.hpp"
 #include "core/attributes.hpp"
+#include "core/detail/repcut_pgo_provenance.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -271,6 +272,9 @@ bool declarationMetadataSupported(const Graph& graph, OperationId id)
         const auto key = attr.key();
         if (key == "width" || key == "isSigned" || key == "shape" || key == "valueType" ||
             key == "domain" || key == core::detail::kOriginModulesKey || key.starts_with("initSpec")) continue;
+        // A storage declaration has no PGO work row. Rewritten readers and
+        // writers keep their own identity attributes on their original ops.
+        if (key == core::detail::repcut_pgo::kOperationIdentityAttr && attr.value().get<int64_t>()) continue;
         return false;
     }
     return true;

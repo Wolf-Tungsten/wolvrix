@@ -1,8 +1,11 @@
 #include "event-semantic-nodes.hpp"
 
 #include "core/op_definition.hpp"
+#include "dialect/grh/system_function.hpp"
+#include "dialect/grhsim/ops.hpp"
 
 #include <algorithm>
+#include <ostream>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -15,6 +18,13 @@ bool isDemanded(const EventAnalysis& analysis, OperationId operation)
 {
     const auto* events = analysis.find(operation);
     return events && events->userEvent != emptyEvent;
+}
+
+bool isExpression(const Graph& graph, OperationId operation)
+{
+    const auto effect = operationEffect(graph, operation);
+    return (effect == OpEffect::Pure || effect == OpEffect::ReadState) &&
+           graph.opKind(operation) != simplify::fixedPoint;
 }
 
 using VisibleValues = std::unordered_set<ValueId, ValueIdHash>;
@@ -90,15 +100,112 @@ EventNodeOwnership formEventNodes(const Graph& graph, Schedule& schedule, const 
         if (owner != kNoCensusNode || !isDemanded(analysis, operation) ||
             (!peeled.empty() && peeled[operation.index]))
             continue;
-        const auto effect = operationEffect(graph, operation);
-        const bool expression = (effect == OpEffect::Pure || effect == OpEffect::ReadState) &&
-                                graph.opKind(operation) != simplify::fixedPoint;
+        const bool expression = isExpression(graph, operation);
         if (expression)
             owner = expressionDestination(graph, analysis, operation, visible, ownership.ownerByOp, acceptsExpression);
         if (owner == kNoCensusNode)
             owner = appendNode(operation, expression);
     }
     return ownership;
+}
+
+void writeEventNodeOwnership(std::ostream& output, const Graph& graph, const EventAnalysis& analysis,
+                             const EffectAggregation& aggregation, const EventNodeOwnership& ownership,
+                             std::span<const DecodeFamily> decodeFamilies, std::span<const OperationId> nba)
+{
+    struct Description {
+        std::uint32_t anchor;
+        std::string_view kind;
+        std::string rules;
+    };
+    std::vector<Description> descriptions;
+    descriptions.reserve(ownership.representatives.size());
+    const auto indivisibleRule = [&](OperationId operation) -> std::string_view {
+        const auto kind = graph.opKind(operation);
+        if (kind == simplify::fixedPoint)
+            return "fixed_point";
+        if (kind == dialect::grhsim::op::systemFunction)
+            return dialect::grh::systemFunctionEffect(graph, operation);
+        return "-";
+    };
+    for (std::size_t i = 0; i < ownership.representatives.size(); ++i) {
+        const auto root = ownership.representatives[i];
+        if (i < aggregation.nodes.size()) {
+            const auto& effect = aggregation.nodes[i];
+            const auto kind = graph.opKind(root);
+            if (!isWrite(kind) && !isCall(kind)) {
+                descriptions.push_back({root.index, "indivisible", std::string(indivisibleRule(root))});
+                continue;
+            }
+            // Use the smallest input effect ID, independent of writer and box order.
+            const auto anchor = std::ranges::min(effect.effects, {}, &OperationId::index).index;
+            std::string rules;
+            const auto addRule = [&](std::string_view name) {
+                if (!rules.empty())
+                    rules += ',';
+                rules += name;
+            };
+            if (effect.mergeRules & effectGroupBit(EffectGroup::State))
+                addRule("a2_same_state");
+            if (effect.mergeRules & effectGroupBit(EffectGroup::Guard))
+                addRule("a2_same_guard");
+            if (effect.mergeRules & effectGroupBit(EffectGroup::Call))
+                addRule("a2_call");
+            if (!effect.absorbed.empty())
+                addRule("a2_absorb");
+            descriptions.push_back({anchor, "effect", std::move(rules)});
+        } else if (const auto family = ownership.decodeFamilyByNode[i]; family != kNoCensusNode) {
+            const auto row = std::ranges::min_element(decodeFamilies[family].rows, {}, [](const DecodeRow& row) {
+                return row.operation.index;
+            });
+            descriptions.push_back({row->operation.index, "indivisible", "decode_family"});
+        } else if (isExpression(graph, root)) {
+            descriptions.push_back({root.index, "expression", "a3"});
+        } else {
+            descriptions.push_back({root.index, "indivisible", std::string(indivisibleRule(root))});
+        }
+    }
+
+    const std::unordered_set<OperationId, OperationIdHash> peeled(nba.begin(), nba.end());
+    output << "op_id\tnode_id\tnode_kind\trules\tmember_role\twrite_state_id\n";
+    // GraphStore enumerates live operations in ascending immutable slot order.
+    for (const auto operation : graph.operations()) {
+        const auto* events = analysis.find(operation);
+        if (!events)
+            continue;
+        const auto node = ownership.ownerByOp[operation.index];
+        output << operation.index << '\t';
+        if (node == kNoCensusNode) {
+            if (peeled.contains(operation)) {
+                output << "0\tnba\t-\tnba\t" << stateDeclaration(graph, operation).index << '\n';
+            } else if (events->userEvent == emptyEvent) {
+                output << "0\tunscheduled\t-\tunscheduled\t0\n";
+            } else {
+                throw std::logic_error("Missing semantic owner for " + graph.operationDisplayName(operation));
+            }
+            continue;
+        }
+
+        const auto& description = descriptions[node];
+        std::string_view role = description.kind;
+        std::uint32_t state = 0;
+        if (node < aggregation.nodes.size()) {
+            const auto kind = graph.opKind(operation);
+            if (isWrite(kind)) {
+                role = "write";
+                state = stateDeclaration(graph, operation).index;
+            } else if (isCall(kind)) {
+                role = "call";
+            } else {
+                // R04 counts sample/external nodes as A2 effects.
+                role = description.kind == "indivisible" ? "effect" : "a2_absorbed";
+            }
+        } else if (ownership.decodeFamilyByNode[node] != kNoCensusNode) {
+            role = "decode_row";
+        }
+        const std::string_view rules = description.rules.empty() ? "-" : std::string_view(description.rules);
+        output << description.anchor << '\t' << description.kind << '\t' << rules << '\t' << role << '\t' << state << '\n';
+    }
 }
 
 } // namespace wolvrix::lib::transform::partition

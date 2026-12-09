@@ -22,7 +22,6 @@ namespace {
 using namespace core;
 namespace sim = dialect::grhsim;
 
-enum class GroupKind { Guard, State, Call };
 constexpr std::array<std::string_view, 3> groupNames{"same_guard", "same_state", "calls"};
 using EffectIndex = uint32_t;
 using Group = std::vector<EffectIndex>;
@@ -104,16 +103,17 @@ struct GroupAttempts {
 };
 
 struct Rejection {
-    GroupKind kind;
+    EffectGroup kind;
     Group members;
     std::vector<OrderEdge> path;
 };
 
 class OrderedGrouping {
 public:
-    explicit OrderedGrouping(const std::vector<Effect>& effects)
+    OrderedGrouping(const std::vector<Effect>& effects, bool recordMergeRules)
         : sets_(effects.size()), guards_(effects.size()), outgoing_(effects.size()),
-          memberStamp_(effects.size()), visitStamp_(effects.size()), path_(effects.size())
+          memberStamp_(effects.size()), visitStamp_(effects.size()), path_(effects.size()),
+          mergeRules_(recordMergeRules ? effects.size() : 0)
     {
         for (EffectIndex i = 0; i < effects.size(); ++i)
             guards_[i] = effects[i].guard;
@@ -121,8 +121,9 @@ public:
 
     void addEdge(OrderEdge edge) { outgoing_[edge.from].push_back(edge); }
     EffectIndex owner(EffectIndex effect) { return sets_.find(effect); }
+    std::uint8_t mergeRules(EffectIndex root) const { return mergeRules_.empty() ? 0 : mergeRules_[root]; }
 
-    void attempt(const Group& group, GroupKind kind, GroupAttempts& counts)
+    void attempt(const Group& group, EffectGroup kind, GroupAttempts& counts)
     {
         if (group.size() < 2)
             return;
@@ -131,7 +132,7 @@ public:
             members_.push_back(owner(member));
         std::ranges::sort(members_);
         members_.erase(std::ranges::unique(members_).begin(), members_.end());
-        const auto compatible = [&](EffectIndex root) { return kind != GroupKind::Guard || guards_[root]; };
+        const auto compatible = [&](EffectIndex root) { return kind != EffectGroup::Guard || guards_[root]; };
         // A mixed-guard root already groups all writers of its state and event.
         // Exclude those roots while still considering every homogeneous peer.
         const auto excluded = std::erase_if(members_, [&](EffectIndex root) { return !compatible(root); });
@@ -162,6 +163,8 @@ public:
         for (const auto member : std::span(members_).subspan(1)) {
             const auto root = sets_.join(merged, member);
             const auto child = root == merged ? member : merged;
+            if (!mergeRules_.empty())
+                mergeRules_[root] |= mergeRules_[child] | effectGroupBit(kind);
             if (guards_[root] != guards_[child])
                 guards_[root] = {};
             auto& edges = outgoing_[root];
@@ -212,6 +215,7 @@ private:
     std::vector<std::vector<OrderEdge>> outgoing_;
     std::vector<uint32_t> memberStamp_, visitStamp_;
     std::vector<OrderEdge> path_;
+    std::vector<std::uint8_t> mergeRules_;
     Group members_, pending_;
     uint32_t stamp_ = 0;
     OrderEdge closingEdge_{};
@@ -535,7 +539,7 @@ void absorbPrivateCones(slang::JsonWriter* writer, const Graph& graph, const Con
 
 EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cones,
                                            const EventAnalysis& analysis, slang::JsonWriter* writer,
-                                           std::span<const OperationId> nba)
+                                           std::span<const OperationId> nba, bool recordMergeRules)
 {
     const auto operations = graph.operations();
     const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
@@ -589,7 +593,7 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
         first = end;
     }
 
-    OrderedGrouping grouping(effects);
+    OrderedGrouping grouping(effects, recordMergeRules);
     const auto orderKey = [&](EffectIndex index) {
         const auto& effect = effects[index];
         return std::tuple{effect.state.index, effect.writerOrder, effect.operation.index};
@@ -632,7 +636,7 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     // Keep the writers of a state and event together so their private reads
     // precede the group's writes. The raw distributions are independent of order.
     std::array<GroupAttempts, 3> attempts{};
-    const std::array kinds{GroupKind::State, GroupKind::Guard, GroupKind::Call};
+    const std::array kinds{EffectGroup::State, EffectGroup::Guard, EffectGroup::Call};
     const std::array<const Groups*, 3> groups{&guardGroups, &stateGroups, &callGroups};
     for (const auto kind : kinds) {
         const auto i = static_cast<std::size_t>(kind);
@@ -643,10 +647,11 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     std::vector<uint32_t> compact(effects.size(), kNoCensusNode);
     const auto addEffect = [&](EffectIndex index) {
         const auto& effect = effects[index];
-        auto& id = compact[grouping.owner(index)];
+        const auto root = grouping.owner(index);
+        auto& id = compact[root];
         if (id == kNoCensusNode) {
             id = static_cast<uint32_t>(result.nodes.size());
-            result.nodes.push_back({effect.event, {}, {}});
+            result.nodes.push_back({effect.event, grouping.mergeRules(root), {}, {}});
         }
         result.nodes[id].effects.push_back(effect.operation);
         result.ownerByOp[effect.operation.index] = id;

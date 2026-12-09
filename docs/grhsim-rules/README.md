@@ -83,6 +83,9 @@
 | `-in-memory` | 直接 pass 关，完整驱动开 | 优先在会话中保存阶段二调度。事件校验默认优先读取会话，传此参数时要求从会话读取 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify,verify-events}`、`grhsim-stats -part=partition` |
 | `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动默认开 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
 | `-partition-mode`、`-partition-profile` | `legacy`，画像默认空 | 组合合并及画像，P-01、P-04、P-05。`semantic` 先形成语义节点，定序后按每箱语义节点数限制容量。独立分图的 `--partition-mode event-two-layer` 或 `GRHSIM_PARTITION_MODE=event-two-layer` 启用实验规则 P-28～P-30 | `grhsim-partition-merge` |
+| `-semantic-ownership-output` | 路径空 | 在 `event-two-layer` 模式下写出第一层 Compute 运算归属旁表 | `grhsim-partition-merge` |
+| `--semantic-ownership-output`、`F58_SEMANTIC_OWNERSHIP` | 路径空、默认关 | 分别在 `partition.py run` 和 `f58_event_census` 启用第一层归属旁表 | — |
+| `GRHSIM_OWNERSHIP_LEFT`、`GRHSIM_OWNERSHIP_RIGHT`、`GRHSIM_OWNERSHIP_EXAMPLES` | 两个输入路径均为空，样本数 5 | `compare_grhsim_semantic_ownership` 按运算身份比较两份旁表的归属与类别 | — |
 | `-capacity`／`--capacity`、`-unbounded-same-source`、`-unbounded-writes` | pass 64，staged 驱动 12,288，两项放宽均关 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12 | `grhsim-partition-merge` |
 | `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | 用精确集合判定唤醒源相同，P-01 | `grhsim-partition-merge` |
 | `-same-source-adjacent` | 关，`GRHSIM_PARTITION_SAME_SOURCE_ADJACENT=1` 开启 | 精确模式下要求初始同源合并双方有直接数据依赖，P-01 | `grhsim-partition-merge` |

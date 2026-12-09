@@ -96,6 +96,7 @@ struct Options {
     std::string structureRetainedInstance;
     std::filesystem::path decisionsOutput;
     std::filesystem::path partitionProfile;
+    std::filesystem::path semanticOwnershipOutput;
 };
 
 struct SessionEffectCensus {
@@ -377,8 +378,26 @@ public:
                                         " graph_operations_after=" +
                                         std::to_string(split.graphOperations + split.addedOperations));
                     }
-                    partitionGraph(graph, schedule, options_.threads,
-                                   profile.is_open() ? &profile : nullptr, guideModel);
+                    std::ofstream semanticOwnership;
+                    if (!options_.semanticOwnershipOutput.empty()) {
+                        const auto parent = options_.semanticOwnershipOutput.parent_path();
+                        if (!parent.empty())
+                            std::filesystem::create_directories(parent);
+                        semanticOwnership.open(options_.semanticOwnershipOutput, std::ios::binary);
+                        semanticOwnership.imbue(std::locale::classic());
+                        if (!semanticOwnership)
+                            throw std::runtime_error("Cannot open semantic ownership output " +
+                                                     options_.semanticOwnershipOutput.string());
+                    }
+                    partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr,
+                                   guideModel, semanticOwnership.is_open() ? &semanticOwnership : nullptr);
+                    if (semanticOwnership.is_open()) {
+                        semanticOwnership.close();
+                        if (!semanticOwnership)
+                            throw std::runtime_error("Cannot write semantic ownership output " +
+                                                     options_.semanticOwnershipOutput.string());
+                        result.artifacts.push_back(options_.semanticOwnershipOutput.string());
+                    }
                     const auto& metrics = schedule.partitionMetrics;
                     if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
                         info(graph, "partition event-two-layer: effects=" + std::to_string(metrics.effectNodes) +
@@ -978,6 +997,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 options.partitionProfile = value;
                 continue;
             }
+            if (key == "-semantic-ownership-output" && options.step == Step::Partition) {
+                options.semanticOwnershipOutput = value;
+                continue;
+            }
             if (key == "-boundary-cost" && options.step == Step::Partition && parsePositive(value, options.boundaryCost))
                 continue;
             if (key == "-wake-cost" && options.step == Step::Partition && parsePositive(value, options.wakeCost))
@@ -1050,6 +1073,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         return nullptr;
     }
     if (options.step == Step::Partition) {
+        if (!options.semanticOwnershipOutput.empty() && options.partitionMode != PartitionMode::EventTwoLayer) {
+            error = "-semantic-ownership-output requires -partition-mode=event-two-layer";
+            return nullptr;
+        }
         const auto enabled = [](const char* name) {
             const auto* value = std::getenv(name);
             if (!value || !*value || std::string_view(value) == "0")

@@ -697,6 +697,7 @@
 | 输出 | `partition.py run --output`、`emit.py run --output` 必填。Make 的 `GRHSIM_PARTITION_OUTPUT` 默认 `$(GRHSIM_PARTITION_WORK)/partition`，`GRHSIM_EMIT_OUTPUT` 默认 `$(GRHSIM_EMIT_WORK)/design`；完整驱动在外层输出目录下用 `partition/`。分图写 `timing.json`、`model.json` 及启用的检查点和复制决定表。完整计时路径为 `partition/timing.json`，schema 为 `wolvrix.grhsim.partition-timing.v1`，统计标签为 `grhsim-stats/partition`。独立分图回放的读取标签为 `read-simplify-checkpoint`。批量验证目录为 `partition-hdlbits/` 和 `partition-firrtl/`，对应日志为 `test-grhsim-partition-hdlbits.log` 和 `test-grhsim-partition-firrtl.log`。 |
 | `GRHSIM_PARTITION_WORK` | 默认 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02`，设置独立分图输出根及暂存路径。 |
 | `-partition-mode=event-two-layer`、`--partition-mode event-two-layer`、`GRHSIM_PARTITION_MODE` | 默认关闭。独立分图启用 P-28～P-30，以事件校验器核对 `K=1` 调度。 |
+| `-semantic-ownership-output=PATH`、`--semantic-ownership-output`、`F58_SEMANTIC_OWNERSHIP` | 默认关闭，仅用于 `event-two-layer`。旁表以输入图运算身份记录每个 Compute 运算的第一层归属，空需求运算记为不调度。`f58_event_census` 输出 `semantic-ownership.tsv`。 |
 | `--legacy-verifier-report`、`F58_LEGACY_VERIFIER_REPORT` | 路径空、默认关。导出旧校验器的错误计数和样本。 |
 | `-event-census-output=PATH`、`-event-census-only` | `grhsim-stats -part=partition` 的两个开关默认均关闭。后者只输出指定的普查，可在定锥后立即执行。`partition.py run --event-census-output` 在分图改写前采集普查，`--structure-output` 指定定序后的结构统计目录。`scripts/f58/event-census.mk` 提供冻结化简检查点的复跑入口。 |
 | `-event-census-canonical-roots`、`--event-census-canonical-roots`、`F58_EVENT_CANONICAL_ROOTS` | 默认关闭，启用时须同时指定事件普查输出。`grhsim-stats -part=partition`、`partition.py run` 和 `f58_event_census` 分别读取对应开关。 |

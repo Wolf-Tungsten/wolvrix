@@ -16,6 +16,9 @@ struct EventNodeOwnership {
 EventNodeOwnership formEventNodes(const core::Graph& graph, Schedule& schedule,
                                  const EventAnalysis& analysis, const EffectAggregation& aggregation,
                                  std::span<const core::OperationId> nba);
+void writeEventNodeOwnership(std::ostream& output, const core::Graph& graph, const EventAnalysis& analysis,
+                             const EffectAggregation& aggregation, const EventNodeOwnership& ownership,
+                             std::span<const DecodeFamily> decodeFamilies, std::span<const core::OperationId> nba);
 
 } // namespace wolvrix::lib::transform::partition
 

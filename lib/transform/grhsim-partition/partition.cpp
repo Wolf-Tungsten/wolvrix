@@ -1285,7 +1285,7 @@ void packOrderedSemanticNodes(const Graph& graph, Schedule& schedule, const guid
 }
 
 void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads, std::istream* profileInput,
-                    const guide::Model& model)
+                    const guide::Model& model, std::ostream* semanticOwnership)
 {
     const auto capacity = schedule.capacityLimit();
     const bool legacy = schedule.partitionMode == PartitionMode::Legacy;
@@ -1307,7 +1307,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
         if (units.size() >= noUnit)
             throw std::invalid_argument("Too many stage-two partition units");
-        partitionEventNodes(graph, schedule, threads);
+        partitionEventNodes(graph, schedule, threads, semanticOwnership);
         phases.record("EventTwoLayer", schedule);
         return;
     }

@@ -277,7 +277,8 @@ Cones classifyConesForAnalysis(const core::Graph& graph, std::size_t threads, bo
 void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                   const guide::Model& model = {});
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
-                    std::istream* profile = nullptr, const guide::Model& model = {});
+                    std::istream* profile = nullptr, const guide::Model& model = {},
+                    std::ostream* semanticOwnership = nullptr);
 void packOrderedSemanticNodes(const core::Graph& graph, Schedule& schedule, const guide::Model& model,
                               std::span<const std::size_t> rootWeights = {});
 SplitSharedMetrics splitSharedValues(core::Graph& graph, Schedule& schedule,

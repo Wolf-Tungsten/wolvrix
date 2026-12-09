@@ -14,8 +14,16 @@ namespace wolvrix::lib::transform::partition {
 
 inline constexpr std::uint32_t kNoCensusNode = UINT32_MAX;
 
+enum class EffectGroup { Guard, State, Call };
+
+constexpr std::uint8_t effectGroupBit(EffectGroup group) noexcept
+{
+    return static_cast<std::uint8_t>(1u << static_cast<unsigned>(group));
+}
+
 struct EffectNode {
     EventId event;
+    std::uint8_t mergeRules = 0;
     std::vector<core::OperationId> effects;
     std::vector<core::OperationId> absorbed;
 };
@@ -63,8 +71,9 @@ void writeCensusOperation(slang::JsonWriter& writer, const core::Graph& graph,
 std::vector<std::uint32_t> collectSemanticOwnersForCensus(const core::Graph& graph, const Cones& cones);
 EffectAggregation collectEffectAggregation(const core::Graph& graph, const Cones& cones,
                                            const EventAnalysis& analysis, slang::JsonWriter* writer = nullptr,
-                                           std::span<const core::OperationId> nba = {});
-void partitionEventNodes(const core::Graph& graph, Schedule& schedule, std::size_t threads);
+                                           std::span<const core::OperationId> nba = {}, bool recordMergeRules = false);
+void partitionEventNodes(const core::Graph& graph, Schedule& schedule, std::size_t threads,
+                         std::ostream* semanticOwnership);
 std::vector<std::uint32_t> writeEffectDag(slang::JsonWriter& writer, const core::Graph& graph,
                                          const Cones& cones, const EventAnalysis& analysis,
                                          const EffectAggregation& aggregation,

@@ -955,7 +955,8 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
 
 } // namespace
 
-void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads)
+void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads,
+                         std::ostream* semanticOwnership)
 {
     const auto identities = collectDetectorIdentities(graph);
     auto analysis = analyzeEvents(graph, schedule.cones, &identities);
@@ -970,7 +971,8 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
     while (!pending.empty()) {
         auto nba = std::move(pending.front());
         pending.pop_front();
-        const auto aggregation = collectEffectAggregation(graph, schedule.cones, analysis, nullptr, nba);
+        const auto aggregation = collectEffectAggregation(graph, schedule.cones, analysis, nullptr, nba,
+                                                          semanticOwnership != nullptr);
         const auto ownership = formEventNodes(graph, schedule, analysis, aggregation, nba);
         auto dag = buildDag(graph, analysis, aggregation, ownership.ownerByOp, ownership.representatives.size());
         dag.coalesce();
@@ -983,6 +985,9 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
                     pending.push_back(std::move(extended));
             continue;
         }
+        if (semanticOwnership)
+            writeEventNodeOwnership(*semanticOwnership, graph, analysis, aggregation, ownership,
+                                    schedule.decodeFamilies, nba);
         const auto events = collectNodeEvents(graph, schedule, analysis, aggregation, ownership, dag, order, nba);
         std::vector<uint32_t> originalOrder(order.size(), UINT32_MAX);
         for (uint32_t i = 0; i < schedule.units.size(); ++i) {

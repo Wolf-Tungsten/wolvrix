@@ -804,6 +804,404 @@ void testFixedPoint() {
     }
 }
 
+struct EventTwoLayerFixture {
+    Design design;
+    Graph& graph = design.createGraph("top");
+
+    EventTwoLayerFixture() { design.markAsTop("top"); }
+
+    ValueId phaseRead(std::string_view target, std::string_view name, const LogicalType& type) {
+        const auto value = graph.createTemporaryValue(type);
+        const auto operation = op(graph, grh::op::registerReadPort, name, {}, {value});
+        graph.setAttr(operation, "regSymbol", std::string(target));
+        // Preserve independent reads through stage-one CSE.
+        graph.addDeclaredSymbol(graph.operationSymbol(operation));
+        return value;
+    }
+
+    staged::Schedule partition() {
+        simplifyGraph(graph);
+        staged::Schedule schedule;
+        schedule.capacity = 1;
+        schedule.partitionMode = staged::PartitionMode::EventTwoLayer;
+        schedule.cones = staged::classifyCones(graph, 1);
+        staged::coarsenGraph(graph, schedule, 1);
+        staged::partitionGraph(graph, schedule, 1);
+        const auto verification = staged::verifyScheduleEvents(graph, schedule);
+        require(verification.diagnostics.empty(),
+                verification.diagnostics.empty() ? "" : verification.diagnostics.front());
+        return schedule;
+    }
+};
+
+struct ExpectedEventRound {
+    std::optional<std::size_t> executions;
+    bool eventSampled;
+    bool hasEvent;
+    bool again = false;
+    bool needEvent = false;
+};
+
+class EventTwoLayerTrace {
+public:
+    EventTwoLayerTrace(std::string_view name, const EventTwoLayerFixture& fixture, const staged::Schedule& schedule)
+        : oracle(fixture.graph, probes(fixture.graph), nullptr, true, &fixture.design),
+          interpreter(fixture.design, fixture.graph, schedule, probes(fixture.graph)),
+          name_(name), schedule_(schedule) {}
+
+    Observation check(const Inputs& inputs, std::initializer_list<ExpectedEventRound> expectedRounds) {
+        const auto context = name_ + " eval " + std::to_string(step_++);
+        const auto expected = oracle.eval(inputs);
+        const auto actual = interpreter.eval(inputs);
+        const auto& rounds = interpreter.roundActivity();
+        std::cout << context << " rounds=" << rounds.size();
+        for (const auto& round : rounds) {
+            std::cout << " [executed=" << round.executions << " inactive=" << round.skippedInactive
+                      << " event-miss=" << round.skippedEvent << " sampled=" << round.eventSampled
+                      << " fired=" << round.hasEvent << " again=" << round.again
+                      << " need-event=" << round.needEvent << ']';
+        }
+        std::cout << " effects=" << actual.effects.size() << '\n';
+        require(expected.states == actual.states, context + " states" + mismatch(expected.states, actual.states));
+        require(expected.outputs == actual.outputs, context + " outputs" + mismatch(expected.outputs, actual.outputs));
+        if (expected.effects != actual.effects) {
+            std::string detail;
+            for (const auto& effect : expected.effects) detail += " expected(" + effect + ")";
+            for (const auto& effect : actual.effects) detail += " actual(" + effect + ")";
+            throw std::runtime_error(context + " effects" + detail);
+        }
+        require(rounds.size() == expectedRounds.size(), context + " round count");
+        std::size_t index = 0;
+        for (const auto& expectedRound : expectedRounds) {
+            const auto& round = rounds[index++];
+            const auto roundContext = context + " round " + std::to_string(index - 1);
+            require(round.executions + round.skippedInactive + round.skippedEvent == schedule_.compute.size(),
+                    roundContext + " did not account for every Compute box");
+            if (expectedRound.executions)
+                require(round.executions == *expectedRound.executions, roundContext + " execution count expected " +
+                        std::to_string(*expectedRound.executions) + ", got " + std::to_string(round.executions));
+            require(round.eventSampled == expectedRound.eventSampled && round.hasEvent == expectedRound.hasEvent,
+                    roundContext + " Event phase");
+            require(round.again == expectedRound.again && round.needEvent == expectedRound.needEvent,
+                    roundContext + " continuation flags");
+        }
+        return actual;
+    }
+
+    std::size_t executions(staged::EventKind kind) const {
+        std::size_t count = 0;
+        for (const auto node : schedule_.compute)
+            if (schedule_.nodes.at(node).snEvent->kind == kind) count += interpreter.executions(node);
+        return count;
+    }
+
+    Oracle oracle;
+    ScheduleInterpreter interpreter;
+
+private:
+    std::string name_;
+    const staged::Schedule& schedule_;
+    std::size_t step_ = 0;
+};
+
+void expectNumber(const std::map<std::string, std::string>& values, const std::string& name, uint64_t expected) {
+    const auto& value = values.at(name);
+    require(slang::SVInt::fromString(value).as<uint64_t>() == expected,
+            name + " expected " + std::to_string(expected) + ", got " + value);
+}
+
+void testEventTwoLayerCounter() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto always = constant(graph, "always_enabled", 1, "1'b1");
+    const auto one = constant(graph, "increment", 8, "8'h01");
+    state(graph, "count", logic(8), "8'h00");
+    const auto count = read(graph, "count", logic(8));
+    const auto next = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::add, "increment_count", {count, one}, {next});
+    write(graph, "tick", "count", 0, {always, next, clk});
+
+    const auto visibleCount = fixture.phaseRead("count", "count_output_read", logic(8));
+    const auto inverted = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::bitNot, "invert_count", {visibleCount}, {inverted});
+    graph.bindOutputPort("out", inverted);
+
+    const auto dormant = graph.createValue(graph.internSymbol("dormant_value"), logic());
+    const auto dormantOp = op(graph, grh::op::bitNot, "dormant_op", {clk}, {dormant});
+    graph.addDeclaredSymbol(graph.operationSymbol(dormantOp));
+    const auto schedule = fixture.partition();
+    const auto unit = std::ranges::find(schedule.units, dormantOp);
+    require(unit != schedule.units.end() && schedule.semanticOwners.at(unit - schedule.units.begin()) ==
+            staged::noSemanticOwner, "Counter must retain the dormant operation without a Compute owner");
+    require(schedule.compute.size() == 1 && schedule.nodes.front().snEvent->kind == staged::EventKind::Gate,
+            "Counter must use one clock-domain Compute box");
+
+    EventTwoLayerTrace trace("counter", fixture, schedule);
+    expectNumber(trace.check({{"clk", 0}}, {{0, true, false}}).outputs, "out", 0xff);
+    const auto& initialSample = trace.interpreter.roundActivity().front().eventSampleSources;
+    require(initialSample.size() == 1 && initialSample.front().kind == ScheduleInterpreter::TriggerKind::Initial,
+            "Counter must sample Event on its first eval with unchanged inputs");
+    expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "out", 0xfe);
+    const auto& inputSample = trace.interpreter.roundActivity().front().eventSampleSources;
+    require(inputSample.size() == 1 && inputSample.front().kind == ScheduleInterpreter::TriggerKind::Input &&
+            inputSample.front().value == clk, "The changed clock input must request Event sampling");
+    expectNumber(trace.check({{"clk", 0}}, {{0, true, false}}).outputs, "out", 0xfe);
+    require(trace.interpreter.roundActivity().front().skippedEvent == 1,
+            "Counter feedback must keep the clock-domain box active across the falling edge");
+    expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "out", 0xfd);
+
+    bool rejected = false;
+    try {
+        ScheduleInterpreter badProbe(fixture.design, graph, schedule, {"dormant_value"});
+        badProbe.eval({{"clk", 0}});
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        rejected = message.find("reads empty-demand operation") != std::string_view::npos &&
+                   message.find("dormant_value") != std::string_view::npos &&
+                   message.find("dormant_op") != std::string_view::npos;
+        if (!rejected) throw;
+    }
+    require(rejected, "Counter probe must diagnose the dormant value's missing owner");
+}
+
+void testEventTwoLayerInputCapture() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto capture = input(graph, "capture");
+    const auto data = input(graph, "data", 8);
+    const auto one = constant(graph, "latch_enable", 1, "1'b1");
+    const auto mask = constant(graph, "latch_mask", 8, "8'hff");
+    state(graph, "captured", logic(8), "8'h00");
+    state(graph, "transparent", logic(8), "8'h00", true);
+    const auto invert = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::bitNot, "invert_data", {data}, {invert});
+    write(graph, "capture_write", "captured", 0, {capture, invert, clk});
+    write(graph, "transparent_write", "transparent", 0, {one, data, mask}, grh::op::latchWritePort);
+    graph.bindOutputPort("out", read(graph, "transparent", logic(8), true));
+
+    const auto schedule = fixture.partition();
+    EventTwoLayerTrace trace("input-capture", fixture, schedule);
+    trace.check({{"capture", 1}}, {{std::nullopt, true, false}});
+    const auto rise = trace.check({{"clk", 1}, {"data", 0x3a}}, {{std::nullopt, true, true}});
+    expectNumber(rise.states, "captured", 0xc5);
+    expectNumber(rise.outputs, "out", 0x3a);
+    const auto gateExecutions = trace.executions(staged::EventKind::Gate);
+    const auto topExecutions = trace.executions(staged::EventKind::Top);
+    const auto inputOnly = trace.check({{"data", 0x47}}, {{std::nullopt, false, false}});
+    require(trace.executions(staged::EventKind::Gate) == gateExecutions &&
+            trace.executions(staged::EventKind::Top) > topExecutions &&
+            trace.interpreter.roundActivity().front().skippedEvent > 0,
+            "Input-only eval must execute the all-event path and leave clock-domain work pending");
+    expectNumber(inputOnly.states, "captured", 0xc5);
+    expectNumber(inputOnly.outputs, "out", 0x47);
+    trace.check({{"clk", 0}}, {{0, true, false}});
+    expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).states, "captured", 0xb8);
+}
+
+void testEventTwoLayerDerivedClock() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    state(graph, "divider", logic(), "1'b0");
+    state(graph, "secondary", logic(), "1'b0");
+    const auto divide = graph.createTemporaryValue(logic());
+    op(graph, grh::op::bitNot, "toggle_divider", {read(graph, "divider", logic())}, {divide});
+    write(graph, "write_divider", "divider", 0, {enable, divide, clk});
+    const auto derived = fixture.phaseRead("divider", "derived_clock_read", logic());
+    const auto toggle = graph.createTemporaryValue(logic());
+    op(graph, grh::op::bitNot, "toggle_secondary", {read(graph, "secondary", logic())}, {toggle});
+    write(graph, "write_secondary", "secondary", 0, {enable, toggle, derived});
+    graph.bindOutputPort("out", fixture.phaseRead("secondary", "secondary_output_read", logic()));
+
+    const auto schedule = fixture.partition();
+    EventTwoLayerTrace trace("derived-clock", fixture, schedule);
+    trace.check({{"enable", 1}}, {{0, true, false}});
+    const auto first = trace.check({{"clk", 1}}, {{1, true, true, false, true}, {1, true, true}});
+    expectNumber(first.states, "divider", 1);
+    expectNumber(first.outputs, "out", 1);
+    const auto& reasons = trace.interpreter.roundActivity().front().needEventSources;
+    require(reasons.size() == 1 && reasons.front().kind == ScheduleInterpreter::TriggerKind::StateReader &&
+            reasons.front().operation == graph.findOperation("divider") && !reasons.front().fromNba,
+            "Derived clock must continue because Compute changed the Event phase's divider state");
+    trace.check({{"clk", 0}}, {{0, true, false}});
+    const auto second = trace.check({{"clk", 1}}, {{1, true, true, false, true}, {0, true, false}});
+    expectNumber(second.states, "divider", 0);
+    expectNumber(second.outputs, "out", 1);
+    trace.check({{"clk", 0}}, {{0, true, false}});
+    expectNumber(trace.check({{"clk", 1}}, {{1, true, true, false, true}, {1, true, true}}).outputs, "out", 0);
+}
+
+void testEventTwoLayerLatchFeedback() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 8);
+    const auto one = constant(graph, "latch_enable", 1, "1'b1");
+    const auto mask = constant(graph, "latch_mask", 8, "8'hff");
+    state(graph, "q", logic(8), "8'h00");
+    state(graph, "latched", logic(8), "8'h00", true);
+    write(graph, "write_q", "q", 0, {enable, data, clk});
+    const auto q = read(graph, "q", logic(8));
+    write(graph, "write_latched", "latched", 0, {one, q, mask}, grh::op::latchWritePort);
+    const auto latched = read(graph, "latched", logic(8), true);
+    graph.bindOutputPort("out", latched);
+    const auto strobe = op(graph, grh::op::systemTask, "latch_strobe", {enable, latched, clk});
+    graph.setAttr(strobe, "name", std::string("strobe"));
+    graph.setAttr(strobe, "eventEdge", std::vector<std::string>{"posedge"});
+    const auto time = graph.createTemporaryValue(logic(64));
+    graph.setAttr(op(graph, grh::op::systemFunction, "sample_time", {}, {time}), "name", std::string("time"));
+    graph.bindOutputPort("sample", time);
+
+    const auto schedule = fixture.partition();
+    EventTwoLayerTrace trace("latch-feedback", fixture, schedule);
+    expectNumber(trace.check({{"enable", 1}}, {{std::nullopt, true, false}}).outputs, "sample", 1);
+    const auto rise = trace.check({{"clk", 1}, {"data", 42}},
+                                  {{std::nullopt, true, true, true}, {std::nullopt, false, false}});
+    expectNumber(rise.states, "q", 42);
+    expectNumber(rise.outputs, "out", 42);
+    expectNumber(rise.outputs, "sample", 2);
+    require(rise.effects == std::vector<std::string>{"sample_time:", "latch_strobe:" + rise.outputs.at("out") + ","},
+            "A two-round eval must sample time once and report the strobe after convergence");
+    const auto& reasons = trace.interpreter.roundActivity().front().againSources;
+    require(reasons.size() == 1 && reasons.front().kind == ScheduleInterpreter::TriggerKind::StateReader &&
+            reasons.front().operation == graph.findOperation("q") && !reasons.front().fromNba,
+            "Latch must continue because Compute changed the register read by an earlier all-event box");
+    expectNumber(trace.check({{"clk", 0}}, {{1, true, false}}).outputs, "sample", 3);
+    const auto nextRise = trace.check({{"clk", 1}, {"data", 7}},
+                                      {{std::nullopt, true, true, true}, {std::nullopt, false, false}});
+    expectNumber(nextRise.outputs, "out", 7);
+    expectNumber(nextRise.outputs, "sample", 4);
+}
+
+void testEventTwoLayerCallReactivate() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto en = input(graph, "en");
+    const auto data = input(graph, "data", 8);
+    const auto display = op(graph, grh::op::systemTask, "event_display", {en, data, clk});
+    graph.setAttr(display, "name", std::string("display"));
+    graph.setAttr(display, "eventEdge", std::vector<std::string>{"posedge"});
+    graph.bindOutputPort("out", data);
+
+    const auto schedule = fixture.partition();
+    require(schedule.compute.size() == 1, "Call must have its own clock-domain Compute box");
+    EventTwoLayerTrace trace("call-reactivate", fixture, schedule);
+    trace.check({{"en", 1}, {"data", 42}}, {{0, true, false}});
+    for (int tick = 0; tick < 2; ++tick) {
+        require(trace.check({{"clk", 1}}, {{1, true, true}}).effects.size() == 1,
+                "Enabled call must take effect once per rising edge");
+        trace.check({{"clk", 0}}, {{0, true, false}});
+    }
+    require(trace.check({{"clk", 1}, {"en", 0}}, {{1, true, true}}).effects.empty(),
+            "Call must have no effect when its guard first becomes false");
+    trace.check({{"clk", 0}}, {{0, true, false}});
+    require(trace.check({{"clk", 1}}, {{0, true, true}}).effects.empty() &&
+            trace.interpreter.roundActivity().front().skippedInactive == 1,
+            "The next rising edge must skip the still-disabled call as inactive");
+    trace.check({{"clk", 0}}, {{0, true, false}});
+    trace.check({{"en", 1}}, {{0, false, false}});
+    require(trace.check({{"clk", 1}}, {{1, true, true}}).effects.size() == 1,
+            "Changing the guard must reactivate the call for the next rising edge");
+}
+
+void testEventTwoLayerAsyncReset() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto reset = input(graph, "reset");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 8);
+    const auto zero = constant(graph, "reset_value", 8, "8'h00");
+    const auto next = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::mux, "reset_mux", {reset, zero, data}, {next});
+    state(graph, "q", logic(8), "8'h00");
+    write(graph, "write_q", "q", 0, {enable, next, clk, reset}, grh::op::registerWritePort, {"posedge", "posedge"});
+    graph.bindOutputPort("out", read(graph, "q", logic(8)));
+
+    const auto schedule = fixture.partition();
+    require(schedule.compute.size() == 1 && schedule.nodes.front().snEvent->detectors.size() == 2,
+            "Async-reset box must subscribe to both clock and reset edges");
+    EventTwoLayerTrace trace("async-reset", fixture, schedule);
+    trace.check({{"enable", 1}, {"data", 33}}, {{0, true, false}});
+    expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "out", 33);
+    trace.check({{"clk", 0}}, {{0, true, false}});
+    expectNumber(trace.check({{"reset", 1}}, {{1, true, true}}).outputs, "out", 0);
+    expectNumber(trace.check({{"clk", 1}, {"data", 58}}, {{1, true, true}}).outputs, "out", 0);
+    expectNumber(trace.check({{"reset", 0}}, {{0, true, false}}).outputs, "out", 0);
+    trace.check({{"clk", 0}}, {{0, true, false}});
+    expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "out", 58);
+}
+
+void testEventTwoLayerNbaWake() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto lateClk = input(graph, "late_clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data");
+    state(graph, "q", logic(), "1'b0");
+    state(graph, "latched", logic(), "1'b0", true);
+    write(graph, "early_write", "q", 0, {enable, data, clk});
+    const auto toggle = graph.createTemporaryValue(logic());
+    op(graph, grh::op::bitNot, "toggle_q", {read(graph, "q", logic())}, {toggle});
+    const auto lateWrite = write(graph, "late_write", "q", 1, {enable, toggle, lateClk});
+    const auto q = fixture.phaseRead("q", "latch_data_read", logic());
+    const auto one = constant(graph, "latch_one", 1, "1'b1");
+    write(graph, "write_latched", "latched", 0, {one, q, one}, grh::op::latchWritePort);
+    graph.bindOutputPort("out", read(graph, "latched", logic(), true));
+
+    const auto schedule = fixture.partition();
+    const auto qDeclaration = graph.findOperation("q");
+    const auto qState = std::ranges::find(schedule.states, qDeclaration, &staged::State::declaration);
+    require(qState != schedule.states.end() && qState->nba == std::vector{lateWrite},
+            "Writer ordering cycle must peel the late write to NBA");
+    EventTwoLayerTrace trace("nba-wake", fixture, schedule);
+    trace.check({{"enable", 1}}, {{std::nullopt, true, false}});
+    const auto rise = trace.check({{"late_clk", 1}}, {{1, true, true, true}, {std::nullopt, false, false}});
+    expectNumber(rise.states, "q", 1);
+    expectNumber(rise.outputs, "out", 1);
+    const auto& firstRound = trace.interpreter.roundActivity().front();
+    const auto& reasons = firstRound.againSources;
+    require(firstRound.nbaChanged && reasons.size() == 1 &&
+            reasons.front().kind == ScheduleInterpreter::TriggerKind::StateReader &&
+            reasons.front().operation == qDeclaration && reasons.front().fromNba,
+            "NBA must request a round when the changed register wakes an all-event box");
+    trace.check({{"late_clk", 0}}, {{0, true, false}});
+    const auto nextRise = trace.check({{"late_clk", 1}}, {{1, true, true, true}, {std::nullopt, false, false}});
+    expectNumber(nextRise.outputs, "out", 0);
+}
+
+void testEventTwoLayerTiming() {
+    struct DirectedCase {
+        std::string_view name;
+        void (*run)();
+    };
+    const DirectedCase cases[] {
+        {"counter", testEventTwoLayerCounter},
+        {"input-capture", testEventTwoLayerInputCapture},
+        {"derived-clock", testEventTwoLayerDerivedClock},
+        {"latch-feedback", testEventTwoLayerLatchFeedback},
+        {"call-reactivate", testEventTwoLayerCallReactivate},
+        {"async-reset", testEventTwoLayerAsyncReset},
+        {"nba-wake", testEventTwoLayerNbaWake},
+    };
+    bool passed = true;
+    for (const auto& test : cases) {
+        try {
+            test.run();
+        } catch (const std::exception& error) {
+            std::cerr << test.name << " failed: " << error.what() << '\n';
+            passed = false;
+        }
+    }
+    require(passed, "Event-two-layer timing tests failed");
+}
+
 struct Unsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -879,6 +1277,7 @@ int main(int argc, char** argv) {
             testInterleavedWriteCoalescing();
             testHeldNba();
             testFixedPoint();
+            testEventTwoLayerTiming();
         } else if (argc >= 3 && std::string_view(argv[1]) == "--checkpoint") {
             if (argc == 3) testCheckpoint(argv[2], {});
             else if (argc == 4) testCheckpoint(argv[2], argv[3]);

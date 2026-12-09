@@ -776,6 +776,109 @@ int main()
         }
     }
 
+    for (const bool fork : {false, true})
+    {
+        currentCase = fork ? "weighted single-predecessor coarsen" : "weighted single-successor coarsen";
+        namespace op = ::wolvrix::lib::dialect::grh::op;
+        Design design;
+        auto &graph = design.createGraph("weighted_chain");
+        design.markAsTop(graph.symbol());
+        const auto clk = makeValue(graph, "clk", 1);
+        const auto enabled = makeValue(graph, "enabled", 1);
+        graph.bindInputPort("clk", clk);
+        graph.bindInputPort("enabled", enabled);
+
+        const auto x = makeValue(graph, "x", 1);
+        const auto y = makeValue(graph, "y", 1);
+        const auto sample = graph.createOperation(op::dpicImport, graph.internSymbol("sample"));
+        graph.setAttr(sample, "argsDirection", std::vector<std::string>{"output"});
+        graph.setAttr(sample, "argsName", std::vector<std::string>{"y"});
+        graph.setAttr(sample, "argsWidth", std::vector<int64_t>{1});
+        graph.setAttr(sample, "argsSigned", std::vector<bool>{false});
+        graph.setAttr(sample, "argsType", std::vector<std::string>{"logic"});
+        graph.setAttr(sample, "hasReturn", true);
+        graph.setAttr(sample, "returnWidth", int64_t{1});
+        graph.setAttr(sample, "returnSigned", false);
+        graph.setAttr(sample, "returnType", std::string("logic"));
+        const auto producer = graph.createOperation(op::dpicCall);
+        graph.setAttr(producer, "targetImportSymbol", std::string("sample"));
+        graph.setAttr(producer, "hasReturn", true);
+        graph.setAttr(producer, "inArgName", std::vector<std::string>{});
+        graph.setAttr(producer, "outArgName", std::vector<std::string>{"y"});
+        graph.setAttr(producer, "eventEdge", std::vector<std::string>{"posedge"});
+        graph.addOperand(producer, enabled);
+        graph.addOperand(producer, clk);
+        graph.addResult(producer, x);
+        graph.addResult(producer, y);
+
+        const auto repeat = makeValue(graph, "repeat", fork ? 3 : 1);
+        const auto repeatedOp = graph.createOperation(fork ? op::concat : op::bitNot);
+        if (fork)
+        {
+            graph.addOperand(repeatedOp, x);
+            graph.addOperand(repeatedOp, x);
+            graph.addOperand(repeatedOp, x);
+            graph.bindOutputPort("repeat", repeat);
+        }
+        else
+        {
+            graph.addOperand(repeatedOp, enabled);
+        }
+        graph.addResult(repeatedOp, repeat);
+
+        const auto out = makeValue(graph, "out", fork ? 2 : 5);
+        const auto consumer = graph.createOperation(op::concat);
+        if (!fork)
+        {
+            graph.addOperand(consumer, repeat);
+            graph.addOperand(consumer, repeat);
+            graph.addOperand(consumer, repeat);
+        }
+        graph.addOperand(consumer, x);
+        graph.addOperand(consumer, y);
+        graph.addResult(consumer, out);
+        graph.bindOutputPort("out", out);
+
+        SessionStore session;
+        PassManager manager;
+        manager.options().session = &session;
+        manager.addPass(std::make_unique<ActivitySchedulePass>(ActivityScheduleOptions{
+            .path = graph.symbol(),
+            .maxOpInComputeSupernode = 2,
+            .maxOpInComputeNode = 1,
+        }));
+        PassDiagnostics diags;
+        if (!manager.run(design, diags).success || diags.hasError())
+        {
+            return fail("Expected fanout-weighted coarsening to succeed");
+        }
+        const auto schedule = loadSchedule(session, graph.symbol());
+        if (const int rc = validateCommonScheduleShape(graph, schedule); rc != 0)
+        {
+            return rc;
+        }
+
+        const uint32_t producerNode = schedule.opToSupernode->at(producer.index - 1);
+        const uint32_t consumerNode = schedule.opToSupernode->at(consumer.index - 1);
+        const uint32_t repeatedNode = schedule.opToSupernode->at(repeatedOp.index - 1);
+        if (producerNode == kInvalidActivitySupernodeId || repeatedNode == kInvalidActivitySupernodeId ||
+            producerNode != consumerNode || producerNode == repeatedNode)
+        {
+            return fail("Expected two distinct values to outweigh three uses of one value");
+        }
+        const auto crossingValue = fork ? x : repeat;
+        const uint32_t from = fork ? producerNode : repeatedNode;
+        const uint32_t to = fork ? repeatedNode : consumerNode;
+        const auto &succs = schedule.dag->at(from);
+        if (!std::binary_search(succs.begin(), succs.end(), to) ||
+            !hasFanoutTo(*schedule.valueFanout, crossingValue, to) ||
+            std::find(schedule.topoOrder->begin(), schedule.topoOrder->end(), from) >=
+                std::find(schedule.topoOrder->begin(), schedule.topoOrder->end(), to))
+        {
+            return fail("Expected weighted coarsening to preserve crossing fanout and dependency order");
+        }
+    }
+
     {
         currentCase = "plain sibling coarsen";
         wolvrix::lib::core::Design design;

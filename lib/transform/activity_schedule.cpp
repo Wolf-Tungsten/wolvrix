@@ -17,6 +17,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -2363,12 +2364,6 @@ namespace wolvrix::lib::transform
             return (static_cast<uint64_t>(from) << 32) | static_cast<uint64_t>(to);
         }
 
-        std::size_t clusterEdgeWeight(const ClusterValueEdges &edges, uint32_t from, uint32_t to)
-        {
-            const auto it = edges.weights.find(packClusterPair(from, to));
-            return it == edges.weights.end() ? 0 : it->second;
-        }
-
         std::vector<uint32_t> computeNodeOpSizes(const ComputeRewriteBuild &rewrite)
         {
             std::vector<uint32_t> out;
@@ -3134,6 +3129,80 @@ namespace wolvrix::lib::transform
             std::vector<uint32_t> clusterOfNode;
         };
 
+        struct ComputeBoundaryIndex
+        {
+            struct Entry
+            {
+                uint32_t valueIndex;
+                uint32_t predNode;
+            };
+
+            std::vector<std::size_t> nodeOffsets;
+            std::vector<Entry> entries;
+            std::vector<uint32_t> valueStamps;
+            uint32_t stamp = 0;
+
+            std::span<const Entry> forNode(uint32_t node) const
+            {
+                const std::size_t begin = nodeOffsets[node];
+                return std::span(entries).subspan(begin, nodeOffsets[node + 1] - begin);
+            }
+
+            void beginTarget()
+            {
+                if (++stamp == 0)
+                {
+                    std::fill(valueStamps.begin(), valueStamps.end(), 0);
+                    stamp = 1;
+                }
+            }
+
+            bool firstUse(uint32_t valueIndex)
+            {
+                if (valueStamps[valueIndex] == stamp)
+                {
+                    return false;
+                }
+                valueStamps[valueIndex] = stamp;
+                return true;
+            }
+        };
+
+        ComputeBoundaryIndex buildComputeBoundaryIndex(const ComputeRewriteBuild &rewrite,
+                                                       const wolvrix::lib::core::Graph &graph)
+        {
+            ComputeBoundaryIndex index;
+            index.nodeOffsets.reserve(rewrite.computeNodes.size() + 1);
+            std::size_t boundaryCount = 0;
+            for (const auto &node : rewrite.computeNodes)
+            {
+                boundaryCount += node.boundaryInputs.size();
+            }
+            index.entries.reserve(boundaryCount);
+            uint32_t maxValueIndex = 0;
+            for (const auto &node : rewrite.computeNodes)
+            {
+                index.nodeOffsets.push_back(index.entries.size());
+                for (const auto value : node.boundaryInputs)
+                {
+                    const auto def = graph.valueDef(value);
+                    if (!def.valid() || def.index >= rewrite.computeNodeOfOp.size())
+                    {
+                        continue;
+                    }
+                    const uint32_t pred = rewrite.computeNodeOfOp[def.index];
+                    if (pred < rewrite.computeNodes.size())
+                    {
+                        index.entries.push_back({value.index, pred});
+                        maxValueIndex = std::max(maxValueIndex, value.index);
+                    }
+                }
+            }
+            index.nodeOffsets.push_back(index.entries.size());
+            index.valueStamps.resize(static_cast<std::size_t>(maxValueIndex) + 1);
+            return index;
+        }
+
         NodeClusterView buildNodeClusterView(const std::vector<std::vector<uint32_t>> &clusters,
                                              const std::vector<std::vector<uint32_t>> &nodeDag,
                                              std::size_t nodeCount)
@@ -3751,10 +3820,51 @@ namespace wolvrix::lib::transform
                               const std::vector<uint32_t> &nodeOpSizes,
                               std::size_t maxOps,
                               const ComputeRewriteBuild &rewrite,
-                              const wolvrix::lib::core::Graph &graph)
+                              const wolvrix::lib::core::Graph &graph,
+                              ComputeBoundaryIndex &boundaries)
         {
             const auto view = buildNodeClusterView(clusters, nodeDag, nodeCount);
-            const auto valueEdges = buildClusterValueEdges(view, rewrite, graph);
+            const std::size_t clusterCount = view.members.size();
+            std::vector<uint32_t> singleSucc(clusterCount, kInvalidActivitySupernodeId);
+            std::vector<uint8_t> targetOfOut1(clusterCount, 0);
+            std::size_t singleSuccCount = 0;
+            for (uint32_t from = 0; from < clusterCount; ++from)
+            {
+                if (view.succs[from].size() == 1)
+                {
+                    singleSucc[from] = view.succs[from].front();
+                    targetOfOut1[singleSucc[from]] = 1;
+                    ++singleSuccCount;
+                }
+            }
+            if (singleSuccCount == 0)
+            {
+                return false;
+            }
+
+            // Score only single-successor candidates. Repeated uses of one
+            // value anywhere in a target cluster count as one activation edge.
+            std::vector<std::size_t> weights(clusterCount, 0);
+            for (uint32_t to = 0; to < clusterCount; ++to)
+            {
+                if (!targetOfOut1[to])
+                {
+                    continue;
+                }
+                boundaries.beginTarget();
+                for (const uint32_t node : view.members[to])
+                {
+                    for (const auto &boundary : boundaries.forNode(node))
+                    {
+                        const uint32_t from = view.clusterOfNode[boundary.predNode];
+                        if (from != kInvalidActivitySupernodeId && singleSucc[from] == to &&
+                            boundaries.firstUse(boundary.valueIndex))
+                        {
+                            ++weights[from];
+                        }
+                    }
+                }
+            }
             struct Candidate
             {
                 uint32_t from = 0;
@@ -3762,20 +3872,17 @@ namespace wolvrix::lib::transform
                 std::size_t weight = 0;
             };
             std::vector<Candidate> candidates;
-            candidates.reserve(view.members.size());
-            for (uint32_t id = 0; id < view.members.size(); ++id)
+            candidates.reserve(singleSuccCount);
+            for (uint32_t from = 0; from < clusterCount; ++from)
             {
-                if (view.succs[id].size() != 1)
+                if (weights[from] != 0)
                 {
-                    continue;
+                    candidates.push_back(Candidate{from, singleSucc[from], weights[from]});
                 }
-                const uint32_t succ = view.succs[id].front();
-                const std::size_t weight = clusterEdgeWeight(valueEdges, id, succ);
-                if (weight == 0)
-                {
-                    continue;
-                }
-                candidates.push_back(Candidate{id, succ, weight});
+            }
+            if (candidates.empty())
+            {
+                return false;
             }
             std::sort(candidates.begin(),
                       candidates.end(),
@@ -3845,10 +3952,10 @@ namespace wolvrix::lib::transform
                              const std::vector<uint32_t> &nodeOpSizes,
                              std::size_t maxOps,
                              const ComputeRewriteBuild &rewrite,
-                             const wolvrix::lib::core::Graph &graph)
+                             const wolvrix::lib::core::Graph &graph,
+                             ComputeBoundaryIndex &boundaries)
         {
             const auto view = buildNodeClusterView(clusters, nodeDag, nodeCount);
-            const auto valueEdges = buildClusterValueEdges(view, rewrite, graph);
             struct Candidate
             {
                 uint32_t from = 0;
@@ -3864,12 +3971,28 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const uint32_t pred = view.preds[id].front();
-                const std::size_t weight = clusterEdgeWeight(valueEdges, pred, id);
+                boundaries.beginTarget();
+                std::size_t weight = 0;
+                for (const uint32_t node : view.members[id])
+                {
+                    for (const auto &boundary : boundaries.forNode(node))
+                    {
+                        if (view.clusterOfNode[boundary.predNode] == pred &&
+                            boundaries.firstUse(boundary.valueIndex))
+                        {
+                            ++weight;
+                        }
+                    }
+                }
                 if (weight == 0)
                 {
                     continue;
                 }
                 candidates.push_back(Candidate{pred, id, weight});
+            }
+            if (candidates.empty())
+            {
+                return false;
             }
             std::sort(candidates.begin(),
                       candidates.end(),
@@ -4714,6 +4837,11 @@ namespace wolvrix::lib::transform
                 const std::size_t coarsenMaxOps =
                     maxOpsPerComputeSupernode == 0 ? std::numeric_limits<std::size_t>::max()
                                                    : maxOpsPerComputeSupernode;
+                ComputeBoundaryIndex boundaries;
+                if (options.enableChainMerge)
+                {
+                    boundaries = buildComputeBoundaryIndex(rewrite, graph);
+                }
                 bool changed = true;
                 std::size_t tailIterations = 0;
                 while (changed)
@@ -4734,7 +4862,8 @@ namespace wolvrix::lib::transform
                                                        nodeOpSizes,
                                                        coarsenMaxOps,
                                                        rewrite,
-                                                       graph);
+                                                       graph,
+                                                       boundaries);
                         if (out1Changed && perf)
                         {
                             perf->coarsenOut1Merges += clustersBeforeOut1 >= clusters.size()
@@ -4751,7 +4880,8 @@ namespace wolvrix::lib::transform
                                                      nodeOpSizes,
                                                      coarsenMaxOps,
                                                      rewrite,
-                                                     graph);
+                                                     graph,
+                                                     boundaries);
                         if (in1Changed && perf)
                         {
                             perf->coarsenIn1Merges += clustersBeforeIn1 >= clusters.size()
@@ -5179,12 +5309,19 @@ namespace wolvrix::lib::transform
             return true;
         }
 
+        std::string validateActivityScheduleInput(const core::Graph &graph)
+        {
+            if (graph.semanticTree())
+                return "SemanticTree Node membership is not supported";
+            return detail::validateRtlInput(graph);
+        }
+
     } // namespace
 
     ActivitySchedulePass::ActivitySchedulePass()
         : core::Pass("activity-schedule",
                "activity-schedule",
-               "Build activity schedule for a single graph", detail::validateRtlInputWithoutSemanticPartitions),
+               "Build activity schedule for a single graph", validateActivityScheduleInput),
           options_({})
     {
     }
@@ -5192,7 +5329,7 @@ namespace wolvrix::lib::transform
     ActivitySchedulePass::ActivitySchedulePass(ActivityScheduleOptions options)
         : core::Pass("activity-schedule",
                "activity-schedule",
-               "Build activity schedule for a single graph", detail::validateRtlInputWithoutSemanticPartitions),
+               "Build activity schedule for a single graph", validateActivityScheduleInput),
           options_(std::move(options))
     {
     }

@@ -395,7 +395,7 @@
   | 状态有至多 8 个目标字 | 内联读写并集，去掉只有写者身份的自身位，零字省略。 |
   | 状态有 9 个或更多目标字 | 连续表项存 `(word, readers OR writers)`，区间为 `[begin,begin+2*count)`。写者字以 `~writerBit OR readers` 屏蔽自身，其他字保留。NBA 用无槽哨兵，保留全部位。精确模式有更早字或写者字仍有后向位时用 `activateBackwardState`，前缀含所有更早字，有同字后向位则也含写者字。 |
   | 精确续轮：值实际变化 | 有 Compute 生产者才计算后向位：更早字全字、同字至发布槽且含自身、更晚字为零，均与读者交集。只有新增有效后向位请求续轮，E-08 汇总各活动字的续轮请求。Event 使用了锥外 Compute 值且脉冲不可观察时，判变后要求 Event 重采样，即使没有 Compute 读者。 |
-  | 精确续轮：状态变化或有门调用再武装 | NBA 写、Event 读状态或脉冲可观察，任一使状态变化强制续轮，否则取新增有效后向位。求值入口的收敛条件见 E-05，通知与再武装见 E-19。门控副作用调用仅在精确且脉冲不可观察时以自身后向位再武装，其余再武装只置活动位，可观察脉冲的确认轮由实际状态改动触发。传统状态通知直接置 `changed=true`。 |
+  | 精确续轮：状态变化或有门调用重新激活 | NBA 写、Event 读状态或脉冲可观察，任一使状态变化强制续轮，否则取新增有效后向位。求值入口的收敛条件见 E-05，通知与重新激活见 E-19。门控副作用调用仅在精确且脉冲不可观察时以自身后向位重新激活，其余重新激活只置活动位，可观察脉冲的确认轮由实际状态改动触发。传统状态通知直接置 `changed=true`。 |
 
   判断脉冲是否可观察时，从 Event 检测器值沿 Event 内非检测器的使用传播，忽略 `isEvent` 分类的非锁存写或调用的槽 0。其他操作数用途、输出和 inout 的 `out`/`oe` 均可使其可观察。FixedPoint、Output 及写入独立于 Compute 存储的 Event 发布绕过边界传播，无掩码、无表且无需 Event 重采样时走普通存储。解码族使用自己的逐结果偏移及掩码表，仅发布变化的旧、新行。单个写口的多叶变化合为一次状态通知，节点内的重复通知可按 P-18 集中发布。
 - **参数** `inlineActivityWords=8`。`grhsim-partition-shape -round-continuation=legacy/precise` 默认 `legacy`，`emit.py --round-continuation` 和整机 `--event-staged-round-continuation` 缺省省略，`GRHSIM_EVENT_ROUND_CONTINUATION` 默认空。活动字寄存器选项见 P-25。

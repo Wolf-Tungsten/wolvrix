@@ -11,7 +11,7 @@
 - Compute visits supernodes in dependency order. A combination supernode executes
   when active. A write or call supernode consumes its active bit when its gate
   opens. A closed event gate preserves the bit. Writers change state in place
-  and activate its readers and other writer supernodes. Edge-driven calls rearm
+  and activate its readers and other writer supernodes. Edge-driven calls reactivate
   their owner after execution. Their published results remain valid between calls.
 - NBA visits deferred writer blocks in priority order. It checks each block's event
   gate and each writer's enable. Writers use operands published by Compute.

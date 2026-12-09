@@ -56,7 +56,7 @@ round-start state before applying in-place writes. NBA receives published
 operands and applies writes whose event gates interleave or whose read order
 would introduce a cycle. A state update activates its Compute readers and
 other in-place writer supernodes for the same state. An executed edge-driven
-call rearms its supernode for the next edge. Monitor reports and strobe
+call reactivates its supernode for the next edge. Monitor reports and strobe
 requests use the converged boundary values in Output.
 [Emitter specification](emit/grhsim-cpu-st-cpp.md)
 

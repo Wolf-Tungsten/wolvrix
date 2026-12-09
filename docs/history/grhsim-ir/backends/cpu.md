@@ -686,9 +686,9 @@ write 的操作数为 enable、data、mask，随后为各 event value；object r
 `q0 xor a` 与 `q1 xor a` 随之可被 CSE；初值不同、事件不同或 `q0<=q0; q1<=q1`
 均不按此规则合并。接口与 DPI/system 调用保留，写入仍使用 compute 阶段的快照。
 
-### CPU C++ 提交端口变化武装
+### CPU C++ 提交端口变化激活
 
-满足以下条件的 direct-commit 写口（write/latchWrite）按变化武装（change-armed）：
+满足以下条件的 direct-commit 写口（write/latchWrite）按变化激活（change-activated）：
 enable/data/mask 三个操作数都是 boundary 存储的 2-state 1..64-bit logic，不是
 state.read 别名，且生产者仅限 `core.compute.*`、`core.state.read`、`core.state.readArray`
 （这些写站点都经过 computeGroup 的变化发布路径）。每个 task 内合格写口按 op 顺序
@@ -698,23 +698,23 @@ state.read 别名，且生产者仅限 `core.compute.*`、`core.state.read`、`c
 不变；操作数是 boundary 持久值，只随 compute 的变化发布改写。因此若某个边沿求值时
 全部操作数与上次求值相同，则 `(current&~mask)|(data&mask)` 的重算结果必然等于
 `current`，写入与 `cpu_direct_state_changed` 通知都不会发生，跳过求值不可观察。
-常数操作数（如常量 enable）的写站点从不产生变化事件，相应端口在首轮后不再被武装，
+常数操作数（如常量 enable）的写站点从不产生变化事件，相应端口在首轮后不再被激活，
 同样安全。
 
-武装端在 compute 侧：`computeGroup` 的分组键加入端口武装签名，使带端口目标的 value
+激活端在 compute 侧：`computeGroup` 的分组键加入端口激活签名，使带端口目标的 value
 即使原无 fanout 也获得 `cpu_changed` 比较；组尾在原 fanout 激活之外追加
-`cpu_pflags[word] |= -changed & mask`。常量操作数没有写站点，天然不武装。
+`cpu_pflags[word] |= -changed & mask`。常量操作数没有写站点，天然不激活。
 
 消费端在 commit 任务的 main path：事件采样仍按原 op 顺序无条件发射（共享 history
-的覆盖顺序不变），合格写口的写块移到按 `cpu_pflags` 字节分组的武装段，位于其他
+的覆盖顺序不变），合格写口的写块移到按 `cpu_pflags` 字节分组的激活段，位于其他
 写口之后；不同写口的目标状态互不相交、boundary 在 commit 期间稳定，该重排不
-改变任何状态内容。每个端口仅在武装位置位时求值，且仅当其边沿守卫（共享快照或
-内联边沿表达式，latch 为 true）成立才消费该位：边沿未触发时保留武装位到下一次
-执行。stable-history 整任务跳过与 inactive-edge 采样路径不消费武装位。被跳过的
+改变任何状态内容。每个端口仅在激活位置位时求值，且仅当其边沿守卫（共享快照或
+内联边沿表达式，latch 为 true）成立才消费该位：边沿未触发时保留激活位到下一次
+执行。stable-history 整任务跳过与 inactive-edge 采样路径不消费激活位。被跳过的
 端口状态更新、pending 记录与轮次收敛结构（`again`/E）与原语义逐位一致。
 
-武装位持续直到被消费，跨 round、跨 eval 有效；同一 eval 内 compute 的新变化在
-下一轮重新武装。发射器诊断给出 `port_arm_ports/tasks/values/words`。
+激活位持续直到被消费，跨 round、跨 eval 有效；同一 eval 内 compute 的新变化在
+下一轮重新激活。发射器诊断给出 `port_arm_ports/tasks/values/words`。
 
 ### CPU C++ 共享边沿端口块的一次消费
 
@@ -722,13 +722,13 @@ state.read 别名，且生产者仅限 `core.compute.*`、`core.state.read`、`c
 块内，若所有端口使用同一个非空缓存边沿快照，则先检查该快照一次。如果全部
 armable 端口在整个 task 内也共享该快照，则检查进一步提到所有扫描块的入口。
 无法按整个 task 共享时仍逐块判断，混合块保留原路径。边沿为假
-时不读取/消费端口位，边沿为真时按原次序检查武装位、enable 和实际值变化。
+时不读取/消费端口位，边沿为真时按原次序检查激活位、enable 和实际值变化。
 本块端口的边沿已经相同，无需逐端口再次检查或累积 consumed。字节中八个位
 都有端口时消费后直接置 0；不足八个时仅清除实际端口掩码，保留其他位。
 
 例如某字节的五个端口都使用 `posedge(clk)`，有效掩码为 `0x1f`。下降沿时全部
-武装位保留；上升沿时按原序评估已武装端口，末尾执行 `pflags &= ~0x1f`。
-enable 为 false 的端口也消费该武装位，后续 enable 变化仍会重新武装。不同事件
+激活位保留；上升沿时按原序评估已激活端口，末尾执行 `pflags &= ~0x1f`。
+enable 为 false 的端口也消费该激活位，后续 enable 变化仍会重新激活。不同事件
 或不能缓存的 guard 继续逐端口消费，不合并。事件快照在原 history 采样之前计算，
 而 pflags 只由 compute 写入，因此边沿成立时清除这些位与逐位消费等价。
 history 采样、状态写入、通知、padding 位和跨 eval 的持久规则保持。
@@ -738,15 +738,15 @@ history 采样、状态写入、通知、padding 位和跨 eval 的持久规则�
 
 逐轮稠密扫描统一加字粒度空测试预过滤：调度循环中共享同一 8 字节 `cpu_flags`
 桶的相邻单字节任务检查、domain-arm 逐槽交接（`cpu_flags[s]=cpu_next_arms[s]` 加
-清零）、以及 commit 任务 `cpu_pflags` 武装段的逐字节走查，都先在桶范围上用
+清零）、以及 commit 任务 `cpu_pflags` 激活段的逐字节走查，都先在桶范围上用
 `cpu_word8`（定长 `std::memcpy` 装入 `std::uint64_t`，字节序与空测试无关）检测
 是否全零。全零证明桶内每个字节检查都是无操作：没有任务会执行、没有槽需要拷贝
 或清除（交接桶测试 `next_arms|flags`，两侧都零时逐槽写本身就是恒等）、没有端口
-字会消费武装位；非零则进入桶并逐字节执行原逻辑，顺序与语义逐位不变。
+字会消费激活位；非零则进入桶并逐字节执行原逻辑，顺序与语义逐位不变。
 
 打包只覆盖同桶相邻且不少于 2 项的组，组内保持原发射顺序；多 word 任务、无
 条件任务、孤立槽位与不足 8 字节的尾组仍按原标量形式发射（尾组用收窄的定长
-`memcpy`，不越界）。预过滤只读取活动数组，不引入队列、不改变武装/消费/发布
+`memcpy`，不越界）。预过滤只读取活动数组，不引入队列、不改变激活/消费/发布
 路径。发射器在写完模型后报告 `dispatch_packed_checks`、
 `handoff_packed_slots`、`port_arm_walk_packed_words`。
 
@@ -768,7 +768,7 @@ compute supernode 的全部外部效应都来自边沿守卫的 system/DPI op（
 `core.system.task`/`core.dpi.call`（事件不在本 supernode 内产生、且是可见状态或
 boundary 读取——与 compute 守卫提升相同的不变量测试）贡献去重后的
 （别名解析 history，event）项；其余 op 只能是纯 frame-local 计算（不写
-boundary/object/shadow、无 fanout、无端口武装目标、不更新 `cpu_read_offsets`）。
+boundary/object/shadow、无 fanout、无端口激活目标、不更新 `cpu_read_offsets`）。
 含无 `event_edges` 的电平调用、`core.output.write`、带返回值的 DPI、boundary
 写回的 supernode 不合格；任一守卫历史若在模型范围内被本 supernode 的边沿项之外
 引用（含别名前像）或为 batched history，同样不合格——共享历史按程序序覆盖

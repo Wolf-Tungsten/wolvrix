@@ -1671,11 +1671,6 @@ namespace wolvrix::lib::transform
             }
         }
 
-        bool opHasSideEffects(const wolvrix::lib::core::Operation &op)
-        {
-            return getAttrValue<bool>(op, "hasSideEffects").value_or(false);
-        }
-
         std::size_t semanticConsumerCount(const wolvrix::lib::core::Graph &graph,
                                           wolvrix::lib::core::ValueId value,
                                           const std::vector<ActivityOpClass> &opClasses,
@@ -2188,13 +2183,11 @@ namespace wolvrix::lib::transform
                     }
                     if (!isLocalSharedComputeOpKind(graph_.opKind(defOp)))
                     {
-                        if (opHasSideEffects(graph_.getOperation(defOp)))
+                        // A boundary value still needs a producer when the op is pure.
+                        ensureComputeNodeForOp(defOp, true);
+                        if (!error_.empty())
                         {
-                            ensureComputeNodeForOp(defOp, true);
-                            if (!error_.empty())
-                            {
-                                return;
-                            }
+                            return;
                         }
                         addBoundary(nodeId, operand);
                         ++build_.stats.computeNodeBoundaryInputsTotal;

@@ -1,10 +1,111 @@
-#include "firrtl_test_fixture.hpp"
+#include "firrtl_grhsim_fixture.hpp"
+#include "core/grh_binary.hpp"
 #include "dialect/grh/ops.hpp"
 
 #include <tuple>
 
 namespace {
 using namespace firrtl_test;
+
+constexpr std::string_view basicDriver = R"CPP(#include <cassert>
+int main() {
+    GrhSIM_top model;
+    for (unsigned epoch=0; epoch<3; ++epoch) {
+        model.init();
+        for (unsigned a=0; a<32; ++a) for (unsigned b=0; b<8; ++b) for (unsigned s=0; s<2; ++s) {
+            model.a=a; model.b=b; model.sel=s; model.eval();
+            assert(model.y == (a&b)+(s?3:2));
+            assert(model.local == 2*(a&b));
+            assert(model.aliasOut == a && model.constantOut == 42);
+        }
+    }
+}
+)CPP";
+constexpr std::string_view signedDriver = R"CPP(#include <cassert>
+#include <cstdint>
+int main() {
+    GrhSIM_top model; model.init();
+    for(int a=-16;a<16;++a) for(int b=-4;b<4;++b) for(unsigned sh=0;sh<4;++sh) {
+        model.a = unsigned(a) & 31;
+        model.b = unsigned(b) & 7;
+        model.sh = sh;
+        model.eval();
+        assert((unsigned(model.sum)&63)==(unsigned(a+b)&63));
+        assert((unsigned(model.product)&255)==(unsigned(a*b)&255));
+        assert((unsigned(model.quotient)&63)==(unsigned(b?a/b:0)&63));
+        assert((unsigned(model.remainder)&7)==(unsigned(b?a%b:0)&7));
+        assert(model.less==(a<b) && model.bitxor==(unsigned(a^b)&31));
+        assert((unsigned(model.left)&255)==(unsigned(a*(1<<sh))&255));
+        const int scale=1<<sh;
+        const int right=a>=0 ? a/scale : -((-a+scale-1)/scale);
+        assert((unsigned(model.right)&31)==(unsigned(right)&31));
+        assert((unsigned(model.negative)&63)==(unsigned(-a)&63));
+    }
+}
+)CPP";
+constexpr std::string_view aggregateDriver = R"CPP(#include <cassert>
+#include <cstdint>
+
+int main() {
+    GrhSIM_top model;
+    for (unsigned epoch = 0; epoch < 3; ++epoch) {
+        model.init();
+        for (unsigned n = 0; n < 64; ++n) for (unsigned i = 0; i < 4; ++i) for (unsigned j = 0; j < 4; ++j) {
+            const uint64_t data = (n * 149 + 0x3579) & 65535, small = (n * 17 + 0x53) & 255;
+            const unsigned sel = n & 1, sel2 = (n >> 1) & 1;
+            model.packet__DOT__valid = n & 3;
+            model.packet__DOT__data = data;
+            model.packet__DOT__meta__DOT__flag = (n >> 2) & 3;
+            model.other__DOT__valid = (n >> 1) & 3;
+            model.other__DOT__data = small;
+            model.other__DOT__meta__DOT__flag = (n >> 3) & 3;
+            model.one = n & 1;
+            model.sel = sel;
+            model.sel2 = sel2;
+            model.i = i;
+            model.j = j;
+            model.data = n & 15;
+            model.eval();
+
+            auto table = data;
+            const auto write = [&](unsigned row, unsigned col, uint64_t value) {
+                const auto offset = (row * 2 + col) * 4;
+                table = (table & ~(UINT64_C(15) << offset)) | (value << offset);
+            };
+            if (i < 2 && j < 2) {
+                if (sel) write(i, j, n & 15);
+                if (sel2) write(j, i, 15);
+            }
+            uint64_t selected = 0;
+            for (unsigned cell = 0; cell < 4; ++cell)
+                selected |= (sel ? (data >> (cell * 4)) & 15 : (small >> (cell * 2)) & 3) << (cell * 5);
+            assert(model.packed == table && model.tableOut == table);
+            assert(model.equal == 1 && model.single == (n & 1));
+            assert(model.readOut == (i < 2 && j < 2 ? (table >> ((i * 2 + j) * 4)) & 15 : 0));
+            assert(model.result__DOT__data == selected);
+            assert(model.result__DOT__valid == (sel ? (n & 3) : ((n >> 1) & 3)));
+            assert(model.result__DOT__meta__DOT__flag == (sel ? ((n >> 2) & 3) : ((n >> 3) & 3)));
+            assert(model.sub == (i < 2 ? (table >> (i * 8)) & 255 : 0));
+            assert(model.lastOut == (data & 255));
+        }
+    }
+}
+)CPP";
+
+constexpr std::string_view symbolsDriver = R"CPP(#include <cassert>
+#include <initializer_list>
+
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (const unsigned value : {0u, 1u, 17u, 255u, 8191u}) {
+        model.a = value & 255;
+        model.b = value;
+        model.eval();
+        assert(model.y == 255 && model.z == value);
+    }
+}
+)CPP";
 
 void selection() {
     const auto path=artifact("firrtl-fixtures")/"selection.fir";
@@ -188,7 +289,8 @@ void test() {
     deferredSummaryDiagnostics();
     selection();
     const auto fixtures = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "comb";
-    design(fixtures / "parallel_symbols.fir");
+    const auto output = artifact("firrtl-comb-sim");
+    simulate(design(fixtures / "parallel_symbols.fir"), output / "symbols", symbolsDriver);
     const auto path = fixtures / "basic.fir";
     auto source = design(path); auto& graph = *source.findGraph("top");
     require(graph.valueWidth(graph.findValue("selected")) == 6, "inferred wire width lost FIRRTL add carry");
@@ -206,8 +308,15 @@ void test() {
     bool sourceInfo = false;
     for (const auto op : graph.operations()) if (auto loc = graph.opSrcLoc(op); loc && loc->note.find("comb.scala") != std::string::npos) sourceInfo = true;
     require(sourceInfo, "source info did not reach ordinary GRH");
+    Oracle oracle(graph);
+    for (unsigned a = 0; a < 32; ++a) for (unsigned b = 0; b < 8; ++b) for (unsigned sel = 0; sel < 2; ++sel) {
+        const std::map<std::string, uint64_t> inputs{{"a", a}, {"b", b}, {"sel", sel}};
+        require(oracle.output("y", inputs) == (a & b) + (sel ? 3 : 2), "last connect or node reference changed");
+        require(oracle.output("local", inputs) == 2 * (a & b), "node internal expression changed");
+    }
     run(source, std::make_unique<tx::GrhVerifyPass>());
     auto checkpoint = roundTrip(source); valid(checkpoint);
+    simulate(source, output / "basic-raw", basicDriver);
     // Exercise the later optimization pass with the explicit ingest opt-out
     // until it maintains Node evolution.
     auto unannotated = design(path, false);
@@ -216,14 +325,20 @@ void test() {
     valid(unannotated); require(count(*unannotated.findGraph("top"), ::wolvrix::lib::dialect::grh::op::bitAnd) == 1,
                               "ordinary cross-source CSE changed");
     auto stored = roundTrip(unannotated); valid(stored); run(stored, std::make_unique<tx::GrhVerifyPass>());
-    auto aggregate = design(fixtures / "aggregate.fir", false);
+    simulate(stored, output / "basic-optimized-json", basicDriver);
+    auto aggregate = design(fixtures / "aggregate.fir");
     run(aggregate, std::make_unique<tx::GrhVerifyPass>());
     auto aggregateRestored = roundTrip(aggregate);
     valid(aggregateRestored);
     const auto& aggregateGraph = *aggregateRestored.findGraph("top");
     const auto updates = count(aggregateGraph, ::wolvrix::lib::dialect::grh::op::combArrayUpdate);
     require(updates > 0, "aggregate fixture has no combinational array updates");
-    design(fixtures / "signed.fir", false);
+    simulate(aggregate, output / "aggregate-raw", aggregateDriver);
+    simulate(aggregateRestored, output / "aggregate-json", aggregateDriver);
+    auto aggregateBinary = wolvrix::lib::store::deserializeDesignBinary(
+        wolvrix::lib::store::serializeDesignBinary(aggregate));
+    simulate(aggregateBinary, output / "aggregate-binary", aggregateDriver);
+    simulate(design(fixtures / "signed.fir", false), output / "signed", signedDriver);
 }
 }
 int main() {

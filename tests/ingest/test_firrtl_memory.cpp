@@ -1,12 +1,62 @@
-#include "firrtl_test_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
+#include "firrtl_grhsim_fixture.hpp"
+#include "slang/numeric/SVInt.h"
 
 #include <array>
-#include "slang/numeric/SVInt.h"
+#include <sstream>
 
 namespace {
 using namespace firrtl_test;
+
+void simulateMemoryTrace(const wolvrix::lib::core::Design& design, const std::string& name,
+                         std::string_view workload)
+{
+    const auto& graph = *design.findGraph("top");
+    std::ostringstream driver;
+    driver << R"CPP(
+#include "workload.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+int main()
+{
+    for (unsigned epoch = 0; epoch < 3; ++epoch) {
+        GrhSIM_top model;
+        model.init();
+        const auto check = [&](const auto& inputs, const auto& expected) {
+            std::size_t driven = 0;
+)CPP";
+    for (const auto& port : graph.inputPorts()) {
+        driver << "            if (const auto input = inputs.find(\"" << port.name
+               << "\"); input != inputs.end()) {\n"
+               << "                model." << port.name << " = input->second;\n"
+               << "                ++driven;\n"
+               << "            }\n";
+    }
+    driver << "            if (driven != inputs.size()) throw std::runtime_error(\"unknown workload input\");\n"
+           << "            model.eval();\n"
+           << "            std::size_t checked = 0;\n";
+    for (const auto& port : graph.outputPorts()) {
+        const auto mask = Oracle::mask(graph.valueWidth(port.value));
+        driver << "            if (const auto output = expected.find(\"" << port.name
+               << "\"); output != expected.end()) {\n"
+               << "                const auto actual = std::uint64_t(model." << port.name << ") & "
+               << mask << "ULL;\n"
+               << "                if (actual != output->second) throw std::runtime_error(\""
+               << name << ": " << port.name << " expected \" + std::to_string(output->second) + "
+               << "\" got \" + std::to_string(actual));\n"
+               << "                ++checked;\n"
+               << "            }\n";
+    }
+    driver << "            if (checked != expected.size()) throw std::runtime_error(\"unknown workload output\");\n"
+           << "        };\n        firrtl_memory_test::" << workload << ";\n    }\n}\n";
+    simulate(design, artifact("firrtl-memory") / name, driver.str(), "top",
+             std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory/workload.hpp");
+}
+
 void requireNoAddressCompare(const ::wolvrix::lib::core::Design& design, const std::string& name) {
     const auto graph = design.findGraph("top");
     for (const auto op : graph->operations()) {
@@ -15,10 +65,14 @@ void requireNoAddressCompare(const ::wolvrix::lib::core::Design& design, const s
     }
 }
 void aggregateAndClocks(const std::string& name) {
-    auto result = read(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory" / (name + ".fir"), false);
+    auto result = read(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory" / (name + ".fir"),
+                       name == "chirrtl");
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
+    const std::string_view trace = name == "masked" ? "maskTrace(check)"
+        : name == "chirrtl" ? "chirrtlTrace(check)" : "multiClockTrace(check)";
+    simulateMemoryTrace(restored, name, trace);
 }
 void matrix(int readLatency, int writeLatency, const std::string& policy, bool independent = false, bool aliases = false) {
     const auto name = std::string(aliases ? "alias-" : independent ? "independent-" : "matrix-") + policy + "-r" + std::to_string(readLatency) + "-w" + std::to_string(writeLatency);
@@ -47,6 +101,10 @@ void matrix(int readLatency, int writeLatency, const std::string& policy, bool i
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
     requireNoAddressCompare(restored, name);
+    const std::string trace = std::string(independent ? "independentTrace(" : "standardTrace(")
+        + std::to_string(readLatency) + ", " + std::to_string(writeLatency)
+        + ", \"" + policy + "\", check)";
+    simulateMemoryTrace(restored, name, trace);
 }
 void standard() {
     auto result = unannotatedText("memory-standard", R"FIR(    input clk : Clock
@@ -77,6 +135,34 @@ void standard() {
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
+    simulate(restored, artifact("firrtl-memory") / "standard", R"CPP(
+#include <stdexcept>
+int main()
+{
+    for (int epoch = 0; epoch < 3; ++epoch) {
+        GrhSIM_top model;
+        model.init();
+        model.addr = 2;
+        model.mask = 1;
+        model.ren = 1;
+        model.wen = 1;
+        model.data = 53;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        model.clk = 0;
+        model.wen = 0;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        model.clk = 0;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        if (model.y != 53) throw std::runtime_error("delayed memory read or write");
+    }
+}
+)CPP");
 }
 void fourState() {
     const auto path = artifact("firrtl-fixtures") / "memory-four-state.fir";
@@ -126,6 +212,34 @@ circuit top :
         }
     }
     require(addressPipelines == 2, "undefined two-stage read must only delay the address");
+    simulate(restored, artifact("firrtl-memory") / "four-state", R"CPP(
+#include <stdexcept>
+int main()
+{
+    GrhSIM_top model;
+    model.init();
+    const auto cycle = [&](bool ren, bool wen, unsigned data) {
+        model.clk = 0;
+        model.ren = ren;
+        model.wen = wen;
+        model.addr = 1;
+        model.data = data;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        return model.y;
+    };
+    cycle(false, true, 91);
+    cycle(true, false, 0);
+    if (cycle(true, false, 0) != 91) throw std::runtime_error("defined delayed read");
+    cycle(true, false, 0);
+    if (cycle(true, true, 37) != 37) throw std::runtime_error("undefined collision read");
+    if (cycle(true, false, 0) != 37) throw std::runtime_error("delayed committed read");
+    if (cycle(true, false, 0) != 37) throw std::runtime_error("later committed read");
+    cycle(false, false, 0);
+    if (cycle(false, false, 0) != 37) throw std::runtime_error("undefined disabled read");
+}
+)CPP");
 }
 void depthOne() {
     auto result = unannotatedText("memory-depth-one", R"FIR(    input clk : Clock
@@ -151,6 +265,29 @@ void depthOne() {
 )FIR");
     require(result.success(), diagnostics(result)); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
+    simulate(restored, artifact("firrtl-memory") / "depth-one", R"CPP(
+#include <stdexcept>
+int main()
+{
+    GrhSIM_top model;
+    model.init();
+    const auto writeRead = [&](unsigned data, bool mask) {
+        model.clk = 0;
+        model.mode = 1;
+        model.en = 1;
+        model.mask = mask;
+        model.data = data;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        model.mode = 0;
+        model.eval();
+        return model.y;
+    };
+    if (writeRead(93, true) != 93) throw std::runtime_error("depth-one readwriter");
+    if (writeRead(17, false) != 93) throw std::runtime_error("mask-zero readwriter");
+}
+)CPP");
 }
 void chirrtlDepthOne() {
     for (const bool indexed : {false, true}) {
@@ -180,6 +317,27 @@ void chirrtlDepthOne() {
         const auto reader = indexed ? ::wolvrix::lib::dialect::grh::op::registerReadArrayPort : ::wolvrix::lib::dialect::grh::op::registerReadPort;
         const auto writer = indexed ? ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort : ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort;
         require(count(graph, reader) == 1 && count(graph, writer) == 1, "depth-one CHIRRTL memory port geometry changed");
+        simulate(restored, artifact("firrtl-memory") / (indexed ? "chirrtl-one-dynamic" : "chirrtl-one-fixed"), R"CPP(
+#include <stdexcept>
+int main()
+{
+    GrhSIM_top model;
+    model.init();
+    const auto cycle = [&](bool wen, unsigned data) {
+        model.clk = 0;
+        model.wen = wen;
+        model.addr = 0;
+        model.data = data;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        return model.y;
+    };
+    if (cycle(true, 93) != 93) throw std::runtime_error("depth-one CHIRRTL write");
+    if (cycle(false, 17) != 93) throw std::runtime_error("depth-one CHIRRTL hold");
+    if (cycle(true, 17) != 17) throw std::runtime_error("depth-one CHIRRTL overwrite");
+}
+)CPP");
     }
 }
 void bundleRdwr() {
@@ -207,6 +365,7 @@ void bundleRdwr() {
 )FIR");
     require(result.success(), diagnostics(result)); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
+    simulateMemoryTrace(restored, "bundle-rdwr", "bundleRdwrTrace(check)");
 }
 void partialArrayPort() {
     auto result = unannotatedText("memory-partial-array-port", R"FIR(    input clk : Clock
@@ -249,6 +408,28 @@ void partialArrayPort() {
         writtenLanes[lane] = true;
     }
     require(writtenLanes[0] && writtenLanes[1], "partial mport lost one of its static lanes");
+    simulate(restored, artifact("firrtl-memory") / "partial-array-port", R"CPP(
+#include <stdexcept>
+int main()
+{
+    GrhSIM_top model;
+    model.init();
+    const auto cycle = [&](bool wen, bool second, unsigned a, unsigned b, unsigned expected) {
+        model.clk = 0;
+        model.wen = wen;
+        model.second = second;
+        model.a = a;
+        model.b = b;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        if (model.y != expected) throw std::runtime_error("partial array mport");
+    };
+    cycle(true, true, 3, 12, 0xc3);
+    cycle(true, false, 5, 9, 0xc5);
+    cycle(false, true, 15, 15, 0xc5);
+}
+)CPP");
 }
 void synchronousLaneRdwr() {
     auto result = unannotatedText("memory-synchronous-lane-rdwr", R"FIR(    input clk : Clock
@@ -268,6 +449,33 @@ void synchronousLaneRdwr() {
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>());
     auto restored = roundTrip(*result.design);
+    simulate(restored, artifact("firrtl-memory") / "synchronous-lane-rdwr", R"CPP(
+#include <stdexcept>
+int main()
+{
+    GrhSIM_top model;
+    model.init();
+    const auto cycle = [&](unsigned addr, bool we, unsigned lane, unsigned data,
+                           unsigned shared, unsigned observed) {
+        model.clk = 0;
+        model.addr = addr;
+        model.we = we;
+        model.lane = lane;
+        model.data = data;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        if (model.shared != shared || model.observed != observed)
+            throw std::runtime_error("synchronous mport read/write mode or lane contents");
+    };
+    cycle(1, true, 0, 3, 0x00, 0x03);
+    cycle(1, false, 0, 0, 0x03, 0x03);
+    cycle(1, true, 1, 12, 0x00, 0xc3);
+    cycle(1, true, 2, 15, 0xc3, 0xc3);
+    cycle(2, false, 0, 0, 0x00, 0x00);
+    cycle(1, false, 1, 0, 0xc3, 0xc3);
+}
+)CPP");
 }
 void test() {
     partialArrayPort();
@@ -300,6 +508,23 @@ void test() {
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
+    simulate(restored, artifact("firrtl-memory") / "cmem", R"CPP(
+#include <stdexcept>
+int main()
+{
+    for (int epoch = 0; epoch < 3; ++epoch) {
+        GrhSIM_top model;
+        model.init();
+        model.wen = 1;
+        model.addr = 2;
+        model.data = 53;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        if (model.y != 53) throw std::runtime_error("cmem indexed read or write");
+    }
+}
+)CPP");
 }
 }
 int main() { try { test(); return 0; } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; } }

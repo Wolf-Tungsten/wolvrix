@@ -1,11 +1,95 @@
-#include "firrtl_test_fixture.hpp"
+#include "firrtl_grhsim_fixture.hpp"
+#include "core/attributes.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
+#include "slang/numeric/SVInt.h"
 
 namespace {
 using namespace firrtl_test;
 
 const auto fixtures = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "state";
+const auto simOutput = std::filesystem::path(WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR) / "firrtl-state-sim";
+
+constexpr std::string_view boundsDriver = R"CPP(#include <cassert>
+
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned i = 0; i < 4; ++i) {
+        model.i = i;
+        model.clk = 0;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        assert(model.exactOut == 3 && model.rowOut == 0x65);
+        assert(model.selectedOut == (i < 2 ? 3 + i : 0) && model.missingOut == 0);
+    }
+}
+)CPP";
+
+std::string traceDriver(bool rename)
+{
+    std::string driver = R"CPP(#include "workload.hpp"
+#include <cassert>
+
+int main() {
+    GrhSIM_top model;
+    for (unsigned epoch = 0; epoch < 3; ++epoch) {
+        model.init();
+)CPP";
+    driver += rename ? "        firrtl_state_test::renameTrace" : "        firrtl_state_test::priorityTrace";
+    driver += R"CPP(([&](const auto& in, const auto& expected) {
+            model.clk = in.at("clk");
+)CPP";
+    if (rename) {
+        driver += R"CPP(
+            model.reset = in.at("reset");
+            model.initialValue = in.at("initialValue");
+            model.en0 = in.at("en0");
+            model.en1 = in.at("en1");
+            model.copy = in.at("copy");
+            model.addr0 = in.at("addr0");
+            model.addr1 = in.at("addr1");
+            model.data0 = in.at("data0");
+            model.data1 = in.at("data1");
+            model.eval();
+            assert(model.tableOut == expected.at("tableOut"));
+            assert(model.readOut == expected.at("readOut"));
+)CPP";
+    } else {
+        driver += R"CPP(
+            model.arst = in.at("arst");
+            model.srst = in.at("srst");
+            model.resetData = in.at("resetData");
+            model.value = in.at("value");
+            model.enable = in.at("enable");
+            model.whole = in.at("whole");
+            model.row = in.at("row");
+            model.last = in.at("last");
+            model.overwrite = in.at("overwrite");
+            model.i = in.at("i");
+            model.j = in.at("j");
+            model.source__DOT__data = in.at("source__DOT__data");
+            model.source__DOT__flag = in.at("source__DOT__flag");
+            model.eval();
+            assert(model.asyncOut == expected.at("asyncOut"));
+            assert(model.syncOut == expected.at("syncOut"));
+            assert(model.nextOut == expected.at("nextOut"));
+            assert(model.result__DOT__data == expected.at("result__DOT__data"));
+            assert(model.result__DOT__flag == expected.at("result__DOT__flag"));
+)CPP";
+    }
+    return driver + "        });\n    }\n}\n";
+}
+
+void checkState(const ::wolvrix::lib::core::Design& design, std::string_view name, std::string_view body)
+{
+    std::string driver = "#include <cassert>\nint main() {\n    GrhSIM_top model;\n    model.init();\n";
+    driver += body;
+    driver += "}\n";
+    simulate(design, simOutput / name, driver);
+}
+
 ingest::IngestResult source(std::string_view name, ingest::FirrtlInitPolicy policy = ingest::FirrtlInitPolicy::Zero) {
     ingest::IngestRequest request;
     request.sources.push_back({ingest::SourceLanguage::Firrtl, fixtures / (std::string(name) + ".fir"), "state"});
@@ -44,7 +128,9 @@ void constantStateIndexBounds() {
         if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort || ::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(op)))
             require(!graph.getOperation(op).attr("firrtl.node.members"), "indexed state access entered node scope");
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); node::requireValid(graph);
-    roundTrip(*result.design);
+    const auto restored = roundTrip(*result.design);
+    simulate(*result.design, simOutput / "index-bounds-raw", boundsDriver);
+    simulate(restored, simOutput / "index-bounds-json", boundsDriver);
 }
 void typesAndPolicies() {
     error("state-clock", "    input clk : UInt<1>\n    reg r : UInt<4>, clk\n", "Clock type");
@@ -85,9 +171,40 @@ void typesAndPolicies() {
         connect r, UInt<4>(9)
 )FIR");
     require(scoped.success(), diagnostics(scoped));
+    auto& scopedGraph = *scoped.design->findGraph("top");
+    namespace grh = ::wolvrix::lib::dialect::grh;
+    const auto scopedRegister = scopedGraph.findOperation("r");
+    require(bool(scopedRegister), "scoped register missing");
+    const auto scopedRead = scopedGraph.createTemporaryOperation(grh::op::registerReadPort);
+    const auto scopedValue = scopedGraph.createTemporaryValue(grh::stateLogicalType(scopedGraph, scopedRegister));
+    scopedGraph.setAttr(scopedRead, "regSymbol", std::string("r"));
+    scopedGraph.addResult(scopedRead, scopedValue);
+    scopedGraph.bindOutputPort("observed", scopedValue);
+    checkState(*scoped.design, "scoped", R"CPP(
+    model.sel = 0;
+    model.clk = 0;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert(model.observed == 9);
+)CPP");
     auto self = unannotatedText("state-self-reset", "    input clk : Clock\n    input rst : UInt<1>\n    output y : UInt<4>\n    regreset r : UInt<4>, clk, rst, r\n    connect r, UInt<4>(5)\n    connect y, r\n");
     require(self.success(), diagnostics(self));
     run(*self.design, std::make_unique<tx::GrhVerifyPass>());
+    checkState(*self.design, "self-reset", R"CPP(
+    model.clk = 0;
+    model.rst = 0;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert(model.y == 5);
+    model.clk = 0;
+    model.rst = 1;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert(model.y == 5);
+)CPP");
     auto signedState = unannotatedText("state-signed", R"FIR(    input clk : Clock
     input en : UInt<1>
     input data : SInt<3>
@@ -98,6 +215,15 @@ void typesAndPolicies() {
     connect y, r
 )FIR");
     require(signedState.success(), diagnostics(signedState));
+    checkState(*signedState.design, "signed", R"CPP(
+    model.clk = 0;
+    model.en = 1;
+    model.data = 7;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert((unsigned(model.y) & 63) == 63);
+)CPP");
     const std::string invalidBody = R"FIR(    input clk : Clock
     input en : UInt<1>
     output y : UInt<4>
@@ -114,6 +240,21 @@ void typesAndPolicies() {
             found |= std::get<std::string>(*graph.getOperation(op).attr("constValue")) == (policy == ingest::FirrtlInvalidPolicy::Unknown ? "4'bx" : "4'b0");
         require(found, "state invalid policy was ignored");
         run(*inv.design, std::make_unique<tx::GrhVerifyPass>());
+        checkState(*inv.design, policy == ingest::FirrtlInvalidPolicy::Unknown ? "invalid-unknown" : "invalid-zero",
+                   R"CPP(
+    model.clk = 0;
+    model.en = 0;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert(model.y == 7);
+    model.clk = 0;
+    model.en = 1;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert(model.y == 0);
+)CPP");
     }
     auto empty = unannotatedText("state-empty", "    input clk : Clock\n    reg r : UInt<0>[3], clk\n    reg e : UInt<4>[0], clk\n");
     require(empty.success(), diagnostics(empty));
@@ -131,6 +272,14 @@ void typesAndPolicies() {
     connect y, r
 )FIR");
     require(aggregateReset.success(), diagnostics(aggregateReset));
+    checkState(*aggregateReset.design, "constant-wire-reset", R"CPP(
+    model.clk = 0;
+    model.arst = 0;
+    model.eval();
+    model.arst = 1;
+    model.eval();
+    assert(model.y == 0x0b07);
+)CPP");
     auto invalidReset = unannotatedText("state-invalid-wire-reset", R"FIR(    input clk : Clock
     input arst : AsyncReset
     output y : {valid : UInt<1>, data : UInt<8>}[2]
@@ -147,6 +296,44 @@ void typesAndPolicies() {
     connect y, r
 )FIR", ingest::FirrtlInvalidPolicy::Unknown);
     require(invalidReset.success(), diagnostics(invalidReset));
+    const auto& invalidGraph = *invalidReset.design->findGraph("top");
+    int32_t unknownResetBits = 0;
+    for (const auto op : invalidGraph.operations()) {
+        using ::wolvrix::lib::core::readAttribute;
+        if (invalidGraph.opKind(op) != grh::op::registerWritePort ||
+            readAttribute<std::string>(invalidGraph, op, "firrtl.resetWriter") != "async") continue;
+        const auto target = readAttribute<std::string>(invalidGraph, op, "regSymbol");
+        if (!target || !target->starts_with("r__DOT__data")) continue;
+        std::vector pending{invalidGraph.opOperands(op)[1]};
+        while (!pending.empty()) {
+            const auto value = pending.back();
+            pending.pop_back();
+            const auto data = invalidGraph.valueDef(value);
+            require(bool(data), "missing FIRRTL asynchronous reset data");
+            const auto kind = invalidGraph.opKind(data);
+            if (kind == grh::op::assign || kind == grh::op::arrayCreate || kind == grh::op::concat) {
+                const auto operands = invalidGraph.opOperands(data);
+                pending.insert(pending.end(), operands.begin(), operands.end());
+                continue;
+            }
+            const auto literal = readAttribute<std::string>(invalidGraph, data, "constValue");
+            require(literal && slang::SVInt::fromString(*literal).hasUnknown(),
+                    "FIRRTL lost unknown data on an asynchronous reset writer");
+            unknownResetBits += invalidGraph.valueWidth(value);
+        }
+    }
+    require(unknownResetBits == 16, "expected an unknown reset for both data fields");
+    checkState(*invalidReset.design, "invalid-wire-reset", R"CPP(
+    model.clk = 0;
+    model.arst = 0;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert(model.y__DOT__data == 0x0b07 && model.y__DOT__valid == 3);
+    model.arst = 1;
+    model.eval();
+    assert(model.y__DOT__data == 0 && model.y__DOT__valid == 0);
+)CPP");
     auto fieldReset = unannotatedText("state-constant-field-reset", R"FIR(    input clk : Clock
     input arst : AsyncReset
     input d : UInt<8>
@@ -163,6 +350,19 @@ void typesAndPolicies() {
     connect y, r
 )FIR");
     require(fieldReset.success(), diagnostics(fieldReset));
+    checkState(*fieldReset.design, "constant-field-reset", R"CPP(
+    model.clk = 0;
+    model.arst = 0;
+    model.d = 99;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert(model.y == 99);
+    model.arst = 1;
+    model.d = 42;
+    model.eval();
+    assert(model.y == 7);
+)CPP");
     error("state-variable-element-reset", "    input clk : Clock\n    input arst : AsyncReset\n    input d : UInt<8>\n    wire value : UInt<8>[2]\n    connect value[0], UInt<8>(7)\n    connect value[1], d\n    regreset r : UInt<8>, clk, arst, value[1]\n", "const type");
     error("state-variable-field-reset", "    input clk : Clock\n    input arst : AsyncReset\n    input d : UInt<8>\n    wire value : {c : UInt<8>, variable : UInt<8>}\n    connect value.c, UInt<8>(7)\n    connect value.variable, d\n    regreset r : UInt<8>, clk, arst, value.variable\n", "const type");
     error("state-variable-wire-reset", "    input clk : Clock\n    input arst : AsyncReset\n    input d : UInt<8>\n    wire value : UInt<8>\n    connect value, d\n    regreset r : UInt<8>, clk, arst, value\n", "const type");
@@ -191,8 +391,14 @@ void test() {
         wolvrix::lib::core::StoreJson store;
         std::ofstream(output / (name + "-firrtl.json")) << *store.storeToString(*result.design);
         std::ofstream(output / (name + "-sv.json")) << *store.storeToString(*reference.design);
+        const auto driver = traceDriver(name == "rename");
+        const auto workload = fixtures / "workload.hpp";
+        simulate(*result.design, simOutput / (name + "-firrtl"), driver, "top", workload);
+        simulate(*reference.design, simOutput / (name + "-sv"), driver, "top", workload);
         auto stored = roundTrip(*result.design);
+        simulate(stored, simOutput / (name + "-firrtl-json"), driver, "top", workload);
         run(stored, std::make_unique<tx::SimplifyPass>()); valid(stored);
+        simulate(stored, simOutput / (name + "-firrtl-optimized"), driver, "top", workload);
     }
 }
 }

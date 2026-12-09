@@ -1,5 +1,5 @@
-#include "firrtl_test_fixture.hpp"
 #include "dialect/grh/ops.hpp"
+#include "firrtl_grhsim_fixture.hpp"
 
 #include <set>
 
@@ -138,6 +138,26 @@ void probes() {
             "lowered Probe interface lost its pending ABI distinction");
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
+    Oracle oracle(*restored.findGraph("top"));
+    for (const auto en : {0, 1})
+        require(oracle.output("y", {{"en", en}, {"a__DOT__x", 65}, {"a__DOT__y", 0xba}}) == 0x41ba,
+                "aggregate probe or unconditional define");
+    simulate(restored, artifact("firrtl-effects") / "probes", R"CPP(
+#include <stdexcept>
+int main()
+{
+    for (int epoch = 0; epoch < 3; ++epoch) {
+        GrhSIM_top model;
+        model.init();
+        model.en = 0;
+        model.a__DOT__x = 65;
+        model.a__DOT__y = 0xba;
+        model.eval();
+        if (model.y != 0x41ba || model.indexed != 0x4141)
+            throw std::runtime_error("aggregate probe or indexed probe result");
+    }
+}
+)CPP");
     error("probe-duplicate", "    input a : UInt<8>\n    wire p : Probe<UInt<8>>\n    define p = probe(a)\n    define p = probe(a)\n", "multiple definitions");
     error("probe-undefined", "    wire p : Probe<UInt<8>>\n", "not fully initialized");
     error("probe-connect", "    input a : UInt<8>\n    wire p : Probe<UInt<8>>\n    connect p, probe(a)\n", "probes require define");
@@ -174,6 +194,27 @@ circuit top :
         require(count(*result.design->findGraph("top"), ::wolvrix::lib::dialect::grh::op::systemTask) == (enabled ? 1 : 0), "layer selection changed effect count");
         auto restored = roundTrip(*result.design); valid(restored);
         require(restored.findGraph("top")->metadata("firrtl.enabledLayers") == ::wolvrix::lib::core::AttributeValue(request.firrtl.enabledLayers), "layer configuration lost");
+        if (enabled) simulate(restored, artifact("firrtl-effects") / "layers", R"CPP(
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+int main()
+{
+    std::ostringstream trace;
+    auto* previous = std::cout.rdbuf(trace.rdbuf());
+    GrhSIM_top model;
+    model.init();
+    model.en = 1;
+    model.data = 42;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    model.eval();
+    std::cout.rdbuf(previous);
+    if (trace.str() != "layer:42\n" || model.p != 42)
+        throw std::runtime_error("enabled layer output or probe value");
+}
+)CPP");
     }
     const auto check = [&](std::string_view name, std::string_view body, std::vector<std::string> enabled, std::string_view message) {
         const auto path = artifact("firrtl-fixtures") / ("layer-" + std::string(name) + ".fir");
@@ -200,7 +241,7 @@ circuit top :
     check("wrong-nesting", "    layerblock B :\n      skip\n", {"A.B"}, "incorrectly nested");
 }
 void ordered() {
-    auto result = read(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/ordered.fir", false);
+    auto result = read(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/ordered.fir");
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
@@ -216,6 +257,49 @@ void ordered() {
     require(tasks == 6, "effects lost during JSON round trip");
     require(statementKinds == std::set<std::string>{"assert", "assume", "cover", "intrinsic"},
         "FIRRTL effect source statement kinds were not preserved");
+    simulate(restored, artifact("firrtl-effects") / "ordered", R"CPP(
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+int main()
+{
+    for (int epoch = 0; epoch < 3; ++epoch) {
+        std::ostringstream trace;
+        auto* previous = std::cout.rdbuf(trace.rdbuf());
+        GrhSIM_top model;
+        model.init();
+        model.data = 65;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        model.eval();
+        model.en = 1;
+        model.data = 66;
+        model.eval();
+        const bool printedWithoutEdge = !trace.str().empty();
+        model.clk = 0;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        model.eval();
+        model.clk = 0;
+        model.gate = 1;
+        model.data = 67;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        model.clk = 0;
+        model.en = 0;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        std::cout.rdbuf(previous);
+        if (printedWithoutEdge) throw std::runtime_error("effect without rising edge");
+        const std::string expected = "A:65/41/101/A/%\nA:66/42/101/B/%\nB:66\nC%literal{{comment}}\n";
+        if (trace.str() != expected) throw std::runtime_error("effect sampling/order/count: " + trace.str());
+    }
+}
+)CPP");
 }
 void sourceLines() {
     auto result = read(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/source_lines.fir");
@@ -244,23 +328,68 @@ void sourceLines() {
     check(*restored.findGraph("top"));
     valid(restored);
 }
-void terminal(std::string_view name, std::string_view command) {
+void terminal(std::string_view name, std::string_view command, int exitCode, std::string_view stderrText,
+              tx::ActivityScheduleOptions scheduleOptions = {}) {
     std::string body = "    input clk : Clock\n    input en : UInt<1>\n    input data : UInt<8>\n    printf(clk, en, \"before\\n\")\n    ";
     body += command; body += "\n    printf(clk, en, \"after\\n\")\n";
     auto result = unannotatedText(name, body); require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
+    const std::string driver = R"CPP(
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <sys/wait.h>
+
+int main(int argc, char**)
+{
+    if (argc > 1) {
+        GrhSIM_top model;
+        model.init();
+        model.data = 9;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        model.en = 1;
+        model.eval();
+        model.clk = 0;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        return 99;
+    }
+    const int status = std::system("./firrtl_check child > actual.out 2> actual.err");
+    const auto read = [](const char* path) {
+        std::ifstream file(path);
+        if (!file) throw std::runtime_error(std::string("could not read ") + path);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+    const auto output = read("actual.out");
+    const auto errors = read("actual.err");
+    if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != )CPP"
+        + std::to_string(exitCode) + R"CPP(
+        || output != "before\n" || errors != R"expected()CPP" + std::string(stderrText) + R"CPP()expected")
+        throw std::runtime_error("terminal effect status " + std::to_string(status) +
+                                 "\nstdout: " + output + "\nstderr: " + errors);
+}
+)CPP";
+    simulate(*result.design, artifact("firrtl-effects") / name, driver, "top", {}, std::move(scheduleOptions));
 }
 void test() {
     ordered();
     sourceLines();
     annotations();
     probes(); layers();
-    terminal("stop", "stop(clk, en, 7) : end");
-    terminal("stop-negative", "stop(clk, en, -1)");
-    terminal("assert", "assert(clk, UInt<1>(0), en, \"bad=%d\", data)");
-    terminal("assume", "assume(clk, UInt<1>(0), en, \"assumed=%d\", data)");
-    terminal("intrinsic", R"FIR(intrinsic(circt_chisel_ifelsefatal<format="intrinsic bad",label="chisel3_builtin">,clk,UInt<1>(0),en))FIR");
-    terminal("intrinsic-args", R"FIR(intrinsic(circt_chisel_ifelsefatal<format="intrinsic bad %d 0x%x",label="chisel3_builtin">,clk,UInt<1>(0),en,UInt<8>(42),UInt<8>(42)))FIR");
+    terminal("stop", "stop(clk, en, 7) : end", 7, "");
+    terminal("stop-negative", "stop(clk, en, -1)", 255, "");
+    terminal("assert", "assert(clk, UInt<1>(0), en, \"bad=%d\", data)", 1, "[fatal] bad=9\n");
+    terminal("assume", "assume(clk, UInt<1>(0), en, \"assumed=%d\", data)", 1, "[fatal] assumed=9\n",
+             {.maxOpInComputeSupernode = 1});
+    terminal("intrinsic", R"FIR(intrinsic(circt_chisel_ifelsefatal<format="intrinsic bad",label="chisel3_builtin">,clk,UInt<1>(0),en))FIR",
+             1, "[fatal] intrinsic bad\n");
+    terminal("intrinsic-args", R"FIR(intrinsic(circt_chisel_ifelsefatal<format="intrinsic bad %d 0x%x",label="chisel3_builtin">,clk,UInt<1>(0),en,UInt<8>(42),UInt<8>(42)))FIR",
+             1, "[fatal] intrinsic bad 42 0x2a\n");
     error("effect-width", "    input c : Clock\n    printf(c, UInt<2>(1), \"x\")\n", "UInt<1>");
     error("effect-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"%d\")\n", "argument count");
     error("effect-unknown-intrinsic", "    intrinsic(unknown_effect)\n", "unsupported effect intrinsic");

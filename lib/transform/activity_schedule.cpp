@@ -87,6 +87,12 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
+        bool isFirrtlEffect(const core::Graph &graph, core::OperationId id)
+        {
+            return graph.opKind(id) == grhOp::systemTask &&
+                   graph.opAttrRange(id).find("firrtl.effectKind").has_value();
+        }
+
         using ValueCanonicalMap =
             std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash>;
 
@@ -598,6 +604,7 @@ namespace wolvrix::lib::transform
         struct ActivityOpData
         {
             std::vector<wolvrix::lib::core::OperationId> topoOps;
+            std::vector<core::OperationId> orderedFirrtlEffects;
             std::vector<wolvrix::lib::core::SymbolId> topoSymbols;
             std::vector<wolvrix::lib::core::OperationKind> topoKinds;
             std::vector<uint8_t> topoSinkOnly;
@@ -783,6 +790,10 @@ namespace wolvrix::lib::transform
                 if (isPartitionableOpKind(graph.opKind(opId)))
                 {
                     eligibleOps.push_back(opId);
+                    if (isFirrtlEffect(graph, opId))
+                    {
+                        data.orderedFirrtlEffects.push_back(opId);
+                    }
                 }
             }
 
@@ -1302,6 +1313,7 @@ namespace wolvrix::lib::transform
         {
             std::vector<ComputeNode> computeNodes;
             std::vector<CommitNode> commitNodes;
+            std::vector<core::OperationId> orderedFirrtlEffects;
             std::vector<std::vector<uint32_t>> computeDag;
             std::vector<uint32_t> computeTopoOrder;
             std::vector<uint32_t> computeNodeOfOp;
@@ -2662,6 +2674,27 @@ namespace wolvrix::lib::transform
             return out;
         }
 
+        void appendFirrtlEffectEdges(std::vector<std::vector<uint32_t>> &dag,
+                                     std::span<const core::OperationId> effects,
+                                     const std::vector<uint32_t> &ownerByOpIndex)
+        {
+            uint32_t previous = kInvalidActivitySupernodeId;
+            for (const auto effect : effects)
+            {
+                const uint32_t owner = ownerByOpIndex[effect.index];
+                if (owner == kInvalidActivitySupernodeId)
+                {
+                    continue;
+                }
+                if (previous != kInvalidActivitySupernodeId && previous != owner &&
+                    std::ranges::find(dag[previous], owner) == dag[previous].end())
+                {
+                    dag[previous].push_back(owner);
+                }
+                previous = owner;
+            }
+        }
+
         void buildComputeDag(ComputeRewriteBuild &build,
                              const std::vector<uint32_t> &nodeOfOpByIndex,
                              const wolvrix::lib::core::Graph &graph)
@@ -2706,6 +2739,7 @@ namespace wolvrix::lib::transform
                     }
                 }
             }
+            appendFirrtlEffectEdges(build.computeDag, build.orderedFirrtlEffects, nodeOfOpByIndex);
             for (auto &succs : build.computeDag)
             {
                 std::sort(succs.begin(), succs.end());
@@ -4248,8 +4282,13 @@ namespace wolvrix::lib::transform
             {
                 dag.addNode(opId);
             }
+            std::vector<core::OperationId> effects;
             for (const auto opId : uniqueOps)
             {
+                if (isFirrtlEffect(graph, opId))
+                {
+                    effects.push_back(opId);
+                }
                 for (const auto operand : graph.opOperands(opId))
                 {
                     const auto defOp = graph.valueDef(operand);
@@ -4258,6 +4297,13 @@ namespace wolvrix::lib::transform
                         dag.addEdge(defOp, opId);
                     }
                 }
+            }
+            // FIRRTL lowering appends tasks in statement order. A task with
+            // fewer data dependencies can otherwise pass an earlier fatal.
+            std::ranges::sort(effects, {}, &core::OperationId::index);
+            for (std::size_t i = 1; i < effects.size(); ++i)
+            {
+                dag.addEdge(effects[i - 1], effects[i]);
             }
 
             try
@@ -4319,6 +4365,7 @@ namespace wolvrix::lib::transform
             out.canonicalValues = canonicalValues;
             out.declaredValueComputeNodeBoundary = options.declaredValueComputeNodeBoundary;
             out.computeNodeOfOp.assign(opClasses.size(), kInvalidActivitySupernodeId);
+            out.orderedFirrtlEffects = opData.orderedFirrtlEffects;
             ComputeNodeBuilder builder(graph, options, opData, opClasses, out, error);
 
             const std::size_t maxCommitOps = options.maxOpInCommitSupernode;
@@ -4902,6 +4949,8 @@ namespace wolvrix::lib::transform
                     }
                 }
             }
+            // Effect ordering contributes no value-change activation edges.
+            appendFirrtlEffectEdges(build.dag, rewrite.orderedFirrtlEffects, supernodeOfOp);
             for (auto &succs : build.dag)
             {
                 std::sort(succs.begin(), succs.end());
@@ -6051,8 +6100,6 @@ namespace wolvrix::lib::transform
 
         std::string validateActivityScheduleInput(const core::Graph &graph)
         {
-            if (graph.semanticTree())
-                return "SemanticTree Node membership is not supported";
             return detail::validateRtlInput(graph);
         }
 
@@ -6206,7 +6253,9 @@ namespace wolvrix::lib::transform
         bool sourceCloneGraphChanged = false;
         const auto sourceCloneStart = std::chrono::steady_clock::now();
         logInfo("activity-schedule progress: source_clone start");
-        if (!cloneSourceUsesForCompute(*graph,
+        // A source clone redirects operand uses. Keep the original producer
+        // when those uses can carry semantic boundary references.
+        if (!graph->semanticTree() && !cloneSourceUsesForCompute(*graph,
                                        opClasses,
                                        precloneStats,
                                        canonicalValues,

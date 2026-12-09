@@ -147,6 +147,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/memory_init_check.cpp
     lib/transform/memory_read_retime.cpp
     lib/transform/memory_write_coalesce.cpp
+    lib/transform/reg_to_mem.cpp
     lib/transform/multidriven_guard.cpp
     lib/transform/blackbox_guard.cpp
     lib/transform/comb_lane_pack.cpp
@@ -1010,6 +1011,12 @@ target_link_libraries(transform-memory-write-coalesce PRIVATE wolvrix-lib)
 target_compile_definitions(transform-memory-write-coalesce PRIVATE
     WOLF_MEMORY_COALESCE_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}/memory_write_coalesce")
 register_test_exe(transform-memory-write-coalesce)
+
+add_executable(transform-reg-to-mem tests/transform/test_reg_to_mem.cpp)
+target_link_libraries(transform-reg-to-mem PRIVATE wolvrix-lib)
+target_compile_definitions(transform-reg-to-mem PRIVATE
+    WOLV_REG_TO_MEM_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}/reg_to_mem")
+register_test_exe(transform-reg-to-mem)
 
 # transform: strip-debug
 add_executable(transform-strip-debug

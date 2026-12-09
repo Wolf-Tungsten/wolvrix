@@ -23,6 +23,7 @@
 #include "transform/multidriven_guard.hpp"
 #include "transform/mux_tree_fold.hpp"
 #include "transform/predicate_set.hpp"
+#include "transform/reg_to_mem.hpp"
 #include "transform/register_write_normalize.hpp"
 #include "transform/remove_singleton_state_axis.hpp"
 #include "transform/repcut.hpp"
@@ -85,6 +86,7 @@ namespace wolvrix::lib::transform
             "multidriven-guard",
             "mux-tree-fold",
             "predicate-set",
+            "reg-to-mem",
             "register-write-normalize",
             "hier-flatten",
             "instance-inline",
@@ -1344,6 +1346,15 @@ namespace wolvrix::lib::transform
                 return nullptr;
             }
             return std::make_unique<MemoryWriteCoalescePass>();
+        }
+        if (normalized == "reg-to-mem")
+        {
+            if (!args.empty())
+            {
+                error = "reg-to-mem does not accept arguments";
+                return nullptr;
+            }
+            return std::make_unique<RegToMemPass>();
         }
         if (normalized == "latch-transparent-read")
         {

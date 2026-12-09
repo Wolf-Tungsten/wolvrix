@@ -2146,7 +2146,8 @@ namespace wolvrix::lib::emit
                                                    const DeferNegedgePlan &deferNegedgePlan = {},
                                                    bool compactInputChanges = false,
                                                    bool repcutReceiverPull = false,
-                                                   bool *outReceiverPullActive = nullptr)
+                                                   bool *outReceiverPullActive = nullptr,
+                                                   bool emitPgoProbeHooks = false)
         {
             const std::string simClass = grhSim ? "WolviRepCutGrhSimSim" : "WolviRepCutVerilatorSim";
             const std::string simStem = grhSim ? "wolvi_repcut_grhsim_sim" : "wolvi_repcut_verilator_sim";
@@ -4057,7 +4058,14 @@ namespace wolvrix::lib::emit
             commonSource << "#include <unistd.h>\n";
             commonSource << "#include <pthread.h>\n";
             commonSource << "#include <sched.h>\n";
-            commonSource << "#endif\n\n";
+            commonSource << "#endif\n";
+            if (grhSim && emitPgoProbeHooks)
+            {
+                commonSource << "#ifdef WOLVRIX_PGO_PROBE\n";
+                commonSource << "#include \"grhsim_pgo_probe_state.hpp\"\n";
+                commonSource << "#endif\n";
+            }
+            commonSource << "\n";
             commonSource << "namespace {\n";
             if (grhSim)
             {
@@ -4588,6 +4596,24 @@ namespace wolvrix::lib::emit
                 commonSource << "  if (!forkedUncloned) {\n";
                 commonSource << "    try { flush_deferred_negedge_(); } catch (...) {}\n";
                 commonSource << "  }\n";
+            }
+            if (grhSim && emitPgoProbeHooks)
+            {
+                commonSource << "#ifdef WOLVRIX_PGO_PROBE\n";
+                commonSource << "  {\n";
+                commonSource << "    constexpr std::size_t kPgoNumParts = " << manifest.units.size() << "u;\n";
+                commonSource << "    std::vector<double> evalMs(kPgoNumParts, 0.0);\n";
+                commonSource << "    std::vector<double> inMs(kPgoNumParts, 0.0);\n";
+                commonSource << "    std::vector<double> updMs(kPgoNumParts, 0.0);\n";
+                commonSource << "    for (std::size_t p = 0; p < kPgoNumParts; ++p) {\n";
+                commonSource << "      const auto st = collect_part_timing_stats_(p);\n";
+                commonSource << "      evalMs[p] = static_cast<double>(st.eval_ns) / 1.0e6;\n";
+                commonSource << "      inMs[p] = static_cast<double>(st.input_apply_ns) / 1.0e6;\n";
+                commonSource << "      updMs[p] = static_cast<double>(st.update_push_ns) / 1.0e6;\n";
+                commonSource << "    }\n";
+                commonSource << "    grhsim_pgo_probe::dump_raw_counts(evalMs.data(), inMs.data(), updMs.data());\n";
+                commonSource << "  }\n";
+                commonSource << "#endif\n";
             }
             commonSource << "  report_step_timing_();\n";
             commonSource << "  report_part_timing_();\n";
@@ -5452,6 +5478,60 @@ namespace wolvrix::lib::emit
                 }
             };
 
+            std::string pgoResetExpr = "false";
+            std::string pgoFallbackClockExpr = "true";
+            if (grhSim && emitPgoProbeHooks)
+            {
+                for (const auto &signal : topInputs)
+                {
+                    if (signal.desc.isWide) continue;
+                    if (signal.originalName == "reset" || signal.originalName == "rst")
+                    {
+                        pgoResetExpr = signal.memberName + " != 0";
+                        break;
+                    }
+                    if (signal.originalName == "reset_n" || signal.originalName == "rst_n")
+                    {
+                        pgoResetExpr = signal.memberName + " == 0";
+                    }
+                }
+                if (!deferNegedgePlan.clockTopPort.empty())
+                {
+                    if (const auto clkIt = topInputByPort.find(deferNegedgePlan.clockTopPort);
+                        clkIt != topInputByPort.end() && !clkIt->second.desc.isWide)
+                    {
+                        pgoFallbackClockExpr = clkIt->second.memberName + " != 0";
+                    }
+                }
+                else
+                {
+                    for (const auto &signal : topInputs)
+                    {
+                        if (signal.desc.isWide) continue;
+                        if (signal.originalName == "clock" || signal.originalName == "clk")
+                        {
+                            pgoFallbackClockExpr = signal.memberName + " != 0";
+                            break;
+                        }
+                    }
+                }
+            }
+            const auto emitPgoStepEntryHook = [&](std::string_view clockExpr)
+            {
+                if (!grhSim || !emitPgoProbeHooks) return;
+                commonSource << "#ifdef WOLVRIX_PGO_PROBE\n";
+                commonSource << "  if (grhsim_pgo_probe::on_step_entry(" << pgoResetExpr << ", " << clockExpr << ")) {\n";
+                commonSource << "    step_timing_ = {};\n";
+                commonSource << "    for (auto& s : part_timing_stats_) s = {};\n";
+                commonSource << "    for (auto& ws : part_timing_worker_stats_) ws = {};\n";
+                if (fastTscTiming)
+                {
+                    commonSource << "    cached_tsc_to_ns_ = 0.0;\n";
+                }
+                commonSource << "  }\n";
+                commonSource << "#endif\n";
+            };
+
             if (deferNegedgeActive)
             {
                 const std::string clockMember = topInputByPort.at(deferNegedgePlan.clockTopPort).memberName;
@@ -5574,6 +5654,7 @@ namespace wolvrix::lib::emit
                 commonSource << "  ++step_count_;\n";
                 commonSource << "  ++step_timing_.steps;\n";
                 commonSource << "  ++step_timing_.barrier_dispatches;\n";
+                emitPgoStepEntryHook(clockMember + " != 0");
                 commonSource << "  const auto stepBegin = " << clockNowExpr() << ";\n";
                 if (receiverPullActive)
                 {
@@ -5655,6 +5736,7 @@ namespace wolvrix::lib::emit
                 {
                     commonSource << "  ++fused_sync_epoch_;\n";
                 }
+                emitPgoStepEntryHook("true");
                 commonSource << "  const auto stepBegin = " << clockNowExpr() << ";\n";
                 if (receiverPullActive)
                 {
@@ -5727,6 +5809,7 @@ namespace wolvrix::lib::emit
                 commonSource << "  ++step_count_;\n";
                 commonSource << "  ++step_timing_.steps;\n";
                 commonSource << "  ++step_timing_.barrier_dispatches;\n";
+                emitPgoStepEntryHook(pgoFallbackClockExpr);
                 commonSource << "  const auto stepBegin = " << clockNowExpr() << ";\n";
                 if (repcutFuseLoadEpoch)
                 {
@@ -6304,13 +6387,13 @@ namespace wolvrix::lib::emit
                      attribute != "sparse_batch_dispatch" && attribute != "repcut_input_summary" &&
                      attribute != "mux1h_table_read" && attribute != "repcut_defer_negedge" &&
                      attribute != "repcut_tsc_timing" && attribute != "repcut_receiver_pull" &&
-                     attribute != "compact_input_changes") ||
+                     attribute != "compact_input_changes" && attribute != "emit_pgo_probe_hooks") ||
                     (value != "0" && value != "1"))
                 {
                     reportError("GrhSIM RepCut accepts only proved_zero_value_elision, input_dirty_tracking, output_dirty_tracking, "
                                 "accumulate_bank, repcut_fuse_load_epoch, repcut_skip_empty_update, sparse_batch_dispatch, "
                                 "repcut_input_summary, mux1h_table_read, repcut_defer_negedge, repcut_tsc_timing, "
-                                "repcut_receiver_pull and compact_input_changes "
+                                "repcut_receiver_pull, compact_input_changes and emit_pgo_probe_hooks "
                                 "emitter attributes with values 0 or 1; "
                                 "waveform and per-model perf are disabled");
                     result.success = false;
@@ -6927,6 +7010,8 @@ namespace wolvrix::lib::emit
             grhSim && parseRepcutBoolAttr("repcut_tsc_timing", "WOLVRIX_REPCUT_TSC_TIMING");
         const bool repcutReceiverPull =
             grhSim && parseRepcutBoolAttr("repcut_receiver_pull", "WOLVRIX_REPCUT_RECEIVER_PULL");
+        const bool emitPgoProbeHooks =
+            grhSim && parseRepcutBoolAttr("emit_pgo_probe_hooks", "WOLVRIX_GRHSIM_EMIT_PGO_HOOKS");
         const bool explicitCompactInputChanges =
             options.attributes.contains("compact_input_changes") ||
             (std::getenv("WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES") != nullptr &&
@@ -7314,6 +7399,11 @@ namespace wolvrix::lib::emit
                         {
                             modelOptions.attributes["compact_input_changes"] = "1";
                         }
+                        if (emitPgoProbeHooks)
+                        {
+                            modelOptions.attributes["emit_pgo_probe_hooks"] = "1";
+                            modelOptions.attributes["pgo_part_index"] = std::to_string(u);
+                        }
                         modelOptions.attributes.erase("fused_posedge_clock_port");
                         if (const auto fusedClkIt =
                                 deferNegedgePlan.singleEvalFusedClockShimPortByInstance.find(unit.instanceName);
@@ -7463,7 +7553,8 @@ namespace wolvrix::lib::emit
             deferNegedgePlan,
             compactInputChanges,
             repcutReceiverPull,
-            &receiverPullActive);
+            &receiverPullActive,
+            emitPgoProbeHooks);
         if (repcutReceiverPull && diagnostics() != nullptr)
         {
             std::ostringstream msg;
@@ -7550,6 +7641,40 @@ namespace wolvrix::lib::emit
             *makefile << generateGrhSimMakefile(manifest, sourceNames);
             result.artifacts.push_back(facadePath.string());
             result.artifacts.push_back(makefilePath.string());
+            const auto pgoManifestPath = packageDir / "pgo_layout_manifest.json";
+            if (emitPgoProbeHooks)
+            {
+                auto pgoManifest = openOutputFile(pgoManifestPath);
+                if (!pgoManifest) { result.success = false; return result; }
+                *pgoManifest << "{\n"
+                             << "  \"schema_version\": 1,\n"
+                             << "  \"format\": \"GRHSIM_PGOL_1\",\n"
+                             << "  \"top_module\": \"" << manifest.topModule << "\",\n"
+                             << "  \"num_parts\": " << manifest.units.size() << ",\n"
+                             << "  \"common_cpp\": \"" << wrapperStem << "_common.cpp\",\n"
+                             << "  \"parts\": [\n";
+                for (std::size_t u = 0; u < manifest.units.size(); ++u)
+                {
+                    const auto &unit = manifest.units[u];
+                    const std::string modelName = unit.backendModelName + "_model";
+                    *pgoManifest << "    {\n"
+                                 << "      \"part\": " << u << ",\n"
+                                 << "      \"instance_name\": \"" << unit.instanceName << "\",\n"
+                                 << "      \"adapter_name\": \"" << unit.backendModelName << "\",\n"
+                                 << "      \"model_name\": \"" << modelName << "\",\n"
+                                 << "      \"layout_file\": \"grhsim_" << modelName << "_pgo_layout.bin\",\n"
+                                 << "      \"ids_header\": \"grhsim_" << modelName << "_pgo_ids.hpp\"\n"
+                                 << "    }" << (u + 1 < manifest.units.size() ? "," : "") << "\n";
+                }
+                *pgoManifest << "  ]\n"
+                             << "}\n";
+                result.artifacts.push_back(pgoManifestPath.string());
+            }
+            else
+            {
+                std::error_code pgoCleanEc;
+                std::filesystem::remove(pgoManifestPath, pgoCleanEc);
+            }
             return result;
         }
 

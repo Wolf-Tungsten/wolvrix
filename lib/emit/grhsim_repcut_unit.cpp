@@ -280,7 +280,7 @@ namespace wolvrix::lib::emit::detail
             for (auto &artifact : result.artifacts)
             {
                 const std::filesystem::path path(artifact);
-                if (path.extension() != ".cpp" && path.extension() != ".hpp") continue;
+                if (path.extension() != ".cpp" && path.extension() != ".hpp" && path.extension() != ".bin") continue;
                 const auto flatPath = packageDir / path.filename();
                 std::error_code ec;
                 std::filesystem::rename(path, flatPath, ec);

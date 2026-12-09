@@ -1887,6 +1887,248 @@ namespace wolvrix::lib::emit
             }
         }
 
+        // Native PGO probe metadata & zero-overhead conditional instrumentation helpers.
+        // Inactive unless EmitModel::emitPgoProbeHooks is explicitly enabled (Stage-1 PGO).
+        inline std::uint64_t pgoFnv1a64(std::string_view text) noexcept
+        {
+            std::uint64_t h = UINT64_C(0xcbf29ce484222325);
+            for (unsigned char c : text)
+            {
+                h ^= static_cast<std::uint64_t>(c);
+                h *= UINT64_C(0x100000001b3);
+            }
+            return h;
+        }
+
+        struct PgoOpMeasureState
+        {
+            std::ostringstream *stream = nullptr;
+            std::vector<std::pair<std::size_t, std::size_t>> coldSpans;
+            std::size_t concatFields = 0;
+        };
+
+        thread_local PgoOpMeasureState *g_pgoOpMeasure = nullptr;
+
+        struct ScopedPgoColdSpan
+        {
+            PgoOpMeasureState *state = nullptr;
+            std::size_t startPos = 0;
+
+            ScopedPgoColdSpan(std::ostream &s, bool isConditional) noexcept
+            {
+                if (isConditional && g_pgoOpMeasure != nullptr &&
+                    static_cast<const std::ostream *>(g_pgoOpMeasure->stream) == &s)
+                {
+                    state = g_pgoOpMeasure;
+                    const auto pos = state->stream->tellp();
+                    startPos = pos >= 0 ? static_cast<std::size_t>(pos) : 0u;
+                }
+            }
+
+            ~ScopedPgoColdSpan() noexcept
+            {
+                if (state != nullptr)
+                {
+                    const auto pos = state->stream->tellp();
+                    const std::size_t endPos = pos >= 0 ? static_cast<std::size_t>(pos) : startPos;
+                    if (endPos > startPos)
+                    {
+                        state->coldSpans.emplace_back(startPos, endPos);
+                    }
+                }
+            }
+        };
+
+        struct PgoBitEntry
+        {
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> ops;
+            std::vector<std::uint64_t> valSlices;
+        };
+
+        struct PgoSchedGroupRecorder
+        {
+            std::size_t groupIndex = 0;
+            std::string fileName;
+            bool hasHooks = false;
+            std::map<std::uint32_t, PgoBitEntry> bitEntries;
+            std::vector<std::vector<std::uint64_t>> commitGuards;
+            std::vector<std::uint64_t> dpiSites;
+            std::size_t maxActiveWord = 0;
+        };
+
+        inline std::uint32_t scorePgoEmittedOpQ4(
+            std::string_view fullBuf,
+            std::size_t opStart,
+            std::size_t opEnd,
+            const std::vector<std::pair<std::size_t, std::size_t>> &coldSpans,
+            std::size_t concatFields) noexcept
+        {
+            if (opEnd > fullBuf.size()) opEnd = fullBuf.size();
+            if (opStart >= opEnd && concatFields == 0u) return 0u;
+            std::size_t hotSemis = 0;
+            std::size_t coldSemis = 0;
+            bool inLineComment = false;
+            bool inString = false;
+            for (std::size_t i = opStart; i < opEnd; ++i)
+            {
+                const char c = fullBuf[i];
+                if (inLineComment)
+                {
+                    if (c == '\n') inLineComment = false;
+                    continue;
+                }
+                if (inString)
+                {
+                    if (c == '\\' && i + 1 < opEnd) { ++i; continue; }
+                    if (c == '"') inString = false;
+                    continue;
+                }
+                if (c == '/' && i + 1 < opEnd && fullBuf[i + 1] == '/')
+                {
+                    inLineComment = true;
+                    ++i;
+                    continue;
+                }
+                if (c == '"')
+                {
+                    inString = true;
+                    continue;
+                }
+                if (c == ';')
+                {
+                    bool isCold = false;
+                    for (const auto &[cb, ce] : coldSpans)
+                    {
+                        if (i >= cb && i < ce)
+                        {
+                            isCold = true;
+                            break;
+                        }
+                    }
+                    if (isCold) ++coldSemis;
+                    else ++hotSemis;
+                }
+            }
+            if (hotSemis == 0u && coldSemis == 0u && concatFields == 0u) return 0u;
+            const std::size_t adjHot = std::max<std::size_t>(1u, hotSemis);
+            const double w = std::clamp(
+                static_cast<double>(adjHot) + 0.2 * static_cast<double>(coldSemis) +
+                    1.25 * static_cast<double>(concatFields),
+                1.0,
+                200.0);
+            const auto q4 = static_cast<std::int64_t>(std::llround(16.0 * w));
+            return static_cast<std::uint32_t>(std::clamp<std::int64_t>(q4, 1, 65535));
+        }
+
+        inline std::optional<std::string> writePgoIdsHeader(
+            const std::filesystem::path &idsHeaderPath,
+            const std::vector<PgoSchedGroupRecorder> &recorders)
+        {
+            std::ofstream os(idsHeaderPath, std::ios::out | std::ios::trunc);
+            if (!os.is_open()) return "failed to open PGO IDs header: " + idsHeaderPath.string();
+            os << "#pragma once\n\n";
+            std::size_t commitBase = 0;
+            std::size_t dpiBase = 0;
+            for (const auto &rec : recorders)
+            {
+                if (rec.hasHooks)
+                {
+                    os << "#define GRHSIM_PGO_COMMIT_BASE_G" << rec.groupIndex << " " << commitBase << "u\n";
+                    os << "#define GRHSIM_PGO_DPI_BASE_G" << rec.groupIndex << " " << dpiBase << "u\n";
+                }
+                commitBase += rec.commitGuards.size();
+                dpiBase += rec.dpiSites.size();
+            }
+            if (!os) return "failed to write PGO IDs header: " + idsHeaderPath.string();
+            return std::nullopt;
+        }
+
+        inline std::optional<std::string> writePgoLayoutBinary(
+            const std::filesystem::path &layoutPath,
+            std::uint32_t partIndex,
+            const std::string &evalFilename,
+            std::size_t evalMaxActiveWord,
+            const std::vector<PgoSchedGroupRecorder> &recorders)
+        {
+            std::size_t maxWord = evalMaxActiveWord;
+            std::vector<std::string> hookedFiles;
+            hookedFiles.push_back(evalFilename);
+            std::map<std::uint32_t, PgoBitEntry> mergedBits;
+            std::vector<std::vector<std::uint64_t>> allGuards;
+            std::vector<std::uint64_t> allDpiSites;
+            for (const auto &rec : recorders)
+            {
+                if (rec.maxActiveWord > maxWord) maxWord = rec.maxActiveWord;
+                if (rec.hasHooks) hookedFiles.push_back(rec.fileName);
+                for (const auto &[bitIdx, entry] : rec.bitEntries)
+                {
+                    auto &dst = mergedBits[bitIdx];
+                    dst.ops.insert(dst.ops.end(), entry.ops.begin(), entry.ops.end());
+                    dst.valSlices.insert(dst.valSlices.end(), entry.valSlices.begin(), entry.valSlices.end());
+                }
+                for (const auto &g : rec.commitGuards) allGuards.push_back(g);
+                for (std::uint64_t dh : rec.dpiSites) allDpiSites.push_back(dh);
+            }
+            const std::uint32_t numComputeBits =
+                static_cast<std::uint32_t>((((maxWord + 16u) * 8u) + 63u) & ~std::size_t{63});
+            const std::uint32_t numCommitGuards =
+                static_cast<std::uint32_t>(std::max<std::size_t>(1u, allGuards.size()));
+            const std::uint32_t numDpiSites =
+                static_cast<std::uint32_t>(std::max<std::size_t>(1u, allDpiSites.size()));
+
+            std::ofstream os(layoutPath, std::ios::out | std::ios::binary | std::ios::trunc);
+            if (!os.is_open()) return "failed to open PGO layout file: " + layoutPath.string();
+            auto writePod = [&](const auto &v) {
+                os.write(reinterpret_cast<const char *>(&v), sizeof(v));
+            };
+            static constexpr char kPgoLayoutMagic[16] = {
+                'G', 'R', 'H', 'S', 'I', 'M', '_', 'P', 'G', 'O', 'L', '_', '1', '\0', '\0', '\0'};
+            os.write(kPgoLayoutMagic, sizeof(kPgoLayoutMagic));
+            writePod(partIndex);
+            writePod(numComputeBits);
+            writePod(numCommitGuards);
+            writePod(numDpiSites);
+            const std::uint32_t numHookedFiles = static_cast<std::uint32_t>(hookedFiles.size());
+            const std::uint32_t numBitEntries = static_cast<std::uint32_t>(mergedBits.size());
+            const std::uint32_t numGuardEntries = static_cast<std::uint32_t>(allGuards.size());
+            const std::uint32_t numDpiEntries = static_cast<std::uint32_t>(allDpiSites.size());
+            writePod(numHookedFiles);
+            writePod(numBitEntries);
+            writePod(numGuardEntries);
+            writePod(numDpiEntries);
+
+            for (const auto &fn : hookedFiles)
+            {
+                const std::uint32_t len = static_cast<std::uint32_t>(fn.size());
+                writePod(len);
+                os.write(fn.data(), static_cast<std::streamsize>(len));
+            }
+            for (const auto &[bitIdx, entry] : mergedBits)
+            {
+                writePod(bitIdx);
+                const std::uint32_t nOps = static_cast<std::uint32_t>(entry.ops.size());
+                const std::uint32_t nVals = static_cast<std::uint32_t>(entry.valSlices.size());
+                writePod(nOps);
+                writePod(nVals);
+                for (const auto &[opHash, stmtQ4] : entry.ops)
+                {
+                    writePod(opHash);
+                    writePod(stmtQ4);
+                }
+                for (std::uint64_t vh : entry.valSlices) writePod(vh);
+            }
+            for (const auto &ops : allGuards)
+            {
+                const std::uint32_t nOps = static_cast<std::uint32_t>(ops.size());
+                writePod(nOps);
+                for (std::uint64_t oh : ops) writePod(oh);
+            }
+            for (std::uint64_t dh : allDpiSites) writePod(dh);
+
+            if (!os) return "failed to write PGO layout file: " + layoutPath.string();
+            return std::nullopt;
+        }
+
         void emitConditionalActivationStatements(std::ostream &stream,
                                                  std::string_view activeExpr,
                                                  std::string_view activeCountExpr,
@@ -1904,6 +2146,7 @@ namespace wolvrix::lib::emit
             {
                 return;
             }
+            ScopedPgoColdSpan pgoColdSpan(stream, conditionExpr != "true");
 
             std::vector<uint32_t> localIndices;
             std::vector<uint32_t> globalIndices;
@@ -3461,6 +3704,8 @@ namespace wolvrix::lib::emit
                    name == prefixText + "_state.o" ||
                    name == prefixText + "_eval.cpp" ||
                    name == prefixText + "_eval.o" ||
+                   name == prefixText + "_pgo_ids.hpp" ||
+                   name == prefixText + "_pgo_layout.bin" ||
                    name == archiveName ||
                    name.rfind(prefixText + "_state_", 0) == 0 ||
                    name.rfind(prefixText + "_sched_", 0) == 0;
@@ -5015,6 +5260,9 @@ namespace wolvrix::lib::emit
             std::vector<uint8_t> supernodeHasComputePart;
             std::vector<uint8_t> supernodeHasCommitPart;
             bool emitRuntimeProfile = false;
+            bool emitPgoProbeHooks = false;
+            std::uint32_t pgoPartIndex = 0;
+            std::string pgoIdsHeaderFilename;
             std::vector<std::size_t> runtimeProfileSourceOpsBySupernode;
             std::vector<std::size_t> runtimeProfileComputeOpsBySupernode;
             std::vector<std::size_t> runtimeProfileSinkOpsBySupernode;
@@ -20973,6 +21221,10 @@ template<class Index>
                                              const Operation &op,
                                              const std::vector<std::string> &operands)
         {
+            if (g_pgoOpMeasure != nullptr)
+            {
+                g_pgoOpMeasure->concatFields += operands.size();
+            }
             const std::string valuesExpr = scalarConcatValueArrayExpr(operands);
             const auto uniformWidth = concatUniformOperandWidth(graph, op);
             const int32_t resultWidth =
@@ -25591,7 +25843,8 @@ template<class Index>
                                                              const EmitModel &model,
                                                              const AccumulateBankSection &section,
                                                              const std::string &eventExpr,
-                                                             const SupernodeLocalExprContext *context)
+                                                             const SupernodeLocalExprContext *context,
+                                                             PgoSchedGroupRecorder *pgoRecorder = nullptr)
         {
             const std::string bank = regToMemIntentStorageFieldName(kAccumulateBankGroup);
             const std::string slots = scalarLogicSlotFieldName("value_", ValueSlotScalarKind::kU64);
@@ -25602,6 +25855,28 @@ template<class Index>
             if (eventExpr != "true")
             {
                 stream << indent << "if (" << eventExpr << ") {\n";
+            }
+            if (model.emitPgoProbeHooks && pgoRecorder != nullptr)
+            {
+                std::vector<std::uint64_t> accOps;
+                for (std::size_t row = section.begin; row < section.end; ++row)
+                {
+                    const Operation wOp = graph.getOperation(model.accumulateBank[row].opId);
+                    const std::string_view sym = wOp.symbolText();
+                    if (!sym.starts_with("repcut_")) accOps.push_back(pgoFnv1a64(sym));
+                }
+                if (!accOps.empty())
+                {
+                    const std::size_t localIdx = pgoRecorder->commitGuards.size();
+                    pgoRecorder->commitGuards.push_back(std::move(accOps));
+                    pgoRecorder->hasHooks = true;
+                    stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                           << indent << "if (unlikely(grhsim_pgo_probe::g_sampling_active.load(std::memory_order_relaxed))) "
+                           << "grhsim_pgo_probe::record_commit(" << model.pgoPartIndex
+                           << "u, GRHSIM_PGO_COMMIT_BASE_G" << pgoRecorder->groupIndex
+                           << " + " << localIdx << "u);\n"
+                           << "#endif\n";
+                }
             }
             stream << indent << "{\n";
             stream << indent << "    for (std::size_t row = 0; row < " << count << "u; ++row) {\n";
@@ -31188,7 +31463,8 @@ template<class Index>
             std::string_view indent,
             const ActivationEmitContext *activationContext = nullptr,
             const SupernodeLocalExprContext *context = nullptr,
-            bool trackCommitActivation = false)
+            bool trackCommitActivation = false,
+            PgoSchedGroupRecorder *pgoRecorder = nullptr)
         {
             if (group.opIds.empty() || group.ranges.empty())
             {
@@ -31209,9 +31485,33 @@ template<class Index>
             const std::string stateRefExpr = resolvedStateRefExpr(state, context);
             const std::string innerIndent = std::string(indent) + "    ";
 
+            std::optional<std::size_t> pgoLocalGuardIdx;
+            if (model.emitPgoProbeHooks && pgoRecorder != nullptr)
+            {
+                std::vector<std::uint64_t> affOps;
+                for (OperationId wOpId : group.opIds)
+                {
+                    const Operation wOp = graph.getOperation(wOpId);
+                    const std::string_view sym = wOp.symbolText();
+                    if (!sym.starts_with("repcut_")) affOps.push_back(pgoFnv1a64(sym));
+                }
+                if (!affOps.empty())
+                {
+                    pgoLocalGuardIdx = pgoRecorder->commitGuards.size();
+                    pgoRecorder->commitGuards.push_back(std::move(affOps));
+                    pgoRecorder->hasHooks = true;
+                }
+            }
+
             stream << indent << "// Ordered memory write affine group: " << group.opIds.size()
                    << " writers in " << group.ranges.size() << " ranges.\n";
             stream << indent << "{\n";
+            if (pgoLocalGuardIdx.has_value())
+            {
+                stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                       << innerIndent << "bool _pgo_aff_fired = false;\n"
+                       << "#endif\n";
+            }
             if (hasReaders)
             {
                 stream << innerIndent << "std::uint64_t " << changedRowsName << " = UINT64_C(0);\n";
@@ -31234,6 +31534,12 @@ template<class Index>
                 stream << innerIndent << "    if (value_bool_slots_[" << condIndexExpr << "] == 0) {\n";
                 stream << innerIndent << "        continue;\n";
                 stream << innerIndent << "    }\n";
+                if (pgoLocalGuardIdx.has_value())
+                {
+                    stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                           << innerIndent << "    _pgo_aff_fired = true;\n"
+                           << "#endif\n";
+                }
                 stream << innerIndent << "    const std::size_t " << rowName
                        << " = static_cast<std::size_t>(value_u8_slots_[" << addrIndexExpr << "]) & "
                        << (static_cast<std::size_t>(state.rowCount) - 1u) << "u;\n";
@@ -31275,6 +31581,15 @@ template<class Index>
                                                     changedRowName);
                 stream << innerIndent << "    }\n";
                 stream << innerIndent << "}\n";
+            }
+            if (pgoLocalGuardIdx.has_value())
+            {
+                stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                       << innerIndent << "if (_pgo_aff_fired && unlikely(grhsim_pgo_probe::g_sampling_active.load(std::memory_order_relaxed))) "
+                       << "grhsim_pgo_probe::record_commit(" << model.pgoPartIndex
+                       << "u, GRHSIM_PGO_COMMIT_BASE_G" << pgoRecorder->groupIndex
+                       << " + " << *pgoLocalGuardIdx << "u);\n"
+                       << "#endif\n";
             }
             stream << indent << "}\n";
             (void)graph;
@@ -32290,7 +32605,8 @@ template<class Index>
                                                       bool eventQualifiedBitmapContinuation,
                                                       CommitExactEventStats *commitExactEventStats,
                                                       const PriorityMuxCommitDemandPlan *priorityMuxCommitDemandPlan,
-                                                      std::uint64_t maxOutputFileBytes)
+                                                      std::uint64_t maxOutputFileBytes,
+                                                      PgoSchedGroupRecorder *pgoRecorder = nullptr)
         {
             if (auto error = ensureOutputDirectory(schedPath))
             {
@@ -32330,6 +32646,35 @@ template<class Index>
             }
             PlaLutRegistry plaLutRegistry;
             std::ostringstream stream;
+            PgoOpMeasureState pgoOpMeasure;
+            pgoOpMeasure.stream = &stream;
+
+            auto emitPgoCommitGuardHook = [&](std::string_view indent,
+                                              std::span<const OperationId> writeOps,
+                                              bool fullpassVariant)
+            {
+                if (!model.emitPgoProbeHooks || fullpassVariant || pgoRecorder == nullptr) return;
+                std::vector<std::uint64_t> opHashes;
+                opHashes.reserve(writeOps.size());
+                for (OperationId wOpId : writeOps)
+                {
+                    const Operation wOp = graph.getOperation(wOpId);
+                    if (!isWritePortKind(wOp.kind())) continue;
+                    const std::string_view sym = wOp.symbolText();
+                    if (sym.starts_with("repcut_")) continue;
+                    opHashes.push_back(pgoFnv1a64(sym));
+                }
+                if (opHashes.empty()) return;
+                const std::size_t localIdx = pgoRecorder->commitGuards.size();
+                pgoRecorder->commitGuards.push_back(std::move(opHashes));
+                pgoRecorder->hasHooks = true;
+                stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                       << indent << "if (unlikely(grhsim_pgo_probe::g_sampling_active.load(std::memory_order_relaxed))) "
+                       << "grhsim_pgo_probe::record_commit(" << model.pgoPartIndex
+                       << "u, GRHSIM_PGO_COMMIT_BASE_G" << pgoRecorder->groupIndex
+                       << " + " << localIdx << "u);\n"
+                       << "#endif\n";
+            };
 
             std::unordered_map<uint32_t, BoolProducerReducePlan> boolReducePlans;
             if (model.boolProducerReduce)
@@ -32595,6 +32940,21 @@ template<class Index>
                         }
                     }
                     const bool strictCohortLeader = payloadSupernodes.size() > 1u;
+                    const std::size_t dispatchActiveIdForPgo =
+                        dispatchSupernodeId < model.activeIdBySupernode.size()
+                            ? model.activeIdBySupernode[dispatchSupernodeId]
+                            : kInvalidIndex;
+                    const std::size_t dispatchActiveBitForPgo =
+                        dispatchActiveIdForPgo != kInvalidIndex
+                            ? (word.activeFlagWordIndex * kActiveFlagBitsPerWord +
+                               (dispatchActiveIdForPgo % kActiveFlagBitsPerWord))
+                            : kInvalidIndex;
+                    if (model.emitPgoProbeHooks && !fullpassVariant &&
+                        batch.phase == ScheduleBatch::Phase::kCompute && pgoRecorder != nullptr)
+                    {
+                        if (word.activeFlagWordIndex > pgoRecorder->maxActiveWord)
+                            pgoRecorder->maxActiveWord = word.activeFlagWordIndex;
+                    }
                     std::size_t strictPayloadWordIndex = word.activeFlagWordIndex;
                     for (std::size_t payloadIndex = 0;
                          payloadIndex < payloadSupernodes.size();
@@ -33181,6 +33541,78 @@ template<class Index>
                         ++opIndex;
                         continue;
                     }
+                    struct ScopedPgoComputeOpRecord
+                    {
+                        bool active = false;
+                        PgoSchedGroupRecorder *rec = nullptr;
+                        PgoOpMeasureState *meas = nullptr;
+                        std::uint32_t bit = 0;
+                        OperationKind kind = OperationKind::kConstant;
+                        std::string_view sym{};
+                        std::uint64_t sliceValHash = 0;
+                        bool hasSliceVal = false;
+                        std::size_t startPos = 0;
+
+                        ScopedPgoComputeOpRecord(bool enable,
+                                                 PgoSchedGroupRecorder *r,
+                                                 PgoOpMeasureState *mState,
+                                                 std::uint32_t b,
+                                                 const Graph &g,
+                                                 const EmitModel &m,
+                                                 const Operation &o)
+                            : active(enable), rec(r), meas(mState), bit(b), kind(o.kind()), sym(o.symbolText())
+                        {
+                            if (!active) return;
+                            if (kind == OperationKind::kSliceStatic && sym.starts_with("repcut_in_slice_") &&
+                                !o.results().empty())
+                            {
+                                const ValueId resVal = o.results().front();
+                                if (isMaterializedValue(m, resVal) || valueNeedsTrackedChange(m, resVal))
+                                {
+                                    hasSliceVal = true;
+                                    sliceValHash = pgoFnv1a64(g.symbolText(g.valueSymbol(resVal)));
+                                }
+                            }
+                            meas->coldSpans.clear();
+                            meas->concatFields = 0;
+                            const auto pos = meas->stream->tellp();
+                            startPos = pos >= 0 ? static_cast<std::size_t>(pos) : 0u;
+                            g_pgoOpMeasure = meas;
+                        }
+
+                        ~ScopedPgoComputeOpRecord()
+                        {
+                            if (!active) return;
+                            g_pgoOpMeasure = nullptr;
+                            const auto pos = meas->stream->tellp();
+                            const std::size_t endPos = pos >= 0 ? static_cast<std::size_t>(pos) : startPos;
+                            if (hasSliceVal)
+                            {
+                                if (endPos > startPos)
+                                {
+                                    rec->bitEntries[bit].valSlices.push_back(sliceValHash);
+                                }
+                                return;
+                            }
+                            if (sym.starts_with("repcut_") || kind == OperationKind::kDpicCall) return;
+                            const std::uint32_t q4 = scorePgoEmittedOpQ4(
+                                meas->stream->view(), startPos, endPos, meas->coldSpans, meas->concatFields);
+                            if (q4 > 0u)
+                            {
+                                rec->bitEntries[bit].ops.emplace_back(pgoFnv1a64(sym), q4);
+                            }
+                        }
+                    };
+                    ScopedPgoComputeOpRecord pgoOpScope(
+                        model.emitPgoProbeHooks && !fullpassVariant &&
+                            batch.phase == ScheduleBatch::Phase::kCompute &&
+                            pgoRecorder != nullptr && dispatchActiveBitForPgo != kInvalidIndex,
+                        pgoRecorder,
+                        &pgoOpMeasure,
+                        static_cast<std::uint32_t>(dispatchActiveBitForPgo),
+                        graph,
+                        model,
+                        op);
                     if (batch.phase == ScheduleBatch::Phase::kCommit)
                     {
                         if (const auto sectionIt = model.accumulateSectionByAnchor.find(opId);
@@ -33197,7 +33629,8 @@ template<class Index>
                             emitOpComment(stream, op, "            ");
                             if (auto error = emitAccumulateBankSection(
                                     stream, graph, model, model.accumulateSections[sectionIt->second],
-                                    eventAlreadyHandled ? std::string("true") : *eventExpr, &localExprContext))
+                                    eventAlreadyHandled ? std::string("true") : *eventExpr, &localExprContext,
+                                    fullpassVariant ? nullptr : pgoRecorder))
                             {
                                 return emitError(*error, std::string(op.symbolText()));
                             }
@@ -33630,6 +34063,18 @@ template<class Index>
                                     bool allowDataCompareBlocks,
                                     bool countLockstepStats) -> std::optional<std::string>
                             {
+                                if (model.emitPgoProbeHooks && !fullpassVariant && pgoRecorder != nullptr)
+                                {
+                                    std::vector<OperationId> subsetOps;
+                                    subsetOps.reserve(guardGroup.runIndices.size());
+                                    for (std::size_t pos = 0; pos < guardGroup.runIndices.size(); ++pos)
+                                    {
+                                        if (allowedLeaderPos != nullptr && !allowedLeaderPos->contains(pos))
+                                            continue;
+                                        subsetOps.push_back(supernodeOps[opIndex + guardGroup.runIndices[pos]]);
+                                    }
+                                    emitPgoCommitGuardHook(baseIndent, subsetOps, fullpassVariant);
+                                }
                                 if (allowedLeaderPos == nullptr)
                                 {
                                     for (const std::size_t relativeRunIndex : guardGroup.runIndices)
@@ -33967,7 +34412,8 @@ template<class Index>
                                                                                        "            ",
                                                                                        &activationContext,
                                                                                        &localExprContext,
-                                                                                       trackCommitActivation))
+                                                                                       trackCommitActivation,
+                                                                                       fullpassVariant ? nullptr : pgoRecorder))
                                     {
                                         return emitError(*error, orderedGroupIt->stateSymbol);
                                     }
@@ -34065,6 +34511,13 @@ template<class Index>
                             ++runEnd;
                         }
                         stream << "            if ((" << guardKey->condExpr << ") && (" << guardKey->eventExpr << ")) {\n";
+                        if (model.emitPgoProbeHooks && !fullpassVariant && pgoRecorder != nullptr)
+                        {
+                            emitPgoCommitGuardHook(
+                                "                ",
+                                std::span<const OperationId>(supernodeOps.data() + opIndex, runEnd - opIndex),
+                                fullpassVariant);
+                        }
                         for (std::size_t runIndex = opIndex; runIndex < runEnd; ++runIndex)
                         {
                             const auto runOpId = supernodeOps[runIndex];
@@ -34947,6 +35400,18 @@ template<class Index>
                             stream << ")";
                         }
                         stream << ") {\n";
+                        if (model.emitPgoProbeHooks && !fullpassVariant && pgoRecorder != nullptr &&
+                            !op.symbolText().starts_with("repcut_"))
+                        {
+                            const std::size_t localDpiIdx = pgoRecorder->dpiSites.size();
+                            pgoRecorder->dpiSites.push_back(pgoFnv1a64(op.symbolText()));
+                            pgoRecorder->hasHooks = true;
+                            stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                                   << "                grhsim_pgo_probe::ScopedDpiTimer _pgo_dpi_timer("
+                                   << model.pgoPartIndex << "u, GRHSIM_PGO_DPI_BASE_G"
+                                   << pgoRecorder->groupIndex << " + " << localDpiIdx << "u);\n"
+                                   << "#endif\n";
+                        }
                         std::vector<std::string> deferredArgs;
                         std::size_t resultBase = hasReturn ? 1u : 0u;
                         for (std::size_t i = 0; i < decl.argsDirection.size(); ++i)
@@ -35637,6 +36102,13 @@ template<class Index>
                 outFileStream << "namespace grhsim_pla_lut {\n"
                               << plaLutRegistry.decls.str()
                               << "} // namespace grhsim_pla_lut\n\n";
+            }
+            if (model.emitPgoProbeHooks && pgoRecorder != nullptr && pgoRecorder->hasHooks)
+            {
+                outFileStream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                              << "#include \"grhsim_pgo_probe_state.hpp\"\n"
+                              << "#include \"" << model.pgoIdsHeaderFilename << "\"\n"
+                              << "#endif\n\n";
             }
             outFileStream << stream.str();
             if (auto error = finalizeOutputFile(outFileStream, schedPath))
@@ -38084,6 +38556,13 @@ template<class Index>
                                                   sameBatchActivationCohortProbeRequested ||
                                                   batchTriggerProfile ||
                                                   batchTriggerBitmapValidate;
+            configuredModel.emitPgoProbeHooks = parseBooleanEmitOption(
+                options, "emit_pgo_probe_hooks", "WOLVRIX_GRHSIM_EMIT_PGO_HOOKS");
+            if (const auto partIt = options.attributes.find("pgo_part_index");
+                partIt != options.attributes.end() && !partIt->second.empty())
+            {
+                configuredModel.pgoPartIndex = static_cast<std::uint32_t>(std::stoul(partIt->second));
+            }
             configuredModel.inputFullpassSpecialization = inputFullpassSpecialization;
             configuredModel.inputBitActivation = inputBitActivation;
             configuredModel.inputDirtyTracking = !trackedInputValues.empty();
@@ -38720,6 +39199,13 @@ template<class Index>
         const std::filesystem::path runtimePath = outDir / (prefix + "_runtime.hpp");
         const std::filesystem::path statePath = outDir / (prefix + "_state.cpp");
         const std::filesystem::path evalPath = outDir / (prefix + "_eval.cpp");
+        const std::filesystem::path pgoIdsHeaderPath = outDir / (prefix + "_pgo_ids.hpp");
+        const std::filesystem::path pgoLayoutPath = outDir / (prefix + "_pgo_layout.bin");
+        if (model.emitPgoProbeHooks)
+        {
+            model.pgoIdsHeaderFilename = pgoIdsHeaderPath.filename().string();
+        }
+        std::size_t evalPgoMaxActiveWord = 0;
         std::vector<std::filesystem::path> schedPaths;
         schedPaths.reserve(scheduleBatches.size());
         const std::size_t schedGroupCount =
@@ -47298,6 +47784,12 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
                 *stream << "\n";
             }
+            if (model.emitPgoProbeHooks)
+            {
+                *stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                        << "#include \"grhsim_pgo_probe_state.hpp\"\n"
+                        << "#endif\n\n";
+            }
             const auto inputBitMasks = buildInputBitActivationMasks(graph, model, schedule.supernodeToOps);
             std::unordered_map<ValueId, std::vector<std::size_t>, ValueIdHash> trackedSnapshotWords;
             for (ValueId value : trackedInputValues)
@@ -47540,6 +48032,22 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
             const bool isFusedPosedge = fusedClockOpt.has_value();
             *stream << "    // Direct-dispatch eval: call compute/commit batches in schedule order.\n";
+            const auto emitPgoRecordComputeMasks =
+                [&](std::string_view indent, std::span<const std::pair<std::size_t, std::uint8_t>> masks)
+            {
+                if (!model.emitPgoProbeHooks || masks.empty()) return;
+                *stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                        << indent << "if (unlikely(grhsim_pgo_probe::g_sampling_active.load(std::memory_order_relaxed))) {\n";
+                for (const auto &[wIdx, wMask] : masks)
+                {
+                    if (wIdx > evalPgoMaxActiveWord) evalPgoMaxActiveWord = wIdx;
+                    *stream << indent << "    grhsim_pgo_probe::record_byte("
+                            << model.pgoPartIndex << "u, " << wIdx
+                            << "u, static_cast<std::uint8_t>(supernode_active_curr_["
+                            << wIdx << "u] & UINT8_C(" << static_cast<unsigned>(wMask) << ")));\n";
+                }
+                *stream << indent << "}\n#endif\n";
+            };
             const auto emitDirectPhaseDispatch =
                 [&](const std::vector<ScheduleBatch> &phaseBatches,
                     std::string_view phaseName,
@@ -47637,8 +48145,9 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                             for (std::size_t offset = 0; offset < chunkLen; ++offset)
                             {
                                 const auto &[wIdx, wMask] = entries[idx + offset].masks.front();
-                                *stream << "                if (" << byteCheckExpr(wIdx, wMask) << ") {\n"
-                                        << "                    this->" << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
+                                *stream << "                if (" << byteCheckExpr(wIdx, wMask) << ") {\n";
+                                emitPgoRecordComputeMasks("                    ", entries[idx + offset].masks);
+                                *stream << "                    this->" << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
                                         << "                }\n";
                             }
                             *stream << "            }\n"
@@ -47646,8 +48155,9 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                             for (std::size_t offset = 0; offset < chunkLen; ++offset)
                             {
                                 const auto &[wIdx, wMask] = entries[idx + offset].masks.front();
-                                *stream << "            if (unlikely(" << byteCheckExpr(wIdx, wMask) << ")) {\n"
-                                        << "                this->" << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
+                                *stream << "            if (unlikely(" << byteCheckExpr(wIdx, wMask) << ")) {\n";
+                                emitPgoRecordComputeMasks("                ", entries[idx + offset].masks);
+                                *stream << "                this->" << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
                                         << "            }\n";
                             }
                             *stream << "        }\n";
@@ -47660,8 +48170,9 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                         {
                             guards.push_back(byteCheckExpr(wIdx, wMask));
                         }
-                        *stream << "        if (unlikely(" << joinStrings(guards, " || ") << ")) {\n"
-                                << "            this->" << scheduleBatchMethodName(*entries[idx].batch) << "();\n"
+                        *stream << "        if (unlikely(" << joinStrings(guards, " || ") << ")) {\n";
+                        emitPgoRecordComputeMasks("            ", entries[idx].masks);
+                        *stream << "            this->" << scheduleBatchMethodName(*entries[idx].batch) << "();\n"
                                 << "        }\n";
                         ++idx;
                     }
@@ -47788,6 +48299,20 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                         *stream << "        const auto " << batchBeginTimeName << " = trace_this_eval\n";
                         *stream << "            ? std::chrono::steady_clock::now()\n";
                         *stream << "            : std::chrono::steady_clock::time_point{};\n";
+                    }
+                    if (model.emitPgoProbeHooks && batch.phase == ScheduleBatch::Phase::kCompute)
+                    {
+                        std::map<std::size_t, std::uint8_t> pgoMasksByWord;
+                        for (const ScheduleBatch::Word &word : batch.words)
+                        {
+                            const std::uint8_t wm = scheduleBatchWordDispatchMask(model, word);
+                            if (wm != UINT8_C(0))
+                                pgoMasksByWord[word.activeFlagWordIndex] =
+                                    static_cast<std::uint8_t>(pgoMasksByWord[word.activeFlagWordIndex] | wm);
+                        }
+                        std::vector<std::pair<std::size_t, std::uint8_t>> pgoMasks(
+                            pgoMasksByWord.begin(), pgoMasksByWord.end());
+                        emitPgoRecordComputeMasks("        ", pgoMasks);
                     }
                     *stream << "        this->" << scheduleBatchMethodName(batch) << "();\n";
                     if (model.emitPerf)
@@ -48623,6 +49148,20 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "        // This preserves fresh commit inputs without paying a pre-commit full-graph pass.\n";
                 for (const auto &batch : computeScheduleBatches)
                 {
+                    if (model.emitPgoProbeHooks && batch.phase == ScheduleBatch::Phase::kCompute)
+                    {
+                        std::map<std::size_t, std::uint8_t> pgoMasksByWord;
+                        for (const ScheduleBatch::Word &word : batch.words)
+                        {
+                            const std::uint8_t wm = scheduleBatchWordDispatchMask(model, word);
+                            if (wm != UINT8_C(0))
+                                pgoMasksByWord[word.activeFlagWordIndex] =
+                                    static_cast<std::uint8_t>(pgoMasksByWord[word.activeFlagWordIndex] | wm);
+                        }
+                        std::vector<std::pair<std::size_t, std::uint8_t>> pgoMasks(
+                            pgoMasksByWord.begin(), pgoMasksByWord.end());
+                        emitPgoRecordComputeMasks("        ", pgoMasks);
+                    }
                     *stream << "        this->" << scheduleBatchMethodName(batch) << "();\n";
                 }
                 if (!model.coldEventSinkChunks.empty())
@@ -49007,6 +49546,16 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
         }
 
+        std::vector<PgoSchedGroupRecorder> pgoGroupRecorders;
+        if (model.emitPgoProbeHooks)
+        {
+            pgoGroupRecorders.resize(schedOutputPaths.size());
+            for (std::size_t g = 0; g < schedOutputPaths.size(); ++g)
+            {
+                pgoGroupRecorders[g].groupIndex = g;
+                pgoGroupRecorders[g].fileName = schedOutputPaths[g].filename().string();
+            }
+        }
         const std::size_t emitParallelism =
             std::min(parseEmitParallelism(options), schedOutputPaths.empty() ? std::size_t{1} : schedOutputPaths.size());
         const auto emitSchedGroup = [&](std::size_t groupIndex) -> std::optional<std::string>
@@ -49025,7 +49574,8 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                                       eventQualifiedBitmapContinuation,
                                       &commitExactEventStats,
                                       &priorityMuxCommitDemandPlan,
-                                      maxOutputFileBytes);
+                                      maxOutputFileBytes,
+                                      model.emitPgoProbeHooks ? &pgoGroupRecorders[groupIndex] : nullptr);
         };
         if (emitParallelism <= 1 || schedOutputPaths.size() <= 1)
         {
@@ -49103,6 +49653,27 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     result.success = false;
                     return result;
                 }
+            }
+        }
+
+        if (model.emitPgoProbeHooks)
+        {
+            if (auto error = writePgoIdsHeader(pgoIdsHeaderPath, pgoGroupRecorders))
+            {
+                reportError(*error, pgoIdsHeaderPath.string());
+                result.success = false;
+                return result;
+            }
+            if (auto error = writePgoLayoutBinary(
+                    pgoLayoutPath,
+                    model.pgoPartIndex,
+                    evalPath.filename().string(),
+                    evalPgoMaxActiveWord,
+                    pgoGroupRecorders))
+            {
+                reportError(*error, pgoLayoutPath.string());
+                result.success = false;
+                return result;
             }
         }
 
@@ -49239,6 +49810,11 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
         for (const auto &schedPath : schedOutputPaths)
         {
             result.artifacts.push_back(schedPath.string());
+        }
+        if (model.emitPgoProbeHooks)
+        {
+            result.artifacts.push_back(pgoIdsHeaderPath.string());
+            result.artifacts.push_back(pgoLayoutPath.string());
         }
         for (std::size_t fileIdx = 0; fileIdx < coldSinkOutputPaths.size(); ++fileIdx)
         {

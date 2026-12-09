@@ -96,6 +96,19 @@ bool testState(GrhSIM_top &sim)
         std::cerr << "out-of-range state prefix or leaf access differs\n";
         return false;
     }
+    sim.static_enable = true;
+    sim.static_data = 0x5a;
+    sim.static_clock = true;
+    sim.eval();
+    if (sim.static_rows != 0x005a) return false;
+    sim.static_data = 0xc3;
+    sim.static_clock = false;
+    sim.eval();
+    if (sim.static_rows != 0xc35a) return false;
+    sim.static_enable = false;
+    sim.static_clock = true;
+    sim.eval();
+    if (sim.static_rows != 0xc35a) return false;
     return true;
 }
 
@@ -284,6 +297,23 @@ int main()
     stateWrite(grh::op::registerWriteArrayPort,
                {input("write_leaf", 1), stateRowIndex, stateColumn, leafData}, 30);
 
+    const auto staticState = graph.createOperation(grh::op::registerDecl, graph.internSymbol("static_state"));
+    grh::setStateLogicalType(graph, staticState,
+                            LogicalType{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}});
+    graph.setAttr(output("static_rows", grh::op::registerReadPort, {}, 16, {2}),
+                  "regSymbol", std::string("static_state"));
+    const auto staticEnable = input("static_enable", 1);
+    const auto staticData = input("static_data", 8);
+    const auto staticClock = input("static_clock", 1);
+    for (int64_t index = 0; index < 2; ++index) {
+        const auto row = constant(1, index == 0 ? "1'b0" : "1'b1");
+        const auto writer = graph.createOperation(grh::op::registerWriteArrayPort);
+        for (const auto operand : {staticEnable, row, staticData, staticClock}) graph.addOperand(writer, operand);
+        graph.setAttr(writer, "regSymbol", std::string("static_state"));
+        graph.setAttr(writer, "eventEdge", std::vector<std::string>{index == 0 ? "posedge" : "negedge"});
+        graph.setAttr(writer, "writerOrder", index);
+    }
+
     SessionStore session;
     PassManager manager;
     manager.options().session = &session;
@@ -299,6 +329,11 @@ int main()
     options.attributes = {{"perf", "off"}, {"waveform", "off"}};
     EmitDiagnostics emitDiagnostics;
     wolvrix::lib::emit::EmitGrhSimCpp emitter(&emitDiagnostics);
+    wolvrix::lib::emit::GrhSimExecutionPlan plan;
+    if (!emitter.analyzeExecutionPlan(design, options, plan).success ||
+        plan.orderedWritesByState.size() != 1 || plan.orderedWritesByState.front().size() != 4) {
+        return fail("only the overlapping array writers require an ordered commit", &emitDiagnostics);
+    }
     if (!emitter.emit(design, options).success || emitDiagnostics.hasError()) {
         return fail("model emission failed", &emitDiagnostics);
     }

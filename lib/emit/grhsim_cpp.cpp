@@ -14118,14 +14118,40 @@ namespace wolvrix::lib::emit
                 ++model.stateWriteCountBySymbol[write.symbol];
             }
 
-            // Every commit operand is materialized by the compute phase.
-            // Keep multi-writer state unchanged until its writes can consume
-            // those sampled operands in writerOrder across all event groups.
+            // Static writes to distinct leaf rows can use the regular commit
+            // schedule. Keep writerOrder across event groups whenever rows
+            // may overlap, including fills and prefix or dynamic writes.
+            std::unordered_map<std::string_view, std::unordered_set<std::size_t>> staticRowsBySymbol;
+            std::unordered_set<std::string_view> potentiallyOverlappingStates;
+            for (const auto &write : model.writes)
+            {
+                if (model.stateWriteCountBySymbol.at(write.symbol) <= 1 ||
+                    potentiallyOverlappingStates.contains(write.symbol))
+                    continue;
+                const StateDecl &state = model.stateBySymbol.at(write.symbol);
+                std::size_t row = 0;
+                bool staticLeaf = state.kind == StateDecl::Kind::Memory &&
+                                  !write.isMemoryFill && write.rowCount == 1 &&
+                                  write.indices.size() == state.shape.size();
+                for (std::size_t axis = 0; staticLeaf && axis < write.indices.size(); ++axis)
+                {
+                    const auto extent = static_cast<std::size_t>(state.shape[axis]);
+                    const auto index = constLogicIndexValue(graph, write.indices[axis], extent);
+                    if (!index || *index >= extent)
+                    {
+                        staticLeaf = false;
+                        break;
+                    }
+                    row += *index * state.rowStrides[axis];
+                }
+                if (!staticLeaf || !staticRowsBySymbol[write.symbol].insert(row).second)
+                    potentiallyOverlappingStates.insert(write.symbol);
+            }
             std::map<std::string, std::vector<OperationId>> orderedBySymbol;
             model.orderedWritersByState.clear();
             for (auto &write : model.writes)
             {
-                write.ordered = model.stateWriteCountBySymbol.at(write.symbol) > 1;
+                write.ordered = potentiallyOverlappingStates.contains(write.symbol);
                 if (write.ordered)
                     orderedBySymbol[write.symbol].push_back(write.opId);
                 model.writeByOp.emplace(write.opId, write);

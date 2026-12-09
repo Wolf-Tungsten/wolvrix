@@ -1,6 +1,8 @@
 #include "transform/activity_schedule.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
+#include "activity_shared_components.hpp"
+#include "activity_shared_refinement.hpp"
 #include "input_validation.hpp"
 
 #include "core/detail/toposort.hpp"
@@ -34,6 +36,8 @@ namespace wolvrix::lib::transform
 
     namespace
     {
+        namespace grhOp = wolvrix::lib::dialect::grh::op;
+
         std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation &op,
                                                  std::string_view key)
         {
@@ -4778,6 +4782,210 @@ namespace wolvrix::lib::transform
             return true;
         }
 
+        bool finalizeActivitySchedule(const core::Graph &graph,
+                                      const ActivityScheduleOptions &options,
+                                      const ComputeRewriteBuild &rewrite,
+                                      ActivityScheduleBuild &build,
+                                      std::span<const uint32_t> splitOwnerComputeNodeBySupernode,
+                                      std::span<const uint32_t> splitOrdinalBySupernode,
+                                      ComputeNodeMaterializePerfStats *perf,
+                                      std::string &error)
+        {
+            const auto buildFinalDagStart = std::chrono::steady_clock::now();
+            std::size_t maxOpIndex = 0;
+            for (const auto opId : graph.operations())
+            {
+                maxOpIndex = std::max<std::size_t>(maxOpIndex, opId.index);
+            }
+            build.opToSupernode.assign(maxOpIndex, kInvalidActivitySupernodeId);
+            std::vector<uint32_t> supernodeOfOp(maxOpIndex + 1, kInvalidActivitySupernodeId);
+            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
+            {
+                for (const auto opId : build.supernodeToOps[supernodeId])
+                {
+                    if (opId.index == 0 || opId.index > maxOpIndex)
+                    {
+                        error = "activity-schedule final materialization contains an invalid operation";
+                        return false;
+                    }
+                    if (supernodeOfOp[opId.index] != kInvalidActivitySupernodeId)
+                    {
+                        error = "activity-schedule final materialization contains a duplicate operation";
+                        return false;
+                    }
+                    build.opToSupernode[opId.index - 1] = supernodeId;
+                    supernodeOfOp[opId.index] = supernodeId;
+                }
+            }
+
+            build.dag.assign(build.supernodeToOps.size(), {});
+            if (!graph.values().empty())
+            {
+                build.valueFanout.assign(graph.values().back().index, {});
+                build.valueSourceKind.assign(graph.values().back().index + 1,
+                                             ::wolvrix::lib::dialect::grh::op::constant);
+                build.valueSourceSupernode.assign(graph.values().back().index + 1, kInvalidActivitySupernodeId);
+                for (const auto valueId : graph.values())
+                {
+                    if (!valueId.valid() || valueId.index >= build.valueSourceKind.size())
+                    {
+                        continue;
+                    }
+                    const auto defOpId = graph.valueDef(valueId);
+                    if (defOpId.valid())
+                    {
+                        build.valueSourceKind[valueId.index] = graph.opKind(defOpId);
+                        if (defOpId.index > 0 && defOpId.index - 1 < build.opToSupernode.size())
+                        {
+                            build.valueSourceSupernode[valueId.index] = build.opToSupernode[defOpId.index - 1];
+                        }
+                    }
+                }
+            }
+            std::unordered_set<uint64_t> seenEdges;
+            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
+            {
+                for (const auto toOpId : build.supernodeToOps[supernodeId])
+                {
+                    const auto toOp = graph.getOperation(toOpId);
+                    for (const auto operand : toOp.operands())
+                    {
+                        const auto defOp = graph.valueDef(operand);
+                        if (!defOp.valid() || defOp.index >= supernodeOfOp.size())
+                        {
+                            continue;
+                        }
+                        const uint32_t from = supernodeOfOp[defOp.index];
+                        const uint32_t to = supernodeId;
+                        bool skipDagEdge = false;
+                        if (defOp.index < rewrite.computeNodeOfOp.size() &&
+                            toOpId.index < rewrite.computeNodeOfOp.size())
+                        {
+                            const uint32_t defComputeNode = rewrite.computeNodeOfOp[defOp.index];
+                            const uint32_t useComputeNode = rewrite.computeNodeOfOp[toOpId.index];
+                            if (defComputeNode != kInvalidActivitySupernodeId &&
+                                defComputeNode == useComputeNode &&
+                                from != to)
+                            {
+                                const bool splitForward =
+                                    from < splitOwnerComputeNodeBySupernode.size() &&
+                                    to < splitOwnerComputeNodeBySupernode.size() &&
+                                    splitOwnerComputeNodeBySupernode[from] == defComputeNode &&
+                                    splitOwnerComputeNodeBySupernode[to] == defComputeNode &&
+                                    from < splitOrdinalBySupernode.size() &&
+                                    to < splitOrdinalBySupernode.size() &&
+                                    splitOrdinalBySupernode[from] < splitOrdinalBySupernode[to];
+                                skipDagEdge = !splitForward;
+                            }
+                        }
+                        if (from == kInvalidActivitySupernodeId || from == to)
+                        {
+                            continue;
+                        }
+                        if (from < build.supernodeKinds.size() &&
+                            build.supernodeKinds[from] == ActivityScheduleSupernodeKind::Commit)
+                        {
+                            continue;
+                        }
+                        if (!skipDagEdge)
+                        {
+                            const uint64_t packed = (static_cast<uint64_t>(from) << 32) | to;
+                            if (seenEdges.insert(packed).second)
+                            {
+                                build.dag[from].push_back(to);
+                            }
+                        }
+                        if (!skipDagEdge && operand.index > 0 && operand.index <= build.valueFanout.size())
+                        {
+                            build.valueFanout[operand.index - 1].push_back(to);
+                        }
+                    }
+                }
+            }
+            for (auto &succs : build.dag)
+            {
+                std::sort(succs.begin(), succs.end());
+                succs.erase(std::unique(succs.begin(), succs.end()), succs.end());
+            }
+            for (auto &fanout : build.valueFanout)
+            {
+                std::sort(fanout.begin(), fanout.end());
+                fanout.erase(std::unique(fanout.begin(), fanout.end()), fanout.end());
+            }
+            if (perf)
+            {
+                perf->buildFinalDagMs = elapsedMs(buildFinalDagStart);
+            }
+
+            const auto buildStateReadSetsStart = std::chrono::steady_clock::now();
+            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
+            {
+                if (supernodeId < build.supernodeKinds.size() &&
+                    build.supernodeKinds[supernodeId] == ActivityScheduleSupernodeKind::Commit)
+                {
+                    continue;
+                }
+                for (const auto opId : build.supernodeToOps[supernodeId])
+                {
+                    const auto stateSymbol = stateSymbolForReadOp(graph.getOperation(opId));
+                    if (stateSymbol && !stateSymbol->empty())
+                    {
+                        build.stateReadSupernodes[*stateSymbol].push_back(supernodeId);
+                    }
+                }
+            }
+            for (auto &[_, supernodes] : build.stateReadSupernodes)
+            {
+                std::sort(supernodes.begin(), supernodes.end());
+                supernodes.erase(std::unique(supernodes.begin(), supernodes.end()), supernodes.end());
+            }
+            if (perf)
+            {
+                perf->buildStateReadSetsMs = elapsedMs(buildStateReadSetsStart);
+            }
+
+            const auto finalTopoStart = std::chrono::steady_clock::now();
+            try
+            {
+                if (options.finalTopoPolicy == "level-op" || options.finalTopoPolicy == "ready-op")
+                {
+                    const std::vector<std::size_t> layerOrderKeys = minOpIndexBySupernode(build);
+                    if (options.finalTopoPolicy == "ready-op")
+                    {
+                        build.topoOrder = topoOrderForDagReadyStack(build.dag, layerOrderKeys);
+                    }
+                    else
+                    {
+                        build.topoOrder = topoOrderForDag(build.dag, &layerOrderKeys);
+                    }
+                }
+                else
+                {
+                    build.topoOrder = topoOrderForDag(build.dag);
+                }
+            }
+            catch (const std::exception &ex)
+            {
+                error = std::string("activity-schedule final topo failed: ") + ex.what() + " " +
+                        describeFinalScheduleCycle(graph,
+                                                   rewrite,
+                                                   build,
+                                                   build.computeNodesBySupernode,
+                                                   supernodeOfOp);
+                return false;
+            }
+            if (build.topoOrder.size() != build.supernodeToOps.size())
+            {
+                error = "activity-schedule final topo failed: missing supernodes";
+                return false;
+            }
+            if (perf)
+            {
+                perf->finalTopoMs = elapsedMs(finalTopoStart);
+            }
+            return true;
+        }
+
         bool materializeComputeNodeSchedule(const wolvrix::lib::core::Graph &graph,
                                             const ActivityScheduleOptions &options,
                                             const ActivityOpData &opData,
@@ -5106,7 +5314,6 @@ namespace wolvrix::lib::transform
                     return false;
                 }
             }
-            const uint32_t commitBase = static_cast<uint32_t>(build.supernodeToOps.size());
             for (const auto &commit : rewrite.commitNodes)
             {
                 build.supernodeToOps.push_back(commit.ops);
@@ -5119,194 +5326,727 @@ namespace wolvrix::lib::transform
                 perf->buildFinalSupernodesMs = elapsedMs(buildFinalSupernodesStart);
             }
 
-            const auto buildFinalDagStart = std::chrono::steady_clock::now();
-            std::size_t maxOpIndex = 0;
-            for (const auto opId : graph.operations())
-            {
-                maxOpIndex = std::max<std::size_t>(maxOpIndex, opId.index);
+            return finalizeActivitySchedule(graph, options, rewrite, build,
+                                            splitOwnerComputeNodeBySupernode, splitOrdinalBySupernode,
+                                            perf, error);
+        }
+
+        struct EventRegionStats {
+            std::size_t regions = 0;
+            std::size_t nodes = 0;
+            std::size_t ops = 0;
+            std::size_t oversized = 0;
+            std::size_t boundaryBefore = 0;
+            std::size_t boundaryAfter = 0;
+            std::size_t liveStepsBefore = 0;
+            std::size_t liveStepsAfter = 0;
+            std::size_t sourceGroups = 0;
+            std::size_t terminalLimit = 0;
+            std::size_t splitGroups = 0;
+            std::size_t cycleRounds = 0;
+            std::size_t cycleRejected = 0;
+            std::size_t workComponents = 0;
+            std::size_t equalActivationJoins = 0;
+            std::size_t noContraction = 0;
+        };
+
+        std::size_t eventRegionBoundaryValues(const ActivityScheduleBuild &build)
+        {
+            return std::count_if(build.valueFanout.begin(), build.valueFanout.end(),
+                                 [](const auto &targets) { return !targets.empty(); });
+        }
+
+        bool opHasSideEffects(const core::Operation &op)
+        {
+            return getAttrValue<bool>(op, "hasSideEffects").value_or(false);
+        }
+
+        bool isEventRegionBarrier(const core::Graph &graph, const ComputeNode &node)
+        {
+            return std::any_of(node.ops.begin(), node.ops.end(), [&](core::OperationId id) {
+                const auto op = graph.getOperation(id);
+                const auto kind = op.kind();
+                if (opHasSideEffects(op) ||
+                    (!isLocalSharedComputeOpKind(kind) && kind != grhOp::constant && kind != grhOp::registerReadPort)) {
+                    return true;
+                }
+                for (const auto &attr : op.attrs()) {
+                    if (std::string_view(attr.key).starts_with("regToMem.intent.")) {
+                        return true;
+                    }
+                }
+                return std::any_of(op.results().begin(), op.results().end(), [&](core::ValueId result) {
+                    return graph.valueType(result) != core::ValueType::Logic;
+                });
+            });
+        }
+
+        bool containsEventRegionEffect(const core::Graph &graph, std::span<const core::OperationId> group)
+        {
+            return std::any_of(group.begin(), group.end(), [&](core::OperationId id) {
+                const auto op = graph.getOperation(id);
+                const auto kind = op.kind();
+                return opHasSideEffects(op) || kind == grhOp::systemFunction || kind == grhOp::dpicCall ||
+                       kind == grhOp::systemTask;
+            });
+        }
+
+        bool orderEventRegionByUse(const core::Graph &graph, const ActivityScheduleBuild &baseline,
+                                   std::vector<core::OperationId> &ordered, EventRegionStats &stats, std::string &error)
+        {
+            using namespace core;
+            // Layer order makes many independent intermediates live
+            // simultaneously in a large region. Emit dependencies at
+            // first use, retaining one definition for shared producers.
+            std::unordered_map<OperationId, std::size_t, OperationIdHash> positions;
+            for (std::size_t i = 0; i < ordered.size(); ++i) {
+                positions.emplace(ordered[i], i);
             }
-            build.opToSupernode.assign(maxOpIndex, kInvalidActivitySupernodeId);
-            std::vector<uint32_t> supernodeOfOp(maxOpIndex + 1, kInvalidActivitySupernodeId);
-            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
-            {
-                for (const auto opId : build.supernodeToOps[supernodeId])
-                {
-                    if (opId.index == 0 || opId.index > maxOpIndex)
-                    {
+            std::vector<std::vector<std::size_t>> dependencies(ordered.size());
+            std::vector<bool> roots(ordered.size(), false);
+            std::unordered_set<ValueId, ValueIdHash> observable;
+            for (const auto &port : graph.outputPorts()) {
+                observable.insert(port.value);
+            }
+            for (const auto &port : graph.inoutPorts()) {
+                observable.insert(port.out);
+                observable.insert(port.oe);
+            }
+            for (std::size_t i = 0; i < ordered.size(); ++i) {
+                const auto op = graph.getOperation(ordered[i]);
+                for (const auto operand : op.operands()) {
+                    if (const auto it = positions.find(graph.valueDef(operand)); it != positions.end()) {
+                        if (it->second >= i) {
+                            error = "event-regions use order requires acyclic producer-before-consumer dependencies";
+                            return false;
+                        }
+                        dependencies[i].push_back(it->second);
+                    }
+                }
+                for (const auto result : op.results()) {
+                    if (observable.contains(result)) {
+                        roots[i] = true;
+                    }
+                    const auto usersOwner_result = graph.getValue(result);
+                    for (const auto &use : usersOwner_result.users()) {
+                        if (!positions.contains(use.operation) && use.operation.index > 0 &&
+                            use.operation.index <= baseline.opToSupernode.size() &&
+                            baseline.opToSupernode[use.operation.index - 1] != kInvalidActivitySupernodeId) {
+                            roots[i] = true;
+                        }
+                    }
+                }
+            }
+            const auto liveSteps = [&](const std::vector<OperationId> &order) {
+                std::unordered_map<OperationId, std::size_t, OperationIdHash> position;
+                for (std::size_t i = 0; i < order.size(); ++i) {
+                    position.emplace(order[i], i);
+                }
+                std::size_t total = 0;
+                for (std::size_t i = 0; i < order.size(); ++i) {
+                    const auto op = graph.getOperation(order[i]);
+                    if (op.kind() == grhOp::constant || op.kind() == grhOp::registerReadPort) {
                         continue;
                     }
-                    build.opToSupernode[opId.index - 1] = supernodeId;
-                    supernodeOfOp[opId.index] = supernodeId;
-                }
-            }
-
-            build.dag.assign(build.supernodeToOps.size(), {});
-            if (!graph.values().empty())
-            {
-                build.valueFanout.assign(graph.values().back().index, {});
-                build.valueSourceKind.assign(graph.values().back().index + 1,
-                                             ::wolvrix::lib::dialect::grh::op::constant);
-                build.valueSourceSupernode.assign(graph.values().back().index + 1, kInvalidActivitySupernodeId);
-                for (const auto valueId : graph.values())
-                {
-                    if (!valueId.valid() || valueId.index >= build.valueSourceKind.size())
-                    {
-                        continue;
-                    }
-                    const auto defOpId = graph.valueDef(valueId);
-                    if (defOpId.valid())
-                    {
-                        build.valueSourceKind[valueId.index] = graph.opKind(defOpId);
-                        if (defOpId.index > 0 && defOpId.index - 1 < build.opToSupernode.size())
-                        {
-                            build.valueSourceSupernode[valueId.index] = build.opToSupernode[defOpId.index - 1];
-                        }
-                    }
-                }
-            }
-            std::unordered_set<uint64_t> seenEdges;
-            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
-            {
-                for (const auto toOpId : build.supernodeToOps[supernodeId])
-                {
-                    const auto toOp = graph.getOperation(toOpId);
-                    for (const auto operand : toOp.operands())
-                    {
-                        const auto defOp = graph.valueDef(operand);
-                        if (!defOp.valid() || defOp.index >= supernodeOfOp.size())
-                        {
-                            continue;
-                        }
-                        const uint32_t from = supernodeOfOp[defOp.index];
-                        const uint32_t to = supernodeId;
-                        bool skipDagEdge = false;
-                        if (defOp.index < rewrite.computeNodeOfOp.size() &&
-                            toOpId.index < rewrite.computeNodeOfOp.size())
-                        {
-                            const uint32_t defComputeNode = rewrite.computeNodeOfOp[defOp.index];
-                            const uint32_t useComputeNode = rewrite.computeNodeOfOp[toOpId.index];
-                            if (defComputeNode != kInvalidActivitySupernodeId &&
-                                defComputeNode == useComputeNode &&
-                                from != to)
-                            {
-                                const bool splitForward =
-                                    from < splitOwnerComputeNodeBySupernode.size() &&
-                                    to < splitOwnerComputeNodeBySupernode.size() &&
-                                    splitOwnerComputeNodeBySupernode[from] == defComputeNode &&
-                                    splitOwnerComputeNodeBySupernode[to] == defComputeNode &&
-                                    from < splitOrdinalBySupernode.size() &&
-                                    to < splitOrdinalBySupernode.size() &&
-                                    splitOrdinalBySupernode[from] < splitOrdinalBySupernode[to];
-                                skipDagEdge = !splitForward;
+                    for (const auto result : op.results()) {
+                        std::size_t last = i;
+                        const auto usersOwner_result = graph.getValue(result);
+                        for (const auto &use : usersOwner_result.users()) {
+                            if (const auto it = position.find(use.operation); it != position.end()) {
+                                last = std::max(last, it->second);
                             }
                         }
-                        if (from == kInvalidActivitySupernodeId || from == to)
-                        {
-                            continue;
-                        }
-                        if (from < build.supernodeKinds.size() &&
-                            build.supernodeKinds[from] == ActivityScheduleSupernodeKind::Commit)
-                        {
-                            continue;
-                        }
-                        if (!skipDagEdge)
-                        {
-                            const uint64_t packed = (static_cast<uint64_t>(from) << 32) | to;
-                            if (seenEdges.insert(packed).second)
-                            {
-                                build.dag[from].push_back(to);
-                            }
-                        }
-                        if (!skipDagEdge && operand.index > 0 && operand.index <= build.valueFanout.size())
-                        {
-                            build.valueFanout[operand.index - 1].push_back(to);
-                        }
+                        total += last - i;
                     }
                 }
+                return total;
+            };
+            std::vector<OperationId> byUse;
+            std::vector<bool> emitted(ordered.size(), false);
+            std::vector<std::pair<std::size_t, std::size_t>> stack;
+            const auto emit = [&](std::size_t root) {
+                if (emitted[root]) {
+                    return;
+                }
+                stack.emplace_back(root, 0);
+                while (!stack.empty()) {
+                    auto &[index, next] = stack.back();
+                    if (next < dependencies[index].size()) {
+                        const auto dependency = dependencies[index][next++];
+                        if (!emitted[dependency]) {
+                            stack.emplace_back(dependency, 0);
+                        }
+                    } else {
+                        byUse.push_back(ordered[index]);
+                        emitted[index] = true;
+                        stack.pop_back();
+                    }
+                }
+            };
+            for (std::size_t i = 0; i < ordered.size(); ++i) {
+                if (roots[i]) {
+                    emit(i);
+                }
             }
-            for (auto &succs : build.dag)
-            {
-                std::sort(succs.begin(), succs.end());
-                succs.erase(std::unique(succs.begin(), succs.end()), succs.end());
+            for (std::size_t i = 0; i < ordered.size(); ++i) {
+                emit(i);
             }
-            for (auto &fanout : build.valueFanout)
-            {
-                std::sort(fanout.begin(), fanout.end());
-                fanout.erase(std::unique(fanout.begin(), fanout.end()), fanout.end());
-            }
-            if (perf)
-            {
-                perf->buildFinalDagMs = elapsedMs(buildFinalDagStart);
-            }
+            stats.liveStepsBefore += liveSteps(ordered);
+            stats.liveStepsAfter += liveSteps(byUse);
+            ordered = std::move(byUse);
+            return true;
+        }
 
-            const auto buildStateReadSetsStart = std::chrono::steady_clock::now();
-            for (uint32_t supernodeId = 0; supernodeId < build.supernodeToOps.size(); ++supernodeId)
-            {
-                if (supernodeId < build.supernodeKinds.size() &&
-                    build.supernodeKinds[supernodeId] == ActivityScheduleSupernodeKind::Commit)
-                {
+        bool finishEventRegions(const core::Graph &graph, const ActivityScheduleOptions &options,
+                                const ComputeRewriteBuild &rewrite, ActivityScheduleBuild &build,
+                                ActivityScheduleBuild &candidate, EventRegionStats &stats, std::string &error)
+        {
+            std::vector<uint32_t> commitOrder;
+            for (const uint32_t group : build.topoOrder) {
+                if (build.supernodeKinds[group] != ActivityScheduleSupernodeKind::Commit) {
                     continue;
                 }
-                for (const auto opId : build.supernodeToOps[supernodeId])
-                {
-                    const auto stateSymbol = stateSymbolForReadOp(graph.getOperation(opId));
-                    if (stateSymbol && !stateSymbol->empty())
-                    {
-                        build.stateReadSupernodes[*stateSymbol].push_back(supernodeId);
-                    }
-                }
+                commitOrder.push_back(static_cast<uint32_t>(candidate.supernodeToOps.size()));
+                candidate.supernodeToOps.push_back(build.supernodeToOps[group]);
+                candidate.computeNodesBySupernode.push_back({});
+                candidate.supernodeKinds.push_back(ActivityScheduleSupernodeKind::Commit);
             }
-            for (auto &[_, supernodes] : build.stateReadSupernodes)
-            {
-                std::sort(supernodes.begin(), supernodes.end());
-                supernodes.erase(std::unique(supernodes.begin(), supernodes.end()), supernodes.end());
-            }
-            if (perf)
-            {
-                perf->buildStateReadSetsMs = elapsedMs(buildStateReadSetsStart);
-            }
-
-            const auto finalTopoStart = std::chrono::steady_clock::now();
-            try
-            {
-                if (options.finalTopoPolicy == "level-op" || options.finalTopoPolicy == "ready-op")
-                {
-                    const std::vector<std::size_t> layerOrderKeys = minOpIndexBySupernode(build);
-                    if (options.finalTopoPolicy == "ready-op")
-                    {
-                        build.topoOrder = topoOrderForDagReadyStack(build.dag, layerOrderKeys);
-                    }
-                    else
-                    {
-                        build.topoOrder = topoOrderForDag(build.dag, &layerOrderKeys);
-                    }
-                }
-                else
-                {
-                    build.topoOrder = topoOrderForDag(build.dag);
-                }
-            }
-            catch (const std::exception &ex)
-            {
-                error = std::string("activity-schedule final topo failed: ") + ex.what() + " " +
-                        describeFinalScheduleCycle(graph,
-                                                   rewrite,
-                                                   build,
-                                                   build.computeNodesBySupernode,
-                                                   supernodeOfOp);
+            if (!finalizeActivitySchedule(graph, options, rewrite, candidate, {}, {}, nullptr, error)) {
                 return false;
             }
-            if (build.topoOrder.size() != build.supernodeToOps.size())
-            {
-                error = "activity-schedule final topo failed: missing supernodes";
+            if (!std::equal(build.opToSupernode.begin(), build.opToSupernode.end(), candidate.opToSupernode.begin(),
+                            candidate.opToSupernode.end(), [](uint32_t before, uint32_t after) {
+                                return (before == kInvalidActivitySupernodeId) ==
+                                       (after == kInvalidActivitySupernodeId);
+                            })) {
+                error = "event-regions changed the scheduled operation set";
                 return false;
             }
-            if (perf)
-            {
-                perf->finalTopoMs = elapsedMs(finalTopoStart);
-            }
-            (void)commitBase;
+            std::erase_if(candidate.topoOrder, [&](uint32_t group) {
+                return candidate.supernodeKinds[group] == ActivityScheduleSupernodeKind::Commit;
+            });
+            candidate.topoOrder.insert(candidate.topoOrder.end(), commitOrder.begin(), commitOrder.end());
+            stats.boundaryAfter = eventRegionBoundaryValues(candidate);
+            build = std::move(candidate);
             return true;
+        }
+
+        std::vector<core::OperationId> eventRegionOperations(const ComputeRewriteBuild &rewrite,
+                                                             std::span<const uint32_t> nodes)
+        {
+            std::vector<core::OperationId> ops;
+            for (const auto node : nodes) {
+                const auto &members = rewrite.computeNodes[node].ops;
+                ops.insert(ops.end(), members.begin(), members.end());
+            }
+            return ops;
+        }
+
+        std::vector<core::OperationId> retainedRegionOperations(const ActivityScheduleBuild &baseline,
+                                                                const ComputeRewriteBuild &rewrite, uint32_t group,
+                                                                std::span<const uint32_t> nodes)
+        {
+            const auto &ops = baseline.supernodeToOps[group];
+            if (nodes.size() == baseline.computeNodesBySupernode[group].size()) {
+                return ops;
+            }
+            const auto members = eventRegionOperations(rewrite, nodes);
+            const std::unordered_set<core::OperationId, core::OperationIdHash> membership(members.begin(),
+                                                                                          members.end());
+            std::vector<core::OperationId> retained;
+            for (const auto op : ops) {
+                if (membership.contains(op)) {
+                    retained.push_back(op);
+                }
+            }
+            return retained;
+        }
+
+        void appendEventRegion(ActivityScheduleBuild &candidate, std::vector<core::OperationId> ops,
+                               std::vector<uint32_t> nodes)
+        {
+            candidate.supernodeToOps.push_back(std::move(ops));
+            candidate.computeNodesBySupernode.push_back(std::move(nodes));
+            candidate.supernodeKinds.push_back(ActivityScheduleSupernodeKind::Compute);
+        }
+
+        bool buildEventRegions(const core::Graph &graph, const ActivityScheduleOptions &options,
+                               const ComputeRewriteBuild &rewrite, ActivityScheduleBuild &build,
+                               EventRegionStats &stats, std::string &error)
+        {
+            using namespace core;
+            constexpr int64_t empty = -1;
+            constexpr int64_t barrier = -2;
+            constexpr std::size_t maxRegionOps = 8192;
+            const ActivityScheduleBuild &baseline = build;
+            const std::size_t count = rewrite.computeNodes.size();
+            std::vector<int64_t> terminal(count, empty);
+            const auto join = [&](uint32_t node, int64_t target) {
+                if (node >= count || target == empty) {
+                    return;
+                }
+                auto &current = terminal[node];
+                if (current == empty) {
+                    current = target;
+                } else if (current != target) {
+                    current = barrier;
+                }
+            };
+            const auto owner = [&](ValueId value) {
+                const auto def = graph.valueDef(value);
+                return def.valid() && def.index < rewrite.computeNodeOfOp.size() ? rewrite.computeNodeOfOp[def.index]
+                                                                                 : kInvalidActivitySupernodeId;
+            };
+            // Region-local values are evaluated before commits, on the old snapshot.
+            for (uint32_t node = 0; node < count; ++node) {
+                if (isEventRegionBarrier(graph, rewrite.computeNodes[node])) {
+                    join(node, barrier);
+                }
+            }
+            for (const auto &port : graph.outputPorts()) {
+                join(owner(port.value), barrier);
+            }
+            for (const auto &port : graph.inoutPorts()) {
+                join(owner(port.out), barrier);
+                join(owner(port.oe), barrier);
+            }
+            // Do not change the activation context of observable compute effects,
+            // even by extracting a pure sibling from their original supernode.
+            for (uint32_t group = 0; group < baseline.supernodeToOps.size(); ++group) {
+                if (baseline.supernodeKinds[group] != ActivityScheduleSupernodeKind::Compute) {
+                    continue;
+                }
+                const bool effect = containsEventRegionEffect(graph, baseline.supernodeToOps[group]);
+                if (effect) {
+                    for (const auto node : baseline.computeNodesBySupernode[group]) {
+                        join(node, barrier);
+                    }
+                }
+            }
+            for (uint32_t group = 0; group < baseline.supernodeToOps.size(); ++group) {
+                if (baseline.supernodeKinds[group] != ActivityScheduleSupernodeKind::Commit) {
+                    continue;
+                }
+                bool eligible = !baseline.supernodeToOps[group].empty();
+                std::vector<std::string> eventEdges;
+                std::vector<ValueId> eventValues;
+                for (const auto id : baseline.supernodeToOps[group]) {
+                    const auto op = graph.getOperation(id);
+                    const auto edges =
+                        getAttrValue<std::vector<std::string>>(op, "eventEdge").value_or(std::vector<std::string>{});
+                    const auto operands = op.operands();
+                    if ((op.kind() != grhOp::registerWritePort && op.kind() != grhOp::registerWriteMaskPort) ||
+                        edges.empty() || operands.size() < edges.size() || opHasSideEffects(op)) {
+                        eligible = false;
+                        continue;
+                    }
+                    const std::vector<ValueId> events(operands.end() - edges.size(), operands.end());
+                    if (eventEdges.empty()) {
+                        eventEdges = edges;
+                        eventValues = events;
+                    } else if (eventEdges != edges || eventValues != events) {
+                        eligible = false;
+                    }
+                }
+                for (const auto id : baseline.supernodeToOps[group]) {
+                    const auto op = graph.getOperation(id);
+                    const auto edges =
+                        getAttrValue<std::vector<std::string>>(op, "eventEdge").value_or(std::vector<std::string>{});
+                    const auto operands = op.operands();
+                    for (std::size_t i = 0; i < operands.size(); ++i) {
+                        const bool isEvent = edges.size() <= operands.size() && i >= operands.size() - edges.size();
+                        join(owner(operands[i]), eligible && !isEvent ? int64_t{group} : barrier);
+                    }
+                }
+            }
+            // A single-terminal set is closed towards its consumers. Therefore
+            // coalescing the whole set cannot introduce a compute quotient cycle.
+            // Multi-terminal and barrier cones retain their original grouping.
+            for (auto it = rewrite.computeTopoOrder.rbegin(); it != rewrite.computeTopoOrder.rend(); ++it) {
+                for (const auto successor : rewrite.computeDag[*it]) {
+                    join(*it, terminal[successor]);
+                }
+                if (terminal[*it] == empty) {
+                    terminal[*it] = barrier;
+                }
+            }
+            std::vector<uint32_t> oldGroup(count, kInvalidActivitySupernodeId);
+            for (uint32_t group = 0; group < baseline.computeNodesBySupernode.size(); ++group) {
+                for (const auto node : baseline.computeNodesBySupernode[group]) {
+                    if (node >= count || oldGroup[node] != kInvalidActivitySupernodeId) {
+                        error = "event-regions requires whole compute nodes (disable oversize-node splitting)";
+                        return false;
+                    }
+                    oldGroup[node] = group;
+                }
+            }
+            std::map<int64_t, std::vector<uint32_t>> regions;
+            for (uint32_t node = 0; node < count; ++node) {
+                if (terminal[node] >= 0 && oldGroup[node] != kInvalidActivitySupernodeId) {
+                    regions[terminal[node]].push_back(node);
+                }
+            }
+            std::vector<bool> moved(count, false);
+            for (auto it = regions.begin(); it != regions.end();) {
+                std::size_t size = 0;
+                std::set<uint32_t> groups;
+                for (const auto node : it->second) {
+                    size += rewrite.computeNodes[node].ops.size();
+                    groups.insert(oldGroup[node]);
+                }
+                if (size > maxRegionOps || groups.size() < 2) {
+                    if (size > maxRegionOps) {
+                        ++stats.oversized;
+                    }
+                    it = regions.erase(it);
+                    continue;
+                }
+                ++stats.regions;
+                stats.nodes += it->second.size();
+                stats.ops += size;
+                for (const auto node : it->second) {
+                    moved[node] = true;
+                }
+                ++it;
+            }
+            stats.boundaryBefore = eventRegionBoundaryValues(baseline);
+            if (regions.empty()) {
+                stats.boundaryAfter = stats.boundaryBefore;
+                return true;
+            }
+            ActivityScheduleBuild candidate;
+            for (uint32_t group = 0; group < baseline.supernodeToOps.size(); ++group) {
+                if (baseline.supernodeKinds[group] != ActivityScheduleSupernodeKind::Compute) {
+                    continue;
+                }
+                std::vector<uint32_t> remaining;
+                for (const auto node : baseline.computeNodesBySupernode[group]) {
+                    if (!moved[node]) {
+                        remaining.push_back(node);
+                    }
+                }
+                if (!remaining.empty()) {
+                    auto ops = retainedRegionOperations(baseline, rewrite, group, remaining);
+                    appendEventRegion(candidate, std::move(ops), std::move(remaining));
+                }
+            }
+            for (auto &[target, nodes] : regions) {
+                (void)target;
+                std::vector<OperationId> ordered;
+                if (!topoSortLocalOps(graph, eventRegionOperations(rewrite, nodes), ordered, error) ||
+                    !orderEventRegionByUse(graph, baseline, ordered, stats, error)) {
+                    return false;
+                }
+                appendEventRegion(candidate, std::move(ordered), std::move(nodes));
+            }
+            return finishEventRegions(graph, options, rewrite, build, candidate, stats, error);
+        }
+
+        struct SharedEventRegionCost {
+            std::size_t computeGroups = 0;
+            std::size_t boundaryValues = 0;
+            std::size_t boundaryActivationEdges = 0;
+            std::size_t stateReadActivationEdges = 0;
+        };
+
+        SharedEventRegionCost sharedEventRegionCost(const ActivityScheduleBuild &build)
+        {
+            SharedEventRegionCost cost;
+            for (const auto kind : build.supernodeKinds) {
+                if (kind == ActivityScheduleSupernodeKind::Compute) {
+                    ++cost.computeGroups;
+                }
+            }
+            for (const auto &fanout : build.valueFanout) {
+                if (!fanout.empty()) {
+                    ++cost.boundaryValues;
+                }
+                cost.boundaryActivationEdges += fanout.size();
+            }
+            for (const auto &[_, supernodes] : build.stateReadSupernodes) {
+                cost.stateReadActivationEdges += supernodes.size();
+            }
+            return cost;
+        }
+
+        bool buildSharedEventRegions(const core::Graph &graph, const ActivityScheduleOptions &options,
+                                     const ComputeRewriteBuild &rewrite, ActivityScheduleBuild &build,
+                                     EventRegionStats &stats, std::string &error, bool cycleRefinement = false,
+                                     bool connected = false)
+        {
+            using namespace core;
+            constexpr std::size_t maxRegionOps = 8192;
+            constexpr std::size_t maxTerminals = 32;
+            const ActivityScheduleBuild &baseline = build;
+            const std::size_t count = rewrite.computeNodes.size();
+            std::vector<bool> blocked(count, false);
+            std::vector<std::vector<uint32_t>> terminals(count);
+            std::vector<uint32_t> oldGroup(count, kInvalidActivitySupernodeId);
+            const auto owner = [&](ValueId value) {
+                const auto def = graph.valueDef(value);
+                return def.valid() && def.index < rewrite.computeNodeOfOp.size() ? rewrite.computeNodeOfOp[def.index]
+                                                                                 : kInvalidActivitySupernodeId;
+            };
+            const auto block = [&](uint32_t node) {
+                if (node < count) {
+                    blocked[node] = true;
+                    terminals[node].clear();
+                }
+            };
+            const auto join = [&](uint32_t node, uint32_t terminal) {
+                if (node >= count || blocked[node]) {
+                    return;
+                }
+                auto &set = terminals[node];
+                const auto it = std::lower_bound(set.begin(), set.end(), terminal);
+                if (it != set.end() && *it == terminal) {
+                    return;
+                }
+                if (set.size() == maxTerminals) {
+                    block(node);
+                    ++stats.terminalLimit;
+                } else {
+                    set.insert(it, terminal);
+                }
+            };
+            for (uint32_t node = 0; node < count; ++node) {
+                if (isEventRegionBarrier(graph, rewrite.computeNodes[node])) {
+                    block(node);
+                }
+            }
+            for (uint32_t group = 0; group < baseline.supernodeToOps.size(); ++group) {
+                if (baseline.supernodeKinds[group] != ActivityScheduleSupernodeKind::Compute) {
+                    continue;
+                }
+                const bool effect = containsEventRegionEffect(graph, baseline.supernodeToOps[group]);
+                for (const auto node : baseline.computeNodesBySupernode[group]) {
+                    if (node >= count || oldGroup[node] != kInvalidActivitySupernodeId) {
+                        error = "shared event-regions requires whole compute nodes";
+                        return false;
+                    }
+                    oldGroup[node] = group;
+                    if (effect) {
+                        block(node);
+                    }
+                }
+            }
+            // Ports are observable endpoints, not clock-qualified execution.
+            // Event producers remain hard barriers. Data/enable/address inputs
+            // of every commit are endpoints; the commits themselves never move.
+            uint32_t endpoint = static_cast<uint32_t>(baseline.supernodeToOps.size());
+            for (const auto &port : graph.outputPorts()) {
+                join(owner(port.value), endpoint++);
+            }
+            for (const auto &port : graph.inoutPorts()) {
+                join(owner(port.out), endpoint++);
+                join(owner(port.oe), endpoint++);
+            }
+            for (uint32_t group = 0; group < baseline.supernodeToOps.size(); ++group) {
+                if (baseline.supernodeKinds[group] != ActivityScheduleSupernodeKind::Commit) {
+                    continue;
+                }
+                for (const auto id : baseline.supernodeToOps[group]) {
+                    const auto op = graph.getOperation(id);
+                    const auto edges =
+                        getAttrValue<std::vector<std::string>>(op, "eventEdge").value_or(std::vector<std::string>{});
+                    const auto operands = op.operands();
+                    for (std::size_t i = 0; i < operands.size(); ++i) {
+                        const bool event = edges.size() <= operands.size() && i >= operands.size() - edges.size();
+                        if (!event) {
+                            join(owner(operands[i]), group);
+                        } else {
+                            block(owner(operands[i]));
+                        }
+                    }
+                }
+            }
+            // Preserve the complete original context of every hard boundary.
+            // Its pure inputs may form regions, but the boundary is a distinct
+            // endpoint rather than poisoning its entire combinational fanin.
+            std::vector<uint32_t> barrierEndpoint(count, kInvalidActivitySupernodeId);
+            for (uint32_t group = 0; group < baseline.computeNodesBySupernode.size(); ++group) {
+                const auto &nodes = baseline.computeNodesBySupernode[group];
+                if (!std::any_of(nodes.begin(), nodes.end(), [&](uint32_t n) { return blocked[n]; })) {
+                    continue;
+                }
+                const auto token = endpoint++;
+                for (const auto node : nodes) {
+                    block(node);
+                    barrierEndpoint[node] = token;
+                }
+            }
+            for (auto it = rewrite.computeTopoOrder.rbegin(); it != rewrite.computeTopoOrder.rend(); ++it) {
+                const auto node = *it;
+                if (barrierEndpoint[node] != kInvalidActivitySupernodeId) {
+                    continue;
+                }
+                for (const auto successor : rewrite.computeDag[node]) {
+                    if (barrierEndpoint[successor] != kInvalidActivitySupernodeId) {
+                        join(node, barrierEndpoint[successor]);
+                    } else if (blocked[successor]) {
+                        block(node);
+                    } else {
+                        for (const auto terminal : terminals[successor]) {
+                            join(node, terminal);
+                        }
+                    }
+                }
+                if (terminals[node].empty()) {
+                    block(node);
+                }
+            }
+            // Endpoint sets only shrink along compute-node edges. Contract all
+            // nodes in an equal-set class; partition every unmerged remainder by
+            // the same classes. Leaving mixed remainders could create a quotient
+            // cycle despite an acyclic node DAG. Effect groups are wholly blocked
+            // and retain their original membership, order and activation context.
+            std::map<std::vector<uint32_t>, std::vector<uint32_t>> terminalClasses;
+            for (uint32_t node = 0; node < count; ++node) {
+                if (!blocked[node] && terminals[node].size() > 1 && oldGroup[node] != kInvalidActivitySupernodeId) {
+                    terminalClasses[terminals[node]].push_back(node);
+                }
+            }
+            std::vector<std::vector<uint32_t>> regions;
+            for (const auto &[key, nodes] : terminalClasses) {
+                regions.push_back(nodes);
+            }
+            if (connected) {
+                std::vector<detail::SharedComponentNode> nodes(count);
+                std::vector<std::vector<uint32_t>> workDag(count);
+                std::map<std::string, uint64_t> states;
+                const auto isWork = [](OperationKind kind) {
+                    return kind != grhOp::constant && kind != grhOp::registerReadPort;
+                };
+                for (uint32_t node = 0; node < count; ++node) {
+                    for (const auto id : rewrite.computeNodes[node].ops) {
+                        const auto op = graph.getOperation(id);
+                        nodes[node].work = nodes[node].work || isWork(op.kind());
+                        if (op.kind() == grhOp::registerReadPort) {
+                            const auto state = getAttrValue<std::string>(op, "regSymbol");
+                            if (!state) {
+                                nodes[node].activationKnown = false;
+                            } else {
+                                const auto [it, inserted] = states.emplace(*state, states.size());
+                                nodes[node].states.push_back((uint64_t{1} << 63) | it->second);
+                            }
+                        }
+                        for (const auto value : op.operands()) {
+                            const auto def = graph.valueDef(value);
+                            if (def.valid() && graph.getOperation(def).kind() == grhOp::constant) {
+                                continue;
+                            }
+                            const auto source = owner(value);
+                            if (source != node) {
+                                nodes[node].inputs.emplace_back(source, value.index);
+                            }
+                            if (source < count && source != node && isWork(op.kind()) && def.valid() &&
+                                isWork(graph.getOperation(def).kind())) {
+                                workDag[source].push_back(node);
+                            }
+                        }
+                    }
+                }
+                const auto selected =
+                    detail::connectedSharedClasses(rewrite.computeDag, workDag, oldGroup, regions, nodes);
+                regions = selected.classes;
+                stats.workComponents = selected.workComponents;
+                stats.equalActivationJoins = selected.equalActivationJoins;
+                stats.noContraction = selected.noContraction;
+            }
+            std::vector<bool> moved(count, false);
+            std::set<uint32_t> allSources;
+            for (auto it = regions.begin(); it != regions.end();) {
+                std::size_t ops = 0;
+                std::set<uint32_t> sources;
+                for (const auto node : *it) {
+                    ops += rewrite.computeNodes[node].ops.size();
+                    sources.insert(oldGroup[node]);
+                }
+                if (sources.size() < 2 || ops > maxRegionOps) {
+                    if (ops > maxRegionOps) {
+                        ++stats.oversized;
+                    }
+                    it = regions.erase(it);
+                    continue;
+                }
+                ++stats.regions;
+                stats.ops += ops;
+                stats.nodes += it->size();
+                allSources.insert(sources.begin(), sources.end());
+                for (const auto node : *it) {
+                    moved[node] = true;
+                }
+                ++it;
+            }
+            stats.sourceGroups = allSources.size();
+            stats.boundaryBefore = stats.boundaryAfter = eventRegionBoundaryValues(baseline);
+            if (regions.empty()) {
+                return true;
+            }
+            ActivityScheduleBuild candidate;
+            if (cycleRefinement || connected) {
+                const auto refined = detail::refineSharedPartitions(
+                    rewrite.computeDag, baseline.computeNodesBySupernode, terminals, regions);
+                stats.regions = stats.nodes = stats.ops = 0;
+                stats.splitGroups = refined.splitGroups;
+                stats.cycleRounds = refined.rounds;
+                stats.cycleRejected = refined.rejected;
+                allSources.clear();
+                for (const auto &partition : refined.partitions) {
+                    std::vector<OperationId> ops, ordered;
+                    if (partition.originalGroup != detail::noSharedGroup) {
+                        ops = retainedRegionOperations(baseline, rewrite, partition.originalGroup, partition.nodes);
+                    } else {
+                        ++stats.regions;
+                        stats.nodes += partition.nodes.size();
+                        for (const auto node : partition.nodes) {
+                            allSources.insert(oldGroup[node]);
+                        }
+                        ops = eventRegionOperations(rewrite, partition.nodes);
+                        stats.ops += ops.size();
+                        if (!topoSortLocalOps(graph, ops, ordered, error) ||
+                            !orderEventRegionByUse(graph, baseline, ordered, stats, error)) {
+                            return false;
+                        }
+                        ops = std::move(ordered);
+                    }
+                    appendEventRegion(candidate, std::move(ops), partition.nodes);
+                }
+                stats.sourceGroups = allSources.size();
+                // Preserve exact IDs and all derived data if every class fell back.
+                if (stats.regions == 0) {
+                    return true;
+                }
+            } else {
+                for (uint32_t group = 0; group < baseline.supernodeToOps.size(); ++group) {
+                    if (baseline.supernodeKinds[group] != ActivityScheduleSupernodeKind::Compute) {
+                        continue;
+                    }
+                    std::map<std::vector<uint32_t>, std::vector<uint32_t>> fragments;
+                    for (const auto node : baseline.computeNodesBySupernode[group]) {
+                        if (!moved[node]) {
+                            fragments[terminals[node]].push_back(node);
+                        }
+                    }
+                    if (fragments.size() > 1) {
+                        ++stats.splitGroups;
+                    }
+                    for (auto &[key, nodes] : fragments) {
+                        (void)key;
+                        auto ops = retainedRegionOperations(baseline, rewrite, group, nodes);
+                        appendEventRegion(candidate, std::move(ops), std::move(nodes));
+                    }
+                }
+                for (auto &nodes : regions) {
+                    std::vector<OperationId> ordered;
+                    if (!topoSortLocalOps(graph, eventRegionOperations(rewrite, nodes), ordered, error) ||
+                        !orderEventRegionByUse(graph, baseline, ordered, stats, error)) {
+                        return false;
+                    }
+                    appendEventRegion(candidate, std::move(ordered), std::move(nodes));
+                }
+            }
+            return finishEventRegions(graph, options, rewrite, build, candidate, stats, error);
         }
 
         std::string validateActivityScheduleInput(const core::Graph &graph)
@@ -5338,6 +6078,31 @@ namespace wolvrix::lib::transform
     {
         core::PassResult result;
         const auto totalStart = std::chrono::steady_clock::now();
+        if (options_.eventRegionsShared && !options_.eventRegions)
+        {
+            error("event-regions-shared requires event-regions");
+            result.failed = true;
+            return result;
+        }
+        if (options_.eventRegionsSharedConnected && !options_.eventRegionsShared)
+        {
+            error("event-regions-shared-connected requires event-regions-shared");
+            result.failed = true;
+            return result;
+        }
+        if (options_.eventRegionsSharedCycleRefinement && !options_.eventRegionsShared)
+        {
+            error("event-regions-shared-cycle-refinement requires event-regions-shared");
+            result.failed = true;
+            return result;
+        }
+        if (options_.eventRegionsSharedCostGuard && !options_.eventRegionsShared)
+        {
+            error("event-regions-shared-cost-guard requires event-regions-shared");
+            result.failed = true;
+            return result;
+        }
+
         if (options_.path.empty())
         {
             error("activity-schedule requires -path");
@@ -5540,6 +6305,90 @@ namespace wolvrix::lib::transform
         logInfo("activity-schedule progress: final_materialize done supernodes=" +
                 std::to_string(build.supernodeToOps.size()) +
                 " elapsed_ms=" + std::to_string(materializeMs));
+
+        if (options_.eventRegions)
+        {
+            EventRegionStats regionStats;
+            if (!buildEventRegions(*graph, options_, rewrite, build, regionStats, buildError))
+            {
+                error(*graph, buildError);
+                result.failed = true;
+                return result;
+            }
+            logInfo("activity-schedule event-regions: regions=" + std::to_string(regionStats.regions) +
+                    " compute_nodes=" + std::to_string(regionStats.nodes) +
+                    " ops=" + std::to_string(regionStats.ops) +
+                    " oversized=" + std::to_string(regionStats.oversized) +
+                    " boundary_values_before=" + std::to_string(regionStats.boundaryBefore) +
+                    " boundary_values_after=" + std::to_string(regionStats.boundaryAfter) +
+                    " local_value_live_steps_before=" + std::to_string(regionStats.liveStepsBefore) +
+                    " local_value_live_steps_after=" + std::to_string(regionStats.liveStepsAfter) +
+                    " commit_order_preserved=true");
+        }
+
+        if (options_.eventRegionsShared)
+        {
+            std::optional<ActivityScheduleBuild> sharedBaseline;
+            if (options_.eventRegionsSharedCostGuard) sharedBaseline = build;
+            EventRegionStats shared;
+            if (!buildSharedEventRegions(*graph, options_, rewrite, build, shared, buildError,
+                                         options_.eventRegionsSharedCycleRefinement, options_.eventRegionsSharedConnected))
+            {
+                error(*graph, buildError);
+                result.failed = true;
+                return result;
+            }
+            if (options_.eventRegionsSharedCostGuard)
+            {
+                const auto before = sharedEventRegionCost(*sharedBaseline);
+                const auto after = sharedEventRegionCost(build);
+                const bool noGrowth = after.computeGroups <= before.computeGroups &&
+                                      after.boundaryValues <= before.boundaryValues &&
+                                      after.boundaryActivationEdges <= before.boundaryActivationEdges &&
+                                      after.stateReadActivationEdges <= before.stateReadActivationEdges;
+                const bool strictImprovement = after.computeGroups < before.computeGroups ||
+                                               after.boundaryValues < before.boundaryValues ||
+                                               after.boundaryActivationEdges < before.boundaryActivationEdges ||
+                                               after.stateReadActivationEdges < before.stateReadActivationEdges;
+                const bool accepted = noGrowth && strictImprovement;
+                logInfo("activity-schedule shared event-regions cost guard: accepted=" +
+                        std::string(accepted ? "true" : "false") +
+                        " compute_groups_before=" + std::to_string(before.computeGroups) +
+                        " compute_groups_after=" + std::to_string(after.computeGroups) +
+                        " boundary_values_before=" + std::to_string(before.boundaryValues) +
+                        " boundary_values_after=" + std::to_string(after.boundaryValues) +
+                        " boundary_activation_edges_before=" +
+                        std::to_string(before.boundaryActivationEdges) +
+                        " boundary_activation_edges_after=" +
+                        std::to_string(after.boundaryActivationEdges) +
+                        " state_read_activation_edges_before=" +
+                        std::to_string(before.stateReadActivationEdges) +
+                        " state_read_activation_edges_after=" +
+                        std::to_string(after.stateReadActivationEdges));
+                if (!accepted) build = std::move(*sharedBaseline);
+            }
+            if (options_.eventRegionsSharedConnected)
+                logInfo("activity-schedule shared connected components: work_components=" + std::to_string(shared.workComponents) +
+                        " equal_activation_joins=" + std::to_string(shared.equalActivationJoins) +
+                        " no_contraction=" + std::to_string(shared.noContraction) +
+                        " retained_classes=" + std::to_string(shared.regions));
+            if (options_.eventRegionsSharedCycleRefinement || options_.eventRegionsSharedConnected)
+                logInfo("activity-schedule shared cycle refinement: rounds=" + std::to_string(shared.cycleRounds) +
+                        " split_groups=" + std::to_string(shared.splitGroups) +
+                        " rejected_classes=" + std::to_string(shared.cycleRejected) +
+                        " retained_classes=" + std::to_string(shared.regions));
+            logInfo("activity-schedule shared event-regions: regions=" + std::to_string(shared.regions) +
+                    " source_groups=" + std::to_string(shared.sourceGroups) +
+                    " compute_nodes=" + std::to_string(shared.nodes) + " ops=" + std::to_string(shared.ops) +
+                    " oversized=" + std::to_string(shared.oversized) +
+                    " terminal_limit=" + std::to_string(shared.terminalLimit) +
+                    " split_groups=" + std::to_string(shared.splitGroups) +
+                    " boundary_values_before=" + std::to_string(shared.boundaryBefore) +
+                    " boundary_values_after=" + std::to_string(shared.boundaryAfter) +
+                    " local_value_live_steps_before=" + std::to_string(shared.liveStepsBefore) +
+                    " local_value_live_steps_after=" + std::to_string(shared.liveStepsAfter) +
+                    " commit_order_preserved=true");
+        }
 
         ActivityScheduleCommitLocalityGroupOrder commitLocalityGroupOrder;
         rewrite.commitLocalityGroupByOp.resize(build.opToSupernode.size(), kInvalidActivitySupernodeId);

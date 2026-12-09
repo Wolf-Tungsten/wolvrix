@@ -6,6 +6,7 @@
 #include "transform/pass_factory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -2227,6 +2228,181 @@ int main()
         if (*levelOp.topoOrder == *readyOp.topoOrder)
         {
             return fail("Expected ready-op to cross a complete Kahn layer boundary");
+        }
+    }
+
+    {
+        currentCase = "event regions";
+        namespace grh = wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("regions");
+        design.markAsTop(graph.symbol());
+        const auto clk = makeValue(graph, "clk", 1);
+        const auto data = makeValue(graph, "data", 8);
+        graph.bindInputPort("clk", clk);
+        graph.bindInputPort("data", data);
+        const auto one = makeConstant(graph, "one", "enabled", 1, "1'b1");
+        const auto unary = [&](OperationKind kind, const char *name, ValueId input) {
+            const auto result = makeValue(graph, std::string(name) + "_q", graph.valueWidth(input));
+            const auto op = graph.createOperation(kind, graph.internSymbol(name));
+            graph.addOperand(op, input);
+            graph.addResult(op, result);
+            return std::pair{op, result};
+        };
+        const auto [event, eventValue] = unary(grh::op::logicNot, "event", clk);
+        const auto [singleA, singleAValue] = unary(grh::op::bitNot, "single_a", data);
+        const auto [singleB, singleBValue] = unary(grh::op::bitNot, "single_b", singleAValue);
+        const auto [sharedA, sharedAValue] = unary(grh::op::bitNot, "shared_a", data);
+        const auto [sharedB, sharedBValue] = unary(grh::op::bitNot, "shared_b", sharedAValue);
+        const auto [outputA, outputAValue] = unary(grh::op::bitNot, "output_a", sharedBValue);
+        const auto [outputB, outputBValue] = unary(grh::op::assign, "output_b", sharedBValue);
+        graph.bindOutputPort("out_a", outputAValue);
+        graph.bindOutputPort("out_b", outputBValue);
+
+        const auto writer = [&](const char *name, ValueId value, ValueId clock, bool masked) {
+            const auto decl = graph.createOperation(grh::op::registerDecl, graph.internSymbol(name));
+            grh::setStateLogicalType(graph, decl, graph.valueLogicalType(data));
+            const auto write = graph.createOperation(
+                masked ? grh::op::registerWriteMaskPort : grh::op::registerWritePort,
+                graph.internSymbol(std::string("write_") + name));
+            graph.addOperand(write, one);
+            graph.addOperand(write, value);
+            if (masked)
+            {
+                graph.addOperand(write, makeConstant(graph, "make_mask", "mask", 8, "8'hff"));
+            }
+            graph.addOperand(write, clock);
+            graph.setAttr(write, "regSymbol", std::string(name));
+            graph.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
+            graph.setAttr(write, "writerOrder", int64_t{0});
+            return write;
+        };
+        const auto firstWrite = writer("state_a", singleBValue, eventValue, true);
+        const auto secondWrite = writer("state_b", data, clk, false);
+
+        const auto run = [&](std::span<const std::string_view> flags, SessionStore &session) {
+            std::vector<std::string_view> args{"-path=regions", "-max-op-in-compute-supernode=1",
+                                               "-max-op-in-compute-node=1", "-enable-coarsen=off",
+                                               "-declared-value-compute-node-boundary=on"};
+            args.insert(args.end(), flags.begin(), flags.end());
+            std::string error;
+            auto pass = makePass("activity-schedule", args, error);
+            if (!pass)
+            {
+                std::cerr << error << '\n';
+                return false;
+            }
+            PassManager manager;
+            manager.options().session = &session;
+            manager.addPass(std::move(pass));
+            PassDiagnostics diagnostics;
+            if (!manager.run(design, diagnostics).success || diagnostics.hasError())
+            {
+                for (const auto &diagnostic : diagnostics.messages())
+                {
+                    std::cerr << diagnostic.message << '\n';
+                }
+                return false;
+            }
+            return true;
+        };
+        SessionStore defaultSession, offSession, singleSession, sharedSession, connectedSession, refinedSession;
+        if (!run({}, defaultSession) ||
+            !run(std::array<std::string_view, 1>{"-event-regions=off"}, offSession) ||
+            !run(std::array<std::string_view, 2>{"-event-regions", "true"}, singleSession) ||
+            !run(std::array<std::string_view, 2>{"-event-regions=on", "-event-regions-shared=on"}, sharedSession) ||
+            !run(std::array<std::string_view, 3>{"-event-regions=on", "-event-regions-shared=on",
+                                                "-event-regions-shared-cycle-refinement=on"}, refinedSession) ||
+            !run(std::array<std::string_view, 4>{"-event-regions=on", "-event-regions-shared=on",
+                                                "-event-regions-shared-connected=on",
+                                                "-event-regions-shared-cost-guard=on"}, connectedSession))
+        {
+            return fail("Expected activity-schedule to accept event-region modes");
+        }
+        const auto baseline = loadSchedule(defaultSession, graph.symbol());
+        const auto disabled = loadSchedule(offSession, graph.symbol());
+        const auto single = loadSchedule(singleSession, graph.symbol());
+        const auto shared = loadSchedule(sharedSession, graph.symbol());
+        const auto refined = loadSchedule(refinedSession, graph.symbol());
+        const auto connected = loadSchedule(connectedSession, graph.symbol());
+        for (const auto &schedule : {baseline, disabled, single, shared, refined, connected})
+        {
+            if (const int rc = validateCommonScheduleShape(graph, schedule); rc != 0)
+            {
+                return rc;
+            }
+            std::vector<std::size_t> position(schedule.topoOrder->size());
+            for (std::size_t i = 0; i < position.size(); ++i)
+            {
+                position.at(schedule.topoOrder->at(i)) = i;
+            }
+            for (std::size_t from = 0; from < schedule.dag->size(); ++from)
+            {
+                for (const auto to : schedule.dag->at(from))
+                {
+                    if (position.at(from) >= position.at(to))
+                    {
+                        return fail("Expected event-region DAG edges to follow topological order");
+                    }
+                }
+            }
+        }
+        if (*baseline.supernodeToOps != *disabled.supernodeToOps ||
+            *baseline.valueFanout != *disabled.valueFanout || *baseline.topoOrder != *disabled.topoOrder ||
+            *baseline.summaryStats != *disabled.summaryStats)
+        {
+            return fail("Expected explicitly disabled event regions to match the default");
+        }
+        const auto group = [](const ScheduleView &schedule, OperationId op) {
+            return schedule.opToSupernode->at(op.index - 1);
+        };
+        const auto commitOps = [](const ScheduleView &schedule) {
+            ActivityScheduleSupernodeToOps commits;
+            for (const auto id : *schedule.topoOrder)
+            {
+                if (schedule.supernodeKinds->at(id) == ActivityScheduleSupernodeKind::Commit)
+                {
+                    commits.push_back(schedule.supernodeToOps->at(id));
+                }
+            }
+            return commits;
+        };
+        if (group(baseline, singleA) == group(baseline, singleB) ||
+            group(single, singleA) != group(single, singleB) ||
+            group(single, sharedA) == group(single, sharedB) ||
+            group(single, event) == group(single, singleB) ||
+            hasFanoutTo(*single.valueFanout, singleAValue, group(single, singleB)) ||
+            !hasFanoutTo(*single.valueFanout, singleBValue, group(single, firstWrite)) ||
+            !hasFanoutTo(*single.valueFanout, eventValue, group(single, firstWrite)))
+        {
+            return fail("Expected only the single-commit data cone to form an event region");
+        }
+        if (commitOps(single) != commitOps(baseline))
+        {
+            return fail("Expected single-terminal event regions to preserve commit groups and order");
+        }
+        for (const auto &schedule : {shared, refined, connected})
+        {
+            const auto sharedGroup = group(schedule, sharedA);
+            if (sharedGroup != group(schedule, sharedB) ||
+                sharedGroup == group(schedule, singleA) ||
+                hasFanoutTo(*schedule.valueFanout, sharedAValue, sharedGroup) ||
+                !hasFanoutTo(*schedule.valueFanout, sharedBValue, group(schedule, outputA)) ||
+                !hasFanoutTo(*schedule.valueFanout, sharedBValue, group(schedule, outputB)))
+            {
+                return fail("Expected shared nodes to merge and retain both observable outputs");
+            }
+            if (group(schedule, firstWrite) == group(schedule, secondWrite) ||
+                commitOps(schedule) != commitOps(baseline))
+            {
+                return fail("Expected shared event regions to preserve commit groups and order");
+            }
+            const auto &sharedOps = schedule.supernodeToOps->at(sharedGroup);
+            if (std::find(sharedOps.begin(), sharedOps.end(), sharedA) >=
+                std::find(sharedOps.begin(), sharedOps.end(), sharedB))
+            {
+                return fail("Expected the shared region to evaluate each producer before its consumers");
+            }
         }
     }
 

@@ -409,6 +409,13 @@ namespace wolvrix::lib::transform
         if (normalized == "activity-schedule")
         {
             ActivityScheduleOptions options;
+            constexpr std::pair<std::string_view, bool ActivityScheduleOptions::*> eventRegionOptions[] = {
+                {"-event-regions", &ActivityScheduleOptions::eventRegions},
+                {"-event-regions-shared", &ActivityScheduleOptions::eventRegionsShared},
+                {"-event-regions-shared-cost-guard", &ActivityScheduleOptions::eventRegionsSharedCostGuard},
+                {"-event-regions-shared-cycle-refinement", &ActivityScheduleOptions::eventRegionsSharedCycleRefinement},
+                {"-event-regions-shared-connected", &ActivityScheduleOptions::eventRegionsSharedConnected},
+            };
             for (std::size_t i = 0; i < args.size(); ++i)
             {
                 const std::string_view arg = args[i];
@@ -438,13 +445,7 @@ namespace wolvrix::lib::transform
                     }
                     return true;
                 };
-                auto parseBoolArg = [&](std::string_view name, bool &out) -> bool {
-                    if (i + 1 >= args.size())
-                    {
-                        error = std::string(name) + " expects a value";
-                        return false;
-                    }
-                    const std::string_view text = args[++i];
+                auto parseBoolValue = [&](std::string_view name, std::string_view text, bool &out) -> bool {
                     if (text == "true" || text == "1" || text == "on")
                     {
                         out = true;
@@ -457,6 +458,14 @@ namespace wolvrix::lib::transform
                     }
                     error = std::string("invalid ") + std::string(name) + " value";
                     return false;
+                };
+                auto parseBoolArg = [&](std::string_view name, bool &out) -> bool {
+                    if (i + 1 >= args.size())
+                    {
+                        error = std::string(name) + " expects a value";
+                        return false;
+                    }
+                    return parseBoolValue(name, args[++i], out);
                 };
 
                 if (arg == "-path")
@@ -778,6 +787,33 @@ namespace wolvrix::lib::transform
                 {
                     options.exportComputeDagPath =
                         std::string(arg.substr(std::string_view("-export-compute-dag=").size()));
+                }
+                else if (arg.starts_with("-event-regions"))
+                {
+                    const auto equal = arg.find('=');
+                    const auto name = arg.substr(0, equal);
+                    bool found = false;
+                    for (const auto &[flag, member] : eventRegionOptions)
+                    {
+                        if (flag != name)
+                        {
+                            continue;
+                        }
+                        found = true;
+                        const bool parsed = equal == std::string_view::npos
+                            ? parseBoolArg(name, options.*member)
+                            : parseBoolValue(name, arg.substr(equal + 1), options.*member);
+                        if (!parsed)
+                        {
+                            return nullptr;
+                        }
+                        break;
+                    }
+                    if (!found)
+                    {
+                        error = "unknown activity-schedule option";
+                        return nullptr;
+                    }
                 }
                 else
                 {

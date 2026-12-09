@@ -45,6 +45,16 @@ namespace wolvrix::lib::transform
         bool commitGuardEventBuckets = true;
         bool splitOversizeComputeNodes = false;
         bool declaredValueComputeNodeBoundary = false;
+        // Contract whole compute nodes that feed one register-commit group.
+        bool eventRegions = false;
+        // Contract classes with equal sets of multiple endpoints.
+        bool eventRegionsShared = false;
+        // Require a structural improvement with no growth in activation costs.
+        bool eventRegionsSharedCostGuard = false;
+        // Split existing groups only where needed to avoid quotient cycles.
+        bool eventRegionsSharedCycleRefinement = false;
+        // Select shared classes by computational connectivity or equal inputs.
+        bool eventRegionsSharedConnected = false;
         std::string finalTopoPolicy = "level-id";
         std::string exportComputeDagPath;
     };

@@ -108,9 +108,21 @@ Design buildDesign()
     return design;
 }
 
+void addDirectOutputs(Graph &graph)
+{
+    const auto data = graph.inputPortValue("data");
+    graph.bindOutputPort("passthrough", data);
+    const auto value = graph.createValue(graph.valueLogicalType(data));
+    const auto constant = graph.createOperation(op::constant);
+    graph.setAttr(constant, "constValue", std::string("73'h1ab1122334455667788"));
+    graph.addResult(constant, value);
+    graph.bindOutputPort("literal", value);
+}
+
 void emitReference(const fs::path &output)
 {
     auto design = buildDesign();
+    addDirectOutputs(*design.findGraph("PackageTop"));
     SessionStore session;
     PassManager manager;
     manager.options().session = &session;
@@ -153,7 +165,7 @@ void emitPackage(const fs::path &output, std::size_t count, bool pull)
     PassDiagnostics passDiagnostics;
     requireSuccess(manager.run(design, passDiagnostics).success, passDiagnostics);
 
-    const auto *wrapper = design.findGraph("PackageTop");
+    auto *wrapper = design.findGraph("PackageTop");
     if (!wrapper) throw std::runtime_error("partitioned test lost its wrapper graph");
     std::size_t actual = 0;
     for (auto id : wrapper->operations()) actual += wrapper->opKind(id) == op::instance;
@@ -167,6 +179,7 @@ void emitPackage(const fs::path &output, std::size_t count, bool pull)
         }
     }
 
+    addDirectOutputs(*wrapper);
     EmitOptions options;
     options.outputDir = output.string();
     options.topOverrides = {"PackageTop"};
@@ -186,6 +199,7 @@ void emitPackage(const fs::path &output, std::size_t count, bool pull)
 
 constexpr std::string_view harness = R"cpp(
 #include "grhsim_PackageTop.hpp"
+#include <array>
 #include <cstdint>
 #include <iostream>
 
@@ -201,6 +215,10 @@ int main()
         for (bool high : {false, true}) {
             model.clock = high;
             model.eval();
+            if (model.passthrough != model.data ||
+                model.literal != std::array<std::uint64_t, 2>{0x1122334455667788ULL, 0x1ab}) {
+                return 1;
+            }
             for (const auto &value : {model.out0, model.out1, model.out2, model.out3}) {
                 std::cout << std::hex << value[0] << ' ' << value[1] << ' ';
             }

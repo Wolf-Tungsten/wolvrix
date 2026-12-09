@@ -1880,7 +1880,7 @@ namespace wolvrix::lib::emit
             std::unordered_map<std::string, std::string> constLiteralBySignal;
             for (const auto &edge : manifest.connections)
             {
-                if (edge.kind == "const_to_unit" &&
+                if (edge.driver.kind == DriverDesc::Kind::Const &&
                     constSignalByName.find(edge.signal) == constSignalByName.end())
                 {
                     NamedSignal signal{
@@ -1892,6 +1892,19 @@ namespace wolvrix::lib::emit
                     constSignals.push_back(std::move(signal));
                     constLiteralBySignal.emplace(edge.signal, edge.driver.constValue);
                 }
+            }
+
+            std::unordered_map<std::string, std::string> directTopOutputMember;
+            for (const auto &edge : manifest.connections)
+            {
+                const NamedSignal *source = nullptr;
+                if (edge.kind == "top_to_top")
+                    source = &topInputByPort.at(edge.driver.portName);
+                else if (edge.kind == "const_to_top")
+                    source = &constSignalByName.at(edge.signal);
+                if (source != nullptr)
+                    for (const auto &sink : edge.sinks)
+                        directTopOutputMember.emplace(sink.portName, source->memberName);
             }
 
             auto emitAssign = [](std::ostream &out,
@@ -3290,6 +3303,8 @@ namespace wolvrix::lib::emit
                 header << "\n";
                 for (const auto &signal : topOutputs)
                 {
+                    const auto direct = directTopOutputMember.find(signal.originalName);
+                    const auto &member = direct == directTopOutputMember.end() ? signal.memberName : direct->second;
                     header << "  ";
                     if (signal.desc.isWide)
                     {
@@ -3300,7 +3315,7 @@ namespace wolvrix::lib::emit
                         header << signal.desc.typeName << " ";
                     }
                     header << "get_" << sanitizeIdentifier(signal.originalName) << "() const { return "
-                           << signal.memberName << "; }\n";
+                           << member << "; }\n";
                 }
             }
             header << "\nprivate:\n";
@@ -6144,14 +6159,20 @@ namespace wolvrix::lib::emit
             }
 
             const DriverDesc &driver = driverIt->second;
-            if (driver.kind != DriverDesc::Kind::Unit)
+            std::string edgeKind;
+            switch (driver.kind)
             {
-                reportError("Top outputs must be driven by unit outputs in the initial serial-semantics backend",
-                            port.name);
-                result.success = false;
-                return result;
+            case DriverDesc::Kind::Top:
+                edgeKind = "top_to_top";
+                break;
+            case DriverDesc::Kind::Const:
+                edgeKind = "const_to_top";
+                break;
+            case DriverDesc::Kind::Unit:
+                edgeKind = "unit_to_top";
+                break;
             }
-            appendSink("unit_to_top", port.value, driver, SinkDesc{SinkDesc::Kind::Top, {}, port.name});
+            appendSink(std::move(edgeKind), port.value, driver, SinkDesc{SinkDesc::Kind::Top, {}, port.name});
         }
 
         std::unordered_set<UnitDriverKey, UnitDriverKeyHash> earlyDriverKeys;

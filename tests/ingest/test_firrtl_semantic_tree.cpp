@@ -1,7 +1,7 @@
-#include "firrtl_test_fixture.hpp"
-#include "dialect/grh/ops.hpp"
 #include "core/load.hpp"
 #include "core/store.hpp"
+#include "dialect/grh/ops.hpp"
+#include "firrtl_grhsim_fixture.hpp"
 #include "transform/comb_loop_elim.hpp"
 #include "transform/hier_flatten.hpp"
 #include "transform/pass_factory.hpp"
@@ -468,6 +468,27 @@ circuit top :
         for (const auto consumer : consumers[ready[i]])
             if (--pending.at(consumer) == 0) ready.push_back(consumer);
     require(ready.size() == pending.size(), "mixed array reads retained a SemanticNode cycle after fourth DCE");
+    simulate(design, artifact("firrtl-semantic-tree") / "mixed-array-reads", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    model.clock = 0;
+    for (unsigned bits = 0; bits < 8; ++bits) {
+        model.first = bits & 1;
+        model.flip = (bits >> 1) & 1;
+        model.reset = bits >> 2;
+        const auto next = (model.first ^ model.flip) | model.reset;
+        for (unsigned index = 0; index < 4; ++index) {
+            model.index = index;
+            model.eval();
+            const auto expected = index == 0 ? model.first : index == 1 ? next : 0;
+            assert(model.selected == expected);
+            assert(model.direct == next);
+        }
+    }
+}
+)CPP");
 }
 
 void checkHierarchy() {

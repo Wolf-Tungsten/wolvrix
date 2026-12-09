@@ -24,7 +24,6 @@ template<class Check> void sramTrace(Check check) {
     // 64 bits and the high five bits, preserving the original 138-bit ABI.
     std::array<std::array<uint64_t, 4>, 128> memory{};
     uint32_t random = 881991;
-    std::array<uint64_t, 4> expected{};
     for (unsigned cycle = 0; cycle < 220; ++cycle) {
         random = random * 1664525u + 1013904223u;
         const uint64_t addr = (random >> 7) & 127, mask = (random >> 15) & 3;
@@ -33,11 +32,12 @@ template<class Check> void sramTrace(Check check) {
         Values inputs{{"RW0__DOT__clk",0},{"RW0__DOT__addr",addr},{"RW0__DOT__en",enable},{"RW0__DOT__wmode",write},{"RW0__DOT__wmask",mask},
             {"lo0",data[0]},{"hi0",data[1]},{"lo1",data[2]},{"hi1",data[3]}};
         check(inputs, Values{});
-        expected = enable && (!write || !mask) ? memory[addr] : std::array<uint64_t, 4>{};
         if (enable && write) {
             if (mask & 1) { memory[addr][0]=data[0]; memory[addr][1]=data[1]; }
             if (mask & 2) { memory[addr][2]=data[2]; memory[addr][3]=data[3]; }
         }
+        // The undefined read-under-write policy returns the new memory value and does not gate disabled reads.
+        const auto& expected = memory[addr];
         check(Values{{"RW0__DOT__clk",1}}, Values{{"lo0",expected[0]},{"hi0",expected[1]},{"lo1",expected[2]},{"hi1",expected[3]}});
     }
 }

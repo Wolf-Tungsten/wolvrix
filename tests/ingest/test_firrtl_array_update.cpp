@@ -1,9 +1,10 @@
-#include "firrtl_test_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
+#include "emit/system_verilog.hpp"
+#include "firrtl_grhsim_fixture.hpp"
+#include "slang/numeric/SVInt.h"
 #include "transform/pass_factory.hpp"
 #include "transform/semantic_exchange.hpp"
-#include "emit/system_verilog.hpp"
 
 namespace {
 using namespace firrtl_test;
@@ -53,7 +54,41 @@ void mixedRanksAndFinalConnectivity() {
             std::vector<std::string>({"top", "w"}), "batched update has the wrong Node owner");
     require(graph.validateSemanticTree().empty(), "batched update invalidated Node membership");
     run(*result.design, std::make_unique<tx::GrhVerifyPass>());
-    roundTrip(*result.design);
+    auto restored = roundTrip(*result.design);
+    constexpr std::string_view driver = R"CPP(
+#include <array>
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    model.base = 0x654321;
+    model.other = 0x987654;
+    model.rowData = 0xfed;
+    model.data = 11;
+    for (unsigned i = 0; i < 4; ++i) for (unsigned j = 0; j < 5; ++j)
+        for (unsigned en = 0; en < 2; ++en) for (unsigned whole = 0; whole < 2; ++whole) {
+            std::array<std::array<unsigned, 3>, 2> expected{{{1, 2, 3}, {4, 5, 6}}};
+            if (i < 2 && j < 3) expected[i][j] = 11;
+            if (en && i < 2) expected[i] = {13, 14, 15};
+            if (whole) expected = {{{4, 5, 6}, {7, 8, 9}}};
+            expected[1][2] = 9;
+            unsigned packed = 0;
+            for (unsigned row = 0; row < 2; ++row)
+                for (unsigned cell = 0; cell < 3; ++cell)
+                    packed |= expected[row][cell] << (4 * (3 * row + cell));
+            model.i = i;
+            model.j = j;
+            model.en = en;
+            model.whole = whole;
+            model.eval();
+            assert(model.out == packed);
+            assert(model.first == expected[0][0]);
+        }
+}
+)CPP";
+    const auto output = artifact("firrtl-array-update");
+    simulate(*result.design, output / "mixed-ranks", driver);
+    simulate(restored, output / "mixed-ranks-json", driver);
 }
 
 void wideIndexAndSingleBatch() {
@@ -97,6 +132,19 @@ void wideIndexAndSingleBatch() {
     require(overwritten.success(), diagnostics(overwritten));
     const auto& replaced = *overwritten.design->findGraph("top");
     require(updates(replaced).empty(), "whole overwrite retained an obsolete dynamic-write boundary");
+    simulate(*overwritten.design, artifact("firrtl-array-update") / "whole-overwrite", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    model.a = 0x21;
+    model.b = 0x43;
+    model.i = 0;
+    model.d = 15;
+    model.eval();
+    assert(model.y == model.b);
+}
+)CPP");
 }
 
 void chirrtlLaneWriters() {
@@ -132,6 +180,32 @@ void chirrtlLaneWriters() {
         hasDynamicLane |= operands[2] == graph.inputPortValue("lane");
     }
     require(writerCount == 2 && hasDynamicLane, "mport lost its dynamic or static lane writer");
+    simulate(restored, artifact("firrtl-array-update") / "mport-lane", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    const auto cycle = [&](unsigned row, unsigned lane, bool enable, bool fixed, unsigned data) {
+        model.clk = 0;
+        model.addr = row;
+        model.lane = lane;
+        model.en = enable;
+        model.fixed = fixed;
+        model.data = data;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        return model.y;
+    };
+    assert(cycle(0, 0, true,  true,  11) == 0x07b);
+    assert(cycle(0, 1, true,  true,  15) == 0x07b);
+    assert(cycle(0, 2, true,  false,  6) == 0x67b);
+    assert(cycle(0, 3, true,  false, 15) == 0x67b);
+    assert(cycle(1, 5, true,  false, 15) == 0x000);
+    assert(cycle(1, 1, true,  false, 12) == 0x0c0);
+    assert(cycle(0, 0, false, false, 15) == 0x67b);
+}
+)CPP");
 }
 
 void systemVerilogRejectsArrayUpdate() {
@@ -168,6 +242,28 @@ void systemVerilogRejectsArrayUpdate() {
             require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
                     "unsupported emitter changed the source graph");
         }
+        const auto operations = updates(graph);
+        auto scheduled = design.clone();
+        wolvrix::lib::core::SessionStore session;
+        pass(scheduled, session, "activity-schedule", {"-path", "top"});
+        require(updates(*scheduled.findGraph("top")) == operations,
+                "activity scheduling changed the ordinary array update identity");
+        simulate(design, artifact("firrtl-array-update") / name / "grhsim", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    model.a = 0x43;
+    model.d = 12;
+    for (unsigned index = 0; index < 4; ++index) {
+        model.i = index;
+        model.eval();
+        const auto offset = index * 4;
+        const auto expected = index < 2 ? (0x43 & ~(15U << offset)) | (12U << offset) : 0x43;
+        assert(model.y == expected);
+    }
+}
+)CPP");
     }
 }
 
@@ -182,11 +278,38 @@ void unknownWritePayload() {
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>());
     auto restored = roundTrip(*result.design);
-    for (auto* graph : {result.design->findGraph("top"), restored.findGraph("top")}) {
+    constexpr std::string_view driver = R"CPP(
+#include <array>
+#include <cassert>
+#include <cstdint>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned index = 0; index < 4; ++index) {
+        model.i = index;
+        model.eval();
+        std::array<std::uint64_t, 3> lanes{0x123456, 0xabcdef, 0x654321};
+        if (index < lanes.size()) lanes[index] = 0;
+        const decltype(model.y) expected{lanes[0] | (lanes[1] << 24) | (lanes[2] << 48), lanes[2] >> 16};
+        assert(model.y == expected);
+    }
+}
+)CPP";
+    const auto output = artifact("firrtl-array-update");
+    for (const auto& [source, variant] : {std::pair{&*result.design, "original"},
+                                          std::pair{&restored, "json"}}) {
+        auto* graph = source->findGraph("top");
         require(updates(*graph).size() == 1, "unknown-write fixture lost its update operation");
         const auto operation = updates(*graph)[0];
         const auto payload = graph->valueDef(graph->opOperands(operation).back());
         require(graph->opKind(payload) == ::wolvrix::lib::dialect::grh::op::constant, "invalid write payload is not an explicit constant");
+        const auto literal = std::get<std::string>(*graph->getOperation(payload).attr("constValue"));
+        require(exactlyEqual(slang::SVInt::fromString(literal), slang::SVInt::createFillX(24, false)),
+                "FIRRTL invalidate lost the unknown payload");
+        // The runtime maps X and Z to zero. Check that only the selected lane changes.
+        simulate(*source, output / (std::string("unknown-") + variant + "-x"), driver);
+        graph->setAttr(payload, "constValue", std::string("24'bz"));
+        simulate(*source, output / (std::string("unknown-") + variant + "-z"), driver);
     }
 }
 
@@ -227,6 +350,7 @@ void rawIngestStaticProjectionsAndStateRanges() {
         runPrefixPass(design, "xmr-resolve", true);
         runPrefixPass(design, "hier-flatten", true);
         runPrefixPass(design, "comb-loop-elim");
+        auto before = roundTrip(design);
         auto& graph = *design.findGraph("F30SplitProjections");
         const auto source = semanticNode(graph, "source");
         const auto alias = semanticNode(graph, "alias");
@@ -260,6 +384,58 @@ void rawIngestStaticProjectionsAndStateRanges() {
         }
         for (unsigned column = 0; column < 3; ++column)
             require(semanticNode(graph, "alias_" + std::to_string(column)), "static row view did not split");
+        constexpr std::string_view driver = R"CPP(
+#include <cassert>
+#include <fstream>
+int main() {
+    GrhSIM_F30SplitProjections model;
+    model.init();
+    std::ofstream trace("trace.txt");
+    for (unsigned cycle = 0; cycle < 16; ++cycle) {
+        const auto row = (0x123 + 0x135 * cycle) & 0xfff;
+        const auto whole = (0x123456 + 0x13579 * cycle) & 0xffffff;
+        const auto data = cycle & 15;
+        const auto index = cycle % 4;
+        const bool patch = (cycle / 4) % 2;
+        model.rowData = row;
+        model.wholeData = whole;
+        model.index = index;
+        model.patch = patch;
+        model.data = data;
+        for (const bool clock : {false, true}) {
+            model.clk = clock;
+            model.eval();
+            const auto stateRow = model.stateRow;
+            const auto state = model.state;
+            const auto wholeState = model.wholeState;
+            const auto updated = model.updated;
+            if (clock) {
+                const auto expectedRow = patch ? ((row & 0xff) | (data << 8)) : row;
+                const auto highRow = (row & 0xf0f) | (data << 4);
+                const auto expectedWhole = patch ? ((whole & 0xfff) | (highRow << 12)) : whole;
+                assert(stateRow == expectedRow && state == (0x876000 | expectedRow));
+                assert(wholeState == expectedWhole);
+            }
+            const auto expectedUpdate = index < 3
+                ? (0x654 & ~(15U << (index * 4))) | (data << (index * 4)) : 0x654;
+            assert(updated == expectedUpdate && model.fixed == 5);
+            trace << stateRow << ' ' << state << ' ' << wholeState << ' '
+                  << updated << ' ' << unsigned(model.fixed) << '\n';
+        }
+    }
+    trace.close();
+    assert(trace);
+}
+)CPP";
+        const auto output = artifact("firrtl-array-update") / (traced ? "projection-traced" : "projection-plain");
+        simulate(before, output / "before", driver, "F30SplitProjections");
+        simulate(design, output / "after", driver, "F30SplitProjections");
+        std::ifstream beforeTrace(output / "before" / "trace.txt");
+        std::ifstream afterTrace(output / "after" / "trace.txt");
+        require(bool(beforeTrace) && bool(afterTrace) && std::ranges::equal(
+                    std::istreambuf_iterator<char>{beforeTrace}, std::istreambuf_iterator<char>{},
+                    std::istreambuf_iterator<char>{afterTrace}, std::istreambuf_iterator<char>{}),
+                "raw prefix split changed observable simulation results");
         const auto stored = wolvrix::lib::core::StoreJson{}.storeToString(design);
         require(stored.has_value(), "raw split projection serialization failed");
         if (plain) require(stored == plain, "semantic trace changed the raw split projection IR");

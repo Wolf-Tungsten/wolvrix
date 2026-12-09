@@ -1,6 +1,6 @@
-#include "firrtl_test_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
+#include "firrtl_grhsim_fixture.hpp"
 #include "ingest/sv.hpp"
 #include "../../lib/ingest/mixed.hpp"
 #include "transform/hier_flatten.hpp"
@@ -10,6 +10,24 @@
 
 namespace {
 using namespace firrtl_test;
+
+void simulateAdder(const wolvrix::lib::core::Design& design, const std::filesystem::path& output,
+                   tx::ActivityScheduleOptions options = {}) {
+    constexpr std::string_view driver = R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned a = 0; a < 256; ++a) {
+        model.a = a;
+        model.eval();
+        assert(model.y == (((a + 3) & 255) ^ 85));
+    }
+}
+)CPP";
+    simulate(design, output, driver, "top", {}, std::move(options));
+}
+
 void explicitPrefix(ingest::IngestRequest request) {
     request.firrtl.nodeAnnotations = false;
     request.firrtl.lowerThreads = 1;
@@ -279,6 +297,25 @@ circuit top :
     for (const auto op : graph.operations()) if (::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(op)))
         async |= std::get<std::vector<std::string>>(*graph.getOperation(op).attr("eventEdge")).size() == 2;
     require(async, "parent AsyncReset did not propagate through abstract child ports");
+    simulate(*result.design, artifact("ingest-mixed") / "hierarchical-reset", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    model.clk = 0;
+    model.arst = 0;
+    model.d = 99;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    assert(model.q == 99);
+    model.clk = 0;
+    model.eval();
+    model.arst = 1;
+    model.eval();
+    assert(model.q == 7);
+}
+)CPP");
 }
 void externalReset() {
     const auto output = artifact("ingest-mixed");
@@ -352,6 +389,29 @@ endmodule
             "external Reset signature ignored its parent constraints");
     }
     ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
+    simulate(*result.design, output / "external-reset", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    model.clk = 0;
+    model.rst = 0;
+    model.arst = 0;
+    model.d = 99;
+    model.eval();
+    model.clk = 1;
+    model.eval();
+    model.clk = 0;
+    model.eval();
+    model.rst = 1;
+    model.arst = 1;
+    model.eval();
+    assert(model.sync == 99 && model.async == 9);
+    model.clk = 1;
+    model.eval();
+    assert(model.sync == 7);
+}
+)CPP");
 
     std::ifstream input(path); std::string text(std::istreambuf_iterator<char>{input}, {});
     const auto position = text.find("inst a of Async"); require(position != std::string::npos, "missing reset fixture instance");
@@ -390,6 +450,21 @@ circuit top :
 )FIR";
     auto result = read(path); require(result.success(), diagnostics(result));
     ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
+    simulate(*result.design, artifact("ingest-mixed") / "hierarchical-widths", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned value = 0; value < 256; ++value) {
+        const auto wide = (value * 17) & 4095;
+        model.a = value;
+        model.b = wide;
+        model.eval();
+        assert(model.y == (value ^ 255));
+        assert(model.z == (wide ^ 4095));
+    }
+}
+)CPP");
 }
 void hierarchicalArrayDependencies() {
     const auto path = artifact("ingest-mixed") / "hierarchical-array-dependencies.fir";
@@ -422,6 +497,15 @@ circuit top :
     ::wolvrix::lib::core::SessionStore session;
     pass(*result.design, session, "hier-flatten");
     pass(*result.design, session, "comb-loop-elim", {"-fail-on-true-loop"});
+    simulate(*result.design, artifact("ingest-mixed") / "hierarchical-array-dependencies", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    model.eval();
+    assert(model.y == 0x0707 && model.seen);
+}
+)CPP");
 }
 void conditionalInstance() {
     const auto path = artifact("ingest-mixed") / "conditional-instance.fir";
@@ -446,6 +530,21 @@ circuit top :
     std::ofstream(path) << source;
     auto result = read(path); require(result.success(), diagnostics(result));
     ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
+    simulate(*result.design, artifact("ingest-mixed") / "conditional-instance", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned sel = 0; sel < 2; ++sel) for (unsigned choose = 0; choose < 2; ++choose)
+        for (unsigned a = 0; a < 256; ++a) {
+            model.sel = sel;
+            model.choose = choose;
+            model.a = a;
+            model.eval();
+            assert(model.y == (sel ? (choose ? (a + 3) & 255 : 10) : 9));
+        }
+}
+)CPP");
     const std::string otherwise = "      else : connect child.a, UInt<8>(7)\n";
     source.erase(source.find(otherwise), otherwise.size());
     std::ofstream(path) << source;
@@ -584,6 +683,24 @@ circuit Collision :
         "scalar array element and named port shared an implementation port");
     std::ofstream(sv) << implementation;
     ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
+    simulate(*result.design, output / "scalarized-abi", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned a = 0; a < 256; ++a) for (unsigned b : {0U, 1U, 3U, 17U, 128U, 255U}) {
+        model.a = a;
+        model.b = b;
+        model.eval();
+        assert(model.singleData == ((b & 1) ? (a ^ 165) : 255));
+        assert(model.singleAsync == !(b & 1));
+        const unsigned nested = ((a ^ 8) << 24) | ((b ^ 4) << 16) | ((a ^ 3 ^ 2) << 8) | (b ^ 5 ^ 1);
+        const unsigned plain = ((b ^ 128) << 24) | ((a ^ 64) << 16) | ((b ^ 7 ^ 32) << 8) | (a ^ 11 ^ 16);
+        assert(model.nestedData == nested);
+        assert(model.plainData == plain);
+    }
+}
+)CPP");
 }
 void semanticAbi() {
     const auto fixtures = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR);
@@ -856,6 +973,7 @@ circuit top :
             return flattened.semanticTree()->path(source) == std::vector<std::string>{"top", "child", "n"};
         });
     }), "hierarchy lost node provenance");
+    simulateAdder(*result.design, output / "hierarchy");
     const auto mixedPath = output / "mixed.fir";
     std::ofstream(mixedPath) << R"FIR(FIRRTL version 6.0.0
 circuit top :
@@ -918,12 +1036,24 @@ circuit actual :
     crossSourceRequest.externalBindings.push_back(crossSourceBinding);
     auto crossSource = ingest::readSources(crossSourceRequest); require(crossSource.success(), diagnostics(crossSource));
     ::wolvrix::lib::core::SessionStore crossSourceSession; pass(*crossSource.design, crossSourceSession, "hier-flatten");
+    simulateAdder(*crossSource.design, output / "cross-source");
     for (const std::string top : {"top", "svtop"}) {
         ingest::IngestRequest request; request.logLevel = wolvrix::lib::core::LogLevel::Off; request.tops = {top};
         request.sources = {{ingest::SourceLanguage::Firrtl, mixedPath, "fir"}, {ingest::SourceLanguage::SystemVerilog, svPath, "sv"}};
         auto mixed = ingest::readSources(request); require(mixed.success(), diagnostics(mixed));
         require(mixed.sourceOwners.size()>=2, "mixed request lost source owners");
         ::wolvrix::lib::core::SessionStore mixedSession; pass(*mixed.design, mixedSession, "hier-flatten");
+        const auto modelTop = mixed.design->topGraphs().front();
+        if (modelTop != "top") {
+            mixed.design->deleteGraph("top");
+            mixed.design->cloneGraph(modelTop, "top");
+            mixed.design->unmarkAsTop(modelTop);
+            mixed.design->markAsTop("top");
+        }
+        simulateAdder(*mixed.design, output / top);
+        tx::ActivityScheduleOptions options;
+        options.maxOpInComputeSupernode = 4;
+        simulateAdder(*mixed.design, output / (top + "-capacity4"), options);
     }
     const auto parameterPath = output / "parameters.fir";
     std::ofstream(parameterPath) << R"FIR(FIRRTL version 6.0.0
@@ -966,6 +1096,19 @@ endmodule
         if (parameters.design->findGraph(name)->metadata("ingest.sourceModule") == ::wolvrix::lib::core::AttributeValue(std::string("adder"))) ++implementations;
     require(implementations==2, "typed parameter specialization was merged or duplicated");
     ::wolvrix::lib::core::SessionStore parameterSession; pass(*parameters.design, parameterSession, "hier-flatten");
+    simulate(*parameters.design, output / "parameters", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned a = 0; a < 256; ++a) {
+        model.a = a;
+        model.eval();
+        assert(model.y == ((a + 3) & 255));
+        assert(model.z == ((a + 9) & 255));
+    }
+}
+)CPP");
     const auto abiFir = output / "abi.fir";
     std::ofstream(abiFir) << R"FIR(FIRRTL version 6.0.0
 circuit top :
@@ -1029,6 +1172,21 @@ endmodule
     wolvrix::lib::core::StoreJson abiStore;
     std::ofstream(output / "abi-linked.json") << *abiStore.storeToString(*abi.design);
     ::wolvrix::lib::core::SessionStore abiSession; pass(*abi.design, abiSession, "hier-flatten");
+    simulate(*abi.design, output / "abi", R"CPP(
+#include <cassert>
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned a = 0; a < 256; ++a) for (unsigned b : {0U, 1U, 127U, 255U}) {
+        model.a = a;
+        model.b = b;
+        model.eval();
+        assert((model.flat & 255) == (a ^ 165));
+        assert(model.aggregate == ((a << 8) | b));
+        assert(model.array == ((a << 8) | b));
+    }
+}
+)CPP");
     // Each blackbox source transport must feed a real SV implementation.
     const auto sourceFir = output / "source.fir";
     std::ofstream(sourceFir) << R"FIR(FIRRTL version 6.0.0
@@ -1068,6 +1226,7 @@ circuit top :
                 "published mixed graph retained a request-local source path");
         require(std::any_of(parsed.dependencies.begin(), parsed.dependencies.end(), [](const auto& entry){return entry.starts_with("annotation:");}), "missing sidecar dependency");
         ::wolvrix::lib::core::SessionStore session; pass(*parsed.design, session, "hier-flatten");
+        simulateAdder(*parsed.design, output / kind);
     }
     const auto macroFir = output / "macro.fir";
     std::ofstream(macroFir) << R"FIR(FIRRTL version 6.0.0
@@ -1104,6 +1263,7 @@ endmodule
     auto macro = ingest::readSources(macroRequest); require(macro.success(), diagnostics(macro));
     require(std::any_of(macro.dependencies.begin(),macro.dependencies.end(),[](const auto& dep){return dep.find("constants.svh")!=std::string::npos;}), "include dependency missing");
     ::wolvrix::lib::core::SessionStore macroSession; pass(*macro.design, macroSession, "hier-flatten");
+    simulateAdder(*macro.design, output / "macro");
     const auto dpiFir = output / "dpi.fir";
     std::ofstream(dpiFir) << R"FIR(FIRRTL version 6.0.0
 circuit top :
@@ -1132,6 +1292,32 @@ endmodule
     auto dpi = ingest::readSources(dpiRequest); require(dpi.success(), diagnostics(dpi));
     ::wolvrix::lib::core::SessionStore dpiSession; pass(*dpi.design,dpiSession,"hier-flatten");
     require(count(*dpi.design->findGraph("top"),::wolvrix::lib::dialect::grh::op::dpicCall)==1,"external implementation lost DPI effect");
+    simulate(*dpi.design, output / "dpi", R"CPP(
+#include <cassert>
+#include <cstdint>
+
+static unsigned calls;
+extern "C" void ingest_capture(std::uint8_t a, std::uint8_t* y) {
+    ++calls;
+    *y = (a + 3) ^ 85;
+}
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned a = 0; a < 100; ++a) {
+        model.clk = 0;
+        model.a = a;
+        model.eval();
+        const auto before = calls;
+        model.clk = 1;
+        model.eval();
+        assert(calls == before + 1);
+        assert(model.y == (((a + 3) & 255) ^ 85));
+        model.eval();
+        assert(calls == before + 1);
+    }
+}
+)CPP");
 }
 }
 int main(int argc, char** argv) {

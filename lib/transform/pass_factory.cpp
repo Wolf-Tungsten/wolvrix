@@ -20,6 +20,7 @@
 #include "transform/memory_read_retime.hpp"
 #include "transform/multidriven_guard.hpp"
 #include "transform/mux_tree_fold.hpp"
+#include "transform/predicate_set.hpp"
 #include "transform/register_write_normalize.hpp"
 #include "transform/remove_singleton_state_axis.hpp"
 #include "transform/repcut.hpp"
@@ -77,6 +78,7 @@ namespace wolvrix::lib::transform
             "split-static-array",
             "multidriven-guard",
             "mux-tree-fold",
+            "predicate-set",
             "register-write-normalize",
             "hier-flatten",
             "instance-inline",
@@ -117,6 +119,21 @@ namespace wolvrix::lib::transform
                 }
             }
             return std::make_unique<AccumulateSinkPass>(std::move(options));
+        }
+        if (normalized == "predicate-set")
+        {
+            PredicateSetOptions options;
+            if (!args.empty())
+            {
+                if (args.size() != 2 || args.front() != "-semantics" ||
+                    (args[1] != "2state" && args[1] != "4state"))
+                {
+                    error = "predicate-set expects -semantics 2state or -semantics 4state";
+                    return nullptr;
+                }
+                options.twoState = args[1] == "2state";
+            }
+            return std::make_unique<PredicateSetPass>(options);
         }
         if (normalized == "comb-lane-pack")
         {

@@ -154,6 +154,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/constant_analysis.cpp
     lib/transform/constant_state.cpp
     lib/transform/pattern_detect.cpp
+    lib/transform/predicate_set.cpp
     lib/transform/hier_flatten.cpp
     lib/transform/instance_inline.cpp
     lib/transform/xmr_resolve.cpp
@@ -475,6 +476,12 @@ register_test_exe(transform-f32-split-nodes)
 add_executable(transform-comb-lane-pack tests/transform/test_comb_lane_pack_pass.cpp)
 target_link_libraries(transform-comb-lane-pack PRIVATE wolvrix-lib)
 register_test_exe(transform-comb-lane-pack)
+
+add_executable(transform-predicate-set tests/transform/test_predicate_set.cpp)
+target_link_libraries(transform-predicate-set PRIVATE wolvrix-lib)
+target_compile_definitions(transform-predicate-set PRIVATE
+    WOLF_PREDICATE_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/predicate_set")
+register_test_exe(transform-predicate-set)
 
 add_executable(transform-accumulate-sink tests/transform/test_accumulate_sink_pass.cpp)
 target_link_libraries(transform-accumulate-sink PRIVATE wolvrix-lib)

@@ -6,6 +6,7 @@
 #include "transform/blackbox_guard.hpp"
 #include "transform/comb_lane_pack.hpp"
 #include "transform/comb_loop_elim.hpp"
+#include "transform/clock_gate_fold.hpp"
 #include "transform/common_expr.hpp"
 #include "transform/constant_analysis.hpp"
 #include "transform/dead_code_elim.hpp"
@@ -18,6 +19,7 @@
 #include "transform/mem_to_reg.hpp"
 #include "transform/memory_init_check.hpp"
 #include "transform/memory_read_retime.hpp"
+#include "transform/memory_write_coalesce.hpp"
 #include "transform/multidriven_guard.hpp"
 #include "transform/mux_tree_fold.hpp"
 #include "transform/predicate_set.hpp"
@@ -35,6 +37,8 @@
 
 #include <array>
 #include <charconv>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -61,6 +65,7 @@ namespace wolvrix::lib::transform
             "blackbox-guard",
             "comb-lane-pack",
             "comb-loop-elim",
+            "clock-gate-fold",
             "dead-code-elim",
             "activity-schedule",
             "grh.verify",
@@ -73,6 +78,7 @@ namespace wolvrix::lib::transform
             "common-expr",
             "latch-transparent-read",
             "memory-read-retime",
+            "memory-write-coalesce",
             "slice-index-const",
             "remove-singleton-state-axis",
             "split-static-array",
@@ -1330,6 +1336,15 @@ namespace wolvrix::lib::transform
             }
             return std::make_unique<MemoryReadRetimePass>();
         }
+        if (normalized == "memory-write-coalesce")
+        {
+            if (!args.empty())
+            {
+                error = "memory-write-coalesce does not accept arguments";
+                return nullptr;
+            }
+            return std::make_unique<MemoryWriteCoalescePass>();
+        }
         if (normalized == "latch-transparent-read")
         {
             if (!args.empty())
@@ -1399,6 +1414,16 @@ namespace wolvrix::lib::transform
             for (std::size_t i = 0; i < args.size(); ++i)
             {
                 const std::string_view arg = args[i];
+                const auto separator = arg.find('=');
+                const auto flag = arg.substr(0, separator);
+                const auto optionValue = [&]() -> std::optional<std::string_view> {
+                    if (separator != std::string_view::npos)
+                        return arg.substr(separator + 1);
+                    if (i + 1 != args.size())
+                        return args[++i];
+                    error = std::string(flag) + " expects a value";
+                    return std::nullopt;
+                };
                 auto parseStringArg = [&](std::string_view name, std::string &out) -> bool {
                     if (i + 1 >= args.size())
                     {
@@ -1547,6 +1572,104 @@ namespace wolvrix::lib::transform
                         return nullptr;
                     }
                 }
+                else if (arg == "-max-boundary-bundle-bits" || arg.starts_with("-max-boundary-bundle-bits="))
+                {
+                    std::string_view bits;
+                    if (arg == "-max-boundary-bundle-bits")
+                    {
+                        if (i + 1 >= args.size())
+                        {
+                            error = "-max-boundary-bundle-bits expects a value";
+                            return nullptr;
+                        }
+                        bits = args[++i];
+                    }
+                    else
+                    {
+                        bits = arg.substr(std::string_view("-max-boundary-bundle-bits=").size());
+                    }
+                    const auto end = bits.data() + bits.size();
+                    const auto parsed = std::from_chars(bits.data(), end, options.maxBoundaryBundleBits);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                        options.maxBoundaryBundleBits > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
+                    {
+                        error = "invalid -max-boundary-bundle-bits value";
+                        return nullptr;
+                    }
+                }
+                else if (flag == "-cost-model")
+                {
+                    const auto model = optionValue();
+                    if (!model) return nullptr;
+                    bool found = false;
+                    for (auto candidate : {RepcutCostModel::kLegacy, RepcutCostModel::kVerilatorV1,
+                                           RepcutCostModel::kVerilatorLoweredV1, RepcutCostModel::kGrhsimV1})
+                    {
+                        if (*model != repcutCostModelName(candidate)) continue;
+                        options.costModel = candidate;
+                        found = true;
+                        break;
+                    }
+                    if (!found)
+                    {
+                        error = "invalid -cost-model value; expected legacy, verilator-v1, verilator-lowered-v1, or grhsim-v1";
+                        return nullptr;
+                    }
+                }
+                else if (flag == "-weight-mode")
+                {
+                    const auto mode = optionValue();
+                    if (!mode) return nullptr;
+                    if (*mode == "baseline") options.weightMode = RepcutWeightMode::kBaseline;
+                    else if (*mode == "closure-aware") options.weightMode = RepcutWeightMode::kClosureAware;
+                    else
+                    {
+                        error = "invalid -weight-mode value; expected baseline or closure-aware";
+                        return nullptr;
+                    }
+                }
+                else if (flag == "-initial-assignment")
+                {
+                    const auto strategy = optionValue();
+                    if (!strategy) return nullptr;
+                    if (*strategy != "solver" && *strategy != "grhsim-terminal-v1" &&
+                        *strategy != "grhsim-terminal-state-v1")
+                    {
+                        error = "invalid -initial-assignment value";
+                        return nullptr;
+                    }
+                    options.initialAssignment = *strategy;
+                }
+                else if (flag == "-initial-core-imbalance-factor")
+                {
+                    const auto factor = optionValue();
+                    if (!factor) return nullptr;
+                    const auto end = factor->data() + factor->size();
+                    const auto parsed = std::from_chars(factor->data(), end, options.initialCoreImbalanceFactor);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                        !std::isfinite(options.initialCoreImbalanceFactor) || options.initialCoreImbalanceFactor < 0.0)
+                    {
+                        error = "invalid -initial-core-imbalance-factor value";
+                        return nullptr;
+                    }
+                }
+                else if (flag == "-communication-weight-scale" || flag == "-communication-receiver-weight-scale" ||
+                         flag == "-communication-value-edge-weight-scale")
+                {
+                    const auto scale = optionValue();
+                    if (!scale) return nullptr;
+                    auto &weight = flag == "-communication-weight-scale" ? options.communicationWeightScale
+                        : flag == "-communication-receiver-weight-scale" ? options.communicationReceiverWeightScale
+                        : options.communicationValueEdgeWeightScale;
+                    const auto end = scale->data() + scale->size();
+                    const auto parsed = std::from_chars(scale->data(), end, weight);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                        (flag == "-communication-weight-scale" && weight == 0))
+                    {
+                        error = "invalid " + std::string(flag) + " value";
+                        return nullptr;
+                    }
+                }
                 else if (arg == "-kahypar-path" || arg.starts_with("-kahypar-path="))
                 {
                     error = "-kahypar-path has been removed; use -partitioner=mt-kahypar instead";
@@ -1563,6 +1686,15 @@ namespace wolvrix::lib::transform
                 }
             }
             return std::make_unique<RepcutPass>(options);
+        }
+        if (normalized == "clock-gate-fold")
+        {
+            if (!args.empty())
+            {
+                error = "clock-gate-fold takes no options";
+                return nullptr;
+            }
+            return std::make_unique<ClockGateFoldPass>();
         }
         error = "unknown pass: " + normalized;
         return nullptr;

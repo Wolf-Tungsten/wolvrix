@@ -1,5 +1,6 @@
 #include "transform/repcut_boundary_bundle.hpp"
 
+#include <array>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -92,6 +93,30 @@ int main()
     if (result.members.find(5) != result.members.end())
     {
         return fail("single connectivity value should not be bundled");
+    }
+
+    const std::array tallValues{
+        RepcutBoundaryValueDesc{.valueKey = 1, .ownerPart = 0, .width = 73, .dstParts = {1}},
+        RepcutBoundaryValueDesc{.valueKey = 2, .ownerPart = 0, .width = 3, .dstParts = {1}, .twoState = true},
+        RepcutBoundaryValueDesc{.valueKey = 3, .ownerPart = 0, .width = 5, .dstParts = {1}},
+        RepcutBoundaryValueDesc{.valueKey = 4, .ownerPart = 0, .width = 6, .dstParts = {1}, .negedgeMutable = true},
+        RepcutBoundaryValueDesc{.valueKey = 5, .ownerPart = 0, .width = 9, .dstParts = {1}, .negedgeMutable = true},
+    };
+    const auto limited = buildRepcutBoundaryBundles(tallValues, 32);
+    if (limited.groups.size() != 5 || limited.groups[0].dstSignature != "neg_p1" ||
+        limited.groups[0].totalWidth != 15 || limited.members.contains(1) || limited.members.contains(2))
+    {
+        return fail("bounded bundles mixed incompatible values or lost fragment ownership");
+    }
+    for (std::size_t fragment = 0; fragment < 3; ++fragment)
+    {
+        const auto &group = limited.groups[fragment + 1];
+        if (group.members != std::vector<uint64_t>{1} ||
+            group.sourceLowBit != static_cast<int64_t>(fragment * 32u) ||
+            group.totalWidth != (fragment == 2 ? 9 : 32))
+        {
+            return fail("bounded bundles mis-sliced the 73-bit value");
+        }
     }
 
     return 0;

@@ -1,4 +1,6 @@
 #include "transform/repcut.hpp"
+#include "dialect/grh/builders.hpp"
+#include "transform/repcut_initial_assignment.hpp"
 #include "dialect/grh/ops.hpp"
 #include "input_validation.hpp"
 #include "transform/repcut_boundary_bundle.hpp"
@@ -10,19 +12,24 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <exception>
 #include <functional>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -34,20 +41,26 @@
 
 namespace wolvrix::lib::transform
 {
+    namespace grhOp = dialect::grh::op;
 
     namespace detail
     {
 
-        RepcutBoundaryBundleResult buildRepcutBoundaryBundles(std::span<const RepcutBoundaryValueDesc> values)
+        RepcutBoundaryBundleResult buildRepcutBoundaryBundles(std::span<const RepcutBoundaryValueDesc> values, uint32_t maxBits)
         {
             struct GroupKey
             {
                 uint32_t ownerPart = 0;
                 std::string dstSignature;
+                bool negedgeMutable = false;
+                bool twoState = false;
 
                 bool operator==(const GroupKey &other) const
                 {
-                    return ownerPart == other.ownerPart && dstSignature == other.dstSignature;
+                    return ownerPart == other.ownerPart &&
+                           negedgeMutable == other.negedgeMutable &&
+                           twoState == other.twoState &&
+                           dstSignature == other.dstSignature;
                 }
             };
 
@@ -57,6 +70,8 @@ namespace wolvrix::lib::transform
                 {
                     std::size_t seed = std::hash<uint32_t>{}(key.ownerPart);
                     seed ^= std::hash<std::string>{}(key.dstSignature) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
+                    seed ^= std::hash<bool>{}(key.negedgeMutable) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
+                    seed ^= std::hash<bool>{}(key.twoState) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
                     return seed;
                 }
             };
@@ -97,7 +112,10 @@ namespace wolvrix::lib::transform
 
                 GroupKey key;
                 key.ownerPart = value.ownerPart;
-                key.dstSignature = formatSignature(dstParts);
+                key.negedgeMutable = value.negedgeMutable;
+                key.twoState = value.twoState;
+                const std::string baseSig = formatSignature(dstParts);
+                key.dstSignature = value.negedgeMutable ? ("neg_" + baseSig) : baseSig;
                 membersByKey[key].push_back(value.valueKey);
                 dstPartsByKey.emplace(key, dstParts);
                 widthByValue.emplace(value.valueKey, value.width);
@@ -107,29 +125,37 @@ namespace wolvrix::lib::transform
             result.groups.reserve(membersByKey.size());
             for (auto &[key, members] : membersByKey)
             {
-                if (members.size() < 2)
+                if (members.size() == 1 && (!maxBits || widthByValue.at(members.front()) <= maxBits))
                 {
                     continue;
                 }
                 std::sort(members.begin(), members.end());
-                RepcutBoundaryBundle bundle;
-                bundle.ownerPart = key.ownerPart;
-                bundle.dstSignature = key.dstSignature;
-                auto dstIt = dstPartsByKey.find(key);
-                if (dstIt != dstPartsByKey.end())
+                const auto &destinations = dstPartsByKey.at(key);
+                RepcutBoundaryBundle bundle{key.ownerPart, destinations, key.dstSignature, {}, 0};
+                auto flush = [&] {
+                    if (bundle.members.empty()) return;
+                    result.groups.push_back(std::move(bundle));
+                    bundle = {key.ownerPart, destinations, key.dstSignature, {}, 0};
+                };
+                for (uint64_t member : members)
                 {
-                    bundle.dstParts = dstIt->second;
-                }
-                bundle.members = std::move(members);
-                for (const uint64_t member : bundle.members)
-                {
-                    auto widthIt = widthByValue.find(member);
-                    if (widthIt != widthByValue.end())
+                    const int64_t width = widthByValue.at(member);
+                    if (maxBits && bundle.totalWidth + width > maxBits) flush();
+                    if (maxBits && width > maxBits)
                     {
-                        bundle.totalWidth += widthIt->second;
+                        for (int64_t low = 0; low < width; low += maxBits)
+                        {
+                            result.groups.push_back({key.ownerPart, destinations, key.dstSignature, {member},
+                                                     std::min<int64_t>(maxBits, width - low), low});
+                        }
+                    }
+                    else
+                    {
+                        bundle.members.push_back(member);
+                        bundle.totalWidth += width;
                     }
                 }
-                result.groups.push_back(std::move(bundle));
+                flush();
             }
 
             std::sort(result.groups.begin(),
@@ -147,13 +173,14 @@ namespace wolvrix::lib::transform
                               lhs.members.empty() ? std::numeric_limits<uint64_t>::max() : lhs.members.front();
                           const uint64_t rhsFirst =
                               rhs.members.empty() ? std::numeric_limits<uint64_t>::max() : rhs.members.front();
-                          return lhsFirst < rhsFirst;
+                          return lhsFirst == rhsFirst ? lhs.sourceLowBit < rhs.sourceLowBit : lhsFirst < rhsFirst;
                       });
 
             result.members.reserve(values.size());
             for (std::size_t groupIndex = 0; groupIndex < result.groups.size(); ++groupIndex)
             {
                 const RepcutBoundaryBundle &bundle = result.groups[groupIndex];
+                if (bundle.sourceLowBit >= 0) continue;
                 int64_t bitCursor = bundle.totalWidth;
                 for (const uint64_t member : bundle.members)
                 {
@@ -216,6 +243,15 @@ namespace wolvrix::lib::transform
             return getAttr<std::string>(op, key);
         }
 
+        bool isShapedRegister(const core::Graph &graph, std::string_view symbol)
+        {
+            const auto declaration = graph.findOperation(symbol);
+            if (!declaration.valid()) return false;
+            const auto attr = graph.opAttrRange(declaration).find("shape");
+            const auto shape = attr ? attr->value().get<std::vector<int64_t>>() : std::nullopt;
+            return shape && !shape->empty();
+        }
+
         wolvrix::lib::core::OperationId findMatchingDpicImport(const wolvrix::lib::core::Graph &graph,
                                                               const wolvrix::lib::core::Operation &dpiCall)
         {
@@ -251,35 +287,15 @@ namespace wolvrix::lib::transform
             return edges && !edges->empty();
         }
 
-        bool opHasReturnedEffectValue(const wolvrix::lib::core::Operation &op)
-        {
-            if (!getAttrBool(op, "hasReturn").value_or(false))
-            {
-                return false;
-            }
-            return op.kind() == ::wolvrix::lib::dialect::grh::op::dpicCall ||
-                   op.kind() == ::wolvrix::lib::dialect::grh::op::systemTask;
-        }
-
         bool isEffectSinkOpKind(wolvrix::lib::core::OperationKind kind)
         {
-            switch (kind)
-            {
-            case ::wolvrix::lib::dialect::grh::op::systemTask:
-                return true;
-            default:
-                return false;
-            }
+            return kind == ::wolvrix::lib::dialect::grh::op::dpicCall ||
+                   kind == ::wolvrix::lib::dialect::grh::op::systemTask;
         }
 
-        bool isEffectSinkOp(const wolvrix::lib::core::Operation &op)
+        bool opHasReturnedEffectValue(const wolvrix::lib::core::Operation &op)
         {
-            if (isEffectSinkOpKind(op.kind()))
-            {
-                return !opHasReturnedEffectValue(op);
-            }
-            return op.kind() == ::wolvrix::lib::dialect::grh::op::dpicCall &&
-                   !opHasReturnedEffectValue(op);
+            return isEffectSinkOpKind(op.kind()) && !op.results().empty();
         }
 
         bool isSinkOpKind(wolvrix::lib::core::OperationKind kind)
@@ -300,12 +316,7 @@ namespace wolvrix::lib::transform
 
         bool isSinkOp(const wolvrix::lib::core::Operation &op)
         {
-            if (op.kind() == ::wolvrix::lib::dialect::grh::op::dpicCall ||
-                op.kind() == ::wolvrix::lib::dialect::grh::op::systemTask)
-            {
-                return !opHasReturnedEffectValue(op);
-            }
-            return isSinkOpKind(op.kind()) || isEffectSinkOp(op);
+            return isSinkOpKind(op.kind());
         }
 
         bool isHierOpKind(wolvrix::lib::core::OperationKind kind)
@@ -378,6 +389,7 @@ namespace wolvrix::lib::transform
             case ::wolvrix::lib::dialect::grh::op::mux:
             case ::wolvrix::lib::dialect::grh::op::assign:
             case ::wolvrix::lib::dialect::grh::op::concat:
+            case ::wolvrix::lib::dialect::grh::op::arrayCreate:
             case ::wolvrix::lib::dialect::grh::op::replicate:
             case ::wolvrix::lib::dialect::grh::op::sliceStatic:
             case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
@@ -420,10 +432,24 @@ namespace wolvrix::lib::transform
 
         struct PhaseAData
         {
-            std::unordered_map<wolvrix::lib::core::OperationId, NodeId, wolvrix::lib::core::OperationIdHash> opToNode;
+            std::vector<NodeId> opIndexToNode;
             std::vector<wolvrix::lib::core::OperationId> nodeToOp;
             std::vector<std::vector<NodeId>> inNeighbors;
             std::vector<std::vector<NodeId>> outNeighbors;
+
+            NodeId findNode(core::OperationId operation) const noexcept
+            {
+                if (!operation.valid() || operation.index >= opIndexToNode.size()) return kInvalidNode;
+                const auto node = opIndexToNode[operation.index];
+                return node != kInvalidNode && nodeToOp[node] == operation ? node : kInvalidNode;
+            }
+
+            NodeId requireNode(core::OperationId operation) const
+            {
+                const auto node = findNode(operation);
+                if (node == kInvalidNode) throw std::out_of_range("RepCut operation is absent from the graph");
+                return node;
+            }
         };
 
         struct SinkRef
@@ -464,11 +490,794 @@ namespace wolvrix::lib::transform
             {
                 std::vector<AscId> nodes;
                 uint32_t weight = 1;
+                PieceId pieceId = kInvalidPiece;
             };
 
             std::vector<uint32_t> nodeWeights;
             std::vector<HyperEdge> edges;
         };
+
+        std::string_view repcutWeightModeName(RepcutWeightMode mode)
+        {
+            switch (mode)
+            {
+            case RepcutWeightMode::kBaseline:
+                return "baseline";
+            case RepcutWeightMode::kClosureAware:
+                return "closure-aware";
+            }
+            return "unknown";
+        }
+
+        std::size_t storageBytesForWidth(int32_t width)
+        {
+            const int32_t clampedWidth = std::max(1, width);
+            if (clampedWidth <= 8)
+            {
+                return 1;
+            }
+            if (clampedWidth <= 16)
+            {
+                return 2;
+            }
+            if (clampedWidth <= 32)
+            {
+                return 4;
+            }
+            if (clampedWidth <= 64)
+            {
+                return 8;
+            }
+            return ((static_cast<uint32_t>(clampedWidth) + 63u) / 64u) * 8u;
+        }
+
+        struct ClosureWeightModel
+        {
+            std::vector<uint64_t> exclusiveWeights;
+            std::vector<uint64_t> sharedIncidentWeights;
+            std::vector<uint64_t> fullClosureWeights;
+            std::vector<uint64_t> fairShareWeights;
+            uint64_t referencedUniqueWeight = 0;
+            uint64_t unreferencedPieceWeight = 0;
+            uint64_t exclusiveUniqueWeight = 0;
+            uint64_t sharedUniqueWeight = 0;
+            uint64_t fairShareAllocatedWeight = 0;
+            uint64_t fairSharePaddingWeight = 0;
+            AscId maxFullClosureAscId = 0;
+            uint64_t maxFullClosureWeight = 0;
+        };
+
+        struct ClosureAssignmentMetrics
+        {
+            std::vector<uint64_t> partitionLoads;
+            std::vector<uint64_t> receiverExposureLoads;
+            uint64_t loadSum = 0;
+            uint64_t loadMax = 0;
+            uint64_t receiverExposureMax = 0;
+            uint64_t computeKm1 = 0;
+            uint64_t communicationProxyKm1 = 0;
+        };
+
+        struct ClosureRefineStats
+        {
+            bool enabled = false;
+            bool applied = false;
+            std::string skipReason;
+            std::size_t roundCount = 0;
+            std::size_t moveCount = 0;
+            ClosureAssignmentMetrics before;
+            ClosureAssignmentMetrics after;
+        };
+
+        bool checkedAdd(uint64_t &value, uint64_t increment)
+        {
+            if (increment > std::numeric_limits<uint64_t>::max() - value)
+            {
+                return false;
+            }
+            value += increment;
+            return true;
+        }
+
+        bool buildClosureWeightModel(const PhaseBData &phaseB,
+                                     const std::vector<uint32_t> &pieceWeights,
+                                     ClosureWeightModel &model,
+                                     std::string &errorMessage)
+        {
+            if (pieceWeights.size() != phaseB.pieces.size() ||
+                phaseB.pieceToAscs.size() != phaseB.pieces.size())
+            {
+                errorMessage = "repcut closure model: piece arrays have inconsistent sizes";
+                return false;
+            }
+
+            model = {};
+            model.exclusiveWeights.assign(phaseB.ascs.size(), 0);
+            model.sharedIncidentWeights.assign(phaseB.ascs.size(), 0);
+            model.fullClosureWeights.assign(phaseB.ascs.size(), 0);
+            model.fairShareWeights.assign(phaseB.ascs.size(), 0);
+
+            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+            {
+                if (phaseB.pieces[pid].empty())
+                {
+                    continue;
+                }
+
+                const uint64_t weight = pieceWeights[pid];
+                const auto &ascs = phaseB.pieceToAscs[pid];
+                if (ascs.empty())
+                {
+                    if (!checkedAdd(model.unreferencedPieceWeight, weight))
+                    {
+                        errorMessage = "repcut closure model: unreferenced weight overflow";
+                        return false;
+                    }
+                    continue;
+                }
+                if (!checkedAdd(model.referencedUniqueWeight, weight))
+                {
+                    errorMessage = "repcut closure model: referenced weight overflow";
+                    return false;
+                }
+
+                const bool shared = ascs.size() > 1;
+                uint64_t &uniqueClassWeight =
+                    shared ? model.sharedUniqueWeight : model.exclusiveUniqueWeight;
+                if (!checkedAdd(uniqueClassWeight, weight))
+                {
+                    errorMessage = "repcut closure model: unique class weight overflow";
+                    return false;
+                }
+
+                const uint64_t quotient = weight / ascs.size();
+                const uint64_t remainder = weight % ascs.size();
+                const std::size_t start = pid % ascs.size();
+                for (std::size_t index = 0; index < ascs.size(); ++index)
+                {
+                    const AscId aid = ascs[index];
+                    if (aid >= phaseB.ascs.size())
+                    {
+                        errorMessage = "repcut closure model: piece references invalid asc id";
+                        return false;
+                    }
+                    if (!checkedAdd(model.fullClosureWeights[aid], weight))
+                    {
+                        errorMessage = "repcut closure model: full closure weight overflow";
+                        return false;
+                    }
+                    uint64_t &classWeight =
+                        shared ? model.sharedIncidentWeights[aid] : model.exclusiveWeights[aid];
+                    if (!checkedAdd(classWeight, weight))
+                    {
+                        errorMessage = "repcut closure model: per-asc class weight overflow";
+                        return false;
+                    }
+
+                    const std::size_t fairPosition = (start + index) % ascs.size();
+                    const AscId fairAid = ascs[fairPosition];
+                    const uint64_t fairWeight = quotient + (index < remainder ? 1u : 0u);
+                    if (!checkedAdd(model.fairShareWeights[fairAid], fairWeight))
+                    {
+                        errorMessage = "repcut closure model: fair-share weight overflow";
+                        return false;
+                    }
+                }
+            }
+
+            for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
+            {
+                if (!checkedAdd(model.fairShareAllocatedWeight, model.fairShareWeights[aid]))
+                {
+                    errorMessage = "repcut closure model: fair-share total overflow";
+                    return false;
+                }
+                if (model.fairShareWeights[aid] == 0)
+                {
+                    ++model.fairSharePaddingWeight;
+                }
+                if (model.fullClosureWeights[aid] > model.maxFullClosureWeight)
+                {
+                    model.maxFullClosureWeight = model.fullClosureWeights[aid];
+                    model.maxFullClosureAscId = aid;
+                }
+            }
+
+            if (model.exclusiveUniqueWeight + model.sharedUniqueWeight != model.referencedUniqueWeight ||
+                model.fairShareAllocatedWeight != model.referencedUniqueWeight)
+            {
+                errorMessage = "repcut closure model: unique/fair-share conservation check failed";
+                return false;
+            }
+            return true;
+        }
+
+        bool evaluateClosureAssignment(const PhaseBData &phaseB,
+                                       const std::vector<uint32_t> &pieceWeights,
+                                       const std::vector<uint32_t> &edgeProxyWeights,
+                                       const std::vector<uint32_t> &ascPartition,
+                                       std::size_t partitionCount,
+                                       const std::vector<uint64_t> &receiverExposureWeights,
+                                       uint32_t receiverExposureScale,
+                                       ClosureAssignmentMetrics &metrics,
+                                       std::string &errorMessage)
+        {
+            if (ascPartition.size() != phaseB.ascs.size() ||
+                pieceWeights.size() != phaseB.pieces.size() ||
+                edgeProxyWeights.size() != phaseB.pieces.size() ||
+                partitionCount == 0)
+            {
+                errorMessage = "repcut closure assignment: inconsistent input sizes";
+                return false;
+            }
+            if (receiverExposureScale > 0 && receiverExposureWeights.size() != phaseB.ascs.size())
+            {
+                errorMessage = "repcut closure assignment: receiver exposure array has inconsistent size";
+                return false;
+            }
+
+            metrics = {};
+            metrics.partitionLoads.assign(partitionCount, 0);
+            if (receiverExposureScale > 0)
+            {
+                metrics.receiverExposureLoads.assign(partitionCount, 0);
+            }
+            std::vector<uint32_t> partStamps(partitionCount, 0);
+            uint32_t stamp = 0;
+            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+            {
+                if (phaseB.pieces[pid].empty() || phaseB.pieceToAscs[pid].empty())
+                {
+                    continue;
+                }
+                if (stamp == std::numeric_limits<uint32_t>::max())
+                {
+                    std::fill(partStamps.begin(), partStamps.end(), 0);
+                    stamp = 1;
+                }
+                else
+                {
+                    ++stamp;
+                }
+
+                std::size_t connectivity = 0;
+                for (const AscId aid : phaseB.pieceToAscs[pid])
+                {
+                    if (aid >= ascPartition.size() || ascPartition[aid] >= partitionCount)
+                    {
+                        errorMessage = "repcut closure assignment: partition id out of range";
+                        return false;
+                    }
+                    const uint32_t part = ascPartition[aid];
+                    if (partStamps[part] == stamp)
+                    {
+                        continue;
+                    }
+                    partStamps[part] = stamp;
+                    ++connectivity;
+                    if (!checkedAdd(metrics.partitionLoads[part], pieceWeights[pid]))
+                    {
+                        errorMessage = "repcut closure assignment: partition load overflow";
+                        return false;
+                    }
+                }
+
+                if (connectivity > 1)
+                {
+                    const uint64_t multiplier = connectivity - 1;
+                    if (!checkedAdd(metrics.computeKm1, multiplier * pieceWeights[pid]) ||
+                        !checkedAdd(metrics.communicationProxyKm1, multiplier * edgeProxyWeights[pid]))
+                    {
+                        errorMessage = "repcut closure assignment: km1 overflow";
+                        return false;
+                    }
+                }
+            }
+
+            for (const uint64_t load : metrics.partitionLoads)
+            {
+                if (!checkedAdd(metrics.loadSum, load))
+                {
+                    errorMessage = "repcut closure assignment: load sum overflow";
+                    return false;
+                }
+                metrics.loadMax = std::max(metrics.loadMax, load);
+            }
+            if (receiverExposureScale > 0)
+            {
+                for (AscId aid = 0; aid < ascPartition.size(); ++aid)
+                {
+                    const uint32_t part = ascPartition[aid];
+                    const uint64_t exposure = receiverExposureWeights[aid];
+                    const uint64_t increment = exposure > std::numeric_limits<uint64_t>::max() /
+                                                           receiverExposureScale
+                                                       ? std::numeric_limits<uint64_t>::max()
+                                                       : exposure * receiverExposureScale;
+                    if (increment > std::numeric_limits<uint64_t>::max() -
+                                         metrics.receiverExposureLoads[part])
+                    {
+                        errorMessage = "repcut closure assignment: receiver exposure overflow";
+                        return false;
+                    }
+                    metrics.receiverExposureLoads[part] += increment;
+                }
+                for (const uint64_t load : metrics.receiverExposureLoads)
+                {
+                    metrics.receiverExposureMax = std::max(metrics.receiverExposureMax, load);
+                }
+            }
+            return true;
+        }
+
+        bool withinOnePercent(uint64_t value, uint64_t baseline)
+        {
+            return static_cast<unsigned __int128>(value) * 100u <=
+                   static_cast<unsigned __int128>(baseline) * 101u;
+        }
+
+        bool refineClosureAssignment(const PhaseBData &phaseB,
+                                     const std::vector<uint32_t> &pieceWeights,
+                                     const std::vector<uint32_t> &edgeProxyWeights,
+                                     const ClosureWeightModel &model,
+                                     std::size_t partitionCount,
+                                     std::vector<uint32_t> &ascPartition,
+                                     const std::vector<uint64_t> &receiverExposureWeights,
+                                     uint32_t receiverExposureScale,
+                                     ClosureRefineStats &stats,
+                                     std::string &errorMessage)
+        {
+            stats = {};
+            stats.enabled = true;
+            if (!evaluateClosureAssignment(
+                    phaseB,
+                    pieceWeights,
+                    edgeProxyWeights,
+                    ascPartition,
+                    partitionCount,
+                    receiverExposureWeights,
+                    receiverExposureScale,
+                    stats.before,
+                    errorMessage))
+            {
+                return false;
+            }
+            stats.after = stats.before;
+
+            if (partitionCount > 64)
+            {
+                stats.skipReason = "partition_count_exceeds_dense_refiner_limit";
+                return true;
+            }
+            for (const uint32_t part : ascPartition)
+            {
+                if (part >= partitionCount)
+                {
+                    errorMessage = "repcut closure refiner: partition id out of range";
+                    return false;
+                }
+            }
+            if (phaseB.pieces.size() > std::numeric_limits<std::size_t>::max() / partitionCount)
+            {
+                stats.skipReason = "occupancy_size_overflow";
+                return true;
+            }
+
+            const std::size_t occupancySize = phaseB.pieces.size() * partitionCount;
+            std::size_t incidenceCount = 0;
+            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+            {
+                if (phaseB.pieces[pid].empty())
+                {
+                    continue;
+                }
+                if (phaseB.pieceToAscs[pid].size() >
+                    std::numeric_limits<std::size_t>::max() - incidenceCount)
+                {
+                    stats.skipReason = "incidence_size_overflow";
+                    return true;
+                }
+                incidenceCount += phaseB.pieceToAscs[pid].size();
+            }
+            constexpr uint64_t kDenseRefinerWorkingSetLimitBytes = 512ull * 1024ull * 1024ull;
+            const unsigned __int128 estimatedWorkingSetBytes =
+                static_cast<unsigned __int128>(occupancySize) * sizeof(uint32_t) +
+                static_cast<unsigned __int128>(incidenceCount) * sizeof(PieceId) +
+                (static_cast<unsigned __int128>(phaseB.ascs.size()) + 1u) * sizeof(uint64_t) * 2u;
+            if (estimatedWorkingSetBytes > kDenseRefinerWorkingSetLimitBytes)
+            {
+                stats.skipReason = "dense_refiner_working_set_exceeds_512mib";
+                return true;
+            }
+
+            std::vector<uint32_t> occupancy(occupancySize, 0);
+            std::vector<uint64_t> ascPieceOffsets(phaseB.ascs.size() + 1, 0);
+            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+            {
+                if (phaseB.pieces[pid].empty())
+                {
+                    continue;
+                }
+                for (const AscId aid : phaseB.pieceToAscs[pid])
+                {
+                    if (aid >= phaseB.ascs.size())
+                    {
+                        errorMessage = "repcut closure refiner: invalid asc incidence";
+                        return false;
+                    }
+                    ++ascPieceOffsets[aid + 1];
+                    ++occupancy[static_cast<std::size_t>(pid) * partitionCount + ascPartition[aid]];
+                }
+            }
+            for (std::size_t aid = 1; aid < ascPieceOffsets.size(); ++aid)
+            {
+                ascPieceOffsets[aid] += ascPieceOffsets[aid - 1];
+            }
+            if (ascPieceOffsets.back() > std::numeric_limits<std::size_t>::max())
+            {
+                errorMessage = "repcut closure refiner: incidence array too large";
+                return false;
+            }
+            std::vector<PieceId> ascPieces(static_cast<std::size_t>(ascPieceOffsets.back()));
+            std::vector<uint64_t> cursors = ascPieceOffsets;
+            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+            {
+                if (phaseB.pieces[pid].empty())
+                {
+                    continue;
+                }
+                for (const AscId aid : phaseB.pieceToAscs[pid])
+                {
+                    ascPieces[static_cast<std::size_t>(cursors[aid]++)] = pid;
+                }
+            }
+
+            std::vector<std::size_t> partAscCounts(partitionCount, 0);
+            for (const uint32_t part : ascPartition)
+            {
+                if (part >= partitionCount)
+                {
+                    errorMessage = "repcut closure refiner: partition id out of range";
+                    return false;
+                }
+                ++partAscCounts[part];
+            }
+
+            const uint64_t nominalTarget =
+                (model.referencedUniqueWeight + partitionCount - 1) / partitionCount;
+            std::vector<bool> overweightAsc(phaseB.ascs.size(), false);
+            std::vector<bool> reservedPart(partitionCount, false);
+            for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
+            {
+                if (model.fullClosureWeights[aid] > nominalTarget)
+                {
+                    overweightAsc[aid] = true;
+                    reservedPart[ascPartition[aid]] = true;
+                }
+            }
+
+            struct MoveCandidate
+            {
+                bool valid = false;
+                AscId aid = 0;
+                uint32_t source = 0;
+                uint32_t destination = 0;
+                uint64_t sourceLoss = 0;
+                uint64_t destinationGain = 0;
+                std::vector<uint64_t> descendingLoads;
+                std::vector<uint64_t> receiverLoads;
+                std::vector<uint64_t> descendingReceiverLoads;
+                uint64_t loadSum = 0;
+                uint64_t communicationProxyKm1 = 0;
+            };
+
+            const bool receiverTailAware = receiverExposureScale > 0;
+            auto candidateIsBetter = [receiverTailAware](const MoveCandidate &lhs, const MoveCandidate &rhs) {
+                if (!rhs.valid)
+                {
+                    return true;
+                }
+                if (receiverTailAware && lhs.descendingReceiverLoads != rhs.descendingReceiverLoads)
+                {
+                    return lhs.descendingReceiverLoads < rhs.descendingReceiverLoads;
+                }
+                if (lhs.descendingLoads != rhs.descendingLoads)
+                {
+                    return lhs.descendingLoads < rhs.descendingLoads;
+                }
+                if (lhs.loadSum != rhs.loadSum)
+                {
+                    return lhs.loadSum < rhs.loadSum;
+                }
+                if (lhs.communicationProxyKm1 != rhs.communicationProxyKm1)
+                {
+                    return lhs.communicationProxyKm1 < rhs.communicationProxyKm1;
+                }
+                return std::tie(lhs.aid, lhs.destination) < std::tie(rhs.aid, rhs.destination);
+            };
+
+            std::vector<uint64_t> currentLoads = stats.before.partitionLoads;
+            std::vector<uint64_t> currentReceiverLoads = stats.before.receiverExposureLoads;
+            uint64_t currentLoadSum = stats.before.loadSum;
+            uint64_t currentCommunicationKm1 = stats.before.communicationProxyKm1;
+            constexpr std::size_t kMaxRounds = 4;
+            constexpr std::size_t kMaxMoves = 64;
+            constexpr std::size_t kDrainCandidateLimit = 128;
+            for (std::size_t round = 0; round < kMaxRounds && stats.moveCount < kMaxMoves; ++round)
+            {
+                std::vector<bool> movedThisRound(phaseB.ascs.size(), false);
+                std::vector<bool> blockedSources(partitionCount, false);
+                bool acceptedInRound = false;
+                while (stats.moveCount < kMaxMoves)
+                {
+                    std::optional<uint32_t> sourceCandidate;
+                    for (uint32_t part = 0; part < partitionCount; ++part)
+                    {
+                        if (blockedSources[part] || partAscCounts[part] <= 1)
+                        {
+                            continue;
+                        }
+                        if (!sourceCandidate || currentLoads[part] > currentLoads[*sourceCandidate] ||
+                            (currentLoads[part] == currentLoads[*sourceCandidate] && part < *sourceCandidate))
+                        {
+                            sourceCandidate = part;
+                        }
+                    }
+                    if (!sourceCandidate)
+                    {
+                        break;
+                    }
+                    const uint32_t source = *sourceCandidate;
+                    std::vector<uint64_t> currentDescendingLoads = currentLoads;
+                    std::sort(currentDescendingLoads.begin(), currentDescendingLoads.end(), std::greater<>());
+                    std::vector<uint64_t> currentDescendingReceiverLoads = currentReceiverLoads;
+                    std::sort(
+                        currentDescendingReceiverLoads.begin(),
+                        currentDescendingReceiverLoads.end(),
+                        std::greater<>());
+
+                    MoveCandidate best;
+                    std::vector<std::pair<uint64_t, AscId>> sourceCandidates;
+                    for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
+                    {
+                        if (ascPartition[aid] != source || movedThisRound[aid] || overweightAsc[aid])
+                        {
+                            continue;
+                        }
+
+                        const uint64_t begin = ascPieceOffsets[aid];
+                        const uint64_t end = ascPieceOffsets[aid + 1];
+                        uint64_t sourceLoss = 0;
+                        for (uint64_t index = begin; index < end; ++index)
+                        {
+                            const PieceId pid = ascPieces[static_cast<std::size_t>(index)];
+                            if (occupancy[static_cast<std::size_t>(pid) * partitionCount + source] == 1)
+                            {
+                                if (!checkedAdd(sourceLoss, pieceWeights[pid]))
+                                {
+                                    errorMessage = "repcut closure refiner: source loss overflow";
+                                    return false;
+                                }
+                            }
+                        }
+                        if (sourceLoss == 0)
+                        {
+                            continue;
+                        }
+                        sourceCandidates.emplace_back(sourceLoss, aid);
+                    }
+                    std::sort(sourceCandidates.begin(), sourceCandidates.end(), [](const auto &lhs, const auto &rhs) {
+                        if (lhs.first != rhs.first)
+                        {
+                            return lhs.first > rhs.first;
+                        }
+                        return lhs.second < rhs.second;
+                    });
+                    if (sourceCandidates.size() > kDrainCandidateLimit)
+                    {
+                        sourceCandidates.resize(kDrainCandidateLimit);
+                    }
+
+                    for (const auto &[sourceLoss, aid] : sourceCandidates)
+                    {
+                        const uint64_t begin = ascPieceOffsets[aid];
+                        const uint64_t end = ascPieceOffsets[aid + 1];
+                        uint64_t receiverMoveWeight = 0;
+                        if (receiverTailAware)
+                        {
+                            const uint64_t exposure = receiverExposureWeights[aid];
+                            receiverMoveWeight = exposure > std::numeric_limits<uint64_t>::max() /
+                                                         receiverExposureScale
+                                                     ? std::numeric_limits<uint64_t>::max()
+                                                     : exposure * receiverExposureScale;
+                        }
+                        for (uint32_t destination = 0; destination < partitionCount; ++destination)
+                        {
+                            if (destination == source)
+                            {
+                                continue;
+                            }
+                            uint64_t destinationGain = 0;
+                            __int128 communicationDelta = 0;
+                            for (uint64_t index = begin; index < end; ++index)
+                            {
+                                const PieceId pid = ascPieces[static_cast<std::size_t>(index)];
+                                const std::size_t base = static_cast<std::size_t>(pid) * partitionCount;
+                                if (occupancy[base + destination] == 0)
+                                {
+                                    if (!checkedAdd(destinationGain, pieceWeights[pid]))
+                                    {
+                                        errorMessage = "repcut closure refiner: destination gain overflow";
+                                        return false;
+                                    }
+                                    communicationDelta += static_cast<__int128>(edgeProxyWeights[pid]);
+                                }
+                                if (occupancy[base + source] == 1)
+                                {
+                                    communicationDelta -= static_cast<__int128>(edgeProxyWeights[pid]);
+                                }
+                            }
+                            if (reservedPart[destination] && destinationGain > 0)
+                            {
+                                continue;
+                            }
+
+                            MoveCandidate candidate;
+                            candidate.valid = true;
+                            candidate.aid = aid;
+                            candidate.source = source;
+                            candidate.destination = destination;
+                            candidate.sourceLoss = sourceLoss;
+                            candidate.destinationGain = destinationGain;
+                            std::vector<uint64_t> loads = currentLoads;
+                            if (sourceLoss > loads[source] ||
+                                !checkedAdd(loads[destination], destinationGain))
+                            {
+                                errorMessage = "repcut closure refiner: partition load update overflow";
+                                return false;
+                            }
+                            loads[source] -= sourceLoss;
+                            candidate.descendingLoads = loads;
+                            std::sort(
+                                candidate.descendingLoads.begin(), candidate.descendingLoads.end(), std::greater<>());
+                            if (receiverTailAware)
+                            {
+                                candidate.receiverLoads = currentReceiverLoads;
+                                if (receiverMoveWeight > candidate.receiverLoads[source])
+                                {
+                                    errorMessage = "repcut closure refiner: receiver exposure source underflow";
+                                    return false;
+                                }
+                                candidate.receiverLoads[source] -= receiverMoveWeight;
+                                if (receiverMoveWeight >
+                                    std::numeric_limits<uint64_t>::max() - candidate.receiverLoads[destination])
+                                {
+                                    errorMessage = "repcut closure refiner: receiver exposure destination overflow";
+                                    return false;
+                                }
+                                candidate.receiverLoads[destination] += receiverMoveWeight;
+                                candidate.descendingReceiverLoads = candidate.receiverLoads;
+                                std::sort(
+                                    candidate.descendingReceiverLoads.begin(),
+                                    candidate.descendingReceiverLoads.end(),
+                                    std::greater<>());
+                            }
+                            if (sourceLoss > currentLoadSum)
+                            {
+                                errorMessage = "repcut closure refiner: load sum underflow";
+                                return false;
+                            }
+                            candidate.loadSum = currentLoadSum - sourceLoss;
+                            if (!checkedAdd(candidate.loadSum, destinationGain))
+                            {
+                                errorMessage = "repcut closure refiner: load sum overflow";
+                                return false;
+                            }
+                            const __int128 updatedCommunicationKm1 =
+                                static_cast<__int128>(currentCommunicationKm1) + communicationDelta;
+                            if (updatedCommunicationKm1 < 0 ||
+                                static_cast<unsigned __int128>(updatedCommunicationKm1) >
+                                    std::numeric_limits<uint64_t>::max())
+                            {
+                                errorMessage = "repcut closure refiner: communication km1 update overflow";
+                                return false;
+                            }
+                            candidate.communicationProxyKm1 = static_cast<uint64_t>(updatedCommunicationKm1);
+                            if (!withinOnePercent(candidate.loadSum, stats.before.loadSum) ||
+                                !withinOnePercent(
+                                    candidate.communicationProxyKm1, stats.before.communicationProxyKm1))
+                            {
+                                continue;
+                            }
+                            if (receiverTailAware &&
+                                (candidate.descendingReceiverLoads > currentDescendingReceiverLoads ||
+                                 (candidate.descendingReceiverLoads == currentDescendingReceiverLoads &&
+                                  candidate.descendingLoads > currentDescendingLoads)))
+                            {
+                                continue;
+                            }
+                            if ((!receiverTailAware && candidate.descendingLoads > currentDescendingLoads) ||
+                                ((receiverTailAware
+                                      ? candidate.descendingReceiverLoads == currentDescendingReceiverLoads &&
+                                            candidate.descendingLoads == currentDescendingLoads
+                                      : candidate.descendingLoads == currentDescendingLoads) &&
+                                 std::tie(candidate.loadSum, candidate.communicationProxyKm1) >=
+                                     std::tie(currentLoadSum, currentCommunicationKm1)))
+                            {
+                                continue;
+                            }
+                            if (candidateIsBetter(candidate, best))
+                            {
+                                best = std::move(candidate);
+                            }
+                        }
+                    }
+
+                    if (!best.valid)
+                    {
+                        blockedSources[source] = true;
+                        continue;
+                    }
+                    const uint64_t begin = ascPieceOffsets[best.aid];
+                    const uint64_t end = ascPieceOffsets[best.aid + 1];
+                    for (uint64_t index = begin; index < end; ++index)
+                    {
+                        const PieceId pid = ascPieces[static_cast<std::size_t>(index)];
+                        const std::size_t base = static_cast<std::size_t>(pid) * partitionCount;
+                        --occupancy[base + best.source];
+                        ++occupancy[base + best.destination];
+                    }
+                    currentLoads[best.source] -= best.sourceLoss;
+                    currentLoads[best.destination] += best.destinationGain;
+                    if (receiverTailAware)
+                    {
+                        currentReceiverLoads = best.receiverLoads;
+                    }
+                    currentLoadSum = best.loadSum;
+                    currentCommunicationKm1 = best.communicationProxyKm1;
+                    --partAscCounts[best.source];
+                    ++partAscCounts[best.destination];
+                    ascPartition[best.aid] = best.destination;
+                    movedThisRound[best.aid] = true;
+                    std::fill(blockedSources.begin(), blockedSources.end(), false);
+                    ++stats.moveCount;
+                    acceptedInRound = true;
+                }
+                ++stats.roundCount;
+                if (!acceptedInRound)
+                {
+                    break;
+                }
+            }
+
+            ClosureAssignmentMetrics recomputed;
+            if (!evaluateClosureAssignment(
+                    phaseB,
+                    pieceWeights,
+                    edgeProxyWeights,
+                    ascPartition,
+                    partitionCount,
+                    receiverExposureWeights,
+                    receiverExposureScale,
+                    recomputed,
+                    errorMessage))
+            {
+                return false;
+            }
+            if (recomputed.partitionLoads != currentLoads ||
+                recomputed.loadSum != currentLoadSum ||
+                recomputed.communicationProxyKm1 != currentCommunicationKm1)
+            {
+                errorMessage = "repcut closure refiner: incremental occupancy differs from full recomputation";
+                return false;
+            }
+            stats.after = std::move(recomputed);
+            stats.applied = stats.moveCount > 0;
+            if (!stats.applied)
+            {
+                stats.skipReason = "no_budgeted_lexicographic_improvement";
+            }
+            return true;
+        }
 
         struct StorageInfo
         {
@@ -480,31 +1289,8 @@ namespace wolvrix::lib::transform
         struct ValueInfo
         {
             std::string symbol;
-            int32_t width = 0;
-            bool isSigned = false;
-            wolvrix::lib::core::ValueType type = wolvrix::lib::core::ValueType::Logic;
+            wolvrix::lib::core::LogicalType type;
             std::optional<wolvrix::lib::core::SrcLoc> srcLoc;
-        };
-
-        struct BoundaryPortGroupKey
-        {
-            uint32_t ownerPart = 0;
-            std::string dstSignature;
-
-            bool operator==(const BoundaryPortGroupKey &other) const
-            {
-                return ownerPart == other.ownerPart && dstSignature == other.dstSignature;
-            }
-        };
-
-        struct BoundaryPortGroupKeyHash
-        {
-            std::size_t operator()(const BoundaryPortGroupKey &key) const
-            {
-                std::size_t seed = std::hash<uint32_t>{}(key.ownerPart);
-                seed ^= std::hash<std::string>{}(key.dstSignature) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
-                return seed;
-            }
         };
 
         struct BoundaryPortGroup
@@ -513,15 +1299,11 @@ namespace wolvrix::lib::transform
             std::vector<uint32_t> dstParts;
             std::string dstSignature;
             std::vector<wolvrix::lib::core::ValueId> members;
-            int64_t totalWidth = 0;
+            core::LogicalType type;
+            int64_t sourceLowBit = -1;
         };
 
-        struct BoundaryPortGroupMemberInfo
-        {
-            std::size_t groupIndex = 0;
-            int64_t sliceStart = 0;
-            int64_t sliceEnd = 0;
-        };
+        using BoundaryPortGroupMemberInfo = detail::RepcutBoundaryBundleMember;
 
         struct CrossPartitionValue
         {
@@ -600,9 +1382,7 @@ namespace wolvrix::lib::transform
             const auto value = graph.getValue(valueId);
             ValueInfo info;
             info.symbol = std::string(value.symbolText());
-            info.width = value.width();
-            info.isSigned = value.isSigned();
-            info.type = value.type();
+            info.type = value.logicalType();
             info.srcLoc = value.srcLoc();
             return info;
         }
@@ -628,19 +1408,6 @@ namespace wolvrix::lib::transform
             return parts;
         }
 
-        std::string formatPartitionSignature(const std::vector<uint32_t> &parts)
-        {
-            std::ostringstream oss;
-            for (std::size_t i = 0; i < parts.size(); ++i)
-            {
-                if (i > 0)
-                {
-                    oss << "_";
-                }
-                oss << "p" << parts[i];
-            }
-            return oss.str();
-        }
 
         std::string uniquePortName(std::unordered_set<std::string> &used, std::string base)
         {
@@ -908,54 +1675,39 @@ namespace wolvrix::lib::transform
             const std::span<const wolvrix::lib::core::OperationId> ops = graph.operations();
             data.nodeToOp.reserve(ops.size());
 
+            uint32_t maxOpIndex = 0;
+            for (const auto opId : ops)
+            {
+                maxOpIndex = std::max(maxOpIndex, opId.index);
+            }
+            data.opIndexToNode.assign(static_cast<std::size_t>(maxOpIndex) + 1u, kInvalidNode);
             for (const auto opId : ops)
             {
                 const NodeId node = static_cast<NodeId>(data.nodeToOp.size());
                 data.nodeToOp.push_back(opId);
-                data.opToNode.emplace(opId, node);
+                data.opIndexToNode[opId.index] = node;
             }
 
             data.inNeighbors.resize(data.nodeToOp.size());
             data.outNeighbors.resize(data.nodeToOp.size());
 
-            std::vector<std::unordered_set<NodeId>> inSets(data.nodeToOp.size());
-            std::vector<std::unordered_set<NodeId>> outSets(data.nodeToOp.size());
-
             for (NodeId node = 0; node < data.nodeToOp.size(); ++node)
             {
-                const wolvrix::lib::core::Operation op = graph.getOperation(data.nodeToOp[node]);
-                for (const auto operand : op.operands())
+                auto &incoming = data.inNeighbors[node];
+                for (const auto operand : graph.opOperands(data.nodeToOp[node]))
                 {
-                    const wolvrix::lib::core::OperationId predOp = graph.valueDef(operand);
-                    if (!predOp.valid())
+                    const NodeId pred = data.findNode(graph.valueDef(operand));
+                    if (pred != kInvalidNode && pred != node)
                     {
-                        continue;
-                    }
-                    auto predIt = data.opToNode.find(predOp);
-                    if (predIt == data.opToNode.end())
-                    {
-                        continue;
-                    }
-                    const NodeId pred = predIt->second;
-                    if (pred == node)
-                    {
-                        continue;
-                    }
-                    if (inSets[node].insert(pred).second)
-                    {
-                        data.inNeighbors[node].push_back(pred);
-                    }
-                    if (outSets[pred].insert(node).second)
-                    {
-                        data.outNeighbors[pred].push_back(node);
+                        incoming.push_back(pred);
                     }
                 }
-            }
-
-            for (NodeId node = 0; node < data.nodeToOp.size(); ++node)
-            {
-                std::sort(data.inNeighbors[node].begin(), data.inNeighbors[node].end());
-                std::sort(data.outNeighbors[node].begin(), data.outNeighbors[node].end());
+                std::sort(incoming.begin(), incoming.end());
+                incoming.erase(std::unique(incoming.begin(), incoming.end()), incoming.end());
+                for (NodeId pred : incoming)
+                {
+                    data.outNeighbors[pred].push_back(node);
+                }
             }
 
             return data;
@@ -1085,14 +1837,14 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    auto it = phaseA.opToNode.find(predOp);
-                    if (it == phaseA.opToNode.end())
+                    const NodeId predecessor = phaseA.findNode(predOp);
+                    if (predecessor == kInvalidNode)
                     {
                         continue;
                     }
                     const std::vector<uint32_t> &childIds = collectNodeMemSymbolIds(graph,
                                                                                     phaseA,
-                                                                                    it->second,
+                                                                                    predecessor,
                                                                                     inoutInputValues,
                                                                                     intern,
                                                                                     memo,
@@ -1131,15 +1883,15 @@ namespace wolvrix::lib::transform
                 {
                     return;
                 }
-                auto it = phaseA.opToNode.find(defOp);
-                if (it == phaseA.opToNode.end())
+                const NodeId node = phaseA.findNode(defOp);
+                if (node == kInvalidNode)
                 {
                     return;
                 }
 
                 const std::vector<uint32_t> &ids = collectNodeMemSymbolIds(graph,
                                                                             phaseA,
-                                                                            it->second,
+                                                                            node,
                                                                             inoutInputValues,
                                                                             intern,
                                                                             memo,
@@ -1224,13 +1976,13 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    auto it = phaseA.opToNode.find(predOp);
-                    if (it == phaseA.opToNode.end())
+                    const NodeId predecessor = phaseA.findNode(predOp);
+                    if (predecessor == kInvalidNode)
                     {
                         continue;
                     }
                     const auto &childOps =
-                        collectNodeReturnedEffectOps(graph, phaseA, it->second, inoutInputValues, memo, stats);
+                        collectNodeReturnedEffectOps(graph, phaseA, predecessor, inoutInputValues, memo, stats);
                     result.insert(result.end(), childOps.begin(), childOps.end());
                 }
             }
@@ -1273,20 +2025,24 @@ namespace wolvrix::lib::transform
                 {
                     return;
                 }
-                auto it = phaseA.opToNode.find(defOp);
-                if (it == phaseA.opToNode.end())
+                const NodeId node = phaseA.findNode(defOp);
+                if (node == kInvalidNode)
                 {
                     return;
                 }
 
                 const auto &ops =
-                    collectNodeReturnedEffectOps(graph, phaseA, it->second, inoutInputValues, memo, stats);
+                    collectNodeReturnedEffectOps(graph, phaseA, node, inoutInputValues, memo, stats);
                 returnedEffectOps.insert(ops.begin(), ops.end());
             };
 
             if (sink.kind == SinkRef::Kind::Operation)
             {
                 const wolvrix::lib::core::Operation op = graph.getOperation(sink.op);
+                if (opHasReturnedEffectValue(op))
+                {
+                    returnedEffectOps.insert(sink.op);
+                }
                 for (const auto operand : op.operands())
                 {
                     collectFromValue(operand);
@@ -1319,12 +2075,11 @@ namespace wolvrix::lib::transform
                 {
                     return;
                 }
-                auto it = phaseA.opToNode.find(defOp);
-                if (it == phaseA.opToNode.end())
+                const NodeId node = phaseA.findNode(defOp);
+                if (node == kInvalidNode)
                 {
                     return;
                 }
-                const NodeId node = it->second;
                 if (node >= visitStamp.size() || visitStamp[node] == visitEpoch)
                 {
                     return;
@@ -1440,27 +2195,25 @@ namespace wolvrix::lib::transform
                 {
                 case ::wolvrix::lib::dialect::grh::op::registerWritePort:
                 case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerFillPort:
                     if (auto sym = getAttrString(op, "regSymbol"))
                     {
-                        regWriteSinks[*sym].push_back(i);
+                        if (isShapedRegister(graph, *sym))
+                        {
+                            memWriteSinks[memSymbolIntern.intern(*sym)].push_back(i);
+                        }
+                        else
+                        {
+                            regWriteSinks[*sym].push_back(i);
+                        }
                     }
                     break;
                 case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                     if (auto sym = getAttrString(op, "latchSymbol"))
                     {
                         latchWriteSinks[*sym].push_back(i);
-                    }
-                    break;
-                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
-                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
-                case ::wolvrix::lib::dialect::grh::op::registerFillPort:
-                    // Indexed/fill writes constrain partitions through the
-                    // same memory-cone machinery the retired kMemory write
-                    // ports used.
-                    if (auto sym = getAttrString(op, "regSymbol"))
-                    {
-                        const uint32_t symbolId = memSymbolIntern.intern(*sym);
-                        memWriteSinks[symbolId].push_back(i);
                     }
                     break;
                 default:
@@ -1513,6 +2266,11 @@ namespace wolvrix::lib::transform
             MemSymbolMemo memMemo;
             memMemo.nodeToMemSymbolIds.resize(phaseA.nodeToOp.size());
             memMemo.nodeState.resize(phaseA.nodeToOp.size(), 0);
+            std::unordered_map<uint32_t, std::size_t> firstSinkByMem;
+            for (const auto &[symbol, writers] : memWriteSinks)
+            {
+                firstSinkByMem.emplace(symbol, writers.front());
+            }
             if (progressLogger)
             {
                 progressLogger("repcut phase-b/ascs: collect_mem_symbols_begin mem_cone_union=enabled");
@@ -1540,20 +2298,11 @@ namespace wolvrix::lib::transform
                 for (const uint32_t memSymbolId : sinkMemSymbolIds)
                 {
                     batchUniqueMemSymbols.insert(memSymbolId);
-                    auto it = memWriteSinks.find(memSymbolId);
-                    if (it == memWriteSinks.end())
+                    const auto [owner, inserted] = firstSinkByMem.try_emplace(memSymbolId, i);
+                    if (!inserted && dsu.find(i) != dsu.find(owner->second))
                     {
-                        continue;
-                    }
-                    for (const size_t writeSinkIndex : it->second)
-                    {
-                        const size_t sinkRoot = dsu.find(i);
-                        const size_t writeRoot = dsu.find(writeSinkIndex);
-                        if (sinkRoot != writeRoot)
-                        {
-                            ++batchDsuUnions;
-                            dsu.unite(sinkRoot, writeRoot);
-                        }
+                        ++batchDsuUnions;
+                        dsu.unite(i, owner->second);
                     }
                 }
 
@@ -1916,10 +2665,10 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                auto it = phaseA.opToNode.find(sink.op);
-                if (it != phaseA.opToNode.end())
+                const NodeId node = phaseA.findNode(sink.op);
+                if (node != kInvalidNode)
                 {
-                    return it->second;
+                    return node;
                 }
             }
             if (!asc.combOps.empty())
@@ -2007,10 +2756,10 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    auto it = phaseA.opToNode.find(sink.op);
-                    if (it != phaseA.opToNode.end())
+                    const NodeId node = phaseA.findNode(sink.op);
+                    if (node != kInvalidNode)
                     {
-                        phaseB.nodeToAscs[it->second].push_back(aid);
+                        phaseB.nodeToAscs[node].push_back(aid);
                     }
                 }
                 for (const NodeId node : asc.combOps)
@@ -2203,7 +2952,7 @@ namespace wolvrix::lib::transform
                                      " sink_index=" + std::to_string(sinkIndex));
                             continue;
                         }
-                        if (phaseA.opToNode.find(sink.op) == phaseA.opToNode.end())
+                        if (phaseA.findNode(sink.op) == kInvalidNode)
                         {
                             addIssue("hypersink operation missing node index: asc=" + std::to_string(aid) +
                                      " sink_pos=" + std::to_string(sinkPos) +
@@ -2218,7 +2967,7 @@ namespace wolvrix::lib::transform
                                      " sink_pos=" + std::to_string(sinkPos) +
                                      " sink_index=" + std::to_string(sinkIndex) +
                                      " op=" + formatOperationRef(graph, sink.op) +
-                                     " expected_sink_kind={grh.registerWritePort|grh.registerWriteMaskPort|grh.registerWriteArrayPort|grh.registerWriteArrayMaskPort|grh.registerFillPort|grh.latchWritePort|grh.dpicCall(no-return)|grh.systemTask(no-return)}");
+                                     " expected_sink_kind={grh.registerWritePort|grh.registerWriteMaskPort|grh.registerWriteArrayPort|grh.registerWriteArrayMaskPort|grh.registerFillPort|grh.latchWritePort|grh.dpicCall|grh.systemTask}");
                         }
                     }
                     else
@@ -2333,230 +3082,45 @@ namespace wolvrix::lib::transform
             return safeValueWidth(graph, op.operands()[operandIndex]);
         }
 
-        uint32_t calculateNodeWeight(const wolvrix::lib::core::Graph &graph,
-                                     const PhaseAData &phaseA,
-                                     NodeId node,
-                                     std::vector<uint32_t> &nodeWeights)
-        {
-            if (node >= phaseA.nodeToOp.size())
-            {
-                return 1;
-            }
-            if (nodeWeights[node] != std::numeric_limits<uint32_t>::max())
-            {
-                return nodeWeights[node];
-            }
-
-            const wolvrix::lib::core::Operation op = graph.getOperation(phaseA.nodeToOp[node]);
-            uint32_t weight = 1;
-            switch (op.kind())
-            {
-            case ::wolvrix::lib::dialect::grh::op::constant:
-                weight = 1;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::add:
-            case ::wolvrix::lib::dialect::grh::op::sub:
-                weight = 2;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::mul:
-                weight = 4;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::div:
-            case ::wolvrix::lib::dialect::grh::op::mod:
-                weight = 6;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::eq:
-            case ::wolvrix::lib::dialect::grh::op::ne:
-            case ::wolvrix::lib::dialect::grh::op::caseEq:
-            case ::wolvrix::lib::dialect::grh::op::caseNe:
-            case ::wolvrix::lib::dialect::grh::op::wildcardEq:
-            case ::wolvrix::lib::dialect::grh::op::wildcardNe:
-            case ::wolvrix::lib::dialect::grh::op::lt:
-            case ::wolvrix::lib::dialect::grh::op::le:
-            case ::wolvrix::lib::dialect::grh::op::gt:
-            case ::wolvrix::lib::dialect::grh::op::ge:
-                weight = 2;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::shl:
-            case ::wolvrix::lib::dialect::grh::op::lShr:
-            case ::wolvrix::lib::dialect::grh::op::aShr:
-                weight = 2;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::bitAnd:
-            case ::wolvrix::lib::dialect::grh::op::bitOr:
-            case ::wolvrix::lib::dialect::grh::op::bitXor:
-            case ::wolvrix::lib::dialect::grh::op::bitXnor:
-            case ::wolvrix::lib::dialect::grh::op::bitNot:
-            case ::wolvrix::lib::dialect::grh::op::logicAnd:
-            case ::wolvrix::lib::dialect::grh::op::logicOr:
-            case ::wolvrix::lib::dialect::grh::op::logicNot:
-            case ::wolvrix::lib::dialect::grh::op::reduceAnd:
-            case ::wolvrix::lib::dialect::grh::op::reduceOr:
-            case ::wolvrix::lib::dialect::grh::op::reduceXor:
-            case ::wolvrix::lib::dialect::grh::op::reduceNor:
-            case ::wolvrix::lib::dialect::grh::op::reduceNand:
-            case ::wolvrix::lib::dialect::grh::op::reduceXnor:
-                weight = (static_cast<uint32_t>(getResultWidth(graph, op)) + 63u) / 64u;
-                weight = std::max(weight, 1u);
-                break;
-            case ::wolvrix::lib::dialect::grh::op::mux:
-            {
-                const uint32_t nWords = (static_cast<uint32_t>(getResultWidth(graph, op)) + 63u) / 64u;
-                weight = std::max(1u, nWords * 6u);
-                break;
-            }
-            case ::wolvrix::lib::dialect::grh::op::concat:
-                weight = std::max<uint32_t>(1u, static_cast<uint32_t>(op.operands().size()));
-                break;
-            case ::wolvrix::lib::dialect::grh::op::replicate:
-                weight = 2;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::sliceStatic:
-            case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
-            case ::wolvrix::lib::dialect::grh::op::sliceArray:
-                weight = 1;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
-                weight = 4;
-                break;
-            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
-            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
-            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
-            {
-                const uint32_t nWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 1)) + 63u) / 64u;
-                weight = std::max(2u, nWords + 1u);
-                break;
-            }
-            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
-            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
-            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
-            {
-                const uint32_t wrEnWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 0)) + 63u) / 64u;
-                const uint32_t wrDataWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 1)) + 63u) / 64u;
-                weight = 1u + std::max(1u, wrEnWords) + std::max(1u, wrDataWords);
-                break;
-            }
-            default:
-            {
-                if (isCombOp(op))
-                {
-                    const uint32_t widthScaled = (static_cast<uint32_t>(getMaxOperandWidth(graph, op)) + 63u) / 64u;
-                    weight = std::max(1u, widthScaled);
-                }
-                else
-                {
-                    weight = 1;
-                }
-                break;
-            }
-            }
-
-            auto getResultFanout = [&](const wolvrix::lib::core::Operation &curOp) -> std::size_t {
-                std::size_t totalFanout = 0;
-                for (const auto resultValue : curOp.results())
-                {
-                    if (!resultValue.valid())
-                    {
-                        continue;
-                    }
-                    totalFanout += graph.getValue(resultValue).users().size();
-                }
-                return totalFanout;
-            };
-
-            auto isWideLogicSensitiveKind = [](wolvrix::lib::core::OperationKind kind) noexcept {
-                switch (kind)
-                {
-                case ::wolvrix::lib::dialect::grh::op::eq:
-                case ::wolvrix::lib::dialect::grh::op::ne:
-                case ::wolvrix::lib::dialect::grh::op::caseEq:
-                case ::wolvrix::lib::dialect::grh::op::caseNe:
-                case ::wolvrix::lib::dialect::grh::op::wildcardEq:
-                case ::wolvrix::lib::dialect::grh::op::wildcardNe:
-                case ::wolvrix::lib::dialect::grh::op::lt:
-                case ::wolvrix::lib::dialect::grh::op::le:
-                case ::wolvrix::lib::dialect::grh::op::gt:
-                case ::wolvrix::lib::dialect::grh::op::ge:
-                case ::wolvrix::lib::dialect::grh::op::bitAnd:
-                case ::wolvrix::lib::dialect::grh::op::bitOr:
-                case ::wolvrix::lib::dialect::grh::op::bitXor:
-                case ::wolvrix::lib::dialect::grh::op::bitXnor:
-                case ::wolvrix::lib::dialect::grh::op::bitNot:
-                case ::wolvrix::lib::dialect::grh::op::logicAnd:
-                case ::wolvrix::lib::dialect::grh::op::logicOr:
-                case ::wolvrix::lib::dialect::grh::op::logicNot:
-                case ::wolvrix::lib::dialect::grh::op::reduceAnd:
-                case ::wolvrix::lib::dialect::grh::op::reduceOr:
-                case ::wolvrix::lib::dialect::grh::op::reduceXor:
-                case ::wolvrix::lib::dialect::grh::op::reduceNor:
-                case ::wolvrix::lib::dialect::grh::op::reduceNand:
-                case ::wolvrix::lib::dialect::grh::op::reduceXnor:
-                case ::wolvrix::lib::dialect::grh::op::mux:
-                    return true;
-                default:
-                    return false;
-                }
-            };
-
-            const int32_t clampedResultWidth = std::max(1, getResultWidth(graph, op));
-            const std::size_t resultWords = static_cast<std::size_t>((clampedResultWidth + 63) / 64);
-            double fanoutScale = 1.0 + 0.12 * std::log2(1.0 + static_cast<double>(getResultFanout(op)));
-            double widthScale = 1.0;
-            if (resultWords == 2)
-            {
-                widthScale = 1.15;
-            }
-            else if (resultWords >= 3 && resultWords <= 4)
-            {
-                widthScale = 1.30;
-            }
-            else if (resultWords > 4)
-            {
-                widthScale = 1.50;
-            }
-            const double specialScale = isWideLogicSensitiveKind(op.kind()) ? widthScale : 1.0;
-            const double scaledWeight =
-                static_cast<double>(std::max(1u, weight)) * std::max(1.0, fanoutScale) * std::max(1.0, specialScale);
-
-            const std::size_t roundedWeight =
-                (scaledWeight <= 1.0) ? 1u : static_cast<std::size_t>(std::llround(scaledWeight));
-            nodeWeights[node] = roundedWeight > static_cast<std::size_t>(std::numeric_limits<uint32_t>::max())
-                                    ? std::numeric_limits<uint32_t>::max()
-                                    : static_cast<uint32_t>(roundedWeight);
-            return nodeWeights[node];
-        }
-
-        uint32_t calculatePieceWeight(const wolvrix::lib::core::Graph &graph,
-                                      const PhaseAData &phaseA,
-                                      const PhaseBData &phaseB,
-                                      PieceId pid,
-                                      std::vector<uint32_t> &nodeWeights,
-                                      std::vector<uint32_t> &pieceWeights)
+        uint32_t calculatePieceWeightFast(const PhaseAData &phaseA,
+                                          const PhaseBData &phaseB,
+                                          PieceId pid,
+                                          const std::vector<uint32_t> &nodeWeights,
+                                          RepcutCostModel costModel,
+                                          std::vector<uint32_t> &visitStamp,
+                                          uint32_t &visitEpoch,
+                                          std::vector<NodeId> &stack)
         {
             if (pid >= phaseB.pieces.size())
             {
                 return 1;
             }
-            if (pieceWeights[pid] != std::numeric_limits<uint32_t>::max())
-            {
-                return pieceWeights[pid];
-            }
-
             const auto &piece = phaseB.pieces[pid];
             if (piece.empty())
             {
-                pieceWeights[pid] = 1;
-                return pieceWeights[pid];
+                return 1;
+            }
+            if (piece.size() == 1)
+            {
+                const NodeId only = *piece.begin();
+                const uint32_t w = only < nodeWeights.size() ? nodeWeights[only] : 1u;
+                return std::max(1u, w);
             }
 
-            std::vector<NodeId> pieceSinks;
-            pieceSinks.reserve(piece.size());
+            ++visitEpoch;
+            if (visitEpoch == 0)
+            {
+                std::fill(visitStamp.begin(), visitStamp.end(), 0);
+                visitEpoch = 1;
+            }
+
+            stack.clear();
             for (const NodeId node : piece)
             {
                 bool hasOutEdgeInPiece = false;
                 for (const NodeId succ : phaseA.outNeighbors[node])
                 {
-                    if (piece.find(succ) != piece.end())
+                    if (phaseB.nodeToPiece[succ] == pid)
                     {
                         hasOutEdgeInPiece = true;
                         break;
@@ -2564,42 +3128,48 @@ namespace wolvrix::lib::transform
                 }
                 if (!hasOutEdgeInPiece)
                 {
-                    pieceSinks.push_back(node);
+                    if (visitStamp[node] != visitEpoch)
+                    {
+                        visitStamp[node] = visitEpoch;
+                        stack.push_back(node);
+                    }
                 }
             }
-            if (pieceSinks.empty())
+            if (stack.empty())
             {
                 for (const NodeId node : piece)
                 {
-                    pieceSinks.push_back(node);
-                }
-            }
-
-            std::unordered_set<NodeId> visited;
-            std::function<uint32_t(NodeId)> stmtWeight = [&](NodeId node) -> uint32_t {
-                if (!visited.insert(node).second)
-                {
-                    return 0;
-                }
-                uint32_t w = calculateNodeWeight(graph, phaseA, node, nodeWeights);
-                for (const NodeId pred : phaseA.inNeighbors[node])
-                {
-                    if (piece.find(pred) != piece.end())
+                    if (visitStamp[node] != visitEpoch)
                     {
-                        w += stmtWeight(pred);
+                        visitStamp[node] = visitEpoch;
+                        stack.push_back(node);
                     }
                 }
-                return w;
-            };
-
-            uint32_t totalWeight = 0;
-            for (const NodeId sink : pieceSinks)
-            {
-                totalWeight += stmtWeight(sink);
             }
 
-            pieceWeights[pid] = std::max(1u, totalWeight);
-            return pieceWeights[pid];
+            uint64_t totalWeight = 0;
+            while (!stack.empty())
+            {
+                const NodeId node = stack.back();
+                stack.pop_back();
+                totalWeight += (node < nodeWeights.size() ? nodeWeights[node] : 1u);
+                for (const NodeId pred : phaseA.inNeighbors[node])
+                {
+                    if (phaseB.nodeToPiece[pred] == pid && visitStamp[pred] != visitEpoch)
+                    {
+                        visitStamp[pred] = visitEpoch;
+                        stack.push_back(pred);
+                    }
+                }
+            }
+
+            if (costModel == RepcutCostModel::kLegacy)
+            {
+                return std::max(1u, static_cast<uint32_t>(totalWeight));
+            }
+            if (totalWeight >= std::numeric_limits<uint32_t>::max())
+                throw std::overflow_error("repcut piece cost exceeds uint32 cache range");
+            return static_cast<uint32_t>(std::max<uint64_t>(1u, totalWeight));
         }
 
         uint32_t clampToUint32(std::size_t value)
@@ -2641,29 +3211,18 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
-            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
-            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
+            case grhOp::registerReadPort:
+            case grhOp::latchReadPort:
+            case grhOp::registerReadArrayPort:
                 return true;
             default:
                 return false;
             }
         }
 
-        bool isStateBoundaryUserKind(wolvrix::lib::core::OperationKind kind) noexcept
+        bool isStateBoundaryUserKind(core::OperationKind kind) noexcept
         {
-            switch (kind)
-            {
-            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
-            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
-            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
-            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
-            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
-            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
-                return true;
-            default:
-                return false;
-            }
+            return dialect::grh::isRegisterWritePortKind(kind) || kind == grhOp::latchWritePort;
         }
 
         std::size_t percentileThreshold(std::vector<std::size_t> values, double quantile)
@@ -2684,10 +3243,16 @@ namespace wolvrix::lib::transform
             return values[index];
         }
 
-        PieceCommStats calculatePieceCommStats(const wolvrix::lib::core::Graph &graph,
-                                               const PhaseAData &phaseA,
-                                               const PhaseBData &phaseB,
-                                               PieceId pid)
+        PieceCommStats calculatePieceCommStatsFast(const wolvrix::lib::core::Graph &graph,
+                                                   const PhaseAData &phaseA,
+                                                   const PhaseBData &phaseB,
+                                                   PieceId pid,
+                                                   std::vector<uint64_t> *receiverExposureWeights,
+                                                   std::vector<uint32_t> &pidStamp,
+                                                   uint32_t &pidEpoch,
+                                                   std::vector<uint32_t> &ascStamp,
+                                                   uint32_t &ascEpoch,
+                                                   std::vector<AscId> &userAscsBuf)
         {
             PieceCommStats stats;
             if (pid >= phaseB.pieces.size())
@@ -2701,85 +3266,165 @@ namespace wolvrix::lib::transform
                 return stats;
             }
 
-            std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> pieceResults;
+            const std::size_t numPieces = phaseB.pieceToAscs.size();
+            const std::size_t numNodes = phaseB.nodeToPiece.size();
+
             for (const NodeId node : piece)
             {
                 if (node >= phaseA.nodeToOp.size())
                 {
                     continue;
                 }
-                const auto op = graph.getOperation(phaseA.nodeToOp[node]);
-                for (const auto resultValue : op.results())
-                {
-                    if (resultValue.valid())
-                    {
-                        pieceResults.insert(resultValue);
-                    }
-                }
-            }
-
-            for (const auto valueId : pieceResults)
-            {
-                const auto value = graph.getValue(valueId);
-                std::unordered_set<AscId> userAscs;
-                bool touchesStateBoundary = false;
-                const auto defOpId = graph.valueDef(valueId);
-                if (defOpId.valid())
-                {
-                    const auto defOp = graph.getOperation(defOpId);
-                    touchesStateBoundary = isStateBoundaryDefKind(defOp.kind());
-                }
-                for (const auto &user : value.users())
-                {
-                    if (!user.operation.valid())
-                    {
-                        continue;
-                    }
-                    const auto userOp = graph.getOperation(user.operation);
-                    touchesStateBoundary = touchesStateBoundary || isStateBoundaryUserKind(userOp.kind());
-                    auto itNode = phaseA.opToNode.find(user.operation);
-                    if (itNode == phaseA.opToNode.end())
-                    {
-                        continue;
-                    }
-                    const NodeId userNode = itNode->second;
-                    if (userNode >= phaseB.nodeToPiece.size())
-                    {
-                        continue;
-                    }
-                    const PieceId userPid = phaseB.nodeToPiece[userNode];
-                    if (userPid == kInvalidPiece || userPid >= phaseB.pieceToAscs.size())
-                    {
-                        continue;
-                    }
-                    for (const AscId aid : phaseB.pieceToAscs[userPid])
-                    {
-                        userAscs.insert(aid);
-                    }
-                }
-
-                if (userAscs.size() < 2)
+                const auto opId = phaseA.nodeToOp[node];
+                const auto results = graph.opResults(opId);
+                if (results.empty())
                 {
                     continue;
                 }
+                const bool defTouchesState = isStateBoundaryDefKind(graph.opKind(opId));
+                for (const auto valueId : results)
+                {
+                    if (!valueId.valid())
+                    {
+                        continue;
+                    }
+                    const auto users = graph.valueUsers(valueId);
+                    if (users.empty())
+                    {
+                        continue;
+                    }
 
-                const int32_t width = std::max(1, safeValueWidth(graph, valueId));
-                const std::size_t words = static_cast<std::size_t>((width + 63) / 64);
-                const std::size_t fanoutFactor = std::max<std::size_t>(1, userAscs.size() - 1);
-                stats.outSignalCount += 1;
-                stats.outWords += words;
-                stats.fanoutExcess += fanoutFactor;
-                if (width > 64)
-                {
-                    stats.wide64Words += words;
-                }
-                if (width > 256)
-                {
-                    stats.wide256Words += words;
-                }
-                if (touchesStateBoundary)
-                {
-                    stats.stateBoundaryWords += words;
+                    bool touchesStateBoundary = defTouchesState;
+                    PieceId firstUserPid = kInvalidPiece;
+                    bool multiplePids = false;
+
+                    for (const auto &user : users)
+                    {
+                        if (!user.operation.valid())
+                        {
+                            continue;
+                        }
+                        if (!touchesStateBoundary && isStateBoundaryUserKind(graph.opKind(user.operation)))
+                        {
+                            touchesStateBoundary = true;
+                        }
+                        const NodeId userNode = phaseA.findNode(user.operation);
+                        if (userNode == kInvalidNode || userNode >= numNodes)
+                        {
+                            continue;
+                        }
+                        const PieceId userPid = phaseB.nodeToPiece[userNode];
+                        if (userPid == kInvalidPiece || userPid >= numPieces)
+                        {
+                            continue;
+                        }
+                        if (firstUserPid == kInvalidPiece)
+                        {
+                            firstUserPid = userPid;
+                        }
+                        else if (userPid != firstUserPid)
+                        {
+                            multiplePids = true;
+                        }
+                    }
+
+                    if (firstUserPid == kInvalidPiece)
+                    {
+                        continue;
+                    }
+
+                    const std::vector<AscId> *finalAscs = nullptr;
+                    if (!multiplePids)
+                    {
+                        finalAscs = &phaseB.pieceToAscs[firstUserPid];
+                    }
+                    else
+                    {
+                        ++pidEpoch;
+                        if (pidEpoch == 0)
+                        {
+                            std::fill(pidStamp.begin(), pidStamp.end(), 0);
+                            pidEpoch = 1;
+                        }
+                        ++ascEpoch;
+                        if (ascEpoch == 0)
+                        {
+                            std::fill(ascStamp.begin(), ascStamp.end(), 0);
+                            ascEpoch = 1;
+                        }
+                        userAscsBuf.clear();
+                        for (const auto &user : users)
+                        {
+                            if (!user.operation.valid())
+                            {
+                                continue;
+                            }
+                            const NodeId userNode = phaseA.findNode(user.operation);
+                            if (userNode == kInvalidNode || userNode >= numNodes)
+                            {
+                                continue;
+                            }
+                            const PieceId userPid = phaseB.nodeToPiece[userNode];
+                            if (userPid == kInvalidPiece || userPid >= numPieces)
+                            {
+                                continue;
+                            }
+                            if (pidStamp[userPid] == pidEpoch)
+                            {
+                                continue;
+                            }
+                            pidStamp[userPid] = pidEpoch;
+                            for (const AscId aid : phaseB.pieceToAscs[userPid])
+                            {
+                                if (aid < ascStamp.size() && ascStamp[aid] != ascEpoch)
+                                {
+                                    ascStamp[aid] = ascEpoch;
+                                    userAscsBuf.push_back(aid);
+                                }
+                            }
+                        }
+                        finalAscs = &userAscsBuf;
+                    }
+
+                    if (finalAscs->size() < 2)
+                    {
+                        continue;
+                    }
+
+                    const int32_t width = std::max(1, safeValueWidth(graph, valueId));
+                    const std::size_t words = static_cast<std::size_t>((width + 63) / 64);
+                    if (receiverExposureWeights != nullptr)
+                    {
+                        const uint64_t increment = static_cast<uint64_t>(storageBytesForWidth(width));
+                        const std::size_t expSize = receiverExposureWeights->size();
+                        for (const AscId aid : *finalAscs)
+                        {
+                            if (aid >= expSize)
+                            {
+                                continue;
+                            }
+                            uint64_t &exposure = (*receiverExposureWeights)[aid];
+                            exposure = increment > std::numeric_limits<uint64_t>::max() - exposure
+                                           ? std::numeric_limits<uint64_t>::max()
+                                           : exposure + increment;
+                        }
+                    }
+                    const std::size_t fanoutFactor = std::max<std::size_t>(1, finalAscs->size() - 1);
+                    stats.outSignalCount += 1;
+                    stats.outWords += words;
+                    stats.fanoutExcess += fanoutFactor;
+                    if (width > 64)
+                    {
+                        stats.wide64Words += words;
+                    }
+                    if (width > 256)
+                    {
+                        stats.wide256Words += words;
+                    }
+                    if (touchesStateBoundary)
+                    {
+                        stats.stateBoundaryWords += words;
+                    }
                 }
             }
 
@@ -2789,7 +3434,7 @@ namespace wolvrix::lib::transform
         std::size_t widthToWordCount(int32_t width)
         {
             const int32_t clampedWidth = std::max(1, width);
-            return static_cast<std::size_t>((clampedWidth + 63) / 64);
+            return static_cast<std::size_t>((static_cast<uint32_t>(clampedWidth) + 63u) / 64u);
         }
 
         std::size_t widthBucketIndex(int32_t width)
@@ -2854,7 +3499,9 @@ namespace wolvrix::lib::transform
             std::size_t resultWordCount = 0;
             std::size_t fanoutCount = 0;
             std::size_t estimatedNodeWeightSum = 0;
+            std::size_t legacyFallbackOpCount = 0;
             std::size_t hyperNodeWeight = 0;
+            uint64_t exactReferencedClosureWeight = 0;
             std::size_t crossInValueCount = 0;
             std::size_t crossOutValueCount = 0;
             std::size_t crossInWordCount = 0;
@@ -2879,10 +3526,13 @@ namespace wolvrix::lib::transform
             const PhaseAData &phaseA,
             const std::vector<std::unordered_set<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationIdHash>> &partitionOps,
             const std::vector<CrossPartitionValue> &crossValues,
-            const std::vector<std::size_t> &partitionWeights)
+            const std::vector<std::size_t> &partitionWeights,
+            const std::vector<uint64_t> &exactReferencedClosureWeights,
+            RepcutCostModel costModel)
         {
             std::vector<PartitionStaticFeatureRecord> records(partitionOps.size());
             std::vector<uint32_t> nodeWeights(phaseA.nodeToOp.size(), std::numeric_limits<uint32_t>::max());
+            std::vector<bool> legacyFallback(phaseA.nodeToOp.size(), false);
 
             for (std::size_t partId = 0; partId < partitionOps.size(); ++partId)
             {
@@ -2890,6 +3540,10 @@ namespace wolvrix::lib::transform
                 if (partId < partitionWeights.size())
                 {
                     record.hyperNodeWeight = partitionWeights[partId];
+                }
+                if (partId < exactReferencedClosureWeights.size())
+                {
+                    record.exactReferencedClosureWeight = exactReferencedClosureWeights[partId];
                 }
                 for (const auto opId : partitionOps[partId])
                 {
@@ -2939,12 +3593,18 @@ namespace wolvrix::lib::transform
                         record.fanoutCount += graph.getValue(resultValue).users().size();
                     }
 
-                    const auto nodeIt = phaseA.opToNode.find(opId);
-                    if (nodeIt != phaseA.opToNode.end())
+                    const NodeId node = phaseA.findNode(opId);
+                    if (node != kInvalidNode)
                     {
                         ++record.phaseANodeCount;
-                        record.estimatedNodeWeightSum +=
-                            calculateNodeWeight(graph, phaseA, nodeIt->second, nodeWeights);
+                        if (nodeWeights[node] == std::numeric_limits<uint32_t>::max())
+                        {
+                            const auto cost = estimateRepcutOperationCost(graph, opId, costModel);
+                            nodeWeights[node] = cost.weight;
+                            legacyFallback[node] = cost.usedLegacyFallback;
+                        }
+                        record.estimatedNodeWeightSum += nodeWeights[node];
+                        record.legacyFallbackOpCount += legacyFallback[node] ? 1u : 0u;
                     }
                     else
                     {
@@ -2979,35 +3639,241 @@ namespace wolvrix::lib::transform
             return records;
         }
 
+        template <typename Work>
+        void runWeightWorkers(std::size_t count, const Work &work)
+        {
+            std::vector<std::exception_ptr> errors(count);
+            std::vector<std::jthread> workers;
+            workers.reserve(count);
+            for (std::size_t index = 0; index < count; ++index)
+            {
+                workers.emplace_back([&, index] {
+                    try
+                    {
+                        work(index);
+                    }
+                    catch (...)
+                    {
+                        errors[index] = std::current_exception();
+                    }
+                });
+            }
+            for (auto &worker : workers) worker.join();
+            for (const auto &error : errors) if (error) std::rethrow_exception(error);
+        }
+
         HyperGraph buildHyperGraph(const wolvrix::lib::core::Graph &graph,
                                    const PhaseAData &phaseA,
                                    const PhaseBData &phaseB,
+                                   RepcutWeightMode weightMode,
+                                   RepcutCostModel costModel,
+                                   uint32_t communicationWeightScale,
+                                   uint32_t communicationValueEdgeWeightScale,
                                    std::vector<uint32_t> &nodeWeights,
                                    std::vector<uint32_t> &pieceWeights,
-                                   std::vector<uint32_t> &edgeCutWeights)
+                                   std::vector<uint32_t> &edgeProxyWeights,
+                                   std::vector<uint32_t> &edgeHypergraphWeights,
+                                   std::vector<uint64_t> &receiverExposureWeights,
+                                   std::vector<HyperGraph::HyperEdge> &communicationValueEdges,
+                                   std::size_t &mtWeightClampCount)
         {
             HyperGraph hg;
+            mtWeightClampCount = 0;
 
-            nodeWeights.assign(phaseA.nodeToOp.size(), std::numeric_limits<uint32_t>::max());
-            pieceWeights.assign(phaseB.pieces.size(), std::numeric_limits<uint32_t>::max());
+            const std::size_t totalNodes = phaseA.nodeToOp.size();
+            const std::size_t totalPieces = phaseB.pieces.size();
+            nodeWeights.assign(totalNodes, std::numeric_limits<uint32_t>::max());
+            pieceWeights.assign(totalPieces, std::numeric_limits<uint32_t>::max());
 
-            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+            const std::size_t hwThreads =
+                std::max<std::size_t>(1u, static_cast<std::size_t>(std::thread::hardware_concurrency()));
+            const std::size_t workerCount = std::min<std::size_t>(32u, hwThreads);
+
+            // Pass 1: Parallel node weight calculation (zero-copy).
+            if (workerCount <= 1 || totalNodes < 4096)
             {
-                (void)calculatePieceWeight(graph, phaseA, phaseB, pid, nodeWeights, pieceWeights);
+                for (NodeId node = 0; node < totalNodes; ++node)
+                {
+                    nodeWeights[node] = estimateRepcutOperationCost(
+                        graph, phaseA.nodeToOp[node], costModel).weight;
+                }
+            }
+            else
+            {
+                const std::size_t threads = std::min<std::size_t>(workerCount, (totalNodes + 2047u) / 2048u);
+                runWeightWorkers(threads, [&](std::size_t t) {
+                    const std::size_t begin = (totalNodes * t) / threads;
+                    const std::size_t end = (totalNodes * (t + 1)) / threads;
+                    for (std::size_t node = begin; node < end; ++node)
+                    {
+                        nodeWeights[node] = estimateRepcutOperationCost(
+                            graph, phaseA.nodeToOp[node], costModel).weight;
+                    }
+                });
             }
 
-            std::vector<PieceCommStats> pieceCommStats(phaseB.pieces.size());
-            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+            // Pass 2: Parallel piece weight calculation (iterative stamp-based DFS).
+            if (workerCount <= 1 || totalPieces < 1024)
             {
-                pieceCommStats[pid] = calculatePieceCommStats(graph, phaseA, phaseB, pid);
+                std::vector<uint32_t> visitStamp(totalNodes, 0);
+                uint32_t visitEpoch = 0;
+                std::vector<NodeId> stack;
+                for (PieceId pid = 0; pid < totalPieces; ++pid)
+                {
+                    pieceWeights[pid] = calculatePieceWeightFast(
+                        phaseA, phaseB, pid, nodeWeights, costModel, visitStamp, visitEpoch, stack);
+                }
+            }
+            else
+            {
+                const std::size_t threads = std::min<std::size_t>(workerCount, (totalPieces + 255u) / 256u);
+                std::atomic<std::size_t> nextPid{0};
+                runWeightWorkers(threads, [&](std::size_t) {
+                    std::vector<uint32_t> visitStamp(totalNodes, 0);
+                    uint32_t visitEpoch = 0;
+                    std::vector<NodeId> stack;
+                    constexpr std::size_t kChunk = 256;
+                    while (true)
+                    {
+                        const std::size_t begin = nextPid.fetch_add(kChunk, std::memory_order_relaxed);
+                        if (begin >= totalPieces) break;
+                        const std::size_t end = std::min(totalPieces, begin + kChunk);
+                        for (std::size_t pid = begin; pid < end; ++pid)
+                        {
+                            pieceWeights[pid] = calculatePieceWeightFast(
+                                phaseA, phaseB, static_cast<PieceId>(pid), nodeWeights,
+                                costModel, visitStamp, visitEpoch, stack);
+                        }
+                    }
+                });
+            }
+
+            // Pass 3: Parallel piece communication stats & receiver exposure accumulation.
+            std::vector<PieceCommStats> pieceCommStats(totalPieces);
+            receiverExposureWeights.assign(phaseB.ascs.size(), 0);
+            if (workerCount <= 1 || totalPieces < 1024)
+            {
+                std::vector<uint32_t> pidStamp(phaseB.pieceToAscs.size(), 0);
+                std::vector<uint32_t> ascStamp(phaseB.ascs.size(), 0);
+                uint32_t pidEpoch = 0;
+                uint32_t ascEpoch = 0;
+                std::vector<AscId> userAscsBuf;
+                for (PieceId pid = 0; pid < totalPieces; ++pid)
+                {
+                    pieceCommStats[pid] = calculatePieceCommStatsFast(
+                        graph, phaseA, phaseB, pid, &receiverExposureWeights,
+                        pidStamp, pidEpoch, ascStamp, ascEpoch, userAscsBuf);
+                }
+            }
+            else
+            {
+                const std::size_t threads = std::min<std::size_t>(workerCount, (totalPieces + 255u) / 256u);
+                std::atomic<std::size_t> nextPid{0};
+                std::vector<std::vector<uint64_t>> localExposures(threads);
+                runWeightWorkers(threads, [&](std::size_t t) {
+                    localExposures[t].assign(phaseB.ascs.size(), 0);
+                    std::vector<uint32_t> pidStamp(phaseB.pieceToAscs.size(), 0);
+                    std::vector<uint32_t> ascStamp(phaseB.ascs.size(), 0);
+                    uint32_t pidEpoch = 0;
+                    uint32_t ascEpoch = 0;
+                    std::vector<AscId> userAscsBuf;
+                    constexpr std::size_t kChunk = 256;
+                    while (true)
+                    {
+                        const std::size_t begin = nextPid.fetch_add(kChunk, std::memory_order_relaxed);
+                        if (begin >= totalPieces) break;
+                        const std::size_t end = std::min(totalPieces, begin + kChunk);
+                        for (std::size_t pid = begin; pid < end; ++pid)
+                        {
+                            pieceCommStats[pid] = calculatePieceCommStatsFast(
+                                graph, phaseA, phaseB, static_cast<PieceId>(pid), &localExposures[t],
+                                pidStamp, pidEpoch, ascStamp, ascEpoch, userAscsBuf);
+                        }
+                    }
+                });
+                for (std::size_t t = 0; t < threads; ++t)
+                {
+                    const auto &local = localExposures[t];
+                    for (std::size_t aid = 0; aid < receiverExposureWeights.size(); ++aid)
+                    {
+                        const uint64_t inc = local[aid];
+                        uint64_t &exp = receiverExposureWeights[aid];
+                        exp = inc > std::numeric_limits<uint64_t>::max() - exp
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : exp + inc;
+                    }
+                }
+            }
+
+            constexpr std::size_t kMaxCutEdgeWeight = 65535;
+            communicationValueEdges.clear();
+            if (communicationValueEdgeWeightScale > 0)
+            {
+                communicationValueEdges.reserve(graph.values().size() / 4u);
+                for (const auto valueId : graph.values())
+                {
+                    const int32_t width = safeValueWidth(graph, valueId);
+                    // Small values are normally handled by scalar helpers;
+                    // adding reader edges for every one of them can trade a
+                    // byte reduction for a larger call-count tail. Keep this
+                    // experimental relation focused on wide transfers, where
+                    // the backend exposes a distinct copy/compare mechanism.
+                    if (width <= 64)
+                    {
+                        continue;
+                    }
+                    std::vector<AscId> nodes;
+                    std::unordered_set<AscId> seen;
+                    const auto addOperationAscs = [&](const wolvrix::lib::core::OperationId opId) {
+                        const NodeId node = phaseA.findNode(opId);
+                        if (node == kInvalidNode || node >= phaseB.nodeToPiece.size())
+                        {
+                            return;
+                        }
+                        const PieceId pid = phaseB.nodeToPiece[node];
+                        if (pid == kInvalidPiece || pid >= phaseB.pieceToAscs.size())
+                        {
+                            return;
+                        }
+                        for (const AscId aid : phaseB.pieceToAscs[pid])
+                        {
+                            if (seen.insert(aid).second)
+                            {
+                                nodes.push_back(aid);
+                            }
+                        }
+                    };
+
+                    addOperationAscs(graph.valueDef(valueId));
+                    for (const auto &user : graph.valueUsers(valueId))
+                    {
+                        addOperationAscs(user.operation);
+                    }
+                    if (nodes.size() < 2)
+                    {
+                        continue;
+                    }
+                    std::sort(nodes.begin(), nodes.end());
+                    const uint64_t scaledWeight =
+                        static_cast<uint64_t>(storageBytesForWidth(width)) *
+                        communicationValueEdgeWeightScale;
+                    const uint32_t weight = static_cast<uint32_t>(std::max<uint64_t>(
+                        1u, std::min<uint64_t>(kMaxCutEdgeWeight, scaledWeight)));
+                    communicationValueEdges.push_back({std::move(nodes), weight, kInvalidPiece});
+                }
             }
 
             std::vector<std::size_t> edgeSignalCounts;
             std::vector<std::size_t> edgeFanoutExcesses;
             std::vector<std::size_t> edgeWide64Words;
-            for (PieceId pid = static_cast<PieceId>(phaseB.ascs.size()); pid < phaseB.pieces.size(); ++pid)
+            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
             {
-                if (phaseB.pieceToAscs[pid].empty())
+                const bool baselineEdge =
+                    pid >= phaseB.ascs.size() && !phaseB.pieceToAscs[pid].empty();
+                const bool closureAwareEdge =
+                    !phaseB.pieces[pid].empty() && phaseB.pieceToAscs[pid].size() > 1;
+                if ((weightMode == RepcutWeightMode::kBaseline && !baselineEdge) ||
+                    (weightMode == RepcutWeightMode::kClosureAware && !closureAwareEdge))
                 {
                     continue;
                 }
@@ -3019,10 +3885,8 @@ namespace wolvrix::lib::transform
             const std::size_t p90SignalCount = percentileThreshold(std::move(edgeSignalCounts), 0.90);
             const std::size_t p90FanoutExcess = percentileThreshold(std::move(edgeFanoutExcesses), 0.90);
             const std::size_t p90Wide64Words = percentileThreshold(std::move(edgeWide64Words), 0.90);
-            constexpr std::size_t kMaxCutEdgeWeight = 65535;
-
             std::vector<uint32_t> balanceWeights(phaseB.pieces.size(), 1u);
-            edgeCutWeights.assign(phaseB.pieces.size(), 1u);
+            edgeProxyWeights.assign(phaseB.pieces.size(), 1u);
             for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
             {
                 const PieceCommStats &stats = pieceCommStats[pid];
@@ -3047,28 +3911,106 @@ namespace wolvrix::lib::transform
                 const std::size_t edgeWeight =
                     1u + outWordScore + 2u * wide64Score + 4u * wide256Score + 2u * fanoutScore +
                     3u * stateBoundaryScore + (hubBonus ? 32u : 0u);
-                edgeCutWeights[pid] = std::max<uint32_t>(
+                edgeProxyWeights[pid] = std::max<uint32_t>(
                     1u,
                     clampToUint32(std::min<std::size_t>(kMaxCutEdgeWeight, edgeWeight)));
             }
 
-            hg.nodeWeights.reserve(phaseB.ascs.size());
-            for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
+            if (communicationWeightScale > 1u)
             {
-                const uint32_t weight = (aid < balanceWeights.size()) ? balanceWeights[aid] : 1u;
-                hg.nodeWeights.push_back(std::max(1u, weight));
-            }
-
-            for (PieceId pid = static_cast<PieceId>(phaseB.ascs.size()); pid < phaseB.pieces.size(); ++pid)
-            {
-                HyperGraph::HyperEdge edge;
-                edge.weight = (pid < edgeCutWeights.size()) ? std::max(1u, edgeCutWeights[pid]) : 1u;
-                edge.nodes = phaseB.pieceToAscs[pid];
-                if (!edge.nodes.empty())
+                for (uint32_t &weight : edgeProxyWeights)
                 {
-                    hg.edges.push_back(std::move(edge));
+                    const uint64_t scaled = static_cast<uint64_t>(weight) * communicationWeightScale;
+                    weight = std::max<uint32_t>(
+                        1u,
+                        clampToUint32(std::min<std::size_t>(kMaxCutEdgeWeight, static_cast<std::size_t>(scaled))));
                 }
             }
+
+            edgeHypergraphWeights = edgeProxyWeights;
+            if (weightMode == RepcutWeightMode::kBaseline)
+            {
+                hg.nodeWeights.reserve(phaseB.ascs.size());
+                for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
+                {
+                    uint64_t weight = (aid < balanceWeights.size()) ? balanceWeights[aid] : 1u;
+                    hg.nodeWeights.push_back(static_cast<uint32_t>(std::max<uint64_t>(1u, std::min<uint64_t>(
+                                                                                  weight,
+                                                                                  std::numeric_limits<uint32_t>::max()))));
+                }
+            }
+            else
+            {
+                std::vector<uint64_t> allocatedWeights(phaseB.ascs.size(), 0);
+                for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+                {
+                    if (phaseB.pieces[pid].empty() || phaseB.pieceToAscs[pid].empty())
+                    {
+                        continue;
+                    }
+                    const auto &ascs = phaseB.pieceToAscs[pid];
+                    const uint64_t pieceWeight = pieceWeights[pid];
+                    const uint64_t quotient = pieceWeight / ascs.size();
+                    const uint64_t remainder = pieceWeight % ascs.size();
+                    const std::size_t start = pid % ascs.size();
+                    for (std::size_t i = 0; i < ascs.size(); ++i)
+                    {
+                        const std::size_t position = (start + i) % ascs.size();
+                        allocatedWeights[ascs[position]] += quotient + (i < remainder ? 1u : 0u);
+                    }
+                }
+
+                constexpr uint64_t kMaxMtKaHyParWeight =
+                    static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+                hg.nodeWeights.reserve(phaseB.ascs.size());
+                for (AscId aid = 0; aid < allocatedWeights.size(); ++aid)
+                {
+                    uint64_t balancedWeight = allocatedWeights[aid];
+                    if (balancedWeight > kMaxMtKaHyParWeight)
+                    {
+                        ++mtWeightClampCount;
+                    }
+                    hg.nodeWeights.push_back(static_cast<uint32_t>(
+                        std::max<uint64_t>(1u, std::min(balancedWeight, kMaxMtKaHyParWeight))));
+                }
+
+                for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+                {
+                    if (phaseB.pieces[pid].empty() || phaseB.pieceToAscs[pid].size() <= 1)
+                    {
+                        continue;
+                    }
+                    const uint64_t combinedWeight =
+                        static_cast<uint64_t>(pieceWeights[pid]) + edgeProxyWeights[pid];
+                    if (combinedWeight > kMaxMtKaHyParWeight)
+                    {
+                        ++mtWeightClampCount;
+                    }
+                    edgeHypergraphWeights[pid] = static_cast<uint32_t>(
+                        std::min(combinedWeight, kMaxMtKaHyParWeight));
+                }
+            }
+
+            const PieceId firstPiece =
+                weightMode == RepcutWeightMode::kBaseline ? static_cast<PieceId>(phaseB.ascs.size()) : 0u;
+            for (PieceId pid = firstPiece; pid < phaseB.pieces.size(); ++pid)
+            {
+                const bool include =
+                    weightMode == RepcutWeightMode::kBaseline
+                        ? !phaseB.pieceToAscs[pid].empty()
+                        : (!phaseB.pieces[pid].empty() && phaseB.pieceToAscs[pid].size() > 1);
+                if (!include)
+                {
+                    continue;
+                }
+                HyperGraph::HyperEdge edge;
+                edge.weight = std::max(1u, edgeHypergraphWeights[pid]);
+                edge.nodes = phaseB.pieceToAscs[pid];
+                edge.pieceId = pid;
+                hg.edges.push_back(std::move(edge));
+            }
+
+            hg.edges.insert(hg.edges.end(), communicationValueEdges.begin(), communicationValueEdges.end());
 
             return hg;
         }
@@ -3119,7 +4061,9 @@ namespace wolvrix::lib::transform
 
         bool validateHyperEdgeContentGuard(const PhaseBData &phaseB,
                                            const HyperGraph &hg,
-                                           const std::vector<uint32_t> &edgeProxyWeights,
+                                           RepcutWeightMode weightMode,
+                                           const std::vector<uint32_t> &expectedEdgeWeights,
+                                           const std::vector<HyperGraph::HyperEdge> &expectedCommunicationEdges,
                                            std::string &errorMessage)
         {
             constexpr std::size_t kGuardDiagLimit = 24;
@@ -3136,14 +4080,27 @@ namespace wolvrix::lib::transform
             };
 
             const std::size_t ascCount = phaseB.ascs.size();
-            std::size_t expectedEdgeCount = 0;
-            for (PieceId pid = static_cast<PieceId>(ascCount); pid < phaseB.pieces.size(); ++pid)
-            {
-                if (!phaseB.pieceToAscs[pid].empty())
+            auto pieceHasEdge = [&](PieceId pid) {
+                if (pid >= phaseB.pieces.size() || phaseB.pieceToAscs[pid].empty())
                 {
-                    ++expectedEdgeCount;
+                    return false;
+                }
+                if (weightMode == RepcutWeightMode::kBaseline)
+                {
+                    return pid >= ascCount;
+                }
+                return !phaseB.pieces[pid].empty() && phaseB.pieceToAscs[pid].size() > 1;
+            };
+
+            std::size_t expectedPieceEdgeCount = 0;
+            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
+            {
+                if (pieceHasEdge(pid))
+                {
+                    ++expectedPieceEdgeCount;
                 }
             }
+            const std::size_t expectedEdgeCount = expectedPieceEdgeCount + expectedCommunicationEdges.size();
 
             if (hg.edges.size() != expectedEdgeCount)
             {
@@ -3152,10 +4109,10 @@ namespace wolvrix::lib::transform
             }
 
             std::size_t edgeIndex = 0;
-            for (PieceId pid = static_cast<PieceId>(ascCount); pid < phaseB.pieces.size(); ++pid)
+            for (PieceId pid = 0; pid < phaseB.pieces.size(); ++pid)
             {
                 const auto &expectedNodesRaw = phaseB.pieceToAscs[pid];
-                if (expectedNodesRaw.empty())
+                if (!pieceHasEdge(pid))
                 {
                     continue;
                 }
@@ -3168,6 +4125,12 @@ namespace wolvrix::lib::transform
                 }
 
                 const HyperGraph::HyperEdge &edge = hg.edges[edgeIndex];
+                if (edge.pieceId != pid)
+                {
+                    addIssue("hyperedge piece id mismatch: edge_index=" + std::to_string(edgeIndex) +
+                             " expected_piece=" + std::to_string(pid) +
+                             " actual_piece=" + std::to_string(edge.pieceId));
+                }
                 if (edge.weight == 0)
                 {
                     addIssue("hyperedge weight is zero: edge_index=" + std::to_string(edgeIndex) +
@@ -3175,7 +4138,7 @@ namespace wolvrix::lib::transform
                 }
 
                 const uint32_t expectedWeight =
-                    (pid < edgeProxyWeights.size()) ? std::max<uint32_t>(1u, edgeProxyWeights[pid]) : 1u;
+                    (pid < expectedEdgeWeights.size()) ? std::max<uint32_t>(1u, expectedEdgeWeights[pid]) : 1u;
                 if (edge.weight != expectedWeight)
                 {
                     addIssue("hyperedge weight mismatch: edge_index=" + std::to_string(edgeIndex) +
@@ -3190,11 +4153,8 @@ namespace wolvrix::lib::transform
                              " piece=" + std::to_string(pid));
                 }
 
-                std::vector<AscId> actualNodes = edge.nodes;
-                std::sort(actualNodes.begin(), actualNodes.end());
-                const auto actualUniqueEnd = std::unique(actualNodes.begin(), actualNodes.end());
-                const bool hasDuplicateAsc = actualUniqueEnd != actualNodes.end();
-                actualNodes.erase(actualUniqueEnd, actualNodes.end());
+                const bool hasDuplicateAsc =
+                    std::adjacent_find(edge.nodes.begin(), edge.nodes.end()) != edge.nodes.end();
                 if (hasDuplicateAsc)
                 {
                     addIssue("hyperedge contains duplicate asc ids: edge_index=" + std::to_string(edgeIndex) +
@@ -3203,7 +4163,7 @@ namespace wolvrix::lib::transform
 
                 bool hasOutOfRangeAsc = false;
                 AscId firstOutOfRangeAsc = 0;
-                for (const AscId aid : actualNodes)
+                for (const AscId aid : edge.nodes)
                 {
                     if (aid >= ascCount)
                     {
@@ -3220,22 +4180,19 @@ namespace wolvrix::lib::transform
                              " asc_count=" + std::to_string(ascCount));
                 }
 
-                std::vector<AscId> expectedNodes = expectedNodesRaw;
-                std::sort(expectedNodes.begin(), expectedNodes.end());
-                const auto expectedUniqueEnd = std::unique(expectedNodes.begin(), expectedNodes.end());
-                const bool pieceHasDuplicateAsc = expectedUniqueEnd != expectedNodes.end();
-                expectedNodes.erase(expectedUniqueEnd, expectedNodes.end());
+                const bool pieceHasDuplicateAsc =
+                    std::adjacent_find(expectedNodesRaw.begin(), expectedNodesRaw.end()) != expectedNodesRaw.end();
                 if (pieceHasDuplicateAsc)
                 {
                     addIssue("pieceToAscs contains duplicate asc ids: piece=" + std::to_string(pid));
                 }
 
-                if (actualNodes != expectedNodes)
+                if (edge.nodes != expectedNodesRaw)
                 {
                     addIssue("hyperedge nodes mismatch pieceToAscs: edge_index=" + std::to_string(edgeIndex) +
                              " piece=" + std::to_string(pid) +
-                             " expected_nodes=" + std::to_string(expectedNodes.size()) +
-                             " actual_nodes=" + std::to_string(actualNodes.size()));
+                             " expected_nodes=" + std::to_string(expectedNodesRaw.size()) +
+                             " actual_nodes=" + std::to_string(edge.nodes.size()));
                 }
 
                 ++edgeIndex;
@@ -3243,8 +4200,51 @@ namespace wolvrix::lib::transform
 
             if (edgeIndex < hg.edges.size())
             {
-                addIssue("unexpected extra hyperedges: matched=" + std::to_string(edgeIndex) +
-                         " actual=" + std::to_string(hg.edges.size()));
+                const std::size_t communicationStart = edgeIndex;
+                for (std::size_t i = 0; i < expectedCommunicationEdges.size() && edgeIndex < hg.edges.size(); ++i)
+                {
+                    const auto &expected = expectedCommunicationEdges[i];
+                    const auto &actual = hg.edges[edgeIndex];
+                    const std::string context = "communication edge=" + std::to_string(i) +
+                                                " edge_index=" + std::to_string(edgeIndex);
+                    if (actual.pieceId != kInvalidPiece)
+                    {
+                        addIssue("communication hyperedge has a piece id: " + context);
+                    }
+                    if (actual.weight != expected.weight)
+                    {
+                        addIssue("communication hyperedge weight mismatch: " + context +
+                                 " expected=" + std::to_string(expected.weight) +
+                                 " actual=" + std::to_string(actual.weight));
+                    }
+                    if (actual.nodes != expected.nodes)
+                    {
+                        addIssue("communication hyperedge nodes mismatch: " + context);
+                    }
+                    if (actual.nodes.size() < 2)
+                    {
+                        addIssue("communication hyperedge has fewer than two nodes: " + context);
+                    }
+                    if (std::adjacent_find(actual.nodes.begin(), actual.nodes.end()) != actual.nodes.end())
+                    {
+                        addIssue("communication hyperedge contains duplicate nodes: " + context);
+                    }
+                    for (const AscId aid : actual.nodes)
+                    {
+                        if (aid >= ascCount)
+                        {
+                            addIssue("communication hyperedge node out of range: " + context);
+                            break;
+                        }
+                    }
+                    ++edgeIndex;
+                }
+                if (edgeIndex < hg.edges.size())
+                {
+                    addIssue("unexpected extra hyperedges: matched=" + std::to_string(edgeIndex) +
+                             " actual=" + std::to_string(hg.edges.size()) +
+                             " communication_start=" + std::to_string(communicationStart));
+                }
             }
 
             if (issueCount > 0)
@@ -3262,6 +4262,7 @@ namespace wolvrix::lib::transform
             }
             return true;
         }
+
 
         std::string toFixedString(double value, int precision = 6)
         {
@@ -3722,12 +4723,44 @@ namespace wolvrix::lib::transform
             }
         };
 
-        std::unique_ptr<PartitionBackend> createPartitionBackend(const RepcutOptions &options)
+        class AssignmentReplayBackend final : public PartitionBackend
+        {
+        public:
+            explicit AssignmentReplayBackend(const RepcutReplayAssignment &assignment)
+                : assignment_(assignment) {}
+
+            std::string_view name() const override { return "assignment-replay"; }
+
+            bool run(const PartitionBackendRequest &request, PartitionBackendResponse &response) const override
+            {
+                response = {};
+                if (assignment_.atomPartitions.size() != request.ascCount ||
+                    std::ranges::any_of(assignment_.atomPartitions,
+                        [&](uint32_t part) { return part >= request.partitionCount; }))
+                {
+                    response.errorKind = PartitionBackendErrorKind::kInvalidConfig;
+                    response.errorMessage = "replay requires exactly one in-range partition per ASC";
+                    return false;
+                }
+                response.partition = assignment_.atomPartitions;
+                return true;
+            }
+
+        private:
+            const RepcutReplayAssignment &assignment_;
+        };
+
+        std::unique_ptr<PartitionBackend> createPartitionBackend(
+            const RepcutOptions &options, const RepcutReplayAssignment *replay)
         {
             const std::string normalized = normalizeBackendToken(options.partitioner);
             if (normalized == "mt-kahypar" || normalized == "mtkahypar")
             {
                 return std::make_unique<MtKaHyParBackend>();
+            }
+            if (normalized == "assignment-replay" && replay != nullptr)
+            {
+                return std::make_unique<AssignmentReplayBackend>(*replay);
             }
             return nullptr;
         }
@@ -3830,9 +4863,11 @@ namespace wolvrix::lib::transform
             const wolvrix::lib::core::Graph &graph,
             const StorageInfo &info,
             const std::unordered_map<wolvrix::lib::core::OperationId, PartitionSet, wolvrix::lib::core::OperationIdHash>
-                &opPartitionSet)
+                &opPartitionSet,
+            const std::unordered_map<core::ValueId, uint32_t, core::ValueIdHash> &outputPartitions)
         {
             std::unordered_map<uint32_t, std::size_t> scoreByPart;
+            std::optional<uint32_t> directOutputPart;
             for (const auto readOpId : info.readPorts)
             {
                 if (!readOpId.valid())
@@ -3840,11 +4875,25 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const wolvrix::lib::core::Operation readOp = graph.getOperation(readOpId);
+                if (readOp.kind() == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
+                {
+                    if (auto it = opPartitionSet.find(readOpId); it != opPartitionSet.end())
+                    {
+                        // Indexed reads of one state were united with their
+                        // consumer cones before partitioning, even without a writer.
+                        if (auto part = it->second.first()) return part;
+                    }
+                }
                 for (const auto resultValue : readOp.results())
                 {
                     if (!resultValue.valid())
                     {
                         continue;
+                    }
+                    if (auto output = outputPartitions.find(resultValue); output != outputPartitions.end() &&
+                        (!directOutputPart || output->second < *directOutputPart))
+                    {
+                        directOutputPart = output->second;
                     }
                     const wolvrix::lib::core::Value value = graph.getValue(resultValue);
                     for (const auto &user : value.users())
@@ -3862,7 +4911,7 @@ namespace wolvrix::lib::transform
             }
             if (scoreByPart.empty())
             {
-                return std::nullopt;
+                return directOutputPart;
             }
 
             std::optional<uint32_t> bestPart;
@@ -3883,7 +4932,8 @@ namespace wolvrix::lib::transform
             const std::unordered_map<std::string, StorageInfo> &infos,
             std::unordered_map<std::string, uint32_t> &partitionBySymbol,
             const std::unordered_map<wolvrix::lib::core::OperationId, PartitionSet, wolvrix::lib::core::OperationIdHash>
-                &opPartitionSet)
+                &opPartitionSet,
+            const std::unordered_map<core::ValueId, uint32_t, core::ValueIdHash> &outputPartitions)
         {
             std::size_t assignedCount = 0;
             for (const auto &[symbol, info] : infos)
@@ -3892,7 +4942,7 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                std::optional<uint32_t> owner = inferStoragePartitionFromReadUsers(graph, info, opPartitionSet);
+                std::optional<uint32_t> owner = inferStoragePartitionFromReadUsers(graph, info, opPartitionSet, outputPartitions);
                 if (!owner)
                 {
                     continue;
@@ -3901,6 +4951,231 @@ namespace wolvrix::lib::transform
                 assignedCount += 1;
             }
             return assignedCount;
+        }
+
+        RepcutAssignmentModel buildGrhsimInitialModel(
+            const wolvrix::lib::core::Graph &graph, const PhaseAData &phaseA,
+            const PhaseBData &phaseB, const std::vector<uint32_t> &pieceWeights)
+        {
+            using Kind = wolvrix::lib::core::OperationKind;
+            RepcutAssignmentModel model;
+            model.adapter = "grhsim-raw-structure-v2";
+            model.atomCount = static_cast<uint32_t>(phaseB.ascs.size());
+            model.featureNames = {"grhsim_v1_closure_work", "grhsim_v1_recurring_work",
+                                  "raw_operation_count", "state_write_count"};
+            model.atomStateFlags.assign(model.atomCount, 0);
+            const auto recurring = [](Kind kind) {
+                return kind != grhOp::constant && kind != grhOp::registerDecl &&
+                       kind != grhOp::latch && kind != grhOp::dpicImport && kind != grhOp::assign &&
+                       kind != grhOp::registerReadPort && kind != grhOp::latchReadPort;
+            };
+            const auto stateWrite = [](Kind kind) {
+                return dialect::grh::isRegisterWritePortKind(kind) || kind == grhOp::latchWritePort;
+            };
+            // The directed model below includes storage reads and effect
+            // results. Annotate sinks so its SCC classifier can distinguish
+            // downstream register chains from feedback, memory and latch state.
+            for (uint32_t atom = 0; atom < model.atomCount; ++atom)
+            {
+                auto &flags = model.atomStateFlags.at(atom);
+                for (const auto sinkIndex : phaseB.ascs[atom].sinks)
+                {
+                    const auto &sink = phaseB.sinks.at(sinkIndex);
+                    if (sink.kind == SinkRef::Kind::OutputValue)
+                    {
+                        flags |= kRepcutStateOutput;
+                        continue;
+                    }
+                    const auto kind = graph.opKind(sink.op);
+                    if (dialect::grh::isRegisterWritePortKind(kind))
+                    {
+                        const auto symbol = getAttrString(graph.getOperation(sink.op), "regSymbol");
+                        flags |= symbol && isShapedRegister(graph, *symbol) ? kRepcutStateWriteMemory
+                                                                          : kRepcutStateWriteRegister;
+                    }
+                    else if (kind == grhOp::latchWritePort)
+                        flags |= kRepcutStateWriteLatch;
+                    else if (isEffectSinkOpKind(kind))
+                        flags |= kRepcutStateEffect;
+                    else
+                        flags |= kRepcutStateUnsupported;
+                }
+            }
+            model.pieces.reserve(phaseB.pieces.size());
+            for (std::size_t pid = 0; pid < phaseB.pieces.size(); ++pid)
+            {
+                uint64_t work = 0, writes = 0;
+                for (const auto node : phaseB.pieces[pid])
+                {
+                    const auto opId = phaseA.nodeToOp[node];
+                    const auto kind = graph.opKind(opId);
+                    const auto cost = recurring(kind) ?
+                        estimateRepcutOperationCost(graph, opId, RepcutCostModel::kGrhsimV1).weight : 0;
+                    if (cost > std::numeric_limits<uint64_t>::max() - work)
+                        throw std::overflow_error("initial model recurring cost overflow");
+                    work += cost;
+                    writes += stateWrite(kind);
+                }
+                const bool empty = phaseB.pieces[pid].empty();
+                model.pieces.push_back({empty ? std::vector<uint32_t>{} : phaseB.pieceToAscs[pid],
+                    {empty ? 0 : pieceWeights[pid], work, phaseB.pieces[pid].size(), writes}});
+            }
+            const auto readers = [&](wolvrix::lib::core::ValueId value) {
+                std::vector<uint32_t> atoms;
+                for (const auto &user : graph.valueUsers(value))
+                {
+                    const auto &owners = phaseB.nodeToAscs.at(phaseA.requireNode(user.operation));
+                    atoms.insert(atoms.end(), owners.begin(), owners.end());
+                }
+                std::sort(atoms.begin(), atoms.end());
+                atoms.erase(std::unique(atoms.begin(), atoms.end()), atoms.end());
+                return atoms;
+            };
+            std::unordered_map<std::string, StorageInfo> registers, latches;
+            collectStorageInfos(graph, registers, latches);
+            const auto storage = [&](const auto &infos) {
+                for (const auto &[symbol, info] : infos)
+                {
+                    (void)symbol;
+                    std::set<uint32_t> owners;
+                    for (const auto write : info.writePorts)
+                        for (const auto atom : phaseB.nodeToAscs.at(phaseA.requireNode(write))) owners.insert(atom);
+                    if (owners.empty())
+                    {
+                        for (const auto read : info.readPorts)
+                        {
+                            if (graph.opKind(read) == grhOp::registerReadArrayPort)
+                            {
+                                for (const auto atom : phaseB.nodeToAscs.at(phaseA.requireNode(read))) owners.insert(atom);
+                            }
+                        }
+                    }
+                    if (owners.size() > 1) throw std::logic_error("initial model has split storage ownership");
+                    uint32_t inferred = kRepcutNoAtom;
+                    if (owners.empty())
+                    {
+                        RepcutInferredOwner owner;
+                        for (const auto read : info.readPorts)
+                        {
+                            for (const auto value : graph.opResults(read))
+                            {
+                                for (const auto &user : graph.valueUsers(value))
+                                    owner.userAtoms.push_back(phaseB.nodeToAscs.at(phaseA.requireNode(user.operation)));
+                            }
+                        }
+                        inferred = static_cast<uint32_t>(model.inferredOwners.size());
+                        model.inferredOwners.push_back(std::move(owner));
+                    }
+                    for (const auto read : info.readPorts)
+                    {
+                        for (const auto value : graph.opResults(read))
+                        {
+                            auto consumers = readers(value);
+                            if (graph.opKind(read) == grhOp::registerReadArrayPort && !owners.empty())
+                                for (const auto atom : consumers)
+                                    if (atom != *owners.begin())
+                                        throw std::logic_error("initial model violates memory co-location");
+                            model.values.push_back({value.index, owners.empty() ? kRepcutNoAtom : *owners.begin(),
+                                static_cast<uint64_t>(graph.valueWidth(value)), std::move(consumers), inferred});
+                        }
+                    }
+                }
+            };
+            storage(registers);
+            storage(latches);
+            for (const auto id : graph.operations())
+            {
+                if (!isEffectSinkOpKind(graph.opKind(id)) || graph.opResults(id).empty()) continue;
+                const auto &owners = phaseB.nodeToAscs.at(phaseA.requireNode(id));
+                if (owners.empty()) continue;
+                if (owners.size() != 1) throw std::logic_error("initial model has split effect owners");
+                for (const auto value : graph.opResults(id))
+                    model.values.push_back({value.index, owners.front(),
+                        static_cast<uint64_t>(graph.valueWidth(value)), readers(value)});
+            }
+
+            // Build the state-region graph at value/def-use granularity. The
+            // ordinary model.values edges intentionally point to direct ASC
+            // readers for communication accounting; using those edges for
+            // feedback classification would merge unrelated results whenever
+            // one operation is shared by several sink cones. For each complete
+            // ASC, walk every sink operand backwards until the actual storage
+            // read that feeds that sink. This keeps the ASC indivisible while
+            // avoiding operation-level projection edges.
+            std::unordered_map<std::string, uint32_t> stateOwners;
+            const auto collectStateOwners = [&](const auto &infos) {
+                for (const auto &[symbol, info] : infos)
+                {
+                    std::set<uint32_t> owners;
+                    for (const auto write : info.writePorts)
+                    {
+                        const NodeId node = phaseA.findNode(write);
+                        if (node == kInvalidNode) continue;
+                        for (const auto owner : phaseB.nodeToAscs.at(node)) owners.insert(owner);
+                    }
+                    if (owners.size() > 1)
+                        throw std::logic_error("exact state dependency has split storage writers");
+                    stateOwners[symbol] = owners.empty() ? kRepcutNoAtom : *owners.begin();
+                }
+            };
+            collectStateOwners(registers);
+            collectStateOwners(latches);
+
+            std::unordered_map<wolvrix::lib::core::OperationId, std::string,
+                wolvrix::lib::core::OperationIdHash> stateReadSymbols;
+            const auto collectStateReads = [&](const auto &infos) {
+                for (const auto &[symbol, info] : infos)
+                    for (const auto read : info.readPorts) stateReadSymbols.emplace(read, symbol);
+            };
+            collectStateReads(registers);
+            collectStateReads(latches);
+
+            std::set<std::pair<uint32_t, uint32_t>> exactEdges;
+            std::set<uint32_t> exactCoreSources;
+            for (uint32_t sinkAtom = 0; sinkAtom < phaseB.ascs.size(); ++sinkAtom)
+            {
+                const uint8_t sinkFlags = model.atomStateFlags.at(sinkAtom);
+                std::vector<wolvrix::lib::core::ValueId> pending;
+                for (const auto sinkIndex : phaseB.ascs[sinkAtom].sinks)
+                {
+                    const auto &sink = phaseB.sinks.at(sinkIndex);
+                    if (sink.kind != SinkRef::Kind::Operation) continue;
+                    const auto op = graph.getOperation(sink.op);
+                    for (const auto value : op.operands())
+                        if (value.valid()) pending.push_back(value);
+                }
+                std::unordered_set<wolvrix::lib::core::ValueId,
+                    wolvrix::lib::core::ValueIdHash> seen;
+                while (!pending.empty())
+                {
+                    const auto value = pending.back();
+                    pending.pop_back();
+                    if (!value.valid() || !seen.insert(value).second) continue;
+                    const auto defining = graph.valueDef(value);
+                    if (!defining.valid()) continue;
+                    const auto defIt = stateReadSymbols.find(defining);
+                    if (defIt != stateReadSymbols.end())
+                    {
+                        const auto ownerIt = stateOwners.find(defIt->second);
+                        if (ownerIt != stateOwners.end() && ownerIt->second != kRepcutNoAtom)
+                        {
+                            exactEdges.emplace(ownerIt->second, sinkAtom);
+                            if (sinkFlags & (kRepcutStateEffect | kRepcutStateUnsupported))
+                                exactCoreSources.insert(ownerIt->second);
+                        }
+                        continue;
+                    }
+                    const auto defOp = graph.getOperation(defining);
+                    for (const auto operand : defOp.operands())
+                        if (operand.valid()) pending.push_back(operand);
+                }
+            }
+            model.stateDependencies.reserve(exactEdges.size());
+            for (const auto &[source, sink] : exactEdges)
+                model.stateDependencies.push_back({source, sink});
+            model.stateCoreSources.assign(exactCoreSources.begin(), exactCoreSources.end());
+            model.hasExactStateDependencies = true;
+            return model;
         }
 
     } // namespace
@@ -3945,12 +5220,76 @@ namespace wolvrix::lib::transform
             result.failed = true;
             return result;
         }
-        if (options_.imbalanceFactor < 0.0)
+        if (!std::isfinite(options_.imbalanceFactor) || options_.imbalanceFactor < 0.0)
         {
-            error("repcut imbalance_factor must be >= 0");
+            error("repcut imbalance_factor must be finite and >= 0");
             result.failed = true;
             return result;
         }
+        if (options_.maxBoundaryBundleBits > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
+        {
+            error("repcut max_boundary_bundle_bits exceeds GRH value width capacity");
+            result.failed = true;
+            return result;
+        }
+        if (options_.communicationWeightScale == 0)
+        {
+            error("repcut communication_weight_scale must be >= 1");
+            result.failed = true;
+            return result;
+        }
+        if (repcutCostModelName(options_.costModel) == "unknown")
+        {
+            error("repcut has an unknown cost model");
+            result.failed = true;
+            return result;
+        }
+        if (repcutWeightModeName(options_.weightMode) == "unknown")
+        {
+            error("repcut has an unknown weight mode");
+            result.failed = true;
+            return result;
+        }
+        const bool initialGrhsim = options_.initialAssignment == "grhsim-terminal-v1" ||
+            options_.initialAssignment == "grhsim-terminal-state-v1";
+        if (options_.initialAssignment != "solver" && !initialGrhsim)
+        {
+            error("repcut initial_assignment must be solver, grhsim-terminal-v1 or grhsim-terminal-state-v1");
+            result.failed = true;
+            return result;
+        }
+        if (initialGrhsim && (options_.costModel != RepcutCostModel::kGrhsimV1 ||
+            options_.weightMode != RepcutWeightMode::kClosureAware ||
+            normalizeBackendToken(options_.partitioner) == "assignment-replay"))
+        {
+            error("repcut GrhSIM initial assignment requires grhsim-v1, closure-aware and a solver backend");
+            result.failed = true;
+            return result;
+        }
+        if (!std::isfinite(options_.initialCoreImbalanceFactor) || options_.initialCoreImbalanceFactor < 0.0)
+        {
+            error("repcut initial_core_imbalance_factor must be finite and >= 0");
+            result.failed = true;
+            return result;
+        }
+        const bool replayAssignment = normalizeBackendToken(options_.partitioner) == "assignment-replay";
+        const bool fastReplay = replayAssignment && options_.fastReplayMaterializeOnly;
+        const auto *replay = replayAssignment ? getSessionValue<RepcutReplayAssignment>(
+            options_.path + ".repcut.replay_assignment") : nullptr;
+        if (replayAssignment && replay == nullptr)
+        {
+            error("repcut assignment-replay requires a typed replay assignment in the session");
+            result.failed = true;
+            return result;
+        }
+        const std::unique_ptr<PartitionBackend> partitionBackend = createPartitionBackend(options_, replay);
+        if (!partitionBackend)
+        {
+            error("repcut: unsupported partitioner: " + options_.partitioner);
+            result.failed = true;
+            return result;
+        }
+
         std::string resolveError;
         const std::optional<std::string> targetGraphName = resolveTargetGraphName(design(), options_.path, resolveError);
         if (!targetGraphName)
@@ -4061,23 +5400,26 @@ namespace wolvrix::lib::transform
                 << " comb_ops=" << combOpCount
                 << " max_in_degree=" << maxInDegree
                 << " max_out_degree=" << maxOutDegree;
-            const uint64_t phaseAMs = msSince(phaseAStart);
-            summary << " elapsed_ms=" << phaseAMs;
-            logInfo(summary.str());
+        const uint64_t phaseAMs = msSince(phaseAStart);
+        summary << " elapsed_ms=" << phaseAMs;
+        logInfo(summary.str());
 
-            const auto phaseBStart = std::chrono::steady_clock::now();
-            logInfo("repcut phase-b: begin build_ascs");
-            const auto buildAscsStart = std::chrono::steady_clock::now();
-            PhaseBData phaseB = buildAscs(
-                *graph,
-                data,
-                inoutInputValues,
-                [&](const std::string &message) {
-                    logInfo(message);
-                });
-            const uint64_t buildAscsMs = msSince(buildAscsStart);
-            logInfo("repcut phase-b: build_ascs done elapsed_ms=" + std::to_string(buildAscsMs));
+        const auto phaseBStart = std::chrono::steady_clock::now();
+        logInfo("repcut phase-b: begin build_ascs");
+        const auto buildAscsStart = std::chrono::steady_clock::now();
+        PhaseBData phaseB = buildAscs(
+            *graph,
+            data,
+            inoutInputValues,
+            [&](const std::string &message) {
+                logInfo(message);
+            });
+        const uint64_t buildAscsMs = msSince(buildAscsStart);
+        logInfo("repcut phase-b: build_ascs done elapsed_ms=" + std::to_string(buildAscsMs));
 
+        uint64_t buildPiecesMs = 0;
+        if (!fastReplay)
+        {
             logInfo("repcut phase-b: begin build_pieces");
             const auto buildPiecesStart = std::chrono::steady_clock::now();
             buildPieces(
@@ -4086,15 +5428,16 @@ namespace wolvrix::lib::transform
                 [&](const std::string &message) {
                     logInfo(message);
                 });
-            const uint64_t buildPiecesMs = msSince(buildPiecesStart);
+            buildPiecesMs = msSince(buildPiecesStart);
             logInfo("repcut phase-b: build_pieces done elapsed_ms=" + std::to_string(buildPiecesMs));
 
-        std::string phaseBError;
-        if (!validatePhaseB(data, phaseB, phaseBError))
-        {
-            error(phaseBError);
-            result.failed = true;
-            return result;
+            std::string phaseBError;
+            if (!validatePhaseB(data, phaseB, phaseBError))
+            {
+                error(phaseBError);
+                result.failed = true;
+                return result;
+            }
         }
 
         const auto phaseBGuardStart = std::chrono::steady_clock::now();
@@ -4160,91 +5503,184 @@ namespace wolvrix::lib::transform
                       << " pieces=" << phaseB.pieces.size()
                       << " non_asc_pieces=" << nonAscPieceCount
                       << " empty_pieces=" << emptyPieceCount
-                          << " max_piece_size=" << maxPieceSize;
-                const uint64_t phaseBMs = msSince(phaseBStart);
-                phaseBSummary << " build_ascs_ms=" << buildAscsMs
-                          << " build_pieces_ms=" << buildPiecesMs
-                          << " elapsed_ms=" << phaseBMs;
-                logInfo(phaseBSummary.str());
+                      << " max_piece_size=" << maxPieceSize;
+        const uint64_t phaseBMs = msSince(phaseBStart);
+        phaseBSummary << " build_ascs_ms=" << buildAscsMs
+                      << " build_pieces_ms=" << buildPiecesMs
+                      << " elapsed_ms=" << phaseBMs;
+        logInfo(phaseBSummary.str());
 
-                const auto phaseCStart = std::chrono::steady_clock::now();
+        const auto phaseCStart = std::chrono::steady_clock::now();
         std::vector<uint32_t> nodeWeights;
         std::vector<uint32_t> pieceWeights;
         std::vector<uint32_t> edgeProxyWeights;
-                const auto hyperBuildStart = std::chrono::steady_clock::now();
-        const HyperGraph hg = buildHyperGraph(*graph, data, phaseB, nodeWeights, pieceWeights, edgeProxyWeights);
-                const uint64_t hyperBuildMs = msSince(hyperBuildStart);
+        std::vector<uint32_t> edgeHypergraphWeights;
+        std::vector<uint64_t> receiverExposureWeights;
+        std::vector<HyperGraph::HyperEdge> communicationValueEdges;
+        std::size_t mtWeightClampCount = 0;
+        HyperGraph hg;
+        ClosureWeightModel closureModel;
+        uint64_t nominalUniqueTargetWeight = 0;
+        std::size_t overweightFullClosureAscCount = 0;
+        uint64_t phaseCMs = 0;
 
-        const auto phaseCGuardStart = std::chrono::steady_clock::now();
-        std::string phaseCGuardError;
-        if (!validateHyperEdgeContentGuard(phaseB, hg, edgeProxyWeights, phaseCGuardError))
+        if (!fastReplay)
         {
-            error(phaseCGuardError);
-            result.failed = true;
-            return result;
-        }
-        logInfo("repcut phase-c guard: hyperedge content validated elapsed_ms=" +
-                std::to_string(msSince(phaseCGuardStart)));
+            const auto hyperBuildStart = std::chrono::steady_clock::now();
+            hg = buildHyperGraph(
+                *graph,
+                data,
+                phaseB,
+                options_.weightMode,
+                options_.costModel,
+                options_.communicationWeightScale,
+                options_.communicationValueEdgeWeightScale,
+                nodeWeights,
+                pieceWeights,
+                edgeProxyWeights,
+                edgeHypergraphWeights,
+                receiverExposureWeights,
+                communicationValueEdges,
+                mtWeightClampCount);
+            const uint64_t hyperBuildMs = msSince(hyperBuildStart);
 
-        std::string phaseCError;
-        if (!validateHyperGraph(phaseB, hg, phaseCError))
-        {
-            error(phaseCError);
-            result.failed = true;
-            return result;
-        }
-
-        std::size_t totalPieceWeight = 0;
-        std::size_t maxPieceWeight = 0;
-        for (const uint32_t pieceWeight : pieceWeights)
-        {
-            totalPieceWeight += pieceWeight;
-            maxPieceWeight = std::max(maxPieceWeight, static_cast<std::size_t>(pieceWeight));
-        }
-
-        std::size_t totalNodeWeight = 0;
-        std::size_t weightedNodeCount = 0;
-        std::size_t maxNodeWeight = 0;
-        for (const uint32_t nodeWeight : nodeWeights)
-        {
-            if (nodeWeight == std::numeric_limits<uint32_t>::max())
+            std::string closureModelError;
+            if (!buildClosureWeightModel(phaseB, pieceWeights, closureModel, closureModelError))
             {
-                continue;
+                error(closureModelError);
+                result.failed = true;
+                return result;
             }
-            totalNodeWeight += nodeWeight;
-            weightedNodeCount += 1;
-            maxNodeWeight = std::max(maxNodeWeight, static_cast<std::size_t>(nodeWeight));
+
+            if (mtWeightClampCount > 0)
+            {
+                error("repcut phase-c: closure-aware weights exceed mt-kahypar int32 range; clamped_count=" +
+                      std::to_string(mtWeightClampCount));
+                result.failed = true;
+                return result;
+            }
+            if (options_.weightMode == RepcutWeightMode::kClosureAware)
+            {
+                constexpr uint64_t kMaxMtKaHyParWeight =
+                    static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+                for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
+                {
+                    const uint32_t expected = static_cast<uint32_t>(std::max<uint64_t>(
+                        1u, std::min(closureModel.fairShareWeights[aid], kMaxMtKaHyParWeight)));
+                    if (hg.nodeWeights[aid] != expected)
+                    {
+                        error("repcut phase-c: closure-aware fair-share HGR guard failed for asc=" +
+                              std::to_string(aid));
+                        result.failed = true;
+                        return result;
+                    }
+                }
+            }
+
+            const auto phaseCGuardStart = std::chrono::steady_clock::now();
+            std::string phaseCGuardError;
+            if (!validateHyperEdgeContentGuard(
+                    phaseB, hg, options_.weightMode, edgeHypergraphWeights, communicationValueEdges, phaseCGuardError))
+            {
+                error(phaseCGuardError);
+                result.failed = true;
+                return result;
+            }
+            logInfo("repcut phase-c guard: hyperedge content validated elapsed_ms=" +
+                    std::to_string(msSince(phaseCGuardStart)));
+
+            std::string phaseCError;
+            if (!validateHyperGraph(phaseB, hg, phaseCError))
+            {
+                error(phaseCError);
+                result.failed = true;
+                return result;
+            }
+
+            std::size_t totalPieceWeight = 0;
+            std::size_t maxPieceWeight = 0;
+            for (const uint32_t pieceWeight : pieceWeights)
+            {
+                totalPieceWeight += pieceWeight;
+                maxPieceWeight = std::max(maxPieceWeight, static_cast<std::size_t>(pieceWeight));
+            }
+
+            std::size_t totalNodeWeight = 0;
+            std::size_t weightedNodeCount = 0;
+            std::size_t maxNodeWeight = 0;
+            for (const uint32_t nodeWeight : nodeWeights)
+            {
+                if (nodeWeight == std::numeric_limits<uint32_t>::max())
+                {
+                    continue;
+                }
+                totalNodeWeight += nodeWeight;
+                weightedNodeCount += 1;
+                maxNodeWeight = std::max(maxNodeWeight, static_cast<std::size_t>(nodeWeight));
+            }
+
+            std::size_t maxHyperNodeWeight = 0;
+            std::size_t maxHyperEdgeWeight = 0;
+            for (const uint32_t w : hg.nodeWeights)
+            {
+                maxHyperNodeWeight = std::max(maxHyperNodeWeight, static_cast<std::size_t>(w));
+            }
+            for (const auto &edge : hg.edges)
+            {
+                maxHyperEdgeWeight = std::max(maxHyperEdgeWeight, static_cast<std::size_t>(edge.weight));
+            }
+            nominalUniqueTargetWeight =
+                (closureModel.referencedUniqueWeight + options_.partitionCount - 1) / options_.partitionCount;
+            for (const uint64_t weight : closureModel.fullClosureWeights)
+            {
+                if (weight > nominalUniqueTargetWeight)
+                {
+                    ++overweightFullClosureAscCount;
+                }
+            }
+
+            std::ostringstream phaseCSummary;
+            phaseCSummary << "repcut phase-c: graph=" << graph->symbol()
+                          << " weight_mode=" << repcutWeightModeName(options_.weightMode)
+                          << " cost_model=" << repcutCostModelName(options_.costModel)
+                          << " weighted_nodes=" << weightedNodeCount
+                          << " total_node_weight=" << totalNodeWeight
+                          << " max_node_weight=" << maxNodeWeight
+                          << " total_piece_weight=" << totalPieceWeight
+                          << " max_piece_weight=" << maxPieceWeight
+                          << " hyper_nodes=" << hg.nodeWeights.size()
+                          << " hyper_edges=" << hg.edges.size()
+                          << " communication_value_edges=" << communicationValueEdges.size()
+                          << " communication_value_edge_weight_scale=" << options_.communicationValueEdgeWeightScale
+                          << " mt_weight_clamp_count=" << mtWeightClampCount
+                          << " referenced_unique_weight=" << closureModel.referencedUniqueWeight
+                          << " unreferenced_piece_weight=" << closureModel.unreferencedPieceWeight
+                          << " fair_share_allocated_weight=" << closureModel.fairShareAllocatedWeight
+                          << " fair_share_padding_weight=" << closureModel.fairSharePaddingWeight
+                          << " nominal_unique_target_weight=" << nominalUniqueTargetWeight
+                          << " overweight_full_closure_ascs=" << overweightFullClosureAscCount
+                          << " max_full_closure_asc_id=" << closureModel.maxFullClosureAscId
+                          << " max_full_closure_weight=" << closureModel.maxFullClosureWeight
+                          << " max_hyper_node_weight=" << maxHyperNodeWeight
+                          << " max_hyper_edge_weight=" << maxHyperEdgeWeight;
+            phaseCMs = msSince(phaseCStart);
+            phaseCSummary << " hyper_build_ms=" << hyperBuildMs
+                          << " elapsed_ms=" << phaseCMs;
+            logInfo(phaseCSummary.str());
+        }
+        else
+        {
+            logInfo("repcut phase-c: skipped for fast assignment replay");
         }
 
-        std::size_t maxHyperNodeWeight = 0;
-        std::size_t maxHyperEdgeWeight = 0;
-        for (const uint32_t w : hg.nodeWeights)
+        if (phaseB.ascs.empty())
         {
-            maxHyperNodeWeight = std::max(maxHyperNodeWeight, static_cast<std::size_t>(w));
-        }
-        for (const auto &edge : hg.edges)
-        {
-            maxHyperEdgeWeight = std::max(maxHyperEdgeWeight, static_cast<std::size_t>(edge.weight));
-        }
-
-        std::ostringstream phaseCSummary;
-        phaseCSummary << "repcut phase-c: graph=" << graph->symbol()
-                      << " weighted_nodes=" << weightedNodeCount
-                      << " total_node_weight=" << totalNodeWeight
-                      << " max_node_weight=" << maxNodeWeight
-                      << " total_piece_weight=" << totalPieceWeight
-                      << " max_piece_weight=" << maxPieceWeight
-                      << " hyper_nodes=" << hg.nodeWeights.size()
-                      << " hyper_edges=" << hg.edges.size()
-                      << " max_hyper_node_weight=" << maxHyperNodeWeight
-                      << " max_hyper_edge_weight=" << maxHyperEdgeWeight;
-        const uint64_t phaseCMs = msSince(phaseCStart);
-        phaseCSummary << " hyper_build_ms=" << hyperBuildMs
-                      << " elapsed_ms=" << phaseCMs;
-        logInfo(phaseCSummary.str());
-
-        if (hg.nodeWeights.empty())
-        {
+            if (replay && !replay->atomPartitions.empty())
+            {
+                error("repcut assignment-replay requires an empty assignment for a graph without ASCs");
+                result.failed = true;
+                return result;
+            }
             warning("repcut phase-d: hypergraph has no nodes, skipping partitioning");
             return result;
         }
@@ -4252,15 +5688,6 @@ namespace wolvrix::lib::transform
         const auto phaseDStart = std::chrono::steady_clock::now();
         std::filesystem::path outputDir = options_.workDir.empty() ? std::filesystem::path(".")
                                         : std::filesystem::path(options_.workDir);
-        std::error_code fsError;
-        std::filesystem::create_directories(outputDir, fsError);
-        if (fsError)
-        {
-            error("repcut phase-d: cannot create output directory: " + outputDir.string());
-            result.failed = true;
-            return result;
-        }
-
         const std::string graphBase = wolvrix::lib::core::Graph::normalizeComponent(graph->symbol());
         const std::string stem = graphBase + "_repcut_k" + std::to_string(options_.partitionCount);
         const std::filesystem::path hmetisPath = outputDir / (stem + ".hgr");
@@ -4268,33 +5695,33 @@ namespace wolvrix::lib::transform
                                                                            std::to_string(options_.partitionCount));
 
         std::string ioError;
-        const auto writeHgrStart = std::chrono::steady_clock::now();
-        if (!writeHyperGraphToHmetis(hg, hmetisPath, ioError))
+        if (!fastReplay)
         {
-            error("repcut phase-d: " + ioError);
-            result.failed = true;
-            return result;
-        }
-        const uint64_t writeHgrMs = msSince(writeHgrStart);
-        result.artifacts.push_back(hmetisPath.string());
+            std::error_code fsError;
+            std::filesystem::create_directories(outputDir, fsError);
+            if (fsError)
+            {
+                error("repcut phase-d: cannot create output directory: " + outputDir.string());
+                result.failed = true;
+                return result;
+            }
+            const auto writeHgrStart = std::chrono::steady_clock::now();
+            if (!writeHyperGraphToHmetis(hg, hmetisPath, ioError))
+            {
+                error("repcut phase-d: " + ioError);
+                result.failed = true;
+                return result;
+            }
+            const uint64_t writeHgrMs = msSince(writeHgrStart);
+            result.artifacts.push_back(hmetisPath.string());
 
-        std::error_code sizeEc;
-        const uintmax_t hgrBytes = std::filesystem::file_size(hmetisPath, sizeEc);
-
-        {
+            std::error_code sizeEc;
+            const uintmax_t hgrBytes = std::filesystem::file_size(hmetisPath, sizeEc);
             std::ostringstream dprep;
             dprep << "repcut phase-d prep: hgr_path=" << hmetisPath.string()
                   << " hgr_bytes=" << hgrBytes
                   << " write_hgr_ms=" << writeHgrMs;
             logInfo(dprep.str());
-        }
-
-        const std::unique_ptr<PartitionBackend> partitionBackend = createPartitionBackend(options_);
-        if (!partitionBackend)
-        {
-            error("repcut phase-d: unsupported partitioner: " + options_.partitioner);
-            result.failed = true;
-            return result;
         }
 
         PartitionBackendRequest backendRequest;
@@ -4340,7 +5767,7 @@ namespace wolvrix::lib::transform
         const uint64_t partitionRunMs = backendResponse.solverRunMs;
         const uint64_t parsePartMs = backendResponse.parsePartitionMs;
         const std::filesystem::path &partitionOutPath = backendResponse.partitionPath;
-        const std::vector<uint32_t> &ascPartition = backendResponse.partition;
+        std::vector<uint32_t> ascPartition = std::move(backendResponse.partition);
         const bool partitionComplete = backendResponse.partitionComplete;
         const std::string &partitionWarning = backendResponse.partitionWarning;
 
@@ -4356,6 +5783,242 @@ namespace wolvrix::lib::transform
         {
             warning("repcut phase-d: " + partitionWarning);
         }
+
+        ClosureRefineStats closureRefineStats;
+        std::string refineError;
+        if (options_.weightMode == RepcutWeightMode::kClosureAware && !replayAssignment)
+        {
+            if (!refineClosureAssignment(
+                    phaseB,
+                    pieceWeights,
+                    edgeProxyWeights,
+                    closureModel,
+                    options_.partitionCount,
+                    ascPartition,
+                    receiverExposureWeights,
+                    options_.communicationReceiverWeightScale,
+                    closureRefineStats,
+                    refineError))
+            {
+                error(refineError);
+                result.failed = true;
+                return result;
+            }
+        }
+        else if (fastReplay)
+        {
+            closureRefineStats.enabled = false;
+            closureRefineStats.skipReason = "fast_replay_materialize_only";
+            closureRefineStats.before.partitionLoads.assign(options_.partitionCount, 0u);
+            closureRefineStats.before.receiverExposureLoads.assign(options_.partitionCount, 0u);
+            closureRefineStats.after = closureRefineStats.before;
+        }
+        else
+        {
+            closureRefineStats.enabled = false;
+            closureRefineStats.skipReason = replayAssignment ? "assignment_replay" : "weight_mode_baseline";
+            if (!evaluateClosureAssignment(
+                    phaseB,
+                    pieceWeights,
+                    edgeProxyWeights,
+                    ascPartition,
+                    options_.partitionCount,
+                    receiverExposureWeights,
+                    options_.communicationReceiverWeightScale,
+                    closureRefineStats.before,
+                    refineError))
+            {
+                error(refineError);
+                result.failed = true;
+                return result;
+            }
+            closureRefineStats.after = closureRefineStats.before;
+        }
+        auto validateClosureMetricIdentity = [&](const ClosureAssignmentMetrics &metrics,
+                                                 std::string_view label) -> bool {
+            if (metrics.computeKm1 > std::numeric_limits<uint64_t>::max() -
+                                         closureModel.referencedUniqueWeight ||
+                metrics.loadSum != closureModel.referencedUniqueWeight + metrics.computeKm1)
+            {
+                error("repcut phase-d: exact closure load identity failed for " + std::string(label));
+                return false;
+            }
+            return true;
+        };
+        if (!fastReplay &&
+            (!validateClosureMetricIdentity(closureRefineStats.before, "before") ||
+             !validateClosureMetricIdentity(closureRefineStats.after, "after")))
+        {
+            result.failed = true;
+            return result;
+        }
+
+        RepcutInitialAssignment initialResult;
+        initialResult.reason = "disabled";
+        ClosureAssignmentMetrics finalClosureMetrics = closureRefineStats.after;
+        std::size_t initialDeferredCount = 0;
+        uint64_t initialCoreRunMs = 0;
+        std::string initialReferencePath;
+        std::vector<std::filesystem::path> initialIntermediatePaths;
+        if (initialGrhsim)
+        {
+            initialResult.reason = "partition_count_above_64";
+            if (options_.partitionCount <= 64)
+            {
+                try
+                {
+                    RepcutAssignmentEvaluator evaluator(buildGrhsimInitialModel(*graph, data, phaseB, pieceWeights));
+                    const auto core = prepareGrhsimInitialCore(evaluator.model(),
+                        options_.initialAssignment == "grhsim-terminal-state-v1");
+                    initialDeferredCount = core.terminalOrder.size();
+                    logInfo("repcut initial-assignment: state_terminal_work_sum=" +
+                        std::to_string(core.stateTerminalWorkSum) +
+                        " state_terminal_work_max=" + std::to_string(core.stateTerminalWorkMax));
+                    if (!core.stateRegions.component.empty())
+                    {
+                        const auto &regions = core.stateRegions;
+                        logInfo("repcut state-regions: components=" + std::to_string(regions.componentSizes.size()) +
+                            " dependency_edges=" + std::to_string(regions.dependencyEdges) +
+                            " cyclic_components=" + std::to_string(std::count(regions.cyclicComponents.begin(),
+                                regions.cyclicComponents.end(), true)) +
+                            " reaches_core=" + std::to_string(std::count(regions.reachesCore.begin(), regions.reachesCore.end(), true)) +
+                            " terminal_state_atoms=" + std::to_string(std::count(regions.terminalState.begin(),
+                                regions.terminalState.end(), true)));
+                        if (options_.keepIntermediateFiles)
+                        {
+                            const auto ledgerPath = std::filesystem::path(hmetisPath.string() + ".state-regions.csv");
+                            std::ostringstream ledger;
+                            ledger << "asc,component,component_size,cyclic,reaches_core,sink_flags,terminal_state,deferred\n";
+                            for (uint32_t atom = 0; atom < evaluator.model().atomCount; ++atom)
+                            {
+                                const auto component = regions.component[atom];
+                                ledger << atom << ',' << component << ',' << regions.componentSizes[component] << ','
+                                       << regions.cyclicComponents[component] << ',' << regions.reachesCore[atom] << ','
+                                       << static_cast<unsigned>(evaluator.model().atomStateFlags[atom]) << ','
+                                       << regions.terminalState[atom] << ',' << (core.atomToCore[atom] == kRepcutNoAtom) << '\n';
+                            }
+                            if (!writeTextFile(ledgerPath, ledger.str(), ioError)) throw std::runtime_error(ioError);
+                            result.artifacts.push_back(ledgerPath.string());
+                        }
+                    }
+                    initialResult.reason = "no_terminal_readers";
+                    if (!core.terminalOrder.empty())
+                    {
+                        initialResult.reason = "insufficient_core_atoms";
+                        if (core.coreToAtom.size() >= options_.partitionCount)
+                        {
+                            const auto reference = evaluator.evaluate(ascPartition, options_.partitionCount);
+                            const auto budget = repcutInitialBudgetFromReference(reference);
+                            const auto referencePath = std::filesystem::path(hmetisPath.string() + ".reference.part" +
+                                std::to_string(options_.partitionCount));
+                            std::ostringstream referenceContent;
+                            for (const auto part : ascPartition) referenceContent << part << '\n';
+                            if (!writeTextFile(referencePath, referenceContent.str(), ioError))
+                                throw std::runtime_error(ioError);
+                            result.artifacts.push_back(referencePath.string());
+                            initialReferencePath = referencePath.string();
+                            initialIntermediatePaths.push_back(referencePath);
+                            HyperGraph coreGraph;
+                            coreGraph.nodeWeights = core.nodeWeights;
+                            for (const auto &edge : hg.edges)
+                            {
+                                auto projected = edge;
+                                projected.nodes.clear();
+                                for (const auto atom : edge.nodes)
+                                    if (core.atomToCore[atom] != kRepcutNoAtom)
+                                        projected.nodes.push_back(core.atomToCore[atom]);
+                                if (projected.nodes.size() > 1) coreGraph.edges.push_back(std::move(projected));
+                            }
+                            auto coreRequest = backendRequest;
+                            coreRequest.hmetisPath = std::filesystem::path(hmetisPath.string() + ".initial-core.hgr");
+                            coreRequest.partitionPath = std::filesystem::path(coreRequest.hmetisPath.string() + ".part" +
+                                std::to_string(options_.partitionCount));
+                            coreRequest.ascCount = core.coreToAtom.size();
+                            coreRequest.imbalanceFactor = options_.initialCoreImbalanceFactor;
+                            if (!writeHyperGraphToHmetis(coreGraph, coreRequest.hmetisPath, ioError))
+                                throw std::runtime_error(ioError);
+                            result.artifacts.push_back(coreRequest.hmetisPath.string());
+                            initialIntermediatePaths.push_back(coreRequest.hmetisPath);
+                            PartitionBackendResponse coreResponse;
+                            if (!partitionBackend->run(coreRequest, coreResponse))
+                                throw std::runtime_error("initial core solver: " + coreResponse.errorMessage);
+                            initialCoreRunMs = coreResponse.solverRunMs;
+                            result.artifacts.push_back(coreRequest.partitionPath.string());
+                            initialIntermediatePaths.push_back(coreRequest.partitionPath);
+                            std::vector<uint32_t> partial(phaseB.ascs.size(), kRepcutNoAtom);
+                            for (std::size_t i = 0; i < core.coreToAtom.size(); ++i)
+                                partial[core.coreToAtom[i]] = coreResponse.partition.at(i);
+                            auto candidate = completeGrhsimInitialAssignment(evaluator, core, std::move(partial),
+                                options_.partitionCount, budget);
+                            if (candidate.accepted)
+                            {
+                                ClosureAssignmentMetrics metrics;
+                                if (!evaluateClosureAssignment(phaseB, pieceWeights, edgeProxyWeights,
+                                        candidate.atomPartitions, options_.partitionCount, receiverExposureWeights,
+                                        options_.communicationReceiverWeightScale, metrics, refineError))
+                                    throw std::runtime_error(refineError);
+                                if (metrics.computeKm1 > std::numeric_limits<uint64_t>::max() -
+                                        closureModel.referencedUniqueWeight ||
+                                    metrics.loadSum != closureModel.referencedUniqueWeight + metrics.computeKm1)
+                                    throw std::logic_error("initial assignment closure identity failed");
+                                ascPartition = candidate.atomPartitions;
+                                finalClosureMetrics = std::move(metrics);
+                            }
+                            initialResult = std::move(candidate);
+                        }
+                    }
+                }
+                catch (const std::exception &exception)
+                {
+                    initialResult.reason = std::string("fallback: ") + exception.what();
+                    warning("repcut initial assignment retained solver reference: " + std::string(exception.what()));
+                }
+            }
+            logInfo("repcut initial-assignment: strategy=" + options_.initialAssignment +
+                " applied=" + (initialResult.accepted ? std::string("true") : std::string("false")) +
+                " deferred_atoms=" + std::to_string(initialDeferredCount) +
+                " attempts=" + std::to_string(initialResult.attempts) +
+                " receiver_cap=" + std::to_string(initialResult.receiverCap) +
+                " core_solver_ms=" + std::to_string(initialCoreRunMs) +
+                " reason=" + initialResult.reason);
+        }
+
+        const std::string rawPartitionPath = partitionOutPath.string();
+        std::string effectivePartitionPath = rawPartitionPath;
+        if (!fastReplay && options_.weightMode == RepcutWeightMode::kClosureAware)
+        {
+            const std::filesystem::path refinedPath =
+                std::filesystem::path(hmetisPath.string() + ".closure-aware.part" +
+                                      std::to_string(options_.partitionCount));
+            std::ostringstream refinedContent;
+            for (const uint32_t part : ascPartition)
+            {
+                refinedContent << part << "\n";
+            }
+            if (!writeTextFile(refinedPath, refinedContent.str(), ioError))
+            {
+                error("repcut phase-d: " + ioError);
+                result.failed = true;
+                return result;
+            }
+            effectivePartitionPath = refinedPath.string();
+            result.artifacts.push_back(effectivePartitionPath);
+        }
+
+        logInfo("repcut phase-d closure-refine: enabled=" +
+                std::string(closureRefineStats.enabled ? "true" : "false") +
+                " assignment_scope=" + (initialResult.accepted ? std::string("solver_reference") : std::string("final")) +
+                " applied=" + std::string(closureRefineStats.applied ? "true" : "false") +
+                " rounds=" + std::to_string(closureRefineStats.roundCount) +
+                " moves=" + std::to_string(closureRefineStats.moveCount) +
+                " before_max=" + std::to_string(closureRefineStats.before.loadMax) +
+                " after_max=" + std::to_string(closureRefineStats.after.loadMax) +
+                " before_sum=" + std::to_string(closureRefineStats.before.loadSum) +
+                " after_sum=" + std::to_string(closureRefineStats.after.loadSum) +
+                " before_receiver_max=" + std::to_string(closureRefineStats.before.receiverExposureMax) +
+                " after_receiver_max=" + std::to_string(closureRefineStats.after.receiverExposureMax) +
+                " skip_reason=" +
+                (closureRefineStats.skipReason.empty() ? std::string("<none>") : closureRefineStats.skipReason));
 
         uint32_t maxPartId = 0;
         std::unordered_map<uint32_t, size_t> partSizes;
@@ -4423,6 +6086,7 @@ namespace wolvrix::lib::transform
 
         std::unordered_map<std::string, uint32_t> regPartition;
         std::unordered_map<std::string, uint32_t> latchPartition;
+        std::unordered_map<core::ValueId, uint32_t, core::ValueIdHash> outputPartitions;
         for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
         {
             const uint32_t partId = (aid < ascPartition.size()) ? ascPartition[aid] : 0u;
@@ -4431,6 +6095,7 @@ namespace wolvrix::lib::transform
                 const SinkRef &sink = phaseB.sinks[sinkIndex];
                 if (sink.kind != SinkRef::Kind::Operation)
                 {
+                    outputPartitions.try_emplace(sink.value, partId);
                     continue;
                 }
                 const wolvrix::lib::core::Operation op = graph->getOperation(sink.op);
@@ -4450,9 +6115,9 @@ namespace wolvrix::lib::transform
         collectStorageInfos(*graph, regInfos, latchInfos);
 
         const std::size_t inferredRegPartitionCount =
-            inferMissingStoragePartitions(*graph, regInfos, regPartition, opPartitionSet);
+            inferMissingStoragePartitions(*graph, regInfos, regPartition, opPartitionSet, outputPartitions);
         const std::size_t inferredLatchPartitionCount =
-            inferMissingStoragePartitions(*graph, latchInfos, latchPartition, opPartitionSet);
+            inferMissingStoragePartitions(*graph, latchInfos, latchPartition, opPartitionSet, outputPartitions);
         if (inferredRegPartitionCount > 0 || inferredLatchPartitionCount > 0)
         {
             logInfo("repcut phase-e: inferred storage partitions from read users regs=" +
@@ -4462,6 +6127,265 @@ namespace wolvrix::lib::transform
 
         assignStorageOpsToPartition(regInfos, regPartition, opPartition, opPartitionSet);
         assignStorageOpsToPartition(latchInfos, latchPartition, opPartition, opPartitionSet);
+        const auto envReplicateClockGate = []() -> bool {
+            const char *v = std::getenv("WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE");
+            return v != nullptr &&
+                   (std::string_view(v) == "1" || std::string_view(v) == "true" ||
+                    std::string_view(v) == "yes" || std::string_view(v) == "on");
+        };
+        const bool replicateClockGateLatches = options_.replicateClockGateLatches || envReplicateClockGate();
+        std::unordered_set<std::string> negedgeRegSymbols;
+        if (replicateClockGateLatches)
+        {
+            for (const auto &[regSym, registerInfo] : regInfos)
+            {
+                for (const auto writer : registerInfo.writePorts)
+                {
+                    const auto attr = graph->opAttrRange(writer).find("eventEdge");
+                    const auto edges = attr ? attr->value().get<std::vector<std::string>>() : std::nullopt;
+                    if (!edges || edges->empty() || std::ranges::any_of(*edges,
+                            [](std::string_view edge) { return edge != "posedge"; }))
+                    {
+                        negedgeRegSymbols.insert(regSym);
+                        break;
+                    }
+                }
+            }
+        }
+        if (replicateClockGateLatches && !latchInfos.empty())
+        {
+            std::unordered_set<core::ValueId, core::ValueIdHash> topInputVals =
+                inoutInputValues;
+            for (const auto &port : graph->inputPorts())
+            {
+                topInputVals.insert(port.value);
+            }
+            auto topOutputVals = inoutOutputValues;
+            for (const auto &port : graph->outputPorts())
+            {
+                topOutputVals.insert(port.value);
+            }
+            std::unordered_set<std::string> candLatches;
+            for (const auto &[latchSym, lInfo] : latchInfos)
+            {
+                if (!lInfo.declOp.valid() ||
+                    graph->opKind(lInfo.declOp) != grhOp::latch)
+                {
+                    continue;
+                }
+                const auto type = dialect::grh::stateLogicalType(*graph, lInfo.declOp);
+                if (type.kind != core::ValueType::Logic || type.width != 1 ||
+                    lInfo.writePorts.size() != 1 || lInfo.readPorts.empty())
+                {
+                    continue;
+                }
+                const auto write = graph->getOperation(lInfo.writePorts.front());
+                if (opHasEvents(write) || write.operands().size() != 3u)
+                {
+                    continue;
+                }
+                bool feedsTopOutput = false;
+                for (const auto rOpId : lInfo.readPorts)
+                {
+                    const auto rOp = graph->getOperation(rOpId);
+                    for (const auto rVal : rOp.results())
+                    {
+                        if (topOutputVals.contains(rVal))
+                        {
+                            feedsTopOutput = true;
+                            break;
+                        }
+                    }
+                    if (feedsTopOutput) break;
+                }
+                if (!feedsTopOutput)
+                {
+                    candLatches.insert(latchSym);
+                }
+            }
+
+            std::unordered_map<std::string, std::vector<core::OperationId>> latchCombOpsBySym;
+            std::unordered_map<std::string, std::unordered_set<std::string>> latchDepsBySym;
+            for (auto it = candLatches.begin(); it != candLatches.end();)
+            {
+                const std::string &latchSym = *it;
+                const StorageInfo &lInfo = latchInfos.at(latchSym);
+                const core::Operation wOp = graph->getOperation(lInfo.writePorts[0]);
+                std::vector<core::ValueId> worklist(wOp.operands().begin(), wOp.operands().end());
+                std::unordered_set<core::ValueId, core::ValueIdHash> visitedVals;
+                std::unordered_set<core::OperationId, core::OperationIdHash> seenOps;
+                std::vector<core::OperationId> coneOps;
+                std::unordered_set<std::string> depLatches;
+                bool ok = true;
+                while (!worklist.empty())
+                {
+                    const auto v = worklist.back();
+                    worklist.pop_back();
+                    if (!v.valid() || !visitedVals.insert(v).second || topInputVals.contains(v))
+                    {
+                        continue;
+                    }
+                    const auto defOpId = graph->valueDef(v);
+                    if (!defOpId.valid())
+                    {
+                        ok = false;
+                        break;
+                    }
+                    const auto defOp = graph->getOperation(defOpId);
+                    const auto defKind = defOp.kind();
+                    if (defKind == grhOp::constant)
+                    {
+                        continue;
+                    }
+                    if (defKind == grhOp::registerReadPort)
+                    {
+                        const auto rSym = getAttrString(defOp, "regSymbol");
+                        if (!rSym || negedgeRegSymbols.contains(*rSym) || !regPartition.contains(*rSym))
+                        {
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (defKind == grhOp::latchReadPort)
+                    {
+                        const auto dSym = getAttrString(defOp, "latchSymbol");
+                        if (!dSym || *dSym == latchSym || !candLatches.contains(*dSym))
+                        {
+                            ok = false;
+                            break;
+                        }
+                        depLatches.insert(*dSym);
+                        if (seenOps.insert(defOpId).second)
+                        {
+                            coneOps.push_back(defOpId);
+                        }
+                        continue;
+                    }
+                    const bool pureComb = defKind != grhOp::registerReadArrayPort && isCombOp(defOp);
+                    if (!pureComb)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if (seenOps.insert(defOpId).second)
+                    {
+                        coneOps.push_back(defOpId);
+                    }
+                    for (const auto opnd : defOp.operands())
+                    {
+                        worklist.push_back(opnd);
+                    }
+                }
+                if (!ok)
+                {
+                    it = candLatches.erase(it);
+                }
+                else
+                {
+                    latchCombOpsBySym.emplace(latchSym, std::move(coneOps));
+                    latchDepsBySym.emplace(latchSym, std::move(depLatches));
+                    ++it;
+                }
+            }
+
+            // Finalize acyclic eligible 1-bit latches via iterative dependency resolution.
+            std::unordered_set<std::string> resolvedLatches;
+            for (bool progress = true; progress;)
+            {
+                progress = false;
+                for (const auto &latchSym : candLatches)
+                {
+                    if (resolvedLatches.contains(latchSym))
+                    {
+                        continue;
+                    }
+                    const auto &deps = latchDepsBySym.at(latchSym);
+                    if (std::all_of(deps.begin(), deps.end(), [&](const std::string &d) {
+                            return resolvedLatches.contains(d);
+                        }))
+                    {
+                        resolvedLatches.insert(latchSym);
+                        progress = true;
+                    }
+                }
+            }
+
+            if (!resolvedLatches.empty())
+            {
+                std::vector<std::string> sortedLatches(resolvedLatches.begin(), resolvedLatches.end());
+                std::sort(sortedLatches.begin(), sortedLatches.end());
+                std::unordered_set<std::string> replicatedSyms;
+                std::size_t replicatedClones = 0;
+                for (bool grew = true; grew;)
+                {
+                    grew = false;
+                    for (const auto &latchSym : sortedLatches)
+                    {
+                        const StorageInfo &lInfo = latchInfos.at(latchSym);
+                        const auto &coneOps = latchCombOpsBySym.at(latchSym);
+                        PartitionSet consumerParts;
+                        for (const auto rOpId : lInfo.readPorts)
+                        {
+                            PartitionSet readParts;
+                            const auto rOp = graph->getOperation(rOpId);
+                            for (const auto rVal : rOp.results())
+                            {
+                                if (!rVal.valid()) continue;
+                                const auto rValObj = graph->getValue(rVal);
+                                for (const auto &user : rValObj.users())
+                                {
+                                    if (user.operation == rOpId) continue;
+                                    const auto uIt = opPartitionSet.find(user.operation);
+                                    if (uIt == opPartitionSet.end()) continue;
+                                    readParts.merge(uIt->second);
+                                }
+                            }
+                            consumerParts.merge(readParts);
+                            readParts.forEach([&](uint32_t usePart) {
+                                if (!opPartitionSet[rOpId].contains(usePart))
+                                {
+                                    assignOpPartition(rOpId, usePart);
+                                    grew = true;
+                                }
+                            });
+                        }
+                        consumerParts.forEach([&](uint32_t usePart) {
+                            if (!opPartitionSet[lInfo.declOp].contains(usePart))
+                            {
+                                assignOpPartition(lInfo.declOp, usePart);
+                                replicatedSyms.insert(latchSym);
+                                ++replicatedClones;
+                                grew = true;
+                            }
+                            for (const auto wOpId : lInfo.writePorts)
+                            {
+                                if (!opPartitionSet[wOpId].contains(usePart))
+                                {
+                                    assignOpPartition(wOpId, usePart);
+                                    grew = true;
+                                }
+                            }
+                            for (const auto cOpId : coneOps)
+                            {
+                                if (!opPartitionSet[cOpId].contains(usePart))
+                                {
+                                    assignOpPartition(cOpId, usePart);
+                                    grew = true;
+                                }
+                            }
+                        });
+                    }
+                }
+                const std::string cgRepMsg =
+                    "repcut phase-e: clock_gate_latch_replication eligible=" +
+                    std::to_string(sortedLatches.size()) +
+                    " replicated_symbols=" + std::to_string(replicatedSyms.size()) +
+                    " consumer_clones=" + std::to_string(replicatedClones);
+                logInfo(cgRepMsg);
+                info(cgRepMsg);
+            }
+        }
         const uint64_t phaseEMapMs = msSince(phaseEMapStart);
 
         std::unordered_map<wolvrix::lib::core::ValueId, uint32_t, wolvrix::lib::core::ValueIdHash> valueDefPartition;
@@ -4524,7 +6448,7 @@ namespace wolvrix::lib::transform
             {
                 const wolvrix::lib::core::Operation defOp = graph->getOperation(defOpId);
                 defKind = defOp.kind();
-                defIsAllowedEffectSink = isEffectSinkOp(defOp);
+                defIsAllowedEffectSink = isEffectSinkOpKind(defKind);
                 defKindKnown = true;
             }
 
@@ -4777,8 +6701,13 @@ namespace wolvrix::lib::transform
             }
             partitionWeights[partId] += static_cast<std::size_t>(hg.nodeWeights[aid]);
         }
-        const std::vector<PartitionStaticFeatureRecord> partitionFeatureRecords =
-            buildPartitionStaticFeatureRecords(*graph, data, partitionOps, crossValues, partitionWeights);
+        std::vector<PartitionStaticFeatureRecord> partitionFeatureRecords;
+        if (!fastReplay)
+        {
+            partitionFeatureRecords =
+                buildPartitionStaticFeatureRecords(*graph, data, partitionOps, crossValues, partitionWeights,
+                                                   finalClosureMetrics.partitionLoads, options_.costModel);
+        }
 
         const auto phaseERebuildStart = std::chrono::steady_clock::now();
         logInfo("repcut phase-e rebuild: begin graph=" + graph->symbol() +
@@ -5175,131 +7104,79 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::unordered_map<BoundaryPortGroupKey,
-                           std::vector<wolvrix::lib::core::ValueId>,
-                           BoundaryPortGroupKeyHash>
-            boundaryGroupMembersByKey;
-        std::unordered_map<BoundaryPortGroupKey,
-                           std::vector<uint32_t>,
-                           BoundaryPortGroupKeyHash>
-            boundaryGroupDstPartsByKey;
-        boundaryGroupMembersByKey.reserve(consumerPartsByValue.size());
-        boundaryGroupDstPartsByKey.reserve(consumerPartsByValue.size());
-        for (const auto &[valueId, dstSet] : consumerPartsByValue)
+        std::vector<detail::RepcutBoundaryValueDesc> boundaryDescs;
+        std::unordered_map<uint64_t, core::ValueId> boundaryIds;
+        boundaryDescs.reserve(consumerPartsByValue.size());
+        boundaryIds.reserve(consumerPartsByValue.size());
+        for (const auto &[valueId, destinations] : consumerPartsByValue)
         {
-            const std::vector<uint32_t> dstParts = collectPartitionSetParts(dstSet);
-            if (dstParts.empty())
+            const auto &type = valueInfos.at(valueId).type;
+            if (type.kind != core::ValueType::Logic) continue;
+            bool lateState = false;
+            if (replicateClockGateLatches)
             {
-                continue;
-            }
-            auto ownerIt = ownerByValue.find(valueId);
-            if (ownerIt == ownerByValue.end())
-            {
-                continue;
-            }
-            BoundaryPortGroupKey key;
-            key.ownerPart = ownerIt->second;
-            key.dstSignature = formatPartitionSignature(dstParts);
-            boundaryGroupMembersByKey[key].push_back(valueId);
-            boundaryGroupDstPartsByKey.emplace(key, dstParts);
-        }
-
-        std::vector<BoundaryPortGroup> boundaryGroups;
-        boundaryGroups.reserve(boundaryGroupMembersByKey.size());
-        for (auto &[key, members] : boundaryGroupMembersByKey)
-        {
-            if (members.size() < 2)
-            {
-                continue;
-            }
-            std::sort(members.begin(), members.end(),
-                      [](wolvrix::lib::core::ValueId lhs, wolvrix::lib::core::ValueId rhs) {
-                          return lhs.index < rhs.index;
-                      });
-            BoundaryPortGroup group;
-            group.ownerPart = key.ownerPart;
-            group.dstSignature = key.dstSignature;
-            auto dstIt = boundaryGroupDstPartsByKey.find(key);
-            if (dstIt != boundaryGroupDstPartsByKey.end())
-            {
-                group.dstParts = dstIt->second;
-            }
-            group.members = std::move(members);
-            for (const auto valueId : group.members)
-            {
-                auto vinfoIt = valueInfos.find(valueId);
-                if (vinfoIt == valueInfos.end())
+                const auto defId = graph->valueDef(valueId);
+                if (defId.valid())
                 {
-                    continue;
+                    const auto def = graph->getOperation(defId);
+                    if (def.kind() == grhOp::latchReadPort)
+                    {
+                        lateState = true;
+                    }
+                    else if (dialect::grh::isRegisterReadPortKind(def.kind()))
+                    {
+                        const auto symbol = getAttrString(def, "regSymbol");
+                        lateState = symbol && negedgeRegSymbols.contains(*symbol);
+                    }
                 }
-                group.totalWidth += static_cast<int64_t>(vinfoIt->second.width);
             }
-            boundaryGroups.push_back(std::move(group));
+            boundaryDescs.push_back({valueId.index, ownerByValue.at(valueId), type.width,
+                collectPartitionSetParts(destinations), lateState, type.domain == core::LogicDomain::TwoState});
+            boundaryIds.emplace(valueId.index, valueId);
         }
-        std::sort(boundaryGroups.begin(),
-                  boundaryGroups.end(),
-                  [](const BoundaryPortGroup &lhs, const BoundaryPortGroup &rhs) {
-                      if (lhs.ownerPart != rhs.ownerPart)
-                      {
-                          return lhs.ownerPart < rhs.ownerPart;
-                      }
-                      if (lhs.dstSignature != rhs.dstSignature)
-                      {
-                          return lhs.dstSignature < rhs.dstSignature;
-                      }
-                      const uint32_t lhsFirst =
-                          lhs.members.empty() ? std::numeric_limits<uint32_t>::max() : lhs.members.front().index;
-                      const uint32_t rhsFirst =
-                          rhs.members.empty() ? std::numeric_limits<uint32_t>::max() : rhs.members.front().index;
-                      return lhsFirst < rhsFirst;
-                  });
-
-        std::unordered_map<wolvrix::lib::core::ValueId, BoundaryPortGroupMemberInfo, wolvrix::lib::core::ValueIdHash>
-            groupedValueMembers;
-        groupedValueMembers.reserve(boundaryValues.size());
+        const auto layout = detail::buildRepcutBoundaryBundles(boundaryDescs, options_.maxBoundaryBundleBits);
+        std::vector<BoundaryPortGroup> boundaryGroups;
+        boundaryGroups.reserve(layout.groups.size());
+        std::unordered_set<core::ValueId, core::ValueIdHash> splitValues;
         std::vector<std::vector<std::size_t>> partInputGroups(partitionOps.size());
         std::vector<std::vector<std::size_t>> partOutputGroups(partitionOps.size());
-        std::size_t groupedValueCount = 0;
-        for (std::size_t groupIndex = 0; groupIndex < boundaryGroups.size(); ++groupIndex)
+        for (const auto &group : layout.groups)
         {
-            const BoundaryPortGroup &group = boundaryGroups[groupIndex];
-            if (group.ownerPart < partOutputGroups.size())
+            if (group.totalWidth <= 0 || group.totalWidth > std::numeric_limits<int32_t>::max())
             {
-                partOutputGroups[group.ownerPart].push_back(groupIndex);
+                error("repcut phase-e rebuild: invalid boundary bundle width " + std::to_string(group.totalWidth));
+                result.failed = true;
+                return result;
             }
-            for (const uint32_t dstPart : group.dstParts)
+            const std::size_t groupIndex = boundaryGroups.size();
+            BoundaryPortGroup port{group.ownerPart, group.dstParts, group.dstSignature, {}, {}, group.sourceLowBit};
+            port.members.reserve(group.members.size());
+            for (uint64_t id : group.members) port.members.push_back(boundaryIds.at(id));
+            const auto &memberType = valueInfos.at(port.members.front()).type;
+            if (group.members.size() == 1 && group.sourceLowBit < 0)
             {
-                if (dstPart < partInputGroups.size())
-                {
-                    partInputGroups[dstPart].push_back(groupIndex);
-                }
+                port.type = memberType;
             }
-
-            int64_t bitCursor = group.totalWidth;
-            for (const auto valueId : group.members)
+            else
             {
-                auto vinfoIt = valueInfos.find(valueId);
-                if (vinfoIt == valueInfos.end())
-                {
-                    continue;
-                }
-                const int64_t width = static_cast<int64_t>(vinfoIt->second.width);
-                if (width <= 0 || bitCursor < width)
-                {
-                    continue;
-                }
-                BoundaryPortGroupMemberInfo info;
-                info.groupIndex = groupIndex;
-                info.sliceStart = bitCursor - width;
-                info.sliceEnd = bitCursor - 1;
-                groupedValueMembers.emplace(valueId, info);
-                bitCursor -= width;
-                ++groupedValueCount;
+                port.type = {core::ValueType::Logic, static_cast<int32_t>(group.totalWidth), false, memberType.domain, {}};
             }
+            if (group.sourceLowBit >= 0) splitValues.insert(port.members.front());
+            partOutputGroups[port.ownerPart].push_back(groupIndex);
+            for (uint32_t destination : port.dstParts) partInputGroups[destination].push_back(groupIndex);
+            boundaryGroups.push_back(std::move(port));
         }
+        std::unordered_map<core::ValueId, BoundaryPortGroupMemberInfo, core::ValueIdHash> groupedValueMembers;
+        groupedValueMembers.reserve(layout.members.size());
+        for (const auto &[key, membership] : layout.members)
+        {
+            groupedValueMembers.emplace(boundaryIds.at(key), membership);
+        }
+        const std::size_t groupedValueCount = groupedValueMembers.size();
         logInfo("repcut phase-e rebuild: grouped boundary bundles groups=" +
                 std::to_string(boundaryGroups.size()) +
                 " values=" + std::to_string(groupedValueCount) +
+                " split_values=" + std::to_string(splitValues.size()) +
                 " elapsed_ms=" + std::to_string(msSince(phaseERebuildStart)));
 
         struct PartitionGraphInfo
@@ -5382,7 +7259,10 @@ namespace wolvrix::lib::transform
                 }
                 for (const auto valueId : boundaryGroups[groupId].members)
                 {
-                    groupedOutputValues.insert(valueId);
+                    if (!splitValues.contains(valueId) || !origOutputs.contains(valueId))
+                    {
+                        groupedOutputValues.insert(valueId);
+                    }
                 }
             }
 
@@ -5471,17 +7351,21 @@ namespace wolvrix::lib::transform
                 return dstSym;
             };
 
+            const auto cloneValue = [&](core::ValueId source) {
+                const core::Value value = graph->getValue(source);
+                const core::SymbolId symbol = mapSymbol(value.symbol());
+                const core::LogicalType type = value.logicalType();
+                const core::ValueId clone = symbol.valid() ? partGraph.createValue(symbol, type)
+                                                          : partGraph.createTemporaryValue(type);
+                if (value.srcLoc())
+                {
+                    partGraph.setValueSrcLoc(clone, *value.srcLoc());
+                }
+                return clone;
+            };
             for (const auto sourceValueId : sourceValues)
             {
-                const wolvrix::lib::core::Value srcValue = graph->getValue(sourceValueId);
-                const wolvrix::lib::core::SymbolId dstSym = mapSymbol(srcValue.symbol());
-                const wolvrix::lib::core::ValueId dstValue =
-                    partGraph.createValue(dstSym, srcValue.width(), srcValue.isSigned(), srcValue.type());
-                if (srcValue.srcLoc())
-                {
-                    partGraph.setValueSrcLoc(dstValue, *srcValue.srcLoc());
-                }
-                valueMap.emplace(sourceValueId, dstValue);
+                valueMap.emplace(sourceValueId, cloneValue(sourceValueId));
             }
 
             PartitionGraphInfo info;
@@ -5489,6 +7373,7 @@ namespace wolvrix::lib::transform
             info.name = partName;
 
             std::unordered_set<std::string> usedPortNames;
+            std::map<uint64_t, std::vector<core::ValueId>> incomingFragments;
 
             for (const std::size_t groupId : inputGroupIds)
             {
@@ -5497,43 +7382,28 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const BoundaryPortGroup &group = boundaryGroups[groupId];
-                if (group.totalWidth <= 0 || group.totalWidth > std::numeric_limits<int32_t>::max())
-                {
-                    error("repcut phase-e rebuild: invalid grouped input width group=" + std::to_string(groupId) +
-                          " width=" + std::to_string(group.totalWidth));
-                    result.failed = true;
-                    return result;
-                }
-
-                wolvrix::lib::core::ValueId bundleValue = wolvrix::lib::core::ValueId::invalid();
+                const std::string bundleBase = "repcut_in_bundle_" + std::to_string(group.ownerPart) +
+                                               "_to_" + group.dstSignature;
+                const auto bundleValue = partGraph.createValue(internUniqueSymbol(partGraph, bundleBase), group.type);
                 if (group.members.size() == 1)
                 {
                     const auto valueId = group.members.front();
-                    const auto vinfoIt = valueInfos.find(valueId);
-                    if (vinfoIt == valueInfos.end())
-                    {
-                        continue;
-                    }
-                    const ValueInfo &vinfo = vinfoIt->second;
-                    const std::string bundleBase = "repcut_in_bundle_" + std::to_string(group.ownerPart) +
-                                                   "_to_" + group.dstSignature;
-                    const auto sym = internUniqueSymbol(partGraph, bundleBase);
-                    bundleValue = partGraph.createValue(sym, vinfo.width, vinfo.isSigned, vinfo.type);
+                    const ValueInfo &vinfo = valueInfos.at(valueId);
                     if (vinfo.srcLoc)
                     {
                         partGraph.setValueSrcLoc(bundleValue, *vinfo.srcLoc);
                     }
-                    valueMap[valueId] = bundleValue;
+                    if (group.sourceLowBit >= 0)
+                    {
+                        incomingFragments[valueId.index].push_back(bundleValue);
+                    }
+                    else
+                    {
+                        valueMap.emplace(valueId, bundleValue);
+                    }
                 }
                 else
                 {
-                    const std::string bundleBase = "repcut_in_bundle_" + std::to_string(group.ownerPart) +
-                                                   "_to_" + group.dstSignature;
-                    const auto sym = internUniqueSymbol(partGraph, bundleBase);
-                    bundleValue = partGraph.createValue(sym,
-                                                        static_cast<int32_t>(group.totalWidth),
-                                                        false,
-                                                        wolvrix::lib::core::ValueType::Logic);
                     for (const auto valueId : group.members)
                     {
                         auto memberIt = groupedValueMembers.find(valueId);
@@ -5553,13 +7423,7 @@ namespace wolvrix::lib::transform
                         partGraph.addOperand(sliceOp, bundleValue);
                         partGraph.setAttr(sliceOp, "sliceStart", memberInfo.sliceStart);
                         partGraph.setAttr(sliceOp, "sliceEnd", memberInfo.sliceEnd);
-                        const auto memberSym = mapSymbol(graph->getValue(valueId).symbol());
-                        const auto memberValue =
-                            partGraph.createValue(memberSym, vinfo.width, vinfo.isSigned, vinfo.type);
-                        if (vinfo.srcLoc)
-                        {
-                            partGraph.setValueSrcLoc(memberValue, *vinfo.srcLoc);
-                        }
+                        const auto memberValue = cloneValue(valueId);
                         partGraph.addResult(sliceOp, memberValue);
                         valueMap[valueId] = memberValue;
                     }
@@ -5572,11 +7436,24 @@ namespace wolvrix::lib::transform
                 info.inputPortByGroup.emplace(groupId, portName);
             }
 
+            for (const auto &[index, fragments] : incomingFragments)
+            {
+                const auto valueId = boundaryIds.at(index);
+                const auto join = partGraph.createOperation(dialect::grh::op::concat,
+                    internUniqueSymbol(partGraph, "repcut_join_" + std::to_string(index)));
+                for (auto it = fragments.rbegin(); it != fragments.rend(); ++it) partGraph.addOperand(join, *it);
+                const auto restored = cloneValue(valueId);
+                partGraph.addResult(join, restored);
+                valueMap.emplace(valueId, restored);
+            }
+
             for (const auto sourceOpId : sourceOps)
             {
                 const wolvrix::lib::core::Operation srcOp = graph->getOperation(sourceOpId);
                 const wolvrix::lib::core::SymbolId dstSym = mapSymbol(srcOp.symbol());
-                const wolvrix::lib::core::OperationId dstOp = partGraph.createOperation(srcOp.kind(), dstSym);
+                const wolvrix::lib::core::OperationId dstOp = dstSym.valid()
+                    ? partGraph.createOperation(srcOp.kind(), dstSym)
+                    : partGraph.createTemporaryOperation(srcOp.kind());
                 partGraph.reserveOpOperandCapacity(dstOp, srcOp.operands().size());
                 partGraph.reserveOpResultCapacity(dstOp, srcOp.results().size());
                 partGraph.reserveOpAttrCapacity(dstOp, srcOp.attrs().size());
@@ -5667,14 +7544,6 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const BoundaryPortGroup &group = boundaryGroups[groupId];
-                if (group.totalWidth <= 0 || group.totalWidth > std::numeric_limits<int32_t>::max())
-                {
-                    error("repcut phase-e rebuild: invalid grouped output width group=" + std::to_string(groupId) +
-                          " width=" + std::to_string(group.totalWidth));
-                    result.failed = true;
-                    return result;
-                }
-
                 wolvrix::lib::core::ValueId bundleValue = wolvrix::lib::core::ValueId::invalid();
                 if (group.members.size() == 1)
                 {
@@ -5687,6 +7556,18 @@ namespace wolvrix::lib::transform
                         return result;
                     }
                     bundleValue = it->second;
+                    if (group.sourceLowBit >= 0)
+                    {
+                        const std::string suffix = std::to_string(groupId);
+                        const auto slice = partGraph.createOperation(dialect::grh::op::sliceStatic,
+                            internUniqueSymbol(partGraph, "repcut_out_slice_" + suffix));
+                        partGraph.addOperand(slice, bundleValue);
+                        partGraph.setAttr(slice, "sliceStart", group.sourceLowBit);
+                        partGraph.setAttr(slice, "sliceEnd", group.sourceLowBit + group.type.width - 1);
+                        bundleValue = partGraph.createValue(
+                            internUniqueSymbol(partGraph, "repcut_out_slice_val_" + suffix), group.type);
+                        partGraph.addResult(slice, bundleValue);
+                    }
                 }
                 else
                 {
@@ -5711,10 +7592,7 @@ namespace wolvrix::lib::transform
                     const auto bundleSym = internUniqueSymbol(partGraph,
                                                               "repcut_out_bundle_val_" + std::to_string(group.ownerPart) +
                                                                   "_to_" + group.dstSignature);
-                    bundleValue = partGraph.createValue(bundleSym,
-                                                        static_cast<int32_t>(group.totalWidth),
-                                                        false,
-                                                        wolvrix::lib::core::ValueType::Logic);
+                    bundleValue = partGraph.createValue(bundleSym, group.type);
                     partGraph.addResult(concatOp, bundleValue);
                 }
 
@@ -5826,7 +7704,7 @@ namespace wolvrix::lib::transform
             const std::string base = normalizePortBase(port.info.symbol, "in");
             const wolvrix::lib::core::SymbolId sym = internUniqueSymbol(newTop, base);
             const wolvrix::lib::core::ValueId value =
-                newTop.createValue(sym, port.info.width, port.info.isSigned, port.info.type);
+                newTop.createValue(sym, port.info.type);
             if (port.info.srcLoc)
             {
                 newTop.setValueSrcLoc(value, *port.info.srcLoc);
@@ -5842,50 +7720,22 @@ namespace wolvrix::lib::transform
         for (std::size_t groupId = 0; groupId < boundaryGroups.size(); ++groupId)
         {
             const BoundaryPortGroup &group = boundaryGroups[groupId];
-            if (group.members.empty() || group.totalWidth <= 0 || group.totalWidth > std::numeric_limits<int32_t>::max())
-            {
-                error("repcut phase-e rebuild: invalid grouped top link width group=" + std::to_string(groupId) +
-                      " width=" + std::to_string(group.totalWidth));
-                result.failed = true;
-                return result;
-            }
-
-            wolvrix::lib::core::ValueId linkVal = wolvrix::lib::core::ValueId::invalid();
+            const auto symbol = internUniqueSymbol(newTop,
+                "repcut_link_bundle_p" + std::to_string(group.ownerPart) + "_to_" + group.dstSignature);
+            const auto linkVal = newTop.createValue(symbol, group.type);
             if (group.members.size() == 1)
             {
-                const auto valueId = group.members.front();
-                auto vinfoIt = valueInfos.find(valueId);
-                if (vinfoIt == valueInfos.end())
-                {
-                    continue;
-                }
-                const ValueInfo &vinfo = vinfoIt->second;
-                const auto sym =
-                    internUniqueSymbol(newTop,
-                                       "repcut_link_bundle_p" + std::to_string(group.ownerPart) +
-                                           "_to_" + group.dstSignature);
-                linkVal = newTop.createValue(sym, vinfo.width, vinfo.isSigned, vinfo.type);
+                const ValueInfo &vinfo = valueInfos.at(group.members.front());
                 if (vinfo.srcLoc)
                 {
                     newTop.setValueSrcLoc(linkVal, *vinfo.srcLoc);
                 }
             }
-            else
-            {
-                const auto sym =
-                    internUniqueSymbol(newTop,
-                                       "repcut_link_bundle_p" + std::to_string(group.ownerPart) +
-                                           "_to_" + group.dstSignature);
-                linkVal = newTop.createValue(sym,
-                                             static_cast<int32_t>(group.totalWidth),
-                                             false,
-                                             wolvrix::lib::core::ValueType::Logic);
-            }
             groupLinkValues.emplace(groupId, linkVal);
         }
         for (const auto valueId : usedByOther)
         {
-            if (groupedValueMembers.find(valueId) != groupedValueMembers.end())
+            if (groupedValueMembers.contains(valueId) || (splitValues.contains(valueId) && !origOutputs.contains(valueId)))
             {
                 continue;
             }
@@ -5902,7 +7752,7 @@ namespace wolvrix::lib::transform
             const std::string base = normalizePortBase(vinfo.symbol, "link");
             const wolvrix::lib::core::SymbolId sym = internUniqueSymbol(newTop, "repcut_link_" + base);
             const wolvrix::lib::core::ValueId linkVal =
-                newTop.createValue(sym, vinfo.width, vinfo.isSigned, vinfo.type);
+                newTop.createValue(sym, vinfo.type);
             if (vinfo.srcLoc)
             {
                 newTop.setValueSrcLoc(linkVal, *vinfo.srcLoc);
@@ -5965,7 +7815,7 @@ namespace wolvrix::lib::transform
                         newTop,
                         "repcut_link_value_" +
                             normalizePortBase(vinfo.symbol, std::string("value") + std::to_string(sourceValue.index)));
-                    value = newTop.createValue(resultSym, vinfo.width, vinfo.isSigned, vinfo.type);
+                    value = newTop.createValue(resultSym, vinfo.type);
                     if (vinfo.srcLoc)
                     {
                         newTop.setValueSrcLoc(value, *vinfo.srcLoc);
@@ -6001,7 +7851,7 @@ namespace wolvrix::lib::transform
             const std::string base = normalizePortBase(port.info.symbol, "out");
             const wolvrix::lib::core::SymbolId sym = internUniqueSymbol(newTop, base);
             const wolvrix::lib::core::ValueId value =
-                newTop.createValue(sym, port.info.width, port.info.isSigned, port.info.type);
+                newTop.createValue(sym, port.info.type);
             if (port.info.srcLoc)
             {
                 newTop.setValueSrcLoc(value, *port.info.srcLoc);
@@ -6014,7 +7864,7 @@ namespace wolvrix::lib::transform
         {
             const wolvrix::lib::core::SymbolId inSym = internUniqueSymbol(newTop, normalizePortBase(port.infoIn.symbol, "in"));
             const wolvrix::lib::core::ValueId inVal =
-                newTop.createValue(inSym, port.infoIn.width, port.infoIn.isSigned, port.infoIn.type);
+                newTop.createValue(inSym, port.infoIn.type);
             if (port.infoIn.srcLoc)
             {
                 newTop.setValueSrcLoc(inVal, *port.infoIn.srcLoc);
@@ -6028,7 +7878,7 @@ namespace wolvrix::lib::transform
             else
             {
                 const wolvrix::lib::core::SymbolId outSym = internUniqueSymbol(newTop, normalizePortBase(port.infoOut.symbol, "out"));
-                outVal = newTop.createValue(outSym, port.infoOut.width, port.infoOut.isSigned, port.infoOut.type);
+                outVal = newTop.createValue(outSym, port.infoOut.type);
                 if (port.infoOut.srcLoc)
                 {
                     newTop.setValueSrcLoc(outVal, *port.infoOut.srcLoc);
@@ -6043,7 +7893,7 @@ namespace wolvrix::lib::transform
             else
             {
                 const wolvrix::lib::core::SymbolId oeSym = internUniqueSymbol(newTop, normalizePortBase(port.infoOe.symbol, "oe"));
-                oeVal = newTop.createValue(oeSym, port.infoOe.width, port.infoOe.isSigned, port.infoOe.type);
+                oeVal = newTop.createValue(oeSym, port.infoOe.type);
                 if (port.infoOe.srcLoc)
                 {
                     newTop.setValueSrcLoc(oeVal, *port.infoOe.srcLoc);
@@ -6077,7 +7927,7 @@ namespace wolvrix::lib::transform
             const ValueInfo &vinfo = infoIt->second;
             const std::string base = normalizePortBase(vinfo.symbol, "undriven");
             const wolvrix::lib::core::SymbolId sym = internUniqueSymbol(newTop, "repcut_undriven_" + base);
-            const wolvrix::lib::core::ValueId value = newTop.createValue(sym, vinfo.width, vinfo.isSigned, vinfo.type);
+            const wolvrix::lib::core::ValueId value = newTop.createValue(sym, vinfo.type);
             if (vinfo.srcLoc)
             {
                 newTop.setValueSrcLoc(value, *vinfo.srcLoc);
@@ -6340,12 +8190,25 @@ namespace wolvrix::lib::transform
         logInfo(phaseEReconstructSummary.str());
         const uint64_t phaseEMs = msSince(phaseEStart);
 
-        if (!options_.keepIntermediateFiles)
+        if (!fastReplay && !options_.keepIntermediateFiles)
         {
             std::error_code cleanupError;
             std::filesystem::remove(hmetisPath, cleanupError);
-            cleanupError.clear();
-            std::filesystem::remove(partitionPath, cleanupError);
+            if (!partitionOutPath.empty())
+            {
+                cleanupError.clear();
+                std::filesystem::remove(partitionOutPath, cleanupError);
+            }
+            if (!effectivePartitionPath.empty() && effectivePartitionPath != rawPartitionPath)
+            {
+                cleanupError.clear();
+                std::filesystem::remove(effectivePartitionPath, cleanupError);
+            }
+            for (const auto &artifact : initialIntermediatePaths)
+            {
+                cleanupError.clear();
+                std::filesystem::remove(artifact, cleanupError);
+            }
         }
 
         std::size_t partitionWeightSum = 0;
@@ -6369,6 +8232,33 @@ namespace wolvrix::lib::transform
             (partitionWeightSum == 0) ? 0.0 : static_cast<double>(partitionWeightMax) / static_cast<double>(partitionWeightSum);
         const double avgWeightFractionOfOriginal =
             (partitionWeightSum == 0) ? 0.0 : partitionWeightAvg / static_cast<double>(partitionWeightSum);
+        const double exactPartitionLoadAvg =
+            finalClosureMetrics.partitionLoads.empty()
+                ? 0.0
+                : static_cast<double>(finalClosureMetrics.loadSum) /
+                      static_cast<double>(finalClosureMetrics.partitionLoads.size());
+        std::vector<AscId> topFullClosureAscs;
+        if (!closureModel.fullClosureWeights.empty())
+        {
+            topFullClosureAscs.reserve(phaseB.ascs.size());
+            for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
+            {
+                topFullClosureAscs.push_back(aid);
+            }
+            std::sort(topFullClosureAscs.begin(), topFullClosureAscs.end(), [&](AscId lhs, AscId rhs) {
+                if (closureModel.fullClosureWeights[lhs] != closureModel.fullClosureWeights[rhs])
+                {
+                    return closureModel.fullClosureWeights[lhs] > closureModel.fullClosureWeights[rhs];
+                }
+                return lhs < rhs;
+            });
+            constexpr std::size_t kTopFullClosureAscLimit = 16;
+            if (topFullClosureAscs.size() > kTopFullClosureAscLimit)
+            {
+                topFullClosureAscs.resize(kTopFullClosureAscLimit);
+            }
+        }
+
         std::ostringstream stats;
         std::size_t partitionOpsSum = 0;
         std::size_t partitionOpsMax = 0;
@@ -6411,6 +8301,21 @@ namespace wolvrix::lib::transform
         stats << "{"
               << "\"pass\":\"repcut\""
               << ",\"graph\":\"" << escapeJson(topName) << "\""
+              << ",\"weight_mode\":\"" << repcutWeightModeName(options_.weightMode) << "\""
+              << ",\"cost_model\":\"" << repcutCostModelName(options_.costModel) << "\""
+              << ",\"communication_weight_scale\":" << options_.communicationWeightScale
+              << ",\"communication_receiver_weight_scale\":" << options_.communicationReceiverWeightScale
+              << ",\"communication_value_edge_weight_scale\":" << options_.communicationValueEdgeWeightScale
+              << ",\"initial_assignment\":{\"strategy\":\"" << options_.initialAssignment << "\""
+              << ",\"applied\":" << (initialResult.accepted ? "true" : "false")
+              << ",\"reason\":\"" << escapeJson(initialResult.reason) << "\""
+              << ",\"deferred_atoms\":" << initialDeferredCount
+              << ",\"core_imbalance_factor\":" << toFixedString(options_.initialCoreImbalanceFactor)
+              << ",\"core_solver_ms\":" << initialCoreRunMs
+              << ",\"attempts\":" << initialResult.attempts
+              << ",\"receiver_cap\":" << initialResult.receiverCap
+              << ",\"calls\":" << initialResult.report.totalTransfers.calls
+              << ",\"bytes\":" << initialResult.report.totalTransfers.storageBytes << "}"
               << ",\"partition_count_requested\":" << options_.partitionCount
               << ",\"partition_count_observed\":" << partInfos.size()
               << ",\"asc_count\":" << phaseB.ascs.size()
@@ -6446,6 +8351,86 @@ namespace wolvrix::lib::transform
               << ",\"max_partition_weight_fraction_of_original\":" << toFixedString(maxWeightFractionOfOriginal, 6)
               << ",\"avg_partition_weight_fraction_of_original\":" << toFixedString(avgWeightFractionOfOriginal, 6)
               << "}";
+        stats << ",\"closure_weight_stats\":{"
+              << "\"referenced_unique_weight\":" << closureModel.referencedUniqueWeight
+              << ",\"unreferenced_piece_weight\":" << closureModel.unreferencedPieceWeight
+              << ",\"exclusive_unique_weight\":" << closureModel.exclusiveUniqueWeight
+              << ",\"shared_unique_weight\":" << closureModel.sharedUniqueWeight
+              << ",\"fair_share_allocated_weight\":" << closureModel.fairShareAllocatedWeight
+              << ",\"fair_share_padding_weight\":" << closureModel.fairSharePaddingWeight
+              << ",\"nominal_unique_target_weight\":" << nominalUniqueTargetWeight
+              << ",\"max_full_closure_asc_id\":" << closureModel.maxFullClosureAscId
+              << ",\"max_full_closure_weight\":" << closureModel.maxFullClosureWeight
+              << ",\"overweight_full_closure_asc_count\":" << overweightFullClosureAscCount
+              << ",\"exact_partition_load_sum\":" << finalClosureMetrics.loadSum
+              << ",\"exact_partition_load_max\":" << finalClosureMetrics.loadMax
+              << ",\"exact_partition_load_avg\":" << toFixedString(exactPartitionLoadAvg, 9)
+              << ",\"compute_km1\":" << finalClosureMetrics.computeKm1
+              << ",\"communication_proxy_km1\":" << finalClosureMetrics.communicationProxyKm1
+              << ",\"top_full_closure_ascs\":[";
+        for (std::size_t index = 0; index < topFullClosureAscs.size(); ++index)
+        {
+            const AscId aid = topFullClosureAscs[index];
+            if (index > 0)
+            {
+                stats << ",";
+            }
+            stats << "{"
+                  << "\"asc_id\":" << aid
+                  << ",\"partition_id\":" << (aid < ascPartition.size() ? ascPartition[aid] : 0u)
+                  << ",\"exclusive_weight\":" << closureModel.exclusiveWeights[aid]
+                  << ",\"shared_incident_weight\":" << closureModel.sharedIncidentWeights[aid]
+                  << ",\"full_closure_weight\":" << closureModel.fullClosureWeights[aid]
+                  << ",\"fair_share_weight\":" << closureModel.fairShareWeights[aid]
+                  << ",\"overweight\":"
+                  << (closureModel.fullClosureWeights[aid] > nominalUniqueTargetWeight ? "true" : "false")
+                  << "}";
+        }
+        stats << "]}";
+        auto appendRefineMetricsJson = [&](const ClosureAssignmentMetrics &metrics) {
+            stats << "{"
+                  << "\"load_sum\":" << metrics.loadSum
+                  << ",\"load_max\":" << metrics.loadMax
+                  << ",\"receiver_exposure_max\":" << metrics.receiverExposureMax
+                  << ",\"compute_km1\":" << metrics.computeKm1
+                  << ",\"communication_proxy_km1\":" << metrics.communicationProxyKm1
+                  << ",\"partition_loads\":[";
+            for (std::size_t part = 0; part < metrics.partitionLoads.size(); ++part)
+            {
+                if (part > 0)
+                {
+                    stats << ",";
+                }
+                stats << metrics.partitionLoads[part];
+            }
+            stats << "],\"receiver_exposure_loads\":[";
+            for (std::size_t part = 0; part < metrics.receiverExposureLoads.size(); ++part)
+            {
+                if (part > 0)
+                {
+                    stats << ",";
+                }
+                stats << metrics.receiverExposureLoads[part];
+            }
+            stats << "]}";
+        };
+        stats << ",\"final_assignment_metrics\":";
+        appendRefineMetricsJson(finalClosureMetrics);
+        stats << ",\"partition_refine_stats\":{"
+              << "\"enabled\":" << (closureRefineStats.enabled ? "true" : "false")
+              << ",\"applied\":" << (closureRefineStats.applied ? "true" : "false")
+              << ",\"skip_reason\":\"" << escapeJson(closureRefineStats.skipReason) << "\""
+              << ",\"round_count\":" << closureRefineStats.roundCount
+              << ",\"move_count\":" << closureRefineStats.moveCount
+              << ",\"assignment_scope\":\"" << (initialResult.accepted ? "solver_reference" : "final") << "\""
+              << ",\"reference_partition_path\":\"" << escapeJson(initialReferencePath) << "\""
+              << ",\"raw_partition_path\":\"" << escapeJson(rawPartitionPath) << "\""
+              << ",\"effective_partition_path\":\"" << escapeJson(effectivePartitionPath) << "\""
+              << ",\"before\":";
+        appendRefineMetricsJson(closureRefineStats.before);
+        stats << ",\"after\":";
+        appendRefineMetricsJson(closureRefineStats.after);
+        stats << "}";
         appendGraphStatsJson(
             stats,
             "original_top_graph_stats",
@@ -6509,7 +8494,9 @@ namespace wolvrix::lib::transform
                   << ",\"result_word_count\":" << record.resultWordCount
                   << ",\"fanout_count\":" << record.fanoutCount
                   << ",\"estimated_node_weight_sum\":" << record.estimatedNodeWeightSum
+                  << ",\"cost_model_legacy_fallback_op_count\":" << record.legacyFallbackOpCount
                   << ",\"hyper_partition_weight\":" << record.hyperNodeWeight
+                  << ",\"exact_referenced_closure_weight\":" << record.exactReferencedClosureWeight
                   << ",\"cross_in_value_count\":" << record.crossInValueCount
                   << ",\"cross_out_value_count\":" << record.crossOutValueCount
                   << ",\"cross_in_word_count\":" << record.crossInWordCount

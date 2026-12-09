@@ -3,7 +3,10 @@
 #include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/repcut.hpp"
+#include "transform/verify.hpp"
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -261,10 +264,199 @@ namespace
         return nullptr;
     }
 
+    int testAssignmentReplay()
+    {
+        namespace grh = wolvrix::lib::dialect::grh;
+        const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
+        const LogicalType row{ValueType::Logic, 24, false, LogicDomain::TwoState, {3}};
+        const LogicalType array{ValueType::Logic, 48, false, LogicDomain::TwoState, {2, 3}};
+        const auto populate = [&](Design &design) {
+            auto &graph = design.createGraph("replay");
+            design.markAsTop("replay");
+            const auto input = [&](const char *name, LogicalType type) {
+                const auto value = graph.createValue(type);
+                graph.bindInputPort(name, value);
+                return value;
+            };
+            const auto enable = input("enable", {ValueType::Logic, 1, false, LogicDomain::TwoState, {}});
+            const auto clock = input("clock", {ValueType::Logic, 1, false, LogicDomain::TwoState, {}});
+            const auto index = input("index", {ValueType::Logic, 2, false, LogicDomain::TwoState, {}});
+            const auto data = input("data", byte);
+            const auto dataRow = grh::createArray(graph, std::array{data, data, data});
+            const auto values = grh::createArray(graph, std::array{dataRow, dataRow});
+            const auto decl = graph.createOperation(grh::op::registerDecl, graph.internSymbol("shaped"));
+            grh::setStateLogicalType(graph, decl, array);
+            grh::setStateInitSpec(graph, decl, {{grh::InitKind::Fill, "8'h42"}});
+            const auto write = [&](const char *name, OperationKind kind,
+                                   std::initializer_list<ValueId> operands, int64_t order) {
+                const auto operation = graph.createOperation(kind, graph.internSymbol(name));
+                for (ValueId operand : operands) graph.addOperand(operation, operand);
+                graph.setAttr(operation, "regSymbol", std::string("shaped"));
+                graph.setAttr(operation, "eventEdge", std::vector<std::string>{"posedge"});
+                graph.setAttr(operation, "writerOrder", order);
+            };
+            write("whole_write", grh::op::registerWritePort, {enable, values, clock}, 10);
+            write("index_write", grh::op::registerWriteArrayPort, {enable, index, index, data, clock}, 20);
+            write("fill_write", grh::op::registerFillPort, {enable, data, clock}, 30);
+
+            const auto read = [&](const char *name, OperationKind kind,
+                                  std::initializer_list<ValueId> indices, const LogicalType &type) {
+                const auto operation = name ? graph.createOperation(kind, graph.internSymbol(name))
+                                            : graph.createTemporaryOperation(kind);
+                for (ValueId value : indices) graph.addOperand(operation, value);
+                graph.setAttr(operation, "regSymbol", std::string("shaped"));
+                const auto result = graph.createTemporaryValue(type);
+                graph.addResult(operation, result);
+                return result;
+            };
+            const auto whole = read(nullptr, grh::op::registerReadPort, {}, array);
+            const auto leaf = read("leaf_read", grh::op::registerReadArrayPort, {index, index}, byte);
+            graph.bindOutputPort("leaf", leaf);
+
+            const auto import = graph.createOperation(grh::op::dpicImport, graph.internSymbol("select_row"));
+            graph.setAttr(import, "argsDirection", std::vector<std::string>{"output"});
+            graph.setAttr(import, "argsName", std::vector<std::string>{"row"});
+            graph.setAttr(import, "argsWidth", std::vector<int64_t>{8});
+            graph.setAttr(import, "argsSigned", std::vector<bool>{false});
+            graph.setAttr(import, "argsType", std::vector<std::string>{"logic"});
+            graph.setAttr(import, "hasReturn", false);
+            const auto call = [&](const char *name) {
+                const auto op = graph.createOperation(grh::op::dpicCall, graph.internSymbol(name));
+                graph.addOperand(op, enable);
+                graph.addOperand(op, clock);
+                graph.setAttr(op, "targetImportSymbol", std::string("select_row"));
+                graph.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"});
+                graph.setAttr(op, "inArgName", std::vector<std::string>{});
+                graph.setAttr(op, "outArgName", std::vector<std::string>{"row"});
+                graph.setAttr(op, "hasReturn", false);
+                const auto result = graph.createValue(byte);
+                graph.addResult(op, result);
+                return result;
+            };
+            const auto copiedRow = call("copy_out");
+            (void)call("effect_only");
+            const auto slice = graph.createOperation(grh::op::sliceArray, graph.internSymbol("remote_slice"));
+            const auto sliceValue = graph.createValue(row);
+            graph.addOperand(slice, whole);
+            graph.addOperand(slice, copiedRow);
+            graph.addResult(slice, sliceValue);
+            graph.bindOutputPort("slice", sliceValue);
+            graph.bindOutputPort("whole", whole);
+        };
+        const auto replayDir = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) / "repcut_replay";
+        const auto options = [&](bool fast) {
+            return RepcutOptions{
+                .path = "replay",
+                .partitionCount = 2,
+                .workDir = (replayDir / (fast ? "fast" : "full")).string(),
+                .partitioner = "assignment-replay",
+                .maxBoundaryBundleBits = fast ? 17u : 0u,
+                .keepIntermediateFiles = true,
+                .fastReplayMaterializeOnly = fast,
+            };
+        };
+
+        for (const bool fast : {true, false})
+        {
+            Design design;
+            populate(design);
+            SessionStore session;
+            session.emplace("replay.repcut.replay_assignment",
+                std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(RepcutReplayAssignment{{0, 1, 1, 0}}));
+            PassManager manager;
+            manager.options().session = &session;
+            manager.addPass(std::make_unique<GrhVerifyPass>());
+            manager.addPass(std::make_unique<RepcutPass>(options(fast)));
+            manager.addPass(std::make_unique<GrhVerifyPass>());
+            PassDiagnostics diagnostics;
+            if (!manager.run(design, diagnostics).success)
+            {
+                for (const auto &message : diagnostics.messages()) std::cerr << message.message << '\n';
+                return fail("typed assignment replay did not produce a verified design");
+            }
+            const Graph *owner = design.findGraph("replay_repcut_part0");
+            const Graph *reader = design.findGraph("replay_repcut_part1");
+            if (owner == nullptr || reader == nullptr ||
+                !graphHasOpSymbol(*owner, "whole_write") ||
+                !graphHasOpSymbol(*owner, "index_write") ||
+                !graphHasOpSymbol(*owner, "fill_write") ||
+                !graphHasOpSymbol(*owner, "leaf_read") ||
+                !graphHasOpSymbol(*reader, "remote_slice") ||
+                !graphHasOpSymbol(*reader, "copy_out") ||
+                !graphHasOpSymbol(*reader, "effect_only") ||
+                graphHasOpSymbol(*reader, "shaped"))
+            {
+                return fail("replayed assignment split a state's writers or misplaced the reader");
+            }
+            const auto *wrapper = design.findGraph("replay");
+            const auto remoteSlice = reader->findOperation("remote_slice");
+            const auto remoteArray = reader->opOperands(remoteSlice).front();
+            if (wrapper == nullptr || wrapper->outputPorts().size() != 3 ||
+                wrapper->valueLogicalType(wrapper->outputPorts()[1].value) != row ||
+                wrapper->valueLogicalType(wrapper->outputPorts()[2].value) != array ||
+                reader->valueLogicalType(remoteArray) != array)
+            {
+                return fail("replayed partition boundary changed shape or logic domain");
+            }
+            if (fast)
+            {
+                const auto join = reader->valueDef(remoteArray);
+                if (!join.valid() || reader->opKind(join) != grh::op::concat)
+                {
+                    return fail("oversized boundary is missing its receiver-side reassembly");
+                }
+                const auto fragments = reader->opOperands(join);
+                if (fragments.size() != 3 || reader->valueWidth(fragments[0]) != 14 ||
+                    reader->valueWidth(fragments[1]) != 17 || reader->valueWidth(fragments[2]) != 17 ||
+                    !std::ranges::all_of(fragments, [&](ValueId fragment) {
+                        return reader->valueDomain(fragment) == LogicDomain::TwoState && reader->valueIsInput(fragment);
+                    }))
+                {
+                    return fail("oversized boundary has incorrect fragments or bit order");
+                }
+            }
+            else if (!reader->valueIsInput(remoteArray))
+            {
+                return fail("unlimited boundary did not retain the original shaped input");
+            }
+            if (std::filesystem::exists(std::filesystem::path(options(fast).workDir) / "replay_repcut_k2.hgr") == fast)
+            {
+                return fail("fast assignment replay unexpectedly wrote HGR or full replay omitted it");
+            }
+        }
+
+        for (std::size_t variant = 0; variant < 4; ++variant)
+        {
+            Design design;
+            populate(design);
+            SessionStore session;
+            if (variant == 1)
+            {
+                session.emplace("replay.repcut.replay_assignment", std::make_unique<SessionSlotValue<int>>(0));
+            }
+            else if (variant >= 2)
+            {
+                session.emplace("replay.repcut.replay_assignment", std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(
+                    RepcutReplayAssignment{variant == 2 ? std::vector<uint32_t>{0} : std::vector<uint32_t>{0, 2, 1, 0}}));
+            }
+            PassManager manager;
+            manager.options().session = &session;
+            manager.addPass(std::make_unique<RepcutPass>(options(true)));
+            PassDiagnostics diagnostics;
+            const auto result = manager.run(design, diagnostics);
+            if (result.success || result.changed || !diagnostics.hasError() || design.graphs().size() != 1)
+            {
+                return fail("invalid replay assignment unexpectedly mutated the design");
+            }
+        }
+        return 0;
+    }
+
 } // namespace
 
 int main()
 {
+    if (const int replay = testAssignmentReplay(); replay != 0) return replay;
 #if !WOLVRIX_HAVE_MT_KAHYPAR
     std::cout << "[repcut-tests] mt-kahypar backend unavailable, skip test.\n";
     return 0;

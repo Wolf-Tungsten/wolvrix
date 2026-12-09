@@ -116,6 +116,8 @@ set(WOLVRIX_LIB_SOURCES
     lib/dialect/grh/ops.cpp
     lib/emit/grhsim_activity_model.cpp
     lib/emit/grhsim_cpp.cpp
+    lib/emit/grhsim_repcut_package.cpp
+    lib/emit/grhsim_repcut_unit.cpp
     lib/emit/system_verilog.cpp
     lib/emit/verilator_repcut_package.cpp
     lib/ingest/sv.cpp
@@ -144,6 +146,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/mem_to_reg.cpp
     lib/transform/memory_init_check.cpp
     lib/transform/memory_read_retime.cpp
+    lib/transform/memory_write_coalesce.cpp
     lib/transform/multidriven_guard.cpp
     lib/transform/blackbox_guard.cpp
     lib/transform/comb_lane_pack.cpp
@@ -167,6 +170,12 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/register_write_normalize.cpp
     lib/transform/strip_debug.cpp
     lib/transform/repcut.cpp
+    lib/transform/clock_gate_fold.cpp
+    lib/transform/repcut_assignment_model.cpp
+    lib/transform/repcut_cost_model.cpp
+    lib/transform/repcut_grhsim_scenarios.cpp
+    lib/transform/repcut_initial_assignment.cpp
+    lib/transform/grhsim_assignment_proposal.cpp
     lib/transform/semantic_exchange.cpp
     lib/transform/verify.cpp
 )
@@ -736,6 +745,11 @@ target_compile_definitions(emit-verilator-repcut-package
 
 register_test_exe(emit-verilator-repcut-package)
 
+add_executable(emit-grhsim-repcut-package tests/emit/test_emit_grhsim_repcut_package.cpp)
+target_link_libraries(emit-grhsim-repcut-package PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-repcut-package PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(emit-grhsim-repcut-package)
+
 # transform tests
 add_executable(transform-pass-manager
     tests/transform/test_transform_pass_manager.cpp
@@ -991,6 +1005,12 @@ target_link_libraries(transform-memory-read-retime
 
 register_test_exe(transform-memory-read-retime)
 
+add_executable(transform-memory-write-coalesce tests/transform/test_memory_write_coalesce.cpp)
+target_link_libraries(transform-memory-write-coalesce PRIVATE wolvrix-lib)
+target_compile_definitions(transform-memory-write-coalesce PRIVATE
+    WOLF_MEMORY_COALESCE_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}/memory_write_coalesce")
+register_test_exe(transform-memory-write-coalesce)
+
 # transform: strip-debug
 add_executable(transform-strip-debug
     tests/transform/test_strip_debug_pass.cpp
@@ -1019,6 +1039,13 @@ target_compile_definitions(transform-repcut
 )
 
 register_test_exe(transform-repcut)
+
+add_executable(transform-clock-gate-fold tests/transform/test_clock_gate_fold.cpp)
+target_link_libraries(transform-clock-gate-fold PRIVATE wolvrix-lib)
+target_compile_definitions(transform-clock-gate-fold PRIVATE
+    WOLV_CLOCK_GATE_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}"
+)
+register_test_exe(transform-clock-gate-fold)
 
 add_executable(transform-repcut-partition-set
     tests/transform/test_repcut_partition_set.cpp
@@ -1057,6 +1084,17 @@ target_compile_definitions(transform-repcut-partition-count
 )
 
 register_test_exe(transform-repcut-partition-count)
+
+foreach(test_name IN ITEMS repcut-assignment-model repcut-cost-model repcut-grhsim-scenarios
+                           repcut-initial-assignment grhsim-assignment-proposal)
+    string(REPLACE "-" "_" test_file ${test_name})
+    add_executable(transform-${test_name} tests/transform/test_${test_file}.cpp)
+    target_link_libraries(transform-${test_name} PRIVATE wolvrix-lib)
+    register_test_exe(transform-${test_name})
+endforeach()
+target_compile_definitions(transform-repcut-cost-model PRIVATE
+    WOLV_REPCUT_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}"
+)
 
 # ingest: FIRRTL syntax, combinational lowering, and semantic-tree boundaries
 foreach(test_name firrtl-node-attributes firrtl-parser firrtl-comb firrtl-aggregate firrtl-array-update firrtl-widths firrtl-state firrtl-memory firrtl-effects firrtl-semantic-tree ingest-mixed ingest-indexes)

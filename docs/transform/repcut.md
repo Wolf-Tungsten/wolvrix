@@ -68,7 +68,19 @@
 | `-partitioner` | `mt-kahypar` | 分区后端 |
 | `-mtkahypar-preset` | `deterministic-quality` | mt-kahypar 预设；`repcut` 会强制使用确定性 preset |
 | `-mtkahypar-threads` | `0` | 线程数，`0` 表示后端默认 |
+| `-weight-mode` | `baseline` | `closure-aware` 将共享计算的份额计入超图平衡权重，并用实际闭包负载细化求解结果 |
+| `-cost-model` | `legacy` | 可选 `verilator-v1`、`verilator-lowered-v1`、`grhsim-v1` |
+| `-communication-weight-scale` | `1` | 超边通信权重倍率 |
+| `-communication-receiver-weight-scale` | `0` | 闭包细化中的接收侧通信权重 |
+| `-communication-value-edge-weight-scale` | `0` | 多 ASC 消费的宽值增加独立的通信超边 |
+| `-max-boundary-bundle-bits` | `2048` | 物理包的位宽上限，`0` 表示不限。接收端按原始位序重组超宽值 |
+| `-initial-assignment` | `solver` | `grhsim-terminal-v1` 或 `grhsim-terminal-state-v1` 需要 `grhsim-v1` 和 `closure-aware`，并依据求解结果的资源预算放置终端 ASC |
+| `-initial-core-imbalance-factor` | `0.05` | 终端 ASC 分配中用于求解核心超图的不平衡因子 |
 | `-keep-intermediate-files` | false | 是否保留中间文件 |
+
+原生流程设置 `RepcutOptions::replicateClockGateLatches` 或
+`WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE=1` 后，会把满足条件的一位锁存器及其输入组合锥复制到消费分区。
+组合锥可依赖主输入、常量、仅由上升沿更新的寄存器和可复制的上游锁存器。其余锁存器读和非上升沿状态读使用独立的边界包。
 
 ## 示例
 

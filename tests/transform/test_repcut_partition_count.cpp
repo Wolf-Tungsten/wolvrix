@@ -1,8 +1,10 @@
 #include "core/wolvrix.hpp"
 #include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
+#include "transform/pass_factory.hpp"
 #include "transform/repcut.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -68,6 +70,23 @@ namespace
 
 int main()
 {
+    for (const std::string_view flag : {"-max-boundary-bundle-bits=17", "-max-boundary-bundle-bits=0"})
+    {
+        std::string error;
+        if (!makePass("repcut", std::array{flag}, error))
+        {
+            return fail("expected a valid boundary bundle size");
+        }
+    }
+    for (const std::string_view flag : {"-max-boundary-bundle-bits=", "-max-boundary-bundle-bits=-1",
+                                       "-max-boundary-bundle-bits=2147483648", "-max-boundary-bundle-bits=12x"})
+    {
+        std::string error;
+        if (makePass("repcut", std::array{flag}, error) || error.find("max-boundary-bundle-bits") == std::string::npos)
+        {
+            return fail("expected an invalid boundary bundle size diagnostic");
+        }
+    }
     const std::vector<std::size_t> partitionCounts = {64, 512, 4096};
     for (const std::size_t partitionCount : partitionCounts)
     {

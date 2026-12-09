@@ -17,6 +17,8 @@ namespace wolvrix::lib::transform::detail
         uint32_t ownerPart = 0;
         int64_t width = 0;
         std::vector<uint32_t> dstParts;
+        bool negedgeMutable = false;
+        bool twoState = false;
     };
 
     struct RepcutBoundaryBundle
@@ -26,6 +28,8 @@ namespace wolvrix::lib::transform::detail
         std::string dstSignature;
         std::vector<uint64_t> members;
         int64_t totalWidth = 0;
+        // A nonnegative offset describes one fragment of an oversized value.
+        int64_t sourceLowBit = -1;
     };
 
     struct RepcutBoundaryBundleMember
@@ -41,7 +45,8 @@ namespace wolvrix::lib::transform::detail
         std::unordered_map<uint64_t, RepcutBoundaryBundleMember> members;
     };
 
-    RepcutBoundaryBundleResult buildRepcutBoundaryBundles(std::span<const RepcutBoundaryValueDesc> values);
+    RepcutBoundaryBundleResult buildRepcutBoundaryBundles(std::span<const RepcutBoundaryValueDesc> values,
+                                                         uint32_t maxBits = 0);
 
 } // namespace wolvrix::lib::transform::detail
 

@@ -2,6 +2,8 @@
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/ops.hpp"
 #include "transform/redundant_elim.hpp"
+#include "transform/simplify.hpp"
+#include "transform/verify.hpp"
 #include "transform/const_fold.hpp"
 #include "core/transform.hpp"
 #include "ingest/node_attributes.hpp"
@@ -9,8 +11,11 @@
 
 #include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace wolvrix::lib::transform;
 using namespace wolvrix::lib::core;
@@ -24,10 +29,164 @@ namespace
         return 1;
     }
 
+    namespace op = wolvrix::lib::dialect::grh::op;
+
+    struct SlicePiece
+    {
+        std::size_t source;
+        int32_t low;
+        int32_t high;
+    };
+
+    slang::SVInt readConcatTestValue(const Graph &graph, ValueId value,
+                                     const std::array<slang::SVInt, 2> &inputs)
+    {
+        const OperationId def = graph.valueDef(value);
+        slang::SVInt result;
+        if (graph.valueIsInput(value))
+        {
+            result = inputs[graph.inputPortValue("x") == value ? 0 : 1];
+        }
+        else if (graph.opKind(def) == op::sliceStatic)
+        {
+            const auto slice = graph.getOperation(def);
+            const auto low = static_cast<int32_t>(std::get<int64_t>(*slice.attr("sliceStart")));
+            const auto high = static_cast<int32_t>(std::get<int64_t>(*slice.attr("sliceEnd")));
+            result = readConcatTestValue(graph, slice.operands()[0], inputs).slice(high, low);
+        }
+        else if (graph.opKind(def) == op::concat)
+        {
+            std::vector<slang::SVInt> operands;
+            for (const auto operand : graph.opOperands(def))
+                operands.push_back(readConcatTestValue(graph, operand, inputs));
+            result = slang::SVInt::concat(operands);
+        }
+        else
+        {
+            throw std::runtime_error("unexpected operation in concat slice regression");
+        }
+        result = result.resize(graph.valueWidth(value));
+        result.setSigned(graph.valueSigned(value));
+        return result;
+    }
+
+    void checkConcatSlices(const std::string &name, int32_t width,
+                           std::initializer_list<SlicePiece> pieces, std::size_t expectedOperands,
+                           bool signedSource, bool shapedSource = false,
+                           LogicDomain domain = LogicDomain::FourState)
+    {
+        Design design;
+        auto &graph = design.createGraph("concat_slices");
+        const std::array<int64_t, 1> shape{2};
+        const auto sourceShape = shapedSource ? std::span<const int64_t>{shape} : std::span<const int64_t>{};
+        const std::array sources{
+            graph.createValue(graph.internSymbol("x"), width, signedSource, ValueType::Logic, sourceShape, domain),
+            graph.createValue(graph.internSymbol("y"), width, signedSource, ValueType::Logic, sourceShape, domain)};
+        graph.bindInputPort("x", sources[0]);
+        graph.bindInputPort("y", sources[1]);
+        const auto concat = graph.createOperation(op::concat);
+        int32_t resultWidth = 0;
+        ValueId tap{};
+        for (const auto &piece : pieces)
+        {
+            const auto pieceWidth = piece.high - piece.low + 1;
+            const auto value = !tap.valid()
+                ? graph.createValue(graph.internSymbol("tap"), pieceWidth, false, ValueType::Logic, {}, domain)
+                : graph.createTemporaryValue(pieceWidth, false, ValueType::Logic, {}, domain);
+            const auto slice = graph.createOperation(op::sliceStatic);
+            graph.addOperand(slice, sources[piece.source]);
+            graph.addResult(slice, value);
+            graph.setAttr(slice, "sliceStart", int64_t{piece.low});
+            graph.setAttr(slice, "sliceEnd", int64_t{piece.high});
+            graph.addOperand(concat, value);
+            if (!tap.valid())
+                tap = value;
+            resultWidth += pieceWidth;
+        }
+        graph.addDeclaredSymbol(graph.valueSymbol(tap));
+        graph.bindOutputPort("tap", tap);
+        const auto joinedName = graph.internSymbol("joined");
+        const auto joined = graph.createValue(joinedName, resultWidth, false, ValueType::Logic, {}, domain);
+        graph.addDeclaredSymbol(joinedName);
+        graph.addResult(concat, joined);
+        graph.bindOutputPort("joined", joined);
+
+        const auto literal = [=](std::string_view pattern)
+        {
+            std::string text = std::to_string(width) + "'b";
+            for (int32_t bit = 0; bit < width; ++bit)
+                text += pattern[bit % pattern.size()];
+            return slang::SVInt::fromString(text);
+        };
+        const std::array inputs{
+            std::array{literal("1100101"), literal("0110100")},
+            std::array{literal(domain == LogicDomain::TwoState ? "01110" : "01zx0"),
+                       literal(domain == LogicDomain::TwoState ? "10001" : "z10x1")}};
+        std::array<std::array<slang::SVInt, 2>, 2> expected;
+        for (std::size_t i = 0; i < inputs.size(); ++i)
+            expected[i] = {readConcatTestValue(graph, joined, inputs[i]),
+                           readConcatTestValue(graph, tap, inputs[i])};
+
+        PassManager redundant;
+        redundant.options().keepDeclaredSymbols = true;
+        redundant.addPass(std::make_unique<RedundantElimPass>());
+        PassDiagnostics diagnostics;
+        if (!redundant.run(design, diagnostics).success || diagnostics.hasError() ||
+            graph.opOperands(concat).size() != expectedOperands)
+            throw std::runtime_error(name + ": wrong number of operands after coalescing");
+        if (expectedOperands == 1)
+        {
+            const auto merged = graph.opOperands(concat)[0];
+            if (graph.valueDomain(merged) != domain || !graph.valueShape(merged).empty() ||
+                (resultWidth == width && merged != sources[0]) ||
+                (resultWidth != width && graph.opKind(graph.valueDef(merged)) != op::sliceStatic))
+                throw std::runtime_error(name + ": wrong merged value");
+        }
+
+        PassManager simplify;
+        simplify.options().keepDeclaredSymbols = true;
+        simplify.addPass(std::make_unique<SimplifyPass>());
+        simplify.addPass(std::make_unique<GrhVerifyPass>());
+        if (!simplify.run(design, diagnostics).success || diagnostics.hasError() ||
+            simplify.run(design, diagnostics).changed)
+            throw std::runtime_error(name + ": simplify or verification failed to reach a fixed point");
+        if (graph.outputPortValue("joined") != joined || graph.outputPortValue("tap") != tap ||
+            graph.valueSigned(joined) || !graph.isDeclaredSymbol(joinedName))
+            throw std::runtime_error(name + ": observable values changed");
+        for (std::size_t i = 0; i < inputs.size(); ++i)
+        {
+            if (!exactlyEqual(readConcatTestValue(graph, joined, inputs[i]), expected[i][0]) ||
+                !exactlyEqual(readConcatTestValue(graph, tap, inputs[i]), expected[i][1]))
+                throw std::runtime_error(name + ": output bit pattern changed");
+        }
+    }
+
 } // namespace
 
 int main()
 {
+    try
+    {
+        for (const bool isSigned : {false, true})
+        {
+            checkConcatSlices("wide whole", 129, {{0, 97, 128}, {0, 65, 96}, {0, 33, 64}, {0, 0, 32}}, 1, isSigned);
+            checkConcatSlices("partial", 66, {{0, 40, 64}, {0, 20, 39}, {0, 9, 19}}, 1, isSigned);
+            checkConcatSlices("two sources", 32, {{0, 8, 15}, {0, 0, 7}, {1, 16, 31}, {1, 0, 15}}, 2, isSigned);
+            checkConcatSlices("gap", 32, {{0, 24, 31}, {0, 8, 15}, {0, 0, 7}}, 2, isSigned);
+            checkConcatSlices("reversed", 32, {{0, 0, 7}, {0, 8, 15}, {0, 16, 23}}, 3, isSigned);
+            checkConcatSlices("overlap", 32, {{0, 8, 15}, {0, 0, 9}}, 2, isSigned);
+            checkConcatSlices("repeated", 32, {{0, 0, 7}, {0, 0, 7}}, 2, isSigned);
+            checkConcatSlices("different sources", 32, {{0, 8, 15}, {1, 0, 7}}, 2, isSigned);
+        }
+        checkConcatSlices("shaped source", 32, {{0, 16, 31}, {0, 0, 15}}, 2, false, true);
+        checkConcatSlices("two-state partial", 32, {{0, 16, 23}, {0, 8, 15}}, 1, false, false,
+                          LogicDomain::TwoState);
+    }
+    catch (const std::exception &error)
+    {
+        return fail(error.what());
+    }
+
     wolvrix::lib::core::Design design;
     wolvrix::lib::core::Graph &graph = design.createGraph("g");
 

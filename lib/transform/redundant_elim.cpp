@@ -784,7 +784,8 @@ namespace wolvrix::lib::transform
                 if (opKind == ::wolvrix::lib::dialect::grh::op::concat &&
                     operands.size() >= 2 && results.size() == 1)
                 {
-                    const wolvrix::lib::core::ValueId resultId = results[0];
+                    using namespace wolvrix::lib::core;
+                    const ValueId resultId = results[0];
                     if (!resultId.valid())
                     {
                         continue;
@@ -862,12 +863,109 @@ namespace wolvrix::lib::transform
                         changed = true;
                     }
 
-                    if (!changed || failed)
+                    if (failed || flattenedWidth != graph.valueWidth(resultId))
                     {
                         continue;
                     }
 
-                    if (flattenedWidth != graph.valueWidth(resultId))
+                    if (graph.valueType(resultId) == ValueType::Logic &&
+                        graph.valueShape(resultId).empty())
+                    {
+                        struct SliceRange
+                        {
+                            ValueId source;
+                            int64_t low;
+                            int64_t high;
+                        };
+                        const auto sliceRange = [&](ValueId value) -> std::optional<SliceRange>
+                        {
+                            const OperationId def = graph.valueDef(value);
+                            if (!def.valid() ||
+                                graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::sliceStatic ||
+                                !ingest::node::mayInline(graph, opId, def) ||
+                                graph.valueType(value) != ValueType::Logic ||
+                                !graph.valueShape(value).empty())
+                            {
+                                return std::nullopt;
+                            }
+                            const auto args = graph.opOperands(def);
+                            const auto sliceResults = graph.opResults(def);
+                            if (args.size() != 1 || !args[0].valid() ||
+                                sliceResults.size() != 1 || sliceResults[0] != value)
+                            {
+                                return std::nullopt;
+                            }
+                            const ValueId source = args[0];
+                            const auto low = getIntAttr(graph, def, "sliceStart");
+                            const auto high = getIntAttr(graph, def, "sliceEnd");
+                            if (!low || !high || *low < 0 || *high < *low ||
+                                *high >= graph.valueWidth(source) ||
+                                *high - *low + 1 != graph.valueWidth(value) ||
+                                graph.valueType(source) != ValueType::Logic ||
+                                graph.valueDomain(value) != graph.valueDomain(source) ||
+                                !graph.valueShape(source).empty())
+                            {
+                                return std::nullopt;
+                            }
+                            return SliceRange{source, *low, *high};
+                        };
+
+                        std::size_t kept = 0;
+                        for (std::size_t first = 0; first < flattenedOperands.size();)
+                        {
+                            auto range = sliceRange(flattenedOperands[first]);
+                            std::size_t end = first + 1;
+                            if (range)
+                            {
+                                while (end < flattenedOperands.size())
+                                {
+                                    const auto next = sliceRange(flattenedOperands[end]);
+                                    // Concat operands run from the most significant bits to the least.
+                                    if (!next || next->source != range->source ||
+                                        next->high + 1 != range->low)
+                                    {
+                                        break;
+                                    }
+                                    range->low = next->low;
+                                    ++end;
+                                }
+                            }
+                            if (end == first + 1 || range->source == resultId ||
+                                dependsTransitivelyOn(graph, range->source, resultId))
+                            {
+                                for (; first < end; ++first)
+                                {
+                                    flattenedOperands[kept++] = flattenedOperands[first];
+                                }
+                                continue;
+                            }
+
+                            ValueId merged = range->source;
+                            if (range->low != 0 || range->high + 1 != graph.valueWidth(range->source))
+                            {
+                                const auto domain = graph.valueDomain(range->source);
+                                const auto width = static_cast<int32_t>(range->high - range->low + 1);
+                                merged = graph.createValue(width, false, ValueType::Logic, {}, domain);
+                                const OperationId slice =
+                                    graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic);
+                                graph.addOperand(slice, range->source);
+                                graph.addResult(slice, merged);
+                                graph.setAttr(slice, "sliceStart", range->low);
+                                graph.setAttr(slice, "sliceEnd", range->high);
+                                const auto loc = core::detail::makeTransformSrcLoc("redundant-elim", "concat_slices");
+                                graph.setOpSrcLoc(slice, loc);
+                                graph.setValueSrcLoc(merged, loc);
+                                core::detail::inheritOrigin(graph, slice, {opId});
+                                ingest::node::copyMembers(graph, opId, slice);
+                            }
+                            flattenedOperands[kept++] = merged;
+                            changed = true;
+                            first = end;
+                        }
+                        flattenedOperands.resize(kept);
+                    }
+
+                    if (!changed)
                     {
                         continue;
                     }
@@ -894,7 +992,7 @@ namespace wolvrix::lib::transform
                     catch (const std::exception &ex)
                     {
                         this->error(graph, graph.getOperation(opId),
-                                    std::string("Failed to flatten nested concat: ") + ex.what());
+                                    std::string("Failed to simplify concat operands: ") + ex.what());
                     }
                     continue;
                 }

@@ -122,8 +122,6 @@ static PyMethodDef WolvrixMethods[] = {
      "Finish the native recorder and export the actual after inventory and self-contained evolution."},
     {"session_emit_sv", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_emit_sv), METH_VARARGS | METH_KEYWORDS,
      "session_emit_sv(session, design, output, top=None, split_modules=False) -> (success, diagnostics)"},
-    {"session_emit_grhsim_cpp", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_emit_grhsim_cpp), METH_VARARGS | METH_KEYWORDS,
-     "session_emit_grhsim_cpp(session, design, output, top=None, waveform='off', perf='off') -> (success, diagnostics)"},
     {"session_emit_verilator_repcut_package",
      reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_emit_verilator_repcut_package),
      METH_VARARGS | METH_KEYWORDS,

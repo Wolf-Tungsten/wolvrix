@@ -246,6 +246,9 @@ sess.emit_sv(*, design: str, output: str, top=None, split_modules=False) -> list
 sess.emit_verilator_repcut_package(*, design: str, output: str, top=None) -> list[dict]
 ```
 
+The native GrhSIM workflows are available through `make run_hdlbits_grhsim DUT=001`
+for HDLBits and `make xs_grhsim_p22d` for threaded XiangShan.
+
 Large outputs still go to disk by default. The session is not meant to be a multi-gigabyte artifact cache.
 
 ## Diagnostics

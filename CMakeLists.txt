@@ -246,6 +246,9 @@ set_target_properties(wolvrix-lib PROPERTIES
 
 add_library(wolvrix::lib ALIAS wolvrix-lib)
 
+add_executable(hdlbits-grhsim EXCLUDE_FROM_ALL app/hdlbits_grhsim.cpp)
+target_link_libraries(hdlbits-grhsim PRIVATE wolvrix::lib)
+
 if (DEFINED WOLVRIX_BUILD_PYTHON AND WOLVRIX_BUILD_PYTHON)
     message(WARNING
         "WOLVRIX_BUILD_PYTHON is ignored. "

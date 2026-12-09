@@ -115,6 +115,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/dialect/grh/builders.cpp
     lib/dialect/grh/ops.cpp
     lib/emit/grhsim_activity_model.cpp
+    lib/emit/grhsim_cpp.cpp
     lib/emit/system_verilog.cpp
     lib/emit/verilator_repcut_package.cpp
     lib/ingest/sv.cpp
@@ -564,6 +565,31 @@ add_executable(emit-grhsim-activity-model tests/emit/test_grhsim_activity_model.
 target_link_libraries(emit-grhsim-activity-model PRIVATE wolvrix-lib)
 register_test_exe(emit-grhsim-activity-model)
 
+add_executable(emit-grhsim-execution-plan tests/emit/test_grhsim_execution_plan.cpp)
+target_link_libraries(emit-grhsim-execution-plan PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-execution-plan PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(emit-grhsim-execution-plan)
+
+add_executable(emit-grhsim-cpp-state-order tests/emit/test_emit_grhsim_cpp_state_order.cpp)
+target_link_libraries(emit-grhsim-cpp-state-order PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-cpp-state-order PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(emit-grhsim-cpp-state-order)
+
+add_executable(emit-grhsim-cpp-arrays tests/emit/test_emit_grhsim_cpp_arrays.cpp)
+target_link_libraries(emit-grhsim-cpp-arrays PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-cpp-arrays PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(emit-grhsim-cpp-arrays)
+
+add_executable(emit-grhsim-accumulate-bank tests/emit/test_emit_grhsim_accumulate_bank.cpp)
+target_link_libraries(emit-grhsim-accumulate-bank PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-accumulate-bank PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(emit-grhsim-accumulate-bank)
+
+add_executable(emit-grhsim-cpp-dpi tests/emit/test_emit_grhsim_cpp_dpi.cpp)
+target_link_libraries(emit-grhsim-cpp-dpi PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-cpp-dpi PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(emit-grhsim-cpp-dpi)
+
 add_executable(emit-grhsim-bool-lane-planner tests/emit/test_grhsim_bool_lane_planner.cpp)
 target_link_libraries(emit-grhsim-bool-lane-planner PRIVATE wolvrix-lib)
 register_test_exe(emit-grhsim-bool-lane-planner)
@@ -887,6 +913,16 @@ target_compile_definitions(transform-activity-schedule
 )
 
 register_test_exe(transform-activity-schedule)
+
+add_executable(transform-activity-shared-components
+    tests/transform/test_activity_shared_components.cpp
+)
+register_test_exe(transform-activity-shared-components)
+
+add_executable(transform-activity-shared-refinement
+    tests/transform/test_activity_shared_refinement.cpp
+)
+register_test_exe(transform-activity-shared-refinement)
 
 add_executable(transform-xmr-resolve-inout
     tests/transform/test_xmr_resolve_inout.cpp

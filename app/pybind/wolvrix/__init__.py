@@ -357,6 +357,32 @@ class Session:
             output=output,
         )
 
+    def emit_grhsim_cpp(
+        self,
+        *,
+        design: str,
+        output: str,
+        top: list[str] | None = None,
+        waveform: str = "off",
+        perf: str = "off",
+    ) -> list[dict]:
+        self._ensure_open()
+        success, diagnostics = _native.session_emit_grhsim_cpp(
+            self._capsule,
+            design=design,
+            output=output,
+            top=top or [],
+            waveform=waveform,
+            perf=perf,
+        )
+        return self._complete_action(
+            "emit_grhsim_cpp",
+            diagnostics,
+            success=bool(success),
+            design=design,
+            output=output,
+        )
+
     def graph_metadata(self, *, design: str, top: str | None = None) -> dict:
         """Read the graph's serializable metadata, without copying its entities."""
         self._ensure_open()

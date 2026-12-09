@@ -77,8 +77,13 @@ namespace wolvrix::lib::emit
             bool shadowed = false;
             bool memory = false;
             core::ValueId enable;
+            core::ValueId data;
             core::ValueId mask;
+            std::vector<core::ValueId> indices;
             uint32_t dataWidth = 0;
+            std::size_t rowCount = 1;
+            int64_t writerOrder = 0;
+            bool broadcast = false;
             // Literal proofs from the same backend constant reader used for
             // lowering. Unknown includes dynamic predicates and X/Z literals.
             Predicate enableProof = Predicate::Unknown;
@@ -158,6 +163,9 @@ namespace wolvrix::lib::emit
         std::vector<StateActivation> states;
         std::vector<Event> events;
         std::vector<Write> writes;
+        // For each entry, apply the active writes to one state in this order
+        // after the regular commit batches. Operands still hold compute results.
+        std::vector<std::vector<core::OperationId>> orderedWritesByState;
         std::vector<CommitEventCheck> commitEventChecks;
         std::vector<CommitWriteRun> commitWriteRuns;
         std::vector<ComputeLowering> computeLowering;

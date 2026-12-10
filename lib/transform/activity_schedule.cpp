@@ -2177,6 +2177,13 @@ namespace wolvrix::lib::transform
                     const auto originalOperands = graph_.opOperands(opId);
                     std::vector<wolvrix::lib::core::ValueId> operands(originalOperands.begin(), originalOperands.end());
                     const std::size_t operandCount = operands.size();
+                    // Keep independently changing fields of a large packed bus in
+                    // separate producer cones. A change to one field would otherwise
+                    // evaluate the address and control logic for all of the others.
+                    constexpr int32_t kWideConcatBoundaryBits = 4096;
+                    const bool wideGather = graph_.opKind(opId) == grhOp::concat && operandCount > 1 &&
+                        !graph_.opResults(opId).empty() &&
+                        graph_.valueWidth(graph_.opResults(opId).front()) >= kWideConcatBoundaryBits;
                     for (std::size_t operandIndex = 0; operandIndex < operandCount; ++operandIndex)
                     {
                     if (operandIndex >= operands.size())
@@ -2271,7 +2278,7 @@ namespace wolvrix::lib::transform
                         ++build_.stats.computeNodeBoundaryInputDeclared;
                         continue;
                     }
-                    if (!isLocalSharedComputeOpKind(graph_.opKind(defOp)))
+                    if (wideGather || !isLocalSharedComputeOpKind(graph_.opKind(defOp)))
                     {
                         // A boundary value still needs a producer when the op is pure.
                         ensureComputeNodeForOp(defOp, true);
@@ -2281,7 +2288,10 @@ namespace wolvrix::lib::transform
                         }
                         addBoundary(nodeId, operand);
                         ++build_.stats.computeNodeBoundaryInputsTotal;
-                        ++build_.stats.computeNodeBoundaryInputUnsupported;
+                        if (wideGather)
+                            ++build_.stats.computeNodeBoundaryInputCapacity;
+                        else
+                            ++build_.stats.computeNodeBoundaryInputUnsupported;
                         continue;
                     }
                     ensureOpCapacity(defOp);

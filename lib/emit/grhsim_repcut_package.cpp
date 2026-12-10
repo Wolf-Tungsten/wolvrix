@@ -3676,6 +3676,10 @@ namespace wolvrix::lib::emit
 
             std::vector<WrapperCode::SourceFile> sources;
 
+            const char *peakPart = std::getenv("WOLVRIX_REPCUT_PGO_PEAK_PART");
+            const auto peakLane = peakPart && !hasEarlyUnits
+                ? evalOrderIndexByInstance.find(std::string("part_") + peakPart)
+                : evalOrderIndexByInstance.end();
             std::ostringstream commonSource;
             // mremap(2) and dl_iterate_phdr(3) are GNU/Linux interfaces.
             // Define the feature-test macro before the generated header is
@@ -3691,6 +3695,8 @@ namespace wolvrix::lib::emit
             commonSource << "#include <limits>\n";
             commonSource << "#include <sstream>\n";
             commonSource << "#include <utility>\n";
+            if (peakLane != evalOrderIndexByInstance.end())
+                commonSource << "#include <fstream>\n";
             commonSource << "#if defined(__linux__)\n";
             commonSource << "#include <link.h>\n";
             commonSource << "#include <sys/mman.h>\n";
@@ -3850,6 +3856,53 @@ namespace wolvrix::lib::emit
             commonSource << "  return {};\n";
             commonSource << "#endif\n";
             commonSource << "}\n\n";
+            if (peakLane != evalOrderIndexByInstance.end())
+            {
+                commonSource << R"cpp(#if defined(__linux__)
+// Keep each set of communicating lanes together when placing the critical
+// partition on the larger L3 of an asymmetric dual-cache package.
+void wolvi_repcut_place_peak_lane(std::vector<int>& cpus, std::size_t peak) {
+  struct Domain {
+    int cacheId = -1;
+    unsigned sizeKiB = 0;
+    std::vector<std::size_t> lanes;
+  };
+  Domain domains[2];
+  int socket = -1;
+  std::vector<int> cores;
+  std::size_t peakDomain = 0;
+  for (std::size_t lane = 0; lane < cpus.size(); ++lane) {
+    const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpus[lane]);
+    const std::string cache = base + "/cache/index3/";
+    int level, id, package, core;
+    unsigned size;
+    char unit;
+    if (!(std::ifstream(cache + "level") >> level) || level != 3 ||
+        !(std::ifstream(cache + "id") >> id) || id < 0 ||
+        !(std::ifstream(cache + "size") >> size >> unit) || unit != 'K' || size == 0 ||
+        !(std::ifstream(base + "/topology/physical_package_id") >> package) || package < 0 ||
+        !(std::ifstream(base + "/topology/core_id") >> core) || core < 0) return;
+    if ((socket >= 0 && package != socket) ||
+        std::find(cores.begin(), cores.end(), core) != cores.end()) return;
+    socket = package;
+    cores.push_back(core);
+    const std::size_t group = domains[0].lanes.empty() || id == domains[0].cacheId ? 0 : 1;
+    auto& domain = domains[group];
+    if (!domain.lanes.empty() && (domain.cacheId != id || domain.sizeKiB != size)) return;
+    domain.cacheId = id;
+    domain.sizeKiB = size;
+    domain.lanes.push_back(lane);
+    if (lane == peak) peakDomain = group;
+  }
+  if (domains[0].lanes.size() != domains[1].lanes.size() ||
+      domains[peakDomain].sizeKiB >= domains[1 - peakDomain].sizeKiB) return;
+  for (std::size_t i = 0; i < domains[0].lanes.size(); ++i)
+    std::swap(cpus[domains[0].lanes[i]], cpus[domains[1].lanes[i]]);
+}
+#endif
+
+)cpp";
+            }
             commonSource << "inline bool wolvi_repcut_pin_current_thread(int cpuId) {\n";
             commonSource << "#if defined(__linux__)\n";
             commonSource << "  if (cpuId < 0) {\n";
@@ -4288,6 +4341,12 @@ namespace wolvrix::lib::emit
             commonSource << "  if (phase_pin_threads_) {\n";
             commonSource << "    original_host_cpu_ids_ = phase_cpu_ids_;\n";
             commonSource << "    phase_cpu_ids_.resize(phase_worker_count_);\n";
+            if (peakLane != evalOrderIndexByInstance.end())
+            {
+                commonSource << "#if defined(__linux__)\n"
+                             << "    if (phase_host_participates_) wolvi_repcut_place_peak_lane(phase_cpu_ids_, "
+                             << peakLane->second << ");\n#endif\n";
+            }
             commonSource << "  }\n";
             commonSource << "  std::fprintf(stderr, \"[WOLVI][thread-config] requested=%zu effective=%zu max_parallel=%zu available_cpus=%zu\\n\", requestedWorkers, phase_worker_count_, maxParallelFns, availableCpuCount);\n";
             commonSource << "  part_timing_worker_stats_.assign(phase_worker_count_, {});\n";

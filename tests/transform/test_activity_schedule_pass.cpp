@@ -1280,6 +1280,56 @@ int main()
         }
     }
 
+    for (const int width : {32, 2048})
+    {
+        currentCase = "concat_activity_boundary";
+        Design design;
+        auto &graph = design.createGraph(currentCase);
+        design.markAsTop(currentCase);
+        const auto a = makeValue(graph, "a", width);
+        const auto b = makeValue(graph, "b", width);
+        graph.bindInputPort("a", a);
+        graph.bindInputPort("b", b);
+        const auto field = makeValue(graph, "field", width);
+        const auto producer = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
+                                                    graph.internSymbol("producer"));
+        graph.addOperand(producer, a);
+        graph.addResult(producer, field);
+        const auto bus = makeValue(graph, "bus", 2 * width);
+        const auto pack = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat,
+                                                graph.internSymbol("pack"));
+        graph.addOperand(pack, field);
+        graph.addOperand(pack, b);
+        graph.addResult(pack, bus);
+        graph.bindOutputPort("bus", bus);
+        SessionStore session;
+        PassManager manager;
+        manager.options().session = &session;
+        // Keep the final segmentation from merging distinct producer and concat nodes.
+        manager.addPass(std::make_unique<ActivitySchedulePass>(ActivityScheduleOptions{
+            .path = currentCase, .maxOpInComputeSupernode = 1, .enableCoarsen = false}));
+        PassDiagnostics diags;
+        if (!manager.run(design, diags).success || diags.hasError())
+        {
+            return fail("Could not schedule concat fields");
+        }
+        const auto schedule = loadSchedule(session, currentCase);
+        if (const int rc = validateCommonScheduleShape(graph, schedule); rc != 0)
+        {
+            return rc;
+        }
+        const auto packNode = schedule.opToSupernode->at(pack.index - 1);
+        const auto producerNode = schedule.opToSupernode->at(producer.index - 1);
+        const bool fanout = hasFanoutTo(*schedule.valueFanout, field, packNode);
+        const bool expectBoundary = width == 2048;
+        if ((producerNode != packNode) != expectBoundary || fanout != expectBoundary)
+        {
+            return fail("Unexpected producer activation for concat width " + std::to_string(2 * width) +
+                        " producer=" + std::to_string(producerNode) + " concat=" + std::to_string(packNode) +
+                        " fanout=" + std::to_string(fanout));
+        }
+    }
+
     {
         currentCase = "declared_value_local_compute";
         wolvrix::lib::core::Design design;

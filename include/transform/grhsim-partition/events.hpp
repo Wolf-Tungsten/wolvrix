@@ -93,6 +93,7 @@ private:
         std::uint32_t generation = 0;
         TopReasons outputReasons = 0;
         TopReasons effectReason = 0;
+        std::size_t outputUseOffset = static_cast<std::size_t>(-1);
         bool compute = false;
         bool event = false;
         bool output = false;
@@ -100,7 +101,7 @@ private:
 
         bool isDelayedUse(std::size_t operandIndex) const noexcept;
         bool isComputeUse(std::size_t operandIndex) const noexcept;
-        TopReasons outsideUserReasons(std::size_t operandIndex) const noexcept;
+        TopReasons outsideUserReasons(std::size_t operandIndex, bool outputLocal) const noexcept;
     };
 
     const Slot* lookup(core::OperationId operation) const noexcept;
@@ -108,6 +109,7 @@ private:
     core::GraphId graph_;
     std::vector<Event> events_;
     std::vector<Slot> operations_;
+    std::vector<uint8_t> outputRecomputableUses_;
 
     friend EventAnalysis analyzeEvents(const core::Graph& graph, const Cones& cones,
                                       const DetectorIdentities* detectorIdentities);
@@ -131,7 +133,7 @@ struct EventCensus {
     std::size_t invariantViolations = 0;
 };
 
-EventCensus collectEventCensus(const core::Graph& graph, const EventAnalysis& analysis);
+EventCensus collectEventCensus(const core::Graph& graph, const Cones& cones, const EventAnalysis& analysis);
 
 } // namespace wolvrix::lib::transform::partition
 

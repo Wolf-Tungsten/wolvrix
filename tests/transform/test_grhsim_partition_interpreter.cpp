@@ -824,7 +824,7 @@ struct EventTwoLayerFixture {
         staged::Schedule schedule;
         schedule.capacity = 1;
         schedule.partitionMode = staged::PartitionMode::EventTwoLayer;
-        schedule.cones = staged::classifyCones(graph, 1);
+        schedule.cones = staged::classifyCones(graph, 1, false, {}, true);
         staged::coarsenGraph(graph, schedule, 1);
         staged::partitionGraph(graph, schedule, 1);
         const auto verification = staged::verifyScheduleEvents(graph, schedule);
@@ -910,7 +910,20 @@ void expectNumber(const std::map<std::string, std::string>& values, const std::s
             name + " expected " + std::to_string(expected) + ", got " + value);
 }
 
-void testEventTwoLayerCounter() {
+const staged::Node& computeNodeFor(const staged::Schedule& schedule, OperationId operation) {
+    const auto node = std::ranges::find_if(schedule.nodes, [&](const auto& candidate) {
+        return std::ranges::find(candidate.members, operation) != candidate.members.end();
+    });
+    require(node != schedule.nodes.end(), "Expected a Compute box for the operation");
+    return *node;
+}
+
+bool publishesToOutput(const staged::Schedule& schedule, ValueId value) {
+    const auto boundary = std::ranges::find(schedule.boundaries, value, &staged::Boundary::value);
+    return boundary != schedule.boundaries.end() && boundary->output;
+}
+
+void testEventTwoLayerCounter(bool sharedOutput) {
     EventTwoLayerFixture fixture;
     auto& graph = fixture.graph;
     const auto clk = input(graph, "clk");
@@ -922,10 +935,11 @@ void testEventTwoLayerCounter() {
     op(graph, grh::op::add, "increment_count", {count, one}, {next});
     write(graph, "tick", "count", 0, {always, next, clk});
 
-    const auto visibleCount = fixture.phaseRead("count", "count_output_read", logic(8));
+    const auto visibleCount = sharedOutput ? count : fixture.phaseRead("count", "count_output_read", logic(8));
     const auto inverted = graph.createTemporaryValue(logic(8));
     op(graph, grh::op::bitNot, "invert_count", {visibleCount}, {inverted});
     graph.bindOutputPort("out", inverted);
+    if (sharedOutput) graph.bindOutputPort("count", count);
 
     const auto dormant = graph.createValue(graph.internSymbol("dormant_value"), logic());
     const auto dormantOp = op(graph, grh::op::bitNot, "dormant_op", {clk}, {dormant});
@@ -936,13 +950,21 @@ void testEventTwoLayerCounter() {
             staged::noSemanticOwner, "Counter must retain the dormant operation without a Compute owner");
     require(schedule.compute.size() == 1 && schedule.nodes.front().snEvent->kind == staged::EventKind::Gate,
             "Counter must use one clock-domain Compute box");
+    if (sharedOutput) {
+        require(computeNodeFor(schedule, graph.valueDef(count)).snEvent->kind == staged::EventKind::Gate,
+                "A state read shared with Output must remain in its Compute event domain");
+        require(std::ranges::find(schedule.cones.output, graph.valueDef(count)) != schedule.cones.output.end() &&
+                !publishesToOutput(schedule, count), "The counter must read its register again in Output");
+    }
 
-    EventTwoLayerTrace trace("counter", fixture, schedule);
+    EventTwoLayerTrace trace(sharedOutput ? "shared-scalar-read" : "counter", fixture, schedule);
     expectNumber(trace.check({{"clk", 0}}, {{0, true, false}}).outputs, "out", 0xff);
     const auto& initialSample = trace.interpreter.roundActivity().front().eventSampleSources;
     require(initialSample.size() == 1 && initialSample.front().kind == ScheduleInterpreter::TriggerKind::Initial,
             "Counter must sample Event on its first eval with unchanged inputs");
-    expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "out", 0xfe);
+    const auto rise = trace.check({{"clk", 1}}, {{1, true, true}});
+    expectNumber(rise.outputs, "out", 0xfe);
+    if (sharedOutput) expectNumber(rise.outputs, "count", 1);
     const auto& inputSample = trace.interpreter.roundActivity().front().eventSampleSources;
     require(inputSample.size() == 1 && inputSample.front().kind == ScheduleInterpreter::TriggerKind::Input &&
             inputSample.front().value == clk, "The changed clock input must request Event sampling");
@@ -963,6 +985,185 @@ void testEventTwoLayerCounter() {
         if (!rejected) throw;
     }
     require(rejected, "Counter probe must diagnose the dormant value's missing owner");
+}
+
+void testEventTwoLayerSharedArrayRead() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto advance = input(graph, "advance");
+    const auto offset = input(graph, "offset");
+    const auto enabled = constant(graph, "always_enabled", 1, "1'b1");
+    const auto one = constant(graph, "increment", 8, "8'h01");
+    state(graph, "cursor", logic(), "1'b0");
+    state(graph, "bank", logic(16, {2}), "16'h0903");
+    const auto cursor = read(graph, "cursor", logic());
+    const auto address = graph.createTemporaryValue(logic());
+    op(graph, grh::op::bitXor, "dynamic_address", {cursor, offset}, {address});
+    const auto selected = read(graph, "bank", logic(8), false, {address});
+    const auto nextElement = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::add, "increment_element", {selected, one}, {nextElement});
+    write(graph, "write_element", "bank", 0, {enabled, address, nextElement, clk}, grh::op::registerWriteArrayPort);
+    const auto nextCursor = graph.createTemporaryValue(logic());
+    op(graph, grh::op::bitXor, "advance_cursor", {cursor, advance}, {nextCursor});
+    write(graph, "write_cursor", "cursor", 0, {enabled, nextCursor, clk});
+    graph.bindOutputPort("selected", selected);
+
+    const auto schedule = fixture.partition();
+    const auto reader = graph.valueDef(selected);
+    const auto addressProducer = graph.valueDef(graph.opOperands(reader).front());
+    require(graph.opKind(reader) == grh::op::registerReadArrayPort && addressProducer,
+            "The shared array fixture must retain an indexed read with a derived address");
+    for (const auto operation : {graph.valueDef(cursor), addressProducer, reader}) {
+        require(std::ranges::find(schedule.cones.output, operation) != schedule.cones.output.end() &&
+                computeNodeFor(schedule, operation).snEvent->kind == staged::EventKind::Gate,
+                "Output must recompute the shared array read and its address cone");
+    }
+    require(!publishesToOutput(schedule, selected) && !publishesToOutput(schedule, address),
+            "Output must use its local array read and address values");
+
+    EventTwoLayerTrace trace("shared-array-read", fixture, schedule);
+    expectNumber(trace.check({{"clk", 0}}, {{0, true, false}}).outputs, "selected", 3);
+    expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "selected", 4);
+    expectNumber(trace.check({{"clk", 0}}, {{0, true, false}}).outputs, "selected", 4);
+    const auto advanceRise = trace.check({{"clk", 1}, {"advance", 1}}, {{1, true, true}});
+    expectNumber(advanceRise.states, "bank", 0x0905);
+    expectNumber(advanceRise.states, "cursor", 1);
+    expectNumber(advanceRise.outputs, "selected", 9);
+    expectNumber(trace.check({{"clk", 0}, {"offset", 1}}, {{0, true, false}}).outputs, "selected", 5);
+    expectNumber(trace.check({{"clk", 1}, {"advance", 0}}, {{1, true, true}}).outputs, "selected", 6);
+}
+
+void testEventTwoLayerOutputSample() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enabled = constant(graph, "always_enabled", 1, "1'b1");
+    const auto one = constant(graph, "sample_bias", 64, "64'h01");
+    const auto sampled = graph.createTemporaryValue(logic(64));
+    const auto sample = op(graph, grh::op::systemFunction, "sample_time", {}, {sampled});
+    graph.setAttr(sample, "name", std::string("time"));
+    const auto biased = graph.createTemporaryValue(logic(64));
+    op(graph, grh::op::add, "bias_sample", {sampled, one}, {biased});
+    state(graph, "captured", logic(64), "64'h00");
+    write(graph, "capture_sample", "captured", 0, {enabled, biased, clk});
+    graph.bindOutputPort("sampled", sampled);
+    graph.bindOutputPort("biased", biased);
+
+    const auto schedule = fixture.partition();
+    for (const auto value : {sampled, biased}) {
+        const auto producer = graph.valueDef(value);
+        require(computeNodeFor(schedule, producer).snEvent->kind == staged::EventKind::Top &&
+                publishesToOutput(schedule, value), "A sample and its shared derived value must be published");
+    }
+
+    EventTwoLayerTrace trace("output-sample", fixture, schedule);
+    const auto check = [&](const Inputs& inputs, std::size_t executions, bool edge, uint64_t time, uint64_t captured) {
+        const auto observation = trace.check(inputs, {{executions, true, edge}});
+        expectNumber(observation.states, "captured", captured);
+        expectNumber(observation.outputs, "sampled", time);
+        expectNumber(observation.outputs, "biased", time + 1);
+        require(observation.effects == std::vector<std::string>{"sample_time:"},
+                "An Output publication must reuse the sample taken once in Compute");
+    };
+    check({{"clk", 0}}, 2, false, 1, 0);
+    check({{"clk", 1}}, 3, true, 2, 3);
+    check({{"clk", 0}}, 2, false, 3, 3);
+    check({{"clk", 1}}, 3, true, 4, 5);
+}
+
+void testEventTwoLayerOutputCallResult() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 8);
+    const auto enabled = constant(graph, "always_enabled", 1, "1'b1");
+    const auto foreign = op(graph, grh::op::dpicImport, "foreign");
+    graph.setAttr(foreign, "argsName", std::vector<std::string>{"data"});
+    graph.setAttr(foreign, "argsDirection", std::vector<std::string>{"input"});
+    graph.setAttr(foreign, "argsWidth", std::vector<int64_t>{8});
+    graph.setAttr(foreign, "argsSigned", std::vector<bool>{false});
+    graph.setAttr(foreign, "hasReturn", true);
+    graph.setAttr(foreign, "returnWidth", int64_t{8});
+    const auto result = graph.createTemporaryValue(logic(8));
+    const auto call = op(graph, grh::op::dpicCall, "event_call", {enable, data, clk}, {result});
+    graph.setAttr(call, "targetImportSymbol", std::string("foreign"));
+    graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
+    const auto inverted = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::bitNot, "invert_result", {result}, {inverted});
+    state(graph, "captured", logic(8), "8'h00");
+    write(graph, "capture_result", "captured", 0, {enabled, inverted, clk});
+    graph.bindOutputPort("held", result);
+    graph.bindOutputPort("inverted", inverted);
+
+    const auto schedule = fixture.partition();
+    require(computeNodeFor(schedule, graph.valueDef(result)).snEvent->kind == staged::EventKind::Gate &&
+            computeNodeFor(schedule, graph.valueDef(inverted)).snEvent->kind == staged::EventKind::Top,
+            "The call keeps its own edge while its pure Output producer inherits all-event demand");
+    require(publishesToOutput(schedule, result) && publishesToOutput(schedule, inverted),
+            "Output must use the held result and the published value derived from it");
+
+    EventTwoLayerTrace trace("output-call-result", fixture, schedule);
+    const auto initial = trace.check({{"clk", 0}, {"enable", 1}, {"data", 11}}, {{1, true, false}});
+    expectNumber(initial.outputs, "held", 0);
+    expectNumber(initial.outputs, "inverted", 255);
+    require(initial.effects.empty(), "The call must wait for its edge");
+    const auto firstRise = trace.check({{"clk", 1}}, {{3, true, true}});
+    expectNumber(firstRise.outputs, "held", 190);
+    expectNumber(firstRise.states, "captured", 65);
+    require(firstRise.effects.size() == 1, "The call must execute once on the rising edge");
+    const auto fall = trace.check({{"clk", 0}, {"data", 73}}, {{0, true, false}});
+    expectNumber(fall.outputs, "held", 190);
+    expectNumber(fall.outputs, "inverted", 65);
+    require(fall.effects.empty(), "Output demand must not call DPI again between edges");
+    const auto secondRise = trace.check({{"clk", 1}}, {{3, true, true}});
+    expectNumber(secondRise.outputs, "held", 252);
+    expectNumber(secondRise.states, "captured", 3);
+    require(secondRise.effects.size() == 1, "The next edge must publish a new held result");
+}
+
+void testEventTwoLayerSharedDelayedDisplay() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto show = input(graph, "show");
+    const auto enabled = constant(graph, "always_enabled", 1, "1'b1");
+    const auto one = constant(graph, "increment", 8, "8'h01");
+    state(graph, "count", logic(8), "8'h00");
+    const auto count = read(graph, "count", logic(8));
+    const auto next = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::add, "increment_count", {count, one}, {next});
+    write(graph, "tick", "count", 0, {enabled, next, clk});
+    const auto complemented = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::bitNot, "complement_count", {count}, {complemented});
+    const auto strobe = op(graph, grh::op::systemTask, "delayed_display", {show, count, complemented, clk});
+    graph.setAttr(strobe, "name", std::string("strobe"));
+    graph.setAttr(strobe, "eventEdge", std::vector<std::string>{"posedge"});
+
+    const auto schedule = fixture.partition();
+    for (const auto value : {count, complemented}) {
+        require(std::ranges::find(schedule.cones.output, graph.valueDef(value)) != schedule.cones.output.end() &&
+                !publishesToOutput(schedule, value), "Delayed display arguments must be evaluated in Output");
+    }
+    require(computeNodeFor(schedule, graph.valueDef(count)).snEvent->kind == staged::EventKind::Gate,
+            "The delayed display must leave the shared read in its Compute event domain");
+
+    EventTwoLayerTrace trace("shared-delayed-display", fixture, schedule);
+    require(trace.check({{"clk", 0}, {"show", 1}}, {{0, true, false}}).effects.empty(),
+            "Initializing Event must not queue the delayed display");
+    const auto checkRise = [&](uint64_t countAfterWrite) {
+        const auto rise = trace.check({{"clk", 1}}, {{2, true, true}});
+        expectNumber(rise.states, "count", countAfterWrite);
+        const auto inverted = slang::SVInt(8, 0xff ^ countAfterWrite, false).toString(slang::LiteralBase::Hex, true, 8);
+        require(rise.effects == std::vector<std::string>{"delayed_display:" + rise.states.at("count") + "," +
+                inverted + ","},
+                "Delayed arguments must see the post-write count");
+    };
+    checkRise(1);
+    require(trace.check({{"clk", 0}}, {{0, true, false}}).effects.empty(),
+            "A falling edge must not queue the delayed display");
+    checkRise(2);
 }
 
 void testEventTwoLayerInputCapture() {
@@ -1182,13 +1383,18 @@ void testEventTwoLayerTiming() {
         void (*run)();
     };
     const DirectedCase cases[] {
-        {"counter", testEventTwoLayerCounter},
+        {"counter", [] { testEventTwoLayerCounter(false); }},
         {"input-capture", testEventTwoLayerInputCapture},
         {"derived-clock", testEventTwoLayerDerivedClock},
         {"latch-feedback", testEventTwoLayerLatchFeedback},
         {"call-reactivate", testEventTwoLayerCallReactivate},
         {"async-reset", testEventTwoLayerAsyncReset},
         {"nba-wake", testEventTwoLayerNbaWake},
+        {"shared-scalar-read", [] { testEventTwoLayerCounter(true); }},
+        {"shared-array-read", testEventTwoLayerSharedArrayRead},
+        {"output-sample", testEventTwoLayerOutputSample},
+        {"output-call-result", testEventTwoLayerOutputCallResult},
+        {"shared-delayed-display", testEventTwoLayerSharedDelayedDisplay},
     };
     bool passed = true;
     for (const auto& test : cases) {

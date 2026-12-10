@@ -377,7 +377,7 @@ void testEventAnnotationOutsideCompute()
         require(compute.kind == EventKind::Gate && compute.detectors == partition::Gate{f.clk},
                 "Removing outside users must leave only the Compute writer's clock");
     }
-    const auto census = partition::collectEventCensus(f.graph, events);
+    const auto census = partition::collectEventCensus(f.graph, cones, events);
     require(census.outputOnly == 2 && census.outputOnlyReturningToGate == 2 && census.returnsToGate == 6,
             "Wrong census of operations restored to a detector set");
     require(census.invariantCheckedEdges > 0 && census.invariantViolations == 0,
@@ -1061,7 +1061,8 @@ partition::Schedule buildPartition(Fixture& fixture, partition::PartitionMode mo
     schedule.partitionMode = mode;
     schedule.boundaryCost = partition::costPartitionBoundaryCost;
     schedule.fixedCost = partition::costPartitionFixedCost;
-    schedule.cones = partition::classifyCones(graph, threads, true);
+    schedule.cones = partition::classifyCones(graph, threads, mode != partition::PartitionMode::EventTwoLayer, {},
+                                              mode == partition::PartitionMode::EventTwoLayer);
     partition::coarsenGraph(graph, schedule, threads);
     partition::partitionGraph(graph, schedule, threads);
     partition::orderGraph(graph, schedule, threads);
@@ -1328,11 +1329,32 @@ void testSchedulePlanRoundTrip()
     f.declareRegister("b");
     f.write("write_a", "reg", f.clk, f.enable, f.data);
     const auto read = f.read("read_a", "reg");
+    f.edge("observe_a", f.value(read));
     const auto update = f.invert("update_b", f.value(read));
     const auto fire = f.add(grh::op::bitOr, "clk_or_rst", {f.value(f.clk), f.value(f.rst)});
     f.write("write_b", "b", fire, f.enable, f.value(update));
     f.graph.setValueSymbol(f.value(update), f.graph.internSymbol("tap"));
     f.graph.bindOutputPort("tap", f.value(update));
+    SessionStore lateModeSession;
+    runSchedulePass(f.design, lateModeSession, "grhsim-partition-cones", {"-in-memory"});
+    runSchedulePass(f.design, lateModeSession, "grhsim-partition-coarsen", {"-in-memory"});
+    runSchedulePass(f.design, lateModeSession, "grhsim-partition-merge", {"-in-memory", "-partition-mode=event-two-layer"});
+    runSchedulePass(f.design, lateModeSession, "grhsim-partition-order", {"-in-memory"});
+    runSchedulePass(f.design, lateModeSession, "grhsim-partition-verify-events", {"-in-memory"});
+    const auto& lateMode = requireSessionValue<partition::SessionSchedule>(
+        &lateModeSession, partition::scheduleSessionKey(f.graph)).schedule;
+    require(lateMode.cones.outputPhaseLocal && lateMode.cones.outputPublications.empty(),
+            "Choosing the event mode at Merge must use the event Output contract");
+    auto invalidPublication = lateMode;
+    const auto boundary = std::ranges::find(invalidPublication.boundaries, f.value(read), &partition::Boundary::value);
+    require(boundary != invalidPublication.boundaries.end() && boundary->event && !boundary->output,
+            "The shared read must publish to Event only");
+    boundary->output = true;
+    const auto verification = partition::verifyScheduleEvents(f.graph, invalidPublication);
+    require(std::ranges::any_of(verification.diagnostics, [](const auto& issue) {
+        return issue.find("invalid_output_publication") != std::string::npos;
+    }), "An Event boundary cannot claim to publish a recomputed Output value");
+
     const auto stageOne = StoreJson().storeToString(f.design);
     require(stageOne.has_value(), "Cannot store stage-one test input");
     const std::filesystem::path artifacts(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR);
@@ -1565,19 +1587,18 @@ void testEventTwoLayerReconvergence()
 
         const auto schedule = runEventTwoLayerPartition(f);
         const auto joinBox = ownerOf(schedule, join);
-        const auto leftBox = ownerOf(schedule, left);
-        const auto forkBox = ownerOf(schedule, fork);
         require(joinBox != ownerOf(schedule, write) && joinBox == ownerOf(schedule, right) &&
                 joinBox == ownerOf(schedule, privateRead) && joinBox == ownerOf(schedule, update),
                 "The private branch must belong to the write's external expression result");
+        require(ownerOf(schedule, fork) == joinBox && ownerOf(schedule, left) == joinBox &&
+                ownerOf(schedule, read) == joinBox,
+                "Branches and repeated uses must follow the Compute result even with Output-local uses");
         if (exportLeft) {
-            require(leftBox != joinBox && forkBox != leftBox && forkBox != joinBox,
-                    "A visible branch and its producer serving multiple results must stay independent");
-            requireBoxEvent(schedule, left, EventKind::Top);
-            requireBoxEvent(schedule, fork, EventKind::Top);
-        } else {
-            require(forkBox == joinBox && leftBox == joinBox && ownerOf(schedule, read) == joinBox,
-                    "Branches, repeated operands and a private state read must follow one reconvergent result");
+            require(std::ranges::find(schedule.cones.output, left) != schedule.cones.output.end() &&
+                    std::ranges::find(schedule.cones.visible, f.value(left)) == schedule.cones.visible.end() &&
+                    std::ranges::none_of(schedule.boundaries, [&](const auto& boundary) {
+                        return boundary.value == f.value(left) && boundary.output;
+                    }), "An Output-local branch must be evaluated after convergence without a publication");
         }
         requireBoxEvent(schedule, join, EventKind::Gate, {f.clk});
     }

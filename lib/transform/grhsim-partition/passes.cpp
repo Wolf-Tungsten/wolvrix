@@ -303,7 +303,8 @@ public:
                 schedule.capacity = options_.capacity.value_or(
                     schedule.partitionMode == PartitionMode::EventTwoLayer ? 1 : defaultCapacity);
                 checkEventConfiguration(schedule.partitionMode, schedule.capacity, options_.activityDrivenOutputs);
-                schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel);
+                schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel,
+                                               schedule.partitionMode == PartitionMode::EventTwoLayer);
                 eraseSessionValue(key);
                 if (options_.inMemory) {
                     eraseSessionValue(key + "/effect-census");
@@ -345,6 +346,12 @@ public:
                     if (legacy && options_.legacyFixedCost &&
                         !parseNonnegative(*options_.legacyFixedCost, fixedCost))
                         throw std::invalid_argument("Invalid GRHSIM_PARTITION_FIXED_COST: " + *options_.legacyFixedCost);
+                    const bool outputPhaseLocal = mode == PartitionMode::EventTwoLayer;
+                    if (schedule.cones.outputPhaseLocal != outputPhaseLocal) {
+                        schedule.cones = classifyCones(graph, options_.threads, schedule.cones.activityDrivenOutputs,
+                                                       guideModel, outputPhaseLocal);
+                        coarsenGraph(graph, schedule, options_.threads, guideModel);
+                    }
                     schedule.partitionMode = mode;
                     schedule.capacity = capacity;
                     schedule.unboundedSameSource = options_.unboundedSameSource;
@@ -544,7 +551,8 @@ public:
                             return writeEffectCensus(options_.effectCensusOutput, graph, cones, cached != nullptr);
                         };
                         auto snapshot = schedule.cones.activityDrivenOutputs
-                            ? capture(classifyConesForAnalysis(graph, options_.threads, false))
+                            ? capture(classifyConesForAnalysis(graph, options_.threads, false,
+                                schedule.partitionMode == PartitionMode::EventTwoLayer))
                             : capture(schedule.cones);
                         if (cached) {
                             setSessionValue(key + "/effect-census",
@@ -554,7 +562,8 @@ public:
                     }
                     if (!options_.eventCensusOutput.empty()) {
                         if (schedule.cones.activityDrivenOutputs) {
-                            const auto cones = classifyConesForAnalysis(graph, options_.threads, false);
+                            const auto cones = classifyConesForAnalysis(graph, options_.threads, false,
+                                schedule.partitionMode == PartitionMode::EventTwoLayer);
                             writeEventCensus(options_.eventCensusOutput, graph, cones,
                                              options_.eventCensusCanonicalRoots);
                         } else {

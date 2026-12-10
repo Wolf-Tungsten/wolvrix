@@ -10,10 +10,12 @@
 
 | 设计编号 | 规则编号 | 涵盖的现行规则 | 对应的 v2 字段 |
 | --- | --- | --- | --- |
-| A2 | P-28 | P-03、P-09、P-12 | 效果超节点的 `sn_event` |
-| A3 | P-29 | P-04、P-11、P-05 的 `semantic` 第一层 | `grhsim.partition.semantic-owners` 中的语义根索引 |
-| D1 | P-30 | P-07 | 超节点的 `sn_event`、节点内成员执行序及 Compute 顺序 |
-| 定序及边界 | P-10 | P-10 | 有序成员、按模式记录 `kind/gate` 或 `sn_event`、跨节点及跨阶段边界 |
+| Z1 | P-02 | 定锥、主归属、相位可见值 | Output 有序求值列表，Compute 对 Event／Output 发布的 `visible` |
+| A2 | P-28 | P-03、P-09、P-12，按 P-02 确定可吸收的 Compute 私有锥 | 效果超节点的 `sn_event` |
+| A3 | P-29 | P-04、P-11、P-05 的 `semantic` 第一层，按 P-02 确定跨相位读者 | `grhsim.partition.semantic-owners` 中的语义根索引 |
+| D1 | P-30 | P-07，按 P-02 的发布边继承相位需求 | 超节点的 `sn_event`、节点内成员执行序及 Compute 顺序 |
+| 定序及边界 | P-10 | P-10，事件模式按 P-02 判定 Output 发布 | 有序成员、按模式记录 `kind/gate` 或 `sn_event`、跨节点及跨阶段边界 |
+| 事件规则 2 | 事件校验 | 核对空自身事件的生产者，按 P-02 判定 Output 需求 | `sn_event`，结合图内使用关系和相位执行列表重建需求 |
 
 头部的 `partitionMode` 决定节点行格式及阶段三采用的调度校验。分图和计划入口的诊断见[检查清单](partition-rules.md#校验清单)及[事件校验清单](partition-rules.md#事件校验清单)。
 

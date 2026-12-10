@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <unordered_set>
 
 namespace wolvrix::lib::transform::partition {
 namespace {
@@ -30,6 +31,7 @@ void forEachPureUse(const Graph& graph, const EventScheduleView& view, Operation
     const auto* events = view.analysis.find(op);
     if (!events || events->selfEvent != emptyEvent)
         return;
+    const bool outputLocal = isOutputPhaseRecomputable(view.schedule.cones, op);
     for (const auto value : graph.opResults(op)) {
         for (const auto& use : graph.valueUsers(value)) {
             if (view.analysis.isComputeUse(use.operation, use.operandIndex))
@@ -37,10 +39,10 @@ void forEachPureUse(const Graph& graph, const EventScheduleView& view, Operation
             if (const auto outside = view.analysis.outsideUserReasons(use.operation, use.operandIndex))
                 visit(value, use.operation, outside);
         }
-        if (graph.valueIsOutput(value) ||
+        if (!outputLocal && (graph.valueIsOutput(value) ||
             (graph.valueIsInout(value) && std::ranges::any_of(graph.inoutPorts(), [&](const auto& port) {
                 return port.out == value || port.oe == value;
-            })))
+            }))))
             visit(value, OperationId{}, static_cast<TopReasons>(TopReason::OutputConeOrPort));
     }
 }
@@ -52,6 +54,29 @@ std::string_view outsideReason(TopReasons reasons)
             return topReasonName(reason);
     }
     return "outside";
+}
+
+void checkOutputPublications(const Graph& graph, const EventScheduleView& view, EventVerification& result)
+{
+    const auto& publications = view.schedule.cones.outputPublications;
+    std::unordered_set<ValueId, ValueIdHash> pending(publications.begin(), publications.end());
+    const auto report = [&](ValueId value, std::string_view reason) {
+        const auto producer = graph.valueDef(value);
+        const auto owner = producer ? view.owners[producer.index] : noNode;
+        result.add(EventCheck::Rule2, reason, describeMember(graph, view, owner, producer) +
+                   " value=" + graph.valueDisplayName(value));
+    };
+    for (const auto& boundary : view.schedule.boundaries) {
+        if (!boundary.output)
+            continue;
+        const auto producer = graph.valueDef(boundary.value);
+        if (!pending.erase(boundary.value) || view.owners[producer.index] == noNode ||
+            view.owners[producer.index] != boundary.producer)
+            report(boundary.value, "invalid_output_publication");
+    }
+    for (const auto value : publications)
+        if (pending.contains(value))
+            report(value, "missing_output_publication");
 }
 
 void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const EventScheduleView& view,
@@ -195,7 +220,7 @@ EventVerification verifyScheduleEvents(const Graph& graph, const Schedule& sched
     std::vector<OperationId> nbaStates(slots);
     std::vector<uint32_t> memberships(slots);
     std::vector<EventId> nodeEvents(schedule.nodes.size());
-    EventScheduleView view{analysis, identities, owners, nbaStates, nodeEvents};
+    EventScheduleView view{schedule, analysis, identities, owners, nbaStates, nodeEvents};
 
     std::vector<OperationId> firstEffect(schedule.nodes.size());
     std::vector<std::pair<std::size_t, EventId>> mixedEvents;
@@ -372,6 +397,8 @@ EventVerification verifyScheduleEvents(const Graph& graph, const Schedule& sched
             });
         }
     }
+    if (schedule.cones.outputPhaseLocal)
+        checkOutputPublications(graph, view, result);
     verifyEventOrder(graph, schedule, view, result);
     checkSemanticOwnership(graph, schedule, view, result);
     return result;

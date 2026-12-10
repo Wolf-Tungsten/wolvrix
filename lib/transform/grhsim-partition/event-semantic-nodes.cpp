@@ -30,12 +30,14 @@ bool isExpression(const Graph& graph, OperationId operation)
 using VisibleValues = std::unordered_set<ValueId, ValueIdHash>;
 
 std::uint32_t expressionDestination(const Graph& graph, const EventAnalysis& analysis, OperationId operation,
-                                    const VisibleValues& visible, std::span<const std::uint32_t> owners,
+                                    const VisibleValues& visible, bool outputPhaseLocal,
+                                    std::span<const std::uint32_t> owners,
                                     const std::vector<bool>& acceptsExpression)
 {
     std::uint32_t destination = kNoCensusNode;
     for (const auto result : graph.opResults(operation)) {
-        if (visible.contains(result) || graph.valueIsOutput(result) || graph.valueIsInout(result))
+        if (visible.contains(result) ||
+            (!outputPhaseLocal && (graph.valueIsOutput(result) || graph.valueIsInout(result))))
             return kNoCensusNode;
         for (const auto& use : graph.valueUsers(result)) {
             if (analysis.outsideUserReasons(use.operation, use.operandIndex))
@@ -102,7 +104,8 @@ EventNodeOwnership formEventNodes(const Graph& graph, Schedule& schedule, const 
             continue;
         const bool expression = isExpression(graph, operation);
         if (expression)
-            owner = expressionDestination(graph, analysis, operation, visible, ownership.ownerByOp, acceptsExpression);
+            owner = expressionDestination(graph, analysis, operation, visible, schedule.cones.outputPhaseLocal,
+                                          ownership.ownerByOp, acceptsExpression);
         if (owner == kNoCensusNode)
             owner = appendNode(operation, expression);
     }

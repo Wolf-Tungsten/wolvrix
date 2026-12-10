@@ -221,12 +221,12 @@ bool EventAnalysis::Slot::isComputeUse(std::size_t operandIndex) const noexcept
     return compute && !isDelayedUse(operandIndex);
 }
 
-TopReasons EventAnalysis::Slot::outsideUserReasons(std::size_t operandIndex) const noexcept
+TopReasons EventAnalysis::Slot::outsideUserReasons(std::size_t operandIndex, bool outputLocal) const noexcept
 {
-    TopReasons reasons = outputReasons;
+    TopReasons reasons = outputLocal ? 0 : outputReasons;
     if (event)
         reasons |= reasonBit(TopReason::EventCone);
-    if (isDelayedUse(operandIndex))
+    if (isDelayedUse(operandIndex) && !outputLocal)
         reasons |= reasonBit(TopReason::DelayedDisplay);
     return reasons;
 }
@@ -254,7 +254,12 @@ bool EventAnalysis::isComputeUse(OperationId consumer, std::size_t operandIndex)
 TopReasons EventAnalysis::outsideUserReasons(OperationId consumer, std::size_t operandIndex) const noexcept
 {
     const auto* slot = lookup(consumer);
-    return slot ? slot->outsideUserReasons(operandIndex) : 0;
+    if (!slot)
+        return 0;
+    const auto offset = slot->outputUseOffset;
+    const bool outputLocal = offset < outputRecomputableUses_.size() &&
+                             outputRecomputableUses_[offset + operandIndex];
+    return slot->outsideUserReasons(operandIndex, outputLocal);
 }
 
 std::string_view topReasonName(TopReason reason)
@@ -329,9 +334,9 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
     forEachOutputValue(graph, [&](ValueId value) {
         if (const auto producer = graph.valueDef(value)) {
             auto& slot = result.operations_[producer.index];
-            if (slot.output)
+            if (slot.output && !isOutputPhaseRecomputable(cones, producer))
                 slot.outputReasons |= reasonBit(TopReason::OutputConeOrPort);
-            if (slot.compute) {
+            if (slot.compute && !isOutputPhaseRecomputable(cones, producer)) {
                 slot.events.userEvent = topEvent;
                 slot.events.topReasons |= reasonBit(TopReason::OutputConeOrPort);
             }
@@ -346,6 +351,12 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
         if (!consumer.compute && !consumer.output && !consumer.event)
             continue;
         consumer.delayedDisplay = isDelayedDisplay(graph, operation);
+        const auto operands = graph.opOperands(operation);
+        if (cones.outputPhaseLocal && !operands.empty() && (consumer.output || consumer.delayedDisplay)) {
+            consumer.outputUseOffset = result.outputRecomputableUses_.size();
+            for (const auto operand : operands)
+                result.outputRecomputableUses_.push_back(isOutputPhaseRecomputable(cones, graph.valueDef(operand)));
+        }
         if (consumer.output && !consumer.outputReasons)
             consumer.outputReasons = reasonBit(TopReason::OutputConeOrPort);
         if (consumer.compute) {
@@ -358,13 +369,12 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
                 consumer.events.topReasons = 0;
             }
         }
-        const auto operands = graph.opOperands(operation);
         for (std::size_t i = 0; i < operands.size(); ++i) {
             const auto producerOp = graph.valueDef(operands[i]);
             if (!producerOp)
                 continue;
             auto& producer = result.operations_[producerOp.index];
-            if (producer.output) {
+            if (producer.output && !isOutputPhaseRecomputable(cones, producerOp)) {
                 // Output can serve both port publication and delayed task arguments.
                 producer.outputReasons |= consumer.outputReasons;
                 if (consumer.isDelayedUse(i))
@@ -378,7 +388,7 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
                                                              consumer.events.computeUserEvent);
                 producer.events.topReasons |= consumer.events.topReasons | consumer.effectReason;
             }
-            if (const auto outside = consumer.outsideUserReasons(i)) {
+            if (const auto outside = result.outsideUserReasons(operation, i)) {
                 producer.events.userEvent = topEvent;
                 producer.events.topReasons |= outside;
             }
@@ -387,7 +397,7 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
     return result;
 }
 
-EventCensus collectEventCensus(const Graph& graph, const EventAnalysis& analysis)
+EventCensus collectEventCensus(const Graph& graph, const Cones& cones, const EventAnalysis& analysis)
 {
     EventCensus census;
     census.userEvents.resize(analysis.eventCount());
@@ -455,7 +465,9 @@ EventCensus collectEventCensus(const Graph& graph, const EventAnalysis& analysis
         }
     }
     forEachOutputValue(graph, [&](ValueId value) {
-        if (const auto* producer = analysis.find(graph.valueDef(value)))
+        const auto definition = graph.valueDef(value);
+        if (const auto* producer = analysis.find(definition);
+            producer && !isOutputPhaseRecomputable(cones, definition))
             check(*producer, topEvent);
     });
     return census;

@@ -2469,19 +2469,24 @@ void buildBoundaries(const Graph& graph, Schedule& schedule, std::size_t threads
     for (const auto operation : schedule.cones.event)
         for (const auto value : graph.opOperands(operation))
             flags[value.index] |= event;
-    for (const auto operation : schedule.cones.output)
-        for (const auto value : graph.opOperands(operation))
+    if (schedule.cones.outputPhaseLocal) {
+        for (const auto value : schedule.cones.outputPublications)
             flags[value.index] |= output;
-    for (const auto& port : graph.outputPorts())
-        flags[port.value.index] |= output;
-    for (const auto& port : graph.inoutPorts()) {
-        flags[port.out.index] |= output;
-        flags[port.oe.index] |= output;
-    }
-    for (const auto operation : operations)
-        if (isDelayedDisplay(graph, operation))
-            for (const auto value : graph.opOperands(operation).subspan(2))
+    } else {
+        for (const auto operation : schedule.cones.output)
+            for (const auto value : graph.opOperands(operation))
                 flags[value.index] |= output;
+        for (const auto& port : graph.outputPorts())
+            flags[port.value.index] |= output;
+        for (const auto& port : graph.inoutPorts()) {
+            flags[port.out.index] |= output;
+            flags[port.oe.index] |= output;
+        }
+        for (const auto operation : operations)
+            if (isDelayedDisplay(graph, operation))
+                for (const auto value : graph.opOperands(operation).subspan(2))
+                    flags[value.index] |= output;
+    }
     for (const auto& state : schedule.states)
         for (const auto operation : state.nba)
             for (const auto value : graph.opOperands(operation))

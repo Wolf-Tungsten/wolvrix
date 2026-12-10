@@ -313,6 +313,7 @@ Schedule readSchedule(const Graph& graph)
     }
     if (eventTwoLayer && result.cones.activityDrivenOutputs)
         throw std::invalid_argument("Stage-two event-two-layer forbids activity-driven outputs");
+    result.cones.outputPhaseLocal = eventTwoLayer;
     if (const auto setting = graph.metadata(unboundedWritesKey)) {
         const auto* enabled = std::get_if<bool>(&*setting);
         if (!enabled)
@@ -352,6 +353,14 @@ Schedule readSchedule(const Graph& graph)
     result.cones.event = readOperations();
     result.cones.output = readOperations();
     result.cones.visible = reader.list<ValueId>(readValue);
+    if (eventTwoLayer) {
+        auto classified = classifyConesForAnalysis(graph, 1, false, true);
+        if (classified.output != result.cones.output || classified.visible != result.cones.visible)
+            throw std::invalid_argument(
+                "Stage-two Output phase disagrees with the graph. Regenerate v2 from stage one");
+        result.cones.outputPublications = std::move(classified.outputPublications);
+        result.cones.outputRecomputable = std::move(classified.outputRecomputable);
+    }
     result.units = reader.list<OperationId>([&] {
         if (reader.listSize() != 1)
             throw std::invalid_argument("Stage-two coarsening unit must contain one operation");

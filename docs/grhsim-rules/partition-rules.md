@@ -5,7 +5,7 @@
 | 编号 | 名称 | 一句话 |
 | --- | --- | --- |
 | P-01 | 准备解码候选并建立初始组合节点 | 标注等值解码候选，按效果区间和唤醒源分组，或在 `pack` 下沿拓扑序按容量装箱。 |
-| P-02 | 划定执行锥并建立 Compute 单元 | 分配操作的执行域，登记可见值，再把 Compute 主归属的操作排成候选扫描使用的单运算单位。 |
+| P-02 | 划定执行锥并建立 Compute 单元 | 分配执行域，区分 Output 本地求值和 Compute 发布，再把 Compute 主归属的操作排成单运算单位。 |
 | P-03 | 按状态和门分配写节点与调用节点 | 按状态和规范门归并写口，各调用单独成节点。 |
 | P-04 | 将私有生产者并入唯一组合读者 | 将只有一个组合节点读取的私有生产者移到该节点，重新建立组合拓扑和候选指纹。 |
 | P-05 | 按活动代价收缩组合节点 | 按相邻序或图边选对，用发布和节点进入收益权衡额外执行代价。可在压实后按拓扑序和跨箱值数装箱。 |
@@ -31,9 +31,9 @@
 | P-25 | 规划 Compute 活动字的扫描与调用 | 为每个 Compute 活动字选择扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。 |
 | P-26 | 合并相邻的同活动单元 | 由 `need` 匹配直接相连的组合单元，收缩合法的候选直至稳定。 |
 | P-27 | 按活动拆分组合单元 | 按 `need` 分组，拆出能节省加权陪跑且依赖无环的组合单元。 |
-| P-28 | 聚合事件效果节点 | 依次按状态、规范守卫和相邻调用条件聚合，为效果节点确定事件。 |
-| P-29 | 分配事件表达式节点 | 按实际读者确定归属，保留专用节点与对外可见边界。 |
-| P-30 | 构建事件语义依赖 | 建立四类依赖，必要时剥离写序末段，每个语义节点以事件和有序成员入箱。 |
+| P-28 | 聚合事件效果节点 | 按状态、规范守卫和相邻调用条件聚合，按实际 Compute 读者与跨相位发布吸收私有锥。 |
+| P-29 | 分配事件表达式节点 | 按 Compute 读者分配表达式归属，为专用操作和对外发布保留独立节点。 |
+| P-30 | 构建事件语义依赖 | 建立四类依赖，记录实际跨相位发布，必要时剥离写序末段，每个语义节点以事件和有序成员入箱。 |
 
 ## Pass 清单
 
@@ -145,12 +145,15 @@
   | Event：任何 `grhsim.edgeDetect`，及需要 `fire` 的写口和调用的门链 | 收集门链时追到检测器即止，求 Event 锥时仍读取检测器的采样输入。边沿型寄存器写口（标量、带掩码、数组、数组带掩码、整数组填充）以及 `eventDriven=true` 的 `systemTask` / `dpicCall` 取槽 0；`eventGate` 只展开检测器和恰有两个操作数的 `bitOr`，将检测器按 `OperationId.index` 排序去重。缺 `fire`、门值无定义、遇到其他生产者或找不到检测器时报告错误。锁存写口和无事件调用取空门，表示恒真。Event 回溯停于写口、调用及 External 运算。 |
   | Compute：写口、调用及其他 External 运算，加上活动驱动模式下的输出根值的定义 | 回溯停于事件门链。延迟系统任务仅沿槽 0 的 `fire` 和槽 1 的 `callCond` 回溯，实参仍在收敛后读取。 |
   | 输出根值：输出端口、inout 的 `out`/`oe`、延迟任务自槽 2 起的实参 | `strobe`、`monitor`、`fstrobe`、`fmonitor`（可带 `$`）为延迟任务。活动驱动开启时其根值的定义放进 Compute 根，关闭时放进 Output 根。Output 回溯停于事件门链、写口、调用及 External 运算。 |
-  | Compute 结果被相位或外部用途读取 | 按图中值顺序，将输出根值及 Event／Output 列表成员操作数并集中的 Compute 结果各登记一次为 visible。 |
+  | Compute 结果在旧模式被 Event 或 Output 读取 | 按图中值顺序，将输出根值及 Event／Output 列表成员操作数并集中的 Compute 结果各登记一次为 `visible`。 |
+  | Compute 结果在 `event-two-layer` 被 Event 或 Output 读取 | Event 操作数沿原规则登记。Output 根值与操作数只在需要 Compute 发布时登记，含顶层输出、inout 输出及使能、延迟显示实参。 |
+
+- **Output 本地求值** `event-two-layer` 按 SSA 拓扑判断可重算性。纯组合运算、`grh.registerReadPort`、`grh.registerReadArrayPort`、`grh.latchReadPort` 的每个有定义操作数都须可重算，未定义的操作数从当前输入等来源读取。数组读的操作数包含地址，地址锥也随 Output 重算。采样函数、外部效果、带事件调用、边沿检测和保留迭代初值的固定点均不可重算，依赖这些结果的组合定义也不可重算。回溯 Output 时遇到 Compute 主归属且不可重算的定义即读取其发布结果。只在 Output 求值的后续组合运算可使用该边界值。同一可重算运算可同时列在 Compute 和 Output 中，两个相位独立求值并共享状态声明。
 
 - **Compute 单元准备** 定锥后固定执行。按图序先从 `operationEffect == OpEffect::External` 的操作发起深度优先遍历，再补遍历其余操作。按操作数位置访问生产者，跳过无定义值，完成后追加当前操作。SSA 依赖可将较晚枚举的效果提前，其余效果保持图序。三色显式栈跳过已完成项，遇访问中的生产者报 `SSA cycle`。延迟显示只访问槽 0 的 `fire` 与槽 1 的 `callCond`。结果只保留主归属 Compute 的操作，序列化调度读回要求每单位恰有一个成员。
 - **参数** `grhsim-partition-cones` 接收 `-partition-mode`、`-capacity` 和 `-activity-driven-outputs=0/1`，活动驱动输出默认 0。GRHSIM Python 驱动的 `partition.py run`、`emit.py --activity-driven-outputs` 在旧模式缺省按 1 转发、在事件模式缺省按 0 处理。显式 0 时省略 pass 参数。事件模式要求 `capacity == 1` 且 `activityDrivenOutputs=0`。整机选项为 `--event-staged-activity-driven-outputs`，`GRHSIM_PARTITION_ACTIVITY_DRIVEN_OUTPUTS` 默认空，代码生成 Make 入口和专用整机包装转发非空值。粗化接收通用 `-threads`，遍历串行。
-- **例子** `v=bitAnd(a,b)`、`f=edgeDetect(v)`、`registerWritePort(f,en,v)` 写寄存器 `q` → Event 列表为 `[v,f]`，`v` 的主归属为 Compute 且是 visible，写超节点的规范门为 `[f]`。
-- **代码位置** `lib/transform/grhsim-partition/cones.cpp` · `hasFire`、`eventGate`、`isDelayedDisplay`、`walk`、`topologicalOperations`、`classifyCones`；`lib/transform/grhsim-partition/partition.cpp` · `coarsenGraph`；`lib/transform/grhsim-partition/order.cpp` · `computeOperands`、`operationOrder`、`effectTopologicalOperations`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::run`、`makePartitionPass`。
+- **例子** `v=bitAnd(a,b)`、`f=edgeDetect(v)`、`registerWritePort(f,en,v)` 写寄存器 `q` → Event 列表为 `[v,f]`，`v` 的主归属为 Compute 且是 `visible`，写超节点的规范门为 `[f]`。若 `r=read(q)` 同时供 `q <= r+1` 和 `out=r`，Output 按收敛后的 `q` 重新求值 `r`，该端口用途无需登记为 `visible`。
+- **代码位置** `lib/transform/grhsim-partition/cones.cpp` · `hasFire`、`eventGate`、`isDelayedDisplay`、`walk`、`topologicalOperations`、`classifyCones`、`isOutputPhaseRecomputable`；`lib/transform/grhsim-partition/partition.cpp` · `coarsenGraph`；`lib/transform/grhsim-partition/order.cpp` · `computeOperands`、`operationOrder`、`effectTopologicalOperations`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::run`、`makePartitionPass`。
 - **相关代码** `lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
 
 ### P-03 按状态和门分配写节点与调用节点
@@ -630,21 +633,21 @@
 
 ### P-28 聚合事件效果节点
 
-- **做什么**　`event-two-layer` 先归并同状态同事件写口，再归并同事件同规范守卫的写组，最后按效果顺序归并相邻的同事件同条件调用。仅由写节点使用、且只读取本节点所写状态的操作数私有锥整体归入。节点成员数无上限。效果成员的共同自身事件作为 v2 节点行的 `sn_event`。
-- **例子**　`q <= q + 1` 的 `read q` 和加法归入 `q` 的写节点。`q <= r + 1` 中读取其他状态 `r` 的整条私有锥保留在写节点外。
-- **代码位置**　`lib/transform/grhsim-partition/effect-census-aggregation.cpp` · `collectEffectAggregation`
+- **做什么**　`event-two-layer` 先归并同状态同事件写口，再归并同事件同规范守卫的写组，最后按效果顺序归并相邻的同事件同条件调用。仅由写节点使用、且只读取本节点所写状态的操作数私有锥整体归入。按 P-02 判定相位使用，Output 本地重算保留该锥的 Compute 私有性，实际跨相位发布仍使该值对外可见。节点成员数无上限。效果成员的共同自身事件作为 v2 节点行的 `sn_event`。
+- **例子**　`q <= q + 1` 的 `read(q)` 和加法归入 `q` 的写节点，即使顶层端口也在 Output 读取 `q`。`q <= r + 1` 中读取其他状态 `r` 的整条私有锥保留在写节点外。
+- **代码位置**　`lib/transform/grhsim-partition/effect-census-aggregation.cpp` · `collectEffectAggregation`、`absorbPrivateCones`
 
 ### P-29 分配事件表达式节点
 
-- **做什么**　从实际读者逆拓扑归属。所有用途落在同一节点且结果对外不可见时随读者归属，状态读随其唯一结果并为该节点登记读取状态。多结果共用及对外可见结果形成独立的根。解码族、固定点和每个 `sample`／`external` 专用操作独立成节点。使用事件为 `∅` 的操作留在图中且无调度归属。检查点的 `grhsim.partition.semantic-owners` 继续登记各单位的语义根索引。
+- **做什么**　从实际读者逆拓扑归属。所有 Compute 用途落在同一节点且结果对外不可见时随读者归属，状态读随其唯一结果并为该节点登记读取状态。Output 的本地重算按 P-02 独立于 Compute 归属，实际跨相位发布和多结果共用各自保留可见的结果根。解码族、固定点和每个 `sample`／`external` 专用操作独立成节点。使用事件为 `∅` 的操作留在图中且无调度归属。检查点的 `grhsim.partition.semantic-owners` 继续登记各单位的语义根索引。
 - **例子**　`x = f(a); y = g(x, x)` 且 `x` 只供 `y` 时，二者同属 `y` 的节点。`x` 还有独立读者时，`x` 保留自身节点。
-- **代码位置**　`lib/transform/grhsim-partition/event-semantic-nodes.cpp` · `formEventNodes`
+- **代码位置**　`lib/transform/grhsim-partition/event-semantic-nodes.cpp` · `formEventNodes`、`expressionDestination`
 
 ### P-30 构建事件语义依赖
 
-- **做什么**　建立数据、读先于写、写序及外部效果顺序四类边。环涉及活动写口时按状态的 `writerOrder` 自末段剥离到 NBA。按拓扑序每个语义节点独占一个超节点。并列时优先延续上一个节点的事件及直接数据后继，再按原单位序。箱内优先执行已就绪的状态读，保留读地址等 SSA 依赖，最后按写序执行写口。有效果的箱记录成员自身事件，其余箱逆拓扑合并各读者事件。v2 把 `sn_event` 与该箱成员执行序一起保存，状态读写者、NBA、边界和语义归属沿用原记录。
-- **例子**　读取旧 `q` 的节点先于写 `q` 的节点。两个节点各自有独立的效果边界时，即便同事件且相邻也分别成箱。
-- **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`orderEventNodes`、`orderEventMembers`、`publishEventBoxes`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
+- **做什么**　建立数据、读先于写、写序及外部效果顺序四类边。环涉及活动写口时按状态的 `writerOrder` 自末段剥离到 NBA。按拓扑序每个语义节点独占一个超节点。并列时优先延续上一个节点的事件及直接数据后继，再按原单位序。箱内优先执行已就绪的状态读，保留读地址等 SSA 依赖，最后按写序执行写口。有效果的箱记录成员自身事件，其余箱逆拓扑合并各读者事件。Event 的外部读取以及 P-02 判定为实际发布的 Output 边提供 `⊤` 需求，Output 本地求值无需 Compute 发布。v2 把 `sn_event` 与该箱成员执行序一起保存，状态读写者、NBA、边界和语义归属沿用原记录。
+- **例子**　Compute 中读取旧 `q` 的节点先于写 `q` 的节点。Output 在收敛后读取 `q`，即使使用同一个 `ValueId`，仍独立求值并得到写后状态。两个节点各自有独立的效果边界时，即便同事件且相邻也分别成箱。
+- **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`collectNodeEvents`、`orderEventNodes`、`orderEventMembers`、`publishEventBoxes`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
 
 ## 分图结构统计
 
@@ -685,7 +688,7 @@
 | 旧模式 | `kind` 为组合 `0`、写 `1` 或调用 `2`，随后为门检测器列表和有序成员列表。门列表为空表示恒真。 | `[-1, 1, 1, 7, 1, 12]` 表示门为检测器 7、只含写操作 12 的写节点。 |
 | `event-two-layer` | `sn_event` 种类为边沿集合 `4` 或 `⊤` `5`，随后为规范检测器列表和有序成员列表。边沿集合要求至少一个检测器，按检测器运算索引递增且无重复。`⊤` 列表为空。 | `[-1, 4, 1, 7, 3, 10, 11, 12]` 表示由规范检测器 7 驱动，依次运行操作 10、11、12。 |
 
-Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制预算与统计及解码族沿用原字段。活动驱动输出和无上限写为真时记录，同源无上限和三项分图代价仍为构建期参数。事件检测器列表直接保存在节点行。v1 调度检查点须从阶段一输入重建，GRH 图自身的存储版本沿用原版。
+Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制预算与统计及解码族沿用原字段。事件模式的 Output 列表记录该相位的本地求值顺序，可与 Compute 成员引用同一运算。重读时按图恢复 P-02 的可重算性判定并核对记录的 Output 列表与 `visible`，边界的 Output 位表示 Compute 向 Output 的实际发布。活动驱动输出和无上限写为真时记录，同源无上限和三项分图代价仍为构建期参数。事件检测器列表直接保存在节点行。v1 调度检查点须从阶段一输入重建，GRH 图自身的存储版本沿用原版。
 
 旧模式由 `verifySchedule` 校验，事件模式由 `verifyScheduleEvents` 校验。匹配图修订的内存调度只在其模式对应的校验成功后置 `verified`。阶段三的 `preparePlan` 接收已标记的内存调度，或从磁盘读取 v2 并运行同一校验。`runVerifyPlan` 再按计划模式复核调度，旧模式另核对局部计划和形态。事件模式的 `Node::kind` 和 `Node::gate` 是旧类别的临时内存投影，S3 的旧类别统计仍可读取。组合成员与写口或调用同箱时，该投影拒绝交给旧骨架。
 
@@ -766,7 +769,7 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | --- | --- | --- |
 | 有需求事件的 Compute 运算在超节点与 NBA 合计归属一次，空需求运算不执行，副本无自身事件。 | `ownership:` | `verify-events.cpp` · `verifyScheduleEvents` |
 | 规则 1。每个超节点内非空自身事件一致。有自身事件采用其并集，无自身事件沿跨超节点的数据出边逆拓扑继承读者事件。 | `rule 1:` | `verify-events.cpp` · `verifyScheduleEvents`；`events.cpp` · `EventAnalysis::propagateEvents` |
-| 规则 2。只核对空自身事件的生产者，要求其超节点事件包含读者事件。端口、Event、Output、延迟显示参数为 `⊤`，NBA 消费者按该写口自身事件。 | `rule 2:` | `verify-events.cpp` · `verifyScheduleEvents`、`forEachPureUse`；`events.cpp` · `eventContains` |
+| 规则 2。对空自身事件的生产者，要求其超节点事件包含读者事件。Event 读取沿用 `⊤` 需求。输出端口、Output 运算及延迟显示实参仅在读取 Compute 发布结果时提供 `⊤` 需求，按 P-02 判定。NBA 消费者按写口自身事件。事件模式另核对每条实际 Output 发布来自其 Compute 生产箱且恰有一条标记的边界。 | `rule 2:`，Output 边界错误为 `invalid_output_publication` 或 `missing_output_publication`。 | `verify-events.cpp` · `verifyScheduleEvents`、`forEachPureUse`、`checkOutputPublications`；`events.cpp` · `eventContains` |
 | 规则 3。数据、读先于写、同状态写序及外部效果边均向前，箱内先读后写，NBA 为同状态写序末段。 | `rule 3:` | `verify-events-order.cpp` · `verifyEventOrder` |
 | 每个状态的记录读者／写者集合与其成员实际归属一致。 | `activation:` | `verify-events-order.cpp` · `verifyEventOrder` |
 | 有语义归属时核对语义 node、解码族的完整性，以及箱容量 K 或整箱超额簇。 | `two-layer:` | `verify-events.cpp` · `checkSemanticOwnership` |

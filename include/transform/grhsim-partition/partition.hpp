@@ -59,8 +59,13 @@ struct Cones {
     std::vector<core::OperationId> event;
     std::vector<core::OperationId> output;
     std::vector<core::ValueId> visible;
+    std::vector<core::ValueId> outputPublications;
+    std::vector<uint8_t> outputRecomputable;
+    bool outputPhaseLocal = false;
     bool activityDrivenOutputs = false;
 };
+
+bool isOutputPhaseRecomputable(const Cones& cones, core::OperationId operation) noexcept;
 
 struct State {
     core::OperationId declaration;
@@ -273,8 +278,9 @@ std::vector<core::OperationId> topologicalOperations(const core::Graph& graph);
 std::vector<core::OperationId> effectTopologicalOperations(const core::Graph& graph);
 std::vector<core::OperationId> orderedEffects(const core::Graph& graph);
 Cones classifyCones(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs = false,
-                    const guide::Model& model = {});
-Cones classifyConesForAnalysis(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs);
+                    const guide::Model& model = {}, bool outputPhaseLocal = false);
+Cones classifyConesForAnalysis(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs,
+                               bool outputPhaseLocal = false);
 void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                   const guide::Model& model = {});
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,

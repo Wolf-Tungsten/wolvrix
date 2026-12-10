@@ -441,7 +441,8 @@ void absorbPrivateCones(slang::JsonWriter* writer, const Graph& graph, const Con
         uint32_t owner = kNoCensusNode;
         bool shared = false;
         for (const auto value : graph.opResults(operation)) {
-            if (visible.contains(value) || graph.valueIsOutput(value) || graph.valueIsInout(value)) {
+            if (visible.contains(value) ||
+                (!cones.outputPhaseLocal && (graph.valueIsOutput(value) || graph.valueIsInout(value)))) {
                 shared = true;
                 break;
             }

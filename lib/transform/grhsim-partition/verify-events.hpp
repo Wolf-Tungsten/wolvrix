@@ -6,6 +6,7 @@
 namespace wolvrix::lib::transform::partition {
 
 struct EventScheduleView {
+    const Schedule& schedule;
     const EventAnalysis& analysis;
     const DetectorIdentities& identities;
     std::span<const NodeId> owners;

@@ -723,21 +723,14 @@ std::vector<EventId> collectNodeEvents(const Graph& graph, const Schedule& sched
     std::vector<EventId> events(dag.outgoing.size(), emptyEvent);
     for (CensusNode node = 0; node < effectCount; ++node)
         events[node] = aggregation.nodes[node].event;
-    const auto inheritOutside = [&](ValueId value) {
+    // Cones::visible contains Compute publications used by Event or Output.
+    for (const auto value : schedule.cones.visible) {
         const auto producer = graph.valueDef(value);
         if (producer) {
             const auto node = ownership.ownerByOp[producer.index];
             if (node != kNoCensusNode && node >= effectCount)
                 events[node] = topEvent;
         }
-    };
-    for (const auto value : schedule.cones.visible)
-        inheritOutside(value);
-    for (const auto& port : graph.outputPorts())
-        inheritOutside(port.value);
-    for (const auto& port : graph.inoutPorts()) {
-        inheritOutside(port.out);
-        inheritOutside(port.oe);
     }
     std::vector<std::pair<std::size_t, EventId>> nbaDemand;
     for (const auto op : nba) {

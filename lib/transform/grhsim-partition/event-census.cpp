@@ -229,7 +229,7 @@ void writeEventCensus(const std::filesystem::path& path, const core::Graph& grap
     const auto detectorIdentities = canonicalRoots ? std::optional(collectDetectorIdentities(graph)) : std::nullopt;
     const auto* identities = detectorIdentities ? &*detectorIdentities : nullptr;
     const auto analysis = analyzeEvents(graph, cones, identities);
-    const auto census = collectEventCensus(graph, analysis);
+    const auto census = collectEventCensus(graph, cones, analysis);
     std::array<std::size_t, 2> terminalEvents{};
     std::map<EventId, std::size_t> userGates;
     for (EventId event = 0; event < census.userEvents.size(); ++event) {

@@ -5,6 +5,7 @@
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grh/system_function.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
@@ -23,7 +24,8 @@ using OperationSet = std::unordered_set<OperationId, OperationIdHash>;
 using OperationFlags = std::vector<uint8_t>;
 
 OperationFlags walk(const Graph& graph, std::vector<OperationId> pending,
-                    const OperationFlags& gateOperations, Cone phase)
+                    const OperationFlags& gateOperations, Cone phase,
+                    const Cones* outputCones = nullptr, const OperationFlags* compute = nullptr)
 {
     OperationFlags result(gateOperations.size());
     while (!pending.empty()) {
@@ -33,8 +35,13 @@ OperationFlags walk(const Graph& graph, std::vector<OperationId> pending,
             continue;
         const bool effect = isEvent(graph.opKind(operation)) ||
                             operationEffect(graph, operation) == OpEffect::External;
+        const bool outputGateCanBeRecomputed = outputCones &&
+                                               isOutputPhaseRecomputable(*outputCones, operation);
         if (phase == Cone::Compute ? gateOperations[operation.index] :
-                                     effect || (phase == Cone::Output && gateOperations[operation.index]))
+                                     effect || (phase == Cone::Output && gateOperations[operation.index] &&
+                                                !outputGateCanBeRecomputed))
+            continue;
+        if (outputCones && (*compute)[operation.index] && !isOutputPhaseRecomputable(*outputCones, operation))
             continue;
         if (result[operation.index])
             continue;
@@ -55,7 +62,31 @@ bool hasFire(const Graph& graph, OperationId operation)
            (isCall(kind) && kind != sim::op::systemFunction &&
             readAttribute<bool>(graph, operation, "eventDriven").value_or(false));
 }
+
+bool outputDefinitionRecomputable(const Graph& graph, OperationId operation,
+                                 const std::vector<uint8_t>& recomputable)
+{
+    const auto kind = graph.opKind(operation);
+    if (isEvent(kind) || kind == sim::op::edgeDetect || kind == simplify::fixedPoint ||
+        (!isRead(kind) && operationEffect(graph, operation) != OpEffect::Pure))
+        return false;
+    if ((kind == sim::op::systemFunction || kind == grh::op::systemFunction) &&
+        grh::systemFunctionEffect(graph, operation) != "pure")
+        return false;
+    for (const auto operand : graph.opOperands(operation)) {
+        const auto producer = graph.valueDef(operand);
+        if (producer && !recomputable[producer.index])
+            return false;
+    }
+    return true;
+}
 } // namespace
+
+bool isOutputPhaseRecomputable(const Cones& cones, OperationId operation) noexcept
+{
+    return operation && operation.index < cones.outputRecomputable.size() &&
+           cones.outputRecomputable[operation.index] != 0;
+}
 
 bool isDeclaration(OperationKind kind)
 {
@@ -185,7 +216,8 @@ std::vector<OperationId> topologicalOperations(const Graph& graph)
     return result;
 }
 
-Cones classifyConesForAnalysis(const Graph& graph, std::size_t threads, bool activityDrivenOutputs)
+Cones classifyConesForAnalysis(const Graph& graph, std::size_t threads, bool activityDrivenOutputs,
+                               bool outputPhaseLocal)
 {
     constexpr auto event = std::size_t{0};
     constexpr auto output = std::size_t{1};
@@ -262,11 +294,31 @@ Cones classifyConesForAnalysis(const Graph& graph, std::size_t threads, bool act
 
     Cones result;
     result.activityDrivenOutputs = activityDrivenOutputs;
+    result.outputPhaseLocal = outputPhaseLocal;
+    if (outputPhaseLocal) {
+        result.outputRecomputable.resize(gateOperations.size());
+        for (const auto operation : topological)
+            result.outputRecomputable[operation.index] =
+                outputDefinitionRecomputable(graph, operation, result.outputRecomputable);
+        // A shared definition that depends on a sample or an effect is read
+        // at its Compute publication. Output-only expressions can still use it.
+        std::vector<OperationId> outputRoots;
+        outputRoots.reserve(outputValues.size());
+        for (const auto value : outputValues)
+            outputRoots.push_back(graph.valueDef(value));
+        region[output] = walk(graph, std::move(outputRoots), gateOperations, Cone::Output,
+                              &result, &region[compute]);
+    }
     const auto values = graph.values();
     const auto maxValueIndex = values.empty() ? 0 : std::ranges::max(values, {}, &ValueId::index).index;
+    constexpr uint8_t eventUse = 1, outputUse = 2;
     std::vector<uint8_t> external(static_cast<std::size_t>(maxValueIndex) + 1);
+    const auto markOutputUse = [&](ValueId value) {
+        if (!isOutputPhaseRecomputable(result, graph.valueDef(value)))
+            external[value.index] |= outputUse;
+    };
     for (const auto value : outputValues)
-        external[value.index] = 1;
+        markOutputUse(value);
     result.operations.reserve(operations.size());
     for (const auto operation : topological) {
         const bool inEvent = region[event][operation.index];
@@ -275,25 +327,31 @@ Cones classifyConesForAnalysis(const Graph& graph, std::size_t threads, bool act
             result.event.push_back(operation);
         if (inOutput)
             result.output.push_back(operation);
-        if (inEvent || inOutput)
+        if (inEvent)
             for (const auto value : graph.opOperands(operation))
-                external[value.index] = 1;
+                external[value.index] |= eventUse;
+        if (inOutput)
+            for (const auto value : graph.opOperands(operation))
+                markOutputUse(value);
         const auto owner = region[compute][operation.index] ? Cone::Compute :
                            inEvent ? Cone::Event : inOutput ? Cone::Output : Cone::Declaration;
         result.operations.emplace(operation, owner);
     }
     for (const auto value : values) {
         const auto producer = graph.valueDef(value);
-        if (producer && region[compute][producer.index] && external[value.index])
+        if (producer && region[compute][producer.index] && external[value.index]) {
             result.visible.push_back(value);
+            if (outputPhaseLocal && (external[value.index] & outputUse))
+                result.outputPublications.push_back(value);
+        }
     }
     return result;
 }
 
 Cones classifyCones(const Graph& graph, std::size_t threads, bool activityDrivenOutputs,
-                    const guide::Model&)
+                    const guide::Model&, bool outputPhaseLocal)
 {
-    auto result = classifyConesForAnalysis(graph, threads, activityDrivenOutputs);
+    auto result = classifyConesForAnalysis(graph, threads, activityDrivenOutputs, outputPhaseLocal);
     StructurePhases{graph}.recordCones(result);
     return result;
 }

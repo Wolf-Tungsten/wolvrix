@@ -50,13 +50,13 @@
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp`、`passes.cpp`、`include/transform/grhsim-partition/local.hpp` | 按模式准备阶段三的 `LocalPlan` | P-13，调用 S-11、S-13、S-14、S-16、S-23、S-24 |
 | `grhsim-partition-shape` | `lib/transform/grhsim-partition/shape.cpp`、`skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/shape.hpp` | 准备阶段三的调度，规划存储、守卫、活动与求值形态，生成 `Shape` | P-14～P-23，调用 S-16、S-25 和固定代码生成映射 |
 | `grhsim-partition-verify-plan` | `lib/transform/grhsim-partition/verify-plan.cpp`、`passes.cpp` | 按模式复核调度、局部计划及形态。通过后可保存检查点 | [计划校验清单](emit-rules.md#校验清单) |
-| `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/skeleton.hpp` | 旧模式消费既定形态，规划骨架与翻译单元，生成 `Skeleton`。事件模式报告接入轮次 | P-23～P-25，消费 P-14 的回退行 |
+| `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/skeleton.hpp` | 两种模式消费已验证的形态，规划骨架及翻译单元，生成各自求值入口 | P-23～P-25，消费 P-14 的回退行 |
 
 `grhsim-stats -part=partition` 在调度校验后汇总[分图结构统计](#分图结构统计)。`grhsim-stats -part=emit` 在计划校验后统计待发射模型。
 
 ## 动作与日程
 
-[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`pack` 和 `event-two-layer` 以外的模式在定锥前运行 `grhsim-guide` 发布分图指导模型。调度通过校验后，驱动可在同一会话消费调度，也可读入阶段二检查点。旧模式依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。`event-two-layer` 在 `merge` 生成 `K=1` 调度，经事件校验与分图统计后进入阶段三，执行混箱局部规划、形态规划和计划校验，调用骨架规划时报告 `event-two-layer 的代码生成（emit）在 R11–R16 接通`。
+[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`pack` 和 `event-two-layer` 以外的模式在定锥前运行 `grhsim-guide` 发布分图指导模型。`event-two-layer` 在 `merge` 生成 `K=1` 调度并进行事件校验。调度通过相应模式的校验后，驱动可在同一会话消费调度，也可读入阶段二 v2 检查点，再依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。
 
 `partitionAgenda`、`duplicateAgenda`、`orderAgenda`、`orderedGraphAgenda`、`localAgenda`、`shapeAgenda` 和 `skeletonAgenda` 交给 `runAgenda`。v0 的有序单趟动作用 `CandidateSelection::All` 和 `AgendaStop::AfterScan`，组合与效果各自在同一步交错使用其适用动作。成环剥离用 `CandidateSelection::Best` 和 `AgendaStop::NoApplicableCandidate`，每次用状态优先键选择。分图与发射共同使用[调度模型](scheduling-model.md)的相位和正确性条款。
 
@@ -700,7 +700,7 @@
 
 Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制预算与统计及解码族沿用原字段。事件模式的 Output 列表记录该相位的本地求值顺序，可与 Compute 成员引用同一运算。重读时按图恢复 P-02 的可重算性判定并核对记录的 Output 列表与 `visible`，边界的 Output 位表示 Compute 向 Output 的实际发布。活动驱动输出和无上限写为真时记录，同源无上限和三项分图代价仍为构建期参数。事件检测器列表直接保存在节点行。v1 调度检查点须从阶段一输入重建，GRH 图自身的存储版本沿用原版。
 
-旧模式由 `verifySchedule` 校验，事件模式由 `verifyScheduleEvents` 校验。匹配图修订的内存调度只在其模式对应的校验成功后置 `verified`。阶段三的 `preparePlan` 接收已标记的内存调度，或从磁盘读取 v2 并运行同一校验。`runLocal` 按模式构建 `LocalPlan`；`runVerifyPlan` 按模式复核调度，事件模式也重放并校验局部计划，旧模式另核对形态。事件模式混箱的局部计划、验证及改写统计不依赖 `Node::kind` 和 `Node::gate` 的旧类别临时投影。组合成员与写口或调用同箱时，骨架规划仍在 R11–R16 接通诊断处停止。
+旧模式由 `verifySchedule` 校验，事件模式由 `verifyScheduleEvents` 校验。匹配图修订的内存调度只在其模式对应的校验成功后置 `verified`。阶段三的 `preparePlan` 接收已标记的内存调度，或从磁盘读取 v2 并运行同一校验。`runLocal` 按模式构建 `LocalPlan`，`runVerifyPlan` 按模式复核调度及形态，并在事件模式重放校验局部计划。事件模式按实际成员规划混箱，骨架用 `sn_event` 与形态生成阶段入口。合法的组合、写口或调用混箱可通过该入口进入代码生成（emit）。
 
 相关实现见 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `PartitionPass::verifyStageTwo`、`PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`，以及 `lib/transform/grhsim-partition/effect-census-dag.cpp` 的 `setEventNodeLegacyFields`、`requireLegacyEventProjection`。
 
@@ -765,7 +765,7 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 无可剥离状态时检查剩余强连通分量，且定序压实前要求 Compute 序长度等于非空节点数。 | `data or effect dependency cycle from node` 或 `incomplete Compute order without a dependency cycle`。 | `order.cpp` · `chooseState`、`orderGraph` |
 | 读取调度检查点要求 v2，校验长度、分图模式、节点数、节点行与模式的一致性、图内引用、边界掩码 0…7、单操作单位、尾部数据。通用节点引用拒绝小于 -1，由消费者检查上限。解码 owner 有效且唯一、为无门组合节点，比较行数等于节点成员，旧模式至少 8 行，事件模式至少 1 行，常量严格升序。复制统计若存在须为 10 项非负数。旧键 `f54.stage2.duplicate-costs` 在 JSON 装载时拒绝，见[代码生成校验清单](emit-rules.md#校验清单)。 | `Stage-two schedule v1 is unsupported. Regenerate v2 from stage one`、`Unsupported stage-two schedule version`、`Invalid stage-two partition mode`、`Invalid stage-two node count`、`Stage-two node row shape disagrees with … mode` 或其他格式诊断。 | `checkpoint.cpp` · `Reader`、`readSchedule` |
 | 事件模式要求 `capacity == 1` 且关闭活动驱动输出。每个节点成员非空，事件为 `⊤` 或规范非空边沿集合，禁止 `∅`。 | `capacity == 1`、`activityDrivenOutputs=0`、`forbids activity-driven outputs`、`supernode event kind`、`supernode event cannot be ∅`、`event detector count`、`canonical detector list` 或 `event member count`。 | `checkpoint.cpp` · `readSchedule`；`passes.cpp` · `PartitionPass::checkEventConfiguration`；`events.cpp` · `collectDetectorIdentities` |
-| 阶段三接收已验证的会话调度或按模式重新验证磁盘调度。事件模式的骨架入口报接入轮次，混箱另报告投影错误。 | `Verify the current stage-two schedule in this session first`、`event-two-layer 的代码生成（emit）在 R11–R16 接通`，混箱附 `Cannot project mixed supernode`。 | `passes.cpp` · `PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`、`PartitionPass::runSkeleton`；`effect-census-dag.cpp` · `requireLegacyEventProjection` |
+| 阶段三接收已验证的会话调度或按模式重新验证磁盘调度。骨架规划需通过计划校验。 | `Verify the current stage-two schedule in this session first`、`Run grhsim-partition-verify-plan in this session first`。 | `passes.cpp` · `PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`、`PartitionPass::runSkeleton` |
 | 骨架预算为正且表项乘积可表示，单表可入组，形态与骨架的动态计数、活动字寄存器和性能计数开关一致。 | `F54 skeleton options must be positive`、`F54 translation-unit limits overflow`、`F54 table exceeds the translation-unit limit` 或两段开关必须一致的诊断。 | `skeleton.cpp` · `activityTableShardSize`、`planTableGroups`、`planSkeleton` |
 | 分段段尾从非零开始、严格递增，末尾覆盖节点全部语句。有帧字段时必须存在段。 | `Compute node <n> has inconsistent segment boundaries`。 | `verify-plan.cpp` · `verifyShape` |
 | `event-two-layer` 的计划校验按有序混箱成员和 `sn_event` 重放。边界持久槽与 `schedule.boundaries` 一一对应。活动驱动输出关闭时，收敛后端口发布覆盖普通输出和 inout `_out`／`_oe`。Output 重算值使用 Output 相位槽，真实 Compute 发布和输入直通分别使用 Compute 与输入槽。按 [计划校验清单](emit-rules.md#校验清单) 复算边界和状态活动行，检查箱内内联归并、共享表发布、已扫描 `⊤` 掩码及 Event 重采样产点。 | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph`、`Incorrect again …`、`Incorrect need_event …`。 | `shape.cpp` · `planStorageAndScopes`、`afterOutput`；`verify-plan.cpp` · `verifyShape`、`checkActivity`、`checkStatements`、`checkOutputPorts`；`passes.cpp` · `runShape`、`runVerifyPlan` |

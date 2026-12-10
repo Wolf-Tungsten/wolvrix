@@ -941,15 +941,6 @@ private:
         auto& plan = requirePlan(graph);
         if (!plan.verified)
             throw std::invalid_argument("Run grhsim-partition-verify-plan in this session first");
-        if (plan.schedule.partitionMode == PartitionMode::EventTwoLayer) {
-            std::string diagnostic = "event-two-layer 的代码生成（emit）在 R11–R16 接通";
-            try {
-                requireLegacyEventProjection(graph, plan.schedule);
-            } catch (const std::invalid_argument& exception) {
-                diagnostic += "。" + std::string(exception.what());
-            }
-            throw std::invalid_argument(diagnostic);
-        }
         if (!plan.shape)
             throw std::invalid_argument("Run grhsim-partition-shape again to rebuild the skeleton");
         auto shape = std::move(*plan.shape);

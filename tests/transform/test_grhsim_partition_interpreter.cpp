@@ -1,7 +1,13 @@
 #include "core/load.hpp"
+#include "core/store.hpp"
+#include "transform/pass_factory.hpp"
+
+#include "grhsim_emit_trace.hpp"
 
 #include "grhsim_partition_interpreter.hpp"
 
+#include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -804,6 +810,163 @@ void testFixedPoint() {
     }
 }
 
+namespace transform = wolvrix::lib::transform;
+namespace fs = std::filesystem;
+
+fs::path eventModelWork;
+fs::path eventModelRepository;
+
+void runEventPass(Design& design, SessionStore& session, std::string_view name,
+                  std::initializer_list<std::string_view> arguments = {}) {
+    std::string error;
+    auto pass = transform::makePass(name, std::span(arguments), error);
+    require(static_cast<bool>(pass), error);
+    PassManager manager(PassManagerOptions{.session = &session});
+    manager.addPass(std::move(pass));
+    PassDiagnostics diagnostics;
+    if (manager.run(design, diagnostics).success) return;
+    for (const auto& entry : diagnostics.messages())
+        error += entry.message + '\n';
+    throw std::runtime_error(std::string(name) + ": " + error);
+}
+
+void emitEventModel(Design& design, SessionStore& session, const fs::path& directory) {
+    fs::create_directories(directory);
+    runEventPass(design, session, "grhsim-partition-local");
+    runEventPass(design, session, "grhsim-partition-shape", {"-elide-perf-counters=0"});
+    runEventPass(design, session, "grhsim-partition-verify-plan");
+    runEventPass(design, session, "grhsim-stats", {"-part=emit", "-model-output=" + (directory / "stats.json").string()});
+    runEventPass(design, session, "grhsim-partition-skeleton",
+                 {"-elide-perf-counters=0", "-max-function-ops=4"});
+    runEventPass(design, session, "grhsim-emit", {"-output=" + directory.string()});
+}
+
+std::string shellArgument(std::string_view arg) {
+    std::string quoted{"'"};
+    for (const auto c : arg) {
+        if (c == '\'') quoted += "'\\''";
+        else quoted += c;
+    }
+    return quoted + "'";
+}
+
+std::string traceText(const fs::path& path) {
+    std::ifstream in(path);
+    require(static_cast<bool>(in), "Cannot open trace " + path.string());
+    std::string line;
+    std::string result;
+    std::vector<std::string> outputs, states;
+    bool dumping = false;
+    while (std::getline(in, line)) {
+        if (line.starts_with("@output ")) {
+            outputs.push_back(std::move(line));
+            continue;
+        }
+        if (line == "@state") {
+            std::ranges::sort(outputs);
+            for (const auto& output : outputs) result += output + '\n';
+            outputs.clear();
+            dumping = true;
+        } else if (line == "@end") {
+            std::ranges::sort(states);
+            for (const auto& state : states) result += state + '\n';
+            states.clear();
+            dumping = false;
+        } else if (dumping) {
+            const auto first = line.find('=') + 1;
+            const auto nonZero = line.find_first_not_of('0', first);
+            states.push_back(line.substr(0, first) +
+                             (nonZero == std::string::npos ? "0" : line.substr(nonZero)));
+            continue;
+        }
+        result += line + '\n';
+    }
+    return result;
+}
+
+struct EventModelTrace {
+    fs::path directory;
+    std::ofstream inputs, expected;
+    Inputs values;
+    std::size_t ticks = 0;
+
+    explicit EventModelTrace(std::string_view name) {
+        if (!eventModelWork.empty()) {
+            directory = eventModelWork / name;
+            fs::create_directories(directory);
+            inputs.open(directory / "inputs.txt");
+            expected.open(directory / "expected.txt");
+            require(inputs.good() && expected.good(), "Could not open event model trace");
+        }
+    }
+
+    void record(const Graph& graph, const Inputs& step, const Observation& result,
+                const std::vector<ScheduleInterpreter::RoundActivity>& rounds) {
+        if (directory.empty()) return;
+        for (const auto& [name, value] : step) values[name] = value;
+        inputs << ticks;
+        for (const auto& port : graph.inputPorts()) inputs << ' ' << values[std::string(port.name)];
+        inputs << '\n';
+        expected << "@eval " << ticks++ << '\n'
+                 << grhsim_test::effectsText(graph, result.effects, true)
+                 << "@eval-counts 1 1 " << (rounds.size() >= 2) << '\n'
+                 << "@rounds " << rounds.size() << '\n';
+        std::size_t executions = 0;
+        for (const auto& round : rounds) executions += round.executions;
+        expected << "@compute " << executions << '\n';
+        for (const auto& [name, bits] : result.outputs)
+            expected << "@output " << name << '=' << grhsim_test::bitsHex(bits) << '\n';
+        expected << "@state\n";
+        for (const auto& [name, bits] : result.states)
+            expected << name << '=' << grhsim_test::bitsHex(bits) << '\n';
+        expected << "@end\n";
+    }
+
+    void run(Design& design, const staged::Schedule& schedule, bool disk) {
+        if (directory.empty()) return;
+        inputs.close();
+        expected.close();
+        require(inputs.good() && expected.good(), "Could not write event model trace");
+        auto& graph = *design.findGraph("top");
+        SessionStore session;
+        auto model = directory / "model";
+        if (disk) {
+            staged::publishSchedule(graph, schedule);
+            const auto checkpoint = directory / "partition.json";
+            simplify::writeCheckpoint(design, {"top"}, checkpoint);
+            auto candidate = LoadJson().loadFile(checkpoint);
+            emitEventModel(candidate, session, model);
+        } else {
+            const auto key = staged::scheduleSessionKey(graph);
+            session.emplace(key, std::make_unique<SessionSlotValue<staged::SessionSchedule>>(
+                staged::SessionSchedule{design.instanceId(), graph.id(), design.revision(), schedule, true}));
+            emitEventModel(design, session, model);
+        }
+        grhsim_test::writeHarness(graph, directory,
+                                 true, true, false, false, false, true);
+        const auto quote = [](const fs::path& path) { return shellArgument(path.string()); };
+        const auto flags = " CXX=clang++ CXXFLAGS='-std=c++20 -O0 -Wno-psabi'";
+        const auto make = "make --no-print-directory -s -C ";
+        const auto log = " >" + quote(directory / "build.log") + " 2>&1";
+        require(std::system((make + quote(model) + flags + log).c_str()) == 0,
+                "Model build failed: " + directory.string());
+        const auto args = " GRHSIM_TEST_MODEL_DIR=" + quote(model) +
+                          " GRHSIM_TEST_MODEL_ARCHIVE=" + quote(model / "libgrhsim_top.a") +
+                          " GRHSIM_TEST_DRIVER=" + quote(directory / "driver") +
+                          " GRHSIM_TEST_CXX=clang++ GRHSIM_TEST_CXXFLAGS='-std=c++20 -O0 -Wno-psabi'";
+        const auto driverMake = make + quote(eventModelRepository) + args;
+        require(std::system((driverMake + " _grhsim_reference_driver >>" + quote(directory / "build.log") +
+                             " 2>&1").c_str()) == 0, "Driver build failed: " + directory.string());
+        require(std::system((driverMake + " _grhsim_reference_eval >" + quote(directory / "actual.txt") +
+                             " 2>" + quote(directory / "simulate.log")).c_str()) == 0,
+                "Model execution failed: " + directory.string());
+        const auto actual = traceText(directory / "actual.txt");
+        std::ofstream(directory / "normalized.txt") << actual;
+        require(actual == traceText(directory / "expected.txt"), "Model trace mismatch: " + directory.string());
+        std::cout << "PASS generated " << directory.filename().string() << " ticks=" << ticks << '\n';
+    }
+};
+
 struct EventTwoLayerFixture {
     Design design;
     Graph& graph = design.createGraph("top");
@@ -819,8 +982,13 @@ struct EventTwoLayerFixture {
         return value;
     }
 
-    staged::Schedule partition() {
+    staged::Schedule partition(const std::function<void(Graph&)>& afterSimplify = {}) {
+        if (!eventModelWork.empty()) {
+            SessionStore session;
+            runEventPass(design, session, "grhsim-simplify-two-state");
+        }
         simplifyGraph(graph);
+        if (afterSimplify) afterSimplify(graph);
         staged::Schedule schedule;
         schedule.capacity = 1;
         schedule.partitionMode = staged::PartitionMode::EventTwoLayer;
@@ -847,7 +1015,11 @@ public:
     EventTwoLayerTrace(std::string_view name, const EventTwoLayerFixture& fixture, const staged::Schedule& schedule)
         : oracle(fixture.graph, probes(fixture.graph), nullptr, true, &fixture.design),
           interpreter(fixture.design, fixture.graph, schedule, probes(fixture.graph)),
-          name_(name), schedule_(schedule) {}
+          name_(name), schedule_(schedule), model_(name), graph_(fixture.graph) {}
+
+    void checkModel(EventTwoLayerFixture& fixture, bool disk = false) {
+        model_.run(fixture.design, schedule_, disk);
+    }
 
     Observation check(const Inputs& inputs, std::initializer_list<ExpectedEventRound> expectedRounds) {
         const auto context = name_ + " eval " + std::to_string(step_++);
@@ -885,6 +1057,7 @@ public:
             require(round.again == expectedRound.again && round.needEvent == expectedRound.needEvent,
                     roundContext + " continuation flags");
         }
+        model_.record(graph_, inputs, actual, rounds);
         return actual;
     }
 
@@ -902,6 +1075,8 @@ private:
     std::string name_;
     const staged::Schedule& schedule_;
     std::size_t step_ = 0;
+    EventModelTrace model_;
+    const Graph& graph_;
 };
 
 void expectNumber(const std::map<std::string, std::string>& values, const std::string& name, uint64_t expected) {
@@ -985,6 +1160,7 @@ void testEventTwoLayerCounter(bool sharedOutput) {
         if (!rejected) throw;
     }
     require(rejected, "Counter probe must diagnose the dormant value's missing owner");
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerSharedArrayRead() {
@@ -1032,6 +1208,7 @@ void testEventTwoLayerSharedArrayRead() {
     expectNumber(advanceRise.outputs, "selected", 9);
     expectNumber(trace.check({{"clk", 0}, {"offset", 1}}, {{0, true, false}}).outputs, "selected", 5);
     expectNumber(trace.check({{"clk", 1}, {"advance", 0}}, {{1, true, true}}).outputs, "selected", 6);
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerOutputSample() {
@@ -1070,6 +1247,7 @@ void testEventTwoLayerOutputSample() {
     check({{"clk", 1}}, 3, true, 2, 3);
     check({{"clk", 0}}, 2, false, 3, 3);
     check({{"clk", 1}}, 3, true, 4, 5);
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerOutputCallResult() {
@@ -1121,6 +1299,7 @@ void testEventTwoLayerOutputCallResult() {
     expectNumber(secondRise.outputs, "held", 252);
     expectNumber(secondRise.states, "captured", 3);
     require(secondRise.effects.size() == 1, "The next edge must publish a new held result");
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerSharedDelayedDisplay() {
@@ -1164,6 +1343,7 @@ void testEventTwoLayerSharedDelayedDisplay() {
     require(trace.check({{"clk", 0}}, {{0, true, false}}).effects.empty(),
             "A falling edge must not queue the delayed display");
     checkRise(2);
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerInputCapture() {
@@ -1199,6 +1379,7 @@ void testEventTwoLayerInputCapture() {
     expectNumber(inputOnly.outputs, "out", 0x47);
     trace.check({{"clk", 0}}, {{0, true, false}});
     expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).states, "captured", 0xb8);
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerDerivedClock() {
@@ -1233,6 +1414,7 @@ void testEventTwoLayerDerivedClock() {
     expectNumber(second.outputs, "out", 1);
     trace.check({{"clk", 0}}, {{0, true, false}});
     expectNumber(trace.check({{"clk", 1}}, {{1, true, true, false, true}, {1, true, true}}).outputs, "out", 0);
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerLatchFeedback() {
@@ -1276,6 +1458,7 @@ void testEventTwoLayerLatchFeedback() {
                                       {{std::nullopt, true, true, true}, {std::nullopt, false, false}});
     expectNumber(nextRise.outputs, "out", 7);
     expectNumber(nextRise.outputs, "sample", 4);
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerCallReactivate() {
@@ -1308,6 +1491,7 @@ void testEventTwoLayerCallReactivate() {
     trace.check({{"en", 1}}, {{0, false, false}});
     require(trace.check({{"clk", 1}}, {{1, true, true}}).effects.size() == 1,
             "Changing the guard must reactivate the call for the next rising edge");
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerAsyncReset() {
@@ -1336,6 +1520,7 @@ void testEventTwoLayerAsyncReset() {
     expectNumber(trace.check({{"reset", 0}}, {{0, true, false}}).outputs, "out", 0);
     trace.check({{"clk", 0}}, {{0, true, false}});
     expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "out", 58);
+    trace.checkModel(fixture);
 }
 
 void testEventTwoLayerNbaWake() {
@@ -1354,7 +1539,9 @@ void testEventTwoLayerNbaWake() {
     const auto q = fixture.phaseRead("q", "latch_data_read", logic());
     const auto one = constant(graph, "latch_one", 1, "1'b1");
     write(graph, "write_latched", "latched", 0, {one, q, one}, grh::op::latchWritePort);
-    graph.bindOutputPort("out", read(graph, "latched", logic(), true));
+    const auto out = read(graph, "latched", logic(), true);
+    graph.setValueSymbol(out, graph.internSymbol("latched_output_value"));
+    graph.bindOutputPort("out", out);
 
     const auto schedule = fixture.partition();
     const auto qDeclaration = graph.findOperation("q");
@@ -1375,6 +1562,36 @@ void testEventTwoLayerNbaWake() {
     trace.check({{"late_clk", 0}}, {{0, true, false}});
     const auto nextRise = trace.check({{"late_clk", 1}}, {{1, true, true, true}, {std::nullopt, false, false}});
     expectNumber(nextRise.outputs, "out", 0);
+    trace.checkModel(fixture, true);
+}
+
+void testEventTwoLayerObservablePulse() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto one = constant(graph, "one", 1, "1'b1");
+    state(graph, "q", logic(), "1'b0");
+    write(graph, "set_q", "q", 0, {one, one, clk});
+    graph.bindOutputPort("q_out", read(graph, "q", logic()));
+    const auto schedule = fixture.partition([](Graph& normalized) {
+        const auto detector = std::ranges::find_if(normalized.operations(), [&](auto operation) {
+            return normalized.opKind(operation) == wolvrix::lib::dialect::grhsim::op::edgeDetect;
+        });
+        require(detector != normalized.operations().end(), "Missing pulse detector");
+        const auto pulse = normalized.opResults(*detector).front();
+        normalized.setValueSymbol(pulse, normalized.internSymbol("pulse_data"));
+        normalized.bindOutputPort("pulse", pulse);
+        const auto output = normalized.outputPorts().front().value;
+        normalized.setValueSymbol(output, normalized.internSymbol("state_data"));
+    });
+    EventTwoLayerTrace trace("observable-pulse", fixture, schedule);
+    expectNumber(trace.check({{"clk", 0}}, {{0, true, false}}).outputs, "pulse", 0);
+    const auto rise = trace.check({{"clk", 1}},
+                                  {{1, true, true, false, true}, {0, true, false}});
+    expectNumber(rise.states, "q", 1);
+    expectNumber(rise.outputs, "pulse", 0);
+    expectNumber(trace.check({{"clk", 1}}, {{0, false, false}}).outputs, "pulse", 0);
+    trace.checkModel(fixture, true);
 }
 
 void testEventTwoLayerTiming() {
@@ -1395,6 +1612,7 @@ void testEventTwoLayerTiming() {
         {"output-sample", testEventTwoLayerOutputSample},
         {"output-call-result", testEventTwoLayerOutputCallResult},
         {"shared-delayed-display", testEventTwoLayerSharedDelayedDisplay},
+        {"observable-pulse", testEventTwoLayerObservablePulse},
     };
     bool passed = true;
     for (const auto& test : cases) {
@@ -1471,6 +1689,14 @@ void testCheckpoint(const std::filesystem::path& path, const std::filesystem::pa
 int main(int argc, char** argv) {
     try {
         if (argc == 1) {
+            if (const auto* work = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_WORK")) {
+                const auto* repository = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY");
+                if (!repository) throw std::invalid_argument("Missing event model repository path");
+                eventModelWork = work;
+                eventModelRepository = repository;
+                testEventTwoLayerTiming();
+                return 0;
+            }
             testPartitionDuplicateConsumers();
             testPartitionDuplicateCapacity();
             testSequential(staged::PartitionMode::Legacy);

@@ -19,6 +19,7 @@
 | S3 / R11 局部规划 | P-13、P-19 | 按实际成员建立混箱局部计划与连续写守卫候选；P-20 消费已定的数组写序 | v2 有序成员、`boundaries ∪ cones.visible`、按模式复核的 `LocalPlan` |
 | S3 / R12 形态与存储 | P-15、P-17、E-17、E-22 | 按 `sn_event` 管理混箱持久值发布和 DPI 保持结果；Compute 与 Output 同值分槽，关闭活动输出时收敛后发布 | v2 有序成员、`schedule.boundaries`、阶段槽及 `Shape` 的 Output／afterOutput 语句 |
 | S3 / R14 活动字事件资格 | P-15、P-25、E-08、E-14、计划校验 | 为自身及继承事件的规范检测器分配持久脉冲槽，三种活动字扫描以 `has_event` 守卫 `G` | v2 的 `sn_event`，由其派生的 Event 持久槽、`Shape::nodeGates` 与 `eligible` |
+| S3 / R16 求值入口与 NBA | E-05、E-06、E-20、E-21 | 从已验证的计划生成 `init()`、按需 `bool p_event()`、带本轮事件参数的 Compute／NBA 和收敛后的输出 | v2 的 `partitionMode`、有序事件锥与 NBA 列表，运行时由模型维护 `need_event_` 和每轮的 `has_event` |
 
 头部的 `partitionMode` 决定节点行格式及阶段三采用的调度校验。分图和计划入口的诊断见[检查清单](partition-rules.md#校验清单)及[事件校验清单](partition-rules.md#事件校验清单)。
 

@@ -565,6 +565,11 @@ register_test_exe(grhsim-partition-verify-events-test)
 add_executable(grhsim-partition-interpreter-test tests/transform/test_grhsim_partition_interpreter.cpp)
 target_link_libraries(grhsim-partition-interpreter-test PRIVATE wolvrix-lib)
 register_test_exe(grhsim-partition-interpreter-test)
+add_test(NAME grhsim-partition-event-model-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-event-model-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-model;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 add_executable(grhsim-emit-reference tests/transform/test_grhsim_emit_reference.cpp)
 target_link_libraries(grhsim-emit-reference PRIVATE wolvrix-lib)

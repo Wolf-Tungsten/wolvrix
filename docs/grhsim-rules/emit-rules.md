@@ -8,7 +8,7 @@
 | E-02 | 宿主类型与模型存储 | 按类型和已定存储布局声明值与状态，分配并构造 Impl。 |
 | E-03 | 活动表声明与定义 | 在表头和各组源文件中按既定顺序声明、定义活动表。 |
 | E-04 | 系统文件描述符分配与路由 | 按系统文件函数和任务的描述符语义打开、路由和关闭文件。 |
-| E-05 | 求值入口与轮相序 | 在轮前采样输入，按 Event、Compute、NBA 迭代，收敛后发布输出并运行效果。 |
+| E-05 | 求值入口与轮相序 | 在轮前采样输入，按 Event、Compute、NBA 迭代。事件模式按需采样 Event，收敛后发布输出并运行效果。 |
 | E-06 | 阶段分批、作用域与超节点分段 | 按给定作用域、函数预算和段界发射批及片段，共享跨段帧。 |
 | E-07 | 固定点体与迭代入口 | 发射固定点子图的输入、迭代及收敛后的结果发布。 |
 | E-08 | Compute 活动字分派 | 按槽和活动字筛选可执行节点。事件模式按本轮 `has_event` 计算边沿槽资格。 |
@@ -23,7 +23,7 @@
 | E-17 | DPI 导入、传参与结果发布 | 按宿主 ABI 传递 DPI 标量与压缩向量并发布结果。 |
 | E-18 | 守卫写入与状态判变 | 按使能、掩码、地址及布局写标量或数组，聚合实际变更。 |
 | E-19 | 变化发布、活动通知与续轮 | 对改值的值或状态发通知。事件模式分别归约 `again` 和 `need_event`，带边沿调用实际执行后留自身活动位。 |
-| E-20 | 剥离写的 NBA 阶段 | 按既定顺序运行各状态的剥离写并聚合 NBA 变化。 |
+| E-20 | 剥离写的 NBA 阶段 | 按既定顺序运行各状态的剥离写。事件模式只在本轮有边沿命中时检查带边沿写，锁存写每轮检查。 |
 | E-21 | 初始化与状态导出 | 复位模型并应用有序初值，处理文件初始化及状态导出。 |
 | E-22 | 端口采样与公开输出发布 | 归一化公开输入，并按既定绑定直接写、镜像或延迟发布输出。 |
 | E-23 | 模型文件、清单与发射统计 | 写出模型文件及生成期统计，发布完整模型目录。 |
@@ -119,7 +119,7 @@
 
 ### E-05 求值入口与轮相序
 
-- **做什么** `eval()` 每次先运行 `runtime_.beginEval()` 和 `p_input()`，再逐轮依次运行 `p_event()`、`p_compute()`、`p_nba()`。同轮中 Compute 和 NBA 均返回假时，按需依次运行 `p_output()`、`p_output_effects()`，随后调用 `runtime_.endEval()` 并返回。
+- **做什么** `eval()` 每次先运行 `runtime_.beginEval()` 和 `p_input()`，再按模式处理 Event、Compute 和 NBA。收敛后依次运行适用的 `p_output()`、`p_output_effects()` 和 `runtime_.endEval()` 并返回。
 - **何时适用** 轮下标从 0 起，至多执行正数 `maxEvalRounds` 轮。最后一轮也可收敛，额度耗尽且仍需续轮时报 `GRH event schedule did not converge`。`beginEval()` 递增运行时求值数并清空 strobe 队列，`endEval()` 先调用已登记的 monitor，再按入队顺序执行 strobe。
 - **变体**
 
@@ -127,8 +127,9 @@
   | --- | --- |
   | 常规输出 | 保留两个输出阶段的入口与调用。 |
   | 活动驱动输出 | 各自的语句流为空时分别省略 `p_output()`、`p_output_effects()` 的入口与调用。 |
-  | `legacy` 或 `precise` 续轮 | Compute 返回值分别命名为 `computeChanged`、`computeAgain`，均与 `nbaChanged` 一起判定是否续轮。 |
-  | 动态计数 | 收敛且 `runtime_.endEval()` 正常返回后观察快照，见 E-09。 |
+  | 旧模式的 `legacy` 或 `precise` 续轮 | 每轮调用无参 `p_event()`、`p_compute()`、`p_nba()`。Compute 返回值分别命名为 `computeChanged`、`computeAgain`，均与 `nbaChanged` 一起判定是否续轮。 |
+  | `event-two-layer` | `need_event_` 为真时先清零，再令 `has_event = p_event()`。检测器写回各自脉冲和历史并归约本轮脉冲，空 Event 返回假。跳过 Event 时 `has_event` 为假。执行 `bool again = p_compute(has_event)`，再执行 `again |= p_nba(has_event)`。仅当 `again \|\| need_event_` 时续轮。 |
+  | 动态计数 | 事件模式在输出阶段之后、`runtime_.endEval()` 之前观察快照。旧模式在 `runtime_.endEval()` 正常返回后观察快照。见 E-09。 |
 
 - **参数** `-max-eval-rounds`、`--max-eval-rounds`、`GRHSIM_EVENT_MAX_EVAL_ROUNDS` 默认 256。香山脚本 `--max-round` 默认 100000，香山、ROB、LogPerf 包装默认传 256。续轮及活动驱动输出配置见 E-19、E-22。
 - **例子** 常规输出，Compute 返回假且 NBA 返回假 → `p_output(); p_output_effects(); runtime_.endEval(); return;`。
@@ -144,7 +145,7 @@
   | --- | --- |
   | 输入或输出效果流 | 无参 `p_input()`、`p_output_effects()` 按语句顺序接入正文或批调用。输出效果入口的省略见 E-05。 |
   | Event/Output 块数至多 1 | 正文直接进入阶段入口，保留完整作用域。 |
-  | Event/Output 至少两块 | 按形态给出的块结束下标生成无参 `p_event_scope_N` 或 `p_output_scope_N`，作用域调用按序分批。 |
+  | Event/Output 至少两块 | 按形态给出的块结束下标生成 `p_event_scope_N` 或 `p_output_scope_N`，作用域调用按序分批。`event-two-layer` 的 Event 作用域和批函数共享 `bool& has_event`，旧模式的 Event 和两种模式的 Output 使用无参调用。 |
   | `shape.nodeSegments[N].ends` 为空 | 节点语句直接接入正文，保留非空前序和尾序。 |
   | `shape.nodeSegments[N].ends` 非空 | 按界限生成 `[[gnu::noinline]] void compute_node_N_segment_K`。非空前序和尾序包住按序分批的段调用。段签名含 `[[maybe_unused]] bool& changed`，相应有效模式启用时加 `activeWord` 或 `grh_count_changed` 的引用。有帧时在末参传帧引用。 |
   | `shape.nodeSegments[N].fields` 非空 | 声明 `GRHFrame_N` 类型，分段正文构造一个帧供各段共用。 |
@@ -419,7 +420,7 @@
 ### E-20 剥离写的 NBA 阶段
 
 - **做什么** 按调度已划出的 NBA 列表和原写序生成写体，归约本轮 NBA 的续轮请求。写体复用 E-18 的守卫及判变。
-- **何时适用** 对 `schedule.states[N].nba` 非空的状态生成状态叶，按原顺序读取持久 Compute／Event 操作数。非锁存写检查第 0 槽 `fire` 和第 1 槽使能。事件模式的非锁存写同时要求本轮 `has_event`。锁存写只用第 0 槽使能，掩码与地址仍按写口形态检查。
+- **何时适用** 对 `schedule.states[N].nba` 非空的状态生成状态叶，按原顺序读取持久 Compute／Event 操作数。非锁存写检查第 0 槽 `fire` 和第 1 槽使能。事件模式在边沿写上先检查本轮 `has_event`，跳过 Event 时旧脉冲即使仍为一也无法触发写入。锁存写每轮检查第 0 槽使能，掩码与地址仍按写口形态检查。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -438,7 +439,7 @@
 ### E-21 初始化与状态导出
 
 - **做什么** `init()` 复位运行时和调度状态并执行有序初值记录；`dumpState(stream)` 按已定语句将当前状态写入宿主文件流。
-- **何时适用** `init()` 依序运行 `runtime_.reset()`、按需清性能计数、将活动字全置一、调用 `initialize_storage()`、按需清动态计数。运行时标识取模型文件名去掉 `grhsim_` 前缀；复位会关文件、求值次数归零、将 RNG 恢复为 `0x9e3779b97f4a7c15`、启用监视并清待刷新标记、回调、旧快照及 strobe 队列。状态池先 `.fill({})`，再按记录初始化。显式记录须满足末尾的 InitSpec 校验。
+- **何时适用** `init()` 依序运行 `runtime_.reset()`、按需清性能计数、将活动字全置一、在 `event-two-layer` 下置 `need_event_ = true`、调用 `initialize_storage()`，按需清动态计数和采样状态。运行时标识取模型文件名去掉 `grhsim_` 前缀；复位会关文件、求值次数归零、将 RNG 恢复为 `0x9e3779b97f4a7c15`、启用监视并清待刷新标记、回调、旧快照及 strobe 队列。状态池先 `.fill({})`，再按记录初始化。显式记录须满足末尾的 InitSpec 校验。
 - **变体**
 
   | 适用条件 | 结果 |

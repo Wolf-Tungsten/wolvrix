@@ -1258,10 +1258,12 @@ void buildScheduleForPlan(Design& design, SessionStore& session, partition::Part
     require(verified.verified && verified.matches(graph), "Stage two must stamp the verified in-memory schedule");
 }
 
-const partition::Schedule& prepareVerifiedSchedule(Design& design, SessionStore& session)
+const partition::Schedule& prepareVerifiedSchedule(Design& design, SessionStore& session,
+                                                    bool dynamicCounts = false)
 {
     runSchedulePass(design, session, "grhsim-partition-local");
-    runSchedulePass(design, session, "grhsim-partition-shape");
+    runSchedulePass(design, session, "grhsim-partition-shape",
+                    {dynamicCounts ? "-dynamic-counts=1" : "-dynamic-counts=0"});
     runSchedulePass(design, session, "grhsim-partition-verify-plan");
     const auto& graph = *design.findGraph("top");
     const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
@@ -1270,6 +1272,36 @@ const partition::Schedule& prepareVerifiedSchedule(Design& design, SessionStore&
     require(plan.local.has_value() && plan.shape.has_value(),
             "Every schedule must enter local and Shape planning");
     return plan.schedule;
+}
+
+std::string readEmittedText(const std::filesystem::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    std::string contents(std::istreambuf_iterator<char>{input}, {});
+    require(!contents.empty(), "Expected a nonempty model artifact " + path.string());
+    return contents;
+}
+
+void emitVerifiedEventPlan(Design& design, SessionStore& session, const std::filesystem::path& output,
+                           bool dynamicCounts = false)
+{
+    const auto statsPath = output / "emit-stats.json";
+    const auto model = output / "model";
+    const auto statsArg = "-model-output=" + statsPath.string();
+    const auto modelArg = "-output=" + model.string();
+    const auto countsArg = dynamicCounts ? "-dynamic-counts=1" : "-dynamic-counts=0";
+    runSchedulePass(design, session, "grhsim-stats", {"-part=emit", statsArg});
+    runSchedulePass(design, session, "grhsim-partition-skeleton", {countsArg});
+    runSchedulePass(design, session, "grhsim-emit", {modelArg, countsArg});
+    require(readEmittedText(statsPath).find("\"node_operations\"") != std::string::npos,
+            "Emit statistics must record the event box sizes");
+    require(readEmittedText(model / "manifest.json").find("\"grhsim-emit-model-v1\"") != std::string::npos,
+            "Event emission must produce a model manifest");
+    readEmittedText(model / "Makefile");
+    if (dynamicCounts) {
+        const auto metadata = readEmittedText(model / "dynamic-count-nodes.tsv");
+        require(std::ranges::count(metadata, '\n') > 1, "Dynamic count emission must write node metadata rows");
+    }
 }
 
 void requireSamePlan(const Graph& graph, const partition::Schedule& memory,
@@ -1439,15 +1471,16 @@ void testSchedulePlanRoundTrip()
     const std::filesystem::path artifacts(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR);
     std::filesystem::create_directories(artifacts);
     for (const auto mode : {partition::PartitionMode::Semantic, partition::PartitionMode::EventTwoLayer}) {
-        const auto path = artifacts / (mode == partition::PartitionMode::EventTwoLayer
+        const bool event = mode == partition::PartitionMode::EventTwoLayer;
+        const auto path = artifacts / (event
             ? "schedule-v2-event-two-layer.json" : "schedule-v2-semantic.json");
         auto memory = LoadJson().load(*stageOne);
         SessionStore memorySession;
         buildScheduleForPlan(memory, memorySession, mode);
-        const auto& memoryPlan = prepareVerifiedSchedule(memory, memorySession);
+        const auto& memoryPlan = prepareVerifiedSchedule(memory, memorySession, event);
         require(!memoryPlan.nodes.empty() && !memoryPlan.semanticOwners.empty(),
                 "Round-trip fixture must exercise the mode's real node and ownership lists");
-        if (mode == partition::PartitionMode::EventTwoLayer) {
+        if (event) {
             require(std::ranges::any_of(memoryPlan.nodes, [](const auto& node) {
                 return node.snEvent && node.snEvent->kind == EventKind::Top;
             }), "Round-trip fixture must exercise Top event rows");
@@ -1461,11 +1494,11 @@ void testSchedulePlanRoundTrip()
         buildScheduleForPlan(serialized, checkpointSession, mode, path);
         auto reloaded = LoadJson().loadFile(path);
         SessionStore diskSession;
-        const auto& diskPlan = prepareVerifiedSchedule(reloaded, diskSession);
+        const auto& diskPlan = prepareVerifiedSchedule(reloaded, diskSession, event);
         const auto& memoryGraph = *memory.findGraph("top");
         const auto& diskGraph = *reloaded.findGraph("top");
         requireSamePlan(memoryGraph, memoryPlan, diskGraph, diskPlan);
-        if (mode == partition::PartitionMode::EventTwoLayer) {
+        if (event) {
             require(std::ranges::any_of(memoryPlan.nodes, [&](const auto& node) {
                 return std::ranges::any_of(node.members, [&](auto op) {
                     return partition::isWrite(memoryGraph.opKind(op));
@@ -1474,6 +1507,15 @@ void testSchedulePlanRoundTrip()
                 });
             }), "The round trip must exercise a mixed box with a local producer and write");
             requireSameEventLocalPlan(memoryGraph, memorySession, diskGraph, diskSession);
+            const auto memoryOutput = artifacts / "emit-event-memory";
+            const auto diskOutput = artifacts / "emit-event-disk";
+            emitVerifiedEventPlan(memory, memorySession, memoryOutput, true);
+            emitVerifiedEventPlan(reloaded, diskSession, diskOutput, true);
+            for (const auto artifact : {"emit-stats.json", "model/manifest.json", "model/Makefile",
+                                        "model/dynamic-count-nodes.tsv"}) {
+                require(readEmittedText(memoryOutput / artifact) == readEmittedText(diskOutput / artifact),
+                        "Memory and disk routes changed emitted artifact " + std::string(artifact));
+            }
         }
     }
 }
@@ -1537,15 +1579,15 @@ void testScheduleCheckpointRefusals()
     reject(capacity, 2, "capacity == 1");
 }
 
-void testEventPlanRejectsMixedLegacyProjection()
+void testEventMixedPlanEmits()
 {
+    const std::filesystem::path artifacts(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR);
     EventFixture writeOnly;
     writeOnly.write("write_only", "reg", writeOnly.clk, writeOnly.enable, writeOnly.data);
     SessionStore writeOnlySession;
     buildScheduleForPlan(writeOnly.design, writeOnlySession, partition::PartitionMode::EventTwoLayer);
     prepareVerifiedSchedule(writeOnly.design, writeOnlySession);
-    runSchedulePass(writeOnly.design, writeOnlySession, "grhsim-partition-skeleton", {},
-                    "event-two-layer 的代码生成（emit）在 R11–R16 接通");
+    emitVerifiedEventPlan(writeOnly.design, writeOnlySession, artifacts / "emit-event-write-only");
 
     EventFixture f;
     const auto read = f.read("read_a", "reg");
@@ -1556,7 +1598,7 @@ void testEventPlanRejectsMixedLegacyProjection()
     const auto& plan = prepareVerifiedSchedule(f.design, session);
     const auto box = ownerOf(plan, write);
     require(plan.nodes.at(box).members == std::vector{read, update, write},
-            "Projection fixture must have both combinational and write members in execution order");
+            "Emission fixture must have both combinational and write members in execution order");
     const auto& localPlan = requireSessionValue<transform::event_staged::SessionPlan>(
         &session, transform::event_staged::planSessionKey(f.graph)).local.value();
     require(localPlan.nodes.at(box).members.size() == plan.nodes.at(box).members.size() &&
@@ -1574,16 +1616,7 @@ void testEventPlanRejectsMixedLegacyProjection()
     require(noEffectRewrites.nodes.at(box).members[1] == partition::LocalMember{} &&
             !noEffectRewrites.nodes.at(ownerOf(plan, read)).members.empty(),
             "Disabling effect-node rewrites must leave the mixed box intact");
-    std::string projectionError;
-    try {
-        partition::requireLegacyEventProjection(f.graph, plan);
-    } catch (const std::invalid_argument& error) {
-        projectionError = error.what();
-    }
-    require(projectionError.find("mixed supernode") != std::string::npos,
-            "Expected a mixed supernode diagnostic from the legacy projection, got " + projectionError);
-    runSchedulePass(f.design, session, "grhsim-partition-skeleton", {},
-                    "event-two-layer 的代码生成（emit）在 R11–R16 接通");
+    emitVerifiedEventPlan(f.design, session, artifacts / "emit-event-mixed");
 
     runSchedulePass(f.design, session, "grhsim-partition-cones",
                     {"-partition-mode=event-two-layer", "-activity-driven-outputs=1"}, "activityDrivenOutputs=0");
@@ -3012,7 +3045,7 @@ int main()
         testInheritedPartitionCosts();
         testSchedulePlanRoundTrip();
         testScheduleCheckpointRefusals();
-        testEventPlanRejectsMixedLegacyProjection();
+        testEventMixedPlanEmits();
         testEventMixedLocalPlanning();
         testHandBuiltEventMixedPlanRoundTrip();
         testEventActivityPlanRoundTrip();

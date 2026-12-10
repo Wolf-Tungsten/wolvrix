@@ -1525,6 +1525,12 @@ Statement Lowering::make(OperationId op, bool nba, const partition::LocalMember*
             auto pulse = history + " != current";
             if (mode == "posedge") pulse = "!" + history + " && current";
             else if (mode == "negedge") pulse = history + " && !current";
+            if (activity_.eventTwoLayer) {
+                return {op, "{\nconst bool current = " + condition(current) + ";\n" +
+                    "const bool pulse = " + pulse + ";\n" +
+                    "has_event |= (pulse != 0);\n" +
+                    publish(result, "pulse") + sampleWrite(op) + history + " = current;\n}\n"};
+            }
             return {op, "{\nconst bool current = " + condition(current) + ";\n" +
                 publish(result, pulse) + sampleWrite(op) + history + " = current;\n}\n"};
         }

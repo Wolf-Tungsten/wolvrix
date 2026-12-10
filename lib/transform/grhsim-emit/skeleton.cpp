@@ -188,27 +188,38 @@ void addPhase(std::vector<ModelFunction>& functions, const std::string& name,
 
 void addCone(std::vector<ModelFunction>& functions, const std::string& name,
              std::vector<Statement>& statements, std::span<const std::size_t> blocks,
-             std::size_t maxOps, bool provenance)
+             std::size_t maxOps, bool provenance, bool returnsEvent = false)
 {
+    Code dispatch;
     if (blocks.size() <= 1) {
-        addPhase(functions, name, statements, maxOps, provenance, false, true);
-        return;
+        dispatch = takeCode(statements, provenance);
+    } else {
+        const std::string parameters = returnsEvent ? "[[maybe_unused]] bool& has_event" : "";
+        const std::string arguments = returnsEvent ? "has_event" : "";
+        std::size_t offset = 0;
+        for (const auto end : blocks) {
+            const auto leaf = name + "_scope_" + std::to_string(dispatch.size());
+            Code body;
+            for (; offset < end; ++offset)
+                body.push_back(takeStatement(statements[offset], provenance));
+            auto origin = scaffold(firstOrigin(body));
+            addFunction(functions, "void", leaf, parameters, std::move(body), false, {}, {}, origin);
+            dispatch.emplace_back(leaf + "(" + arguments + ");", std::move(origin));
+        }
+        statements = {};
+        dispatch = splitBody(functions, name, parameters, arguments, "", std::move(dispatch), maxOps);
     }
-    Code calls;
-    std::size_t offset = 0;
-    for (const auto end : blocks) {
-        const auto leaf = name + "_scope_" + std::to_string(calls.size());
-        Code body;
-        for (; offset < end; ++offset)
-            body.push_back(takeStatement(statements[offset], provenance));
-        auto origin = scaffold(firstOrigin(body));
-        addFunction(functions, "void", leaf, "", std::move(body), false, {}, {}, origin);
-        calls.emplace_back(leaf + "();", std::move(origin));
-    }
-    statements = {};
-    auto dispatch = splitBody(functions, name, "", "", "", std::move(calls), maxOps);
     auto origin = scaffold(firstOrigin(dispatch));
-    addFunction(functions, "void", name, "", std::move(dispatch), false, {}, {}, std::move(origin));
+    if (returnsEvent) {
+        if (dispatch.empty()) {
+            dispatch.emplace_back("return false;");
+        } else {
+            dispatch.insert(dispatch.begin(), "bool has_event = false;");
+            dispatch.emplace_back("return has_event;");
+        }
+    }
+    addFunction(functions, returnsEvent ? "bool" : "void", name, "", std::move(dispatch),
+                false, {}, {}, std::move(origin));
 }
 
 std::string wordMask(std::uint64_t mask)
@@ -719,7 +730,8 @@ void addInput(Skeleton& model, Shape& shape, std::size_t maxOps)
 
 void addEvent(Skeleton& model, Shape& shape, std::size_t maxOps)
 {
-    addCone(model.functions, "p_event", shape.event, shape.eventBlockEnds, maxOps, model.provenanceGraph);
+    addCone(model.functions, "p_event", shape.event, shape.eventBlockEnds, maxOps,
+            model.provenanceGraph, shape.activity.eventTwoLayer);
 }
 
 void addOutput(Skeleton& model, Shape& shape, std::size_t maxOps)
@@ -880,6 +892,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "initialize_storage();"
     };
     if (shape.activity.perfCounters) init.insert(init.begin() + 1, "perf_ = {};");
+    if (shape.activity.eventTwoLayer) init.insert(init.end() - 1, "need_event_ = true;");
     if (options.dynamicCounts) {
         init.push_back("grh_count_exec_.fill(0);");
         init.push_back("grh_count_changed_.fill(0);");
@@ -894,20 +907,34 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "runtime_.beginEval();",
         "p_input();",
         "for (std::size_t round = 0; round < " + std::to_string(options.maxEvalRounds) + "; ++round) {",
-        "    p_event();",
-        shape.activity.preciseRoundContinuation ? (shape.activity.eventTwoLayer
-            ? "    const bool computeAgain = p_compute(false);" : "    const bool computeAgain = p_compute();") :
-                                                  (shape.activity.eventTwoLayer
-            ? "    const bool computeChanged = p_compute(false);" : "    const bool computeChanged = p_compute();"),
-        shape.activity.eventTwoLayer ? "    const bool nbaChanged = p_nba(false);" :
-                                       "    const bool nbaChanged = p_nba();",
-        shape.activity.preciseRoundContinuation ? "    if (!computeAgain && !nbaChanged) {" :
-                                                  "    if (!computeChanged && !nbaChanged) {",
     };
+    if (shape.activity.eventTwoLayer) {
+        eval.insert(eval.end(), {
+            "    bool has_event = false;",
+            "    if (need_event_) {",
+            "        need_event_ = false;",
+            "        has_event = p_event();",
+            "    }",
+            "    bool again = p_compute(has_event);",
+            "    again |= p_nba(has_event);",
+            "    if (!again && !need_event_) {",
+        });
+    } else {
+        eval.insert(eval.end(), {
+            "    p_event();",
+            shape.activity.preciseRoundContinuation ? "    const bool computeAgain = p_compute();" :
+                                                      "    const bool computeChanged = p_compute();",
+            "    const bool nbaChanged = p_nba();",
+            shape.activity.preciseRoundContinuation ? "    if (!computeAgain && !nbaChanged) {" :
+                                                      "    if (!computeChanged && !nbaChanged) {",
+        });
+    }
     if (!model.activityDrivenOutputs || !shape.output.empty())
         eval.push_back("        p_output();");
     if (!model.activityDrivenOutputs || !shape.afterOutput.empty())
         eval.push_back("        p_output_effects();");
+    if (shape.activity.eventTwoLayer && options.dynamicCounts)
+        eval.push_back("        observeDynamicCounts();");
     eval.insert(eval.end(), {
         "        runtime_.endEval();",
         "        return;",
@@ -921,7 +948,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
                                       "    perf_.round2Count += round == 1;",
                                       "    ++perf_.totalRoundCount;"});
     }
-    if (options.dynamicCounts)
+    if (!shape.activity.eventTwoLayer && options.dynamicCounts)
         eval.insert(std::ranges::find(eval, "        return;", &ModelStatement::code),
                     "        observeDynamicCounts();");
     addFunction(model.functions, "void", "eval", "", std::move(eval), true);

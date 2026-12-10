@@ -1,0 +1,283 @@
+#include "../../lib/transform/grhsim-partition/skeleton-decisions.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "grhsim_event_continuation_cases.hpp"
+#include "transform/grhsim-partition/shape.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <fstream>
+#include <initializer_list>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+using namespace wolvrix::lib::core;
+using namespace grhsim_continuation_test;
+namespace grh = wolvrix::lib::dialect::grh;
+namespace sim = wolvrix::lib::dialect::grhsim;
+namespace partition = wolvrix::lib::transform::partition;
+namespace emit = wolvrix::lib::transform::emit;
+namespace render = emit::skeleton_detail;
+
+void require(bool condition, std::string_view message)
+{
+    if (!condition)
+        throw std::runtime_error(std::string(message));
+}
+
+struct Fixture {
+    Design design;
+    Graph& graph = design.createGraph("top");
+    partition::Schedule schedule;
+    const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
+    const ValueId clock = input("clock");
+    const ValueId plain = input("plain");
+    const ValueId enable = input("enable");
+    const OperationId clockEdge = detector("edge", clock);
+    std::size_t ordinal = 0;
+
+    explicit Fixture(bool observesPulse)
+    {
+        design.markAsTop("top");
+        schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+        schedule.nodes.resize(slotCount);
+        for (std::size_t i = 0; i < slotCount; ++i) {
+            const auto mask = 1ULL << (i % wordBits);
+            auto& node = schedule.nodes[i];
+            node.snEvent = (mask & (gateBack | gateForward)) || i == callSlot
+                ? partition::Event{partition::EventKind::Gate, {clockEdge}}
+                : partition::Event{partition::EventKind::Top, {}};
+            schedule.compute.push_back(i);
+        }
+
+        addBoundary(plain, partition::noNode, {slot(0, 4)}, false);
+        for (const auto& publication : publications) addPublication(publication);
+        for (const auto& publication : nbaPublications) addPublication(publication);
+        // Split the coalesced publisher across segment helpers.
+        const auto separated = operation(grh::op::assign, "extra_local", {enable});
+        addMember(publications[2].publisher, separated);
+
+        const auto call = operation(sim::op::systemTask, "edge_call", {value(clockEdge), enable}, false);
+        graph.setAttr(call, "name", std::string("$display"));
+        graph.setAttr(call, "procKind", std::string("always"));
+        graph.setAttr(call, "eventDriven", true);
+        graph.setAttr(call, "hasTiming", true);
+        addMember(callSlot, call);
+
+        // A dead synthetic fire expression must not force another Event pass.
+        operation(grh::op::bitOr, "dead_pulse_or", {value(clockEdge), plain});
+        if (observesPulse) {
+            constexpr auto reader = slot(0, 8);
+            addBoundary(value(clockEdge), partition::noNode, {reader}, false);
+            const auto sampledPulse = value(schedule.nodes[reader].members.back());
+            graph.bindOutputPort("pulse_out", sampledPulse);
+            schedule.boundaries.push_back({sampledPulse, reader, {}, false, true});
+        }
+    }
+
+    ValueId input(std::string_view name)
+    {
+        const auto value = graph.createValue(graph.internSymbol(name), bit);
+        graph.bindInputPort(name, value);
+        return value;
+    }
+
+    OperationId operation(OperationKind kind, std::string_view name,
+                          std::initializer_list<ValueId> operands, bool result = true)
+    {
+        const auto op = graph.createOperation(kind, graph.internSymbol(name));
+        for (auto operand : operands) graph.addOperand(op, operand);
+        if (result) graph.addResult(op, graph.createTemporaryValue(bit));
+        return op;
+    }
+
+    ValueId value(OperationId operation) const
+    {
+        return graph.opResults(operation).front();
+    }
+
+    OperationId detector(std::string_view name, ValueId inputValue)
+    {
+        const auto op = operation(sim::op::edgeDetect, name, {inputValue});
+        graph.setAttr(op, "edge", std::string("posedge"));
+        graph.setAttr(op, "prevInit", std::string("1'h0"));
+        graph.setAttr(op, "sampleScope", std::string("event-round"));
+        graph.setAttr(op, "historyUpdate", std::string("unconditional"));
+        schedule.cones.event.push_back(op);
+        schedule.cones.operations.emplace(op, partition::Cone::Event);
+        return op;
+    }
+
+    void addMember(std::size_t node, OperationId member)
+    {
+        schedule.nodes[node].members.push_back(member);
+        schedule.cones.operations.emplace(member, partition::Cone::Compute);
+    }
+
+    void addBoundary(ValueId source, std::size_t producer, const std::vector<partition::NodeId>& consumers, bool event)
+    {
+        schedule.boundaries.push_back({source, producer, consumers, event});
+        for (const auto consumer : consumers)
+            addMember(consumer, operation(grh::op::assign, "consumer_" + std::to_string(ordinal++), {source}));
+    }
+
+    void addPublication(const Publication& publication)
+    {
+        const std::string name(publication.name);
+        const auto source = input(name);
+        const auto publisher = publication.publisher;
+        std::vector<partition::NodeId> targets;
+        for (std::size_t word = 0; word < wordCount; ++word) {
+            for (auto remaining = publication.targets[word]; remaining; remaining &= remaining - 1)
+                targets.push_back(slot(word, std::countr_zero(remaining)));
+        }
+        if (!publication.state) {
+            const auto op = operation(grh::op::assign, name + "_publication", {source});
+            addMember(publisher, op);
+            if (publication.resample)
+                detector(name + "_event", value(op));
+            // Synthetic backward data edges exercise the general publication lowering.
+            addBoundary(value(op), publisher, targets, publication.resample);
+            return;
+        }
+
+        const auto stateName = name + "_storage";
+        const auto stateAttr = publication.latch ? "latchSymbol" : "regSymbol";
+        const auto declaration = operation(publication.latch ? grh::op::latch : grh::op::registerDecl,
+                                           stateName, {}, false);
+        grh::setStateLogicalType(graph, declaration, bit);
+        schedule.cones.operations.emplace(declaration, partition::Cone::Declaration);
+        const auto read = [&] {
+            const auto kind = publication.latch ? grh::op::latchReadPort : grh::op::registerReadPort;
+            const auto op = operation(kind, "state_read_" + std::to_string(ordinal++), {});
+            graph.setAttr(op, stateAttr, stateName);
+            return op;
+        };
+        for (const auto consumer : targets) addMember(consumer, read());
+        if (publication.resample) {
+            const auto op = read();
+            schedule.cones.event.push_back(op);
+            schedule.cones.operations.emplace(op, partition::Cone::Event);
+            detector(name + "_event", value(op));
+        }
+        // The latch enable doubles as its one-bit write mask.
+        const auto write = publication.latch
+            ? operation(sim::op::latchWritePort, name + "_write", {enable, source, enable}, false)
+            : operation(sim::op::registerWritePort, name + "_write", {value(clockEdge), enable, source}, false);
+        graph.setAttr(write, stateAttr, stateName);
+        graph.setAttr(write, "writerOrder", std::int64_t{0});
+        auto& state = schedule.states.emplace_back(partition::State{declaration, std::move(targets), {}, {}});
+        if (publisher == slotCount) {
+            state.nba.push_back(write);
+            schedule.cones.operations.emplace(write, partition::Cone::Compute);
+        } else {
+            state.writers.push_back(publisher);
+            addMember(publisher, write);
+        }
+    }
+};
+
+bool hasFunction(const emit::Skeleton& skeleton, std::string_view name)
+{
+    return std::ranges::find(skeleton.functions, name, &emit::ModelFunction::name) != skeleton.functions.end();
+}
+
+void generate(std::ostream& out, bool local, bool observable, std::string_view name)
+{
+    const Fixture fixture(observable);
+    partition::SkeletonOptions options;
+    options.activityWordRegisters = local;
+    options.elidePerfCounters = true;
+    options.maxFunctionOps = 2;
+    auto shape = partition::planShape(fixture.design, fixture.graph, fixture.schedule, 1, options.maxFunctionOps,
+                                     false, nullptr, false, local, true, true);
+    require(shape.activity.observableEventPulses == observable, "Incorrect pulse observation plan");
+    require(!shape.activity.nodePublications[publications[2].publisher].words.empty(),
+            "The fixture failed to coalesce inline value and state notifications");
+    require(!shape.nodeSegments[publications[2].publisher].fields.empty(),
+            "The coalesced notifications must survive split helpers");
+    require(shape.activity.valueFallbacks.size() == 2, "Shared value row was not interned");
+    require(shape.activity.stateTableEntries != 0, "Missing shared state table");
+
+    emit::Skeleton skeleton;
+    skeleton.fileStem = "continuation";
+    render::addActivity(skeleton, shape.activity, options, 65536);
+    render::addInput(skeleton, shape, options.maxFunctionOps);
+    render::addEvent(skeleton, shape, options.maxFunctionOps);
+    render::addCompute(skeleton, fixture.schedule, shape, options, 1);
+    render::addNba(skeleton, shape, options, 1);
+    require(hasFunction(skeleton, "activateBackwardValue"), "Missing backward value table helper");
+    require(hasFunction(skeleton, "activateBackwardState"), "Missing backward state table helper");
+    const auto compute = std::ranges::find(skeleton.functions, "p_compute", &emit::ModelFunction::name);
+    const auto nba = std::ranges::find(skeleton.functions, "p_nba", &emit::ModelFunction::name);
+    require(compute != skeleton.functions.end() && compute->result == "bool" &&
+            compute->parameters == "bool has_event" && nba != skeleton.functions.end() &&
+            nba->result == "bool" && nba->parameters == "bool has_event", "Unexpected event phase ABI");
+
+    out << "struct " << name << " {\n";
+    out << "    struct Ports {\n";
+    for (const auto& member : shape.publicMembers) out << member << '\n';
+    out << "    } model_;\n";
+    out << "    TaskRecorder runtime_;\n";
+    for (const auto& table : skeleton.tables) {
+        out << "    static constexpr std::size_t " << table.name << "[] = {";
+        for (const auto value : table.entries) out << value << "ULL, ";
+        out << "};\n";
+    }
+    for (const auto& declaration : skeleton.declarations) out << declaration << '\n';
+    for (const auto& member : shape.members) out << member << '\n';
+    for (const auto& member : skeleton.privateMembers) out << member << '\n';
+    const auto edge = std::ranges::find(shape.eventDetectorSlots, fixture.clockEdge,
+        &std::pair<OperationId, std::string>::first);
+    require(edge != shape.eventDetectorSlots.end(), "Missing clock pulse member");
+    out << "    bool pulse() const { return " << edge->second << " != 0; }\n";
+    out << "    void fire() { " << edge->second << " = 1; }\n";
+    out << "    void setSource(std::size_t index, bool changed, bool nba) {\n"
+        << "        switch (nba ? index + " << publications.size() << " : index) {\n";
+    for (std::size_t i = 0; i < publications.size(); ++i)
+        out << "        case " << i << ": model_." << publications[i].name << " = changed; break;\n";
+    for (std::size_t i = 0; i < nbaPublications.size(); ++i)
+        out << "        case " << i + publications.size() << ": model_." << nbaPublications[i].name
+            << " = changed; break;\n";
+    out << "        default: throw std::runtime_error(\"bad publication index\");\n"
+        << "        }\n"
+        << "    }\n";
+    out << "    bool runPublisher(std::size_t slot) {\n"
+        << "        const auto mask = std::uint64_t{1} << (slot % 64);\n"
+        << "        active_[" << publisherWord << "] |= mask;\n";
+    // Restrict eligibility to one publisher so pending target bits remain
+    // observable, including transitions in words the production scan has passed.
+    const auto word = "compute_word_" + std::to_string(publisherWord);
+    if (local)
+        out << "        return " << word << "(mask, mask);\n";
+    else
+        out << "        bool again = false;\n"
+            << "        " << word << "(mask, again);\n"
+            << "        return again;\n";
+    out << "    }\n";
+    for (const auto& function : skeleton.functions) {
+        out << function.result << ' ' << function.name << '(' << function.parameters << ") {\n";
+        for (const auto& statement : function.statements) out << statement.code << '\n';
+        out << "}\n";
+    }
+    out << "};\n";
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    try {
+        require(argc == 2, "Expected a path for the generated continuation fixture");
+        std::ofstream out(argv[1]);
+        out.exceptions(std::ios::failbit | std::ios::badbit);
+        generate(out, false, false, "MemberWordContinuation");
+        generate(out, true, false, "LocalWordContinuation");
+        generate(out, true, true, "ObservablePulseContinuation");
+        out.close();
+    } catch (const std::exception& error) {
+        std::cerr << "GRHSIM event continuation fixture: " << error.what() << '\n';
+        return 1;
+    }
+}

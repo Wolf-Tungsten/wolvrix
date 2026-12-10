@@ -833,8 +833,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         auto [entry, inserted] = computeNames.try_emplace(port.value);
         if (inserted) entry->second = persistent.add(privateType(type));
         const auto publication = publications.find(port.value);
+        auto notify = activation(shape.activity, boundaries, port.value);
+        if (shape.activity.eventInputs.contains(port.value)) notify += "need_event_ = true;\n";
         shape.input.push_back({{}, inputCode(inputMembers[i], entry->second, type,
-            activation(shape.activity, boundaries, port.value),
+            std::move(notify),
             publication == publications.end() ? nullptr : &publication->second,
             publication != publications.end() && !publication->second.direct.empty()), {}, port.value});
     }

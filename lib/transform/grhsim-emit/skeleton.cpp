@@ -24,6 +24,11 @@ using Origin = std::shared_ptr<const CppOrigin>;
 using partition::SkeletonOptions;
 namespace plan = partition::skeleton_detail;
 
+std::string continuationFlag(const ActivityPlan& activity)
+{
+    return activity.eventTwoLayer ? "again" : "changed";
+}
+
 Origin makeOrigin(bool enabled, core::OperationId operation,
                   std::vector<core::OperationId> additional = {},
                   partition::NodeId node = partition::noNode, bool synthetic = false)
@@ -257,6 +262,8 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
     const auto words = activity.slots.size() / activityWordBits +
         (activity.slots.size() % activityWordBits != 0);
     model.privateMembers.push_back("std::array<std::uint64_t, " + std::to_string(words) + "> active_{};");
+    if (activity.eventTwoLayer)
+        model.privateMembers.push_back("bool need_event_ = false;");
     if (options.dynamicCounts) {
         const auto nodes = std::to_string(activity.slots.size());
         model.privateMembers.push_back("std::array<std::uint64_t, " + nodes + "> grh_count_exec_{};");
@@ -313,21 +320,28 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
                 "changedMask & static_cast<std::uint64_t>(value_readers_entry(i + 1))")
         });
         if (tables.backwardValues) {
+            const auto flag = continuationFlag(activity);
             addMaskRows(model, "backward_value_readers", *tables.backwardValues);
             addFunction(model.functions, "bool", "activateBackwardValue", "std::size_t value", {
-                "bool changed = false;",
+                "bool " + flag + " = false;",
                 "const auto end = backward_value_readers_offset(value + 1);",
                 "for (auto i = backward_value_readers_offset(value); i < end; i += 3) {",
                 "    const auto word = backward_value_readers_entry(i);",
                 "    const auto mask = static_cast<std::uint64_t>(backward_value_readers_entry(i + 1));",
                 "    const auto backward = static_cast<std::uint64_t>(backward_value_readers_entry(i + 2));",
-                "    changed |= activateBackward(word, mask, backward);",
+                "    " + flag + " |= activateBackward(word, mask, backward);",
                 "}",
-                "return changed;"
+                "return " + flag + ";"
             });
         }
     }
     if (const auto table = plan::planStateActivityTable(activity, shardSize)) {
+        if (activity.eventTwoLayer) {
+            const auto lookup = activity.topWordMask.size() <= shardSize ? plan::ActivityTable::Lookup::Direct :
+                                                                         plan::ActivityTable::Lookup::Sharded;
+            addTable(model, "top_activity_mask",
+                     {{activity.topWordMask.begin(), activity.topWordMask.end()}, shardSize, lookup});
+        }
         addTable(model, "state_activity_entry", *table);
         addFunction(model.functions, "void", "activateState",
                     "std::size_t begin, std::size_t end, std::size_t writerWord, std::uint64_t keepMask", {
@@ -337,24 +351,27 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
             "    " + activity.markActive("word", "mask & (word == writerWord ? keepMask : ~std::uint64_t{0})"),
             "}"
         });
+        const auto flag = continuationFlag(activity);
+        const std::string earlierMask = activity.eventTwoLayer
+            ? "static_cast<std::uint64_t>(top_activity_mask(word))" : "~std::uint64_t{0}";
         if (activity.preciseRoundContinuation) addFunction(model.functions, "bool", "activateBackwardState",
                     "std::size_t begin, std::size_t end, std::size_t backwardEnd, "
                     "std::size_t writerWord, std::uint64_t writerBackward, std::uint64_t keepMask", {
-            "bool changed = false;",
+            "bool " + flag + " = false;",
             "auto i = begin;",
             "for (; i < backwardEnd; i += 2) {",
             "    const auto word = state_activity_entry(i);",
             "    const auto mask = static_cast<std::uint64_t>(state_activity_entry(i + 1));",
             "    const bool sameWord = word == writerWord;",
-            "    changed |= activateBackward(word, mask & (sameWord ? keepMask : ~std::uint64_t{0}),",
-            "                                sameWord ? writerBackward : ~std::uint64_t{0});",
+            "    " + flag + " |= activateBackward(word, mask & (sameWord ? keepMask : ~std::uint64_t{0}),",
+            "                                sameWord ? writerBackward : " + earlierMask + ");",
             "}",
             "for (; i < end; i += 2) {",
             "    const auto word = state_activity_entry(i);",
             "    const auto mask = static_cast<std::uint64_t>(state_activity_entry(i + 1));",
             "    " + activity.markActive("word", "mask & (word == writerWord ? keepMask : ~std::uint64_t{0})"),
             "}",
-            "return changed;"
+            "return " + flag + ";"
         });
     }
 }
@@ -383,8 +400,8 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
         for (auto& statement : statements) body.push_back(takeStatement(statement, provenance, fallback));
     } else {
         const auto name = "compute_node_" + std::to_string(node) + "_segment";
-        std::string parameters = "[[maybe_unused]] bool& changed";
-        std::string arguments = "changed";
+        std::string arguments = continuationFlag(shape.activity);
+        std::string parameters = "[[maybe_unused]] bool& " + arguments;
         if (shape.activity.activityWordRegisters) {
             parameters += ", [[maybe_unused]] std::uint64_t& activeWord";
             arguments += ", activeWord";
@@ -442,6 +459,7 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const part
                           bool inlineLimits, std::size_t maxOps, const partition::Schedule& schedule,
                           bool provenance, ActivityWordDispatch dispatch)
 {
+    const auto flag = continuationFlag(shape.activity);
     const bool directDispatch = dispatch == ActivityWordDispatch::Direct;
     const bool setBits = dispatch == ActivityWordDispatch::SetBits;
     std::vector<Code> slots(setBits ? nodes.size() : 0);
@@ -485,10 +503,10 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const part
             if (!directDispatch && !setBits) body.emplace_back("        break;", origin);
         } else {
             const auto leaf = "compute_node_" + std::to_string(node);
-            addFunction(code, "[[gnu::noinline]] void", leaf, "bool& changed", std::move(local),
+            addFunction(code, "[[gnu::noinline]] void", leaf, "bool& " + flag, std::move(local),
                         false, {}, {}, origin);
-            statements.emplace_back(directDispatch || setBits ? "    " + leaf + "(changed);"
-                                                              : label + leaf + "(changed); break;", origin);
+            statements.emplace_back(directDispatch || setBits ? "    " + leaf + "(" + flag + ");"
+                                                              : label + leaf + "(" + flag + "); break;", origin);
         }
         if (directDispatch || (!setBits && inlineBody))
             body.emplace_back(directDispatch ? "}" : "    }", origin);
@@ -500,7 +518,7 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const part
             body.push_back("    }");
         body.push_back("}");
     }
-    addFunction(code, "void", name, "std::uint64_t remaining, bool& changed", std::move(body));
+    addFunction(code, "void", name, "std::uint64_t remaining, bool& " + flag, std::move(body));
 }
 
 void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const partition::NodeId> nodes,
@@ -508,12 +526,13 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
                           bool gated, bool inlineLimits, std::size_t maxOps,
                           const partition::Schedule& schedule, bool provenance, ActivityWordDispatch dispatchMode)
 {
+    const auto flag = continuationFlag(shape.activity);
     const bool directDispatch = dispatchMode == ActivityWordDispatch::Direct;
     const bool setBits = dispatchMode == ActivityWordDispatch::SetBits;
     std::vector<Code> slots(setBits ? nodes.size() : 0);
     const auto activeAlias = "[[maybe_unused]] auto& activeWord = " + active + ";";
     Code body{
-        "bool changed = false;",
+        "bool " + flag + " = false;",
         "auto activeWord = " + (gated ? active : "pending") + ";"
     };
     if (!directDispatch) {
@@ -554,20 +573,20 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
             if (localShape.sharedActivity) dispatch("        }");
         } else {
             const auto leaf = "compute_node_" + std::to_string(node);
-            local.insert(local.begin(), "bool changed = false;");
+            local.insert(local.begin(), "bool " + flag + " = false;");
             if (localShape.sharedActivity) {
                 local.insert(local.begin(), activeAlias);
-                local.push_back("return changed;");
+                local.push_back("return " + flag + ";");
                 addFunction(code, "[[gnu::noinline]] bool", leaf, "", std::move(local),
                             false, {}, {}, origin);
-                dispatch("        changed |= " + leaf + "();");
+                dispatch("        " + flag + " |= " + leaf + "();");
             } else {
-                local.push_back("return {activeWord, changed};");
+                local.push_back("return {activeWord, " + flag + "};");
                 addFunction(code, "[[gnu::noinline]] std::pair<std::uint64_t, bool>", leaf,
                             "std::uint64_t activeWord", std::move(local), false, {}, {}, origin);
                 dispatch("        const auto result = " + leaf + "(activeWord);");
                 dispatch("        activeWord = result.first;");
-                dispatch("        changed |= result.second;");
+                dispatch("        " + flag + " |= result.second;");
             }
         }
         if (localShape.sharedActivity) dispatch("        activeWord = " + active + ";");
@@ -590,7 +609,7 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
         body.push_back("} while (pending != 0);");
     }
     body.push_back(active + " = activeWord;");
-    body.push_back("return changed;");
+    body.push_back("return " + flag + ";");
     std::string parameters = "std::uint64_t pending";
     if (gated) {
         if (directDispatch) parameters.insert(0, "[[maybe_unused]] ");
@@ -604,7 +623,8 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const pa
                             bool dynamicCounts, std::size_t maxOps, const partition::Schedule& schedule,
                             bool provenance)
 {
-    constexpr std::string_view parameters = "[[maybe_unused]] std::uint64_t eligible, bool& changed";
+    const auto flag = continuationFlag(shape.activity);
+    const auto parameters = "[[maybe_unused]] std::uint64_t eligible, bool& " + flag;
     const auto appendIndented = [provenance](ModelStatement& out, const ModelStatement& statement) {
         const auto begin = provenance ? static_cast<std::size_t>(std::ranges::count(out.code, '\n')) : 0;
         if (provenance && statement.origin) out.sites.push_back({begin, statement.origin});
@@ -657,9 +677,9 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const pa
                 bitBody.code += inlineBody.code;
             } else {
                 const auto leaf = "compute_node_" + std::to_string(node);
-                addFunction(code, "[[gnu::noinline]] void", leaf, "bool& changed", std::move(local),
+                addFunction(code, "[[gnu::noinline]] void", leaf, "bool& " + flag, std::move(local),
                             false, {}, {}, origin);
-                bitBody.code += "    " + leaf + "(changed);\n";
+                bitBody.code += "    " + leaf + "(" + flag + ");\n";
             }
             bitBody.code += '}';
             appendIndented(groupBody, bitBody);
@@ -681,7 +701,7 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const pa
             Code partGroups(std::make_move_iterator(first), std::make_move_iterator(groups.begin() + part.end));
             const auto partName = name + "_part_" + std::to_string(i);
             addFunction(code, "[[gnu::noinline]] void", partName, std::string(parameters), std::move(partGroups));
-            body.push_back(test(part.mask, true) + "\n    " + partName + "(eligible, changed);");
+            body.push_back(test(part.mask, true) + "\n    " + partName + "(eligible, " + flag + ");");
             begin = part.end;
         }
     }
@@ -722,6 +742,8 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
     }
     const auto words = schedule.compute.size() / activityWordBits +
         (schedule.compute.size() % activityWordBits != 0);
+    const bool eventTwoLayer = shape.activity.eventTwoLayer;
+    const auto flag = continuationFlag(shape.activity);
     std::vector<std::vector<ModelFunction>> code(words);
     Code dispatch(words);
     using Scan = plan::ComputeWord::Scan;
@@ -733,7 +755,6 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
         const auto name = "compute_word_" + std::to_string(word);
         const auto layout = plan::planComputeWord(shape, nodes, options);
         std::string eligible;
-        const bool eventTwoLayer = shape.activity.eventTwoLayer;
         std::string eventMasks;
         for (const auto& [gate, mask] : layout.masks) {
             auto& masks = eventTwoLayer && gate != "true" ? eventMasks : eligible;
@@ -750,8 +771,8 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
                                  options.activityWordDispatch);
             dispatch[word] = layout.gated
                 ? "if (const auto eligible = " + eligible + "; const auto pending = " + active + " & eligible)\n"
-                  "    changed |= " + name + "(pending, eligible);"
-                : "if (const auto pending = " + active + ")\n    changed |= " + name + "(pending);";
+                  "    " + flag + " |= " + name + "(pending, eligible);"
+                : "if (const auto pending = " + active + ")\n    " + flag + " |= " + name + "(pending);";
         } else {
             if (layout.scan == Scan::Straight)
                 addStraightComputeWord(code[word], nodes, shape, active, name, options.dynamicCounts,
@@ -761,18 +782,17 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
                                      layout.inlineLimits, options.maxFunctionOps,
                                      schedule, model.provenanceGraph, options.activityWordDispatch);
             dispatch[word] = "if (const auto eligible = " + eligible + "; " + active + " & eligible)\n"
-                             "    " + name + "(eligible, changed);";
+                             "    " + name + "(eligible, " + flag + ");";
         }
     });
     for (auto& batch : code)
         appendFunctions(model.functions, std::move(batch));
-    const bool eventTwoLayer = shape.activity.eventTwoLayer;
-    const std::string computeParameters = eventTwoLayer ? "bool has_event, bool& changed" : "bool& changed";
-    const std::string computeArguments = eventTwoLayer ? "has_event, changed" : "changed";
+    const auto computeParameters = std::string(eventTwoLayer ? "bool has_event, bool& " : "bool& ") + flag;
+    const auto computeArguments = eventTwoLayer ? "has_event, " + flag : flag;
     auto body = splitBody(model.functions, "p_compute", computeParameters, computeArguments, "",
                           std::move(dispatch), options.maxFunctionOps);
-    body.insert(body.begin(), "bool changed = false;");
-    body.push_back("return changed;");
+    body.insert(body.begin(), "bool " + flag + " = false;");
+    body.push_back("return " + flag + ";");
     addFunction(model.functions, "bool", "p_compute", eventTwoLayer ? "bool has_event" : "",
                 std::move(body));
 }
@@ -780,24 +800,38 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
 void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
             std::size_t threads)
 {
+    const auto flag = continuationFlag(shape.activity);
+    const bool eventTwoLayer = shape.activity.eventTwoLayer;
+    const auto parameters = std::string(eventTwoLayer ? "[[maybe_unused]] bool has_event, bool& " : "bool& ") + flag;
+    const auto arguments = eventTwoLayer ? "has_event, " + flag : flag;
     std::vector<std::vector<ModelFunction>> code(shape.nba.size());
     simplify::parallelFor(shape.nba.size(), threads, [&](std::size_t i) {
         if (shape.nba[i].empty()) return;
-        addPhase(code[i], "nba_state_" + std::to_string(i), shape.nba[i],
-                 options.maxFunctionOps, model.provenanceGraph, true);
+        const auto name = "nba_state_" + std::to_string(i);
+        if (eventTwoLayer) {
+            auto body = takeCode(shape.nba[i], model.provenanceGraph);
+            body = splitBody(code[i], name, parameters, arguments, "", std::move(body), options.maxFunctionOps);
+            auto origin = scaffold(firstOrigin(body));
+            addFunction(code[i], "void", name, parameters, std::move(body), false, {}, {}, std::move(origin));
+        } else {
+            addPhase(code[i], name, shape.nba[i], options.maxFunctionOps, model.provenanceGraph, true);
+        }
     });
     Code dispatch;
     for (std::size_t i = 0; i < code.size(); ++i) {
         if (code[i].empty()) continue;
-        dispatch.emplace_back("nba_state_" + std::to_string(i) + "(changed);",
+        dispatch.emplace_back("nba_state_" + std::to_string(i) + "(" + arguments + ");",
                               scaffold(firstOrigin(code[i].front().statements)));
         appendFunctions(model.functions, std::move(code[i]));
     }
-    auto body = splitBody(model.functions, "p_nba", "bool& changed", "changed", "",
+    auto body = splitBody(model.functions, "p_nba", parameters, arguments, "",
                           std::move(dispatch), options.maxFunctionOps);
-    body.insert(body.begin(), "bool changed = false;");
-    body.push_back("return changed;");
-    addFunction(model.functions, "bool", "p_nba", "", std::move(body));
+    body.insert(body.begin(), "bool " + flag + " = false;");
+    if (eventTwoLayer && shape.activity.observableEventPulses)
+        body.push_back("need_event_ |= has_event;");
+    body.push_back("return " + flag + ";");
+    addFunction(model.functions, "bool", "p_nba",
+                eventTwoLayer ? "bool has_event" : "", std::move(body));
 }
 
 void addFixedPoints(Skeleton& model, Shape& shape, const SkeletonOptions& options,
@@ -865,7 +899,8 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
             ? "    const bool computeAgain = p_compute(false);" : "    const bool computeAgain = p_compute();") :
                                                   (shape.activity.eventTwoLayer
             ? "    const bool computeChanged = p_compute(false);" : "    const bool computeChanged = p_compute();"),
-        "    const bool nbaChanged = p_nba();",
+        shape.activity.eventTwoLayer ? "    const bool nbaChanged = p_nba(false);" :
+                                       "    const bool nbaChanged = p_nba();",
         shape.activity.preciseRoundContinuation ? "    if (!computeAgain && !nbaChanged) {" :
                                                   "    if (!computeChanged && !nbaChanged) {",
     };
@@ -1038,11 +1073,11 @@ std::string ActivityPlan::markComputeActive(std::size_t word, std::string_view m
     const auto index = std::to_string(word);
     if (word == publisherWord && activityWordRegisters) {
         if (backward == 0) return "activeWord |= " + std::string(mask) + ";";
-        return "changed |= activateBackwardInWord(activeWord, " + std::string(mask) +
+        return continuationFlag(*this) + " |= activateBackwardInWord(activeWord, " + std::string(mask) +
                ", " + wordMask(backward) + ");";
     }
     if (backward == 0) return markActive(index, mask);
-    return "changed |= activateBackward(" + index + ", " + std::string(mask) +
+    return continuationFlag(*this) + " |= activateBackward(" + index + ", " + std::string(mask) +
            ", " + wordMask(backward) + ");";
 }
 
@@ -1071,7 +1106,7 @@ std::string ActivityPlan::valueChanged(std::size_t boundary) const
 std::string ActivityPlan::valueTableChanged(std::size_t row) const
 {
     if (valueFallbacks.at(row).backward)
-        return "changed |= activateBackwardValue(" + std::to_string(row) + ");\n";
+        return continuationFlag(*this) + " |= activateBackwardValue(" + std::to_string(row) + ");\n";
     return "activateValue(" + std::to_string(row) + ", ~std::uint64_t{0});\n";
 }
 
@@ -1096,7 +1131,9 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
     const auto writerWord = writerSlot == partition::noNode ? partition::noNode : writerSlot / activityWordBits;
     const auto masks = stateMasks(state);
     std::string result;
-    if (preciseRoundContinuation && (writerSlot == partition::noNode || row.eventResample || observableEventPulses))
+    if (eventTwoLayer) {
+        if (row.eventResample) result = "need_event_ = true;\n";
+    } else if (preciseRoundContinuation && (writerSlot == partition::noNode || row.eventResample || observableEventPulses))
         result = "changed = true;\n";
     if (row.tableBegin != partition::noNode) {
         const auto change = plan::planStateTableChange(*this, state, writerSlot);
@@ -1104,7 +1141,7 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
         const auto end = std::to_string(row.tableBegin + row.count * 2);
         const auto slot = writerWord == partition::noNode ? "~std::size_t{0}" : std::to_string(writerWord);
         if (change.backwardEnd) {
-            return result + "changed |= activateBackwardState(" + begin + ", " + end + ", " +
+            return result + continuationFlag(*this) + " |= activateBackwardState(" + begin + ", " + end + ", " +
                    std::to_string(*change.backwardEnd) + ", " + slot + ", " + wordMask(change.backwardMask) +
                    ", " + wordMask(change.keepMask) + ");\n";
         }
@@ -1146,14 +1183,28 @@ PublicationStats countPublications(const core::Graph& graph, const partition::Sc
                                    const ActivityPlan& activity)
 {
     PublicationStats stats;
+    const auto scannedTargets = [](const ActivityPlan::WordMask& word, std::size_t publisher) {
+        if (publisher == partition::noNode || word.word < publisher / activityWordBits) return word.mask;
+        if (word.word > publisher / activityWordBits) return std::uint64_t{0};
+        return word.mask & (UINT64_MAX >> (activityWordBits - 1 - publisher % activityWordBits));
+    };
     for (std::size_t i = 0; i < schedule.boundaries.size(); ++i) {
-        if (schedule.boundaries[i].producer == partition::noNode) continue;
+        const auto producer = schedule.boundaries[i].producer;
+        if (producer == partition::noNode) continue;
         std::size_t forward = 0, backward = 0;
+        bool scanned = false;
         for (const auto& word : activity.valueMasks(i)) {
-            forward += std::popcount(word.mask & ~word.backward);
-            backward += std::popcount(word.backward);
+            const auto earlier = activity.eventTwoLayer ? scannedTargets(word, activity.slots[producer]) :
+                                                          word.backward;
+            forward += std::popcount(word.mask & ~earlier);
+            backward += std::popcount(earlier);
+            scanned |= word.backward != 0;
         }
         countPublication(stats, forward, backward, activity.values[i].eventResample);
+        if (activity.eventTwoLayer) {
+            stats.againBoundaryCandidates += backward != 0;
+            stats.againBoundarySites += scanned;
+        }
     }
     std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> stateIndexes;
     stateIndexes.reserve(schedule.states.size());
@@ -1164,14 +1215,22 @@ PublicationStats countPublications(const core::Graph& graph, const partition::Sc
             const auto kind = graph.opKind(op);
             if (partition::isWrite(kind)) {
                 const auto state = stateIndexes.at(partition::stateDeclaration(graph, op));
+                const auto writer = activity.slots[node];
                 std::size_t forward = 0, backward = 0;
+                bool scanned = false;
                 for (const auto& raw : activity.stateMasks(state)) {
-                    const auto word = activity.stateMask(raw, activity.slots[node]);
-                    forward += std::popcount(word.mask & ~word.backward);
-                    backward += std::popcount(word.backward);
+                    const auto word = activity.stateMask(raw, writer);
+                    const auto earlier = activity.eventTwoLayer ? scannedTargets(word, writer) : word.backward;
+                    forward += std::popcount(word.mask & ~earlier);
+                    backward += std::popcount(earlier);
+                    scanned |= word.backward != 0;
                 }
                 countPublication(stats, forward, backward, activity.states[state].eventResample);
                 stats.backwardStateSites += backward != 0;
+                if (activity.eventTwoLayer) {
+                    stats.againStateCandidates += backward != 0;
+                    stats.againStateSites += scanned;
+                }
             } else if (activity.eventTwoLayer ? partition::isEdgeDrivenCall(graph, op) :
                        partition::isCall(kind) && !schedule.nodes[node].gate.empty() &&
                            (kind != dialect::grhsim::op::systemTask ||
@@ -1179,6 +1238,19 @@ PublicationStats countPublications(const core::Graph& graph, const partition::Sc
                 countPublication(stats, 0, 1, false);
                 ++stats.reactivateSites;
             }
+        }
+    }
+    if (activity.eventTwoLayer) {
+        for (std::size_t state = 0; state < schedule.states.size(); ++state) {
+            const auto writes = schedule.states[state].nba.size();
+            if (writes == 0) continue;
+            const auto masks = activity.stateMasks(state);
+            if (std::ranges::any_of(masks, [](const auto& word) { return (word.readers | word.writers) != 0; }))
+                stats.againStateCandidates += writes;
+            if (std::ranges::any_of(masks, [&](const auto& word) {
+                    return activity.stateMask(word, partition::noNode).backward != 0;
+                }))
+                stats.againStateSites += writes;
         }
     }
     return stats;

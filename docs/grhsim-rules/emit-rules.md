@@ -22,7 +22,7 @@
 | E-16 | 系统任务的调用时机与输出 | 在使能及过程条件下调用系统任务，即时或在收敛后读取参数。 |
 | E-17 | DPI 导入、传参与结果发布 | 按宿主 ABI 传递 DPI 标量与压缩向量并发布结果。 |
 | E-18 | 守卫写入与状态判变 | 按使能、掩码、地址及布局写标量或数组，聚合实际变更。 |
-| E-19 | 变化发布、活动通知与续轮 | 对改值的值或状态发通知。事件调用实际执行后留自身活动位，采样函数由输入相位置位。 |
+| E-19 | 变化发布、活动通知与续轮 | 对改值的值或状态发通知。事件模式分别归约 `again` 和 `need_event`，带边沿调用实际执行后留自身活动位。 |
 | E-20 | 剥离写的 NBA 阶段 | 按既定顺序运行各状态的剥离写并聚合 NBA 变化。 |
 | E-21 | 初始化与状态导出 | 复位模型并应用有序初值，处理文件初始化及状态导出。 |
 | E-22 | 端口采样与公开输出发布 | 归一化公开输入，并按既定绑定直接写、镜像或延迟发布输出。 |
@@ -171,7 +171,7 @@
 
 ### E-08 Compute 活动字分派
 
-- **做什么** 按字号升序调用有待执行槽的字入口，从 `changed = false` 开始合并各字的续轮请求，空 Compute 直接返回假。旧模式入口为 `p_compute()`。`event-two-layer` 骨架入口为 `p_compute(bool has_event)`，用同一个 `has_event` 计算各字的 `eligible`，分批时透传给批入口。
+- **做什么** 按字号升序调用有待执行槽的字入口，从假开始合并各字的续轮请求，空 Compute 直接返回假。旧模式的 `p_compute()` 归约 `changed`。`event-two-layer` 的 `p_compute(bool has_event)` 归约 `again`，用本轮 `has_event` 计算各字的 `eligible`，分批时透传给批入口。
 - **何时适用** `schedule.compute` 从零分配槽，槽 `i` 对应 `active_[i / 64]` 的 `i % 64` 位。`active_` 按 `schedule.nodes.size()` 向上取整为 64 位字数组，空槽为零长。`setActive(i)` 置该位，动态计数时经 `countActive`。资格掩码和扫描形态依 P-25。选中槽先清位再执行，资格关闭时保留活动位，在本轮被唤醒且有资格的靠后槽可立即执行，已越过的槽若被重激活则留待下轮。
 - **变体**
 
@@ -393,7 +393,7 @@
 ### E-19 变化发布、活动通知与续轮
 
 - **做什么** 将值变化、状态变化和已执行的门控调用映射为既定 Compute 位的置位及续轮请求。共用活动行、当前字寄存器和续轮掩码由分图定好。
-- **何时适用** 边界值实际变化且有活动读者时发通知，旧精确模式还处理 Event 重采样。状态实际被写改时通知。边界在既定消费者内合并同节点读取，排除非锁存事件操作的第 0 槽，只保留延迟显示或监视器在 Compute 侧的使能槽 1，格式和数据在 Output 侧读取。事件模式的边界通知排除生产箱。
+- **何时适用** 边界值实际变化且有活动读者或须 Event 重采样时发通知。状态实际被写改时通知。边界在既定消费者内合并同节点读取，排除非锁存事件操作的第 0 槽，只保留延迟显示或监视器在 Compute 侧的使能槽 1，格式和数据在 Output 侧读取。事件模式的边界通知排除生产箱。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -403,9 +403,11 @@
   | P-18 已定聚合 | 事件模式用 `grh_active_mask_NODE_WORD` 按字累积改值的值发布和状态写通知。共享表行由 `grh_value_changed_` 或 `grh_state_changed_` 标记，箱尾对置位的标记发布一次。分段箱使用共享帧。同字局部寄存器路径在共享表发布前后同步。启用动态计数时，各发布点保留 `grh_count_changed`，累计额外的置位尝试使合并前后的计数一致。 |
   | Compute 节点带 `decodeFamily` | 结果须新分配为同一 `std::uint8_t` 池的连续槽，违反即报错。按 P-22 已定形态把输入转为 `uint64_t`，用偏移、序号表或压缩位判定树查序号，0 表示未命中。密集形态在 `input-first ≤ span` 时取 `input-first+1`，表形态在同一范围内取 `slots[input-first]`，树形态逐位选分支并在叶确认常量相等。序号变化只清旧非零序号的行、设新非零序号的行（第 `序号-1` 行）。有活动字才发读者行及偏移，无边界的行为空。任一字有后向位即整表带 `backward`，任一行需重采样即写 `resample[]`，有输出记录的结果按 E-22 发即时镜像或置脏位。动态计数置 `grh_count_changed`。 |
   | 就地写或 NBA 改变状态 | 按 `readers OR (writers & ~self)` 唤醒，写者兼读者时保留自身。仅写者所在字应用 `keepMask`，其余用全一掩码，内联零掩码省略。NBA 无 Compute 槽，保留全部读写者。多叶先聚合判变（E-18）。 |
-  | 带自身边沿事件的 DPI 或系统任务实际执行 | `event-two-layer` 在该调用的执行守卫内置自身活动位。DPI 先执行和发布结果，再置位。`initial` 只用一次性标记。重新激活只为下一拍留位。旧模式按箱门和原续轮规则处理。 |
+  | 带自身边沿事件的 DPI 或系统任务实际执行 | `event-two-layer` 在该调用的执行守卫内置自身活动位。DPI 先执行和发布结果，再置位。`initial` 只用一次性标记。重新激活只为下一拍留位，两个续轮信号均不受自身置位影响。旧模式按箱门和原续轮规则处理。 |
   | `effect=sample` 的系统函数所在 Compute 箱 | `p_input()` 在每次 `eval()` 置位，混箱沿用节点内的采样 epoch 守卫。 |
-  | 传统／精确续轮 | 传统状态变化置 `changed=true`。精确模式后向目标的槽号 ≤ 发布槽号，每个后向位仅在从 0 变 1 时请求额外轮，执行 `changed \|= (mask & backward & ~previous) != 0`。状态变化时，NBA 写、Event 读该状态或存在可观察事件脉冲均强制续轮。边界值变化请求 Event 重采样须同时满足脉冲不可观察、值有 Compute 生产者且供 Event 读取、定义在 Event 锥外。 |
+  | `event-two-layer` 的 `again` | 跨字内联、箱尾累加、同字 `activeWord`、共享值表和共享状态表均使用 `again \|= (mask & againMask & ~previous) != 0`。Compute 的 `againMask` 只含截至发布槽的 `⊤`，NBA 包含所有目标中的 `⊤`。 |
+  | `event-two-layer` 的 `need_event` | `p_input()` 判变后记录直达 Event 的输入更新。Compute 边界和 Compute／NBA 状态按各自行的 `eventResample` 在判变后设置 `need_event_`。可观察边沿脉冲在 NBA 阶段末尾按 `has_event` 单独请求清零确认。 |
+  | 旧模式的传统／精确续轮 | 传统状态变化置 `changed=true`。精确模式后向目标的槽号 ≤ 发布槽号，每个后向位仅在从 0 变 1 时请求额外轮，执行 `changed \|= (mask & backward & ~previous) != 0`。状态变化时，NBA 写、Event 读该状态或存在可观察事件脉冲均强制续轮。边界值变化请求 Event 重采样须同时满足脉冲不可观察、值有 Compute 生产者且供 Event 读取、定义在 Event 锥外。 |
 
 - **参数** 值或状态的通知目标超过 8 个活动字时采用共享表（P-14），表的分片和索引见 P-24。`-round-continuation`／`--round-continuation`／`--event-staged-round-continuation`／`GRHSIM_EVENT_ROUND_CONTINUATION` 选 `legacy`（直接 Shape pass 默认）或 `precise`，GRHSIM Python 驱动缺省不传、Make 空。局部活动字开关见 E-08，动态计数开启时关闭局部字（E-09）。活动输出发布见 E-22。
 - **例子** 槽 4 写 `q:UInt<8>`，读者为槽 3、4，写者为槽 4、8：改值时置 `0x118`，自身位因读者身份保留。解码序号从 2 到 7 时，清第 1 行、置第 6 行，仅这两行发布。
@@ -416,14 +418,15 @@
 
 ### E-20 剥离写的 NBA 阶段
 
-- **做什么** 按调度已划出的 NBA 列表和原写序发射写体，并返回本轮 NBA 是否实际改变状态。写体复用 E-18 的守卫及判变。
-- **何时适用** 对 `schedule.states[N].nba` 非空的状态生成 `nba_state_N(bool& changed)`，按原顺序读取持久 Compute／Event 操作数。非锁存写先验第 0 槽 `fire`，再验第 1 槽使能；锁存写只用第 0 槽使能，掩码与地址仍按写口形态检查。
+- **做什么** 按调度已划出的 NBA 列表和原写序生成写体，归约本轮 NBA 的续轮请求。写体复用 E-18 的守卫及判变。
+- **何时适用** 对 `schedule.states[N].nba` 非空的状态生成状态叶，按原顺序读取持久 Compute／Event 操作数。非锁存写检查第 0 槽 `fire` 和第 1 槽使能。事件模式的非锁存写同时要求本轮 `has_event`。锁存写只用第 0 槽使能，掩码与地址仍按写口形态检查。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 某状态有剥离写 | 状态语句和状态叶调用各按 P-23 分批。`p_nba()` 从 `changed=false` 开始，按状态索引升序调用状态叶，实际改值在两种续轮模式下均请求下一轮并唤醒全部状态读者和写者。 |
-  | 某状态或全模型没有剥离写 | 省空状态的叶；`p_nba()` 仍存在，空模型返回初值 `false`。 |
+  | 旧模式有剥离写 | 状态语句和状态叶调用各按 P-23 分批。`p_nba()` 按状态索引升序调用 `nba_state_N(bool& changed)`，实际改值置 `changed` 并唤醒全部状态读者和写者。 |
+  | 事件模式 | `p_nba(bool has_event)` 按状态索引升序调用 `nba_state_N(bool has_event, bool& again)`。实际改值唤醒全部状态读者和写者，按 E-19 归约 `again` 和 `need_event_`。可观察脉冲的清零确认位于所有状态叶调用之后。 |
+  | 某状态或全模型没有剥离写 | 省空状态的叶，保留阶段入口。全模型没有剥离写时返回 `false`。 |
 
 - **参数** 无独立开关。三层函数预算见 P-23 和 E-06，续轮配置见 E-19，写批选择见 P-20。
 - **例子** 交换的 8 位状态 `a,b` 中，`write(a,fire,en,oldB)` 移到 NBA 后，`p_nba()` 调 `nba_state_0(changed)`，由其在 `fire != 0 && en != 0` 且 `oldB!=a` 时写 `a` 并置标记。
@@ -586,7 +589,7 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | `event-two-layer` 的混箱边界值及其持久槽与调度顺序一一对应。关闭活动驱动输出时 `outputPorts` 为空，`deferredOutputs` 为假，Output／afterOutput 的值来源分别绑定相位局部／Output 持久槽、真实 Compute 发布槽或输入槽，端口覆盖普通输出和 inout `_out`／`_oe`。Output 语句覆盖 Output 锥，延迟显示语句位于收敛后输出序列 | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape`、`checkStatements`、`checkOutputPorts` |
 | Compute、Event、Output、每个 NBA 状态及固定点体的每条语句正文非空，来源操作按预期覆盖成员。主操作与最近消费的操作相同时跳过重复推进，无标记语句保留上次位置，有 `additionalOperations` 时逐个推进。只有非解码族且 LocalPlan 标记省略时剔除预期成员 | `… contains an empty statement`、`… expected shape for …, found operation #…`、`… missing shape for …`、`Compute node … has an inconsistent local member plan` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkStatements`、`verifyShape` |
 | 固定点名非空且唯一，诊断非空，`bodyGraph` 可解析。实例数按原操作匹配 Compute、Event、Output 的出现次数 | `Incomplete fixed-point shape for …`、`Unexpected fixed-point instance …`、`Missing fixed-point shape for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
-| 事件模式及旧精确续轮模式复算活动行。Compute 槽唯一且无缺，边界和状态行与调度对应。按 64 位字重算值的实际 Compute 读者，排除生产节点、非锁存事件的槽 0 和延迟显示槽 2 起的用途。逐字比较状态读写掩码及各写者对应的发布掩码。旧精确模式还检查后向位和 Event 重采样。事件模式核对 NBA 无自身扣除、共享表覆盖和去重、箱内累加及共享表发布点、调用自身事件守卫和采样置位 | `Activity has no unique Compute position for every node`、`Activity rows differ from the final Compute schedule`、`Incorrect forward/backward activity for …`、`Incorrect activity publications for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkActivity`、`checkEventActivityPublications`、`verifyShape`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::valueMasks`、`ActivityPlan::stateMasks`；`lib/transform/grhsim-partition/skeleton.cpp` · `ActivityPlan::stateMask` |
+| 事件模式及旧精确续轮模式复算活动行。Compute 槽唯一且无缺，边界和状态行与调度对应。按 64 位字重算值的实际 Compute 读者，排除生产节点、非锁存事件的槽 0 和延迟显示槽 2 起的用途。逐字比较状态读写掩码及各写者对应的发布掩码。事件模式按 `sn_event` 复算 `topWordMask` 和已扫描 `⊤`；NBA 无自身扣除且视为扫描过全部槽。核对 Event 直达输入、Event 读状态、Event 读 Compute 边界和独立脉冲确认，复核箱尾累加、共享表覆盖与去重、调用自身事件守卫与采样置位。旧精确模式继续复算后向位和 Event 重采样 | `Activity has no unique Compute position for every node`、`Activity rows differ from the final Compute schedule`、`Incorrect forward/backward activity for …`、`Incorrect again Top activity mask`、`Incorrect again/activity mask for …`、`Incorrect need_event …`、`Incorrect activity publications for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkActivity`、`checkEventActivityPublications`、`verifyShape`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::valueMasks`、`ActivityPlan::stateMasks`；`lib/transform/grhsim-partition/skeleton.cpp` · `ActivityPlan::stateMask` |
 | 结果新入池并连续。同调度核对解码族数，空列表跳过；每族节点与归属有效，输入和结果池名非空，行数一致，形态语句和分派项各 1，活动标记与有无活动字一致。第 `i` 行槽为 `resultBase+i`，行区间从 0 连续覆盖活动字，单行可空，末端不可倒退或越界。逐行比较边界的活动字及重采样，无边界时为空且关闭；同池结果范围允许相接 | `Decoder result already has a Compute storage slot`、`Decoder result has no persistent storage slot`、`Decoder result storage is not contiguous`、`Shape decoder family count differs from the schedule`、`Incomplete decoder shape for family …`、`Decoder result or activity mismatch in family …`、`Unexpected decoder activity entries in family …`、`Decoder result slots overlap in …` | `lib/transform/grhsim-partition/shape.cpp` · `planDecoder`、`planStorageAndScopes`；`lib/transform/grhsim-partition/verify-plan.cpp` · `checkDecoders`、`verifyShape` |
 | 传统输出校验 Output 锥语句且无活动绑定／延迟标志。活动驱动无 Output 锥语句和分块端点，只有延迟且有绑定时 `afterOutput` 非空。绑定数等于普通输出数加双向端口数的两倍，顺序为普通输出、每个双向端口的 `_out` 后 `_oe`，对应值及 `model_.` 后缀唯一成员有效。Compute 来自 Compute 定义且为有生产者的输出边界；Event 来自 Event 定义；输入直通来自无定义的普通输入或双向输入。直接绑定要求延迟关闭且每值至多一个 | `Legacy output shape has activity-driven port bindings`、`Activity-driven output shape contains an Output cone`、`Activity-driven output shape has inconsistent deferred publication`、`Activity-driven port binding count differs from the graph`、`Invalid activity-driven binding for output port …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkOutputPorts`、`verifyShape` |
 | 显式 InitSpec 非空，类型属性向量齐全等长且范围编码最小为 -1（-1 表示缺省）。`0 ≤ start ≤ 叶数`、`0 ≤ count ≤ 叶数-start`，种类、值、随机标志和种子符合 E-21 | `State initialization must not be empty`、`Incomplete typed InitSpec attributes`、`Invalid InitSpec range encoding`、`Initializer start is outside the state`、`Initializer count is outside the state`、`fill initializer requires an array`、`Initializer is missing its value`、`random flag belongs to fill initializers`、`Seed belongs to random initializers` | `lib/dialect/grh/builders.cpp` · `explicitStateInitSpec`、`validateInitSpec`；`lib/transform/grhsim-emit/shape.cpp` · `addState` |

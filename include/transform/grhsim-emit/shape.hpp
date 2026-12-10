@@ -5,6 +5,7 @@
 #include "transform/grhsim-partition/local.hpp"
 
 #include <cstdint>
+#include <unordered_set>
 
 namespace wolvrix::lib::transform::emit {
 
@@ -26,13 +27,17 @@ struct PublicationStats {
     std::size_t eventResampleSites = 0;
     std::size_t backwardStateSites = 0;
     std::size_t reactivateSites = 0;
+    std::size_t againStateCandidates = 0;
+    std::size_t againStateSites = 0;
+    std::size_t againBoundaryCandidates = 0;
+    std::size_t againBoundarySites = 0;
 };
 
 struct ActivityPlan {
     struct WordMask {
         std::size_t word = 0;
         std::uint64_t mask = 0;
-        std::uint64_t backward = 0;
+        std::uint64_t backward = 0; // Event mode: only previously scanned Top targets.
 
         bool operator==(const WordMask&) const = default;
     };
@@ -65,6 +70,8 @@ struct ActivityPlan {
     };
 
     std::vector<std::size_t> slots; // Compute position by stage-two node.
+    std::vector<std::uint64_t> topWordMask; // Event mode only, indexed by activity word.
+    std::unordered_set<core::ValueId, core::ValueIdHash> eventInputs;
     std::vector<ValueRow> values; // Indexed by stage-two boundary.
     std::vector<StateRow> states; // Indexed by stage-two state.
     std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
@@ -79,6 +86,7 @@ struct ActivityPlan {
     bool activityWordRegisters = defaultActivityWordRegisters;
     bool perfCounters = !defaultElidePerfCounters;
 
+    std::uint64_t againMask(std::size_t word, std::uint64_t mask, std::size_t publisher) const;
     std::string markActive(std::string_view word, std::string_view mask) const;
     std::string markComputeActive(std::size_t word, std::string_view mask,
                                   std::uint64_t backward, std::size_t publisherWord) const;

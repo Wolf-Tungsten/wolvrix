@@ -28,6 +28,7 @@
 #include <string>
 
 void testGrhsimEventCompute();
+void testGrhsimEventContinuation();
 
 namespace {
 using namespace wolvrix::lib::core;
@@ -1375,9 +1376,11 @@ void requireSameShape(const emit::Shape& memory, const emit::Shape& disk)
     const auto& b = disk.activity;
     const auto publicationCounts = [](const auto& p) {
         return std::array{p.forwardSites, p.backwardSites, p.forwardTargets, p.backwardTargets,
-                          p.eventResampleSites, p.backwardStateSites, p.reactivateSites};
+                          p.eventResampleSites, p.backwardStateSites, p.reactivateSites,
+                          p.againStateCandidates, p.againStateSites, p.againBoundaryCandidates, p.againBoundarySites};
     };
-    require(a.slots == b.slots && a.stateTableEntries == b.stateTableEntries &&
+    require(a.slots == b.slots && a.topWordMask == b.topWordMask && a.eventInputs == b.eventInputs &&
+            a.stateTableEntries == b.stateTableEntries &&
             a.eventTwoLayer == b.eventTwoLayer && publicationCounts(a.publications) == publicationCounts(b.publications) &&
             a.preciseRoundContinuation == b.preciseRoundContinuation &&
             a.observableEventPulses == b.observableEventPulses && a.dynamicCounts == b.dynamicCounts &&
@@ -2557,6 +2560,23 @@ void testEventTwoLayerInheritedDetectorShape()
     broken.nodeGates[topNode] = clockGate;
     reject(schedule, broken, gateDiagnostic, "a detector gate on a Top box");
     std::cout << "R14 event Shape: inherited canonical slots, ordered gates, Event writes and 6 verifier mutations\n";
+
+    broken = shape;
+    const auto gateSlot = shape.activity.slots[inherited];
+    broken.activity.topWordMask[gateSlot / emit::activityWordBits] |=
+        std::uint64_t{1} << (gateSlot % emit::activityWordBits);
+    reject(schedule, broken, "Incorrect again Top activity mask", "a Gate slot in the again mask");
+
+    broken = shape;
+    const auto clkInput = graph.opOperands(f.clk).front();
+    const auto input = std::ranges::find(broken.input, clkInput, &emit::Statement::servedValue);
+    require(input != broken.input.end(), "The fixture lacks a direct Event input statement");
+    constexpr std::string_view trigger = "need_event_ = true;";
+    const auto triggerAt = input->code.find(trigger);
+    require(triggerAt != std::string::npos, "The direct Event input must set need_event");
+    input->code.erase(triggerAt, trigger.size());
+    reject(schedule, broken, "Incorrect need_event publication in p_input", "an omitted direct Event input trigger");
+    std::cout << "R15 event Shape: 2 continuation verifier mutations rejected\n";
 }
 
 void testSemanticPartition()
@@ -3014,6 +3034,7 @@ int main()
         testGraphContraction();
         testWriteGroupDependency();
         testGrhsimEventCompute();
+        testGrhsimEventContinuation();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

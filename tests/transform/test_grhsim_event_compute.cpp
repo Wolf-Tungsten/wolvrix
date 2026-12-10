@@ -17,13 +17,13 @@ struct ComputeFixture {
     std::array<std::uint64_t, slotCount> wakes_{};
     std::vector<std::size_t> executed_;
 
-    void execute(std::size_t slot, std::uint64_t& word, bool& changed)
+    void execute(std::size_t slot, std::uint64_t& word, bool& again)
     {
         if (word & (std::uint64_t{1} << (slot % wordBits)))
             throw std::runtime_error("activity bit was live when its slot executed");
         executed_.push_back(slot);
         word |= wakes_.at(slot);
-        changed = true;
+        again = true;
     }
 };
 
@@ -38,8 +38,8 @@ void checkRound(Model& model, bool hasEvent, const Words& consumed, const Words&
             expected.push_back(slot);
     }
     model.executed_.clear();
-    const bool changed = model.p_compute(hasEvent);
-    if (changed != !expected.empty() || model.executed_ != expected)
+    const bool again = model.p_compute(hasEvent);
+    if (again != !expected.empty() || model.executed_ != expected)
         throw std::runtime_error("wrong Compute slot order or execution count");
     if (model.active_ != remaining)
         throw std::runtime_error("wrong activity bits after the Compute scan");

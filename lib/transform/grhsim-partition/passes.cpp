@@ -865,6 +865,7 @@ private:
             }
             const auto allTopWords = std::ranges::count(topSlots, emit::activityWordBits);
             const auto allGateWords = std::ranges::count(topSlots, 0);
+            const auto& continuation = shape.activity.publications;
             info(graph, "event shape plan: members=" + std::to_string(shape.members.size()) +
                         " boundary_slots=" + std::to_string(shape.boundaryValues.size()) +
                         " output_blocks=" + std::to_string(shape.outputBlockEnds.size()) +
@@ -877,7 +878,17 @@ private:
                         " all_top_words=" + std::to_string(allTopWords) +
                         " all_gate_words=" + std::to_string(allGateWords) +
                         " mixed_words=" + std::to_string(fullWords - allTopWords - allGateWords) +
-                        " tail_words=" + std::to_string(tailWords));
+                        " tail_words=" + std::to_string(tailWords) +
+                        " again_state_unfiltered=" + std::to_string(continuation.againStateCandidates) +
+                        " again_state_sites=" + std::to_string(continuation.againStateSites) +
+                        " again_boundary_unfiltered=" + std::to_string(continuation.againBoundaryCandidates) +
+                        " again_boundary_sites=" + std::to_string(continuation.againBoundarySites) +
+                        " need_event_inputs=" + std::to_string(shape.activity.eventInputs.size()) +
+                        " need_event_states=" + std::to_string(std::ranges::count_if(shape.activity.states,
+                            &emit::ActivityPlan::StateRow::eventResample)) +
+                        " need_event_boundaries=" + std::to_string(std::ranges::count_if(shape.activity.values,
+                            &emit::ActivityPlan::ValueRow::eventResample)) +
+                        " observable_event_pulses=" + std::to_string(shape.activity.observableEventPulses));
         }
     }
 

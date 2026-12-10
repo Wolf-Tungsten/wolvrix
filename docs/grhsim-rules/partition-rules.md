@@ -17,7 +17,7 @@
 | P-11 | 将私有计算下沉到后续写节点 | 将只供一个后续写节点的计算移到该节点，由同一写门控制并保持轮首读。 |
 | P-12 | 推迟并收缩兼容的无标注写节点 | 将无标注同门写节点跨过纯组合间隙排到相邻位置，再收缩为一组。 |
 | P-13 | 局部化简与读写规划 | 在每个已定序的 Compute 超节点内按守卫和状态版本规划读写与缓存。 |
-| P-14 | 规划值和状态的活动行及续轮 | 将通知目标折成按槽排列的活动位行，选择内联掩码或共享表。旧精确模式另规划续轮。 |
+| P-14 | 规划值和状态的活动行及续轮 | 将通知目标折成按槽排列的活动位行，选择内联掩码或共享表。事件模式分别规划 `again` 掩码与 `need_event` 产点。 |
 | P-15 | 划分锥作用域并选择值存储和输出绑定 | 划分 Event 与 Output 锥的作用域，依据跨块使用、外读、规范检测器引用和公开类型分配槽，并选定公开输出的主槽、镜像及发布时间。 |
 | P-16 | 选择聚合表示与元素搬运 | 从使用者和位布局选择位串或元素表示，再按存储形状、对齐和位宽选择聚合读、拼接和常量的搬运方式。 |
 | P-17 | 选择边界和状态写的变化检测 | 按值的宽度、形状、公开观察和写入方式选择变化检测，保留原更新顺序、通知与公开发布时机。 |
@@ -402,13 +402,14 @@
   | 值有 9 个或更多目标字 | 按边界顺序对相同 `(word, mask, backward)` 行复用索引，散列每步旋转 7 位再异或，碰撞时比整行。后向全零的行每字存 2 项，只按变化掩码置位。含后向位的行每字存 3 项，判变后置整行读者掩码并检查新增后向位。 |
   | 状态有至多 8 个目标字 | 内联读写并集，去掉只有写者身份的自身位，零字省略。 |
   | 状态有 9 个或更多目标字 | 连续表项存 `(word, readers OR writers)`，区间为 `[begin,begin+2*count)`。写者字以 `~writerBit OR readers` 屏蔽自身，其他字保留。NBA 用无槽哨兵，保留全部位。精确模式有更早字或写者字仍有后向位时用 `activateBackwardState`，前缀含所有更早字，有同字后向位则也含写者字。 |
-  | `event-two-layer` 的活动行 | 从 v2 的 `Boundary.consumers` 与 `State.readers/writers/nba` 恢复通知。值行仅含其他箱内的实际 Compute 读者，状态掩码由写口的 Compute 槽或 NBA 哨兵决定。此处生成活动位置位，事件模式的精确续轮由 R15 接入。 |
-  | 精确续轮：值实际变化 | 有 Compute 生产者才计算后向位：更早字全字、同字至发布槽且含自身、更晚字为零，均与读者交集。只有新增有效后向位请求续轮，E-08 汇总各活动字的续轮请求。Event 使用了锥外 Compute 值且脉冲不可观察时，判变后要求 Event 重采样，即使没有 Compute 读者。 |
-  | 精确续轮：状态变化或有门调用重新激活 | NBA 写、Event 读状态或脉冲可观察，任一使状态变化强制续轮，否则取新增有效后向位。求值入口的收敛条件见 E-05，通知与重新激活见 E-19。门控副作用调用仅在精确且脉冲不可观察时以自身后向位重新激活，其余重新激活只置活动位，可观察脉冲的确认轮由实际状态改动触发。传统状态通知直接置 `changed=true`。 |
+  | `event-two-layer` 活动与 `again` | 从 v2 的 `Boundary.consumers` 与 `State.readers/writers/nba` 恢复通知。值行仅含其他箱内的实际 Compute 读者。按 Compute 槽序与 `sn_event` 建立逐字 `topWordMask`。Compute 的续轮掩码取通知目标、`topWordMask` 与截至发布槽的位的交集，NBA 取通知目标与 `topWordMask` 的交集。两者均在交集中出现 `0 → 1` 时产生 `again`，其余目标仍保留活动位。 |
+  | `event-two-layer` 的 `need_event` | 按 Event 锥操作数标记直接读取的输入和锥外 Compute 边界，按 Event 锥读口标记状态。改值即请求重新采样 Event。手工检查点的可观察边沿脉冲另外登记，在检测器命中后请求清零确认。 |
+  | 旧精确续轮的值变化 | 有 Compute 生产者才计算后向位：更早字全字、同字至发布槽且含自身、更晚字为零，均与读者交集。只有新增有效后向位请求续轮，E-08 汇总各活动字的续轮请求。Event 使用了锥外 Compute 值且脉冲不可观察时，判变后要求 Event 重采样，即使没有 Compute 读者。 |
+  | 旧精确续轮的状态变化或有门调用重新激活 | NBA 写、Event 读状态或脉冲可观察，任一使状态变化强制续轮，否则取新增有效后向位。求值入口的收敛条件见 E-05，通知与重新激活见 E-19。门控副作用调用仅在精确且脉冲不可观察时以自身后向位重新激活，其余重新激活只置活动位，可观察脉冲的确认轮由实际状态改动触发。传统状态通知直接置 `changed=true`。 |
 
-  判断脉冲是否可观察时，从 Event 检测器值沿 Event 内非检测器的使用传播，忽略 `isEvent` 分类的非锁存写或调用的槽 0。其他操作数用途、输出和 inout 的 `out`/`oe` 均可使其可观察。FixedPoint、Output 及写入独立于 Compute 存储的 Event 发布绕过边界传播，无掩码、无表且无需 Event 重采样时走普通存储。解码族使用自己的逐结果偏移及掩码表，仅发布变化的旧、新行。单个写口的多叶变化合为一次状态通知，节点内的重复通知可按 P-18 集中发布。
+  事件模式从检测器结果沿值用途追踪脉冲。若读入下游检测器、外部效果或状态写的数据路径，或供输出和 inout 的 `out`／`oe` 使用，则脉冲可观察。非锁存写及调用的槽 0 是门，且纯组合链只有到达上述用途才算可观察。旧精确模式仍沿 Event 内非检测器的使用传播，在其他数据用途出现时标记脉冲可观察。FixedPoint、Output 及写入独立于 Compute 存储的 Event 发布绕过边界传播，无掩码、无表且无需 Event 重采样时走普通存储。解码族使用自己的逐结果偏移及掩码表，仅发布变化的旧、新行。单个写口的多叶变化合为一次状态通知，节点内的重复通知可按 P-18 集中发布。
 - **参数** `inlineActivityWords=8`。`grhsim-partition-shape -round-continuation=legacy/precise` 默认 `legacy`，`emit.py --round-continuation` 和整机 `--event-staged-round-continuation` 缺省省略，`GRHSIM_EVENT_ROUND_CONTINUATION` 默认空。活动字寄存器选项见 P-25。
-- **例子** 槽 10 发布已变化的值，槽 4、20 实际读取 → 精确模式置两位，只有槽 4 原先未活动才因后向位请求续轮。若发布者锥外且 Event 必须重采样，则判变即请求续轮。
+- **例子** 槽 10 发布已变化的值，槽 3、4、20 实际读取。事件模式为三个槽都置位。若槽 3 为 `G`、槽 4 和 20 为 `⊤`，只有槽 4 从未活动变为活动会置 `again`。若 Event 锥也读取该锥外值，这次变化同时置 `need_event`。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `activityReads`、`wordMasks`、`throughSlot`、`observesEventPulses`、`buildActivityPlan`、`appendStateWordMasks`、`ActivityPlan::stateMask`、`planStateTableChange`、`planStateActivityTable`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`。
 
 ### P-15 划分锥作用域并选择值存储和输出绑定
@@ -767,7 +768,7 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 阶段三接收已验证的会话调度或按模式重新验证磁盘调度。事件模式的骨架入口报接入轮次，混箱另报告投影错误。 | `Verify the current stage-two schedule in this session first`、`event-two-layer 的代码生成（emit）在 R11–R16 接通`，混箱附 `Cannot project mixed supernode`。 | `passes.cpp` · `PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`、`PartitionPass::runSkeleton`；`effect-census-dag.cpp` · `requireLegacyEventProjection` |
 | 骨架预算为正且表项乘积可表示，单表可入组，形态与骨架的动态计数、活动字寄存器和性能计数开关一致。 | `F54 skeleton options must be positive`、`F54 translation-unit limits overflow`、`F54 table exceeds the translation-unit limit` 或两段开关必须一致的诊断。 | `skeleton.cpp` · `activityTableShardSize`、`planTableGroups`、`planSkeleton` |
 | 分段段尾从非零开始、严格递增，末尾覆盖节点全部语句。有帧字段时必须存在段。 | `Compute node <n> has inconsistent segment boundaries`。 | `verify-plan.cpp` · `verifyShape` |
-| `event-two-layer` 的计划校验按有序混箱成员和 `sn_event` 重放。边界持久槽与 `schedule.boundaries` 一一对应。活动驱动输出关闭时，收敛后端口发布覆盖普通输出和 inout `_out`／`_oe`。Output 重算值使用 Output 相位槽，真实 Compute 发布和输入直通分别使用 Compute 与输入槽。按 [计划校验清单](emit-rules.md#校验清单) 复算边界和状态活动行，检查箱内内联归并及共享表发布。 | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph` 或活动计划诊断。 | `shape.cpp` · `planStorageAndScopes`、`afterOutput`；`verify-plan.cpp` · `verifyShape`、`checkActivity`、`checkStatements`、`checkOutputPorts`；`passes.cpp` · `runShape`、`runVerifyPlan` |
+| `event-two-layer` 的计划校验按有序混箱成员和 `sn_event` 重放。边界持久槽与 `schedule.boundaries` 一一对应。活动驱动输出关闭时，收敛后端口发布覆盖普通输出和 inout `_out`／`_oe`。Output 重算值使用 Output 相位槽，真实 Compute 发布和输入直通分别使用 Compute 与输入槽。按 [计划校验清单](emit-rules.md#校验清单) 复算边界和状态活动行，检查箱内内联归并、共享表发布、已扫描 `⊤` 掩码及 Event 重采样产点。 | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph`、`Incorrect again …`、`Incorrect need_event …`。 | `shape.cpp` · `planStorageAndScopes`、`afterOutput`；`verify-plan.cpp` · `verifyShape`、`checkActivity`、`checkStatements`、`checkOutputPorts`；`passes.cpp` · `runShape`、`runVerifyPlan` |
 | 事件模式的存活箱须有 `⊤` 或非空规范边沿集合。校验所选检测器各自声明了 Event 持久脉冲槽且对应 Event 语句写入该槽，并复算 `nodeGates`。 | `has a missing or invalid sn_event`、`Event detector has no persistent Event slot`、`Event detector persistent slot is not written by p_event`、`has an inconsistent sn_event gate`。 | `shape.cpp` · `planStorageAndScopes`；`verify-plan.cpp` · `verifyShape` |
 | 分配解码行前检查对应结果没有 Compute 槽。 | `Decoder result already has a Compute storage slot`。 | `shape.cpp` · `planStorageAndScopes` |
 | 系统任务描述符引用有存储池前缀的值时，名称须有 `[` 并以 `]` 结束。 | `Malformed stage-three storage name`。 | `lib/transform/grhsim-emit/shape.cpp` · `Lowering::taskArgumentTable` |

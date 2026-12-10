@@ -467,8 +467,12 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                 }
             }
         }
-        if (valueRow.eventResample)
-            updates += scalar ? "changed |= change_mask != 0;\n" : "changed = true;\n";
+        if (valueRow.eventResample) {
+            if (activity_.eventTwoLayer)
+                updates += scalar ? "need_event_ |= change_mask != 0;\n" : "need_event_ = true;\n";
+            else
+                updates += scalar ? "changed |= change_mask != 0;\n" : "changed = true;\n";
+        }
         if (scalar) {
             return "{\nauto next = " + normalized + ";\nconst auto change_mask = " +
                 "-static_cast<std::uint64_t>(next != " + destination + ")" +
@@ -1003,7 +1007,10 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         if (!guard.empty()) guard += " && ";
         guard += predicate;
     };
-    if (nba && !latch) appendGuard(condition(operand(0)));
+    if (nba && !latch) {
+        if (activity_.eventTwoLayer) appendGuard("has_event");
+        appendGuard(condition(operand(0)));
+    }
     if (!sharedEnable) appendGuard(condition(operand(latch ? 0 : 1)));
     if (masked)
         appendGuard(graph_.valueLogicalType(args.back()).shape.empty() ? condition(maskValue)
@@ -1210,11 +1217,12 @@ Statement lowerDecoder(const partition::DecodeFamily& family, const partition::N
     if (!layout.words.empty()) {
         code += "for (auto i = wordOffsets[row]; i < wordOffsets[row + 1]; ++i) {\n"
                 "const auto& word = readers[i];\n";
-        code += backward ? "changed |= activateBackward(word.index, word.mask, word.backward);\n"
+        code += backward ? std::string(activity.eventTwoLayer ? "again" : "changed") +
+                             " |= activateBackward(word.index, word.mask, word.backward);\n"
                          : activity.markActive("word.index", "word.mask") + "\n";
         code += "}\n";
     }
-    if (resample) code += "changed |= resample[row];\n";
+    if (resample) code += activity.eventTwoLayer ? "need_event_ |= resample[row];\n" : "changed |= resample[row];\n";
     code += "};\nif (previous != 0) publish(previous - 1, 0);\n"
             "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n";
     if (activity.dynamicCounts) code += "grh_count_changed = true;\n";

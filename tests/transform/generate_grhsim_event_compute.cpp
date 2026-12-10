@@ -164,7 +164,7 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     for (const auto node : fixture.schedule.compute) {
         const auto slot = shape.activity.slots[node];
         const auto word = options.activityWordRegisters ? "activeWord" : "active_[" + std::to_string(slot / wordBits) + "]";
-        shape.nodes[node] = {{{}, "execute(" + std::to_string(slot) + ", " + word + ", changed);"}};
+        shape.nodes[node] = {{{}, "execute(" + std::to_string(slot) + ", " + word + ", again);"}};
         shape.nodeDispatchStatements[node] = 1;
     }
     emit::Skeleton skeleton;

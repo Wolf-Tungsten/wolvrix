@@ -1,4 +1,6 @@
+#include "../ingest/firrtl_four_state_fixture.hpp"
 #include "core/attributes.hpp"
+#include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "transform/pass_factory.hpp"
@@ -16,6 +18,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -399,6 +402,45 @@ void scalarMemoryPipelineState(bool nodes)
         "array memory policy changed existing scalar pipeline-state narrowing");
 }
 
+void checkSampledArrayBehavior(const Graph& graph, std::string_view stage)
+{
+    require(std::ranges::none_of(graph.operations(), [&](auto op) {
+        return operationEffect(graph, op) == OpEffect::External;
+    }), "sampled-array fixture has a new external effect " + std::string(stage));
+    const firrtl_test::FourStateFixture fixture(graph);
+    auto registers = fixture.initialRegisters();
+    const auto clock = graph.inputPortValue("clock"), enable = graph.inputPortValue("enable");
+    const auto data = graph.inputPortValue("data");
+    firrtl_test::FourStateFixture::Inputs previous{{clock, 0}, {enable, 0}, {data, 0}};
+    std::optional<unsigned> sampled;
+    for (unsigned pattern = 0; pattern < 16; ++pattern) {
+        const unsigned packed = (pattern * 0x1111) & 0xffff;
+        for (unsigned enabled = 0; enabled < 2; ++enabled) {
+            for (unsigned edge = 0; edge < 2; ++edge) {
+                const firrtl_test::FourStateFixture::Inputs current{{clock, edge}, {enable, enabled}, {data, packed}};
+                fixture.step(previous, current, registers);
+                previous = current;
+                if (edge && enabled) sampled = packed;
+                for (unsigned lane = 0; lane < 8; ++lane) {
+                    const auto rhs = graph.outputPortValue("rhs" + std::to_string(lane));
+                    const auto state = graph.outputPortValue("current" + std::to_string(lane));
+                    const auto shift = lane * 2;
+                    const auto stateExpected = sampled ? slang::SVInt(1, (*sampled >> shift) & 1, false)
+                                                       : slang::SVInt::createFillX(1, false);
+                    const auto message = " for pattern " + std::to_string(pattern) + ", enable " +
+                        std::to_string(enabled) + ", clock " + std::to_string(edge) +
+                        ", lane " + std::to_string(lane) + " " + std::string(stage);
+                    require(exactlyEqual(fixture.evaluate(rhs, current, registers),
+                                         slang::SVInt(2, (packed >> shift) & 3, false)),
+                            "sampled-array changed the RHS" + message);
+                    require(exactlyEqual(fixture.evaluate(state, current, registers), stateExpected),
+                            "sampled-array changed the stored low bit" + message);
+                }
+            }
+        }
+    }
+}
+
 void nativeSampledArrayAnchors()
 {
     namespace ingest = wolvrix::lib::ingest;
@@ -435,8 +477,10 @@ void nativeSampledArrayAnchors()
     wolvrix::lib::core::StoreJson store;
     const auto json = store.storeToString(design);
     require(json.has_value(), "sampled-array reference store failed");
-    Design::fromJsonString(*json);
+    const auto reference = Design::fromJsonString(*json);
+    checkSampledArrayBehavior(*reference.findGraph("SyntheticArrayRhs"), "before UsedBits");
     run("used-bits");
+    checkSampledArrayBehavior(graph, "after UsedBits");
     for (const auto& [node, anchors] : originalAnchors)
         require(graph.semanticNodeAnchors(node) == anchors,
             "operand reconstruction added complete result anchors to " + graph.semanticNodeState(node).name);

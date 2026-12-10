@@ -1,3 +1,4 @@
+#include "../ingest/firrtl_grhsim_fixture.hpp"
 #include "core/attributes.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
@@ -1158,6 +1159,45 @@ void stateWriterDemandRetry()
     };
     for (const std::string name : {"xmr-resolve", "hier-flatten", "comb-loop-elim", "split-static-array",
                                    "dead-code-elim", "expr-opt", "used-bits"}) execute(name);
+    constexpr std::string_view driver = R"CPP(
+#include <array>
+#include <cassert>
+#include <cstdint>
+
+int main() {
+    using Half = std::array<std::uint64_t, 2>;
+    GrhSIM_PostDceSemanticNodes model;
+    model.init();
+    Half regLow{}, regHigh{};
+    for (std::uint64_t step = 0; step < 256; ++step) {
+        const bool original = step < 128;
+        const auto lowA = step * 137;
+        const auto lowB = step * 929;
+        const auto upperLow = original ? 0 : step * 0x1234;
+        const auto highA = original ? 0 : step * 0x3456;
+        const auto highB = original ? 0 : step * 0x5678;
+        const auto upperHigh = original ? 0 : step * 0xabcd;
+        model.a = {lowA, upperLow, highA, upperHigh};
+        model.b = {lowB, 0, highB, 0};
+        model.clock = step % 2;
+        model.eval();
+        const Half low{lowA ^ lowB, upperLow};
+        const Half high{highA ^ highB, upperHigh};
+        if (model.clock) {
+            regLow = low;
+            regHigh = high;
+        }
+        const Half collision{lowA, upperLow};
+        assert(model.low == low && model.high == high && model.collision == collision);
+        assert(model.regLow == regLow && model.regHigh == regHigh);
+    }
+}
+)CPP";
+    const auto output = firrtl_test::artifact("state-writer-demand-retry");
+    const auto checkOutputs = [&](std::string_view phase) {
+        firrtl_test::simulate(design, output / phase, driver, "PostDceSemanticNodes");
+    };
+    checkOutputs("before-split");
     auto& graph = *design.findGraph("PostDceSemanticNodes");
     require(graph.semanticTree()->size() == 14, "smoke input inventory changed before split");
     const auto selected = graph.semanticTree()->findNode(graph.semanticTree()->root(), "selected");
@@ -1230,12 +1270,15 @@ void stateWriterDemandRetry()
             require(std::find(operations.begin(), operations.end(), operation) != operations.end(),
                 "native smoke split next-state child lost its owned enable computation");
     }
+    checkOutputs("first-split");
     execute("dead-code-elim");
     require(graph.semanticTree()->size() == 16, "post-DCE smoke inventory differs from the GSIM 16-Node baseline");
     verifyStateUpdates();
+    checkOutputs("after-dce");
     // Like GSIM, one invocation need not reconsider a producer whose
     // consumers acquired narrower references later in that invocation.
     execute("split-nodes");
+    checkOutputs("second-split");
 }
 
 void rewrittenSharedParentWitnesses(bool explicitForward)

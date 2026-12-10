@@ -1,5 +1,6 @@
 #include "core/attributes.hpp"
 #include "transform/pass_factory.hpp"
+#include "../ingest/firrtl_four_state_fixture.hpp"
 #include "../ingest/firrtl_test_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -56,6 +57,63 @@ std::map<int64_t, WriterSignature> writers(const ::wolvrix::lib::core::Graph& gr
                 "duplicate writer order");
     }
     return results;
+}
+
+void exerciseBehavior(const wolvrix::lib::core::Graph& before, const wolvrix::lib::core::Graph& after,
+                      ingest::FirrtlInvalidPolicy policy) {
+    const FourStateFixture reference(before);
+    const FourStateFixture candidate(after);
+    auto referenceRegisters = reference.initialRegisters();
+    auto candidateRegisters = candidate.initialRegisters();
+    FourStateFixture::Inputs referenceInputs;
+    FourStateFixture::Inputs candidateInputs;
+    for (const auto& port : before.inputPorts()) {
+        const auto corresponding = after.inputPortValue(port.name);
+        require(bool(corresponding), "singleton scalarization lost an input port");
+        referenceInputs.emplace(port.value, 0);
+        candidateInputs.emplace(corresponding, 0);
+    }
+    require(before.outputPorts().size() == after.outputPorts().size(),
+            "singleton scalarization changed the output count");
+
+    unsigned sample = 0;
+    const auto step = [&](std::initializer_list<std::pair<std::string_view, unsigned>> updates,
+                          unsigned stored, bool inRange) {
+        const auto previousReferenceInputs = referenceInputs;
+        const auto previousCandidateInputs = candidateInputs;
+        for (const auto& [name, value] : updates) {
+            referenceInputs.at(before.inputPortValue(name)) = value;
+            candidateInputs.at(after.inputPortValue(name)) = value;
+        }
+        reference.step(previousReferenceInputs, referenceInputs, referenceRegisters);
+        candidate.step(previousCandidateInputs, candidateInputs, candidateRegisters);
+        ++sample;
+        const auto output = [&](std::string_view name) {
+            return candidate.evaluate(after.outputPortValue(name), candidateInputs, candidateRegisters);
+        };
+        for (const auto& port : before.outputPorts()) {
+            require(exactlyEqual(reference.evaluate(port.value, referenceInputs, referenceRegisters), output(port.name)),
+                    "singleton scalarization changed " + port.name + " at sample " + std::to_string(sample));
+        }
+
+        const slang::SVInt expected(4, stored, false);
+        require(exactlyEqual(output("wholeOut"), expected) && exactlyEqual(output("staticOut"), expected),
+                "whole and indexed reads did not observe the same register");
+        const auto invalid = policy == ingest::FirrtlInvalidPolicy::Unknown ? slang::SVInt::createFillX(4, false)
+                                                                            : slang::SVInt(4, 0, false);
+        require(exactlyEqual(output("dynamicOut"), inRange ? expected : invalid),
+                "dynamic read ignored the index or invalid policy");
+    };
+    step({{"clk", 0}, {"arst", 1}}, 6, true);
+    step({{"arst", 0}, {"wholeEn", 1}, {"wholeData", 3}}, 6, true);
+    step({{"clk", 1}}, 3, true);
+    step({{"clk", 0}, {"staticEn", 1}, {"dynamicEn", 1}, {"dynamicData", 12}}, 3, true);
+    step({{"clk", 1}}, 12, true);
+    step({{"clk", 0}, {"idx", 4}}, 12, false);
+    step({{"clk", 1}}, 9, false);
+    step({{"clk", 0}, {"wholeEn", 0}, {"staticEn", 0}}, 9, false);
+    step({{"clk", 1}}, 9, false);
+    step({{"arst", 1}, {"idx", 0}}, 6, true);
 }
 
 void singletonState(ingest::FirrtlInvalidPolicy policy) {
@@ -117,6 +175,7 @@ void singletonState(ingest::FirrtlInvalidPolicy policy) {
     require(graph.validateSemanticTree().empty() && graph.validateSemanticBindings().empty() &&
             graph.validateUseLists().empty(),
             "singleton rewrite corrupted semantic ownership or users");
+    exerciseBehavior(before, graph, policy);
 }
 }
 

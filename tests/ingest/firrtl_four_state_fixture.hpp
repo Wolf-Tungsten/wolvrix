@@ -9,6 +9,7 @@
 #include "slang/numeric/SVInt.h"
 
 #include <algorithm>
+#include <optional>
 #include <unordered_map>
 
 namespace firrtl_test {
@@ -55,6 +56,15 @@ public:
         case grh::op::bitNot:
             result = ~operands.front();
             break;
+        case grh::op::caseEq:
+            result = slang::SVInt(exactlyEqual(operands[0], operands[1]));
+            break;
+        case grh::op::lt:
+            result = slang::SVInt(operands[0] < operands[1]);
+            break;
+        case grh::op::mux:
+            result = slang::SVInt::conditional(operands[0], operands[1], operands[2]);
+            break;
         case grh::op::reduceOr:
             result = slang::SVInt(operands.front().reductionOr());
             break;
@@ -67,6 +77,15 @@ public:
                 core::readAttribute<int64_t>(graph_, operation, "sliceEnd").value(),
                 core::readAttribute<int64_t>(graph_, operation, "sliceStart").value());
             break;
+        case grh::op::sliceArray: {
+            const auto type = graph_.valueLogicalType(graph_.opOperands(operation).front());
+            node_test::require(operands.size() == 2 && width == type.leafWidth(),
+                               "four-state fixture expects a single array leaf slice");
+            const auto low = rowOffset(type, operands[1]);
+            node_test::require(low.has_value(), "four-state fixture expects an in-range array slice");
+            result = operands.front().slice(*low + width - 1, *low);
+            break;
+        }
         case grh::op::arrayCreate:
             std::ranges::reverse(operands);
             [[fallthrough]];
@@ -85,7 +104,8 @@ public:
             node_test::require(operands.size() == 1 && width == type.leafWidth(),
                                "four-state fixture expects a single array leaf read");
             const auto low = rowOffset(type, operands.front());
-            result = registers.at(symbol).slice(low + width - 1, low);
+            result = low ? registers.at(symbol).slice(*low + width - 1, *low)
+                         : slang::SVInt(width, 0, isSigned);
             break;
         }
         default:
@@ -157,7 +177,10 @@ public:
             auto& packed = next.at(symbol);
             const auto type = grh::stateLogicalType(graph_, graph_.findOperation(symbol));
             const auto width = indexed ? type.leafWidth() : type.width;
-            const auto low = indexed ? rowOffset(type, evaluate(operands[1], current, registers)) : 0;
+            const auto offset = indexed ? rowOffset(type, evaluate(operands[1], current, registers))
+                                        : std::optional<int32_t>{0};
+            if (!offset) continue;
+            const auto low = *offset;
             auto payload = evaluate(operands[dataIndex], current, registers);
             node_test::require(payload.getBitWidth() == static_cast<unsigned>(width),
                                "four-state fixture writer payload has the wrong width");
@@ -188,10 +211,11 @@ private:
         return wolvrix::lib::core::readAttribute<std::string>(graph_, operation, "regSymbol").value();
     }
 
-    static int32_t rowOffset(const wolvrix::lib::core::LogicalType& type, const slang::SVInt& address) {
+    static std::optional<int32_t> rowOffset(const wolvrix::lib::core::LogicalType& type,
+                                            const slang::SVInt& address) {
         const auto index = address.as<uint64_t>();
-        node_test::require(type.shape.size() == 1 && index && *index < static_cast<uint64_t>(type.shape.front()),
-                           "four-state fixture expects a known in-range rank-one index");
+        node_test::require(type.shape.size() == 1 && index, "four-state fixture expects a known rank-one index");
+        if (*index >= static_cast<uint64_t>(type.shape.front())) return std::nullopt;
         return static_cast<int32_t>(*index) * type.leafWidth();
     }
 

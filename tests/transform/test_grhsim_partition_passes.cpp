@@ -9,6 +9,7 @@
 #include "transform/grhsim-partition/local.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-partition/partition.hpp"
+#include "transform/grhsim-partition/shape.hpp"
 #include "transform/pass_factory.hpp"
 
 #include <algorithm>
@@ -1262,8 +1263,8 @@ const partition::Schedule& prepareVerifiedSchedule(Design& design, SessionStore&
         &session, transform::event_staged::planSessionKey(graph));
     require(plan.verified && plan.matches(graph), "Stage three must publish a verified plan");
     const bool event = plan.schedule.partitionMode == partition::PartitionMode::EventTwoLayer;
-    require(plan.local.has_value() == !event && plan.shape.has_value() == !event,
-            "Only the legacy schedule may enter local and shape planning in R09");
+    require(plan.local.has_value() && plan.shape.has_value() == !event,
+            "Every schedule must enter local planning while only legacy schedules enter Shape");
     return plan.schedule;
 }
 
@@ -1323,6 +1324,24 @@ void requireSamePlan(const Graph& graph, const partition::Schedule& memory,
     }
 }
 
+void requireSameEventLocalPlan(const Graph& memoryGraph, const SessionStore& memorySession,
+                               const Graph& diskGraph, const SessionStore& diskSession)
+{
+    require(std::ranges::equal(memoryGraph.operations(), diskGraph.operations()) &&
+            std::ranges::equal(memoryGraph.values(), diskGraph.values()),
+            "Fixture reload changed IDs used for direct local-plan equality");
+    const auto& memoryLocal = requireSessionValue<transform::event_staged::SessionPlan>(
+        &memorySession, transform::event_staged::planSessionKey(memoryGraph)).local.value();
+    const auto& diskLocal = requireSessionValue<transform::event_staged::SessionPlan>(
+        &diskSession, transform::event_staged::planSessionKey(diskGraph)).local.value();
+    require(memoryLocal.stats == diskLocal.stats && memoryLocal.byKind == diskLocal.byKind &&
+            memoryLocal.nodes == diskLocal.nodes &&
+            std::ranges::equal(memoryLocal.nodes, diskLocal.nodes, {},
+                               &partition::LocalNode::provenanceAliases,
+                               &partition::LocalNode::provenanceAliases),
+            "Memory and disk routes produced different event local plans");
+}
+
 void testSchedulePlanRoundTrip()
 {
     EventFixture f;
@@ -1331,8 +1350,9 @@ void testSchedulePlanRoundTrip()
     const auto read = f.read("read_a", "reg");
     f.edge("observe_a", f.value(read));
     const auto update = f.invert("update_b", f.value(read));
+    const auto privateData = f.add(grh::op::bitXor, "private_data_b", {f.value(update), f.data});
     const auto fire = f.add(grh::op::bitOr, "clk_or_rst", {f.value(f.clk), f.value(f.rst)});
-    f.write("write_b", "b", fire, f.enable, f.value(update));
+    f.write("write_b", "b", fire, f.enable, f.value(privateData));
     f.graph.setValueSymbol(f.value(update), f.graph.internSymbol("tap"));
     f.graph.bindOutputPort("tap", f.value(update));
     SessionStore lateModeSession;
@@ -1383,7 +1403,19 @@ void testSchedulePlanRoundTrip()
         auto reloaded = LoadJson().loadFile(path);
         SessionStore diskSession;
         const auto& diskPlan = prepareVerifiedSchedule(reloaded, diskSession);
-        requireSamePlan(*memory.findGraph("top"), memoryPlan, *reloaded.findGraph("top"), diskPlan);
+        const auto& memoryGraph = *memory.findGraph("top");
+        const auto& diskGraph = *reloaded.findGraph("top");
+        requireSamePlan(memoryGraph, memoryPlan, diskGraph, diskPlan);
+        if (mode == partition::PartitionMode::EventTwoLayer) {
+            require(std::ranges::any_of(memoryPlan.nodes, [&](const auto& node) {
+                return std::ranges::any_of(node.members, [&](auto op) {
+                    return partition::isWrite(memoryGraph.opKind(op));
+                }) && std::ranges::any_of(node.members, [&](auto op) {
+                    return memoryGraph.opKind(op) == grh::op::bitXor;
+                });
+            }), "The round trip must exercise a mixed box with a local producer and write");
+            requireSameEventLocalPlan(memoryGraph, memorySession, diskGraph, diskSession);
+        }
     }
 }
 
@@ -1466,6 +1498,23 @@ void testEventPlanRejectsMixedLegacyProjection()
     const auto box = ownerOf(plan, write);
     require(plan.nodes.at(box).members == std::vector{read, update, write},
             "Projection fixture must have both combinational and write members in execution order");
+    const auto& localPlan = requireSessionValue<transform::event_staged::SessionPlan>(
+        &session, transform::event_staged::planSessionKey(f.graph)).local.value();
+    require(localPlan.nodes.at(box).members.size() == plan.nodes.at(box).members.size() &&
+            !localPlan.nodes.at(box).members[0].omit && !localPlan.nodes.at(box).members[1].omit &&
+            !localPlan.nodes.at(box).members[2].omit &&
+            partition::verifyLocalPlan(f.graph, plan, localPlan, 1).empty(),
+            "The mixed node must retain its state read, write data and write in replay verification");
+    auto corrupt = localPlan;
+    corrupt.nodes.at(box).members[1].omit = true;
+    require(!partition::verifyLocalPlan(f.graph, plan, corrupt, 1).empty(),
+            "Local-plan replay accepted a removed mixed-node producer");
+    auto localOff = partition::LocalOptions{};
+    localOff.effectNodes = false;
+    const auto noEffectRewrites = partition::buildLocalPlan(f.graph, plan, localOff, 1);
+    require(noEffectRewrites.nodes.at(box).members[1] == partition::LocalMember{} &&
+            !noEffectRewrites.nodes.at(ownerOf(plan, read)).members.empty(),
+            "Disabling effect-node rewrites must leave the mixed box intact");
     std::string projectionError;
     try {
         partition::requireLegacyEventProjection(f.graph, plan);
@@ -1479,6 +1528,224 @@ void testEventPlanRejectsMixedLegacyProjection()
 
     runSchedulePass(f.design, session, "grhsim-partition-cones",
                     {"-partition-mode=event-two-layer", "-activity-driven-outputs=1"}, "activityDrivenOutputs=0");
+}
+
+void testEventMixedLocalPlanning()
+{
+    EventFixture f;
+    const auto address = f.add(grh::op::bitXor, "array_address", {f.data, f.enable});
+    const auto array = f.add(grh::op::registerDecl, "array_state", {}, false);
+    grh::setStateLogicalType(f.graph, array,
+        LogicalType{ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto arrayRead = f.add(grh::op::registerReadArrayPort, "dynamic_array_read", {f.value(address)});
+    f.graph.setAttr(arrayRead, "regSymbol", std::string("array_state"));
+    const auto scalarRead = f.read("scalar_read", "reg");
+    const auto earlyPrivate = f.invert("early_private_write_data", f.value(scalarRead));
+    const auto arrayData = f.add(grh::op::bitXor, "array_write_data", {f.value(arrayRead), f.data});
+    const auto arrayWrite = f.add(sim::op::registerWriteArrayPort, "array_write",
+        {f.value(f.clk), f.enable, f.value(address), f.value(arrayData)}, false);
+    f.graph.setAttr(arrayWrite, "regSymbol", std::string("array_state"));
+    f.graph.setAttr(arrayWrite, "writerOrder", int64_t{0});
+    const auto groupData = f.add(grh::op::bitXor, "group_write_data", {f.value(earlyPrivate), f.data});
+    const auto boundary = f.add(grh::op::bitOr, "published_write_data", {f.value(scalarRead), f.enable});
+    const auto secondWrite = f.write("second_write", "reg", f.clk, f.enable, f.value(boundary), 1);
+    const auto firstWrite = f.write("first_write", "reg", f.clk, f.enable, f.value(groupData), 0);
+    for (const auto write : {firstWrite, secondWrite})
+        f.graph.setAttr(write, simplify::writeGroupAttr, int64_t{7});
+    // This synthetic member list exercises read versions directly. Stage two
+    // separately requires all same-state reads to precede their writes.
+    const auto postWriteRead = f.read("scalar_read_after_writes", "reg");
+    const auto beforeCall = f.add(grh::op::bitXor, "before_call", {f.data, f.enable});
+    const auto beforeMux = f.add(grh::op::mux, "before_call_mux",
+        {f.enable, f.value(beforeCall), f.value(postWriteRead)});
+    const auto firstCall = f.task("first_call", "$display", f.clk, beforeMux, true);
+    const auto afterCall = f.add(grh::op::bitXor, "after_call", {f.data, f.enable});
+    const auto afterMux = f.add(grh::op::mux, "after_call_mux",
+        {f.enable, f.value(afterCall), f.value(scalarRead)});
+    const auto secondCall = f.task("second_call", "$display", f.clk, afterMux, true);
+    const auto published = f.add(grh::op::bitOr, "published_value", {f.value(scalarRead), f.value(afterCall)});
+    f.graph.bindOutputPort("out", f.value(published));
+
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    schedule.capacity = 1;
+    schedule.compute = {0};
+    schedule.boundaries.push_back({f.value(boundary), 0, {}, true});
+    schedule.cones.visible = {f.value(scalarRead), f.value(published)};
+    schedule.nodes.push_back({partition::NodeKind::Combinational, {},
+        {address, arrayRead, scalarRead, earlyPrivate, arrayData, arrayWrite, groupData, boundary,
+         firstWrite, secondWrite, postWriteRead, beforeCall, beforeMux, firstCall, afterCall, afterMux,
+         secondCall, published}});
+    const auto& members = schedule.nodes.front().members;
+    const auto indexOf = [&](OperationId operation) {
+        return static_cast<std::size_t>(std::ranges::find(members, operation) - members.begin());
+    };
+    const auto executionOrder = [&](const partition::LocalNode& node) {
+        std::vector<OperationId> order;
+        const auto append = [&](std::size_t member) {
+            if (!node.members[member].omit)
+                order.push_back(members[member]);
+        };
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            if (node.guards) {
+                const auto& guards = *node.guards;
+                const auto run = std::ranges::find(guards.runs, i, &partition::WriteGroupRun::begin);
+                if (run != guards.runs.end())
+                    std::ranges::for_each(run->producers, append);
+                if (const auto producers = guards.producers.find(members[i]); producers != guards.producers.end())
+                    std::ranges::for_each(producers->second, append);
+                const auto results = f.graph.opResults(members[i]);
+                if (results.size() == 1 && guards.deferred.contains(results.front()))
+                    continue;
+            }
+            append(i);
+        }
+        return order;
+    };
+
+    const auto plan = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+    require(partition::verifyLocalPlan(f.graph, schedule, plan, 1).empty(),
+            "The mixed event local plan failed independent replay");
+    require(std::ranges::all_of(plan.byKind, [](const auto& stats) { return stats.members == 0; }),
+            "Event local statistics must not project mixed boxes through NodeKind");
+    const auto& node = plan.nodes.front();
+    require(node.guards && node.guards->runs == std::vector{partition::WriteGroupRun{
+                indexOf(firstWrite), indexOf(secondWrite) + 1, 7, f.enable, {indexOf(groupData)}}} &&
+            node.guards->deferred == partition::LocalValues{f.value(groupData)},
+            "Only the contiguous same-enable write group and its private producer may share a guard");
+    require(executionOrder(node) == std::vector{address, arrayRead, scalarRead, earlyPrivate, arrayData,
+                arrayWrite, boundary, groupData, firstWrite, secondWrite, postWriteRead, beforeCall,
+                beforeMux, firstCall, afterCall, afterMux, secondCall, published},
+            "The effective order must preserve address, read snapshots, writerOrder, calls and publications");
+    require(!node.members[indexOf(postWriteRead)].replacement &&
+            node.canonical(f.value(postWriteRead)) != node.canonical(f.value(scalarRead)),
+            "A write-after-read state version was incorrectly replaced by the earlier snapshot");
+    require(node.canonical(f.value(beforeCall)) != node.canonical(f.value(afterCall)),
+            "Common-subexpression reuse crossed an external-effect boundary");
+    require(node.conditions.empty(), "Condition caching crossed an external-effect boundary");
+    std::vector<std::size_t> enableLoads;
+    for (const auto& cache : node.loads)
+        if (cache.value == f.enable)
+            enableLoads.push_back(cache.member);
+    require(enableLoads == std::vector{indexOf(beforeCall), indexOf(afterCall)},
+            "Load caching must use independent cache entries before and after the call");
+
+    const partition::LocalOptions off{.widths = false, .cse = false, .dead = false, .selects = false,
+        .loads = false, .knownBits = false, .wideSlices = false, .aggregates = false, .effectNodes = false};
+    const auto disabled = partition::buildLocalPlan(f.graph, schedule, off, 1);
+    const auto& disabledNode = disabled.nodes.front();
+    require(partition::verifyLocalPlan(f.graph, schedule, disabled, 1).empty() &&
+            std::ranges::all_of(disabledNode.members, [](const auto& member) {
+                return member == partition::LocalMember{};
+            }) && executionOrder(disabledNode) == members && !disabledNode.guards &&
+            disabledNode.loads.empty() && disabledNode.conditions.empty(),
+            "Disabling all local options must keep the original mixed-box execution and an empty rewrite plan");
+    auto corrupt = plan;
+    corrupt.nodes.front().members[indexOf(arrayRead)].omit = true;
+    require(!partition::verifyLocalPlan(f.graph, schedule, corrupt, 1).empty(),
+            "Replay verification accepted an omitted mixed-box array snapshot");
+
+    const auto report = [](std::string_view mode, const partition::LocalPlan& local) {
+        const auto& stats = local.stats;
+        const auto& guards = local.nodes.front().guards;
+        std::cout << "R11 mixed local " << mode << " members=" << stats.members
+                  << " width=" << stats.maskElisions << " cse=" << stats.cse << " copy=" << stats.copy
+                  << " dead=" << stats.dead << " loads=" << stats.loadElisions
+                  << " conditions=" << stats.conditionElisions << " select_logic=" << stats.selectLogic
+                  << " select_chains=" << stats.selectChains << " aggregateReads=" << stats.aggregateReads
+                  << " aggregateWrites=" << stats.aggregateWrites << " guard_runs="
+                  << (guards ? guards->runs.size() : 0) << '\n';
+    };
+    report("enabled", plan);
+    report("disabled", disabled);
+}
+
+void testHandBuiltEventMixedPlanRoundTrip()
+{
+    EventFixture f;
+    const auto address = f.add(grh::op::bitXor, "array_address", {f.data, f.enable});
+    const auto array = f.add(grh::op::registerDecl, "array_state", {}, false);
+    grh::setStateLogicalType(f.graph, array, LogicalType{ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto arrayRead = f.add(grh::op::registerReadArrayPort, "array_read", {f.value(address)});
+    f.graph.setAttr(arrayRead, "regSymbol", std::string("array_state"));
+    const auto scalarRead = f.read("scalar_read", "reg");
+    const auto arrayWrite = f.add(sim::op::registerWriteArrayPort, "array_write",
+        {f.value(f.clk), f.enable, f.value(address), f.value(arrayRead)}, false);
+    f.graph.setAttr(arrayWrite, "regSymbol", std::string("array_state"));
+    f.graph.setAttr(arrayWrite, "writerOrder", int64_t{0});
+    const auto data = f.add(grh::op::bitXor, "write_data", {f.value(scalarRead), f.value(arrayRead)});
+    const auto firstWrite = f.write("first_write", f.clk, data);
+    const auto secondWrite = f.write("second_write", f.clk, data);
+    for (const auto write : {firstWrite, secondWrite})
+        f.graph.setAttr(write, simplify::writeGroupAttr, int64_t{7});
+    const auto display = f.task("display", "$display", f.clk, scalarRead, true);
+    const auto import = f.add(grh::op::dpicImport, "foreign", {}, false);
+    f.graph.setAttr(import, "argsName", std::vector<std::string>{"d"});
+    f.graph.setAttr(import, "argsDirection", std::vector<std::string>{"input"});
+    f.graph.setAttr(import, "argsWidth", std::vector<int64_t>{1});
+    f.graph.setAttr(import, "argsSigned", std::vector<bool>{false});
+    f.graph.setAttr(import, "hasReturn", true);
+    f.graph.setAttr(import, "returnWidth", int64_t{1});
+    f.graph.setAttr(import, "returnSigned", false);
+    const auto call = f.add(sim::op::dpicCall, "call", {f.value(f.clk), f.enable, f.value(scalarRead)});
+    f.graph.setAttr(call, "targetImportSymbol", std::string("foreign"));
+    f.graph.setAttr(call, "procKind", std::string("always"));
+    f.graph.setAttr(call, "hasTiming", true);
+    f.graph.setAttr(call, "eventDriven", true);
+    f.graph.setValueSymbol(f.value(call), f.graph.internSymbol("out"));
+    f.graph.bindOutputPort("out", f.value(call));
+
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    schedule.capacity = 1;
+    schedule.cones = partition::classifyConesForAnalysis(f.graph, 1, false, true);
+    partition::coarsenGraph(f.graph, schedule, 1);
+    const auto root = std::ranges::find(schedule.units, firstWrite);
+    require(root != schedule.units.end(), "The mixed fixture write must be a Compute unit");
+    schedule.semanticOwners.assign(schedule.units.size(), static_cast<uint32_t>(root - schedule.units.begin()));
+    auto& node = schedule.nodes.emplace_back();
+    node.members = {address, arrayRead, scalarRead, arrayWrite, data, firstWrite, secondWrite, display, call};
+    node.snEvent = partition::Event{EventKind::Gate, {f.clk}};
+    partition::setEventNodeLegacyFields(f.graph, node);
+    schedule.compute = {0};
+    schedule.states = {{partition::stateDeclaration(f.graph, scalarRead), {0}, {0}, {}}, {array, {0}, {0}, {}}};
+    partition::buildBoundaries(f.graph, schedule, 1);
+    require(schedule.cones.visible == std::vector{f.value(call)} &&
+            std::ranges::any_of(schedule.boundaries, [&](const auto& boundary) {
+                return boundary.value == f.value(call) && boundary.producer == 0 && boundary.output;
+            }), "The DPI result must publish from the mixed box to Output");
+
+    const auto install = [&](SessionStore& session) {
+        session.emplace(partition::scheduleSessionKey(f.graph),
+            std::make_unique<SessionSlotValue<partition::SessionSchedule>>(
+                partition::SessionSchedule{f.design.instanceId(), f.graph.id(), f.design.revision(), schedule}));
+    };
+    SessionStore memorySession;
+    install(memorySession);
+    runSchedulePass(f.design, memorySession, "grhsim-partition-verify-events", {"-in-memory"});
+    const auto& memoryPlan = prepareVerifiedSchedule(f.design, memorySession);
+    require(!f.graph.metadata(partition::checkpointMetadata), "The mixed box memory route published a checkpoint");
+    const auto& local = requireSessionValue<transform::event_staged::SessionPlan>(
+        &memorySession, transform::event_staged::planSessionKey(f.graph)).local.value();
+    const auto& guards = local.nodes.front().guards;
+    require(local.stats.aggregateWrites == 1 && guards && guards->runs.size() == 1 &&
+            memoryPlan.nodes.front().members[guards->runs.front().begin] == firstWrite &&
+            memoryPlan.nodes.front().members[guards->runs.front().end - 1] == secondWrite,
+            "The verified full mixed box must plan its array write and shared guard");
+
+    const std::filesystem::path artifacts(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR);
+    const auto checkpoint = artifacts / "schedule-v2-event-hand-built-mixed.json";
+    std::filesystem::create_directories(artifacts);
+    SessionStore checkpointSession;
+    install(checkpointSession);
+    const auto checkpointOption = "-checkpoint=" + checkpoint.string();
+    runSchedulePass(f.design, checkpointSession, "grhsim-partition-verify-events", {"-in-memory", checkpointOption});
+    auto reloaded = LoadJson().loadFile(checkpoint);
+    SessionStore diskSession;
+    const auto& diskPlan = prepareVerifiedSchedule(reloaded, diskSession);
+    const auto& diskGraph = *reloaded.findGraph("top");
+    requireSamePlan(f.graph, memoryPlan, diskGraph, diskPlan);
+    requireSameEventLocalPlan(f.graph, memorySession, diskGraph, diskSession);
 }
 
 void requireBoxEvent(const partition::Schedule& schedule, OperationId operation, EventKind kind,
@@ -2120,6 +2387,8 @@ int main()
         testSchedulePlanRoundTrip();
         testScheduleCheckpointRefusals();
         testEventPlanRejectsMixedLegacyProjection();
+        testEventMixedLocalPlanning();
+        testHandBuiltEventMixedPlanRoundTrip();
         testEventTwoLayerWriteGroups();
         testEventTwoLayerPrivateCones();
         testEventTwoLayerReconvergence();

@@ -6,6 +6,7 @@
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "../grhsim-simplify/local-rules.hpp"
 #include "../grhsim-emit/shape-internal.hpp"
 #include "shape-decisions.hpp"
 
@@ -448,13 +449,24 @@ std::optional<int64_t> writeGroupId(const Graph& graph, OperationId op) {
 } // namespace
 
 GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
-                                const LocalValues& persistent) {
+                                const LocalValues& persistent, bool eventTwoLayer) {
     partition::GuardedWrites plan;
-    if (node.kind != partition::NodeKind::Write) return plan;
+    if (!eventTwoLayer && node.kind != partition::NodeKind::Write) return plan;
     OperationPositions positions;
     positions.reserve(node.members.size());
     for (std::size_t i = 0; i < node.members.size(); ++i)
         positions.emplace(node.members[i], i);
+
+    std::vector<std::size_t> epochs;
+    if (eventTwoLayer) {
+        epochs.resize(node.members.size());
+        std::size_t epoch = 0;
+        for (std::size_t i = 0; i < node.members.size(); ++i) {
+            epochs[i] = epoch;
+            if (!simplify::removableLocally(graph, node.members[i]))
+                ++epoch;
+        }
+    }
 
     std::vector<std::size_t> runForMember;
     for (std::size_t i = 0; i < node.members.size();) {
@@ -506,6 +518,8 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
                 run = useRun;
             }
             if (!privateToRun || run == partition::noNode) continue;
+            if (eventTwoLayer && epochs[i] != epochs[plan.runs[run].begin])
+                continue;
             if (partition::isRead(kind)) {
                 // Reads inside the guard must still see the round-entry
                 // state. Any earlier write in this node forbids the move.
@@ -527,6 +541,7 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
         if (!partition::isWrite(graph.opKind(write)) ||
             (!runForMember.empty() && runForMember[i] != partition::noNode)) continue;
         auto consumer = write;
+        auto consumerIndex = i;
         auto slot = dataOperand(graph, write);
         auto candidate = graph.opOperands(write)[slot];
         std::vector<std::size_t> producers;
@@ -542,12 +557,15 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
                 kind != grh::op::arrayCreate && kind != grh::op::combArrayUpdate &&
                 kind != grh::op::replicate && kind != grh::op::mux)
                 break;
+            if (eventTwoLayer && epochs[positions.at(def)] != epochs[consumerIndex])
+                break;
             // These pure producers consume already sampled values. In
             // particular, their state reads stay in the original position.
             producers.push_back(positions.at(def));
             plan.deferred.insert(candidate);
             if (kind != grh::op::assign) break;
             consumer = def;
+            consumerIndex = positions.at(def);
             slot = 0;
             candidate = graph.opOperands(def).front();
         }
@@ -1159,7 +1177,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             const auto aggregated = std::span(words).first(wordCount <= inlineActivityWords ? wordCount : 0);
             const auto* rewrite = localPlan ? &localPlan->nodes.at(slot) : nullptr;
             const auto fallback = rewrite && rewrite->guards ? partition::GuardedWrites{}
-                                                             : planGuardedWrites(graph, node, persistentValues);
+                                                             : planGuardedWrites(graph, node, persistentValues, false);
             const auto& guards = rewrite && rewrite->guards ? *rewrite->guards : fallback;
             const bool splitNode = segmentLargeSupernodes && node.members.size() > maxFunctionOps;
             auto* segments = splitNode ? &shape.nodeSegments[slot] : nullptr;

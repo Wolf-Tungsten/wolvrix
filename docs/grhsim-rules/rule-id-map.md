@@ -16,6 +16,7 @@
 | D1 | P-30 | P-07，按 P-02 的发布边继承相位需求 | 超节点的 `sn_event`、节点内成员执行序及 Compute 顺序 |
 | 定序及边界 | P-10 | P-10，事件模式按 P-02 判定 Output 发布 | 有序成员、按模式记录 `kind/gate` 或 `sn_event`、跨节点及跨阶段边界 |
 | 事件规则 2 | 事件校验 | 核对空自身事件的生产者，按 P-02 判定 Output 需求 | `sn_event`，结合图内使用关系和相位执行列表重建需求 |
+| S3 / R11 局部规划 | P-13、P-19 | 按实际成员建立混箱局部计划与连续写守卫候选；P-20 消费已定的数组写序 | v2 有序成员、`boundaries ∪ cones.visible`、按模式复核的 `LocalPlan` |
 
 头部的 `partitionMode` 决定节点行格式及阶段三采用的调度校验。分图和计划入口的诊断见[检查清单](partition-rules.md#校验清单)及[事件校验清单](partition-rules.md#事件校验清单)。
 

@@ -777,16 +777,60 @@ private:
     void runLocal(const Graph& graph, PassResult& result)
     {
         auto* plan = preparePlan(graph, result);
-        if (!plan || plan->schedule.partitionMode == PartitionMode::EventTwoLayer)
+        if (!plan)
             return;
         plan->local = buildLocalPlan(graph, plan->schedule, options_.local, options_.threads);
-        const auto& stats = plan->local->stats;
-        info(graph, "width=" + std::to_string(stats.maskElisions) +
+        const auto& local = *plan->local;
+        const auto& stats = local.stats;
+        const auto rewrites = "width=" + std::to_string(stats.maskElisions) +
             " cse=" + std::to_string(stats.cse) + " copy=" + std::to_string(stats.copy) +
             " dead=" + std::to_string(stats.dead) + " loads=" + std::to_string(stats.loadElisions) +
             " conditions=" + std::to_string(stats.conditionElisions) +
             " select_logic=" + std::to_string(stats.selectLogic) +
-            " select_chains=" + std::to_string(stats.selectChains));
+            " select_chains=" + std::to_string(stats.selectChains);
+        if (plan->schedule.partitionMode != PartitionMode::EventTwoLayer) {
+            info(graph, rewrites);
+            return;
+        }
+
+        std::size_t runs = 0, groupedWrites = 0, singleWrites = 0;
+        std::size_t largest = noNode;
+        for (std::size_t i = 0; i < local.nodes.size(); ++i) {
+            const auto& node = plan->schedule.nodes[i];
+            if (largest == noNode || node.members.size() > plan->schedule.nodes[largest].members.size())
+                largest = i;
+            if (const auto& guards = local.nodes[i].guards) {
+                runs += guards->runs.size();
+                singleWrites += guards->producers.size();
+                for (const auto& run : guards->runs)
+                    groupedWrites += run.end - run.begin;
+            }
+        }
+        info(graph, "event local plan: " + rewrites +
+            " aggregateReads=" + std::to_string(stats.aggregateReads) +
+            " aggregateWrites=" + std::to_string(stats.aggregateWrites) +
+            " guard_runs=" + std::to_string(runs) + " grouped_writes=" + std::to_string(groupedWrites) +
+            " single_writes_with_producers=" + std::to_string(singleWrites));
+        if (largest == noNode)
+            return;
+        const auto& node = plan->schedule.nodes[largest];
+        const auto& guards = local.nodes[largest].guards;
+        const auto writes = std::ranges::count_if(node.members, [&](auto member) {
+            return isWrite(graph.opKind(member));
+        });
+        std::size_t covered = 0, longest = 0, deferred = 0;
+        if (guards) {
+            deferred = guards->deferred.size();
+            for (const auto& run : guards->runs) {
+                covered += run.end - run.begin;
+                longest = std::max(longest, run.end - run.begin);
+            }
+        }
+        info(graph, "event local largest box: node=" + std::to_string(largest) +
+            " members=" + std::to_string(node.members.size()) + " writes=" + std::to_string(writes) +
+            " guard_runs=" + std::to_string(guards ? guards->runs.size() : 0) +
+            " grouped_writes=" + std::to_string(covered) + " longest_run=" + std::to_string(longest) +
+            " deferred_values=" + std::to_string(deferred));
     }
 
     void runShape(const Graph& graph, PassResult& result)
@@ -819,10 +863,16 @@ private:
         plan.verified = false;
         plan.skeleton.reset();
         checkSchedule(graph, plan.schedule, scheduleCheck(plan.schedule), result);
+        const auto* local = plan.local ? &*plan.local : nullptr;
+        if (eventTwoLayer && !local)
+            throw std::invalid_argument("Run grhsim-partition-local on the current checkpoint in this session first");
+        if (local) {
+            const auto issues = verifyLocalPlan(graph, plan.schedule, *local, options_.threads);
+            if (eventTwoLayer)
+                info(graph, "event local verification: violations=" + std::to_string(issues.size()));
+            reportIssues(graph, issues, result);
+        }
         if (!eventTwoLayer) {
-            const auto* local = plan.local ? &*plan.local : nullptr;
-            if (local)
-                reportIssues(graph, verifyLocalPlan(graph, plan.schedule, *local, options_.threads), result);
             reportIssues(graph, verifyShape(graph, plan.schedule, *plan.shape, options_.threads, local), result);
         }
         if (result.failed)

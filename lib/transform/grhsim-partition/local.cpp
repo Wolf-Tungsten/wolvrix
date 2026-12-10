@@ -67,9 +67,11 @@ struct Uses {
 class NodePlanner {
 public:
     NodePlanner(const Graph& graph, const Node& node, const ValueSet& boundaries,
-                const ValueSet& visible, const LocalOptions& options, const ActionContext& context)
+                const ValueSet& visible, const LocalOptions& options, const ActionContext& context,
+                bool eventTwoLayer)
         : graph_(graph), node_(node), boundaries_(boundaries), visible_(visible), options_(options),
-          context_(context), rules_(graph, node, boundaries, visible, options, plan_, stats_)
+          context_(context), eventTwoLayer_(eventTwoLayer),
+          rules_(graph, node, boundaries, visible, options, plan_, stats_)
     {}
 
     std::pair<LocalNode, LocalStats> run();
@@ -93,6 +95,7 @@ private:
     const ValueSet& visible_;
     const LocalOptions& options_;
     const ActionContext& context_;
+    bool eventTwoLayer_;
     LocalNode plan_;
     LocalStats stats_;
     simplify::LocalRules rules_;
@@ -104,7 +107,7 @@ private:
 
 void NodePlanner::planRegions()
 {
-    if (node_.kind == NodeKind::Combinational) {
+    if (!eventTwoLayer_ && node_.kind == NodeKind::Combinational) {
         if (options_.aggregates) {
             for (std::size_t i = 0; i < node_.members.size(); ++i)
                 positions_.emplace(node_.members[i], i);
@@ -118,6 +121,7 @@ void NodePlanner::planRegions()
     positions_.reserve(count);
     std::unordered_map<OperationId, std::size_t, OperationIdHash> writes;
     std::size_t epoch = 0;
+    bool hasWrites = false;
     for (std::size_t i = 0; i < count; ++i) {
         const auto operation = node_.members[i];
         positions_.emplace(operation, i);
@@ -129,13 +133,15 @@ void NodePlanner::planRegions()
                 stateVersions_[i] = found->second;
         } else if (!removableLocally(graph_, operation)) {
             ++epoch;
-            if (isWrite(kind))
+            if (isWrite(kind)) {
+                hasWrites = true;
                 writes[stateDeclaration(graph_, operation)] = i + 1;
+            }
         }
     }
-    if (node_.kind != NodeKind::Write)
+    if (eventTwoLayer_ ? !hasWrites : node_.kind != NodeKind::Write)
         return;
-    auto guards = planGuardedWrites(graph_, node_, visible_);
+    auto guards = planGuardedWrites(graph_, node_, visible_, eventTwoLayer_);
     for (const auto& run : guards.runs) {
         for (std::size_t i = run.begin; i < run.end; ++i)
             guards_[i] = run.begin;
@@ -350,6 +356,9 @@ void NodePlanner::reuseStateRead(std::size_t index, OperationId operation, Opera
 void NodePlanner::planCaches()
 {
     const bool provenance = core::detail::firrtlProvenanceEnabled();
+    const auto regionOf = [&](std::size_t member) {
+        return eventTwoLayer_ ? rules_.expressionRegion(member) : rules_.guardOf(member);
+    };
     std::unordered_map<std::size_t, Uses> conditionUses;
     for (std::size_t i = 0; i < node_.members.size(); ++i) {
         const auto operation = node_.members[i];
@@ -358,13 +367,13 @@ void NodePlanner::planCaches()
             continue;
         const auto condition = plan_.canonical(graph_.opOperands(operation).front());
         if (nativeScalar(graph_, condition) && rules_.availableIn(condition, i))
-            conditionUses[rules_.guardOf(i)].add(condition, i, provenance ? operation : OperationId{});
+            conditionUses[regionOf(i)].add(condition, i, provenance ? operation : OperationId{});
     }
     if (options_.selects) {
-        for (const auto& [guard, uses] : conditionUses) {
+        for (const auto& [region, uses] : conditionUses) {
             for (const auto& [value, use] : uses.ordered) {
                 if (use.count > 1) {
-                    plan_.conditions.push_back({value, use.first, guard, use.consumers});
+                    plan_.conditions.push_back({value, use.first, rules_.guardOf(use.first), use.consumers});
                     stats_.conditionElisions += use.count - 1;
                 }
             }
@@ -376,14 +385,14 @@ void NodePlanner::planCaches()
         const auto& rewrite = plan_.members[i];
         if (rewrite.omit || !removableLocally(graph_, operation))
             continue;
-        const auto guard = rules_.guardOf(i);
+        const auto region = regionOf(i);
         const auto condition = options_.selects && !rewrite.replacement.valid() && rewrite.expression < 0 &&
             graph_.opKind(operation) == op::mux
             ? plan_.canonical(graph_.opOperands(operation).front()) : ValueId{};
         bool firstOperand = true;
         localOperands(graph_, plan_, operation, rewrite, [&](ValueId operand) {
             if (std::exchange(firstOperand, false) && condition == operand) {
-                const auto cache = conditionUses.find(guard);
+                const auto cache = conditionUses.find(region);
                 if (cache != conditionUses.end()) {
                     const auto found = cache->second.indexes.find(condition);
                     if (found != cache->second.indexes.end() &&
@@ -392,13 +401,13 @@ void NodePlanner::planCaches()
                 }
             }
             if (persistentOperand(operand))
-                loadUses[guard].add(operand, i, provenance ? operation : OperationId{});
+                loadUses[region].add(operand, i, provenance ? operation : OperationId{});
         });
     }
-    for (const auto& [guard, uses] : loadUses) {
+    for (const auto& [region, uses] : loadUses) {
         for (const auto& [value, use] : uses.ordered) {
             if (use.count > 1) {
-                plan_.loads.push_back({value, use.first, guard, use.consumers});
+                plan_.loads.push_back({value, use.first, rules_.guardOf(use.first), use.consumers});
                 stats_.loadElisions += use.count - 1;
             }
         }
@@ -412,12 +421,17 @@ std::pair<LocalNode, LocalStats> NodePlanner::run()
     stats_.members = node_.members.size();
     plan_.members.resize(stats_.members);
     const bool combinational = node_.kind == NodeKind::Combinational;
-    if ((combinational || options_.effectNodes) &&
+    const bool hasEffect = eventTwoLayer_ && std::ranges::any_of(node_.members, [&](OperationId operation) {
+        return !removableLocally(graph_, operation);
+    });
+    const bool eligibleNode = eventTwoLayer_ ? !hasEffect || options_.effectNodes
+                                              : combinational || options_.effectNodes;
+    if (eligibleNode &&
         (options_.widths || options_.cse || options_.dead || options_.selects || options_.loads ||
          options_.knownBits || options_.wideSlices || options_.aggregates) &&
         std::ranges::none_of(node_.members, [&](OperationId operation) {
             return graph_.opKind(operation) == simplify::fixedPoint ||
-                   (combinational && !removableLocally(graph_, operation));
+                   (!eventTwoLayer_ && combinational && !removableLocally(graph_, operation));
         })) {
         runAgenda(std::span<const AgendaStep<LocalStep>>{localAgenda}, [&](const auto& step) {
             switch (step.work) {
@@ -513,13 +527,15 @@ LocalPlan buildLocalPlan(const Graph& graph, const Schedule& schedule,
     plan.nodes.resize(schedule.nodes.size());
     std::vector<LocalStats> stats(schedule.nodes.size());
     simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t i) {
-        auto result = NodePlanner(graph, schedule.nodes[i], boundaries, visible, options, context).run();
+        auto result = NodePlanner(graph, schedule.nodes[i], boundaries, visible, options, context,
+                                  schedule.partitionMode == PartitionMode::EventTwoLayer).run();
         plan.nodes[i] = std::move(result.first);
         stats[i] = result.second;
     });
     for (std::size_t i = 0; i < stats.size(); ++i) {
         plan.stats += stats[i];
-        plan.byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
+        if (schedule.partitionMode != PartitionMode::EventTwoLayer)
+            plan.byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
     }
     return plan;
 }
@@ -534,7 +550,8 @@ void replayLocalNodes(const Graph& graph, const Schedule& schedule, const LocalO
     auto visible = boundaries;
     visible.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
     simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t i) {
-        const auto [node, stats] = NodePlanner(graph, schedule.nodes[i], boundaries, visible, options, context).run();
+        const auto [node, stats] = NodePlanner(graph, schedule.nodes[i], boundaries, visible, options, context,
+                                               schedule.partitionMode == PartitionMode::EventTwoLayer).run();
         check(i, node, stats);
     });
 }

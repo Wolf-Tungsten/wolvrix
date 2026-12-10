@@ -47,16 +47,16 @@
 | `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp` | 剥离 NBA，定序、优化写组并物化边界 | P-07～P-12 |
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 旧模式的基础调度校验，通过后可保存检查点 | [校验清单](#校验清单) |
 | `grhsim-partition-verify-events` | `lib/transform/grhsim-partition/verify-events.cpp`、`verify-events-order.cpp`、`events.cpp`、`passes.cpp` | `event-two-layer` 的基础调度校验，通过后可保存检查点 | [事件校验清单](#事件校验清单) |
-| `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp`、`passes.cpp`、`include/transform/grhsim-partition/local.hpp` | 准备阶段三的调度，旧模式生成 `LocalPlan` | P-13，调用 S-11、S-13、S-14、S-16、S-23、S-24 |
+| `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp`、`passes.cpp`、`include/transform/grhsim-partition/local.hpp` | 按模式准备阶段三的 `LocalPlan` | P-13，调用 S-11、S-13、S-14、S-16、S-23、S-24 |
 | `grhsim-partition-shape` | `lib/transform/grhsim-partition/shape.cpp`、`skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/shape.hpp` | 准备阶段三的调度，旧模式规划存储、守卫、活动与求值形态，生成 `Shape` | P-14～P-23，调用 S-16、S-25 和固定代码生成映射 |
-| `grhsim-partition-verify-plan` | `lib/transform/grhsim-partition/verify-plan.cpp`、`passes.cpp` | 按模式复核调度，旧模式还校验局部计划与形态。通过后可保存检查点 | [计划校验清单](emit-rules.md#校验清单) |
+| `grhsim-partition-verify-plan` | `lib/transform/grhsim-partition/verify-plan.cpp`、`passes.cpp` | 按模式复核调度及局部计划，旧模式还校验形态。通过后可保存检查点 | [计划校验清单](emit-rules.md#校验清单) |
 | `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/skeleton.hpp` | 旧模式消费既定形态，规划骨架与翻译单元，生成 `Skeleton`。事件模式报告接入轮次 | P-23～P-25，消费 P-14 的回退行 |
 
 `grhsim-stats -part=partition` 在调度校验后汇总[分图结构统计](#分图结构统计)。`grhsim-stats -part=emit` 在计划校验后统计待发射模型。
 
 ## 动作与日程
 
-[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`pack` 和 `event-two-layer` 以外的模式在定锥前运行 `grhsim-guide` 发布分图指导模型。调度通过校验后，驱动可在同一会话消费调度，也可读入阶段二检查点。旧模式依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。`event-two-layer` 在 `merge` 生成 `K=1` 调度，经事件校验与分图统计后进入阶段三并完成基础调度校验。调用骨架规划时报告 `event-two-layer 的代码生成（emit）在 R11–R16 接通`。
+[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`pack` 和 `event-two-layer` 以外的模式在定锥前运行 `grhsim-guide` 发布分图指导模型。调度通过校验后，驱动可在同一会话消费调度，也可读入阶段二检查点。旧模式依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。`event-two-layer` 在 `merge` 生成 `K=1` 调度，经事件校验与分图统计后进入阶段三，构建混合成员局部计划并复核该计划；形态规划及后续代码生成（emit）仍未接通，调用骨架规划时报告 `event-two-layer 的代码生成（emit）在 R11–R16 接通`。
 
 `partitionAgenda`、`duplicateAgenda`、`orderAgenda`、`orderedGraphAgenda`、`localAgenda`、`shapeAgenda` 和 `skeletonAgenda` 交给 `runAgenda`。v0 的有序单趟动作用 `CandidateSelection::All` 和 `AgendaStop::AfterScan`，组合与效果各自在同一步交错使用其适用动作。成环剥离用 `CandidateSelection::Best` 和 `AgendaStop::NoApplicableCandidate`，每次用状态优先键选择。分图与发射共同使用[调度模型](scheduling-model.md)的相位和正确性条款。
 
@@ -357,8 +357,8 @@
 
 ### P-13 局部化简与读写规划
 
-- **做什么** `SimplifyAndPlanReadsWrites` 在每个已定序的 Compute 超节点内按守卫和状态版本规划读写与缓存。先登记作用域、效果区间和状态版本，按原成员序交错应用等价化简、重复读复用、单叶读写；再处理行投影、删死代码、缓存及结果掩码统计。`grhsim-partition-shape` 消费 `LocalPlan`，`grhsim-partition-verify-plan` 校验该计划，见[计划校验清单](emit-rules.md#校验清单)。
-- **何时适用** 至少开启一项局部改写且节点不含固定点。组合节点成员须均可局部移除，即纯运算或状态读。写和调用节点受 `-effect-nodes` 控制。解码族、Event、Output 和 NBA 使用各自的专用路径。
+- **做什么** `SimplifyAndPlanReadsWrites` 在每个已定序的 Compute 超节点内按守卫和状态版本规划读写与缓存。先登记作用域、效果区间和状态版本，按原成员序交错应用等价化简、重复读复用、单叶读写；再处理行投影、删死代码、缓存及结果掩码统计。旧模式的 `grhsim-partition-shape` 消费 `LocalPlan`；`grhsim-partition-verify-plan` 按模式校验计划，见[计划校验清单](emit-rules.md#校验清单)。
+- **何时适用** 至少开启一项局部改写且节点不含固定点。旧模式按组合、写、调用节点类别应用既有规则。`event-two-layer` 按箱内实际成员性质处理纯组合、状态读、写口、调用及固定点，不以互斥的旧 `NodeKind` 投影决定是否规划。混箱按成员序建立位置、效果区间、守卫和状态版本。解码族、Event、Output 和 NBA 使用各自的专用路径。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -367,9 +367,12 @@
   | 未发布的 `registerReadPort` 整数组快照唯一用户是同节点较后的 `sliceArray`。该用户保留、无结果替换或自定义表达式，结果为无形状二态逻辑，索引数至少为 1 且等于快照秩。两操作同域，守卫内还须同效果区间 | 省略快照，从原状态用规范索引直读一个叶。地址按原状态形状计算，越界值为零。同一匹配在一维 `arrayCreate` 上调用 S-14。 |
   | `sliceArray` 或状态读产生未发布且有用户的逻辑数组或 >64 位 Logic 标量行。源及全部用户均保留且无替换或自定义表达式，每个用户在同节点更后、同作用域和同效果区间，均用槽 0 消费该快照并产生无形状二态结果 | 全部可投影才省略快照。`sliceArray` 合并行索引和元素索引。`sliceStatic` 要求 `0 ≤ low < 快照宽`、`结果宽 ≤ 快照宽 − low`，`assign` 要求源有形状且总宽相同。后两者要求物理叶宽及结果宽各 ≤131,072 位，覆盖叶数 `ceil((low % 叶宽 + 结果宽) / 叶宽) ≤ 16`。无形状 `registerReadArrayPort` 快照用原状态叶宽计算预算；地址越界时投影取零。 |
   | `registerWriteArrayPort`、`registerWriteArrayMaskPort` 的索引数等于状态秩，数据为等叶宽的无形状二态逻辑，可选掩码也为无形状二态逻辑。操作数依次为事件门、写使能、索引、数据、可选掩码 | 标记 `directArrayWrite`，计划没有叶宽上限。有形状状态的普通写、守卫写和数组写批可据此直接比较及更新扁平地址的单个叶，在变化时通知。NBA 不使用局部计划。 |
-  | 同守卫内规范持久操作数或 `mux` 规范条件出现超过 1 次。无守卫成员归一组 | 缓存在首次使用位置。装载按仍保留的可移除成员的实际操作数计数，限 ≤64 位无形状二态输入或边界值；谓词来自仍保留、无替换或自定义表达式的 `mux`，条件为作用域可用的 ≤64 位无形状二态值。已缓存谓词的后续条件省去重复装载。缓存按首次位置排，装载同位置保持原序，来源追踪时登记消费者。 |
+  | 同一区域内规范持久操作数或 `mux` 规范条件出现超过 1 次。旧模式按守卫分组，无守卫成员归一组；事件模式的无守卫成员按效果区间分组 | 缓存在区域内首次使用的位置。装载按仍保留的可移除成员的实际操作数计数，限 ≤64 位无形状二态输入或边界值；谓词来自仍保留、无替换或自定义表达式的 `mux`，条件为作用域可用的 ≤64 位无形状二态值。已缓存谓词的后续条件省去重复装载。缓存按首次位置排，装载同位置保持原序，来源追踪时登记消费者。 |
+  | `event-two-layer` 混箱含状态读、写口、调用或其他外部副作用 | 依成员序维护状态版本和效果区间。动态数组地址生产者先于对应状态读；状态读先于同状态写；同状态写口保持 `writerOrder`；调用和外部副作用保持其原相对顺序。重复读、聚合读写、缓存与 `LocalRules` 不得跨效果边界或同状态写边界破坏读快照。`boundaries ∪ cones.visible` 中的值不得因省略或下沉而失去发布。 |
 
 - **参数** 直接 `grhsim-partition-local` 以下列 `-key=0/1` 形式指定，均默认 `1`，GRHSIM Python 驱动和 Make 沿用默认。
+
+  旧模式的 `LocalPlan.byKind` 仍按组合／写／调用统计。`event-two-layer` 的混箱验证以各箱实际成员计划和总重放统计为准，不通过旧类别投影归类。
 
   | 参数 | 控制 |
   | --- | --- |
@@ -487,7 +490,7 @@
 ### P-19 共用写使能并推迟专属数据计算
 
 - **做什么** `PlanStorageAndScopes` 选择可共用使能的相邻写，并将只供该守卫的生产者移入守卫。每个写保留原有顺序、地址和掩码检查。
-- **何时适用** 限 Write 节点的原成员。shape 优先使用 local 的守卫记录，缺少时重算。
+- **何时适用** 旧模式限 Write 节点的原成员，shape 优先使用 local 的守卫记录，缺少时重算。`event-two-layer` 在阶段三按箱内实际写口建立局部守卫候选，当前轮次不进入 Shape 代码生成（emit）。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -495,8 +498,10 @@
   | 至少两个相邻写口带相同的 `int64_t` 属性 `grhsim.simplify.state.write-group`，且使能 ValueId 相同。锁存写取槽 0，其余写取槽 1 | 共用一次使能采样。缺标注、非写口、组号或使能改变结束候选段。分段时跨段引用的使能放入帧。 |
   | 存在共享段。尚未入守卫的状态读或纯操作恰有一个非持久结果，排除固定点，也排除共享段使能。结果至少有一个用途，且所有用途均在本节点更后的同一共享段。如果是状态读，该状态无写口或首写不早于段首 | 自尾向首扩展守卫内生产者，已迁入的生产者也算守卫内用户。段内按原拓扑顺序执行，局部计划省略的生产者不再生成。 |
   | 写口不在共享段内。沿数据槽逆向查找本节点严格更早的专属定义，每步要求值宽 ≥128 位、无持久槽且仅用于当前消费者的指定槽。锁存写和两种显式掩码写取倒数第二槽，其余取末槽 | 追过 `assign` 的槽 0，可再取一条 `concat`、`arrayCreate`、`combArrayUpdate`、`replicate` 或 `mux`。得到至少一条生产者时，将其按原序移入写守卫。状态读保持原采样位置，旧位置留覆盖校验占位。 |
+  | `event-two-layer` 的连续成员区间含有至少两个相同写组标注和实际使能的写口 | 守卫候选仅覆盖连续写成员；缺少或改变写组标注、非写成员、使能变化或读写／效果顺序约束使区间不安全时结束候选段。候选中的写仍按原序执行，不将跨副作用或不安全写段强并到一个 `if`。 |
+  | `event-two-layer` 中单写或共享段的专属生产者可移到守卫内部 | 结果必须非持久且不属于 `boundaries ∪ cones.visible`，所有用途必须位于目标写或同一守卫段。状态读不得移到同状态写之后，地址生产者必须留在相应状态读之前；搬移不得跨调用或外部副作用。无法同时满足时生产者留在原位置。 |
 
-- **参数** 无独立开关。局部写节点计划的 `-effect-nodes` 默认 `1`，GRHSIM Python 驱动和 Make 无独立转发。分段入口见 P-23。
+- **参数** 无独立开关。旧模式局部写节点计划的 `-effect-nodes` 默认 `1`，GRHSIM Python 驱动和 Make 无独立转发。事件模式的局部守卫规划按箱内实际成员执行。分段入口见 P-23。
 - **例子** 写节点的 `u=add(a,b)` 只供相邻同组同使能写之一的 8 位数据槽，且无持久槽 → 在共享使能成立后、两次写前计算 `u`。孤立写的专属 `u=assign(concat(hi:u64,lo:u64))` → 拼接和赋值都移入该写守卫。
 - **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planGuardedWrites`、`writeGroupId`、`shape_detail::writeEnable`、`shape_detail::dataOperand`、`lowerWrites`、`emitProducer`；`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::planRegions`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::groupWrite`、`Lowering::guardedWrite`、`Lowering::write`。
@@ -504,7 +509,7 @@
 ### P-20 将连续数组写压成表循环或函数批
 
 - **做什么** `PlanStorageAndScopes` 在较长的数组写区间内把相同写体压成表循环，其余符合批发射条件的连续写拆成依序调用的批。两种形式都用立即调用的 `noinline` 引用捕获 lambda，保留写序、使能采样和变化通知。
-- **何时适用** 原 Compute 节点或单一状态的 NBA 操作列表长度严格大于 `maxFunctionOps`，候选是连续的有形状状态写。
+- **何时适用** 旧模式中，原 Compute 节点或单一状态的 NBA 操作列表长度严格大于 `maxFunctionOps`，候选是连续的有形状状态写。R11 的 `event-two-layer` 在 P-13 标记符合条件的直接叶写，由 P-19 规划守卫候选及段内写序。表循环与调用批在 Shape 路径生成。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -690,7 +695,7 @@
 
 Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制预算与统计及解码族沿用原字段。事件模式的 Output 列表记录该相位的本地求值顺序，可与 Compute 成员引用同一运算。重读时按图恢复 P-02 的可重算性判定并核对记录的 Output 列表与 `visible`，边界的 Output 位表示 Compute 向 Output 的实际发布。活动驱动输出和无上限写为真时记录，同源无上限和三项分图代价仍为构建期参数。事件检测器列表直接保存在节点行。v1 调度检查点须从阶段一输入重建，GRH 图自身的存储版本沿用原版。
 
-旧模式由 `verifySchedule` 校验，事件模式由 `verifyScheduleEvents` 校验。匹配图修订的内存调度只在其模式对应的校验成功后置 `verified`。阶段三的 `preparePlan` 接收已标记的内存调度，或从磁盘读取 v2 并运行同一校验。`runVerifyPlan` 再按计划模式复核调度，旧模式另核对局部计划和形态。事件模式的 `Node::kind` 和 `Node::gate` 是旧类别的临时内存投影，S3 的旧类别统计仍可读取。组合成员与写口或调用同箱时，该投影拒绝交给旧骨架。
+旧模式由 `verifySchedule` 校验，事件模式由 `verifyScheduleEvents` 校验。匹配图修订的内存调度只在其模式对应的校验成功后置 `verified`。阶段三的 `preparePlan` 接收已标记的内存调度，或从磁盘读取 v2 并运行同一校验。`runLocal` 按模式构建 `LocalPlan`；`runVerifyPlan` 按模式复核调度，事件模式也重放并校验局部计划，旧模式另核对形态。事件模式混箱的局部计划、验证及改写统计不依赖 `Node::kind` 和 `Node::gate` 的旧类别临时投影。组合成员与写口或调用同箱时，骨架规划仍在 R11–R16 接通诊断处停止。
 
 相关实现见 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `PartitionPass::verifyStageTwo`、`PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`，以及 `lib/transform/grhsim-partition/effect-census-dag.cpp` 的 `setEventNodeLegacyFields`、`requireLegacyEventProjection`。
 

@@ -522,8 +522,20 @@ add_executable(grhsim-guide-model-test tests/transform/test_grhsim_guide_model.c
 target_link_libraries(grhsim-guide-model-test PRIVATE wolvrix-lib)
 register_test_exe(grhsim-guide-model-test)
 
-add_executable(grhsim-partition-pass-tests tests/transform/test_grhsim_partition_passes.cpp)
+add_executable(grhsim-event-compute-fixture tests/transform/generate_grhsim_event_compute.cpp)
+target_link_libraries(grhsim-event-compute-fixture PRIVATE wolvrix-lib)
+set(GRHSIM_EVENT_COMPUTE_HEADER "${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim_event_compute_generated.hpp")
+add_custom_command(OUTPUT "${GRHSIM_EVENT_COMPUTE_HEADER}"
+    COMMAND grhsim-event-compute-fixture "${GRHSIM_EVENT_COMPUTE_HEADER}"
+    DEPENDS grhsim-event-compute-fixture
+    VERBATIM)
+
+add_executable(grhsim-partition-pass-tests
+    tests/transform/test_grhsim_partition_passes.cpp
+    tests/transform/test_grhsim_event_compute.cpp
+    "${GRHSIM_EVENT_COMPUTE_HEADER}")
 target_link_libraries(grhsim-partition-pass-tests PRIVATE wolvrix-lib)
+target_include_directories(grhsim-partition-pass-tests PRIVATE "${WOLF_SV_TEST_ARTIFACT_DIR}")
 target_compile_definitions(grhsim-partition-pass-tests PRIVATE
     WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partition-passes")
 register_test_exe(grhsim-partition-pass-tests)

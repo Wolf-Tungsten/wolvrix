@@ -855,13 +855,29 @@ private:
                 statePublicationRows += publications.stateRows.size();
                 reactivateSites += publications.reactivateSites.size();
             }
+            const auto fullWords = plan->schedule.compute.size() / emit::activityWordBits;
+            const std::size_t tailWords = plan->schedule.compute.size() % emit::activityWordBits != 0;
+            std::vector<std::size_t> topSlots(fullWords);
+            for (NodeId node = 0; node < shape.nodeGates.size(); ++node) {
+                const auto word = shape.activity.slots[node] / emit::activityWordBits;
+                if (word < fullWords && shape.nodeGates[node] == "true")
+                    ++topSlots[word];
+            }
+            const auto allTopWords = std::ranges::count(topSlots, emit::activityWordBits);
+            const auto allGateWords = std::ranges::count(topSlots, 0);
             info(graph, "event shape plan: members=" + std::to_string(shape.members.size()) +
                         " boundary_slots=" + std::to_string(shape.boundaryValues.size()) +
                         " output_blocks=" + std::to_string(shape.outputBlockEnds.size()) +
                         " activity_accumulator_nodes=" + std::to_string(accumulatorNodes) +
                         " shared_value_publication_rows=" + std::to_string(valuePublicationRows) +
                         " shared_state_publication_rows=" + std::to_string(statePublicationRows) +
-                        " reactivate_sites=" + std::to_string(reactivateSites));
+                        " reactivate_sites=" + std::to_string(reactivateSites) +
+                        " event_detector_slots=" + std::to_string(shape.eventDetectorSlots.size()) +
+                        " activity_words=" + std::to_string(fullWords + tailWords) +
+                        " all_top_words=" + std::to_string(allTopWords) +
+                        " all_gate_words=" + std::to_string(allGateWords) +
+                        " mixed_words=" + std::to_string(fullWords - allTopWords - allGateWords) +
+                        " tail_words=" + std::to_string(tailWords));
         }
     }
 

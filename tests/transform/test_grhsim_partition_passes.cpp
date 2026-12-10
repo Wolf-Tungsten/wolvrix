@@ -27,6 +27,8 @@
 #include <stdexcept>
 #include <string>
 
+void testGrhsimEventCompute();
+
 namespace {
 using namespace wolvrix::lib::core;
 namespace grh = wolvrix::lib::dialect::grh;
@@ -2470,6 +2472,93 @@ void testEventTwoLayerNbaSuffix()
     requireBoxEvent(schedule, update, EventKind::Gate, {f.rst});
 }
 
+void testEventTwoLayerInheritedDetectorShape()
+{
+    EventFixture f;
+    auto& graph = f.graph;
+    const auto early = f.write("early", "reg", f.clk, f.enable, f.data, 0);
+    const auto read = f.read("read_for_late", "reg");
+    const auto update = f.invert("update_for_late", f.value(read));
+    const auto resetAlias = f.add(grh::op::assign, "reset_alias", {graph.opOperands(f.rst).front()});
+    const auto resetEdge = f.edge("reset_alias_edge", f.value(resetAlias));
+    const auto otherEdge = f.edge("other_edge", f.input("other_reset"));
+    const auto fire = f.add(grh::op::bitOr, "late_fire", {f.value(otherEdge), f.value(resetEdge)});
+    const auto late = f.write("late", "reg", fire, f.enable, f.value(update), 1);
+    const auto one = f.add(grh::op::constant, "one", {});
+    graph.setAttr(one, "constValue", std::string("1'h1"));
+    const auto top = f.task("plain", "$display", one, f.invert("plain_arg", f.data), false);
+
+    SessionStore session;
+    buildScheduleForPlan(f.design, session, partition::PartitionMode::EventTwoLayer);
+    const auto& schedule = prepareVerifiedSchedule(f.design, session);
+    require(schedule.states.size() == 1 && schedule.states.front().nba == std::vector{late},
+            "The detector fixture must put the late writer in NBA");
+    const auto inherited = ownerOf(schedule, update);
+    const auto topNode = ownerOf(schedule, top);
+    require(schedule.nodes[inherited].members == std::vector{read, update},
+            "The inherited gate must belong to a box with only combinational members");
+    requireBoxEvent(schedule, update, EventKind::Gate, {f.rst, otherEdge});
+    requireBoxEvent(schedule, top, EventKind::Top);
+    require(graph.valueUsers(f.value(f.rst)).empty(),
+            "The canonical edge must have no direct SSA users in the fixture");
+
+    const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
+        &session, transform::event_staged::planSessionKey(graph));
+    const auto& shape = plan.shape.value();
+    const auto slotFor = [&](OperationId detector) -> const std::string& {
+        const auto entry = std::ranges::find(shape.eventDetectorSlots, detector,
+            &std::pair<OperationId, std::string>::first);
+        require(entry != shape.eventDetectorSlots.end(), "A canonical detector lacks a persistent slot");
+        const auto& slot = entry->second;
+        const auto member = " " + slot.substr(0, slot.find('[')) + "{};";
+        require(std::ranges::any_of(shape.members, [&](const auto& decl) { return decl.ends_with(member); }) &&
+                activityStatement(shape.event, detector).find("\n" + slot + " = ") != std::string::npos,
+                "The detector slot must be a model member written by its Event operation");
+        return slot;
+    };
+    const auto clockGate = "(" + slotFor(f.clk) + " != 0)";
+    const auto resetGate = "(" + slotFor(f.rst) + " != 0)";
+    const auto otherGate = "(" + slotFor(otherEdge) + " != 0)";
+    require(shape.eventDetectorSlots.size() == 3 && shape.nodeGates[ownerOf(schedule, early)] == clockGate &&
+            shape.nodeGates[inherited] == resetGate + " || " + otherGate &&
+            shape.nodeGates[topNode] == "true", "Shape must lower precisely the canonical detectors in sn_event order");
+
+    auto legacyGates = schedule;
+    legacyGates.nodes[inherited].gate = {f.clk};
+    legacyGates.nodes[topNode].gate = {f.rst};
+    const auto withLegacyGates = partition::planShape(f.design, graph, legacyGates, 1, 64, false, &*plan.local);
+    require(withLegacyGates.nodeGates == shape.nodeGates, "Legacy node gates changed the event-two-layer Shape");
+
+    const auto reject = [&](const partition::Schedule& candidateSchedule, const emit::Shape& candidateShape,
+                            std::string_view diagnostic, std::string_view description) {
+        const auto issues = partition::verifyShape(graph, candidateSchedule, candidateShape, 1, &*plan.local);
+        require(std::ranges::any_of(issues, [&](const auto& issue) { return issue.find(diagnostic) != std::string::npos; }),
+                "verifyShape accepted " + std::string(description));
+    };
+    constexpr std::string_view gateDiagnostic = "inconsistent sn_event gate";
+    auto invalidSchedule = schedule;
+    invalidSchedule.nodes[inherited].snEvent.reset();
+    reject(invalidSchedule, shape, gateDiagnostic, "missing sn_event");
+    invalidSchedule.nodes[inherited].snEvent = partition::Event{EventKind::Empty, {}};
+    reject(invalidSchedule, shape, gateDiagnostic, "Empty sn_event");
+    auto broken = shape;
+    std::erase_if(broken.eventDetectorSlots, [&](const auto& entry) { return entry.first == f.rst; });
+    reject(schedule, broken, "has no persistent Event slot", "missing inherited detector slot");
+    broken = shape;
+    auto& eventCode = std::ranges::find(broken.event, f.rst, &emit::Statement::operation)->code;
+    const auto& resetSlot = slotFor(f.rst);
+    eventCode.replace(eventCode.find("\n" + resetSlot + " = ") + 1, resetSlot.size(), "discarded_pulse");
+    eventCode += "(void)" + resetSlot + ";\n";
+    reject(schedule, broken, "persistent slot is not written by p_event", "a detector slot read without a write");
+    broken = shape;
+    broken.nodeGates[inherited] = otherGate + " || " + resetGate;
+    reject(schedule, broken, gateDiagnostic, "a reordered inherited gate expression");
+    broken = shape;
+    broken.nodeGates[topNode] = clockGate;
+    reject(schedule, broken, gateDiagnostic, "a detector gate on a Top box");
+    std::cout << "R14 event Shape: inherited canonical slots, ordered gates, Event writes and 6 verifier mutations\n";
+}
+
 void testSemanticPartition()
 {
     Fixture fixture;
@@ -2913,6 +3002,7 @@ int main()
         testEventTwoLayerCalls();
         testEventTwoLayerDecodeFamily();
         testEventTwoLayerNbaSuffix();
+        testEventTwoLayerInheritedDetectorShape();
         testSemanticPartition();
         testSemanticReconvergence();
         testSemanticEffectBoundaries();
@@ -2923,6 +3013,7 @@ int main()
         testCostAbsorbsSmallNode();
         testGraphContraction();
         testWriteGroupDependency();
+        testGrhsimEventCompute();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

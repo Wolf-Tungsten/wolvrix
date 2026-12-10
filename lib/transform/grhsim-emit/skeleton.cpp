@@ -733,9 +733,16 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
         const auto name = "compute_word_" + std::to_string(word);
         const auto layout = plan::planComputeWord(shape, nodes, options);
         std::string eligible;
+        const bool eventTwoLayer = shape.activity.eventTwoLayer;
+        std::string eventMasks;
         for (const auto& [gate, mask] : layout.masks) {
+            auto& masks = eventTwoLayer && gate != "true" ? eventMasks : eligible;
+            if (!masks.empty()) masks += " | ";
+            masks += gate == "true" ? wordMask(mask) : "((" + gate + ") ? " + wordMask(mask) + " : 0ULL)";
+        }
+        if (!eventMasks.empty()) {
             if (!eligible.empty()) eligible += " | ";
-            eligible += gate == "true" ? wordMask(mask) : "((" + gate + ") ? " + wordMask(mask) + " : 0ULL)";
+            eligible += "(has_event ? (" + eventMasks + ") : 0ULL)";
         }
         if (layout.scan == Scan::LocalSwitch) {
             addSwitchComputeWord(code[word], nodes, shape, active, name, layout.gated, layout.inlineLimits,
@@ -759,11 +766,15 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
     });
     for (auto& batch : code)
         appendFunctions(model.functions, std::move(batch));
-    auto body = splitBody(model.functions, "p_compute", "bool& changed", "changed", "",
+    const bool eventTwoLayer = shape.activity.eventTwoLayer;
+    const std::string computeParameters = eventTwoLayer ? "bool has_event, bool& changed" : "bool& changed";
+    const std::string computeArguments = eventTwoLayer ? "has_event, changed" : "changed";
+    auto body = splitBody(model.functions, "p_compute", computeParameters, computeArguments, "",
                           std::move(dispatch), options.maxFunctionOps);
     body.insert(body.begin(), "bool changed = false;");
     body.push_back("return changed;");
-    addFunction(model.functions, "bool", "p_compute", "", std::move(body));
+    addFunction(model.functions, "bool", "p_compute", eventTwoLayer ? "bool has_event" : "",
+                std::move(body));
 }
 
 void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
@@ -850,8 +861,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "p_input();",
         "for (std::size_t round = 0; round < " + std::to_string(options.maxEvalRounds) + "; ++round) {",
         "    p_event();",
-        shape.activity.preciseRoundContinuation ? "    const bool computeAgain = p_compute();" :
-                                                  "    const bool computeChanged = p_compute();",
+        shape.activity.preciseRoundContinuation ? (shape.activity.eventTwoLayer
+            ? "    const bool computeAgain = p_compute(false);" : "    const bool computeAgain = p_compute();") :
+                                                  (shape.activity.eventTwoLayer
+            ? "    const bool computeChanged = p_compute(false);" : "    const bool computeChanged = p_compute();"),
         "    const bool nbaChanged = p_nba();",
         shape.activity.preciseRoundContinuation ? "    if (!computeAgain && !nbaChanged) {" :
                                                   "    if (!computeChanged && !nbaChanged) {",

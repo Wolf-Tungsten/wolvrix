@@ -1,0 +1,210 @@
+#include "../../lib/transform/grhsim-partition/skeleton-decisions.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-partition/shape.hpp"
+
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace wolvrix::lib::core;
+namespace grh = wolvrix::lib::dialect::grh;
+namespace sim = wolvrix::lib::dialect::grhsim;
+namespace partition = wolvrix::lib::transform::partition;
+namespace emit = wolvrix::lib::transform::emit;
+namespace plan = partition::skeleton_detail;
+using Scan = plan::ComputeWord::Scan;
+using partition::EventKind;
+
+constexpr std::size_t wordBits = emit::activityWordBits;
+constexpr std::size_t slotCount = 3 * wordBits + 3;
+
+void require(bool condition, std::string_view message)
+{
+    if (!condition)
+        throw std::runtime_error(std::string(message));
+}
+
+struct Fixture {
+    Design design;
+    Graph& graph = design.createGraph("top");
+    partition::Schedule schedule;
+    const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
+    std::array<OperationId, 2> detectors;
+
+    Fixture()
+    {
+        design.markAsTop("top");
+        detectors = {addDetector("clk_a", "rise_a"), addDetector("clk_b", "rise_b")};
+        const auto data = input("data");
+        const partition::Event top{EventKind::Top, {}};
+        const partition::Event gateA{EventKind::Gate, {detectors[0]}};
+        const partition::Event gateB{EventKind::Gate, {detectors[1]}};
+        const partition::Event gateBoth{EventKind::Gate, {detectors[0], detectors[1]}};
+        const std::array mixed{top, gateA, gateB, gateBoth};
+        schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+        schedule.nodes.resize(slotCount);
+        for (std::size_t slot = 0; slot < slotCount; ++slot) {
+            const auto nodeId = slotCount - 1 - slot;
+            const auto op = unary(grh::op::bitNot, "inv_" + std::to_string(slot), data);
+            schedule.cones.operations.emplace(op, partition::Cone::Compute);
+            auto& node = schedule.nodes[nodeId];
+            node.members = {op};
+            const auto word = slot / wordBits;
+            node.snEvent = word == 2 ? mixed[slot % mixed.size()] : word == 1 ? gateA : top;
+            // Make the old gate disagree with sn_event in both directions.
+            if (node.snEvent->kind == EventKind::Top)
+                node.gate = {detectors[1]};
+            schedule.compute.push_back(nodeId);
+        }
+    }
+
+    ValueId input(std::string_view name)
+    {
+        const auto value = graph.createValue(graph.internSymbol(name), bit);
+        graph.bindInputPort(name, value);
+        return value;
+    }
+
+    OperationId unary(OperationKind kind, std::string_view name, ValueId operand)
+    {
+        const auto op = graph.createOperation(kind, graph.internSymbol(name));
+        graph.addOperand(op, operand);
+        graph.addResult(op, graph.createTemporaryValue(bit));
+        return op;
+    }
+
+    OperationId addDetector(std::string_view clock, std::string_view name)
+    {
+        const auto op = unary(sim::op::edgeDetect, name, input(clock));
+        graph.setAttr(op, "edge", std::string("posedge"));
+        graph.setAttr(op, "prevInit", std::string("1'h0"));
+        graph.setAttr(op, "sampleScope", std::string("event-round"));
+        graph.setAttr(op, "historyUpdate", std::string("unconditional"));
+        schedule.cones.event.push_back(op);
+        schedule.cones.operations.emplace(op, partition::Cone::Event);
+        return op;
+    }
+};
+
+void checkPlan(const Fixture& fixture, const emit::Shape& shape, const partition::SkeletonOptions& options,
+               Scan scan, const std::array<std::string, 2>& pulses)
+{
+    const auto predicate = [](const std::string& pulse) { return "(" + pulse + " != 0)"; };
+    const auto gateA = predicate(pulses[0]);
+    const auto gateB = predicate(pulses[1]);
+    const auto either = gateA + " || " + gateB;
+    using Masks = decltype(plan::ComputeWord::masks);
+    const std::array expected{
+        Masks{{"true", UINT64_MAX}},
+        Masks{{gateA, UINT64_MAX}},
+        Masks{{"true", 0x1111111111111111ULL}, {gateA, 0x2222222222222222ULL},
+              {gateB, 0x4444444444444444ULL}, {either, 0x8888888888888888ULL}},
+        Masks{{"true", 0x7ULL}},
+    };
+    const std::span slots(fixture.schedule.compute);
+    for (std::size_t word = 0; word < expected.size(); ++word) {
+        const auto begin = word * wordBits;
+        const auto count = std::min(wordBits, slots.size() - begin);
+        const auto nodes = slots.subspan(begin, count);
+        const auto layout = plan::planComputeWord(shape, nodes, options);
+        require(layout.scan == scan && layout.masks == expected[word], "Unexpected event Compute word layout");
+        require(layout.gated == (word != 0 || scan != Scan::LocalSwitch),
+                "LocalSwitch may bypass masking only for the full Top word");
+        const std::array<std::string_view, 4> mixed{"true", gateA, gateB, either};
+        for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
+            const auto node = nodes[bit];
+            const std::string_view gate = word == 2 ? mixed[bit % mixed.size()] :
+                word == 1 ? std::string_view(gateA) : "true";
+            require(shape.activity.slots.at(node) == begin + bit && shape.nodeGates.at(node) == gate,
+                    "Compute slot order or resolved sn_event predicate changed");
+        }
+        if (scan != Scan::Straight)
+            continue;
+        for (std::size_t first = 0; first < nodes.size();) {
+            const auto end = plan::straightGroupEnd(first, nodes.size());
+            plan::StraightGroup group;
+            std::uint64_t expectedMask = 0;
+            for (std::size_t bit = first; bit < end; ++bit) {
+                expectedMask |= std::uint64_t{1} << bit;
+                const bool gated = word == 1 || (word == 2 && bit % mixed.size() != 0);
+                require(plan::planStraightBit(group, shape, nodes[bit], bit) == gated,
+                        "Unexpected Straight bit guard");
+            }
+            require(group.mask == expectedMask && group.gated == (word == 1 || word == 2),
+                    "Unexpected Straight group guard");
+            first = end;
+        }
+    }
+}
+
+void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_view name)
+{
+    partition::SkeletonOptions options;
+    options.dispatch = scan == Scan::Straight ? emit::ComputeDispatch::Straight : emit::ComputeDispatch::Switch;
+    options.activityWordRegisters = scan == Scan::LocalSwitch;
+    options.elidePerfCounters = true;
+    // Exercise p_compute's batch-helper ABI while rendering multiple words.
+    options.maxFunctionOps = 2;
+    auto shape = partition::planShape(fixture.design, fixture.graph, fixture.schedule, 1, options.maxFunctionOps,
+                                     false, nullptr, false, options.activityWordRegisters, true);
+    require(shape.eventDetectorSlots.size() == fixture.detectors.size(), "Missing event pulse slots");
+    std::array<std::string, 2> pulses;
+    for (std::size_t i = 0; i < pulses.size(); ++i) {
+        require(shape.eventDetectorSlots[i].first == fixture.detectors[i], "Unexpected event pulse order");
+        pulses[i] = shape.eventDetectorSlots[i].second;
+    }
+    checkPlan(fixture, shape, options, scan, pulses);
+
+    // Substitute observable test callbacks for the node payloads. The predicates,
+    // slot map, dispatcher, active-bit clearing and forward scan are production code.
+    for (const auto node : fixture.schedule.compute) {
+        const auto slot = shape.activity.slots[node];
+        const auto word = options.activityWordRegisters ? "activeWord" : "active_[" + std::to_string(slot / wordBits) + "]";
+        shape.nodes[node] = {{{}, "execute(" + std::to_string(slot) + ", " + word + ", changed);"}};
+        shape.nodeDispatchStatements[node] = 1;
+    }
+    emit::Skeleton skeleton;
+    emit::skeleton_detail::addCompute(skeleton, fixture.schedule, shape, options, 1);
+    const auto compute = std::ranges::find(skeleton.functions, "p_compute", &emit::ModelFunction::name);
+    require(compute != skeleton.functions.end() && compute->parameters == "bool has_event", "Unexpected Compute ABI");
+    require(std::ranges::any_of(skeleton.functions, [](const emit::ModelFunction& function) {
+        return function.name.starts_with("p_compute_batch_") &&
+            std::ranges::any_of(function.statements, [](const emit::ModelStatement& statement) {
+                return statement.code.find("has_event") != std::string::npos;
+            });
+    }), "Generated Compute batch is missing the event guard");
+
+    out << "struct " << name << " : ComputeFixture {\n";
+    for (const auto& member : shape.members)
+        out << "    " << member << '\n';
+    out << "    void setFired(bool a, bool b) { " << pulses[0] << " = a; " << pulses[1] << " = b; }\n";
+    for (const auto& function : skeleton.functions) {
+        out << "    " << function.result << ' ' << function.name << '(' << function.parameters << ") {\n";
+        for (const auto& statement : function.statements)
+            out << "        " << statement.code << '\n';
+        out << "    }\n";
+    }
+    out << "};\n";
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    try {
+        require(argc == 2, "Expected an output path for generated event Compute fixtures");
+        const Fixture fixture;
+        std::ofstream out(argv[1]);
+        out.exceptions(std::ios::failbit | std::ios::badbit);
+        generate(out, fixture, Scan::LegacySwitch, "LegacySwitch");
+        generate(out, fixture, Scan::LocalSwitch, "LocalSwitch");
+        generate(out, fixture, Scan::Straight, "Straight");
+        out.close();
+    } catch (const std::exception& error) {
+        std::cerr << "GRHSIM event Compute fixture: " << error.what() << '\n';
+        return 1;
+    }
+}

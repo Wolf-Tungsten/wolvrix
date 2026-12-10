@@ -88,16 +88,24 @@ void checkBoundaryStorage(const Shape& shape, const partition::Schedule& schedul
         }
         poolSizes.push_back(size);
     }
+    const auto declaredSlot = [&](std::string_view name) {
+        const auto cell = storageCell(name);
+        return cell && cell->first < poolSizes.size() && cell->second < poolSizes[cell->first];
+    };
     std::unordered_set<std::string_view> slots;
     for (std::size_t i = 0; i < shape.boundarySlots.size(); ++i) {
         if (shape.boundaryValues[i] != schedule.boundaries[i].value)
             issues.emplace_back("Event-two-layer boundary value order differs from the stage-two checkpoint");
-        const auto cell = storageCell(shape.boundarySlots[i]);
-        if (!cell || cell->first >= poolSizes.size() || cell->second >= poolSizes[cell->first] ||
+        if (!declaredSlot(shape.boundarySlots[i]) ||
             !slots.insert(shape.boundarySlots[i]).second)
             issues.emplace_back("Event-two-layer boundary has no unique declared persistent slot for " +
                                 std::to_string(schedule.boundaries[i].value.index));
     }
+    slots.clear();
+    for (const auto& [detector, slot] : shape.eventDetectorSlots)
+        if (!declaredSlot(slot) || !slots.insert(slot).second)
+            issues.emplace_back("Event detector has no unique declared persistent slot for " +
+                                std::to_string(detector.index));
 }
 
 const std::string* outputSlot(const Shape& shape, ValueId value)
@@ -871,7 +879,35 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
     if (shape.boundaryValues.size() != schedule.boundaries.size())
         issues.emplace_back("Shape boundary count differs from the stage-two checkpoint");
     checkBoundaryStorage(shape, schedule, issues);
+    std::unordered_map<OperationId, std::string_view, OperationIdHash> detectorSlots;
     if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer) {
+        detectorSlots.reserve(shape.eventDetectorSlots.size());
+        for (const auto& [detector, slot] : shape.eventDetectorSlots) {
+            if (slot.empty() || !detectorSlots.emplace(detector, slot).second)
+                issues.emplace_back("Event detector persistent slot table is malformed");
+        }
+        std::unordered_set<OperationId, OperationIdHash> writtenDetectors;
+        for (const auto& statement : shape.event) {
+            const auto found = detectorSlots.find(statement.operation);
+            if (found != detectorSlots.end() &&
+                statement.code.find("\n" + std::string(found->second) + " = ") != std::string::npos)
+                writtenDetectors.insert(statement.operation);
+        }
+        for (const auto& [detector, slot] : shape.eventDetectorSlots)
+            if (!writtenDetectors.contains(detector))
+                issues.emplace_back("Event detector persistent slot is not written by p_event: " +
+                                    std::to_string(detector.index));
+        std::unordered_set<OperationId, OperationIdHash> expectedDetectors;
+        for (const auto& node : schedule.nodes) {
+            if (!node.snEvent || node.snEvent->kind == partition::EventKind::Empty)
+                continue;
+            expectedDetectors.insert(node.snEvent->detectors.begin(), node.snEvent->detectors.end());
+        }
+        if (detectorSlots.size() != expectedDetectors.size())
+            issues.emplace_back("Event detector persistent slot table differs from sn_event detectors");
+        for (const auto detector : expectedDetectors)
+            if (!detectorSlots.contains(detector))
+                issues.emplace_back("Event detector has no persistent Event slot");
         const auto priorIssues = issues.size();
         checkActivity(graph, schedule, shape.activity, threads, issues);
         if (issues.size() == priorIssues)
@@ -884,6 +920,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
     const auto nodeCount = schedule.nodes.size();
     const auto stateEnd = nodeCount + schedule.states.size();
     const auto boundaryEnd = stateEnd + boundaryCount;
+    const auto& slotsByDetector = detectorSlots;
     std::vector<std::vector<std::string>> sections(boundaryEnd + shape.fixedPoints.size());
     simplify::parallelFor(sections.size(), threads, [&](std::size_t i) {
         if (i < nodeCount) {
@@ -891,9 +928,26 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
             const auto& gate = shape.nodeGates[i];
             if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer) {
                 const auto& event = schedule.nodes[i].snEvent;
-                if (!event || event->kind == partition::EventKind::Empty || gate.empty() ||
-                    (event->kind == partition::EventKind::Top && gate != "true") ||
-                    (event->kind == partition::EventKind::Gate && gate == "true"))
+                std::string expectedGate;
+                bool validGate = false;
+                if (event && event->kind == partition::EventKind::Top)
+                    validGate = event->detectors.empty() && gate == "true";
+                if (event && event->kind == partition::EventKind::Gate) {
+                    bool complete = !event->detectors.empty();
+                    for (const auto detector : event->detectors) {
+                        const auto found = slotsByDetector.find(detector);
+                        if (found == slotsByDetector.end()) {
+                            complete = false;
+                            break;
+                        }
+                        if (!expectedGate.empty()) expectedGate += " || ";
+                        expectedGate += '(';
+                        expectedGate += found->second;
+                        expectedGate += " != 0)";
+                    }
+                    validGate = complete && gate == expectedGate;
+                }
+                if (!validGate)
                     sections[i].emplace_back(label + " has an inconsistent sn_event gate");
             } else if (gate.empty() || (gate == "true") != schedule.nodes[i].gate.empty()) {
                 sections[i].emplace_back(label + " has an inconsistent event gate");

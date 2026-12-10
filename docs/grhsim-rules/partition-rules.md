@@ -18,7 +18,7 @@
 | P-12 | 推迟并收缩兼容的无标注写节点 | 将无标注同门写节点跨过纯组合间隙排到相邻位置，再收缩为一组。 |
 | P-13 | 局部化简与读写规划 | 在每个已定序的 Compute 超节点内按守卫和状态版本规划读写与缓存。 |
 | P-14 | 规划值和状态的活动行及续轮 | 将通知目标折成按槽排列的活动位行，选择内联掩码或共享表。旧精确模式另规划续轮。 |
-| P-15 | 划分锥作用域并选择值存储和输出绑定 | 划分 Event 与 Output 锥的作用域，依据跨块使用、外读和公开类型分配持久槽与局部槽，并选定公开输出的主槽、镜像及发布时间。 |
+| P-15 | 划分锥作用域并选择值存储和输出绑定 | 划分 Event 与 Output 锥的作用域，依据跨块使用、外读、规范检测器引用和公开类型分配槽，并选定公开输出的主槽、镜像及发布时间。 |
 | P-16 | 选择聚合表示与元素搬运 | 从使用者和位布局选择位串或元素表示，再按存储形状、对齐和位宽选择聚合读、拼接和常量的搬运方式。 |
 | P-17 | 选择边界和状态写的变化检测 | 按值的宽度、形状、公开观察和写入方式选择变化检测，保留原更新顺序、通知与公开发布时机。 |
 | P-18 | 合并节点内的活动通知 | 在 Compute 节点中累积已判变的通知，箱尾集中发布。事件模式可把状态写口与值发布并入同一活动字。 |
@@ -28,7 +28,7 @@
 | P-22 | 按密度选择解码索引 | 给已分配的互斥等值比较族选择查找结构，输入映射到从 1 开始的命中序号，0 表示无命中。 |
 | P-23 | 按规模切分连续语句、超节点和调用 | 按同一规模上限规划连续函数段、帧和阶段调用批次。 |
 | P-24 | 按资源预算分片活动表及划分翻译单元 | 用共同的表项预算决定活动表片界，再按函数或表的资源预算连续装箱。 |
-| P-25 | 规划 Compute 活动字的扫描与调用 | 为每个 Compute 活动字选择扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。 |
+| P-25 | 规划 Compute 活动字的扫描与调用 | 为每个 Compute 活动字规划事件资格和扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。 |
 | P-26 | 合并相邻的同活动单元 | 由 `need` 匹配直接相连的组合单元，收缩合法的候选直至稳定。 |
 | P-27 | 按活动拆分组合单元 | 按 `need` 分组，拆出能节省加权陪跑且依赖无环的组合单元。 |
 | P-28 | 聚合事件效果节点 | 按状态、规范守卫和相邻调用条件聚合，按实际 Compute 读者与跨相位发布吸收私有锥。 |
@@ -421,6 +421,7 @@
   | 已定序的 Event 或 Output 锥 | 沿原操作顺序连续分块，每块至多 `maxFunctionOps` 个原图操作，块数向上取整，空锥为零块。无持久槽的结果在块入口声明。块尾记录累计形态语句数，相邻块尾可相同。至少两块时 E-06 按既定块尾生成独立作用域函数，零块或一块沿用统一阶段路径。Event 在轮首采样，Output 在收敛后运行。 |
   | Compute 边界、图输入、DPI 调用结果、`effect=sample` 的系统函数结果及解码行 | 分配或复用持久槽。先处理输入，再按节点原序处理普通成员和解码行。事件模式按 v2 有序成员和 `sn_event` 识别混箱发布，不依赖旧 `NodeKind` 或 `node.gate`。含写口／调用的混箱中，对外可重算的纯值按 E-19 发布到对应 Compute 边界槽，未形成边界的私有纯值保持局部。边沿 DPI 的返回值及 output/inout 结果使用调用保持槽，仅在调用执行时更新。每族解码行占连续 `std::uint8_t` 槽。 |
   | Event、Output 的结果跨本锥的块、被本锥外读取，或是 Event 结果且有分图边界 | 分配或复用本阶段持久槽。Event 外读包括事件检测结果及 NBA 全部操作数；活动驱动输出开启时也包括公开输出和延迟显示的槽 2 起的数据。Output 外读始终包括后两类。Compute 优先用自己的同值槽，再借 Event 同值槽。共享 Event/Compute 定义且两边均有槽时分别采样。事件模式 Output 对共享 `ValueId` 的重算拥有独立本地或 Output 持久槽，即使同值同时有 Compute 边界槽，也不得读取或覆盖 Compute 槽。收敛后发布按来源取 Output 槽、真实跨相位 Compute 槽或顶层输入槽。 |
+  | `event-two-layer` 存活箱的 `sn_event = G` | 将 `G` 的每个规范检测器结果加入 Event 外读集合。写口或调用提供的自身事件、纯组合箱继承的读者事件都按同一规则分配持久脉冲槽，由 `p_event()` 写入。同一检测器可供多个箱读取。 |
   | 结果无持久槽、局部计划仍保留 | 按阶段和守卫声明局部槽。移入写守卫的结果在守卫中声明。分段后实际跨段引用的局部结果进帧，独立写守卫的专属生产者仍在守卫中声明。 |
   | 开启活动驱动输出 | 为公开端口按值建发布记录，包括 inout 的 `_out`、`_oe`。无定义的值属输入，Event 定义属 Event，其余属 Compute。无延迟发布、同值尚无直写、且非解码行时，第一个公开类型与私有存储类型相同的成员兼作主槽，其余登记为镜像。普通结果在目的槽等于该值的 Compute 持久槽时更新发布记录，输入和解码行走专用路径。 |
   | 活动驱动输出开启，且图中存在任意 `dpicCall` 或名为 `finish`、`stop`、`fatal` 的 `systemTask` | 全部输出延迟至收敛后发布，同值端口共享一个脏位。任务名可带一个前导 `$`，这项决定与任务运行使能无关。回调读取的是上一轮已发布的端口。 |
@@ -601,11 +602,12 @@
 ### P-25 规划 Compute 活动字的扫描与调用
 
 - **做什么** 为每个 Compute 活动字选择扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。执行槽前清除其活动位，门关闭时保留该位，刚唤醒的靠后槽可在本轮执行，越过的槽等下轮。
-- **何时适用** 槽按 Compute 顺序每 64 个分一字。以事件门文本为键将相同门槽的位按位或，按门文本升序合成资格掩码 `eligible`。空门用 `true`（包括解码族），真门项直接置位，其余以三目表达式选掩码或零；多检测器门按门列表顺序用逻辑或连接。尾字只纳入已分配槽。
+- **何时适用** 槽按 `ActivityPlan.slots` 的 Compute 顺序每 64 个分一字。旧模式以事件门文本为键将相同门槽的位按位或，按门文本升序合成资格掩码 `eligible`。空门用 `true`（包括解码族），真门项直接置位，其余以三目表达式选掩码或零；多检测器门按门列表顺序用逻辑或连接。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
+  | `event-two-layer` 的活动字资格 | `⊤` 槽的位组成恒真的 `topMask`。按 `sn_event` 将相同非空规范检测器集合 `G` 的槽合成组掩码，各组用 `fired(G)` 选掩码或零，整个边沿部分受 `has_event` 守卫。任一组内检测器命中即 `fired(G)` 为真。尾字只纳入已分配的低位。纯 `G` 字在 `has_event=false` 时资格掩码为零；局部活动字 `switch` 仅纯 `⊤` 满字可省资格掩码。 |
   | 常规 `switch` | 活动位和资格相交才入字函数。每步取 `active_[word] & remaining` 的最低位，清该位并排除本槽及之前的槽。未内联节点写出 `[[gnu::noinline]] void compute_node_N(bool& changed)`。 |
   | 局部活动字 `switch` | 在入口复制活动字，逐槽处理后由更晚的位重建 `pending`，末槽后为 0。满 64 槽且所有门都为真时入口只收 `pending`，其余与 `eligible` 相交。使用值回退表或状态表的节点，以及有结果活动行的解码族，执行前写回已清当前位的字、在节点内以引用更新、执行后重载；独立叶返回 `bool changed`。其余独立叶以值接收字，返回 `std::pair<std::uint64_t,bool>`。 |
   | `straight` | 每组连续 1～8 槽，先测字节组再逐位重读实时活动位。组内有带门槽时组守卫加 `eligible`，带门槽的位守卫也加。启用局部字形态时在节点内引用成员字。一个部分留在字函数内；加入下一组会使非空部分严格超过 24576 字节（组守卫和正文均计）时另开部分，多部分生成非内联函数，各入口以活动字、片掩码和 `eligible` 跳空。单组保持整体。独立节点签名同常规 `switch`。 |
@@ -613,7 +615,7 @@
   | 启用局部字形态时的通知 | 内联的同字 Compute 通知用 `activeWord`，跨字或非 Compute 通知更新成员字，关闭形态后均用成员字。后向位非零走对应 `activateBackward*`，其余置位。回退表和解码族按行通知访问成员表。动态计数开启时用计数入口。 |
 
 - **参数** skeleton 的 `-dispatch=switch/straight` 默认 `switch`，`-inline-limits=0/1` 默认 0，对应 `emit.py --dispatch`、`--inline-limits`，整机 `--event-staged-dispatch`、`--event-staged-inline-limits` 和默认空的 `GRHSIM_PARTITION_DISPATCH`、`GRHSIM_PARTITION_INLINE_LIMITS`。shape、skeleton 的 `-activity-word-registers=0/1` 默认 0，`emit.py --activity-word-registers`、整机 `--event-staged-activity-word-registers` 缺省省略，`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 默认空，骨架核对与形态一致。shape、skeleton、emit 的 `-dynamic-counts=0/1` 三处同值且默认 0，对应 `emit.py --dynamic-counts`、整机 `--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS`；设为 1 时关闭局部字和两种 switch 的预算内联，并保留性能计数。shape、skeleton 的 `-elide-perf-counters=0/1` 默认 0，`emit.py --elide-perf-counters`、整机 `--event-staged-elide-perf-counters` 缺省省略，`GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 默认空，动态计数优先（E-09、E-18）。
-- **例子** 槽 0 无门、槽 1 和 2 共用门 `f` → 资格掩码为 `1 OR (f ? 6 : 0)`。三槽均已活动且 `f` 为假时，各种扫描都只执行并清除槽 0。
+- **例子** 旧模式下槽 0 无门、槽 1 和 2 共用门 `f` → 资格掩码为 `1 OR (f ? 6 : 0)`。事件模式下尾字的位 0 为 `⊤`、位 1 与 2 共用 `G1`、位 3 为 `G2` → 资格掩码为 `1 OR (has_event ? ((fired(G1) ? 6 : 0) OR (fired(G2) ? 8 : 0)) : 0)`。`has_event=false` 时三种扫描都只可执行位 0，已置位的其余槽继续等待匹配的边沿。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `planComputeWord`、`straightGroupEnd`、`planStraightBit`、`planStraightGroup`、`isSmallComputeNode`、`InlineBudget::fits`、`fitsStraightInline`、`planLocalComputeBody`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `gate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`ActivityPlan::markComputeActive`。
 
@@ -766,6 +768,7 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 骨架预算为正且表项乘积可表示，单表可入组，形态与骨架的动态计数、活动字寄存器和性能计数开关一致。 | `F54 skeleton options must be positive`、`F54 translation-unit limits overflow`、`F54 table exceeds the translation-unit limit` 或两段开关必须一致的诊断。 | `skeleton.cpp` · `activityTableShardSize`、`planTableGroups`、`planSkeleton` |
 | 分段段尾从非零开始、严格递增，末尾覆盖节点全部语句。有帧字段时必须存在段。 | `Compute node <n> has inconsistent segment boundaries`。 | `verify-plan.cpp` · `verifyShape` |
 | `event-two-layer` 的计划校验按有序混箱成员和 `sn_event` 重放。边界持久槽与 `schedule.boundaries` 一一对应。活动驱动输出关闭时，收敛后端口发布覆盖普通输出和 inout `_out`／`_oe`。Output 重算值使用 Output 相位槽，真实 Compute 发布和输入直通分别使用 Compute 与输入槽。按 [计划校验清单](emit-rules.md#校验清单) 复算边界和状态活动行，检查箱内内联归并及共享表发布。 | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph` 或活动计划诊断。 | `shape.cpp` · `planStorageAndScopes`、`afterOutput`；`verify-plan.cpp` · `verifyShape`、`checkActivity`、`checkStatements`、`checkOutputPorts`；`passes.cpp` · `runShape`、`runVerifyPlan` |
+| 事件模式的存活箱须有 `⊤` 或非空规范边沿集合。校验所选检测器各自声明了 Event 持久脉冲槽且对应 Event 语句写入该槽，并复算 `nodeGates`。 | `has a missing or invalid sn_event`、`Event detector has no persistent Event slot`、`Event detector persistent slot is not written by p_event`、`has an inconsistent sn_event gate`。 | `shape.cpp` · `planStorageAndScopes`；`verify-plan.cpp` · `verifyShape` |
 | 分配解码行前检查对应结果没有 Compute 槽。 | `Decoder result already has a Compute storage slot`。 | `shape.cpp` · `planStorageAndScopes` |
 | 系统任务描述符引用有存储池前缀的值时，名称须有 `[` 并以 `]` 结束。 | `Malformed stage-three storage name`。 | `lib/transform/grhsim-emit/shape.cpp` · `Lowering::taskArgumentTable` |
 

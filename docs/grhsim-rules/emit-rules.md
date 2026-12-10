@@ -11,13 +11,13 @@
 | E-05 | 求值入口与轮相序 | 在轮前采样输入，按 Event、Compute、NBA 迭代，收敛后发布输出并运行效果。 |
 | E-06 | 阶段分批、作用域与超节点分段 | 按给定作用域、函数预算和段界发射批及片段，共享跨段帧。 |
 | E-07 | 固定点体与迭代入口 | 发射固定点子图的输入、迭代及收敛后的结果发布。 |
-| E-08 | Compute 活动字分派 | 按槽和活动字筛选可执行节点，合并各字的续轮请求。 |
+| E-08 | Compute 活动字分派 | 按槽和活动字筛选可执行节点。事件模式按本轮 `has_event` 计算边沿槽资格。 |
 | E-09 | 运行时计数与快照 | 在固定求值点、状态变更和位发布点计数，写出运行时快照及节点表。 |
 | E-10 | 标量字面量与运算 | 按类型、符号和工作宽度映射标量字面量、算术、关系、逻辑及归约。 |
 | E-11 | 位段提取和组装 | 把移位、切片、拼接和重复转为位段移动或投影。 |
 | E-12 | 局部选择、替换和缓存 | 按 LocalPlan 发射值替换、选择变体和作用域缓存。 |
 | E-13 | 扁平数组读取、构造和组合更新 | 把形状和下标映射为扁平叶访问、构造或副本更新。 |
-| E-14 | 边沿脉冲与事件门 | 采样边沿脉冲，将节点的检测器列表发为事件门。 |
+| E-14 | 边沿脉冲与事件门 | 采样边沿脉冲，根据检测器的脉冲值生成超节点事件表达式。 |
 | E-15 | 系统函数的值和求值内采样 | 发射系统函数结果，并按求值轮复用有副作用的采样。 |
 | E-16 | 系统任务的调用时机与输出 | 在使能及过程条件下调用系统任务，即时或在收敛后读取参数。 |
 | E-17 | DPI 导入、传参与结果发布 | 按宿主 ABI 传递 DPI 标量与压缩向量并发布结果。 |
@@ -171,14 +171,14 @@
 
 ### E-08 Compute 活动字分派
 
-- **做什么** 将已定 Compute 顺序按活动字发为逐字分派。`p_compute()` 从 `changed = false` 开始，按字号升序调用有待执行槽的字入口，合并各字的续轮请求并返回，空 Compute 直接返回假。
-- **何时适用** `schedule.compute` 从零分配槽，槽 `i` 对应 `active_[i / 64]` 的 `i % 64` 位。`active_` 按 `schedule.nodes.size()` 向上取整为 64 位字数组，空槽为零长。`setActive(i)` 置该位，动态计数时经 `countActive`。资格掩码和扫描形态依 P-25，选中槽先清位再执行，已越过的槽若被重激活则留待下轮。
+- **做什么** 按字号升序调用有待执行槽的字入口，从 `changed = false` 开始合并各字的续轮请求，空 Compute 直接返回假。旧模式入口为 `p_compute()`。`event-two-layer` 骨架入口为 `p_compute(bool has_event)`，用同一个 `has_event` 计算各字的 `eligible`，分批时透传给批入口。
+- **何时适用** `schedule.compute` 从零分配槽，槽 `i` 对应 `active_[i / 64]` 的 `i % 64` 位。`active_` 按 `schedule.nodes.size()` 向上取整为 64 位字数组，空槽为零长。`setActive(i)` 置该位，动态计数时经 `countActive`。资格掩码和扫描形态依 P-25。选中槽先清位再执行，资格关闭时保留活动位，在本轮被唤醒且有资格的靠后槽可立即执行，已越过的槽若被重激活则留待下轮。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
   | 普通 `switch` | 当前活动字与 `eligible` 相交非空才调用。取最低置位，按位分派并收窄后续扫描范围，通过 `bool& changed` 返回续轮请求。 |
-  | 局部活动字 `switch` | 初始 `pending = active_[w] & eligible`，满字且所有门为真时直接用 `active_[w]`，入口省去 `eligible`。每次从本地字重算更晚的待处理位，出字时写回。`p_compute()` 以 `changed \|= compute_word_N(...)` 合并。 |
+  | 局部活动字 `switch` | 初始 `pending = active_[w] & eligible`，无条件放行的满字直接用 `active_[w]`，入口省去 `eligible`。每次从本地字重算更晚的待处理位，出字时写回。Compute 入口以 `changed \|= compute_word_N(...)` 合并。 |
   | `switch` 的直接分派值为 1 | 保留字入口、字存储及节点内联形态，按槽号升序逐位测试当前活动字，有门时叠加入口计算的 `eligible`。直接条件分支进入节点正文或叶函数，槽执行数及顺序与位图分派相同。 |
   | `switch` 的直接分派值为 2 | 每次从当前活动字、资格掩码和剩余槽范围的交集中取最低置位。按槽号经平衡二分条件分支进入节点正文或叶函数。执行前清位，执行后重新读取活动字，扫描范围只包含更晚的槽。空交集结束扫描。 |
   | `straight` | 按 8 槽一组，再逐位测试当前活动字；带门槽叠加 `eligible`，分片及组守卫走 P-25。续轮经 `bool& changed` 合并。 |
@@ -295,14 +295,15 @@
 
 ### E-14 边沿脉冲与事件门
 
-- **做什么** 采样输入电平并发布边沿脉冲。已定事件门由 Event 作用域的脉冲组成，用于普通及解码 Compute 节点的活动字筛选。
+- **做什么** 采样输入电平并发布边沿脉冲。超节点的事件表达式由 Event 相位的脉冲组成，用于 Compute 活动字筛选。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
   | `edgeDetect(signal)` | 输入为 1 位 Logic 标量，结果为无符号二态 1 位 Logic。`sampleScope` 非空，`historyUpdate=unconditional`，每个检测器持有以 `prevInit` 初始化的独立 `bool`，初值为 1 位字面量，二态输入的历史拒绝 X/Z |
   | `edge=posedge/negedge/both` | 以 `current=(signal!=0)` 发布 `!history && current`、`history && !current` 或 `history != current`，随后无条件更新 `history=current` |
-  | 超节点已有检测器列表 | 逐一取首个结果与零比较后求逻辑或，空列表为 `true`。骨架按活动字合并同门掩码，无门掩码直接并入可执行集合 |
+  | 旧模式的检测器列表 | 逐一取首个结果与零比较后求逻辑或，空列表为 `true`。骨架按活动字合并同门掩码，无门掩码直接并入可执行集合 |
+  | `event-two-layer` 的 `sn_event` | `⊤` 的 `Shape::nodeGates` 文本为 `true`。`G` 按规范检测器列表顺序合成 `fired(G)`，逐一读取 P-15 的持久脉冲槽并求逻辑或。`p_event()` 每次采样写入这些槽。E-08 用 `has_event` 限定本轮的边沿资格，跳过 Event 的轮次即使槽内仍有上轮脉冲也只放行 `⊤`。 |
 
 - **例子** `edgeDetect(signal, edge=posedge, prevInit=1'b0)` → 发布 `!history && (signal != 0)` 再更新历史；以它和另一个脉冲 `p2` 作门 → `(p1 != 0) || (p2 != 0)`。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::make`、`Lowering::publish`、`condition`、`edgeHistory`、`parseBits`、`makeOperation`、`gate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addCompute`。
@@ -580,8 +581,9 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | 来源开启时计划校验报告须无缺失。香山开启往返校验时从检查点在新会话重放，规范 JSON 字节相同。关闭自动检查点时须给模型目录并关闭往返 | `FIRRTL provenance missing for … operations`、`Partition plan checkpoint round trip changed stable GRH JSON bytes`、`--no-store-grh-checkpoints requires --emit-cpp-dir`、`--no-store-grh-checkpoints requires --no-roundtrip-verify` | `scripts/grhsim/emit.py` · `run_emit`、`generate_from_existing_entry`；`scripts/wolvrix_xs_grhsim.py` · `parse_args`、`run_event_staged` |
 | 有 LocalPlan 时按原图、冻结分区和快照选项重算成员改写、表达式、替换和值别名、装载、谓词缓存及守卫。旧模式比对节点、总量及组合／写／调用三类统计；`event-two-layer` 按实际混箱成员重放，不读取三类 `NodeKind` 投影。 | `Stage-three local plan has the wrong node count`、`Invalid stage-three local rewrite in node …`、`Stage-three local rewrite count does not match its node plans` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyLocalPlan`；`lib/transform/grhsim-partition/local.cpp` · `replayLocalNodes`、`NodePlanner::run` |
 | Compute 语句、事件门、分段、分派项数、活动表标记、可选局部计划的长度等于节点数，NBA 行数等于状态数；类名和文件名非空，边界值数目与顺序不变 | 尺寸错提前结束 Shape 校验，报 `Shape partition, gates or NBA table differ from the stage-two checkpoint`；另有 `Shape lacks model class or file name`、`Shape boundary count differs from the stage-two checkpoint`、`Shape changed boundary for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
-| Compute 门文本非空且仅空事件门列表对应 `true`；段端点首项大于 0、递增并以语句数结束，无端点时帧字段为空 | `Compute node … has an inconsistent event gate`、`Compute node … has inconsistent segment boundaries` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
-| `event-two-layer` 以 `sn_event` 验证箱门和混箱成员，不读取旧 `node.gate`；边界值及其持久槽与调度顺序一一对应。关闭活动驱动输出时 `outputPorts` 为空，`deferredOutputs` 为假，Output／afterOutput 的值来源分别绑定相位局部／Output 持久槽、真实 Compute 发布槽或输入槽，端口覆盖普通输出和 inout `_out`／`_oe`。Output 语句覆盖 Output 锥，延迟显示语句位于收敛后输出序列。事件模式跳过旧精确续轮 `checkActivity` | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape`、`checkStatements`、`checkOutputPorts` |
+| 旧模式的 Compute 门文本非空且仅空事件门列表对应 `true`。各模式的段端点首项大于 0、递增并以语句数结束，无端点时帧字段为空 | `Compute node … has an inconsistent event gate`、`Compute node … has inconsistent segment boundaries` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
+| `event-two-layer` 的存活箱须有 `⊤` 或非空规范 `G`。核对 `G` 中每个检测器都有独立声明的 Event 持久脉冲槽及对应 Event 语句的写入，并据此复算 `Shape::nodeGates`，`⊤` 为 `true`，`G` 为各脉冲的逻辑或 | `has a missing or invalid sn_event`、`Event detector has no persistent Event slot`、`Event detector persistent slot is not written by p_event`、`has an inconsistent sn_event gate` | `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`；`lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
+| `event-two-layer` 的混箱边界值及其持久槽与调度顺序一一对应。关闭活动驱动输出时 `outputPorts` 为空，`deferredOutputs` 为假，Output／afterOutput 的值来源分别绑定相位局部／Output 持久槽、真实 Compute 发布槽或输入槽，端口覆盖普通输出和 inout `_out`／`_oe`。Output 语句覆盖 Output 锥，延迟显示语句位于收敛后输出序列 | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape`、`checkStatements`、`checkOutputPorts` |
 | Compute、Event、Output、每个 NBA 状态及固定点体的每条语句正文非空，来源操作按预期覆盖成员。主操作与最近消费的操作相同时跳过重复推进，无标记语句保留上次位置，有 `additionalOperations` 时逐个推进。只有非解码族且 LocalPlan 标记省略时剔除预期成员 | `… contains an empty statement`、`… expected shape for …, found operation #…`、`… missing shape for …`、`Compute node … has an inconsistent local member plan` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkStatements`、`verifyShape` |
 | 固定点名非空且唯一，诊断非空，`bodyGraph` 可解析。实例数按原操作匹配 Compute、Event、Output 的出现次数 | `Incomplete fixed-point shape for …`、`Unexpected fixed-point instance …`、`Missing fixed-point shape for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
 | 事件模式及旧精确续轮模式复算活动行。Compute 槽唯一且无缺，边界和状态行与调度对应。按 64 位字重算值的实际 Compute 读者，排除生产节点、非锁存事件的槽 0 和延迟显示槽 2 起的用途。逐字比较状态读写掩码及各写者对应的发布掩码。旧精确模式还检查后向位和 Event 重采样。事件模式核对 NBA 无自身扣除、共享表覆盖和去重、箱内累加及共享表发布点、调用自身事件守卫和采样置位 | `Activity has no unique Compute position for every node`、`Activity rows differ from the final Compute schedule`、`Incorrect forward/backward activity for …`、`Incorrect activity publications for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkActivity`、`checkEventActivityPublications`、`verifyShape`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::valueMasks`、`ActivityPlan::stateMasks`；`lib/transform/grhsim-partition/skeleton.cpp` · `ActivityPlan::stateMask` |

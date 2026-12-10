@@ -1,6 +1,7 @@
 #include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-partition/skeleton.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
+#include "transform/grhsim-partition/events.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
@@ -683,6 +684,27 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     if (eventTwoLayer && schedule.cones.activityDrivenOutputs)
         throw std::invalid_argument("event-two-layer requires activityDrivenOutputs=0");
+    std::unordered_set<OperationId, OperationIdHash> eventDetectors;
+    if (eventTwoLayer) {
+        for (std::size_t slot = 0; slot < schedule.nodes.size(); ++slot) {
+            const auto& event = schedule.nodes[slot].snEvent;
+            if (!event || (event->kind == EventKind::Top && !event->detectors.empty()) ||
+                (event->kind == EventKind::Gate && (event->detectors.empty() ||
+                    std::ranges::adjacent_find(event->detectors, std::greater_equal{}, &OperationId::index) !=
+                        event->detectors.end())) ||
+                (event->kind != EventKind::Top && event->kind != EventKind::Gate))
+                throw std::invalid_argument("Compute node " + number(slot) + " has a missing or invalid sn_event");
+            eventDetectors.insert(event->detectors.begin(), event->detectors.end());
+        }
+        if (!eventDetectors.empty()) {
+            const auto identities = collectDetectorIdentities(graph);
+            for (const auto detector : eventDetectors) {
+                const auto* identity = identities.find(detector);
+                if (!identity || identity->representative != detector)
+                    throw std::invalid_argument("sn_event references a noncanonical edge detector");
+            }
+        }
+    }
     const auto detectors = [eventTwoLayer](const Node& node) -> const Gate& {
         return eventTwoLayer ? node.snEvent.value().detectors : node.gate;
     };
@@ -842,14 +864,20 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         }
     }
     ValueSet gateResults;
+    for (const auto detector : eventDetectors)
+        gateResults.insert(graph.opResults(detector).front());
     for (const auto& node : schedule.nodes) {
-        for (const auto detector : detectors(node))
-            gateResults.insert(graph.opResults(detector).front());
-        if (eventTwoLayer)
+        if (eventTwoLayer) {
+            // Calls can use their actual trigger even if a different detector
+            // represents it in the schedule's canonical event set.
             for (const auto operation : node.members)
                 if (isCall(graph.opKind(operation)) &&
                     readAttribute<bool>(graph, operation, "eventDriven").value_or(false))
                     gateResults.insert(graph.opOperands(operation).front());
+        } else {
+            for (const auto detector : node.gate)
+                gateResults.insert(graph.opResults(detector).front());
+        }
     }
     for (const auto& state : schedule.states)
         for (const auto op : state.nba) {
@@ -880,6 +908,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     }
     addConeFields(persistent, graph, schedule.cones.event, gateResults, boundaries,
                   maxFunctionOps, eventNames, elements);
+    if (eventTwoLayer) {
+        shape.eventDetectorSlots.reserve(eventDetectors.size());
+        for (const auto detector : schedule.cones.event) {
+            if (eventDetectors.contains(detector))
+                shape.eventDetectorSlots.emplace_back(detector, eventNames.at(graph.opResults(detector).front()));
+        }
+        if (shape.eventDetectorSlots.size() != eventDetectors.size())
+            throw std::invalid_argument("sn_event detector has no persistent Event slot");
+    }
     addConeFields(persistent, graph, schedule.cones.output, outputReads, {}, maxFunctionOps, outputNames, elements);
     persistent.declare(shape);
     if (!schedule.decodeFamilies.empty())

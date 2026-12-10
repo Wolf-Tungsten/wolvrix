@@ -1035,13 +1035,14 @@ struct EventTwoLayerFixture {
         return scheduleNormalizedGraph();
     }
 
-    staged::Schedule scheduleNormalizedGraph() {
+    staged::Schedule scheduleNormalizedGraph(bool contract = false, std::ostream* ownership = nullptr) {
         staged::Schedule schedule;
         schedule.capacity = 1;
         schedule.partitionMode = staged::PartitionMode::EventTwoLayer;
+        schedule.eventContract = contract;
         schedule.cones = staged::classifyCones(graph, 1, false, {}, true);
         staged::coarsenGraph(graph, schedule, 1);
-        staged::partitionGraph(graph, schedule, 1);
+        staged::partitionGraph(graph, schedule, 1, nullptr, {}, ownership);
         const auto verification = staged::verifyScheduleEvents(graph, schedule);
         require(verification.diagnostics.empty(),
                 verification.diagnostics.empty() ? "" : verification.diagnostics.front());
@@ -1823,6 +1824,308 @@ struct MixedDecoderFixture : EventTwoLayerFixture {
     }
 };
 
+struct EventContractionFixture : EventTwoLayerFixture {
+    using Steps = std::vector<Inputs>;
+
+    ValueId compute(OperationKind kind, std::string_view name, int32_t width,
+                    std::initializer_list<ValueId> operands) {
+        const auto result = graph.createTemporaryValue(logic(width));
+        op(graph, kind, name, operands, {result});
+        return result;
+    }
+
+    void observe(std::string_view name, ValueId value) {
+        graph.setValueSymbol(value, graph.internSymbol(name));
+        graph.bindOutputPort(name, value);
+    }
+
+    ValueId dpi(std::string_view name, ValueId guard, ValueId data, ValueId clk) {
+        if (!graph.findOperation("foreign")) {
+            const auto imported = op(graph, grh::op::dpicImport, "foreign");
+            graph.setAttr(imported, "argsName", std::vector<std::string>{"data"});
+            graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input"});
+            graph.setAttr(imported, "argsWidth", std::vector<int64_t>{8});
+            graph.setAttr(imported, "argsSigned", std::vector<bool>{false});
+            graph.setAttr(imported, "hasReturn", true);
+            graph.setAttr(imported, "returnWidth", int64_t{8});
+        }
+        const auto result = graph.createTemporaryValue(logic(8));
+        const auto call = op(graph, grh::op::dpicCall, name, {guard, data, clk}, {result});
+        graph.setAttr(call, "targetImportSymbol", std::string("foreign"));
+        graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
+        return result;
+    }
+
+    bool together(const staged::Schedule& schedule, std::string_view first, std::string_view second) const {
+        const auto firstOp = graph.findOperation(first);
+        const auto secondOp = graph.findOperation(second);
+        require(firstOp && secondOp, "Missing contraction fixture member " + std::string(first) +
+                                    " or " + std::string(second));
+        return &computeNodeFor(schedule, firstOp) == &computeNodeFor(schedule, secondOp);
+    }
+
+    void expectCount(const staged::Schedule& schedule, std::string_view reason,
+                     std::size_t staged::EventContractionPassMetrics::*counter,
+                     bool reverse, bool forward) const {
+        require(schedule.partitionMetrics.eventContraction.has_value(), "Expected contraction metrics");
+        const auto& metrics = *schedule.partitionMetrics.eventContraction;
+        const auto out = metrics.mergeOut1.*counter;
+        const auto in = metrics.mergeIn1.*counter;
+        std::cout << reason << " mergeOut1=" << out << " mergeIn1=" << in << '\n';
+        require((!reverse || out != 0) && (!forward || in != 0),
+                "Missing contraction count for " + std::string(reason));
+    }
+
+    std::pair<staged::Schedule, staged::Schedule> partitionBoth(std::string_view name) {
+        SessionStore session;
+        runEventPass(design, session, "grhsim-simplify-two-state");
+        // Keep separate state reads and preserve the hand-built dependency graph.
+        simplify::importGraph(graph, 1);
+        staged::annotateDecodeFamilies(graph);
+        const auto stageOne = simplify::verifyGraph(graph, 1);
+        require(stageOne.empty(), stageOne.empty() ? "" : stageOne.front());
+        std::ostringstream beforeOwnership;
+        std::ostringstream afterOwnership;
+        auto before = scheduleNormalizedGraph(false, &beforeOwnership);
+        auto after = scheduleNormalizedGraph(true, &afterOwnership);
+        require(beforeOwnership.str() == afterOwnership.str(),
+                std::string(name) + " changed first-layer semantic ownership");
+        const auto directory = eventModelWork / name;
+        fs::create_directories(directory / "off");
+        fs::create_directories(directory / "on");
+        std::ofstream(directory / "off" / "semantic-ownership.tsv") << beforeOwnership.str();
+        std::ofstream(directory / "on" / "semantic-ownership.tsv") << afterOwnership.str();
+        std::cout << name << " boxes=" << before.nodes.size() << "->" << after.nodes.size()
+                  << " ownership-differences=0\n";
+        return {std::move(before), std::move(after)};
+    }
+
+    void checkModels(std::string_view name, const staged::Schedule& before,
+                     const staged::Schedule& after, const Steps& steps) {
+        const auto check = [&](const staged::Schedule& schedule, std::string_view mode) {
+            const auto label = std::string(name) + "/" + std::string(mode);
+            Oracle oracle(graph, probes(graph), nullptr, true, &design);
+            ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+            EventModelTrace trace(label);
+            for (std::size_t tick = 0; tick < steps.size(); ++tick) {
+                const auto expected = oracle.eval(steps[tick]);
+                const auto actual = interpreter.eval(steps[tick]);
+                require(expected.outputs == actual.outputs && expected.states == actual.states &&
+                        expected.effects == actual.effects,
+                        label + " differs from graph oracle at tick " + std::to_string(tick) +
+                            mismatch(expected.outputs, actual.outputs) + mismatch(expected.states, actual.states));
+                trace.record(graph, steps[tick], expected, interpreter.roundActivity());
+            }
+            trace.run(design, schedule, true);
+        };
+        check(before, "off");
+        check(after, "on");
+    }
+};
+
+void testEventContractionFeedback() {
+    EventContractionFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto ena = input(graph, "ena");
+    const auto enb = input(graph, "enb");
+    const auto data = input(graph, "data", 8);
+    state(graph, "a", logic(8), "8'h01");
+    state(graph, "b", logic(8), "8'h09");
+    const auto a = fixture.phaseRead("a", "read_a_compute", logic(8));
+    const auto b = fixture.phaseRead("b", "read_b_compute", logic(8));
+    const auto nextA = fixture.compute(grh::op::bitXor, "next_a", 8, {b, data});
+    const auto nextB = fixture.compute(grh::op::add, "next_b", 8, {a, data});
+    write(graph, "write_a", "a", 0, {ena, nextA, clk});
+    write(graph, "write_b", "b", 0, {enb, nextB, clk});
+    fixture.observe("out_a", read(graph, "a", logic(8)));
+    fixture.observe("out_b", read(graph, "b", logic(8)));
+
+    const auto [before, after] = fixture.partitionBoth("feedback");
+    require(!fixture.together(before, "next_a", "write_a") &&
+            !fixture.together(before, "next_b", "write_b"),
+            "Feedback fixture needs two cross-node register data values");
+    const auto aLocal = fixture.together(after, "next_a", "write_a");
+    const auto bLocal = fixture.together(after, "next_b", "write_b");
+    require(aLocal != bLocal, "Only one feedback expression can contract without a cycle");
+    fixture.expectCount(after, "feedback absorption", &staged::EventContractionPassMetrics::accepted, true, false);
+    fixture.expectCount(after, "feedback cycle", &staged::EventContractionPassMetrics::cycles, true, false);
+    fixture.checkModels("feedback", before, after, {
+        {{"clk", 0}, {"ena", 1}, {"enb", 1}, {"data", 17}}, {{"clk", 1}},
+        {{"clk", 0}, {"data", 7}}, {{"clk", 1}}, {{"clk", 0}, {"ena", 0}},
+        {{"clk", 1}}, {{"clk", 0}, {"ena", 1}, {"enb", 0}}, {{"clk", 1}},
+    });
+}
+
+void testEventContractionEffects() {
+    EventContractionFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto otherClk = input(graph, "other_clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 8);
+    const auto call = fixture.dpi("call", enable, data, clk);
+    state(graph, "a", logic(8), "8'h00");
+    state(graph, "b", logic(8), "8'h00");
+    write(graph, "write_a", "a", 0, {enable, call, clk});
+    write(graph, "write_b", "b", 0, {enable, call, otherClk});
+    fixture.observe("out_a", read(graph, "a", logic(8)));
+    fixture.observe("out_b", read(graph, "b", logic(8)));
+
+    const auto [before, after] = fixture.partitionBoth("effects");
+    require(!fixture.together(before, "call", "write_a") &&
+            fixture.together(after, "call", "write_a") &&
+            !fixture.together(after, "call", "write_b"),
+            "Unique input should allow the same-event write and reject the other event");
+    fixture.expectCount(after, "unique input", &staged::EventContractionPassMetrics::accepted, false, true);
+    fixture.expectCount(after, "incompatible fixed events", &staged::EventContractionPassMetrics::rule1, false, true);
+    fixture.checkModels("effects", before, after, {
+        {{"clk", 0}, {"other_clk", 0}, {"enable", 1}, {"data", 3}}, {{"clk", 1}},
+        {{"clk", 0}, {"other_clk", 1}}, {{"other_clk", 0}, {"data", 27}},
+        {{"clk", 1}, {"other_clk", 1}},
+    });
+}
+
+void testEventContractionOutsideReader() {
+    EventContractionFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 8);
+    const auto call = fixture.dpi("call", enable, data, clk);
+    const auto inverted = fixture.compute(grh::op::bitNot, "inverted", 8, {call});
+    state(graph, "a", logic(8), "8'h00");
+    write(graph, "write_a", "a", 0, {enable, inverted, clk});
+    fixture.observe("published", inverted);
+    fixture.observe("out_a", read(graph, "a", logic(8)));
+
+    const auto [before, after] = fixture.partitionBoth("outside-reader");
+    require(publishesToOutput(after, inverted) &&
+            !fixture.together(after, "inverted", "write_a") &&
+            !fixture.together(after, "call", "inverted"),
+            "An Output publication must keep its all-event producer outside the gated effects");
+    fixture.expectCount(after, "external Output reader", &staged::EventContractionPassMetrics::rule2Readers, true, false);
+    fixture.checkModels("outside-reader", before, after, {
+        {{"clk", 0}, {"enable", 1}, {"data", 17}}, {{"clk", 1}},
+        {{"clk", 0}, {"data", 44}}, {{"clk", 1}}, {{"clk", 0}},
+    });
+}
+
+void testEventContractionWidening() {
+    for (const bool fixed : {false, true}) {
+        EventContractionFixture fixture;
+        auto& graph = fixture.graph;
+        const auto clk = input(graph, "clk");
+        const auto otherClk = input(graph, "other_clk");
+        const auto enable = input(graph, "enable");
+        const auto secondEnable = input(graph, "second_enable");
+        const auto data = input(graph, "data", 8);
+        state(graph, "seed", logic(8), "8'h81");
+        const auto seed = fixture.phaseRead("seed", "seed_compute", logic(8));
+        const auto p = fixture.compute(grh::op::bitXor, "producer", 8, {seed, data});
+
+        auto f = data;
+        if (fixed) {
+            // The input expression puts the call after producer in D1.
+            // In the reverse scan the call first joins its sole reader,
+            // giving that reader's pure publication a fixed event.
+            const auto arg = fixture.compute(grh::op::bitNot, "call_arg", 8, {data});
+            const auto held = fixture.dpi("fixed_call", enable, arg, clk);
+            f = fixture.compute(grh::op::bitNot, "fixed_value", 8, {held});
+            state(graph, "support", logic(8), "8'h00");
+            write(graph, "write_support", "support", 0, {enable, f, clk});
+            fixture.observe("out_support", read(graph, "support", logic(8)));
+        }
+        const auto q = fixture.compute(grh::op::add, "consumer", 8, {p, f});
+        state(graph, "a", logic(8), "8'h00");
+        state(graph, "b", logic(8), "8'h00");
+        state(graph, "peeled", logic(8), "8'h00");
+        // The two readers keep 'consumer' available for mergeOut1 with
+        // 'producer'. The late writer's private feedback guard forces NBA
+        // and gives 'producer' an additional finite event without a DAG edge.
+        write(graph, "write_a", "a", 0, {enable, q, clk});
+        write(graph, "write_b", "b", 0, {secondEnable, q, clk});
+        write(graph, "early_write", "peeled", 0, {secondEnable, data, clk});
+        const auto old = fixture.phaseRead("peeled", "peeled_compute", logic(8));
+        const auto guard = fixture.compute(grh::op::eq, "late_guard", 1, {old, data});
+        const auto lateWrite = write(graph, "late_write", "peeled", 1, {guard, p, otherClk});
+        fixture.observe("out_a", read(graph, "a", logic(8)));
+        fixture.observe("out_b", read(graph, "b", logic(8)));
+        fixture.observe("out_peeled", read(graph, "peeled", logic(8)));
+
+        const std::string_view name = fixed ? "upstream-fixed" : "finite-widening";
+        const auto [before, after] = fixture.partitionBoth(name);
+        const auto peeled = std::ranges::find(after.states, graph.findOperation("peeled"), &staged::State::declaration);
+        require(peeled != after.states.end() && peeled->nba == std::vector{lateWrite},
+                "The second event should arrive through an NBA reader");
+        require(!fixture.together(before, "producer", "consumer") &&
+                fixture.together(after, "producer", "consumer") == !fixed,
+                "Only a pure upstream cone may widen to include the NBA reader's event");
+        if (fixed) {
+            require(fixture.together(after, "fixed_call", "fixed_value"),
+                    "The upstream fixed cluster must export a pure publication");
+            fixture.expectCount(after, name, &staged::EventContractionPassMetrics::rule2Upstream, true, false);
+        } else {
+            fixture.expectCount(after, name, &staged::EventContractionPassMetrics::finiteWidening, true, false);
+        }
+        fixture.checkModels(name, before, after, {
+            {{"clk", 0}, {"other_clk", 0}, {"enable", 1}, {"second_enable", 1}, {"data", 11}},
+            {{"clk", 1}}, {{"clk", 0}, {"other_clk", 1}}, {{"other_clk", 0}},
+            {{"clk", 1}, {"other_clk", 1}, {"data", 90}},
+        });
+    }
+}
+
+void testEventContractionDecoders() {
+    EventContractionFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto key = input(graph, "key", 8);
+    const auto secondKey = input(graph, "second_key", 8);
+    const auto zero = constant(graph, "zero", 7, "7'd0");
+    std::vector<ValueId> rows;
+    const auto decoder = [&](std::string_view prefix, ValueId index, const DecodeKeys& keys) {
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto name = std::string(prefix) + std::to_string(i);
+            const auto literal = constant(graph, name + "_key", 8, "8'd" + std::to_string(keys[i]));
+            rows.push_back(fixture.compute(grh::op::eq, name, 1, {index, literal}));
+        }
+    };
+    decoder("first_", key, MixedDecoderFixture::offset);
+    const auto adjustment = fixture.compute(grh::op::concat, "adjustment", 8, {zero, rows.front()});
+    const auto index = fixture.compute(grh::op::bitXor, "second_index", 8, {secondKey, adjustment});
+    decoder("second_", index, MixedDecoderFixture::table);
+    const auto packed = graph.createTemporaryValue(logic(16));
+    const auto pack = op(graph, grh::op::concat, "pack", {}, {packed});
+    for (const auto row : rows)
+        graph.addOperand(pack, row);
+    state(graph, "held", logic(16), "16'h0000");
+    write(graph, "write_held", "held", 0, {enable, packed, clk});
+    fixture.observe("out_held", read(graph, "held", logic(16)));
+
+    const auto [before, after] = fixture.partitionBoth("decode-families");
+    const auto& box = computeNodeFor(after, pack);
+    require(after.decodeFamilies.size() == 2 && box.decodeFamilies == std::vector<std::size_t>{0, 1} &&
+            !fixture.together(before, "first_0", "pack") &&
+            fixture.together(after, "pack", "write_held") &&
+            fixture.together(after, "second_index", "write_held"),
+            "Both indivisible decoder families and ordinary members must contract into the write box");
+    fixture.checkModels("decode-families", before, after, {
+        {{"clk", 0}, {"enable", 1}, {"key", 3}, {"second_key", 2}}, {{"clk", 1}},
+        {{"clk", 0}, {"key", 4}, {"second_key", 4}}, {{"clk", 1}},
+        {{"clk", 0}, {"key", 0}, {"second_key", 0}}, {{"clk", 1}},
+    });
+}
+
+void testEventContraction() {
+    testEventContractionFeedback();
+    testEventContractionEffects();
+    testEventContractionOutsideReader();
+    testEventContractionWidening();
+    testEventContractionDecoders();
+}
+
 void expectDecodeRejection(std::string_view diagnostic, const std::function<void()>& run) {
     try {
         run();
@@ -2534,7 +2837,10 @@ int main(int argc, char** argv) {
             eventModelWork = work;
             eventModelRepository = repository;
         }
-        if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_SEGMENTATION_TEST")) {
+        if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_EVENT_CONTRACT_TEST")) {
+            require(!eventModelWork.empty(), "Missing event contraction work directory");
+            testEventContraction();
+        } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_SEGMENTATION_TEST")) {
             require(!eventModelWork.empty(), "Missing segmentation work directory");
             testSegmentation();
         } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_MIXED_DECODER_TEST")) {

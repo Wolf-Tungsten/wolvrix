@@ -123,6 +123,29 @@ struct SplitActivityMetrics {
     long double extraTransfers = 0;
 };
 
+struct EventContractionPassMetrics {
+    std::size_t attempted = 0;
+    std::size_t accepted = 0;
+    std::size_t sameEvent = 0;
+    std::size_t finiteWidening = 0;
+    std::size_t rule1 = 0;
+    std::size_t rule2Readers = 0;
+    std::size_t rule2Upstream = 0;
+    std::size_t cycles = 0;
+    std::size_t cycleBudget = 0;
+    std::size_t topWidening = 0;
+};
+
+struct EventContractionMetrics {
+    EventContractionPassMetrics mergeOut1;
+    EventContractionPassMetrics mergeIn1;
+    std::size_t semanticNodes = 0;
+    std::size_t supernodes = 0;
+    double seconds = 0;
+    std::size_t baselinePeakRssKiB = 0;
+    std::size_t peakRssKiB = 0;
+};
+
 struct PartitionMetrics {
     std::size_t sourceMerges = 0;
     std::size_t privateMerges = 0;
@@ -138,6 +161,7 @@ struct PartitionMetrics {
     std::optional<SameActivityMetrics> sameActivity;
     std::optional<SplitActivityMetrics> splitActivityCensus;
     std::optional<SplitActivityMetrics> splitActivity;
+    std::optional<EventContractionMetrics> eventContraction;
 };
 
 struct DuplicateOptions {
@@ -187,6 +211,7 @@ struct Schedule {
     std::vector<DecodeFamily> decodeFamilies;
     std::size_t capacity = defaultCapacity;
     PartitionMode partitionMode = PartitionMode::Legacy;
+    bool eventContract = false;
     bool unboundedSameSource = false;
     bool exactWakeSources = false;
     bool sameSourceAdjacent = false;

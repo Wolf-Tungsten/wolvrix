@@ -232,9 +232,10 @@ void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const 
         const auto roots = rootCounts[node];
         const auto limit = schedule.capacityLimit();
         const auto cluster = box.oversizedSemanticRoots;
-        const bool wrongEventRoots = roots == 0 || (box.decodeFamilies.empty() && roots != 1);
-        if (eventTwoLayer ? (wrongEventRoots || limit != 1 || cluster != 0) :
-                           (cluster ? (roots != cluster || roots <= limit) : roots > limit)) {
+        const bool withinCapacity = cluster ? roots == cluster && roots > limit : roots <= limit;
+        const bool eventCapacity = schedule.eventContract ? schedule.capacity != 0 && withinCapacity :
+            limit == 1 && cluster == 0 && (roots == 1 || !box.decodeFamilies.empty());
+        if (eventTwoLayer ? (roots == 0 || !eventCapacity) : !withinCapacity) {
             const auto first = box.members.empty() ? OperationId{} : box.members.front();
             result.add(EventCheck::TwoLayer, "box_capacity",
                        describeMember(graph, view, node, first) +

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <iterator>
 #include <map>
@@ -21,6 +22,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 namespace wolvrix::lib::transform::partition {
 namespace {
@@ -35,6 +40,7 @@ enum EdgeKind : EdgeMask {
     readBeforeWrite = 2,
     writerOrder = 4,
     effectOrder = 8,
+    pureData = 16,
 };
 
 constexpr std::array<std::pair<EdgeMask, std::string_view>, 4> edgeKinds{{
@@ -466,6 +472,8 @@ public:
         return superset == subset || eventContains(events_[superset], events_[subset]);
     }
 
+    const Event& event(EventId id) const { return events_[id]; }
+
     EventId empty = 0, top = 0;
 
 private:
@@ -491,7 +499,8 @@ struct DagEvidence {
 };
 
 Dag buildDag(const Graph& graph, const EventAnalysis& analysis, const EffectAggregation& aggregation,
-             std::span<const CensusNode> owners, std::size_t nodeCount, DagEvidence* evidence = nullptr)
+             std::span<const CensusNode> owners, std::size_t nodeCount, DagEvidence* evidence = nullptr,
+             bool trackPureData = false)
 {
     auto dag = Dag(nodeCount);
     const auto opOwner = [&](OperationId operation) {
@@ -539,10 +548,12 @@ Dag buildDag(const Graph& graph, const EventAnalysis& analysis, const EffectAggr
             if (!analysis.isComputeUse(operation, i))
                 continue;
             const auto value = operands[i];
-            const auto producer = opOwner(graph.valueDef(value));
+            const auto producerOp = graph.valueDef(value);
+            const auto producer = opOwner(producerOp);
             if (producer == kNoCensusNode || producer == node)
                 continue;
-            dag.add(producer, node, data);
+            const bool pure = trackPureData && analysis.find(producerOp)->selfEvent == emptyEvent;
+            dag.add(producer, node, pure ? data | pureData : data);
             if (evidence && producer >= aggregation.nodes.size() && node < aggregation.nodes.size()) {
                 evidence->crossValues.push_back(value);
                 if (write && i >= firstWriteOperand)
@@ -759,6 +770,332 @@ std::vector<EventId> collectNodeEvents(const Graph& graph, const Schedule& sched
     return events;
 }
 
+std::vector<EventId> collectExternalDemands(const Graph& graph, const Schedule& schedule,
+                                            const EventAnalysis& analysis,
+                                            const EventNodeOwnership& ownership, NodeEvents& sets,
+                                            std::span<const OperationId> nba)
+{
+    std::vector<EventId> demands(ownership.representatives.size(), emptyEvent);
+    const auto add = [&](ValueId value, EventId demand) {
+        const auto producer = graph.valueDef(value);
+        if (!producer)
+            return;
+        const auto node = ownership.ownerByOp[producer.index];
+        if (node != kNoCensusNode && analysis.find(producer)->selfEvent == emptyEvent)
+            demands[node] = sets.join(demands[node], demand);
+    };
+    for (const auto value : schedule.cones.visible)
+        add(value, topEvent);
+    for (const auto operation : graph.operations()) {
+        const auto operands = graph.opOperands(operation);
+        for (std::size_t i = 0; i < operands.size(); ++i)
+            if (analysis.outsideUserReasons(operation, i))
+                add(operands[i], topEvent);
+    }
+    for (const auto op : nba)
+        for (const auto value : graph.opOperands(op))
+            add(value, analysis.find(op)->selfEvent);
+    return demands;
+}
+
+constexpr std::size_t eventContractionCycleBudget = 256;
+
+std::size_t processPeakRssKiB()
+{
+#if defined(__linux__) || defined(__APPLE__)
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#if defined(__APPLE__)
+        return static_cast<std::size_t>(usage.ru_maxrss) / 1024;
+#else
+        return static_cast<std::size_t>(usage.ru_maxrss);
+#endif
+    }
+#endif
+    return 0;
+}
+
+struct ClusterLinks {
+    std::unordered_map<CensusNode, EdgeMask> outgoing;
+    std::unordered_map<CensusNode, EdgeMask> incoming;
+};
+
+class EventContraction {
+public:
+    EventContraction(Dag& dag, NodeEvents& sets, const EffectAggregation& aggregation,
+                     std::vector<EventId> external, std::span<const CensusNode> order)
+        : dag_(dag), sets_(sets), links_(dag.outgoing.size()), events_(std::move(external)),
+          fixed_(links_.size(), emptyEvent), external_(events_), roots_(links_.size(), 1),
+          seen_(links_.size()), proposed_(links_.size(), emptyEvent)
+    {
+        for (CensusNode from = 0; from < links_.size(); ++from) {
+            auto& outgoing = links_[from].outgoing;
+            outgoing.reserve(dag.outgoing[from].size());
+            for (const auto arc : dag.outgoing[from]) {
+                outgoing.emplace(arc.to, arc.kinds);
+                links_[arc.to].incoming.emplace(from, arc.kinds);
+            }
+        }
+        for (CensusNode node = 0; node < aggregation.nodes.size(); ++node)
+            fixed_[node] = aggregation.nodes[node].event;
+        for (const auto node : order | std::views::reverse) {
+            if (fixed_[node] != emptyEvent) {
+                events_[node] = fixed_[node];
+                continue;
+            }
+            for (const auto& [reader, kinds] : links_[node].outgoing)
+                if (kinds & pureData)
+                    events_[node] = sets_.join(events_[node], events_[reader]);
+        }
+    }
+
+    void run(std::span<const CensusNode> order, EventContractionMetrics& metrics)
+    {
+        metrics.semanticNodes = order.size();
+        for (const auto node : order | std::views::reverse) {
+            if (dag_.leaders[node] != node)
+                continue;
+            const auto successor = singleDataNeighbor(links_[node].outgoing);
+            if (successor != kNoCensusNode)
+                consider(node, successor, node, successor, metrics.mergeOut1);
+        }
+        rebuildDag();
+        // A newly contracted cluster can have predecessors that were not
+        // predecessors of its representative in the initial D1 order.
+        const auto afterOut = activeTopologicalOrder();
+        for (const auto node : afterOut) {
+            if (dag_.leaders[node] != node)
+                continue;
+            const auto predecessor = singleDataNeighbor(links_[node].incoming);
+            if (predecessor != kNoCensusNode)
+                consider(predecessor, node, node, predecessor, metrics.mergeIn1);
+        }
+        rebuildDag();
+        for (CensusNode node = 0; node < links_.size(); ++node) {
+            auto leader = node;
+            while (dag_.leaders[leader] != leader)
+                leader = dag_.leaders[leader];
+            auto current = node;
+            while (dag_.leaders[current] != current) {
+                const auto next = dag_.leaders[current];
+                dag_.leaders[current] = leader;
+                current = next;
+            }
+        }
+        metrics.supernodes = order.size() - metrics.mergeOut1.accepted - metrics.mergeIn1.accepted;
+    }
+
+    std::span<const EventId> events() const { return events_; }
+    std::span<const std::size_t> roots() const { return roots_; }
+
+private:
+    using Adjacency = std::unordered_map<CensusNode, EdgeMask>;
+    using Rejection = std::size_t EventContractionPassMetrics::*;
+
+    static CensusNode singleDataNeighbor(const Adjacency& arcs)
+    {
+        auto neighbor = kNoCensusNode;
+        for (const auto& [next, kinds] : arcs) {
+            if (!(kinds & data))
+                continue;
+            if (neighbor != kNoCensusNode)
+                return kNoCensusNode;
+            neighbor = next;
+        }
+        return neighbor;
+    }
+
+    // The candidate has a data edge from source to target in an acyclic DAG.
+    // A reverse path would already be a cycle, so only a surviving forward
+    // path through a third cluster can make this contraction cyclic.
+    Rejection cycleRejection(CensusNode source, CensusNode target)
+    {
+        ++search_;
+        queue_.assign(1, source);
+        seen_[source] = search_;
+        std::size_t examined = 0;
+        for (std::size_t i = 0; i < queue_.size(); ++i) {
+            const auto node = queue_[i];
+            for (const auto& arc : links_[node].outgoing) {
+                if (examined++ == eventContractionCycleBudget)
+                    return &EventContractionPassMetrics::cycleBudget;
+                const auto next = arc.first;
+                if (next == target) {
+                    if (node != source)
+                        return &EventContractionPassMetrics::cycles;
+                    continue;
+                }
+                if (seen_[next] != search_) {
+                    queue_.push_back(next);
+                    seen_[next] = search_;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    Rejection upstreamRejection(CensusNode first, CensusNode second, EventId merged)
+    {
+        changes_.clear();
+        const auto propagate = [&](CensusNode reader, EventId demand) -> Rejection {
+            for (const auto& [producer, kinds] : links_[reader].incoming) {
+                if (!(kinds & pureData) || producer == first || producer == second ||
+                    sets_.contains(events_[producer], demand))
+                    continue;
+                if (fixed_[producer] != emptyEvent)
+                    return &EventContractionPassMetrics::rule2Upstream;
+                if (demand == topEvent)
+                    return &EventContractionPassMetrics::topWidening;
+                const auto unproposed = proposed_[producer] == emptyEvent;
+                const auto previous = unproposed ? events_[producer] : proposed_[producer];
+                const auto widened = sets_.join(previous, demand);
+                if (previous == widened)
+                    continue;
+                proposed_[producer] = widened;
+                if (unproposed)
+                    changes_.push_back(producer);
+                work_.push_back(producer);
+            }
+            return nullptr;
+        };
+        work_.clear();
+        if (const auto rejected = propagate(first, merged))
+            return rejected;
+        if (const auto rejected = propagate(second, merged))
+            return rejected;
+        for (std::size_t i = 0; i < work_.size(); ++i) {
+            const auto producer = work_[i];
+            if (const auto rejected = propagate(producer, proposed_[producer]))
+                return rejected;
+        }
+        return nullptr;
+    }
+
+    bool readersFit(CensusNode node, CensusNode other, EventId fixed) const
+    {
+        if (!sets_.contains(fixed, external_[node]))
+            return false;
+        return std::ranges::all_of(links_[node].outgoing, [&](const auto& edge) {
+            const auto [reader, kinds] = edge;
+            return reader == other || !(kinds & pureData) || sets_.contains(fixed, events_[reader]);
+        });
+    }
+
+    void consider(CensusNode source, CensusNode target, CensusNode from, CensusNode into,
+                  EventContractionPassMetrics& metrics)
+    {
+        ++metrics.attempted;
+        const auto fixedFrom = fixed_[from], fixedInto = fixed_[into];
+        if (fixedFrom != emptyEvent && fixedInto != emptyEvent && fixedFrom != fixedInto) {
+            ++metrics.rule1;
+            return;
+        }
+        const auto fixed = fixedFrom == emptyEvent ? fixedInto : fixedFrom;
+        const bool same = events_[from] == events_[into];
+        const auto merged = fixed == emptyEvent ? sets_.join(events_[from], events_[into]) : fixed;
+        if (!same) {
+            if (merged == topEvent) {
+                ++metrics.topWidening;
+                return;
+            }
+            if (fixed != emptyEvent) {
+                const auto pure = fixedFrom == emptyEvent ? from : into;
+                const auto effect = pure == from ? into : from;
+                if (!readersFit(pure, effect, fixed)) {
+                    ++metrics.rule2Readers;
+                    return;
+                }
+            }
+        }
+        if (const auto rejected = cycleRejection(source, target)) {
+            ++(metrics.*rejected);
+            return;
+        }
+        // Every candidate saves one entry in the zero-sample model. Finite
+        // edge sets share that virtual phase. A newly unconditional cluster
+        // would additionally be eligible for state-driven continuation.
+        if (!same) {
+            const auto rejected = upstreamRejection(from, into, merged);
+            for (const auto changed : changes_) {
+                if (!rejected)
+                    events_[changed] = proposed_[changed];
+                proposed_[changed] = emptyEvent;
+            }
+            if (rejected) {
+                ++(metrics.*rejected);
+                return;
+            }
+        }
+        events_[into] = merged;
+        fixed_[into] = fixed;
+        external_[into] = sets_.join(external_[into], external_[from]);
+        roots_[into] += roots_[from];
+        dag_.leaders[from] = into;
+        mergeLinks(from, into);
+        ++metrics.accepted;
+        if (same)
+            ++metrics.sameEvent;
+        else
+            ++metrics.finiteWidening;
+    }
+
+    void mergeLinks(CensusNode from, CensusNode into)
+    {
+        auto& retired = links_[from];
+        auto& kept = links_[into];
+        for (const auto& [reader, kinds] : retired.outgoing) {
+            links_[reader].incoming.erase(from);
+            if (reader != into) {
+                links_[reader].incoming[into] |= kinds;
+                kept.outgoing[reader] |= kinds;
+            }
+        }
+        for (const auto& [producer, kinds] : retired.incoming) {
+            links_[producer].outgoing.erase(from);
+            if (producer != into) {
+                links_[producer].outgoing[into] |= kinds;
+                kept.incoming[producer] |= kinds;
+            }
+        }
+        retired = {};
+    }
+
+    void rebuildDag()
+    {
+        for (CensusNode from = 0; from < links_.size(); ++from) {
+            auto& arcs = dag_.outgoing[from];
+            arcs.clear();
+            arcs.reserve(links_[from].outgoing.size());
+            for (const auto& [to, kinds] : links_[from].outgoing)
+                arcs.push_back({to, kinds});
+            std::ranges::sort(arcs, {}, &Arc::to);
+        }
+    }
+
+    std::vector<CensusNode> activeTopologicalOrder() const
+    {
+        auto order = dag_.topologicalOrder();
+        if (order.size() != links_.size())
+            throw std::logic_error("B1 data contraction created an event dependency cycle");
+        std::erase_if(order, [&](CensusNode node) { return dag_.leaders[node] != node; });
+        return order;
+    }
+
+    Dag& dag_;
+    NodeEvents& sets_;
+    std::vector<ClusterLinks> links_;
+    std::vector<EventId> events_;
+    std::vector<EventId> fixed_;
+    std::vector<EventId> external_;
+    std::vector<std::size_t> roots_;
+    std::vector<std::size_t> seen_;
+    std::size_t search_ = 0;
+    std::vector<CensusNode> queue_;
+    std::vector<EventId> proposed_;
+    std::vector<CensusNode> changes_;
+    std::vector<CensusNode> work_;
+};
+
 std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId> events,
                                         std::span<const uint32_t> originalOrder)
 {
@@ -781,7 +1118,7 @@ std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId>
         for (const auto arc : arcs)
             ++indegree[arc.to];
     for (CensusNode node = 0; node < indegree.size(); ++node)
-        if (indegree[node] == 0)
+        if (indegree[node] == 0 && dag.leaders[node] == node)
             insert(node);
 
     std::vector<CensusNode> ordered;
@@ -817,8 +1154,8 @@ std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId>
 }
 
 void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& box,
-                       std::span<const CensusNode> owners, CensusNode node,
-                       std::span<uint32_t> position)
+                       std::span<const CensusNode> owners, const Dag& dag, CensusNode node,
+                       std::span<uint32_t> position, bool contracted)
 {
     if (box.members.size() < 2)
         return;
@@ -829,12 +1166,15 @@ void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& 
     std::stable_sort(firstWrite, box.members.end(),
                      [&](OperationId a, OperationId b) { return writerKey(graph, a) < writerKey(graph, b); });
     const auto computeCount = static_cast<uint32_t>(firstWrite - box.members.begin());
+    const auto member = [&](OperationId op) {
+        return op && dag.owner(owners[op.index]) == node;
+    };
     // The unit order is already SSA-topological. Move reads first except when
     // a read needs an in-node expression (for example, a dynamic array index).
     const auto needsIndex = [&](OperationId op) {
         return read(op) && std::ranges::any_of(graph.opOperands(op), [&](ValueId operand) {
             const auto producer = graph.valueDef(operand);
-            return producer && owners[producer.index] == node && !read(producer);
+            return member(producer) && !read(producer);
         });
     };
     if (std::ranges::none_of(box.members.begin(), firstWrite, needsIndex)) {
@@ -846,15 +1186,25 @@ void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& 
     for (uint32_t i = 0; i < computeCount; ++i)
         position[box.members[i].index] = i;
     std::set<std::pair<bool, uint32_t>> ready;
+    std::optional<uint32_t> previousEffect;
     for (uint32_t i = 0; i < computeCount; ++i) {
         const auto op = box.members[i];
         const auto operands = graph.opOperands(op);
         for (std::size_t j = 0; j < operands.size(); ++j) {
             const auto producer = graph.valueDef(operands[j]);
-            if (!producer || owners[producer.index] != node || !analysis.isComputeUse(op, j))
+            if (!member(producer) || !analysis.isComputeUse(op, j))
                 continue;
             users[position[producer.index]].push_back(i);
             ++pending[i];
+        }
+        // A ready array read may move ahead of another read's index cone.
+        // Preserve the established order of external calls in that cone.
+        if (contracted && operationEffect(graph, op) == OpEffect::External) {
+            if (previousEffect) {
+                users[*previousEffect].push_back(i);
+                ++pending[i];
+            }
+            previousEffect = i;
         }
         if (pending[i] == 0)
             ready.emplace(!read(op), i);
@@ -876,8 +1226,9 @@ void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& 
 
 void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalysis& analysis,
                        const EffectAggregation& aggregation, const EventNodeOwnership& ownership,
-                       std::span<const CensusNode> order, std::span<const EventId> events,
-                       std::span<const OperationId> nba)
+                       const Dag& dag, std::span<const CensusNode> order,
+                       std::span<const EventId> events, const auto& eventLattice,
+                       std::span<const OperationId> nba, std::span<const std::size_t> clusterRoots = {})
 {
     auto& metrics = schedule.partitionMetrics;
     metrics.effectNodes = aggregation.nodes.size();
@@ -891,7 +1242,7 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
     schedule.semanticOwners.resize(schedule.units.size(), noSemanticOwner);
     for (const auto op : nba)
         schedule.semanticOwners[position[op.index]] = position[op.index];
-    std::vector<NodeId> boxByNode(order.size());
+    std::vector<NodeId> boxByNode(ownership.representatives.size());
     schedule.nodes.resize(order.size());
     schedule.compute.resize(order.size());
     std::iota(schedule.compute.begin(), schedule.compute.end(), NodeId{0});
@@ -899,17 +1250,20 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
         const auto node = order[boxId];
         boxByNode[node] = boxId;
         auto& box = schedule.nodes[boxId];
-        if (ownership.decodeFamilyByNode[node] != kNoCensusNode)
-            box.decodeFamilies.push_back(ownership.decodeFamilyByNode[node]);
-        box.snEvent = analysis.event(events[node]);
+        if (!clusterRoots.empty() && clusterRoots[node] > schedule.capacityLimit())
+            box.oversizedSemanticRoots = clusterRoots[node];
+        box.snEvent = eventLattice.event(events[node]);
     }
+    for (CensusNode node = 0; node < ownership.decodeFamilyByNode.size(); ++node)
+        if (const auto family = ownership.decodeFamilyByNode[node]; family != kNoCensusNode)
+            schedule.nodes[boxByNode[dag.owner(node)]].decodeFamilies.push_back(family);
     for (uint32_t i = 0; i < schedule.units.size(); ++i) {
         const auto op = schedule.units[i];
         const auto node = ownership.ownerByOp[op.index];
         if (node == kNoCensusNode)
             continue;
         schedule.semanticOwners[i] = position[representatives[node].index];
-        schedule.nodes[boxByNode[node]].members.push_back(op);
+        schedule.nodes[boxByNode[dag.owner(node)]].members.push_back(op);
     }
 
     std::unordered_map<OperationId, std::size_t, OperationIdHash> stateIndex;
@@ -926,7 +1280,8 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
         std::ranges::sort(state.nba, {}, [&](OperationId op) { return writerKey(graph, op); });
     for (NodeId boxId = 0; boxId < order.size(); ++boxId) {
         auto& box = schedule.nodes[boxId];
-        orderEventMembers(graph, analysis, box, ownership.ownerByOp, order[boxId], position);
+        orderEventMembers(graph, analysis, box, ownership.ownerByOp, dag, order[boxId], position,
+                          !clusterRoots.empty());
         setEventNodeLegacyFields(graph, box);
         for (const auto op : box.members) {
             const auto kind = graph.opKind(op);
@@ -985,8 +1340,8 @@ void requireLegacyEventProjection(const Graph& graph, const Schedule& schedule)
 void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads,
                          std::ostream* semanticOwnership)
 {
-    if (schedule.capacity != 1)
-        throw std::invalid_argument("Stage-two event-two-layer requires capacity == 1");
+    if (schedule.capacity == 0 || (!schedule.eventContract && schedule.capacity != 1))
+        throw std::invalid_argument("Stage-two event-two-layer requires positive capacity and capacity == 1 with B1 disabled");
     const auto identities = collectDetectorIdentities(graph);
     auto analysis = analyzeEvents(graph, schedule.cones, &identities);
     std::optional<WriterGroups> writers;
@@ -1003,7 +1358,8 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
         const auto aggregation = collectEffectAggregation(graph, schedule.cones, analysis, nullptr, nba,
                                                           semanticOwnership != nullptr);
         const auto ownership = formEventNodes(graph, schedule, analysis, aggregation, nba);
-        auto dag = buildDag(graph, analysis, aggregation, ownership.ownerByOp, ownership.representatives.size());
+        auto dag = buildDag(graph, analysis, aggregation, ownership.ownerByOp,
+                            ownership.representatives.size(), nullptr, schedule.eventContract);
         dag.coalesce();
         const auto order = dag.topologicalOrder();
         if (order.size() != dag.outgoing.size()) {
@@ -1017,15 +1373,38 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
         if (semanticOwnership)
             writeEventNodeOwnership(*semanticOwnership, graph, analysis, aggregation, ownership,
                                     schedule.decodeFamilies, nba);
-        const auto events = collectNodeEvents(graph, schedule, analysis, aggregation, ownership, dag, order, nba);
-        std::vector<uint32_t> originalOrder(order.size(), UINT32_MAX);
-        for (uint32_t i = 0; i < schedule.units.size(); ++i) {
-            const auto node = ownership.ownerByOp[schedule.units[i].index];
-            if (node != kNoCensusNode)
-                originalOrder[node] = std::min(originalOrder[node], i);
+        const auto collectOriginalOrder = [&] {
+            std::vector<uint32_t> originalOrder(order.size(), UINT32_MAX);
+            for (uint32_t i = 0; i < schedule.units.size(); ++i) {
+                const auto node = ownership.ownerByOp[schedule.units[i].index];
+                if (node != kNoCensusNode) {
+                    const auto leader = dag.owner(node);
+                    originalOrder[leader] = std::min(originalOrder[leader], i);
+                }
+            }
+            return originalOrder;
+        };
+        if (schedule.eventContract) {
+            auto& metrics = schedule.partitionMetrics.eventContraction.emplace();
+            metrics.baselinePeakRssKiB = processPeakRssKiB();
+            const auto start = std::chrono::steady_clock::now();
+            NodeEvents sets(analysis);
+            auto external = collectExternalDemands(graph, schedule, analysis, ownership, sets, nba);
+            EventContraction contraction(dag, sets, aggregation, std::move(external), order);
+            contraction.run(order, metrics);
+            metrics.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            metrics.peakRssKiB = processPeakRssKiB();
+            const auto finalOrder = orderEventNodes(dag, contraction.events(), collectOriginalOrder());
+            if (finalOrder.size() != metrics.supernodes)
+                throw std::logic_error("B1 data contraction created an event dependency cycle");
+            publishEventBoxes(graph, schedule, analysis, aggregation, ownership, dag, finalOrder,
+                              contraction.events(), sets, nba, contraction.roots());
+        } else {
+            const auto events = collectNodeEvents(graph, schedule, analysis, aggregation, ownership, dag, order, nba);
+            const auto finalOrder = orderEventNodes(dag, events, collectOriginalOrder());
+            publishEventBoxes(graph, schedule, analysis, aggregation, ownership, dag, finalOrder,
+                              events, analysis, nba);
         }
-        const auto finalOrder = orderEventNodes(dag, events, originalOrder);
-        publishEventBoxes(graph, schedule, analysis, aggregation, ownership, finalOrder, events, nba);
         buildBoundaries(graph, schedule, threads);
         return;
     }

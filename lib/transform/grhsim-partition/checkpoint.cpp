@@ -23,6 +23,7 @@ constexpr std::string_view packKey = "grhsim.partition.pack";
 constexpr std::string_view semanticKey = "grhsim.partition.semantic-owners";
 constexpr std::string_view semanticOversizedKey = "grhsim.partition.semantic-oversized";
 constexpr std::string_view nodeEventsKey = "grhsim.partition.sn-events";
+constexpr std::string_view eventContractKey = "grhsim.partition.event-contract";
 
 struct LocalIds {
     explicit LocalIds(const Graph& graph)
@@ -137,8 +138,12 @@ private:
 void publishSchedule(Graph& graph, const Schedule& schedule)
 {
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
-    if (eventTwoLayer && schedule.capacity != 1)
+    if (schedule.eventContract && !eventTwoLayer)
+        throw std::invalid_argument("Stage-two event contraction requires event-two-layer mode");
+    if (eventTwoLayer && !schedule.eventContract && schedule.capacity != 1)
         throw std::invalid_argument("Stage-two event-two-layer requires capacity == 1");
+    if (eventTwoLayer && !schedule.capacity)
+        throw std::invalid_argument("Stage-two event-two-layer requires positive capacity");
     if (eventTwoLayer && schedule.cones.activityDrivenOutputs)
         throw std::invalid_argument("Stage-two event-two-layer forbids activity-driven outputs");
     if (eventTwoLayer) {
@@ -274,6 +279,10 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         graph.setMetadata(packKey, true);
     else
         graph.eraseMetadata(packKey);
+    if (schedule.eventContract)
+        graph.setMetadata(eventContractKey, true);
+    else
+        graph.eraseMetadata(eventContractKey);
     if ((schedule.partitionMode == PartitionMode::Semantic || eventTwoLayer) &&
         schedule.semanticOwners.size() == schedule.units.size())
         graph.setMetadata(semanticKey, Rows(schedule.semanticOwners.begin(), schedule.semanticOwners.end()));
@@ -314,8 +323,16 @@ Schedule readSchedule(const Graph& graph)
         throw std::invalid_argument("Invalid stage-two partition mode");
     result.partitionMode = static_cast<PartitionMode>(mode);
     const bool eventTwoLayer = result.partitionMode == PartitionMode::EventTwoLayer;
-    if (eventTwoLayer && result.capacity != 1)
+    if (const auto setting = graph.metadata(eventContractKey)) {
+        const auto* enabled = std::get_if<bool>(&*setting);
+        if (!eventTwoLayer || !enabled || !*enabled)
+            throw std::invalid_argument("Invalid stage-two event contraction setting");
+        result.eventContract = true;
+    }
+    if (eventTwoLayer && !result.eventContract && result.capacity != 1)
         throw std::invalid_argument("Stage-two event-two-layer requires capacity == 1");
+    if (eventTwoLayer && !result.capacity)
+        throw std::invalid_argument("Stage-two event-two-layer requires positive capacity");
     if (const auto setting = graph.metadata(activityDrivenOutputsKey)) {
         const auto* enabled = std::get_if<bool>(&*setting);
         if (!enabled)
@@ -448,7 +465,7 @@ Schedule readSchedule(const Graph& graph)
     if (const auto setting = graph.metadata(semanticOversizedKey)) {
         const auto* weights = std::get_if<Rows>(&*setting);
         if (!weights || weights->empty() || weights->size() % 2 != 0 ||
-            result.partitionMode != PartitionMode::Semantic)
+            (result.partitionMode != PartitionMode::Semantic && !result.eventContract))
             throw std::invalid_argument("Invalid stage-two oversized semantic clusters");
         Reader clusters(graph, *weights);
         for (std::size_t i = 0; i < weights->size(); i += 2) {

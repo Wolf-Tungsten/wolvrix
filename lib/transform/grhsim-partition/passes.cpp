@@ -99,6 +99,7 @@ struct Options {
     std::filesystem::path decisionsOutput;
     std::filesystem::path partitionProfile;
     std::filesystem::path semanticOwnershipOutput;
+    std::optional<bool> eventContract;
 };
 
 struct SessionEffectCensus {
@@ -167,6 +168,32 @@ void writeEventStats(std::ostream& output, const Graph& graph, const Schedule& s
     }
     events.endArray();
     output << events.view() << "\n  }";
+}
+
+void writeEventContractionStats(std::ostream& output, const EventContractionMetrics& metrics)
+{
+    const auto writePass = [&](std::string_view name, const EventContractionPassMetrics& pass) {
+        output << "\n    \"" << name << "\": {\"attempted\": " << pass.attempted
+               << ", \"accepted\": " << pass.accepted
+               << ", \"same_event\": " << pass.sameEvent
+               << ", \"finite_widening\": " << pass.finiteWidening
+               << ", \"rule1\": " << pass.rule1
+               << ", \"rule2_readers\": " << pass.rule2Readers
+               << ", \"rule2_upstream\": " << pass.rule2Upstream
+               << ", \"cycles\": " << pass.cycles
+               << ", \"cycle_budget\": " << pass.cycleBudget
+               << ", \"top_widening\": " << pass.topWidening << '}';
+    };
+    output << ",\n  \"event_contraction\": {";
+    writePass("mergeOut1", metrics.mergeOut1);
+    output << ',';
+    writePass("mergeIn1", metrics.mergeIn1);
+    output << ",\n    \"semantic_nodes\": " << metrics.semanticNodes
+           << ", \"supernodes\": " << metrics.supernodes
+           << ", \"seconds\": " << metrics.seconds
+           << ", \"baseline_peak_rss_kib\": " << metrics.baselinePeakRssKiB
+           << ", \"peak_rss_kib\": " << metrics.peakRssKiB
+           << "\n  }";
 }
 
 void writeStats(const std::filesystem::path& path, const Graph& graph, const Schedule& schedule, const Stats& stats,
@@ -239,6 +266,8 @@ void writeStats(const std::filesystem::path& path, const Graph& graph, const Sch
     writeSizes("write_size_distribution", stats.writeSizes);
     if (schedule.partitionMode == PartitionMode::EventTwoLayer)
         writeEventStats(output, graph, schedule);
+    if (const auto& contraction = schedule.partitionMetrics.eventContraction)
+        writeEventContractionStats(output, *contraction);
     output << "\n}\n";
     output.close();
     if (!output)
@@ -301,9 +330,11 @@ public:
             if (options_.step == Step::Cones) {
                 Schedule schedule;
                 schedule.partitionMode = options_.partitionMode.value_or(PartitionMode::Legacy);
+                schedule.eventContract = options_.eventContract.value_or(false);
                 schedule.capacity = options_.capacity.value_or(
                     schedule.partitionMode == PartitionMode::EventTwoLayer ? 1 : defaultCapacity);
-                checkEventConfiguration(schedule.partitionMode, schedule.capacity, options_.activityDrivenOutputs);
+                checkEventConfiguration(schedule.partitionMode, schedule.capacity, schedule.eventContract,
+                                        options_.activityDrivenOutputs);
                 schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel,
                                                schedule.partitionMode == PartitionMode::EventTwoLayer);
                 eraseSessionValue(key);
@@ -336,7 +367,9 @@ public:
                         ? 1 : defaultCapacity;
                     const auto capacity = options_.capacity.value_or(
                         mode == previousMode ? schedule.capacity : defaultModeCapacity);
-                    checkEventConfiguration(mode, capacity, schedule.cones.activityDrivenOutputs);
+                    const auto eventContract = options_.eventContract.value_or(
+                        mode == previousMode && schedule.eventContract);
+                    checkEventConfiguration(mode, capacity, eventContract, schedule.cones.activityDrivenOutputs);
                     if (!options_.semanticOwnershipOutput.empty() && mode != PartitionMode::EventTwoLayer)
                         throw std::invalid_argument("-semantic-ownership-output requires -partition-mode=event-two-layer");
                     if (!options_.partitionProfile.empty() &&
@@ -355,6 +388,7 @@ public:
                     }
                     schedule.partitionMode = mode;
                     schedule.capacity = capacity;
+                    schedule.eventContract = eventContract;
                     schedule.unboundedSameSource = options_.unboundedSameSource;
                     schedule.exactWakeSources = options_.exactWakeSources;
                     schedule.sameSourceAdjacent = options_.sameSourceAdjacent;
@@ -637,12 +671,15 @@ private:
         return schedule.partitionMode == PartitionMode::EventTwoLayer ? ScheduleCheck::Events : ScheduleCheck::Legacy;
     }
 
-    static void checkEventConfiguration(PartitionMode mode, std::size_t capacity, bool activityDrivenOutputs)
+    static void checkEventConfiguration(PartitionMode mode, std::size_t capacity, bool eventContract,
+                                        bool activityDrivenOutputs)
     {
+        if (eventContract && mode != PartitionMode::EventTwoLayer)
+            throw std::invalid_argument("-event-contract=1 requires -partition-mode=event-two-layer");
         if (mode != PartitionMode::EventTwoLayer)
             return;
-        if (capacity != 1)
-            throw std::invalid_argument("event-two-layer requires capacity == 1");
+        if (!capacity || (!eventContract && capacity != 1))
+            throw std::invalid_argument("event-two-layer requires positive capacity and capacity == 1 with B1 disabled");
         if (activityDrivenOutputs)
             throw std::invalid_argument("event-two-layer requires activityDrivenOutputs=0");
     }
@@ -1181,6 +1218,11 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             }
             if (key == "-partition-profile" && options.step == Step::Partition) {
                 options.partitionProfile = value;
+                continue;
+            }
+            if (key == "-event-contract" && (options.step == Step::Cones || options.step == Step::Partition) &&
+                (value == "0" || value == "1")) {
+                options.eventContract = value == "1";
                 continue;
             }
             if (key == "-semantic-ownership-output" && options.step == Step::Partition) {

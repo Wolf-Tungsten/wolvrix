@@ -34,6 +34,7 @@
 | P-28 | 聚合事件效果节点 | 按状态、规范守卫和相邻调用条件聚合，按实际 Compute 读者与跨相位发布吸收私有锥。 |
 | P-29 | 分配事件表达式节点 | 按 Compute 读者分配表达式归属，为专用操作和对外发布保留独立节点。 |
 | P-30 | 构建事件语义依赖 | 建立四类依赖，记录实际跨相位发布，必要时剥离写序末段，每个语义节点以事件和有序成员入箱。 |
+| P-31 | 收缩数据相邻的事件语义节点 | B1 在当前簇依赖图上，逆拓扑收缩唯一数据后继，正拓扑收缩唯一数据前驱。 |
 
 ## Pass 清单
 
@@ -42,7 +43,7 @@
 | `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp`、`passes.cpp` | 标注解码候选，供化简校验及初始组合分图读取 | P-01 |
 | `grhsim-partition-cones` | `lib/transform/grhsim-partition/cones.cpp` | 划定执行锥及可见值 | P-02 |
 | `grhsim-partition-coarsen` | `lib/transform/grhsim-partition/partition.cpp`、`order.cpp` | 建立 Compute 单运算单位 | P-02 |
-| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp`、`duplicate.cpp`、`effect-census-aggregation.cpp`、`effect-census-dag.cpp` | 分组前拆开共享值，建初始节点，合并并拆分组合节点。实验模式构建事件调度 | P-01、P-03～P-06、P-26～P-30 |
+| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp`、`duplicate.cpp`、`effect-census-aggregation.cpp`、`effect-census-dag.cpp` | 分组前拆开共享值，建初始节点，合并并拆分组合节点。事件模式构建事件调度并可启用 B1 | P-01、P-03～P-06、P-26～P-31 |
 | `grhsim-partition-duplicate` | `lib/transform/grhsim-partition/duplicate.cpp` | 复制或吸收小生产者并统计边界 | P-06 |
 | `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp` | 剥离 NBA，定序、优化写组并物化边界 | P-07～P-12 |
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 旧模式的基础调度校验，通过后可保存检查点 | [校验清单](#校验清单) |
@@ -661,6 +662,14 @@
 - **例子**　Compute 中读取旧 `q` 的节点先于写 `q` 的节点。Output 在收敛后读取 `q`，即使使用同一个 `ValueId`，仍独立求值并得到写后状态。两个节点各自有独立的效果边界时，即便同事件且相邻也分别成箱。
 - **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`collectNodeEvents`、`orderEventNodes`、`orderEventMembers`、`publishEventBoxes`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
 
+### P-31 收缩数据相邻的事件语义节点
+
+- **做什么**　`event-two-layer` 可在四类依赖图无环且写出第一层归属旁表后启用 B1。逆拓扑扫描尝试将只有一个 Compute 数据后继的簇并入该后继，随后正拓扑扫描尝试将只有一个 Compute 数据前驱的簇并入其前驱。每个簇由完整语义节点组成，并作为一个箱重新定序。多个解码族可与其他成员共箱，每个族单独登记归属箱。
+- **是否合法**　两个效果簇须有相同自身事件。效果簇吸收组合簇时，组合运算的 Compute、NBA 和跨相位发布读者的事件必须包含于效果簇的固定域。纯组合簇合并取事件并集。每次事件放宽沿数据边向上游重算。若固定效果簇内的组合值无法覆盖扩大后的读者事件，拒绝收缩。检查当前簇图中经第三方簇到达另一端的路径，计入数据、读先于写、写序和效果顺序边。单个候选最多查询 256 条邻接记录，因耗尽预算被拒与实际成环分别计数。
+- **值不值**　零样本下，同事件及有限边沿集合的合法合并以内化数据依赖及省去一趟超节点进入为收益。将有限边沿集合放宽到 `⊤` 的候选单独拒绝。B1 收缩时跳过容量判定。超过 `K` 的簇整体入箱，并保存其语义根数供 v2 重读校验。
+- **例子**　只供同事件写口的组合簇可以并入写口箱。组合结果还用于 `⊤` 域的实际跨相位发布时，有限边沿的写口箱须保留该边界。两个互读寄存器写口之间的第二次组合簇收缩也会因四类边构成环而保留边界。
+- **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`publishEventBoxes`；`lib/transform/grhsim-partition/verify-events.cpp` · `checkSemanticOwnership`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
+
 ## 分图结构统计
 
 `collectStats` 对定序后每个有超节点生产者的边界值累计其不同 Compute 消费节点数，得到边数 `e`。例如节点 A 产出 `v`，B 和 C 读取它，输出端口也接 `v`，则 `v` 贡献两条边。
@@ -704,6 +713,8 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 
 `grhsim.partition.decode-families` 依次保存族数和每族的 `[ownerBox, input, 行数, 常量, 比较操作, 结果, …]`。`ownerBox` 是该族全部活跃行所属的节点编号，`input` 是共用比较输入。`event-two-layer` 允许多条族记录复用同一 `ownerBox`，例如两族的 `ownerBox` 同为 3，箱 3 还可包含普通成员。重读时按族号恢复 `Node::decodeFamilies`。各族的比较操作互异且行须与阶段一标注吻合。旧模式以 `Node::decodeFamily` 记录一个独占的无门组合箱。
 
+启用 B1 的 v2 检查点记录 `grhsim.partition.event-contract=true`。`grhsim.partition.semantic-oversized` 保存整数对 `[箱号, 完整簇的语义根数, …]`。例如 `K=1` 时 `[3, 5]` 表示箱 3 由一个含 5 个语义根的超额簇构成。事件校验核对语义根未拆箱及每箱的语义根数，超额箱的实测根数须与记录相同。
+
 旧模式由 `verifySchedule` 校验，事件模式由 `verifyScheduleEvents` 校验。匹配图修订的内存调度只在其模式对应的校验成功后置 `verified`。阶段三的 `preparePlan` 接收已标记的内存调度，或从磁盘读取 v2 并运行同一校验。`runLocal` 按模式构建 `LocalPlan`，`runVerifyPlan` 按模式复核调度及形态，并在事件模式重放校验局部计划。事件模式按实际成员规划混箱，骨架用 `sn_event` 与形态生成阶段入口。合法的组合、写口或调用混箱可通过该入口进入代码生成（emit）。
 
 相关实现见 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `PartitionPass::verifyStageTwo`、`PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`，以及 `lib/transform/grhsim-partition/effect-census-dag.cpp` 的 `setEventNodeLegacyFields`、`requireLegacyEventProjection`。
@@ -726,8 +737,9 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 输入 | `partition.py run --input`、`emit.py run --input` 必填，对应 `GRHSIM_PIPELINE_INPUT`。独立分图读化简检查点 `simplify.json`。整机默认前端导入，`--resume-from-flat-grh` 改为读已有扁平 GRH，两路都经过化简和分图。 |
 | 输出 | `partition.py run --output`、`emit.py run --output` 必填。Make 的 `GRHSIM_PARTITION_OUTPUT` 默认 `$(GRHSIM_PARTITION_WORK)/partition`，`GRHSIM_EMIT_OUTPUT` 默认 `$(GRHSIM_EMIT_WORK)/design`；完整驱动在外层输出目录下用 `partition/`。分图写 `timing.json`、`model.json` 及启用的检查点和复制决定表。完整计时路径为 `partition/timing.json`，schema 为 `wolvrix.grhsim.partition-timing.v1`，统计标签为 `grhsim-stats/partition`。独立分图回放的读取标签为 `read-simplify-checkpoint`。批量验证目录为 `partition-hdlbits/` 和 `partition-firrtl/`，对应日志为 `test-grhsim-partition-hdlbits.log` 和 `test-grhsim-partition-firrtl.log`。 |
 | `GRHSIM_PARTITION_WORK` | 默认 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02`，设置独立分图输出根及暂存路径。 |
-| `-partition-mode=event-two-layer`、`--partition-mode event-two-layer`、`GRHSIM_PARTITION_MODE` | 默认关闭。独立分图和正常代码生成入口均可启用 P-28～P-30，显式传 `K=1` 并以事件校验器核对调度。整机选项为 `--event-staged-partition-mode`。 |
-| `-semantic-ownership-output=PATH`、`--semantic-ownership-output`、`F58_SEMANTIC_OWNERSHIP` | 默认关闭，仅用于 `event-two-layer`。旁表以输入图运算身份记录每个 Compute 运算的第一层归属，空需求运算记为不调度。`f58_event_census` 输出 `semantic-ownership.tsv`。 |
+| `-partition-mode=event-two-layer`、`--partition-mode event-two-layer`、`GRHSIM_PARTITION_MODE` | 默认关闭。独立分图和正常代码生成入口均可启用 P-28～P-30，以事件校验器核对调度。整机选项为 `--event-staged-partition-mode`。 |
+| `-event-contract=0/1`、`--event-contract 0/1`、`GRHSIM_EVENT_CONTRACT` | 默认 `0`，事件模式要求 `K=1`。显式 `1` 在事件模式启用 P-31，接受任意正容量，超额簇整簇成箱。整机选项为 `--event-staged-event-contract`。 |
+| `-semantic-ownership-output=PATH`、`--semantic-ownership-output`、`F58_SEMANTIC_OWNERSHIP` | 默认关闭，仅用于 `event-two-layer`。旁表以输入图运算身份记录每个 Compute 运算的第一层归属，空需求运算记为不调度。`f58_event_census` 输出 `semantic-ownership.tsv`。代码生成 Make 使用 `GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT`，整机选项为 `--event-staged-semantic-ownership-output`。 |
 | `--legacy-verifier-report`、`F58_LEGACY_VERIFIER_REPORT` | 路径空、默认关。导出旧校验器的错误计数和样本。 |
 | `-event-census-output=PATH`、`-event-census-only` | `grhsim-stats -part=partition` 的两个开关默认均关闭。后者只输出指定的普查，可在定锥后立即执行。`partition.py run --event-census-output` 在分图改写前采集普查，`--structure-output` 指定定序后的结构统计目录。`scripts/f58/event-census.mk` 提供冻结化简检查点的复跑入口。 |
 | `-event-census-canonical-roots`、`--event-census-canonical-roots`、`F58_EVENT_CANONICAL_ROOTS` | 默认关闭，启用时须同时指定事件普查输出。`grhsim-stats -part=partition`、`partition.py run` 和 `f58_event_census` 分别读取对应开关。 |

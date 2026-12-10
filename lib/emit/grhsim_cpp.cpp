@@ -3708,7 +3708,8 @@ namespace wolvrix::lib::emit
                    name == prefixText + "_pgo_layout.bin" ||
                    name == archiveName ||
                    name.rfind(prefixText + "_state_", 0) == 0 ||
-                   name.rfind(prefixText + "_sched_", 0) == 0;
+                   name.rfind(prefixText + "_sched_", 0) == 0 ||
+                   name.rfind(prefixText + "_cold_sinks_", 0) == 0;
         }
 
         std::optional<std::string> removeStaleGeneratedArtifacts(const std::filesystem::path &dir,
@@ -5182,6 +5183,7 @@ namespace wolvrix::lib::emit
             std::unordered_map<ValueId, std::string, ValueIdHash> accumulateInlineExprByValue;
             std::size_t accumulateIncrementSlotBase = kInvalidIndex;
             bool decoupleColdEventSinks = false;
+            bool coldSinkDirtyTracking = false;
             bool coldAssertDpiImportsExplicit = false;
             std::unordered_set<std::string> coldAssertDpiImports;
             std::vector<OperationId> orderedColdEventSinkOps;
@@ -5194,40 +5196,110 @@ namespace wolvrix::lib::emit
                 std::string eventExpr;
                 std::vector<std::string> distinctCondExprs;
                 std::vector<OperationId> ops;
+                bool dirtyTracked = false;
+                std::size_t dirtyWordIndex = 0;
+                unsigned dirtyBitIndex = 0;
+            };
+            struct ColdEventSinkEventGroup
+            {
+                std::size_t index = 0;
+                std::string methodName;
+                std::string eventExpr;
+                std::vector<std::size_t> trackedChunkIndices;
+                std::vector<std::size_t> untrackedChunkIndices;
+                std::map<std::size_t, std::uint64_t> dirtyWordMasks;
             };
             std::vector<ColdEventSinkChunk> coldEventSinkChunks;
+            std::vector<ColdEventSinkEventGroup> coldEventSinkEventGroups;
+            std::size_t coldSinkDirtyWordCount = 0;
+            std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>
+                coldSinkDirtyMasksByCondValue;
             bool sparseCommitDirty = false;
+            std::size_t sparseCommitMinWrites = 1;
             struct SparseCommitAlwaysChunk
             {
                 std::size_t wordIndex = 0;
                 unsigned bitIndex = 0;
                 std::uint64_t bitMask = 0;
                 std::vector<std::size_t> posIndices;
+                std::vector<std::size_t> memberRelIndices;
             };
             struct SparseCommitGatedGroup
             {
                 std::size_t guardGroupIndex = 0;
                 std::size_t wordIndex = 0;
                 unsigned bitIndex = 0;
+                std::vector<std::size_t> memberRelIndices;
+            };
+            struct SparseCommitSubChunkedGroup
+            {
+                std::size_t guardGroupIndex = 0;
+                bool hasEnBit = false;
+                std::size_t enWordIndex = 0;
+                unsigned enBitIndex = 0;
+                std::vector<std::size_t> untrackedRelIndices;
+                std::vector<SparseCommitAlwaysChunk> subChunks;
+                std::map<std::size_t, std::size_t> helperByWord;
+            };
+            struct SparseCommitEnOnlyGroup
+            {
+                std::size_t guardGroupIndex = 0;
+                std::size_t wordIndex = 0;
+                unsigned bitIndex = 0;
+                std::size_t subChunkGroupIndex = kInvalidIndex;
+                std::vector<std::size_t> memberRelIndices;
             };
             struct SparseCommitRunPlan
             {
                 std::size_t alwaysGuardGroupIndex = kInvalidIndex;
                 std::vector<std::size_t> untrackedAlwaysPosIndices;
+                std::vector<std::size_t> untrackedAlwaysRelIndices;
                 std::vector<SparseCommitAlwaysChunk> alwaysChunks;
                 std::vector<SparseCommitGatedGroup> gatedGuardGroups;
+                std::vector<SparseCommitSubChunkedGroup> subChunkedGroups;
+                std::vector<SparseCommitEnOnlyGroup> enOnlyGuardGroups;
+                std::vector<std::size_t> inlineSubChunkGroupIndices;
                 std::unordered_set<std::size_t> handledGuardGroupIndices;
+                std::map<std::size_t, std::size_t> alwaysHelperByWord;
+                std::map<std::size_t, std::size_t> gatedHelperByWord;
+                std::map<std::size_t, std::size_t> enOnlyHelperByWord;
+            };
+            struct SparseCommitHelperSpec
+            {
+                enum class Kind : std::uint8_t
+                {
+                    kAlwaysWord,
+                    kSubChunkWord,
+                    kGatedWord,
+                    kEnOnlyWord,
+                };
+                std::size_t helperIndex = 0;
+                std::size_t fileIndex = 0;
+                std::string methodName;
+                Kind kind = Kind::kAlwaysWord;
+                uint32_t supernodeId = 0;
+                std::size_t opIndex = 0;
+                std::size_t runEnd = 0;
+                std::size_t subChunkGroupIndex = kInvalidIndex;
+                std::size_t wordIndex = 0;
+                std::size_t estimatedWrites = 0;
+                std::vector<std::size_t> entryIndices;
             };
             std::size_t commitAlwaysDirtyWordCount = 0;
             std::size_t commitGuardWordCount = 0;
+            std::size_t commitEnOnlyWordCount = 0;
             std::vector<std::uint64_t> commitEnActiveInitWords;
-            std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>
-                commitAlwaysDirtyMasksByDataValue;
-            std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>
-                commitGroupDirtyMasksByDataValue;
+            std::unordered_map<uint32_t, std::map<std::size_t, std::uint64_t>>
+                commitAlwaysDirtyMasksBySupernode;
+            std::unordered_map<uint32_t, std::map<std::size_t, std::uint64_t>>
+                commitGroupDirtyMasksBySupernode;
             std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>
                 commitEnActiveMasksByEnValue;
+            std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>
+                commitEnOnlyMasksByEnValue;
             std::unordered_map<std::uint64_t, SparseCommitRunPlan> sparseCommitRunByAnchor;
+            std::vector<SparseCommitHelperSpec> commitHelperSpecs;
+            std::vector<std::vector<std::size_t>> commitHelperFiles;
             std::unordered_map<std::string, std::vector<uint32_t>> stateHeadSupernodesBySymbol;
             std::unordered_map<std::string, std::size_t> stateWriteCountBySymbol;
             std::unordered_map<std::string, std::size_t> memoryRowReaderActivationBySymbol;
@@ -8859,9 +8931,8 @@ namespace wolvrix::lib::emit
             {
                 return false;
             }
-            return model.commitAlwaysDirtyMasksByDataValue.contains(value) ||
-                   model.commitGroupDirtyMasksByDataValue.contains(value) ||
-                   model.commitEnActiveMasksByEnValue.contains(value);
+            return model.commitEnActiveMasksByEnValue.contains(value) ||
+                   model.commitEnOnlyMasksByEnValue.contains(value);
         }
 
         void emitSparseCommitWatchEffects(std::ostream &stream,
@@ -8871,64 +8942,79 @@ namespace wolvrix::lib::emit
                                           std::string_view conditionExpr,
                                           std::string_view indent)
         {
+            (void)conditionExpr;
             if (!hasSparseCommitWatch(model, resultValue))
             {
                 return;
             }
-            const bool unconditional = (conditionExpr == "true");
-            const std::string condMaskExpr =
-                unconditional
-                    ? std::string{}
-                    : ("(UINT64_C(0) - static_cast<std::uint64_t>(static_cast<bool>(" +
-                       std::string(conditionExpr) + ")))");
-            if (const auto it = model.commitAlwaysDirtyMasksByDataValue.find(resultValue);
-                it != model.commitAlwaysDirtyMasksByDataValue.end())
+            const auto enIt = model.commitEnActiveMasksByEnValue.find(resultValue);
+            const auto enOnlyIt = model.commitEnOnlyMasksByEnValue.find(resultValue);
+            const bool hasEn = enIt != model.commitEnActiveMasksByEnValue.end() && !enIt->second.empty();
+            const bool hasEnOnly = enOnlyIt != model.commitEnOnlyMasksByEnValue.end() && !enOnlyIt->second.empty();
+            if (!hasEn && !hasEnOnly)
             {
-                for (const auto &[w, mask] : it->second)
-                {
-                    if (unconditional)
-                    {
-                        stream << indent << "commit_always_dirty_words_[" << w << "u] |= UINT64_C(" << mask << ");\n";
-                    }
-                    else
-                    {
-                        stream << indent << "commit_always_dirty_words_[" << w << "u] |= " << condMaskExpr
-                               << " & UINT64_C(" << mask << ");\n";
-                    }
-                }
+                return;
             }
-            if (const auto it = model.commitGroupDirtyMasksByDataValue.find(resultValue);
-                it != model.commitGroupDirtyMasksByDataValue.end())
+            // Branchless bit-update avoids unpredictable branches on hot toggling write-enables.
+            const std::string boolSrc =
+                !newBoolExpr.empty()
+                    ? ("static_cast<bool>(" + std::string(newBoolExpr) + ")")
+                    : ("static_cast<bool>(" + valueRef(model, resultValue) + ")");
+            const std::string valMaskExpr =
+                "(UINT64_C(0) - static_cast<std::uint64_t>(" + boolSrc + "))";
+            if (hasEn)
             {
-                for (const auto &[w, mask] : it->second)
-                {
-                    if (unconditional)
-                    {
-                        stream << indent << "commit_group_dirty_words_[" << w << "u] |= UINT64_C(" << mask << ");\n";
-                    }
-                    else
-                    {
-                        stream << indent << "commit_group_dirty_words_[" << w << "u] |= " << condMaskExpr
-                               << " & UINT64_C(" << mask << ");\n";
-                    }
-                }
-            }
-            if (const auto it = model.commitEnActiveMasksByEnValue.find(resultValue);
-                it != model.commitEnActiveMasksByEnValue.end())
-            {
-                const std::string boolSrc =
-                    !newBoolExpr.empty()
-                        ? ("static_cast<bool>(" + std::string(newBoolExpr) + ")")
-                        : ("static_cast<bool>(" + valueRef(model, resultValue) + ")");
-                const std::string valMaskExpr =
-                    "(UINT64_C(0) - static_cast<std::uint64_t>(" + boolSrc + "))";
-                for (const auto &[w, mask] : it->second)
+                for (const auto &[w, mask] : enIt->second)
                 {
                     stream << indent << "commit_en_active_words_[" << w << "u] = (commit_en_active_words_[" << w
                            << "u] & ~UINT64_C(" << mask << ")) | (" << valMaskExpr << " & UINT64_C(" << mask
                            << "));\n";
                 }
             }
+            if (hasEnOnly)
+            {
+                for (const auto &[w, mask] : enOnlyIt->second)
+                {
+                    stream << indent << "commit_en_only_active_words_[" << w
+                           << "u] = (commit_en_only_active_words_[" << w << "u] & ~UINT64_C(" << mask
+                           << ")) | (" << valMaskExpr << " & UINT64_C(" << mask << "));\n";
+                }
+            }
+        }
+
+        bool hasColdEventSinkWatch(const EmitModel &model, ValueId value) noexcept
+        {
+            if (!model.coldSinkDirtyTracking || !value.valid() ||
+                model.materializedValueAliasByValue.contains(value))
+            {
+                return false;
+            }
+            return model.coldSinkDirtyMasksByCondValue.contains(value);
+        }
+
+        void emitColdEventSinkWatchEffects(std::ostream &stream,
+                                           const EmitModel &model,
+                                           ValueId resultValue,
+                                           std::string_view newValExpr,
+                                           std::string_view indent)
+        {
+            if (!hasColdEventSinkWatch(model, resultValue))
+            {
+                return;
+            }
+            const auto it = model.coldSinkDirtyMasksByCondValue.find(resultValue);
+            if (it == model.coldSinkDirtyMasksByCondValue.end() || it->second.empty())
+            {
+                return;
+            }
+            const std::string srcExpr =
+                !newValExpr.empty() ? std::string(newValExpr) : valueRef(model, resultValue);
+            stream << indent << "if (unlikely(static_cast<bool>(" << srcExpr << "))) {\n";
+            for (const auto &[w, mask] : it->second)
+            {
+                stream << indent << "    cold_sink_dirty_words_[" << w << "u] |= UINT64_C(" << mask << ");\n";
+            }
+            stream << indent << "}\n";
         }
 
         void emitChangedValueEffectsForCondition(std::ostream &stream,
@@ -8942,6 +9028,7 @@ namespace wolvrix::lib::emit
                                                  DeferredActivationEmitContext *deferredContext = nullptr)
         {
             emitSparseCommitWatchEffects(stream, model, resultValue, newExpr, conditionExpr, indent);
+            emitColdEventSinkWatchEffects(stream, model, resultValue, newExpr, indent);
             emitConditionalMuxChangeCacheMarks(stream, model, resultValue, conditionExpr, indent, context,
                                                 deferredContext != nullptr && deferredContext->groups != nullptr);
             if (const auto eventIt = model.eventEdgeFieldByValue.find(resultValue);
@@ -14075,6 +14162,9 @@ namespace wolvrix::lib::emit
             model.coldEventSinkOps.clear();
             model.emptyComputeSupernodes.clear();
             model.coldEventSinkChunks.clear();
+            model.coldEventSinkEventGroups.clear();
+            model.coldSinkDirtyWordCount = 0;
+            model.coldSinkDirtyMasksByCondValue.clear();
             model.sameSupernodeStateReadSlotAliasCount = 0;
             model.sameSupernodeStateReadSlotAliasGroupCount = 0;
             model.eventEdgeFieldByValue.clear();
@@ -16584,7 +16674,9 @@ namespace wolvrix::lib::emit
             stream << ">(value_bool_slots_.data() + " << group.firstSlot << "u, static_cast<std::uint64_t>("
                    << group.sourceExpr << "));\n";
             const bool anyCommitWatch = std::any_of(group.results.begin(), group.results.end(),
-                [&](ValueId value) { return hasSparseCommitWatch(model, value); });
+                [&](ValueId value) {
+                    return hasSparseCommitWatch(model, value) || hasColdEventSinkWatch(model, value);
+                });
             const bool tracked = std::any_of(group.results.begin(), group.results.end(),
                 [&](ValueId value) { return valueNeedsTrackedChange(model, value, &context); });
             if ((!tracked || context.suppressComputePropagation) && !anyCommitWatch) return;
@@ -16593,7 +16685,8 @@ namespace wolvrix::lib::emit
             {
                 const bool itemTracked =
                     !context.suppressComputePropagation && valueNeedsTrackedChange(model, group.results[i], &context);
-                if (!itemTracked && !hasSparseCommitWatch(model, group.results[i])) continue;
+                if (!itemTracked && !hasSparseCommitWatch(model, group.results[i]) &&
+                    !hasColdEventSinkWatch(model, group.results[i])) continue;
                 const std::string condition = "((" + changed + " & UINT64_C(" +
                     std::to_string(UINT64_C(0xff) << (i * 8u)) + ")) != UINT64_C(0))";
                 emitChangedValueEffectsForCondition(stream, model, group.results[i], "", "", condition,
@@ -16750,7 +16843,8 @@ namespace wolvrix::lib::emit
             const auto boolSlot = [&](ValueId value, bool readOnlyLeaf = false) -> std::optional<std::uint32_t> {
                 if (graph.valueType(value) != ValueType::Logic || graph.valueWidth(value) != 1 ||
                     !isMaterializedValue(model, value) ||
-                    (!readOnlyLeaf && (isEventValue(model, value) || hasSparseCommitWatch(model, value))) ||
+                    (!readOnlyLeaf && (isEventValue(model, value) || hasSparseCommitWatch(model, value) ||
+                                       hasColdEventSinkWatch(model, value))) ||
                     model.inputFieldByValue.contains(value) || model.directStateReadSymbolByValue.contains(value))
                     return std::nullopt;
                 const auto it = model.valueScalarSlotByValue.find(canonicalMaterializedStorageValue(model, value));
@@ -20226,16 +20320,11 @@ template<class Index>
                     emitScalarChangedValueAssign(
                         stream, model, resultValue, lhs, "next_value", "            ", activationContext, deferredContext);
                 }
-                else if (hasSparseCommitWatch(model, resultValue))
-                {
-                    stream << "            if (" << lhs << " != next_value) {\n";
-                    emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "                ");
-                    stream << "                " << lhs << " = next_value;\n";
-                    stream << "            }\n";
-                }
                 else
                 {
                     stream << "            " << lhs << " = next_value;\n";
+                    emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "            ");
+                    emitColdEventSinkWatchEffects(stream, model, resultValue, "next_value", "            ");
                 }
             }
             stream << "        }\n";
@@ -20303,20 +20392,13 @@ template<class Index>
                 emitScalarChangedValueAssign(
                     stream, model, resultValue, lhs, "next_value", "            ", activationContext, deferredContext);
             }
-            else if (hasSparseCommitWatch(model, resultValue))
-            {
-                emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
-                                                   lhs + " != next_value", "            ", activationContext);
-                stream << "            if (" << lhs << " != next_value) {\n";
-                emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "                ");
-                stream << "                " << lhs << " = next_value;\n";
-                stream << "            }\n";
-            }
             else
             {
                 emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
                                                    lhs + " != next_value", "            ", activationContext);
                 stream << "            " << lhs << " = next_value;\n";
+                emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "            ");
+                emitColdEventSinkWatchEffects(stream, model, resultValue, "next_value", "            ");
             }
             stream << "        }\n";
         }
@@ -20373,20 +20455,13 @@ template<class Index>
                 emitScalarChangedValueAssign(
                     stream, model, resultValue, lhs, "next_value", "            ", activationContext, deferredContext);
             }
-            else if (hasSparseCommitWatch(model, resultValue))
-            {
-                emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
-                                                   lhs + " != next_value", "            ", activationContext);
-                stream << "            if (" << lhs << " != next_value) {\n";
-                emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "                ");
-                stream << "                " << lhs << " = next_value;\n";
-                stream << "            }\n";
-            }
             else
             {
                 emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
                                                    lhs + " != next_value", "            ", activationContext);
                 stream << "            " << lhs << " = next_value;\n";
+                emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "            ");
+                emitColdEventSinkWatchEffects(stream, model, resultValue, "next_value", "            ");
             }
             stream << "        }\n";
         }
@@ -31710,6 +31785,8 @@ template<class Index>
                         row.symbol.clear();
                     owned |= model.coveredStateViews.contains(v) ||
                              model.directInvertedBoolStateValues.contains(v) ||
+                             hasSparseCommitWatch(model, v) ||
+                             hasColdEventSinkWatch(model, v) ||
                              context.reducedScalarConcatValues.contains(v) ||
                              context.indexedConcatSlices.contains(v) || context.preserveLocalSnapshot.contains(v);
                     row.flags = isMaterializedValue(model, v) | ((val.isOutput() || val.isInout()) << 1) |
@@ -31778,11 +31855,15 @@ template<class Index>
         {
             model.commitAlwaysDirtyWordCount = 0;
             model.commitGuardWordCount = 0;
+            model.commitEnOnlyWordCount = 0;
             model.commitEnActiveInitWords.clear();
-            model.commitAlwaysDirtyMasksByDataValue.clear();
-            model.commitGroupDirtyMasksByDataValue.clear();
+            model.commitAlwaysDirtyMasksBySupernode.clear();
+            model.commitGroupDirtyMasksBySupernode.clear();
             model.commitEnActiveMasksByEnValue.clear();
+            model.commitEnOnlyMasksByEnValue.clear();
             model.sparseCommitRunByAnchor.clear();
+            model.commitHelperSpecs.clear();
+            model.commitHelperFiles.clear();
             if (!model.sparseCommitDirty)
             {
                 return;
@@ -31796,60 +31877,108 @@ template<class Index>
                 demandEvaluatedValues.insert(canonicalMaterializedStorageValue(model, chain.result));
             }
 
-            const auto isWatchedProducerKind = [&](ValueId v) -> bool
+            const auto isWatchedEnProducerKind = [&](ValueId v) -> bool
             {
                 const OperationId defId = graph.valueDef(v);
                 if (!defId.valid())
                 {
                     return false;
                 }
-                const OperationKind kind = graph.getOperation(defId).kind();
-                return isPureEventComputeProducerKind(kind) &&
-                       kind != OperationKind::kConstant &&
-                       kind != OperationKind::kBehaviorComputeGroup;
+                const OperationKind kind = graph.opKind(defId);
+                return (isPureEventComputeProducerKind(kind) && kind != OperationKind::kConstant) ||
+                       kind == OperationKind::kDpicCall ||
+                       kind == OperationKind::kSystemFunction;
             };
 
-            const auto resolveWatchedScalarCanon =
-                [&](ValueId val, bool requireBool) -> std::optional<ValueId>
+            const auto resolveWatchedBoolEnCanon = [&](ValueId val) -> std::optional<ValueId>
             {
                 if (!val.valid() || !isMaterializedValue(model, val) ||
                     model.directStateReadSymbolByValue.contains(val) ||
                     model.directInvertedBoolStateValues.contains(val) ||
                     model.inputFieldByValue.contains(val) ||
                     model.accumulateInlineExprByValue.contains(val) ||
-                    demandEvaluatedValues.contains(val))
+                    demandEvaluatedValues.contains(val) ||
+                    model.coveredStateViews.contains(val))
                 {
                     return std::nullopt;
                 }
                 const ValueId canon = canonicalMaterializedStorageValue(model, val);
                 if (!canon.valid() ||
                     demandEvaluatedValues.contains(canon) ||
-                    model.coveredStateViews.contains(val) ||
                     model.coveredStateViews.contains(canon))
                 {
                     return std::nullopt;
                 }
                 const auto slotIt = model.valueScalarSlotByValue.find(canon);
-                if (slotIt == model.valueScalarSlotByValue.end())
+                if (slotIt == model.valueScalarSlotByValue.end() ||
+                    graph.valueWidth(val) != 1 ||
+                    graph.valueWidth(canon) != 1 ||
+                    slotIt->second.kind != ValueSlotScalarKind::kBool)
                 {
                     return std::nullopt;
                 }
-                if (requireBool &&
-                    (graph.valueWidth(val) != 1 ||
-                     graph.valueWidth(canon) != 1 ||
-                     slotIt->second.kind != ValueSlotScalarKind::kBool))
-                {
-                    return std::nullopt;
-                }
-                if (!isWatchedProducerKind(val) || !isWatchedProducerKind(canon))
+                if (!isWatchedEnProducerKind(val) || !isWatchedEnProducerKind(canon))
                 {
                     return std::nullopt;
                 }
                 return canon;
             };
 
-            const auto resolveEligibleSingleScalarRegWriteData =
-                [&](OperationId wId, const Operation &wOp) -> std::optional<ValueId>
+            // Resolves a commit write operand (scalar OR wide) to its unique producer
+            // compute supernode (or kNoSupernode for a kConstant that never changes after init).
+            constexpr uint32_t kNoSupernode = std::numeric_limits<uint32_t>::max();
+            const auto resolveMaterializedComputeProducerSupernode =
+                [&](ValueId val) -> std::optional<uint32_t>
+            {
+                if (!val.valid() || !isMaterializedValue(model, val) ||
+                    model.directStateReadSymbolByValue.contains(val) ||
+                    model.directInvertedBoolStateValues.contains(val) ||
+                    model.inputFieldByValue.contains(val) ||
+                    model.accumulateInlineExprByValue.contains(val) ||
+                    demandEvaluatedValues.contains(val) ||
+                    model.coveredStateViews.contains(val))
+                {
+                    return std::nullopt;
+                }
+                const ValueId canon = canonicalMaterializedStorageValue(model, val);
+                if (!canon.valid() ||
+                    demandEvaluatedValues.contains(canon) ||
+                    model.coveredStateViews.contains(canon))
+                {
+                    return std::nullopt;
+                }
+                if (!model.valueScalarSlotByValue.contains(canon) &&
+                    !model.valueWideSlotByValue.contains(canon))
+                {
+                    return std::nullopt;
+                }
+                const OperationId defId = graph.valueDef(canon);
+                if (!defId.valid())
+                {
+                    return std::nullopt;
+                }
+                if (graph.opKind(defId) == OperationKind::kConstant)
+                {
+                    return kNoSupernode;
+                }
+                if (defId.index >= model.opSupernodeByIndex.size())
+                {
+                    return std::nullopt;
+                }
+                const uint32_t prodSn = model.opSupernodeByIndex[defId.index];
+                if (prodSn == kNoSupernode ||
+                    !isComputeSupernode(model, prodSn) ||
+                    model.emptyComputeSupernodes.contains(prodSn))
+                {
+                    return std::nullopt;
+                }
+                return prodSn;
+            };
+
+            // Resolves a single-writer register write (scalar OR wide, full OR dynamic mask)
+            // to the set of compute supernodes that can modify its operands.
+            const auto resolveSupernodeTrackedRegWriteProducers =
+                [&](OperationId wId, const Operation &wOp, std::vector<uint32_t> &outProducers) -> bool
             {
                 if (wOp.kind() != OperationKind::kRegisterWritePort ||
                     !isCommitPhaseOp(wOp) ||
@@ -31857,12 +31986,12 @@ template<class Index>
                     isCompressibleScalarStateWrite(model, wId) ||
                     priorityMuxCommitDemandPlan.chainsByWrite.contains(wId))
                 {
-                    return std::nullopt;
+                    return false;
                 }
                 const auto writeIt = model.writeByOp.find(wId);
                 if (writeIt == model.writeByOp.end())
                 {
-                    return std::nullopt;
+                    return false;
                 }
                 const WriteDecl &write = writeIt->second;
                 const auto countIt = model.stateWriteCountBySymbol.find(write.symbol);
@@ -31870,38 +31999,68 @@ template<class Index>
                     countIt->second != 1u ||
                     model.stateShadowBySymbol.contains(write.symbol))
                 {
-                    return std::nullopt;
+                    return false;
                 }
                 const auto stateIt = model.stateBySymbol.find(write.symbol);
                 if (stateIt == model.stateBySymbol.end())
                 {
-                    return std::nullopt;
+                    return false;
                 }
                 const StateDecl &state = stateIt->second;
                 if (state.kind != StateDecl::Kind::Register ||
                     state.regToMemIntentStorage ||
-                    state.width <= 0 ||
-                    isWideLogicWidth(state.width) ||
-                    state.logicSlotIndex == kInvalidIndex)
+                    state.width <= 0)
                 {
-                    return std::nullopt;
+                    return false;
                 }
                 const auto operands = wOp.operands();
-                if (operands.size() < 3u || !isConstLogicAllOnes(graph, operands[2], state.width))
+                if (operands.size() < 3u)
                 {
-                    return std::nullopt;
+                    return false;
                 }
-                return resolveWatchedScalarCanon(operands[1], false);
+                const auto dataProd = resolveMaterializedComputeProducerSupernode(operands[1]);
+                if (!dataProd)
+                {
+                    return false;
+                }
+                if (*dataProd != kNoSupernode)
+                {
+                    outProducers.push_back(*dataProd);
+                }
+                if (!isConstLogicAllOnes(graph, operands[2], state.width))
+                {
+                    const auto maskProd = resolveMaterializedComputeProducerSupernode(operands[2]);
+                    if (!maskProd)
+                    {
+                        return false;
+                    }
+                    if (*maskProd != kNoSupernode)
+                    {
+                        outProducers.push_back(*maskProd);
+                    }
+                }
+                return true;
             };
 
-            constexpr std::size_t kMaxMaskWordsPerWatchedValue = 4u;
-            constexpr std::size_t kMaxWritesPerAlwaysChunk = 16u;
+            constexpr std::size_t kMaxMaskWordsPerWatchedEn = 8u;
+            constexpr std::size_t kMaxDirtyWordsPerSupernode = 16u;
+            constexpr std::size_t kMaxProducersPerChunk = 4u;
+            constexpr std::size_t kMaxProducersPerGatedGroup = 8u;
+            constexpr std::size_t kMaxWritesPerAlwaysChunk = 256u;
+            constexpr std::size_t kMinWritesForDynamicSubChunk = 128u;
+            constexpr std::size_t kMinEligibleWritesForDynamicSubChunk = 64u;
+            constexpr std::size_t kOutlineMinRunWrites = 128u;
+            constexpr std::size_t kTargetWritesPerCommitHelperCpp = 512u;
+            constexpr std::size_t kMaxHelpersPerCommitHelperCpp = 16u;
 
-            using MaskVecMap =
+            using EnMaskVecMap =
                 std::unordered_map<ValueId, std::vector<std::pair<std::size_t, std::uint64_t>>, ValueIdHash>;
-            const auto canAddMaskWord = [&](const MaskVecMap &maskMap,
-                                            ValueId canon,
-                                            std::size_t wordIdx) -> bool
+            using SnMaskMap =
+                std::unordered_map<uint32_t, std::map<std::size_t, std::uint64_t>>;
+
+            const auto canAddEnMaskWord = [&](const EnMaskVecMap &maskMap,
+                                              ValueId canon,
+                                              std::size_t wordIdx) -> bool
             {
                 const auto it = maskMap.find(canon);
                 if (it == maskMap.end())
@@ -31916,13 +32075,13 @@ template<class Index>
                         return true;
                     }
                 }
-                return it->second.size() < kMaxMaskWordsPerWatchedValue;
+                return it->second.size() < kMaxMaskWordsPerWatchedEn;
             };
 
-            const auto addMaskBit = [](MaskVecMap &maskMap,
-                                       ValueId canon,
-                                       std::size_t wordIdx,
-                                       std::uint64_t bitMask)
+            const auto addEnMaskBit = [](EnMaskVecMap &maskMap,
+                                         ValueId canon,
+                                         std::size_t wordIdx,
+                                         std::uint64_t bitMask)
             {
                 auto &vec = maskMap[canon];
                 for (auto &[w, m] : vec)
@@ -31936,6 +32095,18 @@ template<class Index>
                 vec.emplace_back(wordIdx, bitMask);
             };
 
+            const auto canAddSnDirtyWord = [&](const SnMaskMap &maskMap,
+                                               uint32_t sn,
+                                               std::size_t wordIdx) -> bool
+            {
+                const auto it = maskMap.find(sn);
+                if (it == maskMap.end() || it->second.contains(wordIdx))
+                {
+                    return true;
+                }
+                return it->second.size() < kMaxDirtyWordsPerSupernode;
+            };
+
             std::size_t alwaysWordCount = 0u;
             std::size_t curAlwaysWord = kInvalidIndex;
             std::size_t curAlwaysNextBit = 64u;
@@ -31946,6 +32117,18 @@ template<class Index>
             std::size_t curGuardNextBit = 64u;
             std::string curGuardWordEvent;
 
+            std::size_t enOnlyWordCount = 0u;
+            std::size_t curEnOnlyWord = kInvalidIndex;
+            std::size_t curEnOnlyNextBit = 64u;
+            std::string curEnOnlyWordEvent;
+
+            const auto previewAlwaysWord = [&](const std::string &eventExpr) -> std::size_t
+            {
+                return (curAlwaysWord == kInvalidIndex || curAlwaysNextBit >= 64u ||
+                        curAlwaysWordEvent != eventExpr)
+                           ? alwaysWordCount
+                           : curAlwaysWord;
+            };
             const auto allocAlwaysBit = [&](const std::string &eventExpr) -> std::pair<std::size_t, std::size_t>
             {
                 if (curAlwaysWord == kInvalidIndex || curAlwaysNextBit >= 64u ||
@@ -31958,6 +32141,13 @@ template<class Index>
                 return {curAlwaysWord, curAlwaysNextBit++};
             };
 
+            const auto previewGuardWord = [&](const std::string &eventExpr) -> std::size_t
+            {
+                return (curGuardWord == kInvalidIndex || curGuardNextBit >= 64u ||
+                        curGuardWordEvent != eventExpr)
+                           ? guardWordCount
+                           : curGuardWord;
+            };
             const auto allocGuardBit = [&](const std::string &eventExpr) -> std::pair<std::size_t, std::size_t>
             {
                 if (curGuardWord == kInvalidIndex || curGuardNextBit >= 64u ||
@@ -31970,11 +32160,184 @@ template<class Index>
                 return {curGuardWord, curGuardNextBit++};
             };
 
+            const auto previewEnOnlyWord = [&](const std::string &eventExpr) -> std::size_t
+            {
+                return (curEnOnlyWord == kInvalidIndex || curEnOnlyNextBit >= 64u ||
+                        curEnOnlyWordEvent != eventExpr)
+                           ? enOnlyWordCount
+                           : curEnOnlyWord;
+            };
+            const auto allocEnOnlyBit = [&](const std::string &eventExpr) -> std::pair<std::size_t, std::size_t>
+            {
+                if (curEnOnlyWord == kInvalidIndex || curEnOnlyNextBit >= 64u ||
+                    curEnOnlyWordEvent != eventExpr)
+                {
+                    curEnOnlyWord = enOnlyWordCount++;
+                    curEnOnlyNextBit = 0u;
+                    curEnOnlyWordEvent = eventExpr;
+                }
+                return {curEnOnlyWord, curEnOnlyNextBit++};
+            };
+
+            // Cluster eligible single-writer register items of a guard group by their
+            // producer compute supernode tuple into dirty chunks in commit_always_dirty_words_.
+            const auto buildSupernodeClusteredChunks =
+                [&](const std::vector<OperationId> &supernodeOps,
+                    std::size_t opIndex,
+                    std::size_t runEnd,
+                    const std::string &eventExpr,
+                    const CommitWriteGuardGroup &guardGroup,
+                    const SupernodeLocalExprContext &localExprContext,
+                    std::vector<std::size_t> &outUntrackedPos,
+                    std::vector<std::size_t> &outUntrackedRel,
+                    std::vector<EmitModel::SparseCommitAlwaysChunk> &outChunks,
+                    std::size_t &outClusteredWrites)
+            {
+                const std::span<const OperationId> runOpIds(
+                    supernodeOps.data() + opIndex, runEnd - opIndex);
+                const std::vector<LockstepCommitScalarStateWriteGroup> lockstepGroups =
+                    eventQualifiedBitmapContinuation
+                        ? buildLockstepCommitScalarStateWriteGroups(
+                              graph, model, runOpIds, guardGroup, &localExprContext)
+                        : std::vector<LockstepCommitScalarStateWriteGroup>{};
+                std::vector<std::size_t> lockstepGroupByRunIndex(runEnd - opIndex, kInvalidIndex);
+                for (std::size_t lgIdx = 0u; lgIdx < lockstepGroups.size(); ++lgIdx)
+                {
+                    for (std::size_t relIdx : lockstepGroups[lgIdx].runIndices)
+                    {
+                        lockstepGroupByRunIndex[relIdx] = lgIdx;
+                    }
+                }
+                struct ClusteredItem
+                {
+                    std::size_t leaderPos = 0;
+                    std::vector<std::size_t> memberRelIndices;
+                };
+                std::map<std::vector<uint32_t>, std::vector<ClusteredItem>> itemsByProducers;
+
+                for (std::size_t pos = 0u; pos < guardGroup.runIndices.size(); ++pos)
+                {
+                    const std::size_t relIdx = guardGroup.runIndices[pos];
+                    std::vector<std::size_t> memberRelIndices;
+                    if (lockstepGroupByRunIndex[relIdx] != kInvalidIndex)
+                    {
+                        const auto &lg = lockstepGroups[lockstepGroupByRunIndex[relIdx]];
+                        if (relIdx != lg.runIndices.front())
+                        {
+                            continue;
+                        }
+                        memberRelIndices = lg.runIndices;
+                    }
+                    else
+                    {
+                        memberRelIndices.push_back(relIdx);
+                    }
+
+                    std::vector<uint32_t> producers;
+                    bool allEligible = true;
+                    for (std::size_t mRelIdx : memberRelIndices)
+                    {
+                        const OperationId mOpId = supernodeOps[opIndex + mRelIdx];
+                        const Operation mOp = graph.getOperation(mOpId);
+                        if (!resolveSupernodeTrackedRegWriteProducers(mOpId, mOp, producers))
+                        {
+                            allEligible = false;
+                            break;
+                        }
+                    }
+                    if (allEligible)
+                    {
+                        sortUniqueVector(producers);
+                        if (producers.size() > kMaxProducersPerChunk)
+                        {
+                            allEligible = false;
+                        }
+                    }
+                    if (!allEligible)
+                    {
+                        outUntrackedPos.push_back(pos);
+                        outUntrackedRel.insert(
+                            outUntrackedRel.end(), memberRelIndices.begin(), memberRelIndices.end());
+                        continue;
+                    }
+                    itemsByProducers[producers].push_back(ClusteredItem{
+                        .leaderPos = pos,
+                        .memberRelIndices = std::move(memberRelIndices),
+                    });
+                }
+
+                for (const auto &[producers, items] : itemsByProducers)
+                {
+                    std::size_t chunkOpenIdx = kInvalidIndex;
+                    std::size_t chunkOpenWrites = 0u;
+                    for (const auto &item : items)
+                    {
+                        const std::size_t itemWrites = item.memberRelIndices.size();
+                        if (chunkOpenIdx != kInvalidIndex &&
+                            chunkOpenWrites + itemWrites > kMaxWritesPerAlwaysChunk)
+                        {
+                            chunkOpenIdx = kInvalidIndex;
+                            chunkOpenWrites = 0u;
+                        }
+                        if (chunkOpenIdx == kInvalidIndex)
+                        {
+                            const std::size_t pw = previewAlwaysWord(eventExpr);
+                            const bool fitsCap = std::all_of(
+                                producers.begin(),
+                                producers.end(),
+                                [&](uint32_t sn) {
+                                    return canAddSnDirtyWord(model.commitAlwaysDirtyMasksBySupernode, sn, pw);
+                                });
+                            if (!fitsCap)
+                            {
+                                outUntrackedPos.push_back(item.leaderPos);
+                                outUntrackedRel.insert(
+                                    outUntrackedRel.end(),
+                                    item.memberRelIndices.begin(),
+                                    item.memberRelIndices.end());
+                                continue;
+                            }
+                            const auto [wIdx, bIdx] = allocAlwaysBit(eventExpr);
+                            chunkOpenIdx = outChunks.size();
+                            chunkOpenWrites = 0u;
+                            const std::uint64_t bitMask = UINT64_C(1) << bIdx;
+                            outChunks.push_back(EmitModel::SparseCommitAlwaysChunk{
+                                .wordIndex = wIdx,
+                                .bitIndex = static_cast<unsigned>(bIdx),
+                                .bitMask = bitMask,
+                            });
+                            for (uint32_t sn : producers)
+                            {
+                                model.commitAlwaysDirtyMasksBySupernode[sn][wIdx] |= bitMask;
+                            }
+                        }
+                        auto &activeChunk = outChunks[chunkOpenIdx];
+                        activeChunk.posIndices.push_back(item.leaderPos);
+                        activeChunk.memberRelIndices.insert(
+                            activeChunk.memberRelIndices.end(),
+                            item.memberRelIndices.begin(),
+                            item.memberRelIndices.end());
+                        chunkOpenWrites += itemWrites;
+                        outClusteredWrites += itemWrites;
+                    }
+                }
+                // Keep memberRelIndices within each chunk sorted in original run order.
+                for (auto &chunk : outChunks)
+                {
+                    std::sort(chunk.memberRelIndices.begin(), chunk.memberRelIndices.end());
+                }
+                std::sort(outUntrackedRel.begin(), outUntrackedRel.end());
+            };
+
             std::size_t totalPlannedRuns = 0u;
             std::size_t totalAlwaysChunks = 0u;
             std::size_t totalAlwaysWrites = 0u;
+            std::size_t totalSubChunkGroups = 0u;
+            std::size_t totalSubChunkWrites = 0u;
             std::size_t totalGatedGroups = 0u;
             std::size_t totalGatedWrites = 0u;
+            std::size_t totalEnOnlyGroups = 0u;
+            std::size_t totalEnOnlyWrites = 0u;
 
             for (uint32_t supernodeId : model.commitSupernodeIds)
             {
@@ -32090,7 +32453,7 @@ template<class Index>
                         break;
                     }
                     const std::size_t runEnd = runPlan->end;
-                    if (*eventExpr == "true")
+                    if (*eventExpr == "true" || (runEnd - opIndex) < model.sparseCommitMinWrites)
                     {
                         opIndex = runEnd;
                         continue;
@@ -32115,6 +32478,147 @@ template<class Index>
                         }
                     }
 
+                    // Collect multi-writer state symbols per guard group to guarantee 100% exact
+                    // write-after-write ordering for multi-port memories and multi-writer states.
+                    std::vector<std::unordered_set<std::string>> groupMultiWriterSymbols(guardGroups.size());
+                    std::unordered_map<std::string, std::size_t> multiWriterGroupCount;
+                    for (std::size_t gIdx = 0u; gIdx < guardGroups.size(); ++gIdx)
+                    {
+                        for (std::size_t relIdx : guardGroups[gIdx].runIndices)
+                        {
+                            const OperationId mOpId = supernodeOps[opIndex + relIdx];
+                            const auto writeIt = model.writeByOp.find(mOpId);
+                            if (writeIt == model.writeByOp.end())
+                            {
+                                continue;
+                            }
+                            const auto countIt = model.stateWriteCountBySymbol.find(writeIt->second.symbol);
+                            if (countIt != model.stateWriteCountBySymbol.end() && countIt->second > 1u)
+                            {
+                                if (groupMultiWriterSymbols[gIdx].insert(writeIt->second.symbol).second)
+                                {
+                                    ++multiWriterGroupCount[writeIt->second.symbol];
+                                }
+                            }
+                        }
+                    }
+
+                    // Pre-check shared watchable bool enable for every gated guard group.
+                    std::vector<std::optional<ValueId>> sharedEnByGroup(guardGroups.size());
+                    for (std::size_t gIdx = 0u; gIdx < guardGroups.size(); ++gIdx)
+                    {
+                        if (affineGuardIndices.contains(gIdx))
+                        {
+                            continue;
+                        }
+                        const auto &guardGroup = guardGroups[gIdx];
+                        if (guardGroup.runIndices.empty() ||
+                            guardGroup.condExpr == "true" ||
+                            guardGroup.condExpr == "false")
+                        {
+                            continue;
+                        }
+                        std::optional<ValueId> sharedEn;
+                        bool ok = true;
+                        for (std::size_t relIdx : guardGroup.runIndices)
+                        {
+                            const OperationId mOpId = supernodeOps[opIndex + relIdx];
+                            const auto operands = graph.opOperands(mOpId);
+                            if (operands.empty())
+                            {
+                                ok = false;
+                                break;
+                            }
+                            const auto enCanon = resolveWatchedBoolEnCanon(operands[0]);
+                            if (!enCanon)
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if (!sharedEn)
+                            {
+                                sharedEn = *enCanon;
+                            }
+                            else if (*sharedEn != *enCanon)
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok && sharedEn)
+                        {
+                            sharedEnByGroup[gIdx] = *sharedEn;
+                        }
+                    }
+
+                    // Determine which guard groups can safely participate in enOnlyGuardGroups
+                    // without reordering across an unhandled/affine/always writer of any shared
+                    // multi-writer state symbol.
+                    std::vector<bool> groupMultiWriterCollisionWithOther(guardGroups.size(), false);
+                    for (std::size_t gIdx = 0u; gIdx < guardGroups.size(); ++gIdx)
+                    {
+                        for (const auto &sym : groupMultiWriterSymbols[gIdx])
+                        {
+                            if (multiWriterGroupCount[sym] > 1u)
+                            {
+                                groupMultiWriterCollisionWithOther[gIdx] = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    std::vector<bool> enOnlyCandidate(guardGroups.size(), false);
+                    for (std::size_t gIdx = 0u; gIdx < guardGroups.size(); ++gIdx)
+                    {
+                        if (!affineGuardIndices.contains(gIdx) && sharedEnByGroup[gIdx].has_value())
+                        {
+                            enOnlyCandidate[gIdx] = true;
+                        }
+                    }
+                    // Fixed-point demotion: any multi-writer symbol touched by a non-enOnly
+                    // guard group cannot have other writers hoisted into enOnlyGuardGroups.
+                    std::unordered_set<std::string> blockedMultiWriterSymbols;
+                    for (std::size_t gIdx = 0u; gIdx < guardGroups.size(); ++gIdx)
+                    {
+                        if (!enOnlyCandidate[gIdx])
+                        {
+                            for (const auto &sym : groupMultiWriterSymbols[gIdx])
+                            {
+                                blockedMultiWriterSymbols.insert(sym);
+                            }
+                        }
+                    }
+                    bool demoted = true;
+                    while (demoted)
+                    {
+                        demoted = false;
+                        for (std::size_t gIdx = 0u; gIdx < guardGroups.size(); ++gIdx)
+                        {
+                            if (!enOnlyCandidate[gIdx])
+                            {
+                                continue;
+                            }
+                            bool hitsBlocked = false;
+                            for (const auto &sym : groupMultiWriterSymbols[gIdx])
+                            {
+                                if (blockedMultiWriterSymbols.contains(sym))
+                                {
+                                    hitsBlocked = true;
+                                    break;
+                                }
+                            }
+                            if (hitsBlocked)
+                            {
+                                enOnlyCandidate[gIdx] = false;
+                                for (const auto &sym : groupMultiWriterSymbols[gIdx])
+                                {
+                                    blockedMultiWriterSymbols.insert(sym);
+                                }
+                                demoted = true;
+                            }
+                        }
+                    }
+
                     EmitModel::SparseCommitRunPlan sparsePlan;
                     for (std::size_t gIdx = 0u; gIdx < guardGroups.size(); ++gIdx)
                     {
@@ -32130,232 +32634,329 @@ template<class Index>
 
                         if (guardGroup.condExpr == "true")
                         {
-                            sparsePlan.alwaysGuardGroupIndex = gIdx;
-                            sparsePlan.handledGuardGroupIndices.insert(gIdx);
-
-                            const std::vector<LockstepCommitScalarStateWriteGroup> lockstepGroups =
-                                eventQualifiedBitmapContinuation
-                                    ? buildLockstepCommitScalarStateWriteGroups(
-                                          graph, model, runOpIds, guardGroup, &localExprContext)
-                                    : std::vector<LockstepCommitScalarStateWriteGroup>{};
-                            std::vector<std::size_t> lockstepGroupByRunIndex(
-                                runEnd - opIndex, kInvalidIndex);
-                            for (std::size_t lgIdx = 0u; lgIdx < lockstepGroups.size(); ++lgIdx)
+                            // Do not reorder an always group past earlier groups if it has a
+                            // multi-writer collision with another group in the same run.
+                            if (gIdx != 0u && groupMultiWriterCollisionWithOther[gIdx])
                             {
-                                for (std::size_t relIdx : lockstepGroups[lgIdx].runIndices)
+                                continue;
+                            }
+                            std::vector<std::size_t> untrackedPos;
+                            std::vector<std::size_t> untrackedRel;
+                            std::vector<EmitModel::SparseCommitAlwaysChunk> chunks;
+                            std::size_t clusteredWrites = 0u;
+                            buildSupernodeClusteredChunks(
+                                supernodeOps, opIndex, runEnd, *eventExpr, guardGroup,
+                                localExprContext, untrackedPos, untrackedRel, chunks, clusteredWrites);
+                            if (!chunks.empty())
+                            {
+                                sparsePlan.alwaysGuardGroupIndex = gIdx;
+                                sparsePlan.untrackedAlwaysPosIndices = std::move(untrackedPos);
+                                sparsePlan.untrackedAlwaysRelIndices = std::move(untrackedRel);
+                                sparsePlan.alwaysChunks = std::move(chunks);
+                                sparsePlan.handledGuardGroupIndices.insert(gIdx);
+                                totalAlwaysChunks += sparsePlan.alwaysChunks.size();
+                                totalAlwaysWrites += clusteredWrites;
+                            }
+                            continue;
+                        }
+                        if (guardGroup.condExpr == "false")
+                        {
+                            continue;
+                        }
+
+                        // Case 1: Giant dynamic clock-gated guard group (>= 32 writes) ->
+                        // sub-chunk single-writer register writes by producer supernode!
+                        if (guardGroup.runIndices.size() >= kMinWritesForDynamicSubChunk &&
+                            (!groupMultiWriterCollisionWithOther[gIdx] || enOnlyCandidate[gIdx]))
+                        {
+                            std::size_t eligibleCount = 0u;
+                            std::vector<uint32_t> probeProds;
+                            for (std::size_t relIdx : guardGroup.runIndices)
+                            {
+                                probeProds.clear();
+                                const OperationId mOpId = supernodeOps[opIndex + relIdx];
+                                const Operation mOp = graph.getOperation(mOpId);
+                                if (resolveSupernodeTrackedRegWriteProducers(mOpId, mOp, probeProds))
                                 {
-                                    lockstepGroupByRunIndex[relIdx] = lgIdx;
+                                    ++eligibleCount;
                                 }
                             }
-                            const auto sameReaderGroups = buildSameReaderCommitScalarWriteGroups(
-                                graph, model, runOpIds, guardGroup, lockstepGroupByRunIndex);
-                            std::unordered_map<std::size_t, std::size_t> sameReaderGroupByRunIndex;
-                            for (std::size_t srIdx = 0u; srIdx < sameReaderGroups.size(); ++srIdx)
+                            if (eligibleCount >= kMinEligibleWritesForDynamicSubChunk)
                             {
-                                for (std::size_t relIdx : sameReaderGroups[srIdx].runIndices)
+                                std::vector<std::size_t> subUntrackedPos;
+                                std::vector<std::size_t> subUntrackedRel;
+                                std::vector<EmitModel::SparseCommitAlwaysChunk> subChunks;
+                                std::size_t subClusteredWrites = 0u;
+                                buildSupernodeClusteredChunks(
+                                    supernodeOps, opIndex, runEnd, *eventExpr, guardGroup,
+                                    localExprContext, subUntrackedPos, subUntrackedRel, subChunks,
+                                    subClusteredWrites);
+                                if (!subChunks.empty())
                                 {
-                                    sameReaderGroupByRunIndex.emplace(relIdx, srIdx);
-                                }
-                            }
-
-                            std::size_t chunkOpenIdx = kInvalidIndex;
-                            std::size_t chunkOpenWriteCount = 0u;
-                            for (std::size_t pos = 0u; pos < guardGroup.runIndices.size(); ++pos)
-                            {
-                                const std::size_t relIdx = guardGroup.runIndices[pos];
-                                std::vector<std::size_t> memberRelIndices;
-                                if (lockstepGroupByRunIndex[relIdx] != kInvalidIndex)
-                                {
-                                    const auto &lg = lockstepGroups[lockstepGroupByRunIndex[relIdx]];
-                                    if (relIdx != lg.runIndices.front())
+                                    const std::size_t sgIdx = sparsePlan.subChunkedGroups.size();
+                                    EmitModel::SparseCommitSubChunkedGroup subGroup{
+                                        .guardGroupIndex = gIdx,
+                                        .untrackedRelIndices = std::move(subUntrackedRel),
+                                        .subChunks = std::move(subChunks),
+                                    };
+                                    bool attachedToEnOnly = false;
+                                    if (enOnlyCandidate[gIdx] && sharedEnByGroup[gIdx].has_value())
                                     {
-                                        continue;
-                                    }
-                                    memberRelIndices = lg.runIndices;
-                                }
-                                else if (const auto srIt = sameReaderGroupByRunIndex.find(relIdx);
-                                         srIt != sameReaderGroupByRunIndex.end())
-                                {
-                                    const auto &srg = sameReaderGroups[srIt->second];
-                                    if (relIdx != srg.runIndices.front())
-                                    {
-                                        continue;
-                                    }
-                                    memberRelIndices = srg.runIndices;
-                                }
-                                else
-                                {
-                                    memberRelIndices.push_back(relIdx);
-                                }
-
-                                std::vector<ValueId> memberDataCanons;
-                                memberDataCanons.reserve(memberRelIndices.size());
-                                bool allMembersEligible = true;
-                                for (std::size_t mRelIdx : memberRelIndices)
-                                {
-                                    const OperationId mOpId = supernodeOps[opIndex + mRelIdx];
-                                    const Operation mOp = graph.getOperation(mOpId);
-                                    const auto dataCanon = resolveEligibleSingleScalarRegWriteData(mOpId, mOp);
-                                    if (!dataCanon)
-                                    {
-                                        allMembersEligible = false;
-                                        break;
-                                    }
-                                    memberDataCanons.push_back(*dataCanon);
-                                }
-                                if (!allMembersEligible)
-                                {
-                                    sparsePlan.untrackedAlwaysPosIndices.push_back(pos);
-                                    continue;
-                                }
-
-                                const std::size_t itemWriteCount = memberRelIndices.size();
-                                if (chunkOpenIdx != kInvalidIndex &&
-                                    chunkOpenWriteCount + itemWriteCount > kMaxWritesPerAlwaysChunk)
-                                {
-                                    chunkOpenIdx = kInvalidIndex;
-                                    chunkOpenWriteCount = 0u;
-                                }
-
-                                if (chunkOpenIdx != kInvalidIndex)
-                                {
-                                    const std::size_t wIdx = sparsePlan.alwaysChunks[chunkOpenIdx].wordIndex;
-                                    const bool fitsCap = std::all_of(
-                                        memberDataCanons.begin(),
-                                        memberDataCanons.end(),
-                                        [&](ValueId c)
-                                        { return canAddMaskWord(model.commitAlwaysDirtyMasksByDataValue, c, wIdx); });
-                                    if (!fitsCap)
-                                    {
-                                        sparsePlan.untrackedAlwaysPosIndices.push_back(pos);
-                                        continue;
-                                    }
-                                }
-                                else
-                                {
-                                    const std::size_t previewWord =
-                                        (curAlwaysWord == kInvalidIndex || curAlwaysNextBit >= 64u ||
-                                         curAlwaysWordEvent != *eventExpr)
-                                            ? alwaysWordCount
-                                            : curAlwaysWord;
-                                    const bool fitsCap = std::all_of(
-                                        memberDataCanons.begin(),
-                                        memberDataCanons.end(),
-                                        [&](ValueId c)
+                                        const std::size_t pw = previewEnOnlyWord(*eventExpr);
+                                        if (canAddEnMaskWord(model.commitEnOnlyMasksByEnValue,
+                                                             *sharedEnByGroup[gIdx], pw))
                                         {
-                                            return canAddMaskWord(
-                                                model.commitAlwaysDirtyMasksByDataValue, c, previewWord);
-                                        });
-                                    if (!fitsCap)
+                                            const auto [wIdx, bIdx] = allocEnOnlyBit(*eventExpr);
+                                            const std::uint64_t bitMask = UINT64_C(1) << bIdx;
+                                            addEnMaskBit(model.commitEnOnlyMasksByEnValue,
+                                                         *sharedEnByGroup[gIdx], wIdx, bitMask);
+                                            subGroup.hasEnBit = true;
+                                            subGroup.enWordIndex = wIdx;
+                                            subGroup.enBitIndex = static_cast<unsigned>(bIdx);
+                                            sparsePlan.enOnlyGuardGroups.push_back(
+                                                EmitModel::SparseCommitEnOnlyGroup{
+                                                    .guardGroupIndex = gIdx,
+                                                    .wordIndex = wIdx,
+                                                    .bitIndex = static_cast<unsigned>(bIdx),
+                                                    .subChunkGroupIndex = sgIdx,
+                                                });
+                                            attachedToEnOnly = true;
+                                        }
+                                    }
+                                    if (!attachedToEnOnly && !groupMultiWriterCollisionWithOther[gIdx])
                                     {
-                                        sparsePlan.untrackedAlwaysPosIndices.push_back(pos);
+                                        sparsePlan.inlineSubChunkGroupIndices.push_back(sgIdx);
+                                    }
+                                    if (attachedToEnOnly || !groupMultiWriterCollisionWithOther[gIdx])
+                                    {
+                                        sparsePlan.subChunkedGroups.push_back(std::move(subGroup));
+                                        sparsePlan.handledGuardGroupIndices.insert(gIdx);
+                                        ++totalSubChunkGroups;
+                                        totalSubChunkWrites += subClusteredWrites;
                                         continue;
                                     }
-                                    const auto [wIdx, bIdx] = allocAlwaysBit(*eventExpr);
-                                    chunkOpenIdx = sparsePlan.alwaysChunks.size();
-                                    chunkOpenWriteCount = 0u;
-                                    sparsePlan.alwaysChunks.push_back(EmitModel::SparseCommitAlwaysChunk{
-                                        .wordIndex = wIdx,
-                                        .bitIndex = static_cast<unsigned>(bIdx),
-                                    });
-                                    ++totalAlwaysChunks;
                                 }
-
-                                auto &activeChunk = sparsePlan.alwaysChunks[chunkOpenIdx];
-                                activeChunk.posIndices.push_back(pos);
-                                chunkOpenWriteCount += itemWriteCount;
-                                totalAlwaysWrites += itemWriteCount;
-                                const std::uint64_t bitMask = UINT64_C(1) << activeChunk.bitIndex;
-                                for (ValueId c : memberDataCanons)
-                                {
-                                    addMaskBit(model.commitAlwaysDirtyMasksByDataValue,
-                                               c,
-                                               activeChunk.wordIndex,
-                                               bitMask);
-                                }
-                            }
-                            if (sparsePlan.alwaysChunks.empty())
-                            {
-                                sparsePlan.alwaysGuardGroupIndex = kInvalidIndex;
-                                sparsePlan.untrackedAlwaysPosIndices.clear();
-                                sparsePlan.handledGuardGroupIndices.erase(gIdx);
                             }
                         }
-                        else if (guardGroup.condExpr != "false")
+
+                        // Case 2: Small/medium all-single-writer register gated group with
+                        // watchable bool enable -> track BOTH en_active & supernode group_dirty.
+                        if (sharedEnByGroup[gIdx].has_value() && groupMultiWriterSymbols[gIdx].empty())
                         {
-                            std::optional<ValueId> sharedEnCanon;
-                            std::vector<ValueId> groupDataCanons;
-                            groupDataCanons.reserve(guardGroup.runIndices.size());
-                            bool groupEligible = true;
+                            std::vector<uint32_t> groupProducers;
+                            bool allTrackedReg = true;
                             for (std::size_t relIdx : guardGroup.runIndices)
                             {
                                 const OperationId mOpId = supernodeOps[opIndex + relIdx];
                                 const Operation mOp = graph.getOperation(mOpId);
-                                const auto operands = mOp.operands();
-                                if (operands.empty())
+                                if (!resolveSupernodeTrackedRegWriteProducers(mOpId, mOp, groupProducers))
                                 {
-                                    groupEligible = false;
+                                    allTrackedReg = false;
                                     break;
                                 }
-                                const auto enCanon = resolveWatchedScalarCanon(operands[0], true);
-                                const auto dataCanon = resolveEligibleSingleScalarRegWriteData(mOpId, mOp);
-                                if (!enCanon || !dataCanon)
-                                {
-                                    groupEligible = false;
-                                    break;
-                                }
-                                if (!sharedEnCanon)
-                                {
-                                    sharedEnCanon = *enCanon;
-                                }
-                                else if (*sharedEnCanon != *enCanon)
-                                {
-                                    groupEligible = false;
-                                    break;
-                                }
-                                groupDataCanons.push_back(*dataCanon);
                             }
-                            if (!groupEligible || !sharedEnCanon)
+                            if (allTrackedReg)
                             {
+                                sortUniqueVector(groupProducers);
+                                if (groupProducers.size() <= kMaxProducersPerGatedGroup)
+                                {
+                                    const std::size_t pw = previewGuardWord(*eventExpr);
+                                    const bool fitsCap =
+                                        canAddEnMaskWord(model.commitEnActiveMasksByEnValue,
+                                                         *sharedEnByGroup[gIdx], pw) &&
+                                        std::all_of(
+                                            groupProducers.begin(),
+                                            groupProducers.end(),
+                                            [&](uint32_t sn) {
+                                                return canAddSnDirtyWord(
+                                                    model.commitGroupDirtyMasksBySupernode, sn, pw);
+                                            });
+                                    if (fitsCap)
+                                    {
+                                        const auto [wIdx, bIdx] = allocGuardBit(*eventExpr);
+                                        const std::uint64_t bitMask = UINT64_C(1) << bIdx;
+                                        addEnMaskBit(model.commitEnActiveMasksByEnValue,
+                                                     *sharedEnByGroup[gIdx], wIdx, bitMask);
+                                        for (uint32_t sn : groupProducers)
+                                        {
+                                            model.commitGroupDirtyMasksBySupernode[sn][wIdx] |= bitMask;
+                                        }
+                                        sparsePlan.gatedGuardGroups.push_back(
+                                            EmitModel::SparseCommitGatedGroup{
+                                                .guardGroupIndex = gIdx,
+                                                .wordIndex = wIdx,
+                                                .bitIndex = static_cast<unsigned>(bIdx),
+                                                .memberRelIndices = guardGroup.runIndices,
+                                            });
+                                        sparsePlan.handledGuardGroupIndices.insert(gIdx);
+                                        ++totalGatedGroups;
+                                        totalGatedWrites += guardGroup.runIndices.size();
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Case 3: General en-only gated guard group (kMemoryWritePort,
+                        // kMemoryFillPort, wide/multi-writer/shadow/demand-mux gated groups)
+                        // with a watchable bool enable.
+                        if (enOnlyCandidate[gIdx] && sharedEnByGroup[gIdx].has_value())
+                        {
+                            const std::size_t pw = previewEnOnlyWord(*eventExpr);
+                            if (canAddEnMaskWord(model.commitEnOnlyMasksByEnValue,
+                                                 *sharedEnByGroup[gIdx], pw))
+                            {
+                                const auto [wIdx, bIdx] = allocEnOnlyBit(*eventExpr);
+                                const std::uint64_t bitMask = UINT64_C(1) << bIdx;
+                                addEnMaskBit(model.commitEnOnlyMasksByEnValue,
+                                             *sharedEnByGroup[gIdx], wIdx, bitMask);
+                                sparsePlan.enOnlyGuardGroups.push_back(
+                                    EmitModel::SparseCommitEnOnlyGroup{
+                                        .guardGroupIndex = gIdx,
+                                        .wordIndex = wIdx,
+                                        .bitIndex = static_cast<unsigned>(bIdx),
+                                        .subChunkGroupIndex = kInvalidIndex,
+                                        .memberRelIndices = guardGroup.runIndices,
+                                    });
+                                sparsePlan.handledGuardGroupIndices.insert(gIdx);
+                                ++totalEnOnlyGroups;
+                                totalEnOnlyWrites += guardGroup.runIndices.size();
                                 continue;
                             }
-
-                            const std::size_t previewWord =
-                                (curGuardWord == kInvalidIndex || curGuardNextBit >= 64u ||
-                                 curGuardWordEvent != *eventExpr)
-                                    ? guardWordCount
-                                    : curGuardWord;
-                            const bool fitsCap =
-                                canAddMaskWord(model.commitEnActiveMasksByEnValue, *sharedEnCanon, previewWord) &&
-                                std::all_of(
-                                    groupDataCanons.begin(),
-                                    groupDataCanons.end(),
-                                    [&](ValueId c)
-                                    { return canAddMaskWord(model.commitGroupDirtyMasksByDataValue, c, previewWord); });
-                            if (!fitsCap)
-                            {
-                                continue;
-                            }
-
-                            const auto [wIdx, bIdx] = allocGuardBit(*eventExpr);
-                            const std::uint64_t bitMask = UINT64_C(1) << bIdx;
-                            addMaskBit(model.commitEnActiveMasksByEnValue, *sharedEnCanon, wIdx, bitMask);
-                            for (ValueId c : groupDataCanons)
-                            {
-                                addMaskBit(model.commitGroupDirtyMasksByDataValue, c, wIdx, bitMask);
-                            }
-                            sparsePlan.gatedGuardGroups.push_back(EmitModel::SparseCommitGatedGroup{
-                                .guardGroupIndex = gIdx,
-                                .wordIndex = wIdx,
-                                .bitIndex = static_cast<unsigned>(bIdx),
-                            });
-                            sparsePlan.handledGuardGroupIndices.insert(gIdx);
-                            ++totalGatedGroups;
-                            totalGatedWrites += guardGroup.runIndices.size();
                         }
                     }
 
-                    if (!sparsePlan.alwaysChunks.empty() || !sparsePlan.gatedGuardGroups.empty())
+                    // Plan out-of-line split commit helper functions/TUs for medium/large runs.
+                    std::size_t runTrackedWrites = 0u;
+                    for (const auto &c : sparsePlan.alwaysChunks)
+                    {
+                        runTrackedWrites += c.memberRelIndices.size();
+                    }
+                    for (const auto &sg : sparsePlan.subChunkedGroups)
+                    {
+                        for (const auto &c : sg.subChunks)
+                        {
+                            runTrackedWrites += c.memberRelIndices.size();
+                        }
+                    }
+                    for (const auto &g : sparsePlan.gatedGuardGroups)
+                    {
+                        runTrackedWrites += g.memberRelIndices.size();
+                    }
+                    for (const auto &e : sparsePlan.enOnlyGuardGroups)
+                    {
+                        runTrackedWrites += e.memberRelIndices.size();
+                    }
+
+                    if (runTrackedWrites >= kOutlineMinRunWrites)
+                    {
+                        auto registerHelper = [&](EmitModel::SparseCommitHelperSpec::Kind kind,
+                                                  std::size_t subChunkGroupIndex,
+                                                  std::size_t wIdx,
+                                                  std::vector<std::size_t> entries,
+                                                  std::size_t estWrites) -> std::size_t
+                        {
+                            const std::size_t hIdx = model.commitHelperSpecs.size();
+                            model.commitHelperSpecs.push_back(EmitModel::SparseCommitHelperSpec{
+                                .helperIndex = hIdx,
+                                .fileIndex = 0u,
+                                .methodName = "eval_commit_sparse_" + std::to_string(hIdx) + "_",
+                                .kind = kind,
+                                .supernodeId = supernodeId,
+                                .opIndex = opIndex,
+                                .runEnd = runEnd,
+                                .subChunkGroupIndex = subChunkGroupIndex,
+                                .wordIndex = wIdx,
+                                .estimatedWrites = estWrites,
+                                .entryIndices = std::move(entries),
+                            });
+                            return hIdx;
+                        };
+
+                        if (!sparsePlan.alwaysChunks.empty())
+                        {
+                            std::map<std::size_t, std::vector<std::size_t>> byWord;
+                            for (std::size_t i = 0u; i < sparsePlan.alwaysChunks.size(); ++i)
+                            {
+                                byWord[sparsePlan.alwaysChunks[i].wordIndex].push_back(i);
+                            }
+                            for (auto &[wIdx, indices] : byWord)
+                            {
+                                std::size_t est = 0u;
+                                for (std::size_t i : indices) est += sparsePlan.alwaysChunks[i].memberRelIndices.size();
+                                const std::size_t hIdx = registerHelper(
+                                    EmitModel::SparseCommitHelperSpec::Kind::kAlwaysWord,
+                                    kInvalidIndex, wIdx, std::move(indices), est);
+                                sparsePlan.alwaysHelperByWord[wIdx] = hIdx;
+                            }
+                        }
+
+                        for (std::size_t sgIdx = 0u; sgIdx < sparsePlan.subChunkedGroups.size(); ++sgIdx)
+                        {
+                            auto &sg = sparsePlan.subChunkedGroups[sgIdx];
+                            std::map<std::size_t, std::vector<std::size_t>> byWord;
+                            for (std::size_t i = 0u; i < sg.subChunks.size(); ++i)
+                            {
+                                byWord[sg.subChunks[i].wordIndex].push_back(i);
+                            }
+                            for (auto &[wIdx, indices] : byWord)
+                            {
+                                std::size_t est = 0u;
+                                for (std::size_t i : indices) est += sg.subChunks[i].memberRelIndices.size();
+                                const std::size_t hIdx = registerHelper(
+                                    EmitModel::SparseCommitHelperSpec::Kind::kSubChunkWord,
+                                    sgIdx, wIdx, std::move(indices), est);
+                                sg.helperByWord[wIdx] = hIdx;
+                            }
+                        }
+
+                        if (!sparsePlan.gatedGuardGroups.empty())
+                        {
+                            std::map<std::size_t, std::vector<std::size_t>> byWord;
+                            for (std::size_t i = 0u; i < sparsePlan.gatedGuardGroups.size(); ++i)
+                            {
+                                byWord[sparsePlan.gatedGuardGroups[i].wordIndex].push_back(i);
+                            }
+                            for (auto &[wIdx, indices] : byWord)
+                            {
+                                std::size_t est = 0u;
+                                for (std::size_t i : indices) est += sparsePlan.gatedGuardGroups[i].memberRelIndices.size();
+                                const std::size_t hIdx = registerHelper(
+                                    EmitModel::SparseCommitHelperSpec::Kind::kGatedWord,
+                                    kInvalidIndex, wIdx, std::move(indices), est);
+                                sparsePlan.gatedHelperByWord[wIdx] = hIdx;
+                            }
+                        }
+
+                        if (!sparsePlan.enOnlyGuardGroups.empty())
+                        {
+                            std::map<std::size_t, std::vector<std::size_t>> byWord;
+                            for (std::size_t i = 0u; i < sparsePlan.enOnlyGuardGroups.size(); ++i)
+                            {
+                                byWord[sparsePlan.enOnlyGuardGroups[i].wordIndex].push_back(i);
+                            }
+                            for (auto &[wIdx, indices] : byWord)
+                            {
+                                std::size_t est = 0u;
+                                for (std::size_t i : indices)
+                                {
+                                    const auto &e = sparsePlan.enOnlyGuardGroups[i];
+                                    est += e.subChunkGroupIndex != kInvalidIndex
+                                               ? (sparsePlan.subChunkedGroups[e.subChunkGroupIndex].untrackedRelIndices.size() + 8u)
+                                               : e.memberRelIndices.size();
+                                }
+                                const std::size_t hIdx = registerHelper(
+                                    EmitModel::SparseCommitHelperSpec::Kind::kEnOnlyWord,
+                                    kInvalidIndex, wIdx, std::move(indices), est);
+                                sparsePlan.enOnlyHelperByWord[wIdx] = hIdx;
+                            }
+                        }
+                    }
+
+                    if (!sparsePlan.alwaysChunks.empty() ||
+                        !sparsePlan.gatedGuardGroups.empty() ||
+                        !sparsePlan.enOnlyGuardGroups.empty() ||
+                        !sparsePlan.subChunkedGroups.empty())
                     {
                         model.sparseCommitRunByAnchor.emplace(
                             sparseCommitRunAnchorKey(supernodeId, opIndex),
@@ -32366,18 +32967,51 @@ template<class Index>
                 }
             }
 
+            // Pack out-of-line commit helpers into parallel .cpp TUs.
+            if (!model.commitHelperSpecs.empty())
+            {
+                std::size_t curFileWrites = 0u;
+                std::vector<std::size_t> curFileHelpers;
+                for (auto &spec : model.commitHelperSpecs)
+                {
+                    if (!curFileHelpers.empty() &&
+                        (curFileWrites + spec.estimatedWrites > kTargetWritesPerCommitHelperCpp ||
+                         curFileHelpers.size() >= kMaxHelpersPerCommitHelperCpp))
+                    {
+                        model.commitHelperFiles.push_back(std::move(curFileHelpers));
+                        curFileHelpers.clear();
+                        curFileWrites = 0u;
+                    }
+                    spec.fileIndex = model.commitHelperFiles.size();
+                    curFileHelpers.push_back(spec.helperIndex);
+                    curFileWrites += std::max<std::size_t>(spec.estimatedWrites, 1u);
+                }
+                if (!curFileHelpers.empty())
+                {
+                    model.commitHelperFiles.push_back(std::move(curFileHelpers));
+                }
+            }
+
             model.commitAlwaysDirtyWordCount = alwaysWordCount;
             model.commitGuardWordCount = guardWordCount;
+            model.commitEnOnlyWordCount = enOnlyWordCount;
             model.commitEnActiveInitWords.assign(guardWordCount, UINT64_C(0));
             std::fprintf(stderr,
-                         "[GRHSIM_SPARSE_COMMIT_DIRTY] enabled=1 runs=%zu always_chunks=%zu always_writes=%zu always_words=%zu gated_groups=%zu gated_writes=%zu guard_words=%zu\n",
+                         "[GRHSIM_SPARSE_COMMIT_DIRTY] enabled=1 runs=%zu always_chunks=%zu always_writes=%zu always_words=%zu subchunk_groups=%zu subchunk_writes=%zu gated_groups=%zu gated_writes=%zu guard_words=%zu en_only_groups=%zu en_only_writes=%zu en_only_words=%zu commit_helpers=%zu commit_helper_files=%zu\n",
                          totalPlannedRuns,
                          totalAlwaysChunks,
                          totalAlwaysWrites,
                          alwaysWordCount,
+                         totalSubChunkGroups,
+                         totalSubChunkWrites,
                          totalGatedGroups,
                          totalGatedWrites,
-                         guardWordCount);
+                         guardWordCount,
+                         totalEnOnlyGroups,
+                         totalEnOnlyWrites,
+                         enOnlyWordCount,
+                         model.commitHelperSpecs.size(),
+                         model.commitHelperFiles.size());
         }
 
         bool buildColdEventSinkChunks(const Graph &graph,
@@ -32385,6 +33019,9 @@ template<class Index>
                                       std::string &error)
         {
             model.coldEventSinkChunks.clear();
+            model.coldEventSinkEventGroups.clear();
+            model.coldSinkDirtyWordCount = 0;
+            model.coldSinkDirtyMasksByCondValue.clear();
             if (model.orderedColdEventSinkOps.empty())
             {
                 return true;
@@ -32427,6 +33064,215 @@ template<class Index>
             return true;
         }
 
+        void buildColdEventSinkDirtyPlan(const Graph &graph,
+                                         EmitModel &model,
+                                         const PriorityMuxCommitDemandPlan &priorityMuxCommitDemandPlan)
+        {
+            model.coldEventSinkEventGroups.clear();
+            model.coldSinkDirtyWordCount = 0;
+            model.coldSinkDirtyMasksByCondValue.clear();
+            for (auto &chunk : model.coldEventSinkChunks)
+            {
+                chunk.dirtyTracked = false;
+                chunk.dirtyWordIndex = 0;
+                chunk.dirtyBitIndex = 0;
+            }
+            if (model.coldEventSinkChunks.empty())
+            {
+                return;
+            }
+
+            std::unordered_set<ValueId, ValueIdHash> demandEvaluatedValues;
+            for (const auto &[writeOpId, chain] : priorityMuxCommitDemandPlan.chainsByWrite)
+            {
+                (void)writeOpId;
+                demandEvaluatedValues.insert(chain.result);
+                demandEvaluatedValues.insert(canonicalMaterializedStorageValue(model, chain.result));
+            }
+
+            const auto isWatchableColdCondProducer = [&](ValueId v) -> bool
+            {
+                const OperationId defId = graph.valueDef(v);
+                if (!defId.valid())
+                {
+                    return false;
+                }
+                const OperationKind kind = graph.opKind(defId);
+                return isPureEventComputeProducerKind(kind) ||
+                       kind == OperationKind::kDpicCall ||
+                       kind == OperationKind::kSystemFunction;
+            };
+
+            const auto resolveWatchedColdCond = [&](ValueId val) -> std::optional<ValueId>
+            {
+                if (!val.valid() || !isMaterializedValue(model, val) ||
+                    model.directStateReadSymbolByValue.contains(val) ||
+                    model.directInvertedBoolStateValues.contains(val) ||
+                    model.inputFieldByValue.contains(val) ||
+                    model.accumulateInlineExprByValue.contains(val) ||
+                    demandEvaluatedValues.contains(val) ||
+                    model.coveredStateViews.contains(val))
+                {
+                    return std::nullopt;
+                }
+                const ValueId canon = canonicalMaterializedStorageValue(model, val);
+                if (!canon.valid() ||
+                    demandEvaluatedValues.contains(canon) ||
+                    model.coveredStateViews.contains(canon) ||
+                    !model.valueScalarSlotByValue.contains(canon))
+                {
+                    return std::nullopt;
+                }
+                if (!isWatchableColdCondProducer(val) || !isWatchableColdCondProducer(canon))
+                {
+                    return std::nullopt;
+                }
+                return canon;
+            };
+
+            constexpr std::size_t kMaxColdSinkMaskWordsPerCondValue = 4u;
+            const auto canAddMaskWord = [&](ValueId canon, std::size_t wordIdx) -> bool
+            {
+                const auto it = model.coldSinkDirtyMasksByCondValue.find(canon);
+                if (it == model.coldSinkDirtyMasksByCondValue.end())
+                {
+                    return true;
+                }
+                for (const auto &[w, m] : it->second)
+                {
+                    (void)m;
+                    if (w == wordIdx)
+                    {
+                        return true;
+                    }
+                }
+                return it->second.size() < kMaxColdSinkMaskWordsPerCondValue;
+            };
+            const auto addMaskBit = [&](ValueId canon, std::size_t wordIdx, std::uint64_t bitMask)
+            {
+                auto &vec = model.coldSinkDirtyMasksByCondValue[canon];
+                for (auto &[w, m] : vec)
+                {
+                    if (w == wordIdx)
+                    {
+                        m |= bitMask;
+                        return;
+                    }
+                }
+                vec.emplace_back(wordIdx, bitMask);
+            };
+
+            std::size_t dirtyWordCount = 0u;
+            std::size_t curWord = kInvalidIndex;
+            std::size_t curBit = 64u;
+            std::size_t trackedChunks = 0u;
+            std::size_t untrackedChunks = 0u;
+
+            std::size_t cIdx = 0u;
+            while (cIdx < model.coldEventSinkChunks.size())
+            {
+                const std::string &evExpr = model.coldEventSinkChunks[cIdx].eventExpr;
+                const std::size_t groupIdx = model.coldEventSinkEventGroups.size();
+                EmitModel::ColdEventSinkEventGroup evGroup;
+                evGroup.index = groupIdx;
+                evGroup.methodName = "dispatch_cold_event_sinks_ev" + std::to_string(groupIdx) + "_";
+                evGroup.eventExpr = evExpr;
+
+                while (cIdx < model.coldEventSinkChunks.size() &&
+                       model.coldEventSinkChunks[cIdx].eventExpr == evExpr)
+                {
+                    auto &chunk = model.coldEventSinkChunks[cIdx];
+                    bool canTrack = model.coldSinkDirtyTracking &&
+                                    !chunk.ops.empty() &&
+                                    !chunk.distinctCondExprs.empty() &&
+                                    std::find(chunk.distinctCondExprs.begin(),
+                                              chunk.distinctCondExprs.end(),
+                                              "true") == chunk.distinctCondExprs.end();
+                    std::vector<ValueId> dynamicCondCanons;
+                    if (canTrack)
+                    {
+                        std::unordered_set<ValueId, ValueIdHash> seenCanons;
+                        for (OperationId opId : chunk.ops)
+                        {
+                            const auto operands = graph.opOperands(opId);
+                            if (operands.empty())
+                            {
+                                canTrack = false;
+                                break;
+                            }
+                            const auto canon = resolveWatchedColdCond(operands[0]);
+                            if (!canon)
+                            {
+                                canTrack = false;
+                                break;
+                            }
+                            const OperationId defId = graph.valueDef(*canon);
+                            if (defId.valid() && graph.opKind(defId) == OperationKind::kConstant)
+                            {
+                                continue;
+                            }
+                            if (seenCanons.insert(*canon).second)
+                            {
+                                dynamicCondCanons.push_back(*canon);
+                            }
+                        }
+                    }
+                    if (canTrack)
+                    {
+                        const std::size_t previewWord =
+                            (curWord == kInvalidIndex || curBit >= 64u) ? dirtyWordCount : curWord;
+                        const bool fitsCap = std::all_of(
+                            dynamicCondCanons.begin(),
+                            dynamicCondCanons.end(),
+                            [&](ValueId c) { return canAddMaskWord(c, previewWord); });
+                        if (!fitsCap)
+                        {
+                            canTrack = false;
+                        }
+                    }
+
+                    if (canTrack)
+                    {
+                        if (curWord == kInvalidIndex || curBit >= 64u)
+                        {
+                            curWord = dirtyWordCount++;
+                            curBit = 0u;
+                        }
+                        const std::size_t wIdx = curWord;
+                        const unsigned bIdx = static_cast<unsigned>(curBit++);
+                        const std::uint64_t bitMask = UINT64_C(1) << bIdx;
+                        chunk.dirtyTracked = true;
+                        chunk.dirtyWordIndex = wIdx;
+                        chunk.dirtyBitIndex = bIdx;
+                        for (ValueId c : dynamicCondCanons)
+                        {
+                            addMaskBit(c, wIdx, bitMask);
+                        }
+                        evGroup.trackedChunkIndices.push_back(cIdx);
+                        evGroup.dirtyWordMasks[wIdx] |= bitMask;
+                        ++trackedChunks;
+                    }
+                    else
+                    {
+                        evGroup.untrackedChunkIndices.push_back(cIdx);
+                        ++untrackedChunks;
+                    }
+                    ++cIdx;
+                }
+                model.coldEventSinkEventGroups.push_back(std::move(evGroup));
+            }
+            model.coldSinkDirtyWordCount = dirtyWordCount;
+            if (model.coldSinkDirtyTracking)
+            {
+                std::fprintf(stderr,
+                             "[GRHSIM_COLD_SINK_DIRTY] enabled=1 tracked_chunks=%zu untracked_chunks=%zu dirty_words=%zu watched_conds=%zu\n",
+                             trackedChunks,
+                             untrackedChunks,
+                             dirtyWordCount,
+                             model.coldSinkDirtyMasksByCondValue.size());
+            }
+        }
+
         std::optional<std::string> emitColdEventSinkFile(
             const std::filesystem::path &coldPath,
             const std::filesystem::path &headerPath,
@@ -32434,6 +33280,7 @@ template<class Index>
             const Graph &graph,
             const EmitModel &model,
             std::span<const EmitModel::ColdEventSinkChunk> chunks,
+            bool emitEventDispatchers,
             std::uint64_t maxOutputFileBytes)
         {
             if (auto error = ensureOutputDirectory(coldPath))
@@ -32591,7 +33438,684 @@ template<class Index>
                 }
                 stream << "}\n\n";
             }
+            if (emitEventDispatchers)
+            {
+                for (const auto &evGroup : model.coldEventSinkEventGroups)
+                {
+                    if (evGroup.trackedChunkIndices.empty())
+                    {
+                        continue;
+                    }
+                    stream << "#if defined(__GNUC__) || defined(__clang__)\n"
+                           << "__attribute__((noinline, cold))\n"
+                           << "#endif\n"
+                           << "void " << className << "::" << evGroup.methodName << "()\n{\n";
+                    std::map<std::size_t, std::vector<std::size_t>> chunksByWord;
+                    for (std::size_t chunkIdx : evGroup.trackedChunkIndices)
+                    {
+                        chunksByWord[model.coldEventSinkChunks[chunkIdx].dirtyWordIndex].push_back(chunkIdx);
+                    }
+                    for (const auto &[wIdx, chunkIndices] : chunksByWord)
+                    {
+                        const std::uint64_t wordMask = evGroup.dirtyWordMasks.at(wIdx);
+                        stream << "    if (std::uint64_t grhsim_cold_dirty = cold_sink_dirty_words_[" << wIdx
+                               << "u] & UINT64_C(" << wordMask << "); grhsim_cold_dirty != UINT64_C(0)) {\n";
+                        stream << "        do {\n";
+                        stream << "            const unsigned grhsim_bit = static_cast<unsigned>(__builtin_ctzll(grhsim_cold_dirty));\n";
+                        stream << "            grhsim_cold_dirty &= (grhsim_cold_dirty - UINT64_C(1));\n";
+                        stream << "            switch (grhsim_bit) {\n";
+                        for (std::size_t chunkIdx : chunkIndices)
+                        {
+                            const auto &chunk = model.coldEventSinkChunks[chunkIdx];
+                            const std::uint64_t bitMask = UINT64_C(1) << chunk.dirtyBitIndex;
+                            stream << "            case " << chunk.dirtyBitIndex << "u:\n";
+                            stream << "                if (unlikely(("
+                                   << joinStrings(chunk.distinctCondExprs, ") || (")
+                                   << "))) {\n"
+                                   << "                    this->" << chunk.methodName << "();\n"
+                                   << "                } else {\n"
+                                   << "                    cold_sink_dirty_words_[" << wIdx
+                                   << "u] &= ~UINT64_C(" << bitMask << ");\n"
+                                   << "                }\n"
+                                   << "                break;\n";
+                        }
+                        stream << "            default: __builtin_unreachable();\n";
+                        stream << "            }\n";
+                        stream << "        } while (grhsim_cold_dirty != UINT64_C(0));\n";
+                        stream << "    }\n";
+                    }
+                    stream << "}\n\n";
+                }
+            }
             return finalizeOutputFile(stream, coldPath);
+        }
+
+        void emitPriorityMuxCommitDemandForWrite(
+            std::ostream &stream,
+            const Graph &graph,
+            const EmitModel &model,
+            OperationId writeOpId,
+            const PriorityMuxCommitDemandPlan *priorityMuxCommitDemandPlan,
+            const ActivationEmitContext &activationContext,
+            DeferredActivationEmitContext &deferredActivationContext)
+        {
+            if (priorityMuxCommitDemandPlan == nullptr)
+            {
+                return;
+            }
+            const auto chainIt = priorityMuxCommitDemandPlan->chainsByWrite.find(writeOpId);
+            if (chainIt == priorityMuxCommitDemandPlan->chainsByWrite.end())
+            {
+                return;
+            }
+            SupernodeLocalExprContext demandContext;
+            const auto pinStableValue = [&](ValueId value) {
+                if (const auto expr = stableValueExpr(graph, model, value))
+                {
+                    demandContext.storedValueRefByValue.emplace(value, *expr);
+                    demandContext.storedValueRefByValue.emplace(
+                        canonicalMaterializedStorageValue(model, value), *expr);
+                }
+            };
+            for (const auto &arm : chainIt->second.arms)
+            {
+                const auto local = priorityMuxCommitDemandPlan->localConditions.find(arm.condition);
+                if (local != priorityMuxCommitDemandPlan->localConditions.end())
+                    demandContext.storedValueRefByValue.emplace(arm.condition, local->second);
+                else
+                    pinStableValue(arm.condition);
+                pinStableValue(arm.selected);
+            }
+            pinStableValue(chainIt->second.fallback);
+            stream << "        // Demand-evaluate terminal priority mux under its commit guard.\n";
+            if (!model.priorityMuxChains)
+            {
+                const auto &chain = chainIt->second;
+                const auto type = cppTypeForValue(graph, chain.result);
+                std::ostringstream choices;
+                for (const auto &arm : chain.arms)
+                {
+                    choices << (arm.selectOnTrue ? "(" : "!(")
+                            << truthyLogicValueExpr(graph, model, arm.condition, &demandContext)
+                            << ") ? " << demandContext.storedValueRefByValue.at(arm.selected) << " : ";
+                }
+                choices << demandContext.storedValueRefByValue.at(chain.fallback);
+                stream << "        " << model.valueFieldByValue.at(chain.result)
+                       << " = static_cast<" << type << ">("
+                       << scalarTruncExpr("static_cast<std::uint64_t>(" + choices.str() + ")",
+                                          graph.valueWidth(chain.result)) << ");\n";
+                return;
+            }
+            stream << "        [this]() __attribute__((noinline)) {\n";
+            emitPriorityMuxChain(stream,
+                                 graph,
+                                 model,
+                                 chainIt->second,
+                                 demandContext,
+                                 activationContext,
+                                 deferredActivationContext,
+                                 true);
+            stream << "        }();\n";
+        }
+
+        void emitPgoCommitGuardHookForOps(
+            std::ostream &stream,
+            const Graph &graph,
+            const EmitModel &model,
+            std::string_view indent,
+            std::span<const OperationId> writeOps,
+            PgoSchedGroupRecorder *pgoRecorder)
+        {
+            if (!model.emitPgoProbeHooks || pgoRecorder == nullptr)
+            {
+                return;
+            }
+            std::vector<std::uint64_t> opHashes;
+            opHashes.reserve(writeOps.size());
+            for (OperationId wOpId : writeOps)
+            {
+                const Operation wOp = graph.getOperation(wOpId);
+                if (!isWritePortKind(wOp.kind()))
+                {
+                    continue;
+                }
+                const std::string_view sym = wOp.symbolText();
+                if (sym.starts_with("repcut_"))
+                {
+                    continue;
+                }
+                opHashes.push_back(pgoFnv1a64(sym));
+            }
+            if (opHashes.empty())
+            {
+                return;
+            }
+            const std::size_t localIdx = pgoRecorder->commitGuards.size();
+            pgoRecorder->commitGuards.push_back(std::move(opHashes));
+            pgoRecorder->hasHooks = true;
+            stream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                   << indent << "if (unlikely(grhsim_pgo_probe::g_sampling_active.load(std::memory_order_relaxed))) "
+                   << "grhsim_pgo_probe::record_commit(" << model.pgoPartIndex
+                   << "u, GRHSIM_PGO_COMMIT_BASE_G" << pgoRecorder->groupIndex
+                   << " + " << localIdx << "u);\n"
+                   << "#endif\n";
+        }
+
+        std::optional<std::string> emitCommitGuardGroupWrites(
+            std::ostream &stream,
+            const Graph &graph,
+            const EmitModel &model,
+            std::span<const OperationId> runOpIds,
+            const CommitWriteGuardGroup &guardGroup,
+            const std::string &baseIndent,
+            bool allowDataCompareBlocks,
+            bool countLockstepStats,
+            bool eventQualifiedBitmapContinuation,
+            bool trackCommitActivation,
+            const ActivationEmitContext &activationContext,
+            DeferredActivationEmitContext &deferredActivationContext,
+            SupernodeLocalExprContext &localExprContext,
+            CommitExactEventStats *commitExactEventStats,
+            const PriorityMuxCommitDemandPlan *priorityMuxCommitDemandPlan,
+            PgoSchedGroupRecorder *pgoRecorder)
+        {
+            if (guardGroup.runIndices.empty())
+            {
+                return std::nullopt;
+            }
+            if (model.emitPgoProbeHooks && pgoRecorder != nullptr)
+            {
+                std::vector<OperationId> subsetOps;
+                subsetOps.reserve(guardGroup.runIndices.size());
+                for (std::size_t relIdx : guardGroup.runIndices)
+                {
+                    subsetOps.push_back(runOpIds[relIdx]);
+                }
+                emitPgoCommitGuardHookForOps(stream, graph, model, baseIndent, subsetOps, pgoRecorder);
+            }
+            for (const std::size_t relativeRunIndex : guardGroup.runIndices)
+            {
+                emitPriorityMuxCommitDemandForWrite(
+                    stream,
+                    graph,
+                    model,
+                    runOpIds[relativeRunIndex],
+                    priorityMuxCommitDemandPlan,
+                    activationContext,
+                    deferredActivationContext);
+            }
+            const std::vector<LockstepCommitScalarStateWriteGroup> lockstepGroups =
+                eventQualifiedBitmapContinuation
+                    ? buildLockstepCommitScalarStateWriteGroups(
+                          graph, model, runOpIds, guardGroup, &localExprContext)
+                    : std::vector<LockstepCommitScalarStateWriteGroup>{};
+            if (countLockstepStats && !lockstepGroups.empty() && commitExactEventStats != nullptr)
+            {
+                std::size_t lockstepWriteCount = 0u;
+                for (const auto &lockstepGroup : lockstepGroups)
+                {
+                    lockstepWriteCount += lockstepGroup.runIndices.size();
+                }
+                commitExactEventStats->lockstepGroups.fetch_add(
+                    lockstepGroups.size(), std::memory_order_relaxed);
+                commitExactEventStats->lockstepWrites.fetch_add(
+                    lockstepWriteCount, std::memory_order_relaxed);
+            }
+            std::vector<std::size_t> lockstepGroupByRunIndex(runOpIds.size(), kInvalidIndex);
+            for (std::size_t groupIndex = 0; groupIndex < lockstepGroups.size(); ++groupIndex)
+            {
+                for (const std::size_t relativeRunIndex : lockstepGroups[groupIndex].runIndices)
+                {
+                    lockstepGroupByRunIndex[relativeRunIndex] = groupIndex;
+                }
+            }
+            const auto sameReaderGroups = buildSameReaderCommitScalarWriteGroups(
+                graph, model, runOpIds, guardGroup, lockstepGroupByRunIndex);
+            std::unordered_map<std::size_t, std::size_t> sameReaderGroupByRunIndex;
+            for (std::size_t index = 0; index < sameReaderGroups.size(); ++index)
+            {
+                for (std::size_t runIndex : sameReaderGroups[index].runIndices)
+                {
+                    sameReaderGroupByRunIndex.emplace(runIndex, index);
+                }
+            }
+            std::size_t dataBlockEnd = 0;
+            for (std::size_t pos = 0; pos < guardGroup.runIndices.size(); ++pos)
+            {
+                const std::size_t relativeRunIndex = guardGroup.runIndices[pos];
+                const std::size_t lockstepGroupIndex = lockstepGroupByRunIndex[relativeRunIndex];
+                if (lockstepGroupIndex != kInvalidIndex)
+                {
+                    const auto &lockstepGroup = lockstepGroups[lockstepGroupIndex];
+                    if (relativeRunIndex != lockstepGroup.runIndices.front())
+                    {
+                        continue;
+                    }
+                    if (auto error = emitLockstepCommitScalarStateWriteGroup(
+                            stream,
+                            graph,
+                            model,
+                            runOpIds,
+                            lockstepGroup,
+                            baseIndent,
+                            &activationContext,
+                            &localExprContext,
+                            trackCommitActivation))
+                    {
+                        return *error + ": lockstep scalar commit write group";
+                    }
+                    continue;
+                }
+                if (const auto it = sameReaderGroupByRunIndex.find(relativeRunIndex);
+                    it != sameReaderGroupByRunIndex.end())
+                {
+                    const auto &group = sameReaderGroups[it->second];
+                    if (relativeRunIndex == group.runIndices.front())
+                    {
+                        emitSameReaderCommitScalarWriteGroup(
+                            stream, graph, model, runOpIds, group,
+                            baseIndent,
+                            activationContext, localExprContext, trackCommitActivation);
+                    }
+                    continue;
+                }
+                if (allowDataCompareBlocks && model.commitCompareBlocks && pos >= dataBlockEnd)
+                {
+                    if (const auto block = commitDataBlockAt(
+                            graph, model, runOpIds,
+                            std::span(guardGroup.runIndices).subspan(pos),
+                            lockstepGroupByRunIndex,
+                            sameReaderGroupByRunIndex,
+                            localExprContext))
+                    {
+                        emitCommitCompareGuard(stream, block->first, block->last, block->count, baseIndent);
+                        dataBlockEnd = pos + block->count;
+                    }
+                }
+                const OperationId guardRunOpId = runOpIds[relativeRunIndex];
+                const Operation guardRunOp = graph.getOperation(guardRunOpId);
+                if (auto error = emitWritePortBody(
+                        stream,
+                        graph,
+                        model,
+                        guardRunOpId,
+                        guardRunOp,
+                        pos < dataBlockEnd ? baseIndent + "    " : baseIndent,
+                        &activationContext,
+                        &localExprContext,
+                        trackCommitActivation))
+                {
+                    return *error + ": " + std::string(guardRunOp.symbolText());
+                }
+                if (pos + 1 == dataBlockEnd)
+                {
+                    stream << baseIndent << "}\n";
+                }
+            }
+            return std::nullopt;
+        }
+
+        template <typename EntryBitFn, typename EmitEntryFn>
+        std::optional<std::string> emitHierarchicalBitmaskDispatch(
+            std::ostream &stream,
+            std::string_view maskExpr,
+            std::span<const std::size_t> entryIndices,
+            const std::string &baseIndent,
+            EntryBitFn &&entryBitIndex,
+            EmitEntryFn &&emitEntryBody)
+        {
+            if (entryIndices.empty())
+            {
+                return std::nullopt;
+            }
+            if (entryIndices.size() == 1u)
+            {
+                return emitEntryBody(entryIndices.front(), baseIndent);
+            }
+            if (entryIndices.size() <= 8u)
+            {
+                const std::string innerIndent = baseIndent + "    ";
+                for (std::size_t idx : entryIndices)
+                {
+                    const unsigned bIdx = entryBitIndex(idx);
+                    stream << baseIndent << "if ((" << maskExpr << " & UINT64_C("
+                           << (UINT64_C(1) << bIdx) << ")) != UINT64_C(0)) {\n";
+                    if (auto error = emitEntryBody(idx, innerIndent))
+                    {
+                        return error;
+                    }
+                    stream << baseIndent << "}\n";
+                }
+                return std::nullopt;
+            }
+            std::array<std::vector<std::size_t>, 8> octets{};
+            std::array<std::uint64_t, 8> octetMasks{};
+            for (std::size_t idx : entryIndices)
+            {
+                const unsigned bIdx = entryBitIndex(idx);
+                const std::size_t oct = bIdx / 8u;
+                octets[oct].push_back(idx);
+                octetMasks[oct] |= (UINT64_C(1) << bIdx);
+            }
+            std::size_t nonEmptyOctets = 0u;
+            for (const auto &v : octets)
+            {
+                if (!v.empty())
+                {
+                    ++nonEmptyOctets;
+                }
+            }
+            const std::string octInnerIndent = (nonEmptyOctets > 1u) ? (baseIndent + "    ") : baseIndent;
+            const std::string bitInnerIndent = octInnerIndent + "    ";
+            for (std::size_t oct = 0u; oct < 8u; ++oct)
+            {
+                if (octets[oct].empty())
+                {
+                    continue;
+                }
+                if (nonEmptyOctets > 1u)
+                {
+                    stream << baseIndent << "if ((" << maskExpr << " & UINT64_C("
+                           << octetMasks[oct] << ")) != UINT64_C(0)) {\n";
+                }
+                if (octets[oct].size() == 1u)
+                {
+                    if (auto error = emitEntryBody(octets[oct].front(), octInnerIndent))
+                    {
+                        return error;
+                    }
+                }
+                else
+                {
+                    for (std::size_t idx : octets[oct])
+                    {
+                        const unsigned bIdx = entryBitIndex(idx);
+                        stream << octInnerIndent << "if ((" << maskExpr << " & UINT64_C("
+                               << (UINT64_C(1) << bIdx) << ")) != UINT64_C(0)) {\n";
+                        if (auto error = emitEntryBody(idx, bitInnerIndent))
+                        {
+                            return error;
+                        }
+                        stream << octInnerIndent << "}\n";
+                    }
+                }
+                if (nonEmptyOctets > 1u)
+                {
+                    stream << baseIndent << "}\n";
+                }
+            }
+            return std::nullopt;
+        }
+
+        std::optional<std::string> emitSparseSubChunkedGroupBody(
+            std::ostream &stream,
+            const Graph &graph,
+            const EmitModel &model,
+            std::span<const OperationId> runOpIds,
+            const EmitModel::SparseCommitSubChunkedGroup &subGroup,
+            const std::string &baseIndent,
+            bool eventQualifiedBitmapContinuation,
+            bool trackCommitActivation,
+            const ActivationEmitContext &activationContext,
+            DeferredActivationEmitContext &deferredActivationContext,
+            SupernodeLocalExprContext &localExprContext,
+            CommitExactEventStats *commitExactEventStats,
+            const PriorityMuxCommitDemandPlan *priorityMuxCommitDemandPlan,
+            PgoSchedGroupRecorder *pgoRecorder)
+        {
+            if (!subGroup.untrackedRelIndices.empty())
+            {
+                CommitWriteGuardGroup untrackedGroup{
+                    .condExpr = "true",
+                    .runIndices = subGroup.untrackedRelIndices,
+                };
+                if (auto error = emitCommitGuardGroupWrites(
+                        stream, graph, model, runOpIds, untrackedGroup, baseIndent, false, true,
+                        eventQualifiedBitmapContinuation, trackCommitActivation,
+                        activationContext, deferredActivationContext, localExprContext,
+                        commitExactEventStats, priorityMuxCommitDemandPlan, pgoRecorder))
+                {
+                    return error;
+                }
+            }
+            std::map<std::size_t, std::vector<std::size_t>> chunksByWord;
+            for (std::size_t cIdx = 0u; cIdx < subGroup.subChunks.size(); ++cIdx)
+            {
+                chunksByWord[subGroup.subChunks[cIdx].wordIndex].push_back(cIdx);
+            }
+            const std::string innerIndent = baseIndent + "    ";
+            for (const auto &[wIdx, cIndices] : chunksByWord)
+            {
+                std::uint64_t wordMask = UINT64_C(0);
+                for (std::size_t cIdx : cIndices)
+                {
+                    wordMask |= UINT64_C(1) << subGroup.subChunks[cIdx].bitIndex;
+                }
+                stream << baseIndent << "if (std::uint64_t grhsim_sub_dirty = commit_always_dirty_words_["
+                       << wIdx << "u] & UINT64_C(" << wordMask
+                       << "); grhsim_sub_dirty != UINT64_C(0)) {\n";
+                stream << innerIndent << "commit_always_dirty_words_[" << wIdx
+                       << "u] &= ~UINT64_C(" << wordMask << ");\n";
+                if (const auto hIt = subGroup.helperByWord.find(wIdx);
+                    hIt != subGroup.helperByWord.end())
+                {
+                    stream << innerIndent << "this->" << model.commitHelperSpecs[hIt->second].methodName
+                           << "(grhsim_sub_dirty);\n";
+                }
+                else
+                {
+                    if (auto error = emitHierarchicalBitmaskDispatch(
+                            stream,
+                            "grhsim_sub_dirty",
+                            cIndices,
+                            innerIndent,
+                            [&](std::size_t cIdx) { return subGroup.subChunks[cIdx].bitIndex; },
+                            [&](std::size_t cIdx, const std::string &indent) -> std::optional<std::string> {
+                                CommitWriteGuardGroup chunkGroup{
+                                    .condExpr = "true",
+                                    .runIndices = subGroup.subChunks[cIdx].memberRelIndices,
+                                };
+                                return emitCommitGuardGroupWrites(
+                                    stream, graph, model, runOpIds, chunkGroup, indent, false, true,
+                                    eventQualifiedBitmapContinuation, trackCommitActivation,
+                                    activationContext, deferredActivationContext, localExprContext,
+                                    commitExactEventStats, priorityMuxCommitDemandPlan, pgoRecorder);
+                            }))
+                    {
+                        return error;
+                    }
+                }
+                stream << baseIndent << "}\n";
+            }
+            return std::nullopt;
+        }
+
+        std::optional<std::string> emitCommitHelperFile(
+            const std::filesystem::path &helperPath,
+            const std::filesystem::path &headerPath,
+            const std::string &className,
+            const Graph &graph,
+            const EmitModel &model,
+            const ScheduleRefs &schedule,
+            std::span<const std::size_t> helperIndices,
+            bool eventQualifiedBitmapContinuation,
+            CommitExactEventStats *commitExactEventStats,
+            const PriorityMuxCommitDemandPlan *priorityMuxCommitDemandPlan,
+            std::uint64_t maxOutputFileBytes,
+            PgoSchedGroupRecorder *pgoRecorder = nullptr)
+        {
+            if (auto error = ensureOutputDirectory(helperPath))
+            {
+                return error;
+            }
+            LimitedOutputStream outFileStream(helperPath, maxOutputFileBytes);
+            if (!outFileStream.isOpen())
+            {
+                return "failed to open output file: " + helperPath.string();
+            }
+            outFileStream << "#include \"" << headerPath.filename().string() << "\"\n\n";
+            outFileStream << "#include <cstdlib>\n\n";
+            std::ostringstream stream;
+
+            const bool trackCommitActivation = !eventQualifiedBitmapContinuation;
+            const ActivationEmitContext helperActivationContext{
+                .currentWordIndex = kInvalidIndex,
+                .currentActiveId = kInvalidIndex,
+                .localActiveExpr = {},
+                .suppressComputePropagation = false,
+                .activeMaskGapPackProbe = model.activeMaskGapPackProbe,
+                .boundaryFanoutByValue = nullptr,
+                .batchTriggerProfileExpr = model.batchTriggerProfile
+                                               ? "batch_trigger_profile_target_activations_"
+                                               : "",
+                .batchTriggerBitmapExpr = model.batchTriggerBitmap
+                                              ? "batch_trigger_bitmap_"
+                                              : "",
+                .batchIndexByActiveId = (model.batchTriggerProfile || model.batchTriggerBitmap)
+                                            ? &model.batchIndexByActiveId
+                                            : nullptr,
+                .batchTriggerBoundaryMasks = nullptr,
+                .batchTriggerBoundaryAccumulate = false,
+                .conditionalMuxNotifyPlan = nullptr,
+            };
+            DeferredActivationEmitContext emptyDeferredContext{};
+
+            for (std::size_t hIdx : helperIndices)
+            {
+                const auto &spec = model.commitHelperSpecs[hIdx];
+                const auto &supernodeOps = schedule.supernodeToOps[spec.supernodeId];
+                const std::span<const OperationId> runOpIds(
+                    supernodeOps.data() + spec.opIndex, spec.runEnd - spec.opIndex);
+                const auto &sparsePlan = model.sparseCommitRunByAnchor.at(
+                    sparseCommitRunAnchorKey(spec.supernodeId, spec.opIndex));
+
+                SupernodeLocalExprContext localExprContext;
+                for (OperationId opId : runOpIds)
+                {
+                    const Operation op = graph.getOperation(opId);
+                    if (isCommitPhaseOp(op) && !isRegToMemIntentBypassOp(model, opId))
+                    {
+                        for (ValueId operand : op.operands())
+                        {
+                            ++localExprContext.useCountByValue[operand];
+                        }
+                    }
+                }
+
+                stream << "void " << className << "::" << spec.methodName
+                       << "(std::uint64_t grhsim_mask)\n{\n";
+
+                const auto emitEntryBody = [&](std::size_t entryIdx,
+                                               const std::string &indent) -> std::optional<std::string>
+                {
+                    switch (spec.kind)
+                    {
+                    case EmitModel::SparseCommitHelperSpec::Kind::kAlwaysWord:
+                    {
+                        const auto &chunk = sparsePlan.alwaysChunks[entryIdx];
+                        CommitWriteGuardGroup chunkGroup{
+                            .condExpr = "true",
+                            .runIndices = chunk.memberRelIndices,
+                        };
+                        return emitCommitGuardGroupWrites(
+                            stream, graph, model, runOpIds, chunkGroup, indent, false, true,
+                            eventQualifiedBitmapContinuation, trackCommitActivation,
+                            helperActivationContext, emptyDeferredContext, localExprContext,
+                            commitExactEventStats, priorityMuxCommitDemandPlan, pgoRecorder);
+                    }
+                    case EmitModel::SparseCommitHelperSpec::Kind::kSubChunkWord:
+                    {
+                        const auto &chunk = sparsePlan.subChunkedGroups[spec.subChunkGroupIndex].subChunks[entryIdx];
+                        CommitWriteGuardGroup chunkGroup{
+                            .condExpr = "true",
+                            .runIndices = chunk.memberRelIndices,
+                        };
+                        return emitCommitGuardGroupWrites(
+                            stream, graph, model, runOpIds, chunkGroup, indent, false, true,
+                            eventQualifiedBitmapContinuation, trackCommitActivation,
+                            helperActivationContext, emptyDeferredContext, localExprContext,
+                            commitExactEventStats, priorityMuxCommitDemandPlan, pgoRecorder);
+                    }
+                    case EmitModel::SparseCommitHelperSpec::Kind::kGatedWord:
+                    {
+                        const auto &entry = sparsePlan.gatedGuardGroups[entryIdx];
+                        CommitWriteGuardGroup group{
+                            .condExpr = "",
+                            .runIndices = entry.memberRelIndices,
+                        };
+                        return emitCommitGuardGroupWrites(
+                            stream, graph, model, runOpIds, group, indent, true, true,
+                            eventQualifiedBitmapContinuation, trackCommitActivation,
+                            helperActivationContext, emptyDeferredContext, localExprContext,
+                            commitExactEventStats, priorityMuxCommitDemandPlan, pgoRecorder);
+                    }
+                    case EmitModel::SparseCommitHelperSpec::Kind::kEnOnlyWord:
+                    {
+                        const auto &entry = sparsePlan.enOnlyGuardGroups[entryIdx];
+                        if (entry.subChunkGroupIndex != kInvalidIndex)
+                        {
+                            return emitSparseSubChunkedGroupBody(
+                                stream, graph, model, runOpIds,
+                                sparsePlan.subChunkedGroups[entry.subChunkGroupIndex],
+                                indent, eventQualifiedBitmapContinuation, trackCommitActivation,
+                                helperActivationContext, emptyDeferredContext, localExprContext,
+                                commitExactEventStats, priorityMuxCommitDemandPlan, pgoRecorder);
+                        }
+                        CommitWriteGuardGroup group{
+                            .condExpr = "",
+                            .runIndices = entry.memberRelIndices,
+                        };
+                        return emitCommitGuardGroupWrites(
+                            stream, graph, model, runOpIds, group, indent, true, true,
+                            eventQualifiedBitmapContinuation, trackCommitActivation,
+                            helperActivationContext, emptyDeferredContext, localExprContext,
+                            commitExactEventStats, priorityMuxCommitDemandPlan, pgoRecorder);
+                    }
+                    }
+                    return std::nullopt;
+                };
+
+                const auto entryBitIndex = [&](std::size_t entryIdx) -> unsigned
+                {
+                    switch (spec.kind)
+                    {
+                    case EmitModel::SparseCommitHelperSpec::Kind::kAlwaysWord:
+                        return sparsePlan.alwaysChunks[entryIdx].bitIndex;
+                    case EmitModel::SparseCommitHelperSpec::Kind::kSubChunkWord:
+                        return sparsePlan.subChunkedGroups[spec.subChunkGroupIndex].subChunks[entryIdx].bitIndex;
+                    case EmitModel::SparseCommitHelperSpec::Kind::kGatedWord:
+                        return sparsePlan.gatedGuardGroups[entryIdx].bitIndex;
+                    case EmitModel::SparseCommitHelperSpec::Kind::kEnOnlyWord:
+                        return sparsePlan.enOnlyGuardGroups[entryIdx].bitIndex;
+                    }
+                    return 0u;
+                };
+
+                if (spec.entryIndices.size() == 1u)
+                {
+                    stream << "    (void)grhsim_mask;\n";
+                }
+                if (auto error = emitHierarchicalBitmaskDispatch(
+                        stream, "grhsim_mask", spec.entryIndices, "    ", entryBitIndex, emitEntryBody))
+                {
+                    return error;
+                }
+                stream << "}\n\n";
+            }
+
+            if (model.emitPgoProbeHooks && pgoRecorder != nullptr && pgoRecorder->hasHooks)
+            {
+                outFileStream << "#ifdef WOLVRIX_PGO_PROBE\n"
+                              << "#include \"grhsim_pgo_probe_state.hpp\"\n"
+                              << "#include \"" << model.pgoIdsHeaderFilename << "\"\n"
+                              << "#endif\n\n";
+            }
+            outFileStream << stream.str();
+            if (auto error = finalizeOutputFile(outFileStream, helperPath))
+            {
+                return *error + ": " + helperPath.string();
+            }
+            return std::nullopt;
         }
 
         std::optional<std::string> emitSchedBatchFile(const std::filesystem::path &schedPath,
@@ -33154,6 +34678,21 @@ template<class Index>
                 {
                     for (const auto &[word, mask] : touched->second)
                         stream << "            output_touched_[" << word << "] |= UINT64_C(" << mask << ");\n";
+                }
+                if (batch.phase == ScheduleBatch::Phase::kCompute)
+                {
+                    if (auto it = model.commitAlwaysDirtyMasksBySupernode.find(supernodeId);
+                        it != model.commitAlwaysDirtyMasksBySupernode.end())
+                    {
+                        for (const auto &[w, mask] : it->second)
+                            stream << "            commit_always_dirty_words_[" << w << "u] |= UINT64_C(" << mask << ");\n";
+                    }
+                    if (auto it = model.commitGroupDirtyMasksBySupernode.find(supernodeId);
+                        it != model.commitGroupDirtyMasksBySupernode.end())
+                    {
+                        for (const auto &[w, mask] : it->second)
+                            stream << "            commit_group_dirty_words_[" << w << "u] |= UINT64_C(" << mask << ");\n";
+                    }
                 }
                 const auto &originalSupernodeOps = schedule.supernodeToOps[supernodeId];
                 const std::vector<OperationId> useOrderedOps =
@@ -34223,23 +35762,26 @@ template<class Index>
                             if (hasSparseRunPlan)
                             {
                                 const auto &sparsePlan = sparseRunIt->second;
+                                PgoSchedGroupRecorder *activePgoRecorder = fullpassVariant ? nullptr : pgoRecorder;
                                 if (sparsePlan.alwaysGuardGroupIndex != kInvalidIndex &&
                                     !sparsePlan.alwaysChunks.empty())
                                 {
-                                    const CommitWriteGuardGroup &alwaysGroup =
-                                        guardGroups[sparsePlan.alwaysGuardGroupIndex];
-                                    bool countedAlwaysLockstep = false;
-                                    if (!sparsePlan.untrackedAlwaysPosIndices.empty())
+                                    if (!sparsePlan.untrackedAlwaysRelIndices.empty())
                                     {
-                                        std::unordered_set<std::size_t> untrackedSet(
-                                            sparsePlan.untrackedAlwaysPosIndices.begin(),
-                                            sparsePlan.untrackedAlwaysPosIndices.end());
-                                        if (auto error = emitGuardGroupPosSubset(
-                                                alwaysGroup, &untrackedSet, "            ", false, true))
+                                        CommitWriteGuardGroup untrackedGroup{
+                                            .condExpr = "true",
+                                            .runIndices = sparsePlan.untrackedAlwaysRelIndices,
+                                        };
+                                        if (auto error = emitCommitGuardGroupWrites(
+                                                stream, graph, model, runOpIds, untrackedGroup,
+                                                "            ", false, true,
+                                                eventQualifiedBitmapContinuation, trackCommitActivation,
+                                                activationContext, deferredActivationContext, localExprContext,
+                                                commitExactEventStats, priorityMuxCommitDemandPlan,
+                                                activePgoRecorder))
                                         {
                                             return error;
                                         }
-                                        countedAlwaysLockstep = true;
                                     }
                                     std::map<std::size_t, std::vector<std::size_t>> chunksByWord;
                                     for (std::size_t cIdx = 0u; cIdx < sparsePlan.alwaysChunks.size(); ++cIdx)
@@ -34255,62 +35797,40 @@ template<class Index>
                                         }
                                         stream << "            if (std::uint64_t grhsim_always_dirty = commit_always_dirty_words_["
                                                << wIdx << "u] & UINT64_C(" << wordMask
-                                               << "); unlikely(grhsim_always_dirty != UINT64_C(0))) {\n";
+                                               << "); grhsim_always_dirty != UINT64_C(0)) {\n";
                                         stream << "                commit_always_dirty_words_[" << wIdx
                                                << "u] &= ~UINT64_C(" << wordMask << ");\n";
-                                        if (cIndices.size() == 1u)
+                                        if (const auto hIt = sparsePlan.alwaysHelperByWord.find(wIdx);
+                                            hIt != sparsePlan.alwaysHelperByWord.end())
                                         {
-                                            const auto &chunk = sparsePlan.alwaysChunks[cIndices.front()];
-                                            std::unordered_set<std::size_t> posSet(
-                                                chunk.posIndices.begin(), chunk.posIndices.end());
-                                            if (auto error = emitGuardGroupPosSubset(
-                                                    alwaysGroup, &posSet, "                ", false, !countedAlwaysLockstep))
-                                            {
-                                                return error;
-                                            }
-                                            countedAlwaysLockstep = true;
-                                        }
-                                        else if (cIndices.size() <= 3u)
-                                        {
-                                            for (std::size_t cIdx : cIndices)
-                                            {
-                                                const auto &chunk = sparsePlan.alwaysChunks[cIdx];
-                                                stream << "                if ((grhsim_always_dirty & UINT64_C("
-                                                       << (UINT64_C(1) << chunk.bitIndex) << ")) != UINT64_C(0)) {\n";
-                                                std::unordered_set<std::size_t> posSet(
-                                                    chunk.posIndices.begin(), chunk.posIndices.end());
-                                                if (auto error = emitGuardGroupPosSubset(
-                                                        alwaysGroup, &posSet, "                    ", false, !countedAlwaysLockstep))
-                                                {
-                                                    return error;
-                                                }
-                                                countedAlwaysLockstep = true;
-                                                stream << "                }\n";
-                                            }
+                                            stream << "                this->"
+                                                   << model.commitHelperSpecs[hIt->second].methodName
+                                                   << "(grhsim_always_dirty);\n";
                                         }
                                         else
                                         {
-                                            stream << "                do {\n";
-                                            stream << "                    const unsigned grhsim_bit = static_cast<unsigned>(__builtin_ctzll(grhsim_always_dirty));\n";
-                                            stream << "                    grhsim_always_dirty &= (grhsim_always_dirty - UINT64_C(1));\n";
-                                            stream << "                    switch (grhsim_bit) {\n";
-                                            for (std::size_t cIdx : cIndices)
+                                            if (auto error = emitHierarchicalBitmaskDispatch(
+                                                    stream,
+                                                    "grhsim_always_dirty",
+                                                    cIndices,
+                                                    "                ",
+                                                    [&](std::size_t cIdx) { return sparsePlan.alwaysChunks[cIdx].bitIndex; },
+                                                    [&](std::size_t cIdx, const std::string &indent) -> std::optional<std::string> {
+                                                        CommitWriteGuardGroup chunkGroup{
+                                                            .condExpr = "true",
+                                                            .runIndices = sparsePlan.alwaysChunks[cIdx].memberRelIndices,
+                                                        };
+                                                        return emitCommitGuardGroupWrites(
+                                                            stream, graph, model, runOpIds, chunkGroup,
+                                                            indent, false, true,
+                                                            eventQualifiedBitmapContinuation, trackCommitActivation,
+                                                            activationContext, deferredActivationContext, localExprContext,
+                                                            commitExactEventStats, priorityMuxCommitDemandPlan,
+                                                            activePgoRecorder);
+                                                    }))
                                             {
-                                                const auto &chunk = sparsePlan.alwaysChunks[cIdx];
-                                                stream << "                    case " << chunk.bitIndex << "u: {\n";
-                                                std::unordered_set<std::size_t> posSet(
-                                                    chunk.posIndices.begin(), chunk.posIndices.end());
-                                                if (auto error = emitGuardGroupPosSubset(
-                                                        alwaysGroup, &posSet, "                        ", false, !countedAlwaysLockstep))
-                                                {
-                                                    return error;
-                                                }
-                                                countedAlwaysLockstep = true;
-                                                stream << "                        break;\n                    }\n";
+                                                return error;
                                             }
-                                            stream << "                    default: __builtin_unreachable();\n";
-                                            stream << "                    }\n";
-                                            stream << "                } while (grhsim_always_dirty != UINT64_C(0));\n";
                                         }
                                         stream << "            }\n";
                                     }
@@ -34333,56 +35853,113 @@ template<class Index>
                                         stream << "            if (std::uint64_t grhsim_exec_mask = (commit_en_active_words_["
                                                << wIdx << "u] & commit_group_dirty_words_[" << wIdx
                                                << "u]) & UINT64_C(" << wordMask
-                                               << "); unlikely(grhsim_exec_mask != UINT64_C(0))) {\n";
+                                               << "); grhsim_exec_mask != UINT64_C(0)) {\n";
                                         stream << "                commit_group_dirty_words_[" << wIdx
                                                << "u] &= ~grhsim_exec_mask;\n";
-                                        if (gIndices.size() == 1u)
+                                        if (const auto hIt = sparsePlan.gatedHelperByWord.find(wIdx);
+                                            hIt != sparsePlan.gatedHelperByWord.end())
                                         {
-                                            const auto &entry = sparsePlan.gatedGuardGroups[gIndices.front()];
-                                            if (auto error = emitGuardGroupPosSubset(
-                                                    guardGroups[entry.guardGroupIndex], nullptr, "                ", true, true))
+                                            stream << "                this->"
+                                                   << model.commitHelperSpecs[hIt->second].methodName
+                                                   << "(grhsim_exec_mask);\n";
+                                        }
+                                        else
+                                        {
+                                            if (auto error = emitHierarchicalBitmaskDispatch(
+                                                    stream,
+                                                    "grhsim_exec_mask",
+                                                    gIndices,
+                                                    "                ",
+                                                    [&](std::size_t idx) { return sparsePlan.gatedGuardGroups[idx].bitIndex; },
+                                                    [&](std::size_t idx, const std::string &indent) -> std::optional<std::string> {
+                                                        const auto &entry = sparsePlan.gatedGuardGroups[idx];
+                                                        return emitGuardGroupPosSubset(
+                                                            guardGroups[entry.guardGroupIndex], nullptr, indent, true, true);
+                                                    }))
                                             {
                                                 return error;
                                             }
                                         }
-                                        else if (gIndices.size() <= 3u)
+                                        stream << "            }\n";
+                                    }
+                                }
+
+                                if (!sparsePlan.enOnlyGuardGroups.empty())
+                                {
+                                    std::map<std::size_t, std::vector<std::size_t>> groupsByWord;
+                                    for (std::size_t idx = 0u; idx < sparsePlan.enOnlyGuardGroups.size(); ++idx)
+                                    {
+                                        groupsByWord[sparsePlan.enOnlyGuardGroups[idx].wordIndex].push_back(idx);
+                                    }
+                                    for (const auto &[wIdx, eIndices] : groupsByWord)
+                                    {
+                                        std::uint64_t wordMask = UINT64_C(0);
+                                        for (std::size_t idx : eIndices)
                                         {
-                                            for (std::size_t idx : gIndices)
-                                            {
-                                                const auto &entry = sparsePlan.gatedGuardGroups[idx];
-                                                stream << "                if ((grhsim_exec_mask & UINT64_C("
-                                                       << (UINT64_C(1) << entry.bitIndex) << ")) != UINT64_C(0)) {\n";
-                                                if (auto error = emitGuardGroupPosSubset(
-                                                        guardGroups[entry.guardGroupIndex], nullptr, "                    ", true, true))
-                                                {
-                                                    return error;
-                                                }
-                                                stream << "                }\n";
-                                            }
+                                            wordMask |= UINT64_C(1) << sparsePlan.enOnlyGuardGroups[idx].bitIndex;
+                                        }
+                                        stream << "            if (std::uint64_t grhsim_en_mask = commit_en_only_active_words_["
+                                               << wIdx << "u] & UINT64_C(" << wordMask
+                                               << "); grhsim_en_mask != UINT64_C(0)) {\n";
+                                        if (const auto hIt = sparsePlan.enOnlyHelperByWord.find(wIdx);
+                                            hIt != sparsePlan.enOnlyHelperByWord.end())
+                                        {
+                                            stream << "                this->"
+                                                   << model.commitHelperSpecs[hIt->second].methodName
+                                                   << "(grhsim_en_mask);\n";
                                         }
                                         else
                                         {
-                                            stream << "                do {\n";
-                                            stream << "                    const unsigned grhsim_bit = static_cast<unsigned>(__builtin_ctzll(grhsim_exec_mask));\n";
-                                            stream << "                    grhsim_exec_mask &= (grhsim_exec_mask - UINT64_C(1));\n";
-                                            stream << "                    switch (grhsim_bit) {\n";
-                                            for (std::size_t idx : gIndices)
+                                            const auto emitEnOnlyEntry = [&](std::size_t idx,
+                                                                             const std::string &indent)
+                                                -> std::optional<std::string>
                                             {
-                                                const auto &entry = sparsePlan.gatedGuardGroups[idx];
-                                                stream << "                    case " << entry.bitIndex << "u: {\n";
-                                                if (auto error = emitGuardGroupPosSubset(
-                                                        guardGroups[entry.guardGroupIndex], nullptr, "                        ", true, true))
+                                                const auto &entry = sparsePlan.enOnlyGuardGroups[idx];
+                                                if (entry.subChunkGroupIndex != kInvalidIndex)
                                                 {
-                                                    return error;
+                                                    return emitSparseSubChunkedGroupBody(
+                                                        stream, graph, model, runOpIds,
+                                                        sparsePlan.subChunkedGroups[entry.subChunkGroupIndex],
+                                                        indent, eventQualifiedBitmapContinuation,
+                                                        trackCommitActivation, activationContext,
+                                                        deferredActivationContext, localExprContext,
+                                                        commitExactEventStats, priorityMuxCommitDemandPlan,
+                                                        activePgoRecorder);
                                                 }
-                                                stream << "                        break;\n                    }\n";
+                                                return emitGuardGroupPosSubset(
+                                                    guardGroups[entry.guardGroupIndex], nullptr, indent, true, true);
+                                            };
+                                            if (auto error = emitHierarchicalBitmaskDispatch(
+                                                    stream,
+                                                    "grhsim_en_mask",
+                                                    eIndices,
+                                                    "                ",
+                                                    [&](std::size_t idx) { return sparsePlan.enOnlyGuardGroups[idx].bitIndex; },
+                                                    emitEnOnlyEntry))
+                                            {
+                                                return error;
                                             }
-                                            stream << "                    default: __builtin_unreachable();\n";
-                                            stream << "                    }\n";
-                                            stream << "                } while (grhsim_exec_mask != UINT64_C(0));\n";
                                         }
                                         stream << "            }\n";
                                     }
+                                }
+
+                                for (std::size_t sgIdx : sparsePlan.inlineSubChunkGroupIndices)
+                                {
+                                    const auto &subGroup = sparsePlan.subChunkedGroups[sgIdx];
+                                    const auto &guardGroup = guardGroups[subGroup.guardGroupIndex];
+                                    stream << "            if (" << guardGroup.condExpr << ") {\n";
+                                    if (auto error = emitSparseSubChunkedGroupBody(
+                                            stream, graph, model, runOpIds, subGroup,
+                                            "                ", eventQualifiedBitmapContinuation,
+                                            trackCommitActivation, activationContext,
+                                            deferredActivationContext, localExprContext,
+                                            commitExactEventStats, priorityMuxCommitDemandPlan,
+                                            activePgoRecorder))
+                                    {
+                                        return error;
+                                    }
+                                    stream << "            }\n";
                                 }
                             }
 
@@ -34737,21 +36314,15 @@ template<class Index>
                                     }
                                 }
                             }
-                            else if (hasSparseCommitWatch(model, resultValue))
-                            {
-                                emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
-                                                                   lhs + " != " + stateExpr, "            ", &activationContext);
-                                stream << "            if (" << lhs << " != " << stateExpr << ") {\n";
-                                emitSparseCommitWatchEffects(
-                                    stream, model, resultValue, stateExpr, "true", "                ");
-                                stream << "                " << lhs << " = " << stateExpr << ";\n";
-                                stream << "            }\n";
-                            }
                             else
                             {
                                 emitConditionalMuxChangeCacheMarks(stream, model, resultValue,
                                                                    lhs + " != " + stateExpr, "            ", &activationContext);
                                 stream << "            " << lhs << " = " << stateExpr << ";\n";
+                                emitSparseCommitWatchEffects(
+                                    stream, model, resultValue, stateExpr, "true", "            ");
+                                emitColdEventSinkWatchEffects(
+                                    stream, model, resultValue, stateExpr, "            ");
                             }
                         }
                         break;
@@ -34883,20 +36454,13 @@ template<class Index>
                                            << defaultInitExprForLogicWidth(graph.valueWidth(op.results().front())) << ";\n";
                                     stream << "                    }\n";
                                 }
-                                else if (hasSparseCommitWatch(model, resultValue))
+                                else
                                 {
                                     const std::string zeroInit =
                                         defaultInitExprForLogicWidth(graph.valueWidth(op.results().front()));
-                                    stream << "                    if (" << lhs << " != " << zeroInit << ") {\n";
+                                    stream << "                    " << lhs << " = " << zeroInit << ";\n";
                                     emitSparseCommitWatchEffects(
-                                        stream, model, resultValue, zeroInit, "true", "                        ");
-                                    stream << "                        " << lhs << " = " << zeroInit << ";\n";
-                                    stream << "                    }\n";
-                                }
-                                else
-                                {
-                                    stream << "                    " << lhs << " = "
-                                           << defaultInitExprForLogicWidth(graph.valueWidth(op.results().front())) << ";\n";
+                                        stream, model, resultValue, zeroInit, "true", "                    ");
                                 }
                                 stream << "                }";
                                 stream << " else ";
@@ -34919,17 +36483,13 @@ template<class Index>
                                 stream << "                        " << lhs << " = next_value;\n";
                                 stream << "                    }\n";
                             }
-                            else if (hasSparseCommitWatch(model, resultValue))
-                            {
-                                stream << "                    if (" << lhs << " != next_value) {\n";
-                                emitSparseCommitWatchEffects(
-                                    stream, model, resultValue, "next_value", "true", "                        ");
-                                stream << "                        " << lhs << " = next_value;\n";
-                                stream << "                    }\n";
-                            }
                             else
                             {
                                 stream << "                    " << lhs << " = next_value;\n";
+                                emitSparseCommitWatchEffects(
+                                    stream, model, resultValue, "next_value", "true", "                    ");
+                                emitColdEventSinkWatchEffects(
+                                    stream, model, resultValue, "next_value", "                    ");
                             }
                             stream << "                }\n";
                         }
@@ -37885,6 +39445,19 @@ template<class Index>
             result.success = false;
             return result;
         }
+        std::string invalidSparseCommitMinWrites;
+        const auto sparseCommitMinWrites = parseUnsignedEmitOption(
+            options,
+            "sparse_commit_min_writes",
+            "WOLVRIX_GRHSIM_SPARSE_COMMIT_MIN_WRITES",
+            1,
+            invalidSparseCommitMinWrites);
+        if (!sparseCommitMinWrites || *sparseCommitMinWrites < 1u)
+        {
+            reportError("sparse_commit_min_writes must be >= 1: " + invalidSparseCommitMinWrites);
+            result.success = false;
+            return result;
+        }
         std::string invalidCommitLanes;
         const auto commitCompareMaxLanes = parseUnsignedEmitOption(options, "commit_compare_max_lanes",
             "WOLVRIX_GRHSIM_COMMIT_COMPARE_MAX_LANES", 4, invalidCommitLanes);
@@ -37980,6 +39553,12 @@ template<class Index>
             parseBooleanEmitOption(options,
                                    "decouple_cold_event_sinks",
                                    "WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS");
+        const bool coldSinkDirtyTracking =
+            decoupleColdEventSinks &&
+            parseBooleanEmitOption(options,
+                                   "cold_sink_dirty_tracking",
+                                   "WOLVRIX_GRHSIM_COLD_SINK_DIRTY",
+                                   true);
         bool coldAssertDpiImportsExplicit = false;
         std::unordered_set<std::string> coldAssertDpiImports;
         {
@@ -38578,6 +40157,7 @@ template<class Index>
                  options.attributes.contains("sparse_commit_dirty")) &&
                 parseBooleanEmitOption(
                     options, "sparse_commit_dirty", "WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY");
+            configuredModel.sparseCommitMinWrites = *sparseCommitMinWrites;
             configuredModel.changeSitePgo = parseBooleanEmitOption(
                 options, "change_site_pgo", "WOLVRIX_GRHSIM_CHANGE_SITE_PGO");
             configuredModel.commitStateChangeUnlikely = commitStateChangeUnlikely;
@@ -38671,6 +40251,7 @@ template<class Index>
             configuredModel.pureEventComputeWordProfile = pureEventComputeWordProfile;
             configuredModel.coldAssertDpiImportsExplicit = coldAssertDpiImportsExplicit;
             configuredModel.coldAssertDpiImports = coldAssertDpiImports;
+            configuredModel.coldSinkDirtyTracking = coldSinkDirtyTracking;
         };
 
         EmitModel model;
@@ -39349,6 +40930,14 @@ template<class Index>
         const bool eventQualifiedBitmapContinuation = commitExactEventFallback == "none";
         buildSparseCommitDirtyPlan(
             graph, model, schedule, priorityMuxCommitDemandPlan, eventQualifiedBitmapContinuation);
+        buildColdEventSinkDirtyPlan(graph, model, priorityMuxCommitDemandPlan);
+        std::vector<std::filesystem::path> commitHelperOutputPaths;
+        commitHelperOutputPaths.reserve(model.commitHelperFiles.size());
+        for (std::size_t fIdx = 0u; fIdx < model.commitHelperFiles.size(); ++fIdx)
+        {
+            commitHelperOutputPaths.push_back(
+                outDir / (prefix + "_sched_commit_helper_" + std::to_string(fIdx) + ".cpp"));
+        }
         CommitExactEventStats commitExactEventStats;
         const std::string_view pendingEvalRoundExpr =
             eventQualifiedBitmapContinuation
@@ -43973,6 +45562,17 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
                 *stream << "    void " << coldChunk.methodName << "();\n";
             }
+            for (const auto &evGroup : model.coldEventSinkEventGroups)
+            {
+                if (!evGroup.trackedChunkIndices.empty())
+                {
+                    *stream << "    void " << evGroup.methodName << "();\n";
+                }
+            }
+            for (const auto &helperSpec : model.commitHelperSpecs)
+            {
+                *stream << "    void " << helperSpec.methodName << "(std::uint64_t grhsim_mask);\n";
+            }
             if (model.needsSystemTaskRuntime)
             {
                 *stream << "    struct PendingSystemTaskText {\n";
@@ -44231,6 +45831,11 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    std::array<std::uint64_t, " << model.producerDirtyWordBankCount
                         << "> producer_dirty_words_{};\n";
             }
+            if (model.coldSinkDirtyWordCount != 0)
+            {
+                *stream << "    std::array<std::uint64_t, " << model.coldSinkDirtyWordCount
+                        << "> cold_sink_dirty_words_{};\n";
+            }
             if (model.commitAlwaysDirtyWordCount != 0)
             {
                 *stream << "    std::array<std::uint64_t, " << model.commitAlwaysDirtyWordCount
@@ -44242,6 +45847,11 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                         << "> commit_en_active_words_{};\n";
                 *stream << "    std::array<std::uint64_t, " << model.commitGuardWordCount
                         << "> commit_group_dirty_words_{};\n";
+            }
+            if (model.commitEnOnlyWordCount != 0)
+            {
+                *stream << "    std::array<std::uint64_t, " << model.commitEnOnlyWordCount
+                        << "> commit_en_only_active_words_{};\n";
             }
             if (model.needsSystemTaskRuntime)
             {
@@ -47522,6 +49132,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    // Reset per-eval scheduling state.\n";
                 *stream << "    supernode_active_curr_.fill(0);\n";
                 *stream << "    commit_activated_readers_ = false;\n";
+                if (model.coldSinkDirtyWordCount != 0)
+                {
+                    *stream << "    cold_sink_dirty_words_.fill(UINT64_MAX);\n";
+                }
                 if (model.commitAlwaysDirtyWordCount != 0)
                 {
                     *stream << "    commit_always_dirty_words_.fill(UINT64_MAX);\n";
@@ -47538,6 +49152,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                         }
                     }
                     *stream << "    commit_group_dirty_words_.fill(UINT64_MAX);\n";
+                }
+                if (model.commitEnOnlyWordCount != 0)
+                {
+                    *stream << "    commit_en_only_active_words_.fill(UINT64_C(0));\n";
                 }
                 if (!model.stateShadows.empty())
                 {
@@ -49118,6 +50736,53 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << indent << "event_baseline_initialized_ = true;\n";
                 *stream << indent << "first_eval_ = false;\n";
             };
+            const auto emitColdEventSinkDispatch = [&](std::string_view indent)
+            {
+                if (model.coldEventSinkEventGroups.empty())
+                {
+                    return;
+                }
+                const std::string innerIndent = std::string(indent) + "    ";
+                for (const auto &evGroup : model.coldEventSinkEventGroups)
+                {
+                    *stream << indent << "if (" << evGroup.eventExpr << ") {\n";
+                    if (!evGroup.trackedChunkIndices.empty())
+                    {
+                        std::vector<std::string> dirtyChecks;
+                        dirtyChecks.reserve(evGroup.dirtyWordMasks.size());
+                        for (const auto &[wIdx, mask] : evGroup.dirtyWordMasks)
+                        {
+                            dirtyChecks.push_back(
+                                "((cold_sink_dirty_words_[" + std::to_string(wIdx) +
+                                "u] & UINT64_C(" + std::to_string(mask) + ")) != UINT64_C(0))");
+                        }
+                        *stream << innerIndent << "if (unlikely(" << joinStrings(dirtyChecks, " || ") << ")) {\n"
+                                << innerIndent << "    this->" << evGroup.methodName << "();\n"
+                                << innerIndent << "}\n";
+                    }
+                    for (std::size_t chunkIdx : evGroup.untrackedChunkIndices)
+                    {
+                        const auto &chunk = model.coldEventSinkChunks[chunkIdx];
+                        const bool alwaysTrue =
+                            std::find(chunk.distinctCondExprs.begin(),
+                                      chunk.distinctCondExprs.end(),
+                                      "true") != chunk.distinctCondExprs.end();
+                        if (alwaysTrue || chunk.distinctCondExprs.empty())
+                        {
+                            *stream << innerIndent << "this->" << chunk.methodName << "();\n";
+                        }
+                        else
+                        {
+                            *stream << innerIndent << "if (unlikely(("
+                                    << joinStrings(chunk.distinctCondExprs, ") || (")
+                                    << "))) {\n"
+                                    << innerIndent << "    this->" << chunk.methodName << "();\n"
+                                    << innerIndent << "}\n";
+                        }
+                    }
+                    *stream << indent << "}\n";
+                }
+            };
             if (model.inputFullpassSpecialization)
             {
                 *stream << "    if (input_fullpass_candidate && !input_fullpass_blocked) {\n";
@@ -49164,38 +50829,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     }
                     *stream << "        this->" << scheduleBatchMethodName(batch) << "();\n";
                 }
-                if (!model.coldEventSinkChunks.empty())
-                {
-                    std::size_t cIdx = 0;
-                    while (cIdx < model.coldEventSinkChunks.size())
-                    {
-                        const std::string &evExpr = model.coldEventSinkChunks[cIdx].eventExpr;
-                        *stream << "        if (" << evExpr << ") {\n";
-                        while (cIdx < model.coldEventSinkChunks.size() &&
-                               model.coldEventSinkChunks[cIdx].eventExpr == evExpr)
-                        {
-                            const auto &chunk = model.coldEventSinkChunks[cIdx];
-                            const bool alwaysTrue =
-                                std::find(chunk.distinctCondExprs.begin(),
-                                          chunk.distinctCondExprs.end(),
-                                          "true") != chunk.distinctCondExprs.end();
-                            if (alwaysTrue || chunk.distinctCondExprs.empty())
-                            {
-                                *stream << "            this->" << chunk.methodName << "();\n";
-                            }
-                            else
-                            {
-                                *stream << "            if (unlikely(("
-                                        << joinStrings(chunk.distinctCondExprs, ") || (")
-                                        << "))) {\n"
-                                        << "                this->" << chunk.methodName << "();\n"
-                                        << "            }\n";
-                            }
-                            ++cIdx;
-                        }
-                        *stream << "        }\n";
-                    }
-                }
+                emitColdEventSinkDispatch("        ");
                 *stream << "        // Compute propagation bits are irrelevant to edge-scanned event commits.\n";
                 *stream << "        supernode_active_curr_.fill(0);\n";
                 *stream << "        commit_activated_readers_ = false;\n";
@@ -49311,38 +50945,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "        const auto round_touched_write_base = perf_counters_.touchedWriteCount;\n";
                 *stream << "        // Run compute-phase batches in direct schedule order.\n";
                 emitDirectPhaseDispatch(computeScheduleBatches, "compute", "computeBatchExecCount", true);
-                if (!model.coldEventSinkChunks.empty())
-                {
-                    std::size_t cIdx = 0;
-                    while (cIdx < model.coldEventSinkChunks.size())
-                    {
-                        const std::string &evExpr = model.coldEventSinkChunks[cIdx].eventExpr;
-                        *stream << "        if (" << evExpr << ") {\n";
-                        while (cIdx < model.coldEventSinkChunks.size() &&
-                               model.coldEventSinkChunks[cIdx].eventExpr == evExpr)
-                        {
-                            const auto &chunk = model.coldEventSinkChunks[cIdx];
-                            const bool alwaysTrue =
-                                std::find(chunk.distinctCondExprs.begin(),
-                                          chunk.distinctCondExprs.end(),
-                                          "true") != chunk.distinctCondExprs.end();
-                            if (alwaysTrue || chunk.distinctCondExprs.empty())
-                            {
-                                *stream << "            this->" << chunk.methodName << "();\n";
-                            }
-                            else
-                            {
-                                *stream << "            if (unlikely(("
-                                        << joinStrings(chunk.distinctCondExprs, ") || (")
-                                        << "))) {\n"
-                                        << "                this->" << chunk.methodName << "();\n"
-                                        << "            }\n";
-                            }
-                            ++cIdx;
-                        }
-                        *stream << "        }\n";
-                    }
-                }
+                emitColdEventSinkDispatch("        ");
                 *stream << "        // Run sink supernodes after compute has reached the current round boundary.\n";
                 *stream << "        const auto commit_begin_time =\n";
                 *stream << "            trace_this_eval ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};\n";
@@ -49443,38 +51046,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "        pending_eval_round = false;\n";
                 *stream << "        // Run compute-phase batches in direct schedule order.\n";
                 emitDirectPhaseDispatch(computeScheduleBatches, "compute", "computeBatchExecCount", true);
-                if (!model.coldEventSinkChunks.empty())
-                {
-                    std::size_t cIdx = 0;
-                    while (cIdx < model.coldEventSinkChunks.size())
-                    {
-                        const std::string &evExpr = model.coldEventSinkChunks[cIdx].eventExpr;
-                        *stream << "        if (" << evExpr << ") {\n";
-                        while (cIdx < model.coldEventSinkChunks.size() &&
-                               model.coldEventSinkChunks[cIdx].eventExpr == evExpr)
-                        {
-                            const auto &chunk = model.coldEventSinkChunks[cIdx];
-                            const bool alwaysTrue =
-                                std::find(chunk.distinctCondExprs.begin(),
-                                          chunk.distinctCondExprs.end(),
-                                          "true") != chunk.distinctCondExprs.end();
-                            if (alwaysTrue || chunk.distinctCondExprs.empty())
-                            {
-                                *stream << "            this->" << chunk.methodName << "();\n";
-                            }
-                            else
-                            {
-                                *stream << "            if (unlikely(("
-                                        << joinStrings(chunk.distinctCondExprs, ") || (")
-                                        << "))) {\n"
-                                        << "                this->" << chunk.methodName << "();\n"
-                                        << "            }\n";
-                            }
-                            ++cIdx;
-                        }
-                        *stream << "        }\n";
-                    }
-                }
+                emitColdEventSinkDispatch("        ");
                 *stream << "        commit_activated_readers_ = false;\n";
                 *stream << "        // Then commit sink supernodes in direct schedule order.\n";
                 emitDirectPhaseDispatch(commitScheduleBatches, "commit", "commitBatchExecCount", false);
@@ -49549,37 +51121,64 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
         std::vector<PgoSchedGroupRecorder> pgoGroupRecorders;
         if (model.emitPgoProbeHooks)
         {
-            pgoGroupRecorders.resize(schedOutputPaths.size());
+            const std::size_t totalPgoGroups =
+                schedOutputPaths.size() + commitHelperOutputPaths.size();
+            pgoGroupRecorders.resize(totalPgoGroups);
             for (std::size_t g = 0; g < schedOutputPaths.size(); ++g)
             {
                 pgoGroupRecorders[g].groupIndex = g;
                 pgoGroupRecorders[g].fileName = schedOutputPaths[g].filename().string();
             }
+            for (std::size_t f = 0; f < commitHelperOutputPaths.size(); ++f)
+            {
+                const std::size_t g = schedOutputPaths.size() + f;
+                pgoGroupRecorders[g].groupIndex = g;
+                pgoGroupRecorders[g].fileName = commitHelperOutputPaths[f].filename().string();
+            }
         }
+        const std::size_t totalSchedAndHelperFiles =
+            schedOutputPaths.size() + commitHelperOutputPaths.size();
         const std::size_t emitParallelism =
-            std::min(parseEmitParallelism(options), schedOutputPaths.empty() ? std::size_t{1} : schedOutputPaths.size());
+            std::min(parseEmitParallelism(options),
+                     totalSchedAndHelperFiles == 0u ? std::size_t{1} : totalSchedAndHelperFiles);
         const auto emitSchedGroup = [&](std::size_t groupIndex) -> std::optional<std::string>
         {
-            const std::size_t beginBatch = groupIndex * schedBatchesPerCpp;
-            const std::size_t endBatch = std::min(scheduleBatches.size(), beginBatch + schedBatchesPerCpp);
-            return emitSchedBatchFile(schedOutputPaths[groupIndex],
-                                      headerPath,
-                                      className,
-                                      graph,
-                                      model,
-                                      schedule,
-                                      std::span<const ScheduleBatch>(scheduleBatches.data() + beginBatch,
-                                      endBatch - beginBatch),
-                                      scheduleBatches.size(),
-                                      eventQualifiedBitmapContinuation,
-                                      &commitExactEventStats,
-                                      &priorityMuxCommitDemandPlan,
-                                      maxOutputFileBytes,
-                                      model.emitPgoProbeHooks ? &pgoGroupRecorders[groupIndex] : nullptr);
+            if (groupIndex < schedOutputPaths.size())
+            {
+                const std::size_t beginBatch = groupIndex * schedBatchesPerCpp;
+                const std::size_t endBatch = std::min(scheduleBatches.size(), beginBatch + schedBatchesPerCpp);
+                return emitSchedBatchFile(schedOutputPaths[groupIndex],
+                                          headerPath,
+                                          className,
+                                          graph,
+                                          model,
+                                          schedule,
+                                          std::span<const ScheduleBatch>(scheduleBatches.data() + beginBatch,
+                                          endBatch - beginBatch),
+                                          scheduleBatches.size(),
+                                          eventQualifiedBitmapContinuation,
+                                          &commitExactEventStats,
+                                          &priorityMuxCommitDemandPlan,
+                                          maxOutputFileBytes,
+                                          model.emitPgoProbeHooks ? &pgoGroupRecorders[groupIndex] : nullptr);
+            }
+            const std::size_t helperFileIndex = groupIndex - schedOutputPaths.size();
+            return emitCommitHelperFile(commitHelperOutputPaths[helperFileIndex],
+                                        headerPath,
+                                        className,
+                                        graph,
+                                        model,
+                                        schedule,
+                                        model.commitHelperFiles[helperFileIndex],
+                                        eventQualifiedBitmapContinuation,
+                                        &commitExactEventStats,
+                                        &priorityMuxCommitDemandPlan,
+                                        maxOutputFileBytes,
+                                        model.emitPgoProbeHooks ? &pgoGroupRecorders[groupIndex] : nullptr);
         };
-        if (emitParallelism <= 1 || schedOutputPaths.size() <= 1)
+        if (emitParallelism <= 1 || totalSchedAndHelperFiles <= 1)
         {
-            for (std::size_t groupIndex = 0; groupIndex < schedOutputPaths.size(); ++groupIndex)
+            for (std::size_t groupIndex = 0; groupIndex < totalSchedAndHelperFiles; ++groupIndex)
             {
                 if (auto error = emitSchedGroup(groupIndex))
                 {
@@ -49591,8 +51190,8 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
         }
         else
         {
-            const std::size_t workerCount = std::min(emitParallelism, schedOutputPaths.size());
-            std::vector<std::optional<std::string>> groupErrors(schedOutputPaths.size());
+            const std::size_t workerCount = std::min(emitParallelism, totalSchedAndHelperFiles);
+            std::vector<std::optional<std::string>> groupErrors(totalSchedAndHelperFiles);
             std::atomic<std::size_t> nextGroup{0};
             std::atomic<bool> stopRequested{false};
 
@@ -49605,7 +51204,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                         return;
                     }
                     const std::size_t groupIndex = nextGroup.fetch_add(1, std::memory_order_relaxed);
-                    if (groupIndex >= schedOutputPaths.size())
+                    if (groupIndex >= totalSchedAndHelperFiles)
                     {
                         return;
                     }
@@ -49721,6 +51320,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
                 *stream << ' ' << schedPath.filename().string();
             }
+            for (const auto &helperPath : commitHelperOutputPaths)
+            {
+                *stream << ' ' << helperPath.filename().string();
+            }
             for (const auto &coldSinkPath : coldSinkOutputPaths)
             {
                 *stream << ' ' << coldSinkPath.filename().string();
@@ -49811,6 +51414,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
         {
             result.artifacts.push_back(schedPath.string());
         }
+        for (const auto &helperPath : commitHelperOutputPaths)
+        {
+            result.artifacts.push_back(helperPath.string());
+        }
         if (model.emitPgoProbeHooks)
         {
             result.artifacts.push_back(pgoIdsHeaderPath.string());
@@ -49829,6 +51436,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     model,
                     std::span<const EmitModel::ColdEventSinkChunk>(
                         model.coldEventSinkChunks.data() + beginChunk, endChunk - beginChunk),
+                    fileIdx == 0u,
                     maxOutputFileBytes))
             {
                 reportError(*error, graph.symbol());

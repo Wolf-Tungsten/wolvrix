@@ -212,4 +212,4 @@ R10 定义 Output 相位的求值。顶层输出、inout 的 `out` 和 `oe`、�
 
 Output 列表和 Compute 成员可引用同一运算和结果 ID。解释器用独立的相位求值空间读取共享状态，Compute 保留自己的值。例如同一 `r=read(q)` 供同步写 `q <= r+1` 和端口 `out=r` 时，Compute 使用该拍写前的 `q`，Output 重读写后的 `q`。Output 的这次求值不增加 Compute 需求或归属成员。事件模式的 `visible` 和边界 Output 位表示需要跨相位发布的 Compute 值，图和调度 v2 的现有列表可恢复该规则。[事件校验清单](partition-rules.md#事件校验清单)
 
-正常代码生成入口可把已校验的内存调度或 v2 检查点交给阶段三。R11 接入事件模式的 P-13 局部规划与局部计划复核。混箱成员按原序保留状态读快照、动态地址依赖、同状态 `writerOrder` 和调用／外部副作用次序；P-19 的局部守卫候选只能覆盖连续且实际使能兼容的写口，生产者移动不得跨读快照、可见发布或效果边界。R12–R16 继续接入存储、活动通知、续轮和求值循环，Shape 与代码生成（emit）仍在 R11–R16 诊断处停止。
+正常代码生成入口可把已校验的内存调度或 v2 检查点交给阶段三。R11 接入事件模式的 P-13 局部规划与局部计划复核。混箱成员按原序保留状态读快照、动态地址依赖、同状态 `writerOrder` 和调用／外部副作用次序；P-19 的局部守卫候选只能覆盖连续且实际使能兼容的写口，生产者移动不得跨读快照、可见发布或效果边界。R12 接入 `planShape` 与 `verifyShape`：混箱的持久值发布依 v2 `sn_event` 和 `schedule.boundaries`，带边沿 DPI 返回和 output/inout 结果只在实际调用时更新保持槽。`activityDrivenOutputs=0` 时，顶层输出和 inout 输出使能在 Output 收敛后发布。共享 `ValueId` 即使同时为 Compute 边界与 Output 重算结果，也分别使用 Compute 持久槽和 Output 相位本地或持久槽，Output 与延迟显示读取其相位归属的来源。事件模式形态校验核对节点、边界、NBA、语句、局部计划、边界槽和端口覆盖，并按 `sn_event` 验证门，不套用旧精确续轮 `checkActivity`。后续 R13–R16 继续接入活动通知、续轮与 F57 求值循环；`runSkeleton` 在既定诊断处停止。

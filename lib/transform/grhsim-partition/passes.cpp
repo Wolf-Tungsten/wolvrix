@@ -836,13 +836,19 @@ private:
     void runShape(const Graph& graph, PassResult& result)
     {
         auto* plan = preparePlan(graph, result);
-        if (!plan || plan->schedule.partitionMode == PartitionMode::EventTwoLayer)
+        if (!plan)
             return;
         const auto& options = options_.shape;
         plan->shape = planShape(design(), graph, plan->schedule, options_.threads, options.maxFunctionOps,
                                 options.dynamicCounts, plan->local ? &*plan->local : nullptr,
                                 options.preciseRoundContinuation, options.activityWordRegisters,
                                 options.elidePerfCounters, options.segmentLargeSupernodes, options.sampleState);
+        if (plan->schedule.partitionMode == PartitionMode::EventTwoLayer) {
+            const auto& shape = *plan->shape;
+            info(graph, "event shape plan: members=" + std::to_string(shape.members.size()) +
+                        " boundary_slots=" + std::to_string(shape.boundaryValues.size()) +
+                        " output_blocks=" + std::to_string(shape.outputBlockEnds.size()));
+        }
     }
 
     event_staged::SessionPlan& requirePlan(const Graph& graph)
@@ -858,7 +864,7 @@ private:
     {
         auto& plan = requirePlan(graph);
         const bool eventTwoLayer = plan.schedule.partitionMode == PartitionMode::EventTwoLayer;
-        if (!eventTwoLayer && !plan.shape)
+        if (!plan.shape)
             throw std::invalid_argument("Run grhsim-partition-shape again to verify a consumed shape");
         plan.verified = false;
         plan.skeleton.reset();
@@ -872,9 +878,10 @@ private:
                 info(graph, "event local verification: violations=" + std::to_string(issues.size()));
             reportIssues(graph, issues, result);
         }
-        if (!eventTwoLayer) {
-            reportIssues(graph, verifyShape(graph, plan.schedule, *plan.shape, options_.threads, local), result);
-        }
+        const auto shapeIssues = verifyShape(graph, plan.schedule, *plan.shape, options_.threads, local);
+        if (eventTwoLayer)
+            info(graph, "event shape verification: violations=" + std::to_string(shapeIssues.size()));
+        reportIssues(graph, shapeIssues, result);
         if (result.failed)
             return;
         if (!options_.checkpoint.empty()) {

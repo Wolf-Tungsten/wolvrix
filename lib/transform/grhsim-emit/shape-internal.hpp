@@ -132,11 +132,12 @@ public:
         return storage(id);
     }
 
-    std::string storage(ValueId id) const {
+    std::string storage(ValueId id, bool writing = false) const {
         if (locals_)
             if (const auto found = locals_->find(id); found != locals_->end()) return found->second;
         if (const auto found = primary_.find(id); found != primary_.end()) return found->second;
-        if (const auto found = compute_.find(id); found != compute_.end()) return found->second;
+        if (!writing || phase_ != Phase::Output)
+            if (const auto found = compute_.find(id); found != compute_.end()) return found->second;
         throw std::invalid_argument("Stage-three operand has no storage: " + graph_.valueDisplayName(id));
     }
 

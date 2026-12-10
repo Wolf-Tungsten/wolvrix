@@ -674,6 +674,12 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                            bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
                            bool sampleState) {
     if (maxFunctionOps == 0) throw std::invalid_argument("F54 function operation limit must be positive");
+    const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
+    if (eventTwoLayer && schedule.cones.activityDrivenOutputs)
+        throw std::invalid_argument("event-two-layer requires activityDrivenOutputs=0");
+    const auto detectors = [eventTwoLayer](const Node& node) -> const Gate& {
+        return eventTwoLayer ? node.snEvent.value().detectors : node.gate;
+    };
     Shape shape;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
     shape.activity.dynamicCounts = dynamicCounts;
@@ -831,7 +837,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     }
     ValueSet gateResults;
     for (const auto& node : schedule.nodes)
-        for (const auto detector : node.gate)
+        for (const auto detector : detectors(node))
             gateResults.insert(graph.opResults(detector).front());
     for (const auto& state : schedule.states)
         for (const auto op : state.nba) {
@@ -847,6 +853,19 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         }
     }
     if (schedule.cones.activityDrivenOutputs) gateResults.insert(outputReads.begin(), outputReads.end());
+    ValueSet outputImports;
+    if (eventTwoLayer) {
+        const std::unordered_set<OperationId, OperationIdHash> definitions(
+            schedule.cones.output.begin(), schedule.cones.output.end());
+        const auto import = [&](ValueId value) {
+            if (!definitions.contains(graph.valueDef(value))) outputImports.insert(value);
+        };
+        for (const auto value : outputReads) import(value);
+        for (const auto op : schedule.cones.output)
+            for (const auto operand : graph.opOperands(op))
+                import(operand);
+        gateResults.insert(outputImports.begin(), outputImports.end());
+    }
     addConeFields(persistent, graph, schedule.cones.event, gateResults, boundaries,
                   maxFunctionOps, eventNames, elements);
     addConeFields(persistent, graph, schedule.cones.output, outputReads, {}, maxFunctionOps, outputNames, elements);
@@ -854,12 +873,37 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     if (!schedule.decodeFamilies.empty())
         addDecoderSelection(shape, schedule.decodeFamilies.size());
     for (const auto& [id, name] : eventNames) computeNames.try_emplace(id, name);
+    ValueNames outputSources;
+    if (eventTwoLayer) {
+        shape.boundarySlots.reserve(shape.boundaryValues.size());
+        for (const auto value : shape.boundaryValues)
+            shape.boundarySlots.push_back(computeNames.at(value));
+        for (const auto value : outputImports) {
+            if (const auto source = computeNames.find(value); source != computeNames.end())
+                outputSources.emplace(value, source->second);
+        }
+        ValueSet outputValues = outputImports;
+        for (const auto op : schedule.cones.output)
+            for (const auto value : graph.opResults(op))
+                outputValues.insert(value);
+        shape.outputValueSlots.reserve(outputValues.size());
+        for (const auto value : outputValues) {
+            if (const auto source = outputSources.find(value); source != outputSources.end())
+                shape.outputValueSlots.emplace_back(value, source->second);
+            else if (const auto destination = outputNames.find(value); destination != outputNames.end())
+                shape.outputValueSlots.emplace_back(value, destination->second);
+            else
+                shape.outputValueSlots.emplace_back(value, "grh_o_" + number(value.index));
+        }
+        std::ranges::sort(shape.outputValueSlots, {}, [](const auto& entry) { return entry.first.index; });
+    }
+    const auto& outputFallback = eventTwoLayer ? outputSources : computeNames;
     if (sampleState) planSamples(shape, graph, states, computeNames, eventNames, outputNames, elements);
     // Only actual Event-only values use Event storage from within Compute.
     // Shared Event and Compute operations own two independently sampled values.
     const auto event = Lowering(graph, Phase::Event, eventNames, computeNames, states, boundaries, shape.activity,
                                 partition::noNode, false, nullptr, &elements).withOutputPublications(publications);
-    const auto output = Lowering(graph, Phase::Output, outputNames, computeNames, states, boundaries, shape.activity,
+    const auto output = Lowering(graph, Phase::Output, outputNames, outputFallback, states, boundaries, shape.activity,
                                  partition::noNode, false, nullptr, &elements).withOutputPublications(publications);
     lowerDeferredOutputs(shape, graph, output, publications, dirtyOutputs);
     const auto nba = Lowering(graph, Phase::Compute, computeNames, computeNames, states, boundaries,
@@ -1102,9 +1146,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                Phase phase, const ValueNames& persistent, ShapeBatch& batch) {
         const auto begin = block * maxFunctionOps;
         const auto members = operations.subspan(begin, std::min(maxFunctionOps, operations.size() - begin));
-        const auto local = localValues(graph, members, persistent,
-                                       phase == Phase::Event ? "grh_el_" : "grh_ol_", batch.statements, elements);
-        const Lowering scope(graph, phase, persistent, computeNames, states, boundaries, shape.activity, partition::noNode,
+        const auto prefix = phase == Phase::Event ? "grh_el_" : eventTwoLayer ? "grh_o_" : "grh_ol_";
+        const auto local = localValues(graph, members, persistent, prefix, batch.statements, elements);
+        const auto& imports = phase == Phase::Output ? outputFallback : computeNames;
+        const Lowering scope(graph, phase, persistent, imports, states, boundaries, shape.activity, partition::noNode,
                              false, &local, &elements);
         const auto counted = scope.withReadStats(batch.reads).withOutputPublications(publications)
                                   .withSamples(shape.sampling);
@@ -1139,7 +1184,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 layout = planDecoder(schedule.decodeFamilies.at(family), slot, computeNames, boundaries, shape.activity);
                 batch.statements.push_back(lowerDecoder(schedule.decodeFamilies[family], node, layout, shape.activity,
                                                         graph, publications));
-                shape.nodeGates[slot] = gate(graph, event, node.gate);
+                shape.nodeGates[slot] = gate(graph, event, detectors(node));
                 shape.nodeDispatchStatements[slot] = 1;
                 shape.nodeUsesActivityTables[slot] = !layout.words.empty();
                 return;
@@ -1177,7 +1222,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             const auto aggregated = std::span(words).first(wordCount <= inlineActivityWords ? wordCount : 0);
             const auto* rewrite = localPlan ? &localPlan->nodes.at(slot) : nullptr;
             const auto fallback = rewrite && rewrite->guards ? partition::GuardedWrites{}
-                                                             : planGuardedWrites(graph, node, persistentValues, false);
+                                                             : planGuardedWrites(graph, node, persistentValues, eventTwoLayer);
             const auto& guards = rewrite && rewrite->guards ? *rewrite->guards : fallback;
             const bool splitNode = segmentLargeSupernodes && node.members.size() > maxFunctionOps;
             auto* segments = splitNode ? &shape.nodeSegments[slot] : nullptr;
@@ -1192,7 +1237,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             const auto activitySlot = activitySlots[slot];
             shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
             const Lowering compute(graph, Phase::Compute, computeNames, computeNames, states,
-                                   boundaries, shape.activity, activitySlot, !node.gate.empty(), &local,
+                                   boundaries, shape.activity, activitySlot, !detectors(node).empty(), &local,
                                    &elements, aggregated, &valuePublications, &statePublications,
                                    rewrite, &loads, &conditions);
             for (std::size_t i = 0; i < aggregated.size(); ++i)
@@ -1205,7 +1250,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 [&](std::size_t row) { return shape.activity.valueTableChanged(row); }, segments);
             appendPublications(statePublications, "grh_state_changed_", prologue, epilogue,
                 [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
-            shape.nodeGates[slot] = gate(graph, event, node.gate);
+            shape.nodeGates[slot] = gate(graph, event, detectors(node));
             const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)
                                       .withSegmentFrame(splitNode).withSamples(shape.sampling);
             const auto cacheStatements = lowerWrites(scope, node.members, batch, false, guards, rewrite,

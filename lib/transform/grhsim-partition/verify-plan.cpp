@@ -6,6 +6,8 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <ranges>
+#include <charconv>
+#include <cctype>
 
 namespace wolvrix::lib::transform::partition {
 namespace {
@@ -15,6 +17,201 @@ using emit::ActivityPlan;
 using emit::activityWordBits;
 using emit::Shape;
 using emit::Statement;
+
+std::optional<std::pair<std::size_t, std::size_t>> storageCell(std::string_view name)
+{
+    constexpr std::string_view prefix = "grh_storage_";
+    if (!name.starts_with(prefix))
+        return std::nullopt;
+    const auto bracket = name.find('[', prefix.size());
+    if (bracket == std::string_view::npos || !name.ends_with(']'))
+        return std::nullopt;
+    std::size_t pool = 0;
+    std::size_t cell = 0;
+    const auto poolParse = std::from_chars(name.data() + prefix.size(), name.data() + bracket, pool);
+    const auto cellParse = std::from_chars(name.data() + bracket + 1, name.data() + name.size() - 1, cell);
+    if (poolParse.ec != std::errc{} || poolParse.ptr != name.data() + bracket ||
+        cellParse.ec != std::errc{} || cellParse.ptr != name.data() + name.size() - 1)
+        return std::nullopt;
+    return std::pair{pool, cell};
+}
+
+void checkBoundaryStorage(const Shape& shape, const partition::Schedule& schedule,
+                          std::vector<std::string>& issues)
+{
+    if (schedule.partitionMode != partition::PartitionMode::EventTwoLayer)
+        return;
+    if (shape.boundarySlots.size() != schedule.boundaries.size() ||
+        shape.boundaryValues.size() != schedule.boundaries.size()) {
+        issues.emplace_back("Event-two-layer boundary slots differ from the stage-two checkpoint");
+        return;
+    }
+    std::vector<std::size_t> poolSizes;
+    for (std::size_t pool = 0; ; ++pool) {
+        const auto marker = " grh_storage_" + std::to_string(pool) + "{};";
+        const auto declaration = std::ranges::find_if(shape.members, [&](const std::string& member) {
+            return member.starts_with("std::array<") && member.ends_with(marker);
+        });
+        if (declaration == shape.members.end())
+            break;
+        const auto typeBegin = declaration->find('<') + 1;
+        std::size_t depth = 1;
+        std::size_t comma = std::string::npos;
+        for (std::size_t i = typeBegin; i < declaration->size(); ++i) {
+            if ((*declaration)[i] == '<') ++depth;
+            else if ((*declaration)[i] == '>') --depth;
+            else if ((*declaration)[i] == ',' && depth == 1) {
+                comma = i;
+                break;
+            }
+        }
+        std::size_t size = 0;
+        if (comma == std::string::npos) {
+            issues.emplace_back("Event-two-layer storage pool has no cell count");
+            return;
+        }
+        const auto countBegin = comma + 1;
+        const auto poolEnd = declaration->rfind('>', declaration->find(marker));
+        auto countText = std::string_view(*declaration).substr(countBegin, poolEnd - countBegin);
+        while (!countText.empty() && countText.front() == ' ') countText.remove_prefix(1);
+        while (!countText.empty() && countText.back() == ' ') countText.remove_suffix(1);
+        const auto parsed = std::from_chars(countText.data(), countText.data() + countText.size(), size);
+        if (parsed.ec != std::errc{} || parsed.ptr != countText.data() + countText.size()) {
+            issues.emplace_back("Event-two-layer storage pool has an invalid cell count");
+            return;
+        }
+        poolSizes.push_back(size);
+    }
+    std::unordered_set<std::string_view> slots;
+    for (std::size_t i = 0; i < shape.boundarySlots.size(); ++i) {
+        if (shape.boundaryValues[i] != schedule.boundaries[i].value)
+            issues.emplace_back("Event-two-layer boundary value order differs from the stage-two checkpoint");
+        const auto cell = storageCell(shape.boundarySlots[i]);
+        if (!cell || cell->first >= poolSizes.size() || cell->second >= poolSizes[cell->first] ||
+            !slots.insert(shape.boundarySlots[i]).second)
+            issues.emplace_back("Event-two-layer boundary has no unique declared persistent slot for " +
+                                std::to_string(schedule.boundaries[i].value.index));
+    }
+}
+
+const std::string* outputSlot(const Shape& shape, ValueId value)
+{
+    const auto found = std::ranges::find(shape.outputValueSlots, value,
+                                         &std::pair<ValueId, std::string>::first);
+    return found == shape.outputValueSlots.end() ? nullptr : &found->second;
+}
+
+void checkOutputStorage(const Graph& graph, const partition::Schedule& schedule, const Shape& shape,
+                        std::vector<std::string>& issues)
+{
+    if (schedule.partitionMode != partition::PartitionMode::EventTwoLayer)
+        return;
+    std::unordered_map<ValueId, std::string_view, ValueIdHash> outputSlots;
+    for (const auto& [value, slot] : shape.outputValueSlots) {
+        if (slot.empty() || !outputSlots.emplace(value, slot).second)
+            issues.emplace_back("Event-two-layer has a duplicate or empty Output phase slot");
+    }
+    std::unordered_set<OperationId, OperationIdHash> outputDefinitions(
+        schedule.cones.output.begin(), schedule.cones.output.end());
+    std::unordered_set<ValueId, ValueIdHash> expectedValues;
+    const auto import = [&](ValueId value) {
+        if (!outputDefinitions.contains(graph.valueDef(value))) expectedValues.insert(value);
+    };
+    for (const auto& port : graph.outputPorts()) import(port.value);
+    for (const auto& port : graph.inoutPorts()) {
+        import(port.out);
+        import(port.oe);
+    }
+    for (const auto operation : graph.operations())
+        if (partition::isDelayedDisplay(graph, operation))
+            for (const auto value : graph.opOperands(operation).subspan(2)) import(value);
+    for (const auto operation : schedule.cones.output) {
+        for (const auto result : graph.opResults(operation)) expectedValues.insert(result);
+        for (const auto operand : graph.opOperands(operation)) import(operand);
+    }
+    if (expectedValues.size() != shape.outputValueSlots.size() ||
+        std::ranges::any_of(expectedValues, [&](ValueId value) { return !outputSlots.contains(value); }))
+        issues.emplace_back("Event-two-layer Output phase slots do not cover its definitions and imports");
+    for (const auto& [value, slot] : shape.outputValueSlots) {
+        if (const auto cell = storageCell(slot)) {
+            const auto poolName = " grh_storage_" + std::to_string(cell->first) + "{};";
+            if (std::ranges::none_of(shape.members, [&](const std::string& member) {
+                    return member.ends_with(poolName);
+                }))
+                issues.emplace_back("Event-two-layer Output storage pool is undeclared for " +
+                                    graph.valueDisplayName(value));
+        } else {
+            const auto declaration = slot + "{};";
+            if (std::ranges::none_of(shape.output, [&](const Statement& statement) {
+                    return statement.code.find(declaration) != std::string::npos;
+                }))
+                issues.emplace_back("Event-two-layer Output local is undeclared for " +
+                                    graph.valueDisplayName(value));
+        }
+    }
+    for (const auto operation : schedule.cones.output) {
+        for (const auto value : graph.opResults(operation)) {
+            const auto* slot = outputSlot(shape, value);
+            if (!slot)
+                issues.emplace_back("Event-two-layer Output definition has no phase slot for " +
+                                    graph.valueDisplayName(value));
+            for (std::size_t i = 0; i < schedule.boundaries.size() && i < shape.boundarySlots.size(); ++i)
+                if (schedule.boundaries[i].value == value && slot && *slot == shape.boundarySlots[i])
+                    issues.emplace_back("Event-two-layer Output definition aliases its Compute boundary slot for " +
+                                        graph.valueDisplayName(value));
+        }
+    }
+    for (const auto& port : graph.outputPorts())
+        if (const auto* slot = outputSlot(shape, port.value); !slot)
+            issues.emplace_back("Event-two-layer output has no Output phase source for " + port.name);
+    for (const auto& port : graph.inoutPorts()) {
+        for (const auto [name, value] : {std::pair{port.name + "_out", port.out},
+                                         std::pair{port.name + "_oe", port.oe}})
+            if (!outputSlot(shape, value))
+                issues.emplace_back("Event-two-layer output has no Output phase source for " + name);
+    }
+    if (!schedule.cones.activityDrivenOutputs && shape.outputPorts.empty() &&
+        shape.afterOutput.size() == graph.outputPorts().size() + graph.inoutPorts().size() * 2) {
+        for (std::size_t i = 0; i < graph.outputPorts().size(); ++i) {
+            const auto* slot = outputSlot(shape, graph.outputPorts()[i].value);
+            if (slot && shape.afterOutput[i].code.find(*slot) == std::string::npos)
+                issues.emplace_back("Event-two-layer port publication bypasses Output phase storage for " +
+                                    graph.outputPorts()[i].name);
+        }
+        auto index = graph.outputPorts().size();
+        for (const auto& port : graph.inoutPorts()) {
+            for (const auto [name, value] : {std::pair{port.name + "_out", port.out},
+                                             std::pair{port.name + "_oe", port.oe}}) {
+                const auto* slot = outputSlot(shape, value);
+                if (slot && shape.afterOutput[index].code.find(*slot) == std::string::npos)
+                    issues.emplace_back("Event-two-layer port publication bypasses Output phase storage for " + name);
+                ++index;
+            }
+        }
+    }
+    for (const auto operation : graph.operations()) {
+        if (!partition::isDelayedDisplay(graph, operation))
+            continue;
+        const auto statement = [&]() -> const Statement* {
+            for (const auto& node : shape.nodes)
+                if (const auto found = std::ranges::find(node, operation, &Statement::operation);
+                    found != node.end())
+                    return &*found;
+            return nullptr;
+        }();
+        if (!statement) {
+            issues.emplace_back("Event-two-layer delayed display has no Compute statement");
+            continue;
+        }
+        const auto args = graph.opOperands(operation).subspan(2);
+        for (const auto value : args) {
+            const auto* slot = outputSlot(shape, value);
+            if (!slot || statement->code.find(*slot) == std::string::npos)
+                issues.emplace_back("Event-two-layer delayed display bypasses its Output phase value " +
+                                    graph.valueDisplayName(value));
+        }
+    }
+}
 
 void checkStatements(const Graph& graph, std::span<const OperationId> expected,
                      std::span<const Statement> shaped, std::string_view section,
@@ -225,6 +422,51 @@ void checkOutputPorts(const Graph& graph, const partition::Schedule& schedule, c
     if (!schedule.cones.activityDrivenOutputs) {
         if (!shape.outputPorts.empty() || shape.deferredOutputs)
             issues.emplace_back("Legacy output shape has activity-driven port bindings");
+        if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer) {
+            if (!shape.outputPorts.empty() || shape.deferredOutputs)
+                issues.emplace_back("Event-two-layer requires output publication after convergence");
+            std::vector<std::pair<std::string, ValueId>> expected;
+            expected.reserve(graph.outputPorts().size() + graph.inoutPorts().size() * 2);
+            for (const auto& port : graph.outputPorts())
+                expected.emplace_back(port.name, port.value);
+            for (const auto& port : graph.inoutPorts()) {
+                expected.emplace_back(port.name + "_out", port.out);
+                expected.emplace_back(port.name + "_oe", port.oe);
+            }
+            if (shape.afterOutput.size() != expected.size()) {
+                issues.emplace_back("Event-two-layer afterOutput count differs from top-level ports");
+                return;
+            }
+            const auto identifier = [](std::string_view text) {
+                std::string name;
+                for (const unsigned char ch : text)
+                    name += std::isalnum(ch) || ch == '_' ? static_cast<char>(ch) : '_';
+                if (name.empty() || std::isdigit(static_cast<unsigned char>(name.front())))
+                    name.insert(0, "n_");
+                return name;
+            };
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto& [port, value] = expected[i];
+                const auto& statement = shape.afterOutput[i];
+                const auto member = "model_." + identifier(port);
+                const auto assignment = graph.valueShape(value).empty()
+                    ? member + " = " : member + "[";
+                if (statement.servedValue != value || statement.code.empty() ||
+                    statement.code.find(assignment) == std::string::npos ||
+                    (!graph.valueShape(value).empty() && statement.code.find("] = ") == std::string::npos))
+                    issues.emplace_back("Event-two-layer afterOutput binding differs for port " + port);
+            }
+            const auto checkBlocks = [&](std::span<const std::size_t> ends,
+                                         std::size_t statements, std::string_view cone) {
+                if ((ends.empty() && statements != 0) ||
+                    (!ends.empty() && (ends.back() != statements || ends.front() == 0 ||
+                     std::ranges::adjacent_find(ends, std::greater_equal{}) != ends.end())))
+                    issues.emplace_back("Event-two-layer " + std::string(cone) +
+                                        " block boundaries differ from its statements");
+            };
+            checkBlocks(shape.outputBlockEnds, shape.output.size(), "Output");
+            checkBlocks(shape.eventBlockEnds, shape.event.size(), "Event");
+        }
         return;
     }
     if (!shape.output.empty() || !shape.outputBlockEnds.empty())
@@ -316,7 +558,9 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
         issues.emplace_back("Shape lacks model class or file name");
     if (shape.boundaryValues.size() != schedule.boundaries.size())
         issues.emplace_back("Shape boundary count differs from the stage-two checkpoint");
-    if (shape.activity.preciseRoundContinuation)
+    checkBoundaryStorage(shape, schedule, issues);
+    if (shape.activity.preciseRoundContinuation &&
+        schedule.partitionMode != partition::PartitionMode::EventTwoLayer)
         checkActivity(graph, schedule, shape.activity, threads, issues);
     checkDecoders(schedule, shape, issues);
     const auto boundaryCount = std::min(shape.boundaryValues.size(), schedule.boundaries.size());
@@ -328,8 +572,15 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
         if (i < nodeCount) {
             const auto label = "Compute node " + std::to_string(i);
             const auto& gate = shape.nodeGates[i];
-            if (gate.empty() || (gate == "true") != schedule.nodes[i].gate.empty())
+            if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer) {
+                const auto& event = schedule.nodes[i].snEvent;
+                if (!event || event->kind == partition::EventKind::Empty || gate.empty() ||
+                    (event->kind == partition::EventKind::Top && gate != "true") ||
+                    (event->kind == partition::EventKind::Gate && gate == "true"))
+                    sections[i].emplace_back(label + " has an inconsistent sn_event gate");
+            } else if (gate.empty() || (gate == "true") != schedule.nodes[i].gate.empty()) {
                 sections[i].emplace_back(label + " has an inconsistent event gate");
+            }
             const auto& ends = shape.nodeSegments[i].ends;
             if ((!ends.empty() && (ends.front() == 0 || ends.back() != shape.nodes[i].size() ||
                                    std::ranges::adjacent_find(ends, std::greater_equal{}) != ends.end())) ||
@@ -374,6 +625,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
     checkStatements(graph, schedule.cones.event, shape.event, "Event cone", issues);
     checkStatements(graph, schedule.cones.output, shape.output, "Output cone", issues);
     checkOutputPorts(graph, schedule, shape, issues);
+    checkOutputStorage(graph, schedule, shape, issues);
     std::unordered_map<OperationId, std::size_t, OperationIdHash> fixedUses;
     const auto countFixed = [&](std::span<const OperationId> operations) {
         for (const auto op : operations)

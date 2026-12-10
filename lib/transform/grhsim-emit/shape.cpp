@@ -376,7 +376,7 @@ std::string projectNative(int32_t leaf, const LogicalType& dest, int64_t from, i
 
 std::string Lowering::publish(ValueId id, std::string_view expr, int32_t expressionWidth,
                               bool borrowedArray) const {
-    const auto destination = storage(id);
+    const auto destination = storage(id, true);
     const auto type = storageType(graph_, id, elements_);
     const auto external = compute_.find(id);
     const auto* publication = outputPublication(id);

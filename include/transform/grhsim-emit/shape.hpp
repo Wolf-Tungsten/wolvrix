@@ -207,6 +207,9 @@ struct Shape {
     std::vector<std::vector<Statement>> nba; // Indexed by partition state ID.
     std::vector<std::string> nodeGates; // C++ predicates indexed by node ID.
     std::vector<core::ValueId> boundaryValues; // Stage-two boundary order.
+    std::vector<std::string> boundarySlots; // Persistent cells in boundary order, in EventTwoLayer.
+    std::vector<std::pair<core::ValueId, std::string>> outputValueSlots; // Output definitions and imported values.
+    std::vector<std::pair<core::OperationId, std::string>> eventDetectorSlots;
     std::vector<FixedPointShape> fixedPoints;
     std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
     std::optional<SamplingShape> sampling;

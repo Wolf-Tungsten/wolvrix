@@ -418,17 +418,17 @@
   | 适用条件 | 结果 |
   | --- | --- |
   | 已定序的 Event 或 Output 锥 | 沿原操作顺序连续分块，每块至多 `maxFunctionOps` 个原图操作，块数向上取整，空锥为零块。无持久槽的结果在块入口声明。块尾记录累计形态语句数，相邻块尾可相同。至少两块时 E-06 按既定块尾生成独立作用域函数，零块或一块沿用统一阶段路径。Event 在轮首采样，Output 在收敛后运行。 |
-  | Compute 边界、图输入、DPI 调用结果、`effect=sample` 的系统函数结果及解码行 | 分配或复用持久槽。先处理输入，再按节点原序处理普通成员和解码行。每族解码行占连续 `std::uint8_t` 槽。 |
-  | Event、Output 的结果跨本锥的块、被本锥外读取，或是 Event 结果且有分图边界 | 分配或复用本阶段持久槽。Event 外读包括事件检测结果及 NBA 全部操作数；活动驱动输出开启时也包括公开输出和延迟显示的槽 2 起的数据。Output 外读始终包括后两类。Compute 优先用自己的同值槽，再借 Event 同值槽。共享 Event/Compute 定义且两边均有槽时分别采样。 |
+  | Compute 边界、图输入、DPI 调用结果、`effect=sample` 的系统函数结果及解码行 | 分配或复用持久槽。先处理输入，再按节点原序处理普通成员和解码行。事件模式按 v2 有序成员和 `sn_event` 识别混箱发布，不依赖旧 `NodeKind` 或 `node.gate`。含写口／调用的混箱中，对外可重算的纯值按 E-19 发布到对应 Compute 边界槽，未形成边界的私有纯值保持局部。边沿 DPI 的返回值及 output/inout 结果使用调用保持槽，仅在调用执行时更新。每族解码行占连续 `std::uint8_t` 槽。 |
+  | Event、Output 的结果跨本锥的块、被本锥外读取，或是 Event 结果且有分图边界 | 分配或复用本阶段持久槽。Event 外读包括事件检测结果及 NBA 全部操作数；活动驱动输出开启时也包括公开输出和延迟显示的槽 2 起的数据。Output 外读始终包括后两类。Compute 优先用自己的同值槽，再借 Event 同值槽。共享 Event/Compute 定义且两边均有槽时分别采样。事件模式 Output 对共享 `ValueId` 的重算拥有独立本地或 Output 持久槽，即使同值同时有 Compute 边界槽，也不得读取或覆盖 Compute 槽。收敛后发布按来源取 Output 槽、真实跨相位 Compute 槽或顶层输入槽。 |
   | 结果无持久槽、局部计划仍保留 | 按阶段和守卫声明局部槽。移入写守卫的结果在守卫中声明。分段后实际跨段引用的局部结果进帧，独立写守卫的专属生产者仍在守卫中声明。 |
   | 开启活动驱动输出 | 为公开端口按值建发布记录，包括 inout 的 `_out`、`_oe`。无定义的值属输入，Event 定义属 Event，其余属 Compute。无延迟发布、同值尚无直写、且非解码行时，第一个公开类型与私有存储类型相同的成员兼作主槽，其余登记为镜像。普通结果在目的槽等于该值的 Compute 持久槽时更新发布记录，输入和解码行走专用路径。 |
   | 活动驱动输出开启，且图中存在任意 `dpicCall` 或名为 `finish`、`stop`、`fatal` 的 `systemTask` | 全部输出延迟至收敛后发布，同值端口共享一个脏位。任务名可带一个前导 `$`，这项决定与任务运行使能无关。回调读取的是上一轮已发布的端口。 |
-  | 活动驱动输出关闭 | Output 锥结束后统一写端口。 |
+  | 活动驱动输出关闭 | Output 锥结束后统一写端口。`event-two-layer` 固定关闭活动驱动输出，普通端口及 inout 的 `_out`、`_oe` 均在 Output 收敛后发布。延迟显示实参按其 Output 重算值或 Compute 保持发布值读取，语句在收敛后按序执行。 |
   | 输入值是数组且复用同型活动驱动输出作为直写槽 | 采样时按公开数组各轴读取，对扁平目的槽逐叶比较并仅写变化叶。普通数组输入逐叶比较并赋值，无形状输入按标量判变。每次求值采样一次，任一叶变化时在采样后通知一次并处理适用的镜像。 |
 
 - **参数** 活动驱动输出取 `schedule.cones.activityDrivenOutputs`，入口及默认见 P-02。形态块大小取 `-max-function-ops`，默认 64，见 P-23。分段选项见 P-23。
 - **例子** Event 成员依次计算一位 `u=bitXor(clk,g)`、`v=bitOr(u,reset)`、`e=edgeDetect(v; posedge)`，上限取 `2` → 前两项成首块，`u` 存在首块、`v` 取得跨块持久槽。另有 `r=add(a,b)` 的 8 位结果接同型 `outA,outB`，开启活动驱动输出且无外部观察任务 → `outA` 作主槽，变化时写镜像 `outB`，添加 DPI 调用则改为共用脏位的收敛后发布。
-- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`blocks`、`lowerCone`、`addConeFields`、`localValues`、`segmentValues`、`SegmentLocals::finish`、`externallyObservesOutputs`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`blocks`、`lowerCone`、`addConeFields`、`localValues`、`segmentValues`、`SegmentLocals::finish`、`externallyObservesOutputs`、`afterOutput`；`lib/transform/grhsim-partition/passes.cpp` · `runShape`、`runVerifyPlan`。
 - **相关代码** `include/transform/grhsim-emit/shape.hpp` · `Shape::outputPorts`；`lib/transform/grhsim-emit/shape.cpp` · `mergeCone`、`Lowering::storage`、`Lowering::publish`、`inputCode`、`lowerDeferredOutputs`；`lib/transform/grhsim-emit/skeleton.cpp` · `addCone`。
 
 ### P-16 选择聚合表示与元素搬运
@@ -763,6 +763,7 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 阶段三接收已验证的会话调度或按模式重新验证磁盘调度。事件模式的骨架入口报接入轮次，混箱另报告投影错误。 | `Verify the current stage-two schedule in this session first`、`event-two-layer 的代码生成（emit）在 R11–R16 接通`，混箱附 `Cannot project mixed supernode`。 | `passes.cpp` · `PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`、`PartitionPass::runSkeleton`；`effect-census-dag.cpp` · `requireLegacyEventProjection` |
 | 骨架预算为正且表项乘积可表示，单表可入组，形态与骨架的动态计数、活动字寄存器和性能计数开关一致。 | `F54 skeleton options must be positive`、`F54 translation-unit limits overflow`、`F54 table exceeds the translation-unit limit` 或两段开关必须一致的诊断。 | `skeleton.cpp` · `activityTableShardSize`、`planTableGroups`、`planSkeleton` |
 | 分段段尾从非零开始、严格递增，末尾覆盖节点全部语句。有帧字段时必须存在段。 | `Compute node <n> has inconsistent segment boundaries`。 | `verify-plan.cpp` · `verifyShape` |
+| `event-two-layer` 的计划校验按有序混箱成员和 `sn_event` 重放，不使用旧门字段；活动驱动输出关闭时 Output 锥为空，收敛后端口绑定恰覆盖普通输出和 inout `_out`／`_oe`，边界持久槽与 `schedule.boundaries` 一一对应。输出 ValueId 与 Compute 边界 ValueId 重叠时，Output 定义、引用和端口发布必须归属于 Output 相位存储；真实 Compute 发布和输入直通仍分别使用 Compute 与输入槽。事件模式不执行旧精确续轮活动掩码复核。 | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph`。 | `shape.cpp` · `planStorageAndScopes`、`afterOutput`；`verify-plan.cpp` · `verifyShape`、`checkStatements`、`checkOutputPorts`；`passes.cpp` · `runShape`、`runVerifyPlan` |
 | 分配解码行前检查对应结果没有 Compute 槽。 | `Decoder result already has a Compute storage slot`。 | `shape.cpp` · `planStorageAndScopes` |
 | 系统任务描述符引用有存储池前缀的值时，名称须有 `[` 并以 `]` 结束。 | `Malformed stage-three storage name`。 | `lib/transform/grhsim-emit/shape.cpp` · `Lowering::taskArgumentTable` |
 

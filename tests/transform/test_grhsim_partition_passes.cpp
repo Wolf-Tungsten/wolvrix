@@ -33,6 +33,7 @@ namespace sim = wolvrix::lib::dialect::grhsim;
 namespace transform = wolvrix::lib::transform;
 namespace simplify = transform::simplify;
 namespace partition = transform::partition;
+namespace emit = transform::emit;
 
 void require(bool condition, std::string_view message)
 {
@@ -1262,9 +1263,8 @@ const partition::Schedule& prepareVerifiedSchedule(Design& design, SessionStore&
     const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
         &session, transform::event_staged::planSessionKey(graph));
     require(plan.verified && plan.matches(graph), "Stage three must publish a verified plan");
-    const bool event = plan.schedule.partitionMode == partition::PartitionMode::EventTwoLayer;
-    require(plan.local.has_value() && plan.shape.has_value() == !event,
-            "Every schedule must enter local planning while only legacy schedules enter Shape");
+    require(plan.local.has_value() && plan.shape.has_value(),
+            "Every schedule must enter local and Shape planning");
     return plan.schedule;
 }
 
@@ -1340,6 +1340,32 @@ void requireSameEventLocalPlan(const Graph& memoryGraph, const SessionStore& mem
                                &partition::LocalNode::provenanceAliases,
                                &partition::LocalNode::provenanceAliases),
             "Memory and disk routes produced different event local plans");
+}
+
+void requireSameShape(const emit::Shape& memory, const emit::Shape& disk)
+{
+    const auto sameStatements = [](const auto& left, const auto& right) {
+        return std::ranges::equal(left, right, [](const emit::Statement& a, const emit::Statement& b) {
+            return a.code == b.code && a.operation == b.operation && a.servedValue == b.servedValue &&
+                a.additionalOperations == b.additionalOperations && a.provenanceOperations == b.provenanceOperations &&
+                std::ranges::equal(a.valueSites, b.valueSites, [](const auto& x, const auto& y) {
+                    return x.line == y.line && x.value == y.value;
+                });
+        });
+    };
+    require(memory.publicMembers == disk.publicMembers && memory.members == disk.members &&
+            memory.declarations == disk.declarations && memory.boundaryValues == disk.boundaryValues &&
+            memory.boundarySlots == disk.boundarySlots && memory.outputValueSlots == disk.outputValueSlots,
+            "Checkpoint changed the declarations or boundary slots");
+    require(memory.outputBlockEnds == disk.outputBlockEnds && memory.eventBlockEnds == disk.eventBlockEnds &&
+            sameStatements(memory.input, disk.input) && sameStatements(memory.event, disk.event) &&
+            sameStatements(memory.output, disk.output) && sameStatements(memory.afterOutput, disk.afterOutput),
+            "Checkpoint changed input, Event or Output statements");
+    require(memory.nodeGates == disk.nodeGates && memory.nodePrologues == disk.nodePrologues &&
+            memory.nodeEpilogues == disk.nodeEpilogues &&
+            std::ranges::equal(memory.nodes, disk.nodes, sameStatements) &&
+            std::ranges::equal(memory.nba, disk.nba, sameStatements),
+            "Checkpoint changed Compute or NBA statements");
 }
 
 void testSchedulePlanRoundTrip()
@@ -1669,16 +1695,18 @@ void testHandBuiltEventMixedPlanRoundTrip()
     const auto arrayRead = f.add(grh::op::registerReadArrayPort, "array_read", {f.value(address)});
     f.graph.setAttr(arrayRead, "regSymbol", std::string("array_state"));
     const auto scalarRead = f.read("scalar_read", "reg");
+    const auto exported = f.add(grh::op::bitXor, "exported", {f.value(scalarRead), f.enable});
     const auto arrayWrite = f.add(sim::op::registerWriteArrayPort, "array_write",
         {f.value(f.clk), f.enable, f.value(address), f.value(arrayRead)}, false);
     f.graph.setAttr(arrayWrite, "regSymbol", std::string("array_state"));
     f.graph.setAttr(arrayWrite, "writerOrder", int64_t{0});
-    const auto data = f.add(grh::op::bitXor, "write_data", {f.value(scalarRead), f.value(arrayRead)});
+    const auto data = f.add(grh::op::bitXor, "write_data", {f.value(exported), f.value(arrayRead)});
     const auto firstWrite = f.write("first_write", f.clk, data);
     const auto secondWrite = f.write("second_write", f.clk, data);
     for (const auto write : {firstWrite, secondWrite})
         f.graph.setAttr(write, simplify::writeGroupAttr, int64_t{7});
-    const auto display = f.task("display", "$display", f.clk, scalarRead, true);
+    const auto display = f.task("display", "$strobe", f.clk, scalarRead, true);
+    f.graph.setAttr(display, "eventEdge", std::vector<std::string>{"posedge"});
     const auto import = f.add(grh::op::dpicImport, "foreign", {}, false);
     f.graph.setAttr(import, "argsName", std::vector<std::string>{"d"});
     f.graph.setAttr(import, "argsDirection", std::vector<std::string>{"input"});
@@ -1692,8 +1720,15 @@ void testHandBuiltEventMixedPlanRoundTrip()
     f.graph.setAttr(call, "procKind", std::string("always"));
     f.graph.setAttr(call, "hasTiming", true);
     f.graph.setAttr(call, "eventDriven", true);
-    f.graph.setValueSymbol(f.value(call), f.graph.internSymbol("out"));
-    f.graph.bindOutputPort("out", f.value(call));
+    const auto heldDerived = f.add(grh::op::bitNot, "held_derived", {f.value(call)});
+    f.graph.setValueSymbol(f.value(heldDerived), f.graph.internSymbol("out"));
+    f.graph.setValueSymbol(f.value(exported), f.graph.internSymbol("exported_value"));
+    f.graph.setValueSymbol(f.value(scalarRead), f.graph.internSymbol("scalar"));
+    f.graph.setValueSymbol(f.value(arrayRead), f.graph.internSymbol("array"));
+    f.graph.bindOutputPort("out", f.value(heldDerived));
+    f.graph.bindOutputPort("exported", f.value(exported));
+    f.graph.bindOutputPort("scalar", f.value(scalarRead));
+    f.graph.bindOutputPort("array", f.value(arrayRead));
 
     partition::Schedule schedule;
     schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
@@ -1702,9 +1737,10 @@ void testHandBuiltEventMixedPlanRoundTrip()
     partition::coarsenGraph(f.graph, schedule, 1);
     const auto root = std::ranges::find(schedule.units, firstWrite);
     require(root != schedule.units.end(), "The mixed fixture write must be a Compute unit");
-    schedule.semanticOwners.assign(schedule.units.size(), static_cast<uint32_t>(root - schedule.units.begin()));
+    const auto firstRootIndex = static_cast<uint32_t>(root - schedule.units.begin());
+    schedule.semanticOwners.resize(schedule.units.size(), firstRootIndex);
     auto& node = schedule.nodes.emplace_back();
-    node.members = {address, arrayRead, scalarRead, arrayWrite, data, firstWrite, secondWrite, display, call};
+    node.members = {address, arrayRead, scalarRead, exported, arrayWrite, data, firstWrite, secondWrite, display, call};
     node.snEvent = partition::Event{EventKind::Gate, {f.clk}};
     partition::setEventNodeLegacyFields(f.graph, node);
     schedule.compute = {0};
@@ -1746,6 +1782,59 @@ void testHandBuiltEventMixedPlanRoundTrip()
     const auto& diskGraph = *reloaded.findGraph("top");
     requireSamePlan(f.graph, memoryPlan, diskGraph, diskPlan);
     requireSameEventLocalPlan(f.graph, memorySession, diskGraph, diskSession);
+    const auto& memoryShape = requireSessionValue<transform::event_staged::SessionPlan>(
+        &memorySession, transform::event_staged::planSessionKey(f.graph)).shape.value();
+    require(memoryShape.boundarySlots.size() == memoryPlan.boundaries.size(),
+            "Every event boundary must have a declared persistent slot");
+    const auto boundaryIndex = [&](ValueId value) {
+        const auto found = std::ranges::find(memoryPlan.boundaries, value, &partition::Boundary::value);
+        require(found != memoryPlan.boundaries.end(), "Expected value has no Compute boundary");
+        return static_cast<std::size_t>(found - memoryPlan.boundaries.begin());
+    };
+    const auto outputSlotFor = [&](ValueId value) -> std::string_view {
+        const auto found = std::ranges::find(memoryShape.outputValueSlots, value,
+            &std::pair<ValueId, std::string>::first);
+        require(found != memoryShape.outputValueSlots.end(), "Expected value has no Output phase slot");
+        return found->second;
+    };
+    const auto exportedBoundary = boundaryIndex(f.value(call));
+    require(memoryShape.nodes.front().size() > 0 &&
+            memoryShape.boundarySlots[exportedBoundary].starts_with("grh_storage_") &&
+            std::ranges::any_of(memoryShape.nodes.front(), [&](const emit::Statement& statement) {
+                return statement.operation == call &&
+                       statement.code.find(memoryShape.boundarySlots[exportedBoundary] + " =") != std::string::npos;
+            }), "The mixed write box must publish its DPI result to a Compute boundary slot");
+    const auto privateValue = f.value(data);
+    require(std::ranges::any_of(memoryShape.nodes.front(), [&](const emit::Statement& statement) {
+                return statement.code.find("grh_l_" + std::to_string(privateValue.index)) != std::string::npos;
+            }), "A private mixed-box value must remain in local storage");
+    const auto callBoundary = boundaryIndex(f.value(call));
+    const auto callStatement = std::ranges::find(memoryShape.nodes.front(), call, &emit::Statement::operation);
+    require(callStatement != memoryShape.nodes.front().end() &&
+            callStatement->code.find("if (") != std::string::npos &&
+            callStatement->code.find(memoryShape.boundarySlots[callBoundary] + " =") != std::string::npos,
+            "The edge-triggered DPI return slot must update inside the call guard");
+    require(std::ranges::none_of(memoryShape.boundaryValues, [&](ValueId value) {
+                return value == f.value(scalarRead);
+            }), "Output-only state reads must not acquire Compute boundary slots");
+    const auto scalarOutput = std::ranges::find(memoryShape.afterOutput, f.value(scalarRead),
+                                                 &emit::Statement::servedValue);
+    require(scalarOutput != memoryShape.afterOutput.end() &&
+            scalarOutput->code.find(outputSlotFor(f.value(scalarRead))) != std::string::npos,
+            "The output port must publish its Output phase state read");
+    auto brokenBoundary = memoryShape;
+    brokenBoundary.boundarySlots[exportedBoundary] = "grh_storage_999[999]";
+    const auto& memoryLocal = requireSessionValue<transform::event_staged::SessionPlan>(
+        &memorySession, transform::event_staged::planSessionKey(f.graph)).local.value();
+    require(!partition::verifyShape(f.graph, memoryPlan, brokenBoundary, 1, &memoryLocal).empty(),
+            "verifyShape accepted an undeclared boundary slot");
+    auto brokenPort = memoryShape;
+    brokenPort.afterOutput.front().code = "model_.wrong = 0;\n";
+    require(!partition::verifyShape(f.graph, memoryPlan, brokenPort, 1, &memoryLocal).empty(),
+            "verifyShape accepted a broken afterOutput port binding");
+    const auto& diskShape = requireSessionValue<transform::event_staged::SessionPlan>(
+        &diskSession, transform::event_staged::planSessionKey(diskGraph)).shape.value();
+    requireSameShape(memoryShape, diskShape);
 }
 
 void requireBoxEvent(const partition::Schedule& schedule, OperationId operation, EventKind kind,

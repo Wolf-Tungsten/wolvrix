@@ -15,6 +15,9 @@
 | A3 | P-29 | P-04、P-11、P-05 的 `semantic` 第一层，按 P-02 确定跨相位读者 | `grhsim.partition.semantic-owners` 中的语义根索引 |
 | D1 | P-30 | P-07，按 P-02 的发布边继承相位需求 | 超节点的 `sn_event`、节点内成员执行序及 Compute 顺序 |
 | B1 | P-31 | 在四类边上核对无环及事件兼容，收缩唯一数据后继或前驱 | `grhsim.partition.event-contract`、超额簇语义根数与每箱有序成员 |
+| B2 | P-32 | 四类边上的簇拓扑序，按事件域、直接数据后继、原单位序确定就绪项 | 节点／Compute 顺序 |
+| B3 | P-33 | 容量按语义节点数计量，零样本连续区间装箱 | 容量、`grhsim.partition.semantic-owners`、`grhsim.partition.semantic-oversized` |
+| C1 | P-34 | 多簇箱成员定序、解码族登记、事件与边界物化 | `sn_event`、有序成员、解码族归属、状态集合及边界 |
 | 定序及边界 | P-10 | P-10，事件模式按 P-02 判定 Output 发布 | 有序成员、按模式记录 `kind/gate` 或 `sn_event`、跨节点及跨阶段边界 |
 | 事件规则 2 | 事件校验 | 核对空自身事件的生产者，按 P-02 判定 Output 需求 | `sn_event`，结合图内使用关系和相位执行列表重建需求 |
 | S3 / R09 调度记录与入口 | P-28～P-30、计划校验 | 同一事件调度可由内存会话或 v2 检查点进入阶段三并使用相同模式校验 | `partitionMode`、有序成员、`sn_event`、边界与语义归属 |

@@ -140,8 +140,6 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     if (schedule.eventContract && !eventTwoLayer)
         throw std::invalid_argument("Stage-two event contraction requires event-two-layer mode");
-    if (eventTwoLayer && !schedule.eventContract && schedule.capacity != 1)
-        throw std::invalid_argument("Stage-two event-two-layer requires capacity == 1");
     if (eventTwoLayer && !schedule.capacity)
         throw std::invalid_argument("Stage-two event-two-layer requires positive capacity");
     if (eventTwoLayer && schedule.cones.activityDrivenOutputs)
@@ -329,8 +327,6 @@ Schedule readSchedule(const Graph& graph)
             throw std::invalid_argument("Invalid stage-two event contraction setting");
         result.eventContract = true;
     }
-    if (eventTwoLayer && !result.eventContract && result.capacity != 1)
-        throw std::invalid_argument("Stage-two event-two-layer requires capacity == 1");
     if (eventTwoLayer && !result.capacity)
         throw std::invalid_argument("Stage-two event-two-layer requires positive capacity");
     if (const auto setting = graph.metadata(activityDrivenOutputsKey)) {

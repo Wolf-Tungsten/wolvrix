@@ -182,6 +182,9 @@ void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const 
     if (!result.hasSemanticOwnership)
         return;
 
+    if (eventTwoLayer && !schedule.capacity)
+        result.add(EventCheck::TwoLayer, "invalid_capacity", "K=0");
+
     const auto describe = [&](OperationId op) {
         const auto node = view.analysis.find(op) ? view.owners[op.index] : noNode;
         return describeMember(graph, view, node, op);
@@ -233,8 +236,8 @@ void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const 
         const auto limit = schedule.capacityLimit();
         const auto cluster = box.oversizedSemanticRoots;
         const bool withinCapacity = cluster ? roots == cluster && roots > limit : roots <= limit;
-        const bool eventCapacity = schedule.eventContract ? schedule.capacity != 0 && withinCapacity :
-            limit == 1 && cluster == 0 && (roots == 1 || !box.decodeFamilies.empty());
+        const bool eventCapacity = schedule.capacity != 0 && withinCapacity &&
+                                   (!cluster || schedule.eventContract);
         if (eventTwoLayer ? (roots == 0 || !eventCapacity) : !withinCapacity) {
             const auto first = box.members.empty() ? OperationId{} : box.members.front();
             result.add(EventCheck::TwoLayer, "box_capacity",

@@ -580,6 +580,11 @@ add_test(NAME grhsim-partition-event-contract-test
 set_tests_properties(grhsim-partition-event-contract-test PROPERTIES
     ENVIRONMENT
         "WOLVRIX_GRHSIM_EVENT_CONTRACT_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-contract;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME grhsim-partition-event-packing-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-event-packing-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_EVENT_PACKING_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-packing;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
 add_test(NAME grhsim-partition-segmentation-test
     COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
 set_tests_properties(grhsim-partition-segmentation-test PROPERTIES

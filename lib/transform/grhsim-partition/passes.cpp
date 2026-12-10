@@ -268,6 +268,16 @@ void writeStats(const std::filesystem::path& path, const Graph& graph, const Sch
         writeEventStats(output, graph, schedule);
     if (const auto& contraction = schedule.partitionMetrics.eventContraction)
         writeEventContractionStats(output, *contraction);
+    if (const auto& packing = schedule.partitionMetrics.eventPacking) {
+        output << ",\n  \"event_packing\": {\"clusters\": " << packing->clusters
+               << ", \"boxes\": " << packing->boxes
+               << ", \"oversized_clusters\": " << packing->oversizedClusters
+               << ", \"b2_seconds\": " << packing->b2Seconds
+               << ", \"b3_seconds\": " << packing->b3Seconds
+               << ", \"b2_peak_rss_kib\": " << packing->b2PeakRssKiB
+               << ", \"b3_peak_rss_kib\": " << packing->b3PeakRssKiB
+               << '}';
+    }
     output << "\n}\n";
     output.close();
     if (!output)
@@ -330,9 +340,10 @@ public:
             if (options_.step == Step::Cones) {
                 Schedule schedule;
                 schedule.partitionMode = options_.partitionMode.value_or(PartitionMode::Legacy);
-                schedule.eventContract = options_.eventContract.value_or(false);
                 schedule.capacity = options_.capacity.value_or(
                     schedule.partitionMode == PartitionMode::EventTwoLayer ? 1 : defaultCapacity);
+                schedule.eventContract = options_.eventContract.value_or(
+                    schedule.partitionMode == PartitionMode::EventTwoLayer && schedule.capacity > 1);
                 checkEventConfiguration(schedule.partitionMode, schedule.capacity, schedule.eventContract,
                                         options_.activityDrivenOutputs);
                 schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel,
@@ -368,7 +379,8 @@ public:
                     const auto capacity = options_.capacity.value_or(
                         mode == previousMode ? schedule.capacity : defaultModeCapacity);
                     const auto eventContract = options_.eventContract.value_or(
-                        mode == previousMode && schedule.eventContract);
+                        mode == previousMode && capacity == schedule.capacity
+                            ? schedule.eventContract : mode == PartitionMode::EventTwoLayer && capacity > 1);
                     checkEventConfiguration(mode, capacity, eventContract, schedule.cones.activityDrivenOutputs);
                     if (!options_.semanticOwnershipOutput.empty() && mode != PartitionMode::EventTwoLayer)
                         throw std::invalid_argument("-semantic-ownership-output requires -partition-mode=event-two-layer");
@@ -678,8 +690,8 @@ private:
             throw std::invalid_argument("-event-contract=1 requires -partition-mode=event-two-layer");
         if (mode != PartitionMode::EventTwoLayer)
             return;
-        if (!capacity || (!eventContract && capacity != 1))
-            throw std::invalid_argument("event-two-layer requires positive capacity and capacity == 1 with B1 disabled");
+        if (!capacity)
+            throw std::invalid_argument("event-two-layer requires positive capacity");
         if (activityDrivenOutputs)
             throw std::invalid_argument("event-two-layer requires activityDrivenOutputs=0");
     }

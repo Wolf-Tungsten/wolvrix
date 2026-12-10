@@ -3,9 +3,9 @@
 | 规则表 | 范围 | 条数 | 含待迁移内容 |
 | --- | --- | ---: | ---: |
 | [化简表](simplify-rules.md) | 导入、规范化、全图和节点内的等价改写 | 25 | 3 |
-| [分图表](partition-rules.md) | 定锥、合并、拆分、复制、定序及发射前的结构规划 | 31 | 0 |
+| [分图表](partition-rules.md) | 定锥、合并、拆分、复制、定序及发射前的结构规划 | 34 | 0 |
 | [发射表](emit-rules.md) | 将计划映射为 C++ 模型、清单和辅助文件 | 25 | 0 |
-| 跨表去重合计 | | 81 | 3 |
+| 跨表去重合计 | | 84 | 3 |
 
 [调度模型](scheduling-model.md) 定义求值相序、活动位、就地写与 NBA 的正确性条款。[编号对应表](rule-id-map.md) 提供历次报告和提交中旧编号的去向。各表末尾单列校验。
 
@@ -27,7 +27,7 @@
 
 日程按执行次序列出，同一规则可对应多个步骤。`grhsim-partition-merge` 的 `equal` 模式跳过两趟代价合并，`adjacent` 和 `graph` 可用画像。`pack` 沿 Compute 拓扑序装箱，再建效果节点。候选扫描的细节见[分图表](partition-rules.md#规则条目)。
 
-事件模式内的 P-31 可显式启用 B1。`partitionEventNodes` 在写出第一层归属旁表后执行逆拓扑和正拓扑两趟扫描，每趟在当前簇依赖图上核对合并条件，最后将每簇定序成箱。
+事件模式内的 P-31 在 `K>1` 时默认启用 B1，显式 `-event-contract=0` 可关闭。`partitionEventNodes` 在写出第一层归属旁表后执行逆拓扑和正拓扑两趟扫描，每趟在当前簇依赖图上核对合并条件。P-32 定簇拓扑序，P-33 按语义节点容量对其连续区间动态规划装箱，P-34 定箱内序并物化事件、解码族及边界。缺省 `K=1` 继续采用第一层独占箱的调度，显式开启 B1 时允许整簇成箱。
 
 | 步 | 所在 pass | 规则与动作 | 挑选方式 | 停止条件 | 变体 |
 | --- | --- | --- | --- | --- | --- |
@@ -88,13 +88,13 @@
 | `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups` | 均开 | 写口、声明及写组，S-18～S-22 | `grhsim-simplify-state` |
 | `-in-memory` | 直接 pass 关，完整驱动开 | 阶段二从会话存取调度，校验要求同一会话有当前图修订的调度 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify,verify-events}`、`grhsim-stats -part=partition` |
 | `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动的旧模式默认开，事件模式要求关 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
-| `-partition-mode` | `legacy` | 定锥时记录模式。独立分图和代码生成入口的 `--partition-mode event-two-layer` 或 `GRHSIM_PARTITION_MODE=event-two-layer` 启用 P-28～P-30 | `grhsim-partition-cones`、`grhsim-partition-merge` |
-| `-event-contract` | `0` | `--event-contract 1` 或 `GRHSIM_EVENT_CONTRACT=1` 在 `event-two-layer` 启用 P-31。整机参数为 `--event-staged-event-contract` | `grhsim-partition-cones`、`grhsim-partition-merge` |
+| `-partition-mode` | `legacy` | 定锥时记录模式。独立分图和代码生成入口的 `--partition-mode event-two-layer` 或 `GRHSIM_PARTITION_MODE=event-two-layer` 启用 P-28～P-34 | `grhsim-partition-cones`、`grhsim-partition-merge` |
+| `-event-contract` | 事件模式 `K>1` 时为 `1`，其余为 `0` | `--event-contract 0/1` 或 `GRHSIM_EVENT_CONTRACT=0/1` 显式控制 P-31。整机参数为 `--event-staged-event-contract` | `grhsim-partition-cones`、`grhsim-partition-merge` |
 | `-partition-profile` | 画像默认空 | 组合合并及画像，P-01、P-04、P-05 | `grhsim-partition-merge` |
 | `-semantic-ownership-output` | 路径空 | 在 `event-two-layer` 模式下写出第一层 Compute 运算归属旁表 | `grhsim-partition-merge` |
 | `--semantic-ownership-output`、`F58_SEMANTIC_OWNERSHIP` | 路径空、默认关 | 分别在 `partition.py run` 和 `f58_event_census` 启用第一层归属旁表 | — |
 | `GRHSIM_OWNERSHIP_LEFT`、`GRHSIM_OWNERSHIP_RIGHT`、`GRHSIM_OWNERSHIP_EXAMPLES` | 两个输入路径均为空，样本数 5 | `compare_grhsim_semantic_ownership` 按运算身份比较两份旁表的归属与类别 | — |
-| `-capacity`／`--capacity` | 旧模式 pass 64、staged 驱动 12,288，事件模式为 1 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12、P-30 | `grhsim-partition-cones`、`grhsim-partition-merge` |
+| `-capacity`／`--capacity` | 旧模式 pass 64、staged 驱动 12,288，事件模式为 1 | 旧模式合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12。事件模式为 P-33 的语义节点容量，须为正整数 | `grhsim-partition-cones`、`grhsim-partition-merge` |
 | `-unbounded-same-source`、`-unbounded-writes` | 均关 | 放宽同源组合及写组容量，P-01、P-03 | `grhsim-partition-merge` |
 | `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | 用精确集合判定唤醒源相同，P-01 | `grhsim-partition-merge` |
 | `-same-source-adjacent` | 关，`GRHSIM_PARTITION_SAME_SOURCE_ADJACENT=1` 开启 | 精确模式下要求初始同源合并双方有直接数据依赖，P-01 | `grhsim-partition-merge` |

@@ -146,6 +146,16 @@ struct EventContractionMetrics {
     std::size_t peakRssKiB = 0;
 };
 
+struct EventPackingMetrics {
+    std::size_t clusters = 0;
+    std::size_t boxes = 0;
+    std::size_t oversizedClusters = 0;
+    double b2Seconds = 0;
+    double b3Seconds = 0;
+    std::size_t b2PeakRssKiB = 0;
+    std::size_t b3PeakRssKiB = 0;
+};
+
 struct PartitionMetrics {
     std::size_t sourceMerges = 0;
     std::size_t privateMerges = 0;
@@ -162,6 +172,7 @@ struct PartitionMetrics {
     std::optional<SplitActivityMetrics> splitActivityCensus;
     std::optional<SplitActivityMetrics> splitActivity;
     std::optional<EventContractionMetrics> eventContraction;
+    std::optional<EventPackingMetrics> eventPacking;
 };
 
 struct DuplicateOptions {

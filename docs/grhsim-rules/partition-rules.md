@@ -33,8 +33,11 @@
 | P-27 | 按活动拆分组合单元 | 按 `need` 分组，拆出能节省加权陪跑且依赖无环的组合单元。 |
 | P-28 | 聚合事件效果节点 | 按状态、规范守卫和相邻调用条件聚合，按实际 Compute 读者与跨相位发布吸收私有锥。 |
 | P-29 | 分配事件表达式节点 | 按 Compute 读者分配表达式归属，为专用操作和对外发布保留独立节点。 |
-| P-30 | 构建事件语义依赖 | 建立四类依赖，记录实际跨相位发布，必要时剥离写序末段，每个语义节点以事件和有序成员入箱。 |
+| P-30 | 构建事件语义依赖 | 建立四类依赖，记录实际跨相位发布，必要时剥离写序末段，形成可独占箱或进入第二层的语义节点。 |
 | P-31 | 收缩数据相邻的事件语义节点 | B1 在当前簇依赖图上，逆拓扑收缩唯一数据后继，正拓扑收缩唯一数据前驱。 |
+| P-32 | 确定事件簇拓扑序 | B2 在四类依赖边上定序，依次优先延续事件域、直接数据后继及原单位序。 |
+| P-33 | 按语义节点容量装箱 | B3 沿事件簇拓扑序用一维动态规划最小化零样本发布及进入代价，超额簇独占一箱。 |
+| P-34 | 定事件箱内序并物化边界 | C1 重新排列箱内全部成员，合并解码族登记，重算事件及边界。 |
 
 ## Pass 清单
 
@@ -43,7 +46,7 @@
 | `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp`、`passes.cpp` | 标注解码候选，供化简校验及初始组合分图读取 | P-01 |
 | `grhsim-partition-cones` | `lib/transform/grhsim-partition/cones.cpp` | 划定执行锥及可见值 | P-02 |
 | `grhsim-partition-coarsen` | `lib/transform/grhsim-partition/partition.cpp`、`order.cpp` | 建立 Compute 单运算单位 | P-02 |
-| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp`、`duplicate.cpp`、`effect-census-aggregation.cpp`、`effect-census-dag.cpp` | 分组前拆开共享值，建初始节点，合并并拆分组合节点。事件模式构建事件调度并可启用 B1 | P-01、P-03～P-06、P-26～P-31 |
+| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp`、`duplicate.cpp`、`effect-census-aggregation.cpp`、`effect-census-dag.cpp` | 分组前拆开共享值，建初始节点，合并并拆分组合节点。事件模式构建两层事件调度 | P-01、P-03～P-06、P-26～P-34 |
 | `grhsim-partition-duplicate` | `lib/transform/grhsim-partition/duplicate.cpp` | 复制或吸收小生产者并统计边界 | P-06 |
 | `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp` | 剥离 NBA，定序、优化写组并物化边界 | P-07～P-12 |
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 旧模式的基础调度校验，通过后可保存检查点 | [校验清单](#校验清单) |
@@ -57,7 +60,7 @@
 
 ## 动作与日程
 
-[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`pack` 和 `event-two-layer` 以外的模式在定锥前运行 `grhsim-guide` 发布分图指导模型。`event-two-layer` 在 `merge` 生成 `K=1` 调度并进行事件校验。调度通过相应模式的校验后，驱动可在同一会话消费调度，也可读入阶段二 v2 检查点，再依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。
+[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`pack` 和 `event-two-layer` 以外的模式在定锥前运行 `grhsim-guide` 发布分图指导模型。`event-two-layer` 在 `merge` 生成容量为正的两层调度并进行事件校验，缺省容量为 1。调度通过相应模式的校验后，驱动可在同一会话消费调度，也可读入阶段二 v2 检查点，再依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。
 
 `partitionAgenda`、`duplicateAgenda`、`orderAgenda`、`orderedGraphAgenda`、`localAgenda`、`shapeAgenda` 和 `skeletonAgenda` 交给 `runAgenda`。v0 的有序单趟动作用 `CandidateSelection::All` 和 `AgendaStop::AfterScan`，组合与效果各自在同一步交错使用其适用动作。成环剥离用 `CandidateSelection::Best` 和 `AgendaStop::NoApplicableCandidate`，每次用状态优先键选择。分图与发射共同使用[调度模型](scheduling-model.md)的相位和正确性条款。
 
@@ -152,7 +155,7 @@
 - **Output 本地求值** `event-two-layer` 按 SSA 拓扑判断可重算性。纯组合运算、`grh.registerReadPort`、`grh.registerReadArrayPort`、`grh.latchReadPort` 的每个有定义操作数都须可重算，未定义的操作数从当前输入等来源读取。数组读的操作数包含地址，地址锥也随 Output 重算。采样函数、外部效果、带事件调用、边沿检测和保留迭代初值的固定点均不可重算，依赖这些结果的组合定义也不可重算。回溯 Output 时遇到 Compute 主归属且不可重算的定义即读取其发布结果。只在 Output 求值的后续组合运算可使用该边界值。同一可重算运算可同时列在 Compute 和 Output 中，两个相位独立求值并共享状态声明。
 
 - **Compute 单元准备** 定锥后固定执行。按图序先从 `operationEffect == OpEffect::External` 的操作发起深度优先遍历，再补遍历其余操作。按操作数位置访问生产者，跳过无定义值，完成后追加当前操作。SSA 依赖可将较晚枚举的效果提前，其余效果保持图序。三色显式栈跳过已完成项，遇访问中的生产者报 `SSA cycle`。延迟显示只访问槽 0 的 `fire` 与槽 1 的 `callCond`。结果只保留主归属 Compute 的操作，序列化调度读回要求每单位恰有一个成员。
-- **参数** `grhsim-partition-cones` 接收 `-partition-mode`、`-capacity` 和 `-activity-driven-outputs=0/1`，活动驱动输出默认 0。GRHSIM Python 驱动的 `partition.py run`、`emit.py --activity-driven-outputs` 在旧模式缺省按 1 转发、在事件模式缺省按 0 处理。显式 0 时省略 pass 参数。事件模式要求 `capacity == 1` 且 `activityDrivenOutputs=0`。整机选项为 `--event-staged-activity-driven-outputs`，`GRHSIM_PARTITION_ACTIVITY_DRIVEN_OUTPUTS` 默认空，代码生成 Make 入口和专用整机包装转发非空值。粗化接收通用 `-threads`，遍历串行。
+- **参数** `grhsim-partition-cones` 接收 `-partition-mode`、`-capacity` 和 `-activity-driven-outputs=0/1`，活动驱动输出默认 0。GRHSIM Python 驱动的 `partition.py run`、`emit.py --activity-driven-outputs` 在旧模式缺省按 1 转发、在事件模式缺省按 0 处理。显式 0 时省略 pass 参数。事件模式要求 `capacity >= 1` 且 `activityDrivenOutputs=0`。整机选项为 `--event-staged-activity-driven-outputs`，`GRHSIM_PARTITION_ACTIVITY_DRIVEN_OUTPUTS` 默认空，代码生成 Make 入口和专用整机包装转发非空值。粗化接收通用 `-threads`，遍历串行。
 - **例子** `v=bitAnd(a,b)`、`f=edgeDetect(v)`、`registerWritePort(f,en,v)` 写寄存器 `q` → Event 列表为 `[v,f]`，`v` 的主归属为 Compute 且是 `visible`，写超节点的规范门为 `[f]`。若 `r=read(q)` 同时供 `q <= r+1` 和 `out=r`，Output 按收敛后的 `q` 重新求值 `r`，该端口用途无需登记为 `visible`。
 - **代码位置** `lib/transform/grhsim-partition/cones.cpp` · `hasFire`、`eventGate`、`isDelayedDisplay`、`walk`、`topologicalOperations`、`classifyCones`、`isOutputPhaseRecomputable`；`lib/transform/grhsim-partition/partition.cpp` · `coarsenGraph`；`lib/transform/grhsim-partition/order.cpp` · `computeOperands`、`operationOrder`、`effectTopologicalOperations`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::run`、`makePartitionPass`。
 - **相关代码** `lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
@@ -658,17 +661,35 @@
 
 ### P-30 构建事件语义依赖
 
-- **做什么**　建立数据、读先于写、写序及外部效果顺序四类边。环涉及活动写口时按状态的 `writerOrder` 自末段剥离到 NBA。按拓扑序每个语义节点独占一个超节点。并列时优先延续上一个节点的事件及直接数据后继，再按原单位序。箱内优先执行已就绪的状态读，保留读地址等 SSA 依赖，最后按写序执行写口。有效果的箱记录成员自身事件，其余箱逆拓扑合并各读者事件。Event 的外部读取以及 P-02 判定为实际发布的 Output 边提供 `⊤` 需求，Output 本地求值无需 Compute 发布。v2 把 `sn_event` 与该箱成员执行序一起保存，状态读写者、NBA、边界和语义归属沿用原记录。
+- **做什么**　建立数据、读先于写、写序及外部效果顺序四类边。环涉及活动写口时按状态的 `writerOrder` 自末段剥离到 NBA。缺省 `K=1` 且 B1 关闭时，按拓扑序每个语义节点独占一个超节点。其余配置将完整语义节点交给第二层。有效果的节点记录成员自身事件，其余节点逆拓扑合并各读者事件。Event 的外部读取以及 P-02 判定为实际发布的 Output 边提供 `⊤` 需求，Output 本地求值无需 Compute 发布。v2 把 `sn_event` 与该箱成员执行序一起保存，状态读写者、NBA、边界和语义归属沿用原记录。
 - **例子**　Compute 中读取旧 `q` 的节点先于写 `q` 的节点。Output 在收敛后读取 `q`，即使使用同一个 `ValueId`，仍独立求值并得到写后状态。两个节点各自有独立的效果边界时，即便同事件且相邻也分别成箱。
 - **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`collectNodeEvents`、`orderEventNodes`、`orderEventMembers`、`publishEventBoxes`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
 
 ### P-31 收缩数据相邻的事件语义节点
 
-- **做什么**　`event-two-layer` 可在四类依赖图无环且写出第一层归属旁表后启用 B1。逆拓扑扫描尝试将只有一个 Compute 数据后继的簇并入该后继，随后正拓扑扫描尝试将只有一个 Compute 数据前驱的簇并入其前驱。每个簇由完整语义节点组成，并作为一个箱重新定序。多个解码族可与其他成员共箱，每个族单独登记归属箱。
+- **做什么**　`event-two-layer` 可在四类依赖图无环且写出第一层归属旁表后启用 B1。逆拓扑扫描尝试将只有一个 Compute 数据后继的簇并入该后继，随后正拓扑扫描尝试将只有一个 Compute 数据前驱的簇并入其前驱。每个簇由完整语义节点组成，交给 B2 及 B3 定序装箱。容量为 1 且显式启用 B1 时可整簇成箱。多个解码族可与其他成员共箱，每个族单独登记归属箱。
 - **是否合法**　两个效果簇须有相同自身事件。效果簇吸收组合簇时，组合运算的 Compute、NBA 和跨相位发布读者的事件必须包含于效果簇的固定域。纯组合簇合并取事件并集。每次事件放宽沿数据边向上游重算。若固定效果簇内的组合值无法覆盖扩大后的读者事件，拒绝收缩。检查当前簇图中经第三方簇到达另一端的路径，计入数据、读先于写、写序和效果顺序边。单个候选最多查询 256 条邻接记录，因耗尽预算被拒与实际成环分别计数。
 - **值不值**　零样本下，同事件及有限边沿集合的合法合并以内化数据依赖及省去一趟超节点进入为收益。将有限边沿集合放宽到 `⊤` 的候选单独拒绝。B1 收缩时跳过容量判定。超过 `K` 的簇整体入箱，并保存其语义根数供 v2 重读校验。
 - **例子**　只供同事件写口的组合簇可以并入写口箱。组合结果还用于 `⊤` 域的实际跨相位发布时，有限边沿的写口箱须保留该边界。两个互读寄存器写口之间的第二次组合簇收缩也会因四类边构成环而保留边界。
 - **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`publishEventBoxes`；`lib/transform/grhsim-partition/verify-events.cpp` · `checkSemanticOwnership`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
+
+### P-32 确定事件簇拓扑序
+
+- **做什么**　第二层在 B1 产出的簇 DAG 上取全序。就绪项依次优先与上一簇同事件域、为上一簇直接数据后继、原单位序较小。数据、读先于写、写序和效果顺序四类边均参与就绪判定。
+- **例子**　同事件域的 A、B、C 已就绪，且上一簇 P 有数据边至 B，则 B 先排。若 B 仍需等待异域簇 D，D 须在 B 之前排入。
+- **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`orderEventNodes`。
+
+### P-33 按语义节点容量装箱
+
+- **做什么**　B3 在 B2 全序上动态规划连续区间。簇的重量为所属第一层语义节点数。区间总重量不超过容量 `K >= 1`，单个重量超过 `K` 的 B1 簇独占一箱。接受同事件域的连续区间，四类边收缩后仍无环，箱内效果成员的自身事件一致，箱外事件保持不变。零样本代价为 `C(i,j) = B * external_values(i,j) + F`，其中 `B`、`F` 取 `boundaryCost`、`fixedCost`，前者乘该箱向其他箱或阶段发布的去重 Compute 值数。各值最后一个 Compute 读者进入当前区间时扣去其发布成本，需要跨阶段发布的值始终计入。所有 `need` 相同，陪跑代价为零。比较累计代价，平局取箱数少者。缺省发布代价 8，进入代价 40。
+- **例子**　`K=4` 时重量依次为 1、2、1 的同域连续簇可以同箱。重量为 5 的完整 B1 簇独占一箱并登记超额语义根数。
+- **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`packEventClusters`、`publishEventBoxes`；`include/transform/grhsim-partition/partition.hpp` · `Schedule`、`Node`。
+
+### P-34 定事件箱内序并物化边界
+
+- **做什么**　C1 排列箱内全部成员，SSA 数据先于读者、地址先于对应状态读取、状态读先于同状态写、写口按 `writerOrder`、调用与外部效果保持相对顺序。箱内登记全部解码族。重算箱事件和状态读者、写者、跨箱及跨阶段发布边界。
+- **例子**　同一个箱包含解码族、组合值和写口时，解码族和组合值先于其使用者计算，先完成对所写状态的读取，再按写序执行写口。
+- **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `orderEventMembers`、`publishEventBoxes`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`。
 
 ## 分图结构统计
 
@@ -737,8 +758,8 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 输入 | `partition.py run --input`、`emit.py run --input` 必填，对应 `GRHSIM_PIPELINE_INPUT`。独立分图读化简检查点 `simplify.json`。整机默认前端导入，`--resume-from-flat-grh` 改为读已有扁平 GRH，两路都经过化简和分图。 |
 | 输出 | `partition.py run --output`、`emit.py run --output` 必填。Make 的 `GRHSIM_PARTITION_OUTPUT` 默认 `$(GRHSIM_PARTITION_WORK)/partition`，`GRHSIM_EMIT_OUTPUT` 默认 `$(GRHSIM_EMIT_WORK)/design`；完整驱动在外层输出目录下用 `partition/`。分图写 `timing.json`、`model.json` 及启用的检查点和复制决定表。完整计时路径为 `partition/timing.json`，schema 为 `wolvrix.grhsim.partition-timing.v1`，统计标签为 `grhsim-stats/partition`。独立分图回放的读取标签为 `read-simplify-checkpoint`。批量验证目录为 `partition-hdlbits/` 和 `partition-firrtl/`，对应日志为 `test-grhsim-partition-hdlbits.log` 和 `test-grhsim-partition-firrtl.log`。 |
 | `GRHSIM_PARTITION_WORK` | 默认 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02`，设置独立分图输出根及暂存路径。 |
-| `-partition-mode=event-two-layer`、`--partition-mode event-two-layer`、`GRHSIM_PARTITION_MODE` | 默认关闭。独立分图和正常代码生成入口均可启用 P-28～P-30，以事件校验器核对调度。整机选项为 `--event-staged-partition-mode`。 |
-| `-event-contract=0/1`、`--event-contract 0/1`、`GRHSIM_EVENT_CONTRACT` | 默认 `0`，事件模式要求 `K=1`。显式 `1` 在事件模式启用 P-31，接受任意正容量，超额簇整簇成箱。整机选项为 `--event-staged-event-contract`。 |
+| `-partition-mode=event-two-layer`、`--partition-mode event-two-layer`、`GRHSIM_PARTITION_MODE` | 默认关闭。独立分图和正常代码生成入口均可启用 P-28～P-34，以事件校验器核对调度。整机选项为 `--event-staged-partition-mode`。 |
+| `-event-contract=0/1`、`--event-contract 0/1`、`GRHSIM_EVENT_CONTRACT` | 事件模式接受任意正容量。缺省 `K=1` 时关闭 B1，`K>1` 时开启 B1。显式 `0` 关闭、`1` 开启 P-31。整机选项为 `--event-staged-event-contract`。 |
 | `-semantic-ownership-output=PATH`、`--semantic-ownership-output`、`F58_SEMANTIC_OWNERSHIP` | 默认关闭，仅用于 `event-two-layer`。旁表以输入图运算身份记录每个 Compute 运算的第一层归属，空需求运算记为不调度。`f58_event_census` 输出 `semantic-ownership.tsv`。代码生成 Make 使用 `GRHSIM_EMIT_SEMANTIC_OWNERSHIP_OUTPUT`，整机选项为 `--event-staged-semantic-ownership-output`。 |
 | `--legacy-verifier-report`、`F58_LEGACY_VERIFIER_REPORT` | 路径空、默认关。导出旧校验器的错误计数和样本。 |
 | `-event-census-output=PATH`、`-event-census-only` | `grhsim-stats -part=partition` 的两个开关默认均关闭。后者只输出指定的普查，可在定锥后立即执行。`partition.py run --event-census-output` 在分图改写前采集普查，`--structure-output` 指定定序后的结构统计目录。`scripts/f58/event-census.mk` 提供冻结化简检查点的复跑入口。 |
@@ -780,7 +801,7 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 私有并入后重建的组合依赖须无环。 | `Cyclic stage-two combination partition`。 | `partition.cpp` · `partitionGraph`、`RebuildCombinational` |
 | 无可剥离状态时检查剩余强连通分量，且定序压实前要求 Compute 序长度等于非空节点数。 | `data or effect dependency cycle from node` 或 `incomplete Compute order without a dependency cycle`。 | `order.cpp` · `chooseState`、`orderGraph` |
 | 读取调度检查点要求 v2，校验长度、分图模式、节点数、节点行与模式的一致性、图内引用、边界掩码 0…7、单操作单位、尾部数据。通用节点引用拒绝小于 -1，由消费者检查上限。旧模式的解码族独占无门组合节点，至少 8 行，比较行数等于全部成员。事件模式的解码族至少 1 行且可共箱，每族 `ownerBox` 有效，所有行位于该箱且与阶段一标注吻合，族成员互不重叠。两种模式均要求常量严格升序。复制统计若存在须为 10 项非负数。旧键 `f54.stage2.duplicate-costs` 在 JSON 装载时拒绝，见[代码生成校验清单](emit-rules.md#校验清单)。 | `Stage-two schedule v1 is unsupported. Regenerate v2 from stage one`、`Unsupported stage-two schedule version`、`Invalid stage-two partition mode`、`Invalid stage-two node count`、`Stage-two node row shape disagrees with … mode` 或其他格式诊断。 | `checkpoint.cpp` · `Reader`、`readSchedule`；`verify-events.cpp` · `checkEventDecodeFamilies` |
-| 事件模式要求 `capacity == 1` 且关闭活动驱动输出。每个节点成员非空，事件为 `⊤` 或规范非空边沿集合，禁止 `∅`。 | `capacity == 1`、`activityDrivenOutputs=0`、`forbids activity-driven outputs`、`supernode event kind`、`supernode event cannot be ∅`、`event detector count`、`canonical detector list` 或 `event member count`。 | `checkpoint.cpp` · `readSchedule`；`passes.cpp` · `PartitionPass::checkEventConfiguration`；`events.cpp` · `collectDetectorIdentities` |
+| 事件模式要求 `capacity >= 1` 且关闭活动驱动输出。每个节点成员非空，事件为 `⊤` 或规范非空边沿集合，禁止 `∅`。 | `requires positive capacity`、`activityDrivenOutputs=0`、`forbids activity-driven outputs`、`supernode event kind`、`supernode event cannot be ∅`、`event detector count`、`canonical detector list` 或 `event member count`。 | `checkpoint.cpp` · `readSchedule`；`passes.cpp` · `PartitionPass::checkEventConfiguration`；`events.cpp` · `collectDetectorIdentities` |
 | 阶段三接收已验证的会话调度或按模式重新验证磁盘调度。骨架规划需通过计划校验。 | `Verify the current stage-two schedule in this session first`、`Run grhsim-partition-verify-plan in this session first`。 | `passes.cpp` · `PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`、`PartitionPass::runSkeleton` |
 | 骨架预算为正且表项乘积可表示，单表可入组，形态与骨架的动态计数、活动字寄存器和性能计数开关一致。 | `F54 skeleton options must be positive`、`F54 translation-unit limits overflow`、`F54 table exceeds the translation-unit limit` 或两段开关必须一致的诊断。 | `skeleton.cpp` · `activityTableShardSize`、`planTableGroups`、`planSkeleton` |
 | 分段段尾从非零开始、严格递增，末尾覆盖节点全部语句。有帧字段时必须存在段。 | `Compute node <n> has inconsistent segment boundaries`。 | `verify-plan.cpp` · `verifyShape` |
@@ -800,4 +821,4 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 规则 2。对空自身事件的生产者，要求其超节点事件包含读者事件。Event 读取沿用 `⊤` 需求。输出端口、Output 运算及延迟显示实参仅在读取 Compute 发布结果时提供 `⊤` 需求，按 P-02 判定。NBA 消费者按写口自身事件。事件模式另核对每条实际 Output 发布来自其 Compute 生产箱且恰有一条标记的边界。 | `rule 2:`，Output 边界错误为 `invalid_output_publication` 或 `missing_output_publication`。 | `verify-events.cpp` · `verifyScheduleEvents`、`forEachPureUse`、`checkOutputPublications`；`events.cpp` · `eventContains` |
 | 规则 3。数据、读先于写、同状态写序及外部效果边均向前，箱内先读后写，NBA 为同状态写序末段。 | `rule 3:` | `verify-events-order.cpp` · `verifyEventOrder` |
 | 每个状态的记录读者／写者集合与其成员实际归属一致。 | `activation:` | `verify-events-order.cpp` · `verifyEventOrder` |
-| 有语义归属时核对语义 node、箱容量 K 或整箱超额簇。事件模式 `K=1` 可校验含解码族的手工混箱，保留同箱各语义根的原归属。每个解码族覆盖其阶段一候选的全部活跃行，行常量、比较操作、输入和结果合法。族成员在同一个有效 `ownerBox`，族间运算互不重叠。 | `two-layer:`，解码错误为 `invalid_decode_owner_box`、`split_decode_family`、`overlapping_decode_families`、`invalid_decode_rows` 或 `missing_decode_family`。 | `verify-events.cpp` · `checkSemanticOwnership`、`checkEventDecodeFamilies` |
+| 有语义归属时核对每个语义节点完整落在一箱。事件模式容量 `K` 须为正，每箱根数至多为 `K`，或启用 B1 且整箱为有超额标记的单簇，记录的超额根数等于实测根数且大于 `K`。每个解码族覆盖其阶段一候选的全部活跃行，行常量、比较操作、输入和结果合法。族成员在同一个有效 `ownerBox`，族间运算互不重叠。 | `two-layer:`，容量错误为 `invalid_capacity`、`box_capacity`，语义节点拆箱为 `split_semantic_node`，解码错误为 `invalid_decode_owner_box`、`split_decode_family`、`overlapping_decode_families`、`invalid_decode_rows` 或 `missing_decode_family`。 | `verify-events.cpp` · `checkSemanticOwnership`、`checkEventDecodeFamilies` |

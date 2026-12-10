@@ -1035,9 +1035,10 @@ struct EventTwoLayerFixture {
         return scheduleNormalizedGraph();
     }
 
-    staged::Schedule scheduleNormalizedGraph(bool contract = false, std::ostream* ownership = nullptr) {
+    staged::Schedule scheduleNormalizedGraph(bool contract = false, std::ostream* ownership = nullptr,
+                                              std::size_t capacity = 1) {
         staged::Schedule schedule;
-        schedule.capacity = 1;
+        schedule.capacity = capacity;
         schedule.partitionMode = staged::PartitionMode::EventTwoLayer;
         schedule.eventContract = contract;
         schedule.cones = staged::classifyCones(graph, 1, false, {}, true);
@@ -1757,6 +1758,7 @@ struct MixedDecoderFixture : EventTwoLayerFixture {
 
         // Preserve the semantic ownership recorded at K=1. Manually put the
         // selected whole semantic nodes into one box, after the state reader.
+        schedule.capacity = merge.size();
         std::vector<staged::NodeId> remap(originalNodes.size(), staged::noNode);
         const auto append = [&](staged::Node node) {
             const auto id = static_cast<staged::NodeId>(schedule.nodes.size());
@@ -1876,7 +1878,7 @@ struct EventContractionFixture : EventTwoLayerFixture {
                 "Missing contraction count for " + std::string(reason));
     }
 
-    std::pair<staged::Schedule, staged::Schedule> partitionBoth(std::string_view name) {
+    void normalizeGraph() {
         SessionStore session;
         runEventPass(design, session, "grhsim-simplify-two-state");
         // Keep separate state reads and preserve the hand-built dependency graph.
@@ -1884,6 +1886,10 @@ struct EventContractionFixture : EventTwoLayerFixture {
         staged::annotateDecodeFamilies(graph);
         const auto stageOne = simplify::verifyGraph(graph, 1);
         require(stageOne.empty(), stageOne.empty() ? "" : stageOne.front());
+    }
+
+    std::pair<staged::Schedule, staged::Schedule> partitionBoth(std::string_view name) {
+        normalizeGraph();
         std::ostringstream beforeOwnership;
         std::ostringstream afterOwnership;
         auto before = scheduleNormalizedGraph(false, &beforeOwnership);
@@ -1900,26 +1906,27 @@ struct EventContractionFixture : EventTwoLayerFixture {
         return {std::move(before), std::move(after)};
     }
 
+    void checkModel(std::string_view name, const staged::Schedule& schedule, const Steps& steps,
+                    bool disk = true) {
+        Oracle oracle(graph, probes(graph), nullptr, true, &design);
+        ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+        EventModelTrace trace(name);
+        for (std::size_t tick = 0; tick < steps.size(); ++tick) {
+            const auto expected = oracle.eval(steps[tick]);
+            const auto actual = interpreter.eval(steps[tick]);
+            require(expected.outputs == actual.outputs && expected.states == actual.states &&
+                    expected.effects == actual.effects,
+                    std::string(name) + " differs from graph oracle at tick " + std::to_string(tick) +
+                        mismatch(expected.outputs, actual.outputs) + mismatch(expected.states, actual.states));
+            trace.record(graph, steps[tick], expected, interpreter.roundActivity());
+        }
+        trace.run(design, schedule, disk);
+    }
+
     void checkModels(std::string_view name, const staged::Schedule& before,
                      const staged::Schedule& after, const Steps& steps) {
-        const auto check = [&](const staged::Schedule& schedule, std::string_view mode) {
-            const auto label = std::string(name) + "/" + std::string(mode);
-            Oracle oracle(graph, probes(graph), nullptr, true, &design);
-            ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
-            EventModelTrace trace(label);
-            for (std::size_t tick = 0; tick < steps.size(); ++tick) {
-                const auto expected = oracle.eval(steps[tick]);
-                const auto actual = interpreter.eval(steps[tick]);
-                require(expected.outputs == actual.outputs && expected.states == actual.states &&
-                        expected.effects == actual.effects,
-                        label + " differs from graph oracle at tick " + std::to_string(tick) +
-                            mismatch(expected.outputs, actual.outputs) + mismatch(expected.states, actual.states));
-                trace.record(graph, steps[tick], expected, interpreter.roundActivity());
-            }
-            trace.run(design, schedule, true);
-        };
-        check(before, "off");
-        check(after, "on");
+        checkModel(std::string(name) + "/off", before, steps);
+        checkModel(std::string(name) + "/on", after, steps);
     }
 };
 
@@ -2124,6 +2131,246 @@ void testEventContraction() {
     testEventContractionOutsideReader();
     testEventContractionWidening();
     testEventContractionDecoders();
+}
+
+struct EventPackingFixture : EventContractionFixture {
+    std::string ownership;
+
+    staged::Schedule pack(std::string_view name, std::size_t capacity, bool contract = false) {
+        std::ostringstream owners;
+        auto schedule = scheduleNormalizedGraph(contract, &owners, capacity);
+        if (ownership.empty()) ownership = owners.str();
+        require(ownership == owners.str(), "Packing changed first-layer semantic ownership");
+        const auto directory = eventModelWork / name;
+        fs::create_directories(directory);
+        std::ofstream(directory / "semantic-ownership.tsv") << owners.str();
+        const auto count = crossValues(schedule);
+        std::cout << name << " K=" << capacity << " B1=" << contract << " SN=" << schedule.nodes.size()
+                  << " XV=" << count << " ownership-differences=0\n";
+        return schedule;
+    }
+
+    static std::size_t crossValues(const staged::Schedule& schedule) {
+        return std::ranges::count_if(schedule.boundaries, [](const auto& boundary) {
+            return boundary.producer != staged::noNode && !boundary.consumers.empty();
+        });
+    }
+
+    staged::NodeId box(const staged::Schedule& schedule, std::string_view operation) const {
+        const auto id = graph.findOperation(operation);
+        require(bool(id), "Missing packing fixture operation " + std::string(operation));
+        return static_cast<staged::NodeId>(&computeNodeFor(schedule, id) - schedule.nodes.data());
+    }
+
+    std::size_t roots(const staged::Schedule& schedule, staged::NodeId node) const {
+        std::unordered_set<OperationId, OperationIdHash> members(schedule.nodes[node].members.begin(),
+                                                                  schedule.nodes[node].members.end());
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < schedule.units.size(); ++i)
+            count += schedule.semanticOwners[i] == i && members.contains(schedule.units[i]);
+        return count;
+    }
+
+    void reject(const staged::Schedule& invalid, std::string_view reason) const {
+        const auto checked = staged::verifyScheduleEvents(graph, invalid);
+        require(checked.reasons.contains({staged::EventCheck::TwoLayer, std::string(reason)}),
+                "Expected two-layer verification reason " + std::string(reason));
+        std::cout << "Rejected " << reason << '\n';
+    }
+};
+
+void testEventPackingOrder() {
+    EventPackingFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto otherClk = input(graph, "other_clk");
+    const auto aEn = input(graph, "a_en");
+    const auto bEn = input(graph, "b_en");
+    const auto cEn = input(graph, "c_en");
+    const auto dEn = input(graph, "d_en");
+    const auto data = input(graph, "data", 8);
+    state(graph, "source", logic(8), "8'h21");
+    state(graph, "hazard", logic(8), "8'h12");
+    state(graph, "a", logic(8), "8'h00");
+    state(graph, "b", logic(8), "8'h00");
+    state(graph, "c", logic(8), "8'h00");
+    state(graph, "latched", logic(8), "8'h00", true);
+    const auto source = fixture.phaseRead("source", "source_read", logic(8));
+    const auto shared = fixture.compute(grh::op::bitXor, "shared", 8, {source, data});
+    const auto hazard = fixture.phaseRead("hazard", "hazard_compute", logic(8));
+    const auto next = fixture.compute(grh::op::add, "next", 8, {shared, hazard});
+    // Same-domain independent writers precede the data successors in unit order.
+    write(graph, "write_b", "b", 0, {bEn, data, clk});
+    write(graph, "write_a", "a", 0, {aEn, shared, clk});
+    write(graph, "write_c", "c", 0, {cEn, next, clk});
+    write(graph, "write_hazard", "hazard", 0, {aEn, data, otherClk});
+    // This clock-domain read-before-write edge also has an all-event reader.
+    const auto oldHazard = fixture.phaseRead("hazard", "old_hazard", logic(8));
+    const auto mask = constant(graph, "mask", 8, "8'hff");
+    write(graph, "write_latched", "latched", 0, {dEn, oldHazard, mask}, grh::op::latchWritePort);
+    for (const auto name : {"a", "b", "c", "hazard"})
+        fixture.observe(std::string("out_") + name, read(graph, name, logic(8)));
+    fixture.observe("out_latched", read(graph, "latched", logic(8), true));
+    fixture.normalizeGraph();
+    const auto base = fixture.pack("order/k1", 1);
+    const auto small = fixture.pack("order/k4", 4);
+    const auto large = fixture.pack("order/k15", 15);
+    const auto sharedBox = fixture.box(base, "shared");
+    require(sharedBox + 1 == fixture.box(base, "write_a") || sharedBox + 1 == fixture.box(base, "next"),
+            "B2 must prioritize a ready data successor over independent units in the same event domain");
+    require(fixture.box(base, "hazard_compute") < fixture.box(base, "write_hazard") &&
+            fixture.box(base, "old_hazard") < fixture.box(base, "write_hazard"),
+            "B2 must keep cross-domain state reads before the write");
+    require(large.nodes.size() < base.nodes.size() && small.nodes.size() < base.nodes.size() &&
+            EventPackingFixture::crossValues(large) < EventPackingFixture::crossValues(base) &&
+            EventPackingFixture::crossValues(small) < EventPackingFixture::crossValues(base),
+            "B3 must internalize cross-node values at both capacities");
+    require(!fixture.together(large, "write_a", "write_hazard") &&
+            !fixture.together(large, "write_hazard", "write_latched") &&
+            !fixture.together(large, "write_a", "write_latched"),
+            "Boxes must preserve different finite events and Top");
+    auto invalid = large;
+    invalid.capacity = 1;
+    fixture.reject(invalid, "box_capacity");
+    const auto busyBox = fixture.box(large, "shared");
+    invalid.nodes[busyBox].oversizedSemanticRoots = fixture.roots(large, busyBox);
+    fixture.reject(invalid, "box_capacity");
+    invalid = large;
+    invalid.capacity = 0;
+    fixture.reject(invalid, "box_capacity");
+    // Move an operation while leaving its first-layer semantic owner in place.
+    invalid = base;
+    require(fixture.together(base, "source_read", "shared"), "Fixture needs a multi-operation semantic node");
+    const auto readOp = graph.findOperation("source_read");
+    std::erase(invalid.nodes[sharedBox].members, readOp);
+    invalid.nodes[fixture.box(base, "write_a")].members.insert(
+        invalid.nodes[fixture.box(base, "write_a")].members.begin(), readOp);
+    fixture.reject(invalid, "split_semantic_node");
+    const EventContractionFixture::Steps steps{
+        {{"clk", 0}, {"other_clk", 0}, {"a_en", 1}, {"b_en", 1}, {"c_en", 1}, {"d_en", 1}, {"data", 7}},
+        {{"clk", 1}}, {{"clk", 0}, {"other_clk", 1}, {"data", 10}}, {{"other_clk", 0}},
+        {{"clk", 1}, {"other_clk", 1}}, {{"clk", 0}, {"other_clk", 0}}, {{"clk", 1}, {"c_en", 0}},
+    };
+    fixture.checkModel("order/k1", base, steps);
+    fixture.checkModel("order/k4", small, steps);
+    fixture.checkModel("order/k15", large, steps, false);
+}
+
+void testEventPackingOversized() {
+    EventPackingFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 8);
+    auto result = data;
+    for (unsigned i = 0; i < 5; ++i)
+        result = fixture.dpi("stage_" + std::to_string(i), enable, result, clk);
+    state(graph, "held", logic(8), "8'h00");
+    write(graph, "write_held", "held", 0, {enable, result, clk});
+    fixture.observe("out_held", read(graph, "held", logic(8)));
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto name = "other_" + std::to_string(i);
+        const auto guard = input(graph, name + "_en");
+        state(graph, name, logic(8), "8'h00");
+        write(graph, "write_" + name, name, 0, {guard, data, clk});
+        fixture.observe("out_" + name, read(graph, name, logic(8)));
+    }
+    fixture.normalizeGraph();
+    const auto base = fixture.pack("oversized/b1", 1, true);
+    const auto packed = fixture.pack("oversized/k4", 4, true);
+    const auto large = fixture.pack("oversized/k15", 15, true);
+    const auto cluster = fixture.box(packed, "stage_0");
+    const auto& big = packed.nodes[cluster];
+    const auto weight = fixture.roots(packed, cluster);
+    require(weight > 4 && big.oversizedSemanticRoots == weight &&
+            big.members == packed.nodes[fixture.box(packed, "write_held")].members &&
+            big.members == base.nodes[fixture.box(base, "stage_0")].members,
+            "B1 oversized cluster must remain intact and occupy its own box");
+    require(!fixture.together(packed, "stage_0", "write_other_0") &&
+            fixture.together(packed, "write_other_0", "write_other_1") &&
+            fixture.together(packed, "write_other_1", "write_other_2") &&
+            large.nodes.size() < packed.nodes.size(),
+            "The ordinary neighbors must still pack within capacity");
+    auto invalid = packed;
+    invalid.nodes[cluster].oversizedSemanticRoots = 0;
+    fixture.reject(invalid, "box_capacity");
+    invalid = packed;
+    const auto ordinary = fixture.box(packed, "write_other_0");
+    auto& combined = invalid.nodes[cluster].members;
+    combined.insert(combined.end(), invalid.nodes[ordinary].members.begin(), invalid.nodes[ordinary].members.end());
+    invalid.nodes[ordinary].members.clear();
+    fixture.reject(invalid, "box_capacity");
+    const EventContractionFixture::Steps steps{
+        {{"clk", 0}, {"enable", 1}, {"data", 11}, {"other_0_en", 1}, {"other_1_en", 1}, {"other_2_en", 1}},
+        {{"clk", 1}}, {{"clk", 0}, {"data", 98}}, {{"clk", 1}}, {{"clk", 0}, {"enable", 0}}, {{"clk", 1}},
+    };
+    fixture.checkModel("oversized/k4", packed, steps);
+    fixture.checkModel("oversized/k15", large, steps);
+}
+
+void testEventPackingDecoders() {
+    EventPackingFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto key = input(graph, "key", 8);
+    const auto secondKey = input(graph, "second_key", 8);
+    const auto zero = constant(graph, "zero", 7, "7'd0");
+    std::vector<ValueId> rows;
+    const auto decoder = [&](std::string_view prefix, ValueId index, const DecodeKeys& keys) {
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto name = std::string(prefix) + std::to_string(i);
+            const auto literal = constant(graph, name + "_key", 8, "8'd" + std::to_string(keys[i]));
+            rows.push_back(fixture.compute(grh::op::eq, name, 1, {index, literal}));
+        }
+    };
+    decoder("first_", key, MixedDecoderFixture::offset);
+    const auto adjustment = fixture.compute(grh::op::concat, "adjustment", 8, {zero, rows.front()});
+    const auto index = fixture.compute(grh::op::bitXor, "second_index", 8, {secondKey, adjustment});
+    decoder("second_", index, MixedDecoderFixture::table);
+    // Eight candidates establish each family, while three demanded rows per
+    // family keep its constants and the remaining semantic nodes within K=15.
+    const auto packed = graph.createTemporaryValue(logic(6));
+    const auto pack = op(graph, grh::op::concat, "pack", {}, {packed});
+    for (const auto offset : {std::size_t{0}, staged::minDecodeRows})
+        for (std::size_t i = 0; i < 3; ++i)
+            graph.addOperand(pack, rows[offset + i]);
+    const auto arg = fixture.compute(grh::op::bitXor, "call_arg", 8, {index, key});
+    const auto returned = fixture.dpi("call", enable, arg, clk);
+    state(graph, "held", logic(6), "6'h00");
+    state(graph, "returned", logic(8), "8'h00");
+    write(graph, "write_held", "held", 0, {enable, packed, clk});
+    write(graph, "write_returned", "returned", 0, {enable, returned, clk});
+    fixture.observe("out_held", read(graph, "held", logic(6)));
+    fixture.observe("out_returned", read(graph, "returned", logic(8)));
+    fixture.normalizeGraph();
+    const auto base = fixture.pack("mixed/k1", 1);
+    const auto packedSchedule = fixture.pack("mixed/k15", 15);
+    require(packedSchedule.decodeFamilies.size() == 2 && packedSchedule.nodes.size() < base.nodes.size(),
+            "Packing must reduce the two-family graph");
+    const auto& mixed = packedSchedule.nodes[fixture.box(packedSchedule, "write_held")];
+    require(mixed.decodeFamilies == std::vector<std::size_t>{0, 1} &&
+            fixture.together(packedSchedule, "first_0", "second_0") &&
+            fixture.together(packedSchedule, "second_index", "write_held") &&
+            fixture.together(packedSchedule, "call", "write_held"),
+            "B3 must automatically pack both decoder families, pure operations, calls and writes together");
+    const EventContractionFixture::Steps steps{
+        {{"clk", 0}, {"enable", 1}, {"key", 3}, {"second_key", 2}}, {{"clk", 1}},
+        {{"clk", 0}, {"key", 4}, {"second_key", 4}}, {{"clk", 1}},
+        {{"clk", 0}, {"key", 0}, {"second_key", 0}}, {{"clk", 1}},
+    };
+    fixture.checkModel("mixed/k15-disk", packedSchedule, steps);
+    fixture.checkModel("mixed/k15-memory", packedSchedule, steps, false);
+    const auto diskTrace = traceText(eventModelWork / "mixed/k15-disk/normalized.txt");
+    const auto memoryTrace = traceText(eventModelWork / "mixed/k15-memory/normalized.txt");
+    require(diskTrace == memoryTrace, "The reloaded schedule and session schedule produced different traces");
+    std::cout << "PASS mixed decoder memory/disk equivalence\n";
+}
+
+void testEventPacking() {
+    testEventPackingOrder();
+    testEventPackingOversized();
+    testEventPackingDecoders();
 }
 
 void expectDecodeRejection(std::string_view diagnostic, const std::function<void()>& run) {
@@ -2837,7 +3084,10 @@ int main(int argc, char** argv) {
             eventModelWork = work;
             eventModelRepository = repository;
         }
-        if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_EVENT_CONTRACT_TEST")) {
+        if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_EVENT_PACKING_TEST")) {
+            require(!eventModelWork.empty(), "Missing event packing work directory");
+            testEventPacking();
+        } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_EVENT_CONTRACT_TEST")) {
             require(!eventModelWork.empty(), "Missing event contraction work directory");
             testEventContraction();
         } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_SEGMENTATION_TEST")) {

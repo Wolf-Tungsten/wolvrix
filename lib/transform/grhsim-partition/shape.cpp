@@ -1023,6 +1023,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         const auto emitCache = [&](const Lowering& reader, const partition::LocalCache& cache, bool predicate,
                                    ValueNames& names) {
             auto name = std::string(predicate ? "grh_condition_" : "grh_load_") + number(cache.value.index);
+            // Multi-cluster boxes can cache the same value in several effect
+            // regions. Each cache has its own declaration and lifetime.
+            if (eventTwoLayer && schedule.capacity > 1)
+                name += "_" + number(cache.member);
             const auto expression = predicate ? condition(reader.value(cache.value)) : reader.storage(cache.value);
             const bool scoped = slots && (cache.guard == partition::noNode ||
                 std::ranges::any_of(guards.runs, [&](const auto& run) { return run.begin == cache.guard; }));

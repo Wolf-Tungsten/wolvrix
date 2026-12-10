@@ -1590,7 +1590,12 @@ void testScheduleCheckpointRefusals()
     reject(detector, aliasReference, "canonical detector");
     reject(nodeCount, 0, "node count");
     reject(nodeCount, 2, "node count");
-    reject(capacity, 2, "capacity == 1");
+    reject(capacity, 0, "positive capacity");
+    auto larger = original;
+    larger.at(capacity) = 2;
+    f.graph.setMetadata(partition::checkpointMetadata, std::move(larger));
+    require(partition::readSchedule(f.graph).capacity == 2,
+            "Expected a positive capacity greater than one in a v2 checkpoint");
 }
 
 void testEventMixedPlanEmits()

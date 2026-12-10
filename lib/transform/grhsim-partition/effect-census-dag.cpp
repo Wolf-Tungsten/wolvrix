@@ -1153,6 +1153,107 @@ std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId>
     return ordered;
 }
 
+// For a fixed right endpoint, count each producer value once if any of
+// its readers lies beyond the endpoint (or in a different phase).
+// A value stops contributing when the endpoint passes its last reader.
+std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& schedule,
+                                         const EventAnalysis& analysis,
+                                         const EventNodeOwnership& ownership, Dag& dag,
+                                         std::span<const CensusNode> order,
+                                         std::span<const EventId> events,
+                                         std::span<const std::size_t> roots,
+                                         std::span<const OperationId> nba,
+                                         EventPackingMetrics& metrics)
+{
+    const auto count = order.size();
+    std::vector<std::size_t> rank(dag.leaders.size(), count);
+    for (std::size_t i = 0; i < count; ++i)
+        rank[order[i]] = i;
+    std::vector<std::size_t> publications(count);
+    std::vector<std::vector<std::size_t>> lastReaders(count);
+    std::unordered_set<ValueId, ValueIdHash> phaseValues(schedule.cones.visible.begin(),
+                                                        schedule.cones.visible.end());
+    for (const auto op : nba)
+        for (const auto value : graph.opOperands(op))
+            phaseValues.insert(value);
+    for (const auto op : schedule.units) {
+        const auto node = ownership.ownerByOp[op.index];
+        if (node == kNoCensusNode)
+            continue;
+        const auto source = rank[dag.owner(node)];
+        for (const auto value : graph.opResults(op)) {
+            auto last = source;
+            for (const auto& use : graph.valueUsers(value)) {
+                if (!analysis.isComputeUse(use.operation, use.operandIndex))
+                    continue;
+                const auto reader = ownership.ownerByOp[use.operation.index];
+                if (reader != kNoCensusNode)
+                    last = std::max(last, rank[dag.owner(reader)]);
+            }
+            if (phaseValues.contains(value)) {
+                ++publications[source];
+            } else if (last > source) {
+                ++publications[source];
+                lastReaders[last].push_back(source);
+            }
+        }
+    }
+
+    struct Prefix {
+        long double cost = 0;
+        std::size_t boxes = 0;
+        std::size_t begin = 0;
+    };
+    std::vector<Prefix> best(count + 1);
+    for (std::size_t end = 1; end <= count; ++end) {
+        for (const auto source : lastReaders[end - 1])
+            --publications[source];
+        const auto event = events[order[end - 1]];
+        auto& optimum = best[end];
+        optimum.cost = std::numeric_limits<long double>::infinity();
+        std::size_t weight = 0, external = 0;
+        for (std::size_t begin = end; begin != 0;) {
+            --begin;
+            const auto clusterWeight = roots.empty() ? std::size_t{1} : roots[order[begin]];
+            if (events[order[begin]] != event)
+                break;
+            const bool oversized = clusterWeight > schedule.capacity;
+            if (oversized ? begin + 1 != end : clusterWeight > schedule.capacity - weight)
+                break;
+            weight += clusterWeight;
+            external += publications[begin];
+            const auto cost = best[begin].cost +
+                              static_cast<long double>(schedule.boundaryCost) * external +
+                              schedule.fixedCost;
+            const auto boxes = best[begin].boxes + 1;
+            if (cost < optimum.cost || (cost == optimum.cost && boxes < optimum.boxes))
+                optimum = {cost, boxes, begin};
+            if (oversized)
+                break;
+        }
+    }
+
+    // Every selected interval is a contiguous part of the cluster DAG's
+    // topological order. Map semantic nodes directly to the box leader.
+    std::vector<CensusNode> boxes;
+    std::vector<CensusNode> boxByCluster(dag.leaders.size(), kNoCensusNode);
+    for (std::size_t end = count; end != 0;) {
+        const auto begin = best[end].begin;
+        const auto leader = order[begin];
+        boxes.push_back(leader);
+        if (!roots.empty() && roots[leader] > schedule.capacity)
+            ++metrics.oversizedClusters;
+        for (auto i = begin; i < end; ++i)
+            boxByCluster[order[i]] = leader;
+        end = begin;
+    }
+    for (auto& leader : dag.leaders)
+        leader = boxByCluster[leader];
+    std::ranges::reverse(boxes);
+    metrics.boxes = boxes.size();
+    return boxes;
+}
+
 void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& box,
                        std::span<const CensusNode> owners, const Dag& dag, CensusNode node,
                        std::span<uint32_t> position, bool contracted)
@@ -1281,7 +1382,7 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
     for (NodeId boxId = 0; boxId < order.size(); ++boxId) {
         auto& box = schedule.nodes[boxId];
         orderEventMembers(graph, analysis, box, ownership.ownerByOp, dag, order[boxId], position,
-                          !clusterRoots.empty());
+                          !clusterRoots.empty() || schedule.capacity > 1);
         setEventNodeLegacyFields(graph, box);
         for (const auto op : box.members) {
             const auto kind = graph.opKind(op);
@@ -1340,8 +1441,8 @@ void requireLegacyEventProjection(const Graph& graph, const Schedule& schedule)
 void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads,
                          std::ostream* semanticOwnership)
 {
-    if (schedule.capacity == 0 || (!schedule.eventContract && schedule.capacity != 1))
-        throw std::invalid_argument("Stage-two event-two-layer requires positive capacity and capacity == 1 with B1 disabled");
+    if (schedule.capacity == 0)
+        throw std::invalid_argument("Stage-two event-two-layer requires positive capacity");
     const auto identities = collectDetectorIdentities(graph);
     auto analysis = analyzeEvents(graph, schedule.cones, &identities);
     std::optional<WriterGroups> writers;
@@ -1384,6 +1485,30 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
             }
             return originalOrder;
         };
+        const auto finishBoxes = [&](std::span<const EventId> events, const auto& eventLattice,
+                                     std::span<const std::size_t> roots) {
+            const auto b2Start = std::chrono::steady_clock::now();
+            auto finalOrder = orderEventNodes(dag, events, collectOriginalOrder());
+            const auto expected = schedule.partitionMetrics.eventContraction ?
+                schedule.partitionMetrics.eventContraction->supernodes : order.size();
+            if (finalOrder.size() != expected)
+                throw std::logic_error("Event cluster DAG contains a dependency cycle");
+            if (schedule.capacity > 1) {
+                auto& metrics = schedule.partitionMetrics.eventPacking.emplace();
+                metrics.clusters = finalOrder.size();
+                metrics.b2Seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - b2Start).count();
+                metrics.b2PeakRssKiB = processPeakRssKiB();
+                const auto b3Start = std::chrono::steady_clock::now();
+                finalOrder = packEventClusters(graph, schedule, analysis, ownership, dag,
+                                               finalOrder, events, roots, nba, metrics);
+                metrics.b3Seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - b3Start).count();
+                metrics.b3PeakRssKiB = processPeakRssKiB();
+            }
+            publishEventBoxes(graph, schedule, analysis, aggregation, ownership, dag, finalOrder,
+                              events, eventLattice, nba, roots);
+        };
         if (schedule.eventContract) {
             auto& metrics = schedule.partitionMetrics.eventContraction.emplace();
             metrics.baselinePeakRssKiB = processPeakRssKiB();
@@ -1394,16 +1519,10 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
             contraction.run(order, metrics);
             metrics.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             metrics.peakRssKiB = processPeakRssKiB();
-            const auto finalOrder = orderEventNodes(dag, contraction.events(), collectOriginalOrder());
-            if (finalOrder.size() != metrics.supernodes)
-                throw std::logic_error("B1 data contraction created an event dependency cycle");
-            publishEventBoxes(graph, schedule, analysis, aggregation, ownership, dag, finalOrder,
-                              contraction.events(), sets, nba, contraction.roots());
+            finishBoxes(contraction.events(), sets, contraction.roots());
         } else {
             const auto events = collectNodeEvents(graph, schedule, analysis, aggregation, ownership, dag, order, nba);
-            const auto finalOrder = orderEventNodes(dag, events, collectOriginalOrder());
-            publishEventBoxes(graph, schedule, analysis, aggregation, ownership, dag, finalOrder,
-                              events, analysis, nba);
+            finishBoxes(events, analysis, {});
         }
         buildBoundaries(graph, schedule, threads);
         return;

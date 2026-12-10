@@ -1,3 +1,5 @@
+#include "../../lib/transform/logic_eval.hpp"
+#include "../../lib/transform/rewrite.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -12,11 +14,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace wolvrix::lib::core;
@@ -26,6 +34,45 @@ const char* activeCase = "initialization";
 void require(bool value, const std::string& message)
 {
     if (!value) throw std::runtime_error(message);
+}
+
+using InputSample = std::initializer_list<std::pair<std::string_view, uint64_t>>;
+
+slang::SVInt evaluateValue(const Graph& graph, ValueId value, InputSample inputs) {
+    namespace grh = wolvrix::lib::dialect::grh;
+    require(bool(value), "missing observed value");
+    if (const auto constant = transform::detail::constantBits(graph, value)) {
+        return *constant;
+    }
+    const auto operation = graph.valueDef(value);
+    if (!operation) {
+        for (const auto& [name, bits] : inputs) {
+            if (graph.inputPortValue(name) == value) {
+                return slang::SVInt(graph.valueWidth(value), bits, graph.valueSigned(value));
+            }
+        }
+        throw std::runtime_error("missing input in the sample");
+    }
+
+    std::vector<slang::SVInt> operands;
+    for (const auto operand : graph.opOperands(operation)) {
+        operands.push_back(evaluateValue(graph, operand, inputs));
+    }
+    const auto kind = graph.opKind(operation);
+    if (kind == grh::op::combArrayUpdate) {
+        return grh::evaluateCombArrayUpdate(graph, operation, operands);
+    }
+    const auto result = transform::detail::evaluateLogicOperation(graph, operation, operands, kind);
+    require(result.has_value(), "cannot evaluate " + std::string(toString(kind)));
+    return *result;
+}
+
+void expectOutput(const Graph& graph, std::string_view port, InputSample inputs,
+                  const slang::SVInt& expected) {
+    const auto actual = evaluateValue(graph, graph.outputPortValue(port), inputs);
+    require(actual.getBitWidth() == expected.getBitWidth() && exactlyEqual(actual, expected),
+            std::string(port) + " expected " + expected.toString(slang::LiteralBase::Binary) +
+                ", got " + actual.toString(slang::LiteralBase::Binary));
 }
 
 struct Fixture {
@@ -265,6 +312,9 @@ void partialFactsAndSources(bool nodes)
                     f.graph.valueSemanticIds(andZero).front() == f.owners.at(andZero),
                     "folded output acquired operand owners");
         }
+        for (const uint64_t sample : {0u, 1u, 128u, 255u}) {
+            expectOutput(f.graph, "out", {{"x", sample}, {"y", 77}}, slang::SVInt(8, sample, false));
+        }
     }
 }
 
@@ -301,10 +351,32 @@ void orderedPartialArrays(bool nodes)
     f.graph.bindOutputPort("uncertain", uncertain);
     f.graph.bindOutputPort("dynamicElement", read01);
     f.checkJsonRoundTrip();
+    const auto checkOutputs = [&] {
+        for (const uint64_t baseBits : {uint64_t{0x665544332211}, uint64_t{0xff8040201001}}) {
+            for (uint64_t dynamicIndex = 0; dynamicIndex < 4; ++dynamicIndex) {
+                std::array<uint64_t, 3> firstRow{9, (baseBits >> 8) & 255, (baseBits >> 16) & 255};
+                if (dynamicIndex == 1 || dynamicIndex == 2) {
+                    firstRow[dynamicIndex] = 7;
+                }
+                const uint64_t low = firstRow[0] | (firstRow[1] << 8) | (firstRow[2] << 16);
+                const uint64_t updatedBits = UINT64_C(0x21090b000000) | low;
+                for (const uint64_t enabled : {0u, 1u}) {
+                    const InputSample inputs{{"base", baseBits}, {"index", dynamicIndex}, {"maybe", enabled}};
+                    const uint64_t uncertainBits =
+                        (enabled ? UINT64_C(0x21070b000000) : UINT64_C(0x21090b000000)) | low;
+                    expectOutput(f.graph, "updated", inputs, slang::SVInt(48, updatedBits, false));
+                    expectOutput(f.graph, "dynamicElement", inputs, slang::SVInt(8, firstRow[1], false));
+                    expectOutput(f.graph, "uncertain", inputs, slang::SVInt(48, uncertainBits, false));
+                }
+            }
+        }
+    };
+    checkOutputs();
     f.run(true);
     f.dynamic(updated); f.dynamic(read01); f.dynamic(uncertain11);
     f.expect(read11, "8'd9"); f.expect(read10, "8'd11"); f.expect(read12, "8'd33");
     f.expect(read00, "8'd9"); f.expect(readRow, "24'h21090b"); f.expect(unaffected, "8'd33");
+    checkOutputs();
 }
 
 void wholeArraysAndBinaryControls(bool nodes)
@@ -448,6 +520,15 @@ void binaryIdentities(bool nodes)
         require(f.graph.opKind(f.graph.valueDef(widened)) == ::wolvrix::lib::dialect::grh::op::bitOr &&
                 f.graph.opKind(f.graph.valueDef(shortAnd)) == ::wolvrix::lib::dialect::grh::op::bitAnd,
                 "binary identity was applied across different widths");
+        for (const uint64_t sample : {0u, 0x81u, 0xffu}) {
+            for (const uint64_t condition : {0u, 1u}) {
+                const InputSample inputs{{"x", sample}, {"select", condition}};
+                for (const auto port : {"left", "right", "mask"}) {
+                    expectOutput(f.graph, port, inputs, slang::SVInt(8, sample, false));
+                }
+                expectOutput(f.graph, "mux", inputs, slang::SVInt(1, condition, false));
+            }
+        }
     }
 }
 
@@ -468,6 +549,16 @@ void loweredBooleanMux(bool nodes)
         f.graph.bindOutputPort("lowered", lowered);
         f.graph.bindOutputPort("different", different);
         f.checkJsonRoundTrip();
+        const auto checkOutputs = [&] {
+            for (const uint64_t a : {0u, 1u}) {
+                for (const uint64_t b : {0u, 1u}) {
+                    const InputSample inputs{{"condition", a}, {"other", b}};
+                    expectOutput(f.graph, "lowered", inputs, slang::SVInt(1, a, false));
+                    expectOutput(f.graph, "different", inputs, slang::SVInt(1, a & b, false));
+                }
+            }
+        };
+        checkOutputs();
         f.run(binary);
 
         const auto op = f.graph.valueDef(lowered);
@@ -486,6 +577,7 @@ void loweredBooleanMux(bool nodes)
                         "lowered Boolean mux lost the forwarded arm's source slot");
             }
         }
+        checkOutputs();
     }
 }
 
@@ -522,6 +614,12 @@ void equalMuxDce()
     const auto kept = f.op("kept", ::wolvrix::lib::dialect::grh::op::mux, f.type(8), {selector, left, right});
     f.graph.bindOutputPort("out", kept);
     f.checkJsonRoundTrip();
+    const auto checkOutputs = [&] {
+        for (const uint64_t sample : {0u, 1u}) {
+            expectOutput(f.graph, "out", {{"control", sample}}, slang::SVInt(8, 0, false));
+        }
+    };
+    checkOutputs();
     f.run(true);
     f.expect(kept, "8'd0");
     const auto keptNode = f.graph.semanticNodeState(f.owners.at(kept));
@@ -538,6 +636,7 @@ void equalMuxDce()
             "third DCE changed the live mux result's Node");
     require(f.graph.validateSemanticBindings().empty() && f.graph.validateUseLists().empty(),
             "third DCE left an invalid binding or use");
+    checkOutputs();
 }
 
 void multipleOwners()
@@ -617,8 +716,24 @@ void partialFourStateArray(bool nodes)
         f.graph.bindOutputPort("bit" + std::to_string(bit), probe);
     }
     f.checkJsonRoundTrip();
+    const auto checkOutputs = [&] {
+        const auto expectedElement = slang::SVInt::fromString("8'b1x0z0011");
+        // Row 0 is overwritten. Row 1 merges the old bits with the payloads of the two unknown writes.
+        for (const auto& [sample, literal] : std::array{
+                 std::pair{0u, "32'b0000xxxx_xx0x00xx_00001001_1x0z0011"},
+                 std::pair{0x12345678u, "32'b000xxxxx_xxxx0xxx_00001001_1x0z0011"},
+                 std::pair{0xffffffffu, "32'bxxxxxxx1_1xxxxx11_00001001_1x0z0011"}}) {
+            const InputSample inputs{{"base", sample}};
+            expectOutput(f.graph, "updated", inputs, slang::SVInt::fromString(literal));
+            for (int32_t bit = 0; bit < 8; ++bit) {
+                expectOutput(f.graph, "bit" + std::to_string(bit), inputs, slang::SVInt(expectedElement[bit]));
+            }
+        }
+    };
+    checkOutputs();
     f.run();
     f.expect(read00, "8'b1x0z0011"); f.expect(read01, "8'd9"); f.dynamic(read10); f.dynamic(updated);
+    checkOutputs();
 }
 
 void deepDagAndFanout()
@@ -659,6 +774,14 @@ void constantNamedAssignment()
     graph.bindOutputPort("folded", folded);
 
     f.checkJsonRoundTrip();
+    const auto checkOutputs = [&] {
+        for (const uint64_t sample : {0u, 53u, 255u}) {
+            const InputSample inputs{{"a", sample}};
+            expectOutput(graph, "out", inputs, slang::SVInt(8, (sample ^ 3u) ^ 4u, false));
+            expectOutput(graph, "folded", inputs, slang::SVInt(8, 4, false));
+        }
+    };
+    checkOutputs();
     f.run(true);
     f.expect(independent, "8'd4");
     f.expect(folded, "8'd4");
@@ -681,6 +804,7 @@ void constantNamedAssignment()
             graph.semanticTree()->contains(f.owners.at(independent)),
             "AliasAnalysis retired a node classified as constant");
     require(graph.validateSemanticTree().empty(), "invalid semantic tree after AliasAnalysis");
+    checkOutputs();
 }
 }
 
@@ -746,6 +870,12 @@ void constantNamedNarrowedSliceChain()
         graph.replaceSemanticBoundaryUsesForNode(targetId, std::span(&use, 1));
     }
     f.checkJsonRoundTrip();
+    const auto checkOutputs = [&] {
+        for (const uint64_t sample : {0u, 53u, 255u}) {
+            expectOutput(graph, "out", {{"in", sample}}, slang::SVInt(8, sample ^ 3u, false));
+        }
+    };
+    checkOutputs();
     f.run(true);
     f.expect(source, "8'd3");
 
@@ -765,6 +895,7 @@ void constantNamedNarrowedSliceChain()
             graph.semanticTree()->contains(f.owners.at(other)),
             "AliasAnalysis retired a constant outside the narrowed-slice forwarding chain");
     require(graph.opOperands(graph.valueDef(output))[0] == source, "forwarded consumer lost its source");
+    checkOutputs();
 }
 
 int main()

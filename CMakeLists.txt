@@ -524,6 +524,8 @@ register_test_exe(grhsim-guide-model-test)
 
 add_executable(grhsim-partition-pass-tests tests/transform/test_grhsim_partition_passes.cpp)
 target_link_libraries(grhsim-partition-pass-tests PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-partition-pass-tests PRIVATE
+    WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partition-passes")
 register_test_exe(grhsim-partition-pass-tests)
 
 add_executable(grhsim-partition-order-test tests/transform/test_grhsim_partition_order.cpp)

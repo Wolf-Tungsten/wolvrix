@@ -13,7 +13,7 @@
 | P-07 | 将交错门和成环状态的写口剥离到 NBA | 按门的交错和依赖环选出状态，将其全部写口及供数整理到 NBA 路径。 |
 | P-08 | 确定就绪节点的 Compute 顺序 | 写优先建立合法拓扑序，语义装箱可在外部效果之间推迟状态写。 |
 | P-09 | 在依赖期限内归并同标注写组 | 沿初始 Compute 序把兼容的同标注同门写节点合并，在对外依赖或终止任务之前发出待写节点。 |
-| P-10 | 定节点内执行序并物化传值边界 | 在节点内先排列普通成员再按写序排列写口，压实节点并记录实际存在的跨节点和跨阶段传值。 |
+| P-10 | 定节点内执行序并物化传值边界 | 记录有序成员和跨节点、跨阶段传值，v2 节点行按分图模式保存事件字段或旧门字段。 |
 | P-11 | 将私有计算下沉到后续写节点 | 将只供一个后续写节点的计算移到该节点，由同一写门控制并保持轮首读。 |
 | P-12 | 推迟并收缩兼容的无标注写节点 | 将无标注同门写节点跨过纯组合间隙排到相邻位置，再收缩为一组。 |
 | P-13 | 局部化简与读写规划 | 在每个已定序的 Compute 超节点内按守卫和状态版本规划读写与缓存。 |
@@ -31,9 +31,9 @@
 | P-25 | 规划 Compute 活动字的扫描与调用 | 为每个 Compute 活动字选择扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。 |
 | P-26 | 合并相邻的同活动单元 | 由 `need` 匹配直接相连的组合单元，收缩合法的候选直至稳定。 |
 | P-27 | 按活动拆分组合单元 | 按 `need` 分组，拆出能节省加权陪跑且依赖无环的组合单元。 |
-| P-28 | 聚合事件效果节点（计划中） | 依次按状态、规范守卫和相邻调用条件聚合，检查私有锥的状态读取。 |
-| P-29 | 分配事件表达式节点（计划中） | 按实际读者确定归属，保留专用节点与对外可见边界。 |
-| P-30 | 构建事件语义依赖（计划中） | 建立四类依赖，必要时剥离写序末段，每个语义节点成一箱。 |
+| P-28 | 聚合事件效果节点 | 依次按状态、规范守卫和相邻调用条件聚合，为效果节点确定事件。 |
+| P-29 | 分配事件表达式节点 | 按实际读者确定归属，保留专用节点与对外可见边界。 |
+| P-30 | 构建事件语义依赖 | 建立四类依赖，必要时剥离写序末段，每个语义节点以事件和有序成员入箱。 |
 
 ## Pass 清单
 
@@ -45,18 +45,18 @@
 | `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp`、`duplicate.cpp`、`effect-census-aggregation.cpp`、`effect-census-dag.cpp` | 分组前拆开共享值，建初始节点，合并并拆分组合节点。实验模式构建事件调度 | P-01、P-03～P-06、P-26～P-30 |
 | `grhsim-partition-duplicate` | `lib/transform/grhsim-partition/duplicate.cpp` | 复制或吸收小生产者并统计边界 | P-06 |
 | `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp` | 剥离 NBA，定序、优化写组并物化边界 | P-07～P-12 |
-| `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 独立核对调度，通过后可保存检查点 | [校验清单](#校验清单) |
-| `grhsim-partition-verify-events` | `lib/transform/grhsim-partition/verify-events.cpp`、`verify-events-order.cpp`、`events.cpp`、`passes.cpp` | 按 F57 事件规则核对已定序的调度，通过后可保存检查点 | [事件校验清单](#事件校验清单) |
-| `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp`、`passes.cpp`、`include/transform/grhsim-partition/local.hpp` | 调用化简规则库，生成 `LocalPlan` | P-13，调用 S-11、S-13、S-14、S-16、S-23、S-24 |
-| `grhsim-partition-shape` | `lib/transform/grhsim-partition/shape.cpp`、`skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/shape.hpp` | 规划存储、守卫、活动与求值形态，生成 `Shape` | P-14～P-23，调用 S-16、S-25 和固定发射映射 |
-| `grhsim-partition-verify-plan` | `lib/transform/grhsim-partition/verify-plan.cpp`、`passes.cpp` | 复核调度、局部计划与形态，通过后可保存检查点 | [计划校验清单](emit-rules.md#校验清单) |
-| `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/skeleton.hpp` | 消费既定形态，规划骨架与翻译单元，生成 `Skeleton` | P-23～P-25，消费 P-14 的回退行 |
+| `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 旧模式的基础调度校验，通过后可保存检查点 | [校验清单](#校验清单) |
+| `grhsim-partition-verify-events` | `lib/transform/grhsim-partition/verify-events.cpp`、`verify-events-order.cpp`、`events.cpp`、`passes.cpp` | `event-two-layer` 的基础调度校验，通过后可保存检查点 | [事件校验清单](#事件校验清单) |
+| `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp`、`passes.cpp`、`include/transform/grhsim-partition/local.hpp` | 准备阶段三的调度，旧模式生成 `LocalPlan` | P-13，调用 S-11、S-13、S-14、S-16、S-23、S-24 |
+| `grhsim-partition-shape` | `lib/transform/grhsim-partition/shape.cpp`、`skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/shape.hpp` | 准备阶段三的调度，旧模式规划存储、守卫、活动与求值形态，生成 `Shape` | P-14～P-23，调用 S-16、S-25 和固定代码生成映射 |
+| `grhsim-partition-verify-plan` | `lib/transform/grhsim-partition/verify-plan.cpp`、`passes.cpp` | 按模式复核调度，旧模式还校验局部计划与形态。通过后可保存检查点 | [计划校验清单](emit-rules.md#校验清单) |
+| `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/skeleton.hpp` | 旧模式消费既定形态，规划骨架与翻译单元，生成 `Skeleton`。事件模式报告接入轮次 | P-23～P-25，消费 P-14 的回退行 |
 
 `grhsim-stats -part=partition` 在调度校验后汇总[分图结构统计](#分图结构统计)。`grhsim-stats -part=emit` 在计划校验后统计待发射模型。
 
 ## 动作与日程
 
-[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。除 `pack` 外，完整驱动在定锥前运行 `grhsim-guide` 发布分图指导模型。调度通过校验后，驱动可在同一会话消费调度，也可读入阶段二检查点，再依次局部规划、形态规划、计划校验、统计、骨架规划及发射。独立驱动的 `event-two-layer` 在 `merge` 生成 `K=1` 调度，随后执行事件校验与分图统计。
+[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`pack` 和 `event-two-layer` 以外的模式在定锥前运行 `grhsim-guide` 发布分图指导模型。调度通过校验后，驱动可在同一会话消费调度，也可读入阶段二检查点。旧模式依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。`event-two-layer` 在 `merge` 生成 `K=1` 调度，经事件校验与分图统计后进入阶段三并完成基础调度校验。调用骨架规划时报告 `event-two-layer 的代码生成（emit）在 R11–R16 接通`。
 
 `partitionAgenda`、`duplicateAgenda`、`orderAgenda`、`orderedGraphAgenda`、`localAgenda`、`shapeAgenda` 和 `skeletonAgenda` 交给 `runAgenda`。v0 的有序单趟动作用 `CandidateSelection::All` 和 `AgendaStop::AfterScan`，组合与效果各自在同一步交错使用其适用动作。成环剥离用 `CandidateSelection::Best` 和 `AgendaStop::NoApplicableCandidate`，每次用状态优先键选择。分图与发射共同使用[调度模型](scheduling-model.md)的相位和正确性条款。
 
@@ -148,7 +148,7 @@
   | Compute 结果被相位或外部用途读取 | 按图中值顺序，将输出根值及 Event／Output 列表成员操作数并集中的 Compute 结果各登记一次为 visible。 |
 
 - **Compute 单元准备** 定锥后固定执行。按图序先从 `operationEffect == OpEffect::External` 的操作发起深度优先遍历，再补遍历其余操作。按操作数位置访问生产者，跳过无定义值，完成后追加当前操作。SSA 依赖可将较晚枚举的效果提前，其余效果保持图序。三色显式栈跳过已完成项，遇访问中的生产者报 `SSA cycle`。延迟显示只访问槽 0 的 `fire` 与槽 1 的 `callCond`。结果只保留主归属 Compute 的操作，序列化调度读回要求每单位恰有一个成员。
-- **参数** `grhsim-partition-cones -activity-driven-outputs=0/1` 默认 0。GRHSIM Python 驱动的 `partition.py run`、`emit.py --activity-driven-outputs` 缺省按 1 转发，显式 0 时省略 pass 参数。整机选项为 `--event-staged-activity-driven-outputs`，`GRHSIM_PARTITION_ACTIVITY_DRIVEN_OUTPUTS` 默认空，发射和专用整机包装转发非空值。锥校验读取调度中的模式。粗化接收通用 `-threads`，遍历串行。
+- **参数** `grhsim-partition-cones` 接收 `-partition-mode`、`-capacity` 和 `-activity-driven-outputs=0/1`，活动驱动输出默认 0。GRHSIM Python 驱动的 `partition.py run`、`emit.py --activity-driven-outputs` 在旧模式缺省按 1 转发、在事件模式缺省按 0 处理。显式 0 时省略 pass 参数。事件模式要求 `capacity == 1` 且 `activityDrivenOutputs=0`。整机选项为 `--event-staged-activity-driven-outputs`，`GRHSIM_PARTITION_ACTIVITY_DRIVEN_OUTPUTS` 默认空，代码生成 Make 入口和专用整机包装转发非空值。粗化接收通用 `-threads`，遍历串行。
 - **例子** `v=bitAnd(a,b)`、`f=edgeDetect(v)`、`registerWritePort(f,en,v)` 写寄存器 `q` → Event 列表为 `[v,f]`，`v` 的主归属为 Compute 且是 visible，写超节点的规范门为 `[f]`。
 - **代码位置** `lib/transform/grhsim-partition/cones.cpp` · `hasFire`、`eventGate`、`isDelayedDisplay`、`walk`、`topologicalOperations`、`classifyCones`；`lib/transform/grhsim-partition/partition.cpp` · `coarsenGraph`；`lib/transform/grhsim-partition/order.cpp` · `computeOperands`、`operationOrder`、`effectTopologicalOperations`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::run`、`makePartitionPass`。
 - **相关代码** `lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
@@ -324,8 +324,10 @@
 
   P-11、P-12 后处理完成后按最终 Compute 顺序压实编号，使 `schedule.compute=[0,1,…]`。由副本的当前 owner 重映射目标，写节点内稳定地前置非写成员。按实际位置重建去重的状态读者，映射并去重写者，NBA 仍按运算身份保留。最后重建边界。`pack` 保留 `LegalizeAndOrder` 给出的节点编号和 Compute 访问序。
 
+  旧模式调度在 v2 节点行保存 `kind`、`gate` 及有序成员。事件模式按 P-30 定序，复用边界记录，节点行保存 `sn_event` 及有序成员。
+
 - **例子** 活动驱动输出下 `N0:[u=xor(a,b)]`、`N1:[v=concat(u,u,c)]`，`u,v` 都接输出 → `u` 的边界为 `producer=N0, consumers=[N1], event=false, output=true, nba=false`，两次读取只记一个读者。
-- **代码位置** `lib/transform/grhsim-partition/order.cpp` · `operationOrder`、`orderGraph`、`LegalizeAndOrder`、`optimizeOrderedGraph`、`RefreshOrderedGraph`、`Owners::at`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`、`readsInCompute`；`lib/transform/grhsim-partition/cones.cpp` · `isDelayedDisplay`；`lib/transform/grhsim-partition/duplicate.cpp` · `duplicateGraph`。
+- **代码位置** `lib/transform/grhsim-partition/order.cpp` · `operationOrder`、`orderGraph`、`LegalizeAndOrder`、`optimizeOrderedGraph`、`RefreshOrderedGraph`、`Owners::at`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`、`readsInCompute`；`lib/transform/grhsim-partition/cones.cpp` · `isDelayedDisplay`；`lib/transform/grhsim-partition/duplicate.cpp` · `duplicateGraph`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
 
 ### P-11 将私有计算下沉到后续写节点
 
@@ -626,23 +628,23 @@
 - **例子** 在下限为 4 时，成员数为 10、7、2 的三个签名组先折成 12、7 两组，再按依赖和判据决定是否落地。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`splitActivity`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`。
 
-### P-28 聚合事件效果节点（计划中）
+### P-28 聚合事件效果节点
 
-- **做什么**　`event-two-layer` 先归并同状态同事件写口，再归并同事件同规范守卫的写组，最后按效果顺序归并相邻的同事件同条件调用。仅由写节点使用、且只读取本节点所写状态的操作数私有锥整体归入。节点成员数无上限。
+- **做什么**　`event-two-layer` 先归并同状态同事件写口，再归并同事件同规范守卫的写组，最后按效果顺序归并相邻的同事件同条件调用。仅由写节点使用、且只读取本节点所写状态的操作数私有锥整体归入。节点成员数无上限。效果成员的共同自身事件作为 v2 节点行的 `sn_event`。
 - **例子**　`q <= q + 1` 的 `read q` 和加法归入 `q` 的写节点。`q <= r + 1` 中读取其他状态 `r` 的整条私有锥保留在写节点外。
 - **代码位置**　`lib/transform/grhsim-partition/effect-census-aggregation.cpp` · `collectEffectAggregation`
 
-### P-29 分配事件表达式节点（计划中）
+### P-29 分配事件表达式节点
 
-- **做什么**　从实际读者逆拓扑归属。所有用途落在同一节点且结果对外不可见时随读者归属，状态读随其唯一结果并为该节点登记读取状态。多结果共用及对外可见结果形成独立的根。解码族、固定点和每个 `sample`／`external` 专用操作独立成节点。使用事件为 `∅` 的操作留在图中且无调度归属。
+- **做什么**　从实际读者逆拓扑归属。所有用途落在同一节点且结果对外不可见时随读者归属，状态读随其唯一结果并为该节点登记读取状态。多结果共用及对外可见结果形成独立的根。解码族、固定点和每个 `sample`／`external` 专用操作独立成节点。使用事件为 `∅` 的操作留在图中且无调度归属。检查点的 `grhsim.partition.semantic-owners` 继续登记各单位的语义根索引。
 - **例子**　`x = f(a); y = g(x, x)` 且 `x` 只供 `y` 时，二者同属 `y` 的节点。`x` 还有独立读者时，`x` 保留自身节点。
 - **代码位置**　`lib/transform/grhsim-partition/event-semantic-nodes.cpp` · `formEventNodes`
 
-### P-30 构建事件语义依赖（计划中）
+### P-30 构建事件语义依赖
 
-- **做什么**　建立数据、读先于写、写序及外部效果顺序四类边。环涉及活动写口时按状态的 `writerOrder` 自末段剥离到 NBA。按拓扑序每个语义节点独占一个超节点。并列时优先延续上一个节点的事件及直接数据后继，再按原单位序。箱内优先执行已就绪的状态读，保留读地址等 SSA 依赖，最后按写序执行写口。有效果的箱记录成员自身事件，其余箱逆拓扑合并各读者事件。
+- **做什么**　建立数据、读先于写、写序及外部效果顺序四类边。环涉及活动写口时按状态的 `writerOrder` 自末段剥离到 NBA。按拓扑序每个语义节点独占一个超节点。并列时优先延续上一个节点的事件及直接数据后继，再按原单位序。箱内优先执行已就绪的状态读，保留读地址等 SSA 依赖，最后按写序执行写口。有效果的箱记录成员自身事件，其余箱逆拓扑合并各读者事件。v2 把 `sn_event` 与该箱成员执行序一起保存，状态读写者、NBA、边界和语义归属沿用原记录。
 - **例子**　读取旧 `q` 的节点先于写 `q` 的节点。两个节点各自有独立的效果边界时，即便同事件且相邻也分别成箱。
-- **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`orderEventNodes`、`orderEventMembers`
+- **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`orderEventNodes`、`orderEventMembers`、`publishEventBoxes`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
 
 ## 分图结构统计
 
@@ -674,11 +676,22 @@
 
 ## 调度在 pass 之间的保存
 
-从定锥开始，pass 要求化简导入标记 `grhsim.simplify.imported=true` 与 `grhsim.model=event-staged`。选图依次尝试显式 `-top`、图核的唯一图、设计的唯一顶层或唯一图。内存模式下，cones 清除旧会话条目及图元数据后建立 `SessionSchedule`，后续分图 pass 按设计实例、图 ID 和修订匹配会话，除 stats 外处理前清除已验证标记，verify 成功后重新设置。元数据模式读图上已发布的调度。
+从定锥开始，pass 要求化简导入标记 `grhsim.simplify.imported=true` 与 `grhsim.model=event-staged`。选图依次尝试显式 `-top`、图核的唯一图、设计的唯一顶层或唯一图。内存模式下，定锥清除旧会话条目与调度元数据，再以分图模式和容量建立 `SessionSchedule`。后续 pass 按设计实例、图 ID 和修订匹配会话，改写调度前清除 `verified`。
 
-`publishSchedule` 将容量、锥、单操作单位、节点成员和门、Compute 顺序、状态读写者、NBA、边界、副本、复制预算和可选复制统计、解码族编码为版本 1 的 `grhsim.partition.schedule`。操作和值用从 1 起的图内序列化编号，节点从 0 起，`-1` 表示无节点。活动驱动输出和无上限写仅在为真时记录；分图模式、同源无上限和三项分图代价不序列化。verify 成功且有输出路径时才写阶段边界 JSON，内存路径先发布调度元数据。相关实现见 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `PartitionPass::run`、`PartitionPass::selectGraph`，以及 `include/transform/grhsim-partition/partition.hpp` 的 `Schedule`、`SessionSchedule::matches`、`scheduleSessionKey`。
+`publishSchedule` 将 `grhsim.partition.schedule` 写为 v2，头部依次为版本 `2`、容量、`partitionMode`。模式取 `PartitionMode` 的整数值，例如 `[2, 1, 6]` 表示 `event-two-layer` 的 `K=1`。锥及单操作单位列表之后记录节点数和对应的节点行。每行以 `-1` 为标记，节点编号由行序确定。`[数量, 引用…]` 表示列表，操作和值引用沿用从 1 起的图内序列化编号。节点引用从 0 起，引用字段里的 `-1` 表示无节点。
 
-- **参数** `grhsim-partition-verify` 和 `grhsim-partition-verify-events` 的 `-checkpoint=PATH` 默认空，`run_partition(checkpoint=…)` 缺省写 `partition.json`。`emit.py run --no-checkpoints` 或独立发射 Make 的 `GRHSIM_PIPELINE_STORE_CHECKPOINTS=0` 可关闭，Make 默认 1。完整驱动的复制决定表路径为 `partition/duplicate-decisions.csv`。整机的 `--[no-]store-grh-checkpoints` 缺省写，香山、ROB、LogPerf 专用包装显式关闭。
+| v2 节点行 | 字段 | 示例 |
+| --- | --- | --- |
+| 旧模式 | `kind` 为组合 `0`、写 `1` 或调用 `2`，随后为门检测器列表和有序成员列表。门列表为空表示恒真。 | `[-1, 1, 1, 7, 1, 12]` 表示门为检测器 7、只含写操作 12 的写节点。 |
+| `event-two-layer` | `sn_event` 种类为边沿集合 `4` 或 `⊤` `5`，随后为规范检测器列表和有序成员列表。边沿集合要求至少一个检测器，按检测器运算索引递增且无重复。`⊤` 列表为空。 | `[-1, 4, 1, 7, 3, 10, 11, 12]` 表示由规范检测器 7 驱动，依次运行操作 10、11、12。 |
+
+Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制预算与统计及解码族沿用原字段。活动驱动输出和无上限写为真时记录，同源无上限和三项分图代价仍为构建期参数。事件检测器列表直接保存在节点行。v1 调度检查点须从阶段一输入重建，GRH 图自身的存储版本沿用原版。
+
+旧模式由 `verifySchedule` 校验，事件模式由 `verifyScheduleEvents` 校验。匹配图修订的内存调度只在其模式对应的校验成功后置 `verified`。阶段三的 `preparePlan` 接收已标记的内存调度，或从磁盘读取 v2 并运行同一校验。`runVerifyPlan` 再按计划模式复核调度，旧模式另核对局部计划和形态。事件模式的 `Node::kind` 和 `Node::gate` 是旧类别的临时内存投影，S3 的旧类别统计仍可读取。组合成员与写口或调用同箱时，该投影拒绝交给旧骨架。
+
+相关实现见 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `PartitionPass::verifyStageTwo`、`PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`，以及 `lib/transform/grhsim-partition/effect-census-dag.cpp` 的 `setEventNodeLegacyFields`、`requireLegacyEventProjection`。
+
+- **参数** `grhsim-partition-verify` 和 `grhsim-partition-verify-events` 的 `-checkpoint=PATH` 默认空。其模式对应的校验成功且指定路径时写阶段二 JSON，内存路径先发布调度元数据。`run_partition(checkpoint=…)` 缺省写 `partition.json`。`emit.py run --no-checkpoints` 或独立代码生成 Make 的 `GRHSIM_PIPELINE_STORE_CHECKPOINTS=0` 可关闭，Make 默认 1。完整驱动的复制决定表路径为 `partition/duplicate-decisions.csv`。整机的 `--[no-]store-grh-checkpoints` 缺省写，香山、ROB、LogPerf 专用包装显式关闭。
 
 ## 开关清单
 
@@ -692,11 +705,11 @@
 | `-threads=N` | `partition.py`、`emit.py`、`reference.py --threads`，整机 `--flatten-threads`，`GRHSIM_PIPELINE_THREADS`、`XS_FIRRTL_FLATTEN_THREADS`。pass 默认 1，GRHSIM 脚本和 `GRHSIM_PIPELINE_THREADS` 默认 4，整机省略或为 0 时用 4。用于并行准备、规划及校验，`parallelFor` 取 `min(N,任务数)`，粗化和结构统计串行。 |
 | `-in-memory` | `run_partition(in_memory=…)`。直接 pass 默认关，脚本默认开，`scripts/grhsim/medium.py` 单重放分图时显式传假。 |
 | `event-staged` | 整机 `--simulation-model=event-staged`、`XS_FIRRTL_SIMULATION_MODEL`。整机脚本显式配置，根 Make 的 `xs_firrtl_grhsim` 默认 `event`。 |
-| `from-partition` | `emit.py run --from-partition`、`GRHSIM_EMIT_FROM_PARTITION` 默认关，开启从已校验的 `partition.json` 进入分图计划及发射。 |
+| `from-partition` | `emit.py run --from-partition`、`GRHSIM_EMIT_FROM_PARTITION` 默认关，开启从 v2 `partition.json` 进入阶段三。阶段三依检查点头部选择校验。 |
 | 输入 | `partition.py run --input`、`emit.py run --input` 必填，对应 `GRHSIM_PIPELINE_INPUT`。独立分图读化简检查点 `simplify.json`。整机默认前端导入，`--resume-from-flat-grh` 改为读已有扁平 GRH，两路都经过化简和分图。 |
 | 输出 | `partition.py run --output`、`emit.py run --output` 必填。Make 的 `GRHSIM_PARTITION_OUTPUT` 默认 `$(GRHSIM_PARTITION_WORK)/partition`，`GRHSIM_EMIT_OUTPUT` 默认 `$(GRHSIM_EMIT_WORK)/design`；完整驱动在外层输出目录下用 `partition/`。分图写 `timing.json`、`model.json` 及启用的检查点和复制决定表。完整计时路径为 `partition/timing.json`，schema 为 `wolvrix.grhsim.partition-timing.v1`，统计标签为 `grhsim-stats/partition`。独立分图回放的读取标签为 `read-simplify-checkpoint`。批量验证目录为 `partition-hdlbits/` 和 `partition-firrtl/`，对应日志为 `test-grhsim-partition-hdlbits.log` 和 `test-grhsim-partition-firrtl.log`。 |
 | `GRHSIM_PARTITION_WORK` | 默认 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02`，设置独立分图输出根及暂存路径。 |
-| `-partition-mode=event-two-layer`、`--partition-mode event-two-layer`、`GRHSIM_PARTITION_MODE` | 默认关闭。独立分图启用 P-28～P-30，以事件校验器核对 `K=1` 调度。 |
+| `-partition-mode=event-two-layer`、`--partition-mode event-two-layer`、`GRHSIM_PARTITION_MODE` | 默认关闭。独立分图和正常代码生成入口均可启用 P-28～P-30，显式传 `K=1` 并以事件校验器核对调度。整机选项为 `--event-staged-partition-mode`。 |
 | `-semantic-ownership-output=PATH`、`--semantic-ownership-output`、`F58_SEMANTIC_OWNERSHIP` | 默认关闭，仅用于 `event-two-layer`。旁表以输入图运算身份记录每个 Compute 运算的第一层归属，空需求运算记为不调度。`f58_event_census` 输出 `semantic-ownership.tsv`。 |
 | `--legacy-verifier-report`、`F58_LEGACY_VERIFIER_REPORT` | 路径空、默认关。导出旧校验器的错误计数和样本。 |
 | `-event-census-output=PATH`、`-event-census-only` | `grhsim-stats -part=partition` 的两个开关默认均关闭。后者只输出指定的普查，可在定锥后立即执行。`partition.py run --event-census-output` 在分图改写前采集普查，`--structure-output` 指定定序后的结构统计目录。`scripts/f58/event-census.mk` 提供冻结化简检查点的复跑入口。 |
@@ -717,7 +730,7 @@
 
 ## 校验清单
 
-`grhsim-partition-verify` 固定检查调度约束。其余行记录读检查点、规划和计划校验各自的诊断。F54 约束编号沿用 [调度模型](scheduling-model.md)。驱动回显分图定序中以 `partition ` 开头的信息诊断。代码列的短文件名相对于 `lib/transform/grhsim-partition/`。
+`grhsim-partition-verify` 检查旧模式调度约束。其余行记录 v2 检查点、规划和计划校验的诊断。F54 约束编号沿用 [调度模型](scheduling-model.md)。驱动回显分图定序中以 `partition ` 开头的信息诊断。代码列的短文件名相对于 `lib/transform/grhsim-partition/`。
 
 | 检查什么 | 失败诊断 | 代码位置 |
 | --- | --- | --- |
@@ -737,7 +750,9 @@
 | 定锥要求外层 SSA 无环，门展开要求存在合法 `fire` 和检测器。粗化拒绝遍历到仍在访问的 SSA 生产者。 | `Stage two requires an acyclic outer graph`、`Missing fire for`、`Invalid fire for`、`Missing edge detectors for`、`SSA cycle at`。 | `cones.cpp` · `topologicalOperations`、`eventGate`；`order.cpp` · `effectTopologicalOperations` |
 | 私有并入后重建的组合依赖须无环。 | `Cyclic stage-two combination partition`。 | `partition.cpp` · `partitionGraph`、`RebuildCombinational` |
 | 无可剥离状态时检查剩余强连通分量，且定序压实前要求 Compute 序长度等于非空节点数。 | `data or effect dependency cycle from node` 或 `incomplete Compute order without a dependency cycle`。 | `order.cpp` · `chooseState`、`orderGraph` |
-| 读取版本 1 检查点，校验长度、图内引用、枚举、边界掩码 0…7、单位恰一成员、尾部数据。通用节点引用只拒绝小于 -1，由消费者检查上限。解码 owner 有效且唯一、为无门组合节点、比较行数等于节点成员且至少 8 行、常量严格升序。复制统计若存在须为 10 项非负数。旧键 `f54.stage2.duplicate-costs` 在 JSON 装载时拒绝，见[发射校验清单](emit-rules.md#校验清单)。 | `Missing stage-two schedule`、`Unsupported stage-two schedule version`、`Truncated stage-two schedule`、`Stage-two coarsening unit must contain one operation`、`Invalid stage-two …` 或 `Trailing data in stage-two schedule`。 | `checkpoint.cpp` · `Reader`、`readSchedule` |
+| 读取调度检查点要求 v2，校验长度、分图模式、节点数、节点行与模式的一致性、图内引用、边界掩码 0…7、单操作单位、尾部数据。通用节点引用拒绝小于 -1，由消费者检查上限。解码 owner 有效且唯一、为无门组合节点，比较行数等于节点成员，旧模式至少 8 行，事件模式至少 1 行，常量严格升序。复制统计若存在须为 10 项非负数。旧键 `f54.stage2.duplicate-costs` 在 JSON 装载时拒绝，见[代码生成校验清单](emit-rules.md#校验清单)。 | `Stage-two schedule v1 is unsupported. Regenerate v2 from stage one`、`Unsupported stage-two schedule version`、`Invalid stage-two partition mode`、`Invalid stage-two node count`、`Stage-two node row shape disagrees with … mode` 或其他格式诊断。 | `checkpoint.cpp` · `Reader`、`readSchedule` |
+| 事件模式要求 `capacity == 1` 且关闭活动驱动输出。每个节点成员非空，事件为 `⊤` 或规范非空边沿集合，禁止 `∅`。 | `capacity == 1`、`activityDrivenOutputs=0`、`forbids activity-driven outputs`、`supernode event kind`、`supernode event cannot be ∅`、`event detector count`、`canonical detector list` 或 `event member count`。 | `checkpoint.cpp` · `readSchedule`；`passes.cpp` · `PartitionPass::checkEventConfiguration`；`events.cpp` · `collectDetectorIdentities` |
+| 阶段三接收已验证的会话调度或按模式重新验证磁盘调度。事件模式的骨架入口报接入轮次，混箱另报告投影错误。 | `Verify the current stage-two schedule in this session first`、`event-two-layer 的代码生成（emit）在 R11–R16 接通`，混箱附 `Cannot project mixed supernode`。 | `passes.cpp` · `PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`、`PartitionPass::runSkeleton`；`effect-census-dag.cpp` · `requireLegacyEventProjection` |
 | 骨架预算为正且表项乘积可表示，单表可入组，形态与骨架的动态计数、活动字寄存器和性能计数开关一致。 | `F54 skeleton options must be positive`、`F54 translation-unit limits overflow`、`F54 table exceeds the translation-unit limit` 或两段开关必须一致的诊断。 | `skeleton.cpp` · `activityTableShardSize`、`planTableGroups`、`planSkeleton` |
 | 分段段尾从非零开始、严格递增，末尾覆盖节点全部语句。有帧字段时必须存在段。 | `Compute node <n> has inconsistent segment boundaries`。 | `verify-plan.cpp` · `verifyShape` |
 | 分配解码行前检查对应结果没有 Compute 槽。 | `Decoder result already has a Compute storage slot`。 | `shape.cpp` · `planStorageAndScopes` |
@@ -745,7 +760,7 @@
 
 ## 事件校验清单
 
-`grhsim-partition-verify-events` 由调用方显式执行，读取当前会话的调度或已有检查点。使用 R01 规范检测器身份与 `op_user_event` 的事件格，遍历完整调度后报告各类计数和原因。有违例时 pass 失败。
+事件模式在阶段二校验及阶段三入口和计划复核时使用 `verifyScheduleEvents`。校验以 R01 的规范检测器身份和 `op_user_event` 事件格遍历调度，报告各类计数和原因。六类均零违例时通过。`grhsim-partition-verify-events` 可显式比较旧模式调度，只有事件模式通过后才可据此标记会话调度已验证或保存检查点。
 
 | 检查什么 | 失败诊断 | 代码位置 |
 | --- | --- | --- |

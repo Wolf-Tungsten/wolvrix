@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -1140,8 +1141,9 @@ partition::Schedule runSemanticPartition(Fixture& fixture, std::string_view capa
 
 partition::Schedule runEventTwoLayerPartition(Fixture& fixture)
 {
+    constexpr std::string_view cones[]{"-partition-mode=event-two-layer"};
     constexpr std::string_view merge[]{"-partition-mode=event-two-layer", "-capacity=1"};
-    fixture.pass("grhsim-partition-cones");
+    fixture.runPass("grhsim-partition-cones", cones);
     fixture.pass("grhsim-partition-coarsen");
     fixture.runPass("grhsim-partition-merge", merge);
     fixture.pass("grhsim-partition-order");
@@ -1166,6 +1168,295 @@ partition::Schedule runEventTwoLayerPartition(Fixture& fixture)
         require(roots == 1, "Each K=1 event-two-layer box must contain exactly one semantic root");
     }
     return schedule;
+}
+
+void runSchedulePass(Design& design, SessionStore& session, std::string_view name,
+                     std::initializer_list<std::string_view> arguments = {},
+                     std::string_view expectedError = {})
+{
+    std::string diagnostic;
+    auto pass = transform::makePass(name, std::span(arguments.begin(), arguments.size()), diagnostic);
+    require(static_cast<bool>(pass), "Cannot create " + std::string(name) + ": " + diagnostic);
+    PassManager manager(PassManagerOptions{.session = &session});
+    manager.addPass(std::move(pass));
+    PassDiagnostics diagnostics;
+    const bool success = manager.run(design, diagnostics).success;
+    for (const auto& entry : diagnostics.messages())
+        diagnostic += entry.message + '\n';
+    if (expectedError.empty()) {
+        require(success, std::string(name) + " failed: " + diagnostic);
+    } else {
+        require(!success && diagnostic.find(expectedError) != std::string::npos,
+                std::string(name) + " expected diagnostic '" + std::string(expectedError) + "', got " + diagnostic);
+    }
+}
+
+void testInheritedPartitionCosts()
+{
+    const auto check = [](partition::PartitionMode mode, std::size_t boundaryCost, std::size_t fixedCost) {
+        Fixture fixture;
+        fixture.add(grh::op::bitNot, "compute", {fixture.input("input")});
+        SessionStore session;
+        if (mode == partition::PartitionMode::Semantic) {
+            runSchedulePass(fixture.design, session, "grhsim-partition-cones",
+                            {"-in-memory", "-partition-mode=semantic"});
+        } else {
+            runSchedulePass(fixture.design, session, "grhsim-partition-cones", {"-in-memory"});
+        }
+        runSchedulePass(fixture.design, session, "grhsim-partition-coarsen", {"-in-memory"});
+        runSchedulePass(fixture.design, session, "grhsim-partition-merge", {"-in-memory"});
+        const auto& schedule = requireSessionValue<partition::SessionSchedule>(
+            &session, partition::scheduleSessionKey(fixture.graph)).schedule;
+        require(schedule.partitionMode == mode && schedule.boundaryCost == boundaryCost &&
+                schedule.fixedCost == fixedCost,
+                "Merge without a mode must select costs for the inherited partition mode");
+    };
+    {
+        const ScopedEnvironment fixedCost("GRHSIM_PARTITION_FIXED_COST", "");
+        check(partition::PartitionMode::Legacy, partition::defaultBoundaryCost, partition::defaultFixedCost);
+    }
+    {
+        const ScopedEnvironment fixedCost("GRHSIM_PARTITION_FIXED_COST", "17");
+        check(partition::PartitionMode::Legacy, partition::defaultBoundaryCost, 17);
+        check(partition::PartitionMode::Semantic, partition::costPartitionBoundaryCost,
+              partition::costPartitionFixedCost);
+    }
+}
+
+void buildScheduleForPlan(Design& design, SessionStore& session, partition::PartitionMode mode,
+                          const std::filesystem::path& checkpoint = {})
+{
+    const bool event = mode == partition::PartitionMode::EventTwoLayer;
+    const auto modeArg = event ? "-partition-mode=event-two-layer" : "-partition-mode=semantic";
+    auto& graph = *design.findGraph("top");
+    runSchedulePass(design, session, "grhsim-partition-cones", {"-in-memory", modeArg});
+    const auto key = partition::scheduleSessionKey(graph);
+    const auto& cones = requireSessionValue<partition::SessionSchedule>(&session, key);
+    require(cones.schedule.partitionMode == mode && (!event || cones.schedule.capacity == 1),
+            "The Cones pass must record the mode before merge and use event K=1");
+    runSchedulePass(design, session, "grhsim-partition-coarsen", {"-in-memory"});
+    runSchedulePass(design, session, "grhsim-partition-merge", {"-in-memory", modeArg, "-capacity=1"});
+    if (!event)
+        runSchedulePass(design, session, "grhsim-partition-duplicate", {"-in-memory"});
+    runSchedulePass(design, session, "grhsim-partition-order", {"-in-memory"});
+    const auto verify = event ? "grhsim-partition-verify-events" : "grhsim-partition-verify";
+    if (checkpoint.empty()) {
+        runSchedulePass(design, session, verify, {"-in-memory"});
+        require(!graph.metadata(partition::checkpointMetadata), "The in-memory route published a checkpoint");
+    } else {
+        const auto checkpointArg = "-checkpoint=" + checkpoint.string();
+        runSchedulePass(design, session, verify, {"-in-memory", checkpointArg});
+    }
+    const auto& verified = requireSessionValue<partition::SessionSchedule>(&session, key);
+    require(verified.verified && verified.matches(graph), "Stage two must stamp the verified in-memory schedule");
+}
+
+const partition::Schedule& prepareVerifiedSchedule(Design& design, SessionStore& session)
+{
+    runSchedulePass(design, session, "grhsim-partition-local");
+    runSchedulePass(design, session, "grhsim-partition-shape");
+    runSchedulePass(design, session, "grhsim-partition-verify-plan");
+    const auto& graph = *design.findGraph("top");
+    const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
+        &session, transform::event_staged::planSessionKey(graph));
+    require(plan.verified && plan.matches(graph), "Stage three must publish a verified plan");
+    const bool event = plan.schedule.partitionMode == partition::PartitionMode::EventTwoLayer;
+    require(plan.local.has_value() == !event && plan.shape.has_value() == !event,
+            "Only the legacy schedule may enter local and shape planning in R09");
+    return plan.schedule;
+}
+
+void requireSamePlan(const Graph& graph, const partition::Schedule& memory,
+                     const Graph& reloaded, const partition::Schedule& disk)
+{
+    const auto convertReference = [](const auto& from, const auto& to, auto reference) {
+        const auto pos = std::ranges::find(from, reference);
+        require(pos != from.end() && pos - from.begin() < std::ssize(to),
+                "Invalid graph reference in the in-memory plan");
+        return to[pos - from.begin()];
+    };
+    const auto convertOperation = [&](OperationId op) {
+        return convertReference(graph.operations(), reloaded.operations(), op);
+    };
+    const auto convertValue = [&](ValueId value) {
+        return convertReference(graph.values(), reloaded.values(), value);
+    };
+    const auto sameOperations = [&](const auto& a, const auto& b) {
+        return std::ranges::equal(a, b, {}, convertOperation);
+    };
+
+    require(memory.capacity == disk.capacity && memory.partitionMode == disk.partitionMode &&
+            memory.compute == disk.compute, "Checkpoint changed plan mode, capacity or Compute order");
+    require(sameOperations(memory.units, disk.units) && memory.semanticOwners == disk.semanticOwners,
+            "Checkpoint changed semantic ownership or its unit references");
+    require(memory.nodes.size() == disk.nodes.size(), "Checkpoint changed node count");
+    for (std::size_t i = 0; i < memory.nodes.size(); ++i) {
+        const auto& a = memory.nodes[i];
+        const auto& b = disk.nodes[i];
+        require(sameOperations(a.members, b.members), "Checkpoint changed node members or their order");
+        if (memory.partitionMode == partition::PartitionMode::EventTwoLayer) {
+            require(a.snEvent && b.snEvent && a.snEvent->kind == b.snEvent->kind &&
+                    sameOperations(a.snEvent->detectors, b.snEvent->detectors),
+                    "Checkpoint changed the node event or its ordered detector list");
+        } else {
+            require(!a.snEvent && !b.snEvent && a.kind == b.kind && sameOperations(a.gate, b.gate),
+                    "Checkpoint changed the legacy node kind or gate");
+        }
+    }
+    require(!memory.boundaries.empty() && memory.boundaries.size() == disk.boundaries.size(),
+            "Checkpoint changed boundary count");
+    for (std::size_t i = 0; i < memory.boundaries.size(); ++i) {
+        const auto& a = memory.boundaries[i];
+        const auto& b = disk.boundaries[i];
+        require(convertValue(a.value) == b.value && a.producer == b.producer && a.consumers == b.consumers &&
+                a.event == b.event && a.output == b.output && a.nba == b.nba,
+                "Checkpoint changed a boundary reference, consumers or flags");
+    }
+    require(memory.states.size() == disk.states.size(), "Checkpoint changed state count");
+    for (std::size_t i = 0; i < memory.states.size(); ++i) {
+        const auto& a = memory.states[i];
+        const auto& b = disk.states[i];
+        require(convertOperation(a.declaration) == b.declaration && a.readers == b.readers &&
+                a.writers == b.writers && sameOperations(a.nba, b.nba),
+                "Checkpoint changed a state declaration, readers, writers or NBA order");
+    }
+}
+
+void testSchedulePlanRoundTrip()
+{
+    EventFixture f;
+    f.declareRegister("b");
+    f.write("write_a", "reg", f.clk, f.enable, f.data);
+    const auto read = f.read("read_a", "reg");
+    const auto update = f.invert("update_b", f.value(read));
+    const auto fire = f.add(grh::op::bitOr, "clk_or_rst", {f.value(f.clk), f.value(f.rst)});
+    f.write("write_b", "b", fire, f.enable, f.value(update));
+    f.graph.setValueSymbol(f.value(update), f.graph.internSymbol("tap"));
+    f.graph.bindOutputPort("tap", f.value(update));
+    const auto stageOne = StoreJson().storeToString(f.design);
+    require(stageOne.has_value(), "Cannot store stage-one test input");
+    const std::filesystem::path artifacts(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR);
+    std::filesystem::create_directories(artifacts);
+    for (const auto mode : {partition::PartitionMode::Semantic, partition::PartitionMode::EventTwoLayer}) {
+        const auto path = artifacts / (mode == partition::PartitionMode::EventTwoLayer
+            ? "schedule-v2-event-two-layer.json" : "schedule-v2-semantic.json");
+        auto memory = LoadJson().load(*stageOne);
+        SessionStore memorySession;
+        buildScheduleForPlan(memory, memorySession, mode);
+        const auto& memoryPlan = prepareVerifiedSchedule(memory, memorySession);
+        require(!memoryPlan.nodes.empty() && !memoryPlan.semanticOwners.empty(),
+                "Round-trip fixture must exercise the mode's real node and ownership lists");
+        if (mode == partition::PartitionMode::EventTwoLayer) {
+            require(std::ranges::any_of(memoryPlan.nodes, [](const auto& node) {
+                return node.snEvent && node.snEvent->kind == EventKind::Top;
+            }), "Round-trip fixture must exercise Top event rows");
+            require(std::ranges::any_of(memoryPlan.nodes, [](const auto& node) {
+                return node.snEvent && node.snEvent->kind == EventKind::Gate && node.snEvent->detectors.size() == 2;
+            }), "Round-trip fixture must exercise an ordered list of multiple detectors");
+        }
+
+        auto serialized = LoadJson().load(*stageOne);
+        SessionStore checkpointSession;
+        buildScheduleForPlan(serialized, checkpointSession, mode, path);
+        auto reloaded = LoadJson().loadFile(path);
+        SessionStore diskSession;
+        const auto& diskPlan = prepareVerifiedSchedule(reloaded, diskSession);
+        requireSamePlan(*memory.findGraph("top"), memoryPlan, *reloaded.findGraph("top"), diskPlan);
+    }
+}
+
+void testScheduleCheckpointRefusals()
+{
+    using Rows = std::vector<int64_t>;
+    EventFixture f;
+    const auto alias = f.edge("clock_alias", f.graph.opOperands(f.clk).front());
+    f.write("write_a", "reg", alias, f.enable, f.data);
+    const auto schedule = runEventTwoLayerPartition(f);
+    require(schedule.nodes.size() == 1 && schedule.nodes.front().snEvent ==
+            partition::Event{EventKind::Gate, {f.clk}}, "Refusal fixture must have one canonical gated row");
+    require(!f.graph.metadata("grhsim.partition.sn-events"), "v2 must not store a node event sidecar");
+    const auto original = std::get<Rows>(*f.graph.metadata(partition::checkpointMetadata));
+
+    constexpr std::size_t version = 0;
+    constexpr std::size_t capacity = 1;
+    constexpr std::size_t mode = 2;
+    constexpr int64_t emptyEvent = 3;
+    constexpr int64_t gateEvent = 4;
+    require(original.at(version) == 2 && original.at(capacity) == 1 &&
+            original.at(mode) == static_cast<int64_t>(partition::PartitionMode::EventTwoLayer),
+            "Missing v2 mode and capacity header");
+    std::size_t units = mode + 1;
+    for (int list = 0; list < 4; ++list)
+        units += 1 + static_cast<std::size_t>(original.at(units));
+    const auto nodeCount = units + 1 + 2 * static_cast<std::size_t>(original.at(units));
+    const auto rowKind = nodeCount + 2;
+    const auto detector = rowKind + 2;
+    const auto aliasReference = 1 + std::ranges::distance(f.graph.operations().begin(),
+                                                          std::ranges::find(f.graph.operations(), alias));
+    require(original.at(nodeCount) == 1 && original.at(rowKind) == gateEvent && original.at(rowKind + 1) == 1 &&
+            aliasReference != original.at(detector), "Unexpected v2 event row in refusal fixture");
+
+    const auto reject = [&](std::size_t index, int64_t replacement, std::string_view keyword) {
+        auto rows = original;
+        rows.at(index) = replacement;
+        f.graph.setMetadata(partition::checkpointMetadata, std::move(rows));
+        try {
+            partition::readSchedule(f.graph);
+        } catch (const std::invalid_argument& error) {
+            std::string diagnostic = error.what();
+            std::ranges::transform(diagnostic, diagnostic.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+            require(diagnostic.find(keyword) != std::string::npos,
+                    "Expected checkpoint diagnostic '" + std::string(keyword) + "', got " + diagnostic);
+            return;
+        }
+        throw std::runtime_error("Accepted invalid checkpoint expecting diagnostic '" + std::string(keyword) + "'");
+    };
+    reject(version, 1, "v1");
+    reject(mode, static_cast<int64_t>(partition::PartitionMode::Semantic), "node row shape");
+    reject(rowKind, static_cast<int64_t>(partition::NodeKind::Write), "node row shape");
+    reject(rowKind, 99, "event kind");
+    reject(rowKind, emptyEvent, "∅");
+    reject(detector, aliasReference, "canonical detector");
+    reject(nodeCount, 0, "node count");
+    reject(nodeCount, 2, "node count");
+    reject(capacity, 2, "capacity == 1");
+}
+
+void testEventPlanRejectsMixedLegacyProjection()
+{
+    EventFixture writeOnly;
+    writeOnly.write("write_only", "reg", writeOnly.clk, writeOnly.enable, writeOnly.data);
+    SessionStore writeOnlySession;
+    buildScheduleForPlan(writeOnly.design, writeOnlySession, partition::PartitionMode::EventTwoLayer);
+    prepareVerifiedSchedule(writeOnly.design, writeOnlySession);
+    runSchedulePass(writeOnly.design, writeOnlySession, "grhsim-partition-skeleton", {},
+                    "event-two-layer 的代码生成（emit）在 R11–R16 接通");
+
+    EventFixture f;
+    const auto read = f.read("read_a", "reg");
+    const auto update = f.invert("update_a", f.value(read));
+    const auto write = f.write("write_a", f.clk, update);
+    SessionStore session;
+    buildScheduleForPlan(f.design, session, partition::PartitionMode::EventTwoLayer);
+    const auto& plan = prepareVerifiedSchedule(f.design, session);
+    const auto box = ownerOf(plan, write);
+    require(plan.nodes.at(box).members == std::vector{read, update, write},
+            "Projection fixture must have both combinational and write members in execution order");
+    std::string projectionError;
+    try {
+        partition::requireLegacyEventProjection(f.graph, plan);
+    } catch (const std::invalid_argument& error) {
+        projectionError = error.what();
+    }
+    require(projectionError.find("mixed supernode") != std::string::npos,
+            "Expected a mixed supernode diagnostic from the legacy projection, got " + projectionError);
+    runSchedulePass(f.design, session, "grhsim-partition-skeleton", {},
+                    "event-two-layer 的代码生成（emit）在 R11–R16 接通");
+
+    runSchedulePass(f.design, session, "grhsim-partition-cones",
+                    {"-partition-mode=event-two-layer", "-activity-driven-outputs=1"}, "activityDrivenOutputs=0");
 }
 
 void requireBoxEvent(const partition::Schedule& schedule, OperationId operation, EventKind kind,
@@ -1804,6 +2095,10 @@ int main()
         testExpressionCapacity();
         testUnlimitedSameSources();
         testIndependentWriteCapacity();
+        testInheritedPartitionCosts();
+        testSchedulePlanRoundTrip();
+        testScheduleCheckpointRefusals();
+        testEventPlanRejectsMixedLegacyProjection();
         testEventTwoLayerWriteGroups();
         testEventTwoLayerPrivateCones();
         testEventTwoLayerReconvergence();

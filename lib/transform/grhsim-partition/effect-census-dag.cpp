@@ -886,7 +886,6 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
                        std::span<const CensusNode> order, std::span<const EventId> events,
                        std::span<const OperationId> nba)
 {
-    schedule.capacity = 1;
     auto& metrics = schedule.partitionMetrics;
     metrics.effectNodes = aggregation.nodes.size();
     metrics.absorbedOperations = aggregation.absorbedOperations;
@@ -907,12 +906,6 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
         const auto node = order[boxId];
         boxByNode[node] = boxId;
         auto& box = schedule.nodes[boxId];
-        const auto representative = representatives[node];
-        const auto kind = graph.opKind(representative);
-        if (isWrite(kind) || isCall(kind)) {
-            box.kind = isWrite(kind) ? NodeKind::Write : NodeKind::Call;
-            box.gate = eventGate(graph, representative);
-        }
         if (ownership.decodeFamilyByNode[node] != kNoCensusNode)
             box.decodeFamily = ownership.decodeFamilyByNode[node];
         box.snEvent = analysis.event(events[node]);
@@ -941,6 +934,7 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
     for (NodeId boxId = 0; boxId < order.size(); ++boxId) {
         auto& box = schedule.nodes[boxId];
         orderEventMembers(graph, analysis, box, ownership.ownerByOp, order[boxId], position);
+        setEventNodeLegacyFields(graph, box);
         for (const auto op : box.members) {
             const auto kind = graph.opKind(op);
             if (!isRead(kind) && !isWrite(kind))
@@ -953,11 +947,53 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
     }
 }
 
+NodeKind legacyMemberKind(const Graph& graph, OperationId operation)
+{
+    const auto kind = graph.opKind(operation);
+    if (isWrite(kind))
+        return NodeKind::Write;
+    if (isCall(kind))
+        return NodeKind::Call;
+    return NodeKind::Combinational;
+}
+
 } // namespace
+
+void setEventNodeLegacyFields(const Graph& graph, Node& node)
+{
+    // The current statistics still group nodes by the old effect categories.
+    node.kind = NodeKind::Combinational;
+    node.gate.clear();
+    for (const auto op : node.members) {
+        const auto kind = legacyMemberKind(graph, op);
+        if (kind == NodeKind::Combinational)
+            continue;
+        node.kind = kind;
+        node.gate = node.snEvent->detectors;
+        break;
+    }
+}
+
+void requireLegacyEventProjection(const Graph& graph, const Schedule& schedule)
+{
+    if (schedule.partitionMode != PartitionMode::EventTwoLayer)
+        return;
+    for (NodeId id = 0; id < schedule.nodes.size(); ++id) {
+        const auto& node = schedule.nodes[id];
+        if (std::ranges::any_of(node.members, [&](OperationId op) {
+                return legacyMemberKind(graph, op) != node.kind;
+            })) {
+            throw std::invalid_argument("Cannot project mixed supernode " + std::to_string(id) +
+                                        " to a legacy node kind");
+        }
+    }
+}
 
 void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads,
                          std::ostream* semanticOwnership)
 {
+    if (schedule.capacity != 1)
+        throw std::invalid_argument("Stage-two event-two-layer requires capacity == 1");
     const auto identities = collectDetectorIdentities(graph);
     auto analysis = analyzeEvents(graph, schedule.cones, &identities);
     std::optional<WriterGroups> writers;

@@ -45,6 +45,7 @@ struct Event {
 inline constexpr uint32_t noSemanticOwner = UINT32_MAX;
 
 struct Node {
+    // In EventTwoLayer these are a temporary projection for legacy statistics only.
     NodeKind kind = NodeKind::Combinational;
     Gate gate; // Empty denotes the always-true gate.
     std::vector<core::OperationId> members; // Execution order after orderGraph.
@@ -315,6 +316,8 @@ Stats collectStats(const core::Graph& graph, const Schedule& schedule);
 
 Schedule readSchedule(const core::Graph& graph);
 void publishSchedule(core::Graph& graph, const Schedule& schedule);
+void setEventNodeLegacyFields(const core::Graph& graph, Node& node);
+void requireLegacyEventProjection(const core::Graph& graph, const Schedule& schedule);
 std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
                                           std::span<const std::string_view> arguments,
                                           std::string& error);

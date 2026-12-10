@@ -58,8 +58,8 @@ struct ShapeOptions {
 struct Options {
     Step step;
     std::size_t threads = 1;
-    PartitionMode partitionMode = PartitionMode::Legacy;
-    std::size_t capacity = defaultCapacity;
+    std::optional<PartitionMode> partitionMode;
+    std::optional<std::size_t> capacity;
     bool unboundedSameSource = false;
     bool exactWakeSources = false;
     bool sameSourceAdjacent = false;
@@ -73,9 +73,10 @@ struct Options {
     bool splitSharedCensus = false;
     std::optional<double> splitSharedBudget;
     std::size_t splitActivityMinMembers = defaultSplitActivityMinMembers;
-    std::size_t boundaryCost = 0;
+    std::optional<std::size_t> boundaryCost;
     std::size_t wakeCost = defaultWakeCost;
-    std::size_t fixedCost = 0;
+    std::optional<std::size_t> fixedCost;
+    std::optional<std::string> legacyFixedCost;
     DuplicateOptions duplication;
     LocalOptions local;
     ShapeOptions shape;
@@ -103,6 +104,9 @@ struct SessionEffectCensus {
     std::filesystem::path path;
     EffectCensusSnapshot snapshot;
 };
+
+bool parseNonnegative(std::string_view value, std::size_t& output,
+                      std::size_t maximum = static_cast<std::size_t>(INT64_MAX));
 
 void writeEventStats(std::ostream& output, const Graph& graph, const Schedule& schedule)
 {
@@ -263,11 +267,11 @@ public:
                 throw std::invalid_argument("Stage two requires an imported event-staged graph " + graph.symbol());
             }
             if (options_.step == Step::Local) {
-                runLocal(graph);
+                runLocal(graph, result);
                 return result;
             }
             if (options_.step == Step::Shape) {
-                runShape(graph);
+                runShape(graph, result);
                 return result;
             }
             if (options_.step == Step::VerifyPlan) {
@@ -282,21 +286,12 @@ public:
                 throw std::invalid_argument("Stage two requires a session for -in-memory");
             const auto key = scheduleSessionKey(graph);
             if (options_.step == Step::VerifyEvents) {
-                auto* cached = getSessionValue<SessionSchedule>(key);
+                auto* cached = options_.inMemory ? getSessionValue<SessionSchedule>(key) : nullptr;
                 if (options_.inMemory && (!cached || !cached->matches(graph)))
                     throw std::invalid_argument("Run stage-two order on the current graph in this session first");
-                if (cached && cached->matches(graph))
-                    runVerifyEvents(graph, cached->schedule, result);
-                else
-                    runVerifyEvents(graph, readSchedule(graph), result);
-                if (!result.failed && !options_.checkpoint.empty()) {
-                    if (cached && cached->matches(graph)) {
-                        publishSchedule(graph, cached->schedule);
-                        cached->revision = design().revision();
-                    }
-                    simplify::writeCheckpoint(design(), {graph.symbol()}, options_.checkpoint);
-                    result.artifacts.push_back(options_.checkpoint.string());
-                }
+                auto serialized = cached ? Schedule{} : readSchedule(graph);
+                const auto& schedule = cached ? cached->schedule : serialized;
+                verifyStageTwo(graph, schedule, cached, ScheduleCheck::Events, result);
                 return result;
             }
             const guide::Model emptyModel;
@@ -304,6 +299,10 @@ public:
             const auto& guideModel = sessionModel ? *sessionModel : emptyModel;
             if (options_.step == Step::Cones) {
                 Schedule schedule;
+                schedule.partitionMode = options_.partitionMode.value_or(PartitionMode::Legacy);
+                schedule.capacity = options_.capacity.value_or(
+                    schedule.partitionMode == PartitionMode::EventTwoLayer ? 1 : defaultCapacity);
+                checkEventConfiguration(schedule.partitionMode, schedule.capacity, options_.activityDrivenOutputs);
                 schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel);
                 eraseSessionValue(key);
                 if (options_.inMemory) {
@@ -322,15 +321,32 @@ public:
                 throw std::invalid_argument("Run stage-two cones on the current graph in this session first");
             auto serialized = cached ? Schedule{} : readSchedule(graph);
             auto& schedule = cached ? cached->schedule : serialized;
-            if (cached && options_.step != Step::Stats)
+            if (cached && options_.step != Step::Stats && options_.step != Step::Verify)
                 cached->verified = false;
             switch (options_.step) {
                 case Step::Coarsen:
                     coarsenGraph(graph, schedule, options_.threads, guideModel);
                     break;
                 case Step::Partition: {
-                    schedule.partitionMode = options_.partitionMode;
-                    schedule.capacity = options_.capacity;
+                    const auto previousMode = schedule.partitionMode;
+                    const auto mode = options_.partitionMode.value_or(previousMode);
+                    const auto defaultModeCapacity = mode == PartitionMode::EventTwoLayer
+                        ? 1 : defaultCapacity;
+                    const auto capacity = options_.capacity.value_or(
+                        mode == previousMode ? schedule.capacity : defaultModeCapacity);
+                    checkEventConfiguration(mode, capacity, schedule.cones.activityDrivenOutputs);
+                    if (!options_.semanticOwnershipOutput.empty() && mode != PartitionMode::EventTwoLayer)
+                        throw std::invalid_argument("-semantic-ownership-output requires -partition-mode=event-two-layer");
+                    if (!options_.partitionProfile.empty() &&
+                        mode != PartitionMode::Adjacent && mode != PartitionMode::Graph)
+                        throw std::invalid_argument("Stage-two partition profiles require adjacent or graph mode");
+                    const bool legacy = mode == PartitionMode::Legacy;
+                    auto fixedCost = options_.fixedCost.value_or(legacy ? defaultFixedCost : costPartitionFixedCost);
+                    if (legacy && options_.legacyFixedCost &&
+                        !parseNonnegative(*options_.legacyFixedCost, fixedCost))
+                        throw std::invalid_argument("Invalid GRHSIM_PARTITION_FIXED_COST: " + *options_.legacyFixedCost);
+                    schedule.partitionMode = mode;
+                    schedule.capacity = capacity;
                     schedule.unboundedSameSource = options_.unboundedSameSource;
                     schedule.exactWakeSources = options_.exactWakeSources;
                     schedule.sameSourceAdjacent = options_.sameSourceAdjacent;
@@ -342,9 +358,10 @@ public:
                     schedule.activityReservePrivate = options_.activityReservePrivate;
                     schedule.splitActivity = options_.splitActivity;
                     schedule.splitActivityMinMembers = options_.splitActivityMinMembers;
-                    schedule.boundaryCost = options_.boundaryCost;
+                    schedule.boundaryCost = options_.boundaryCost.value_or(
+                        legacy ? defaultBoundaryCost : costPartitionBoundaryCost);
                     schedule.wakeCost = options_.wakeCost;
-                    schedule.fixedCost = options_.fixedCost;
+                    schedule.fixedCost = fixedCost;
                     std::ifstream profile;
                     if (!options_.partitionProfile.empty()) {
                         profile.open(options_.partitionProfile);
@@ -516,19 +533,7 @@ public:
                     break;
                 }
                 case Step::Verify:
-                    for (const auto& issue : verifySchedule(graph, schedule, options_.threads)) {
-                        error(graph, issue);
-                        result.failed = true;
-                    }
-                    if (!result.failed && !options_.checkpoint.empty()) {
-                        if (cached) publishSchedule(graph, schedule);
-                        simplify::writeCheckpoint(design(), {graph.symbol()}, options_.checkpoint);
-                        result.artifacts.push_back(options_.checkpoint.string());
-                    }
-                    if (cached && !result.failed) {
-                        cached->revision = design().revision();
-                        cached->verified = true;
-                    }
+                    verifyStageTwo(graph, schedule, cached, ScheduleCheck::Legacy, result);
                     return result;
                 case Step::Stats: {
                     const bool censusOnly = options_.eventCensusOnly ||
@@ -615,6 +620,61 @@ public:
     }
 
 private:
+    enum class ScheduleCheck { Legacy, Events };
+
+    static ScheduleCheck scheduleCheck(const Schedule& schedule)
+    {
+        return schedule.partitionMode == PartitionMode::EventTwoLayer ? ScheduleCheck::Events : ScheduleCheck::Legacy;
+    }
+
+    static void checkEventConfiguration(PartitionMode mode, std::size_t capacity, bool activityDrivenOutputs)
+    {
+        if (mode != PartitionMode::EventTwoLayer)
+            return;
+        if (capacity != 1)
+            throw std::invalid_argument("event-two-layer requires capacity == 1");
+        if (activityDrivenOutputs)
+            throw std::invalid_argument("event-two-layer requires activityDrivenOutputs=0");
+    }
+
+    void reportIssues(const Graph& graph, const std::vector<std::string>& issues, PassResult& result)
+    {
+        for (const auto& issue : issues)
+            error(graph, issue);
+        result.failed |= !issues.empty();
+    }
+
+    void checkSchedule(const Graph& graph, const Schedule& schedule, ScheduleCheck check, PassResult& result)
+    {
+        if (check == ScheduleCheck::Events)
+            runVerifyEvents(graph, schedule, result);
+        else
+            reportIssues(graph, verifySchedule(graph, schedule, options_.threads), result);
+    }
+
+    void verifyStageTwo(Graph& graph, const Schedule& schedule, SessionSchedule* cached,
+                        ScheduleCheck check, PassResult& result)
+    {
+        const bool authoritative = check == scheduleCheck(schedule);
+        if (cached && authoritative)
+            cached->verified = false;
+        checkSchedule(graph, schedule, check, result);
+        if (result.failed)
+            return;
+        if (!options_.checkpoint.empty()) {
+            if (!authoritative)
+                throw std::invalid_argument("Stage-two checkpoint requires the verifier for its partition mode");
+            if (cached)
+                publishSchedule(graph, schedule);
+            simplify::writeCheckpoint(design(), {graph.symbol()}, options_.checkpoint);
+            result.artifacts.push_back(options_.checkpoint.string());
+        }
+        if (cached && authoritative) {
+            cached->revision = design().revision();
+            cached->verified = true;
+        }
+    }
+
     void runVerifyEvents(const Graph& graph, const Schedule& schedule, PassResult& result)
     {
         auto verification = verifyScheduleEvents(graph, schedule, options_.eventDiagnosticLimit);
@@ -674,19 +734,26 @@ private:
         return tops;
     }
 
-    event_staged::SessionPlan& preparePlan(const Graph& graph)
+    event_staged::SessionPlan* preparePlan(const Graph& graph, PassResult& result)
     {
         if (!session())
             throw std::invalid_argument("Stage three requires a pass session from local through emit");
         const auto key = event_staged::planSessionKey(graph);
         const auto scheduleKey = scheduleSessionKey(graph);
         auto* cached = getSessionValue<SessionSchedule>(scheduleKey);
-        const bool hasSchedule = cached && cached->matches(graph) && cached->verified;
+        const bool hasSchedule = cached && cached->matches(graph);
         auto* plan = getSessionValue<event_staged::SessionPlan>(key);
         if (!plan || !plan->matches(graph) || hasSchedule) {
+            if (hasSchedule && !cached->verified)
+                throw std::invalid_argument("Verify the current stage-two schedule in this session first");
             auto schedule = hasSchedule ? std::move(cached->schedule) : readSchedule(graph);
             if (hasSchedule) eraseSessionValue(scheduleKey);
             eraseSessionValue(key);
+            if (!hasSchedule) {
+                checkSchedule(graph, schedule, scheduleCheck(schedule), result);
+                if (result.failed)
+                    return nullptr;
+            }
             setSessionValue(key, event_staged::SessionPlan{&design(), graph.id(), design().revision(),
                                                           std::move(schedule)},
                             "grhsim.partition.plan");
@@ -695,14 +762,16 @@ private:
         plan->shape.reset();
         plan->skeleton.reset();
         plan->verified = false;
-        return *plan;
+        return plan;
     }
 
-    void runLocal(const Graph& graph)
+    void runLocal(const Graph& graph, PassResult& result)
     {
-        auto& plan = preparePlan(graph);
-        plan.local = buildLocalPlan(graph, plan.schedule, options_.local, options_.threads);
-        const auto& stats = plan.local->stats;
+        auto* plan = preparePlan(graph, result);
+        if (!plan || plan->schedule.partitionMode == PartitionMode::EventTwoLayer)
+            return;
+        plan->local = buildLocalPlan(graph, plan->schedule, options_.local, options_.threads);
+        const auto& stats = plan->local->stats;
         info(graph, "width=" + std::to_string(stats.maskElisions) +
             " cse=" + std::to_string(stats.cse) + " copy=" + std::to_string(stats.copy) +
             " dead=" + std::to_string(stats.dead) + " loads=" + std::to_string(stats.loadElisions) +
@@ -711,14 +780,16 @@ private:
             " select_chains=" + std::to_string(stats.selectChains));
     }
 
-    void runShape(const Graph& graph)
+    void runShape(const Graph& graph, PassResult& result)
     {
-        auto& plan = preparePlan(graph);
+        auto* plan = preparePlan(graph, result);
+        if (!plan || plan->schedule.partitionMode == PartitionMode::EventTwoLayer)
+            return;
         const auto& options = options_.shape;
-        plan.shape = planShape(design(), graph, plan.schedule, options_.threads, options.maxFunctionOps,
-                               options.dynamicCounts, plan.local ? &*plan.local : nullptr,
-                               options.preciseRoundContinuation, options.activityWordRegisters,
-                               options.elidePerfCounters, options.segmentLargeSupernodes, options.sampleState);
+        plan->shape = planShape(design(), graph, plan->schedule, options_.threads, options.maxFunctionOps,
+                                options.dynamicCounts, plan->local ? &*plan->local : nullptr,
+                                options.preciseRoundContinuation, options.activityWordRegisters,
+                                options.elidePerfCounters, options.segmentLargeSupernodes, options.sampleState);
     }
 
     event_staged::SessionPlan& requirePlan(const Graph& graph)
@@ -733,19 +804,17 @@ private:
     void runVerifyPlan(Graph& graph, PassResult& result)
     {
         auto& plan = requirePlan(graph);
-        if (!plan.shape)
+        const bool eventTwoLayer = plan.schedule.partitionMode == PartitionMode::EventTwoLayer;
+        if (!eventTwoLayer && !plan.shape)
             throw std::invalid_argument("Run grhsim-partition-shape again to verify a consumed shape");
         plan.verified = false;
         plan.skeleton.reset();
-        const auto scheduleIssues = verifySchedule(graph, plan.schedule, options_.threads);
-        const auto* local = plan.local ? &*plan.local : nullptr;
-        const auto localIssues = local ? verifyLocalPlan(graph, plan.schedule, *local, options_.threads)
-                                       : std::vector<std::string>{};
-        const auto shapeIssues = verifyShape(graph, plan.schedule, *plan.shape, options_.threads, local);
-        for (const auto* issues : {&scheduleIssues, &localIssues, &shapeIssues}) {
-            for (const auto& issue : *issues)
-                error(graph, issue);
-            result.failed |= !issues->empty();
+        checkSchedule(graph, plan.schedule, scheduleCheck(plan.schedule), result);
+        if (!eventTwoLayer) {
+            const auto* local = plan.local ? &*plan.local : nullptr;
+            if (local)
+                reportIssues(graph, verifyLocalPlan(graph, plan.schedule, *local, options_.threads), result);
+            reportIssues(graph, verifyShape(graph, plan.schedule, *plan.shape, options_.threads, local), result);
         }
         if (result.failed)
             return;
@@ -765,6 +834,15 @@ private:
         auto& plan = requirePlan(graph);
         if (!plan.verified)
             throw std::invalid_argument("Run grhsim-partition-verify-plan in this session first");
+        if (plan.schedule.partitionMode == PartitionMode::EventTwoLayer) {
+            std::string diagnostic = "event-two-layer 的代码生成（emit）在 R11–R16 接通";
+            try {
+                requireLegacyEventProjection(graph, plan.schedule);
+            } catch (const std::invalid_argument& exception) {
+                diagnostic += "。" + std::string(exception.what());
+            }
+            throw std::invalid_argument(diagnostic);
+        }
         if (!plan.shape)
             throw std::invalid_argument("Run grhsim-partition-shape again to rebuild the skeleton");
         auto shape = std::move(*plan.shape);
@@ -796,8 +874,7 @@ private:
     Options options_;
 };
 
-bool parseNonnegative(std::string_view value, std::size_t& output,
-                      std::size_t maximum = static_cast<std::size_t>(INT64_MAX))
+bool parseNonnegative(std::string_view value, std::size_t& output, std::size_t maximum)
 {
     const auto end = value.data() + value.size();
     const auto parsed = std::from_chars(value.data(), end, output);
@@ -975,12 +1052,17 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 options.activityDrivenOutputs = (value == "1");
                 continue;
             }
-            if (key == "-capacity" && options.step == Step::Partition && parsePositive(value, options.capacity))
-                continue;
+            if (key == "-capacity" && (options.step == Step::Cones || options.step == Step::Partition)) {
+                std::size_t capacity = 0;
+                if (parsePositive(value, capacity)) {
+                    options.capacity = capacity;
+                    continue;
+                }
+            }
             if (key == "-split-activity-min-members" && options.step == Step::Partition &&
                 parsePositive(value, options.splitActivityMinMembers))
                 continue;
-            if (key == "-partition-mode" && options.step == Step::Partition) {
+            if (key == "-partition-mode" && (options.step == Step::Cones || options.step == Step::Partition)) {
                 constexpr std::pair<std::string_view, PartitionMode> modes[] = {
                     {"legacy", PartitionMode::Legacy}, {"equal", PartitionMode::Equal},
                     {"adjacent", PartitionMode::Adjacent}, {"graph", PartitionMode::Graph},
@@ -1001,12 +1083,22 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 options.semanticOwnershipOutput = value;
                 continue;
             }
-            if (key == "-boundary-cost" && options.step == Step::Partition && parsePositive(value, options.boundaryCost))
-                continue;
+            if (key == "-boundary-cost" && options.step == Step::Partition) {
+                std::size_t cost = 0;
+                if (parsePositive(value, cost)) {
+                    options.boundaryCost = cost;
+                    continue;
+                }
+            }
             if (key == "-wake-cost" && options.step == Step::Partition && parsePositive(value, options.wakeCost))
                 continue;
-            if (key == "-fixed-cost" && options.step == Step::Partition && parseNonnegative(value, options.fixedCost))
-                continue;
+            if (key == "-fixed-cost" && options.step == Step::Partition) {
+                std::size_t cost = 0;
+                if (parseNonnegative(value, cost)) {
+                    options.fixedCost = cost;
+                    continue;
+                }
+            }
             if (options.step == Step::Duplicate) {
                 if (key == "-epsilon") {
                     const auto end = value.data() + value.size();
@@ -1073,7 +1165,8 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         return nullptr;
     }
     if (options.step == Step::Partition) {
-        if (!options.semanticOwnershipOutput.empty() && options.partitionMode != PartitionMode::EventTwoLayer) {
+        if (!options.semanticOwnershipOutput.empty() && options.partitionMode &&
+            options.partitionMode != PartitionMode::EventTwoLayer) {
             error = "-semantic-ownership-output requires -partition-mode=event-two-layer";
             return nullptr;
         }
@@ -1103,23 +1196,15 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             error = exception.what();
             return nullptr;
         }
-        const bool legacy = options.partitionMode == PartitionMode::Legacy;
-        if (!options.partitionProfile.empty() &&
+        if (!options.partitionProfile.empty() && options.partitionMode &&
             options.partitionMode != PartitionMode::Adjacent && options.partitionMode != PartitionMode::Graph) {
             error = "Stage-two partition profiles require adjacent or graph mode";
             return nullptr;
         }
-        if (!seen.contains("-boundary-cost"))
-            options.boundaryCost = legacy ? defaultBoundaryCost : costPartitionBoundaryCost;
-        if (!seen.contains("-fixed-cost")) {
-            options.fixedCost = legacy ? defaultFixedCost : costPartitionFixedCost;
-            if (legacy) {
-                const auto* fixedCost = std::getenv("GRHSIM_PARTITION_FIXED_COST");
-                if (fixedCost && *fixedCost && !parseNonnegative(fixedCost, options.fixedCost)) {
-                    error = "Invalid GRHSIM_PARTITION_FIXED_COST: " + std::string(fixedCost);
-                    return nullptr;
-                }
-            }
+        if (!options.fixedCost && (!options.partitionMode || options.partitionMode == PartitionMode::Legacy)) {
+            const auto* fixedCost = std::getenv("GRHSIM_PARTITION_FIXED_COST");
+            if (fixedCost && *fixedCost)
+                options.legacyFixedCost = fixedCost;
         }
     }
     return std::make_unique<PartitionPass>(name, std::move(options));

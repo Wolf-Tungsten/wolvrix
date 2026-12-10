@@ -1174,8 +1174,9 @@ std::string decoderLookup(const partition::DecodeFamily& family, const DecodeSha
         "const auto selected = constants[row] == input ? row + 1 : 0;\n";
 }
 
-Statement lowerDecoder(const partition::DecodeFamily& family, const partition::Node& node,
-                       const DecodeShape& layout, const ActivityPlan& activity,
+Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t familyId,
+                       std::span<const OperationId> members, const DecodeShape& layout,
+                       const ActivityPlan& activity, std::size_t activitySlot,
                        const Graph& graph, const OutputPublications& publications) {
     const auto backward = std::ranges::any_of(layout.words, [](const auto& word) { return word.backward != 0; });
     const auto resample = std::ranges::any_of(layout.rows, &DecodeShape::Row::eventResample);
@@ -1199,7 +1200,7 @@ Statement lowerDecoder(const partition::DecodeFamily& family, const partition::N
         for (const auto& row : layout.rows) code += row.eventResample ? "true,\n" : "false,\n";
         code += "};\n";
     }
-    code += "auto& previous = grh_decode_selected_[" + number(*node.decodeFamily) + "];\n"
+    code += "auto& previous = grh_decode_selected_[" + number(familyId) + "];\n"
         "if (previous != selected) {\n"
         "const auto publish = [&](std::size_t row, std::uint8_t value) {\n" +
         layout.resultPool + "[" + number(layout.resultBase) + " + row] = value;\n";
@@ -1217,9 +1218,23 @@ Statement lowerDecoder(const partition::DecodeFamily& family, const partition::N
     if (!layout.words.empty()) {
         code += "for (auto i = wordOffsets[row]; i < wordOffsets[row + 1]; ++i) {\n"
                 "const auto& word = readers[i];\n";
-        code += backward ? std::string(activity.eventTwoLayer ? "again" : "changed") +
-                             " |= activateBackward(word.index, word.mask, word.backward);\n"
-                         : activity.markActive("word.index", "word.mask") + "\n";
+        const auto publishExternal = backward ? std::string(activity.eventTwoLayer ? "again" : "changed") +
+                                                " |= activateBackward(word.index, word.mask, word.backward);\n"
+                                              : activity.markActive("word.index", "word.mask") + "\n";
+        const auto publisherWord = activitySlot / activityWordBits;
+        const auto local = [publisherWord](const auto& word) { return word.word == publisherWord; };
+        if (activity.eventTwoLayer && activity.activityWordRegisters && std::ranges::any_of(layout.words, local)) {
+            // The dispatcher writes activeWord back after this box returns.
+            // Same-word notifications must be made in that live word.
+            const std::string publishLocal = backward
+                ? "again |= activateBackwardInWord(activeWord, word.mask, word.backward);\n"
+                : "activeWord |= word.mask;\n";
+            if (std::ranges::all_of(layout.words, local)) code += publishLocal;
+            else code += "if (word.index == " + number(publisherWord) + ") {\n" + publishLocal +
+                         "} else {\n" + publishExternal + "}\n";
+        } else {
+            code += publishExternal;
+        }
         code += "}\n";
     }
     if (resample) code += activity.eventTwoLayer ? "need_event_ |= resample[row];\n" : "changed |= resample[row];\n";
@@ -1227,7 +1242,9 @@ Statement lowerDecoder(const partition::DecodeFamily& family, const partition::N
             "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n";
     if (activity.dynamicCounts) code += "grh_count_changed = true;\n";
     code += "}\n}\n";
-    return {node.members.front(), std::move(code), {node.members.begin() + 1, node.members.end()}};
+    Statement statement{members.front(), std::move(code), {members.begin() + 1, members.end()}};
+    statement.decodeFamily = familyId;
+    return statement;
 }
 
 std::string sampleEpoch(OperationId op) {
@@ -1601,6 +1618,18 @@ void activateSampleNode(Shape& shape, std::size_t slot) {
     shape.input.push_back({{}, "setActive(" + number(slot) + ");\n"});
 }
 
+void renderSegmentReferences(std::string& source, std::span<const SegmentValue> values) {
+    std::string code;
+    std::size_t copied = 0;
+    visitSegmentReferences(source, values, [&](std::size_t offset, std::size_t end, const auto& value) {
+        code.append(source, copied, offset - copied);
+        if (value.shared) code += "frame.";
+        code += value.name;
+        copied = end;
+    });
+    if (copied != 0) source = code + source.substr(copied);
+}
+
 void renderSegmentStorage(std::vector<Statement>& statements, std::span<const std::size_t> ends,
                           std::span<const SegmentValue> values, Shape::NodeSegments& segments) {
     std::vector<std::string> declarations(ends.size());
@@ -1610,17 +1639,7 @@ void renderSegmentStorage(std::vector<Statement>& statements, std::span<const st
         if (value.shared) segments.fields.push_back(declaration + ";");
         else declarations[value.first] += declaration + "{};\n";
     }
-    for (auto& statement : statements) {
-        std::string code;
-        std::size_t copied = 0;
-        visitSegmentReferences(statement.code, values, [&](std::size_t offset, std::size_t end, const auto& value) {
-            code.append(statement.code, copied, offset - copied);
-            if (value.shared) code += "frame.";
-            code += value.name;
-            copied = end;
-        });
-        if (copied != 0) statement.code = code + statement.code.substr(copied);
-    }
+    for (auto& statement : statements) renderSegmentReferences(statement.code, values);
     std::size_t begin = 0;
     for (std::size_t segment = 0; segment < ends.size(); ++segment) {
         statements[begin].code.insert(0, declarations[segment]);

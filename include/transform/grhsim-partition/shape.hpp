@@ -6,7 +6,7 @@
 namespace wolvrix::lib::transform::partition {
 
 GuardedWrites planGuardedWrites(const core::Graph& graph, const Node& node, const LocalValues& persistent,
-                                bool eventTwoLayer = false);
+                                bool eventTwoLayer = false, const LocalValues* retained = nullptr);
 
 emit::Shape planShape(const core::Design& design, const core::Graph& graph, const Schedule& schedule,
                      std::size_t threads, std::size_t maxFunctionOps = 64,

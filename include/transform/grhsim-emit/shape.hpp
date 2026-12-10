@@ -115,6 +115,7 @@ struct Statement {
     core::ValueId servedValue = {};
     std::vector<ValueSite> valueSites = {};
     std::vector<core::OperationId> provenanceOperations = {};
+    std::optional<std::size_t> decodeFamily = std::nullopt;
 };
 
 struct FixedPointShape {

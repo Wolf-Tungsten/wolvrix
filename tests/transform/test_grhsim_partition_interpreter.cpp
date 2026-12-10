@@ -1,17 +1,23 @@
 #include "core/load.hpp"
 #include "core/store.hpp"
+#include "transform/grhsim-partition/decode.hpp"
+#include "transform/grhsim-partition/local.hpp"
+#include "transform/grhsim-partition/shape.hpp"
 #include "transform/pass_factory.hpp"
 
 #include "grhsim_emit_trace.hpp"
 
 #include "grhsim_partition_interpreter.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace {
 
@@ -830,15 +836,30 @@ void runEventPass(Design& design, SessionStore& session, std::string_view name,
     throw std::runtime_error(std::string(name) + ": " + error);
 }
 
-void emitEventModel(Design& design, SessionStore& session, const fs::path& directory) {
+struct EventModelOptions {
+    bool localActivityWord = transform::emit::defaultActivityWordRegisters;
+    bool dynamicCounts = false;
+    bool segment = false;
+    std::string inspectInternals;
+};
+
+void emitEventModel(Design& design, SessionStore& session, const fs::path& directory,
+                    const EventModelOptions& options) {
     fs::create_directories(directory);
+    const auto wordOption = options.localActivityWord ? "-activity-word-registers=1" : "-activity-word-registers=0";
+    const auto countOption = options.dynamicCounts ? "-dynamic-counts=1" : "-dynamic-counts=0";
+    const auto segmentOption = options.segment ? "-segment-large-supernodes=1" : "-segment-large-supernodes=0";
     runEventPass(design, session, "grhsim-partition-local");
-    runEventPass(design, session, "grhsim-partition-shape", {"-elide-perf-counters=0"});
+    if (options.segment)
+        runEventPass(design, session, "grhsim-partition-shape",
+                     {"-elide-perf-counters=0", wordOption, countOption, segmentOption, "-max-function-ops=4"});
+    else
+        runEventPass(design, session, "grhsim-partition-shape", {"-elide-perf-counters=0", wordOption, countOption});
     runEventPass(design, session, "grhsim-partition-verify-plan");
     runEventPass(design, session, "grhsim-stats", {"-part=emit", "-model-output=" + (directory / "stats.json").string()});
     runEventPass(design, session, "grhsim-partition-skeleton",
-                 {"-elide-perf-counters=0", "-max-function-ops=4"});
-    runEventPass(design, session, "grhsim-emit", {"-output=" + directory.string()});
+                 {"-elide-perf-counters=0", "-max-function-ops=4", wordOption, countOption});
+    runEventPass(design, session, "grhsim-emit", {"-output=" + directory.string(), countOption});
 }
 
 std::string shellArgument(std::string_view arg) {
@@ -901,7 +922,7 @@ struct EventModelTrace {
     }
 
     void record(const Graph& graph, const Inputs& step, const Observation& result,
-                const std::vector<ScheduleInterpreter::RoundActivity>& rounds) {
+                const std::vector<ScheduleInterpreter::RoundActivity>& rounds, std::string_view extra = {}) {
         if (directory.empty()) return;
         for (const auto& [name, value] : step) values[name] = value;
         inputs << ticks;
@@ -913,7 +934,7 @@ struct EventModelTrace {
                  << "@rounds " << rounds.size() << '\n';
         std::size_t executions = 0;
         for (const auto& round : rounds) executions += round.executions;
-        expected << "@compute " << executions << '\n';
+        expected << "@compute " << executions << '\n' << extra;
         for (const auto& [name, bits] : result.outputs)
             expected << "@output " << name << '=' << grhsim_test::bitsHex(bits) << '\n';
         expected << "@state\n";
@@ -922,7 +943,8 @@ struct EventModelTrace {
         expected << "@end\n";
     }
 
-    void run(Design& design, const staged::Schedule& schedule, bool disk) {
+    void run(Design& design, const staged::Schedule& schedule, bool disk,
+             const EventModelOptions& options = {}) {
         if (directory.empty()) return;
         inputs.close();
         expected.close();
@@ -935,15 +957,15 @@ struct EventModelTrace {
             const auto checkpoint = directory / "partition.json";
             simplify::writeCheckpoint(design, {"top"}, checkpoint);
             auto candidate = LoadJson().loadFile(checkpoint);
-            emitEventModel(candidate, session, model);
+            emitEventModel(candidate, session, model, options);
         } else {
             const auto key = staged::scheduleSessionKey(graph);
             session.emplace(key, std::make_unique<SessionSlotValue<staged::SessionSchedule>>(
                 staged::SessionSchedule{design.instanceId(), graph.id(), design.revision(), schedule, true}));
-            emitEventModel(design, session, model);
+            emitEventModel(design, session, model, options);
         }
         grhsim_test::writeHarness(graph, directory,
-                                 true, true, false, false, false, true);
+                                 true, true, false, false, false, true, options.inspectInternals);
         const auto quote = [](const fs::path& path) { return shellArgument(path.string()); };
         const auto flags = " CXX=clang++ CXXFLAGS='-std=c++20 -O0 -Wno-psabi'";
         const auto make = "make --no-print-directory -s -C ";
@@ -989,6 +1011,10 @@ struct EventTwoLayerFixture {
         }
         simplifyGraph(graph);
         if (afterSimplify) afterSimplify(graph);
+        return scheduleNormalizedGraph();
+    }
+
+    staged::Schedule scheduleNormalizedGraph() {
         staged::Schedule schedule;
         schedule.capacity = 1;
         schedule.partitionMode = staged::PartitionMode::EventTwoLayer;
@@ -1594,6 +1620,397 @@ void testEventTwoLayerObservablePulse() {
     trace.checkModel(fixture, true);
 }
 
+using DecodeKeys = std::array<unsigned, staged::minDecodeRows>;
+using DecodeLookup = transform::emit::DecodeShape::Lookup;
+
+struct MixedDecoderFixture : EventTwoLayerFixture {
+    static constexpr DecodeKeys offset{3, 4, 5, 6, 7, 8, 9, 10};
+    static constexpr DecodeKeys table{3, 4, 6, 7, 9, 10, 11, 13};
+    static constexpr DecodeKeys tree{3, 4, 23, 31, 47, 80, 128, 203};
+    staged::NodeId mixed = staged::noNode;
+    staged::NodeId backward = staged::noNode;
+    staged::NodeId forward = staged::noNode;
+
+    ValueId compute(OperationKind kind, std::string_view name, int32_t width,
+                    std::initializer_list<ValueId> operands) {
+        const auto result = graph.createTemporaryValue(logic(width));
+        op(graph, kind, name, operands, {result});
+        return result;
+    }
+
+    std::array<ValueId, staged::minDecodeRows> family(std::string_view name, ValueId index,
+                                                      const DecodeKeys& keys) {
+        std::array<ValueId, staged::minDecodeRows> rows{};
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const auto symbol = std::string(name) + "_" + std::to_string(i);
+            const auto key = constant(graph, symbol + "_key", 8, "8'd" + std::to_string(keys[i]));
+            rows[i] = compute(grh::op::eq, symbol, 1, {index, key});
+        }
+        return rows;
+    }
+
+    explicit MixedDecoderFixture(const DecodeKeys& second) {
+        const auto key = input(graph, "key", 8);
+        const auto secondKey = input(graph, "second_key", 8);
+        const auto enable = input(graph, "enable");
+        const auto show = input(graph, "show");
+        const auto mirrorEnable = input(graph, "mirror_enable");
+        const auto directEnable = input(graph, "direct_enable");
+        const auto fullMask = input(graph, "write_mask", 16);
+        const auto one = constant(graph, "one", 1, "1'b1");
+        const auto zeros = constant(graph, "zeros", 7, "7'd0");
+        state(graph, "seed", logic(8), "8'h01");
+        const auto seed = read(graph, "seed", logic(8));
+        const auto firstIndex = compute(grh::op::bitXor, "first_index", 8, {key, seed});
+        const auto first = family("first", firstIndex, offset);
+        const auto adjustment = compute(grh::op::concat, "second_adjustment", 8, {zeros, first[0]});
+        const auto secondIndex = compute(grh::op::bitXor, "second_index", 8, {secondKey, adjustment});
+        const auto next = family("second", secondIndex, second);
+        const auto rowMask = graph.createTemporaryValue(logic(16));
+        const auto pack = op(graph, grh::op::concat, "pack_decoder_rows", {}, {rowMask});
+        for (const auto& rows : {first, next})
+            for (const auto row : rows) graph.addOperand(pack, row);
+        const auto selected = compute(grh::op::bitOr, "guard_selection", 1, {first[0], first[1]});
+        const auto guard = compute(grh::op::bitAnd, "write_guard", 1, {enable, selected});
+
+        state(graph, "held", logic(16), "16'h0000", true);
+        state(graph, "mirrored", logic(16), "16'h0000", true);
+        state(graph, "packed", logic(16), "16'h0000", true);
+        state(graph, "direct", logic(), "1'b0", true);
+        write(graph, "write_held", "held", 0, {guard, rowMask, fullMask}, grh::op::latchWritePort);
+        write(graph, "write_mirrored", "mirrored", 0, {mirrorEnable, read(graph, "held", logic(16), true), fullMask},
+              grh::op::latchWritePort);
+        write(graph, "write_packed", "packed", 0, {one, rowMask, fullMask}, grh::op::latchWritePort);
+        write(graph, "write_direct", "direct", 0, {directEnable, first[0], one}, grh::op::latchWritePort);
+        const auto bind = [&](std::string_view name, ValueId value) {
+            graph.setValueSymbol(value, graph.internSymbol(name));
+            graph.bindOutputPort(name, value);
+        };
+        bind("backward_out", read(graph, "mirrored", logic(16), true));
+        bind("packed_out", read(graph, "packed", logic(16), true));
+        bind("direct_out", read(graph, "direct", logic(), true));
+        const auto call = op(graph, grh::op::systemTask, "display_packed", {show, rowMask});
+        graph.setAttr(call, "name", std::string("display"));
+    }
+
+    staged::Schedule mixedSchedule() {
+        SessionStore session;
+        runEventPass(design, session, "grhsim-simplify-two-state");
+        // The hand fixture intentionally reads the stored latch state before
+        // Compute writes. Import the ports without expanding transparent reads.
+        simplify::importGraph(graph, 1);
+        require(staged::annotateDecodeFamilies(graph), "Missing stage-one decoder candidates");
+        const auto stageOne = simplify::verifyGraph(graph, 1);
+        require(stageOne.empty(), stageOne.empty() ? "" : stageOne.front());
+        auto schedule = scheduleNormalizedGraph();
+        require(schedule.decodeFamilies.size() == 2, "Expected two active decoder families");
+        const auto originalNodes = std::move(schedule.nodes);
+        const auto originalOrder = std::move(schedule.compute);
+        const auto owner = [&](OperationId operation) {
+            const auto found = std::ranges::find_if(originalNodes, [&](const auto& node) {
+                return std::ranges::find(node.members, operation) != node.members.end();
+            });
+            require(found != originalNodes.end(), "Fixture member missing from Compute: " +
+                    graph.operationDisplayName(operation));
+            return static_cast<staged::NodeId>(found - originalNodes.begin());
+        };
+        std::set<staged::NodeId> merge;
+        for (const auto name : {"seed_read", "first_index", "second_adjustment", "second_index",
+                                "pack_decoder_rows", "guard_selection", "write_guard", "write_held",
+                                "display_packed"})
+            merge.insert(owner(graph.findOperation(name)));
+        for (const auto& family : schedule.decodeFamilies) {
+            merge.insert(owner(family.rows.front().operation));
+            for (const auto& row : family.rows)
+                for (const auto operand : graph.opOperands(row.operation))
+                    if (const auto producer = graph.valueDef(operand))
+                        merge.insert(owner(producer));
+        }
+        for (auto it = merge.begin(); it != merge.end(); ++it) {
+            for (const auto operation : originalNodes[*it].members)
+                for (const auto operand : graph.opOperands(operation))
+                    if (const auto producer = graph.valueDef(operand))
+                        merge.insert(owner(producer));
+        }
+
+        // Preserve the semantic ownership recorded at K=1. Manually put the
+        // selected whole semantic nodes into one box, after the state reader.
+        std::vector<staged::NodeId> remap(originalNodes.size(), staged::noNode);
+        const auto append = [&](staged::Node node) {
+            const auto id = static_cast<staged::NodeId>(schedule.nodes.size());
+            schedule.nodes.push_back(std::move(node));
+            schedule.compute.push_back(id);
+            return id;
+        };
+        const auto heldReader = owner(graph.findOperation("held_read"));
+        const auto mirroredWriter = owner(graph.findOperation("write_mirrored"));
+        require(heldReader != mirroredWriter && !merge.contains(heldReader) && !merge.contains(mirroredWriter),
+                "The feedback read must run outside the mixed box");
+        std::set<staged::NodeId> before{heldReader};
+        // Literal producers and the earlier reader chain must retain their
+        // original relative order before the manually moved mixed box.
+        for (auto id : originalOrder)
+            if (std::ranges::all_of(originalNodes[id].members, [&](const auto operation) {
+                    return graph.opKind(operation) == grh::op::constant;
+                }))
+                before.insert(id);
+        for (auto id : originalOrder)
+            if (before.contains(id) && !merge.contains(id)) remap[id] = append(originalNodes[id]);
+        backward = remap[heldReader];
+
+        staged::Node box;
+        box.snEvent = staged::Event{staged::EventKind::Top, {}};
+        std::unordered_set<OperationId, OperationIdHash> members;
+        for (auto id : merge) {
+            const auto& node = originalNodes[id];
+            members.insert(node.members.begin(), node.members.end());
+            box.decodeFamilies.insert(box.decodeFamilies.end(), node.decodeFamilies.begin(), node.decodeFamilies.end());
+        }
+        std::ranges::sort(box.decodeFamilies);
+        for (const auto operation : staged::topologicalOperations(graph))
+            if (members.contains(operation)) box.members.push_back(operation);
+        require(box.members.size() == members.size(), "Mixed fixture lost a member while ordering");
+        // A consumer of the first two rows can be interleaved with the later,
+        // independent rows. Code generation still attributes every row.
+        const auto guardSelection = graph.findOperation("guard_selection");
+        std::erase(box.members, guardSelection);
+        const auto secondRow = std::ranges::find(box.members, schedule.decodeFamilies[0].rows[1].operation);
+        require(secondRow != box.members.end(), "Missing the second decoder row");
+        box.members.insert(secondRow + 1, guardSelection);
+        staged::setEventNodeLegacyFields(graph, box);
+        mixed = append(std::move(box));
+        for (auto id : merge) remap[id] = mixed;
+        const auto directWriter = owner(graph.findOperation("write_direct"));
+        remap[directWriter] = append(originalNodes[directWriter]);
+        forward = remap[directWriter];
+        for (auto id : originalOrder)
+            if (remap[id] == staged::noNode) remap[id] = append(originalNodes[id]);
+        for (auto& state : schedule.states) {
+            for (auto* nodes : {&state.readers, &state.writers}) {
+                for (auto& node : *nodes) node = remap[node];
+                std::ranges::sort(*nodes);
+                nodes->erase(std::unique(nodes->begin(), nodes->end()), nodes->end());
+            }
+        }
+        staged::buildBoundaries(graph, schedule, 1);
+        require(backward < mixed && mixed < forward && forward < 64,
+                "Expected same-word wake targets, got boxes " + std::to_string(backward) + '/' +
+                std::to_string(mixed) + '/' + std::to_string(forward));
+        const auto verified = staged::verifyScheduleEvents(graph, schedule);
+        require(verified.diagnostics.empty(), verified.diagnostics.empty() ? "" : verified.diagnostics.front());
+        return schedule;
+    }
+};
+
+void expectDecodeRejection(std::string_view diagnostic, const std::function<void()>& run) {
+    try {
+        run();
+    } catch (const std::invalid_argument& error) {
+        require(std::string_view(error.what()).find(diagnostic) != std::string_view::npos,
+                "Expected decoder diagnostic '" + std::string(diagnostic) + "', got " + error.what());
+        std::cout << error.what() << '\n';
+        return;
+    }
+    throw std::runtime_error("Expected decoder diagnostic '" + std::string(diagnostic) + "'");
+}
+
+void checkMixedDecoderRejections(const MixedDecoderFixture& fixture, const staged::Schedule& schedule) {
+    const auto rejectsEventSchedule = [&](const staged::Schedule& invalid, std::string_view reason) {
+        const auto result = staged::verifyScheduleEvents(fixture.graph, invalid);
+        require(result.reasons.contains({staged::EventCheck::TwoLayer, std::string(reason)}),
+                "Expected decoder verification reason " + std::string(reason));
+        std::cout << reason << '\n';
+    };
+    auto split = schedule;
+    const auto row = split.decodeFamilies[0].rows.back().operation;
+    std::erase(split.nodes[fixture.mixed].members, row);
+    split.nodes[fixture.forward].members.insert(split.nodes[fixture.forward].members.begin(), row);
+    rejectsEventSchedule(split, "split_decode_family");
+    auto overlap = schedule;
+    overlap.decodeFamilies[1].rows[0] = overlap.decodeFamilies[0].rows[0];
+    rejectsEventSchedule(overlap, "overlapping_decode_families");
+    auto ownerless = schedule;
+    ownerless.nodes[fixture.mixed].decodeFamilies.erase(ownerless.nodes[fixture.mixed].decodeFamilies.begin());
+    rejectsEventSchedule(ownerless, "invalid_decode_owner_box");
+
+    // The v2 decoder section uses one ownerBox/input/count header per family.
+    // Mutate the encoded owner after publication to exercise the reader itself.
+    constexpr std::string_view decodeMetadata = "grhsim.partition.decode-families";
+    auto packed = fixture.design.clone();
+    auto& packedGraph = *packed.findGraph("top");
+    const auto original = staged::readSchedule(fixture.graph);
+    const auto existing = packedGraph.metadata(decodeMetadata);
+    require(existing.has_value(), "Missing v2 decoder metadata");
+    const auto originalRows = std::get<std::vector<int64_t>>(*existing);
+    auto rows = originalRows;
+    rows[1] = static_cast<int64_t>(schedule.nodes.size());
+    packedGraph.setMetadata(decodeMetadata, rows);
+    expectDecodeRejection("ownerBox", [&] { staged::readSchedule(packedGraph); });
+    rows = originalRows;
+    rows[1] = static_cast<int64_t>(fixture.forward);
+    packedGraph.setMetadata(decodeMetadata, rows);
+    expectDecodeRejection("split_decode_family", [&] { staged::readSchedule(packedGraph); });
+    rows = originalRows;
+    const auto secondFamily = 4 + 3 * staged::minDecodeRows;
+    std::copy_n(rows.begin() + 4, 3, rows.begin() + secondFamily + 3);
+    packedGraph.setMetadata(decodeMetadata, rows);
+    expectDecodeRejection("overlapping_decode_families", [&] { staged::readSchedule(packedGraph); });
+    rows = originalRows;
+    --rows[4];
+    packedGraph.setMetadata(decodeMetadata, rows);
+    expectDecodeRejection("invalid_decode_rows", [&] { staged::readSchedule(packedGraph); });
+
+    auto legacy = original;
+    legacy.partitionMode = staged::PartitionMode::Legacy;
+    legacy.decodeFamilies.resize(1);
+    auto& box = legacy.nodes[fixture.mixed];
+    box.decodeFamilies.clear();
+    box.decodeFamily = 0;
+    box.kind = staged::NodeKind::Combinational;
+    box.gate.clear();
+    const auto rejected = staged::verifySchedule(fixture.graph, legacy, 1);
+    const auto legacyIssue = std::ranges::find_if(rejected, [](const auto& diagnostic) {
+        return diagnostic.find("decoder") != std::string::npos &&
+            (diagnostic.find("exclusive owner box") != std::string::npos ||
+             diagnostic.find("lost family members") != std::string::npos);
+    });
+    require(legacyIssue != rejected.end(), "Legacy verification accepted a decoder shared with ordinary members");
+    std::cout << *legacyIssue << '\n';
+}
+
+std::string observeDecoderModel(const transform::emit::Shape& shape, staged::NodeId mixed) {
+    std::ostringstream code;
+    code << "        const auto& impl = *sim.impl_;\n"
+         << "        std::printf(\"@activity active=%llu need-event=%d\\n\",\n"
+         << "                    static_cast<unsigned long long>(impl.active_[0] & "
+         << ((1ULL << shape.activity.slots.size()) - 1) << "ULL), impl.need_event_);\n";
+    if (shape.activity.dynamicCounts) {
+        code << "        std::printf(\"@counts\");\n"
+             << "        for (const auto n : impl.grh_count_exec_)\n"
+             << "            std::printf(\" %llu\", static_cast<unsigned long long>(n));\n"
+             << "        std::printf(\" changed=%llu\\n\",\n"
+             << "                    static_cast<unsigned long long>(impl.grh_count_changed_[" << mixed << "]));\n";
+    }
+    for (std::size_t family = 0; family < shape.decodeFamilies.size(); ++family) {
+        const auto& bank = shape.decodeFamilies[family];
+        code << "        static_assert(std::is_same_v<std::remove_cvref_t<decltype(impl." << bank.resultPool
+             << "[0])>, std::uint8_t>);\n"
+             << "        std::printf(\"@decode " << family << " %zu \", impl.grh_decode_selected_[" << family << "]);\n"
+             << "        for (std::size_t i = 0; i < " << bank.rows.size() << "; ++i)\n"
+             << "            std::printf(\"%u\", static_cast<unsigned>(impl." << bank.resultPool
+             << "[" << bank.resultBase << " + i]));\n"
+             << "        std::puts(\"\");\n";
+    }
+    return code.str();
+}
+
+void checkMixedDecoderRun(MixedDecoderFixture& fixture, const staged::Schedule& schedule,
+                          DecodeLookup secondLookup, bool localWord, bool disk, std::string_view name) {
+    const auto& graph = fixture.graph;
+    const auto maxOps = localWord ? 4u : 64u;
+    const auto local = staged::buildLocalPlan(graph, schedule, {}, 1);
+    // Dynamic counting selects LegacySwitch, so enable it in that variant.
+    const auto shape = staged::planShape(fixture.design, graph, schedule, 1, maxOps, !localWord, &local,
+                                         false, localWord, false, localWord);
+    const auto problems = staged::verifyShape(graph, schedule, shape, 1, &local);
+    require(problems.empty(), problems.empty() ? "" : problems.front());
+    require(shape.decodeFamilies.size() == 2 && shape.activity.slots.size() < 64,
+            "Both decode families and their readers must fit one activity word");
+    require(shape.activity.activityWordRegisters == localWord, "Wrong activity-word dispatch variant");
+    for (std::size_t id = 0; id < shape.decodeFamilies.size(); ++id) {
+        const auto& bank = shape.decodeFamilies[id];
+        const auto source = graph.valueDef(schedule.decodeFamilies[id].input);
+        const auto& members = schedule.nodes[fixture.mixed].members;
+        require(bank.node == fixture.mixed && bank.rows.size() == staged::minDecodeRows &&
+                std::ranges::find(members, source) != members.end() &&
+                (bank.input.starts_with("grh_l_") || bank.input.starts_with("frame.")),
+                "A mixed decoder must read a locally produced index and hold all rows");
+        const auto statement = std::ranges::find(shape.nodes[fixture.mixed],
+            schedule.decodeFamilies[id].rows.front().operation,
+            &transform::emit::Statement::operation);
+        require(statement != shape.nodes[fixture.mixed].end() &&
+                statement->additionalOperations.size() + 1 == bank.rows.size(),
+                "A decoder statement must cover every row operation");
+    }
+    require(shape.decodeFamilies[0].lookup == DecodeLookup::Offset &&
+            shape.decodeFamilies[1].lookup == secondLookup, "Fixture did not exercise the requested lookup forms");
+    if (localWord) require(!shape.nodeSegments[fixture.mixed].fields.empty(), "Expected frame-backed segmented decoder inputs");
+
+    Oracle oracle(graph, probes(graph), nullptr, true, &fixture.design);
+    ScheduleInterpreter interpreter(fixture.design, graph, schedule, probes(graph));
+    EventModelTrace trace(name);
+    constexpr std::array selected{0u, 1u, 1u, 2u, 0u};
+    constexpr std::array encodedRows{0u, 0x8080u, 0x8080u, 0x4040u, 0u};
+    constexpr std::array heldRows{0u, 0x8080u, 0x8080u, 0x4040u, 0x4040u};
+    std::size_t changes = 0;
+    for (std::size_t step = 0; step < selected.size(); ++step) {
+        const auto selection = selected[step];
+        const auto index = selection ? MixedDecoderFixture::offset[selection - 1] : 0;
+        const auto second = selection == 1 ? 2u : selection == 2 ? 4u : 5u;
+        const Inputs inputs{{"key", index ^ 1u}, {"second_key", second},
+                            {"enable", step != 2}, {"show", step == 2}, {"mirror_enable", 1},
+                            {"direct_enable", 1}, {"write_mask", 0xffff}};
+        const auto forwardBefore = interpreter.executions(fixture.forward);
+        const auto backwardBefore = interpreter.executions(fixture.backward);
+        const auto mixedBefore = interpreter.executions(fixture.mixed);
+        const auto expected = oracle.eval(inputs);
+        const auto observed = interpreter.eval(inputs);
+        const auto& rounds = interpreter.roundActivity();
+        const bool wake = step == 1 || step == 3;
+        const auto label = std::string(name) + " step " + std::to_string(step);
+        require(expected.outputs == observed.outputs && expected.states == observed.states &&
+                expected.effects == observed.effects, label + " differs from graph oracle");
+        expectNumber(expected.outputs, "packed_out", encodedRows[step]);
+        expectNumber(expected.outputs, "backward_out", heldRows[step]);
+        expectNumber(expected.outputs, "direct_out", selection == 1);
+        require(expected.effects.size() == static_cast<std::size_t>(step == 2), label + " mixed call effect");
+        require(rounds.size() == 1u + wake && rounds.front().again == wake &&
+                !rounds.back().again && !rounds.back().needEvent,
+                label + " continuation must come from the backward state wake");
+        require(interpreter.executions(fixture.mixed) == mixedBefore + 1 &&
+                interpreter.executions(fixture.forward) == forwardBefore + (wake || step == 0) &&
+                interpreter.executions(fixture.backward) == backwardBefore + (wake || step == 0),
+                label + " unexpected same-word forward/backward wake");
+        changes += step != 0 && selection != selected[step - 1];
+        std::ostringstream extra;
+        extra << "@activity active=0 need-event=0\n";
+        if (shape.activity.dynamicCounts) {
+            extra << "@counts";
+            for (staged::NodeId box = 0; box < schedule.nodes.size(); ++box)
+                extra << ' ' << interpreter.executions(box);
+            extra << " changed=" << changes << '\n';
+        }
+        for (std::size_t family = 0; family < schedule.decodeFamilies.size(); ++family) {
+            extra << "@decode " << family << ' ' << selection << ' ';
+            for (std::size_t slot = 1; slot <= schedule.decodeFamilies[family].rows.size(); ++slot)
+                extra << (slot == selection);
+            extra << '\n';
+        }
+        trace.record(graph, inputs, expected, rounds, extra.str());
+    }
+    trace.run(fixture.design, schedule, disk,
+              {.localActivityWord = localWord, .dynamicCounts = !localWord,
+               .segment = localWord, .inspectInternals = observeDecoderModel(shape, fixture.mixed)});
+}
+
+void testMixedDecoders() {
+    for (const auto lookup : {DecodeLookup::SlotTable, DecodeLookup::SparseTree}) {
+        const bool table = lookup == DecodeLookup::SlotTable;
+        MixedDecoderFixture fixture(table ? MixedDecoderFixture::table : MixedDecoderFixture::tree);
+        const auto schedule = fixture.mixedSchedule();
+        for (const bool local : {true, false}) {
+            auto name = std::string(table ? "offset-slot-table" : "offset-sparse-tree") +
+                        (local ? "-local-switch" : "-legacy-switch");
+            checkMixedDecoderRun(fixture, schedule, lookup, local, false, name + "-memory");
+            checkMixedDecoderRun(fixture, schedule, lookup, local, true, name + "-disk");
+            require(traceText(eventModelWork / (name + "-memory") / "actual.txt") ==
+                    traceText(eventModelWork / (name + "-disk") / "actual.txt"),
+                    name + " memory and disk observations differ");
+        }
+        if (table) checkMixedDecoderRejections(fixture, schedule);
+    }
+}
+
 void testEventTwoLayerTiming() {
     struct DirectedCase {
         std::string_view name;
@@ -1688,15 +2105,18 @@ void testCheckpoint(const std::filesystem::path& path, const std::filesystem::pa
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 1) {
-            if (const auto* work = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_WORK")) {
-                const auto* repository = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY");
-                if (!repository) throw std::invalid_argument("Missing event model repository path");
-                eventModelWork = work;
-                eventModelRepository = repository;
-                testEventTwoLayerTiming();
-                return 0;
-            }
+        if (const auto* work = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_WORK")) {
+            const auto* repository = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY");
+            if (!repository) throw std::invalid_argument("Missing event model repository path");
+            eventModelWork = work;
+            eventModelRepository = repository;
+        }
+        if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_MIXED_DECODER_TEST")) {
+            require(!eventModelWork.empty(), "Missing mixed decoder work directory");
+            testMixedDecoders();
+        } else if (argc == 1 && !eventModelWork.empty()) {
+            testEventTwoLayerTiming();
+        } else if (argc == 1) {
             testPartitionDuplicateConsumers();
             testPartitionDuplicateCapacity();
             testSequential(staged::PartitionMode::Legacy);

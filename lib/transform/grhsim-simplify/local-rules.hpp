@@ -67,9 +67,9 @@ class LocalRules {
 public:
     LocalRules(const core::Graph& graph, const partition::Node& node, const LocalValueSet& boundaries,
                const LocalValueSet& visible, const partition::LocalOptions& options,
-               partition::LocalNode& plan, partition::LocalStats& stats)
+               partition::LocalNode& plan, partition::LocalStats& stats, const LocalValueSet* retained = nullptr)
         : graph_(graph), node_(node), boundaries_(boundaries), visible_(visible), options_(options),
-          plan_(plan), stats_(stats)
+          plan_(plan), stats_(stats), retained_(retained)
     {}
 
     void reserve(std::size_t members);
@@ -148,6 +148,7 @@ private:
     const partition::LocalOptions& options_;
     partition::LocalNode& plan_;
     partition::LocalStats& stats_;
+    const LocalValueSet* retained_;
     std::unordered_map<core::ValueId, Fact, core::ValueIdHash> facts_;
     std::unordered_multimap<std::size_t, AvailableExpression> expressions_;
     std::span<const std::size_t> guards_;

@@ -129,7 +129,7 @@
   | 精确唤醒源 | `-exact-wake-sources`、`--exact-wake-sources`、整机 `--event-staged-exact-wake-sources` 默认关。`GRHSIM_PARTITION_EXACT_WAKE_SOURCES` 默认 `0`，取 `1` 开启。 |
   | 同源数据相邻 | `-same-source-adjacent` 默认关，GRHSIM 驱动读取 `GRHSIM_PARTITION_SAME_SOURCE_ADJACENT`（默认 `0`，取 `1` 开启）。只在精确唤醒源模式下为初始同源合并增加直接数据依赖条件。 |
 
-  `minDecodeRows=8`，恰满 8 行即够。直接解码 pass 支持 `-top=NAME`、正整数 `-threads=N`，扫描串行。选图依次取显式名称、图模式已选图、设计的全部顶层，仅有一图时回退到该图。GRHSIM Python 驱动在化简循环后调用一次，早于化简校验、检查点、`grhsim-guide` 和定锥。无专用 Make 变量。
+  `minDecodeRows=8` 是阶段一的标注及校验门槛，恰满 8 行即够。事件模式的 `formEventNodes` 筛除未进入 Compute 或需求事件为 `∅` 的行，保留至少一行的原子语义族，过滤后每个活跃族进入 P-22。旧模式按完整候选族接收。直接解码 pass 支持 `-top=NAME`、正整数 `-threads=N`，扫描串行。选图依次取显式名称、图模式已选图、设计的全部顶层，仅有一图时回退到该图。GRHSIM Python 驱动在化简循环后调用一次，早于化简校验、检查点、`grhsim-guide` 和定锥。无专用 Make 变量。
 - **例子** `i:u3` 的 `eq(i,0)` 到 `eq(i,7)` 标为族 0，重复比较保留原运算。八个入族比较同属一个效果区间且族的操作数生产者都先于最早成员时，同入一个权重为 1 的解码节点。原子性检查失败时逐个按普通组合单元分图。`pack` 容量为 2，Compute 拓扑序为 `[a,b,c,call,d,e]` 时，三个组合箱分别为 `[a,b]`、`[c]`、`[d,e]`，另建调用节点。
 - **代码位置** `lib/transform/grhsim-partition/decode.cpp` · `decodeCandidate`、`decodeOrder`、`annotateDecodeFamilies`、`readDecodeFamilies`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::annotateDecoders`、`makePartitionPass`；`include/transform/grhsim-partition/decode.hpp` · `minDecodeRows`；`lib/transform/grhsim-partition/partition.cpp` · `partitionGraph`、`InitialCombinational`、`packCombinational`、`hashSource`、`addSource`、`includeSources`、`sameSources`、`fitsCapacity`、`registerNode`、`decodeFamilyMerge`、`sameSourceMerge`；`lib/transform/grhsim-partition/cones.cpp` · `isCall`、`isRead`、`isWrite`、`stateDeclaration`；`include/transform/grhsim-partition/partition.hpp` · `WakeSources`、`Schedule::capacityLimit`。
 - **相关代码** `lib/transform/scalar-logic.hpp` · `scalarIndex`、`scalarLogicLiteral`；`lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`；`lib/dialect/grhsim/ops.cpp` · `functionEffect`、`SystemFunctionDefinition::effectFor`。
@@ -358,7 +358,7 @@
 ### P-13 局部化简与读写规划
 
 - **做什么** `SimplifyAndPlanReadsWrites` 在每个已定序的 Compute 超节点内按守卫和状态版本规划读写与缓存。先登记作用域、效果区间和状态版本，按原成员序交错应用等价化简、重复读复用、单叶读写；再处理行投影、删死代码、缓存及结果掩码统计。旧模式的 `grhsim-partition-shape` 消费 `LocalPlan`；`grhsim-partition-verify-plan` 按模式校验计划，见[计划校验清单](emit-rules.md#校验清单)。
-- **何时适用** 至少开启一项局部改写且节点不含固定点。旧模式按组合、写、调用节点类别应用既有规则。`event-two-layer` 按箱内实际成员性质处理纯组合、状态读、写口、调用及固定点，不以互斥的旧 `NodeKind` 投影决定是否规划。混箱按成员序建立位置、效果区间、守卫和状态版本。解码族、Event、Output 和 NBA 使用各自的专用路径。
+- **何时适用** 至少开启一项局部改写且节点不含固定点。旧模式按组合、写、调用节点类别应用既有规则。`event-two-layer` 按箱内实际成员性质处理纯组合、状态读、写口、调用及固定点，不以互斥的旧 `NodeKind` 投影决定是否规划。混箱按成员序建立位置、效果区间、守卫和状态版本。事件模式混箱的解码行保留原运算，输入和行结果保留原值身份；Event、Output 和 NBA 使用各自的专用路径。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -477,7 +477,7 @@
 ### P-18 合并节点内的活动通知
 
 - **做什么** `PlanStorageAndScopes` 在 Compute 节点中累积已判变的活动通知，退出节点时集中发布。各次发布与写口分别判变、存储和维护动态计数，分段时累积字段进入帧。旧精确模式同时维持 Event 重采样。
-- **何时适用** 解码族和 NBA 使用专用发布路径。分派器在节点返回后消费累计通知，节点内每次变化都可贡献结果。
+- **何时适用** 解码族和 NBA 使用专用发布路径。混箱的解码通知与普通发布共用同一活动字，解码行按 E-19 独立发布，普通发布按本规则累积。分派器在节点返回后消费累计通知，节点内每次变化都可贡献结果。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -548,7 +548,7 @@
 ### P-22 按密度选择解码索引
 
 - **做什么** `PlanStorageAndScopes` 给已分配的互斥等值比较族选择查找结构，输入映射到从 1 开始的命中序号，0 表示无命中。只有命中改变时才清掉旧行并发布新行。
-- **何时适用** 已有解码超节点，常量行非空并按无符号常量严格升序。输入转为 `std::uint64_t`，`span=最大常量−最小常量`，`offset=输入−最小常量`（无符号）。
+- **何时适用** 常量行按无符号常量严格升序。`event-two-layer` 按 `Node::decodeFamilies` 对箱内每个至少有一行的活跃族独立规划。族可与普通成员或另一族共箱。旧模式由 `Node::decodeFamily` 指定独占的完整族，至少 8 行。输入转为 `std::uint64_t`，`span=最大常量−最小常量`，`offset=输入−最小常量`（无符号）。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -557,8 +557,9 @@
   | `span < 2 × 行数` 且有孔 | 在 `offset <= span` 时查 `uint32_t` 槽表，空洞及越界为 0。 |
   | `span >= 2 × 行数` | 用压缩二叉树，各区间按首尾常量异或的最高置位分叉，叶上的完整常量相等才返回序号。 |
 
+- **作用域与存储** 每族全部结果按常量顺序占用连续的持久 `std::uint8_t` 槽，包含仅由同箱后续成员读取的行。局部规划保留这些结果及查找输入的定义。查找输入可取输入端口、持久边界或同箱前序成员的局部槽和跨段帧槽。在该族首个比较的成员位置生成一个语句，标明 `familyId`，主操作和 `additionalOperations` 按族内原成员序覆盖该族。该语句位于同箱输入生产之后及每个同箱消费者之前，普通成员的相对顺序、局部规划、守卫和通知继续适用。
 - **参数** 密度阈值为 `2 × 行数`，阶段三无独立参数。
-- **例子** 16 位输入与 `10,11,13,14,15,16,17,18` 的八条等值比较 → `offset=x−10`，槽表 `{1,2,0,3,4,5,6,7,8}`。`x=12` 时取 0。末值改成 100 则改用二叉树。
+- **例子** 16 位输入与 `10,11,13,14,15,16,17,18` 的八条等值比较 → `offset=x−10`，槽表 `{1,2,0,3,4,5,6,7,8}`。`x=12` 时取 0。末值改成 100 则改用二叉树。若事件需求只保留比较 `x==13`，活跃族用 `Offset`，命中序号为 1。在 `[x=add(a,b), 比较族, y=xor(比较结果,c)]` 内先算 `x`，再查找并更新持久结果，最后由 `y` 读取该槽。族成员跨箱时校验拒绝。
 - **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planDecoder`、`planDecoderLookup`。
 - **相关代码** `include/transform/grhsim-emit/shape.hpp` · `DecodeShape`；`lib/transform/grhsim-emit/shape.cpp` · `lowerDecoder`、`decoderLookup`。
 
@@ -700,6 +701,8 @@
 
 Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制预算与统计及解码族沿用原字段。事件模式的 Output 列表记录该相位的本地求值顺序，可与 Compute 成员引用同一运算。重读时按图恢复 P-02 的可重算性判定并核对记录的 Output 列表与 `visible`，边界的 Output 位表示 Compute 向 Output 的实际发布。活动驱动输出和无上限写为真时记录，同源无上限和三项分图代价仍为构建期参数。事件检测器列表直接保存在节点行。v1 调度检查点须从阶段一输入重建，GRH 图自身的存储版本沿用原版。
 
+`grhsim.partition.decode-families` 依次保存族数和每族的 `[ownerBox, input, 行数, 常量, 比较操作, 结果, …]`。`ownerBox` 是该族全部活跃行所属的节点编号，`input` 是共用比较输入。`event-two-layer` 允许多条族记录复用同一 `ownerBox`，例如两族的 `ownerBox` 同为 3，箱 3 还可包含普通成员。重读时按族号恢复 `Node::decodeFamilies`。各族的比较操作互异且行须与阶段一标注吻合。旧模式以 `Node::decodeFamily` 记录一个独占的无门组合箱。
+
 旧模式由 `verifySchedule` 校验，事件模式由 `verifyScheduleEvents` 校验。匹配图修订的内存调度只在其模式对应的校验成功后置 `verified`。阶段三的 `preparePlan` 接收已标记的内存调度，或从磁盘读取 v2 并运行同一校验。`runLocal` 按模式构建 `LocalPlan`，`runVerifyPlan` 按模式复核调度及形态，并在事件模式重放校验局部计划。事件模式按实际成员规划混箱，骨架用 `sn_event` 与形态生成阶段入口。合法的组合、写口或调用混箱可通过该入口进入代码生成（emit）。
 
 相关实现见 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `PartitionPass::verifyStageTwo`、`PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`，以及 `lib/transform/grhsim-partition/effect-census-dag.cpp` 的 `setEventNodeLegacyFields`、`requireLegacyEventProjection`。
@@ -763,7 +766,7 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 定锥要求外层 SSA 无环，门展开要求存在合法 `fire` 和检测器。粗化拒绝遍历到仍在访问的 SSA 生产者。 | `Stage two requires an acyclic outer graph`、`Missing fire for`、`Invalid fire for`、`Missing edge detectors for`、`SSA cycle at`。 | `cones.cpp` · `topologicalOperations`、`eventGate`；`order.cpp` · `effectTopologicalOperations` |
 | 私有并入后重建的组合依赖须无环。 | `Cyclic stage-two combination partition`。 | `partition.cpp` · `partitionGraph`、`RebuildCombinational` |
 | 无可剥离状态时检查剩余强连通分量，且定序压实前要求 Compute 序长度等于非空节点数。 | `data or effect dependency cycle from node` 或 `incomplete Compute order without a dependency cycle`。 | `order.cpp` · `chooseState`、`orderGraph` |
-| 读取调度检查点要求 v2，校验长度、分图模式、节点数、节点行与模式的一致性、图内引用、边界掩码 0…7、单操作单位、尾部数据。通用节点引用拒绝小于 -1，由消费者检查上限。解码 owner 有效且唯一、为无门组合节点，比较行数等于节点成员，旧模式至少 8 行，事件模式至少 1 行，常量严格升序。复制统计若存在须为 10 项非负数。旧键 `f54.stage2.duplicate-costs` 在 JSON 装载时拒绝，见[代码生成校验清单](emit-rules.md#校验清单)。 | `Stage-two schedule v1 is unsupported. Regenerate v2 from stage one`、`Unsupported stage-two schedule version`、`Invalid stage-two partition mode`、`Invalid stage-two node count`、`Stage-two node row shape disagrees with … mode` 或其他格式诊断。 | `checkpoint.cpp` · `Reader`、`readSchedule` |
+| 读取调度检查点要求 v2，校验长度、分图模式、节点数、节点行与模式的一致性、图内引用、边界掩码 0…7、单操作单位、尾部数据。通用节点引用拒绝小于 -1，由消费者检查上限。旧模式的解码族独占无门组合节点，至少 8 行，比较行数等于全部成员。事件模式的解码族至少 1 行且可共箱，每族 `ownerBox` 有效，所有行位于该箱且与阶段一标注吻合，族成员互不重叠。两种模式均要求常量严格升序。复制统计若存在须为 10 项非负数。旧键 `f54.stage2.duplicate-costs` 在 JSON 装载时拒绝，见[代码生成校验清单](emit-rules.md#校验清单)。 | `Stage-two schedule v1 is unsupported. Regenerate v2 from stage one`、`Unsupported stage-two schedule version`、`Invalid stage-two partition mode`、`Invalid stage-two node count`、`Stage-two node row shape disagrees with … mode` 或其他格式诊断。 | `checkpoint.cpp` · `Reader`、`readSchedule`；`verify-events.cpp` · `checkEventDecodeFamilies` |
 | 事件模式要求 `capacity == 1` 且关闭活动驱动输出。每个节点成员非空，事件为 `⊤` 或规范非空边沿集合，禁止 `∅`。 | `capacity == 1`、`activityDrivenOutputs=0`、`forbids activity-driven outputs`、`supernode event kind`、`supernode event cannot be ∅`、`event detector count`、`canonical detector list` 或 `event member count`。 | `checkpoint.cpp` · `readSchedule`；`passes.cpp` · `PartitionPass::checkEventConfiguration`；`events.cpp` · `collectDetectorIdentities` |
 | 阶段三接收已验证的会话调度或按模式重新验证磁盘调度。骨架规划需通过计划校验。 | `Verify the current stage-two schedule in this session first`、`Run grhsim-partition-verify-plan in this session first`。 | `passes.cpp` · `PartitionPass::preparePlan`、`PartitionPass::runVerifyPlan`、`PartitionPass::runSkeleton` |
 | 骨架预算为正且表项乘积可表示，单表可入组，形态与骨架的动态计数、活动字寄存器和性能计数开关一致。 | `F54 skeleton options must be positive`、`F54 translation-unit limits overflow`、`F54 table exceeds the translation-unit limit` 或两段开关必须一致的诊断。 | `skeleton.cpp` · `activityTableShardSize`、`planTableGroups`、`planSkeleton` |
@@ -784,4 +787,4 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 规则 2。对空自身事件的生产者，要求其超节点事件包含读者事件。Event 读取沿用 `⊤` 需求。输出端口、Output 运算及延迟显示实参仅在读取 Compute 发布结果时提供 `⊤` 需求，按 P-02 判定。NBA 消费者按写口自身事件。事件模式另核对每条实际 Output 发布来自其 Compute 生产箱且恰有一条标记的边界。 | `rule 2:`，Output 边界错误为 `invalid_output_publication` 或 `missing_output_publication`。 | `verify-events.cpp` · `verifyScheduleEvents`、`forEachPureUse`、`checkOutputPublications`；`events.cpp` · `eventContains` |
 | 规则 3。数据、读先于写、同状态写序及外部效果边均向前，箱内先读后写，NBA 为同状态写序末段。 | `rule 3:` | `verify-events-order.cpp` · `verifyEventOrder` |
 | 每个状态的记录读者／写者集合与其成员实际归属一致。 | `activation:` | `verify-events-order.cpp` · `verifyEventOrder` |
-| 有语义归属时核对语义 node、解码族的完整性，以及箱容量 K 或整箱超额簇。 | `two-layer:` | `verify-events.cpp` · `checkSemanticOwnership` |
+| 有语义归属时核对语义 node、箱容量 K 或整箱超额簇。事件模式 `K=1` 可校验含解码族的手工混箱，保留同箱各语义根的原归属。每个解码族覆盖其阶段一候选的全部活跃行，行常量、比较操作、输入和结果合法。族成员在同一个有效 `ownerBox`，族间运算互不重叠。 | `two-layer:`，解码错误为 `invalid_decode_owner_box`、`split_decode_family`、`overlapping_decode_families`、`invalid_decode_rows` 或 `missing_decode_family`。 | `verify-events.cpp` · `checkSemanticOwnership`、`checkEventDecodeFamilies` |

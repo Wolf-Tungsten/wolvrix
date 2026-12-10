@@ -79,6 +79,100 @@ void checkOutputPublications(const Graph& graph, const EventScheduleView& view, 
             report(value, "missing_output_publication");
 }
 
+} // namespace
+
+void checkEventDecodeFamilies(const Graph& graph, const Schedule& schedule, EventVerification& result,
+                              const EventAnalysis* analysis)
+{
+    std::vector<NodeId> ownerBoxes(schedule.decodeFamilies.size(), noNode);
+    std::unordered_set<OperationId, OperationIdHash> rowsSeen;
+    for (NodeId box = 0; box < schedule.nodes.size(); ++box) {
+        const auto& node = schedule.nodes[box];
+        if (node.decodeFamily)
+            result.add(EventCheck::TwoLayer, "invalid_decode_owner_box",
+                       "sn=" + std::to_string(box) + " uses the legacy decoder owner field");
+        if (node.decodeFamilies.empty()) continue;
+        const std::unordered_set<OperationId, OperationIdHash> members(node.members.begin(), node.members.end());
+        for (const auto family : node.decodeFamilies) {
+            const auto label = "ownerBox=" + std::to_string(box) + " family=" + std::to_string(family);
+            if (family >= ownerBoxes.size() || ownerBoxes[family] != noNode) {
+                result.add(EventCheck::TwoLayer, "invalid_decode_owner_box", label);
+                continue;
+            }
+            ownerBoxes[family] = box;
+            for (const auto& row : schedule.decodeFamilies[family].rows) {
+                const auto op = " op=" + std::to_string(row.operation.index);
+                if (!rowsSeen.insert(row.operation).second)
+                    result.add(EventCheck::TwoLayer, "overlapping_decode_families", label + op);
+                if (!members.contains(row.operation))
+                    result.add(EventCheck::TwoLayer, "split_decode_family", label + op);
+            }
+        }
+    }
+
+    if (!analysis && schedule.decodeFamilies.empty()) return;
+    std::vector<DecodeFamily> activeFamilies;
+    try {
+        activeFamilies = readDecodeFamilies(graph);
+    } catch (const std::invalid_argument& error) {
+        result.add(EventCheck::TwoLayer, "invalid_decode_rows", error.what());
+        return;
+    }
+    if (!analysis && !schedule.semanticOwners.empty()) {
+        std::unordered_map<OperationId, bool, OperationIdHash> activeOperations;
+        const auto count = std::min(schedule.units.size(), schedule.semanticOwners.size());
+        for (std::size_t i = 0; i < count; ++i)
+            activeOperations.emplace(schedule.units[i], schedule.semanticOwners[i] != noSemanticOwner);
+        for (auto& family : activeFamilies)
+            std::erase_if(family.rows, [&](const auto& row) {
+                const auto found = activeOperations.find(row.operation);
+                return found == activeOperations.end() || !found->second;
+            });
+        std::erase_if(activeFamilies, [](const auto& family) { return family.rows.empty(); });
+    }
+    std::unordered_map<ValueId, const DecodeFamily*, ValueIdHash> expected;
+    for (auto& family : activeFamilies) {
+        if (analysis)
+            std::erase_if(family.rows, [&](const auto& row) {
+                const auto* events = analysis->find(row.operation);
+                return !events || events->userEvent == emptyEvent;
+            });
+        if (!family.rows.empty())
+            expected.emplace(family.input, &family);
+    }
+
+    for (std::size_t id = 0; id < schedule.decodeFamilies.size(); ++id) {
+        const auto familyLabel = " family=" + std::to_string(id);
+        if (ownerBoxes[id] == noNode)
+            result.add(EventCheck::TwoLayer, "invalid_decode_owner_box", "sn=none" + familyLabel);
+        const auto& family = schedule.decodeFamilies[id];
+        const auto source = expected.find(family.input);
+        const auto sameRows = [&] {
+            if (source == expected.end() || family.rows.empty()) return false;
+            if (analysis) return *source->second == family;
+            const auto& candidates = source->second->rows;
+            return std::ranges::adjacent_find(family.rows, std::greater_equal{}, &DecodeRow::constant) ==
+                       family.rows.end() && std::ranges::all_of(family.rows, [&](const auto& row) {
+                const auto found = std::ranges::lower_bound(candidates, row.constant, {}, &DecodeRow::constant);
+                return found != candidates.end() && *found == row;
+            });
+        };
+        if (!sameRows()) {
+            result.add(EventCheck::TwoLayer, "invalid_decode_rows", "decoder rows differ from annotated comparisons" +
+                       familyLabel);
+            continue;
+        }
+        expected.erase(source);
+    }
+    for (const auto& family : activeFamilies) {
+        if (!family.rows.empty() && expected.contains(family.input))
+            result.add(EventCheck::TwoLayer, "missing_decode_family",
+                       "first_op=" + std::to_string(family.rows.front().operation.index));
+    }
+}
+
+namespace {
+
 void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const EventScheduleView& view,
                             EventVerification& result)
 {
@@ -138,7 +232,8 @@ void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const 
         const auto roots = rootCounts[node];
         const auto limit = schedule.capacityLimit();
         const auto cluster = box.oversizedSemanticRoots;
-        if (eventTwoLayer ? (roots != 1 || limit != 1 || cluster != 0) :
+        const bool wrongEventRoots = roots == 0 || (box.decodeFamilies.empty() && roots != 1);
+        if (eventTwoLayer ? (wrongEventRoots || limit != 1 || cluster != 0) :
                            (cluster ? (roots != cluster || roots <= limit) : roots > limit)) {
             const auto first = box.members.empty() ? OperationId{} : box.members.front();
             result.add(EventCheck::TwoLayer, "box_capacity",
@@ -146,6 +241,10 @@ void checkSemanticOwnership(const Graph& graph, const Schedule& schedule, const 
                        " roots=" + std::to_string(roots) + " K=" + std::to_string(limit) +
                        " oversized_cluster_roots=" + std::to_string(cluster));
         }
+    }
+    if (eventTwoLayer) {
+        checkEventDecodeFamilies(graph, schedule, result, &view.analysis);
+        return;
     }
     for (const auto& family : schedule.decodeFamilies) {
         if (family.rows.empty())

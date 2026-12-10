@@ -570,6 +570,11 @@ add_test(NAME grhsim-partition-event-model-test
 set_tests_properties(grhsim-partition-event-model-test PROPERTIES
     ENVIRONMENT
         "WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-model;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME grhsim-partition-mixed-decoder-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-mixed-decoder-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_MIXED_DECODER_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-mixed-decoder;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 add_executable(grhsim-emit-reference tests/transform/test_grhsim_emit_reference.cpp)
 target_link_libraries(grhsim-emit-reference PRIVATE wolvrix-lib)

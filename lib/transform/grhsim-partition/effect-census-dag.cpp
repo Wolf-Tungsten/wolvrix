@@ -900,7 +900,7 @@ void publishEventBoxes(const Graph& graph, Schedule& schedule, const EventAnalys
         boxByNode[node] = boxId;
         auto& box = schedule.nodes[boxId];
         if (ownership.decodeFamilyByNode[node] != kNoCensusNode)
-            box.decodeFamily = ownership.decodeFamilyByNode[node];
+            box.decodeFamilies.push_back(ownership.decodeFamilyByNode[node]);
         box.snEvent = analysis.event(events[node]);
     }
     for (uint32_t i = 0; i < schedule.units.size(); ++i) {

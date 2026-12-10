@@ -141,6 +141,12 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         throw std::invalid_argument("Stage-two event-two-layer requires capacity == 1");
     if (eventTwoLayer && schedule.cones.activityDrivenOutputs)
         throw std::invalid_argument("Stage-two event-two-layer forbids activity-driven outputs");
+    if (eventTwoLayer) {
+        EventVerification verification;
+        checkEventDecodeFamilies(graph, schedule, verification);
+        if (!verification.diagnostics.empty())
+            throw std::invalid_argument(verification.diagnostics.front());
+    }
     const LocalIds ids(graph);
     const auto operation = [&](OperationId id) {
         const auto local = ids.operations.at(id.index);
@@ -221,9 +227,14 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         graph.eraseMetadata(decodeKey);
     } else {
         std::vector<NodeId> owners(schedule.decodeFamilies.size(), noNode);
-        for (NodeId node = 0; node < schedule.nodes.size(); ++node)
-            if (schedule.nodes[node].decodeFamily)
+        for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
+            if (eventTwoLayer) {
+                for (const auto family : schedule.nodes[node].decodeFamilies)
+                    owners.at(family) = node;
+            } else if (schedule.nodes[node].decodeFamily) {
                 owners.at(*schedule.nodes[node].decodeFamily) = node;
+            }
+        }
         Rows decode{static_cast<int64_t>(schedule.decodeFamilies.size())};
         for (std::size_t i = 0; i < schedule.decodeFamilies.size(); ++i) {
             const auto& family = schedule.decodeFamilies[i];
@@ -479,21 +490,35 @@ Schedule readSchedule(const Graph& graph)
         result.decodeFamilies.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
             const auto node = decode.node();
-            if (node >= result.nodes.size() || result.nodes[node].decodeFamily ||
-                result.nodes[node].kind != NodeKind::Combinational || !result.nodes[node].gate.empty())
+            if (node >= result.nodes.size())
+                throw std::invalid_argument("Invalid stage-two decoder ownerBox " + std::to_string(node));
+            auto& owner = result.nodes[node];
+            if (!eventTwoLayer &&
+                (owner.decodeFamily || owner.kind != NodeKind::Combinational || !owner.gate.empty()))
                 throw std::invalid_argument("Invalid stage-two decoder node");
             DecodeFamily family{.input = decode.value(), .rows = decode.list<DecodeRow>([&] {
                 return DecodeRow{std::bit_cast<uint64_t>(decode.next()), decode.operation(), decode.value()};
             })};
-            const auto minimumRows = result.partitionMode == PartitionMode::EventTwoLayer ? 1 : minDecodeRows;
+            const auto minimumRows = eventTwoLayer ? 1 : minDecodeRows;
             if (family.rows.size() < minimumRows ||
-                family.rows.size() != result.nodes[node].members.size() ||
                 std::ranges::adjacent_find(family.rows, std::greater_equal{}, &DecodeRow::constant) != family.rows.end())
                 throw std::invalid_argument("Invalid stage-two decoder rows");
-            result.nodes[node].decodeFamily = i;
+            if (eventTwoLayer) {
+                owner.decodeFamilies.push_back(i);
+            } else {
+                if (family.rows.size() != owner.members.size())
+                    throw std::invalid_argument("Legacy stage-two decoder requires an exclusive owner box");
+                owner.decodeFamily = i;
+            }
             result.decodeFamilies.push_back(std::move(family));
         }
         decode.finish();
+    }
+    if (eventTwoLayer && !result.decodeFamilies.empty()) {
+        EventVerification verification;
+        checkEventDecodeFamilies(graph, result, verification);
+        if (!verification.diagnostics.empty())
+            throw std::invalid_argument(verification.diagnostics.front());
     }
     return result;
 }

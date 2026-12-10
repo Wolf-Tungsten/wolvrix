@@ -2458,33 +2458,38 @@ void testEventTwoLayerCalls()
 
 void testEventTwoLayerDecodeFamily()
 {
-    EventFixture f;
-    const LogicalType indexType{ValueType::Logic, 3, false, LogicDomain::TwoState, {}};
-    const auto index = f.graph.createValue(f.graph.internSymbol("index"), indexType);
-    f.graph.bindInputPort("index", index);
-    std::vector<OperationId> rows;
-    for (std::size_t i = 0; i < partition::minDecodeRows; ++i) {
-        const auto name = std::to_string(i);
-        const auto literal = f.add(grh::op::constant, "literal_" + name, {}, false);
-        const auto value = f.graph.createTemporaryValue(indexType);
-        f.graph.addResult(literal, value);
-        f.graph.setAttr(literal, "constValue", "3'd" + name);
-        rows.push_back(f.add(grh::op::eq, "row_" + name, {index, value}));
-    }
-    const auto selected = f.add(grh::op::bitOr, "selected", {f.value(rows.front()), f.value(rows.back())});
-    const auto write = f.write("write", f.clk, selected);
-    f.pass("grhsim-partition-decode");
-    require(partition::readDecodeFamilies(f.graph).size() == 1, "The fixture must annotate a decode family");
+    for (const bool oneRow : {false, true}) {
+        EventFixture f;
+        const LogicalType indexType{ValueType::Logic, 3, false, LogicDomain::TwoState, {}};
+        const auto index = f.graph.createValue(f.graph.internSymbol("index"), indexType);
+        f.graph.bindInputPort("index", index);
+        std::vector<OperationId> rows;
+        for (std::size_t i = 0; i < partition::minDecodeRows; ++i) {
+            const auto name = std::to_string(i);
+            const auto literal = f.add(grh::op::constant, "literal_" + name, {}, false);
+            const auto value = f.graph.createTemporaryValue(indexType);
+            f.graph.addResult(literal, value);
+            f.graph.setAttr(literal, "constValue", "3'd" + name);
+            rows.push_back(f.add(grh::op::eq, "row_" + name, {index, value}));
+        }
+        const auto selected = oneRow ? rows.front() :
+            f.add(grh::op::bitOr, "selected", {f.value(rows.front()), f.value(rows.back())});
+        const auto write = f.write("write", f.clk, selected);
+        f.pass("grhsim-partition-decode");
+        require(partition::readDecodeFamilies(f.graph).size() == 1, "The fixture must annotate a decode family");
 
-    const auto schedule = runEventTwoLayerPartition(f);
-    const auto decodeBox = ownerOf(schedule, rows.front());
-    require(schedule.decodeFamilies.size() == 1 && schedule.nodes[decodeBox].decodeFamily == 0 &&
-            decodeBox != ownerOf(schedule, write) &&
-            std::ranges::is_permutation(schedule.nodes[decodeBox].members, std::vector{rows.front(), rows.back()}),
-            "The scheduled decoder rows must share one intact semantic node");
-    requireBoxEvent(schedule, rows.front(), EventKind::Gate, {f.clk});
-    for (std::size_t i = 1; i + 1 < rows.size(); ++i)
-        requireUnscheduled(schedule, rows[i]);
+        const auto schedule = runEventTwoLayerPartition(f);
+        const auto decodeBox = ownerOf(schedule, rows.front());
+        const auto expected = oneRow ? std::vector{rows.front()} : std::vector{rows.front(), rows.back()};
+        require(schedule.decodeFamilies.size() == 1 && schedule.nodes[decodeBox].decodeFamilies == std::vector<std::size_t>{0} &&
+                schedule.decodeFamilies[0].rows.size() == expected.size() &&
+                decodeBox != ownerOf(schedule, write) &&
+                std::ranges::is_permutation(schedule.nodes[decodeBox].members, expected),
+                "The scheduled decoder rows must share one intact semantic node");
+        requireBoxEvent(schedule, rows.front(), EventKind::Gate, {f.clk});
+        for (std::size_t i = 1; i + (oneRow ? 0 : 1) < rows.size(); ++i)
+            requireUnscheduled(schedule, rows[i]);
+    }
 }
 
 void testEventTwoLayerNbaSuffix()

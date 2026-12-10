@@ -8,6 +8,7 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cctype>
 #include <ranges>
@@ -257,6 +258,42 @@ void checkStatements(const Graph& graph, std::span<const OperationId> expected,
     if (index < expected.size())
         issues.emplace_back(std::string(section) + " missing shape for " +
                             graph.operationDisplayName(expected[index]));
+}
+
+std::vector<OperationId> expectedDecoderStatements(const Schedule& schedule, const Node& node,
+                                                  const LocalNode* local)
+{
+    struct FamilyMembers {
+        std::vector<OperationId> members;
+        bool emitted = false;
+    };
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> operations;
+    std::vector<FamilyMembers> families(node.decodeFamilies.size());
+    for (std::size_t i = 0; i < node.decodeFamilies.size(); ++i) {
+        const auto family = node.decodeFamilies[i];
+        if (family >= schedule.decodeFamilies.size()) continue;
+        for (const auto& row : schedule.decodeFamilies[family].rows)
+            operations.emplace(row.operation, i);
+    }
+    for (const auto op : node.members)
+        if (const auto found = operations.find(op); found != operations.end())
+            families[found->second].members.push_back(op);
+
+    std::vector<OperationId> expected;
+    expected.reserve(node.members.size());
+    for (std::size_t i = 0; i < node.members.size(); ++i) {
+        const auto op = node.members[i];
+        if (const auto found = operations.find(op); found != operations.end()) {
+            auto& family = families[found->second];
+            if (!family.emitted) {
+                expected.insert(expected.end(), family.members.begin(), family.members.end());
+                family.emitted = true;
+            }
+        } else if (!local || !local->members[i].omit) {
+            expected.push_back(op);
+        }
+    }
+    return expected;
 }
 
 using EventReads = std::unordered_set<ValueId, ValueIdHash>;
@@ -690,11 +727,16 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         const auto& scheduled = schedule.nodes[node];
         const auto& planned = activity.nodePublications[node];
         const auto slot = activity.slots[node];
-        if (scheduled.decodeFamily) {
-            // Decoder publication rows are validated with their lookup shape.
-            invalid[node] = !planned.words.empty() || !planned.valueRows.empty() ||
-                !planned.stateRows.empty() || !planned.reactivateSites.empty() || sampleActivations[slot] != 0;
-            return;
+        std::unordered_set<OperationId, OperationIdHash> decoderOperations;
+        bool decoderTables = false;
+        for (const auto id : scheduled.decodeFamilies) {
+            if (id >= schedule.decodeFamilies.size() || id >= shape.decodeFamilies.size()) {
+                invalid[node] |= wrongPublication;
+                return;
+            }
+            for (const auto& row : schedule.decodeFamilies[id].rows)
+                decoderOperations.insert(row.operation);
+            decoderTables |= !shape.decodeFamilies[id].words.empty();
         }
 
         struct WordSites {
@@ -739,6 +781,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         };
         bool samples = false;
         for (const auto operation : scheduled.members) {
+            if (!decoderOperations.empty() && decoderOperations.contains(operation)) continue;
             visitPublications(operation, includeState, includeValue);
             if (reactivate(operation)) calls.push_back(operation);
             samples |= sample(operation);
@@ -753,7 +796,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         }
         if (planned.words != merged || !std::ranges::equal(planned.valueRows, valueRows) ||
             !std::ranges::equal(planned.stateRows, stateRows) || planned.reactivateSites != calls ||
-            shape.nodeUsesActivityTables[node] != (!valueRows.empty() || !stateRows.empty()) ||
+            shape.nodeUsesActivityTables[node] != (decoderTables || !valueRows.empty() || !stateRows.empty()) ||
             sampleActivations[slot] != static_cast<std::size_t>(samples)) {
             invalid[node] = true;
             return;
@@ -796,6 +839,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         const auto self = activity.activityWordRegisters ? "activeWord |= " + selfBit
                                                         : "setActive(" + std::to_string(slot) + ");\n";
         if (!checkActivitySites(shape.nodes[node], [&](auto code, OperationId first, auto extra) {
+            if (code.front().decodeFamily) return true;
             bool covered = true;
             bool needsEvent = false;
             bool maySetAgain = false;
@@ -874,13 +918,162 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
     }
 }
 
-void checkDecoders(const partition::Schedule& schedule, const Shape& shape, std::vector<std::string>& issues)
+bool checkDecoderLookup(const DecodeFamily& family, const emit::DecodeShape& layout)
+{
+    using Lookup = emit::DecodeShape::Lookup;
+    const auto& rows = family.rows;
+    if (rows.empty() || layout.first != rows.front().constant ||
+        layout.span != rows.back().constant - layout.first ||
+        std::ranges::adjacent_find(rows, std::greater_equal{}, &DecodeRow::constant) != rows.end())
+        return false;
+    if (layout.span < rows.size() * 2) {
+        if (!layout.branches.empty()) return false;
+        if (layout.span + 1 == rows.size())
+            return layout.lookup == Lookup::Offset && layout.slots.empty();
+        if (layout.lookup != Lookup::SlotTable || layout.slots.size() != layout.span + 1) return false;
+        std::size_t row = 0;
+        for (std::size_t offset = 0; offset < layout.slots.size(); ++offset) {
+            const bool match = row < rows.size() && rows[row].constant - layout.first == offset;
+            if (layout.slots[offset] != (match ? ++row : 0)) return false;
+        }
+        return row == rows.size();
+    }
+    const auto leafBase = rows.size() - 1;
+    if (layout.lookup != Lookup::SparseTree || !layout.slots.empty() || layout.branches.size() != leafBase)
+        return false;
+    std::vector<bool> visited(leafBase);
+    const auto visit = [&](const auto& self, std::size_t branch, std::size_t first, std::size_t end) -> bool {
+        if (end - first == 1) return branch == leafBase + first;
+        if (branch >= leafBase || visited[branch]) return false;
+        visited[branch] = true;
+        const auto& entry = layout.branches[branch];
+        const auto bit = std::bit_floor(rows[first].constant ^ rows[end - 1].constant);
+        if (entry.bit != bit || bit == 0) return false;
+        const auto middle = std::partition_point(rows.begin() + first, rows.begin() + end, [&](const auto& row) {
+            return (row.constant & bit) == 0;
+        }) - rows.begin();
+        return self(self, entry.zero, first, middle) && self(self, entry.one, middle, end);
+    };
+    return visit(visit, 0, 0, rows.size());
+}
+
+std::size_t decoderPoolSize(const Shape& shape, std::string_view pool)
+{
+    constexpr std::string_view prefix = "std::array<std::uint8_t, ";
+    const auto suffix = "> " + std::string(pool) + "{};";
+    const auto member = std::ranges::find_if(shape.members, [&](std::string_view field) {
+        return field.starts_with(prefix) && field.ends_with(suffix);
+    });
+    if (member == shape.members.end()) return 0;
+    const auto count = std::string_view(*member).substr(prefix.size(), member->size() - prefix.size() - suffix.size());
+    std::size_t size = 0;
+    const auto parsed = std::from_chars(count.data(), count.data() + count.size(), size);
+    return parsed.ec == std::errc{} && parsed.ptr == count.data() + count.size() ? size : 0;
+}
+
+bool checkDecoderBody(const Shape& shape, const emit::DecodeShape& layout, std::size_t id,
+                      const Statement& statement)
+{
+    const std::string_view code = statement.code;
+    if (!hasContinuationCode(code, "const auto input = static_cast<std::uint64_t>(" + layout.input + ");\n") ||
+        !hasContinuationCode(code, "auto& previous = grh_decode_selected_[" + std::to_string(id) + "];\n") ||
+        !hasContinuationCode(code, "if (previous != selected) {\n") ||
+        !hasContinuationCode(code, layout.resultPool + "[" + std::to_string(layout.resultBase) + " + row] = value;\n") ||
+        !hasContinuationCode(code, "if (previous != 0) publish(previous - 1, 0);\n"
+                                   "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n"))
+        return false;
+    const auto& activity = shape.activity;
+    if (layout.node >= activity.slots.size()) return false;
+    const auto word = activity.slots[layout.node] / activityWordBits;
+    const auto localTarget = [word](const auto& entry) { return entry.word == word; };
+    const bool local = activity.activityWordRegisters && std::ranges::any_of(layout.words, localTarget);
+    const bool external = !layout.words.empty() && (!local || !std::ranges::all_of(layout.words, localTarget));
+    const bool backward = std::ranges::any_of(layout.words, [](const auto& entry) { return entry.backward != 0; });
+    const bool resample = std::ranges::any_of(layout.rows, &emit::DecodeShape::Row::eventResample);
+    const auto localPublication = backward ? "again |= activateBackwardInWord(activeWord, word.mask, word.backward);\n"
+                                           : "activeWord |= word.mask;\n";
+    const auto externalPublication = backward ? "again |= activateBackward(word.index, word.mask, word.backward);\n"
+                                             : activity.markActive("word.index", "word.mask") + "\n";
+    return hasContinuationCode(code, localPublication) == local &&
+        hasContinuationCode(code, externalPublication) == external &&
+        hasContinuationCode(code, "again ") == backward &&
+        hasContinuationCode(code, "need_event_ ") == resample &&
+        hasContinuationCode(code, "need_event_ |= resample[row];\n") == resample &&
+        hasContinuationCode(code, "grh_count_changed = true;\n") == activity.dynamicCounts &&
+        (!local || !external || hasContinuationCode(code, "if (word.index == " + std::to_string(word) + ") {\n"));
+}
+
+void checkDecoderStatements(const Graph& graph, const Schedule& schedule, const Shape& shape,
+                            std::vector<std::string>& issues)
+{
+    const auto selection = "std::array<std::size_t, " + std::to_string(schedule.decodeFamilies.size()) +
+        "> grh_decode_selected_{};";
+    if (std::ranges::count(shape.members, selection) != 1 ||
+        std::ranges::count(shape.initialize, "grh_decode_selected_ = {};\n", &Statement::code) != 1)
+        issues.emplace_back("Invalid decoder selection storage");
+    std::vector<bool> seen(schedule.decodeFamilies.size());
+    for (NodeId node = 0; node < shape.nodes.size(); ++node) {
+        const auto& members = schedule.nodes[node].members;
+        const auto& statements = shape.nodes[node];
+        if (schedule.nodes[node].decodeFamilies.empty()) {
+            if (std::ranges::any_of(statements, [](const auto& statement) { return statement.decodeFamily.has_value(); }))
+                issues.emplace_back("Unexpected decoder statement in Compute node " + std::to_string(node));
+            continue;
+        }
+        std::unordered_map<OperationId, std::size_t, OperationIdHash> positions;
+        for (std::size_t i = 0; i < statements.size(); ++i) {
+            positions.try_emplace(statements[i].operation, i);
+            for (const auto op : statements[i].additionalOperations)
+                positions.try_emplace(op, i);
+        }
+        for (std::size_t i = 0; i < statements.size(); ++i) {
+            const auto& statement = statements[i];
+            if (!statement.decodeFamily) continue;
+            const auto id = *statement.decodeFamily;
+            const auto label = " for decoder family " + std::to_string(id) + " in Compute node " + std::to_string(node);
+            if (id >= seen.size() || seen[id] || shape.decodeFamilies[id].node != node ||
+                std::ranges::find(schedule.nodes[node].decodeFamilies, id) == schedule.nodes[node].decodeFamilies.end()) {
+                issues.emplace_back("Unexpected or duplicate statement" + label);
+                continue;
+            }
+            seen[id] = true;
+            const auto& family = schedule.decodeFamilies[id];
+            if (!checkDecoderBody(shape, shape.decodeFamilies[id], id, statement))
+                issues.emplace_back("Invalid selection, storage or activity code" + label);
+
+            const auto source = graph.valueDef(family.input);
+            if (source && std::ranges::find(members, source) != members.end()) {
+                const auto producer = positions.find(source);
+                if (producer == positions.end() || producer->second >= i)
+                    issues.emplace_back("Decoder input must be produced before its lookup" + label);
+            }
+            bool complete = family.rows.size() == 1 + statement.additionalOperations.size();
+            for (const auto& row : family.rows) {
+                const auto position = positions.find(row.operation);
+                complete &= position != positions.end() && position->second == i;
+                for (const auto& use : graph.valueUsers(row.result)) {
+                    const auto consumer = positions.find(use.operation);
+                    if (consumer != positions.end() && consumer->second <= i)
+                        issues.emplace_back("Decoder lookup must precede its in-box consumers" + label);
+                }
+            }
+            if (!complete) issues.emplace_back("Incomplete decoder operation coverage" + label);
+        }
+    }
+    for (std::size_t id = 0; id < seen.size(); ++id)
+        if (!seen[id]) issues.emplace_back("Missing statement for decoder family " + std::to_string(id));
+}
+
+void checkDecoders(const Graph& graph, const partition::Schedule& schedule, const Shape& shape,
+                   std::vector<std::string>& issues)
 {
     if (shape.decodeFamilies.size() != schedule.decodeFamilies.size()) {
         issues.emplace_back("Shape decoder family count differs from the schedule");
         return;
     }
     if (shape.decodeFamilies.empty()) return;
+    const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
+    if (eventTwoLayer) checkDecoderStatements(graph, schedule, shape, issues);
     std::unordered_map<ValueId, std::size_t, ValueIdHash> boundaries;
     for (const auto& family : schedule.decodeFamilies)
         for (const auto& row : family.rows)
@@ -892,12 +1085,29 @@ void checkDecoders(const partition::Schedule& schedule, const Shape& shape, std:
     for (std::size_t id = 0; id < shape.decodeFamilies.size(); ++id) {
         const auto& layout = shape.decodeFamilies[id];
         const auto& family = schedule.decodeFamilies[id];
-        if (layout.node >= schedule.nodes.size() || schedule.nodes[layout.node].decodeFamily != id ||
-            layout.input.empty() || layout.resultPool.empty() || layout.rows.size() != family.rows.size() ||
-            shape.nodes[layout.node].size() != 1 || shape.nodeDispatchStatements[layout.node] != 1 ||
-            (shape.nodeUsesActivityTables[layout.node] != 0) != !layout.words.empty()) {
+        const auto owns = [&] {
+            if (layout.node >= schedule.nodes.size()) return false;
+            const auto& node = schedule.nodes[layout.node];
+            if (eventTwoLayer)
+                return !node.decodeFamily && std::ranges::find(node.decodeFamilies, id) != node.decodeFamilies.end() &&
+                    shape.nodeDispatchStatements[layout.node] >= node.decodeFamilies.size();
+            return node.decodeFamily == id && shape.nodes[layout.node].size() == 1 &&
+                shape.nodeDispatchStatements[layout.node] == 1 &&
+                (shape.nodeUsesActivityTables[layout.node] != 0) == !layout.words.empty();
+        };
+        if (!owns() || layout.input.empty() || layout.resultPool.empty() || layout.rows.size() != family.rows.size()) {
             issues.emplace_back("Incomplete decoder shape for family " + std::to_string(id));
             continue;
+        }
+        if (eventTwoLayer) {
+            const auto cells = decoderPoolSize(shape, layout.resultPool);
+            if (layout.resultBase >= cells || layout.rows.size() > cells - layout.resultBase) {
+                issues.emplace_back("Decoder result range has no persistent std::uint8_t pool for family " +
+                                    std::to_string(id));
+                continue;
+            }
+            if (!checkDecoderLookup(family, layout))
+                issues.emplace_back("Invalid lookup shape for decoder family " + std::to_string(id));
         }
         pools[layout.resultPool].emplace_back(layout.resultBase, layout.resultBase + layout.rows.size());
         std::size_t begin = 0;
@@ -907,7 +1117,10 @@ void checkDecoders(const partition::Schedule& schedule, const Shape& shape, std:
             const auto expected = boundary == partition::noNode ? std::span<const ActivityPlan::WordMask>{} :
                 shape.activity.valueMasks(boundary);
             const bool resample = boundary != partition::noNode && shape.activity.values[boundary].eventResample;
-            if (result.resultSlot != layout.resultBase + row || result.wordEnd < begin ||
+            const bool wrongBoundarySlot = eventTwoLayer && boundary != noNode &&
+                (boundary >= shape.boundarySlots.size() || shape.boundarySlots[boundary] !=
+                    layout.resultPool + "[" + std::to_string(result.resultSlot) + "]");
+            if (wrongBoundarySlot || result.resultSlot != layout.resultBase + row || result.wordEnd < begin ||
                 result.wordEnd > layout.words.size() || result.eventResample != resample ||
                 !std::ranges::equal(expected, std::span(layout.words).subspan(begin, result.wordEnd - begin))) {
                 issues.emplace_back("Decoder result or activity mismatch in family " + std::to_string(id));
@@ -1027,6 +1240,38 @@ std::vector<std::string> verifyLocalPlan(const Graph& graph, const partition::Sc
 {
     if (plan.nodes.size() != schedule.nodes.size())
         return {"Stage-three local plan has the wrong node count"};
+    std::vector<std::string> errors;
+    if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
+        for (NodeId id = 0; id < schedule.nodes.size(); ++id) {
+            const auto& node = schedule.nodes[id];
+            if (node.decodeFamilies.empty()) continue;
+            const auto label = " in node " + std::to_string(id);
+            const auto& local = plan.nodes[id];
+            if (local.members.size() != node.members.size()) {
+                errors.push_back("Invalid decoder local member coverage" + label);
+                continue;
+            }
+            std::unordered_map<OperationId, std::size_t, OperationIdHash> positions;
+            for (std::size_t i = 0; i < node.members.size(); ++i)
+                positions.emplace(node.members[i], i);
+            for (const auto familyId : node.decodeFamilies) {
+                if (familyId >= schedule.decodeFamilies.size()) {
+                    errors.push_back("Invalid decoder local family reference" + label);
+                    return errors;
+                }
+                const auto& family = schedule.decodeFamilies[familyId];
+                if (local.aliases.contains(family.input) || (local.guards && local.guards->deferred.contains(family.input)))
+                    errors.push_back("Local rewrite changes a decoder input" + label);
+                for (const auto& row : family.rows) {
+                    const auto member = positions.find(row.operation);
+                    if (member == positions.end() || local.members[member->second] != LocalMember{} ||
+                        local.aliases.contains(row.result) || (local.guards && local.guards->deferred.contains(row.result)))
+                        errors.push_back("Local rewrite changes a held decoder row" + label +
+                                         " operation=" + graph.operationDisplayName(row.operation));
+                }
+            }
+        }
+    }
     std::vector<partition::LocalStats> stats(schedule.nodes.size());
     std::vector<std::uint8_t> changed(schedule.nodes.size());
     // Re-derive each bounded expression, dominating substitute, and cache from
@@ -1036,7 +1281,6 @@ std::vector<std::string> verifyLocalPlan(const Graph& graph, const partition::Sc
             changed[i] = plan.nodes[i] != node;
             stats[i] = nodeStats;
         });
-    std::vector<std::string> errors;
     partition::LocalStats total;
     std::array<partition::LocalStats, 3> byKind{};
     const bool legacyProjection = schedule.partitionMode != partition::PartitionMode::EventTwoLayer;
@@ -1105,7 +1349,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
     } else if (shape.activity.preciseRoundContinuation) {
         checkActivity(graph, schedule, shape, threads, issues);
     }
-    checkDecoders(schedule, shape, issues);
+    checkDecoders(graph, schedule, shape, issues);
     const auto boundaryCount = std::min(shape.boundaryValues.size(), schedule.boundaries.size());
     const auto nodeCount = schedule.nodes.size();
     const auto stateEnd = nodeCount + schedule.states.size();
@@ -1148,8 +1392,17 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
                 (ends.empty() && !shape.nodeSegments[i].fields.empty()))
                 sections[i].emplace_back(label + " has inconsistent segment boundaries");
             const auto& members = schedule.nodes[i].members;
-            if (schedule.nodes[i].decodeFamily || !local ||
-                std::ranges::none_of(local->nodes[i].members, &partition::LocalMember::omit)) {
+            if (schedule.partitionMode == PartitionMode::EventTwoLayer && local &&
+                local->nodes[i].members.size() != members.size()) {
+                sections[i].emplace_back(label + " has an inconsistent local member plan");
+                return;
+            }
+            if (!schedule.nodes[i].decodeFamilies.empty()) {
+                const auto expected = expectedDecoderStatements(schedule, schedule.nodes[i], local ? &local->nodes[i] : nullptr);
+                checkStatements(graph, expected, shape.nodes[i], label, sections[i]);
+            } else if (schedule.nodes[i].decodeFamily || !local) {
+                checkStatements(graph, members, shape.nodes[i], label, sections[i]);
+            } else if (std::ranges::none_of(local->nodes[i].members, &partition::LocalMember::omit)) {
                 checkStatements(graph, members, shape.nodes[i], label, sections[i]);
             } else if (local->nodes[i].members.size() != members.size()) {
                 sections[i].emplace_back(label + " has an inconsistent local member plan");

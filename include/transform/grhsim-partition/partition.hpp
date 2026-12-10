@@ -49,9 +49,10 @@ struct Node {
     NodeKind kind = NodeKind::Combinational;
     Gate gate; // Empty denotes the always-true gate.
     std::vector<core::OperationId> members; // Execution order after orderGraph.
-    std::optional<std::size_t> decodeFamily = std::nullopt;
+    std::optional<std::size_t> decodeFamily = std::nullopt; // Legacy exclusive decoder.
     std::size_t oversizedSemanticRoots = 0; // One oversized pre-pack cluster, or zero.
     std::optional<Event> snEvent = std::nullopt;
+    std::vector<std::size_t> decodeFamilies; // EventTwoLayer only, in schedule family order.
 };
 
 struct Cones {

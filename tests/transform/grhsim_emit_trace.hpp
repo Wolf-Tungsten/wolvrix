@@ -53,11 +53,18 @@ inline std::string arrayCell(std::string member, std::span<const int64_t> shape,
 }
 
 inline void writeHarness(const Graph& graph, const std::filesystem::path& directory, bool observeRounds,
-                  bool observeCompute, bool observeWrites, bool expectCountersDisabled, bool reinitialize, bool observeEval = false) {
+                  bool observeCompute, bool observeWrites, bool expectCountersDisabled, bool reinitialize,
+                  bool observeEval = false, std::string_view inspectInternals = {}) {
     const auto model = identifier(graph.symbol());
     std::ofstream out(directory / "driver.cpp");
-    out << "#include \"grhsim_" << model << ".hpp\"\n"
-        << "#include <cstdint>\n#include <cstdio>\n#include <exception>\n#include <fstream>\n"
+    if (inspectInternals.empty()) {
+        out << "#include \"grhsim_" << model << ".hpp\"\n";
+    } else {
+        out << "#include <array>\n#include <cstdint>\n#include <cstdio>\n#include <memory>\n#include <string>\n"
+            << "#define private public\n#include \"grhsim_" << model << ".hpp\"\n#undef private\n"
+            << "#include \"grhsim_" << model << "_internal.hpp\"\n";
+    }
+    out << "#include <cstdint>\n#include <cstdio>\n#include <exception>\n#include <fstream>\n"
         << "#include <iostream>\n#include <stdexcept>\n#include <type_traits>\n"
         << "template<class T> void printBits(T bits, unsigned width) {\n"
         << "    bool seen = false;\n"
@@ -122,6 +129,7 @@ inline void writeHarness(const Graph& graph, const std::filesystem::path& direct
         out << "        std::printf(\"@rounds %llu\\n\", static_cast<unsigned long long>(sim.perf_counters().totalRoundCount - before.totalRoundCount));\n";
     if (observeCompute)
         out << "        std::printf(\"@compute %llu\\n\", static_cast<unsigned long long>(sim.perf_counters().computeBatchExecCount - before.computeBatchExecCount));\n";
+    out << inspectInternals;
     if (observeWrites)
         out << "        const auto after = sim.perf_counters();\n"
             << "        std::printf(\"@writes %llu %llu\\n\", static_cast<unsigned long long>(after.touchedScalarStateCount - before.touchedScalarStateCount),\n"

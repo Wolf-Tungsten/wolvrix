@@ -79,8 +79,8 @@ EventNodeOwnership formEventNodes(const Graph& graph, Schedule& schedule, const 
 
     schedule.decodeFamilies.clear();
     for (auto& family : readDecodeFamilies(graph)) {
-        // A decode bank remains indivisible across its scheduled rows. Rows
-        // whose only uses are in another phase or have no demand stay there.
+        // Stage one required at least minDecodeRows candidates. A family
+        // remains indivisible even if only one row is demanded in Compute.
         std::erase_if(family.rows, [&](const DecodeRow& row) { return !isDemanded(analysis, row.operation); });
         if (family.rows.empty())
             continue;

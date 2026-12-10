@@ -119,6 +119,8 @@ std::string_view topReasonName(TopReason reason);
 bool eventContains(const Event& superset, const Event& subset);
 EventAnalysis analyzeEvents(const core::Graph& graph, const Cones& cones,
                             const DetectorIdentities* detectorIdentities = nullptr);
+void checkEventDecodeFamilies(const core::Graph& graph, const Schedule& schedule, EventVerification& result,
+                              const EventAnalysis* analysis = nullptr);
 
 struct EventCensus {
     std::size_t computeOperations = 0;

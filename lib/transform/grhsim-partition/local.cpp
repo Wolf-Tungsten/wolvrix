@@ -66,13 +66,23 @@ struct Uses {
 
 class NodePlanner {
 public:
-    NodePlanner(const Graph& graph, const Node& node, const ValueSet& boundaries,
-                const ValueSet& visible, const LocalOptions& options, const ActionContext& context,
-                bool eventTwoLayer)
+    NodePlanner(const Graph& graph, const Schedule& schedule, const Node& node, const ValueSet& boundaries,
+                const ValueSet& visible, const LocalOptions& options, const ActionContext& context)
         : graph_(graph), node_(node), boundaries_(boundaries), visible_(visible), options_(options),
-          context_(context), eventTwoLayer_(eventTwoLayer),
-          rules_(graph, node, boundaries, visible, options, plan_, stats_)
-    {}
+          context_(context), eventTwoLayer_(schedule.partitionMode == PartitionMode::EventTwoLayer),
+          rules_(graph, node, boundaries, visible, options, plan_, stats_, &retainedDecoderValues_)
+    {
+        if (eventTwoLayer_) {
+            for (const auto id : node.decodeFamilies) {
+                const auto& family = schedule.decodeFamilies.at(id);
+                retainedDecoderValues_.insert(family.input);
+                for (const auto& row : family.rows) {
+                    decoderRows_.insert(row.operation);
+                    retainedDecoderValues_.insert(row.result);
+                }
+            }
+        }
+    }
 
     std::pair<LocalNode, LocalStats> run();
 
@@ -98,6 +108,8 @@ private:
     bool eventTwoLayer_;
     LocalNode plan_;
     LocalStats stats_;
+    ValueSet retainedDecoderValues_;
+    std::unordered_set<OperationId, OperationIdHash> decoderRows_;
     simplify::LocalRules rules_;
     std::vector<std::size_t> guards_;
     std::vector<std::size_t> epochs_;
@@ -141,7 +153,7 @@ void NodePlanner::planRegions()
     }
     if (eventTwoLayer_ ? !hasWrites : node_.kind != NodeKind::Write)
         return;
-    auto guards = planGuardedWrites(graph_, node_, visible_, eventTwoLayer_);
+    auto guards = planGuardedWrites(graph_, node_, visible_, eventTwoLayer_, &retainedDecoderValues_);
     for (const auto& run : guards.runs) {
         for (std::size_t i = run.begin; i < run.end; ++i)
             guards_[i] = run.begin;
@@ -383,7 +395,7 @@ void NodePlanner::planCaches()
     for (std::size_t i = 0; options_.loads && i < node_.members.size(); ++i) {
         const auto operation = node_.members[i];
         const auto& rewrite = plan_.members[i];
-        if (rewrite.omit || !removableLocally(graph_, operation))
+        if (rewrite.omit || decoderRows_.contains(operation) || !removableLocally(graph_, operation))
             continue;
         const auto region = regionOf(i);
         const auto condition = options_.selects && !rewrite.replacement.valid() && rewrite.expression < 0 &&
@@ -457,6 +469,8 @@ void NodePlanner::simplifyAndPlanReadsWrites(const AgendaStep<LocalStep>& step)
                              [&](std::size_t member) { planAggregateWrite(member); }};
     const bool planDirectWrites = step.enables(directWrite.name);
     for (std::size_t i = 0; i < node_.members.size(); ++i) {
+        if (decoderRows_.contains(node_.members[i]))
+            continue;
         planMember(i, reuseStateReads);
         if (options_.aggregates) {
             planAggregateRead(i, planElementReads);
@@ -527,8 +541,7 @@ LocalPlan buildLocalPlan(const Graph& graph, const Schedule& schedule,
     plan.nodes.resize(schedule.nodes.size());
     std::vector<LocalStats> stats(schedule.nodes.size());
     simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t i) {
-        auto result = NodePlanner(graph, schedule.nodes[i], boundaries, visible, options, context,
-                                  schedule.partitionMode == PartitionMode::EventTwoLayer).run();
+        auto result = NodePlanner(graph, schedule, schedule.nodes[i], boundaries, visible, options, context).run();
         plan.nodes[i] = std::move(result.first);
         stats[i] = result.second;
     });
@@ -550,8 +563,8 @@ void replayLocalNodes(const Graph& graph, const Schedule& schedule, const LocalO
     auto visible = boundaries;
     visible.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
     simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t i) {
-        const auto [node, stats] = NodePlanner(graph, schedule.nodes[i], boundaries, visible, options, context,
-                                               schedule.partitionMode == PartitionMode::EventTwoLayer).run();
+        const auto [node, stats] = NodePlanner(graph, schedule, schedule.nodes[i], boundaries, visible,
+                                               options, context).run();
         check(i, node, stats);
     });
 }

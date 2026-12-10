@@ -81,6 +81,7 @@ std::string arrayWriteLoop(std::span<const ArrayWriteRow> rows,
 void renderSegmentStorage(std::vector<Statement>& statements, std::span<const std::size_t> ends,
                           std::span<const partition::shape_detail::SegmentValue> values,
                           Shape::NodeSegments& segments);
+void renderSegmentReferences(std::string& code, std::span<const partition::shape_detail::SegmentValue> values);
 
 void appendPublications(const PublicationRows& rows, std::string_view prefix,
                         std::string& prologue, std::string& epilogue, const auto& notify,
@@ -242,9 +243,10 @@ private:
 
 void lowerDeferredOutputs(Shape& shape, const Graph& graph, const Lowering& output,
                           const OutputPublications& publications, std::size_t count);
-Statement lowerDecoder(const partition::DecodeFamily& family, const partition::Node& node,
-                       const DecodeShape& layout, const ActivityPlan& activity, const Graph& graph,
-                       const OutputPublications& publications);
+Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t familyId,
+                       std::span<const OperationId> members, const DecodeShape& layout,
+                       const ActivityPlan& activity, std::size_t activitySlot,
+                       const Graph& graph, const OutputPublications& publications);
 
 struct OperationShape {
     std::vector<Statement> statements;

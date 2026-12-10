@@ -159,6 +159,7 @@ std::int32_t LocalRules::width(ValueId value) const
 bool LocalRules::published(ValueId value) const
 {
     return boundaries_.contains(value) || visible_.contains(value) ||
+           (retained_ && retained_->contains(value)) ||
            graph_.valueIsOutput(value) || graph_.valueIsInout(value);
 }
 

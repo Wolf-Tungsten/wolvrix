@@ -1,5 +1,6 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
+#include "firrtl_four_state_fixture.hpp"
 #include "firrtl_grhsim_fixture.hpp"
 #include "slang/numeric/SVInt.h"
 
@@ -212,6 +213,41 @@ circuit top :
         }
     }
     require(addressPipelines == 2, "undefined two-stage read must only delay the address");
+
+    const auto checkFourState = [](const wolvrix::lib::core::Graph& source) {
+        const FourStateFixture fixture(source);
+        const auto clock = source.inputPortValue("clk");
+        const auto readEnable = source.inputPortValue("ren");
+        const auto writeEnable = source.inputPortValue("wen");
+        const auto address = source.inputPortValue("addr");
+        const auto writeData = source.inputPortValue("data");
+        const auto output = source.outputPortValue("y");
+        require(clock && readEnable && writeEnable && address && writeData && output,
+                "four-state memory fixture has a missing port");
+        auto registers = fixture.initialRegisters();
+        const auto cycle = [&](bool ren, bool wen, unsigned data) {
+            const FourStateFixture::Inputs low{{clock, 0}, {readEnable, ren}, {writeEnable, wen},
+                                                {address, 1}, {writeData, data}};
+            auto high = low;
+            high.at(clock) = 1;
+            fixture.step(low, high, registers);
+            return fixture.evaluate(output, high, registers);
+        };
+        const slang::SVInt initialWrite(8, 91, false);
+        const slang::SVInt collidingWrite(8, 37, false);
+        cycle(false, true, 91);
+        cycle(true, false, 0);
+        require(exactlyEqual(cycle(true, false, 0), initialWrite), "four-state delayed read");
+        cycle(true, false, 0);
+        require(exactlyEqual(cycle(true, true, 37), collidingWrite), "four-state collision read");
+        require(exactlyEqual(cycle(true, false, 0), collidingWrite), "four-state delayed committed read");
+        require(exactlyEqual(cycle(true, false, 0), collidingWrite), "four-state later committed read");
+        cycle(false, false, 0);
+        require(exactlyEqual(cycle(false, false, 0), collidingWrite), "four-state disabled read");
+    };
+    checkFourState(*result.design->findGraph("top"));
+    checkFourState(graph);
+
     simulate(restored, artifact("firrtl-memory") / "four-state", R"CPP(
 #include <stdexcept>
 int main()

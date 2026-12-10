@@ -101,85 +101,27 @@ void checkUnknownAsyncReset(const wolvrix::lib::core::Graph& graph) {
     const auto validBits = graph.outputPortValue("y__DOT__valid");
     require(clock && reset && data && validBits, "invalid reset fixture has a missing port");
 
-    std::vector<core::OperationId> writers;
-    FourStateFixture::Registers registers;
     int32_t markedResetDataBits = 0;
     for (const auto operation : graph.operations()) {
-        const auto kind = graph.opKind(operation);
-        if (kind == grh::op::registerDecl) {
-            const auto init = grh::stateInitSpec(graph, operation);
-            require(init.size() == 1 && init.front().kind == grh::InitKind::Constant,
-                    "invalid reset fixture expects a constant state initializer");
-            registers.emplace(std::string(graph.getOperation(operation).symbolText()),
-                              slang::SVInt::fromString(init.front().value));
-        }
-        if (!grh::isRegisterWritePortKind(kind)) continue;
-        require(kind == grh::op::registerWritePort || kind == grh::op::registerWriteArrayPort,
-                "invalid reset fixture expects an unmasked writer");
+        if (graph.opKind(operation) != grh::op::registerWritePort) continue;
         const auto target = core::readAttribute<std::string>(graph, operation, "regSymbol").value();
-        if (kind == grh::op::registerWritePort && target.starts_with("r__DOT__data") &&
+        if (target.starts_with("r__DOT__data") &&
             core::readAttribute<std::string>(graph, operation, "firrtl.resetWriter") == "async") {
             markedResetDataBits += graph.valueWidth(graph.opOperands(operation)[1]);
         }
-        writers.push_back(operation);
     }
     require(markedResetDataBits == 16, "expected async reset data for both fields");
-    std::ranges::sort(writers, {}, [&](const auto writer) {
-        return core::readAttribute<int64_t>(graph, writer, "writerOrder").value();
-    });
 
-    const auto control = [&](core::ValueId value, const FourStateFixture::Inputs& inputs) {
-        const auto bits = fixture.evaluate(value, inputs, registers);
-        require(bits.getBitWidth() == 1 && !bits.hasUnknown(), "invalid reset fixture expects a known bit control");
-        return static_cast<bool>(bits[0]);
-    };
-    const auto step = [&](const FourStateFixture::Inputs& previous, const FourStateFixture::Inputs& current) {
-        auto next = registers;
-        for (const auto writer : writers) {
-            const auto operands = graph.opOperands(writer);
-            const auto edges = core::readAttribute<std::vector<std::string>>(graph, writer, "eventEdge").value();
-            const bool indexed = graph.opKind(writer) == grh::op::registerWriteArrayPort;
-            const std::size_t eventStart = indexed ? 3 : 2;
-            require(operands.size() == eventStart + edges.size(), "invalid reset fixture has a malformed writer");
-            bool triggered = false;
-            for (std::size_t event = 0; event < edges.size(); ++event) {
-                require(edges[event] == "posedge", "invalid reset fixture expects rising edges");
-                const auto signal = operands[eventStart + event];
-                triggered |= !control(signal, previous) && control(signal, current);
-            }
-            if (!triggered || !control(operands[0], current)) continue;
-            const auto target = core::readAttribute<std::string>(graph, writer, "regSymbol").value();
-            auto& packed = next.at(target);
-            auto payload = fixture.evaluate(operands[eventStart - 1], current, registers);
-            if (!indexed) {
-                packed = std::move(payload);
-                continue;
-            }
-            const auto type = grh::stateLogicalType(graph, graph.findOperation(target));
-            const auto index = fixture.evaluate(operands[1], current, registers).as<uint64_t>();
-            require(type.shape.size() == 1 && index && *index < static_cast<uint64_t>(type.shape.front()) &&
-                    payload.getBitWidth() == static_cast<unsigned>(type.leafWidth()),
-                    "invalid reset fixture has a malformed indexed write");
-            const auto low = static_cast<int32_t>(*index) * type.leafWidth();
-            const auto end = low + type.leafWidth();
-            std::vector<slang::SVInt> parts;
-            if (end < type.width) parts.push_back(packed.slice(type.width - 1, end));
-            parts.push_back(std::move(payload));
-            if (low > 0) parts.push_back(packed.slice(low - 1, 0));
-            packed = slang::SVInt::concat(parts);
-        }
-        registers = std::move(next);
-    };
-
+    auto registers = fixture.initialRegisters();
     const FourStateFixture::Inputs low{{clock, 0}, {reset, 0}};
     const FourStateFixture::Inputs high{{clock, 1}, {reset, 0}};
-    step(low, high);
+    fixture.step(low, high, registers);
     require(exactlyEqual(fixture.evaluate(data, high, registers), slang::SVInt(16, 0x0b07, false)) &&
             exactlyEqual(fixture.evaluate(validBits, high, registers), slang::SVInt(2, 3, false)),
             "invalid reset fixture did not first write defined data and valid bits");
 
     const FourStateFixture::Inputs asserted{{clock, 1}, {reset, 1}};
-    step(high, asserted);
+    fixture.step(high, asserted, registers);
     require(exactlyEqual(fixture.evaluate(data, asserted, registers), slang::SVInt::createFillX(16, false)) &&
             exactlyEqual(fixture.evaluate(validBits, asserted, registers), slang::SVInt(2, 0, false)),
             "asynchronous reset lost X data bits or known valid bits");

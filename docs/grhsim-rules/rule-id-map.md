@@ -16,12 +16,17 @@
 | D1 | P-30 | P-07，按 P-02 的发布边继承相位需求 | 超节点的 `sn_event`、节点内成员执行序及 Compute 顺序 |
 | 定序及边界 | P-10 | P-10，事件模式按 P-02 判定 Output 发布 | 有序成员、按模式记录 `kind/gate` 或 `sn_event`、跨节点及跨阶段边界 |
 | 事件规则 2 | 事件校验 | 核对空自身事件的生产者，按 P-02 判定 Output 需求 | `sn_event`，结合图内使用关系和相位执行列表重建需求 |
+| S3 / R09 调度记录与入口 | P-28～P-30、计划校验 | 同一事件调度可由内存会话或 v2 检查点进入阶段三并使用相同模式校验 | `partitionMode`、有序成员、`sn_event`、边界与语义归属 |
+| S3 / R10 Output 相位重算 | P-02、计划校验 | 相位本地重算和真实 Compute 发布分别存储与验证 | Output 有序定义及输入、Compute 边界和 `Shape` 相位槽 |
 | S3 / R11 局部规划 | P-13、P-19 | 按实际成员建立混箱局部计划与连续写守卫候选；P-20 消费已定的数组写序 | v2 有序成员、`boundaries ∪ cones.visible`、按模式复核的 `LocalPlan` |
 | S3 / R12 形态与存储 | P-15、P-17、E-17、E-22 | 按 `sn_event` 管理混箱持久值发布和 DPI 保持结果；Compute 与 Output 同值分槽，关闭活动输出时收敛后发布 | v2 有序成员、`schedule.boundaries`、阶段槽及 `Shape` 的 Output／afterOutput 语句 |
+| S3 / R13 活动通知归并 | P-14、E-19、计划校验 | 按边界值与状态的实际读写者生成活动行，合并箱内通知并在箱尾发布共享表行 | 边界与状态活动行、内联目标字累加及共享发布表 |
 | S3 / R14 活动字事件资格 | P-15、P-25、E-08、E-14、计划校验 | 为自身及继承事件的规范检测器分配持久脉冲槽，三种活动字扫描以 `has_event` 守卫 `G` | v2 的 `sn_event`，由其派生的 Event 持久槽、`Shape::nodeGates` 与 `eligible` |
+| S3 / R15 精确通知与续轮 | P-14、E-19、计划校验 | 区分已扫描 `⊤` 的 `again`、`G` 留位、重新激活和 `need_event` 产点 | 活动掩码、`again` 状态／边界候选与精确点、Event 输入和可观察脉冲 |
 | S3 / R16 求值入口与 NBA | E-05、E-06、E-20、E-21 | 从已验证的计划生成 `init()`、按需 `bool p_event()`、带本轮事件参数的 Compute／NBA 和收敛后的输出 | v2 的 `partitionMode`、有序事件锥与 NBA 列表，运行时由模型维护 `need_event_` 和每轮的 `has_event` |
 | S3 / R17 解码混箱 | P-01、P-22、E-08、E-19、计划校验 | 阶段一候选至少八行，过滤后活跃族至少一行。按箱内拓扑执行各族查找，保持结果，新旧行变化按活动字发布 | `grhsim.partition.decode-families` 的 `ownerBox` 与逐行记录、箱内有序成员、派生的 `Node::decodeFamilies` 与逐族 `Shape` |
 | S3 / R18 大箱函数切分 | P-23、E-06、P-24 | `event-two-layer` 默认开启，旧模式默认关闭。显式 `-segment-large-supernodes=0/1` 可覆盖 | v2 的 `partitionMode` 与有序成员，派生的 `Shape::NodeSegments` 与 `Skeleton::functionGroups` |
+| S3 / R19 统计与计划校验收口 | E-09、E-23、计划校验 | v2 事件统计以 `local_rewrites_by_event.top/gate` 分类，`event_two_layer` 记录 `supernodes`、`activity_words`、`notifications`、`segmentation` 等计数；动态节点表写 `event`，消费方兼容 v1／`kind` 与 v2／`event`。内存与磁盘入口逐项复核，并为阶段三不变量配置负向断言 | `grhsim-emit-stats-v2`、箱 ID 索引的 `dynamic-count-nodes.tsv`、Shape 校验计数及 `manifest.json` |
 
 头部的 `partitionMode` 决定节点行格式及阶段三采用的调度校验。分图和计划入口的诊断见[检查清单](partition-rules.md#校验清单)及[事件校验清单](partition-rules.md#事件校验清单)。
 

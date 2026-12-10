@@ -687,8 +687,10 @@ void renderManifest(std::ostream& out, const Skeleton& model, std::string_view a
         << "  \"internal_header\": \"" << headers[2].path << "\",\n"
         << "  \"table_header\": \"" << headers[3].path << "\",\n"
         << "  \"archive\": \"" << archive << "\",\n"
-        << "  \"class\": \"" << model.className << "\",\n"
-        << "  \"sources\": [";
+        << "  \"class\": \"" << model.className << "\",\n";
+    if (model.eventTwoLayer)
+        out << "  \"partition_mode\": \"event-two-layer\",\n";
+    out << "  \"sources\": [";
     bool first = true;
     for (const auto& file : sources) {
         if (!first) out << ',';

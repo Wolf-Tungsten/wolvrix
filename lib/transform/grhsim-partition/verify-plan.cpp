@@ -1283,15 +1283,21 @@ std::vector<std::string> verifyLocalPlan(const Graph& graph, const partition::Sc
         });
     partition::LocalStats total;
     std::array<partition::LocalStats, 3> byKind{};
+    std::array<partition::LocalStats, 2> byEvent{};
     const bool legacyProjection = schedule.partitionMode != partition::PartitionMode::EventTwoLayer;
     for (std::size_t i = 0; i < stats.size(); ++i) {
         if (changed[i])
             errors.push_back("Invalid stage-three local rewrite in node " + std::to_string(i));
         total += stats[i];
-        if (legacyProjection)
+        if (legacyProjection) {
             byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
+        } else {
+            const auto event = schedule.nodes[i].snEvent->kind;
+            byEvent[event == partition::EventKind::Top ? 0 : 1] += stats[i];
+        }
     }
-    if (total != plan.stats || (legacyProjection && byKind != plan.byKind))
+    if (total != plan.stats || (legacyProjection && byKind != plan.byKind) ||
+        (!legacyProjection && byEvent != plan.byEvent))
         errors.emplace_back("Stage-three local rewrite count does not match its node plans");
     return errors;
 }

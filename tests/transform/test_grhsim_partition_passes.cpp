@@ -1295,12 +1295,25 @@ void emitVerifiedEventPlan(Design& design, SessionStore& session, const std::fil
     runSchedulePass(design, session, "grhsim-emit", {modelArg, countsArg});
     require(readEmittedText(statsPath).find("\"node_operations\"") != std::string::npos,
             "Emit statistics must record the event box sizes");
-    require(readEmittedText(model / "manifest.json").find("\"grhsim-emit-model-v1\"") != std::string::npos,
+    const auto stats = readEmittedText(statsPath);
+    require(stats.find("\"version\": \"grhsim-emit-stats-v2\"") != std::string::npos &&
+            stats.find("\"local_rewrites_by_event\"") != std::string::npos &&
+            stats.find("\"local_rewrites_by_kind\"") == std::string::npos &&
+            stats.find("\"again_state_candidates\"") != std::string::npos &&
+            stats.find("\"segmentation\"") != std::string::npos &&
+            stats.find("\"largest_segment_statement_bytes\": ") != std::string::npos,
+            "Event emission must write v2 event statistics and omit legacy kind groups");
+    const auto manifest = readEmittedText(model / "manifest.json");
+    require(manifest.find("\"grhsim-emit-model-v1\"") != std::string::npos &&
+            manifest.find("\"partition_mode\": \"event-two-layer\"") != std::string::npos,
             "Event emission must produce a model manifest");
     readEmittedText(model / "Makefile");
     if (dynamicCounts) {
         const auto metadata = readEmittedText(model / "dynamic-count-nodes.tsv");
         require(std::ranges::count(metadata, '\n') > 1, "Dynamic count emission must write node metadata rows");
+        require(metadata.starts_with("node\tevent\toperations\top_kinds\texamples\toperation_ordinals\n") &&
+                metadata.find("\ttop\t") != std::string::npos && metadata.find("\tgate\t") != std::string::npos,
+                "Event dynamic metadata must expose top/gate without legacy node-kind projection");
     }
 }
 
@@ -1371,6 +1384,7 @@ void requireSameEventLocalPlan(const Graph& memoryGraph, const SessionStore& mem
     const auto& diskLocal = requireSessionValue<transform::event_staged::SessionPlan>(
         &diskSession, transform::event_staged::planSessionKey(diskGraph)).local.value();
     require(memoryLocal.stats == diskLocal.stats && memoryLocal.byKind == diskLocal.byKind &&
+            memoryLocal.byEvent == diskLocal.byEvent &&
             memoryLocal.nodes == diskLocal.nodes &&
             std::ranges::equal(memoryLocal.nodes, diskLocal.nodes, {},
                                &partition::LocalNode::provenanceAliases,
@@ -1606,6 +1620,12 @@ void testEventMixedPlanEmits()
             !localPlan.nodes.at(box).members[2].omit &&
             partition::verifyLocalPlan(f.graph, plan, localPlan, 1).empty(),
             "The mixed node must retain its state read, write data and write in replay verification");
+    auto corruptEventTotals = localPlan;
+    ++corruptEventTotals.byEvent[1].members;
+    const auto eventTotalIssues = partition::verifyLocalPlan(f.graph, plan, corruptEventTotals, 1);
+    require(std::ranges::find(eventTotalIssues, "Stage-three local rewrite count does not match its node plans") !=
+                eventTotalIssues.end(),
+            "Local-plan replay accepted a corrupted byEvent summary");
     auto corrupt = localPlan;
     corrupt.nodes.at(box).members[1].omit = true;
     require(!partition::verifyLocalPlan(f.graph, plan, corrupt, 1).empty(),
@@ -1898,6 +1918,15 @@ void testHandBuiltEventMixedPlanRoundTrip()
     brokenPort.afterOutput.front().code = "model_.wrong = 0;\n";
     require(!partition::verifyShape(f.graph, memoryPlan, brokenPort, 1, &memoryLocal).empty(),
             "verifyShape accepted a broken afterOutput port binding");
+    auto missingOutputSource = memoryShape;
+    std::erase_if(missingOutputSource.outputValueSlots, [&](const auto& slot) {
+        return slot.first == f.value(heldDerived);
+    });
+    const auto outputIssues = partition::verifyShape(f.graph, memoryPlan, missingOutputSource, 1, &memoryLocal);
+    require(std::ranges::any_of(outputIssues, [](const auto& issue) {
+                return issue.find("Output phase slots do not cover") != std::string::npos ||
+                       issue.find("has no Output phase source") != std::string::npos;
+            }), "verifyShape accepted a missing Output/Compute source mapping");
     const auto& diskShape = requireSessionValue<transform::event_staged::SessionPlan>(
         &diskSession, transform::event_staged::planSessionKey(diskGraph)).shape.value();
     requireSameShape(memoryShape, diskShape);
@@ -2274,6 +2303,13 @@ void testEventActivityPlanRoundTrip()
             registers.nodeEpilogues[publisher].find("activeWord |= frame." + field + ";") != std::string::npos &&
             registers.nodeEpilogues[publisher].find("if (frame." + stateFlag + ")") != std::string::npos,
             "Segment-frame activity failed to preserve shared flags and the same-word register");
+    auto brokenFrameArray = registers;
+    brokenFrameArray.nodeSegments[publisher].fields.push_back("std::uint64_t r19_frame_probe[1];");
+    brokenFrameArray.nodes[publisher].front().code += "frame.r19_frame_probe[1] = 0;\n";
+    const auto frameIssues = verify(brokenFrameArray);
+    require(std::ranges::any_of(frameIssues, [](const auto& issue) {
+                return issue.find("inconsistent segment frame storage") != std::string::npos;
+            }), "verifyShape accepted an out-of-range occupied frame-array slot");
     const auto dynamic = partition::planShape(f.design, g, memoryPlan, 1, 64, true, &*plan.local);
     require(verify(dynamic).empty() &&
             activityStatement(dynamic.nodes[publisher], inlineWrite).find("grh_count_changed = true;") !=
@@ -2478,7 +2514,9 @@ void testEventTwoLayerDecodeFamily()
         f.pass("grhsim-partition-decode");
         require(partition::readDecodeFamilies(f.graph).size() == 1, "The fixture must annotate a decode family");
 
-        const auto schedule = runEventTwoLayerPartition(f);
+        SessionStore session;
+        buildScheduleForPlan(f.design, session, partition::PartitionMode::EventTwoLayer);
+        const auto& schedule = prepareVerifiedSchedule(f.design, session);
         const auto decodeBox = ownerOf(schedule, rows.front());
         const auto expected = oneRow ? std::vector{rows.front()} : std::vector{rows.front(), rows.back()};
         require(schedule.decodeFamilies.size() == 1 && schedule.nodes[decodeBox].decodeFamilies == std::vector<std::size_t>{0} &&
@@ -2489,6 +2527,15 @@ void testEventTwoLayerDecodeFamily()
         requireBoxEvent(schedule, rows.front(), EventKind::Gate, {f.clk});
         for (std::size_t i = 1; i + (oneRow ? 0 : 1) < rows.size(); ++i)
             requireUnscheduled(schedule, rows[i]);
+
+        const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
+            &session, transform::event_staged::planSessionKey(f.graph));
+        auto brokenDecode = plan.shape.value();
+        brokenDecode.decodeFamilies.front().node = schedule.nodes.size();
+        const auto decodeIssues = partition::verifyShape(f.graph, schedule, brokenDecode, 1, &*plan.local);
+        require(std::ranges::any_of(decodeIssues, [](const auto& issue) {
+                    return issue.find("Incomplete decoder shape") != std::string::npos;
+                }), "verifyShape accepted a decoder shape mapped outside its scheduled node");
     }
 }
 

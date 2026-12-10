@@ -141,6 +141,7 @@ struct LocalPlan {
     std::vector<LocalNode> nodes;
     LocalStats stats;
     std::array<LocalStats, 3> byKind;
+    std::array<LocalStats, 2> byEvent;
 };
 
 LocalPlan buildLocalPlan(const core::Graph& graph, const Schedule& schedule,

@@ -432,7 +432,7 @@ std::pair<LocalNode, LocalStats> NodePlanner::run()
 {
     stats_.members = node_.members.size();
     plan_.members.resize(stats_.members);
-    const bool combinational = node_.kind == NodeKind::Combinational;
+    const bool combinational = !eventTwoLayer_ && node_.kind == NodeKind::Combinational;
     const bool hasEffect = eventTwoLayer_ && std::ranges::any_of(node_.members, [&](OperationId operation) {
         return !removableLocally(graph_, operation);
     });
@@ -547,8 +547,12 @@ LocalPlan buildLocalPlan(const Graph& graph, const Schedule& schedule,
     });
     for (std::size_t i = 0; i < stats.size(); ++i) {
         plan.stats += stats[i];
-        if (schedule.partitionMode != PartitionMode::EventTwoLayer)
+        if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
+            const auto event = schedule.nodes[i].snEvent->kind;
+            plan.byEvent[event == EventKind::Top ? 0 : 1] += stats[i];
+        } else {
             plan.byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
+        }
     }
     return plan;
 }

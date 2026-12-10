@@ -21,7 +21,7 @@
 | 发射 | 1 | `grhsim-emit` |
 | 结构统计 | 1 | `grhsim-stats`，以 `-part` 选择 `simplify`、`partition` 或 `emit` |
 
-完整驱动在化简迭代后先标注解码候选，再校验化简并记化简统计，随后启动指导模型和定锥。`pack` 跳过指导模型。分图定序后依次执行调度校验、分图统计、局部规划、形态规划、计划校验、发射统计和骨架规划，然后发射。独立分图的 `event-two-layer` 从定锥进入分组，在 `merge` 中形成已定序的调度，再执行事件校验与分图统计。
+完整驱动在化简迭代后先标注解码候选，再校验化简并记化简统计，随后启动指导模型和定锥。`pack` 跳过指导模型。分图定序后依次执行调度校验、分图统计、局部规划、形态规划、计划校验、发射统计和骨架规划，然后发射。独立分图的 `event-two-layer` 从定锥进入分组，在 `merge` 中形成已定序的调度，再执行事件校验与分图统计。阶段三的事件调度可从内存会话或 v2 检查点进入，依次执行 `local → shape → verify-plan → emit-stats → skeleton → emit`，计划校验按 `sn_event` 和实际混箱成员重放。
 
 ## 分图日程
 
@@ -64,6 +64,10 @@
 | 发射结构统计（`writeStatsRecord`） | `grhsim-stats` | P-13～P-23，见[发射统计](emit-rules.md#e-23-模型文件清单与发射统计) | 汇总冻结计划的 Compute 成员与改写 | 汇总完成，按需写 JSON | `-part=emit` |
 | `PlanSkeleton` | `grhsim-partition-skeleton` | P-23、P-24、P-25 | 按入口及阶段次序规划，活动字并行处理后按字号归并 | 函数、表及来源记录归并完成 | `switch` 或 `straight`，可选局部活动字与内联 |
 | `PlanTranslationUnits` | `grhsim-partition-skeleton` | P-24 | 按原顺序和相应预算为函数、活动表装箱 | 所有组边界写入骨架 | 按函数数与估算字节、表数与总表项数分组 |
+
+## 阶段三统计格式
+
+事件模式 `grhsim-emit-stats-v2` 保留 `operations`、`local_rewrites`、`rewrites`、`node_operations`，按 `local_rewrites_by_event.top/gate` 分组，并用 `event_two_layer` 下的 `supernodes`、`supernodes_by_event`、`activity_words`、`activity_slots_by_event`、`event_detector_slots`、`notifications` 和 `segmentation` 记录统计。事件版 `dynamic-count-nodes.tsv` 使用 `event` 列，值为 `top` 或 `gate`，仍按箱 ID 从 0 编号。旧模式的 `grhsim-emit-stats-v1`、三类 `local_rewrites_by_kind` 和 `kind` 节点表保持原协议。`scripts/grhsim/logperf_counts.py` 同时读取两套格式，动态快照按箱 ID 对应节点行。规则细节见 [E-09](emit-rules.md#e-09-运行时计数与快照) 和 [E-23](emit-rules.md#e-23-模型文件清单与发射统计)。
 
 ## 开关汇总
 

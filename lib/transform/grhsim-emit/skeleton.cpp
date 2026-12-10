@@ -1306,6 +1306,7 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.maxNativeWidth = shape.maxNativeWidth;
     model.usesLargeBits = shape.usesLargeBits;
     model.dynamicCounts = options.dynamicCounts;
+    model.eventTwoLayer = shape.activity.eventTwoLayer;
     model.sampleState = shape.sampling.has_value();
     if (model.sampleState) model.sampleObjects = std::move(shape.sampling->objects);
     model.activityDrivenOutputs = schedule.cones.activityDrivenOutputs;

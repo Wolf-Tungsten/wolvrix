@@ -74,6 +74,7 @@ struct Skeleton {
     int32_t maxNativeWidth = 0;
     bool usesLargeBits = false;
     bool dynamicCounts = false;
+    bool eventTwoLayer = false;
     bool activityDrivenOutputs = false;
     bool sampleState = false;
     std::vector<SampleObject> sampleObjects;

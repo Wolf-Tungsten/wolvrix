@@ -6,6 +6,7 @@
 #include "emit/grhsim-emit/writer.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <locale>
@@ -22,6 +23,8 @@ enum class Step { Stats, Emit };
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-emit", Step::Emit},
 };
+constexpr std::string_view legacyStatsVersion = "grhsim-emit-stats-v1";
+constexpr std::string_view eventStatsVersion = "grhsim-emit-stats-v2";
 
 struct Options {
     Step step;
@@ -63,23 +66,37 @@ void writeLocalStats(std::ostream& output, const partition::LocalStats& stats)
 }
 
 void writeStatsRecord(const std::filesystem::path& path, const partition::Schedule& schedule,
-                      std::size_t operations, const Shape::Rewrites& rewrites, const partition::LocalPlan* local)
+                      std::size_t operations, const Shape::Rewrites& rewrites,
+                      const partition::LocalPlan* local, const Shape* shape)
 {
     makeParentDirectory(path);
     std::ofstream output(path);
     output.imbue(std::locale::classic());
-    output << "{\n  \"version\": \"grhsim-emit-stats-v1\""
+    const bool eventTwoLayer = schedule.partitionMode == partition::PartitionMode::EventTwoLayer;
+    output << "{\n  \"version\": \""
+           << (eventTwoLayer ? eventStatsVersion : legacyStatsVersion) << "\""
            << ",\n  \"operations\": " << operations
            << ",\n  \"local_rewrites\": ";
     const partition::LocalStats noRewrites;
     writeLocalStats(output, local ? local->stats : noRewrites);
-    output << ",\n  \"local_rewrites_by_kind\": {";
-    constexpr std::array kinds{"combinational", "write", "call"};
-    for (std::size_t i = 0; i < kinds.size(); ++i) {
-        output << (i ? ",\n    \"" : "\n    \"") << kinds[i] << "\": ";
-        writeLocalStats(output, local ? local->byKind[i] : noRewrites);
+    if (eventTwoLayer) {
+        if (!shape)
+            throw std::invalid_argument("Event-two-layer statistics require a verified shape plan");
+        output << ",\n  \"local_rewrites_by_event\": {\n    \"top\": ";
+        writeLocalStats(output, local ? local->byEvent[0] : noRewrites);
+        output << ",\n    \"gate\": ";
+        writeLocalStats(output, local ? local->byEvent[1] : noRewrites);
+        output << "\n  }";
+    } else {
+        output << ",\n  \"local_rewrites_by_kind\": {";
+        constexpr std::array kinds{"combinational", "write", "call"};
+        for (std::size_t i = 0; i < kinds.size(); ++i) {
+            output << (i ? ",\n    \"" : "\n    \"") << kinds[i] << "\": ";
+            writeLocalStats(output, local ? local->byKind[i] : noRewrites);
+        }
+        output << "\n  }";
     }
-    output << "\n  },\n  \"rewrites\": {"
+    output << ",\n  \"rewrites\": {"
            << "\n    \"element_concats\": " << rewrites.elementConcats
            << ",\n    \"element_conversions\": " << rewrites.elementConversions
            << ",\n    \"guarded_values\": " << rewrites.guardedValues
@@ -100,7 +117,139 @@ void writeStatsRecord(const std::filesystem::path& path, const partition::Schedu
            << ",\n  \"node_operations\": [";
     for (std::size_t i = 0; i < schedule.nodes.size(); ++i)
         output << (i ? ", " : "") << schedule.nodes[i].members.size();
-    output << "]\n}\n";
+    output << "]";
+    if (eventTwoLayer) {
+        const auto& activity = shape->activity;
+        const auto& continuation = activity.publications;
+        std::size_t topNodes = 0;
+        std::size_t gateNodes = 0;
+        for (const auto& node : schedule.nodes) {
+            topNodes += node.snEvent->kind == partition::EventKind::Top;
+            gateNodes += node.snEvent->kind == partition::EventKind::Gate;
+        }
+        std::size_t allTopWords = 0;
+        std::size_t allGateWords = 0;
+        std::size_t mixedWords = 0;
+        std::size_t topSlots = 0;
+        std::size_t gateSlots = 0;
+        const auto fullWords = schedule.compute.size() / activityWordBits;
+        const auto tailSlots = schedule.compute.size() % activityWordBits;
+        std::vector<std::size_t> topPerWord(fullWords);
+        std::size_t tailTopSlots = 0;
+        for (std::size_t node = 0; node < schedule.nodes.size(); ++node) {
+            const auto word = activity.slots[node] / activityWordBits;
+            if (word < fullWords && schedule.nodes[node].snEvent->kind == partition::EventKind::Top)
+                ++topPerWord[word];
+            else if (tailSlots != 0 && word == fullWords &&
+                     schedule.nodes[node].snEvent->kind == partition::EventKind::Top)
+                ++tailTopSlots;
+        }
+        for (const auto top : topPerWord) {
+            allTopWords += top == activityWordBits;
+            allGateWords += top == 0;
+            mixedWords += top != 0 && top != activityWordBits;
+        }
+        const auto fullGateWords = allGateWords;
+        const auto fullTopWords = allTopWords;
+        for (const auto& node : schedule.nodes) {
+            topSlots += node.snEvent->kind == partition::EventKind::Top;
+            gateSlots += node.snEvent->kind == partition::EventKind::Gate;
+        }
+        std::size_t accumulatorNodes = 0;
+        std::size_t valuePublicationRows = 0;
+        std::size_t statePublicationRows = 0;
+        std::size_t reactivateSites = 0;
+        for (const auto& publications : activity.nodePublications) {
+            accumulatorNodes += !publications.words.empty();
+            valuePublicationRows += publications.valueRows.size();
+            statePublicationRows += publications.stateRows.size();
+            reactivateSites += publications.reactivateSites.size();
+        }
+        const auto frameFields = std::accumulate(shape->nodeSegments.begin(), shape->nodeSegments.end(),
+            std::size_t{}, [](std::size_t total, const Shape::NodeSegments& segment) {
+                return total + segment.fields.size();
+            });
+        const auto frameSlots = std::accumulate(shape->nodeSegments.begin(), shape->nodeSegments.end(),
+            std::size_t{}, [](std::size_t total, const Shape::NodeSegments& segment) {
+                for (const auto& field : segment.fields) {
+                    const auto left = field.find('[');
+                    const auto right = field.find(']', left);
+                    if (left == std::string::npos || right == std::string::npos) {
+                        ++total;
+                    } else {
+                        std::size_t count = 0;
+                        const auto parsed = std::from_chars(field.data() + left + 1, field.data() + right, count);
+                        total += parsed.ec == std::errc{} && parsed.ptr == field.data() + right ? count : 1;
+                    }
+                }
+                return total;
+            });
+        std::size_t largestFunctionBytes = 0;
+        for (std::size_t node = 0; node < shape->nodes.size(); ++node) {
+            const auto& statements = shape->nodes[node];
+            const auto& ends = shape->nodeSegments[node].ends;
+            std::size_t begin = 0;
+            const auto countBody = [&](std::size_t end) {
+                std::size_t bytes = 0;
+                for (std::size_t statement = begin; statement < end; ++statement)
+                    bytes += statements[statement].code.size();
+                largestFunctionBytes = std::max(largestFunctionBytes, bytes);
+                begin = end;
+            };
+            if (ends.empty())
+                countBody(statements.size());
+            else
+                for (const auto end : ends)
+                    countBody(end);
+        }
+        output << ",\n  \"event_two_layer\": {"
+               << "\n    \"supernodes\": " << schedule.nodes.size()
+               << ",\n    \"supernodes_by_event\": {\"top\": " << topNodes << ", \"gate\": " << gateNodes << "}"
+               << ",\n    \"activity_words\": {\"total\": " << (schedule.compute.size() / activityWordBits +
+                    (schedule.compute.size() % activityWordBits != 0)) << ", \"all_top\": " << fullTopWords
+               << ", \"all_gate\": " << fullGateWords << ", \"mixed\": " << mixedWords
+               << ", \"tail\": " << (schedule.compute.size() % activityWordBits != 0)
+               << ", \"all_top_slots\": " << std::ranges::count(topPerWord, activityWordBits)
+               << ", \"all_gate_slots\": " << std::ranges::count(topPerWord, std::size_t{0})
+               << ", \"mixed_words\": " << std::ranges::count_if(topPerWord, [](std::size_t top) {
+                    return top != 0 && top != activityWordBits;
+               }) << ", \"top_slots_in_full_words\": " << std::accumulate(topPerWord.begin(), topPerWord.end(),
+                    std::size_t{}) << ", \"gate_slots_in_full_words\": " <<
+                    (fullWords * activityWordBits - std::accumulate(topPerWord.begin(), topPerWord.end(), std::size_t{}))
+               << ", \"tail_top_slots\": " << tailTopSlots << ", \"tail_gate_slots\": "
+               << (tailSlots - tailTopSlots)
+               << "}"
+               << ",\n    \"activity_slots_by_event\": {\"top\": " << topSlots << ", \"gate\": " << gateSlots << "}"
+               << ",\n    \"event_detector_slots\": " << shape->eventDetectorSlots.size()
+               << ",\n    \"notifications\": {\"forward_sites\": " << continuation.forwardSites
+               << ", \"backward_sites\": " << continuation.backwardSites
+               << ", \"forward_targets\": " << continuation.forwardTargets
+               << ", \"backward_targets\": " << continuation.backwardTargets
+               << ", \"again_state_candidates\": " << continuation.againStateCandidates
+               << ", \"again_state_points\": " << continuation.againStateSites
+               << ", \"again_boundary_candidates\": " << continuation.againBoundaryCandidates
+               << ", \"again_boundary_points\": " << continuation.againBoundarySites
+               << ", \"need_event_inputs\": " << activity.eventInputs.size()
+               << ", \"need_event_states\": " << std::ranges::count_if(activity.states,
+                    &ActivityPlan::StateRow::eventResample)
+               << ", \"need_event_boundaries\": " << std::ranges::count_if(activity.values,
+                    &ActivityPlan::ValueRow::eventResample)
+               << ", \"reactivate_sites\": " << continuation.reactivateSites
+               << ", \"observable_event_pulses\": " << activity.observableEventPulses
+               << ", \"inline_accumulator_nodes\": " << accumulatorNodes
+               << ", \"shared_value_publication_rows\": " << valuePublicationRows
+               << ", \"shared_state_publication_rows\": " << statePublicationRows << "}"
+               << ",\n    \"segmentation\": {\"boxes\": " << std::ranges::count_if(shape->nodeSegments,
+                    [](const Shape::NodeSegments& segment) { return !segment.ends.empty(); })
+               << ", \"leaf_segments\": " << std::accumulate(shape->nodeSegments.begin(), shape->nodeSegments.end(),
+                    std::size_t{}, [](std::size_t total, const Shape::NodeSegments& segment) {
+                        return total + segment.ends.size();
+                    })
+               << ", \"frame_fields\": " << frameFields << ", \"frame_slots\": " << frameSlots
+               << ", \"largest_segment_statement_bytes\": " << largestFunctionBytes << "}"
+               << "\n  }";
+    }
+    output << "\n}\n";
     output.close();
     if (!output)
         throw std::runtime_error("Cannot write stage-three statistics " + path.string());
@@ -116,12 +265,20 @@ void writeDynamicCountMetadata(const std::filesystem::path& path, const Graph& g
     std::vector<std::size_t> ordinals(static_cast<std::size_t>(maxOperation) + 1);
     for (std::size_t index = 0; index < operations.size(); ++index)
         ordinals[operations[index].index] = index + 1;
-    output << "node\tkind\toperations\top_kinds\texamples\toperation_ordinals\n";
+    const bool eventTwoLayer = schedule.partitionMode == partition::PartitionMode::EventTwoLayer;
+    output << (eventTwoLayer ? "node\tevent\toperations\top_kinds\texamples\toperation_ordinals\n" :
+                               "node\tkind\toperations\top_kinds\texamples\toperation_ordinals\n");
     for (std::size_t id = 0; id < schedule.nodes.size(); ++id) {
         const auto& node = schedule.nodes[id];
-        const auto kind = node.kind == partition::NodeKind::Combinational ? "combinational" :
-            node.kind == partition::NodeKind::Write ? "write" : "call";
-        output << id << '\t' << kind << '\t' << node.members.size() << '\t';
+        output << id << '\t';
+        if (eventTwoLayer) {
+            output << (node.snEvent->kind == partition::EventKind::Top ? "top" : "gate");
+        } else {
+            const auto kind = node.kind == partition::NodeKind::Combinational ? "combinational" :
+                node.kind == partition::NodeKind::Write ? "write" : "call";
+            output << kind;
+        }
+        output << '\t' << node.members.size() << '\t';
         std::map<std::string_view, std::size_t> counts;
         std::vector<std::string> examples;
         const auto addExample = [&](std::string description) {
@@ -213,7 +370,8 @@ public:
                 if (!options_.statsOutput.empty()) {
                     writeStatsRecord(options_.statsOutput, plan->schedule, operations,
                                      plan->shape ? plan->shape->rewrites : Shape::Rewrites{},
-                                     plan->local ? &*plan->local : nullptr);
+                                     plan->local ? &*plan->local : nullptr,
+                                     plan->shape ? &*plan->shape : nullptr);
                     result.artifacts.push_back(options_.statsOutput.string());
                 }
             } else {

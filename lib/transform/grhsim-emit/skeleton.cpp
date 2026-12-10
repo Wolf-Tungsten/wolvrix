@@ -439,7 +439,10 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
                         false, {}, {}, fallback);
             calls.emplace_back(helper + "(" + arguments + ");", fallback);
         }
-        calls = splitBody(functions, name, parameters, arguments, "", std::move(calls), maxOps);
+        // Keep dispatchers small even when the operation budget allows
+        // hundreds of leaf calls for one box.
+        const auto callBudget = shape.activity.eventTwoLayer ? std::min<std::size_t>(maxOps, 64) : maxOps;
+        calls = splitBody(functions, name, parameters, arguments, "", std::move(calls), callBudget);
         body.insert(body.end(), std::make_move_iterator(calls.begin()), std::make_move_iterator(calls.end()));
     }
     statements = {};
@@ -801,8 +804,11 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
         appendFunctions(model.functions, std::move(batch));
     const auto computeParameters = std::string(eventTwoLayer ? "bool has_event, bool& " : "bool& ") + flag;
     const auto computeArguments = eventTwoLayer ? "has_event, " + flag : flag;
+    // Each event word can carry a separate predicate for every activity bit.
+    const auto dispatchBudget = eventTwoLayer ? std::min<std::size_t>(options.maxFunctionOps, 256)
+                                              : options.maxFunctionOps;
     auto body = splitBody(model.functions, "p_compute", computeParameters, computeArguments, "",
-                          std::move(dispatch), options.maxFunctionOps);
+                          std::move(dispatch), dispatchBudget);
     body.insert(body.begin(), "bool " + flag + " = false;");
     body.push_back("return " + flag + ";");
     addFunction(model.functions, "bool", "p_compute", eventTwoLayer ? "bool has_event" : "",

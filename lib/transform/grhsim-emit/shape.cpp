@@ -19,6 +19,7 @@
 #include <cctype>
 #include <map>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 
 namespace wolvrix::lib::transform::emit::shape_detail {
@@ -1623,21 +1624,54 @@ void renderSegmentReferences(std::string& source, std::span<const SegmentValue> 
     std::size_t copied = 0;
     visitSegmentReferences(source, values, [&](std::size_t offset, std::size_t end, const auto& value) {
         code.append(source, copied, offset - copied);
-        if (value.shared) code += "frame.";
-        code += value.name;
+        code += value.frameCell.empty() ? value.name : value.frameCell;
         copied = end;
     });
     if (copied != 0) source = code + source.substr(copied);
 }
 
 void renderSegmentStorage(std::vector<Statement>& statements, std::span<const std::size_t> ends,
-                          std::span<const SegmentValue> values, Shape::NodeSegments& segments) {
+                          std::span<SegmentValue> values, Shape::NodeSegments& segments, bool poolFrame) {
     std::vector<std::string> declarations(ends.size());
-    for (const auto& value : values) {
+    std::map<std::string_view, std::vector<SegmentValue*>> pools;
+    for (auto& value : values) {
         if (value.first == partition::noNode) continue;
         const auto declaration = value.type + " " + value.name;
-        if (value.shared) segments.fields.push_back(declaration + ";");
-        else declarations[value.first] += declaration + "{};\n";
+        if (value.first == value.last) {
+            declarations[value.first] += declaration + "{};\n";
+        } else if (poolFrame && value.type != "bool") {
+            pools[value.type].push_back(&value);
+        } else {
+            segments.fields.push_back(declaration + ";");
+            value.frameCell = "frame." + value.name;
+        }
+    }
+    for (auto& [type, live] : pools) {
+        if (live.size() == 1) {
+            auto& value = *live.front();
+            segments.fields.push_back(value.type + " " + value.name + ";");
+            value.frameCell = "frame." + value.name;
+            continue;
+        }
+        std::ranges::stable_sort(live, {}, &SegmentValue::first);
+        using OccupiedCell = std::pair<std::size_t, std::size_t>;
+        std::priority_queue<OccupiedCell, std::vector<OccupiedCell>, std::greater<>> occupied;
+        const auto name = "grh_locals_" + number(segments.fields.size());
+        std::size_t count = 0;
+        for (auto* value : live) {
+            std::size_t cell;
+            // A segment may use both values. Recycle only after the last
+            // referencing segment of the previous occupant has returned.
+            if (!occupied.empty() && occupied.top().first < value->first) {
+                cell = occupied.top().second;
+                occupied.pop();
+            } else {
+                cell = count++;
+            }
+            occupied.emplace(value->last, cell);
+            value->frameCell = "frame." + name + "[" + number(cell) + "]";
+        }
+        segments.fields.push_back(std::string(type) + " " + name + "[" + number(count) + "];");
     }
     for (auto& statement : statements) renderSegmentReferences(statement.code, values);
     std::size_t begin = 0;

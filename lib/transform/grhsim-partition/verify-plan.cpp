@@ -1296,12 +1296,84 @@ std::vector<std::string> verifyLocalPlan(const Graph& graph, const partition::Sc
     return errors;
 }
 
+namespace {
+
+bool checkSegmentFrame(const Shape::NodeSegments& segments, const std::vector<Statement>& statements,
+                       std::string_view epilogue)
+{
+    const auto identifierChar = [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; };
+    struct Field {
+        std::size_t cells = 0;
+        bool referenced = false;
+    };
+    const auto parseIndex = [](std::string_view text, std::size_t& index) {
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), index);
+        return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+    };
+    std::unordered_map<std::string_view, Field> fields;
+    for (const std::string_view declaration : segments.fields) {
+        if (!declaration.ends_with(';')) return false;
+        const auto initializer = declaration.find(" = ");
+        auto end = initializer == std::string_view::npos ? declaration.size() - 1 : initializer;
+        Field field;
+        if (end != 0 && declaration[end - 1] == ']') {
+            const auto bracket = declaration.rfind('[', end - 1);
+            if (bracket == std::string_view::npos ||
+                !parseIndex(declaration.substr(bracket + 1, end - bracket - 2), field.cells) ||
+                field.cells == 0)
+                return false;
+            end = bracket;
+        }
+        auto begin = end;
+        while (begin > 0 && identifierChar(declaration[begin - 1])) --begin;
+        if (begin == 0 || declaration[begin - 1] != ' ' || begin == end ||
+            !fields.try_emplace(declaration.substr(begin, end - begin), field).second)
+            return false;
+    }
+    const auto checkReferences = [&](std::string_view code) {
+        constexpr std::string_view prefix = "frame.";
+        for (std::size_t i = 0; i < code.size(); ++i) {
+            if (code[i] == '"' || code[i] == '\'') {
+                const auto quote = code[i];
+                while (++i < code.size() && code[i] != quote)
+                    if (code[i] == '\\' && i + 1 < code.size()) ++i;
+                continue;
+            }
+            if (code[i] != 'f' || (i > 0 && (identifierChar(code[i - 1]) || code[i - 1] == '.')) ||
+                !code.substr(i).starts_with(prefix))
+                continue;
+            const auto begin = i + prefix.size();
+            auto end = begin;
+            while (end < code.size() && identifierChar(code[end])) ++end;
+            const auto field = fields.find(code.substr(begin, end - begin));
+            if (field == fields.end()) return false;
+            if (field->second.cells != 0) {
+                const auto close = code.find(']', end);
+                std::size_t index;
+                if (end == code.size() || code[end] != '[' || close == std::string_view::npos ||
+                    !parseIndex(code.substr(end + 1, close - end - 1), index) || index >= field->second.cells)
+                    return false;
+                end = close + 1;
+            }
+            field->second.referenced = true;
+            i = end - 1;
+        }
+        return true;
+    };
+    return std::ranges::all_of(statements, [&](const auto& statement) { return checkReferences(statement.code); }) &&
+           checkReferences(epilogue) &&
+           std::ranges::all_of(fields, [](const auto& field) { return field.second.referenced; });
+}
+
+} // namespace
+
 std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedule& schedule,
                                     const Shape& shape, std::size_t threads, const partition::LocalPlan* local)
 {
     std::vector<std::string> issues;
     if (shape.nodes.size() != schedule.nodes.size() || shape.nodeGates.size() != schedule.nodes.size() ||
         shape.nodeSegments.size() != schedule.nodes.size() ||
+        shape.nodeEpilogues.size() != schedule.nodes.size() ||
         shape.nba.size() != schedule.states.size() || shape.nodeDispatchStatements.size() != schedule.nodes.size() ||
         shape.nodeUsesActivityTables.size() != schedule.nodes.size() ||
         (local && local->nodes.size() != schedule.nodes.size())) {
@@ -1386,11 +1458,14 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
             } else if (gate.empty() || (gate == "true") != schedule.nodes[i].gate.empty()) {
                 sections[i].emplace_back(label + " has an inconsistent event gate");
             }
-            const auto& ends = shape.nodeSegments[i].ends;
+            const auto& segments = shape.nodeSegments[i];
+            const auto& ends = segments.ends;
             if ((!ends.empty() && (ends.front() == 0 || ends.back() != shape.nodes[i].size() ||
                                    std::ranges::adjacent_find(ends, std::greater_equal{}) != ends.end())) ||
-                (ends.empty() && !shape.nodeSegments[i].fields.empty()))
+                (ends.empty() && !segments.fields.empty()))
                 sections[i].emplace_back(label + " has inconsistent segment boundaries");
+            if (!ends.empty() && !checkSegmentFrame(segments, shape.nodes[i], shape.nodeEpilogues[i]))
+                sections[i].emplace_back(label + " has inconsistent segment frame storage");
             const auto& members = schedule.nodes[i].members;
             if (schedule.partitionMode == PartitionMode::EventTwoLayer && local &&
                 local->nodes[i].members.size() != members.size()) {

@@ -402,6 +402,28 @@ bool externallyObservesOutputs(const Graph& graph, OperationId op) {
     return task == "finish" || task == "stop" || task == "fatal";
 }
 
+constexpr std::size_t segmentSourceBudget = 224 * 1024;
+
+std::vector<std::size_t> limitSegmentSource(std::span<const Statement> statements,
+                                            std::span<const std::size_t> ends)
+{
+    std::vector<std::size_t> limited;
+    std::size_t begin = 0;
+    for (const auto end : ends) {
+        std::size_t bytes = 0;
+        for (; begin < end; ++begin) {
+            const auto next = statements[begin].code.size();
+            if (bytes != 0 && bytes + next > segmentSourceBudget) {
+                limited.push_back(begin);
+                bytes = 0;
+            }
+            bytes += next;
+        }
+        limited.push_back(end);
+    }
+    return limited;
+}
+
 // Mark references as they are lowered so segmentation can find the exact
 // live values, including the operands introduced by local rewrites.
 class SegmentLocals {
@@ -414,17 +436,17 @@ public:
 
     void finish(std::vector<Statement>& statements, std::vector<std::size_t> ends,
                 Shape::NodeSegments& segments, std::span<DecodeShape> decoders,
-                std::span<const std::size_t> families) {
+                std::span<const std::size_t> families, bool poolFrame) {
         std::size_t begin = 0;
         for (std::size_t segment = 0; segment < ends.size(); ++segment) {
             for (; begin < ends[segment]; ++begin) {
                 shape_detail::visitSegmentReferences(statements[begin].code, values_, [&](auto, auto, auto& value) {
                     if (value.first == partition::noNode) value.first = segment;
-                    else value.shared |= value.first != segment;
+                    value.last = segment;
                 });
             }
         }
-        renderSegmentStorage(statements, ends, values_, segments);
+        renderSegmentStorage(statements, ends, values_, segments, poolFrame);
         for (const auto family : families) renderSegmentReferences(decoders[family].input, values_);
         if (ends.size() > 1 || !segments.fields.empty()) segments.ends = std::move(ends);
     }
@@ -604,7 +626,7 @@ bool arrayWrite(const Graph& graph, const States& states, OperationId op) {
 std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
                                   std::span<const OperationId> operations, bool nba,
                                   std::size_t maxFunctionOps, bool sharedEnable,
-                                  std::span<const LocalMember> rewrites) {
+                                  std::span<const LocalMember> rewrites, bool limitSource = false) {
     const auto direct = [&](std::size_t index) {
         return !rewrites.empty() && rewrites[index].directArrayWrite;
     };
@@ -636,12 +658,17 @@ std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
     std::size_t irregularBegin = 0;
     const auto flushIrregular = [&](std::size_t end) {
         while (irregularBegin < end) {
-            const auto count = std::min(maxFunctionOps, end - irregularBegin);
-            const auto batch = operations.subspan(irregularBegin, count);
+            const auto limit = std::min(maxFunctionOps, end - irregularBegin);
+            std::size_t count = 0;
             std::string body;
-            for (std::size_t j = 0; j < count; ++j)
-                body += lowering.write(batch[j], nba, {}, {}, sharedEnable, direct(irregularBegin + j));
-            statements.push_back(arrayWriteBatch(batch, std::move(body)));
+            for (; count < limit; ++count) {
+                const auto index = irregularBegin + count;
+                auto write = lowering.write(operations[index], nba, {}, {}, sharedEnable, direct(index));
+                if (limitSource && count != 0 && body.size() + write.size() > segmentSourceBudget)
+                    break;
+                body += write;
+            }
+            statements.push_back(arrayWriteBatch(operations.subspan(irregularBegin, count), std::move(body)));
             irregularBegin += count;
         }
     };
@@ -1064,7 +1091,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         };
         ValueNames privateLoads, privateConditions;
         auto inside = scope.withCaches(privateLoads, privateConditions);
-        std::size_t cacheStatements = 0;
+        std::size_t extraStatements = 0;
         std::size_t loadIndex = 0, conditionIndex = 0, runIndex = 0;
         std::string runEnabled;
         const auto endSegment = [&] {
@@ -1085,11 +1112,11 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 }
                 while (loadIndex < outerLoads.size() && outerLoads[loadIndex]->member == begin) {
                     outerCache(*outerLoads[loadIndex++], false, *loads);
-                    ++cacheStatements;
+                    ++extraStatements;
                 }
                 while (conditionIndex < outerConditions.size() && outerConditions[conditionIndex]->member == begin) {
                     outerCache(*outerConditions[conditionIndex++], true, *conditions);
-                    ++cacheStatements;
+                    ++extraStatements;
                 }
             }
             if (decoders) {
@@ -1141,7 +1168,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     while (i < std::min(run.end, chunkEnd) && arrayWrite(graph, states, operations[i]) &&
                            !guardedLoads.contains(i) && !guardedConditions.contains(i)) ++i;
                     auto statements = arrayWrites(graph, inside, operations.subspan(begin, i - begin),
-                                                        false, maxFunctionOps, true, rewriteRange(begin, i - begin));
+                                                        false, maxFunctionOps, true, rewriteRange(begin, i - begin),
+                                                        eventTwoLayer && slots);
+                    // Keep each generated write statement a complete scope so
+                    // source-size cuts can also land inside a shared run.
                     for (auto& statement : statements) batch.statements.push_back(std::move(statement));
                 } else {
                     batch.statements.push_back(inside.groupWrite(op, direct(begin)));
@@ -1149,8 +1179,14 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 if (slots) {
                     // The enable is sampled once even if writes mutate the
                     // storage from which it was computed.
-                    batch.statements[firstWrite].code.insert(0, openGuard(runEnabled) + preparation);
-                    batch.statements.back().code += closeGuard;
+                    if (eventTwoLayer) {
+                        batch.statements[firstWrite].code.insert(0, preparation);
+                        for (auto j = firstWrite; j < batch.statements.size(); ++j)
+                            batch.statements[j].code = guarded(runEnabled, batch.statements[j].code);
+                    } else {
+                        batch.statements[firstWrite].code.insert(0, openGuard(runEnabled) + preparation);
+                        batch.statements.back().code += closeGuard;
+                    }
                 } else {
                     batch.statements[first].code.insert(0, preparation);
                 }
@@ -1189,14 +1225,41 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                        (conditionIndex == outerConditions.size() || outerConditions[conditionIndex]->member != i)) ++i;
                 if (i - begin > maxFunctionOps || (slots && i - begin > 1)) {
                     auto statements = arrayWrites(graph, scope, operations.subspan(begin, i - begin), peeled,
-                                                        maxFunctionOps, false, rewriteRange(begin, i - begin));
+                                                        maxFunctionOps, false, rewriteRange(begin, i - begin),
+                                                        eventTwoLayer && slots);
                     for (auto& statement : statements) batch.statements.push_back(std::move(statement));
                     continue;
                 }
             }
             for (auto j = begin; j < i; ++j) {
+                const auto operation = operations[j];
+                const auto* member = local ? &local->members[j] : nullptr;
+                if (eventTwoLayer && slots && graph.opKind(operation) == grh::op::combArrayUpdate &&
+                    (!member || (!member->replacement && member->expression < 0))) {
+                    const auto name = "grh_c_assembly_" + number(operation.index);
+                    auto assembly = scope.assembly(operation, name);
+                    std::size_t bytes = 0;
+                    for (const auto& step : assembly->steps) bytes += step.size();
+                    if (bytes > segmentSourceBudget) {
+                        // Keep the partial array private until the last update
+                        // and carry it across generated functions by reference.
+                        const auto accumulator = slots->add(std::move(assembly->type), name);
+                        batch.statements.push_back({operation, assignment(accumulator, assembly->initial)});
+                        for (auto& step : assembly->steps) {
+                            std::size_t offset = 0;
+                            while ((offset = step.find(name, offset)) != std::string::npos) {
+                                step.replace(offset, name.size(), accumulator);
+                                offset += accumulator.size();
+                            }
+                            batch.statements.push_back({operation, std::move(step)});
+                        }
+                        batch.statements.push_back({operation, scope.publish(graph.opResults(operation).front(), accumulator)});
+                        extraStatements += assembly->steps.size() + 1;
+                        continue;
+                    }
+                }
                 auto lowered = lower(scope, operations[j], Phase::Compute, peeled,
-                                     local ? &local->members[j] : nullptr);
+                                     member);
                 if (local && !local->provenanceAliases.empty()) {
                     if (const auto common = local->provenanceAliases.find(operations[j]);
                         common != local->provenanceAliases.end()) {
@@ -1209,7 +1272,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             }
         }
         if (slots) endSegment();
-        return cacheStatements;
+        return extraStatements;
     };
     const auto blocks = [maxFunctionOps](std::size_t operations) {
         return operations / maxFunctionOps + (operations % maxFunctionOps != 0);
@@ -1371,58 +1434,75 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 return planGuardedWrites(graph, node, persistentValues, eventTwoLayer, &decoderInputs);
             }();
             const auto& guards = rewrite && rewrite->guards ? *rewrite->guards : fallback;
-            const bool splitNode = segmentLargeSupernodes && node.members.size() > maxFunctionOps;
-            auto* segments = splitNode ? &shape.nodeSegments[slot] : nullptr;
-            SegmentLocals segmentLocals;
-            std::vector<std::size_t> ends;
-            std::size_t omitted = 0;
-            const auto local = splitNode
-                ? segmentValues(graph, node.members, computeNames, elements, guards, rewrite, segmentLocals)
-                : localValues(graph, node.members, computeNames, "grh_l_", batch.statements,
-                              elements, guards.deferred, rewrite, &omitted);
-            ValueNames loads, conditions;
-            shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
-            const auto compute = Lowering(graph, Phase::Compute, computeNames, computeNames, states,
-                                          boundaries, shape.activity, activitySlot, !detectors(node).empty(), &local,
-                                          &elements, aggregated, &valuePublications, &statePublications,
-                                          rewrite, &loads, &conditions)
-                                      .withEventValues(eventTwoLayer ? &eventNames : nullptr);
-            for (std::size_t i = 0; i < aggregated.size(); ++i)
-                appendActivityAccumulator(shape.activity, activitySlot, aggregated[i],
-                                         eventPublications ? eventPublications->words[i].backward : backwardMasks[i],
-                                         shape.nodePrologues[slot], shape.nodeEpilogues[slot], segments);
-            // The dispatcher consumes activity only after this node returns.
-            auto& prologue = shape.nodePrologues[slot];
-            auto& epilogue = shape.nodeEpilogues[slot];
-            appendPublications(valuePublications, "grh_value_changed_", prologue, epilogue,
-                [&](std::size_t row) { return shape.activity.valueTableChanged(row); }, segments);
-            appendPublications(statePublications, "grh_state_changed_", prologue, epilogue,
-                [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
-            shape.nodeGates[slot] = gate(graph, event, detectors(node));
-            const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)
-                                      .withSegmentFrame(splitNode).withSamples(shape.sampling);
-            // Each family reads one common input. Its earliest row follows
-            // that input and precedes every row consumer, so one lookup can
-            // execute there even when independent operations interleave rows.
-            decoders.statements.reserve(node.decodeFamilies.size());
-            for (std::size_t i = 0; i < node.decodeFamilies.size(); ++i) {
-                const auto id = node.decodeFamilies[i];
-                const auto& family = schedule.decodeFamilies[id];
-                const auto& members = decodeMembers[i];
-                if (members.empty() || members.size() != family.rows.size())
-                    throw std::logic_error("Decoder family members differ from the Compute schedule");
-                auto& layout = shape.decodeFamilies[id];
-                layout = planDecoder(family, slot, scope.storage(family.input), computeNames, boundaries, shape.activity);
-                decoders.statements.push_back(lowerDecoder(family, id, members, layout, shape.activity,
-                                                           activitySlot, graph, publications));
-                shape.nodeUsesActivityTables[slot] |= !layout.words.empty();
+            const auto lowerNode = [&](bool splitNode) {
+                auto* segments = splitNode ? &shape.nodeSegments[slot] : nullptr;
+                SegmentLocals segmentLocals;
+                std::vector<std::size_t> ends;
+                std::size_t omitted = 0;
+                const auto local = splitNode
+                    ? segmentValues(graph, node.members, computeNames, elements, guards, rewrite, segmentLocals)
+                    : localValues(graph, node.members, computeNames, "grh_l_", batch.statements,
+                                  elements, guards.deferred, rewrite, &omitted);
+                ValueNames loads, conditions;
+                shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
+                const auto compute = Lowering(graph, Phase::Compute, computeNames, computeNames, states,
+                                              boundaries, shape.activity, activitySlot, !detectors(node).empty(), &local,
+                                              &elements, aggregated, &valuePublications, &statePublications,
+                                              rewrite, &loads, &conditions)
+                                          .withEventValues(eventTwoLayer ? &eventNames : nullptr);
+                for (std::size_t i = 0; i < aggregated.size(); ++i)
+                    appendActivityAccumulator(shape.activity, activitySlot, aggregated[i],
+                                             eventPublications ? eventPublications->words[i].backward : backwardMasks[i],
+                                             shape.nodePrologues[slot], shape.nodeEpilogues[slot], segments);
+                // The dispatcher consumes activity only after this node returns.
+                auto& prologue = shape.nodePrologues[slot];
+                auto& epilogue = shape.nodeEpilogues[slot];
+                appendPublications(valuePublications, "grh_value_changed_", prologue, epilogue,
+                    [&](std::size_t row) { return shape.activity.valueTableChanged(row); }, segments);
+                appendPublications(statePublications, "grh_state_changed_", prologue, epilogue,
+                    [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
+                shape.nodeGates[slot] = gate(graph, event, detectors(node));
+                const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)
+                                          .withSegmentFrame(splitNode).withSamples(shape.sampling);
+                // Each family reads one common input. Its earliest row follows
+                // that input and precedes every row consumer, so one lookup can
+                // execute there even when independent operations interleave rows.
+                decoders.statements.clear();
+                decoders.statements.reserve(node.decodeFamilies.size());
+                for (std::size_t i = 0; i < node.decodeFamilies.size(); ++i) {
+                    const auto id = node.decodeFamilies[i];
+                    const auto& family = schedule.decodeFamilies[id];
+                    const auto& members = decodeMembers[i];
+                    if (members.empty() || members.size() != family.rows.size())
+                        throw std::logic_error("Decoder family members differ from the Compute schedule");
+                    auto& layout = shape.decodeFamilies[id];
+                    layout = planDecoder(family, slot, scope.storage(family.input), computeNames, boundaries, shape.activity);
+                    decoders.statements.push_back(lowerDecoder(family, id, members, layout, shape.activity,
+                                                               activitySlot, graph, publications));
+                    shape.nodeUsesActivityTables[slot] |= !layout.words.empty();
+                }
+                const auto extraStatements = lowerWrites(scope, node.members, batch, false, guards, rewrite,
+                    &loads, &conditions, &omitted, splitNode ? &segmentLocals : nullptr, splitNode ? &ends : nullptr,
+                    decoders.statements.empty() ? nullptr : &decoders);
+                shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - extraStatements;
+                if (segments) {
+                    if (eventTwoLayer) ends = limitSegmentSource(batch.statements, ends);
+                    segmentLocals.finish(batch.statements, std::move(ends), *segments, shape.decodeFamilies,
+                                         node.decodeFamilies, eventTwoLayer);
+                }
+            };
+            const bool splitByMembers = segmentLargeSupernodes && node.members.size() > maxFunctionOps;
+            lowerNode(splitByMembers);
+            if (eventTwoLayer && segmentLargeSupernodes && !splitByMembers) {
+                std::size_t bytes = shape.nodePrologues[slot].size() + shape.nodeEpilogues[slot].size();
+                for (const auto& statement : batch.statements) bytes += statement.code.size();
+                if (bytes > segmentSourceBudget) {
+                    batch = {};
+                    shape.nodePrologues[slot].clear();
+                    shape.nodeEpilogues[slot].clear();
+                    lowerNode(true);
+                }
             }
-            const auto cacheStatements = lowerWrites(scope, node.members, batch, false, guards, rewrite,
-                &loads, &conditions, &omitted, splitNode ? &segmentLocals : nullptr, splitNode ? &ends : nullptr,
-                decoders.statements.empty() ? nullptr : &decoders);
-            shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - cacheStatements;
-            if (segments)
-                segmentLocals.finish(batch.statements, std::move(ends), *segments, shape.decodeFamilies, node.decodeFamilies);
             return;
         }
         slot -= nodeCount;

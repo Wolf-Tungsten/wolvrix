@@ -79,8 +79,8 @@ struct ArrayWriteRow {
 std::string arrayWriteLoop(std::span<const ArrayWriteRow> rows,
                            std::span<const std::size_t> columns, std::string_view body);
 void renderSegmentStorage(std::vector<Statement>& statements, std::span<const std::size_t> ends,
-                          std::span<const partition::shape_detail::SegmentValue> values,
-                          Shape::NodeSegments& segments);
+                          std::span<partition::shape_detail::SegmentValue> values,
+                          Shape::NodeSegments& segments, bool poolFrame);
 void renderSegmentReferences(std::string& code, std::span<const partition::shape_detail::SegmentValue> values);
 
 void appendPublications(const PublicationRows& rows, std::string_view prefix,

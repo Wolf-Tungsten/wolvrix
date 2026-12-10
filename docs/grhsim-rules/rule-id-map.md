@@ -21,6 +21,7 @@
 | S3 / R14 活动字事件资格 | P-15、P-25、E-08、E-14、计划校验 | 为自身及继承事件的规范检测器分配持久脉冲槽，三种活动字扫描以 `has_event` 守卫 `G` | v2 的 `sn_event`，由其派生的 Event 持久槽、`Shape::nodeGates` 与 `eligible` |
 | S3 / R16 求值入口与 NBA | E-05、E-06、E-20、E-21 | 从已验证的计划生成 `init()`、按需 `bool p_event()`、带本轮事件参数的 Compute／NBA 和收敛后的输出 | v2 的 `partitionMode`、有序事件锥与 NBA 列表，运行时由模型维护 `need_event_` 和每轮的 `has_event` |
 | S3 / R17 解码混箱 | P-01、P-22、E-08、E-19、计划校验 | 阶段一候选至少八行，过滤后活跃族至少一行。按箱内拓扑执行各族查找，保持结果，新旧行变化按活动字发布 | `grhsim.partition.decode-families` 的 `ownerBox` 与逐行记录、箱内有序成员、派生的 `Node::decodeFamilies` 与逐族 `Shape` |
+| S3 / R18 大箱函数切分 | P-23、E-06、P-24 | `event-two-layer` 默认开启，旧模式默认关闭。显式 `-segment-large-supernodes=0/1` 可覆盖 | v2 的 `partitionMode` 与有序成员，派生的 `Shape::NodeSegments` 与 `Skeleton::functionGroups` |
 
 头部的 `partitionMode` 决定节点行格式及阶段三采用的调度校验。分图和计划入口的诊断见[检查清单](partition-rules.md#校验清单)及[事件校验清单](partition-rules.md#事件校验清单)。
 

@@ -9,7 +9,7 @@
 | E-03 | 活动表声明与定义 | 在表头和各组源文件中按既定顺序声明、定义活动表。 |
 | E-04 | 系统文件描述符分配与路由 | 按系统文件函数和任务的描述符语义打开、路由和关闭文件。 |
 | E-05 | 求值入口与轮相序 | 在轮前采样输入，按 Event、Compute、NBA 迭代。事件模式按需采样 Event，收敛后发布输出并运行效果。 |
-| E-06 | 阶段分批、作用域与超节点分段 | 按给定作用域、函数预算和段界发射批及片段，共享跨段帧。 |
+| E-06 | 阶段分批、作用域与超节点分段 | 按给定作用域、函数预算和段界生成批函数及段函数，共享跨段帧。 |
 | E-07 | 固定点体与迭代入口 | 发射固定点子图的输入、迭代及收敛后的结果发布。 |
 | E-08 | Compute 活动字分派 | 按槽和活动字筛选可执行节点。事件模式按本轮 `has_event` 计算边沿槽资格。 |
 | E-09 | 运行时计数与快照 | 在固定求值点、状态变更和位发布点计数，写出运行时快照及节点表。 |
@@ -138,7 +138,7 @@
 ### E-06 阶段分批、作用域与超节点分段
 
 - **做什么** 将连续语句、作用域或预定节点段写为函数与有序调用。批函数保留入口的参数和限定符，跨段值经同一帧传递。
-- **何时适用** 按 P-23 的批次方案发射，叶预算为正数 `maxFunctionOps`，后续各层为 `max(2, maxFunctionOps)` 项，严格超限才切，项为整条语句或一个既定调用。
+- **何时适用** 按 P-23 的批次方案生成代码。叶预算为正数 `maxFunctionOps`，后续各层为 `max(2, maxFunctionOps)` 项，严格超限才切，项为整条语句或一个既定调用。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -147,10 +147,10 @@
   | Event/Output 块数至多 1 | 正文直接进入阶段入口，保留完整作用域。 |
   | Event/Output 至少两块 | 按形态给出的块结束下标生成 `p_event_scope_N` 或 `p_output_scope_N`，作用域调用按序分批。`event-two-layer` 的 Event 作用域和批函数共享 `bool& has_event`，旧模式的 Event 和两种模式的 Output 使用无参调用。 |
   | `shape.nodeSegments[N].ends` 为空 | 节点语句直接接入正文，保留非空前序和尾序。 |
-  | `shape.nodeSegments[N].ends` 非空 | 按界限生成 `[[gnu::noinline]] void compute_node_N_segment_K`。非空前序和尾序包住按序分批的段调用。段签名含 `[[maybe_unused]] bool& changed`，相应有效模式启用时加 `activeWord` 或 `grh_count_changed` 的引用。有帧时在末参传帧引用。 |
+  | `shape.nodeSegments[N].ends` 非空 | 按界限生成 `[[gnu::noinline]] void compute_node_N_segment_K`。箱尾统一发布合并活动通知。各段共享事件模式的 `bool& again` 或旧模式的 `bool& changed`，按设置传入 `activeWord`、`grh_count_changed` 及帧引用。事件重采样继续使用模型成员 `need_event_`。 |
   | `shape.nodeSegments[N].fields` 非空 | 声明 `GRHFrame_N` 类型，分段正文构造一个帧供各段共用。 |
 
-- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647。shape 的 `-segment-large-supernodes` 默认 0，对应 `--segment-large-supernodes`、`--event-staged-segment-large-supernodes` 默认省略，`GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES` 默认空。有效活动字和计数设置见 E-08、E-09。块规划、段界及字段见 P-15、P-23。
+- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
 - **例子** 节点 1071 有两段且共用帧字段，未启用活动字和动态计数 → `GRHFrame_1071 frame;`，逐次调用 `compute_node_1071_segment_0(changed, frame)` 和 `compute_node_1071_segment_1(changed, frame)`，尾序可读取帧上的通知掩码。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`、`addInput`、`addEvent`、`addOutput`、`addPhase`、`addCone`、`computeFrame`、`takeComputeBody`、`addCompute`、`addLegacyComputeWord`、`addStraightComputeWord`、`addSwitchComputeWord`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
@@ -586,7 +586,7 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | 来源开启时计划校验报告须无缺失。香山开启往返校验时从检查点在新会话重放，规范 JSON 字节相同。关闭自动检查点时须给模型目录并关闭往返 | `FIRRTL provenance missing for … operations`、`Partition plan checkpoint round trip changed stable GRH JSON bytes`、`--no-store-grh-checkpoints requires --emit-cpp-dir`、`--no-store-grh-checkpoints requires --no-roundtrip-verify` | `scripts/grhsim/emit.py` · `run_emit`、`generate_from_existing_entry`；`scripts/wolvrix_xs_grhsim.py` · `parse_args`、`run_event_staged` |
 | 有 LocalPlan 时按原图、冻结分区和快照选项重算成员改写、表达式、替换和值别名、装载、谓词缓存及守卫。旧模式比对节点、总量及组合／写／调用三类统计；`event-two-layer` 按实际混箱成员重放，不读取三类 `NodeKind` 投影。 | `Stage-three local plan has the wrong node count`、`Invalid stage-three local rewrite in node …`、`Stage-three local rewrite count does not match its node plans` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyLocalPlan`；`lib/transform/grhsim-partition/local.cpp` · `replayLocalNodes`、`NodePlanner::run` |
 | Compute 语句、事件门、分段、分派项数、活动表标记、可选局部计划的长度等于节点数，NBA 行数等于状态数；类名和文件名非空，边界值数目与顺序不变 | 尺寸错提前结束 Shape 校验，报 `Shape partition, gates or NBA table differ from the stage-two checkpoint`；另有 `Shape lacks model class or file name`、`Shape boundary count differs from the stage-two checkpoint`、`Shape changed boundary for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
-| 旧模式的 Compute 门文本非空且仅空事件门列表对应 `true`。各模式的段端点首项大于 0、递增并以语句数结束，无端点时帧字段为空 | `Compute node … has an inconsistent event gate`、`Compute node … has inconsistent segment boundaries` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
+| 旧模式的 Compute 门文本非空且仅空事件门列表对应 `true`。各模式的段端点首项大于 0、递增并以语句数结束，无端点时帧字段为空。分段语句与箱尾使用的帧字段须各有一个声明，每个帧字段须被引用，复用帧槽的下标须在声明范围内 | `Compute node … has an inconsistent event gate`、`Compute node … has inconsistent segment boundaries`、`Compute node … has inconsistent segment frame storage` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
 | `event-two-layer` 的存活箱须有 `⊤` 或非空规范 `G`。核对 `G` 中每个检测器都有独立声明的 Event 持久脉冲槽及对应 Event 语句的写入，并据此复算 `Shape::nodeGates`，`⊤` 为 `true`，`G` 为各脉冲的逻辑或 | `has a missing or invalid sn_event`、`Event detector has no persistent Event slot`、`Event detector persistent slot is not written by p_event`、`has an inconsistent sn_event gate` | `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`；`lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
 | `event-two-layer` 的混箱边界值及其持久槽与调度顺序一一对应。关闭活动驱动输出时 `outputPorts` 为空，`deferredOutputs` 为假，Output／afterOutput 的值来源分别绑定相位局部／Output 持久槽、真实 Compute 发布槽或输入槽，端口覆盖普通输出和 inout `_out`／`_oe`。Output 语句覆盖 Output 锥，延迟显示语句位于收敛后输出序列 | `Event Shape boundary storage differs from the schedule`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape`、`checkStatements`、`checkOutputPorts` |
 | Compute、Event、Output、每个 NBA 状态及固定点体的每条语句正文非空，来源操作按预期覆盖成员。主操作与最近消费的操作相同时跳过重复推进，无标记语句保留上次位置，有 `additionalOperations` 时逐个推进。只有非解码族且 LocalPlan 标记省略时剔除预期成员 | `… contains an empty statement`、`… expected shape for …, found operation #…`、`… missing shape for …`、`Compute node … has an inconsistent local member plan` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkStatements`、`verifyShape` |

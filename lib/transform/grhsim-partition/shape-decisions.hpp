@@ -32,7 +32,8 @@ struct SegmentValue {
     std::string type;
     std::string name;
     std::size_t first = noNode;
-    bool shared = false;
+    std::size_t last = noNode;
+    std::string frameCell;
 };
 
 // Lowering puts a slot marker at each reference. Walk exactly the markers in

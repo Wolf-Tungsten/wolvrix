@@ -1,3 +1,4 @@
+#include "../../lib/transform/grhsim-event-session.hpp"
 #include "core/load.hpp"
 #include "core/store.hpp"
 #include "transform/grhsim-partition/decode.hpp"
@@ -823,9 +824,9 @@ fs::path eventModelWork;
 fs::path eventModelRepository;
 
 void runEventPass(Design& design, SessionStore& session, std::string_view name,
-                  std::initializer_list<std::string_view> arguments = {}) {
+                  std::span<const std::string_view> arguments) {
     std::string error;
-    auto pass = transform::makePass(name, std::span(arguments), error);
+    auto pass = transform::makePass(name, arguments, error);
     require(static_cast<bool>(pass), error);
     PassManager manager(PassManagerOptions{.session = &session});
     manager.addPass(std::move(pass));
@@ -836,29 +837,49 @@ void runEventPass(Design& design, SessionStore& session, std::string_view name,
     throw std::runtime_error(std::string(name) + ": " + error);
 }
 
+void runEventPass(Design& design, SessionStore& session, std::string_view name,
+                  std::initializer_list<std::string_view> arguments = {}) {
+    runEventPass(design, session, name, std::span(arguments));
+}
+
 struct EventModelOptions {
     bool localActivityWord = transform::emit::defaultActivityWordRegisters;
     bool dynamicCounts = false;
-    bool segment = false;
+    std::optional<bool> segment;
+    std::size_t maxFunctionOps = 0;
     std::string inspectInternals;
 };
 
+using PlanInspection = std::function<void(const Graph&, const transform::event_staged::SessionPlan&)>;
+
+void shapeEventModel(Design& design, SessionStore& session, const EventModelOptions& options) {
+    const auto wordOption = options.localActivityWord ? "-activity-word-registers=1" : "-activity-word-registers=0";
+    const auto countOption = options.dynamicCounts ? "-dynamic-counts=1" : "-dynamic-counts=0";
+    runEventPass(design, session, "grhsim-partition-local");
+    std::vector<std::string_view> arguments{"-elide-perf-counters=0", wordOption, countOption};
+    const auto budget = "-max-function-ops=" + std::to_string(options.maxFunctionOps);
+    if (options.maxFunctionOps != 0) arguments.push_back(budget);
+    if (options.segment)
+        arguments.push_back(*options.segment ? "-segment-large-supernodes=1" : "-segment-large-supernodes=0");
+    runEventPass(design, session, "grhsim-partition-shape", arguments);
+    runEventPass(design, session, "grhsim-partition-verify-plan");
+}
+
 void emitEventModel(Design& design, SessionStore& session, const fs::path& directory,
-                    const EventModelOptions& options) {
+                    const EventModelOptions& options, const PlanInspection& inspect) {
     fs::create_directories(directory);
     const auto wordOption = options.localActivityWord ? "-activity-word-registers=1" : "-activity-word-registers=0";
     const auto countOption = options.dynamicCounts ? "-dynamic-counts=1" : "-dynamic-counts=0";
-    const auto segmentOption = options.segment ? "-segment-large-supernodes=1" : "-segment-large-supernodes=0";
-    runEventPass(design, session, "grhsim-partition-local");
-    if (options.segment)
-        runEventPass(design, session, "grhsim-partition-shape",
-                     {"-elide-perf-counters=0", wordOption, countOption, segmentOption, "-max-function-ops=4"});
-    else
-        runEventPass(design, session, "grhsim-partition-shape", {"-elide-perf-counters=0", wordOption, countOption});
-    runEventPass(design, session, "grhsim-partition-verify-plan");
+    shapeEventModel(design, session, options);
+    if (inspect) {
+        const auto& graph = *design.findGraph("top");
+        inspect(graph, requireSessionValue<transform::event_staged::SessionPlan>(
+                           &session, transform::event_staged::planSessionKey(graph)));
+    }
     runEventPass(design, session, "grhsim-stats", {"-part=emit", "-model-output=" + (directory / "stats.json").string()});
+    const auto budget = "-max-function-ops=" + std::to_string(options.maxFunctionOps == 0 ? 4 : options.maxFunctionOps);
     runEventPass(design, session, "grhsim-partition-skeleton",
-                 {"-elide-perf-counters=0", "-max-function-ops=4", wordOption, countOption});
+                 {"-elide-perf-counters=0", budget, wordOption, countOption});
     runEventPass(design, session, "grhsim-emit", {"-output=" + directory.string(), countOption});
 }
 
@@ -944,7 +965,7 @@ struct EventModelTrace {
     }
 
     void run(Design& design, const staged::Schedule& schedule, bool disk,
-             const EventModelOptions& options = {}) {
+             const EventModelOptions& options = {}, const PlanInspection& inspect = {}) {
         if (directory.empty()) return;
         inputs.close();
         expected.close();
@@ -957,12 +978,12 @@ struct EventModelTrace {
             const auto checkpoint = directory / "partition.json";
             simplify::writeCheckpoint(design, {"top"}, checkpoint);
             auto candidate = LoadJson().loadFile(checkpoint);
-            emitEventModel(candidate, session, model, options);
+            emitEventModel(candidate, session, model, options, inspect);
         } else {
             const auto key = staged::scheduleSessionKey(graph);
             session.emplace(key, std::make_unique<SessionSlotValue<staged::SessionSchedule>>(
                 staged::SessionSchedule{design.instanceId(), graph.id(), design.revision(), schedule, true}));
-            emitEventModel(design, session, model, options);
+            emitEventModel(design, session, model, options, inspect);
         }
         grhsim_test::writeHarness(graph, directory,
                                  true, true, false, false, false, true, options.inspectInternals);
@@ -1905,13 +1926,13 @@ std::string observeDecoderModel(const transform::emit::Shape& shape, staged::Nod
 }
 
 void checkMixedDecoderRun(MixedDecoderFixture& fixture, const staged::Schedule& schedule,
-                          DecodeLookup secondLookup, bool localWord, bool disk, std::string_view name) {
+                          DecodeLookup secondLookup, bool localWord, bool disk, std::string_view name,
+                          std::size_t maxOps, std::optional<bool> segment, const PlanInspection& inspect = {}) {
     const auto& graph = fixture.graph;
-    const auto maxOps = localWord ? 4u : 64u;
     const auto local = staged::buildLocalPlan(graph, schedule, {}, 1);
     // Dynamic counting selects LegacySwitch, so enable it in that variant.
     const auto shape = staged::planShape(fixture.design, graph, schedule, 1, maxOps, !localWord, &local,
-                                         false, localWord, false, localWord);
+                                         false, localWord, false, segment.value_or(true));
     const auto problems = staged::verifyShape(graph, schedule, shape, 1, &local);
     require(problems.empty(), problems.empty() ? "" : problems.front());
     require(shape.decodeFamilies.size() == 2 && shape.activity.slots.size() < 64,
@@ -1934,7 +1955,8 @@ void checkMixedDecoderRun(MixedDecoderFixture& fixture, const staged::Schedule& 
     }
     require(shape.decodeFamilies[0].lookup == DecodeLookup::Offset &&
             shape.decodeFamilies[1].lookup == secondLookup, "Fixture did not exercise the requested lookup forms");
-    if (localWord) require(!shape.nodeSegments[fixture.mixed].fields.empty(), "Expected frame-backed segmented decoder inputs");
+    if (segment.value_or(true))
+        require(!shape.nodeSegments[fixture.mixed].fields.empty(), "Expected frame-backed segmented decoder inputs");
 
     Oracle oracle(graph, probes(graph), nullptr, true, &fixture.design);
     ScheduleInterpreter interpreter(fixture.design, graph, schedule, probes(graph));
@@ -1990,7 +2012,8 @@ void checkMixedDecoderRun(MixedDecoderFixture& fixture, const staged::Schedule& 
     }
     trace.run(fixture.design, schedule, disk,
               {.localActivityWord = localWord, .dynamicCounts = !localWord,
-               .segment = localWord, .inspectInternals = observeDecoderModel(shape, fixture.mixed)});
+               .segment = segment, .maxFunctionOps = maxOps, .inspectInternals = observeDecoderModel(shape, fixture.mixed)},
+              inspect);
 }
 
 void testMixedDecoders() {
@@ -2001,14 +2024,414 @@ void testMixedDecoders() {
         for (const bool local : {true, false}) {
             auto name = std::string(table ? "offset-slot-table" : "offset-sparse-tree") +
                         (local ? "-local-switch" : "-legacy-switch");
-            checkMixedDecoderRun(fixture, schedule, lookup, local, false, name + "-memory");
-            checkMixedDecoderRun(fixture, schedule, lookup, local, true, name + "-disk");
+            const auto maxOps = local ? 4u : 64u;
+            checkMixedDecoderRun(fixture, schedule, lookup, local, false, name + "-memory", maxOps, local);
+            checkMixedDecoderRun(fixture, schedule, lookup, local, true, name + "-disk", maxOps, local);
             require(traceText(eventModelWork / (name + "-memory") / "actual.txt") ==
                     traceText(eventModelWork / (name + "-disk") / "actual.txt"),
                     name + " memory and disk observations differ");
         }
         if (table) checkMixedDecoderRejections(fixture, schedule);
     }
+}
+
+void checkSegmentationSchedule(const staged::Schedule& frozen, const staged::Schedule& actual) {
+    require(actual.partitionMode == frozen.partitionMode && actual.compute == frozen.compute &&
+            actual.semanticOwners == frozen.semanticOwners && actual.nodes.size() == frozen.nodes.size() &&
+            actual.boundaries.size() == frozen.boundaries.size(), "Segmentation changed SN, XV or Compute order");
+    for (std::size_t i = 0; i < frozen.nodes.size(); ++i) {
+        const auto& a = actual.nodes[i];
+        const auto& b = frozen.nodes[i];
+        require(a.members == b.members && a.snEvent == b.snEvent && a.gate == b.gate &&
+                a.decodeFamilies == b.decodeFamilies, "Segmentation changed members or event qualification");
+    }
+    for (std::size_t i = 0; i < frozen.boundaries.size(); ++i) {
+        const auto& a = actual.boundaries[i];
+        const auto& b = frozen.boundaries[i];
+        require(a.value == b.value && a.producer == b.producer && a.consumers == b.consumers &&
+                a.event == b.event && a.output == b.output && a.nba == b.nba,
+                "Segmentation changed a partition boundary");
+    }
+}
+
+void checkSegmentationShape(const transform::emit::Shape& off, const transform::emit::Shape& on) {
+    require(off.nodeGates == on.nodeGates && off.activity.slots == on.activity.slots &&
+            off.activity.topWordMask == on.activity.topWordMask && off.boundaryValues == on.boundaryValues &&
+            off.boundarySlots == on.boundarySlots && off.members == on.members,
+            "Segmentation changed the activity layout or persistent storage");
+    for (std::size_t i = 0; i < off.activity.values.size(); ++i) {
+        const auto& a = off.activity.values[i];
+        const auto& b = on.activity.values[i];
+        require(a.words == b.words && a.fallback == b.fallback && a.eventResample == b.eventResample,
+                "Segmentation changed a cross-box value wake");
+    }
+    for (std::size_t i = 0; i < off.activity.nodePublications.size(); ++i) {
+        const auto& a = off.activity.nodePublications[i];
+        const auto& b = on.activity.nodePublications[i];
+        require(a.words == b.words && a.valueRows == b.valueRows && a.stateRows == b.stateRows &&
+                a.reactivateSites == b.reactivateSites, "Segmentation changed the box-level publications");
+    }
+}
+
+void checkSegmentRejection(const Graph& graph, const transform::event_staged::SessionPlan& plan,
+                           staged::NodeId node) {
+    auto broken = *plan.shape;
+    broken.nodeSegments[node].ends.front() = 0;
+    const auto check = [&](std::string_view expected) {
+        const auto problems = staged::verifyShape(graph, plan.schedule, broken, 1, &*plan.local);
+        require(std::ranges::any_of(problems, [expected](const auto& problem) {
+            return problem.find(expected) != std::string::npos;
+        }), "verifyShape accepted invalid " + std::string(expected));
+    };
+    check("segment boundaries");
+    broken = *plan.shape;
+    auto& fields = broken.nodeSegments[node].fields;
+    const auto guard = std::ranges::find_if(fields, [](const auto& field) {
+        return field.find("grh_write_enabled_") != std::string::npos;
+    });
+    require(guard != fields.end(), "Missing frame-backed guard fixture field");
+    fields.erase(guard);
+    check("frame");
+    std::cout << "PASS verifyShape rejected invalid segment boundary and missing guard frame field\n";
+}
+
+using SegmentInspection = std::function<void(const Graph&, const transform::event_staged::SessionPlan&,
+                                             staged::NodeId)>;
+
+void checkCompiledSegmentation(EventTwoLayerFixture& fixture, const staged::Schedule& schedule, staged::NodeId node,
+                               std::string_view name, const std::vector<Inputs>& steps, bool onDefault,
+                               const SegmentInspection& inspect, std::size_t maxFunctionOps = 8) {
+    std::optional<transform::emit::Shape> unsplit;
+    std::string reference;
+    for (const auto option : {std::optional<bool>(false), std::optional<bool>(true), std::optional<bool>()}) {
+        const bool enabled = option.value_or(onDefault);
+        const auto label = std::string(name) + (option ? (*option ? "-on" : "-off") : "-default");
+        Oracle oracle(fixture.graph, probes(fixture.graph), nullptr, true, &fixture.design);
+        ScheduleInterpreter interpreter(fixture.design, fixture.graph, schedule, probes(fixture.graph));
+        EventModelTrace trace(label);
+        for (const auto& inputs : steps) {
+            const auto expected = oracle.eval(inputs);
+            const auto observed = interpreter.eval(inputs);
+            require(expected.outputs == observed.outputs && expected.states == observed.states &&
+                    expected.effects == observed.effects, label + " differs from graph oracle");
+            trace.record(fixture.graph, inputs, expected, interpreter.roundActivity());
+        }
+        trace.run(fixture.design, schedule, false,
+                  {.localActivityWord = true, .segment = option, .maxFunctionOps = maxFunctionOps},
+                  [&](const auto& graph, const auto& plan) {
+            checkSegmentationSchedule(schedule, plan.schedule);
+            const auto& shape = *plan.shape;
+            const auto& segments = shape.nodeSegments.at(node);
+            require(enabled ? segments.ends.size() > 1 : segments.ends.empty(), label + " selected wrong default");
+            if (option == false) unsplit = shape;
+            checkSegmentationShape(*unsplit, shape);
+            if (enabled && inspect) inspect(graph, plan, node);
+            std::cout << label << " members=" << plan.schedule.nodes[node].members.size()
+                      << " segments=" << segments.ends.size() << " frame=" << segments.fields.size()
+                      << " SN=" << plan.schedule.nodes.size() << " XV=" << plan.schedule.boundaries.size() << '\n';
+        });
+        const auto actual = traceText(eventModelWork / label / "actual.txt");
+        if (option == false) reference = actual;
+        require(actual == reference, label + " differs from the unsegmented compiled trace");
+    }
+}
+
+ValueId segmentationValue(Graph& graph, OperationKind kind, std::string_view name,
+                          std::initializer_list<ValueId> args) {
+    const auto value = graph.createTemporaryValue(logic(16));
+    op(graph, kind, name, args, {value});
+    return value;
+}
+
+void testGuardSegmentation() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 16);
+    state(graph, "selected", logic(16), "16'h0000");
+    const auto prior = read(graph, "selected", logic(16));
+    std::vector<ValueId> values;
+    for (std::size_t i = 0; i < 25; ++i) {
+        const auto suffix = std::to_string(i);
+        const auto key = constant(graph, "key_" + suffix, 16, "16'd" + suffix);
+        values.push_back(segmentationValue(graph, grh::op::add, "next_" + suffix, {data, key}));
+        if (i != 0 && i + 1 != 25) state(graph, "side_" + suffix, logic(16), "16'h0000");
+    }
+    std::vector<OperationId> writers;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto suffix = std::to_string(i);
+        const auto target = i == 0 || i + 1 == values.size() ? "selected" : "side_" + suffix;
+        writers.push_back(write(graph, "store_" + suffix, target, i, {enable, values[i], clk}));
+    }
+    graph.bindOutputPort("selected_out", prior);
+    const auto schedule = fixture.partition([&](Graph& normalized) {
+        for (const auto writer : writers) normalized.setAttr(writer, simplify::writeGroupAttr, int64_t{0});
+    });
+    const auto& box = computeNodeFor(schedule, writers.front());
+    const auto node = static_cast<staged::NodeId>(&box - schedule.nodes.data());
+    std::vector<OperationId> scheduled;
+    for (const auto member : box.members)
+        if (std::ranges::find(writers, member) != writers.end()) scheduled.push_back(member);
+    require(scheduled.size() == writers.size() && scheduled.front() == writers.front() && scheduled.back() == writers.back(),
+            "Guard fixture must put both ordered writes and all other writers in one box");
+    const std::vector<Inputs> steps{{{"clk", 0}, {"enable", 1}, {"data", 55}}, {{"clk", 1}},
+                                    {{"clk", 0}, {"data", 143}}, {{"clk", 1}, {"enable", 0}},
+                                    {{"clk", 0}, {"enable", 1}}, {{"clk", 1}}};
+    checkCompiledSegmentation(fixture, schedule, node, "long-guard", steps, true,
+        [&](const auto& shapedGraph, const auto& plan, auto owner) {
+            const auto& shape = *plan.shape;
+            const auto& local = plan.local->nodes[owner];
+            require(local.guards && std::ranges::any_of(local.guards->runs, [&](const auto& run) {
+                return run.end - run.begin == writers.size() && !run.producers.empty();
+            }), "Guard fixture needs one long sampled enable with private producers");
+            const auto& statements = shape.nodes[owner];
+            const auto& fields = shape.nodeSegments[owner].fields;
+            const auto guard = std::ranges::find_if(fields, [](const auto& field) {
+                return field.find("grh_write_enabled_") != std::string::npos;
+            });
+            require(guard != fields.end(), "Shared enable must cross segment boundaries");
+            const auto name = guard->substr(guard->find("grh_write_enabled_"));
+            const auto end = name.find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789");
+            const auto field = "frame." + name.substr(0, end);
+            require(std::ranges::count_if(statements, [&](const auto& s) {
+                return s.code.find(field + " = ") != std::string::npos;
+            }) == 1,
+                    "The enable must be sampled once");
+            std::vector<OperationId> emitted;
+            for (const auto& statement : statements)
+                if (std::ranges::find(scheduled, statement.operation) != scheduled.end()) {
+                    require(statement.code.find("if (" + field + ")") != std::string::npos,
+                            "Write escaped the sampled guard");
+                    emitted.push_back(statement.operation);
+                }
+            require(emitted == scheduled, "Segmented writes differ from the writer schedule");
+            checkSegmentRejection(shapedGraph, plan, owner);
+        });
+}
+
+void testExpressionSegmentation() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto data = input(graph, "data", 16);
+    const auto salt = input(graph, "salt", 16);
+    const auto enable = input(graph, "enable");
+    const auto mask = constant(graph, "write_mask", 16, "16'hffff");
+    auto chain = data;
+    for (std::size_t i = 0; i < 40; ++i) {
+        const auto name = "chain_" + std::to_string(i);
+        const auto kind = i % 2 == 0 ? grh::op::add : grh::op::bitXor;
+        chain = segmentationValue(graph, kind, name, {chain, salt});
+    }
+    state(graph, "captured", logic(16), "16'h0000", true);
+    const auto writer = write(graph, "capture", "captured", 0, {enable, chain, mask}, grh::op::latchWritePort);
+    const auto show = input(graph, "show");
+    const auto display = op(graph, grh::op::systemTask, "display_chain", {show, chain});
+    graph.setAttr(display, "name", std::string("display"));
+    graph.bindOutputPort("captured_out", read(graph, "captured", logic(16), true));
+    const auto schedule = fixture.partition();
+    const auto& box = computeNodeFor(schedule, graph.valueDef(chain));
+    const auto node = static_cast<staged::NodeId>(&box - schedule.nodes.data());
+    const auto& reader = computeNodeFor(schedule, writer);
+    const auto readerId = static_cast<staged::NodeId>(&reader - schedule.nodes.data());
+    const auto boundary = std::ranges::find(schedule.boundaries, chain, &staged::Boundary::value);
+    require(node != readerId && boundary != schedule.boundaries.end() && boundary->producer == node &&
+            std::ranges::find(boundary->consumers, readerId) != boundary->consumers.end(),
+            "Expression chain needs a cross-box Compute publication");
+    const std::vector<Inputs> steps{{{"data", 1}, {"salt", 301}, {"enable", 1}, {"show", 1}},
+                                    {{"data", 74}, {"salt", 23}}, {{"show", 0}, {"enable", 0}},
+                                    {{"data", 23}}, {{"enable", 1}}, {{"salt", 9}, {"show", 1}}};
+    checkCompiledSegmentation(fixture, schedule, node, "long-expression", steps, true,
+        [&](const auto&, const auto& plan, auto owner) {
+            const auto& shape = *plan.shape;
+            const auto& segments = shape.nodeSegments[owner];
+            require(!segments.fields.empty() && segments.fields.size() < box.members.size(),
+                    "Expression chain needs both frame-backed and segment-local values");
+            const auto pool = std::ranges::find_if(segments.fields, [](const auto& declaration) {
+                return declaration.find(" grh_locals_") != std::string::npos;
+            });
+            require(pool != segments.fields.end(), "Expression chain needs a reusable frame pool");
+            const auto beginName = pool->find(" grh_locals_") + 1;
+            const auto firstCell = "frame." + pool->substr(beginName, pool->find('[', beginName) - beginName) + "[0]";
+            const auto statements = std::span(shape.nodes[owner]);
+            std::size_t begin = 0;
+            std::size_t referencingSegments = 0;
+            for (const auto end : segments.ends) {
+                referencingSegments += std::ranges::any_of(statements.subspan(begin, end - begin), [&](const auto& s) {
+                    return s.code.find(firstCell) != std::string::npos;
+                });
+                begin = end;
+            }
+            require(referencingSegments > 2, "Expression chain must reuse a frame cell across disjoint live intervals");
+            const auto boundaryId = static_cast<std::size_t>(boundary - schedule.boundaries.begin());
+            const auto from = shape.activity.slots[owner];
+            const auto to = shape.activity.slots[readerId];
+            require(shape.activity.activityWordRegisters && from / 64 == to / 64 &&
+                    std::ranges::any_of(shape.activity.valueMasks(boundaryId), [&](const auto& word) {
+                        return word.word == to / 64 && (word.mask & (std::uint64_t{1} << (to % 64))) != 0;
+                    }), "Expression output must notify the same activity word in LocalSwitch");
+        });
+}
+
+void testLegacySegmentationDefault() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 16);
+    const auto salt = input(graph, "salt", 16);
+    auto chain = data;
+    for (std::size_t i = 0; i < 25; ++i) {
+        const auto kind = i % 2 == 0 ? grh::op::add : grh::op::bitXor;
+        chain = segmentationValue(graph, kind, "legacy_chain_" + std::to_string(i), {chain, salt});
+    }
+    state(graph, "held", logic(16), "16'h0");
+    write(graph, "hold", "held", 0, {enable, chain, clk});
+    graph.bindOutputPort("held_out", read(graph, "held", logic(16)));
+    SessionStore firstStage;
+    runEventPass(fixture.design, firstStage, "grhsim-simplify-two-state");
+    simplifyGraph(graph);
+    const auto schedule = partitionGraph(graph, 256);
+    const auto& box = computeNodeFor(schedule, graph.valueDef(chain));
+    const auto node = static_cast<staged::NodeId>(&box - schedule.nodes.data());
+    for (const auto option : {std::optional<bool>(false), std::optional<bool>(true), std::optional<bool>()}) {
+        SessionStore session;
+        session.emplace(staged::scheduleSessionKey(graph), std::make_unique<SessionSlotValue<staged::SessionSchedule>>(
+            staged::SessionSchedule{fixture.design.instanceId(), graph.id(), fixture.design.revision(), schedule, true}));
+        shapeEventModel(fixture.design, session, {.localActivityWord = true, .segment = option, .maxFunctionOps = 8});
+        const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
+            &session, transform::event_staged::planSessionKey(graph));
+        checkSegmentationSchedule(schedule, plan.schedule);
+        const auto& segments = plan.shape->nodeSegments.at(node);
+        require(option.value_or(false) ? segments.ends.size() > 1 : segments.ends.empty(),
+                "Legacy segmentation default or explicit override is incorrect");
+    }
+    std::cout << "PASS legacy segmentation selection (omitted, explicit 0 and explicit 1)\n";
+}
+
+void testDecodeSegmentation() {
+    MixedDecoderFixture fixture(MixedDecoderFixture::table);
+    const auto schedule = fixture.mixedSchedule();
+    std::optional<transform::emit::Shape> unsplit;
+    std::string reference;
+    for (const auto option : {std::optional<bool>(false), std::optional<bool>(true), std::optional<bool>()}) {
+        const auto name = std::string("mixed-decode") + (option ? (*option ? "-on" : "-off") : "-default");
+        checkMixedDecoderRun(fixture, schedule, DecodeLookup::SlotTable, true, false, name, 8, option,
+            [&](const auto&, const auto& plan) {
+                checkSegmentationSchedule(schedule, plan.schedule);
+                const auto& shape = *plan.shape;
+                const auto& segments = shape.nodeSegments.at(fixture.mixed);
+                require(option.value_or(true) ? segments.ends.size() > 1 : segments.ends.empty(),
+                        name + " selected wrong default");
+                if (option == false) unsplit = shape;
+                checkSegmentationShape(*unsplit, shape);
+                for (std::size_t family = 0; family < shape.decodeFamilies.size(); ++family) {
+                    const auto& actual = shape.decodeFamilies[family];
+                    const auto& baseline = unsplit->decodeFamilies[family];
+                    require(actual.resultBase == baseline.resultBase && actual.resultPool == baseline.resultPool,
+                            "Segmentation changed persistent decoder result storage");
+                }
+                std::cout << name << " members=" << plan.schedule.nodes[fixture.mixed].members.size()
+                          << " segments=" << segments.ends.size() << " frame=" << segments.fields.size()
+                          << " SN=" << plan.schedule.nodes.size() << " XV=" << plan.schedule.boundaries.size() << '\n';
+            });
+        const auto actual = traceText(eventModelWork / name / "actual.txt");
+        if (option == false) reference = actual;
+        require(actual == reference, name + " differs from the unsegmented compiled trace");
+    }
+}
+
+void testSourceBudgetSegmentation() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto first = input(graph, "first", 64);
+    const auto second = input(graph, "second", 64);
+    std::vector<OperationId> calls;
+    for (std::size_t i = 0; i < 6; ++i) {
+        const auto call = op(graph, grh::op::systemTask, "wide_display_" + std::to_string(i), {enable});
+        for (std::size_t j = 0; j < 900; ++j)
+            graph.addOperand(call, (i + j) % 2 == 0 ? first : second);
+        graph.addOperand(call, clk);
+        graph.setAttr(call, "name", std::string("display"));
+        graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
+        calls.push_back(call);
+    }
+    const auto schedule = fixture.partition();
+    const auto& box = computeNodeFor(schedule, calls.front());
+    const auto node = static_cast<staged::NodeId>(&box - schedule.nodes.data());
+    constexpr std::size_t budget = 1024;
+    require(box.members == calls && box.members.size() < budget,
+            "Source budget case must group all ordered calls below the operation budget");
+    const std::vector<Inputs> steps{{{"clk", 0}, {"enable", 1}, {"first", 3}, {"second", 19}}, {{"clk", 1}},
+                                    {{"clk", 0}, {"enable", 0}}, {{"clk", 1}}};
+    checkCompiledSegmentation(fixture, schedule, node, "source-budget", steps, true,
+        [&](const auto&, const auto& plan, auto owner) {
+            const auto& shape = *plan.shape;
+            const auto& statements = shape.nodes[owner];
+            require(statements.size() == calls.size() &&
+                    std::ranges::equal(statements, calls, {}, &transform::emit::Statement::operation),
+                    "Source budget cuts must retain each call and its order");
+        }, budget);
+}
+
+void testArrayUpdateSegmentation() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto first = input(graph, "first", 16);
+    const auto second = input(graph, "second", 16);
+    const auto firstEnable = input(graph, "first_enable");
+    const auto secondEnable = input(graph, "second_enable");
+    const auto firstIndex = input(graph, "first_index", 2);
+    const auto secondIndex = input(graph, "second_index", 2);
+    const auto selected = input(graph, "selected");
+    const auto base = graph.createTemporaryValue(logic(32, {2}));
+    const auto result = graph.createTemporaryValue(logic(32, {2}));
+    op(graph, grh::op::arrayCreate, "base", {first, second}, {base});
+    const auto update = op(graph, grh::op::combArrayUpdate, "update", {base}, {result});
+    constexpr std::size_t updates = 3100;
+    for (std::size_t i = 0; i < updates; ++i) {
+        const bool odd = i % 2 != 0;
+        graph.addOperand(update, odd ? secondEnable : firstEnable);
+        graph.addOperand(update, odd ? secondIndex : firstIndex);
+        graph.addOperand(update, odd ? first : second);
+    }
+    graph.setAttr(update, "indexCounts", std::vector<int64_t>(updates, 1));
+    const auto value = segmentationValue(graph, grh::op::sliceArray, "read_update", {result, selected});
+    state(graph, "captured", logic(16), "16'h0000", true);
+    const auto enable = constant(graph, "always_enable", 1, "1'b1");
+    const auto mask = constant(graph, "write_mask", 16, "16'hffff");
+    write(graph, "capture", "captured", 0, {enable, value, mask}, grh::op::latchWritePort);
+    graph.bindOutputPort("captured_out", read(graph, "captured", logic(16), true));
+    const auto schedule = fixture.partition();
+    const auto& box = computeNodeFor(schedule, update);
+    const auto node = static_cast<staged::NodeId>(&box - schedule.nodes.data());
+    const std::vector<Inputs> steps{
+        {{"first", 0x12}, {"second", 0x43}, {"first_enable", 1}, {"second_enable", 1}},
+        {{"second_enable", 0}}, {{"second_enable", 1}, {"second_index", 2}},
+        {{"second_index", 1}, {"selected", 1}}, {{"first_enable", 0}, {"second_enable", 0}}
+    };
+    checkCompiledSegmentation(fixture, schedule, node, "array-update", steps, true,
+        [&](const auto&, const auto& plan, auto owner) {
+            const auto& shape = *plan.shape;
+            const auto& statements = shape.nodes[owner];
+            const auto& segments = shape.nodeSegments[owner];
+            require(std::ranges::count(statements, update, &transform::emit::Statement::operation) == updates + 2,
+                    "An oversized array update needs one statement per step between its initialization and publication");
+            require(std::ranges::any_of(segments.fields, [](const auto& field) {
+                return field.find("grh_c_assembly_") != std::string::npos;
+            }), "The partial array must live in the caller-local frame across segments");
+        }, 1024);
+}
+
+void testSegmentation() {
+    testGuardSegmentation();
+    testExpressionSegmentation();
+    testDecodeSegmentation();
+    testLegacySegmentationDefault();
+    testSourceBudgetSegmentation();
+    testArrayUpdateSegmentation();
 }
 
 void testEventTwoLayerTiming() {
@@ -2111,7 +2534,10 @@ int main(int argc, char** argv) {
             eventModelWork = work;
             eventModelRepository = repository;
         }
-        if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_MIXED_DECODER_TEST")) {
+        if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_SEGMENTATION_TEST")) {
+            require(!eventModelWork.empty(), "Missing segmentation work directory");
+            testSegmentation();
+        } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_MIXED_DECODER_TEST")) {
             require(!eventModelWork.empty(), "Missing mixed decoder work directory");
             testMixedDecoders();
         } else if (argc == 1 && !eventModelWork.empty()) {

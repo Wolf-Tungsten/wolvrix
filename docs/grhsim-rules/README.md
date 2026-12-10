@@ -102,7 +102,8 @@
 | `-max-tu-functions` | 32 | 活动表分片和翻译单元预算，P-24 | `grhsim-partition-skeleton` |
 | `-max-eval-rounds`、`-max-fixed-point-rounds` | 直接 pass 均为 256 | 求值与固定点迭代上限，E-05、E-07 | `grhsim-partition-skeleton` |
 | `-dispatch`、`-inline-limits` | `switch`、关 | 活动字扫描与内联，P-24、P-25、E-08 | `grhsim-partition-skeleton` |
-| `-round-continuation`、`-segment-large-supernodes` | `legacy`、关 | 续轮模式与大节点分段，P-14、P-18、P-23、P-25、E-06、E-19 | `grhsim-partition-shape` |
+| `-round-continuation` | `legacy` | 续轮模式，P-14、P-18、P-25、E-19 | `grhsim-partition-shape` |
+| `-segment-large-supernodes` | `event-two-layer` 开，旧模式关 | 大箱函数切分，显式 `0` 或 `1` 覆盖缺省值，P-23、E-06 | `grhsim-partition-shape` |
 | `-activity-word-registers`、`-elide-perf-counters` | 均关 | 局部活动字与性能计数，P-18、P-25、E-08、E-09、E-19 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
 | `-dynamic-counts` | 关 | 动态计数开启时保留性能计数，关闭局部活动字与预算内联。三处设置须一致，P-25、E-09 | `grhsim-partition-shape`、`grhsim-partition-skeleton`、`grhsim-emit` |
 | `-sample-state`、`GRHSIM_EVENT_SAMPLE` | 关 | 发射窗口采样模型及对象旁表，E-09 | `grhsim-partition-shape`、`grhsim-emit` |

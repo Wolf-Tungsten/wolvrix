@@ -4656,6 +4656,9 @@ namespace wolvrix::lib::emit
             std::size_t begin = 0;
             std::size_t end = 0;
             OperationId anchorOp;
+            bool sparseNonzero = false;
+            std::size_t nonzeroWordBegin = 0;
+            std::size_t nonzeroWordCount = 0;
         };
 
         inline constexpr std::string_view kAccumulateBankGroup = "grhsim_accumulate_bank";
@@ -5182,6 +5185,11 @@ namespace wolvrix::lib::emit
             std::unordered_set<OperationId, OperationIdHash> accumulateBypassOps;
             std::unordered_map<ValueId, std::string, ValueIdHash> accumulateInlineExprByValue;
             std::size_t accumulateIncrementSlotBase = kInvalidIndex;
+            bool sparseAccumulateBank = false;
+            std::size_t sparseAccumulateMinRows = 64;
+            std::size_t accumulateNonzeroWordCount = 0;
+            std::unordered_map<ValueId, std::pair<std::size_t, std::uint64_t>, ValueIdHash>
+                accumulateNonzeroWatchByValue;
             bool decoupleColdEventSinks = false;
             bool coldSinkDirtyTracking = false;
             bool coldAssertDpiImportsExplicit = false;
@@ -9017,6 +9025,31 @@ namespace wolvrix::lib::emit
             stream << indent << "}\n";
         }
 
+        void emitAccumulateNonzeroWatchEffects(std::ostream &stream,
+                                               const EmitModel &model,
+                                               ValueId resultValue,
+                                               std::string_view newValExpr,
+                                               std::string_view indent)
+        {
+            if (model.accumulateNonzeroWordCount == 0 || !resultValue.valid())
+            {
+                return;
+            }
+            const auto it = model.accumulateNonzeroWatchByValue.find(resultValue);
+            if (it == model.accumulateNonzeroWatchByValue.end())
+            {
+                return;
+            }
+            const std::string srcExpr =
+                !newValExpr.empty() ? std::string(newValExpr) : valueRef(model, resultValue);
+            const std::size_t w = it->second.first;
+            const std::uint64_t mask = it->second.second;
+            stream << indent << "accumulate_nonzero_words_[" << w << "u] = (accumulate_nonzero_words_["
+                   << w << "u] & ~UINT64_C(" << mask
+                   << ")) | ((UINT64_C(0) - static_cast<std::uint64_t>(static_cast<std::uint64_t>("
+                   << srcExpr << ") != UINT64_C(0))) & UINT64_C(" << mask << "));\n";
+        }
+
         void emitChangedValueEffectsForCondition(std::ostream &stream,
                                                  const EmitModel &model,
                                                  ValueId resultValue,
@@ -9029,6 +9062,7 @@ namespace wolvrix::lib::emit
         {
             emitSparseCommitWatchEffects(stream, model, resultValue, newExpr, conditionExpr, indent);
             emitColdEventSinkWatchEffects(stream, model, resultValue, newExpr, indent);
+            emitAccumulateNonzeroWatchEffects(stream, model, resultValue, newExpr, indent);
             emitConditionalMuxChangeCacheMarks(stream, model, resultValue, conditionExpr, indent, context,
                                                 deferredContext != nullptr && deferredContext->groups != nullptr);
             if (const auto eventIt = model.eventEdgeFieldByValue.find(resultValue);
@@ -20325,6 +20359,7 @@ template<class Index>
                     stream << "            " << lhs << " = next_value;\n";
                     emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "            ");
                     emitColdEventSinkWatchEffects(stream, model, resultValue, "next_value", "            ");
+                    emitAccumulateNonzeroWatchEffects(stream, model, resultValue, "next_value", "            ");
                 }
             }
             stream << "        }\n";
@@ -20399,6 +20434,7 @@ template<class Index>
                 stream << "            " << lhs << " = next_value;\n";
                 emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "            ");
                 emitColdEventSinkWatchEffects(stream, model, resultValue, "next_value", "            ");
+                emitAccumulateNonzeroWatchEffects(stream, model, resultValue, "next_value", "            ");
             }
             stream << "        }\n";
         }
@@ -20462,6 +20498,7 @@ template<class Index>
                 stream << "            " << lhs << " = next_value;\n";
                 emitSparseCommitWatchEffects(stream, model, resultValue, "next_value", "true", "            ");
                 emitColdEventSinkWatchEffects(stream, model, resultValue, "next_value", "            ");
+                emitAccumulateNonzeroWatchEffects(stream, model, resultValue, "next_value", "            ");
             }
             stream << "        }\n";
         }
@@ -25862,11 +25899,87 @@ template<class Index>
             return expr;
         }
 
+        // Reorder accumulate bank rows within each (eventKey, clear, clearLiteral) run
+        // by producer supernode ID so increments produced by the same supernode share
+        // adjacent bits in accumulate_nonzero_words_ and cache lines in the bank.
+        void reorderAccumulateBankByProducerSupernode(const Graph &graph,
+                                                      const ScheduleRefs &schedule,
+                                                      EmitModel &model)
+        {
+            if (model.accumulateBank.size() <= 1u)
+            {
+                return;
+            }
+            std::unordered_map<OperationId, uint32_t, OperationIdHash> producerSnByOp;
+            producerSnByOp.reserve(model.accumulateBank.size());
+            std::unordered_set<OperationId, OperationIdHash> neededDefs;
+            neededDefs.reserve(model.accumulateBank.size());
+            for (const AccumulateBankEntry &entry : model.accumulateBank)
+            {
+                const OperationId def = graph.valueDef(entry.increment);
+                if (def.valid())
+                {
+                    neededDefs.insert(def);
+                }
+            }
+            for (uint32_t sn = 0u; sn < schedule.supernodeToOps.size(); ++sn)
+            {
+                for (OperationId opId : schedule.supernodeToOps[sn])
+                {
+                    if (neededDefs.contains(opId))
+                    {
+                        producerSnByOp.emplace(opId, sn);
+                    }
+                }
+            }
+            const auto producerSn = [&](const AccumulateBankEntry &entry) -> uint32_t {
+                const OperationId def = graph.valueDef(entry.increment);
+                const auto it = producerSnByOp.find(def);
+                return it != producerSnByOp.end() ? it->second : std::numeric_limits<uint32_t>::max();
+            };
+            for (const AccumulateBankSection &section : model.accumulateSections)
+            {
+                std::size_t subBegin = section.begin;
+                while (subBegin < section.end)
+                {
+                    const AccumulateBankEntry &first = model.accumulateBank[subBegin];
+                    std::size_t subEnd = subBegin + 1u;
+                    while (subEnd < section.end &&
+                           model.accumulateBank[subEnd].clear == first.clear &&
+                           model.accumulateBank[subEnd].clearLiteral == first.clearLiteral)
+                    {
+                        ++subEnd;
+                    }
+                    if (subEnd - subBegin > 1u)
+                    {
+                        std::stable_sort(
+                            model.accumulateBank.begin() + static_cast<std::ptrdiff_t>(subBegin),
+                            model.accumulateBank.begin() + static_cast<std::ptrdiff_t>(subEnd),
+                            [&](const AccumulateBankEntry &lhs, const AccumulateBankEntry &rhs) {
+                                return producerSn(lhs) < producerSn(rhs);
+                            });
+                    }
+                    subBegin = subEnd;
+                }
+            }
+            for (std::size_t row = 0u; row < model.accumulateBank.size(); ++row)
+            {
+                const AccumulateBankEntry &entry = model.accumulateBank[row];
+                model.accumulateRowBySymbol[entry.symbol] = row;
+                if (const auto stIt = model.stateBySymbol.find(entry.symbol); stIt != model.stateBySymbol.end())
+                {
+                    stIt->second.regToMemIntentRow = row;
+                }
+            }
+        }
+
         // Run after the final storage layout: check the slot run the bank
         // update relies on and build every on-demand expression.
         bool finalizeAccumulateBank(const Graph &graph, EmitModel &model, std::string &error)
         {
             model.accumulateInlineExprByValue.clear();
+            model.accumulateNonzeroWordCount = 0;
+            model.accumulateNonzeroWatchByValue.clear();
             if (model.accumulateBank.empty())
             {
                 return true;
@@ -25887,6 +26000,43 @@ template<class Index>
                     error = "accumulate increment is not stored in its bank slot: " + entry.symbol;
                     return false;
                 }
+            }
+            if (model.sparseAccumulateBank)
+            {
+                std::size_t sparseSections = 0u;
+                std::size_t sparseRows = 0u;
+                for (AccumulateBankSection &section : model.accumulateSections)
+                {
+                    section.sparseNonzero = false;
+                    section.nonzeroWordBegin = 0u;
+                    section.nonzeroWordCount = 0u;
+                    const std::size_t count = section.end - section.begin;
+                    if (count < model.sparseAccumulateMinRows)
+                    {
+                        continue;
+                    }
+                    section.sparseNonzero = true;
+                    section.nonzeroWordBegin = model.accumulateNonzeroWordCount;
+                    section.nonzeroWordCount = (count + 63u) / 64u;
+                    model.accumulateNonzeroWordCount += section.nonzeroWordCount;
+                    ++sparseSections;
+                    sparseRows += count;
+                    for (std::size_t offset = 0u; offset < count; ++offset)
+                    {
+                        const std::size_t row = section.begin + offset;
+                        const std::size_t wordIdx = section.nonzeroWordBegin + (offset >> 6);
+                        const std::uint64_t bitMask = UINT64_C(1) << (offset & 63u);
+                        model.accumulateNonzeroWatchByValue.emplace(
+                            model.accumulateBank[row].increment, std::make_pair(wordIdx, bitMask));
+                    }
+                }
+                std::fprintf(stderr,
+                             "[GRHSIM_SPARSE_ACCUMULATE_BANK] enabled=1 sections=%zu sparse_sections=%zu total_rows=%zu sparse_rows=%zu nonzero_words=%zu\n",
+                             model.accumulateSections.size(),
+                             sparseSections,
+                             model.accumulateBank.size(),
+                             sparseRows,
+                             model.accumulateNonzeroWordCount);
             }
             std::unordered_map<ValueId, std::optional<std::string>, ValueIdHash> cache;
             std::unordered_map<ValueId, std::string, ValueIdHash> exprs;
@@ -25954,10 +26104,29 @@ template<class Index>
                 }
             }
             stream << indent << "{\n";
-            stream << indent << "    for (std::size_t row = 0; row < " << count << "u; ++row) {\n";
-            stream << indent << "        " << bank << "[" << section.begin << "u + row] += " << slots << "["
-                   << slotBegin << "u + row];\n";
-            stream << indent << "    }\n";
+            if (section.sparseNonzero)
+            {
+                stream << indent << "    // Sparse accumulate nonzero bitset: " << section.nonzeroWordCount << " words.\n";
+                stream << indent << "    for (std::size_t grhsim_acc_w = 0u; grhsim_acc_w < " << section.nonzeroWordCount
+                       << "u; ++grhsim_acc_w) {\n";
+                stream << indent << "        std::uint64_t grhsim_acc_m = accumulate_nonzero_words_["
+                       << section.nonzeroWordBegin << "u + grhsim_acc_w];\n";
+                stream << indent << "        while (grhsim_acc_m != UINT64_C(0)) {\n";
+                stream << indent << "            const unsigned grhsim_acc_b = static_cast<unsigned>(__builtin_ctzll(grhsim_acc_m));\n";
+                stream << indent << "            grhsim_acc_m &= (grhsim_acc_m - UINT64_C(1));\n";
+                stream << indent << "            const std::size_t row = (grhsim_acc_w << 6) + grhsim_acc_b;\n";
+                stream << indent << "            " << bank << "[" << section.begin << "u + row] += " << slots << "["
+                       << slotBegin << "u + row];\n";
+                stream << indent << "        }\n";
+                stream << indent << "    }\n";
+            }
+            else
+            {
+                stream << indent << "    for (std::size_t row = 0; row < " << count << "u; ++row) {\n";
+                stream << indent << "        " << bank << "[" << section.begin << "u + row] += " << slots << "["
+                       << slotBegin << "u + row];\n";
+                stream << indent << "    }\n";
+            }
             std::size_t begin = section.begin;
             while (begin < section.end)
             {
@@ -36323,6 +36492,8 @@ template<class Index>
                                     stream, model, resultValue, stateExpr, "true", "            ");
                                 emitColdEventSinkWatchEffects(
                                     stream, model, resultValue, stateExpr, "            ");
+                                emitAccumulateNonzeroWatchEffects(
+                                    stream, model, resultValue, stateExpr, "            ");
                             }
                         }
                         break;
@@ -36461,6 +36632,8 @@ template<class Index>
                                     stream << "                    " << lhs << " = " << zeroInit << ";\n";
                                     emitSparseCommitWatchEffects(
                                         stream, model, resultValue, zeroInit, "true", "                    ");
+                                    emitAccumulateNonzeroWatchEffects(
+                                        stream, model, resultValue, zeroInit, "                    ");
                                 }
                                 stream << "                }";
                                 stream << " else ";
@@ -36489,6 +36662,8 @@ template<class Index>
                                 emitSparseCommitWatchEffects(
                                     stream, model, resultValue, "next_value", "true", "                    ");
                                 emitColdEventSinkWatchEffects(
+                                    stream, model, resultValue, "next_value", "                    ");
+                                emitAccumulateNonzeroWatchEffects(
                                     stream, model, resultValue, "next_value", "                    ");
                             }
                             stream << "                }\n";
@@ -39559,6 +39734,24 @@ template<class Index>
                                    "cold_sink_dirty_tracking",
                                    "WOLVRIX_GRHSIM_COLD_SINK_DIRTY",
                                    true);
+        const bool sparseAccumulateBank =
+            parseBooleanEmitOption(options,
+                                   "sparse_accumulate_bank",
+                                   "WOLVRIX_GRHSIM_SPARSE_ACCUMULATE_BANK",
+                                   true);
+        std::string invalidSparseAccMinRows;
+        const auto sparseAccumulateMinRows = parseUnsignedEmitOption(
+            options,
+            "sparse_accumulate_min_rows",
+            "WOLVRIX_GRHSIM_SPARSE_ACCUMULATE_MIN_ROWS",
+            64,
+            invalidSparseAccMinRows);
+        if (!sparseAccumulateMinRows || *sparseAccumulateMinRows < 1u)
+        {
+            reportError("sparse_accumulate_min_rows must be >= 1: " + invalidSparseAccMinRows);
+            result.success = false;
+            return result;
+        }
         bool coldAssertDpiImportsExplicit = false;
         std::unordered_set<std::string> coldAssertDpiImports;
         {
@@ -40158,6 +40351,8 @@ template<class Index>
                 parseBooleanEmitOption(
                     options, "sparse_commit_dirty", "WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY");
             configuredModel.sparseCommitMinWrites = *sparseCommitMinWrites;
+            configuredModel.sparseAccumulateBank = sparseAccumulateBank;
+            configuredModel.sparseAccumulateMinRows = *sparseAccumulateMinRows;
             configuredModel.changeSitePgo = parseBooleanEmitOption(
                 options, "change_site_pgo", "WOLVRIX_GRHSIM_CHANGE_SITE_PGO");
             configuredModel.commitStateChangeUnlikely = commitStateChangeUnlikely;
@@ -40573,6 +40768,8 @@ template<class Index>
                                          schedule.commitLocalityGroupOrder);
         if (model.commitCompareBlocks)
             orderCommitEnableSlots(graph, schedule, model, batchReadLocalityValueOrder);
+        if (model.sparseAccumulateBank && !model.accumulateBank.empty())
+            reorderAccumulateBankByProducerSupernode(graph, schedule, model);
         rebuildMaterializedValueStorage(graph, batchReadLocalityValueOrder, model);
         buildProvedZeroWideStorage(graph, model);
         if (model.priorityMuxChains || model.mux1hTableRead || model.priorityMuxCommitDemand)
@@ -45836,6 +46033,11 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    std::array<std::uint64_t, " << model.coldSinkDirtyWordCount
                         << "> cold_sink_dirty_words_{};\n";
             }
+            if (model.accumulateNonzeroWordCount != 0)
+            {
+                *stream << "    std::array<std::uint64_t, " << model.accumulateNonzeroWordCount
+                        << "> accumulate_nonzero_words_{};\n";
+            }
             if (model.commitAlwaysDirtyWordCount != 0)
             {
                 *stream << "    std::array<std::uint64_t, " << model.commitAlwaysDirtyWordCount
@@ -49135,6 +49337,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 if (model.coldSinkDirtyWordCount != 0)
                 {
                     *stream << "    cold_sink_dirty_words_.fill(UINT64_MAX);\n";
+                }
+                if (model.accumulateNonzeroWordCount != 0)
+                {
+                    *stream << "    accumulate_nonzero_words_.fill(UINT64_C(0));\n";
                 }
                 if (model.commitAlwaysDirtyWordCount != 0)
                 {

@@ -49,7 +49,7 @@
 `repcut` 会：
 
 1. 对目标 graph 建立 RepCut 分区输入
-2. 根据写端口逻辑锥、读端口使用关系、storage 归属等信息进行切分
+2. 根据写端口、DPI 调用和系统任务的逻辑锥，以及读端口使用关系、状态归属等信息进行切分
 3. 为每个分区生成一个新的 graph
 4. 删除原 graph
 5. 用同名 wrapper graph 重建该 graph
@@ -65,7 +65,7 @@
 | `-partition-count` | `2` | 分区数，必须 `>= 2` |
 | `-imbalance-factor` | `0.015` | 分区不平衡因子 |
 | `-work-dir` | `.` | 中间文件输出目录 |
-| `-partitioner` | `mt-kahypar` | 分区后端 |
+| `-partitioner` | `mt-kahypar` | 调用内嵌 Mt-KaHyPar 求解器，或用 `assignment-replay` 重放原生 session 提供的标签 |
 | `-mtkahypar-preset` | `deterministic-quality` | mt-kahypar 预设；`repcut` 会强制使用确定性 preset |
 | `-mtkahypar-threads` | `0` | 线程数，`0` 表示后端默认 |
 | `-weight-mode` | `baseline` | `closure-aware` 将共享计算的份额计入超图平衡权重，并用实际闭包负载细化求解结果 |
@@ -74,7 +74,7 @@
 | `-communication-receiver-weight-scale` | `0` | 闭包细化中的接收侧通信权重 |
 | `-communication-value-edge-weight-scale` | `0` | 多 ASC 消费的宽值增加独立的通信超边 |
 | `-max-boundary-bundle-bits` | `2048` | 物理包的位宽上限，`0` 表示不限。接收端按原始位序重组超宽值 |
-| `-initial-assignment` | `solver` | `grhsim-terminal-v1` 或 `grhsim-terminal-state-v1` 需要 `grhsim-v1` 和 `closure-aware`，并依据求解结果的资源预算放置终端 ASC |
+| `-initial-assignment` | `solver` | `grhsim-terminal-v1` 和 `grhsim-terminal-state-v1` 需要 `grhsim-v1`、`closure-aware` 和求解器后端，并依据资源预算放置终端 ASC |
 | `-initial-core-imbalance-factor` | `0.05` | 终端 ASC 分配中用于求解核心超图的不平衡因子 |
 | `-keep-intermediate-files` | false | 是否保留中间文件 |
 
@@ -84,26 +84,42 @@
 
 ## 示例
 
-### 示例 1：直接按 graph 名分区
+### 使用 Python Session 求解
 
-```bash
-wolvrix --pass=repcut:-path=top_logic_part:-partition-count=8 input.json
+使用带 Mt-KaHyPar 的 Wolvrix Python 包。以 graph 名 `top_logic_part` 为目标，
+也可以用实例路径 `SimTop.logic_part` 定位层级中的目标 graph。
+
+```python
+import wolvrix
+
+with wolvrix.Session() as session:
+    session.read_json_file("input.json")
+    session.run_pass("repcut", design="design.main", path="top_logic_part",
+                     partition_count=8, work_dir="ptmp/repcut")
 ```
 
-这是单段路径，用 graph 名直接选择目标。
+### 使用原生 P22D 工具重放
 
-### 示例 2：按实例路径分区
+原生工具从单顶层的 GRHB 检查点读取图，从文本文件读取按 ASC 顺序排列的分区标签。
+求解和重放使用同一份输入图，每个 ASC 有一个从 `0` 到 `partition_count - 1`
+的标签。工具把读出的标签作为 `RepcutReplayAssignment` 写入 session 的
+`<path>.repcut.replay_assignment` 槽，并设置 `partitioner=assignment-replay`。
+P22D 使用独立求解器生成这些标签。
 
 ```bash
-wolvrix --pass=repcut:-path=SimTop.logic_part:-partition-count=32 input.json
+checkpoint=ptmp/repcut/memory.grhb
+assignment=ptmp/repcut/assignment.txt
+output=ptmp/repcut/replay
+make grhsim32_partition \
+  GRHSIM32_PARTITION_ARGS="replay $checkpoint $output 32 $assignment --emit-package $output/package"
 ```
 
-这是按实例路径选择目标 graph 的形式。
+重放产生分区后的 GRH。`--emit-package` 同时请求生成 GrhSIM C++ 包。
 
 ## 前置条件
 
-- 推荐在 `xmr-resolve` 之后运行
-- 当前实现要求 graph 中已经没有未处理的 `grh.systemTask` / `grh.dpicCall`
+- 先解析跨模块引用，并把目标 graph 内的实例和黑盒展开为实际逻辑。目标 graph 中的 `grh.instance` 和 `grh.blackbox` 会触发输入错误。
+- 输入可以带 SemanticTree。`grh.systemTask` 和 `grh.dpicCall` 作为有副作用的提交操作参与分区，跨区使用的调用结果通过边界端口传播。
 
 ## 注意事项
 

@@ -3,6 +3,8 @@
 #include "emit/grhsim_cpp.hpp"
 #include "transform/activity_schedule.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -64,6 +66,7 @@ int main()
     sim.data_a = 0x11;
     sim.data_b = 0x22;
     sim.mask_a = 0x0f;
+    sim.enable_extra = false;
     if (!check(0x4e, 0x4e, "initial state")) return 1;
 
     sim.clock_a = true;
@@ -82,7 +85,20 @@ int main()
     sim.clock_b = false;
     // Each full writer supplies the upper nibble. The masked writer wins
     // the overlap, but the two states use opposite event orders.
-    if (!check(0x43, 0x34, "simultaneous events")) return 1;
+    if (!check(0x43, 0x34, "simultaneous events with extra writers disabled")) return 1;
+
+    sim.enable_extra = true;
+    if (!check(0x43, 0x34, "enable change without an edge")) return 1;
+
+    sim.clock_a = false;
+    sim.clock_b = true;
+    if (!check(0x43, 0x34, "opposite edges with extra writers enabled")) return 1;
+
+    sim.clock_a = true;
+    sim.clock_b = false;
+    // The first two clock_b writers clear the upper nibble. The last clock_b
+    // writer overwrites the lower nibble set by the intervening clock_a writer.
+    if (!check(0x04, 0x34, "simultaneous events with interleaved enabled writers")) return 1;
 
     return 0;
 }
@@ -102,9 +118,17 @@ state_order_check: state_order_check.cpp grhsim_top.hpp $(LIB)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ state_order_check.cpp $(LIB) $(LDLIBS)
 )make";
 
-} // namespace
+bool containsWrite(const std::filesystem::path &path, const std::string &name)
+{
+    const std::string marker = "// op " + name + " [";
+    std::ifstream source(path);
+    for (std::string line; std::getline(source, line);) {
+        if (line.find(marker) != std::string::npos) return true;
+    }
+    return false;
+}
 
-int main()
+int testStateOrder(bool splitOrderedWrites)
 {
     Design design;
     auto &graph = design.createGraph("top");
@@ -122,6 +146,7 @@ int main()
     const auto dataA = input("data_a", 8);
     const auto dataB = input("data_b", 8);
     const auto maskA = input("mask_a", 8);
+    const auto enableExtra = input("enable_extra", 1);
 
     const auto enabled = value("enabled", 1);
     const auto one = graph.createOperation(grh::op::constant, graph.internSymbol("one"));
@@ -160,11 +185,34 @@ int main()
                             {enabled, dataB, clockB}, "negedge", 1);
     const auto lowAlt = writer(grh::op::registerWritePort, "write_a_alt", "state_alt",
                                {enabled, dataA, clockA}, "posedge", 1);
+    const auto earlyExtra = writer(grh::op::registerWriteMaskPort, "write_b_early", "state",
+                                   {enableExtra, dataA, dataB, clockB}, "negedge", 2);
+    const auto lateExtra = writer(grh::op::registerWriteMaskPort, "write_b_late", "state",
+                                  {enableExtra, dataB, maskA, clockB}, "negedge", INT64_C(0x100000001));
+
+    constexpr std::size_t splitWriterCount = 16385;
+    constexpr std::size_t writersPerChunk = 2048;
+    if (splitOrderedWrites) {
+        const auto disabled = value("disabled", 1);
+        const auto zero = graph.createOperation(grh::op::constant, graph.internSymbol("zero"));
+        graph.addResult(zero, disabled);
+        graph.setAttr(zero, "constValue", std::string("1'b0"));
+        // Put write_a at the end of chunk 0 and write_b_late at the start of chunk 1.
+        constexpr std::size_t writersBeforeHigh = writersPerChunk - 3;
+        for (std::size_t i = 0; i < splitWriterCount - 6; ++i) {
+            const int64_t order = i < writersBeforeHigh ? 3 + static_cast<int64_t>(i)
+                                                        : INT64_C(0x100000002) + static_cast<int64_t>(i);
+            writer(grh::op::registerWritePort, "disabled_write_" + std::to_string(i), "state",
+                   {disabled, dataA, clockB}, "negedge", order);
+        }
+    }
 
     SessionStore session;
     PassManager manager;
     manager.options().session = &session;
-    manager.addPass(std::make_unique<ActivitySchedulePass>(ActivityScheduleOptions{.path = "top"}));
+    ActivityScheduleOptions scheduleOptions{.path = "top"};
+    if (splitOrderedWrites) scheduleOptions.maxOpInCommitSupernode = splitWriterCount;
+    manager.addPass(std::make_unique<ActivitySchedulePass>(scheduleOptions));
     PassDiagnostics passDiagnostics;
     if (!manager.run(design, passDiagnostics).success) {
         return fail("activity-schedule failed", &passDiagnostics);
@@ -179,19 +227,49 @@ int main()
     const auto posedgeGroup = group(high);
     const auto negedgeGroup = group(low);
     if (posedgeGroup == kInvalidActivitySupernodeId || negedgeGroup == kInvalidActivitySupernodeId ||
-        posedgeGroup == negedgeGroup || group(highAlt) != negedgeGroup || group(lowAlt) != posedgeGroup) {
-        return fail("expected opposing writer orders across the two clock groups");
+        posedgeGroup == negedgeGroup || group(highAlt) != negedgeGroup || group(lowAlt) != posedgeGroup ||
+        group(earlyExtra) != negedgeGroup || group(lateExtra) != negedgeGroup) {
+        return fail("expected interleaved writer orders across the two clock groups");
     }
 
-    const auto outputDir = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "grhsim_cpp_state_order";
+    const auto outputDir = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) /
+        (splitOrderedWrites ? "grhsim_cpp_state_order_split" : "grhsim_cpp_state_order");
     EmitOptions options;
     options.session = &session;
     options.outputDir = outputDir.string();
     options.attributes = {{"perf", "off"}, {"waveform", "off"}};
     EmitDiagnostics emitDiagnostics;
     wolvrix::lib::emit::EmitGrhSimCpp emitter(&emitDiagnostics);
-    if (!emitter.emit(design, options).success || emitDiagnostics.hasError()) {
+    const auto emitted = emitter.emit(design, options);
+    if (!emitted.success || emitDiagnostics.hasError()) {
         return fail("model emission failed", &emitDiagnostics);
+    }
+
+    if (splitOrderedWrites) {
+        const auto chunkCount = std::ranges::count_if(emitted.artifacts, [](const std::string &artifact) {
+            const auto name = std::filesystem::path(artifact).filename().string();
+            return name.starts_with("grhsim_top_state_ordered_write_") && name.ends_with(".cpp");
+        });
+        constexpr std::ptrdiff_t expectedChunks = (splitWriterCount - 1) / writersPerChunk + 1;
+        if (chunkCount != expectedChunks ||
+            !containsWrite(outputDir / "grhsim_top_state_ordered_write_0.cpp", "write_a") ||
+            !containsWrite(outputDir / "grhsim_top_state_ordered_write_1.cpp", "write_b_late")) {
+            return fail("expected the conflicting writers in consecutive ordered-write chunks");
+        }
+    } else {
+        std::ifstream eval(outputDir / "grhsim_top_eval.cpp");
+        std::string line;
+        while (std::getline(eval, line) && line != "void GrhSIM_top::commit_ordered_writes()") {
+        }
+        int eventChecks = 0;
+        while (std::getline(eval, line) && line != "}") {
+            if (line.find("grhsim_event_edge_kind::") != std::string::npos) {
+                ++eventChecks;
+            }
+        }
+        if (eventChecks != 5) {
+            return fail("expected five event checks for six ordered writers");
+        }
     }
 
     std::ofstream source(outputDir / "state_order_check.cpp");
@@ -206,4 +284,12 @@ int main()
 
     const std::string command = "make --no-print-directory -C " + quote(outputDir.string()) + " -f Harness.mk check";
     return std::system(command.c_str()) == 0 ? 0 : fail("generated-model harness failed");
+}
+
+} // namespace
+
+int main()
+{
+    if (const int result = testStateOrder(false); result != 0) return result;
+    return testStateOrder(true);
 }

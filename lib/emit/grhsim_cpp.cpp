@@ -30753,7 +30753,8 @@ template<class Index>
             OperationId opId)
         {
             const Operation op = graph.getOperation(opId);
-            if (op.kind() != grhOp::registerWriteMaskPort || !isCommitPhaseOp(op))
+            if ((op.kind() != grhOp::registerWritePort && op.kind() != grhOp::registerWriteMaskPort) ||
+                !isCommitPhaseOp(op))
             {
                 return nullptr;
             }
@@ -30770,18 +30771,18 @@ template<class Index>
                 return nullptr;
             }
             const StateDecl &state = stateIt->second;
-            const auto operands = op.operands();
+            const WriteDecl &write = writeIt->second;
             if (state.kind != StateDecl::Kind::Register || state.regToMemIntentStorage ||
-                isWideLogicWidth(state.width) || state.slotIndex == kInvalidIndex || operands.size() < 3u ||
-                graph.valueWidth(operands[1]) != state.width ||
-                !isConstLogicAllOnes(graph, operands[2], state.width) ||
-                model.directStateReadSymbolByValue.contains(operands[1]))
+                isWideLogicWidth(state.width) || state.slotIndex == kInvalidIndex ||
+                graph.valueWidth(write.data) != state.width ||
+                (write.mask.valid() && !isConstLogicAllOnes(graph, write.mask, state.width)) ||
+                model.directStateReadSymbolByValue.contains(write.data))
             {
                 return nullptr;
             }
             // Snapshot only stored compute results; no direct state read may move before another write.
-            const auto nextIt = model.valueScalarSlotByValue.find(operands[1]);
-            const auto readers = model.stateHeadSupernodesBySymbol.find(writeIt->second.symbol);
+            const auto nextIt = model.valueScalarSlotByValue.find(write.data);
+            const auto readers = model.stateHeadSupernodesBySymbol.find(write.symbol);
             if (nextIt == model.valueScalarSlotByValue.end() || nextIt->second.kind != state.scalarKind ||
                 readers == model.stateHeadSupernodesBySymbol.end() || readers->second.empty())
             {
@@ -30846,10 +30847,11 @@ template<class Index>
             for (std::size_t index = 0; index < group.runIndices.size(); ++index)
             {
                 const Operation op = graph.getOperation(runOpIds[group.runIndices[index]]);
-                const StateDecl &state = model.stateBySymbol.at(model.writeByOp.at(op.id()).symbol);
+                const WriteDecl &write = model.writeByOp.at(op.id());
+                const StateDecl &state = model.stateBySymbol.at(write.symbol);
                 emitOpComment(stream, op, innerIndent);
                 stream << innerIndent << "const auto next_value_" << index << " = static_cast<" << state.cppType
-                       << ">(" << resolvedScheduleValueExpr(model, op.operands()[1], &context) << ");\n";
+                       << ">(" << resolvedScheduleValueExpr(model, write.data, &context) << ");\n";
                 stream << innerIndent << "const bool changed_" << index << " = ("
                        << resolvedStateRefExpr(state, &context) << " != next_value_" << index << ");\n";
             }
@@ -33301,10 +33303,13 @@ template<class Index>
                                         group.runIndices.end(),
                                         [&](std::size_t relativeRunIndex)
                                         {
-                                            return relativeRunIndex < runEnd - opIndex &&
-                                                   graph.getOperation(
-                                                       supernodeOps[opIndex + relativeRunIndex])
-                                                           .kind() == grhOp::registerWriteMaskPort;
+                                            if (relativeRunIndex >= runEnd - opIndex)
+                                            {
+                                                return false;
+                                            }
+                                            const auto kind = graph.opKind(supernodeOps[opIndex + relativeRunIndex]);
+                                            return kind == grhOp::registerWritePort ||
+                                                   kind == grhOp::registerWriteMaskPort;
                                         });
                                 };
                             const auto isColdSingletonMemoryWriteGuard =
@@ -33472,6 +33477,13 @@ template<class Index>
                                         const auto &group = sameReaderGroups[it->second];
                                         if (relativeRunIndex == group.runIndices.front())
                                         {
+                                            if (allowedLeaderPos != nullptr)
+                                            {
+                                                for (const std::size_t memberIndex : group.runIndices)
+                                                {
+                                                    emitPriorityMuxCommitDemand(runOpIds[memberIndex]);
+                                                }
+                                            }
                                             emitSameReaderCommitScalarWriteGroup(
                                                 stream, graph, model, runOpIds, group,
                                                 baseIndent,
@@ -39076,6 +39088,29 @@ template<class Index>
             stateCommitPaths.push_back(outDir / (prefix + "_state_commit_write_" + std::to_string(chunkIndex) + ".cpp"));
         }
 
+        // Bound the optimizer's work on models with very large ordered commits.
+        constexpr std::size_t kInlineOrderedWriteLimit = 16384;
+        constexpr std::size_t kOrderedWritesPerChunk = 2048;
+        std::vector<OperationId> orderedWriters;
+        for (const auto &writers : model.orderedWritersByState)
+        {
+            orderedWriters.insert(orderedWriters.end(), writers.begin(), writers.end());
+        }
+        const auto orderedWriteChunkName = [](std::size_t chunkIndex)
+        {
+            return "commit_ordered_writes_chunk_" + std::to_string(chunkIndex);
+        };
+        std::vector<std::filesystem::path> orderedWritePaths;
+        if (orderedWriters.size() > kInlineOrderedWriteLimit)
+        {
+            const std::size_t chunkCount = (orderedWriters.size() - 1) / kOrderedWritesPerChunk + 1;
+            for (std::size_t chunkIndex = 0; chunkIndex < chunkCount; ++chunkIndex)
+            {
+                orderedWritePaths.push_back(outDir / (prefix + "_state_ordered_write_" +
+                                                      std::to_string(chunkIndex) + ".cpp"));
+            }
+        }
+
         {
             if (auto error = ensureOutputDirectory(runtimePath))
             {
@@ -43636,7 +43671,13 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             *stream << "std::array<std::uint8_t, kActiveFlagWordCount> supernode_active_curr_{};\n";
             *stream << "    bool commit_activated_readers_ = false;\n";
             if (!model.orderedWritersByState.empty())
+            {
                 *stream << "    void commit_ordered_writes();\n";
+                for (std::size_t chunkIndex = 0; chunkIndex < orderedWritePaths.size(); ++chunkIndex)
+                {
+                    *stream << "    void " << orderedWriteChunkName(chunkIndex) << "();\n";
+                }
+            }
             if (!model.stateShadows.empty())
             {
                 *stream << "    std::array<std::uint32_t, kStateShadowCount> touched_state_shadow_indices_{};\n";
@@ -43938,26 +43979,48 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                                         ? &model.batchIndexByActiveId
                                         : nullptr};
 
-        const auto emitOrderedWrites = [&](std::ostream &stream) -> std::optional<std::string>
+        const auto coldArrayWrite = [&](OperationId opId)
         {
-            if (model.orderedWritersByState.empty())
-                return std::nullopt;
-            stream << "void " << className << "::commit_ordered_writes()\n{\n";
-            for (const auto &writers : model.orderedWritersByState)
+            const auto &write = model.writeByOp.at(opId);
+            return write.kind == StateDecl::Kind::Memory && write.enable.valid() &&
+                   !constLogicValue(graph, write.enable, graph.valueWidth(write.enable));
+        };
+        const bool coldOrderedWriteLayout = eventQualifiedBitmapContinuation &&
+            std::ranges::count_if(orderedWriters, coldArrayWrite) >= kCommitExactEventColdGuardMinCount;
+        const auto emitOrderedWrites = [&](std::ostream &stream, std::string_view name,
+                                           std::span<const OperationId> writers) -> std::optional<std::string>
+        {
+            stream << "void " << className << "::" << name << "()\n{\n";
+            std::string activeEventExpr;
+            for (const auto opId : writers)
             {
-                for (const auto opId : writers)
+                const auto op = graph.getOperation(opId);
+                const auto guard = writePortGuardKey(graph, model, opId, op);
+                if (!guard)
+                    return "unsupported event on ordered state write: " + std::string(op.symbolText());
+
+                // Sampled edges are fixed during commit. Share the event check
+                // across adjacent writers in their existing order.
+                if (activeEventExpr != guard->eventExpr)
                 {
-                    const auto op = graph.getOperation(opId);
-                    const auto guard = writePortGuardKey(graph, model, opId, op);
-                    if (!guard)
-                        return "unsupported event on ordered state write: " + std::string(op.symbolText());
-                    stream << "    if ((" << guard->eventExpr << ") && (" << guard->condExpr << ")) {\n";
-                    if (auto error = emitWritePortBody(stream, graph, model, opId, op, "        ",
-                                                       &commitActivationContext, nullptr, true))
-                        return error;
-                    stream << "    }\n";
+                    if (!activeEventExpr.empty())
+                        stream << "    }\n";
+                    activeEventExpr = guard->eventExpr;
+                    stream << "    if (" << activeEventExpr << ") {\n";
                 }
+                stream << "        if (";
+                if (coldOrderedWriteLayout && coldArrayWrite(opId))
+                    stream << "unlikely(" << guard->condExpr << ")";
+                else
+                    stream << guard->condExpr;
+                stream << ") {\n";
+                if (auto error = emitWritePortBody(stream, graph, model, opId, op, "            ",
+                                                   &commitActivationContext, nullptr, true))
+                    return error;
+                stream << "        }\n";
             }
+            if (!activeEventExpr.empty())
+                stream << "    }\n";
             stream << "}\n\n";
             return std::nullopt;
         };
@@ -46972,6 +47035,34 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
         }
 
+        for (std::size_t chunkIndex = 0; chunkIndex < orderedWritePaths.size(); ++chunkIndex)
+        {
+            const auto &path = orderedWritePaths[chunkIndex];
+            LimitedOutputStream stream(path, maxOutputFileBytes);
+            if (!stream.isOpen())
+            {
+                reportError("failed to open ordered write chunk", path.string());
+                result.success = false;
+                return result;
+            }
+            stream << "#include \"" << headerPath.filename().string() << "\"\n\n";
+            const std::size_t begin = chunkIndex * kOrderedWritesPerChunk;
+            const std::size_t size = std::min(kOrderedWritesPerChunk, orderedWriters.size() - begin);
+            if (auto error = emitOrderedWrites(stream, orderedWriteChunkName(chunkIndex),
+                                               std::span(orderedWriters).subspan(begin, size)))
+            {
+                reportError(*error, graph.symbol());
+                result.success = false;
+                return result;
+            }
+            if (auto error = finalizeOutputFile(stream, path))
+            {
+                reportError(*error, path.string());
+                result.success = false;
+                return result;
+            }
+        }
+
         {
             if (auto error = ensureOutputDirectory(evalPath))
             {
@@ -48674,11 +48765,23 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             *stream << "    event_baseline_initialized_ = true;\n";
             *stream << "    first_eval_ = false;\n";
             };
-            if (auto error = emitOrderedWrites(*stream))
+            if (!orderedWritePaths.empty())
             {
-                reportError(*error, graph.symbol());
-                result.success = false;
-                return result;
+                *stream << "void " << className << "::commit_ordered_writes()\n{\n";
+                for (std::size_t chunkIndex = 0; chunkIndex < orderedWritePaths.size(); ++chunkIndex)
+                {
+                    *stream << "    " << orderedWriteChunkName(chunkIndex) << "();\n";
+                }
+                *stream << "}\n\n";
+            }
+            else if (!orderedWriters.empty())
+            {
+                if (auto error = emitOrderedWrites(*stream, "commit_ordered_writes", orderedWriters))
+                {
+                    reportError(*error, graph.symbol());
+                    result.success = false;
+                    return result;
+                }
             }
             if (model.inputDirtyTracking)
             {
@@ -48864,6 +48967,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
                 *stream << ' ' << stateCommitPath.filename().string();
             }
+            for (const auto &path : orderedWritePaths)
+            {
+                *stream << ' ' << path.filename().string();
+            }
             for (const auto &schedPath : schedOutputPaths)
             {
                 *stream << ' ' << schedPath.filename().string();
@@ -48953,6 +49060,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
         for (const auto &stateCommitPath : stateCommitPaths)
         {
             result.artifacts.push_back(stateCommitPath.string());
+        }
+        for (const auto &path : orderedWritePaths)
+        {
+            result.artifacts.push_back(path.string());
         }
         for (const auto &schedPath : schedOutputPaths)
         {

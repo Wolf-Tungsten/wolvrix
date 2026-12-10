@@ -2,20 +2,20 @@
 
 ## 功能概述
 
-`activity-schedule` pass 为单个普通 GRH graph 构建静态 activity
-分析，并把结果写入 session。当前只保留 plain 调度路径；其他实验调度路径和
-相关诊断导出都不再作为实现或接口存在。
+`activity-schedule` 为单个 GRH graph 构建静态活动调度，并把结果写入 session，供
+GrhSIM 执行计划分析和 C++ 发射使用。输入可以带 SemanticTree。默认执行 plain
+调度，可以显式开启 event-region 合并。
 
 这个 pass 不会生成新的 wrapper/module，但会：
 
 - 为缺失 symbol 的可分区 op 补内部 symbol
 - 冻结 graph 并建立 def-use 信息
-- 按 `ActivityOpClass::{Source,Sink,Compute,Declaration}` 分类 op
+- 按 `ActivityOpClass` 分类 op，包括数据源、提交操作、计算操作和声明
 - 将 `ActivityOpClass::Source` 到 compute op 的 use 前置 clone
 - 构造 compute node / commit node 中间模型
 - 在 compute-node cluster DAG 上执行 plain coarsen 和连续分段
 - 展开最终 `computeSupernode` / `commitSupernode` 调度模型
-- 将 schedule 写入 session，供普通 GRH 调度分析使用
+- 将算子分组、依赖和活动传播信息写入 session
 
 ## 路径语义
 
@@ -37,16 +37,22 @@
 | `-path` | 无 | 目标 graph / 实例路径，必填 |
 | `-max-op-in-compute-supernode` | `128` | compute-node cluster coarsen 和连续分段的 op 数上限 |
 | `-max-op-in-compute-node` | `8192` | 单个 compute node 吸收 op 的上限 |
-| `-max-op-in-commit-supernode` | `4096` | 单个 commit supernode 最多包含的 sink op 数 |
+| `-max-op-in-commit-supernode` | `4096` | 单个 commit supernode 的 sink op 数上限。启用 guard/event buckets 时，较大的上限允许合并同事件的分组，同时保留原分组供发射器布局使用 |
 | `-local-shared-compute-max-fanout` | `4` | local shared compute clone 的 fanout 上限 |
 | `-local-shared-compute-max-width` | `256` | local shared compute clone 的 value 宽度上限 |
 | `-split-oversize-compute-node-max-ops` | `0` | 超大 compute node split 的 chunk 上限；为 0 时使用 `max-op-in-compute-supernode` |
-| `-disable-coarsen` | `false` | 关闭 plain coarsen |
-| `-disable-chain-merge` | `false` | 关闭 plain `out1` / `in1` chain merge；`siblings` 仍可执行 |
+| `-enable-coarsen` | `true` | 对 compute-node clusters 执行合并 |
+| `-enable-chain-merge` | `true` | 执行 `out1` 和 `in1` 合并。设为 `false` 时，coarsen 仍可合并 siblings |
 | `-enable-local-shared-compute` | `false` | 允许克隆局部共享 compute producer |
-| `-disable-commit-guard-event-buckets` | `false` | 关闭 commit guard/event bucket 分组 |
+| `-commit-guard-event-buckets` | `true` | 按 guard 和 event 对 commit 操作分组 |
 | `-split-oversize-compute-nodes` | `false` | materialize 阶段拆分超过上限的单个 compute node |
 | `-declared-value-compute-node-boundary` | `false` | 把带 declared symbol 的 value 作为 compute-node 截断边界 |
+| `-final-topo-policy` | `level-id` | 最终 supernode 拓扑序。也可使用 `level-op` 或 `ready-op` |
+| `-event-regions` | `false` | 合并只传到同一寄存器提交组的完整 compute nodes |
+| `-event-regions-shared` | `false` | 合并具有相同多个终点集合的计算组。需要开启 `-event-regions` |
+| `-event-regions-shared-cost-guard` | `false` | 仅在至少一项结构成本降低且所有结构成本均未增加时采用共享合并。需要开启 `-event-regions-shared` |
+| `-event-regions-shared-cycle-refinement` | `false` | 必要时拆开分组以消除合并后形成的环。需要开启 `-event-regions-shared` |
+| `-event-regions-shared-connected` | `false` | 按计算连通性或相同激活输入选择共享计算组。需要开启 `-event-regions-shared` |
 | `-export-compute-dag` | 无 | 导出 `wolvrix.compute-op-dag.v1` compute op DAG JSON |
 
 ## Plain 调度路径
@@ -76,7 +82,7 @@ plain coarsen 每轮按以下顺序尝试合并：
 - `siblings`：拥有相同 predecessor 集合的 sibling clusters
 
 所有合并都受 `max-op-in-compute-supernode` 约束，并在批量合并后重新做 topo check。
-`out1` / `in1` 受 `enableChainMerge` 控制；`siblings` 属于 plain coarsen 基础路径。
+`out1` 和 `in1` 按合并可以消去的不同边界值数量给候选合并排序。
 
 连续分段只决定 topo 序列中相邻 cluster 如何切成 compute supernode，不做任意 DAG
 partition。分段成本是：
@@ -87,12 +93,20 @@ incoming_boundary_activation_edges + 1
 
 同成本时偏向更长 segment。
 
+## Event regions
+
+Event-region 合并在默认分组完成后执行，并保留提交顺序。共享合并的 cost guard
+检查计算组数、边界值数、边界激活边数和状态读激活边数。候选分组未通过检查时，
+使用进入共享合并前的调度。
+
 ## Session 输出
 
 对 `path=<target>`，pass 写入以下 key：
 
 - `<target>.activity_schedule.supernode_to_ops`
 - `<target>.activity_schedule.op_to_supernode`
+- `<target>.activity_schedule.commit_locality_group_by_op`
+- `<target>.activity_schedule.commit_locality_group_order`
 - `<target>.activity_schedule.dag`
 - `<target>.activity_schedule.supernode_kind`
 - `<target>.activity_schedule.compute_nodes_by_supernode`
@@ -101,13 +115,13 @@ incoming_boundary_activation_edges + 1
 - `<target>.activity_schedule.state_read_supernodes`
 - `<target>.activity_schedule.summary_stats`
 
-`summary_stats` 是 plain schedule 的结构统计 JSON，只包含当前调度结构统计字段。
+`summary_stats` 是最终调度的结构统计 JSON。提交局部分组的顺序为发射器提供布局信息，
+每个状态的写入优先级由 `writerOrder` 确定。`level-id` 会计算局部分组布局顺序。
 
 ## Compute DAG 导出
 
-`-export-compute-dag=<path>` 在 `buildComputeNodeRewrite(...)` 之后、最终 materialize
-之前导出 compute 侧 DAG。导出文件是 `topo-graph-partition-harness` 的输入协议，
-不暴露任何旧策略的内部权重模型。
+`-export-compute-dag=<path>` 在 `buildComputeNodeRewrite(...)` 之后、最终分组之前
+导出 compute 侧 op DAG。
 
 导出语义：
 

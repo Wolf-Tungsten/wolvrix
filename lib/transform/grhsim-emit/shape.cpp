@@ -374,6 +374,19 @@ std::string projectNative(int32_t leaf, const LogicalType& dest, int64_t from, i
     return dest.shape.empty() ? result : result + "}";
 }
 
+std::string Lowering::deferPublication(std::string flag, std::string_view guard,
+                                      std::size_t repeatedAttempts) const {
+    flag.insert(0, frame_);
+    if (repeatedAttempts != 0) {
+        auto code = guarded(flag, "grh_count_attempts_ += " + number(repeatedAttempts) + "ULL;\n") +
+            flag + " = true;\n";
+        if (!guard.empty()) return guarded(guard, code);
+        return code;
+    }
+    if (!guard.empty()) return flag + " |= " + std::string(guard) + ";\n";
+    return flag + " = true;\n";
+}
+
 std::string Lowering::publish(ValueId id, std::string_view expr, int32_t expressionWidth,
                               bool borrowedArray) const {
     const auto destination = storage(id, true);
@@ -431,7 +444,11 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
             const auto row = valueRow.fallback;
             const auto flag = "grh_value_changed_" + number(row);
             if (coalescesPublication(valuePublications_, row)) {
-                updates = frame_ + flag + (scalar ? " |= change_mask != 0;\n" : " = true;\n");
+                std::size_t repeatedAttempts = 0;
+                if (activity_.eventTwoLayer && activity_.dynamicCounts)
+                    for (const auto& word : activity_.valueFallbacks[row].words)
+                        repeatedAttempts += std::popcount(word.mask);
+                updates = deferPublication(flag, scalar ? "change_mask != 0" : "", repeatedAttempts);
             } else {
                 updates = activity_.valueTableChanged(row);
                 if (scalar) updates = guarded("change_mask != 0", updates);
@@ -441,8 +458,8 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
             for (const auto& row : valueRow.words) {
                 if (!valueRow.readsProducer &&
                     std::ranges::find(aggregatedWords_, row.word) != aggregatedWords_.end()) {
-                    updates += frame_ + "grh_active_mask_" + number(node_) + "_" + number(row.word) +
-                               " |= change_mask & " + number(row.mask) + "ULL;\n";
+                    updates += activity_.accumulate(node_, row.word,
+                        "change_mask & " + number(row.mask) + "ULL", frame_);
                 } else {
                     updates += activity_.markComputeActive(row.word,
                         "change_mask & " + number(row.mask) + "ULL", row.backward,
@@ -970,12 +987,17 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto maskValue = masked ? operand(args.size() - 1) : std::string{};
     const auto changedWriter = nba ? partition::noNode : node_;
     const bool repeated = coalescesPublication(statePublications_, state.index);
+    std::size_t repeatedAttempts = 0;
+    if (repeated && activity_.eventTwoLayer && activity_.dynamicCounts)
+        for (const auto& word : activity_.stateMasks(state.index))
+            repeatedAttempts += std::popcount(activity_.stateMask(word, changedWriter).mask);
     const auto notify = std::string(activity_.dynamicCounts && changedWriter != partition::noNode
         ? "grh_count_changed = true;\n" : "") +
         (activity_.preciseRoundContinuation ? "" : "changed = true;\n") +
         (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
-        (repeated ? frame_ + "grh_state_changed_" + number(state.index) + " = true;\n"
-                  : activity_.stateChanged(state.index, changedWriter));
+        (repeated ? deferPublication("grh_state_changed_" + number(state.index), {}, repeatedAttempts)
+                  : activity_.stateChanged(state.index, changedWriter,
+                        activity_.eventTwoLayer ? aggregatedWords_ : std::span<const std::size_t>{}, frame_));
     std::string guard;
     const auto appendGuard = [&](std::string predicate) {
         if (!guard.empty()) guard += " && ";
@@ -1310,6 +1332,26 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
     return code;
 }
 
+std::string Lowering::callGuard(OperationId op) const {
+    const auto args = graph_.opOperands(op);
+    auto guard = condition(value(args[1]));
+    if (eventValues_ && readAttribute<bool>(graph_, op, "eventDriven").value_or(false))
+        guard = condition(eventValues_->at(args.front())) + " && " + guard;
+    return guard;
+}
+
+std::string Lowering::reactivate(OperationId op) const {
+    if (activity_.eventTwoLayer ? !partition::isEdgeDrivenCall(graph_, op) : !eventGated_) return {};
+    if (!activity_.activityWordRegisters &&
+        (activity_.eventTwoLayer || !activity_.preciseRoundContinuation || activity_.observableEventPulses))
+        return "setActive(" + number(node_) + ");\n";
+    const auto self = std::uint64_t{1} << (node_ % activityWordBits);
+    const auto backward = !activity_.eventTwoLayer && activity_.preciseRoundContinuation &&
+        !activity_.observableEventPulses ? self : 0;
+    const auto word = node_ / activityWordBits;
+    return activity_.markComputeActive(word, number(self) + "ULL", backward, word) + "\n";
+}
+
 std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
     const auto args = graph_.opOperands(op);
     auto name = readAttribute<std::string>(graph_, op, "name").value();
@@ -1344,12 +1386,12 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
         const auto function = monitor ? "monitor" : "strobe";
         body = "runtime_." + std::string(function) + "([this] {\n" + call + "});\n";
     }
-    auto guard = condition(value(args[1]));
+    auto guard = callGuard(op);
     if (process == "initial") {
         const auto once = initialSite(op);
         guard += " && !" + once;
         body = once + " = true;\n" + body;
-    } else body += reactivate();
+    } else body += reactivate(op);
     auto sample = sampleEffect(op);
     if (!sample.empty() && (name == "finish" || name == "stop" || name == "fatal"))
         sample += sampleOnly("grh_sample_.terminate();\n");
@@ -1450,8 +1492,8 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
     body += publishResults;
     for (const auto result : results)
         body += sampleSource(result);
-    body += reactivate();
-    auto guard = condition(value(args[1]));
+    body += reactivate(op);
+    auto guard = callGuard(op);
     if (readAttribute<std::string>(graph_, op, "procKind") == "initial") {
         guard += " && !" + initialSite(op);
         body = initialSite(op) + " = true;\n" + body;

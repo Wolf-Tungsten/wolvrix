@@ -130,6 +130,12 @@ bool coalescesPublication(const PublicationRows* rows, std::size_t row) {
     return entry != rows->end() && entry->second;
 }
 
+bool isEdgeDrivenCall(const Graph& graph, OperationId operation) {
+    return isCall(graph.opKind(operation)) &&
+        readAttribute<bool>(graph, operation, "eventDriven").value_or(false) &&
+        readAttribute<std::string>(graph, operation, "procKind") != "initial";
+}
+
 bool inlineProjection(const LogicalType& source, const LogicalType& dest,
                       int64_t from, int64_t count) {
     return source.kind == ValueType::Logic && dest.kind == ValueType::Logic &&
@@ -836,9 +842,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         }
     }
     ValueSet gateResults;
-    for (const auto& node : schedule.nodes)
+    for (const auto& node : schedule.nodes) {
         for (const auto detector : detectors(node))
             gateResults.insert(graph.opResults(detector).front());
+        if (eventTwoLayer)
+            for (const auto operation : node.members)
+                if (isCall(graph.opKind(operation)) &&
+                    readAttribute<bool>(graph, operation, "eventDriven").value_or(false))
+                    gateResults.insert(graph.opOperands(operation).front());
+    }
     for (const auto& state : schedule.states)
         for (const auto op : state.nba) {
             const auto operands = graph.opOperands(op);
@@ -1163,6 +1175,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     shape.nodeGates.resize(nodeCount);
     shape.nodePrologues.resize(nodeCount);
     shape.nodeEpilogues.resize(nodeCount);
+    if (eventTwoLayer) shape.activity.nodePublications.resize(nodeCount);
     shape.decodeFamilies.resize(schedule.decodeFamilies.size());
     simplify::parallelFor(eventCount + outputCount + nodeCount + stateCount, threads, [&](std::size_t slot) {
         if (slot < eventCount) {
@@ -1193,19 +1206,46 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             std::array<std::uint64_t, inlineActivityWords + 1> backwardMasks{};
             std::size_t wordCount = 0;
             PublicationRows valuePublications, statePublications;
+            auto* eventPublications = eventTwoLayer ? &shape.activity.nodePublications[slot] : nullptr;
+            std::map<std::size_t, std::pair<ActivityPlan::WordMask, std::size_t>> eventWords;
+            const auto collectWord = [&](const ActivityPlan::WordMask& mask) {
+                if (!mask.mask) return;
+                auto& [aggregate, sites] = eventWords[mask.word];
+                aggregate.word = mask.word;
+                aggregate.mask |= mask.mask;
+                aggregate.backward |= mask.backward;
+                ++sites;
+            };
+            const auto activitySlot = activitySlots[slot];
             for (const auto op : node.members) {
                 if (partition::isWrite(graph.opKind(op))) {
                     const auto state = states.at(partition::stateDeclaration(graph, op)).index;
-                    if (shape.activity.states[state].tableBegin != partition::noNode)
-                        planPublication(statePublications, state);
+                    if (shape.activity.states[state].tableBegin != partition::noNode) {
+                        if (eventPublications) statePublications.try_emplace(state, true);
+                        else planPublication(statePublications, state);
+                    } else if (eventPublications) {
+                        for (const auto& raw : shape.activity.stateMasks(state)) {
+                            auto mask = shape.activity.stateMask(raw, activitySlot);
+                            if (!shape.activity.preciseRoundContinuation) mask.backward = 0;
+                            collectWord(mask);
+                        }
+                    }
                 }
+                if (eventPublications && isEdgeDrivenCall(graph, op))
+                    eventPublications->reactivateSites.push_back(op);
                 for (const auto id : graph.opResults(op)) {
                     const auto boundary = boundaries.find(id);
                     if (boundary == boundaries.end() || schedule.boundaries[boundary->second].producer != slot)
                         continue;
                     const auto& row = shape.activity.values[boundary->second];
                     if (row.fallback != partition::noNode) {
-                        planPublication(valuePublications, row.fallback);
+                        if (eventPublications) valuePublications.try_emplace(row.fallback, true);
+                        else planPublication(valuePublications, row.fallback);
+                        continue;
+                    }
+                    if (eventPublications) {
+                        for (const auto& mask : row.words)
+                            collectWord(mask);
                         continue;
                     }
                     if (row.readsProducer || wordCount > inlineActivityWords) continue;
@@ -1219,7 +1259,22 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     }
                 }
             }
-            const auto aggregated = std::span(words).first(wordCount <= inlineActivityWords ? wordCount : 0);
+            std::vector<std::size_t> eventAggregated;
+            if (eventPublications) {
+                for (const auto& [word, target] : eventWords) {
+                    const auto& [aggregate, sites] = target;
+                    if (sites < 2) continue;
+                    eventPublications->words.push_back(aggregate);
+                    eventAggregated.push_back(word);
+                }
+                for (const auto& [row, _] : valuePublications)
+                    eventPublications->valueRows.push_back(row);
+                for (const auto& [row, _] : statePublications)
+                    eventPublications->stateRows.push_back(row);
+            }
+            const std::span<const std::size_t> aggregated = eventPublications ?
+                std::span<const std::size_t>(eventAggregated) :
+                std::span<const std::size_t>(words).first(wordCount <= inlineActivityWords ? wordCount : 0);
             const auto* rewrite = localPlan ? &localPlan->nodes.at(slot) : nullptr;
             const auto fallback = rewrite && rewrite->guards ? partition::GuardedWrites{}
                                                              : planGuardedWrites(graph, node, persistentValues, eventTwoLayer);
@@ -1234,14 +1289,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 : localValues(graph, node.members, computeNames, "grh_l_", batch.statements,
                               elements, guards.deferred, rewrite, &omitted);
             ValueNames loads, conditions;
-            const auto activitySlot = activitySlots[slot];
             shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
-            const Lowering compute(graph, Phase::Compute, computeNames, computeNames, states,
-                                   boundaries, shape.activity, activitySlot, !detectors(node).empty(), &local,
-                                   &elements, aggregated, &valuePublications, &statePublications,
-                                   rewrite, &loads, &conditions);
+            const auto compute = Lowering(graph, Phase::Compute, computeNames, computeNames, states,
+                                          boundaries, shape.activity, activitySlot, !detectors(node).empty(), &local,
+                                          &elements, aggregated, &valuePublications, &statePublications,
+                                          rewrite, &loads, &conditions)
+                                      .withEventValues(eventTwoLayer ? &eventNames : nullptr);
             for (std::size_t i = 0; i < aggregated.size(); ++i)
-                appendActivityAccumulator(shape.activity, activitySlot, aggregated[i], backwardMasks[i],
+                appendActivityAccumulator(shape.activity, activitySlot, aggregated[i],
+                                         eventPublications ? eventPublications->words[i].backward : backwardMasks[i],
                                          shape.nodePrologues[slot], shape.nodeEpilogues[slot], segments);
             // The dispatcher consumes activity only after this node returns.
             auto& prologue = shape.nodePrologues[slot];
@@ -1274,10 +1330,13 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         }
     }
     std::unordered_set<int64_t> writeGroupIds;
+    if (eventTwoLayer) shape.activity.publications.reactivateSites = 0;
     for (std::size_t i = 0; i < nodeCount; ++i) {
         writeGroupIds.insert(nodeShapes[i].writeGroupIds.begin(), nodeShapes[i].writeGroupIds.end());
         finishBatch(shape, nodeShapes[i], declarations);
         shape.nodes[i] = std::move(nodeShapes[i].statements);
+        if (eventTwoLayer)
+            shape.activity.publications.reactivateSites += shape.activity.nodePublications[i].reactivateSites.size();
         if (std::ranges::any_of(schedule.nodes[i].members, [&](OperationId op) {
             return graph.opKind(op) == sim::op::systemFunction && grh::systemFunctionEffect(graph, op) == "sample";
         })) activateSampleNode(shape, activitySlots[i]);

@@ -175,6 +175,11 @@ public:
         scope.outputPublications_ = &publications;
         return scope;
     }
+    Lowering withEventValues(const ValueNames* values) const {
+        auto scope = *this;
+        scope.eventValues_ = values;
+        return scope;
+    }
     Lowering withSegmentFrame(bool split) const {
         auto scope = *this;
         if (split) scope.frame_ = "frame.";
@@ -206,16 +211,10 @@ private:
     std::string taskArgumentTable(std::span<const ValueId> args,
                                   const std::optional<std::string>& format,
                                   std::string_view name, bool monitor) const;
-    std::string reactivate() const {
-        if (!eventGated_) return "";
-        if (!activity_.activityWordRegisters &&
-            (!activity_.preciseRoundContinuation || activity_.observableEventPulses))
-            return "setActive(" + number(node_) + ");\n";
-        const auto self = std::uint64_t{1} << (node_ % activityWordBits);
-        const auto backward = activity_.preciseRoundContinuation && !activity_.observableEventPulses ? self : 0;
-        const auto word = node_ / activityWordBits;
-        return activity_.markComputeActive(word, number(self) + "ULL", backward, word) + "\n";
-    }
+    std::string callGuard(OperationId operation) const;
+    std::string reactivate(OperationId operation) const;
+    std::string deferPublication(std::string flag, std::string_view guard,
+                                std::size_t repeatedAttempts) const;
 
     const Graph& graph_;
     Phase phase_;
@@ -236,6 +235,7 @@ private:
     const ValueNames* conditions_;
     ReadShapeStats* readStats_ = nullptr;
     const OutputPublications* outputPublications_ = nullptr;
+    const ValueNames* eventValues_ = nullptr;
     const SamplingShape* sampling_ = nullptr;
     std::string frame_;
 };

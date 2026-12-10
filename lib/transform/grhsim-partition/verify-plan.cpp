@@ -5,9 +5,12 @@
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
-#include <ranges>
+#include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <ranges>
+#include <set>
+#include <tuple>
 
 namespace wolvrix::lib::transform::partition {
 namespace {
@@ -15,8 +18,11 @@ namespace {
 using namespace core;
 using emit::ActivityPlan;
 using emit::activityWordBits;
+using emit::inlineActivityWords;
 using emit::Shape;
 using emit::Statement;
+namespace grh = dialect::grh;
+namespace sim = dialect::grhsim;
 
 std::optional<std::pair<std::size_t, std::size_t>> storageCell(std::string_view name)
 {
@@ -246,6 +252,7 @@ void checkStatements(const Graph& graph, std::span<const OperationId> expected,
 void checkActivity(const Graph& graph, const partition::Schedule& schedule, const ActivityPlan& activity,
                    std::size_t threads, std::vector<std::string>& issues)
 {
+    const bool eventTwoLayer = schedule.partitionMode == partition::PartitionMode::EventTwoLayer;
     std::vector<std::size_t> positions(schedule.nodes.size(), partition::noNode);
     for (std::size_t slot = 0; slot < schedule.compute.size(); ++slot) {
         const auto node = schedule.compute[slot];
@@ -280,13 +287,20 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
         if (i < boundaryCount) {
             const auto& boundary = schedule.boundaries[i];
             const auto& row = activity.values[i];
-            if (row.fallback != partition::noNode && row.fallback >= activity.valueFallbacks.size()) {
+            if (row.fallback != noNode && row.fallback >= activity.valueFallbacks.size()) {
+                invalid[i] = true;
+                return;
+            }
+            const auto definition = graph.valueDef(boundary.value);
+            if (eventTwoLayer && boundary.producer != (definition ? owner[definition.index] : noNode)) {
                 invalid[i] = true;
                 return;
             }
             const auto producer = boundary.producer == partition::noNode ? partition::noNode : positions[boundary.producer];
-            const auto eventResample = !activity.observableEventPulses && producer != partition::noNode && boundary.event &&
-                                       !inEvent.contains(graph.valueDef(boundary.value));
+            const auto eventResample = activity.preciseRoundContinuation && !activity.observableEventPulses &&
+                                       producer != partition::noNode && boundary.event &&
+                                       !inEvent.contains(definition);
+            const auto consumersSorted = eventTwoLayer && std::ranges::is_sorted(boundary.consumers);
             std::map<std::size_t, ActivityPlan::WordMask> expected;
             for (const auto use : graph.valueUsers(boundary.value)) {
                 const auto node = owner[use.operation.index];
@@ -295,17 +309,32 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
                 if ((use.operandIndex == 0 && partition::isEvent(kind) && kind != dialect::grhsim::op::latchWritePort) ||
                     (use.operandIndex >= 2 && partition::isDelayedDisplay(graph, use.operation)))
                     continue;
+                if (eventTwoLayer && !(consumersSorted ? std::ranges::binary_search(boundary.consumers, node) :
+                    std::ranges::find(boundary.consumers, node) != boundary.consumers.end())) {
+                    invalid[i] = true;
+                    return;
+                }
                 const auto slot = positions[node];
                 const auto word = slot / activityWordBits;
                 const auto bit = std::uint64_t{1} << (slot % activityWordBits);
                 auto& mask = expected[word];
                 mask.word = word;
                 mask.mask |= bit;
-                if (producer != partition::noNode && slot <= producer) mask.backward |= bit;
+                if (activity.preciseRoundContinuation && producer != partition::noNode && slot <= producer)
+                    mask.backward |= bit;
             }
             const auto masks = activity.valueMasks(i);
             invalid[i] = row.eventResample != eventResample || row.readsProducer ||
                 !std::ranges::equal(masks, expected | std::views::values);
+            if (eventTwoLayer) {
+                const bool shared = row.fallback != partition::noNode;
+                invalid[i] |= shared != (expected.size() > inlineActivityWords);
+                if (shared) {
+                    const auto& fallback = activity.valueFallbacks[row.fallback];
+                    invalid[i] |= !row.words.empty() || fallback.backward !=
+                        std::ranges::any_of(masks, [](const auto& word) { return word.backward != 0; });
+                }
+            }
             return;
         }
         const auto index = i - boundaryCount;
@@ -325,7 +354,8 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
             expected[slot / activityWordBits].second |= std::uint64_t{1} << (slot % activityWordBits);
         }
         const auto masks = activity.stateMasks(index);
-        if (row.eventResample != eventStates.contains(state.declaration) || masks.size() != expected.size()) {
+        if (row.eventResample != (activity.preciseRoundContinuation && eventStates.contains(state.declaration)) ||
+            masks.size() != expected.size()) {
             invalid[i] = true;
             return;
         }
@@ -337,6 +367,11 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
                 return;
             }
             ++want;
+            if (eventTwoLayer && !state.nba.empty() && activity.stateMask(word, partition::noNode) !=
+                ActivityPlan::WordMask{word.word, readers | writers, 0}) {
+                invalid[i] = true;
+                return;
+            }
             for (const auto writer : state.writers) {
                 const auto publisher = positions[writer];
                 const auto first = word.word * activityWordBits;
@@ -361,6 +396,283 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
             ? graph.valueDisplayName(schedule.boundaries[i].value)
             : graph.operationDisplayName(schedule.states[i - boundaryCount].declaration);
         issues.emplace_back("Incorrect forward/backward activity for " + name);
+    }
+    if (!eventTwoLayer) return;
+
+    std::size_t wordBegin = 0;
+    std::size_t tableBegin = 0;
+    for (const auto& row : activity.states) {
+        const auto shared = row.count > inlineActivityWords;
+        if (row.begin != wordBegin || row.tableBegin != (shared ? tableBegin : partition::noNode)) {
+            issues.emplace_back("Incorrect state activity table offsets");
+            return;
+        }
+        wordBegin += row.count;
+        if (shared) tableBegin += 2 * row.count;
+    }
+    if (wordBegin != activity.stateWords.size() || tableBegin != activity.stateTableEntries)
+        issues.emplace_back("Incorrect state activity table coverage");
+
+    auto compareRows = [](std::span<const ActivityPlan::WordMask> left,
+                          std::span<const ActivityPlan::WordMask> right) {
+        return std::ranges::lexicographical_compare(left, right, [](const auto& a, const auto& b) {
+            return std::tie(a.word, a.mask, a.backward) < std::tie(b.word, b.mask, b.backward);
+        });
+    };
+    std::map<std::span<const ActivityPlan::WordMask>, std::size_t, decltype(compareRows)> sharedRows(compareRows);
+    for (const auto& row : activity.values) {
+        if (row.fallback == partition::noNode || row.fallback >= activity.valueFallbacks.size()) continue;
+        const auto entry = sharedRows.try_emplace(activity.valueFallbacks[row.fallback].words,
+                                                  sharedRows.size()).first;
+        if (row.fallback != entry->second) {
+            issues.emplace_back("Incorrect value activity table row deduplication");
+            return;
+        }
+    }
+    if (sharedRows.size() != activity.valueFallbacks.size())
+        issues.emplace_back("Incorrect value activity table coverage");
+}
+
+template <typename Check>
+bool checkActivitySites(std::span<const Statement> statements, Check check)
+{
+    for (std::size_t first = 0; first < statements.size();) {
+        const auto& statement = statements[first];
+        auto end = first + 1;
+        if (statement.operation) {
+            while (end < statements.size() && statements[end].operation == statement.operation) ++end;
+        }
+        const auto code = statements.subspan(first, end - first);
+        if (statement.operation && !check(statement.operation, code)) return false;
+        for (const auto operation : statement.additionalOperations)
+            if (!check(operation, code)) return false;
+        first = end;
+    }
+    return true;
+}
+
+bool hasActivityCode(std::span<const Statement> statements, std::string_view code)
+{
+    return code.empty() || std::ranges::any_of(statements, [code](const auto& statement) {
+        return statement.code.find(code) != std::string::npos;
+    });
+}
+
+void checkEventActivityPublications(const Graph& graph, const Schedule& schedule, const Shape& shape,
+                                    std::size_t threads, std::vector<std::string>& issues)
+{
+    const auto nodeCount = schedule.nodes.size();
+    const auto& activity = shape.activity;
+    if (!activity.eventTwoLayer || activity.nodePublications.size() != nodeCount ||
+        shape.nodePrologues.size() != nodeCount || shape.nodeEpilogues.size() != nodeCount) {
+        issues.emplace_back("Activity publication rows differ from the Event-two-layer Compute schedule");
+        return;
+    }
+
+    std::unordered_map<ValueId, std::size_t, ValueIdHash> boundaries;
+    boundaries.reserve(schedule.boundaries.size());
+    for (std::size_t boundary = 0; boundary < schedule.boundaries.size(); ++boundary)
+        boundaries.emplace(schedule.boundaries[boundary].value, boundary);
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> states;
+    states.reserve(schedule.states.size());
+    for (std::size_t state = 0; state < schedule.states.size(); ++state)
+        states.emplace(schedule.states[state].declaration, state);
+
+    std::vector<std::size_t> sampleActivations(nodeCount);
+    constexpr std::string_view samplePrefix = "setActive(";
+    constexpr std::string_view sampleSuffix = ");\n";
+    for (const auto& statement : shape.input) {
+        const std::string_view code = statement.code;
+        if (!code.starts_with(samplePrefix) || !code.ends_with(sampleSuffix)) continue;
+        const auto slot = code.substr(samplePrefix.size(), code.size() - samplePrefix.size() - sampleSuffix.size());
+        std::size_t index = 0;
+        const auto parsed = std::from_chars(slot.data(), slot.data() + slot.size(), index);
+        if (parsed.ec != std::errc{} || parsed.ptr != slot.data() + slot.size() || index >= nodeCount) {
+            issues.emplace_back("Incorrect sample activity activation in p_input");
+            continue;
+        }
+        ++sampleActivations[index];
+    }
+
+    const auto sample = [&](OperationId operation) {
+        return graph.opKind(operation) == sim::op::systemFunction &&
+            grh::systemFunctionEffect(graph, operation) == "sample";
+    };
+    const auto eventDriven = [&](OperationId operation) {
+        return readAttribute<bool>(graph, operation, "eventDriven").value_or(false);
+    };
+    const auto reactivate = [&](OperationId operation) {
+        return isCall(graph.opKind(operation)) && eventDriven(operation) &&
+            readAttribute<std::string>(graph, operation, "procKind") != "initial";
+    };
+    std::vector<std::uint8_t> invalid(nodeCount + schedule.states.size());
+    simplify::parallelFor(invalid.size(), threads, [&](std::size_t node) {
+        if (node >= nodeCount) {
+            const auto state = node - nodeCount;
+            if (!schedule.states[state].nba.empty()) {
+                const auto notify = activity.stateChanged(state, noNode);
+                invalid[node] = !checkActivitySites(shape.nba[state], [&](OperationId, auto code) {
+                    return hasActivityCode(code, notify);
+                });
+            }
+            return;
+        }
+        const auto& scheduled = schedule.nodes[node];
+        const auto& planned = activity.nodePublications[node];
+        const auto slot = activity.slots[node];
+        if (scheduled.decodeFamily) {
+            // Decoder publication rows are validated with their lookup shape.
+            invalid[node] = !planned.words.empty() || !planned.valueRows.empty() ||
+                !planned.stateRows.empty() || !planned.reactivateSites.empty() || sampleActivations[slot] != 0;
+            return;
+        }
+
+        struct WordSites {
+            ActivityPlan::WordMask targets;
+            std::size_t count = 0;
+        };
+        std::map<std::size_t, WordSites> words;
+        std::set<std::size_t> valueRows, stateRows;
+        std::vector<OperationId> calls;
+        const auto include = [&](const ActivityPlan::WordMask& mask) {
+            if (mask.mask == 0) return;
+            auto& sites = words[mask.word];
+            sites.targets.word = mask.word;
+            sites.targets.mask |= mask.mask;
+            sites.targets.backward |= mask.backward;
+            ++sites.count;
+        };
+        const auto visitPublications = [&](OperationId operation, auto visitState, auto visitValue) {
+            if (isWrite(graph.opKind(operation)))
+                visitState(states.at(stateDeclaration(graph, operation)));
+            for (const auto value : graph.opResults(operation)) {
+                const auto found = boundaries.find(value);
+                if (found != boundaries.end() && schedule.boundaries[found->second].producer == node)
+                    visitValue(found->second);
+            }
+        };
+        const auto includeState = [&](std::size_t state) {
+            if (activity.states[state].tableBegin != noNode) {
+                stateRows.insert(state);
+                return;
+            }
+            for (const auto& raw : activity.stateMasks(state)) {
+                auto mask = activity.stateMask(raw, slot);
+                if (!activity.preciseRoundContinuation) mask.backward = 0;
+                include(mask);
+            }
+        };
+        const auto includeValue = [&](std::size_t boundary) {
+            const auto& row = activity.values[boundary];
+            if (row.fallback != noNode) valueRows.insert(row.fallback);
+            else for (const auto& word : row.words) include(word);
+        };
+        bool samples = false;
+        for (const auto operation : scheduled.members) {
+            visitPublications(operation, includeState, includeValue);
+            if (reactivate(operation)) calls.push_back(operation);
+            samples |= sample(operation);
+        }
+        std::vector<ActivityPlan::WordMask> merged;
+        std::vector<std::size_t> mergedWords;
+        for (const auto& [word, sites] : words) {
+            if (sites.count >= 2) {
+                merged.push_back(sites.targets);
+                mergedWords.push_back(word);
+            }
+        }
+        if (planned.words != merged || !std::ranges::equal(planned.valueRows, valueRows) ||
+            !std::ranges::equal(planned.stateRows, stateRows) || planned.reactivateSites != calls ||
+            shape.nodeUsesActivityTables[node] != (!valueRows.empty() || !stateRows.empty()) ||
+            sampleActivations[slot] != static_cast<std::size_t>(samples)) {
+            invalid[node] = true;
+            return;
+        }
+
+        const auto& segments = shape.nodeSegments[node];
+        const bool split = !segments.ends.empty();
+        const std::string frame = split ? "frame." : "";
+        const auto accumulator = [slot](std::size_t word) {
+            return "grh_active_mask_" + std::to_string(slot) + "_" + std::to_string(word);
+        };
+        const auto stateFlag = [](std::size_t state) { return "grh_state_changed_" + std::to_string(state); };
+        const auto valueFlag = [](std::size_t row) { return "grh_value_changed_" + std::to_string(row); };
+        std::string prologue, epilogue;
+        const auto declare = [&](const std::string& field) {
+            if (split) return std::ranges::count(segments.fields, field) == 1;
+            prologue += field + "\n";
+            return true;
+        };
+        for (const auto& word : merged) {
+            const auto name = accumulator(word.word);
+            if (!declare("std::uint64_t " + name + " = 0;")) invalid[node] = true;
+            epilogue += activity.markComputeActive(word.word, frame + name, word.backward,
+                                                  slot / activityWordBits) + "\n";
+        }
+        const auto appendShared = [&](const std::string& flag, const std::string& notify) {
+            if (!declare("bool " + flag + " = false;")) invalid[node] = true;
+            epilogue += "if (" + frame + flag + ") {\n" + notify + "}\n";
+        };
+        for (const auto row : valueRows) appendShared(valueFlag(row), activity.valueTableChanged(row));
+        for (const auto state : stateRows) appendShared(stateFlag(state), activity.stateChanged(state, slot));
+        if (shape.nodePrologues[node] != prologue || shape.nodeEpilogues[node] != epilogue) invalid[node] = true;
+        if (invalid[node]) return;
+
+        const auto selfBit = std::to_string(std::uint64_t{1} << (slot % activityWordBits)) + "ULL;\n";
+        const auto self = activity.activityWordRegisters ? "activeWord |= " + selfBit
+                                                        : "setActive(" + std::to_string(slot) + ");\n";
+        invalid[node] = !checkActivitySites(shape.nodes[node], [&](OperationId operation, auto code) {
+            bool covered = true;
+            const auto checkState = [&](std::size_t state) {
+                const auto notify = activity.states[state].tableBegin == noNode
+                    ? activity.stateChanged(state, slot, mergedWords, frame)
+                    : frame + stateFlag(state) + " = true;\n";
+                covered &= hasActivityCode(code, notify);
+            };
+            const auto checkValue = [&](std::size_t boundary) {
+                const auto& row = activity.values[boundary];
+                if (row.fallback != noNode) {
+                    const auto prefix = frame + valueFlag(row.fallback);
+                    covered &= hasActivityCode(code, prefix + " = true;\n") ||
+                        hasActivityCode(code, prefix + " |= change_mask != 0;\n");
+                    return;
+                }
+                for (const auto& word : row.words) {
+                    const auto mask = "change_mask & " + std::to_string(word.mask) + "ULL";
+                    const auto notify = std::ranges::binary_search(mergedWords, word.word)
+                        ? activity.accumulate(slot, word.word, mask, frame)
+                        : activity.markComputeActive(word.word, mask, word.backward, slot / activityWordBits) + "\n";
+                    covered &= hasActivityCode(code, notify);
+                }
+            };
+            visitPublications(operation, checkState, checkValue);
+            if (isCall(graph.opKind(operation))) {
+                const auto reactivates = reactivate(operation);
+                covered &= hasActivityCode(code, self) == reactivates;
+                if (eventDriven(operation)) {
+                    const auto fire = boundaries.find(graph.opOperands(operation).front());
+                    if (fire == boundaries.end() || fire->second >= shape.boundarySlots.size()) return false;
+                    const auto guard = "if ((" + shape.boundarySlots[fire->second] + " != 0) && ";
+                    covered &= std::ranges::any_of(code, [&](const Statement& statement) {
+                        const auto start = statement.code.find(guard);
+                        return start != std::string::npos && (start == 0 || statement.code[start - 1] == '\n') &&
+                            (!reactivates || statement.code.ends_with(self + "}\n"));
+                    });
+                }
+            }
+            if (sample(operation)) {
+                const auto epoch = "grh_sample_" + std::to_string(operation.index);
+                covered &= hasActivityCode(code, "if (" + epoch + " != runtime_.evaluationCount()) {\n" +
+                    epoch + " = runtime_.evaluationCount();\n");
+            }
+            return covered;
+        });
+    });
+    for (std::size_t i = 0; i < invalid.size(); ++i) {
+        if (!invalid[i]) continue;
+        issues.emplace_back(i < nodeCount ? "Incorrect activity publications for Compute node " + std::to_string(i) :
+            "Incorrect activity publications for NBA state " +
+            graph.operationDisplayName(schedule.states[i - nodeCount].declaration));
     }
 }
 
@@ -559,9 +871,14 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
     if (shape.boundaryValues.size() != schedule.boundaries.size())
         issues.emplace_back("Shape boundary count differs from the stage-two checkpoint");
     checkBoundaryStorage(shape, schedule, issues);
-    if (shape.activity.preciseRoundContinuation &&
-        schedule.partitionMode != partition::PartitionMode::EventTwoLayer)
+    if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer) {
+        const auto priorIssues = issues.size();
         checkActivity(graph, schedule, shape.activity, threads, issues);
+        if (issues.size() == priorIssues)
+            checkEventActivityPublications(graph, schedule, shape, threads, issues);
+    } else if (shape.activity.preciseRoundContinuation) {
+        checkActivity(graph, schedule, shape.activity, threads, issues);
+    }
     checkDecoders(schedule, shape, issues);
     const auto boundaryCount = std::min(shape.boundaryValues.size(), schedule.boundaries.size());
     const auto nodeCount = schedule.nodes.size();

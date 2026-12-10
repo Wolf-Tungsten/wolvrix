@@ -367,6 +367,7 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedu
                                std::size_t threads, bool preciseRoundContinuation)
 {
     ActivityPlan activity;
+    activity.eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     activity.preciseRoundContinuation = preciseRoundContinuation;
     activity.slots.resize(schedule.nodes.size());
     for (std::size_t i = 0; i < schedule.compute.size(); ++i)
@@ -391,11 +392,14 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedu
             return;
         const auto publisher = !preciseRoundContinuation || boundary.producer == partition::noNode ? partition::noNode :
                                activity.slots[boundary.producer];
-        value.readsProducer = boundary.producer != partition::noNode &&
+        value.readsProducer = !activity.eventTwoLayer && boundary.producer != partition::noNode &&
             std::ranges::find(boundary.consumers, boundary.producer) != boundary.consumers.end();
+        const auto readsValue = [&](std::size_t node) {
+            return (!activity.eventTwoLayer || node != boundary.producer) && reads[node].contains(boundary.value);
+        };
         if (boundary.consumers.size() == 1) {
             const auto node = boundary.consumers.front();
-            if (reads[node].contains(boundary.value)) {
+            if (readsValue(node)) {
                 const auto slot = activity.slots[node];
                 const auto bit = std::uint64_t{1} << (slot % activityWordBits);
                 value.words.push_back({slot / activityWordBits, bit, slot <= publisher &&
@@ -405,7 +409,7 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedu
         }
         std::vector<std::size_t> targets;
         for (const auto node : boundary.consumers)
-            if (reads[node].contains(boundary.value)) targets.push_back(activity.slots[node]);
+            if (readsValue(node)) targets.push_back(activity.slots[node]);
         value.words = wordMasks(targets, publisher);
     });
     // Assign identical rows the same index in boundary order. Keep only the

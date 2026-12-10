@@ -1033,6 +1033,17 @@ std::string ActivityPlan::markComputeActive(std::size_t word, std::string_view m
            ", " + wordMask(backward) + ");";
 }
 
+std::string ActivityPlan::accumulate(std::size_t publisher, std::size_t word, std::string_view mask,
+                                    std::string_view frame) const
+{
+    const auto target = std::string(frame) + "grh_active_mask_" + std::to_string(publisher) +
+        "_" + std::to_string(word);
+    std::string result;
+    if (eventTwoLayer && dynamicCounts)
+        result = "grh_count_attempts_ += __builtin_popcountll(" + target + " & (" + std::string(mask) + "));\n";
+    return result + target + " |= " + std::string(mask) + ";\n";
+}
+
 std::string ActivityPlan::valueChanged(std::size_t boundary) const
 {
     const auto& target = values.at(boundary);
@@ -1065,7 +1076,8 @@ std::span<const ActivityPlan::StateWordMask> ActivityPlan::stateMasks(std::size_
     return std::span(stateWords).subspan(row.begin, row.count);
 }
 
-std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot) const
+std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot,
+                                       std::span<const std::size_t> aggregatedWords, std::string_view frame) const
 {
     const auto& row = states.at(state);
     const auto writerWord = writerSlot == partition::noNode ? partition::noNode : writerSlot / activityWordBits;
@@ -1088,13 +1100,16 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
     }
     for (const auto& stateWord : masks) {
         const auto word = stateMask(stateWord, writerSlot);
-        if (word.mask) {
-            result += preciseRoundContinuation || activityWordRegisters
-                ? markComputeActive(word.word, wordMask(word.mask),
-                                    preciseRoundContinuation ? word.backward : 0, writerWord)
-                : markActive(std::to_string(word.word), std::to_string(word.mask) + "ULL");
-            result += "\n";
+        if (!word.mask) continue;
+        if (std::ranges::find(aggregatedWords, word.word) != aggregatedWords.end()) {
+            result += accumulate(writerSlot, word.word, std::to_string(word.mask) + "ULL", frame);
+            continue;
         }
+        result += preciseRoundContinuation || activityWordRegisters
+            ? markComputeActive(word.word, wordMask(word.mask),
+                                preciseRoundContinuation ? word.backward : 0, writerWord)
+            : markActive(std::to_string(word.word), std::to_string(word.mask) + "ULL");
+        result += "\n";
     }
     return result;
 }
@@ -1144,9 +1159,10 @@ PublicationStats countPublications(const core::Graph& graph, const partition::Sc
                 }
                 countPublication(stats, forward, backward, activity.states[state].eventResample);
                 stats.backwardStateSites += backward != 0;
-            } else if (partition::isCall(kind) && !schedule.nodes[node].gate.empty() &&
-                       (kind != dialect::grhsim::op::systemTask ||
-                        core::readAttribute<std::string>(graph, op, "procKind") != "initial")) {
+            } else if (activity.eventTwoLayer ? partition::isEdgeDrivenCall(graph, op) :
+                       partition::isCall(kind) && !schedule.nodes[node].gate.empty() &&
+                           (kind != dialect::grhsim::op::systemTask ||
+                            core::readAttribute<std::string>(graph, op, "procKind") != "initial")) {
                 countPublication(stats, 0, 1, false);
                 ++stats.reactivateSites;
             }

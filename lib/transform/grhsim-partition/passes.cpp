@@ -845,9 +845,23 @@ private:
                                 options.elidePerfCounters, options.segmentLargeSupernodes, options.sampleState);
         if (plan->schedule.partitionMode == PartitionMode::EventTwoLayer) {
             const auto& shape = *plan->shape;
+            std::size_t accumulatorNodes = 0;
+            std::size_t valuePublicationRows = 0;
+            std::size_t statePublicationRows = 0;
+            std::size_t reactivateSites = 0;
+            for (const auto& publications : shape.activity.nodePublications) {
+                accumulatorNodes += !publications.words.empty();
+                valuePublicationRows += publications.valueRows.size();
+                statePublicationRows += publications.stateRows.size();
+                reactivateSites += publications.reactivateSites.size();
+            }
             info(graph, "event shape plan: members=" + std::to_string(shape.members.size()) +
                         " boundary_slots=" + std::to_string(shape.boundaryValues.size()) +
-                        " output_blocks=" + std::to_string(shape.outputBlockEnds.size()));
+                        " output_blocks=" + std::to_string(shape.outputBlockEnds.size()) +
+                        " activity_accumulator_nodes=" + std::to_string(accumulatorNodes) +
+                        " shared_value_publication_rows=" + std::to_string(valuePublicationRows) +
+                        " shared_state_publication_rows=" + std::to_string(statePublicationRows) +
+                        " reactivate_sites=" + std::to_string(reactivateSites));
         }
     }
 

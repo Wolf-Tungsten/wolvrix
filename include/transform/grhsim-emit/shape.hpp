@@ -57,6 +57,12 @@ struct ActivityPlan {
         std::vector<WordMask> words;
         bool backward = false;
     };
+    struct NodePublications {
+        std::vector<WordMask> words;
+        std::vector<std::size_t> valueRows;
+        std::vector<std::size_t> stateRows;
+        std::vector<core::OperationId> reactivateSites;
+    };
 
     std::vector<std::size_t> slots; // Compute position by stage-two node.
     std::vector<ValueRow> values; // Indexed by stage-two boundary.
@@ -64,7 +70,9 @@ struct ActivityPlan {
     std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
     std::size_t stateTableEntries = 0;
     std::vector<ValueTableRow> valueFallbacks;
+    std::vector<NodePublications> nodePublications; // Event-mode box tails, indexed by node ID.
     PublicationStats publications;
+    bool eventTwoLayer = false;
     bool preciseRoundContinuation = false;
     bool observableEventPulses = false;
     bool dynamicCounts = false;
@@ -74,12 +82,16 @@ struct ActivityPlan {
     std::string markActive(std::string_view word, std::string_view mask) const;
     std::string markComputeActive(std::size_t word, std::string_view mask,
                                   std::uint64_t backward, std::size_t publisherWord) const;
+    std::string accumulate(std::size_t publisher, std::size_t word, std::string_view mask,
+                           std::string_view frame) const;
     std::string valueChanged(std::size_t boundary) const;
     std::string valueTableChanged(std::size_t row) const;
     std::span<const WordMask> valueMasks(std::size_t boundary) const;
     std::span<const StateWordMask> stateMasks(std::size_t state) const;
     WordMask stateMask(const StateWordMask& word, std::size_t writerSlot) const;
-    std::string stateChanged(std::size_t state, std::size_t writerSlot) const;
+    std::string stateChanged(std::size_t state, std::size_t writerSlot,
+                             std::span<const std::size_t> aggregatedWords = {},
+                             std::string_view frame = {}) const;
 };
 
 struct Statement {

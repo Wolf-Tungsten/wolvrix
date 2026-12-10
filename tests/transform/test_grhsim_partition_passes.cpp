@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -1358,14 +1359,41 @@ void requireSameShape(const emit::Shape& memory, const emit::Shape& disk)
             memory.boundarySlots == disk.boundarySlots && memory.outputValueSlots == disk.outputValueSlots,
             "Checkpoint changed the declarations or boundary slots");
     require(memory.outputBlockEnds == disk.outputBlockEnds && memory.eventBlockEnds == disk.eventBlockEnds &&
+            sameStatements(memory.initialize, disk.initialize) && sameStatements(memory.dumpState, disk.dumpState) &&
             sameStatements(memory.input, disk.input) && sameStatements(memory.event, disk.event) &&
             sameStatements(memory.output, disk.output) && sameStatements(memory.afterOutput, disk.afterOutput),
             "Checkpoint changed input, Event or Output statements");
     require(memory.nodeGates == disk.nodeGates && memory.nodePrologues == disk.nodePrologues &&
             memory.nodeEpilogues == disk.nodeEpilogues &&
+            memory.nodeUsesActivityTables == disk.nodeUsesActivityTables &&
             std::ranges::equal(memory.nodes, disk.nodes, sameStatements) &&
             std::ranges::equal(memory.nba, disk.nba, sameStatements),
             "Checkpoint changed Compute or NBA statements");
+    const auto& a = memory.activity;
+    const auto& b = disk.activity;
+    const auto publicationCounts = [](const auto& p) {
+        return std::array{p.forwardSites, p.backwardSites, p.forwardTargets, p.backwardTargets,
+                          p.eventResampleSites, p.backwardStateSites, p.reactivateSites};
+    };
+    require(a.slots == b.slots && a.stateTableEntries == b.stateTableEntries &&
+            a.eventTwoLayer == b.eventTwoLayer && publicationCounts(a.publications) == publicationCounts(b.publications) &&
+            a.preciseRoundContinuation == b.preciseRoundContinuation &&
+            a.observableEventPulses == b.observableEventPulses && a.dynamicCounts == b.dynamicCounts &&
+            a.activityWordRegisters == b.activityWordRegisters && a.perfCounters == b.perfCounters &&
+            std::ranges::equal(a.values, b.values, [](const auto& x, const auto& y) {
+                return x.words == y.words && x.fallback == y.fallback && x.readsProducer == y.readsProducer &&
+                       x.eventResample == y.eventResample;
+            }) && std::ranges::equal(a.states, b.states, [](const auto& x, const auto& y) {
+                return x.begin == y.begin && x.count == y.count && x.tableBegin == y.tableBegin &&
+                       x.eventResample == y.eventResample;
+            }) && std::ranges::equal(a.stateWords, b.stateWords, [](const auto& x, const auto& y) {
+                return x.word == y.word && x.readers == y.readers && x.writers == y.writers;
+            }) && std::ranges::equal(a.valueFallbacks, b.valueFallbacks, [](const auto& x, const auto& y) {
+                return x.words == y.words && x.backward == y.backward;
+            }) && std::ranges::equal(a.nodePublications, b.nodePublications, [](const auto& x, const auto& y) {
+                return x.words == y.words && x.valueRows == y.valueRows && x.stateRows == y.stateRows &&
+                       x.reactivateSites == y.reactivateSites;
+            }), "Checkpoint changed the word masks or activity table rows");
 }
 
 void testSchedulePlanRoundTrip()
@@ -1835,6 +1863,406 @@ void testHandBuiltEventMixedPlanRoundTrip()
     const auto& diskShape = requireSessionValue<transform::event_staged::SessionPlan>(
         &diskSession, transform::event_staged::planSessionKey(diskGraph)).shape.value();
     requireSameShape(memoryShape, diskShape);
+}
+
+const std::string& activityStatement(std::span<const emit::Statement> statements, OperationId op)
+{
+    const auto site = std::ranges::find(statements, op, &emit::Statement::operation);
+    require(site != statements.end(), "Missing activity fixture statement for operation " + std::to_string(op.index));
+    return site->code;
+}
+
+std::size_t countText(std::string_view code, std::string_view token)
+{
+    std::size_t count = 0;
+    for (auto pos = code.find(token); pos != std::string_view::npos; pos = code.find(token, pos + token.size()))
+        ++count;
+    return count;
+}
+
+std::uint64_t activityLiteral(std::string_view code, std::string_view marker)
+{
+    const auto found = code.find(marker);
+    require(found != std::string_view::npos, "Missing activity update " + std::string(marker) + " in " + std::string(code));
+    auto literal = code.substr(found + marker.size());
+    const bool hex = literal.starts_with("0x");
+    if (hex)
+        literal.remove_prefix(2);
+    std::uint64_t value = 0;
+    const auto [end, error] = std::from_chars(literal.data(), literal.data() + literal.size(), value, hex ? 16 : 10);
+    require(error == std::errc{} && std::string_view(end, literal.data() + literal.size()).starts_with("ULL"),
+            "Missing constant activity mask in " + std::string(code));
+    return value;
+}
+
+void requireChangedStateGuard(std::string_view code, std::string_view update)
+{
+    const auto check = code.find("if (next != ");
+    const auto notify = code.find(update);
+    require(check != std::string_view::npos && notify != std::string_view::npos && check < notify &&
+            notify < code.find("\n}", check), "State activity update escaped its change check: " + std::string(code));
+}
+
+void testEventActivityPlanRoundTrip()
+{
+    EventFixture f;
+    auto& g = f.graph;
+    constexpr std::size_t wordBits = emit::activityWordBits;
+    constexpr std::size_t publisher = emit::inlineActivityWords * wordBits + 1;
+    constexpr std::size_t nearConsumer = publisher + 1;
+    constexpr std::size_t farConsumer = nearConsumer + wordBits;
+    constexpr std::size_t lastConsumer = nearConsumer + emit::inlineActivityWords * wordBits;
+    const auto word = [](std::size_t slot) { return slot / wordBits; };
+    const auto bit = [](std::size_t slot) { return std::uint64_t{1} << (slot % wordBits); };
+    const auto writerOnlyData = f.input("writer_only_data");
+    const auto publishData = f.input("publish_data");
+    const auto highData = f.input("shared_state_data");
+    f.declareRegister("writer_only");
+    f.declareRegister("many_readers");
+
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    schedule.capacity = 1;
+    schedule.states = {{g.findOperation("reg"), {}, {}, {}},
+                       {g.findOperation("writer_only"), {}, {}, {}},
+                       {g.findOperation("many_readers"), {}, {}, {}}};
+    const auto appendBox = [&](std::vector<OperationId> members, bool edge = true) {
+        schedule.compute.push_back(schedule.nodes.size());
+        auto& node = schedule.nodes.emplace_back();
+        node.members = std::move(members);
+        node.snEvent = edge ? partition::Event{EventKind::Gate, {f.clk}} : partition::Event{EventKind::Top, {}};
+        partition::setEventNodeLegacyFields(g, node);
+    };
+    const auto task = [&](const std::string& name, std::span<const ValueId> values, bool edge = true,
+                          std::string_view proc = "always", std::string_view kind = "$display") {
+        const auto op = f.add(sim::op::systemTask, name, {f.value(f.clk), f.enable}, false);
+        for (const auto value : values)
+            g.addOperand(op, value);
+        g.setAttr(op, "name", std::string(kind));
+        g.setAttr(op, "procKind", std::string(proc));
+        g.setAttr(op, "eventDriven", edge);
+        g.setAttr(op, "hasTiming", edge);
+        return op;
+    };
+    const auto imported = f.add(grh::op::dpicImport, "activity_foreign", {}, false);
+    g.setAttr(imported, "argsName", std::vector<std::string>{});
+    g.setAttr(imported, "argsDirection", std::vector<std::string>{});
+    g.setAttr(imported, "argsWidth", std::vector<int64_t>{});
+    g.setAttr(imported, "argsSigned", std::vector<bool>{});
+    g.setAttr(imported, "hasReturn", true);
+    g.setAttr(imported, "returnWidth", int64_t{1});
+    g.setAttr(imported, "returnSigned", false);
+    const auto dpi = [&](std::string_view name, bool edge, std::string_view proc) {
+        const auto op = f.add(sim::op::dpicCall, name, {f.value(f.clk), f.enable});
+        g.setAttr(op, "targetImportSymbol", std::string("activity_foreign"));
+        g.setAttr(op, "procKind", std::string(proc));
+        g.setAttr(op, "eventDriven", edge);
+        g.setAttr(op, "hasTiming", edge);
+        return op;
+    };
+    for (std::size_t slot = 0; slot < publisher; ++slot) {
+        const auto label = "early_" + std::to_string(slot);
+        std::vector<OperationId> members;
+        std::vector<ValueId> args;
+        const auto read = [&](std::size_t state, std::string_view name) {
+            schedule.states[state].readers.push_back(slot);
+            members.push_back(f.read(label + "_" + std::string(name), name));
+            args.push_back(f.value(members.back()));
+        };
+        if (slot % wordBits == 0)
+            read(2, "many_readers");
+        if (slot == publisher - 2)
+            read(0, "reg");
+        if (slot == publisher - 1)
+            read(1, "writer_only");
+        members.push_back(task(label, args));
+        appendBox(std::move(members));
+    }
+    const auto readSelf = f.read("read_self", "reg");
+    const auto readSharedSelf = f.read("read_shared_self", "many_readers");
+    const auto inlineValue = f.invert("inline_value", publishData);
+    const auto sharedA = f.invert("shared_a", f.data);
+    const auto sharedB = f.add(grh::op::bitXor, "shared_b", {f.data, f.enable});
+    const auto strobeEnable = f.invert("strobe_enable", writerOnlyData);
+    const ValueId selfArgs[] = {f.value(readSelf), f.value(readSharedSelf)};
+    const auto edgeTask = task("edge_task", selfArgs);
+    const auto edgeDpi = dpi("edge_dpi", true, "always");
+    const auto inlineWrite = f.write("inline_write", "reg", f.clk, f.enable, f.data, 0);
+    const auto writerOnly = f.write("writer_only_write", "writer_only", f.clk, f.enable, writerOnlyData, 0);
+    const auto sharedWriteA = f.write("shared_write_a", "many_readers", f.clk, f.enable, highData, 0);
+    const auto sharedWriteB = f.write("shared_write_b", "many_readers", f.clk, f.enable, f.data, 1);
+    schedule.states[0].readers.push_back(publisher);
+    schedule.states[2].readers.push_back(publisher);
+    for (auto& state : schedule.states)
+        state.writers = {publisher, nearConsumer};
+    appendBox({readSelf, readSharedSelf, inlineValue, sharedA, sharedB, strobeEnable, edgeTask, edgeDpi,
+               inlineWrite, writerOnly, sharedWriteA, sharedWriteB});
+
+    OperationId sharedWriteOther;
+    for (std::size_t slot = nearConsumer; slot <= lastConsumer; ++slot) {
+        const auto label = "late_" + std::to_string(slot);
+        std::vector<ValueId> args;
+        if ((slot - nearConsumer) % wordBits == 0)
+            args = {f.value(sharedA), f.value(sharedB)};
+        if (slot == nearConsumer || slot == farConsumer)
+            args.push_back(f.value(inlineValue));
+        if (slot == nearConsumer + 1) {
+            args.push_back(f.value(edgeDpi));
+            const auto delayed = task("delayed_display", args, true, "always", "$strobe");
+            g.replaceOperand(delayed, 1, f.value(strobeEnable));
+            appendBox({delayed});
+            continue;
+        }
+        std::vector<OperationId> members{task(label, args)};
+        if (slot == nearConsumer) {
+            members.push_back(f.write("inline_write_other", "reg", f.clk, f.enable, f.data, 1));
+            members.push_back(f.write("writer_only_other", "writer_only", f.clk, f.enable, f.data, 1));
+            sharedWriteOther = f.write("shared_write_other", "many_readers", f.clk, f.enable, highData, 2);
+            members.push_back(sharedWriteOther);
+        }
+        appendBox(std::move(members));
+    }
+    const auto nba = f.write("shared_nba", "many_readers", f.clk, f.enable, highData, 3);
+    schedule.states[2].nba = {nba};
+    const auto sampleSlot = schedule.nodes.size();
+    const auto sample = f.add(sim::op::systemFunction, "sample_time", {}, false);
+    const auto sampleValue = g.createTemporaryValue(LogicalType{ValueType::Logic, 64, false, LogicDomain::TwoState, {}});
+    g.addResult(sample, sampleValue);
+    g.setAttr(sample, "name", std::string("time"));
+    g.setAttr(sample, "effect", std::string("sample"));
+    g.setAttr(sample, "sampleId", std::string("grhsim.sample/sample_time"));
+    g.setAttr(sample, "sampleScope", std::string("eval"));
+    const ValueId sampleArgs[] = {sampleValue};
+    const auto plainTask = task("plain_task", sampleArgs, false, "always_comb");
+    const auto initialTask = task("initial_task", sampleArgs, false, "initial");
+    const auto plainDpi = dpi("plain_dpi", false, "always_comb");
+    const auto initialDpi = dpi("initial_dpi", false, "initial");
+    appendBox({sample, plainTask, initialTask, plainDpi, initialDpi}, false);
+
+    schedule.cones = partition::classifyConesForAnalysis(g, 1, false, true);
+    partition::coarsenGraph(g, schedule, 1);
+    schedule.semanticOwners.resize(schedule.units.size(), partition::noSemanticOwner);
+    const auto unit = [&](OperationId op) {
+        const auto found = std::ranges::find(schedule.units, op);
+        require(found != schedule.units.end(), "Missing activity fixture unit " + g.operationDisplayName(op));
+        return static_cast<std::uint32_t>(found - schedule.units.begin());
+    };
+    for (const auto& node : schedule.nodes) {
+        const auto root = unit(node.members.front());
+        for (const auto op : node.members)
+            schedule.semanticOwners[unit(op)] = root;
+    }
+    schedule.semanticOwners[unit(nba)] = unit(nba);
+    partition::buildBoundaries(g, schedule, 1);
+
+    const auto install = [&](SessionStore& session) {
+        session.emplace(partition::scheduleSessionKey(g),
+            std::make_unique<SessionSlotValue<partition::SessionSchedule>>(
+                partition::SessionSchedule{f.design.instanceId(), g.id(), f.design.revision(), schedule}));
+    };
+    SessionStore memorySession;
+    install(memorySession);
+    runSchedulePass(f.design, memorySession, "grhsim-partition-verify-events", {"-in-memory"});
+    const auto& memoryPlan = prepareVerifiedSchedule(f.design, memorySession);
+    require(!g.metadata(partition::checkpointMetadata), "Activity memory route published a checkpoint");
+    const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
+        &memorySession, transform::event_staged::planSessionKey(g));
+    const auto& shape = plan.shape.value();
+    const auto& activity = shape.activity;
+
+    const auto boundary = [&](OperationId op) {
+        const auto found = std::ranges::find(memoryPlan.boundaries, f.value(op), &partition::Boundary::value);
+        require(found != memoryPlan.boundaries.end(), "Missing activity fixture boundary " + g.operationDisplayName(op));
+        return static_cast<std::size_t>(found - memoryPlan.boundaries.begin());
+    };
+    const auto inlineBoundary = boundary(inlineValue);
+    const auto sharedBoundaryA = boundary(sharedA);
+    const auto sharedBoundaryB = boundary(sharedB);
+    const auto sameWord = word(publisher);
+    const auto beforeWord = word(publisher - 2);
+    const auto afterWord = word(farConsumer);
+    const auto field = "grh_active_mask_" + std::to_string(publisher) + "_" + std::to_string(sameWord);
+    const auto directUpdate = [](std::size_t index) { return "active_[" + std::to_string(index) + "] |= "; };
+    const auto publisherBody = std::span(shape.nodes[publisher]);
+    const auto& inlineWriteCode = activityStatement(publisherBody, inlineWrite);
+    const auto& writerOnlyCode = activityStatement(publisherBody, writerOnly);
+    const auto& inlineValueCode = activityStatement(publisherBody, inlineValue);
+    const auto& prologue = shape.nodePrologues[publisher];
+    const auto& epilogue = shape.nodeEpilogues[publisher];
+    require(countText(prologue, "std::uint64_t " + field + " = 0;") == 1 &&
+            countText(epilogue, directUpdate(sameWord) + field + ";") == 1,
+            "State and value activity did not share one activity-word accumulator");
+    requireChangedStateGuard(inlineWriteCode, field + " |= ");
+    requireChangedStateGuard(writerOnlyCode, field + " |= ");
+    require(inlineValueCode.find("-static_cast<std::uint64_t>(next != " + shape.boundarySlots[inlineBoundary] + ")") !=
+            std::string::npos, "Scalar boundary notification lost the value change predicate");
+
+    const auto stateSame = activityLiteral(inlineWriteCode, field + " |= ");
+    const auto stateBefore = activityLiteral(inlineWriteCode, directUpdate(beforeWord));
+    const auto valueSame = activityLiteral(inlineValueCode, field + " |= change_mask & ");
+    const auto valueAfter = activityLiteral(inlineValueCode, directUpdate(afterWord) + "change_mask & ");
+    require(activityLiteral(writerOnlyCode, field + " |= ") == (bit(publisher - 1) | bit(nearConsumer)),
+            "Writer-only inline notification kept self or missed another reader/writer");
+    for (const bool stateChanged : {false, true}) {
+        for (const bool valueChanged : {false, true}) {
+            const std::array merged{stateChanged ? stateBefore : 0,
+                                    (stateChanged ? stateSame : 0) | (valueChanged ? valueSame : 0),
+                                    valueChanged ? valueAfter : 0};
+            const std::array expected{stateChanged ? bit(publisher - 2) : 0,
+                (stateChanged ? bit(publisher) | bit(nearConsumer) : 0) | (valueChanged ? bit(nearConsumer) : 0),
+                valueChanged ? bit(farConsumer) : 0};
+            require(merged == expected, "Coalesced state/value activity differs at a publication point");
+        }
+    }
+
+    const auto sharedRow = activity.values[sharedBoundaryA].fallback;
+    require(sharedRow != partition::noNode && sharedRow == activity.values[sharedBoundaryB].fallback &&
+            activity.valueMasks(sharedBoundaryA).size() == emit::inlineActivityWords + 1,
+            "High-fanout values did not intern identical activity rows");
+    const auto valueFlag = "grh_value_changed_" + std::to_string(sharedRow);
+    const std::string stateFlag = "grh_state_changed_2";
+    require(countText(prologue, "bool " + valueFlag + " = false;") == 1 &&
+            countText(prologue, "bool " + stateFlag + " = false;") == 1 &&
+            countText(epilogue, "if (" + valueFlag + ")") == 1 &&
+            countText(epilogue, "if (" + stateFlag + ")") == 1 &&
+            countText(epilogue, activity.valueTableChanged(sharedRow)) == 1 &&
+            countText(epilogue, activity.stateChanged(2, publisher)) == 1,
+            "Repeated shared state/value sites did not publish each table row once at box exit");
+    for (const auto op : {sharedA, sharedB}) {
+        const auto& code = activityStatement(publisherBody, op);
+        require(code.find(valueFlag + " |= change_mask != 0;") != std::string::npos &&
+                code.find("activateValue(") == std::string::npos,
+                "Shared value publication escaped the actual change mask or the box epilogue");
+    }
+    for (const auto op : {sharedWriteA, sharedWriteB}) {
+        const auto& code = activityStatement(publisherBody, op);
+        requireChangedStateGuard(code, stateFlag + " = true;");
+        require(code.find("activateState(") == std::string::npos, "Shared state published before the box epilogue");
+    }
+    const auto& nearEpilogue = shape.nodeEpilogues[nearConsumer];
+    const auto& nbaCode = activityStatement(shape.nba[2], nba);
+    requireChangedStateGuard(activityStatement(shape.nodes[nearConsumer], sharedWriteOther), stateFlag + " = true;");
+    requireChangedStateGuard(nbaCode, "activateState(");
+    require(activity.states[2].tableBegin != partition::noNode &&
+            activityLiteral(epilogue, ", " + std::to_string(sameWord) + ", ") == UINT64_MAX &&
+            activityLiteral(nearEpilogue, ", " + std::to_string(sameWord) + ", ") == ~bit(nearConsumer) &&
+            activityLiteral(nbaCode, "~std::size_t{0}, ") == UINT64_MAX,
+            "Shared state writer filtering disagrees for reader-writer, writer-only or NBA");
+    for (const auto& stateWord : activity.stateMasks(2)) {
+        const auto readers = bit(stateWord.word * wordBits) | (stateWord.word == sameWord ? bit(publisher) : 0);
+        const auto writers = stateWord.word == sameWord ? bit(publisher) | bit(nearConsumer) : 0;
+        require(activity.stateMask(stateWord, publisher).mask == (readers | writers) &&
+                activity.stateMask(stateWord, nearConsumer).mask == (readers | (writers & ~bit(nearConsumer))) &&
+                activity.stateMask(stateWord, partition::noNode).mask == (readers | writers),
+                "Shared state activity differs from the independent reader/writer sets");
+    }
+    for (const auto& target : activity.valueMasks(sharedBoundaryA))
+        require(target.mask == bit(nearConsumer), "Shared boundary missed or added a target in its activity word");
+    const auto fireBoundary = boundary(f.clk);
+    const auto heldBoundary = boundary(edgeDpi);
+    const auto enableBoundary = boundary(strobeEnable);
+    require(!memoryPlan.boundaries[fireBoundary].consumers.empty() && activity.valueMasks(fireBoundary).empty(),
+            "A fire-only operand generated a Compute activity notification");
+    require(memoryPlan.boundaries[heldBoundary].output && activity.valueMasks(heldBoundary).empty(),
+            "A delayed display argument generated a Compute activity notification");
+    require(activity.valueMasks(enableBoundary).size() == 1 &&
+            activity.valueMasks(enableBoundary).front().mask == bit(nearConsumer + 1),
+            "A delayed display lost activity for its Compute enable");
+
+    const auto assertCalls = [&](const emit::Shape& lowered) {
+        const auto activation = "setActive(" + std::to_string(publisher) + ");";
+        const auto fire = "(" + lowered.boundarySlots[fireBoundary] + " != 0)";
+        for (const auto op : {edgeDpi, edgeTask}) {
+            const auto& code = activityStatement(lowered.nodes[publisher], op);
+            const auto guardEnd = code.find(" {\n");
+            const auto call = code.find(op == edgeDpi ? "::activity_foreign(" : "runtime_.task(");
+            const auto notify = code.find(activation);
+            require(code.starts_with("if (" + fire + " && ") && guardEnd < call &&
+                    call < notify && notify < code.find("\n}", call) &&
+                    code.find("changed") == std::string::npos,
+                    "Event call did not self-activate solely after executing inside the enable guard: " + code);
+        }
+        for (const auto op : {plainTask, initialTask, plainDpi, initialDpi}) {
+            const auto& code = activityStatement(lowered.nodes[sampleSlot], op);
+            require(code.find("setActive(") == std::string::npos && code.find("active_[") == std::string::npos,
+                    "Non-event or initial call self-activated: " + code);
+        }
+    };
+    assertCalls(shape);
+    require(shape.nodeGates[publisher] != "true" && shape.nodeGates[sampleSlot] == "true",
+            "The Shape did not retain the edge gate and Top box distinction");
+    auto mismatchedGates = memoryPlan;
+    // Isolate the lowering contract from Rule 1, which rules out this artificial gate mismatch in a checkpoint.
+    std::swap(mismatchedGates.nodes[publisher].snEvent, mismatchedGates.nodes[sampleSlot].snEvent);
+    assertCalls(partition::planShape(f.design, g, mismatchedGates, 1, 64, false, &*plan.local));
+    const auto epoch = "grh_sample_" + std::to_string(sample.index);
+    const auto& sampleCode = activityStatement(shape.nodes[sampleSlot], sample);
+    const auto activation = "setActive(" + std::to_string(sampleSlot) + ");\n";
+    require(std::ranges::count(shape.input, activation, &emit::Statement::code) == 1 &&
+            sampleCode.starts_with("if (" + epoch + " != runtime_.evaluationCount()) {\n" +
+                                   epoch + " = runtime_.evaluationCount();\n") &&
+            std::ranges::count(shape.initialize, epoch + " = 0;\n", &emit::Statement::code) == 1,
+            "The sample in a mixed Top box lost p_input activation or its per-evaluation epoch");
+
+    const auto verify = [&](const emit::Shape& candidate) {
+        return partition::verifyShape(g, memoryPlan, candidate, 1, &*plan.local);
+    };
+    const auto rejectActivity = [&](const emit::Shape& broken, std::string_view description) {
+        const auto issues = verify(broken);
+        require(std::ranges::any_of(issues, [](const auto& issue) {
+            return issue.find("activity") != std::string::npos;
+        }), "verifyShape accepted " + std::string(description));
+    };
+    auto broken = shape;
+    broken.activity.values[inlineBoundary].words.front().mask ^= bit(publisher);
+    rejectActivity(broken, "an injected boundary activity bit");
+    broken = shape;
+    broken.activity.stateWords[activity.states[0].begin].readers = 0;
+    rejectActivity(broken, "a missing state reader activity bit");
+    broken = shape;
+    const auto lost = directUpdate(sameWord) + field + ";\n";
+    broken.nodeEpilogues[publisher].erase(epilogue.find(lost), lost.size());
+    rejectActivity(broken, "a missing accumulated activity notification");
+    broken = shape;
+    broken.nodeEpilogues[publisher] += "if (" + valueFlag + ") {\n" + activity.valueTableChanged(sharedRow) + "}\n";
+    rejectActivity(broken, "a duplicate shared activity publication");
+
+    const auto registers = partition::planShape(f.design, g, memoryPlan, 1, 2, false, &*plan.local,
+                                                 false, true, false, true);
+    require(verify(registers).empty() && std::ranges::find(registers.nodeSegments[publisher].fields,
+                "std::uint64_t " + field + " = 0;") != registers.nodeSegments[publisher].fields.end() &&
+            activityStatement(registers.nodes[publisher], inlineWrite).find("frame." + field + " |= ") !=
+                std::string::npos &&
+            registers.nodeEpilogues[publisher].find("activeWord |= frame." + field + ";") != std::string::npos &&
+            registers.nodeEpilogues[publisher].find("if (frame." + stateFlag + ")") != std::string::npos,
+            "Segment-frame activity failed to preserve shared flags and the same-word register");
+    const auto dynamic = partition::planShape(f.design, g, memoryPlan, 1, 64, true, &*plan.local);
+    require(verify(dynamic).empty() &&
+            activityStatement(dynamic.nodes[publisher], inlineWrite).find("grh_count_changed = true;") !=
+                std::string::npos &&
+            activityStatement(dynamic.nodes[publisher], inlineValue).find("grh_count_changed |= change_mask != 0;") !=
+                std::string::npos &&
+            dynamic.nodeEpilogues[publisher].find("countActive(" + std::to_string(sameWord) + ", " + field + ");") !=
+                std::string::npos,
+            "Coalescing lost the change counters or activity accounting");
+
+    const std::filesystem::path artifacts(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR);
+    const auto checkpoint = artifacts / "schedule-v2-event-activity.json";
+    std::filesystem::create_directories(artifacts);
+    SessionStore checkpointSession;
+    install(checkpointSession);
+    const auto checkpointOption = "-checkpoint=" + checkpoint.string();
+    runSchedulePass(f.design, checkpointSession, "grhsim-partition-verify-events", {"-in-memory", checkpointOption});
+    auto reloaded = LoadJson().loadFile(checkpoint);
+    SessionStore diskSession;
+    const auto& diskPlan = prepareVerifiedSchedule(reloaded, diskSession);
+    const auto& diskGraph = *reloaded.findGraph("top");
+    requireSamePlan(g, memoryPlan, diskGraph, diskPlan);
+    requireSameEventLocalPlan(g, memorySession, diskGraph, diskSession);
+    requireSameShape(shape, requireSessionValue<transform::event_staged::SessionPlan>(
+        &diskSession, transform::event_staged::planSessionKey(diskGraph)).shape.value());
+    std::cout << "R13 event activity: 4 inline change combinations, 9-word shared rows, writer/reader/NBA, "
+                 "call guards and epoch, segmented/register/dynamic paths, 4 verifier mutations and v2 parity\n";
 }
 
 void requireBoxEvent(const partition::Schedule& schedule, OperationId operation, EventKind kind,
@@ -2478,6 +2906,7 @@ int main()
         testEventPlanRejectsMixedLegacyProjection();
         testEventMixedLocalPlanning();
         testHandBuiltEventMixedPlanRoundTrip();
+        testEventActivityPlanRoundTrip();
         testEventTwoLayerWriteGroups();
         testEventTwoLayerPrivateCones();
         testEventTwoLayerReconvergence();

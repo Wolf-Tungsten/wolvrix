@@ -19,6 +19,7 @@ core::LogicalType storageType(const core::Graph& graph, core::ValueId value, con
 bool inlineProjection(const core::LogicalType& source, const core::LogicalType& dest,
                       int64_t from, int64_t count);
 bool coalescesPublication(const PublicationRows* rows, std::size_t row);
+bool isEdgeDrivenCall(const core::Graph& graph, core::OperationId operation);
 
 namespace shape_detail {
 

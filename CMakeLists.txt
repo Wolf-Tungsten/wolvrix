@@ -483,6 +483,7 @@ register_test_exe(transform-f32-observable-boundaries)
 add_executable(transform-f32-split-nodes tests/transform/test_f32_split_nodes.cpp)
 target_link_libraries(transform-f32-split-nodes PRIVATE wolvrix-lib)
 target_compile_definitions(transform-f32-split-nodes PRIVATE
+    WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes"
     WOLVRIX_F32_SPLIT_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes")
 register_test_exe(transform-f32-split-nodes)
 
@@ -519,7 +520,8 @@ add_executable(transform-f32-pipeline tests/transform/test_f32_pipeline.cpp)
 target_link_libraries(transform-f32-pipeline PRIVATE wolvrix-lib)
 target_compile_definitions(transform-f32-pipeline PRIVATE
     WOLVRIX_F32_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f32-pipeline.fir"
-    WOLVRIX_F32_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-pipeline")
+    WOLVRIX_F32_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-pipeline"
+    WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}")
 register_test_exe(transform-f32-pipeline)
 
 add_executable(transform-f33-constant-analysis tests/transform/test_f33_constant_analysis.cpp)
@@ -534,7 +536,8 @@ add_executable(transform-f33-pipeline tests/transform/test_f33_pipeline.cpp)
 target_link_libraries(transform-f33-pipeline PRIVATE wolvrix-lib)
 target_compile_definitions(transform-f33-pipeline PRIVATE
     WOLVRIX_F33_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f33-state-memory.fir"
-    WOLVRIX_F33_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f33-pipeline-trace")
+    WOLVRIX_F33_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f33-pipeline-trace"
+    WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}")
 register_test_exe(transform-f33-pipeline)
 
 foreach(pass IN ITEMS alias-analysis pattern-detect common-expr)
@@ -547,8 +550,10 @@ foreach(pass IN ITEMS alias-analysis pattern-detect common-expr)
 endforeach()
 
 target_compile_definitions(transform-f34-alias-analysis PRIVATE
+    WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/f34-alias-analysis"
     WOLVRIX_F35_DECODER_ALIAS_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f35-decoder-array-alias.fir")
 target_compile_definitions(transform-f34-common-expr PRIVATE
+    WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/f34-common-expr"
     WOLVRIX_F34_ARRAY_READ_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f34-common-expr-array-read.fir"
     WOLVRIX_F35_ARRAY_BOUNDARY_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f35-common-expr-array-boundary.fir")
 

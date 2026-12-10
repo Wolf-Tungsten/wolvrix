@@ -1,5 +1,6 @@
 #include "core/attributes.hpp"
 #include "../../lib/transform/constant_state.hpp"
+#include "../ingest/firrtl_grhsim_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "transform/pass_factory.hpp"
@@ -184,6 +185,80 @@ struct RetainedOperation {
     std::vector<std::string> events;
 };
 
+void checkStateMemoryBehavior(const core::Design& design, bool annotations, std::string_view stage)
+{
+    const auto output = firrtl_test::artifact("f33-pipeline-sim") / (annotations ? "nodes" : "plain") / stage;
+    firrtl_test::simulate(design, output, R"CPP(
+#include <array>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/wait.h>
+
+void checkTrace(bool failAssertion)
+{
+    struct Step { unsigned clock, reset, enable, address, data, expected; };
+    const std::array trace{
+        Step{0, 0, 0, 0, 3, 0}, Step{1, 0, 0, 1, 7, 0},
+        Step{0, 0, 1, 1, 5, 0}, Step{1, 0, 1, 1, 5, 5},
+        Step{0, 1, 1, 0, 9, 5}, Step{1, 1, 1, 0, 9, 9},
+        Step{0, 0, 0, 1, 44, 9}, Step{1, 0, 0, 1, 44, 9},
+        Step{0, 0, 1, 0, 255, 9}, Step{1, 0, 1, 0, 255, 255}};
+    GrhSIM_F33StateMemory model;
+    model.init();
+    model.assertionPredicate = 1;
+    for (std::size_t i = 0; i < trace.size(); ++i) {
+        const auto& step = trace[i];
+        model.clock = step.clock;
+        model.reset = step.reset;
+        model.enable = step.enable;
+        model.address = step.address;
+        model.data = step.data;
+        model.eval();
+        if (model.scalar != 0 || model.arrayValue != 0 || model.asyncValue != 0 || model.delayedValue != 0)
+            throw std::runtime_error("constant state or memory changed at step " + std::to_string(i));
+        if (model.changingValue != step.expected)
+            throw std::runtime_error("changing state lost initial value, enable, or edge timing at step " +
+                                     std::to_string(i));
+    }
+
+    model.assertionPredicate = 0;
+    model.eval();
+    model.clock = 0;
+    model.eval();
+    model.assertionPredicate = failAssertion ? 0 : 1;
+    model.clock = 1;
+    model.eval();
+}
+
+int main(int argc, char** argv)
+{
+    if (argc > 1) {
+        checkTrace(std::string_view(argv[1]) == "failure");
+        return 0;
+    }
+    const auto read = [](const char* path) {
+        std::ifstream file(path);
+        if (!file) throw std::runtime_error(std::string("could not read ") + path);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+    const auto checkEffects = [&](const char* command, int expectedStatus, std::string_view expectedError) {
+        const int status = std::system(command);
+        const auto output = read("actual.out"), errors = read("actual.err");
+        if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != expectedStatus ||
+            !output.empty() || errors != expectedError)
+            throw std::runtime_error("F33 FIRRTL effects status " + std::to_string(status) +
+                                     "\nstdout: " + output + "\nstderr: " + errors);
+    };
+    checkEffects("./firrtl_check success > actual.out 2> actual.err", 0, "");
+    checkEffects("./firrtl_check failure > actual.out 2> actual.err", 1, "[fatal] dynamic\n");
+}
+)CPP", "F33StateMemory");
+}
+
 void pipeline(bool annotations)
 {
     ingest::IngestRequest request;
@@ -202,6 +277,7 @@ void pipeline(bool annotations)
     require(selected != nullptr, "F33 native top disappeared");
     auto& graph = *selected;
     validate(graph, "Q0");
+    checkStateMemoryBehavior(design, annotations, "Q0");
     const auto opCount = graph.operations().size(), valueCount = graph.values().size();
     const std::vector<::wolvrix::lib::core::SemanticBinding> bindings(graph.semanticBindings().begin(), graph.semanticBindings().end());
     std::vector<::wolvrix::lib::core::SemanticNodeState> nodes;
@@ -278,17 +354,16 @@ void pipeline(bool annotations)
     require(disabledAssertion.valid() && dynamicAssertion.valid() && disabledAssumption.valid() && intrinsic.valid(),
         "F33 effects fixture lost an assertion or assumption before DCE");
     const auto effectKind = [&](OperationId operation) {
-        const auto attr = graph.opAttrRange(operation).find("firrtl.effectKind");
-        return attr ? attr->value().get<std::string>().value_or("") : std::string{};
+        return core::readAttribute<std::string>(graph, operation, "firrtl.effectKind");
     };
     require(effectKind(disabledAssertion) == "assert" && effectKind(dynamicAssertion) == "assert" &&
         effectKind(disabledAssumption) == "assume", "FIRRTL assertion and assumption kinds were conflated");
     const auto statementKind = [&](OperationId operation) {
-        const auto attr = graph.opAttrRange(operation).find("firrtl.statementKind");
-        return attr ? attr->value().get<std::string>().value_or("") : std::string{};
+        return core::readAttribute<std::string>(graph, operation, "firrtl.statementKind");
     };
     require(statementKind(disabledAssertion) == "assert" && statementKind(disabledAssumption) == "assume" &&
         statementKind(intrinsic) == "intrinsic", "FIRRTL source statement kinds were not retained");
+    checkStateMemoryBehavior(design, annotations, "Q1");
     run(design, "dead-code-elim");
     require(findEffect("disabledAssertion").valid() && findEffect("dynamicAssertion").valid() &&
         findEffect("disabledAssumption").valid() && findStatementKind("intrinsic").valid(),
@@ -303,6 +378,7 @@ void pipeline(bool annotations)
         "F33 DCE assertion pruning result disabled=" + std::to_string(disabledRetained) +
         " dynamic=" + std::to_string(dynamicRetained) + " assume=" + std::to_string(assumptionRetained) +
         " intrinsic=" + std::to_string(intrinsicRetained));
+    checkStateMemoryBehavior(design, annotations, "Q2");
     if (annotations) {
         const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
         std::string error;

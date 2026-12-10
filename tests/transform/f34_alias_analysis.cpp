@@ -1,3 +1,4 @@
+#include "../ingest/firrtl_grhsim_fixture.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/builders.hpp"
@@ -564,8 +565,38 @@ void decoderArrayAliases()
         const auto& tree = *graph.semanticTree();
         return tree.findNode(tree.root(), name);
     };
+    constexpr std::string_view driver = R"CPP(
+#include <stdexcept>
+
+int main() {
+    GrhSIM_DecodeAliases model;
+    model.init();
+    for (const unsigned data : {3u, 8u, 14u}) {
+        model.clock = 0;
+        model.eval();
+        model.clock = 1;
+        model.update = 1;
+        model.inputVec = data;
+        model.eval();
+        model.update = 0;
+        model.inputVec = 0;
+        for (unsigned index = 0; index < 2; ++index) {
+            for (unsigned illegal = 0; illegal < 2; ++illegal) {
+                model.index = index;
+                model.illegal = illegal;
+                model.eval();
+                if (model.selected != (data | ((index == 0 ? illegal : 0) << 2))) {
+                    throw std::runtime_error("decoder array alias changed the selected lane");
+                }
+            }
+        }
+    }
+}
+)CPP";
     require(find("latchedInst.exceptionVec_0") && !find("csBundle.exceptionVec_0_0") && find("overridden"),
             "array splitting did not retire the copied bit while preserving state and the override");
+    const auto output = firrtl_test::artifact("decoder-array-aliases");
+    firrtl_test::simulate(*ingested.design, output / "split", driver, "DecodeAliases");
     run("dead-code-elim");
     run("alias-analysis");
     run("dead-code-elim");
@@ -573,6 +604,7 @@ void decoderArrayAliases()
             "decoder-alias rewrite did not retire the untouched copy while preserving the overridden bit");
     require(graph.validateSemanticTree().empty() && graph.validateSemanticBindings().empty() &&
                 graph.validateUseLists().empty(), "decoder-alias rewrite left an inconsistent graph");
+    firrtl_test::simulate(*ingested.design, output / "alias", driver, "DecodeAliases");
 }
 
 void sharedAliasChain()

@@ -1,3 +1,4 @@
+#include "../ingest/firrtl_grhsim_fixture.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -902,6 +903,33 @@ void equivalentStaticRegisterArrayReads()
         require(find(prefix + "otherIndex") && find(prefix + "dynamicIndex"),
                 "array-read sharing merged a distinct index");
     }
+
+    constexpr std::string_view driver = R"CPP(
+#include <stdexcept>
+
+int main() {
+    GrhSIM_Top model;
+    model.init();
+    for (const unsigned tag : {18u, 52u, 86u}) {
+        for (unsigned index = 0; index < 2; ++index) {
+            model.clock = 0;
+            model.eval();
+            model.clock = 1;
+            model.tag = tag;
+            model.index = index;
+            model.eval();
+            const auto expected = [&](unsigned data) {
+                return (tag == data ? 124u : 0u) | (tag == 52 ? 2u : 0u) |
+                       (tag == (index == 0 ? data : 52));
+            };
+            if (model.left != expected(18) || model.right != expected(86)) {
+                throw std::runtime_error("shared register-array reads changed the instance outputs");
+            }
+        }
+    }
+}
+)CPP";
+    firrtl_test::simulate(*ingested.design, firrtl_test::artifact("static-register-array-reads"), driver, "Top");
 }
 
 void equivalentDynamicRegisterArrayReads()
@@ -1061,6 +1089,30 @@ void namedArrayBoundariesKeepIndependentRepresentatives()
                     return std::ranges::find(left.operations, operation) != left.operations.end();
                 }), "Physical CSE shared operations across independent array boundaries");
     }
+
+    constexpr std::string_view driver = R"CPP(
+#include <stdexcept>
+
+int main() {
+    GrhSIM_Top model;
+    model.init();
+    for (unsigned source = 0; source < 4; ++source) {
+        for (unsigned index = 0; index < 2; ++index) {
+            for (unsigned gate = 0; gate < 2; ++gate) {
+                model.source = source;
+                model.index = index;
+                model.gate = gate;
+                model.eval();
+                const unsigned expected = ((source >> index) & gate & 1) ? 0 : 31;
+                if (model.left != expected || model.right != expected) {
+                    throw std::runtime_error("common-expression elimination changed an array boundary output");
+                }
+            }
+        }
+    }
+}
+)CPP";
+    firrtl_test::simulate(*ingested.design, firrtl_test::artifact("independent-array-boundaries"), driver, "Top");
 }
 
 void arrayMembersUseCreationOrderInSourceRanks()

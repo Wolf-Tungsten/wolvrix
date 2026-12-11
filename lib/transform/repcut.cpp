@@ -607,6 +607,10 @@ namespace wolvrix::lib::transform
             std::vector<std::vector<NodeId>> pieces;
             std::vector<PieceId> nodeToPiece;
             std::vector<std::vector<AscId>> pieceToAscs;
+            std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash> cuttableMemReadOps;
+            std::size_t cuttableMemReadConstAddrCount = 0;
+            std::size_t cuttableMemReadRegAddrCount = 0;
+            std::size_t cuttableMemReadAddrCoLocUnions = 0;
         };
 
         using ProgressLogger = std::function<void(const std::string &)>;
@@ -1931,7 +1935,8 @@ namespace wolvrix::lib::transform
                                                               const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
                                                               MemSymbolIntern &intern,
                                                               MemSymbolMemo &memo,
-                                                              MemSymbolCollectStats &stats)
+                                                              MemSymbolCollectStats &stats,
+                                                              const std::vector<uint8_t> *cuttableMemReadNodes = nullptr)
         {
             static const std::vector<uint32_t> kEmpty;
             if (node >= memo.nodeToMemSymbolIds.size() || node >= memo.nodeState.size())
@@ -1953,6 +1958,13 @@ namespace wolvrix::lib::transform
             ++stats.visitedNodes;
             std::vector<uint32_t> &result = memo.nodeToMemSymbolIds[node];
             result.clear();
+
+            if (cuttableMemReadNodes != nullptr && node < cuttableMemReadNodes->size() &&
+                (*cuttableMemReadNodes)[node] != 0u)
+            {
+                state = 2;
+                return result;
+            }
 
             const wolvrix::lib::grh::OperationId opId = phaseA.nodeToOp[node];
             if (graph.opKind(opId) == wolvrix::lib::grh::OperationKind::kMemoryReadPort)
@@ -1987,7 +1999,8 @@ namespace wolvrix::lib::transform
                                                                                     inoutInputValues,
                                                                                     intern,
                                                                                     memo,
-                                                                                    stats);
+                                                                                    stats,
+                                                                                    cuttableMemReadNodes);
                     result.insert(result.end(), childIds.begin(), childIds.end());
                 }
             }
@@ -2009,7 +2022,8 @@ namespace wolvrix::lib::transform
                                      MemSymbolIntern &intern,
                                      MemSymbolMemo &memo,
                                      std::unordered_set<uint32_t> &memSymbolIds,
-                                     MemSymbolCollectStats &stats)
+                                     MemSymbolCollectStats &stats,
+                                     const std::vector<uint8_t> *cuttableMemReadNodes = nullptr)
         {
             auto collectFromValue = [&](wolvrix::lib::grh::ValueId value) {
                 if (isSourceValue(graph, value, inoutInputValues))
@@ -2030,7 +2044,8 @@ namespace wolvrix::lib::transform
                                                                             inoutInputValues,
                                                                             intern,
                                                                             memo,
-                                                                            stats);
+                                                                            stats,
+                                                                            cuttableMemReadNodes);
                 memSymbolIds.insert(ids.begin(), ids.end());
             };
 
@@ -2066,7 +2081,8 @@ namespace wolvrix::lib::transform
             NodeId node,
             const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
             EffectResultMemo &memo,
-            EffectResultCollectStats &stats)
+            EffectResultCollectStats &stats,
+            const std::vector<uint8_t> *cuttableMemReadNodes = nullptr)
         {
             static const std::vector<wolvrix::lib::grh::OperationId> kEmpty;
             if (node >= memo.nodeToEffectResultOps.size() || node >= memo.nodeState.size())
@@ -2088,6 +2104,13 @@ namespace wolvrix::lib::transform
             ++stats.visitedNodes;
             std::vector<wolvrix::lib::grh::OperationId> &result = memo.nodeToEffectResultOps[node];
             result.clear();
+
+            if (cuttableMemReadNodes != nullptr && node < cuttableMemReadNodes->size() &&
+                (*cuttableMemReadNodes)[node] != 0u)
+            {
+                state = 2;
+                return result;
+            }
 
             const wolvrix::lib::grh::OperationId opId = phaseA.nodeToOp[node];
             if (opProducesEffectResultFast(graph, opId))
@@ -2111,7 +2134,7 @@ namespace wolvrix::lib::transform
                         continue;
                     }
                     const auto &childOps =
-                        collectNodeEffectResultOps(graph, phaseA, predNode, inoutInputValues, memo, stats);
+                        collectNodeEffectResultOps(graph, phaseA, predNode, inoutInputValues, memo, stats, cuttableMemReadNodes);
                     result.insert(result.end(), childOps.begin(), childOps.end());
                 }
             }
@@ -2141,7 +2164,8 @@ namespace wolvrix::lib::transform
             const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
             EffectResultMemo &memo,
             std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash> &effectResultOps,
-            EffectResultCollectStats &stats)
+            EffectResultCollectStats &stats,
+            const std::vector<uint8_t> *cuttableMemReadNodes = nullptr)
         {
             auto collectFromValue = [&](wolvrix::lib::grh::ValueId value) {
                 if (isSourceValue(graph, value, inoutInputValues))
@@ -2157,7 +2181,7 @@ namespace wolvrix::lib::transform
                 }
 
                 const auto &ops =
-                    collectNodeEffectResultOps(graph, phaseA, defNode, inoutInputValues, memo, stats);
+                    collectNodeEffectResultOps(graph, phaseA, defNode, inoutInputValues, memo, stats, cuttableMemReadNodes);
                 effectResultOps.insert(ops.begin(), ops.end());
             };
 
@@ -2267,7 +2291,8 @@ namespace wolvrix::lib::transform
         PhaseBData buildAscs(const wolvrix::lib::grh::Graph &graph,
                              const PhaseAData &phaseA,
                              const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
-                             const ProgressLogger &progressLogger)
+                             const ProgressLogger &progressLogger,
+                             bool cutRegisteredMemoryReads = false)
         {
             const auto phaseStart = std::chrono::steady_clock::now();
             auto msSince = [&](const std::chrono::steady_clock::time_point &start) -> uint64_t {
@@ -2377,6 +2402,118 @@ namespace wolvrix::lib::transform
                                std::to_string(msSince(unionStart)));
             }
 
+            std::vector<uint8_t> cuttableMemReadNode(phaseA.nodeToOp.size(), 0);
+            std::vector<std::pair<NodeId, size_t>> cuttableMemReadOwnerSink;
+            if (cutRegisteredMemoryReads)
+            {
+                std::unordered_set<std::string> memsWithFillPorts;
+                for (const auto opId : graph.operations())
+                {
+                    if (graph.opKind(opId) == wolvrix::lib::grh::OperationKind::kMemoryFillPort)
+                    {
+                        if (const auto *attr = graph.opAttr(opId, "memSymbol"))
+                        {
+                            if (const auto *sym = std::get_if<std::string>(attr))
+                            {
+                                memsWithFillPorts.insert(*sym);
+                            }
+                        }
+                    }
+                }
+                for (const auto opId : graph.operations())
+                {
+                    if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kMemoryReadPort ||
+                        opHasEventsFast(graph, opId))
+                    {
+                        continue;
+                    }
+                    const auto results = graph.opResults(opId);
+                    const auto operands = graph.opOperands(opId);
+                    if (results.size() != 1u || !results.front().valid() ||
+                        operands.size() != 1u || !operands.front().valid())
+                    {
+                        continue;
+                    }
+                    const auto *memAttr = graph.opAttr(opId, "memSymbol");
+                    const auto *memSym = memAttr ? std::get_if<std::string>(memAttr) : nullptr;
+                    if (memSym == nullptr || memsWithFillPorts.contains(*memSym))
+                    {
+                        continue;
+                    }
+                    const auto memIdIt = memSymbolIntern.symbolToId.find(*memSym);
+                    if (memIdIt == memSymbolIntern.symbolToId.end())
+                    {
+                        continue;
+                    }
+                    const auto memWrIt = memWriteSinks.find(memIdIt->second);
+                    if (memWrIt == memWriteSinks.end() || memWrIt->second.empty())
+                    {
+                        continue;
+                    }
+                    const auto addrVal = operands.front();
+                    if (graph.valueIsInput(addrVal) || inoutInputValues.contains(addrVal))
+                    {
+                        continue;
+                    }
+                    const auto addrDef = graph.valueDef(addrVal);
+                    if (!addrDef.valid())
+                    {
+                        continue;
+                    }
+                    const auto addrKind = graph.opKind(addrDef);
+                    const size_t memWriteSinkIdx = memWrIt->second.front();
+                    bool eligible = false;
+                    if (addrKind == wolvrix::lib::grh::OperationKind::kConstant)
+                    {
+                        eligible = true;
+                        ++data.cuttableMemReadConstAddrCount;
+                    }
+                    else if (addrKind == wolvrix::lib::grh::OperationKind::kRegisterReadPort)
+                    {
+                        const auto *regAttr = graph.opAttr(addrDef, "regSymbol");
+                        const auto *regSym = regAttr ? std::get_if<std::string>(regAttr) : nullptr;
+                        if (regSym != nullptr)
+                        {
+                            const auto regWrIt = regWriteSinks.find(*regSym);
+                            if (regWrIt != regWriteSinks.end() && !regWrIt->second.empty())
+                            {
+                                eligible = true;
+                                ++data.cuttableMemReadRegAddrCount;
+                                const size_t regRoot = dsu.find(regWrIt->second.front());
+                                const size_t memRoot = dsu.find(memWriteSinkIdx);
+                                if (regRoot != memRoot)
+                                {
+                                    dsu.unite(regRoot, memRoot);
+                                    ++data.cuttableMemReadAddrCoLocUnions;
+                                }
+                            }
+                        }
+                    }
+                    if (!eligible)
+                    {
+                        continue;
+                    }
+                    const NodeId rNode = phaseA.findNode(opId);
+                    if (rNode == kInvalidNode)
+                    {
+                        continue;
+                    }
+                    cuttableMemReadNode[rNode] = 1u;
+                    data.cuttableMemReadOps.insert(opId);
+                    cuttableMemReadOwnerSink.emplace_back(rNode, memWriteSinkIdx);
+                }
+                if (progressLogger)
+                {
+                    progressLogger("repcut phase-b/ascs: cuttable_mem_reads total=" +
+                                   std::to_string(data.cuttableMemReadOps.size()) +
+                                   " const_addr=" + std::to_string(data.cuttableMemReadConstAddrCount) +
+                                   " reg_addr=" + std::to_string(data.cuttableMemReadRegAddrCount) +
+                                   " addr_coloc_unions=" + std::to_string(data.cuttableMemReadAddrCoLocUnions));
+                }
+            }
+            const std::vector<uint8_t> *cuttableMemReadNodesPtr =
+                data.cuttableMemReadOps.empty() ? nullptr : &cuttableMemReadNode;
+
             const auto memConeStart = std::chrono::steady_clock::now();
             const size_t memProgressEvery = sinkCount < 20000 ? 5000 : 20000;
             MemSymbolMemo memMemo;
@@ -2403,7 +2540,8 @@ namespace wolvrix::lib::transform
                                         memSymbolIntern,
                                         memMemo,
                                         sinkMemSymbolIds,
-                                        sinkStats);
+                                        sinkStats,
+                                        cuttableMemReadNodesPtr);
                 batchVisitedNodes += sinkStats.visitedNodes;
                 batchMemSymbolHits += sinkStats.memSymbolHits;
                 for (const uint32_t memSymbolId : sinkMemSymbolIds)
@@ -2491,7 +2629,8 @@ namespace wolvrix::lib::transform
                                            inoutInputValues,
                                            effectMemo,
                                            sinkEffectResults,
-                                           sinkStats);
+                                           sinkStats,
+                                           cuttableMemReadNodesPtr);
                 batchEffectVisitedNodes += sinkStats.visitedNodes;
                 batchEffectResultHits += sinkStats.effectResultHits;
                 for (const auto effectResultOp : sinkEffectResults)
@@ -2580,6 +2719,10 @@ namespace wolvrix::lib::transform
             std::vector<uint8_t> nodeAscTraversal(phaseA.nodeToOp.size(), 0);
             for (NodeId node = 0; node < phaseA.nodeToOp.size(); ++node)
             {
+                if (cuttableMemReadNode[node] != 0u)
+                {
+                    continue;
+                }
                 const auto opId = phaseA.nodeToOp[node];
                 if (!isSourceOpKind(graph.opKind(opId)) && isAscConeTraversalOpFast(graph, opId))
                 {
@@ -2695,6 +2838,15 @@ namespace wolvrix::lib::transform
                 progressLogger("repcut phase-b/ascs: collect_cones_done elapsed_ms=" +
                                std::to_string(msSince(collectConeStart)) +
                                " total_elapsed_ms=" + std::to_string(msSince(phaseStart)));
+            }
+
+            // Attach each cuttable kMemoryReadPort exclusively to its memory's writer ASC
+            // so the read executes once in the memory's owner partition and its cost/PGO
+            // work is attributed to that ASC (never duplicated into consumer ASCs).
+            for (const auto &[rNode, ownerWriteSink] : cuttableMemReadOwnerSink)
+            {
+                const AscId ownerAsc = data.sinkToAsc[ownerWriteSink];
+                data.ascs[ownerAsc].combOps.push_back(rNode);
             }
 
             if (progressLogger && !data.ascs.empty())
@@ -5345,7 +5497,7 @@ namespace wolvrix::lib::transform
                                     throw std::invalid_argument("initial model cannot infer read-only memory ownership");
                                 continue;
                             }
-                            if (memory)
+                            if (memory && !phaseB.cuttableMemReadOps.contains(read))
                                 for (const auto atom : consumers)
                                     if (atom != *owners.begin())
                                         throw std::logic_error("initial model violates memory co-location");
@@ -5554,6 +5706,15 @@ namespace wolvrix::lib::transform
             return result;
         }
 
+        const auto envCutRegisteredMemoryReads = []() -> bool {
+            const char *v = std::getenv("WOLVRIX_REPCUT_CUT_REGISTERED_MEMORY_READS");
+            return v != nullptr &&
+                   (std::string_view(v) == "1" || std::string_view(v) == "true" ||
+                    std::string_view(v) == "yes" || std::string_view(v) == "on");
+        };
+        const bool cutRegisteredMemoryReads =
+            options_.cutRegisteredMemoryReads || envCutRegisteredMemoryReads();
+
         {
             std::ostringstream boot;
             boot << "repcut start: path=" << options_.path
@@ -5570,6 +5731,7 @@ namespace wolvrix::lib::transform
                  << " communication_receiver_weight_scale=" << options_.communicationReceiverWeightScale
                  << " communication_value_edge_weight_scale=" << options_.communicationValueEdgeWeightScale
                  << " mem_cone_union=true"
+                 << " cut_registered_memory_reads=" << (cutRegisteredMemoryReads ? "true" : "false")
                  << " keep_intermediate=" << (options_.keepIntermediateFiles ? "true" : "false");
             logInfo(boot.str());
         }
@@ -5665,7 +5827,8 @@ namespace wolvrix::lib::transform
                 inoutInputValues,
                 [&](const std::string &message) {
                     logInfo(message);
-                });
+                },
+                cutRegisteredMemoryReads);
             const uint64_t buildAscsMs = msSince(buildAscsStart);
             logInfo("repcut phase-b: build_ascs done elapsed_ms=" + std::to_string(buildAscsMs));
 
@@ -6421,6 +6584,25 @@ namespace wolvrix::lib::transform
                 }
             }
         }
+        std::unordered_set<std::string> negedgeMemSymbols;
+        for (const auto &[memSym, mInfo] : memInfos)
+        {
+            for (const auto wOpId : mInfo.writePorts)
+            {
+                const wolvrix::lib::grh::Operation wOp = graph->getOperation(wOpId);
+                if (const auto edges = getAttrStrings(wOp, "eventEdge"))
+                {
+                    for (const auto &e : *edges)
+                    {
+                        if (e.find("negedge") != std::string::npos)
+                        {
+                            negedgeMemSymbols.insert(memSym);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         const auto envReplicateClockGate = []() -> bool {
             const char *v = std::getenv("WOLVRIX_REPCUT_REPLICATE_CLOCK_GATE");
@@ -6765,7 +6947,15 @@ namespace wolvrix::lib::transform
                         }
                         else if (defKind == wolvrix::lib::grh::OperationKind::kMemoryReadPort)
                         {
-                            allowCross = false;
+                            if (phaseB.cuttableMemReadOps.contains(defOpId))
+                            {
+                                allowCross = true;
+                                requiresPort = true;
+                            }
+                            else
+                            {
+                                allowCross = false;
+                            }
                         }
                         else if (defKind == wolvrix::lib::grh::OperationKind::kConstant)
                         {
@@ -7426,6 +7616,28 @@ namespace wolvrix::lib::transform
                             rSym && negedgeRegSymbols.contains(*rSym))
                         {
                             isNegMutableBoundary = true;
+                        }
+                    }
+                    else if (dkIt->second == wolvrix::lib::grh::OperationKind::kMemoryReadPort)
+                    {
+                        const auto defOp = graph->getOperation(defOpByValue.at(valueId));
+                        if (const auto mSym = getAttrString(defOp, "memSymbol");
+                            mSym && negedgeMemSymbols.contains(*mSym))
+                        {
+                            isNegMutableBoundary = true;
+                        }
+                        if (!isNegMutableBoundary && !defOp.operands().empty())
+                        {
+                            const auto addrDef = graph->valueDef(defOp.operands().front());
+                            if (addrDef.valid() &&
+                                graph->opKind(addrDef) == wolvrix::lib::grh::OperationKind::kRegisterReadPort)
+                            {
+                                if (const auto rSym = getAttrString(graph->getOperation(addrDef), "regSymbol");
+                                    rSym && negedgeRegSymbols.contains(*rSym))
+                                {
+                                    isNegMutableBoundary = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -8655,6 +8867,8 @@ namespace wolvrix::lib::transform
               << ",\"partition_count_requested\":" << options_.partitionCount
               << ",\"partition_count_observed\":" << partInfos.size()
               << ",\"asc_count\":" << phaseB.ascs.size()
+              << ",\"cut_registered_memory_reads\":" << (cutRegisteredMemoryReads ? "true" : "false")
+              << ",\"cuttable_mem_read_count\":" << phaseB.cuttableMemReadOps.size()
               << ",\"piece_count\":" << phaseB.pieces.size()
               << ",\"hyper_edge_count\":" << hg.edges.size()
               << ",\"mt_weight_clamp_count\":" << mtWeightClampCount

@@ -1621,6 +1621,230 @@ int main()
         }
     }
 
+    // Verify cutRegisteredMemoryReads: constant-addr and written-register-addr kMemoryReadPort
+    // ops become cuttable state-read sources (co-locating address register with memory writer),
+    // while combinational-addr (kMux) kMemoryReadPort ops remain co-located via mem_cone_union.
+    {
+        auto buildMemCutDesign = [&](wolvrix::lib::grh::Design &designOut) {
+            using Kind = wolvrix::lib::grh::OperationKind;
+            auto &top = designOut.createGraph("mem_cut_top");
+            designOut.markAsTop("mem_cut_top");
+
+            const auto clk = makeValue(top, "clk", 1);
+            const auto we = makeValue(top, "we", 1);
+            const auto waddr = makeValue(top, "waddr", 4);
+            const auto wdata = makeValue(top, "wdata", 32);
+            const auto raddrIn = makeValue(top, "raddr_in", 4);
+            const auto muxSel = makeValue(top, "mux_sel", 1);
+            top.bindInputPort("clk", clk);
+            top.bindInputPort("we", we);
+            top.bindInputPort("waddr", waddr);
+            top.bindInputPort("wdata", wdata);
+            top.bindInputPort("raddr_in", raddrIn);
+            top.bindInputPort("mux_sel", muxSel);
+
+            auto makeConst = [&](wolvrix::lib::grh::Graph &g, const std::string &name,
+                                 int32_t w, const std::string &lit) {
+                const auto v = makeValue(g, name, w);
+                const auto op = g.createOperation(Kind::kConstant, g.internSymbol(name + "_op"));
+                g.setAttr(op, "constValue", lit);
+                g.addResult(op, v);
+                return v;
+            };
+            const auto one1 = makeConst(top, "one1", 1, "1'b1");
+            const auto allOnes32 = makeConst(top, "ones32", 32, "32'hffffffff");
+            const auto allOnes4 = makeConst(top, "ones4", 4, "4'hf");
+            const auto constRow3 = makeConst(top, "row3", 4, "4'd3");
+            const auto constRow5 = makeConst(top, "row5", 4, "4'd5");
+
+            auto makePosedgeReg = [&](const std::string &name, int32_t w,
+                                      wolvrix::lib::grh::ValueId enVal,
+                                      wolvrix::lib::grh::ValueId dVal,
+                                      wolvrix::lib::grh::ValueId maskVal) -> wolvrix::lib::grh::ValueId {
+                const auto rDecl = top.createOperation(Kind::kRegister, top.internSymbol(name));
+                top.setAttr(rDecl, "width", int64_t{w});
+                top.setAttr(rDecl, "isSigned", false);
+                const auto rWr = top.createOperation(Kind::kRegisterWritePort, top.internSymbol(name + "_wr"));
+                top.setAttr(rWr, "regSymbol", name);
+                top.setAttr(rWr, "eventEdge", std::vector<std::string>{"posedge"});
+                top.addOperand(rWr, enVal);
+                top.addOperand(rWr, dVal);
+                top.addOperand(rWr, maskVal);
+                top.addOperand(rWr, clk);
+                const auto qVal = makeValue(top, name + "_q", w);
+                const auto rRd = top.createOperation(Kind::kRegisterReadPort, top.internSymbol(name + "_rd"));
+                top.setAttr(rRd, "regSymbol", name);
+                top.addResult(rRd, qVal);
+                return qVal;
+            };
+
+            // Sink 0: address register r_addr
+            const auto rAddrQ = makePosedgeReg("r_addr", 4, one1, raddrIn, allOnes4);
+
+            // Sink 1: memory sram (16x32)
+            {
+                const auto mDecl = top.createOperation(Kind::kMemory, top.internSymbol("sram"));
+                top.setAttr(mDecl, "width", int64_t{32});
+                top.setAttr(mDecl, "row", int64_t{16});
+                top.setAttr(mDecl, "isSigned", false);
+                const auto mWr = top.createOperation(Kind::kMemoryWritePort, top.internSymbol("sram_wr"));
+                top.setAttr(mWr, "memSymbol", std::string("sram"));
+                top.setAttr(mWr, "eventEdge", std::vector<std::string>{"posedge"});
+                top.addOperand(mWr, we);
+                top.addOperand(mWr, waddr);
+                top.addOperand(mWr, wdata);
+                top.addOperand(mWr, allOnes32);
+                top.addOperand(mWr, clk);
+            }
+
+            // Cuttable read 1: registered address
+            const auto rdRegVal = makeValue(top, "sram_rd_reg_val", 32);
+            {
+                const auto mRd = top.createOperation(Kind::kMemoryReadPort, top.internSymbol("sram_rd_reg"));
+                top.setAttr(mRd, "memSymbol", std::string("sram"));
+                top.addOperand(mRd, rAddrQ);
+                top.addResult(mRd, rdRegVal);
+            }
+            // Cuttable read 2: constant address
+            const auto rdConstVal = makeValue(top, "sram_rd_const_val", 32);
+            {
+                const auto mRd = top.createOperation(Kind::kMemoryReadPort, top.internSymbol("sram_rd_const"));
+                top.setAttr(mRd, "memSymbol", std::string("sram"));
+                top.addOperand(mRd, constRow3);
+                top.addResult(mRd, rdConstVal);
+            }
+            // Non-cuttable read 3: combinational mux address
+            const auto muxAddr = makeValue(top, "mux_addr", 4);
+            {
+                const auto muxOp = top.createOperation(Kind::kMux, top.internSymbol("mux_addr_op"));
+                top.addOperand(muxOp, muxSel);
+                top.addOperand(muxOp, rAddrQ);
+                top.addOperand(muxOp, constRow5);
+                top.addResult(muxOp, muxAddr);
+            }
+            const auto rdMuxVal = makeValue(top, "sram_rd_mux_val", 32);
+            {
+                const auto mRd = top.createOperation(Kind::kMemoryReadPort, top.internSymbol("sram_rd_mux"));
+                top.setAttr(mRd, "memSymbol", std::string("sram"));
+                top.addOperand(mRd, muxAddr);
+                top.addResult(mRd, rdMuxVal);
+            }
+
+            // Sink 2: consumer_a reads rdRegVal -> should split into its own ASC when cut enabled
+            const auto consAQ = makePosedgeReg("cons_a", 32, one1, rdRegVal, allOnes32);
+            // Sink 3: consumer_b reads rdRegVal ^ rdConstVal -> independent ASC when cut enabled
+            const auto xorAB = makeValue(top, "xor_ab", 32);
+            makeBinaryOp(top, Kind::kXor, "xor_ab_op", rdRegVal, rdConstVal, xorAB);
+            const auto consBQ = makePosedgeReg("cons_b", 32, one1, xorAB, allOnes32);
+            // Sink 4: consumer_local reads rdMuxVal -> MUST remain united with sram
+            const auto consLocalQ = makePosedgeReg("cons_local", 32, one1, rdMuxVal, allOnes32);
+
+            // Sinks 5, 6, 7: top outputs
+            top.bindOutputPort("out_a", consAQ);
+            top.bindOutputPort("out_b", consBQ);
+            top.bindOutputPort("out_local", consLocalQ);
+        };
+
+        // Case A: baseline (cutRegisteredMemoryReads=false) merges sram + cons_a + cons_b + cons_local into 1 ASC.
+        // Total ASCs: r_addr (0), {sram, cons_a, cons_b, cons_local} (1), out_a (2), out_b (3), out_local (4) -> 5 ASCs.
+        {
+            wolvrix::lib::grh::Design baseDesign;
+            buildMemCutDesign(baseDesign);
+            SessionStore baseSession;
+            RepcutReplayAssignment baseReplay;
+            baseReplay.atomPartitions = {0, 0, 1, 1, 0};
+            baseSession.emplace("mem_cut_top.repcut.replay_assignment",
+                                std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(std::move(baseReplay)));
+            PassManager mgr;
+            mgr.options().session = &baseSession;
+            RepcutOptions opts;
+            opts.path = "mem_cut_top";
+            opts.partitionCount = 2;
+            opts.partitioner = "assignment-replay";
+            opts.fastReplayMaterializeOnly = true;
+            opts.cutRegisteredMemoryReads = false;
+            opts.workDir = (pathOutDir / "mem_cut_base").string();
+            mgr.addPass(std::make_unique<RepcutPass>(opts));
+            PassDiagnostics diags;
+            const auto res = mgr.run(baseDesign, diags);
+            if (!res.success || diags.hasError())
+            {
+                return fail("baseline (non-cut) memory read repcut failed unexpectedly");
+            }
+            const std::string *st = findRepcutStatsDiagnostic(diags);
+            if (!st || st->find("\"asc_count\":5") == std::string::npos ||
+                st->find("\"cut_registered_memory_reads\":false") == std::string::npos)
+            {
+                return fail("expected baseline asc_count=5 and cut_registered_memory_reads=false");
+            }
+        }
+
+        // Case B: cutRegisteredMemoryReads=true splits cons_a and cons_b out of sram's ASC while
+        // co-locating r_addr and cons_local with sram!
+        // Total ASCs: {r_addr, sram, cons_local} (0), cons_a (1), cons_b (2), out_a (3), out_b (4), out_local (5) -> 6 ASCs.
+        {
+            wolvrix::lib::grh::Design cutDesign;
+            buildMemCutDesign(cutDesign);
+            SessionStore cutSession;
+            RepcutReplayAssignment cutReplay;
+            // Place {r_addr, sram, cons_local} in Part 0, cons_a in Part 1, cons_b in Part 2!
+            cutReplay.atomPartitions = {0, 1, 2, 1, 2, 0};
+            cutSession.emplace("mem_cut_top.repcut.replay_assignment",
+                               std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(std::move(cutReplay)));
+            PassManager mgr;
+            mgr.options().session = &cutSession;
+            RepcutOptions opts;
+            opts.path = "mem_cut_top";
+            opts.partitionCount = 3;
+            opts.partitioner = "assignment-replay";
+            opts.fastReplayMaterializeOnly = true;
+            opts.cutRegisteredMemoryReads = true;
+            opts.workDir = (pathOutDir / "mem_cut_enabled").string();
+            mgr.addPass(std::make_unique<RepcutPass>(opts));
+            PassDiagnostics diags;
+            const auto res = mgr.run(cutDesign, diags);
+            if (!res.success || diags.hasError())
+            {
+                return fail("cutRegisteredMemoryReads=true repcut failed");
+            }
+            const std::string *st = findRepcutStatsDiagnostic(diags);
+            if (!st || st->find("\"asc_count\":6") == std::string::npos ||
+                st->find("\"cut_registered_memory_reads\":true") == std::string::npos ||
+                st->find("\"cuttable_mem_read_count\":2") == std::string::npos)
+            {
+                return fail("expected asc_count=6, cut_registered_memory_reads=true, cuttable_mem_read_count=2, got: " +
+                            (st ? *st : std::string("<none>")));
+            }
+            // Verify sram + all 3 read ports live ONLY in Part 0, while Part 1 and Part 2 have 0 memories
+            // and receive cross-partition boundary inputs from Part 0!
+            auto *p0 = cutDesign.findGraph("mem_cut_top_repcut_part0");
+            auto *p1 = cutDesign.findGraph("mem_cut_top_repcut_part1");
+            auto *p2 = cutDesign.findGraph("mem_cut_top_repcut_part2");
+            if (!p0 || !p1 || !p2)
+            {
+                return fail("missing partition graphs in cutRegisteredMemoryReads test");
+            }
+            auto countKind = [](const wolvrix::lib::grh::Graph &g, wolvrix::lib::grh::OperationKind k) {
+                std::size_t n = 0;
+                for (auto opId : g.operations()) if (g.opKind(opId) == k) ++n;
+                return n;
+            };
+            if (countKind(*p0, wolvrix::lib::grh::OperationKind::kMemory) != 1 ||
+                countKind(*p0, wolvrix::lib::grh::OperationKind::kMemoryReadPort) != 3 ||
+                countKind(*p1, wolvrix::lib::grh::OperationKind::kMemory) != 0 ||
+                countKind(*p1, wolvrix::lib::grh::OperationKind::kMemoryReadPort) != 0 ||
+                countKind(*p2, wolvrix::lib::grh::OperationKind::kMemory) != 0 ||
+                countKind(*p2, wolvrix::lib::grh::OperationKind::kMemoryReadPort) != 0)
+            {
+                return fail("unexpected kMemory / kMemoryReadPort placement across partitions");
+            }
+            if (p0->outputPorts().size() < 2u || p1->inputPorts().empty() || p2->inputPorts().empty())
+            {
+                return fail("expected boundary ports exporting cut memory reads from Part 0 to Part 1 and Part 2");
+            }
+        }
+    }
+
     return 0;
 #endif
 }

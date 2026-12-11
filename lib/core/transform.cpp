@@ -3243,6 +3243,14 @@ namespace wolvrix::lib::transform
                 {
                     options.keepIntermediateFiles = true;
                 }
+                else if (arg == "-cut-registered-memory-reads")
+                {
+                    options.cutRegisteredMemoryReads = true;
+                }
+                else if (arg == "-no-cut-registered-memory-reads")
+                {
+                    options.cutRegisteredMemoryReads = false;
+                }
                 else
                 {
                     error = "unknown repcut option";

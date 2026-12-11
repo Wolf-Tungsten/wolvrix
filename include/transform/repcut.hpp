@@ -53,6 +53,12 @@ namespace wolvrix::lib::transform
         // posedge-sourced enable cones) into consumer partitions during Phase E,
         // and isolate any remaining negedge-mutable signals from posedge bundles.
         bool replicateClockGateLatches = false;
+        // Treat combinational kMemoryReadPort ops whose memory has write port(s)
+        // and whose address is a kConstant or written kRegisterReadPort as
+        // cuttable state-read sources (co-locating the address register's write
+        // ports with the memory's write ports instead of running mem_cone_union
+        // across downstream readers).
+        bool cutRegisteredMemoryReads = false;
     };
 
     // Experimental C++ replay, selected only by partitioner="assignment-replay".

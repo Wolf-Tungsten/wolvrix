@@ -2420,6 +2420,42 @@ namespace wolvrix::lib::transform
                         }
                     }
                 }
+                // Avoid cutting full-array constant-index read dumps (e.g. reg-to-mem banks with
+                // dozens/hundreds of simultaneous constant-row reads): only allow const_addr cuts
+                // on memories with at most a small number of constant-index read ports.
+                constexpr std::size_t kMaxCuttableConstAddrReadsPerMem = 4;
+                std::unordered_map<uint32_t, std::size_t> constAddrReadCountByMem;
+                for (const auto opId : graph.operations())
+                {
+                    if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kMemoryReadPort ||
+                        opHasEventsFast(graph, opId))
+                    {
+                        continue;
+                    }
+                    const auto operands = graph.opOperands(opId);
+                    if (operands.size() != 1u || !operands.front().valid() ||
+                        graph.valueIsInput(operands.front()) || inoutInputValues.contains(operands.front()))
+                    {
+                        continue;
+                    }
+                    const auto addrDef = graph.valueDef(operands.front());
+                    if (!addrDef.valid() || graph.opKind(addrDef) != wolvrix::lib::grh::OperationKind::kConstant)
+                    {
+                        continue;
+                    }
+                    const auto *memAttr = graph.opAttr(opId, "memSymbol");
+                    const auto *memSym = memAttr ? std::get_if<std::string>(memAttr) : nullptr;
+                    if (memSym == nullptr)
+                    {
+                        continue;
+                    }
+                    const auto memIdIt = memSymbolIntern.symbolToId.find(*memSym);
+                    if (memIdIt != memSymbolIntern.symbolToId.end())
+                    {
+                        ++constAddrReadCountByMem[memIdIt->second];
+                    }
+                }
+                std::size_t skippedFullArrayConstReads = 0;
                 for (const auto opId : graph.operations())
                 {
                     if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kMemoryReadPort ||
@@ -2465,8 +2501,17 @@ namespace wolvrix::lib::transform
                     bool eligible = false;
                     if (addrKind == wolvrix::lib::grh::OperationKind::kConstant)
                     {
-                        eligible = true;
-                        ++data.cuttableMemReadConstAddrCount;
+                        const auto cIt = constAddrReadCountByMem.find(memIdIt->second);
+                        if (cIt != constAddrReadCountByMem.end() &&
+                            cIt->second <= kMaxCuttableConstAddrReadsPerMem)
+                        {
+                            eligible = true;
+                            ++data.cuttableMemReadConstAddrCount;
+                        }
+                        else
+                        {
+                            ++skippedFullArrayConstReads;
+                        }
                     }
                     else if (addrKind == wolvrix::lib::grh::OperationKind::kRegisterReadPort)
                     {
@@ -2507,6 +2552,7 @@ namespace wolvrix::lib::transform
                     progressLogger("repcut phase-b/ascs: cuttable_mem_reads total=" +
                                    std::to_string(data.cuttableMemReadOps.size()) +
                                    " const_addr=" + std::to_string(data.cuttableMemReadConstAddrCount) +
+                                   " const_addr_skipped_full_array=" + std::to_string(skippedFullArrayConstReads) +
                                    " reg_addr=" + std::to_string(data.cuttableMemReadRegAddrCount) +
                                    " addr_coloc_unions=" + std::to_string(data.cuttableMemReadAddrCoLocUnions));
                 }

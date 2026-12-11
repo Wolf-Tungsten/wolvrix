@@ -1843,6 +1843,146 @@ int main()
                 return fail("expected boundary ports exporting cut memory reads from Part 0 to Part 1 and Part 2");
             }
         }
+
+        // Case C: full-array constant-address dumps (> 4 const_addr reads per memory) are excluded from
+        // cuttable_mem_reads so reg-to-mem table dumps stay co-located with their consumer ASC, while
+        // a small-count const_addr memory (<= 4 const reads) in the same design remains cuttable.
+        {
+            using Kind = wolvrix::lib::grh::OperationKind;
+            wolvrix::lib::grh::Design fullArrDesign;
+            auto &top = fullArrDesign.createGraph("mem_full_arr_top");
+            fullArrDesign.markAsTop("mem_full_arr_top");
+
+            const auto clk = makeValue(top, "clk", 1);
+            const auto we = makeValue(top, "we", 1);
+            const auto waddr = makeValue(top, "waddr", 4);
+            const auto wdata = makeValue(top, "wdata", 32);
+            top.bindInputPort("clk", clk);
+            top.bindInputPort("we", we);
+            top.bindInputPort("waddr", waddr);
+            top.bindInputPort("wdata", wdata);
+
+            auto makeConstC = [&](const std::string &name, int32_t w, const std::string &lit) {
+                const auto v = makeValue(top, name, w);
+                const auto op = top.createOperation(Kind::kConstant, top.internSymbol(name + "_op"));
+                top.setAttr(op, "constValue", lit);
+                top.addResult(op, v);
+                return v;
+            };
+            const auto one1 = makeConstC("one1", 1, "1'b1");
+            const auto allOnes32 = makeConstC("ones32", 32, "32'hffffffff");
+
+            auto makeMemC = [&](const std::string &name) {
+                const auto mDecl = top.createOperation(Kind::kMemory, top.internSymbol(name));
+                top.setAttr(mDecl, "width", int64_t{32});
+                top.setAttr(mDecl, "row", int64_t{16});
+                top.setAttr(mDecl, "isSigned", false);
+                const auto mWr = top.createOperation(Kind::kMemoryWritePort, top.internSymbol(name + "_wr"));
+                top.setAttr(mWr, "memSymbol", name);
+                top.setAttr(mWr, "eventEdge", std::vector<std::string>{"posedge"});
+                top.addOperand(mWr, we);
+                top.addOperand(mWr, waddr);
+                top.addOperand(mWr, wdata);
+                top.addOperand(mWr, allOnes32);
+                top.addOperand(mWr, clk);
+            };
+            auto makeRegC = [&](const std::string &name, wolvrix::lib::grh::ValueId dVal) {
+                const auto rDecl = top.createOperation(Kind::kRegister, top.internSymbol(name));
+                top.setAttr(rDecl, "width", int64_t{32});
+                top.setAttr(rDecl, "isSigned", false);
+                const auto rWr = top.createOperation(Kind::kRegisterWritePort, top.internSymbol(name + "_wr"));
+                top.setAttr(rWr, "regSymbol", name);
+                top.setAttr(rWr, "eventEdge", std::vector<std::string>{"posedge"});
+                top.addOperand(rWr, one1);
+                top.addOperand(rWr, dVal);
+                top.addOperand(rWr, allOnes32);
+                top.addOperand(rWr, clk);
+                const auto qVal = makeValue(top, name + "_q", 32);
+                const auto rRd = top.createOperation(Kind::kRegisterReadPort, top.internSymbol(name + "_rd"));
+                top.setAttr(rRd, "regSymbol", name);
+                top.addResult(rRd, qVal);
+                return qVal;
+            };
+
+            // Memory 1: full_arr with 8 const-addr reads (> 4) -> MUST stay co-located with cons_full
+            makeMemC("full_arr");
+            wolvrix::lib::grh::ValueId fullAcc;
+            for (int r = 0; r < 8; ++r)
+            {
+                const auto cAddr = makeConstC("fa_idx_" + std::to_string(r), 4, "4'd" + std::to_string(r));
+                const auto rdVal = makeValue(top, "fa_rd_" + std::to_string(r) + "_val", 32);
+                const auto mRd = top.createOperation(Kind::kMemoryReadPort, top.internSymbol("fa_rd_" + std::to_string(r)));
+                top.setAttr(mRd, "memSymbol", std::string("full_arr"));
+                top.addOperand(mRd, cAddr);
+                top.addResult(mRd, rdVal);
+                if (r == 0)
+                {
+                    fullAcc = rdVal;
+                }
+                else
+                {
+                    const auto nxt = makeValue(top, "fa_xor_" + std::to_string(r), 32);
+                    makeBinaryOp(top, Kind::kXor, "fa_xor_op_" + std::to_string(r), fullAcc, rdVal, nxt);
+                    fullAcc = nxt;
+                }
+            }
+            const auto consFullQ = makeRegC("cons_full", fullAcc);
+
+            // Memory 2: small_arr with 2 const-addr reads (<= 4) -> MUST be cuttable from cons_small
+            makeMemC("small_arr");
+            const auto c0 = makeConstC("sa_idx_0", 4, "4'd0");
+            const auto c1 = makeConstC("sa_idx_1", 4, "4'd1");
+            const auto sr0 = makeValue(top, "sa_rd_0_val", 32);
+            const auto sr1 = makeValue(top, "sa_rd_1_val", 32);
+            {
+                const auto mRd0 = top.createOperation(Kind::kMemoryReadPort, top.internSymbol("sa_rd_0"));
+                top.setAttr(mRd0, "memSymbol", std::string("small_arr"));
+                top.addOperand(mRd0, c0);
+                top.addResult(mRd0, sr0);
+                const auto mRd1 = top.createOperation(Kind::kMemoryReadPort, top.internSymbol("sa_rd_1"));
+                top.setAttr(mRd1, "memSymbol", std::string("small_arr"));
+                top.addOperand(mRd1, c1);
+                top.addResult(mRd1, sr1);
+            }
+            const auto saXor = makeValue(top, "sa_xor", 32);
+            makeBinaryOp(top, Kind::kXor, "sa_xor_op", sr0, sr1, saXor);
+            const auto consSmallQ = makeRegC("cons_small", saXor);
+
+            top.bindOutputPort("out_full", consFullQ);
+            top.bindOutputPort("out_small", consSmallQ);
+
+            // Expected ASCs with cutRegisteredMemoryReads=true:
+            // {full_arr, cons_full} (0), {small_arr} (1), {cons_small} (2), out_full (3), out_small (4) -> 5 ASCs,
+            // with cuttable_mem_read_count=2 (only small_arr's 2 reads; full_arr's 8 const_addr reads skipped).
+            SessionStore fullArrSession;
+            RepcutReplayAssignment fullArrReplay;
+            fullArrReplay.atomPartitions = {0, 0, 1, 0, 1};
+            fullArrSession.emplace("mem_full_arr_top.repcut.replay_assignment",
+                                   std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(std::move(fullArrReplay)));
+            PassManager mgr;
+            mgr.options().session = &fullArrSession;
+            RepcutOptions opts;
+            opts.path = "mem_full_arr_top";
+            opts.partitionCount = 2;
+            opts.partitioner = "assignment-replay";
+            opts.fastReplayMaterializeOnly = true;
+            opts.cutRegisteredMemoryReads = true;
+            opts.workDir = (pathOutDir / "mem_cut_full_arr").string();
+            mgr.addPass(std::make_unique<RepcutPass>(opts));
+            PassDiagnostics diags;
+            const auto res = mgr.run(fullArrDesign, diags);
+            if (!res.success || diags.hasError())
+            {
+                return fail("full-array const_addr exclusion repcut failed");
+            }
+            const std::string *st = findRepcutStatsDiagnostic(diags);
+            if (!st || st->find("\"asc_count\":5") == std::string::npos ||
+                st->find("\"cuttable_mem_read_count\":2") == std::string::npos)
+            {
+                return fail("expected asc_count=5 and cuttable_mem_read_count=2 for full_arr exclusion test, got: " +
+                            (st ? *st : std::string("<none>")));
+            }
+        }
     }
 
     return 0;

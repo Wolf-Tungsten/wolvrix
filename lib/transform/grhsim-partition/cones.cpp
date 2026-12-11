@@ -124,6 +124,23 @@ bool isDelayedDisplay(const Graph& graph, OperationId operation)
            name == "$fstrobe" || name == "fstrobe" || name == "$fmonitor" || name == "fmonitor";
 }
 
+std::span<const ValueId> activityOperands(const Graph& graph, OperationId operation)
+{
+    auto operands = graph.opOperands(operation);
+    const auto kind = graph.opKind(operation);
+    if (isEvent(kind) && kind != sim::op::latchWritePort)
+        operands = operands.subspan(1);
+    if (isDelayedDisplay(graph, operation))
+        operands = operands.first(1);
+    return operands;
+}
+
+bool isInputSample(const Graph& graph, OperationId operation)
+{
+    return graph.opKind(operation) == sim::op::systemFunction &&
+           grh::systemFunctionEffect(graph, operation) == "sample";
+}
+
 Gate eventGate(const Graph& graph, OperationId operation)
 {
     if (!hasFire(graph, operation))

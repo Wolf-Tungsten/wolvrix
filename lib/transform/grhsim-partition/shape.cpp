@@ -1550,7 +1550,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         if (eventTwoLayer)
             shape.activity.publications.reactivateSites += shape.activity.nodePublications[i].reactivateSites.size();
         if (std::ranges::any_of(schedule.nodes[i].members, [&](OperationId op) {
-            return graph.opKind(op) == sim::op::systemFunction && grh::systemFunctionEffect(graph, op) == "sample";
+            return isInputSample(graph, op);
         })) activateSampleNode(shape, activitySlots[i]);
     }
     shape.rewrites.writeGroups = writeGroupIds.size();

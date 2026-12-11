@@ -83,12 +83,7 @@ ValueSet activityReads(const core::Graph& graph, const partition::Node& node)
 {
     ValueSet reads;
     for (const auto operation : node.members) {
-        const auto kind = graph.opKind(operation);
-        auto operands = graph.opOperands(operation);
-        if (partition::isEvent(kind) && kind != dialect::grhsim::op::latchWritePort)
-            operands = operands.subspan(1);
-        if (partition::isDelayedDisplay(graph, operation))
-            operands = operands.first(1);
+        const auto operands = partition::activityOperands(graph, operation);
         reads.insert(operands.begin(), operands.end());
     }
     return reads;

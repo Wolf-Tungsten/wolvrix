@@ -1,6 +1,7 @@
 #include "core/load.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
+#include "../../app/grhsim_sample_activity.hpp"
 #include "../../app/grhsim_sample_signature_writer.hpp"
 #include "../../lib/transform/grhsim-event-session.hpp"
 #include "dialect/grh/builders.hpp"
@@ -1237,9 +1238,21 @@ void runSchedulePass(Design& design, SessionStore& session, std::string_view nam
     }
 }
 
-// Serialize the same two disjoint replay windows for each profile channel.
+void writeGuideWindows(sample_replay::SampleSignatureWriter& writer, std::span<const std::vector<uint8_t>> phases)
+{
+    writer.beginWindow(0, 36, 2);
+    for (unsigned i = 0; i < 72; ++i)
+        writer.observe(phases[i]);
+    writer.endWindow();
+    writer.beginWindow(200, 4, 2);
+    for (unsigned i = 72; i < phases.size(); ++i)
+        writer.observe(phases[i]);
+    writer.endWindow();
+    writer.finish();
+}
+
 template<typename Id>
-void writeEventGuideRows(const std::string& prefix, std::span<const Id> keys,
+auto writeEventGuideRows(const std::string& prefix, std::span<const Id> keys,
                          std::initializer_list<std::pair<Id, std::vector<unsigned>>> records,
                          std::string keyType, std::string countColumn, bool onlyRecorded = false)
 {
@@ -1255,15 +1268,19 @@ void writeEventGuideRows(const std::string& prefix, std::span<const Id> keys,
     }
     sample_replay::SampleSignatureWriter writer(prefix, keys.size(), std::move(keyType),
                                                  std::move(countColumn), included);
-    writer.beginWindow(0, 36, 2);
-    for (unsigned i = 0; i < 72; ++i)
-        writer.observe(phases[i]);
-    writer.endWindow();
-    writer.beginWindow(200, 4, 2);
-    for (unsigned i = 72; i < phases.size(); ++i)
-        writer.observe(phases[i]);
-    writer.endWindow();
-    writer.finish();
+    writeGuideWindows(writer, phases);
+    return phases;
+}
+
+void checkGuidePhases(const Graph& graph, const transform::guide::Model& model, OperationId op,
+                      std::initializer_list<unsigned> expected)
+{
+    std::vector<uint64_t> words(2);
+    for (const auto phase : expected)
+        words.at(phase / 64) |= uint64_t{1} << (phase % 64);
+    const auto record = model.need(op);
+    require(record.samples == 80 && std::ranges::equal(record.words, words),
+            "Unexpected need phases for " + graph.operationDisplayName(op));
 }
 
 void testEventGuideWindows()
@@ -1273,9 +1290,8 @@ void testEventGuideWindows()
     auto& graph = f.graph;
     f.declareRegister("other");
     const auto mixed = f.invert("mixed", graph.opOperands(f.clk).front());
-    const auto top = f.add(sim::op::systemFunction, "sampled_value", {f.data});
-    graph.setAttr(top, "name", std::string("urandom_range"));
-    graph.setAttr(top, "effect", std::string("sample"));
+    const auto top = f.invert("event_input", f.data);
+    f.edge("observed_edge", f.value(top));
     const auto dead = f.invert("unused", f.data);
     const auto call = f.task("display", "$display", f.clk, mixed, true);
     const auto write = f.write("write", "reg", f.clk, f.enable, f.value(mixed), 0);
@@ -1320,21 +1336,13 @@ void testEventGuideWindows()
     const auto events = partition::analyzeEvents(graph, schedule.cones, &identities);
     auto folded = profile;
     guide::foldEventNeeds(folded, graph, events, schedule.units);
-    const auto check = [&](OperationId op, std::initializer_list<unsigned> expected) {
-        std::vector<uint64_t> words(2);
-        for (const auto phase : expected)
-            words[phase / 64] |= uint64_t{1} << (phase % 64);
-        const auto record = folded.need(op);
-        require(record.samples == 80 && std::ranges::equal(record.words, words),
-                "Unexpected folded phases for " + graph.operationDisplayName(op));
-    };
-    check(mixed, {2, 5, 9, 12, 65, 67, 70, 77});
-    check(top, {0, 7, 63, 71, 78});
-    check(dead, {});
-    check(call, {9, 65});
-    check(write, {9, 65, 77});
-    check(peer, {2, 67, 75});
-    check(other, {12});
+    checkGuidePhases(graph, folded, mixed, {2, 5, 9, 12, 65, 67, 70, 77});
+    checkGuidePhases(graph, folded, top, {0, 7, 63, 71, 78});
+    checkGuidePhases(graph, folded, dead, {});
+    checkGuidePhases(graph, folded, call, {5, 65});
+    checkGuidePhases(graph, folded, write, {5, 65, 77});
+    checkGuidePhases(graph, folded, peer, {67, 75});
+    checkGuidePhases(graph, folded, other, {2, 12, 67});
     require(guide::count(profile.need(mixed)) == 10 && guide::count(profile.need(dead)) == 3,
             "The session must retain the original profile for other consumers");
     require(std::ranges::equal(profile.tru(f.enable).words, folded.tru(f.enable).words) &&
@@ -1353,7 +1361,7 @@ void testEventGuideWindows()
         }
     }
     const auto& metrics = schedule.partitionMetrics.eventGuide;
-    require(metrics && metrics->samples == 80 && metrics->rawNeedHits == 23 && metrics->foldedNeedHits == 22 &&
+    require(metrics && metrics->samples == 80 && metrics->rawNeedHits == 23 && metrics->foldedNeedHits == 23 &&
             metrics->boxExecutedOps == executedOps && metrics->crossBoxNotifications == 3 * boundary->consumers.size(),
             "The partition pass must consume the folded profile and measured boundary changes");
 
@@ -1390,6 +1398,100 @@ void testEventGuideWindows()
     runSchedulePass(f.design, misaligned, "grhsim-partition-merge", {"-in-memory", "-capacity=1"}, "window");
     std::filesystem::copy_file(prefix + ".need.signatures.windows.tsv", stateWindows,
                                std::filesystem::copy_options::overwrite_existing);
+}
+
+void testEventGuideNotifications()
+{
+    namespace guide = transform::guide;
+    EventFixture f;
+    auto& graph = f.graph;
+    const auto pulse = f.value(f.clk);
+    const auto zero = f.add(grh::op::constant, "zero", {});
+    graph.setAttr(zero, "constValue", std::string("1'h0"));
+    const auto cold = f.value(zero);
+    const auto task = [&](std::string_view name, std::string systemName, ValueId guard, ValueId argument) {
+        const auto op = f.add(sim::op::systemTask, name, {pulse, guard, argument}, false);
+        graph.setAttr(op, "name", std::move(systemName));
+        graph.setAttr(op, "procKind", std::string("always"));
+        graph.setAttr(op, "hasTiming", true);
+        graph.setAttr(op, "eventDriven", true);
+        return op;
+    };
+    const auto fireOnly = task("fire_only", "$display", cold, cold);
+    const auto ordinary = task("display", "$display", f.enable, f.data);
+    const auto delayed = task("strobe", "$strobe", f.enable, f.data);
+    const auto alias = task("fire_as_argument", "$display", cold, pulse);
+    const auto dpi = f.add(sim::op::dpicCall, "dpi", {pulse, cold, f.data}, false);
+    graph.setAttr(dpi, "eventDriven", true);
+
+    const auto gatedRead = f.read("gated_read", "reg");
+    const auto topRead = f.read("top_read", "reg");
+    task("use_scalar", "$display", cold, f.value(gatedRead));
+    const auto array = f.add(grh::op::registerDecl, "array", {}, false);
+    grh::setStateLogicalType(graph, array, LogicalType{ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto address = f.input("address");
+    const auto arrayRead = f.add(grh::op::registerReadArrayPort, "array_read", {address});
+    graph.setAttr(arrayRead, "regSymbol", std::string("array"));
+    task("use_array", "$display", cold, f.value(arrayRead));
+    const auto sample = f.add(sim::op::systemFunction, "sample", {f.value(topRead)});
+    graph.setAttr(sample, "name", std::string("urandom_range"));
+    graph.setAttr(sample, "effect", std::string("sample"));
+
+    const auto directory = std::filesystem::path(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR) / "guide-notifications";
+    std::filesystem::create_directories(directory);
+    const auto prefix = (directory / "replay").string();
+    const auto changes = writeEventGuideRows(prefix, graph.values(),
+        {{pulse, {2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 70, 71, 73, 74, 77, 78}},
+         {f.data, {3, 14}}, {f.enable, {8, 10}}, {address, {3, 10, 71, 76}}}, "v", "changed_phases");
+    writeEventGuideRows(prefix + ".tru", graph.values(),
+                        {{pulse, {2, 6, 10, 14, 18, 22, 26, 70, 73, 77}},
+                         {cold, {}}, {f.enable, {8, 9}}}, "v", "true_phases", true);
+    writeEventGuideRows(prefix + ".state", graph.operations(),
+                        {{graph.findOperation("reg"), {6, 11, 70, 77}}, {array, {14}}},
+                        "o", "changed_phases", true);
+    // Use replay's operand fanout to produce raw need, including every pulse transition.
+    sample_replay::SampleActivityPlan replay(graph);
+    std::vector<std::vector<uint8_t>> needs;
+    for (const auto& change : changes) {
+        const auto bits = replay.need(change);
+        needs.emplace_back(bits.begin(), bits.end());
+    }
+    sample_replay::SampleSignatureWriter writer(prefix + ".need", replay.operationCount(), "o", "needed_phases");
+    writeGuideWindows(writer, needs);
+    std::ofstream sizes(prefix + ".size.tsv");
+    sizes << "kind\twidth\tsize\ngrhsim.edgeDetect\t1\t6\ngrh.constant\t1\t1\n"
+             "grh.registerReadPort\t1\t1\ngrh.registerReadArrayPort\t1\t4\n";
+    sizes.close();
+    require(sizes.good(), "Cannot write notification profile sizes");
+
+    SessionStore session;
+    const auto signatures = "-sample-signatures=" + prefix;
+    runSchedulePass(f.design, session, "grhsim-guide", {"-source=profile", signatures});
+    const auto& model = requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
+    partition::Schedule schedule;
+    schedule.cones = partition::classifyCones(graph, 1, false, {}, true);
+    partition::coarsenGraph(graph, schedule, 1);
+    const auto events = partition::analyzeEvents(graph, schedule.cones);
+    auto folded = model;
+    guide::foldEventNeeds(folded, graph, events, schedule.units);
+    require(guide::count(model.need(fireOnly)) == 20 && guide::count(model.need(gatedRead)) == 0,
+            "Raw replay need must include fire transitions and exclude implicit state operands");
+    checkGuidePhases(graph, folded, fireOnly, {});
+    checkGuidePhases(graph, folded, ordinary, {6, 10, 14});
+    checkGuidePhases(graph, folded, delayed, {10});
+    checkGuidePhases(graph, folded, dpi, {6, 14});
+    checkGuidePhases(graph, folded, alias, {2, 6, 10, 14, 18, 22, 26, 70, 73, 77});
+    checkGuidePhases(graph, folded, topRead, {6, 11, 70, 77});
+    checkGuidePhases(graph, folded, gatedRead, {10, 14});
+    checkGuidePhases(graph, folded, arrayRead, {6, 10, 18, 77});
+    require(guide::count(folded.need(sample)) == folded.sampleCount(),
+            "An input-sampled system function must wake on every evaluation");
+    runSchedulePass(f.design, session, "grhsim-guide", {"-source=predefined"});
+    auto synthetic = requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
+    guide::foldEventNeeds(synthetic, graph, events, schedule.units);
+    require(guide::count(synthetic.need(fireOnly)) == 0 && guide::count(synthetic.need(alias)) == 32 &&
+            guide::count(synthetic.need(sample)) == synthetic.sampleCount(),
+            "Predefined activity must distinguish the pulse operand, pulse argument and sampled functions");
 }
 
 void testInheritedPartitionCosts()
@@ -3296,6 +3398,7 @@ int main()
         testUnlimitedSameSources();
         testIndependentWriteCapacity();
         testEventGuideWindows();
+        testEventGuideNotifications();
         testInheritedPartitionCosts();
         testSchedulePlanRoundTrip();
         testScheduleCheckpointRefusals();

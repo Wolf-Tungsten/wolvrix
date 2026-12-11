@@ -461,27 +461,40 @@ std::vector<WindowWord> windowWords(const std::filesystem::path& prefix, std::si
     return chunks;
 }
 
+template<class Truth>
+Word predefinedWriteChanges(const core::Graph& graph, core::OperationId op, Truth truth)
+{
+    const auto kind = graph.opKind(op);
+    const auto args = graph.opOperands(op);
+    const bool latch = kind == sim::op::latchWritePort;
+    const bool masked = latch || kind == sim::op::registerWriteMaskPort || kind == sim::op::registerWriteArrayMaskPort;
+    const auto fire = latch ? active : truth(args[0]);
+    return fire & truth(args[latch ? 0 : 1]) & (masked ? truth(args.back()) : active);
+}
+
 void foldWords(std::span<Word> result, std::span<const WindowWord> chunks, std::span<const Word> hits,
-               BitView raw, BitView stateChanges, BitView callCondition)
+               BitView raw, BitView stateChanges, bool readBeforeWrite, BitView callCondition)
 {
     std::ranges::fill(result, Word{0});
     bool pending = false;
-    Word previousCall = 0;
+    Word previousNotification = 0;
     for (const auto& chunk : chunks) {
         const auto i = chunk.index;
         if (chunk.first) {
             pending = false;
-            previousCall = 0;
+            previousNotification = 0;
         }
         const auto hit = hits[i] & chunk.mask;
         Word activity = raw.words[i];
-        if (!stateChanges.words.empty())
-            activity |= stateChanges.words[i];
-        if (!callCondition.words.empty()) {
-            const auto called = callCondition.words[i] & hit;
-            activity |= (called << 1) | previousCall;
-            previousCall = called >> 63;
+        Word later = callCondition.words.empty() ? 0 : (callCondition.words[i] & hit);
+        if (!stateChanges.words.empty()) {
+            if (readBeforeWrite)
+                later |= stateChanges.words[i] & chunk.mask;
+            else
+                activity |= stateChanges.words[i];
         }
+        activity |= (later << 1) | previousNotification;
+        previousNotification = later >> 63;
         activity &= chunk.mask;
         // Adding activity at non-hit bits propagates a carry through the ones
         // of ~hit. It stops at the first eligible phase, including across words.
@@ -505,6 +518,7 @@ struct Model::Data {
     std::filesystem::path profilePrefix;
     std::size_t profileOperations = 0;
     std::vector<Word> predefinedStateChanges;
+    std::unordered_map<std::uint32_t, Word> overlappingWrites;
     std::vector<std::size_t> operationSizes;
     SizeTable sizes;
 };
@@ -643,14 +657,11 @@ Model buildPredefinedModel(const core::Graph& graph)
         const auto kind = graph.opKind(operation);
         if (!sim::isWriter(kind))
             continue;
-        const auto args = graph.opOperands(operation);
-        const bool latch = kind == sim::op::latchWritePort;
-        const bool masked = latch || kind == sim::op::registerWriteMaskPort ||
-                            kind == sim::op::registerWriteArrayMaskPort;
-        const auto enable = truth[valueId(args[latch ? 0 : 1])];
-        const auto fire = latch ? active : truth[valueId(args[0])];
-        const auto mask = masked ? truth[valueId(args.back())] : active;
-        states[opId(sim::writerTarget(graph, operation))] |= enable & fire & mask;
+        const auto state = opId(sim::writerTarget(graph, operation));
+        const auto write = predefinedWriteChanges(graph, operation, [&](auto v) { return truth[valueId(v)]; });
+        if (const auto overlap = states[state] & write)
+            data->overlappingWrites[state] |= overlap;
+        states[state] |= write;
     }
     data->conditions = SignatureRows::singleWords(conditionRecords(graph, truth, data->values));
 
@@ -707,7 +718,15 @@ void foldEventNeeds(Model& model, const core::Graph& graph, const partition::Eve
     rows.offsets.resize(data.needed.offsets.size(), Model::EventNeeds::unchanged);
     rows.words.resize(words); // Shared all-zero row.
     std::optional<SignatureRows> recordedStates;
+    std::unordered_map<std::uint32_t, std::size_t> profileWriters;
+    if (!data.profilePrefix.empty()) {
+        for (const auto op : graph.operations()) {
+            if (sim::isWriter(graph.opKind(op)))
+                ++profileWriters[data.operations.find(data.graph, sim::writerTarget(graph, op))];
+        }
+    }
     std::vector<Word> result(words);
+    std::vector<Word> operandChanges(words);
     for (const auto op : compute) {
         const auto* annotation = events.find(op);
         if (!annotation)
@@ -721,33 +740,56 @@ void foldEventNeeds(Model& model, const core::Graph& graph, const partition::Eve
             continue;
         }
         const auto kind = graph.opKind(op);
+        const auto raw = data.needed.view(id);
+        auto base = raw;
+        if (partition::isEvent(kind) && kind != sim::op::latchWritePort) {
+            // The fire operand controls eligibility; only data uses can notify the box.
+            std::ranges::fill(operandChanges, Word{0});
+            for (const auto value : partition::activityOperands(graph, op)) {
+                const auto changed = model.chg(value);
+                for (std::size_t i = 0; i < words; ++i)
+                    operandChanges[i] |= changed.words[i];
+            }
+            base = {operandChanges, phases};
+        } else if (partition::isInputSample(graph, op)) {
+            base = {std::span(hitRows).subspan(partition::topEvent * words, words), phases};
+        }
+        const bool read = partition::isRead(kind);
         BitView stateChanges;
-        if (sim::isWriter(kind)) {
-            const auto state = data.operations.find(data.graph, sim::writerTarget(graph, op));
+        Word syntheticChange = 0;
+        if (read || sim::isWriter(kind)) {
+            const auto state = data.operations.find(data.graph, partition::stateDeclaration(graph, op));
             if (data.profilePrefix.empty()) {
-                stateChanges = {std::span(data.predefinedStateChanges).subspan(state, 1), phases};
+                syntheticChange = data.predefinedStateChanges[state];
+                if (!read) {
+                    const auto own = predefinedWriteChanges(graph, op, [&](auto v) { return model.tru(v).words[0]; });
+                    const auto overlap = data.overlappingWrites.find(state);
+                    const auto others = overlap == data.overlappingWrites.end() ? 0 : overlap->second;
+                    syntheticChange &= ~own | others;
+                }
+                stateChanges = {std::span(&syntheticChange, 1), phases};
             } else {
                 if (!recordedStates) {
                     auto path = data.profilePrefix;
                     path += ".state.signatures.bin";
                     if (!std::filesystem::exists(path))
-                        invalidFile(path, "replay the profile to record per-state changes for event-guided writers");
+                        invalidFile(path, "replay the profile to record per-state changes for event-guided state accesses");
                     recordedStates = SignatureRows::load(path, data.profileOperations, true);
                     if (recordedStates->samples != phases)
                         invalidFile(path, "state and need signatures have different phase counts");
                 }
-                stateChanges = recordedStates->view(state);
+                if (read || profileWriters.at(state) > 1)
+                    stateChanges = recordedStates->view(state);
             }
-        } else if (event == partition::topEvent) {
+        } else if (event == partition::topEvent && base.words.data() == raw.words.data()) {
             continue;
         }
         BitView condition;
-        if (annotation->selfEvent > partition::topEvent && partition::isCall(kind))
+        if (annotation->selfEvent > partition::topEvent && partition::isEdgeDrivenCall(graph, op))
             condition = model.tru(graph.opOperands(op)[1]);
         const auto hits = std::span(hitRows).subspan(event * words, words);
-        const auto base = data.needed.view(id);
-        foldWords(result, chunks, hits, base, stateChanges, condition);
-        if (std::ranges::equal(result, base.words))
+        foldWords(result, chunks, hits, base, stateChanges, read && event != partition::topEvent, condition);
+        if (std::ranges::equal(result, raw.words))
             continue;
         if (std::ranges::all_of(result, [](Word word) { return word == 0; })) {
             rows.offsets[id] = 0;

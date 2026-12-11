@@ -33,6 +33,8 @@ std::string hexWord(std::uint64_t value);
 std::string identifier(std::string_view text);
 std::string publicType(const LogicalType& type);
 std::string privateType(const LogicalType& type);
+std::string stringView(std::string_view text);
+ValueNames planStringLiterals(const Graph& graph);
 std::string condition(std::string_view expr);
 std::string openGuard(std::string_view guard);
 inline constexpr std::string_view closeGuard = "}\n";
@@ -128,6 +130,7 @@ public:
 
     std::string value(ValueId id) const {
         if (localPlan_) id = localPlan_->canonical(id);
+        if (const auto* literal = stringLiteral(id)) return *literal;
         if (loads_)
             if (const auto found = loads_->find(id); found != loads_->end()) return found->second;
         return storage(id);
@@ -191,9 +194,20 @@ public:
         if (samples) scope.sampling_ = &*samples;
         return scope;
     }
+    Lowering withStringLiterals(const ValueNames& literals) const {
+        auto scope = *this;
+        scope.stringLiterals_ = &literals;
+        return scope;
+    }
+    bool eventTwoLayer() const { return activity_.eventTwoLayer; }
     Statement groupWrite(OperationId operation, bool direct) const;
 
 private:
+    const std::string* stringLiteral(ValueId id) const {
+        if (!stringLiterals_ || stringLiterals_->empty()) return nullptr;
+        const auto found = stringLiterals_->find(id);
+        return found == stringLiterals_->end() ? nullptr : &found->second;
+    }
     const OutputPublication* outputPublication(ValueId id) const {
         if (!outputPublications_) return nullptr;
         const auto found = outputPublications_->find(id);
@@ -238,6 +252,7 @@ private:
     const OutputPublications* outputPublications_ = nullptr;
     const ValueNames* eventValues_ = nullptr;
     const SamplingShape* sampling_ = nullptr;
+    const ValueNames* stringLiterals_ = nullptr;
     std::string frame_;
 };
 

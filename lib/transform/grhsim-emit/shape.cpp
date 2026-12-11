@@ -73,6 +73,36 @@ std::string stringView(std::string_view text) {
     return "std::string_view{" + quoteCpp(text) + ", " + number(text.size()) + "}";
 }
 
+ValueNames planStringLiterals(const Graph& graph) {
+    ValueNames literals;
+    ValueSet resolved;
+    for (const auto op : graph.operations()) {
+        const auto kind = graph.opKind(op);
+        if (kind != grh::op::constant && kind != grh::op::assign) continue;
+        auto value = graph.opResults(op).front();
+        if (graph.valueType(value) != ValueType::String || resolved.contains(value)) continue;
+        std::vector<ValueId> aliases;
+        while (resolved.insert(value).second) {
+            const auto def = graph.valueDef(value);
+            if (!def) break;
+            if (graph.opKind(def) == grh::op::constant) {
+                literals.emplace(value, stringView(readAttribute<std::string>(graph, def, "constValue").value()));
+                break;
+            }
+            if (graph.opKind(def) != grh::op::assign) break;
+            const auto source = graph.opOperands(def).front();
+            if (graph.valueType(source) != ValueType::String) break;
+            aliases.push_back(value);
+            value = source;
+        }
+        if (const auto found = literals.find(value); found != literals.end()) {
+            const auto literal = found->second;
+            for (const auto alias : aliases) literals.emplace(alias, literal);
+        }
+    }
+    return literals;
+}
+
 std::string uintType(int32_t width, bool arithmetic = false) {
     if (largeWidth(width)) return std::string(largeBitsType);
     if (width > 64) return "unsigned _BitInt(" + number(width) + ")";
@@ -714,8 +744,10 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
     }
     case grh::op::mux: {
         const auto test = predicate(args[0]);
-        const auto onTrue = [&] { return local && local->selectTrue ? value(local->selectTrue) : operand(1); };
-        const auto onFalse = [&] { return local && local->selectFalse ? value(local->selectFalse) : operand(2); };
+        const auto trueValue = local && local->selectTrue ? local->selectTrue : args[1];
+        const auto falseValue = local && local->selectFalse ? local->selectFalse : args[2];
+        const auto onTrue = [&] { return value(trueValue); };
+        const auto onFalse = [&] { return value(falseValue); };
         switch (local ? local->select : partition::LocalSelect::None) {
         case partition::LocalSelect::And: return publishResult("(" + test + " & " + onTrue() + ")");
         case partition::LocalSelect::Or: return publishResult("(" + test + " | " + onTrue() + ")");
@@ -723,7 +755,15 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         case partition::LocalSelect::OrNot: return publishResult("(!" + test + " | " + onTrue() + ")");
         case partition::LocalSelect::Condition: return publishResult(test);
         case partition::LocalSelect::NotCondition: return publishResult("!" + test);
-        case partition::LocalSelect::None: return publishResult("(" + test + " ? " + onTrue() + " : " + onFalse() + ")");
+        case partition::LocalSelect::None: {
+            auto yes = onTrue();
+            auto no = onFalse();
+            if (type.kind == ValueType::String && (stringLiteral(trueValue) || stringLiteral(falseValue))) {
+                yes = cast("std::string_view", yes);
+                no = cast("std::string_view", no);
+            }
+            return publishResult("(" + test + " ? " + yes + " : " + no + ")");
+        }
         }
         throw std::invalid_argument("Invalid stage-three local selection");
     }
@@ -1322,6 +1362,13 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
         addRow("&task_format", "0", 0, false, "grh_runtime::loadStringArgument<std::string_view>");
     }
     for (const auto id : args) {
+        if (const auto* literal = stringLiteral(id)) {
+            const auto name = "str_const_" + number(id.index);
+            if (!baseIndices.contains("&" + name))
+                code += "static constexpr auto " + name + " = " + *literal + ";\n";
+            addRow("&" + name, "0", 0, false, "grh_runtime::loadStringArgument<std::string_view>");
+            continue;
+        }
         const auto source = value(id);
         const auto type = graph_.valueLogicalType(id);
         std::string base = "&" + source;
@@ -1450,6 +1497,8 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
         return portableScalarType(type);
     };
     const auto convert = [&](ValueId id, const LogicalType& type, const std::string& base) {
+        if (type.kind == ValueType::String)
+            if (const auto* literal = stringLiteral(id)) return *literal + ".data()";
         auto expr = value(id);
         if (type.kind == ValueType::Logic && type.isSigned && !unsignedHost)
             expr = signedValue(expr, type.width);
@@ -1535,6 +1584,8 @@ Statement Lowering::make(OperationId op, bool nba, const partition::LocalMember*
         if (results.size() != 1)
             throw std::invalid_argument("Expected one result for " + std::string(toString(kind)));
         const auto result = results.front();
+        // Keep the scheduled operation and its provenance visible to Shape verification.
+        if (stringLiteral(result)) return {op, "\n"};
         if (kind == sim::op::systemFunction) return {op, systemFunction(op, result)};
         if (kind == sim::op::edgeDetect) {
             const auto current = value(graph_.opOperands(op).front());
@@ -1840,9 +1891,10 @@ void planSamples(Shape& shape, const Graph& graph, const States& states,
 }
 
 void addScopedValues(Shape& shape, const Graph& graph, std::span<const OperationId> operations,
-                     std::string_view prefix, ValueNames& names) {
+                     std::string_view prefix, ValueNames& names, const ValueNames& stringLiterals) {
     for (const auto op : operations) {
         for (const auto id : graph.opResults(op)) {
+            if (stringLiterals.contains(id)) continue;
             auto name = std::string(prefix) + number(id.index);
             if (names.emplace(id, name).second)
                 addField(shape, privateType(graph.valueLogicalType(id)), name);
@@ -1961,11 +2013,13 @@ OperationShape makeOperation(const Design& design, const Graph& graph, const Low
             requireTwoState(bodyGraph->valueLogicalType(id), bodyGraph->valueDisplayName(id));
 
         const auto operations = bodyGraph->operations();
-        addScopedValues(bodyShape, *bodyGraph, operations, name + "_v_", names);
+        const auto stringLiterals = lowering.eventTwoLayer() ? planStringLiterals(*bodyGraph) : ValueNames{};
+        addScopedValues(bodyShape, *bodyGraph, operations, name + "_v_", names, stringLiterals);
         const States noStates;
         const Boundaries noBoundaries;
         const ActivityPlan noActivity;
-        const Lowering body(*bodyGraph, Phase::FixedPoint, names, names, noStates, noBoundaries, noActivity);
+        const auto body = Lowering(*bodyGraph, Phase::FixedPoint, names, names, noStates, noBoundaries, noActivity)
+                              .withStringLiterals(stringLiterals);
         FixedPointShape fixed{
             op, name, quoteCpp(graph.operationDisplayName(op) + " (" + bodyName + ")"), {},
         };

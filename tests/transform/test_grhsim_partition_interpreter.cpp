@@ -15,9 +15,11 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 
 namespace {
@@ -849,6 +851,7 @@ struct EventModelOptions {
     std::size_t maxFunctionOps = 0;
     std::optional<std::size_t> segmentMaxOps;
     std::string inspectInternals;
+    bool observeExecution = true;
 };
 
 using PlanInspection = std::function<void(const Graph&, const transform::event_staged::SessionPlan&)>;
@@ -929,6 +932,12 @@ std::string traceText(const fs::path& path) {
     return result;
 }
 
+std::string fileBytes(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    require(static_cast<bool>(in), "Cannot open " + path.string());
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
 struct EventModelTrace {
     fs::path directory;
     std::ofstream inputs, expected;
@@ -989,7 +998,8 @@ struct EventModelTrace {
             emitEventModel(design, session, model, options, inspect);
         }
         grhsim_test::writeHarness(graph, directory,
-                                 true, true, false, false, false, true, options.inspectInternals);
+                                 options.observeExecution, options.observeExecution, false, false, false,
+                                 options.observeExecution, options.inspectInternals);
         const auto quote = [](const fs::path& path) { return shellArgument(path.string()); };
         const auto flags = " CXX=clang++ CXXFLAGS='-std=c++20 -O0 -Wno-psabi'";
         const auto make = "make --no-print-directory -s -C ";
@@ -1006,9 +1016,14 @@ struct EventModelTrace {
         require(std::system((driverMake + " _grhsim_reference_eval >" + quote(directory / "actual.txt") +
                              " 2>" + quote(directory / "simulate.log")).c_str()) == 0,
                 "Model execution failed: " + directory.string());
-        const auto actual = traceText(directory / "actual.txt");
-        std::ofstream(directory / "normalized.txt") << actual;
-        require(actual == traceText(directory / "expected.txt"), "Model trace mismatch: " + directory.string());
+        if (options.observeExecution) {
+            const auto actual = traceText(directory / "actual.txt");
+            std::ofstream(directory / "normalized.txt") << actual;
+            require(actual == traceText(directory / "expected.txt"), "Model trace mismatch: " + directory.string());
+        } else {
+            require(fileBytes(directory / "actual.txt") == fileBytes(directory / "expected.txt"),
+                    "Model output bytes differ: " + directory.string());
+        }
         std::cout << "PASS generated " << directory.filename().string() << " ticks=" << ticks << '\n';
     }
 };
@@ -3028,6 +3043,137 @@ void testSegmentation() {
     testArrayUpdateSegmentation();
 }
 
+ValueId stringConstant(Graph& graph, std::string_view name, std::string text) {
+    const auto value = graph.createTemporaryValue(LogicalType{.kind = ValueType::String});
+    graph.setAttr(op(graph, grh::op::constant, name, {}, {value}), "constValue", std::move(text));
+    return value;
+}
+
+OperationId edgeTask(Graph& graph, std::string_view label, std::string name,
+                     std::span<const ValueId> arguments, ValueId clk) {
+    const auto call = op(graph, grh::op::systemTask, label);
+    for (const auto argument : arguments) graph.addOperand(call, argument);
+    graph.addOperand(call, clk);
+    graph.setAttr(call, "name", std::move(name));
+    graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
+    return call;
+}
+
+void recordStringStep(EventModelTrace& trace, std::span<const unsigned> inputs, std::string_view output) {
+    trace.inputs << trace.ticks;
+    for (const auto value : inputs) trace.inputs << ' ' << value;
+    trace.inputs << '\n';
+    trace.expected << "@eval " << trace.ticks++ << '\n' << output << "@state\n@end\n";
+}
+
+void testConstantStringTasks(bool split) {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 8);
+    const auto descriptor = constant(graph, "stdout_descriptor", 32, "32'd1");
+    auto text = std::string(1536, 'x') + "\nquote=\" backslash=\\ tab=\t nul=";
+    text.push_back('\0');
+    text += "tail percent=";
+    const auto directFormat = stringConstant(graph, "direct_format", "direct " + text + "%% value=%d\n");
+    auto tablePattern = "table " + text + "%% values=";
+    constexpr std::size_t tableArguments = 128;
+    for (std::size_t i = 0; i < tableArguments; ++i) tablePattern += "[%d]";
+    const auto tableFormat = stringConstant(graph, "table_format", std::move(tablePattern));
+    const auto direct = edgeTask(graph, "direct_task", "fwrite",
+                                 std::array{enable, descriptor, directFormat, data}, clk);
+    std::vector<ValueId> arguments{enable, tableFormat};
+    arguments.insert(arguments.end(), tableArguments, data);
+    const auto table = edgeTask(graph, "table_task", "display", arguments, clk);
+    const auto schedule = fixture.partition([&](Graph& normalized) {
+        // Keep the alias chain at the Shape input even if a simplify pass forwards copies.
+        for (const auto& [task, index, name] : {std::tuple{direct, 3u, "direct_alias"},
+                                               std::tuple{table, 2u, "table_alias"}}) {
+            const auto source = normalized.opOperands(task)[index];
+            const auto type = normalized.valueLogicalType(source);
+            const auto first = normalized.createTemporaryValue(type);
+            const auto second = normalized.createTemporaryValue(type);
+            op(normalized, grh::op::assign, name, {source}, {first});
+            op(normalized, grh::op::assign, std::string(name) + "_copy", {first}, {second});
+            normalized.replaceOperand(task, index, second);
+        }
+    });
+    const auto& box = computeNodeFor(schedule, direct);
+    const auto node = static_cast<staged::NodeId>(&box - schedule.nodes.data());
+    require(std::ranges::find(box.members, table) != box.members.end(),
+            "Constant string tasks must exercise both call forms in the same box");
+
+    EventModelTrace trace(split ? "constant-strings-split" : "constant-strings-unsplit");
+    const auto expected = [&](unsigned value) {
+        const auto number = std::to_string(value);
+        auto output = "direct " + text + "% value=" + number + "\ntable " + text + "% values=";
+        for (std::size_t i = 0; i < tableArguments; ++i) output += "[" + number + "]";
+        return output + '\n';
+    };
+    recordStringStep(trace, std::array{0u, 1u, 7u}, "");
+    recordStringStep(trace, std::array{1u, 1u, 7u}, expected(7));
+    recordStringStep(trace, std::array{1u, 1u, 19u}, "");
+    recordStringStep(trace, std::array{0u, 0u, 19u}, "");
+    recordStringStep(trace, std::array{1u, 0u, 19u}, "");
+    recordStringStep(trace, std::array{0u, 1u, 19u}, "");
+    recordStringStep(trace, std::array{1u, 1u, 19u}, expected(19));
+    trace.run(fixture.design, schedule, false,
+              {.segment = split, .maxFunctionOps = 64,
+               .segmentMaxOps = split ? std::optional<std::size_t>(1) : std::nullopt, .observeExecution = false},
+              [&](const auto&, const auto& plan) {
+        const auto& segments = plan.shape->nodeSegments;
+        require(split ? segments[node].ends.size() > 1 : segments[node].ends.empty(),
+                "Constant string task box did not use the requested segmentation");
+        for (const auto& layout : segments) {
+            require(std::ranges::none_of(layout.fields, [](const auto& field) {
+                return field.find("std::string") != std::string::npos;
+            }), "Immutable strings must have no frame slots");
+        }
+    });
+
+    bool usesDirectView = false;
+    bool usesStaticTableView = false;
+    for (const auto& entry : fs::directory_iterator(trace.directory / "model")) {
+        if (entry.path().extension() != ".cpp") continue;
+        const auto code = fileBytes(entry.path());
+        require(code.find("std::string{std::string_view{") == std::string::npos,
+                "Generated code constructs an owning string from an immutable literal");
+        usesDirectView |= code.find("grh_runtime::arg(std::string_view{\"direct ") != std::string::npos;
+        usesStaticTableView |= code.find("static constexpr auto str_const_") != std::string::npos &&
+                               code.find("grh_runtime::loadStringArgument<std::string_view>") != std::string::npos;
+    }
+    require(usesDirectView && usesStaticTableView, "Generated calls must consume literal string views directly");
+}
+
+void testDynamicStringMux() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto choice = input(graph, "choice");
+    const auto left = stringConstant(graph, "left_text", "left");
+    const auto right = stringConstant(graph, "right_text", "right");
+    const auto selected = graph.createTemporaryValue(graph.valueLogicalType(left));
+    op(graph, grh::op::mux, "select_string", {choice, left, right}, {selected});
+    edgeTask(graph, "display_selection", "display", std::array{enable, selected}, clk);
+    const auto schedule = fixture.partition();
+    EventModelTrace trace("dynamic-string-mux");
+    recordStringStep(trace, std::array{0u, 1u, 0u}, "");
+    recordStringStep(trace, std::array{1u, 1u, 0u}, "right\n");
+    recordStringStep(trace, std::array{0u, 1u, 1u}, "");
+    recordStringStep(trace, std::array{1u, 1u, 1u}, "left\n");
+    recordStringStep(trace, std::array{0u, 1u, 0u}, "");
+    recordStringStep(trace, std::array{1u, 1u, 0u}, "right\n");
+    trace.run(fixture.design, schedule, false, {.observeExecution = false});
+}
+
+void testStringConstants() {
+    testConstantStringTasks(false);
+    testConstantStringTasks(true);
+    testDynamicStringMux();
+}
+
 void testEventTwoLayerTiming() {
     struct DirectedCase {
         std::string_view name;
@@ -3137,6 +3283,9 @@ int main(int argc, char** argv) {
         } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_SEGMENTATION_TEST")) {
             require(!eventModelWork.empty(), "Missing segmentation work directory");
             testSegmentation();
+        } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_STRING_CONSTANTS_TEST")) {
+            require(!eventModelWork.empty(), "Missing string constants work directory");
+            testStringConstants();
         } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_MIXED_DECODER_TEST")) {
             require(!eventModelWork.empty(), "Missing mixed decoder work directory");
             testMixedDecoders();

@@ -1,6 +1,7 @@
 #include "transform/grhsim-partition/shape.hpp"
 
 #include "local-internal.hpp"
+#include "../grhsim-emit/shape-internal.hpp"
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -99,6 +100,11 @@ void checkBoundaryStorage(const Shape& shape, const partition::Schedule& schedul
     for (std::size_t i = 0; i < shape.boundarySlots.size(); ++i) {
         if (shape.boundaryValues[i] != schedule.boundaries[i].value)
             issues.emplace_back("Event-two-layer boundary value order differs from the stage-two checkpoint");
+        if (shape.stringLiterals.contains(schedule.boundaries[i].value)) {
+            if (!shape.boundarySlots[i].empty())
+                issues.emplace_back("Event-two-layer string literal boundary has a storage slot");
+            continue;
+        }
         if (!declaredSlot(shape.boundarySlots[i]) ||
             !slots.insert(shape.boundarySlots[i]).second)
             issues.emplace_back("Event-two-layer boundary has no unique declared persistent slot for " +
@@ -146,6 +152,7 @@ void checkOutputStorage(const Graph& graph, const partition::Schedule& schedule,
         for (const auto result : graph.opResults(operation)) expectedValues.insert(result);
         for (const auto operand : graph.opOperands(operation)) import(operand);
     }
+    std::erase_if(expectedValues, [&](ValueId value) { return shape.stringLiterals.contains(value); });
     if (expectedValues.size() != shape.outputValueSlots.size() ||
         std::ranges::any_of(expectedValues, [&](ValueId value) { return !outputSlots.contains(value); }))
         issues.emplace_back("Event-two-layer Output phase slots do not cover its definitions and imports");
@@ -168,6 +175,7 @@ void checkOutputStorage(const Graph& graph, const partition::Schedule& schedule,
     }
     for (const auto operation : schedule.cones.output) {
         for (const auto value : graph.opResults(operation)) {
+            if (shape.stringLiterals.contains(value)) continue;
             const auto* slot = outputSlot(shape, value);
             if (!slot)
                 issues.emplace_back("Event-two-layer Output definition has no phase slot for " +
@@ -179,7 +187,7 @@ void checkOutputStorage(const Graph& graph, const partition::Schedule& schedule,
         }
     }
     for (const auto& port : graph.outputPorts())
-        if (const auto* slot = outputSlot(shape, port.value); !slot)
+        if (!shape.stringLiterals.contains(port.value) && !outputSlot(shape, port.value))
             issues.emplace_back("Event-two-layer output has no Output phase source for " + port.name);
     for (const auto& port : graph.inoutPorts()) {
         for (const auto [name, value] : {std::pair{port.name + "_out", port.out},
@@ -190,7 +198,9 @@ void checkOutputStorage(const Graph& graph, const partition::Schedule& schedule,
     if (!schedule.cones.activityDrivenOutputs && shape.outputPorts.empty() &&
         shape.afterOutput.size() == graph.outputPorts().size() + graph.inoutPorts().size() * 2) {
         for (std::size_t i = 0; i < graph.outputPorts().size(); ++i) {
-            const auto* slot = outputSlot(shape, graph.outputPorts()[i].value);
+            const auto value = graph.outputPorts()[i].value;
+            const auto literal = shape.stringLiterals.find(value);
+            const auto* slot = literal == shape.stringLiterals.end() ? outputSlot(shape, value) : &literal->second;
             if (slot && shape.afterOutput[i].code.find(*slot) == std::string::npos)
                 issues.emplace_back("Event-two-layer port publication bypasses Output phase storage for " +
                                     graph.outputPorts()[i].name);
@@ -222,7 +232,8 @@ void checkOutputStorage(const Graph& graph, const partition::Schedule& schedule,
         }
         const auto args = graph.opOperands(operation).subspan(2);
         for (const auto value : args) {
-            const auto* slot = outputSlot(shape, value);
+            const auto literal = shape.stringLiterals.find(value);
+            const auto* slot = literal == shape.stringLiterals.end() ? outputSlot(shape, value) : &literal->second;
             if (!slot || statement->code.find(*slot) == std::string::npos)
                 issues.emplace_back("Event-two-layer delayed display bypasses its Output phase value " +
                                     graph.valueDisplayName(value));
@@ -758,6 +769,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             if (isWrite(graph.opKind(operation)))
                 visitState(states.at(stateDeclaration(graph, operation)));
             for (const auto value : graph.opResults(operation)) {
+                if (shape.stringLiterals.contains(value)) continue;
                 const auto found = boundaries.find(value);
                 if (found != boundaries.end() && schedule.boundaries[found->second].producer == node)
                     visitValue(found->second);
@@ -1390,6 +1402,9 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
         issues.emplace_back("Shape lacks model class or file name");
     if (shape.boundaryValues.size() != schedule.boundaries.size())
         issues.emplace_back("Shape boundary count differs from the stage-two checkpoint");
+    if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer &&
+        shape.stringLiterals != emit::shape_detail::planStringLiterals(graph))
+        issues.emplace_back("Event-two-layer string literals differ from graph constants and aliases");
     checkBoundaryStorage(shape, schedule, issues);
     std::unordered_map<OperationId, std::string_view, OperationIdHash> detectorSlots;
     if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer) {

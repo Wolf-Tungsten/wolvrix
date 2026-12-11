@@ -343,7 +343,8 @@ DecodeShape planDecoder(const DecodeFamily& family, partition::NodeId node,
 
 void addConeFields(Storage& storage, const Graph& graph, std::span<const OperationId> operations,
                    const ValueSet& externallyRead, const Boundaries& boundaries,
-                   std::size_t blockSize, ValueNames& names, const ElementWidths& elements)
+                   std::size_t blockSize, ValueNames& names, const ElementWidths& elements,
+                   const ValueNames& stringLiterals)
 {
     OperationPositions positions;
     positions.reserve(operations.size());
@@ -352,6 +353,7 @@ void addConeFields(Storage& storage, const Graph& graph, std::span<const Operati
     for (std::size_t i = 0; i < operations.size(); ++i) {
         const auto block = i / blockSize;
         for (const auto value : graph.opResults(operations[i])) {
+            if (stringLiterals.contains(value)) continue;
             bool persist = externallyRead.contains(value) || boundaries.contains(value);
             if (!persist) {
                 for (const auto& user : graph.valueUsers(value)) {
@@ -371,6 +373,7 @@ void addConeFields(Storage& storage, const Graph& graph, std::span<const Operati
 ValueNames localValues(const Graph& graph, std::span<const OperationId> operations,
                        const ValueNames& persistent, std::string_view prefix,
                        std::vector<Statement>& statements, const ElementWidths& elements,
+                       const ValueNames& stringLiterals,
                        const ValueSet& deferred = {}, const partition::LocalNode* local = nullptr,
                        std::size_t* removedDeclarations = nullptr)
 {
@@ -378,7 +381,7 @@ ValueNames localValues(const Graph& graph, std::span<const OperationId> operatio
     for (std::size_t i = 0; i < operations.size(); ++i) {
         const auto operation = operations[i];
         for (const auto value : graph.opResults(operation)) {
-            if (persistent.contains(value)) continue;
+            if (persistent.contains(value) || stringLiterals.contains(value)) continue;
             if (local && local->members[i].omit) {
                 *removedDeclarations += !deferred.contains(value);
                 continue;
@@ -457,7 +460,8 @@ private:
 
 ValueNames segmentValues(const Graph& graph, std::span<const OperationId> operations,
                          const ValueNames& persistent, const ElementWidths& elements,
-                         const partition::GuardedWrites& guards, const partition::LocalNode* local, SegmentLocals& slots)
+                         const partition::GuardedWrites& guards, const partition::LocalNode* local,
+                         SegmentLocals& slots, const ValueNames& stringLiterals)
 {
     ValueSet privateWrites;
     for (const auto& [write, producers] : guards.producers)
@@ -467,7 +471,7 @@ ValueNames segmentValues(const Graph& graph, std::span<const OperationId> operat
     for (std::size_t i = 0; i < operations.size(); ++i) {
         if (local && local->members[i].omit) continue;
         for (const auto value : graph.opResults(operations[i])) {
-            if (persistent.contains(value)) continue;
+            if (persistent.contains(value) || stringLiterals.contains(value)) continue;
             auto name = "grh_l_" + number(value.index);
             if (!privateWrites.contains(value))
                 name = slots.add(privateType(storageType(graph, value, &elements)), std::move(name));
@@ -748,6 +752,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         return eventTwoLayer ? node.snEvent.value().detectors : node.gate;
     };
     Shape shape;
+    if (eventTwoLayer) shape.stringLiterals = planStringLiterals(graph);
+    const auto& stringLiterals = shape.stringLiterals;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
     shape.activity.dynamicCounts = dynamicCounts;
     shape.activity.activityWordRegisters = activityWordRegisters && !dynamicCounts;
@@ -901,7 +907,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             const bool held = kind == sim::op::dpicCall ||
                 (kind == sim::op::systemFunction && grh::systemFunctionEffect(graph, op) == "sample");
             for (const auto value : graph.opResults(op)) {
-                if (!held && !boundaries.contains(value))
+                if (stringLiterals.contains(value) || (!held && !boundaries.contains(value)))
                     continue;
                 auto [entry, inserted] = computeNames.try_emplace(value);
                 if (inserted) entry->second = persistent.add(privateType(storageType(graph, value, &elements)));
@@ -952,7 +958,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         gateResults.insert(outputImports.begin(), outputImports.end());
     }
     addConeFields(persistent, graph, schedule.cones.event, gateResults, boundaries,
-                  maxFunctionOps, eventNames, elements);
+                  maxFunctionOps, eventNames, elements, stringLiterals);
     if (eventTwoLayer) {
         shape.eventDetectorSlots.reserve(eventDetectors.size());
         for (const auto detector : schedule.cones.event) {
@@ -962,7 +968,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         if (shape.eventDetectorSlots.size() != eventDetectors.size())
             throw std::invalid_argument("sn_event detector has no persistent Event slot");
     }
-    addConeFields(persistent, graph, schedule.cones.output, outputReads, {}, maxFunctionOps, outputNames, elements);
+    addConeFields(persistent, graph, schedule.cones.output, outputReads, {},
+                  maxFunctionOps, outputNames, elements, stringLiterals);
     persistent.declare(shape);
     if (!schedule.decodeFamilies.empty())
         addDecoderSelection(shape, schedule.decodeFamilies.size());
@@ -971,7 +978,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     if (eventTwoLayer) {
         shape.boundarySlots.reserve(shape.boundaryValues.size());
         for (const auto value : shape.boundaryValues)
-            shape.boundarySlots.push_back(computeNames.at(value));
+            shape.boundarySlots.push_back(stringLiterals.contains(value) ? std::string{} : computeNames.at(value));
         for (const auto value : outputImports) {
             if (const auto source = computeNames.find(value); source != computeNames.end())
                 outputSources.emplace(value, source->second);
@@ -982,6 +989,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 outputValues.insert(value);
         shape.outputValueSlots.reserve(outputValues.size());
         for (const auto value : outputValues) {
+            if (stringLiterals.contains(value)) continue;
             if (const auto source = outputSources.find(value); source != outputSources.end())
                 shape.outputValueSlots.emplace_back(value, source->second);
             else if (const auto destination = outputNames.find(value); destination != outputNames.end())
@@ -996,13 +1004,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     // Only actual Event-only values use Event storage from within Compute.
     // Shared Event and Compute operations own two independently sampled values.
     const auto event = Lowering(graph, Phase::Event, eventNames, computeNames, states, boundaries, shape.activity,
-                                partition::noNode, false, nullptr, &elements).withOutputPublications(publications);
+                                partition::noNode, false, nullptr, &elements)
+                           .withOutputPublications(publications).withStringLiterals(stringLiterals);
     const auto output = Lowering(graph, Phase::Output, outputNames, outputFallback, states, boundaries, shape.activity,
-                                 partition::noNode, false, nullptr, &elements).withOutputPublications(publications);
+                                 partition::noNode, false, nullptr, &elements)
+                            .withOutputPublications(publications).withStringLiterals(stringLiterals);
     lowerDeferredOutputs(shape, graph, output, publications, dirtyOutputs);
     const auto nba = Lowering(graph, Phase::Compute, computeNames, computeNames, states, boundaries,
                              shape.activity, partition::noNode, false, nullptr, &elements)
-                             .withSamples(shape.sampling);
+                         .withSamples(shape.sampling).withStringLiterals(stringLiterals);
     partition::LocalValues persistentValues;
     for (const auto& [value, name] : computeNames)
         persistentValues.emplace(value);
@@ -1058,8 +1068,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             return local ? rewrites.subspan(begin, count) : rewrites;
         };
         if (local) {
-            const auto split = [](const std::vector<partition::LocalCache>& caches, auto& outer, auto& inner) {
+            const auto split = [&](const std::vector<partition::LocalCache>& caches, auto& outer, auto& inner) {
                 for (const auto& cache : caches) {
+                    if (stringLiterals.contains(cache.value)) continue;
                     if (cache.guard == partition::noNode) outer.push_back(&cache);
                     else inner.emplace(cache.member, &cache);
                 }
@@ -1084,6 +1095,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             if (rewrite && rewrite->omit) return std::string{};
             const auto producer = operations[member];
             const auto result = graph.opResults(producer).front();
+            if (stringLiterals.contains(result)) return std::string{};
             const auto name = reader.storage(result);
             if (assembly && (!rewrite || (!rewrite->replacement && rewrite->expression < 0))) {
                 if (auto construction = reader.assembly(producer, name))
@@ -1295,12 +1307,12 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         const auto begin = block * maxFunctionOps;
         const auto members = operations.subspan(begin, std::min(maxFunctionOps, operations.size() - begin));
         const auto prefix = phase == Phase::Event ? "grh_el_" : eventTwoLayer ? "grh_o_" : "grh_ol_";
-        const auto local = localValues(graph, members, persistent, prefix, batch.statements, elements);
+        const auto local = localValues(graph, members, persistent, prefix, batch.statements, elements, stringLiterals);
         const auto& imports = phase == Phase::Output ? outputFallback : computeNames;
         const Lowering scope(graph, phase, persistent, imports, states, boundaries, shape.activity, partition::noNode,
                              false, &local, &elements);
         const auto counted = scope.withReadStats(batch.reads).withOutputPublications(publications)
-                                  .withSamples(shape.sampling);
+                                  .withSamples(shape.sampling).withStringLiterals(stringLiterals);
         for (const auto operation : members)
             append(batch, lower(counted, operation, phase));
     };
@@ -1387,6 +1399,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 if (eventPublications && isEdgeDrivenCall(graph, op))
                     eventPublications->reactivateSites.push_back(op);
                 for (const auto id : graph.opResults(op)) {
+                    if (stringLiterals.contains(id)) continue;
                     const auto boundary = boundaries.find(id);
                     if (boundary == boundaries.end() || schedule.boundaries[boundary->second].producer != slot)
                         continue;
@@ -1446,9 +1459,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 std::vector<std::size_t> ends;
                 std::size_t omitted = 0;
                 const auto local = splitNode
-                    ? segmentValues(graph, node.members, computeNames, elements, guards, rewrite, segmentLocals)
+                    ? segmentValues(graph, node.members, computeNames, elements, guards, rewrite,
+                                    segmentLocals, stringLiterals)
                     : localValues(graph, node.members, computeNames, "grh_l_", batch.statements,
-                                  elements, guards.deferred, rewrite, &omitted);
+                                  elements, stringLiterals, guards.deferred, rewrite, &omitted);
                 ValueNames loads, conditions;
                 shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
                 const auto compute = Lowering(graph, Phase::Compute, computeNames, computeNames, states,
@@ -1469,7 +1483,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
                 shape.nodeGates[slot] = gate(graph, event, detectors(node));
                 const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)
-                                          .withSegmentFrame(splitNode).withSamples(shape.sampling);
+                                          .withSegmentFrame(splitNode).withSamples(shape.sampling)
+                                          .withStringLiterals(stringLiterals);
                 // Each family reads one common input. Its earliest row follows
                 // that input and precedes every row consumer, so one lookup can
                 // execute there even when independent operations interleave rows.
@@ -1521,8 +1536,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     if (!schedule.cones.activityDrivenOutputs) {
         for (const auto& port : outputs) {
             const auto member = addPublicPort(shape, graph, port, ports);
-            shape.afterOutput.push_back({{}, outputCode(member, output.value(port.value), graph.valueLogicalType(port.value)),
-                                         {}, port.value});
+            auto code = stringLiterals.contains(port.value) ? assignment(member, output.value(port.value)) :
+                outputCode(member, output.value(port.value), graph.valueLogicalType(port.value));
+            shape.afterOutput.push_back({{}, std::move(code), {}, port.value});
         }
     }
     std::unordered_set<int64_t> writeGroupIds;

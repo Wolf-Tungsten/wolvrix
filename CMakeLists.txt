@@ -590,6 +590,11 @@ add_test(NAME grhsim-partition-segmentation-test
 set_tests_properties(grhsim-partition-segmentation-test PROPERTIES
     ENVIRONMENT
         "WOLVRIX_GRHSIM_SEGMENTATION_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-segmentation;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME grhsim-partition-string-constants-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-string-constants-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_STRING_CONSTANTS_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-string-constants;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 add_executable(grhsim-emit-reference tests/transform/test_grhsim_emit_reference.cpp)
 target_link_libraries(grhsim-emit-reference PRIVATE wolvrix-lib)

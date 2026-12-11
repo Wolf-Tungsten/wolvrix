@@ -338,11 +338,21 @@ public:
     std::span<const uint8_t> changes() const { return changes_; }
 
     void observeState(const std::vector<replay::Object>& objects, const replay::Snapshot& initial,
-                      const replay::Snapshot& final) {
+                      const replay::Snapshot& final, bool complete, std::span<const uint32_t> declarations,
+                      std::span<uint8_t> changes) {
+        std::ranges::fill(changes, 0);
         for (std::size_t i = 0; i < objects.size(); ++i) {
-            if (isState(objects[i]) && initial[i] && final[i]) {
+            if (!isState(objects[i])) continue;
+            const bool comparable = complete && initial[i] && final[i];
+            const bool changed = comparable && *initial[i] != *final[i];
+            if (comparable) {
                 ++stateCompared;
-                stateChanged += initial[i] != final[i];
+                stateChanged += changed;
+            }
+            // An incomplete observation must not establish that a state held its value.
+            if (declarations[i] && (changed || !comparable)) {
+                const auto slot = declarations[i] - 1;
+                changes[slot / 8] |= uint8_t{1} << (slot % 8);
             }
         }
     }
@@ -433,6 +443,17 @@ bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
     replay::SampleSignatureWriter need(prefix + ".need", activity.operationCount(), "o", "needed_phases");
     replay::SampleSignatureWriter truth(prefix + ".tru", plan.valueCount(), "v", "true_phases",
                                         activity.conditionMask());
+    std::vector<uint32_t> declarations(objects.size());
+    std::vector<uint8_t> recordedStates(activity.operationCount());
+    for (std::size_t i = 0; i < objects.size(); ++i) {
+        if (objects[i].reason.empty() && objects[i].bits) {
+            declarations[i] = plan.stateDeclarationOrdinal(i);
+            if (declarations[i]) recordedStates[declarations[i] - 1] = 1;
+        }
+    }
+    std::vector<uint8_t> stateChanges((recordedStates.size() + 7) / 8);
+    replay::SampleSignatureWriter state(prefix + ".state", activity.operationCount(), "o", "changed_phases",
+                                        recordedStates);
     Nanoseconds needComputeTime{}, needOutputTime{}, truthComputeTime{}, truthOutputTime{};
     bool passed = true;
     bool terminal = false;
@@ -464,6 +485,7 @@ bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
         signatures.beginWindow(start, cycles, stride);
         need.beginWindow(start, cycles, stride);
         truth.beginWindow(start, cycles, stride);
+        state.beginWindow(start, cycles, stride);
 
         std::deque<PendingPhase> pending;
         WindowCounts window(plan.valueCount());
@@ -487,8 +509,9 @@ bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
                                << object.key << '\t' << object.category << '\t' << reason << '\t'
                                << item.recordedWrites[id] << '\t' << result.writes[id] << '\n';
                 }
-                window.observeState(objects, item.stateInitial, item.expected);
             }
+            window.observeState(objects, item.stateInitial, item.expected, !item.terminal, declarations, stateChanges);
+            state.observe(stateChanges);
             ++phases;
             auto begin = Clock::now();
             const auto trueConditions = activity.truth(result.values);
@@ -553,6 +576,7 @@ bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
         signatures.endWindow();
         need.endWindow();
         truth.endWindow();
+        state.endWindow();
         passed &= phases == matched && phases == requestedPhases;
         uint64_t covered = 0;
         ValueCounts totals;
@@ -585,6 +609,7 @@ bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
     outputStart = Clock::now();
     truth.finish();
     truthOutputTime += std::chrono::duration_cast<Nanoseconds>(Clock::now() - outputStart);
+    state.finish();
     counts.close();
     summary.close();
     mismatches.close();

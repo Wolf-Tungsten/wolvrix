@@ -6,7 +6,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
-#include "transform/grhsim-partition/partition.hpp"
+#include "transform/grhsim-partition/events.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +16,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -380,6 +381,118 @@ std::vector<Word> conditionRecords(const core::Graph& graph, std::span<const Wor
     return records;
 }
 
+struct SampleWindow {
+    std::size_t cycle;
+    std::size_t cycles;
+    std::size_t stride;
+    std::size_t offset;
+    std::size_t phases;
+
+    bool operator==(const SampleWindow&) const = default;
+};
+
+std::vector<SampleWindow> readWindows(const std::filesystem::path& path, std::size_t phases)
+{
+    std::ifstream source(path);
+    std::string line;
+    if (!std::getline(source, line) || line != "window_start\tcycles\tstride\tbit_offset\tphase_count")
+        invalidFile(path, "invalid window index header");
+    std::vector<SampleWindow> windows;
+    std::size_t offset = 0;
+    while (std::getline(source, line)) {
+        std::string_view row(line);
+        std::array<std::size_t, 5> fields{};
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            const auto tab = row.find('\t');
+            if ((tab == row.npos) != (i + 1 == fields.size()) || !parseNumber(row.substr(0, tab), fields[i]))
+                invalidFile(path, "invalid window index row");
+            if (tab != row.npos)
+                row.remove_prefix(tab + 1);
+        }
+        const SampleWindow window{fields[0], fields[1], fields[2], fields[3], fields[4]};
+        if (!window.cycles || !window.stride || !window.phases ||
+            (window.phases - 1) / window.stride >= window.cycles ||
+            window.offset != offset || window.phases > phases - offset)
+            invalidFile(path, "window index does not cover consecutive signature bits");
+        offset += window.phases;
+        windows.push_back(window);
+    }
+    if (!source.eof() || offset != phases)
+        invalidFile(path, "window index does not match signature length");
+    return windows;
+}
+
+struct WindowWord {
+    std::size_t index;
+    Word mask;
+    bool first;
+};
+
+std::vector<WindowWord> windowWords(const std::filesystem::path& prefix, std::size_t phases)
+{
+    std::vector<SampleWindow> windows;
+    if (!prefix.empty()) {
+        for (const auto suffix : {".need.signatures.windows.tsv", ".signatures.windows.tsv",
+                                  ".tru.signatures.windows.tsv", ".state.signatures.windows.tsv"}) {
+            auto path = prefix;
+            path += suffix;
+            if (std::filesystem::exists(path)) {
+                auto candidate = readWindows(path, phases);
+                if (!windows.empty() && candidate != windows)
+                    invalidFile(path, "inconsistent sampling windows");
+                windows = std::move(candidate);
+            }
+        }
+    }
+    if (windows.empty())
+        windows.push_back({0, phases, 1, 0, phases});
+    std::vector<WindowWord> chunks;
+    for (const auto& window : windows) {
+        const auto begin = window.offset;
+        const auto end = begin + window.phases;
+        for (auto word = begin / 64; word <= (end - 1) / 64; ++word) {
+            const auto first = word == begin / 64;
+            auto mask = first ? active << (begin % 64) : active;
+            if (word == (end - 1) / 64 && end % 64)
+                mask &= (Word{1} << (end % 64)) - 1;
+            chunks.push_back({word, mask, first});
+        }
+    }
+    return chunks;
+}
+
+void foldWords(std::span<Word> result, std::span<const WindowWord> chunks, std::span<const Word> hits,
+               BitView raw, BitView stateChanges, BitView callCondition)
+{
+    std::ranges::fill(result, Word{0});
+    bool pending = false;
+    Word previousCall = 0;
+    for (const auto& chunk : chunks) {
+        const auto i = chunk.index;
+        if (chunk.first) {
+            pending = false;
+            previousCall = 0;
+        }
+        const auto hit = hits[i] & chunk.mask;
+        Word activity = raw.words[i];
+        if (!stateChanges.words.empty())
+            activity |= stateChanges.words[i];
+        if (!callCondition.words.empty()) {
+            const auto called = callCondition.words[i] & hit;
+            activity |= (called << 1) | previousCall;
+            previousCall = called >> 63;
+        }
+        activity &= chunk.mask;
+        // Adding activity at non-hit bits propagates a carry through the ones
+        // of ~hit. It stops at the first eligible phase, including across words.
+        const auto missed = ~hit;
+        const auto sum = missed + (activity & missed);
+        const auto withCarry = sum + static_cast<Word>(pending);
+        pending = sum < missed || withCarry < sum;
+        result[i] |= hit & (activity | withCarry);
+    }
+}
+
 } // namespace
 
 struct Model::Data {
@@ -389,8 +502,16 @@ struct Model::Data {
     SignatureRows changed;
     SignatureRows needed;
     SignatureRows conditions;
+    std::filesystem::path profilePrefix;
+    std::size_t profileOperations = 0;
+    std::vector<Word> predefinedStateChanges;
     std::vector<std::size_t> operationSizes;
     SizeTable sizes;
+};
+
+struct Model::EventNeeds {
+    static constexpr auto unchanged = std::numeric_limits<std::size_t>::max();
+    SignatureRows rows;
 };
 
 std::size_t count(BitView bits) noexcept
@@ -438,6 +559,8 @@ Model Model::load(const core::Graph& graph, const std::filesystem::path& sampleP
     const auto operationCount = graph.operations().size();
     auto data = std::make_shared<Data>();
     data->graph = graph.id();
+    data->profilePrefix = samplePrefix;
+    data->profileOperations = operationCount;
     data->changed = SignatureRows::load(pathFor(".signatures.bin"), valueCount, false);
     data->needed = SignatureRows::load(pathFor(".need.signatures.bin"), operationCount, false);
     data->conditions = SignatureRows::load(pathFor(".tru.signatures.bin"), valueCount, true);
@@ -548,9 +671,92 @@ Model buildPredefinedModel(const core::Graph& graph)
     }
     data->changed = SignatureRows::singleWords(std::move(changed));
     data->needed = SignatureRows::singleWords(std::move(needed));
+    data->predefinedStateChanges = std::move(states);
     Model model;
     model.data_ = std::move(data);
     return model;
+}
+
+void foldEventNeeds(Model& model, const core::Graph& graph, const partition::EventAnalysis& events,
+                    std::span<const core::OperationId> compute)
+{
+    if (!model.sampleCount())
+        return;
+    const auto& data = *model.data_;
+    const auto phases = data.needed.samples;
+    const auto words = data.needed.wordsPerRow;
+    const auto chunks = windowWords(data.profilePrefix, phases);
+    std::vector<Word> hitRows(events.eventCount() * words);
+    for (partition::EventId event = partition::topEvent; event < events.eventCount(); ++event) {
+        auto row = std::span(hitRows).subspan(event * words, words);
+        if (event == partition::topEvent) {
+            std::ranges::fill(row, active);
+            continue;
+        }
+        for (const auto detector : events.event(event).detectors) {
+            const auto pulse = model.tru(graph.opResults(detector).front());
+            for (std::size_t i = 0; i < words; ++i)
+                row[i] |= pulse.words[i];
+        }
+    }
+
+    auto folded = std::make_shared<Model::EventNeeds>();
+    auto& rows = folded->rows;
+    rows.samples = phases;
+    rows.wordsPerRow = words;
+    rows.offsets.resize(data.needed.offsets.size(), Model::EventNeeds::unchanged);
+    rows.words.resize(words); // Shared all-zero row.
+    std::optional<SignatureRows> recordedStates;
+    std::vector<Word> result(words);
+    for (const auto op : compute) {
+        const auto* annotation = events.find(op);
+        if (!annotation)
+            throw std::invalid_argument("Missing guide event for " + graph.operationDisplayName(op));
+        const auto id = data.operations.find(data.graph, op);
+        if (!id)
+            throw std::invalid_argument("Missing guide record for " + graph.operationDisplayName(op));
+        const auto event = annotation->selfEvent ? annotation->selfEvent : annotation->userEvent;
+        if (event == partition::emptyEvent) {
+            rows.offsets[id] = 0;
+            continue;
+        }
+        const auto kind = graph.opKind(op);
+        BitView stateChanges;
+        if (sim::isWriter(kind)) {
+            const auto state = data.operations.find(data.graph, sim::writerTarget(graph, op));
+            if (data.profilePrefix.empty()) {
+                stateChanges = {std::span(data.predefinedStateChanges).subspan(state, 1), phases};
+            } else {
+                if (!recordedStates) {
+                    auto path = data.profilePrefix;
+                    path += ".state.signatures.bin";
+                    if (!std::filesystem::exists(path))
+                        invalidFile(path, "replay the profile to record per-state changes for event-guided writers");
+                    recordedStates = SignatureRows::load(path, data.profileOperations, true);
+                    if (recordedStates->samples != phases)
+                        invalidFile(path, "state and need signatures have different phase counts");
+                }
+                stateChanges = recordedStates->view(state);
+            }
+        } else if (event == partition::topEvent) {
+            continue;
+        }
+        BitView condition;
+        if (annotation->selfEvent > partition::topEvent && partition::isCall(kind))
+            condition = model.tru(graph.opOperands(op)[1]);
+        const auto hits = std::span(hitRows).subspan(event * words, words);
+        const auto base = data.needed.view(id);
+        foldWords(result, chunks, hits, base, stateChanges, condition);
+        if (std::ranges::equal(result, base.words))
+            continue;
+        if (std::ranges::all_of(result, [](Word word) { return word == 0; })) {
+            rows.offsets[id] = 0;
+        } else {
+            rows.offsets[id] = rows.words.size();
+            rows.words.insert(rows.words.end(), result.begin(), result.end());
+        }
+    }
+    model.eventNeeds_ = std::move(folded);
 }
 
 void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,
@@ -569,6 +775,12 @@ void inheritClonedRecords(Model& model, core::OperationId original, core::Operat
     data.needed.offsets.push_back(data.needed.offsets[originalOp]);
     data.changed.offsets.push_back(data.changed.offsets[originalValue]);
     data.conditions.offsets.push_back(data.conditions.offsets[originalValue]);
+    if (model.eventNeeds_) {
+        if (!model.eventNeeds_.unique())
+            model.eventNeeds_ = std::make_shared<Model::EventNeeds>(*model.eventNeeds_);
+        auto& offsets = model.eventNeeds_->rows.offsets;
+        offsets.push_back(offsets[originalOp]);
+    }
 }
 
 std::size_t Model::sampleCount() const noexcept
@@ -583,7 +795,12 @@ BitView Model::chg(core::ValueId value) const noexcept
 
 BitView Model::need(core::OperationId operation) const noexcept
 {
-    return data_ ? data_->needed.view(data_->operations.find(data_->graph, operation)) : BitView{};
+    if (!data_)
+        return {};
+    const auto id = data_->operations.find(data_->graph, operation);
+    if (eventNeeds_ && eventNeeds_->rows.offsets[id] != EventNeeds::unchanged)
+        return eventNeeds_->rows.view(id);
+    return data_->needed.view(id);
 }
 
 BitView Model::tru(core::ValueId condition) const noexcept

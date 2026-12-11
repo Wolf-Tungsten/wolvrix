@@ -156,6 +156,15 @@ struct EventPackingMetrics {
     std::size_t b3PeakRssKiB = 0;
 };
 
+struct EventGuideMetrics {
+    std::size_t samples = 0;
+    std::size_t operations = 0;
+    uint64_t rawNeedHits = 0;
+    uint64_t foldedNeedHits = 0;
+    uint64_t boxExecutedOps = 0;
+    uint64_t crossBoxNotifications = 0;
+};
+
 struct PartitionMetrics {
     std::size_t sourceMerges = 0;
     std::size_t privateMerges = 0;
@@ -173,6 +182,7 @@ struct PartitionMetrics {
     std::optional<SplitActivityMetrics> splitActivity;
     std::optional<EventContractionMetrics> eventContraction;
     std::optional<EventPackingMetrics> eventPacking;
+    std::optional<EventGuideMetrics> eventGuide;
 };
 
 struct DuplicateOptions {

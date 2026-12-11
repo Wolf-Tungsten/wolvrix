@@ -279,6 +279,14 @@ void writeStats(const std::filesystem::path& path, const Graph& graph, const Sch
                << ", \"b3_peak_rss_kib\": " << packing->b3PeakRssKiB
                << '}';
     }
+    if (const auto& guide = schedule.partitionMetrics.eventGuide) {
+        output << ",\n  \"event_guide\": {\"samples\": " << guide->samples
+               << ", \"operations\": " << guide->operations
+               << ", \"raw_need_hits\": " << guide->rawNeedHits
+               << ", \"folded_need_hits\": " << guide->foldedNeedHits
+               << ", \"box_executed_ops\": " << guide->boxExecutedOps
+               << ", \"cross_box_notifications\": " << guide->crossBoxNotifications << '}';
+    }
     output << "\n}\n";
     output.close();
     if (!output)
@@ -637,6 +645,13 @@ public:
                     StructurePhases{graph}.recordFinal(schedule);
                     info(graph, std::string(statsVersion) + " edges=" + std::to_string(stats.edges));
                     if (!options_.statsOutput.empty()) {
+                        if (!cached && schedule.partitionMode == PartitionMode::EventTwoLayer &&
+                            guideModel.sampleCount()) {
+                            const auto identities = collectDetectorIdentities(graph);
+                            const auto analysis = analyzeEvents(graph, schedule.cones, &identities);
+                            schedule.partitionMetrics.eventGuide =
+                                collectEventGuideMetrics(graph, schedule, analysis, guideModel);
+                        }
                         writeStats(options_.statsOutput, graph, schedule, stats, options_.crossNodeValues);
                         result.artifacts.push_back(options_.statsOutput.string());
                     }

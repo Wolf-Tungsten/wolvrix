@@ -1307,7 +1307,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
         if (units.size() >= noUnit)
             throw std::invalid_argument("Too many stage-two partition units");
-        partitionEventNodes(graph, schedule, threads, semanticOwnership);
+        partitionEventNodes(graph, schedule, threads, model, semanticOwnership);
         phases.record("EventTwoLayer", schedule);
         return;
     }

@@ -73,7 +73,9 @@ EffectAggregation collectEffectAggregation(const core::Graph& graph, const Cones
                                            const EventAnalysis& analysis, slang::JsonWriter* writer = nullptr,
                                            std::span<const core::OperationId> nba = {}, bool recordMergeRules = false);
 void partitionEventNodes(const core::Graph& graph, Schedule& schedule, std::size_t threads,
-                         std::ostream* semanticOwnership);
+                         const guide::Model& model, std::ostream* semanticOwnership);
+EventGuideMetrics collectEventGuideMetrics(const core::Graph& graph, const Schedule& schedule,
+                                          const EventAnalysis& analysis, const guide::Model& model);
 std::vector<std::uint32_t> writeEffectDag(slang::JsonWriter& writer, const core::Graph& graph,
                                          const Cones& cones, const EventAnalysis& analysis,
                                          const EffectAggregation& aggregation,

@@ -1438,8 +1438,35 @@ void requireLegacyEventProjection(const Graph& graph, const Schedule& schedule)
     }
 }
 
+EventGuideMetrics collectEventGuideMetrics(const Graph& graph, const Schedule& schedule,
+                                          const EventAnalysis& analysis, const guide::Model& model)
+{
+    auto folded = model;
+    guide::foldEventNeeds(folded, graph, analysis, schedule.units);
+    EventGuideMetrics metrics{.samples = model.sampleCount(), .operations = schedule.units.size()};
+    for (const auto op : schedule.units) {
+        metrics.rawNeedHits += guide::count(model.need(op));
+        metrics.foldedNeedHits += guide::count(folded.need(op));
+    }
+    std::vector<uint64_t> wake(metrics.samples / 64 + (metrics.samples % 64 != 0));
+    for (const auto& node : schedule.nodes) {
+        std::ranges::fill(wake, 0);
+        for (const auto op : node.members) {
+            const auto need = folded.need(op);
+            for (std::size_t i = 0; i < wake.size(); ++i)
+                wake[i] |= need.words[i];
+        }
+        metrics.boxExecutedOps += guide::count({wake, metrics.samples}) * node.members.size();
+    }
+    for (const auto& boundary : schedule.boundaries) {
+        if (boundary.producer != noNode && !boundary.consumers.empty())
+            metrics.crossBoxNotifications += guide::count(model.chg(boundary.value)) * boundary.consumers.size();
+    }
+    return metrics;
+}
+
 void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads,
-                         std::ostream* semanticOwnership)
+                         const guide::Model& model, std::ostream* semanticOwnership)
 {
     if (schedule.capacity == 0)
         throw std::invalid_argument("Stage-two event-two-layer requires positive capacity");
@@ -1525,6 +1552,8 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
             finishBoxes(events, analysis, {});
         }
         buildBoundaries(graph, schedule, threads);
+        if (model.sampleCount())
+            schedule.partitionMetrics.eventGuide = collectEventGuideMetrics(graph, schedule, analysis, model);
         return;
     }
     throw std::invalid_argument("Event partition dependency cycle has no legal writer suffix in " + graph.symbol());

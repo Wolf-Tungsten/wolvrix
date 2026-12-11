@@ -64,6 +64,9 @@ public:
     ReplayPlan(const Graph& graph, std::vector<Object> objects);
 
     std::size_t valueCount() const noexcept;
+    // One-based checkpoint operation ordinal for a recorded state declaration,
+    // or zero for inputs, detector history and other non-state objects.
+    uint32_t stateDeclarationOrdinal(std::size_t object) const;
     PhaseResult replay(const PhaseInput& input) const;
     std::vector<Mismatch> verify(const PhaseResult& result, const Snapshot& expected,
                                  std::span<const uint32_t> recordedWrites) const;

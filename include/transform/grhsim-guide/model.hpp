@@ -11,6 +11,10 @@
 #include <string>
 #include <string_view>
 
+namespace wolvrix::lib::transform::partition {
+class EventAnalysis;
+}
+
 namespace wolvrix::lib::transform::guide {
 
 struct BitView {
@@ -48,11 +52,20 @@ public:
 
 private:
     struct Data;
+    struct EventNeeds;
     friend Model buildPredefinedModel(const core::Graph& graph);
+    friend void foldEventNeeds(Model&, const core::Graph&, const partition::EventAnalysis&,
+                               std::span<const core::OperationId>);
     friend void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,
                                      core::ValueId originalResult, core::ValueId cloneResult);
     std::shared_ptr<Data> data_;
+    std::shared_ptr<EventNeeds> eventNeeds_;
 };
+
+// Fold raw activity independently in each sample window using the canonical Z1 events.
+// Other Model copies retain their own need views.
+void foldEventNeeds(Model& model, const core::Graph& graph, const partition::EventAnalysis& events,
+                    std::span<const core::OperationId> compute);
 
 // The records of a pure single-result clone are identical to those of its original.
 void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,

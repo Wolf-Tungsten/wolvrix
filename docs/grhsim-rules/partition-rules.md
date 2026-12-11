@@ -60,7 +60,7 @@
 
 ## 动作与日程
 
-[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`pack` 和 `event-two-layer` 以外的模式在定锥前运行 `grhsim-guide` 发布分图指导模型。`event-two-layer` 在 `merge` 生成容量为正的两层调度并进行事件校验，缺省容量为 1。调度通过相应模式的校验后，驱动可在同一会话消费调度，也可读入阶段二 v2 检查点，再依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。
+[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`event-two-layer` 在指定指导来源或采样前缀时，和旧模式一样在定锥前运行 `grhsim-guide`。缺省使用零样本结构分图，`pack` 跳过指导模型。`event-two-layer` 在 `merge` 生成容量为正的两层调度并进行事件校验，缺省容量为 1。调度通过相应模式的校验后，驱动可在同一会话消费调度，也可读入阶段二 v2 检查点，再依次执行局部规划、形态规划、计划校验、统计、骨架规划及代码生成（emit）。
 
 `partitionAgenda`、`duplicateAgenda`、`orderAgenda`、`orderedGraphAgenda`、`localAgenda`、`shapeAgenda` 和 `skeletonAgenda` 交给 `runAgenda`。v0 的有序单趟动作用 `CandidateSelection::All` 和 `AgendaStop::AfterScan`，组合与效果各自在同一步交错使用其适用动作。成环剥离用 `CandidateSelection::Best` 和 `AgendaStop::NoApplicableCandidate`，每次用状态优先键选择。分图与发射共同使用[调度模型](scheduling-model.md)的相位和正确性条款。
 
@@ -72,6 +72,16 @@
 ## 分图指导模型
 
 `grhsim-guide` 将只读模型交给分图会话。接口以图内值 ID 查询 `chg(v)`、`tru(c)`，以运算 ID 查询 `need(o)`，另提供静态发射分量 `size(o)`。画像和预定义来源使用同一位串接口。P-26、P-27 以完整的 `need` 判断同活动。
+
+事件两层分图在有样本时，按 Z1 的规范事件域折算 Compute 运算的 `need`，再用现有调度估计窗口内的工作量。分图统计 `event_guide` 的 `samples` 是相位数，`operations` 是 Compute 运算数，`raw_need_hits` 和 `folded_need_hits` 分别是折算前后逐运算 `need` 置位数之和。`box_executed_ops` 对各箱成员的折算需求取并，以置位数乘成员数后求和，计入同箱陪跑。`cross_box_notifications` 对普通 Compute 跨箱值累加 `popcount(chg(v)) × 不同读箱数`。这两个数量按来源位串作估计，窗口内可有多次实际调度轮次。零样本时省略此项；B1 和 B3 的结构分图及第一层归属沿用 R27。
+
+### 两层分图的事件需求
+
+在 `event-two-layer` 下，`foldEventNeeds` 使用 Z1 给出的自身事件。纯运算使用读者需求事件。边沿集合的命中位 `fired(G)` 是集合中各规范边沿脉冲的 `tru` 之并。每份采样窗独立从无待处理活动开始，将每次活动记到本窗内最早的当前或后续命中相位。窗尾剩余活动丢弃。`⊤` 在每个相位命中，`∅` 的需求全零。零样本模型沿用全活跃的单虚拟相位。
+
+写口在折算前把所写状态的 `chg` 并入自身需求，同状态的各写口共享这项输入。预定义来源沿用各写口的 `fire AND enable AND mask` 的并。画像来源在 `.state.signatures.bin` 中按声明运算的序列化序号记录同相位状态初、终值是否不同。未采集的状态保守地按全活跃处理。使用旧画像进行带写口的事件折算时，须从原采样重放生成这份旁表。各族签名所附的 `.signatures.windows.tsv` 指明独立采样窗。仅有签名而没有窗索引的输入按一个连续窗解释。
+
+带边沿调用把条件在命中相位的 `tru(callCond)` 后移至本窗下一个命中相位，计入调用自身需求。例如相位 1、4、7 命中，运算在相位 2 有活动，则将需求记在 4。若调用条件只在相位 4 命中时为真，重新激活记在 7。若相位 7 属于新窗口，前一窗的重新激活在窗尾丢弃。
 
 ### 画像来源
 

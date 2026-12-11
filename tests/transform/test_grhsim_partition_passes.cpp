@@ -1,6 +1,7 @@
 #include "core/load.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
+#include "../../app/grhsim_sample_signature_writer.hpp"
 #include "../../lib/transform/grhsim-event-session.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -1234,6 +1235,161 @@ void runSchedulePass(Design& design, SessionStore& session, std::string_view nam
         require(!success && diagnostic.find(expectedError) != std::string::npos,
                 std::string(name) + " expected diagnostic '" + std::string(expectedError) + "', got " + diagnostic);
     }
+}
+
+// Serialize the same two disjoint replay windows for each profile channel.
+template<typename Id>
+void writeEventGuideRows(const std::string& prefix, std::span<const Id> keys,
+                         std::initializer_list<std::pair<Id, std::vector<unsigned>>> records,
+                         std::string keyType, std::string countColumn, bool onlyRecorded = false)
+{
+    std::vector<std::vector<uint8_t>> phases(80, std::vector<uint8_t>((keys.size() + 7) / 8));
+    std::vector<uint8_t> included(keys.size(), !onlyRecorded);
+    for (const auto& [id, hits] : records) {
+        const auto key = std::ranges::find(keys, id);
+        require(key != keys.end(), "Profile record refers to an unknown ID");
+        const auto index = key - keys.begin();
+        included[index] = 1;
+        for (const auto phase : hits)
+            phases.at(phase)[index / 8] |= uint8_t{1} << (index % 8);
+    }
+    sample_replay::SampleSignatureWriter writer(prefix, keys.size(), std::move(keyType),
+                                                 std::move(countColumn), included);
+    writer.beginWindow(0, 36, 2);
+    for (unsigned i = 0; i < 72; ++i)
+        writer.observe(phases[i]);
+    writer.endWindow();
+    writer.beginWindow(200, 4, 2);
+    for (unsigned i = 72; i < phases.size(); ++i)
+        writer.observe(phases[i]);
+    writer.endWindow();
+    writer.finish();
+}
+
+void testEventGuideWindows()
+{
+    namespace guide = transform::guide;
+    EventFixture f;
+    auto& graph = f.graph;
+    f.declareRegister("other");
+    const auto mixed = f.invert("mixed", graph.opOperands(f.clk).front());
+    const auto top = f.add(sim::op::systemFunction, "sampled_value", {f.data});
+    graph.setAttr(top, "name", std::string("urandom_range"));
+    graph.setAttr(top, "effect", std::string("sample"));
+    const auto dead = f.invert("unused", f.data);
+    const auto call = f.task("display", "$display", f.clk, mixed, true);
+    const auto write = f.write("write", "reg", f.clk, f.enable, f.value(mixed), 0);
+    const auto peer = f.write("peer", "reg", f.rst, f.enable, f.value(top), 1);
+    const auto other = f.write("other_write", "other", f.rst, f.enable, f.value(mixed));
+
+    const auto directory = std::filesystem::path(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR) / "guide-windows";
+    std::filesystem::create_directories(directory);
+    const auto prefix = (directory / "replay").string();
+    writeEventGuideRows(prefix, graph.values(), {{f.value(mixed), {2, 5, 65}}},
+                        "v", "changed_phases");
+    writeEventGuideRows(prefix + ".tru", graph.values(),
+                        {{f.value(f.clk), {5, 9, 61, 65, 70, 73, 77}},
+                         {f.value(f.rst), {2, 12, 67, 70, 75, 77}},
+                         {f.enable, {6, 61, 70, 77}}}, "v", "true_phases", true);
+    writeEventGuideRows(prefix + ".need", graph.operations(),
+                        {{mixed, {1, 3, 6, 10, 63, 66, 70, 71, 76, 79}},
+                         {top, {0, 7, 63, 71, 78}}, {dead, {1, 7, 11}},
+                         {call, {6, 71, 79}}, {write, {6}}, {peer, {0}}}, "o", "needed_phases");
+    writeEventGuideRows(prefix + ".state", graph.operations(),
+                        {{graph.findOperation("reg"), {63, 71, 74, 78}},
+                         {graph.findOperation("other"), {11}}}, "o", "changed_phases", true);
+    std::ofstream sizes(prefix + ".size.tsv");
+    sizes << "kind\twidth\tsize\ngrh.bitNot\t1\t2\ngrhsim.edgeDetect\t1\t6\n"
+             "grhsim.registerWritePort\t1\t4\n";
+    sizes.close();
+    require(sizes.good(), "Cannot write event profile size table");
+
+    const auto signatures = "-sample-signatures=" + prefix;
+    const auto partitionWith = [&](SessionStore& session, bool twoLayer) -> const partition::Schedule& {
+        const auto mode = twoLayer ? "-partition-mode=event-two-layer" : "-partition-mode=legacy";
+        runSchedulePass(f.design, session, "grhsim-partition-cones", {"-in-memory", mode});
+        runSchedulePass(f.design, session, "grhsim-partition-coarsen", {"-in-memory"});
+        runSchedulePass(f.design, session, "grhsim-partition-merge", {"-in-memory", "-capacity=1"});
+        return requireSessionValue<partition::SessionSchedule>(&session, partition::scheduleSessionKey(graph)).schedule;
+    };
+    SessionStore profiled, predefined, empty;
+    runSchedulePass(f.design, profiled, "grhsim-guide", {"-source=profile", signatures});
+    const auto& profile = requireSessionValue<guide::Model>(&profiled, guide::modelSessionKey(graph));
+    const auto& schedule = partitionWith(profiled, true);
+    const auto identities = partition::collectDetectorIdentities(graph);
+    const auto events = partition::analyzeEvents(graph, schedule.cones, &identities);
+    auto folded = profile;
+    guide::foldEventNeeds(folded, graph, events, schedule.units);
+    const auto check = [&](OperationId op, std::initializer_list<unsigned> expected) {
+        std::vector<uint64_t> words(2);
+        for (const auto phase : expected)
+            words[phase / 64] |= uint64_t{1} << (phase % 64);
+        const auto record = folded.need(op);
+        require(record.samples == 80 && std::ranges::equal(record.words, words),
+                "Unexpected folded phases for " + graph.operationDisplayName(op));
+    };
+    check(mixed, {2, 5, 9, 12, 65, 67, 70, 77});
+    check(top, {0, 7, 63, 71, 78});
+    check(dead, {});
+    check(call, {9, 65});
+    check(write, {9, 65, 77});
+    check(peer, {2, 67, 75});
+    check(other, {12});
+    require(guide::count(profile.need(mixed)) == 10 && guide::count(profile.need(dead)) == 3,
+            "The session must retain the original profile for other consumers");
+    require(std::ranges::equal(profile.tru(f.enable).words, folded.tru(f.enable).words) &&
+            std::ranges::equal(profile.chg(f.value(mixed)).words, folded.chg(f.value(mixed)).words),
+            "Folding need must preserve sampled truth and value changes");
+    const auto boundary = std::ranges::find(schedule.boundaries, f.value(mixed), &partition::Boundary::value);
+    require(boundary != schedule.boundaries.end() && !boundary->consumers.empty(),
+            "The shared producer must feed a different box");
+    uint64_t executedOps = 0;
+    for (const auto& node : schedule.nodes) {
+        for (unsigned phase = 0; phase < 80; ++phase) {
+            if (std::ranges::any_of(node.members, [&](auto op) {
+                    return (folded.need(op).words[phase / 64] >> (phase % 64)) & 1;
+                }))
+                executedOps += node.members.size();
+        }
+    }
+    const auto& metrics = schedule.partitionMetrics.eventGuide;
+    require(metrics && metrics->samples == 80 && metrics->rawNeedHits == 23 && metrics->foldedNeedHits == 22 &&
+            metrics->boxExecutedOps == executedOps && metrics->crossBoxNotifications == 3 * boundary->consumers.size(),
+            "The partition pass must consume the folded profile and measured boundary changes");
+
+    runSchedulePass(f.design, predefined, "grhsim-guide", {"-source=predefined"});
+    const auto& synthetic = requireSessionValue<guide::Model>(&predefined, guide::modelSessionKey(graph));
+    const auto& presetSchedule = partitionWith(predefined, true);
+    auto preset = synthetic;
+    guide::foldEventNeeds(preset, graph, events, presetSchedule.units);
+    require(guide::count(synthetic.need(mixed)) == 64 &&
+            preset.need(mixed).words.front() == UINT64_C(0x5555555555555555) &&
+            guide::count(preset.need(dead)) == 0 && presetSchedule.partitionMetrics.eventGuide &&
+            presetSchedule.partitionMetrics.eventGuide->samples == 64,
+            "Predefined clock and reset hits must fold the same graph into even phases");
+    const auto& emptySchedule = partitionWith(empty, true);
+    guide::Model virtualCycle;
+    guide::foldEventNeeds(virtualCycle, graph, events, emptySchedule.units);
+    require(guide::count(virtualCycle.need(dead)) == 1 && !emptySchedule.partitionMetrics.eventGuide &&
+            schedule.semanticOwners == presetSchedule.semanticOwners && schedule.semanticOwners == emptySchedule.semanticOwners,
+            "The virtual cycle and first-layer ownership must survive event guide selection");
+    require(!partitionWith(profiled, false).partitionMetrics.eventGuide && guide::count(profile.need(dead)) == 3,
+            "Legacy partition must use the original, unfolded profile");
+
+    // Identical packed offsets can represent different replay times.
+    const auto stateWindows = prefix + ".state.signatures.windows.tsv";
+    std::ofstream mismatched(stateWindows);
+    mismatched << "window_start\tcycles\tstride\tbit_offset\tphase_count\n"
+                  "0\t36\t2\t0\t72\n201\t4\t2\t72\t8\n";
+    mismatched.close();
+    require(mismatched.good(), "Cannot write mismatched state windows");
+    SessionStore misaligned;
+    runSchedulePass(f.design, misaligned, "grhsim-guide", {"-source=profile", signatures});
+    runSchedulePass(f.design, misaligned, "grhsim-partition-cones", {"-in-memory", "-partition-mode=event-two-layer"});
+    runSchedulePass(f.design, misaligned, "grhsim-partition-coarsen", {"-in-memory"});
+    runSchedulePass(f.design, misaligned, "grhsim-partition-merge", {"-in-memory", "-capacity=1"}, "window");
+    std::filesystem::copy_file(prefix + ".need.signatures.windows.tsv", stateWindows,
+                               std::filesystem::copy_options::overwrite_existing);
 }
 
 void testInheritedPartitionCosts()
@@ -3139,6 +3295,7 @@ int main()
         testExpressionCapacity();
         testUnlimitedSameSources();
         testIndependentWriteCapacity();
+        testEventGuideWindows();
         testInheritedPartitionCosts();
         testSchedulePlanRoundTrip();
         testScheduleCheckpointRefusals();

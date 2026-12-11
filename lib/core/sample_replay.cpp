@@ -365,6 +365,11 @@ std::size_t ReplayPlan::valueCount() const noexcept {
     return implementation_->valueTypes.size();
 }
 
+uint32_t ReplayPlan::stateDeclarationOrdinal(std::size_t object) const {
+    const auto& binding = implementation_->bindings.at(object);
+    return binding.kind == SourceKind::State ? binding.slot + 1 : 0;
+}
+
 PhaseResult ReplayPlan::replay(const PhaseInput& input) const {
     const auto& plan = *implementation_;
     if (input.initial.size() != plan.objects.size() || input.inputs.size() != plan.objects.size())

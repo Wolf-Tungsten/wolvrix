@@ -528,6 +528,44 @@ void testEffectCensusCanonicalGuard()
             "Canonical clock and guard aliases must put both states in one write node");
 }
 
+void testEffectCensusConstantGuardAcrossStates()
+{
+    EventFixture f;
+    f.declareRegister("b");
+    f.declareRegister("c");
+    f.declareRegister("d");
+    const auto one = f.add(grh::op::constant, "one", {});
+    f.graph.setAttr(one, "constValue", std::string("1'h1"));
+    const auto oneAlias = f.add(grh::op::assign, "one_alias", {f.value(one)});
+    const auto zero = f.add(grh::op::constant, "zero", {});
+    f.graph.setAttr(zero, "constValue", std::string("1'h0"));
+    f.write("write_a", "reg", f.clk, f.value(oneAlias), f.data);
+    f.write("write_b", "b", f.clk, f.value(one), f.data);
+    f.write("write_c", "c", f.clk, f.value(zero), f.data);
+    f.write("write_d", "d", f.clk, f.value(zero), f.data);
+
+    const auto census = effectCensus(f, "constant-guard-across-states");
+    require(censusHas(census, {R"("same_guard":{"groups":0,)",
+                               R"("same_state":{"declared_states":4,"states":4,"ports":4,"groups":4,)",
+                               R"("effect_nodes":{"total":4,"write":4,)"}),
+            "A constant guard must keep different states in separate effect nodes");
+}
+
+void testEffectCensusConstantGuardWithinState()
+{
+    EventFixture f;
+    const auto one = f.add(grh::op::constant, "one", {});
+    f.graph.setAttr(one, "constValue", std::string("1'h1"));
+    f.write("write_first", "reg", f.clk, f.value(one), f.data, 0);
+    f.write("write_second", "reg", f.clk, f.value(one), f.data, 1);
+
+    const auto census = effectCensus(f, "constant-guard-within-state");
+    require(censusHas(census, {R"("same_state":{"declared_states":1,"states":1,"ports":2,"groups":1,)",
+                               R"("same_guard":{"groups":0,)"}) &&
+            census.find(R"("effect_nodes":{"total":1,"write":1,)" ) != std::string::npos,
+            "Same-state writes with a constant guard must remain grouped in writer order");
+}
+
 void testEffectCensusOppositeWriteOrders()
 {
     EventFixture f;
@@ -3085,6 +3123,8 @@ int main()
         testEventAnnotationEffects();
         testEventCensusStatsOutput();
         testEffectCensusCanonicalGuard();
+        testEffectCensusConstantGuardAcrossStates();
+        testEffectCensusConstantGuardWithinState();
         testEffectCensusOppositeWriteOrders();
         testEffectCensusExternalStateCone();
         testEffectCensusMutualStateReads();

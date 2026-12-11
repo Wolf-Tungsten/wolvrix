@@ -574,7 +574,15 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
             effects.push_back({operation, {}, event->selfEvent, guard, 0});
         }
     }
-    const auto guardGroups = collectGroups(writers, [&](EffectIndex effect) {
+    Group guardedWriters;
+    guardedWriters.reserve(writers.size());
+    for (const auto effect : writers) {
+        const auto guard = effects[effect].guard;
+        const auto producer = graph.valueDef(guard);
+        if (!producer || graph.opKind(producer) != dialect::grh::op::constant)
+            guardedWriters.push_back(effect);
+    }
+    const auto guardGroups = collectGroups(std::move(guardedWriters), [&](EffectIndex effect) {
         const auto& port = effects[effect];
         return std::pair{port.event, port.guard.index};
     });

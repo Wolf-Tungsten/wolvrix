@@ -1249,14 +1249,14 @@ void testEventTwoLayerSharedArrayRead() {
 
     EventTwoLayerTrace trace("shared-array-read", fixture, schedule);
     expectNumber(trace.check({{"clk", 0}}, {{0, true, false}}).outputs, "selected", 3);
-    expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "selected", 4);
+    expectNumber(trace.check({{"clk", 1}}, {{4, true, true}}).outputs, "selected", 4);
     expectNumber(trace.check({{"clk", 0}}, {{0, true, false}}).outputs, "selected", 4);
-    const auto advanceRise = trace.check({{"clk", 1}, {"advance", 1}}, {{1, true, true}});
+    const auto advanceRise = trace.check({{"clk", 1}, {"advance", 1}}, {{2, true, true}});
     expectNumber(advanceRise.states, "bank", 0x0905);
     expectNumber(advanceRise.states, "cursor", 1);
     expectNumber(advanceRise.outputs, "selected", 9);
     expectNumber(trace.check({{"clk", 0}, {"offset", 1}}, {{0, true, false}}).outputs, "selected", 5);
-    expectNumber(trace.check({{"clk", 1}, {"advance", 0}}, {{1, true, true}}).outputs, "selected", 6);
+    expectNumber(trace.check({{"clk", 1}, {"advance", 0}}, {{3, true, true}}).outputs, "selected", 6);
     trace.checkModel(fixture);
 }
 

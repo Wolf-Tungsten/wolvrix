@@ -713,11 +713,13 @@ std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
 }
 
 Shape planStorageAndScopes(const Design& design, const Graph& graph, const Schedule& schedule,
-                           std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
+                           std::size_t threads, std::size_t maxFunctionOps, std::size_t segmentMaxOps,
+                           bool dynamicCounts,
                            const LocalPlan* localPlan, bool preciseRoundContinuation,
                            bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
                            bool sampleState) {
-    if (maxFunctionOps == 0) throw std::invalid_argument("F54 function operation limit must be positive");
+    if (maxFunctionOps == 0 || segmentMaxOps == 0)
+        throw std::invalid_argument("F54 function operation limits must be positive");
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     if (eventTwoLayer && schedule.cones.activityDrivenOutputs)
         throw std::invalid_argument("event-two-layer requires activityDrivenOutputs=0");
@@ -1106,8 +1108,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         for (std::size_t i = 0; i < operations.size();) {
             const auto begin = i++;
             const auto op = operations[begin];
-            if (slots && begin != 0 && begin % maxFunctionOps == 0) endSegment();
-            const auto chunkEnd = slots ? begin + std::min(maxFunctionOps - begin % maxFunctionOps,
+            if (slots && begin != 0 && begin % segmentMaxOps == 0) endSegment();
+            const auto chunkEnd = slots ? begin + std::min(segmentMaxOps - begin % segmentMaxOps,
                                                               operations.size() - begin) : operations.size();
             if (local) {
                 if (local->members[begin].omit) {
@@ -1145,7 +1147,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     privateConditions = conditions ? *conditions : ValueNames{};
                     if (slots) {
                         runEnabled = slots->add("bool", "grh_write_enabled_" + number(begin));
-                        if (run.producers.size() >= maxFunctionOps) endSegment();
+                        if (run.producers.size() >= segmentMaxOps) endSegment();
                         batch.statements.push_back({{}, assignment(runEnabled, scope.predicate(run.enable))});
                         std::size_t count = 0;
                         for (const auto producer : run.producers) {
@@ -1153,7 +1155,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                             code += emitProducer(inside, producer, false, false);
                             if (!code.empty())
                                 batch.statements.push_back({{}, guarded(runEnabled, code)});
-                            if (++count % maxFunctionOps == 0) endSegment();
+                            if (++count % segmentMaxOps == 0) endSegment();
                         }
                     } else {
                         preparation = openGuard(scope.predicate(run.enable));
@@ -1495,7 +1497,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                          node.decodeFamilies, eventTwoLayer);
                 }
             };
-            const bool splitByMembers = segmentLargeSupernodes && node.members.size() > maxFunctionOps;
+            const bool splitByMembers = segmentLargeSupernodes && node.members.size() > segmentMaxOps;
             lowerNode(splitByMembers);
             if (eventTwoLayer && segmentLargeSupernodes && !splitByMembers) {
                 std::size_t bytes = shape.nodePrologues[slot].size() + shape.nodeEpilogues[slot].size();
@@ -1550,12 +1552,17 @@ Shape planShape(const Design& design, const Graph& graph, const Schedule& schedu
                 std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
                 const LocalPlan* localPlan, bool preciseRoundContinuation,
                 bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
-                bool sampleState) {
+                bool sampleState, std::optional<std::size_t> requestedSegmentMaxOps) {
+    const auto eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
+    const auto segmentMaxOps = requestedSegmentMaxOps.value_or(eventTwoLayer ? 1024 : maxFunctionOps);
+    if (segmentMaxOps == 0)
+        throw std::invalid_argument("F54 segment operation limit must be positive");
     Shape shape;
     runAgenda(std::span<const AgendaStep<ShapeStep>>{shapeAgenda}, [&](const auto& step) {
         switch (step.work) {
         case ShapeStep::PlanStorageAndScopes:
-            shape = planStorageAndScopes(design, graph, schedule, threads, maxFunctionOps, dynamicCounts,
+            shape = planStorageAndScopes(design, graph, schedule, threads, maxFunctionOps, segmentMaxOps,
+                                         dynamicCounts,
                                          localPlan, preciseRoundContinuation, activityWordRegisters,
                                          elidePerfCounters, segmentLargeSupernodes, sampleState);
             break;

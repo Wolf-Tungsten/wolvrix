@@ -2338,7 +2338,7 @@ void testEventActivityPlanRoundTrip()
     rejectActivity(broken, "a duplicate shared activity publication");
 
     const auto registers = partition::planShape(f.design, g, memoryPlan, 1, 2, false, &*plan.local,
-                                                 false, true, false, true);
+                                                 false, true, false, true, false, 2);
     require(verify(registers).empty() && std::ranges::find(registers.nodeSegments[publisher].fields,
                 "std::uint64_t " + field + " = 0;") != registers.nodeSegments[publisher].fields.end() &&
             activityStatement(registers.nodes[publisher], inlineWrite).find("frame." + field + " |= ") !=

@@ -26,7 +26,7 @@
 | P-20 | 将连续数组写压成表循环或函数批 | 在较长的数组写区间内把相同写体压成表循环，其余符合批发射条件的连续写拆成依序调用的批。 |
 | P-21 | 按参数数目选择系统任务描述符表 | 为参数较多的系统任务选择静态来源表、运行时池基址和调用方提供的参数描述符缓冲区。 |
 | P-22 | 按密度选择解码索引 | 给已分配的互斥等值比较族选择查找结构，输入映射到从 1 开始的命中序号，0 表示无命中。 |
-| P-23 | 按规模切分连续语句、超节点和调用 | 按同一规模上限规划连续函数段、帧和阶段调用批次。 |
+| P-23 | 按规模切分连续语句、超节点和调用 | 按超节点成员预算规划连续函数段和帧，按函数预算规划阶段调用批次。 |
 | P-24 | 按资源预算分片活动表及划分翻译单元 | 用共同的表项预算决定活动表片界，再按函数或表的资源预算连续装箱。 |
 | P-25 | 规划 Compute 活动字的扫描与调用 | 为每个 Compute 活动字规划事件资格和扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。 |
 | P-26 | 合并相邻的同活动单元 | 由 `need` 匹配直接相连的组合单元，收缩合法的候选直至稳定。 |
@@ -569,8 +569,8 @@
 
 ### P-23 按规模切分连续语句、超节点和调用
 
-- **做什么** 按 `maxFunctionOps` 切分有序工作。`PlanStorageAndScopes` 规划连续 Compute 函数段和跨段帧，`PlanSkeleton` 将长阶段语句或调用列表规划成连续批次和调用树。两步保持原执行序，既定段函数作为下一步的调用项。
-- **何时适用** 开启 `segmentLargeSupernodes` 后，原成员数严格大于 `maxFunctionOps` 的箱进入分段路径。事件模式下，原成员数在预算内的箱若生成文本超过 224 KiB，也重新按分段路径生成。混箱解码查找作为一个完整语句，包含主操作和 `additionalOperations`。各段共用原事件门和活动位，已聚合的通知在整个节点尾发布。骨架消费保留的段界，E-06 写出函数与调用。
+- **做什么** 按独立的 `segmentOps` 切分超节点成员，并按 `maxFunctionOps` 切分其余有序工作。`PlanStorageAndScopes` 规划连续 Compute 函数段和跨段帧，`PlanSkeleton` 将长阶段语句或调用列表规划成连续批次和调用树。两步保持原执行序，既定段函数作为下一步的调用项。
+- **何时适用** 开启 `segmentLargeSupernodes` 后，成员数严格大于 `segmentOps` 的箱进入分段路径。省略 `-segment-max-ops` 时，`event-two-layer` 的 `segmentOps` 为 1,024，旧模式仍为 `maxFunctionOps`（默认 64）。事件模式下，原成员数在预算内的箱若生成文本超过 224 KiB，也重新按分段路径生成。混箱解码查找作为一个完整语句，包含主操作和 `additionalOperations`。各段共用原事件门和活动位，已聚合的通知在整个节点尾发布。骨架消费保留的段界，E-06 写出函数与调用。
 
   骨架分批覆盖输入、存储初始化、状态导出、Compute 活动字调用和既定分段调用、NBA 写语句及状态调用、固定点体、Event／Output 作用域调用和输出效果。NBA 只纳入非空状态。活动驱动输出分别省略空 Output 和空输出效果入口。
 - **变体**
@@ -584,7 +584,7 @@
   | 待分批项数严格大于 `maxFunctionOps` | 按该上限连续装入 `*_batch_0_N` 叶，调用层按 `max(2,maxFunctionOps)` 递归分组。计数单位为 `splitBody` 收到的原子语句或调用，包装入口的初始化、返回和空指针守卫另计；状态导出叶保留 `const`。 |
   | Event／Output 已有两块或以上，或 Compute 节点已有段界 | 批处理作用域调用或既定段函数调用。事件模式 Compute 段调用的批次预算为 `min(64,maxFunctionOps)`，Compute 活动字调用的批次预算为 `min(256,maxFunctionOps)`。至多一个 Event／Output 块时保留整个阶段作用域。 |
 
-- **参数** 省略 `grhsim-partition-shape -segment-large-supernodes` 时，Shape 从已读取的调度模式取缺省值，`event-two-layer` 为 `1`，旧模式为 `0`。显式 `0` 或 `1` 在两种模式下均优先。独立 `emit.py --segment-large-supernodes`、整机 `--event-staged-segment-large-supernodes` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES` 转发显式值，缺省省略。Shape、Skeleton 的 `-max-function-ops` 默认 `64`，须为正整数。对应独立 `--max-function-ops`、整机 `--event-staged-max-function-ops`、Make 的 `GRHSIM_EMIT_MAX_FUNCTION_OPS`，整机入口上限 `2147483647`。固定求值入口的 `-max-eval-rounds=N`、`emit.py --max-eval-rounds`、整机 `--max-round`、`GRHSIM_EVENT_MAX_EVAL_ROUNDS` 在 pass 和独立入口默认 256。整机通用脚本默认 100000，香山、ROB、LogPerf 包装默认传 256（E-05）。直接 `-max-fixed-point-rounds=N` 默认 256（E-07）。
+- **参数** 省略 `grhsim-partition-shape -segment-large-supernodes` 时，Shape 从已读取的调度模式取缺省值，`event-two-layer` 为 `1`，旧模式为 `0`。显式 `0` 或 `1` 在两种模式下均优先。省略 `-segment-max-ops` 时，`event-two-layer` 的成员阈值为 `1,024`，旧模式沿用 `maxFunctionOps`。显式正整数通过独立 `emit.py --segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 转发。独立 `emit.py --segment-large-supernodes`、整机 `--event-staged-segment-large-supernodes` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES` 转发显式开关，缺省省略。Shape、Skeleton 的 `-max-function-ops` 默认 `64`，须为正整数，并继续控制批处理。对应独立 `--max-function-ops`、整机 `--event-staged-max-function-ops`、Make 的 `GRHSIM_EMIT_MAX_FUNCTION_OPS`，整机入口上限 `2147483647`。固定求值入口的 `-max-eval-rounds=N`、`emit.py --max-eval-rounds`、整机 `--max-round`、`GRHSIM_EVENT_MAX_EVAL_ROUNDS` 在 pass 和独立入口默认 256。整机通用脚本默认 100000，香山、ROB、LogPerf 包装默认传 256（E-05）。直接 `-max-fixed-point-rounds=N` 默认 256（E-07）。
 - **例子** 开启分段且上限为 `2`，节点顺序为 `x=bitAnd(a,b)`、`v=bitXor(x,c)`、`y=bitOr(v,d)`，输入与结果均 8 位且 `y` 外发 → 第一段计算 `x,v`，第二段通过帧中的 `v` 计算 `y`，`x` 留在第一段。
 - **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`、`segmentValues`、`SegmentLocals::finish`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::runShape`、`applyShapeOption`；`lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `renderSegmentStorage`；`lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape`；`lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`。

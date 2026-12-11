@@ -48,6 +48,7 @@ constexpr std::pair<std::string_view, Step> steps[] = {
 
 struct ShapeOptions {
     std::size_t maxFunctionOps = 64;
+    std::optional<std::size_t> segmentMaxOps;
     bool dynamicCounts = false;
     bool preciseRoundContinuation = false;
     bool activityWordRegisters = emit::defaultActivityWordRegisters;
@@ -891,10 +892,13 @@ private:
         const auto& options = options_.shape;
         const bool segmentLargeSupernodes = options.segmentLargeSupernodes.value_or(
             plan->schedule.partitionMode == PartitionMode::EventTwoLayer);
+        const auto segmentMaxOps = options.segmentMaxOps.value_or(
+            plan->schedule.partitionMode == PartitionMode::EventTwoLayer ? 1024 : options.maxFunctionOps);
         plan->shape = planShape(design(), graph, plan->schedule, options_.threads, options.maxFunctionOps,
                                 options.dynamicCounts, plan->local ? &*plan->local : nullptr,
                                 options.preciseRoundContinuation, options.activityWordRegisters,
-                                options.elidePerfCounters, segmentLargeSupernodes, options.sampleState);
+                                options.elidePerfCounters, segmentLargeSupernodes, options.sampleState,
+                                segmentMaxOps);
         if (plan->schedule.partitionMode == PartitionMode::EventTwoLayer) {
             const auto& shape = *plan->shape;
             std::size_t accumulatorNodes = 0;
@@ -1060,6 +1064,13 @@ bool applyShapeOption(ShapeOptions& options, std::string_view key, std::string_v
 {
     if (key == "-max-function-ops")
         return parsePositive(value, options.maxFunctionOps, std::numeric_limits<std::size_t>::max());
+    if (key == "-segment-max-ops") {
+        std::size_t parsed = 0;
+        if (!parsePositive(value, parsed, std::numeric_limits<std::size_t>::max()))
+            return false;
+        options.segmentMaxOps = parsed;
+        return true;
+    }
     if (key == "-round-continuation") {
         options.preciseRoundContinuation = value == "precise";
         return value == "legacy" || value == "precise";

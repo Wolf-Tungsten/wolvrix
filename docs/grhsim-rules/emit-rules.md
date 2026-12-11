@@ -138,7 +138,7 @@
 ### E-06 阶段分批、作用域与超节点分段
 
 - **做什么** 将连续语句、作用域或预定节点段写为函数与有序调用。批函数保留入口的参数和限定符，跨段值经同一帧传递。
-- **何时适用** 按 P-23 的批次方案生成代码。叶预算为正数 `maxFunctionOps`，后续各层为 `max(2, maxFunctionOps)` 项，严格超限才切，项为整条语句或一个既定调用。
+- **何时适用** 按 P-23 的计划生成代码。超节点段界由独立的正数 `segmentOps` 决定。其余函数批次的叶预算为正数 `maxFunctionOps`，后续各层为 `max(2, maxFunctionOps)` 项，严格超限才切，项为整条语句或一个既定调用。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -150,7 +150,7 @@
   | `shape.nodeSegments[N].ends` 非空 | 按界限生成 `[[gnu::noinline]] void compute_node_N_segment_K`。箱尾统一发布合并活动通知。各段共享事件模式的 `bool& again` 或旧模式的 `bool& changed`，按设置传入 `activeWord`、`grh_count_changed` 及帧引用。事件重采样继续使用模型成员 `need_event_`。 |
   | `shape.nodeSegments[N].fields` 非空 | 声明 `GRHFrame_N` 类型，分段正文构造一个帧供各段共用。 |
 
-- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
+- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647，并控制批处理。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。成员阈值由 Shape 的 `-segment-max-ops` 控制，省略时 `event-two-layer` 为 1,024，旧模式沿用 `maxFunctionOps`；独立 `--segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 可传正整数覆盖，省略时不转发。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
 - **例子** 节点 1071 有两段且共用帧字段，未启用活动字和动态计数 → `GRHFrame_1071 frame;`，逐次调用 `compute_node_1071_segment_0(changed, frame)` 和 `compute_node_1071_segment_1(changed, frame)`，尾序可读取帧上的通知掩码。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`、`addInput`、`addEvent`、`addOutput`、`addPhase`、`addCone`、`computeFrame`、`takeComputeBody`、`addCompute`、`addLegacyComputeWord`、`addStraightComputeWord`、`addSwitchComputeWord`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。

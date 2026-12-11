@@ -192,7 +192,7 @@ void generate(std::ostream& out, bool local, bool observable, std::string_view n
     options.elidePerfCounters = true;
     options.maxFunctionOps = 2;
     auto shape = partition::planShape(fixture.design, fixture.graph, fixture.schedule, 1, options.maxFunctionOps,
-                                     false, nullptr, false, local, true, true);
+                                     false, nullptr, false, local, true, true, false, 2);
     require(shape.activity.observableEventPulses == observable, "Incorrect pulse observation plan");
     require(!shape.activity.nodePublications[publications[2].publisher].words.empty(),
             "The fixture failed to coalesce inline value and state notifications");

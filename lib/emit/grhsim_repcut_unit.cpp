@@ -311,6 +311,15 @@ namespace wolvrix::lib::emit::detail
                 parseBoolFlag("repcut_input_summary", "WOLVRIX_REPCUT_INPUT_SUMMARY");
             const bool compactInputChanges =
                 parseBoolFlag("compact_input_changes", "WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES");
+            const bool repcutBitmaskBoundary =
+                parseBoolFlag("repcut_bitmask_boundary", "WOLVRIX_REPCUT_BITMASK_BOUNDARY");
+            const bool useBitmaskOutputs =
+                repcutBitmaskBoundary && skipEmptyUpdate && trackedOutputCount > 0u;
+            const bool useBitmaskInputWords =
+                repcutBitmaskBoundary && repcutInputSummary && inputDirtyTracking;
+            const std::size_t trackedOutputWords = (trackedOutputCount + 63u) / 64u;
+            const std::size_t trackedInputWords =
+                std::max<std::size_t>(1u, (trackedPorts.size() + 63u) / 64u);
             const std::size_t inputChangeStride = compactInputChanges ? 1u : 64u;
 
             const auto headerPath = packageDir / (std::string(adapterName) + ".h");
@@ -361,12 +370,31 @@ namespace wolvrix::lib::emit::detail
                 header << "  " << portType(port.width) << " &" << port.memberName << ";\n";
             }
             if (trackedOutputCount)
-                header << "  const std::array<std::uint8_t, " << trackedOutputCount << ">& output_changes_;\n";
+            {
+                if (useBitmaskOutputs)
+                {
+                    header << "  const std::array<std::uint64_t, " << trackedOutputWords << ">& output_change_words_;\n";
+                    header << "  const bool& output_changes_first_eval_;\n";
+                }
+                else
+                {
+                    header << "  const std::array<std::uint8_t, " << trackedOutputCount << ">& output_changes_;\n";
+                }
+            }
             if (inputDirtyTracking)
             {
-                header << "  alignas(64) std::array<std::int8_t, "
-                       << trackedPorts.size() * inputChangeStride
-                       << "> input_changes_{};\n";
+                if (useBitmaskInputWords)
+                {
+                    header << "  alignas(64) std::array<std::uint64_t, "
+                           << trackedInputWords
+                           << "> input_change_words_{};\n";
+                }
+                else
+                {
+                    header << "  alignas(64) std::array<std::int8_t, "
+                           << trackedPorts.size() * inputChangeStride
+                           << "> input_changes_{};\n";
+                }
             }
             header << "};\n";
             // Keep each model's runtime helper definitions in a separate TU.
@@ -378,53 +406,71 @@ namespace wolvrix::lib::emit::detail
             {
                 implementation << ",\n      " << ports[i].memberName << "(model_->" << modelMembers[i] << ")";
             }
-            if (trackedOutputCount) implementation << ",\n      output_changes_(model_->output_changes_)";
+            if (trackedOutputCount)
+            {
+                if (useBitmaskOutputs)
+                {
+                    implementation << ",\n      output_change_words_(model_->output_change_words_)"
+                                   << ",\n      output_changes_first_eval_(model_->output_changes_first_eval_)";
+                }
+                else
+                {
+                    implementation << ",\n      output_changes_(model_->output_changes_)";
+                }
+            }
             implementation << " {\n  model_->init();\n";
             implementation << "}\n\n";
             implementation << adapterName << "::~" << adapterName << "() = default;\n\n";
             implementation << "void " << adapterName << "::init() { model_->init();";
             if (inputDirtyTracking)
             {
-                implementation << " input_changes_.fill(0);";
+                implementation << (useBitmaskInputWords ? " input_change_words_.fill(0);" : " input_changes_.fill(0);");
             }
             implementation << " }\n";
             implementation << "void " << adapterName << "::eval() { model_->eval(); }\n";
             if (inputDirtyTracking)
             {
-                implementation << "void " << adapterName << "::eval_tracked() {\n"
-                               << "  model_->eval_with_input_changes(input_changes_.data());\n";
-                if (compactInputChanges)
+                if (useBitmaskInputWords)
                 {
-                    implementation << "  input_changes_.fill(0);\n";
-                }
-                else
-                {
-                    implementation << "  for (std::size_t i = 0; i < input_changes_.size(); i += 64u) {\n"
-                                   << "    if (input_changes_[i]) input_changes_[i] = 0;\n"
-                                   << "  }\n";
-                }
-                implementation << "}\n";
-                if (repcutInputSummary)
-                {
+                    implementation << "void " << adapterName << "::eval_tracked() {\n"
+                                   << "  model_->eval_with_input_change_words(input_change_words_.data(), true);\n"
+                                   << "  input_change_words_.fill(0);\n"
+                                   << "}\n";
                     implementation << "void " << adapterName << "::eval_tracked_repcut(bool anyChanged) {\n"
-                                   << "  model_->eval_with_input_changes(input_changes_.data(), anyChanged);\n"
-                                   << "  if (anyChanged) {\n";
-                    if (compactInputChanges)
-                    {
-                        implementation << "    input_changes_.fill(0);\n";
-                    }
-                    else
-                    {
-                        implementation << "    for (std::size_t i = 0; i < input_changes_.size(); i += 64u) {\n"
-                                       << "      if (input_changes_[i]) input_changes_[i] = 0;\n"
-                                       << "    }\n";
-                    }
-                    implementation << "  }\n"
+                                   << "  model_->eval_with_input_change_words(input_change_words_.data(), anyChanged);\n"
+                                   << "  if (anyChanged) {\n"
+                                   << "    input_change_words_.fill(0);\n"
+                                   << "  }\n"
                                    << "}\n";
                     if (hasFusedPosedgeClock)
                     {
                         implementation << "void " << adapterName << "::eval_fused_posedge_repcut(bool anyChanged) {\n"
-                                       << "  model_->eval_with_fused_posedge(input_changes_.data(), anyChanged);\n"
+                                       << "  model_->eval_with_fused_posedge_words(input_change_words_.data(), anyChanged);\n"
+                                       << "  if (anyChanged) {\n"
+                                       << "    input_change_words_.fill(0);\n"
+                                       << "  }\n"
+                                       << "}\n";
+                    }
+                }
+                else
+                {
+                    implementation << "void " << adapterName << "::eval_tracked() {\n"
+                                   << "  model_->eval_with_input_changes(input_changes_.data());\n";
+                    if (compactInputChanges)
+                    {
+                        implementation << "  input_changes_.fill(0);\n";
+                    }
+                    else
+                    {
+                        implementation << "  for (std::size_t i = 0; i < input_changes_.size(); i += 64u) {\n"
+                                       << "    if (input_changes_[i]) input_changes_[i] = 0;\n"
+                                       << "  }\n";
+                    }
+                    implementation << "}\n";
+                    if (repcutInputSummary)
+                    {
+                        implementation << "void " << adapterName << "::eval_tracked_repcut(bool anyChanged) {\n"
+                                       << "  model_->eval_with_input_changes(input_changes_.data(), anyChanged);\n"
                                        << "  if (anyChanged) {\n";
                         if (compactInputChanges)
                         {
@@ -438,6 +484,24 @@ namespace wolvrix::lib::emit::detail
                         }
                         implementation << "  }\n"
                                        << "}\n";
+                        if (hasFusedPosedgeClock)
+                        {
+                            implementation << "void " << adapterName << "::eval_fused_posedge_repcut(bool anyChanged) {\n"
+                                           << "  model_->eval_with_fused_posedge(input_changes_.data(), anyChanged);\n"
+                                           << "  if (anyChanged) {\n";
+                            if (compactInputChanges)
+                            {
+                                implementation << "    input_changes_.fill(0);\n";
+                            }
+                            else
+                            {
+                                implementation << "    for (std::size_t i = 0; i < input_changes_.size(); i += 64u) {\n"
+                                               << "      if (input_changes_[i]) input_changes_[i] = 0;\n"
+                                               << "    }\n";
+                            }
+                            implementation << "  }\n"
+                                           << "}\n";
+                        }
                     }
                 }
             }

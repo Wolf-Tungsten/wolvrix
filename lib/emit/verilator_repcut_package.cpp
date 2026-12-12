@@ -2136,6 +2136,64 @@ namespace wolvrix::lib::emit
             return plan;
         }
 
+        bool isManifestReceiverPullEligible(const PackageManifest &manifest,
+                                            bool grhSim,
+                                            bool repcutReceiverPull,
+                                            bool inputDirtyTracking,
+                                            bool repcutFuseLoadEpoch,
+                                            bool repcutSkipEmptyUpdate,
+                                            bool repcutInputSummary)
+        {
+            if (!grhSim || !repcutReceiverPull || !inputDirtyTracking ||
+                !repcutFuseLoadEpoch || !repcutSkipEmptyUpdate || !repcutInputSummary)
+            {
+                return false;
+            }
+            std::unordered_map<std::string, std::unordered_set<std::string>> trackedInByUnit;
+            std::unordered_map<std::string, std::unordered_set<std::string>> trackedOutByUnit;
+            for (const auto &unit : manifest.units)
+            {
+                if (unit.phase == ManifestUnit::Phase::Early)
+                {
+                    return false;
+                }
+                auto &inSet = trackedInByUnit[unit.instanceName];
+                for (const auto &p : unit.trackedInputPorts) inSet.insert(p);
+                auto &outSet = trackedOutByUnit[unit.instanceName];
+                for (const auto &p : unit.trackedOutputPorts) outSet.insert(p);
+            }
+            for (const auto &edge : manifest.connections)
+            {
+                if (edge.kind != "unit_to_unit")
+                {
+                    continue;
+                }
+                if (edge.publishPhase != ManifestEdge::PublishPhase::Final ||
+                    edge.driver.kind != DriverDesc::Kind::Unit)
+                {
+                    return false;
+                }
+                const auto srcIt = trackedOutByUnit.find(edge.driver.instanceName);
+                if (srcIt == trackedOutByUnit.end() || !srcIt->second.contains(edge.driver.portName))
+                {
+                    return false;
+                }
+                for (const auto &sink : edge.sinks)
+                {
+                    if (sink.kind != SinkDesc::Kind::Unit)
+                    {
+                        continue;
+                    }
+                    const auto dstIt = trackedInByUnit.find(sink.instanceName);
+                    if (dstIt == trackedInByUnit.end() || !dstIt->second.contains(sink.portName))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         WrapperCode generatePartitionedWrapperCode(const PackageManifest &manifest,
                                                    bool grhSim,
                                                    bool inputDirtyTracking,
@@ -2147,7 +2205,8 @@ namespace wolvrix::lib::emit
                                                    bool compactInputChanges = false,
                                                    bool repcutReceiverPull = false,
                                                    bool *outReceiverPullActive = nullptr,
-                                                   bool emitPgoProbeHooks = false)
+                                                   bool emitPgoProbeHooks = false,
+                                                   bool repcutBitmaskBoundary = false)
         {
             const std::string simClass = grhSim ? "WolviRepCutGrhSimSim" : "WolviRepCutVerilatorSim";
             const std::string simStem = grhSim ? "wolvi_repcut_grhsim_sim" : "wolvi_repcut_verilator_sim";
@@ -2447,6 +2506,16 @@ namespace wolvrix::lib::emit
                 return wroteAny;
             };
 
+            const bool receiverPullActive = isManifestReceiverPullEligible(
+                manifest,
+                grhSim,
+                repcutReceiverPull,
+                inputDirtyTracking,
+                repcutFuseLoadEpoch,
+                repcutSkipEmptyUpdate,
+                repcutInputSummary);
+            const bool bitmaskBoundaryActive = receiverPullActive && repcutBitmaskBoundary;
+
             auto emitUnitUpdatesForUnit = [&](std::ostream &out,
                                               const std::string &instanceName,
                                               ManifestEdge::PublishPhase publishPhase,
@@ -2490,8 +2559,18 @@ namespace wolvrix::lib::emit
                         std::string change;
                         if (gated)
                         {
-                            change = unitInfo.memberName + "->output_changes_[" + std::to_string(output->second) + "u]";
-                            out << indent << "if (" << change << ") {\n";
+                            if (bitmaskBoundaryActive)
+                            {
+                                const std::size_t outW = output->second / 64u;
+                                const std::uint64_t outBit = UINT64_C(1) << (output->second % 64u);
+                                out << indent << "if ((" << unitInfo.memberName << "->output_change_words_["
+                                    << outW << "u] & UINT64_C(" << outBit << ")) != UINT64_C(0)) {\n";
+                            }
+                            else
+                            {
+                                change = unitInfo.memberName + "->output_changes_[" + std::to_string(output->second) + "u]";
+                                out << indent << "if (" << change << ") {\n";
+                            }
                         }
                         for (const auto &sink : edge.sinks)
                         {
@@ -2516,9 +2595,20 @@ namespace wolvrix::lib::emit
                                 const auto inputIndexIt = sinkUnitInfo.inputIndexByName.find(sink.portName);
                                 if (inputIndexIt != sinkUnitInfo.inputIndexByName.end())
                                 {
-                                    const std::string slotOffset =
-                                        std::to_string(inputIndexIt->second * inputChangeStride) + "u";
-                                    changedHook = sinkUnitInfo.memberName + "->input_changes_[" + slotOffset + "] = 1";
+                                    if (bitmaskBoundaryActive)
+                                    {
+                                        const std::size_t inW = inputIndexIt->second / 64u;
+                                        const std::uint64_t inBit = UINT64_C(1) << (inputIndexIt->second % 64u);
+                                        changedHook = sinkUnitInfo.memberName + "->input_change_words_[" +
+                                                      std::to_string(inW) + "u] |= UINT64_C(" +
+                                                      std::to_string(inBit) + ")";
+                                    }
+                                    else
+                                    {
+                                        const std::string slotOffset =
+                                            std::to_string(inputIndexIt->second * inputChangeStride) + "u";
+                                        changedHook = sinkUnitInfo.memberName + "->input_changes_[" + slotOffset + "] = 1";
+                                    }
                                 }
                             }
                             const auto &sinkDesc = sinkUnitInfo.portDescByName.at(sink.portName);
@@ -2529,8 +2619,19 @@ namespace wolvrix::lib::emit
                             {
                                 // Only the initial synchronization may inspect an independently initialized receiver.
                                 if (!changedHook.empty())
-                                    out << indent << "  if (" << change << " != 2 || " << dst << " != " << srcExpr
-                                        << ") " << changedHook << ";\n";
+                                {
+                                    if (bitmaskBoundaryActive)
+                                    {
+                                        out << indent << "  if (!" << unitInfo.memberName
+                                            << "->output_changes_first_eval_ || " << dst << " != " << srcExpr
+                                            << ") " << changedHook << ";\n";
+                                    }
+                                    else
+                                    {
+                                        out << indent << "  if (" << change << " != 2 || " << dst << " != " << srcExpr
+                                            << ") " << changedHook << ";\n";
+                                    }
+                                }
                                 out << indent << "  " << dst << " = " << srcExpr << ";\n";
                                 continue;
                             }
@@ -2742,53 +2843,6 @@ namespace wolvrix::lib::emit
             }
 
             std::unordered_set<std::string> usedMethodIdentifiers;
-            const bool hasEarlyUnits = std::any_of(
-                manifest.units.begin(),
-                manifest.units.end(),
-                [](const ManifestUnit &unit) { return unit.phase == ManifestUnit::Phase::Early; });
-            bool allU2UEdgesPullEligible = true;
-            for (const auto &edge : manifest.connections)
-            {
-                if (edge.kind != "unit_to_unit")
-                {
-                    continue;
-                }
-                if (edge.publishPhase != ManifestEdge::PublishPhase::Final ||
-                    edge.driver.kind != DriverDesc::Kind::Unit)
-                {
-                    allU2UEdgesPullEligible = false;
-                    break;
-                }
-                const auto srcIt = unitInfoByInstance.find(edge.driver.instanceName);
-                if (srcIt == unitInfoByInstance.end() ||
-                    !srcIt->second.outputIndexByName.contains(edge.driver.portName))
-                {
-                    allU2UEdgesPullEligible = false;
-                    break;
-                }
-                for (const auto &sink : edge.sinks)
-                {
-                    if (sink.kind != SinkDesc::Kind::Unit)
-                    {
-                        continue;
-                    }
-                    const auto dstIt = unitInfoByInstance.find(sink.instanceName);
-                    if (dstIt == unitInfoByInstance.end() ||
-                        !dstIt->second.inputIndexByName.contains(sink.portName))
-                    {
-                        allU2UEdgesPullEligible = false;
-                        break;
-                    }
-                }
-                if (!allU2UEdgesPullEligible)
-                {
-                    break;
-                }
-            }
-            const bool receiverPullActive =
-                grhSim && repcutReceiverPull && inputDirtyTracking &&
-                repcutFuseLoadEpoch && repcutSkipEmptyUpdate && repcutInputSummary &&
-                !hasEarlyUnits && allU2UEdgesPullEligible;
             if (outReceiverPullActive != nullptr)
             {
                 *outReceiverPullActive = receiverPullActive;
@@ -2826,6 +2880,7 @@ namespace wolvrix::lib::emit
             {
                 std::string instanceName;
                 std::string pullMethodName;
+                std::string pullFirstEvalMethodName;
                 std::vector<IncomingPullSenderGroup> senderGroups;
             };
 
@@ -2911,6 +2966,11 @@ namespace wolvrix::lib::emit
                         pullDesc.instanceName = instanceName;
                         pullDesc.pullMethodName =
                             makeUniqueIdentifier("run_pull_" + instanceName, usedMethodIdentifiers) + "_";
+                        if (bitmaskBoundaryActive)
+                        {
+                            pullDesc.pullFirstEvalMethodName =
+                                makeUniqueIdentifier("run_pull_first_eval_" + instanceName, usedMethodIdentifiers) + "_";
+                        }
                         for (const auto &srcInstance : evalOrder)
                         {
                             const auto grpIt = pullIt->second.find(srcInstance);
@@ -2926,6 +2986,9 @@ namespace wolvrix::lib::emit
                     }
                 }
             }
+
+            const std::size_t pubSenderMaskWords =
+                std::max<std::size_t>(1u, (publisherUnits.size() + 63u) / 64u);
 
             std::vector<PhaseMethodDef> loadMethods;
             std::vector<PhaseMethodDef> evalMethods;
@@ -3040,57 +3103,402 @@ namespace wolvrix::lib::emit
                     std::ostringstream helperOut;
                     if (unitPullDesc != nullptr)
                     {
+                        if (bitmaskBoundaryActive)
+                        {
+                            const std::size_t receiverInWords =
+                                std::max<std::size_t>(1u, (unitInfo.inputIndexByName.size() + 63u) / 64u);
+                            helperOut << "bool " + simClass + "::" << unitPullDesc->pullFirstEvalMethodName
+                                      << "(std::size_t pullBank) noexcept {\n"
+                                      << "  std::array<std::uint64_t, " << receiverInWords << "> in_chg{};\n"
+                                      << "  bool dirty = false;\n";
+                            for (const auto &grp : unitPullDesc->senderGroups)
+                            {
+                                const std::size_t pubIdx = publisherIndexByInstance.at(grp.srcInstance);
+                                const auto &srcPub = publisherUnits[pubIdx];
+                                const std::size_t sw = pubIdx / 64u;
+                                const std::uint64_t sBitMask = UINT64_C(1) << (pubIdx % 64u);
+                                std::map<std::size_t, std::vector<const IncomingPullItem *>> itemsBySrcOut;
+                                for (const auto &item : grp.items)
+                                {
+                                    itemsBySrcOut[item.srcOutIdx].push_back(&item);
+                                }
+                                helperOut << "  if ((active_pull_sender_mask_[" << sw << "u] & UINT64_C("
+                                          << sBitMask << ")) != UINT64_C(0)) {\n"
+                                          << "    const auto& pub = " << srcPub.bankMemberName << "[pullBank];\n";
+                                for (const auto &[srcOutIdx, itemList] : itemsBySrcOut)
+                                {
+                                    const std::size_t ow = srcOutIdx / 64u;
+                                    const std::uint64_t oBit = UINT64_C(1) << (srcOutIdx % 64u);
+                                    const std::string srcExpr = "pub." + itemList.front()->srcFieldName;
+                                    helperOut << "    if ((pub.output_change_words[" << ow << "u] & UINT64_C("
+                                              << oBit << ")) != UINT64_C(0)) {\n";
+                                    for (const auto *item : itemList)
+                                    {
+                                        const std::string dstExpr = unitInfo.memberName + "->" + item->dstCppMember;
+                                        const std::size_t dw = item->dstInIdx / 64u;
+                                        const std::uint64_t dBit = UINT64_C(1) << (item->dstInIdx % 64u);
+                                        helperOut << "      if (!pub.is_first_eval || " << dstExpr << " != " << srcExpr << ") {\n"
+                                                  << "        in_chg[" << dw << "u] |= UINT64_C(" << dBit << ");\n"
+                                                  << "        dirty = true;\n"
+                                                  << "      }\n"
+                                                  << "      " << dstExpr << " = " << srcExpr << ";\n";
+                                    }
+                                    helperOut << "    }\n";
+                                }
+                                helperOut << "  }\n";
+                            }
+                            helperOut << "  if (dirty) {\n"
+                                      << "    " << unitInfo.memberName << "->input_change_words_ = in_chg;\n"
+                                      << "    return true;\n"
+                                      << "  }\n"
+                                      << "  return false;\n"
+                                      << "}\n\n";
+                        }
+
                         helperOut << "bool " + simClass + "::" << unitPullDesc->pullMethodName
                                   << "(std::size_t pullBank) noexcept {\n";
-                        helperOut << "  bool dirty = false;\n";
-                        for (const auto &grp : unitPullDesc->senderGroups)
+                        if (bitmaskBoundaryActive)
                         {
-                            const auto &srcPub = publisherUnits[publisherIndexByInstance.at(grp.srcInstance)];
-                            helperOut << "  if (" << srcPub.bankMemberName << "[pullBank].any_changed) {\n";
-                            helperOut << "    const auto& pub = " << srcPub.bankMemberName << "[pullBank];\n";
-                            for (const auto &item : grp.items)
+                            const std::size_t receiverInWords =
+                                std::max<std::size_t>(1u, (unitInfo.inputIndexByName.size() + 63u) / 64u);
+                            helperOut << "  if (active_pull_has_first_eval_) [[unlikely]] {\n"
+                                      << "    return " << unitPullDesc->pullFirstEvalMethodName << "(pullBank);\n"
+                                      << "  }\n"
+                                      << "  std::array<std::uint64_t, " << receiverInWords << "> in_chg{};\n"
+                                      << "  bool dirty = false;\n";
+                            struct SenderWordBucket
                             {
-                                const std::string dstExpr = unitInfo.memberName + "->" + item.dstCppMember;
-                                const std::string srcExpr = "pub." + item.srcFieldName;
-                                const std::size_t slotIdx = item.dstInIdx * inputChangeStride;
-                                helperOut << "    if (pub.output_changes[" << item.srcOutIdx << "u]) {\n"
-                                          << "      if (pub.output_changes[" << item.srcOutIdx << "u] != 2 || "
-                                          << dstExpr << " != " << srcExpr << ") {\n"
-                                          << "        " << unitInfo.memberName << "->input_changes_["
-                                          << slotIdx << "u] = 1;\n"
-                                          << "        dirty = true;\n"
-                                          << "      }\n"
-                                          << "      " << dstExpr << " = " << srcExpr << ";\n"
-                                          << "    }\n";
+                                std::uint64_t senderMask = UINT64_C(0);
+                                std::vector<std::pair<unsigned, const IncomingPullSenderGroup *>> senders;
+                            };
+                            std::vector<SenderWordBucket> senderBuckets(pubSenderMaskWords);
+                            for (const auto &grp : unitPullDesc->senderGroups)
+                            {
+                                const std::size_t pubIdx = publisherIndexByInstance.at(grp.srcInstance);
+                                const std::size_t sw = pubIdx / 64u;
+                                const unsigned sBit = static_cast<unsigned>(pubIdx % 64u);
+                                senderBuckets[sw].senderMask |= (UINT64_C(1) << sBit);
+                                senderBuckets[sw].senders.emplace_back(sBit, &grp);
                             }
-                            helperOut << "  }\n";
+                            const auto emitPortAssignments = [&](const std::vector<const IncomingPullItem *> &itemList,
+                                                                 const std::string &srcExpr,
+                                                                 const std::string &pIndent)
+                            {
+                                for (const auto *item : itemList)
+                                {
+                                    const std::string dstExpr = unitInfo.memberName + "->" + item->dstCppMember;
+                                    const std::size_t dw = item->dstInIdx / 64u;
+                                    const std::uint64_t dBit = UINT64_C(1) << (item->dstInIdx % 64u);
+                                    helperOut << pIndent << dstExpr << " = " << srcExpr << ";\n"
+                                              << pIndent << "in_chg[" << dw << "u] |= UINT64_C(" << dBit << ");\n";
+                                }
+                            };
+                            const auto emitOneSenderPull = [&](const IncomingPullSenderGroup &grp, const std::string &sIndent)
+                            {
+                                const auto &srcPub = publisherUnits[publisherIndexByInstance.at(grp.srcInstance)];
+                                const std::size_t srcOutWords =
+                                    std::max<std::size_t>(1u, (srcPub.trackedOutputCount + 63u) / 64u);
+                                std::map<std::size_t, std::vector<const IncomingPullItem *>> itemsBySrcOut;
+                                std::vector<std::uint64_t> subOutMasks(srcOutWords, UINT64_C(0));
+                                for (const auto &item : grp.items)
+                                {
+                                    itemsBySrcOut[item.srcOutIdx].push_back(&item);
+                                    subOutMasks[item.srcOutIdx / 64u] |= (UINT64_C(1) << (item.srcOutIdx % 64u));
+                                }
+                                helperOut << sIndent << "const auto& pub = " << srcPub.bankMemberName << "[pullBank];\n";
+                                for (std::size_t ow = 0; ow < srcOutWords; ++ow)
+                                {
+                                    if (subOutMasks[ow] == UINT64_C(0)) continue;
+                                    std::vector<std::pair<unsigned, const std::vector<const IncomingPullItem *> *>> wordEntries;
+                                    for (const auto &[srcOutIdx, itemList] : itemsBySrcOut)
+                                    {
+                                        if (srcOutIdx / 64u == ow)
+                                        {
+                                            wordEntries.emplace_back(static_cast<unsigned>(srcOutIdx % 64u), &itemList);
+                                        }
+                                    }
+                                    if (wordEntries.size() == 1u)
+                                    {
+                                        const auto &[bitIdx, itemListPtr] = wordEntries.front();
+                                        const std::uint64_t oBit = UINT64_C(1) << bitIdx;
+                                        const std::string srcExpr = "pub." + itemListPtr->front()->srcFieldName;
+                                        helperOut << sIndent << "if ((pub.output_change_words[" << ow << "u] & UINT64_C("
+                                                  << oBit << ")) != UINT64_C(0)) {\n";
+                                        emitPortAssignments(*itemListPtr, srcExpr, sIndent + "  ");
+                                        helperOut << sIndent << "  dirty = true;\n"
+                                                  << sIndent << "}\n";
+                                        continue;
+                                    }
+                                    helperOut << sIndent << "if (const std::uint64_t m_" << ow
+                                              << " = pub.output_change_words[" << ow << "u] & UINT64_C("
+                                              << subOutMasks[ow] << "); m_" << ow << " != UINT64_C(0)) {\n";
+                                    if (wordEntries.size() < 6u)
+                                    {
+                                        for (const auto &[bitIdx, itemListPtr] : wordEntries)
+                                        {
+                                            const std::uint64_t oBit = UINT64_C(1) << bitIdx;
+                                            const std::string srcExpr = "pub." + itemListPtr->front()->srcFieldName;
+                                            helperOut << sIndent << "  if ((m_" << ow << " & UINT64_C(" << oBit
+                                                      << ")) != UINT64_C(0)) {\n";
+                                            emitPortAssignments(*itemListPtr, srcExpr, sIndent + "    ");
+                                            helperOut << sIndent << "  }\n";
+                                        }
+                                    }
+                                    else
+                                    {
+                                        constexpr std::size_t kPortChunkSize = 4u;
+                                        for (std::size_t cStart = 0; cStart < wordEntries.size(); cStart += kPortChunkSize)
+                                        {
+                                            const std::size_t cEnd = std::min(wordEntries.size(), cStart + kPortChunkSize);
+                                            if (cEnd - cStart == 1u)
+                                            {
+                                                const auto &[bitIdx, itemListPtr] = wordEntries[cStart];
+                                                const std::uint64_t oBit = UINT64_C(1) << bitIdx;
+                                                const std::string srcExpr = "pub." + itemListPtr->front()->srcFieldName;
+                                                helperOut << sIndent << "  if ((m_" << ow << " & UINT64_C(" << oBit
+                                                          << ")) != UINT64_C(0)) {\n";
+                                                emitPortAssignments(*itemListPtr, srcExpr, sIndent + "    ");
+                                                helperOut << sIndent << "  }\n";
+                                                continue;
+                                            }
+                                            std::uint64_t pChunkMask = UINT64_C(0);
+                                            for (std::size_t i = cStart; i < cEnd; ++i)
+                                            {
+                                                pChunkMask |= (UINT64_C(1) << wordEntries[i].first);
+                                            }
+                                            helperOut << sIndent << "  if ((m_" << ow << " & UINT64_C(" << pChunkMask
+                                                      << ")) != UINT64_C(0)) {\n";
+                                            for (std::size_t i = cStart; i < cEnd; ++i)
+                                            {
+                                                const auto &[bitIdx, itemListPtr] = wordEntries[i];
+                                                const std::uint64_t oBit = UINT64_C(1) << bitIdx;
+                                                const std::string srcExpr = "pub." + itemListPtr->front()->srcFieldName;
+                                                helperOut << sIndent << "    if ((m_" << ow << " & UINT64_C(" << oBit
+                                                          << ")) != UINT64_C(0)) {\n";
+                                                emitPortAssignments(*itemListPtr, srcExpr, sIndent + "      ");
+                                                helperOut << sIndent << "    }\n";
+                                            }
+                                            helperOut << sIndent << "  }\n";
+                                        }
+                                    }
+                                    helperOut << sIndent << "  dirty = true;\n"
+                                              << sIndent << "}\n";
+                                }
+                            };
+
+                            for (std::size_t sw = 0; sw < pubSenderMaskWords; ++sw)
+                            {
+                                const auto &bucket = senderBuckets[sw];
+                                if (bucket.senderMask == UINT64_C(0)) continue;
+                                if (bucket.senders.size() == 1u)
+                                {
+                                    helperOut << "  if ((active_pull_sender_mask_[" << sw
+                                              << "u] & UINT64_C(" << bucket.senderMask << ")) != UINT64_C(0)) {\n";
+                                    emitOneSenderPull(*bucket.senders.front().second, "    ");
+                                    helperOut << "  }\n";
+                                    continue;
+                                }
+                                helperOut << "  if (const std::uint64_t sMask = active_pull_sender_mask_[" << sw
+                                          << "u] & UINT64_C(" << bucket.senderMask << "); sMask != UINT64_C(0)) {\n";
+                                if (bucket.senders.size() < 6u)
+                                {
+                                    for (const auto &[sBit, grpPtr] : bucket.senders)
+                                    {
+                                        const std::uint64_t sBitMask = UINT64_C(1) << sBit;
+                                        helperOut << "    if ((sMask & UINT64_C(" << sBitMask << ")) != UINT64_C(0)) {\n";
+                                        emitOneSenderPull(*grpPtr, "      ");
+                                        helperOut << "    }\n";
+                                    }
+                                }
+                                else
+                                {
+                                    constexpr std::size_t kSenderChunkSize = 4u;
+                                    for (std::size_t cStart = 0; cStart < bucket.senders.size(); cStart += kSenderChunkSize)
+                                    {
+                                        const std::size_t cEnd = std::min(bucket.senders.size(), cStart + kSenderChunkSize);
+                                        if (cEnd - cStart == 1u)
+                                        {
+                                            const auto &[sBit, grpPtr] = bucket.senders[cStart];
+                                            const std::uint64_t sBitMask = UINT64_C(1) << sBit;
+                                            helperOut << "    if ((sMask & UINT64_C(" << sBitMask << ")) != UINT64_C(0)) {\n";
+                                            emitOneSenderPull(*grpPtr, "      ");
+                                            helperOut << "    }\n";
+                                            continue;
+                                        }
+                                        std::uint64_t sChunkMask = UINT64_C(0);
+                                        for (std::size_t i = cStart; i < cEnd; ++i)
+                                        {
+                                            sChunkMask |= (UINT64_C(1) << bucket.senders[i].first);
+                                        }
+                                        helperOut << "    if ((sMask & UINT64_C(" << sChunkMask << ")) != UINT64_C(0)) {\n";
+                                        for (std::size_t i = cStart; i < cEnd; ++i)
+                                        {
+                                            const auto &[sBit, grpPtr] = bucket.senders[i];
+                                            const std::uint64_t sBitMask = UINT64_C(1) << sBit;
+                                            helperOut << "      if ((sMask & UINT64_C(" << sBitMask << ")) != UINT64_C(0)) {\n";
+                                            emitOneSenderPull(*grpPtr, "        ");
+                                            helperOut << "      }\n";
+                                        }
+                                        helperOut << "    }\n";
+                                    }
+                                }
+                                helperOut << "  }\n";
+                            }
+                            helperOut << "  if (dirty) {\n"
+                                      << "    " << unitInfo.memberName << "->input_change_words_ = in_chg;\n"
+                                      << "    return true;\n"
+                                      << "  }\n"
+                                      << "  return false;\n";
                         }
-                        helperOut << "  return dirty;\n";
+                        else
+                        {
+                            helperOut << "  bool dirty = false;\n";
+                            for (const auto &grp : unitPullDesc->senderGroups)
+                            {
+                                const auto &srcPub = publisherUnits[publisherIndexByInstance.at(grp.srcInstance)];
+                                helperOut << "  if (" << srcPub.bankMemberName << "[pullBank].any_changed) {\n";
+                                helperOut << "    const auto& pub = " << srcPub.bankMemberName << "[pullBank];\n";
+                                for (const auto &item : grp.items)
+                                {
+                                    const std::string dstExpr = unitInfo.memberName + "->" + item.dstCppMember;
+                                    const std::string srcExpr = "pub." + item.srcFieldName;
+                                    const std::size_t slotIdx = item.dstInIdx * inputChangeStride;
+                                    helperOut << "    if (pub.output_changes[" << item.srcOutIdx << "u]) {\n"
+                                              << "      if (pub.output_changes[" << item.srcOutIdx << "u] != 2 || "
+                                              << dstExpr << " != " << srcExpr << ") {\n"
+                                              << "        " << unitInfo.memberName << "->input_changes_["
+                                              << slotIdx << "u] = 1;\n"
+                                              << "        dirty = true;\n"
+                                              << "      }\n"
+                                              << "      " << dstExpr << " = " << srcExpr << ";\n"
+                                              << "    }\n";
+                                }
+                                helperOut << "  }\n";
+                            }
+                            helperOut << "  return dirty;\n";
+                        }
                         helperOut << "}\n\n";
                     }
                     if (unitPublisherDesc != nullptr)
                     {
+                        const std::size_t pubIdx = pubIdxIt->second;
                         helperOut << "void " + simClass + "::" << unitPublisherDesc->publishMethodName
                                   << "(std::size_t writeBank, std::size_t workerIndex) noexcept {\n";
                         helperOut << "  auto& pub = " << unitPublisherDesc->bankMemberName << "[writeBank];\n";
                         helperOut << "  if (!" << unitInfo.memberName << "->any_output_changed()) {\n"
-                                  << "    pub.any_changed = false;\n"
+                                  << "    if (pub.any_changed) pub.any_changed = false;\n"
                                   << "    return;\n"
                                   << "  }\n";
                         helperOut << "  pub.any_changed = true;\n";
-                        helperOut << "  pub.output_changes = " << unitInfo.memberName << "->output_changes_;\n";
-                        for (const auto &p : unitPublisherDesc->ports)
+                        if (bitmaskBoundaryActive)
                         {
-                            helperOut << "  if (pub.output_changes[" << p.outIdx << "u]) {\n"
-                                      << "    pub." << p.fieldName << " = "
-                                      << unitInfo.memberName << "->" << p.fieldName << ";\n"
+                            helperOut << "  pub.is_first_eval = " << unitInfo.memberName << "->output_changes_first_eval_;\n";
+                            helperOut << "  pub.output_change_words = " << unitInfo.memberName << "->output_change_words_;\n";
+                            std::map<std::size_t, std::vector<const PublishedPortDesc *>> portsByWord;
+                            for (const auto &p : unitPublisherDesc->ports)
+                            {
+                                portsByWord[p.outIdx / 64u].push_back(&p);
+                            }
+                            for (const auto &[ow, pList] : portsByWord)
+                            {
+                                if (pList.size() == 1u)
+                                {
+                                    const auto *p = pList.front();
+                                    const std::uint64_t oBit = UINT64_C(1) << (p->outIdx % 64u);
+                                    helperOut << "  if ((pub.output_change_words[" << ow << "u] & UINT64_C("
+                                              << oBit << ")) != UINT64_C(0)) {\n"
+                                              << "    pub." << p->fieldName << " = "
+                                              << unitInfo.memberName << "->" << p->fieldName << ";\n"
+                                              << "  }\n";
+                                    continue;
+                                }
+                                std::uint64_t pubWordMask = UINT64_C(0);
+                                for (const auto *p : pList)
+                                {
+                                    pubWordMask |= (UINT64_C(1) << (p->outIdx % 64u));
+                                }
+                                helperOut << "  if (const std::uint64_t m = pub.output_change_words[" << ow << "u]";
+                                if (pubWordMask != UINT64_MAX)
+                                {
+                                    helperOut << " & UINT64_C(" << pubWordMask << ")";
+                                }
+                                helperOut << "; m != UINT64_C(0)) {\n";
+                                if (pList.size() < 6u)
+                                {
+                                    for (const auto *p : pList)
+                                    {
+                                        const std::uint64_t oBit = UINT64_C(1) << (p->outIdx % 64u);
+                                        helperOut << "    if ((m & UINT64_C(" << oBit << ")) != UINT64_C(0)) {\n"
+                                                  << "      pub." << p->fieldName << " = "
+                                                  << unitInfo.memberName << "->" << p->fieldName << ";\n"
+                                                  << "    }\n";
+                                    }
+                                }
+                                else
+                                {
+                                    constexpr std::size_t kPubChunkSize = 4u;
+                                    for (std::size_t cStart = 0; cStart < pList.size(); cStart += kPubChunkSize)
+                                    {
+                                        const std::size_t cEnd = std::min(pList.size(), cStart + kPubChunkSize);
+                                        if (cEnd - cStart == 1u)
+                                        {
+                                            const auto *p = pList[cStart];
+                                            const std::uint64_t oBit = UINT64_C(1) << (p->outIdx % 64u);
+                                            helperOut << "    if ((m & UINT64_C(" << oBit << ")) != UINT64_C(0)) {\n"
+                                                      << "      pub." << p->fieldName << " = "
+                                                      << unitInfo.memberName << "->" << p->fieldName << ";\n"
+                                                      << "    }\n";
+                                            continue;
+                                        }
+                                        std::uint64_t chunkMask = UINT64_C(0);
+                                        for (std::size_t i = cStart; i < cEnd; ++i)
+                                        {
+                                            chunkMask |= (UINT64_C(1) << (pList[i]->outIdx % 64u));
+                                        }
+                                        helperOut << "    if ((m & UINT64_C(" << chunkMask << ")) != UINT64_C(0)) {\n";
+                                        for (std::size_t i = cStart; i < cEnd; ++i)
+                                        {
+                                            const auto *p = pList[i];
+                                            const std::uint64_t oBit = UINT64_C(1) << (p->outIdx % 64u);
+                                            helperOut << "      if ((m & UINT64_C(" << oBit << ")) != UINT64_C(0)) {\n"
+                                                      << "        pub." << p->fieldName << " = "
+                                                      << unitInfo.memberName << "->" << p->fieldName << ";\n"
+                                                      << "      }\n";
+                                        }
+                                        helperOut << "    }\n";
+                                    }
+                                }
+                                helperOut << "  }\n";
+                            }
+                            const std::size_t pubWord = pubIdx / 64u;
+                            const std::uint64_t pubBit = UINT64_C(1) << (pubIdx % 64u);
+                            helperOut << "  if (phase_parallel_) {\n"
+                                      << "    auto& worker = phase_workers_[workerIndex];\n"
+                                      << "    worker.hasPendingUpdate = true;\n"
+                                      << "    worker.publishedSenderMask[" << pubWord << "u] |= UINT64_C(" << pubBit << ");\n"
+                                      << "    if (pub.is_first_eval) [[unlikely]] worker.publishedFirstEval = true;\n"
+                                      << "  } else {\n"
+                                      << "    host_pending_update_ = true;\n"
+                                      << "    host_published_sender_mask_[" << pubWord << "u] |= UINT64_C(" << pubBit << ");\n"
+                                      << "    if (pub.is_first_eval) [[unlikely]] host_published_first_eval_ = true;\n"
                                       << "  }\n";
                         }
-                        helperOut << "  if (phase_parallel_) {\n"
-                                  << "    phase_workers_[workerIndex].hasPendingUpdate = true;\n"
-                                  << "  } else {\n"
-                                  << "    host_pending_update_ = true;\n"
-                                  << "  }\n";
+                        else
+                        {
+                            helperOut << "  pub.output_changes = " << unitInfo.memberName << "->output_changes_;\n";
+                            for (const auto &p : unitPublisherDesc->ports)
+                            {
+                                helperOut << "  if (pub.output_changes[" << p.outIdx << "u]) {\n"
+                                          << "    pub." << p.fieldName << " = "
+                                          << unitInfo.memberName << "->" << p.fieldName << ";\n"
+                                          << "  }\n";
+                            }
+                            helperOut << "  if (phase_parallel_) {\n"
+                                      << "    phase_workers_[workerIndex].hasPendingUpdate = true;\n"
+                                      << "  } else {\n"
+                                      << "    host_pending_update_ = true;\n"
+                                      << "  }\n";
+                        }
                         helperOut << "}\n\n";
                     }
                     unitPullPublishHelperDefs = helperOut.str();
@@ -3314,9 +3722,19 @@ namespace wolvrix::lib::emit
                             const auto &desc = negEdgeDescs[ord];
                             const std::string outExpr =
                                 unitInfo.memberName + "->" + unitInfo.portCppMemberByName.at(desc.senderPort);
-                            method << "    if (" << unitInfo.memberName << "->output_changes_["
-                                   << desc.senderTrackedOutIdx << "u] != 0) {\n"
-                                   << "      " << desc.stagingMemberName << " = " << outExpr << ";\n"
+                            if (bitmaskBoundaryActive)
+                            {
+                                const std::size_t outW = desc.senderTrackedOutIdx / 64u;
+                                const std::uint64_t outBit = UINT64_C(1) << (desc.senderTrackedOutIdx % 64u);
+                                method << "    if ((" << unitInfo.memberName << "->output_change_words_["
+                                       << outW << "u] & UINT64_C(" << outBit << ")) != UINT64_C(0)) {\n";
+                            }
+                            else
+                            {
+                                method << "    if (" << unitInfo.memberName << "->output_changes_["
+                                       << desc.senderTrackedOutIdx << "u] != 0) {\n";
+                            }
+                            method << "      " << desc.stagingMemberName << " = " << outExpr << ";\n"
                                    << "      neg_edge_changed_epoch_[" << ord << "u] = fused_sync_epoch_;\n"
                                    << "    }\n";
                         }
@@ -3358,10 +3776,14 @@ namespace wolvrix::lib::emit
                             method << "  if (neg_edge_changed_epoch_[" << ord << "u] == fused_sync_epoch_) {\n";
                             if (inputIndexIt != unitInfo.inputIndexByName.end())
                             {
-                                const std::string markDirty =
-                                    "(" + unitInfo.memberName + "->input_changes_[" +
-                                    std::to_string(inputIndexIt->second * inputChangeStride) +
-                                    "u] = 1, posInputsDirty = true)";
+                                const std::string markDirty = bitmaskBoundaryActive
+                                    ? ("(" + unitInfo.memberName + "->input_change_words_[" +
+                                       std::to_string(inputIndexIt->second / 64u) + "u] |= UINT64_C(" +
+                                       std::to_string(UINT64_C(1) << (inputIndexIt->second % 64u)) +
+                                       "), posInputsDirty = true)")
+                                    : ("(" + unitInfo.memberName + "->input_changes_[" +
+                                       std::to_string(inputIndexIt->second * inputChangeStride) +
+                                       "u] = 1, posInputsDirty = true)");
                                 emitAssign(method,
                                            dstExpr,
                                            dstDesc.isWide,
@@ -3593,6 +4015,7 @@ namespace wolvrix::lib::emit
             header << "#define " + simGuard + "\n\n";
             header << "#include <array>\n";
             header << "#include <atomic>\n";
+            if (bitmaskBoundaryActive) header << "#include <bit>\n";
             if (grhSim) header << "#include <cassert>\n";
             header << "#include <chrono>\n";
             header << "#include <condition_variable>\n";
@@ -3800,6 +4223,12 @@ namespace wolvrix::lib::emit
                 header << "    alignas(64) std::atomic<std::uint64_t> completedEpoch{0};\n";
                 header << "    std::atomic<bool> hasError{false};\n";
                 header << "    bool hasPendingUpdate{false};\n";
+                if (bitmaskBoundaryActive)
+                {
+                    header << "    std::array<std::uint64_t, " << pubSenderMaskWords
+                           << "> publishedSenderMask{};\n"
+                           << "    bool publishedFirstEval{false};\n";
+                }
             }
             header << "  };\n\n";
             if (repcutFuseLoadEpoch)
@@ -3884,6 +4313,14 @@ namespace wolvrix::lib::emit
                     if (const auto pullIt = receiverPullByInstance.find(instanceName);
                         pullIt != receiverPullByInstance.end())
                     {
+                        if (bitmaskBoundaryActive)
+                        {
+                            header << "#if defined(__GNUC__) || defined(__clang__)\n"
+                                   << "  __attribute__((noinline, cold))\n"
+                                   << "#endif\n"
+                                   << "  bool " << pullIt->second.pullFirstEvalMethodName
+                                   << "(std::size_t pullBank) noexcept;\n";
+                        }
                         header << "  bool " << pullIt->second.pullMethodName
                                << "(std::size_t pullBank) noexcept;\n";
                     }
@@ -3961,7 +4398,17 @@ namespace wolvrix::lib::emit
                 {
                     header << "  struct alignas(64) " << pub.structName << " {\n";
                     header << "    bool any_changed{};\n";
-                    header << "    std::array<std::uint8_t, " << pub.trackedOutputCount << "> output_changes{};\n";
+                    if (bitmaskBoundaryActive)
+                    {
+                        const std::size_t pubOutWords =
+                            std::max<std::size_t>(1u, (pub.trackedOutputCount + 63u) / 64u);
+                        header << "    bool is_first_eval{};\n";
+                        header << "    std::array<std::uint64_t, " << pubOutWords << "> output_change_words{};\n";
+                    }
+                    else
+                    {
+                        header << "    std::array<std::uint8_t, " << pub.trackedOutputCount << "> output_changes{};\n";
+                    }
                     for (const auto &p : pub.ports)
                     {
                         header << "    " << p.desc.typeName << " " << p.fieldName << "{};\n";
@@ -3972,6 +4419,17 @@ namespace wolvrix::lib::emit
                 header << "  int pending_pull_bank_{-1};\n";
                 header << "  int active_pull_bank_{-1};\n";
                 header << "  std::size_t active_write_bank_{0};\n";
+                if (bitmaskBoundaryActive)
+                {
+                    header << "  std::array<std::uint64_t, " << pubSenderMaskWords << "> host_published_sender_mask_{};\n";
+                    header << "  std::array<std::uint64_t, " << pubSenderMaskWords << "> last_phase_published_sender_mask_{};\n";
+                    header << "  std::array<std::uint64_t, " << pubSenderMaskWords << "> pending_published_sender_mask_{};\n";
+                    header << "  std::array<std::uint64_t, " << pubSenderMaskWords << "> active_pull_sender_mask_{};\n";
+                    header << "  bool host_published_first_eval_{false};\n";
+                    header << "  bool last_phase_published_first_eval_{false};\n";
+                    header << "  bool pending_published_first_eval_{false};\n";
+                    header << "  bool active_pull_has_first_eval_{false};\n";
+                }
             }
             header << "  std::uint64_t step_count_{};\n";
             header << "  StepTimingStats step_timing_{};\n";
@@ -4563,6 +5021,17 @@ namespace wolvrix::lib::emit
                     commonSource << "  pending_pull_bank_ = -1;\n";
                     commonSource << "  active_pull_bank_ = -1;\n";
                     commonSource << "  active_write_bank_ = 0;\n";
+                    if (bitmaskBoundaryActive)
+                    {
+                        commonSource << "  host_published_sender_mask_.fill(UINT64_C(0));\n";
+                        commonSource << "  last_phase_published_sender_mask_.fill(UINT64_C(0));\n";
+                        commonSource << "  pending_published_sender_mask_.fill(UINT64_C(0));\n";
+                        commonSource << "  active_pull_sender_mask_.fill(UINT64_C(0));\n";
+                        commonSource << "  host_published_first_eval_ = false;\n";
+                        commonSource << "  last_phase_published_first_eval_ = false;\n";
+                        commonSource << "  pending_published_first_eval_ = false;\n";
+                        commonSource << "  active_pull_has_first_eval_ = false;\n";
+                    }
                     for (const auto &pub : publisherUnits)
                     {
                         commonSource << "  " << pub.bankMemberName << " = {};\n";
@@ -5015,6 +5484,11 @@ namespace wolvrix::lib::emit
             {
                 commonSource << "  if (phase_parallel_) {\n";
                 commonSource << "    phase_workers_[workerIndex].hasPendingUpdate = false;\n";
+                if (bitmaskBoundaryActive)
+                {
+                    commonSource << "    phase_workers_[workerIndex].publishedSenderMask.fill(UINT64_C(0));\n";
+                    commonSource << "    phase_workers_[workerIndex].publishedFirstEval = false;\n";
+                }
                 commonSource << "  }\n";
             }
             commonSource << "  if (workerCount == 0 || phaseFns.empty()) {\n";
@@ -5028,14 +5502,29 @@ namespace wolvrix::lib::emit
             commonSource << "}\n\n";
             commonSource << (repcutSkipEmptyUpdate ? "bool " : "void ") + simClass + "::run_phase_workers_(const std::vector<StepFn>& phaseFns) {\n";
             commonSource << "  if (phaseFns.empty()) {\n";
+            if (bitmaskBoundaryActive)
+            {
+                commonSource << "    last_phase_published_sender_mask_.fill(UINT64_C(0));\n";
+                commonSource << "    last_phase_published_first_eval_ = false;\n";
+            }
             commonSource << "    return" << (repcutSkipEmptyUpdate ? " false" : "") << ";\n";
             commonSource << "  }\n";
             commonSource << "  if (!phase_parallel_) {\n";
             if (repcutSkipEmptyUpdate)
             {
                 commonSource << "    host_pending_update_ = false;\n";
+                if (bitmaskBoundaryActive)
+                {
+                    commonSource << "    host_published_sender_mask_.fill(UINT64_C(0));\n";
+                    commonSource << "    host_published_first_eval_ = false;\n";
+                }
             }
             commonSource << "    run_phase_batch_(phaseFns, 0, 1);\n";
+            if (bitmaskBoundaryActive)
+            {
+                commonSource << "    last_phase_published_sender_mask_ = host_published_sender_mask_;\n";
+                commonSource << "    last_phase_published_first_eval_ = host_published_first_eval_;\n";
+            }
             commonSource << "    return" << (repcutSkipEmptyUpdate ? " host_pending_update_" : "") << ";\n";
             commonSource << "  }\n";
             if (repcutFuseLoadEpoch)
@@ -5057,6 +5546,13 @@ namespace wolvrix::lib::emit
                 if (repcutSkipEmptyUpdate)
                 {
                     commonSource << "      bool anyPendingUpdate = phase_host_participates_ ? phase_workers_[phase_host_lane_].hasPendingUpdate : false;\n";
+                    if (bitmaskBoundaryActive)
+                    {
+                        commonSource << "      std::array<std::uint64_t, " << pubSenderMaskWords
+                                     << "> aggPubMask = (phase_host_participates_ && anyPendingUpdate) ? phase_workers_[phase_host_lane_].publishedSenderMask : std::array<std::uint64_t, "
+                                     << pubSenderMaskWords << ">{};\n";
+                        commonSource << "      bool aggFirstEval = (phase_host_participates_ && anyPendingUpdate) ? phase_workers_[phase_host_lane_].publishedFirstEval : false;\n";
+                    }
                 }
                 commonSource << "      for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
                 commonSource << "        if (phase_host_participates_ && workerIndex == phase_host_lane_) {\n";
@@ -5070,6 +5566,14 @@ namespace wolvrix::lib::emit
                 {
                     commonSource << "        if (worker.hasPendingUpdate) {\n";
                     commonSource << "          anyPendingUpdate = true;\n";
+                    if (bitmaskBoundaryActive)
+                    {
+                        for (std::size_t sw = 0; sw < pubSenderMaskWords; ++sw)
+                        {
+                            commonSource << "          aggPubMask[" << sw << "u] |= worker.publishedSenderMask[" << sw << "u];\n";
+                        }
+                        commonSource << "          if (worker.publishedFirstEval) [[unlikely]] aggFirstEval = true;\n";
+                    }
                     commonSource << "        }\n";
                 }
                 commonSource << "        if (worker.hasError.load(std::memory_order_relaxed)) {\n";
@@ -5081,6 +5585,11 @@ namespace wolvrix::lib::emit
                 commonSource << "        }\n";
                 commonSource << "      }\n";
                 commonSource << "      broadcast_phase_.fns = nullptr;\n";
+                if (bitmaskBoundaryActive)
+                {
+                    commonSource << "      last_phase_published_sender_mask_ = aggPubMask;\n";
+                    commonSource << "      last_phase_published_first_eval_ = aggFirstEval;\n";
+                }
                 commonSource << "      if (hostError) {\n";
                 commonSource << "        std::rethrow_exception(hostError);\n";
                 commonSource << "      }\n";
@@ -5138,6 +5647,13 @@ namespace wolvrix::lib::emit
             if (repcutSkipEmptyUpdate)
             {
                 commonSource << "    bool anyPendingUpdate = phase_host_participates_ ? phase_workers_[phase_host_lane_].hasPendingUpdate : false;\n";
+                if (bitmaskBoundaryActive)
+                {
+                    commonSource << "    std::array<std::uint64_t, " << pubSenderMaskWords
+                                 << "> aggPubMask = (phase_host_participates_ && anyPendingUpdate) ? phase_workers_[phase_host_lane_].publishedSenderMask : std::array<std::uint64_t, "
+                                 << pubSenderMaskWords << ">{};\n";
+                    commonSource << "    bool aggFirstEval = (phase_host_participates_ && anyPendingUpdate) ? phase_workers_[phase_host_lane_].publishedFirstEval : false;\n";
+                }
             }
             commonSource << "    for (std::size_t workerIndex = 0; workerIndex < phase_worker_count_; ++workerIndex) {\n";
             commonSource << "      if (phase_host_participates_ && workerIndex == phase_host_lane_) {\n";
@@ -5166,6 +5682,14 @@ namespace wolvrix::lib::emit
             {
                 commonSource << "      if (worker.hasPendingUpdate) {\n";
                 commonSource << "        anyPendingUpdate = true;\n";
+                if (bitmaskBoundaryActive)
+                {
+                    for (std::size_t sw = 0; sw < pubSenderMaskWords; ++sw)
+                    {
+                        commonSource << "        aggPubMask[" << sw << "u] |= worker.publishedSenderMask[" << sw << "u];\n";
+                    }
+                    commonSource << "        if (worker.publishedFirstEval) [[unlikely]] aggFirstEval = true;\n";
+                }
                 commonSource << "      }\n";
             }
             commonSource << "      if (!workerError && worker.error) {\n";
@@ -5173,6 +5697,11 @@ namespace wolvrix::lib::emit
             commonSource << "      }\n";
             commonSource << "    }\n";
             commonSource << "    active_phase_fns_ = nullptr;\n";
+            if (bitmaskBoundaryActive)
+            {
+                commonSource << "    last_phase_published_sender_mask_ = aggPubMask;\n";
+                commonSource << "    last_phase_published_first_eval_ = aggFirstEval;\n";
+            }
             commonSource << "    if (hostError) {\n";
             commonSource << "      std::rethrow_exception(hostError);\n";
             commonSource << "    }\n";
@@ -5611,26 +6140,79 @@ namespace wolvrix::lib::emit
                                  << "    const auto bank = static_cast<std::size_t>(pending_pull_bank_);\n";
                     for (const auto &[unit, ports] : checks)
                     {
-                        const auto &pub = publisherUnits[publisherIndexByInstance.at(unit)];
-                        commonSource << "    if (" << pub.bankMemberName << "[bank].any_changed) {\n";
-                        for (const auto &[port, check] : ports)
+                        const std::size_t pubIdx = publisherIndexByInstance.at(unit);
+                        const auto &pub = publisherUnits[pubIdx];
+                        if (bitmaskBoundaryActive)
                         {
-                            commonSource << "      if (" << pub.bankMemberName << "[bank].output_changes["
-                                         << unitInfoByInstance.at(unit).outputIndexByName.at(port) << "u]) {\n";
-                            if (check.whole) commonSource << "        return false;\n";
-                            else for (const auto *g : check.words)
+                            const std::size_t pubOutWords =
+                                std::max<std::size_t>(1u, (pub.trackedOutputCount + 63u) / 64u);
+                            std::vector<std::uint64_t> wholeMasks(pubOutWords, UINT64_C(0));
+                            std::vector<std::pair<std::size_t, const Checks *>> wordChecks;
+                            for (const auto &[port, check] : ports)
                             {
-                                const auto driver = guardWord(*g, true);
-                                const auto receiver = guardWord(*g, false);
-                                if (g->mask == UINT64_MAX)
-                                    commonSource << "        if (" << driver << " != " << receiver << ") return false;\n";
+                                const std::size_t outIdx = unitInfoByInstance.at(unit).outputIndexByName.at(port);
+                                if (check.whole)
+                                {
+                                    wholeMasks[outIdx / 64u] |= (UINT64_C(1) << (outIdx % 64u));
+                                }
                                 else
-                                    commonSource << "        if (((" << driver << " ^ " << receiver << ") & UINT64_C("
-                                                 << g->mask << ")) != 0) return false;\n";
+                                {
+                                    wordChecks.emplace_back(outIdx, &check);
+                                }
                             }
-                            commonSource << "      }\n";
+                            commonSource << "    if ((pending_published_sender_mask_[" << (pubIdx / 64u)
+                                         << "u] & UINT64_C(" << (UINT64_C(1) << (pubIdx % 64u))
+                                         << ")) != UINT64_C(0)) {\n";
+                            for (std::size_t ow = 0; ow < pubOutWords; ++ow)
+                            {
+                                if (wholeMasks[ow] != UINT64_C(0))
+                                {
+                                    commonSource << "      if ((" << pub.bankMemberName << "[bank].output_change_words["
+                                                 << ow << "u] & UINT64_C(" << wholeMasks[ow]
+                                                 << ")) != UINT64_C(0)) return false;\n";
+                                }
+                            }
+                            for (const auto &[outIdx, checkPtr] : wordChecks)
+                            {
+                                commonSource << "      if ((" << pub.bankMemberName << "[bank].output_change_words["
+                                             << (outIdx / 64u) << "u] & UINT64_C("
+                                             << (UINT64_C(1) << (outIdx % 64u)) << ")) != UINT64_C(0)) {\n";
+                                for (const auto *g : checkPtr->words)
+                                {
+                                    const auto driver = guardWord(*g, true);
+                                    const auto receiver = guardWord(*g, false);
+                                    if (g->mask == UINT64_MAX)
+                                        commonSource << "        if (" << driver << " != " << receiver << ") return false;\n";
+                                    else
+                                        commonSource << "        if (((" << driver << " ^ " << receiver << ") & UINT64_C("
+                                                     << g->mask << ")) != 0) return false;\n";
+                                }
+                                commonSource << "      }\n";
+                            }
+                            commonSource << "    }\n";
                         }
-                        commonSource << "    }\n";
+                        else
+                        {
+                            commonSource << "    if (" << pub.bankMemberName << "[bank].any_changed) {\n";
+                            for (const auto &[port, check] : ports)
+                            {
+                                commonSource << "      if (" << pub.bankMemberName << "[bank].output_changes["
+                                             << unitInfoByInstance.at(unit).outputIndexByName.at(port) << "u]) {\n";
+                                if (check.whole) commonSource << "        return false;\n";
+                                else for (const auto *g : check.words)
+                                {
+                                    const auto driver = guardWord(*g, true);
+                                    const auto receiver = guardWord(*g, false);
+                                    if (g->mask == UINT64_MAX)
+                                        commonSource << "        if (" << driver << " != " << receiver << ") return false;\n";
+                                    else
+                                        commonSource << "        if (((" << driver << " ^ " << receiver << ") & UINT64_C("
+                                                     << g->mask << ")) != 0) return false;\n";
+                                }
+                                commonSource << "      }\n";
+                            }
+                            commonSource << "    }\n";
+                        }
                     }
                     commonSource << "  }\n";
                 }
@@ -5698,6 +6280,11 @@ namespace wolvrix::lib::emit
                 if (receiverPullActive)
                 {
                     commonSource << "  active_pull_bank_ = pending_pull_bank_;\n";
+                    if (bitmaskBoundaryActive)
+                    {
+                        commonSource << "  active_pull_sender_mask_ = pending_published_sender_mask_;\n";
+                        commonSource << "  active_pull_has_first_eval_ = pending_published_first_eval_;\n";
+                    }
                     commonSource << "  active_write_bank_ = (active_pull_bank_ == 0) ? 1u : 0u;\n";
                 }
                 commonSource << "  bool anyFinalUpdate = run_phase_workers_(normal_eval_step_fns_);\n";
@@ -5712,6 +6299,16 @@ namespace wolvrix::lib::emit
                 if (receiverPullActive)
                 {
                     commonSource << "  pending_pull_bank_ = anyFinalUpdate ? static_cast<int>(active_write_bank_) : -1;\n";
+                    if (bitmaskBoundaryActive)
+                    {
+                        commonSource << "  if (anyFinalUpdate) {\n"
+                                     << "    pending_published_sender_mask_ = last_phase_published_sender_mask_;\n"
+                                     << "    pending_published_first_eval_ = last_phase_published_first_eval_;\n"
+                                     << "  } else {\n"
+                                     << "    pending_published_sender_mask_.fill(UINT64_C(0));\n"
+                                     << "    pending_published_first_eval_ = false;\n"
+                                     << "  }\n";
+                    }
                 }
                 const auto normalEvalEnd = "normalEvalEnd";
                 commonSource << "  const auto " << normalEvalEnd << " = " << clockNowExpr() << ";\n";
@@ -5780,6 +6377,11 @@ namespace wolvrix::lib::emit
                 if (receiverPullActive)
                 {
                     commonSource << "  active_pull_bank_ = pending_pull_bank_;\n";
+                    if (bitmaskBoundaryActive)
+                    {
+                        commonSource << "  active_pull_sender_mask_ = pending_published_sender_mask_;\n";
+                        commonSource << "  active_pull_has_first_eval_ = pending_published_first_eval_;\n";
+                    }
                     commonSource << "  active_write_bank_ = (active_pull_bank_ == 0) ? 1u : 0u;\n";
                 }
                 commonSource << "  bool anyFinalUpdate = run_phase_workers_(fused_eval_step_fns_);\n";
@@ -5793,6 +6395,16 @@ namespace wolvrix::lib::emit
                 if (receiverPullActive)
                 {
                     commonSource << "  pending_pull_bank_ = anyFinalUpdate ? static_cast<int>(active_write_bank_) : -1;\n";
+                    if (bitmaskBoundaryActive)
+                    {
+                        commonSource << "  if (anyFinalUpdate) {\n"
+                                     << "    pending_published_sender_mask_ = last_phase_published_sender_mask_;\n"
+                                     << "    pending_published_first_eval_ = last_phase_published_first_eval_;\n"
+                                     << "  } else {\n"
+                                     << "    pending_published_sender_mask_.fill(UINT64_C(0));\n"
+                                     << "    pending_published_first_eval_ = false;\n"
+                                     << "  }\n";
+                    }
                 }
                 commonSource << "  const auto normalEvalEnd = " << clockNowExpr() << ";\n";
                 commonSource << "  step_timing_.part_eval_ns += " << clockElapsedExpr("stepBegin", "normalEvalEnd") << ";\n";
@@ -5900,6 +6512,11 @@ namespace wolvrix::lib::emit
                     if (receiverPullActive)
                     {
                         commonSource << "  active_pull_bank_ = pending_pull_bank_;\n";
+                        if (bitmaskBoundaryActive)
+                        {
+                            commonSource << "  active_pull_sender_mask_ = pending_published_sender_mask_;\n";
+                            commonSource << "  active_pull_has_first_eval_ = pending_published_first_eval_;\n";
+                        }
                         commonSource << "  active_write_bank_ = (active_pull_bank_ == 0) ? 1u : 0u;\n";
                     }
                     if (repcutSkipEmptyUpdate)
@@ -5914,6 +6531,16 @@ namespace wolvrix::lib::emit
                     {
                         commonSource << "  active_pull_bank_ = -1;\n";
                         commonSource << "  pending_pull_bank_ = anyFinalUpdate ? static_cast<int>(active_write_bank_) : -1;\n";
+                        if (bitmaskBoundaryActive)
+                        {
+                            commonSource << "  if (anyFinalUpdate) {\n"
+                                         << "    pending_published_sender_mask_ = last_phase_published_sender_mask_;\n"
+                                         << "    pending_published_first_eval_ = last_phase_published_first_eval_;\n"
+                                         << "  } else {\n"
+                                         << "    pending_published_sender_mask_.fill(UINT64_C(0));\n"
+                                         << "    pending_published_first_eval_ = false;\n"
+                                         << "  }\n";
+                        }
                     }
                     if (repcutInputSummary)
                     {
@@ -6425,15 +7052,16 @@ namespace wolvrix::lib::emit
                      attribute != "repcut_fuse_load_epoch" && attribute != "repcut_skip_empty_update" &&
                      attribute != "sparse_batch_dispatch" && attribute != "repcut_input_summary" &&
                      attribute != "mux1h_table_read" && attribute != "repcut_defer_negedge" &&
-                     attribute != "repcut_tsc_timing" && attribute != "repcut_receiver_pull" &&
+                     attribute != "repcut_single_eval_fused" && attribute != "repcut_tsc_timing" &&
+                     attribute != "repcut_receiver_pull" && attribute != "repcut_bitmask_boundary" &&
                      attribute != "compact_input_changes" && attribute != "emit_pgo_probe_hooks") ||
                     (value != "0" && value != "1"))
                 {
                     reportError("GrhSIM RepCut accepts only proved_zero_value_elision, input_dirty_tracking, output_dirty_tracking, "
                                 "accumulate_bank, repcut_fuse_load_epoch, repcut_skip_empty_update, sparse_batch_dispatch, "
-                                "repcut_input_summary, mux1h_table_read, repcut_defer_negedge, repcut_tsc_timing, "
-                                "repcut_receiver_pull, compact_input_changes and emit_pgo_probe_hooks "
-                                "emitter attributes with values 0 or 1; "
+                                "repcut_input_summary, mux1h_table_read, repcut_defer_negedge, repcut_single_eval_fused, "
+                                "repcut_tsc_timing, repcut_receiver_pull, repcut_bitmask_boundary, compact_input_changes and "
+                                "emit_pgo_probe_hooks emitter attributes with values 0 or 1; "
                                 "waveform and per-model perf are disabled");
                     result.success = false;
                     return result;
@@ -7049,6 +7677,12 @@ namespace wolvrix::lib::emit
             grhSim && parseRepcutBoolAttr("repcut_tsc_timing", "WOLVRIX_REPCUT_TSC_TIMING");
         const bool repcutReceiverPull =
             grhSim && parseRepcutBoolAttr("repcut_receiver_pull", "WOLVRIX_REPCUT_RECEIVER_PULL");
+        const bool explicitBitmaskBoundary =
+            options.attributes.contains("repcut_bitmask_boundary") ||
+            (std::getenv("WOLVRIX_REPCUT_BITMASK_BOUNDARY") != nullptr &&
+             *std::getenv("WOLVRIX_REPCUT_BITMASK_BOUNDARY") != '\0');
+        bool repcutBitmaskBoundary =
+            grhSim && parseRepcutBoolAttr("repcut_bitmask_boundary", "WOLVRIX_REPCUT_BITMASK_BOUNDARY");
         const bool emitPgoProbeHooks =
             grhSim && parseRepcutBoolAttr("emit_pgo_probe_hooks", "WOLVRIX_GRHSIM_EMIT_PGO_HOOKS");
         const bool explicitCompactInputChanges =
@@ -7164,6 +7798,14 @@ namespace wolvrix::lib::emit
                 }
             }
         }
+        const bool receiverPullEligible = isManifestReceiverPullEligible(
+            manifest,
+            grhSim,
+            repcutReceiverPull,
+            inputDirtyTracking,
+            repcutFuseLoadEpoch,
+            repcutSkipEmptyUpdate,
+            repcutInputSummary);
         DeferNegedgePlan deferNegedgePlan;
         if (grhSim && repcutDeferNegedge && repcutFuseLoadEpoch && repcutSkipEmptyUpdate && repcutInputSummary)
         {
@@ -7191,12 +7833,27 @@ namespace wolvrix::lib::emit
                 }
                 const bool checkFusedHdr =
                     deferNegedgePlan.singleEvalFusedClockShimPortByInstance.contains(unit.instanceName);
+                const bool checkBitmaskHdr =
+                    receiverPullEligible && (!unit.trackedInputPorts.empty() || !unit.trackedOutputPorts.empty());
                 if ((inputDirtyTracking && !unit.trackedInputPorts.empty() && !explicitCompactInputChanges) ||
-                    checkFusedHdr)
+                    checkFusedHdr || checkBitmaskHdr)
                 {
                     std::ifstream hdrIn(hdrPath);
                     std::string hdrContent((std::istreambuf_iterator<char>(hdrIn)),
                                            std::istreambuf_iterator<char>());
+                    if (checkBitmaskHdr && !explicitBitmaskBoundary)
+                    {
+                        if (hdrContent.find("input_change_words_") != std::string::npos ||
+                            hdrContent.find("output_change_words_") != std::string::npos)
+                        {
+                            repcutBitmaskBoundary = true;
+                        }
+                        else if (hdrContent.find("input_changes_") != std::string::npos ||
+                                 hdrContent.find("output_changes_") != std::string::npos)
+                        {
+                            repcutBitmaskBoundary = false;
+                        }
+                    }
                     if (inputDirtyTracking && !unit.trackedInputPorts.empty() && !explicitCompactInputChanges)
                     {
                         const std::string stridedDecl =
@@ -7438,6 +8095,8 @@ namespace wolvrix::lib::emit
                         {
                             modelOptions.attributes["compact_input_changes"] = "1";
                         }
+                        modelOptions.attributes["repcut_bitmask_boundary"] =
+                            (receiverPullEligible && repcutBitmaskBoundary) ? "1" : "0";
                         if (emitPgoProbeHooks)
                         {
                             modelOptions.attributes["emit_pgo_probe_hooks"] = "1";
@@ -7581,6 +8240,7 @@ namespace wolvrix::lib::emit
 
         const std::string wrapperStem = grhSim ? "wolvi_repcut_grhsim_sim" : "wolvi_repcut_verilator_sim";
         bool receiverPullActive = false;
+        const bool repcutBitmaskBoundaryActive = receiverPullEligible && repcutBitmaskBoundary;
         const WrapperCode wrapperCode = generatePartitionedWrapperCode(
             manifest,
             grhSim,
@@ -7593,13 +8253,15 @@ namespace wolvrix::lib::emit
             compactInputChanges,
             repcutReceiverPull,
             &receiverPullActive,
-            emitPgoProbeHooks);
+            emitPgoProbeHooks,
+            repcutBitmaskBoundaryActive);
         if (repcutReceiverPull && diagnostics() != nullptr)
         {
             std::ostringstream msg;
             msg << "GrhSIM RepCut receiver-pull: enabled=" << (receiverPullActive ? 1 : 0)
                 << " compact_input_changes=" << (compactInputChanges ? 1 : 0)
-                << " units=" << manifest.units.size();
+                << " units=" << manifest.units.size()
+                << " bitmask_boundary=" << (repcutBitmaskBoundaryActive ? 1 : 0);
             diagnostics()->info(msg.str());
         }
         std::error_code cleanupEc;

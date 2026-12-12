@@ -1823,6 +1823,8 @@ int main() {
             bool deferNegedge;
             bool tscTiming;
             bool receiverPull;
+            bool bitmaskBoundary = false;
+            bool singleEvalFused = false;
         };
         const ModeSpec modes[] = {
             {"baseline", false, false, false},
@@ -1831,6 +1833,8 @@ int main() {
             {"defer_tsc", true, true, false},
             {"pull_unfused", false, true, true},
             {"pull_defer_tsc", true, true, true},
+            {"bitmask_pull_unfused", false, true, true, true, false},
+            {"bitmask_pull_single_fused", true, true, true, true, true},
         };
 
         std::string referenceOut;
@@ -1850,6 +1854,14 @@ int main() {
             options.attributes["repcut_defer_negedge"] = mode.deferNegedge ? "1" : "0";
             options.attributes["repcut_tsc_timing"] = mode.tscTiming ? "1" : "0";
             options.attributes["repcut_receiver_pull"] = mode.receiverPull ? "1" : "0";
+            if (mode.bitmaskBoundary)
+            {
+                options.attributes["repcut_bitmask_boundary"] = "1";
+            }
+            if (mode.singleEvalFused)
+            {
+                options.attributes["repcut_single_eval_fused"] = "1";
+            }
             ::setenv("WOLVRIX_GRHSIM_MUX1H_TABLE_READ", "1", 1);
 
             EmitDiagnostics diagnostics;
@@ -1861,7 +1873,18 @@ int main() {
                 return fail(std::string("defer_negedge ") + mode.name + " emit failed: " + diagnosticsSummary(diagnostics));
             }
             const auto eval0Text = readFile(pkg / "grhsim_Gpart_0_model_eval.cpp");
-            if (eval0Text.find("if (!external_input_changes)") == std::string::npos)
+            if (mode.bitmaskBoundary)
+            {
+                const auto eval2Text = readFile(pkg / "grhsim_Gpart_2_model_eval.cpp");
+                if (eval2Text.find("eval_with_input_change_words") == std::string::npos ||
+                    eval2Text.find("external_input_changes") != std::string::npos ||
+                    eval2Text.find("if (unlikely(initial_eval))") == std::string::npos)
+                {
+                    return fail(std::string("defer_negedge ") + mode.name +
+                                " missing bitmask input_change_words / init-only prev_in gating in Gpart_2");
+                }
+            }
+            else if (eval0Text.find("if (!external_input_changes)") == std::string::npos)
             {
                 return fail(std::string("defer_negedge ") + mode.name + " missing prev_in_ fallback-only gating");
             }
@@ -1899,9 +1922,27 @@ int main() {
                     return fail(std::string("defer_negedge ") + mode.name + " missing receiver-pull summary: " + diagText);
                 }
                 const auto gpart2Hdr = readFile(pkg / "Gpart_2.h");
-                if (gpart2Hdr.find("input_changes_") == std::string::npos ||
-                    gpart2Hdr.find("64>") != std::string::npos ||
-                    gpart2Hdr.find("128>") != std::string::npos)
+                if (mode.bitmaskBoundary)
+                {
+                    if (diagText.find("bitmask_boundary=1") == std::string::npos)
+                    {
+                        return fail(std::string("defer_negedge ") + mode.name + " missing bitmask_boundary=1 summary: " + diagText);
+                    }
+                    const auto gpart0Hdr = readFile(pkg / "Gpart_0.h");
+                    const auto wrapperHdr = readFile(pkg / "wolvi_repcut_grhsim_sim.h");
+                    if (gpart2Hdr.find("input_change_words_") == std::string::npos ||
+                        gpart2Hdr.find("input_changes_{}") != std::string::npos ||
+                        gpart0Hdr.find("output_change_words_") == std::string::npos ||
+                        gpart0Hdr.find("> output_changes_;") != std::string::npos ||
+                        wrapperHdr.find("active_pull_sender_mask_") == std::string::npos)
+                    {
+                        return fail(std::string("defer_negedge ") + mode.name +
+                                    " expected bitmask boundary fields in Gpart_0.h / Gpart_2.h / wrapper.h");
+                    }
+                }
+                else if (gpart2Hdr.find("input_changes_") == std::string::npos ||
+                         gpart2Hdr.find("64>") != std::string::npos ||
+                         gpart2Hdr.find("128>") != std::string::npos)
                 {
                     return fail(std::string("defer_negedge ") + mode.name + " expected compact 1-byte input_changes_ in Gpart_2.h:\n" + gpart2Hdr);
                 }

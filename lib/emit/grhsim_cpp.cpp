@@ -5427,6 +5427,7 @@ namespace wolvrix::lib::emit
             bool sparseBatchDispatch = false;
             bool repcutInputSummary = false;
             bool compactInputChanges = false;
+            bool repcutBitmaskBoundary = false;
             bool oneBitBitwiseBytes = false;
             bool boolEagerLogic = false;
             // Logical AND/OR whose two scalar operand expressions are at most
@@ -39723,6 +39724,10 @@ template<class Index>
             parseBooleanEmitOption(options,
                                    "compact_input_changes",
                                    "WOLVRIX_GRHSIM_COMPACT_INPUT_CHANGES");
+        const bool repcutBitmaskBoundary =
+            parseBooleanEmitOption(options,
+                                   "repcut_bitmask_boundary",
+                                   "WOLVRIX_REPCUT_BITMASK_BOUNDARY");
         const bool decoupleColdEventSinks =
             plan == nullptr &&
             parseBooleanEmitOption(options,
@@ -40376,6 +40381,7 @@ template<class Index>
             configuredModel.sparseBatchDispatch = sparseBatchDispatch;
             configuredModel.repcutInputSummary = repcutInputSummary;
             configuredModel.compactInputChanges = compactInputChanges;
+            configuredModel.repcutBitmaskBoundary = repcutBitmaskBoundary;
             configuredModel.oneBitBitwiseBytes = oneBitBitwiseBytes;
             configuredModel.boolEagerLogic = boolEagerLogic;
             configuredModel.logicEagerOperandChars = *logicEagerOperandChars;
@@ -45473,6 +45479,23 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
         }
 
+        const bool useBitmaskOutputs =
+            model.repcutBitmaskBoundary && model.repcutSkipEmptyUpdate && !trackedOutputValues.empty();
+        const bool useBitmaskInputWords =
+            model.repcutBitmaskBoundary && model.repcutInputSummary && model.inputDirtyTracking;
+        const std::size_t trackedOutputWordCount = (trackedOutputValues.size() + 63u) / 64u;
+        const std::size_t trackedInputWordCount = (trackedInputValues.size() + 63u) / 64u;
+        const auto trackedOutputValidWordMask = [&](std::size_t wordIdx) -> std::uint64_t
+        {
+            const std::size_t base = wordIdx * 64u;
+            if (base >= trackedOutputValues.size())
+            {
+                return UINT64_C(0);
+            }
+            const std::size_t rem = trackedOutputValues.size() - base;
+            return rem >= 64u ? UINT64_MAX : ((UINT64_C(1) << rem) - UINT64_C(1));
+        };
+
         {
             if (auto error = ensureOutputDirectory(headerPath))
             {
@@ -45627,12 +45650,26 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << "    [[nodiscard]] const std::string &dumpfile_path() const;\n";
                 *stream << "    [[nodiscard]] bool dumpvars_enabled() const;\n";
             }
+            if (useBitmaskInputWords)
+            {
+                *stream << "#if defined(__GNUC__) || defined(__clang__)\n"
+                        << "    __attribute__((noinline, cold))\n"
+                        << "#endif\n";
+            }
             *stream << "    void eval();\n";
             *stream << "    void flush_deferred_step() {}\n";
             *stream << "    void atClone() {}\n";
             if (model.inputDirtyTracking)
             {
-                if (model.repcutInputSummary)
+                if (useBitmaskInputWords)
+                {
+                    *stream << "    void eval_with_input_change_words(const std::uint64_t *input_change_words, bool any_external_input_changed = true);\n";
+                    if (fusedPosedgeClockValue.has_value())
+                    {
+                        *stream << "    void eval_with_fused_posedge_words(const std::uint64_t *input_change_words, bool any_external_input_changed = true);\n";
+                    }
+                }
+                else if (model.repcutInputSummary)
                 {
                     *stream << "    void eval_with_input_changes(const std::int8_t *input_changes, bool any_external_input_changed = true);\n";
                     if (fusedPosedgeClockValue.has_value())
@@ -45647,10 +45684,19 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
             if (!trackedOutputValues.empty())
             {
-                *stream << "    std::array<std::uint8_t, " << trackedOutputValues.size() << "> output_changes_{};\n";
-                if (model.repcutSkipEmptyUpdate)
+                if (useBitmaskOutputs)
                 {
+                    *stream << "    std::array<std::uint64_t, " << trackedOutputWordCount << "> output_change_words_{};\n";
+                    *stream << "    bool output_changes_first_eval_{true};\n";
                     *stream << "    bool any_output_changed_{false};\n";
+                }
+                else
+                {
+                    *stream << "    std::array<std::uint8_t, " << trackedOutputValues.size() << "> output_changes_{};\n";
+                    if (model.repcutSkipEmptyUpdate)
+                    {
+                        *stream << "    bool any_output_changed_{false};\n";
+                    }
                 }
             }
             for (const auto &decl : model.publicPortDecls)
@@ -45658,6 +45704,16 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 *stream << decl << '\n';
             }
             *stream << "\nprivate:\n";
+            if (useBitmaskInputWords)
+            {
+                if (fusedPosedgeClockValue.has_value())
+                {
+                    *stream << "#if defined(__GNUC__) || defined(__clang__)\n"
+                            << "    __attribute__((noinline, cold))\n"
+                            << "#endif\n";
+                }
+                *stream << "    void eval_with_input_change_words_impl_(const std::uint64_t *external_input_change_words, bool any_external_input_changed);\n";
+            }
             if (model.batchTriggerProfile)
             {
                 *stream << "    void profile_batch_trigger_activation_mask(std::size_t wordIndex, std::uint8_t mask) {\n";
@@ -48966,48 +49022,170 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                         untrackedProducerOutputs.push_back(std::move(entry));
                     }
                 }
-                *stream << "    if (any_output_changed_) {\n"
-                        << "        output_changes_.fill(0);\n"
-                        << "        any_output_changed_ = false;\n"
-                        << "    }\n";
-                *stream << "    if (unlikely(first_eval_)) {\n";
-                for (const auto &entry : allTrackedOutputs)
+                if (useBitmaskOutputs)
                 {
-                    *stream << "        " << entry.name << " = " << entry.source << ";\n"
-                            << "        output_changes_[" << entry.index << "] = 2;\n";
-                }
-                *stream << "        any_output_changed_ = true;\n";
-                if (!model.outputTouchesBySupernode.empty())
-                {
-                    *stream << "        output_touched_.fill(0);\n";
-                }
-                *stream << "    } else {\n";
-                for (const auto &entry : untrackedProducerOutputs)
-                {
-                    *stream << "        if (" << entry.name << " != " << entry.source << ") {\n"
-                            << "            " << entry.name << " = " << entry.source << ";\n"
-                            << "            output_changes_[" << entry.index << "] = 1;\n"
-                            << "            any_output_changed_ = true;\n"
-                            << "        }\n";
-                }
-                for (const auto &[wordIndex, entries] : producerOutputsByWord)
-                {
-                    *stream << "        if (const std::uint64_t touched_word = output_touched_[" << wordIndex
-                            << "u]; unlikely(touched_word != UINT64_C(0))) {\n"
-                            << "            output_touched_[" << wordIndex << "u] = UINT64_C(0);\n";
-                    for (const auto &entry : entries)
+                    *stream << "    if (any_output_changed_) {\n"
+                            << "        output_change_words_.fill(UINT64_C(0));\n"
+                            << "        any_output_changed_ = false;\n"
+                            << "    }\n"
+                            << "    output_changes_first_eval_ = first_eval_;\n"
+                            << "    if (unlikely(first_eval_)) {\n";
+                    for (const auto &entry : allTrackedOutputs)
                     {
-                        const std::uint64_t bitMask = UINT64_C(1) << (entry.index % 64u);
-                        *stream << "            if ((touched_word & UINT64_C(" << bitMask << ")) && "
-                                << entry.name << " != " << entry.source << ") {\n"
-                                << "                " << entry.name << " = " << entry.source << ";\n"
-                                << "                output_changes_[" << entry.index << "] = 1;\n"
-                                << "                any_output_changed_ = true;\n"
-                                << "            }\n";
+                        *stream << "        " << entry.name << " = " << entry.source << ";\n";
                     }
-                    *stream << "        }\n";
+                    for (std::size_t w = 0; w < trackedOutputWordCount; ++w)
+                    {
+                        *stream << "        output_change_words_[" << w << "u] = UINT64_C("
+                                << trackedOutputValidWordMask(w) << ");\n";
+                    }
+                    *stream << "        any_output_changed_ = true;\n";
+                    if (!model.outputTouchesBySupernode.empty())
+                    {
+                        *stream << "        output_touched_.fill(0);\n";
+                    }
+                    *stream << "    } else {\n";
+                    using TrackedOutElem = typename decltype(untrackedProducerOutputs)::value_type;
+                    std::map<std::size_t, std::vector<const TrackedOutElem *>> untrackedByWord;
+                    for (const auto &entry : untrackedProducerOutputs)
+                    {
+                        untrackedByWord[entry.index / 64u].push_back(&entry);
+                    }
+                    *stream << "        bool any_chg = false;\n";
+                    for (std::size_t wordIndex = 0; wordIndex < trackedOutputWordCount; ++wordIndex)
+                    {
+                        const auto uIt = untrackedByWord.find(wordIndex);
+                        const auto pIt = producerOutputsByWord.find(wordIndex);
+                        if (uIt == untrackedByWord.end() && pIt == producerOutputsByWord.end())
+                        {
+                            continue;
+                        }
+                        *stream << "        {\n"
+                                << "            std::uint64_t chg_w = UINT64_C(0);\n";
+                        if (uIt != untrackedByWord.end())
+                        {
+                            for (const auto *entryPtr : uIt->second)
+                            {
+                                const auto &entry = *entryPtr;
+                                const std::uint64_t bitMask = UINT64_C(1) << (entry.index % 64u);
+                                *stream << "            if (" << entry.name << " != " << entry.source << ") {\n"
+                                        << "                " << entry.name << " = " << entry.source << ";\n"
+                                        << "                chg_w |= UINT64_C(" << bitMask << ");\n"
+                                        << "            }\n";
+                            }
+                        }
+                        if (pIt != producerOutputsByWord.end())
+                        {
+                            const auto &entries = pIt->second;
+                            *stream << "            if (const std::uint64_t touched_word = output_touched_[" << wordIndex
+                                    << "u]; touched_word != UINT64_C(0)) {\n"
+                                    << "                output_touched_[" << wordIndex << "u] = UINT64_C(0);\n";
+                            if (entries.size() < 6u)
+                            {
+                                for (const auto &entry : entries)
+                                {
+                                    const std::uint64_t bitMask = UINT64_C(1) << (entry.index % 64u);
+                                    *stream << "                if (((touched_word & UINT64_C(" << bitMask << ")) != UINT64_C(0)) && "
+                                            << entry.name << " != " << entry.source << ") {\n"
+                                            << "                    " << entry.name << " = " << entry.source << ";\n"
+                                            << "                    chg_w |= UINT64_C(" << bitMask << ");\n"
+                                            << "                }\n";
+                                }
+                            }
+                            else
+                            {
+                                constexpr std::size_t kChunkSize = 4u;
+                                for (std::size_t cStart = 0; cStart < entries.size(); cStart += kChunkSize)
+                                {
+                                    const std::size_t cEnd = std::min(entries.size(), cStart + kChunkSize);
+                                    if (cEnd - cStart == 1u)
+                                    {
+                                        const auto &entry = entries[cStart];
+                                        const std::uint64_t bitMask = UINT64_C(1) << (entry.index % 64u);
+                                        *stream << "                if (((touched_word & UINT64_C(" << bitMask << ")) != UINT64_C(0)) && "
+                                                << entry.name << " != " << entry.source << ") {\n"
+                                                << "                    " << entry.name << " = " << entry.source << ";\n"
+                                                << "                    chg_w |= UINT64_C(" << bitMask << ");\n"
+                                                << "                }\n";
+                                        continue;
+                                    }
+                                    std::uint64_t chunkMask = UINT64_C(0);
+                                    for (std::size_t i = cStart; i < cEnd; ++i)
+                                    {
+                                        chunkMask |= UINT64_C(1) << (entries[i].index % 64u);
+                                    }
+                                    *stream << "                if ((touched_word & UINT64_C(" << chunkMask << ")) != UINT64_C(0)) {\n";
+                                    for (std::size_t i = cStart; i < cEnd; ++i)
+                                    {
+                                        const auto &entry = entries[i];
+                                        const std::uint64_t bitMask = UINT64_C(1) << (entry.index % 64u);
+                                        *stream << "                    if (((touched_word & UINT64_C(" << bitMask << ")) != UINT64_C(0)) && "
+                                                << entry.name << " != " << entry.source << ") {\n"
+                                                << "                        " << entry.name << " = " << entry.source << ";\n"
+                                                << "                        chg_w |= UINT64_C(" << bitMask << ");\n"
+                                                << "                    }\n";
+                                    }
+                                    *stream << "                }\n";
+                                }
+                            }
+                            *stream << "            }\n";
+                        }
+                        *stream << "            if (chg_w != UINT64_C(0)) {\n"
+                                << "                output_change_words_[" << wordIndex << "u] = chg_w;\n"
+                                << "                any_chg = true;\n"
+                                << "            }\n"
+                                << "        }\n";
+                    }
+                    *stream << "        if (any_chg) {\n"
+                            << "            any_output_changed_ = true;\n"
+                            << "        }\n"
+                            << "    }\n";
                 }
-                *stream << "    }\n";
+                else
+                {
+                    *stream << "    if (any_output_changed_) {\n"
+                            << "        output_changes_.fill(0);\n"
+                            << "        any_output_changed_ = false;\n"
+                            << "    }\n";
+                    *stream << "    if (unlikely(first_eval_)) {\n";
+                    for (const auto &entry : allTrackedOutputs)
+                    {
+                        *stream << "        " << entry.name << " = " << entry.source << ";\n"
+                                << "        output_changes_[" << entry.index << "] = 2;\n";
+                    }
+                    *stream << "        any_output_changed_ = true;\n";
+                    if (!model.outputTouchesBySupernode.empty())
+                    {
+                        *stream << "        output_touched_.fill(0);\n";
+                    }
+                    *stream << "    } else {\n";
+                    for (const auto &entry : untrackedProducerOutputs)
+                    {
+                        *stream << "        if (" << entry.name << " != " << entry.source << ") {\n"
+                                << "            " << entry.name << " = " << entry.source << ";\n"
+                                << "            output_changes_[" << entry.index << "] = 1;\n"
+                                << "            any_output_changed_ = true;\n"
+                                << "        }\n";
+                    }
+                    for (const auto &[wordIndex, entries] : producerOutputsByWord)
+                    {
+                        *stream << "        if (const std::uint64_t touched_word = output_touched_[" << wordIndex
+                                << "u]; unlikely(touched_word != UINT64_C(0))) {\n"
+                                << "            output_touched_[" << wordIndex << "u] = UINT64_C(0);\n";
+                        for (const auto &entry : entries)
+                        {
+                            const std::uint64_t bitMask = UINT64_C(1) << (entry.index % 64u);
+                            *stream << "            if ((touched_word & UINT64_C(" << bitMask << ")) && "
+                                    << entry.name << " != " << entry.source << ") {\n"
+                                    << "                " << entry.name << " = " << entry.source << ";\n"
+                                    << "                output_changes_[" << entry.index << "] = 1;\n"
+                                    << "                any_output_changed_ = true;\n"
+                                    << "            }\n";
+                        }
+                        *stream << "        }\n";
+                    }
+                    *stream << "    }\n";
+                }
             }
             else
             {
@@ -49452,10 +49630,23 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     *stream << "    reduction_factor_blocked_.fill(false);\n";
                 if (!trackedOutputValues.empty())
                 {
-                    *stream << "    output_changes_.fill(2);\n";
-                    if (model.repcutSkipEmptyUpdate)
+                    if (useBitmaskOutputs)
                     {
-                        *stream << "    any_output_changed_ = true;\n";
+                        for (std::size_t w = 0; w < trackedOutputWordCount; ++w)
+                        {
+                            *stream << "    output_change_words_[" << w << "u] = UINT64_C("
+                                    << trackedOutputValidWordMask(w) << ");\n";
+                        }
+                        *stream << "    output_changes_first_eval_ = true;\n"
+                                << "    any_output_changed_ = true;\n";
+                    }
+                    else
+                    {
+                        *stream << "    output_changes_.fill(2);\n";
+                        if (model.repcutSkipEmptyUpdate)
+                        {
+                            *stream << "    any_output_changed_ = true;\n";
+                        }
                     }
                 }
                 if (!model.outputTouchesBySupernode.empty()) *stream << "    output_touched_.fill(0);\n";
@@ -49616,6 +49807,7 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
             const auto inputBitMasks = buildInputBitActivationMasks(graph, model, schedule.supernodeToOps);
             std::unordered_map<ValueId, std::vector<std::size_t>, ValueIdHash> trackedSnapshotWords;
+            std::unordered_map<ValueId, std::vector<std::size_t>, ValueIdHash> inPlacePrevDemandedWords;
             for (ValueId value : trackedInputValues)
             {
                 if (graph.valueWidth(value) <= 64) continue;
@@ -49644,6 +49836,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 }
                 std::sort(words.begin(), words.end());
                 words.erase(std::unique(words.begin(), words.end()), words.end());
+                if (useBitmaskInputWords && senderChangeTracking && !words.empty())
+                {
+                    inPlacePrevDemandedWords.emplace(value, words);
+                }
                 const auto wordCount = (static_cast<std::size_t>(graph.valueWidth(value)) + 63u) / 64u;
                 if ((senderChangeTracking || wordCount >= 128u) && words.size() * 4u <= wordCount)
                 {
@@ -50332,6 +50528,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 {
                     continue;
                 }
+                if (useBitmaskInputWords && model.inputChangeIndexByValue.contains(port.value))
+                {
+                    continue;
+                }
                 const auto it = model.inputHeadSupernodesByValue.find(port.value);
                 if (it == model.inputHeadSupernodesByValue.end())
                 {
@@ -50344,6 +50544,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
             for (const auto &port : graph.inoutPorts())
             {
+                if (useBitmaskInputWords && model.inputChangeIndexByValue.contains(port.in))
+                {
+                    continue;
+                }
                 const auto it = model.inputHeadSupernodesByValue.find(port.in);
                 if (it == model.inputHeadSupernodesByValue.end())
                 {
@@ -50532,7 +50736,512 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 ++inputSeedGroupIndex;
             };
             // Note: emitSeed already uses seedActivationContext (which suppresses gap-pack probe on fused duplicate).
-            if (model.repcutInputSummary && model.inputDirtyTracking)
+            if (useBitmaskInputWords)
+            {
+                for (const auto &[supernodes, conditions] : inputSeedGroups)
+                {
+                    emitOneInputSeedGroup(supernodes, conditions, "    ", false);
+                }
+                std::unordered_set<ValueId, ValueIdHash> resetInputValueSet;
+                if (model.inputFullpassSpecialization)
+                {
+                    for (const auto &port : graph.inputPorts())
+                    {
+                        if (sanitizeIdentifier(port.name) == "reset")
+                        {
+                            resetInputValueSet.insert(port.value);
+                        }
+                    }
+                }
+                const std::unordered_set<ValueId, ValueIdHash> commitInputValueSet(
+                    model.commitInputValues.begin(), model.commitInputValues.end());
+                const std::unordered_set<ValueId, ValueIdHash> inputEventValueSet(
+                    model.inputEventValues.begin(), model.inputEventValues.end());
+                const auto maskForBitmaskInput = [&](ValueId input, uint32_t head) -> const InputBitMask *
+                {
+                    if (!model.inputBitActivation) return nullptr;
+                    const auto valueIt = inputBitMasks.find(input);
+                    if (valueIt == inputBitMasks.end()) return nullptr;
+                    const auto headIt = valueIt->second.find(head);
+                    return headIt == valueIt->second.end() ? nullptr : &headIt->second;
+                };
+                const auto emitSeedDirect = [&](const std::vector<uint32_t> &heads, const std::string &indent)
+                {
+                    emitActivationStatements(*stream, "supernode_active_curr_", "active_count_", heads,
+                                             indent, &seedActivationContext, nullptr,
+                                             isFusedPosedge ? nullptr : model.activeMaskGapPackProbe,
+                                             ActiveMaskGapPackSite::kSeed);
+                };
+                const bool canBranchlessGroupBytes =
+                    !model.batchTriggerProfile && !model.batchTriggerBitmap &&
+                    (isFusedPosedge || model.activeMaskGapPackProbe == nullptr);
+
+                struct WordCaseCode
+                {
+                    unsigned bit = 0;
+                    std::string body;
+                };
+                struct PureWholeTargetByte
+                {
+                    std::size_t activeByteIdx = 0;
+                    std::uint64_t unionTriggerMask = UINT64_C(0);
+                    std::vector<std::pair<std::uint64_t, std::uint8_t>> terms;
+                };
+                struct ActiveWordDispatch
+                {
+                    std::size_t wordIdx = 0;
+                    std::uint64_t pureWholeMask = UINT64_C(0);
+                    std::vector<PureWholeTargetByte> pureWholeBytes;
+                    std::uint64_t complexMask = UINT64_C(0);
+                    std::vector<WordCaseCode> complexCases;
+                };
+                std::vector<ActiveWordDispatch> activeWordDispatches;
+                for (std::size_t w = 0; w < trackedInputWordCount; ++w)
+                {
+                    std::uint64_t pureWholeMask = UINT64_C(0);
+                    std::map<std::size_t, std::array<std::uint64_t, 8>> triggerMaskByActiveByteAndBit;
+                    std::uint64_t complexMask = UINT64_C(0);
+                    std::vector<WordCaseCode> cases;
+                    const std::size_t baseIdx = w * 64u;
+                    const std::size_t endIdx = std::min(trackedInputValues.size(), baseIdx + 64u);
+                    for (std::size_t idx = baseIdx; idx < endIdx; ++idx)
+                    {
+                        const ValueId input = trackedInputValues[idx];
+                        if (isFusedPosedge && input == *fusedClockOpt)
+                        {
+                            continue;
+                        }
+                        const unsigned bit = static_cast<unsigned>(idx - baseIdx);
+                        const bool hasCondMuxDirty =
+                            model.conditionalMuxChangeCache &&
+                            model.conditionalMuxChangeByInput.contains(input) &&
+                            !model.conditionalMuxChangeByInput.at(input).empty();
+                        const auto inPlaceIt = inPlacePrevDemandedWords.find(input);
+                        const auto headIt = model.inputHeadSupernodesByValue.find(input);
+                        const bool hasHeads = headIt != model.inputHeadSupernodesByValue.end() && !headIt->second.empty();
+                        const bool hasResetSpecial =
+                            model.inputFullpassSpecialization && !isFusedPosedge && resetInputValueSet.contains(input);
+                        const bool hasCommitSpecial =
+                            !isFusedPosedge && commitInputValueSet.contains(input);
+
+                        if (canBranchlessGroupBytes && !hasCondMuxDirty &&
+                            inPlaceIt == inPlacePrevDemandedWords.end() &&
+                            hasHeads && !hasResetSpecial && !hasCommitSpecial)
+                        {
+                            bool allWholeHeads = true;
+                            for (uint32_t head : headIt->second)
+                            {
+                                if (maskForBitmaskInput(input, head) != nullptr)
+                                {
+                                    allWholeHeads = false;
+                                    break;
+                                }
+                            }
+                            if (allWholeHeads)
+                            {
+                                const auto entries = buildActiveMaskEntries(headIt->second);
+                                if (!entries.empty() && entries.size() <= 8u)
+                                {
+                                    const std::uint64_t inBitMask = UINT64_C(1) << bit;
+                                    pureWholeMask |= inBitMask;
+                                    for (const auto &entry : entries)
+                                    {
+                                        if (entry.mask == UINT8_C(0)) continue;
+                                        auto &arr = triggerMaskByActiveByteAndBit[entry.wordIndex];
+                                        for (unsigned sb = 0; sb < 8u; ++sb)
+                                        {
+                                            if ((entry.mask & (UINT8_C(1) << sb)) != UINT8_C(0))
+                                            {
+                                                arr[sb] |= inBitMask;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        std::ostringstream caseStream;
+                        const std::string caseIndent = "                    ";
+                        bool hasAction = false;
+
+                        if (hasCondMuxDirty)
+                        {
+                            for (const std::size_t cIdx : model.conditionalMuxChangeByInput.at(input))
+                            {
+                                caseStream << caseIndent << "conditional_mux_change_dirty_[" << cIdx << "u] = true;\n";
+                            }
+                            hasAction = true;
+                        }
+
+                        if (hasHeads || inPlaceIt != inPlacePrevDemandedWords.end())
+                        {
+                            const auto &field = model.inputFieldByValue.at(input);
+                            const auto &previous = model.prevInputFieldByValue.at(input);
+                            std::vector<uint32_t> wholeHeads;
+                            std::vector<std::pair<std::string, std::vector<uint32_t>>> conditionalHeads;
+                            std::unordered_map<std::string, std::size_t> conditionIndex;
+                            std::vector<std::size_t> deltaWords;
+                            if (inPlaceIt != inPlacePrevDemandedWords.end())
+                            {
+                                deltaWords = inPlaceIt->second;
+                            }
+                            if (hasHeads)
+                            {
+                                for (uint32_t head : headIt->second)
+                                {
+                                    const auto *mask = maskForBitmaskInput(input, head);
+                                    if (mask == nullptr)
+                                    {
+                                        wholeHeads.push_back(head);
+                                        continue;
+                                    }
+                                    std::vector<std::string> terms;
+                                    for (const auto &[word, bits] : *mask)
+                                    {
+                                        if (std::find(deltaWords.begin(), deltaWords.end(), word) == deltaWords.end())
+                                        {
+                                            deltaWords.push_back(word);
+                                        }
+                                        const std::string dName = "d_" + std::to_string(word);
+                                        terms.push_back(bits == UINT64_MAX
+                                                            ? dName
+                                                            : "(" + dName + " & UINT64_C(" + std::to_string(bits) + "))");
+                                    }
+                                    const std::string condExpr = "((" + joinStrings(terms, " | ") + ") != UINT64_C(0))";
+                                    const auto [cIt, inserted] = conditionIndex.emplace(condExpr, conditionalHeads.size());
+                                    if (inserted) conditionalHeads.emplace_back(condExpr, std::vector<uint32_t>{});
+                                    conditionalHeads[cIt->second].second.push_back(head);
+                                }
+                            }
+                            std::sort(deltaWords.begin(), deltaWords.end());
+                            const bool doInPlaceUpdate = (inPlaceIt != inPlacePrevDemandedWords.end());
+                            for (std::size_t word : deltaWords)
+                            {
+                                const std::string sub = "[" + std::to_string(word) + "u]";
+                                if (doInPlaceUpdate)
+                                {
+                                    caseStream << caseIndent << "const std::uint64_t cur_" << word << " = "
+                                               << field << sub << ";\n"
+                                               << caseIndent << "const std::uint64_t d_" << word << " = cur_" << word
+                                               << " ^ " << previous << sub << ";\n"
+                                               << caseIndent << previous << sub << " = cur_" << word << ";\n";
+                                }
+                                else
+                                {
+                                    caseStream << caseIndent << "const std::uint64_t d_" << word << " = "
+                                               << field << sub << " ^ " << previous << sub << ";\n";
+                                }
+                                hasAction = true;
+                            }
+                            if (!wholeHeads.empty())
+                            {
+                                std::ostringstream seedBuf;
+                                emitActivationStatements(seedBuf, "supernode_active_curr_", "active_count_", wholeHeads,
+                                                         caseIndent, &seedActivationContext, nullptr,
+                                                         isFusedPosedge ? nullptr : model.activeMaskGapPackProbe,
+                                                         ActiveMaskGapPackSite::kSeed);
+                                caseStream << seedBuf.str();
+                                hasAction = true;
+                            }
+                            if (!conditionalHeads.empty())
+                            {
+                                if (canBranchlessGroupBytes)
+                                {
+                                    std::map<std::size_t, std::vector<std::pair<std::size_t, std::uint8_t>>> byteTerms;
+                                    for (std::size_t cIdx = 0; cIdx < conditionalHeads.size(); ++cIdx)
+                                    {
+                                        caseStream << caseIndent << "const bool c_" << cIdx << " = "
+                                                   << conditionalHeads[cIdx].first << ";\n";
+                                        const auto entries = buildActiveMaskEntries(conditionalHeads[cIdx].second);
+                                        for (const auto &entry : entries)
+                                        {
+                                            if (entry.mask != UINT8_C(0))
+                                            {
+                                                byteTerms[entry.wordIndex].emplace_back(cIdx, entry.mask);
+                                            }
+                                        }
+                                    }
+                                    for (const auto &[activeByteIdx, terms] : byteTerms)
+                                    {
+                                        std::vector<std::string> exprParts;
+                                        exprParts.reserve(terms.size());
+                                        for (const auto &[cIdx, mask] : terms)
+                                        {
+                                            exprParts.push_back("(c_" + std::to_string(cIdx) + " ? UINT8_C(" +
+                                                                std::to_string(static_cast<unsigned>(mask)) +
+                                                                ") : UINT8_C(0))");
+                                        }
+                                        caseStream << caseIndent << "supernode_active_curr_[" << activeByteIdx
+                                                   << "u] |= static_cast<std::uint8_t>("
+                                                   << joinStrings(exprParts, " | ") << ");\n";
+                                    }
+                                }
+                                else
+                                {
+                                    for (const auto &[condition, heads] : conditionalHeads)
+                                    {
+                                        caseStream << caseIndent << "if (" << condition << ") {\n";
+                                        std::ostringstream seedBuf;
+                                        emitActivationStatements(seedBuf, "supernode_active_curr_", "active_count_",
+                                                                 heads, caseIndent + "    ", &seedActivationContext, nullptr,
+                                                                 isFusedPosedge ? nullptr : model.activeMaskGapPackProbe,
+                                                                 ActiveMaskGapPackSite::kSeed);
+                                        caseStream << seedBuf.str();
+                                        caseStream << caseIndent << "}\n";
+                                    }
+                                }
+                                hasAction = true;
+                            }
+                            if (hasHeads && !isFusedPosedge)
+                            {
+                                caseStream << caseIndent << "pending_eval_round = true;\n";
+                                if (model.inputFullpassSpecialization)
+                                {
+                                    caseStream << caseIndent << "input_fullpass_candidate = true;\n";
+                                }
+                                hasAction = true;
+                            }
+                        }
+
+                        if (hasResetSpecial)
+                        {
+                            caseStream << caseIndent << "input_fullpass_blocked = true;\n";
+                            hasAction = true;
+                        }
+                        if (hasCommitSpecial)
+                        {
+                            caseStream << caseIndent << "pending_eval_round = true;\n";
+                            if (model.inputFullpassSpecialization && !inputEventValueSet.contains(input))
+                            {
+                                caseStream << caseIndent << "input_fullpass_blocked = true;\n";
+                            }
+                            hasAction = true;
+                        }
+                        if (hasAction)
+                        {
+                            complexMask |= (UINT64_C(1) << bit);
+                            cases.push_back(WordCaseCode{bit, caseStream.str()});
+                        }
+                    }
+
+                    std::vector<PureWholeTargetByte> pureWholeBytes;
+                    pureWholeBytes.reserve(triggerMaskByActiveByteAndBit.size());
+                    for (const auto &[activeByteIdx, arr] : triggerMaskByActiveByteAndBit)
+                    {
+                        PureWholeTargetByte tb;
+                        tb.activeByteIdx = activeByteIdx;
+                        std::map<std::uint64_t, std::uint8_t> coalescedByTrigger;
+                        for (unsigned sb = 0; sb < 8u; ++sb)
+                        {
+                            if (arr[sb] == UINT64_C(0)) continue;
+                            tb.unionTriggerMask |= arr[sb];
+                            coalescedByTrigger[arr[sb]] =
+                                static_cast<std::uint8_t>(coalescedByTrigger[arr[sb]] | (UINT8_C(1) << sb));
+                        }
+                        for (const auto &[trigMask, actMask] : coalescedByTrigger)
+                        {
+                            tb.terms.emplace_back(trigMask, actMask);
+                        }
+                        if (tb.unionTriggerMask != UINT64_C(0))
+                        {
+                            pureWholeBytes.push_back(std::move(tb));
+                        }
+                    }
+                    std::sort(pureWholeBytes.begin(), pureWholeBytes.end(),
+                              [](const PureWholeTargetByte &a, const PureWholeTargetByte &b) {
+                                  const int za = std::countr_zero(a.unionTriggerMask);
+                                  const int zb = std::countr_zero(b.unionTriggerMask);
+                                  if (za != zb) return za < zb;
+                                  return a.activeByteIdx < b.activeByteIdx;
+                              });
+
+                    if (pureWholeMask != UINT64_C(0) || complexMask != UINT64_C(0))
+                    {
+                        activeWordDispatches.push_back(ActiveWordDispatch{
+                            w, pureWholeMask, std::move(pureWholeBytes), complexMask, std::move(cases)});
+                    }
+                }
+                (void)emitSeedDirect;
+                if (!activeWordDispatches.empty())
+                {
+                    *stream << "    if (!initial_eval && any_external_input_changed) {\n";
+                    const auto emitPureWholeByte = [&](const PureWholeTargetByte &tb, const std::string &varName, const std::string &bIndent)
+                    {
+                        std::vector<std::string> exprParts;
+                        exprParts.reserve(tb.terms.size());
+                        for (const auto &[trigMask, actMask] : tb.terms)
+                        {
+                            exprParts.push_back("(((" + varName + " & UINT64_C(" + std::to_string(trigMask) +
+                                                ")) != UINT64_C(0)) ? UINT8_C(" +
+                                                std::to_string(static_cast<unsigned>(actMask)) + ") : UINT8_C(0))");
+                        }
+                        *stream << bIndent << "supernode_active_curr_[" << tb.activeByteIdx
+                                << "u] |= static_cast<std::uint8_t>(" << joinStrings(exprParts, " | ") << ");\n";
+                    };
+                    for (const auto &wd : activeWordDispatches)
+                    {
+                        const std::size_t w = wd.wordIdx;
+                        if (wd.pureWholeMask != UINT64_C(0))
+                        {
+                            if (wd.pureWholeBytes.size() == 1u && wd.pureWholeBytes.front().terms.size() == 1u)
+                            {
+                                const auto &tb = wd.pureWholeBytes.front();
+                                const auto &[trigMask, actMask] = tb.terms.front();
+                                *stream << "        if ((external_input_change_words[" << w << "u] & UINT64_C("
+                                        << trigMask << ")) != UINT64_C(0)) {\n"
+                                        << "            supernode_active_curr_[" << tb.activeByteIdx
+                                        << "u] |= UINT8_C(" << static_cast<unsigned>(actMask) << ");\n";
+                                if (!isFusedPosedge)
+                                {
+                                    *stream << "            pending_eval_round = true;\n";
+                                    if (model.inputFullpassSpecialization)
+                                    {
+                                        *stream << "            input_fullpass_candidate = true;\n";
+                                    }
+                                }
+                                *stream << "        }\n";
+                            }
+                            else
+                            {
+                                *stream << "        if (const std::uint64_t mw = external_input_change_words[" << w << "u]";
+                                if (wd.pureWholeMask != UINT64_MAX)
+                                {
+                                    *stream << " & UINT64_C(" << wd.pureWholeMask << ")";
+                                }
+                                *stream << "; mw != UINT64_C(0)) {\n";
+                                if (!isFusedPosedge)
+                                {
+                                    *stream << "            pending_eval_round = true;\n";
+                                    if (model.inputFullpassSpecialization)
+                                    {
+                                        *stream << "            input_fullpass_candidate = true;\n";
+                                    }
+                                }
+                                if (wd.pureWholeBytes.size() < 6u)
+                                {
+                                    for (const auto &tb : wd.pureWholeBytes)
+                                    {
+                                        emitPureWholeByte(tb, "mw", "            ");
+                                    }
+                                }
+                                else
+                                {
+                                    constexpr std::size_t kPureChunkSize = 4u;
+                                    for (std::size_t cStart = 0; cStart < wd.pureWholeBytes.size(); cStart += kPureChunkSize)
+                                    {
+                                        const std::size_t cEnd = std::min(wd.pureWholeBytes.size(), cStart + kPureChunkSize);
+                                        std::uint64_t chunkMask = UINT64_C(0);
+                                        for (std::size_t i = cStart; i < cEnd; ++i)
+                                        {
+                                            chunkMask |= wd.pureWholeBytes[i].unionTriggerMask;
+                                        }
+                                        *stream << "            if ((mw & UINT64_C(" << chunkMask << ")) != UINT64_C(0)) {\n";
+                                        for (std::size_t i = cStart; i < cEnd; ++i)
+                                        {
+                                            emitPureWholeByte(wd.pureWholeBytes[i], "mw", "                ");
+                                        }
+                                        *stream << "            }\n";
+                                    }
+                                }
+                                *stream << "        }\n";
+                            }
+                        }
+
+                        if (wd.complexMask != UINT64_C(0))
+                        {
+                            struct CoalescedCaseGroup
+                            {
+                                std::uint64_t groupMask = UINT64_C(0);
+                                std::string body;
+                            };
+                            std::vector<CoalescedCaseGroup> groups;
+                            std::unordered_map<std::string, std::size_t> groupIdxByBody;
+                            for (const auto &c : wd.complexCases)
+                            {
+                                if (!model.batchTriggerProfile)
+                                {
+                                    const auto [gIt, inserted] = groupIdxByBody.emplace(c.body, groups.size());
+                                    if (inserted)
+                                    {
+                                        groups.push_back(CoalescedCaseGroup{UINT64_C(1) << c.bit, c.body});
+                                    }
+                                    else
+                                    {
+                                        groups[gIt->second].groupMask |= (UINT64_C(1) << c.bit);
+                                    }
+                                }
+                                else
+                                {
+                                    groups.push_back(CoalescedCaseGroup{UINT64_C(1) << c.bit, c.body});
+                                }
+                            }
+                            if (groups.size() == 1u)
+                            {
+                                *stream << "        if ((external_input_change_words[" << w << "u]";
+                                if (groups.front().groupMask != UINT64_MAX)
+                                {
+                                    *stream << " & UINT64_C(" << groups.front().groupMask << ")";
+                                }
+                                *stream << ") != UINT64_C(0)) {\n"
+                                        << groups.front().body
+                                        << "        }\n";
+                            }
+                            else
+                            {
+                                *stream << "        if (const std::uint64_t mc = external_input_change_words[" << w << "u]";
+                                if (wd.complexMask != UINT64_MAX)
+                                {
+                                    *stream << " & UINT64_C(" << wd.complexMask << ")";
+                                }
+                                *stream << "; mc != UINT64_C(0)) {\n";
+                                if (groups.size() < 6u)
+                                {
+                                    for (const auto &g : groups)
+                                    {
+                                        *stream << "            if ((mc & UINT64_C(" << g.groupMask << ")) != UINT64_C(0)) {\n"
+                                                << g.body
+                                                << "            }\n";
+                                    }
+                                }
+                                else
+                                {
+                                    constexpr std::size_t kComplexChunkSize = 4u;
+                                    for (std::size_t cStart = 0; cStart < groups.size(); cStart += kComplexChunkSize)
+                                    {
+                                        const std::size_t cEnd = std::min(groups.size(), cStart + kComplexChunkSize);
+                                        if (cEnd - cStart == 1u)
+                                        {
+                                            const auto &g = groups[cStart];
+                                            *stream << "            if ((mc & UINT64_C(" << g.groupMask << ")) != UINT64_C(0)) {\n"
+                                                    << g.body
+                                                    << "            }\n";
+                                            continue;
+                                        }
+                                        std::uint64_t chunkMask = UINT64_C(0);
+                                        for (std::size_t i = cStart; i < cEnd; ++i)
+                                        {
+                                            chunkMask |= groups[i].groupMask;
+                                        }
+                                        *stream << "            if ((mc & UINT64_C(" << chunkMask << ")) != UINT64_C(0)) {\n";
+                                        for (std::size_t i = cStart; i < cEnd; ++i)
+                                        {
+                                            const auto &g = groups[i];
+                                            *stream << "                if ((mc & UINT64_C(" << g.groupMask << ")) != UINT64_C(0)) {\n"
+                                                    << g.body
+                                                    << "                }\n";
+                                        }
+                                        *stream << "            }\n";
+                                    }
+                                }
+                                *stream << "        }\n";
+                            }
+                        }
+                    }
+                    *stream << "    }\n";
+                }
+            }
+            else if (model.repcutInputSummary && model.inputDirtyTracking)
             {
                 std::vector<std::pair<const std::vector<uint32_t> *, const std::vector<std::string> *>> untrackedSeedGroups;
                 std::vector<std::pair<const std::vector<uint32_t> *, const std::vector<std::string> *>> pureTrackedSeedGroups;
@@ -50577,6 +51286,10 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 std::vector<std::string> resetInputConditions;
                 for (const auto &port : graph.inputPorts())
                 {
+                    if (useBitmaskInputWords && model.inputChangeIndexByValue.contains(port.value))
+                    {
+                        continue;
+                    }
                     if (sanitizeIdentifier(port.name) == "reset")
                     {
                         resetInputConditions.push_back(
@@ -50593,7 +51306,41 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             }
             if (!isFusedPosedge && !model.commitInputValues.empty())
             {
-                if (model.repcutInputSummary && model.inputDirtyTracking && !model.inputFullpassSpecialization)
+                if (useBitmaskInputWords)
+                {
+                    std::vector<std::string> untrackedCommitConditions;
+                    std::vector<std::string> untrackedNonEventCommitConditions;
+                    for (ValueId value : model.commitInputValues)
+                    {
+                        if (model.inputChangeIndexByValue.contains(value))
+                        {
+                            continue;
+                        }
+                        const std::string condition =
+                            inputChangedExpr(value, model.inputFieldByValue.at(value),
+                                             model.prevInputFieldByValue.at(value));
+                        untrackedCommitConditions.push_back(condition);
+                        if (std::find(model.inputEventValues.begin(), model.inputEventValues.end(), value) ==
+                            model.inputEventValues.end())
+                        {
+                            untrackedNonEventCommitConditions.push_back(condition);
+                        }
+                    }
+                    if (!untrackedCommitConditions.empty())
+                    {
+                        *stream << "    if (!initial_eval && (" << joinStrings(untrackedCommitConditions, " || ") << ")) {\n";
+                        *stream << "        pending_eval_round = true;\n";
+                        *stream << "    }\n";
+                    }
+                    if (model.inputFullpassSpecialization && !untrackedNonEventCommitConditions.empty())
+                    {
+                        *stream << "    if (!initial_eval && ("
+                                << joinStrings(untrackedNonEventCommitConditions, " || ") << ")) {\n";
+                        *stream << "        input_fullpass_blocked = true;\n";
+                        *stream << "    }\n";
+                    }
+                }
+                else if (model.repcutInputSummary && model.inputDirtyTracking && !model.inputFullpassSpecialization)
                 {
                     std::vector<std::string> untrackedCommitConditions;
                     std::vector<std::string> trackedCommitConditions;
@@ -50799,11 +51546,21 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
                 const ValueId eventValue = *eventFullpassValue;
                 std::vector<std::string> stableInputConditions;
+                std::vector<std::uint64_t> nonEventTrackedMasks(trackedInputWordCount, UINT64_C(0));
                 for (const auto &port : graph.inputPorts())
                 {
                     if (port.value == eventValue)
                     {
                         continue;
+                    }
+                    if (useBitmaskInputWords)
+                    {
+                        if (const auto tIt = model.inputChangeIndexByValue.find(port.value);
+                            tIt != model.inputChangeIndexByValue.end())
+                        {
+                            nonEventTrackedMasks[tIt->second / 64u] |= (UINT64_C(1) << (tIt->second % 64u));
+                            continue;
+                        }
                     }
                     const auto fieldIt = model.inputFieldByValue.find(port.value);
                     const auto prevIt = model.prevInputFieldByValue.find(port.value);
@@ -50815,6 +51572,15 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 }
                 for (const auto &port : graph.inoutPorts())
                 {
+                    if (useBitmaskInputWords)
+                    {
+                        if (const auto tIt = model.inputChangeIndexByValue.find(port.in);
+                            tIt != model.inputChangeIndexByValue.end())
+                        {
+                            nonEventTrackedMasks[tIt->second / 64u] |= (UINT64_C(1) << (tIt->second % 64u));
+                            continue;
+                        }
+                    }
                     const auto fieldIt = model.inputFieldByValue.find(port.in);
                     const auto prevIt = model.prevInputFieldByValue.find(port.in);
                     if (fieldIt == model.inputFieldByValue.end() || prevIt == model.prevInputFieldByValue.end())
@@ -50822,6 +51588,24 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                         continue;
                     }
                     stableInputConditions.push_back(inputEqualExpr(port.in, fieldIt->second, prevIt->second));
+                }
+                if (useBitmaskInputWords)
+                {
+                    std::vector<std::string> wordZeroChecks;
+                    for (std::size_t w = 0; w < trackedInputWordCount; ++w)
+                    {
+                        if (nonEventTrackedMasks[w] != UINT64_C(0))
+                        {
+                            wordZeroChecks.push_back("((external_input_change_words[" + std::to_string(w) +
+                                                     "u] & UINT64_C(" + std::to_string(nonEventTrackedMasks[w]) +
+                                                     ")) == UINT64_C(0))");
+                        }
+                    }
+                    if (!wordZeroChecks.empty())
+                    {
+                        stableInputConditions.push_back("(!any_external_input_changed || (" +
+                                                        joinStrings(wordZeroChecks, " && ") + "))");
+                    }
                 }
                 *stream << "    const bool event_fullpass_candidate = !initial_eval &&\n";
                 *stream << "        (" << joinStrings(eventFullpassEdgeConditions, " || ") << ")";
@@ -50849,6 +51633,116 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                                 << field << ";\n";
                     }
                 };
+                if (useBitmaskInputWords)
+                {
+                    std::vector<std::pair<ValueId, std::string>> initOnlyTracked;
+                    std::vector<std::pair<ValueId, std::string>> everyDirtyTracked;
+                    for (const auto &port : graph.inputPorts())
+                    {
+                        const std::string field = sanitizeIdentifier(port.name);
+                        if (model.inputChangeIndexByValue.contains(port.value))
+                        {
+                            const bool isInputEvent =
+                                std::find(model.inputEventValues.begin(), model.inputEventValues.end(), port.value) !=
+                                model.inputEventValues.end();
+                            if (senderChangeTracking && !isInputEvent)
+                            {
+                                initOnlyTracked.emplace_back(port.value, field);
+                            }
+                            else
+                            {
+                                everyDirtyTracked.emplace_back(port.value, field);
+                            }
+                        }
+                        else
+                        {
+                            const auto sparseIt = sparseInputIt(port.value);
+                            if (sparseIt != sparseInputWords.end())
+                            {
+                                *stream << indent << sparseInputName(port.value, "copy") << "("
+                                        << field << ", " << model.prevInputFieldByValue.at(port.value) << ");\n";
+                            }
+                            else
+                            {
+                                *stream << indent << model.prevInputFieldByValue.at(port.value) << " = "
+                                        << field << ";\n";
+                            }
+                        }
+                    }
+                    for (const auto &port : graph.inoutPorts())
+                    {
+                        const std::string field = sanitizeIdentifier(port.name) + ".in";
+                        if (model.inputChangeIndexByValue.contains(port.in))
+                        {
+                            const bool isInputEvent =
+                                std::find(model.inputEventValues.begin(), model.inputEventValues.end(), port.in) !=
+                                model.inputEventValues.end();
+                            if (senderChangeTracking && !isInputEvent)
+                            {
+                                initOnlyTracked.emplace_back(port.in, field);
+                            }
+                            else
+                            {
+                                everyDirtyTracked.emplace_back(port.in, field);
+                            }
+                        }
+                        else
+                        {
+                            *stream << indent << model.prevInputFieldByValue.at(port.in) << " = " << field << ";\n";
+                        }
+                    }
+                    const std::string innerIndent = std::string(indent) + "    ";
+                    if (!initOnlyTracked.empty())
+                    {
+                        *stream << indent << "if (unlikely(initial_eval)) {\n";
+                        for (const auto &[val, field] : initOnlyTracked)
+                        {
+                            const auto &previous = model.prevInputFieldByValue.at(val);
+                            const auto inPlaceIt = inPlacePrevDemandedWords.find(val);
+                            if (inPlaceIt != inPlacePrevDemandedWords.end())
+                            {
+                                const auto &words = inPlaceIt->second;
+                                for (std::size_t i = 0; i < words.size();)
+                                {
+                                    std::size_t end = i + 1u;
+                                    while (end < words.size() && words[end] == words[end - 1u] + 1u) ++end;
+                                    if (end == i + 1u)
+                                    {
+                                        *stream << innerIndent << previous << "[" << words[i] << "u] = "
+                                                << field << "[" << words[i] << "u];\n";
+                                    }
+                                    else
+                                    {
+                                        *stream << innerIndent << "std::copy_n(" << field << ".data()+" << words[i]
+                                                << "u, " << (end - i) << "u, " << previous << ".data()+" << words[i] << "u);\n";
+                                    }
+                                    i = end;
+                                }
+                            }
+                            else
+                            {
+                                *stream << innerIndent << previous << " = " << field << ";\n";
+                            }
+                        }
+                        *stream << indent << "}\n";
+                    }
+                    if (!everyDirtyTracked.empty())
+                    {
+                        *stream << indent << "if (unlikely(initial_eval) || any_external_input_changed) {\n";
+                        for (const auto &[val, field] : everyDirtyTracked)
+                        {
+                            const std::size_t idx = model.inputChangeIndexByValue.at(val);
+                            const std::uint64_t bitMask = UINT64_C(1) << (idx % 64u);
+                            const auto &previous = model.prevInputFieldByValue.at(val);
+                            *stream << innerIndent << "if (unlikely(initial_eval) || ((external_input_change_words["
+                                    << (idx / 64u) << "u] & UINT64_C(" << bitMask << ")) != UINT64_C(0))) {\n"
+                                    << innerIndent << "    " << previous << " = " << field << ";\n"
+                                    << innerIndent << "}\n";
+                        }
+                        *stream << indent << "}\n";
+                    }
+                    return;
+                }
                 if (model.repcutInputSummary && model.inputDirtyTracking)
                 {
                     std::vector<std::pair<ValueId, std::string>> trackedPortsToSnapshot;
@@ -51281,33 +52175,113 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             };
             if (model.inputDirtyTracking)
             {
-                *stream << "void " << className << "::eval()\n{\n";
-                *stream << "    eval_with_input_changes(nullptr);\n";
-                *stream << "}\n\n";
-                if (model.repcutInputSummary)
+                if (useBitmaskInputWords)
                 {
-                    *stream << "void " << className
-                            << "::eval_with_input_changes(const std::int8_t *external_input_changes, bool any_external_input_changed)\n{\n";
+                    *stream << "void " << className << "::eval()\n{\n"
+                            << "    if (first_eval_) input_change_tracking_mode_ = false;\n"
+                            << "    else if (input_change_tracking_mode_)\n"
+                            << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n"
+                            << "    std::array<std::uint64_t, " << trackedInputWordCount << "> synth_words{};\n"
+                            << "    bool any_synth = false;\n"
+                            << "    if (!first_eval_) {\n";
+                    for (std::size_t idx = 0; idx < trackedInputValues.size(); ++idx)
+                    {
+                        const ValueId val = trackedInputValues[idx];
+                        const auto &field = model.inputFieldByValue.at(val);
+                        const auto &previous = model.prevInputFieldByValue.at(val);
+                        const std::size_t w = idx / 64u;
+                        const std::uint64_t bitMask = UINT64_C(1) << (idx % 64u);
+                        const bool isInputEvent =
+                            std::find(model.inputEventValues.begin(), model.inputEventValues.end(), val) !=
+                            model.inputEventValues.end();
+                        const auto inPlaceIt = inPlacePrevDemandedWords.find(val);
+                        if (inPlaceIt != inPlacePrevDemandedWords.end())
+                        {
+                            std::vector<std::string> wordDiffs;
+                            wordDiffs.reserve(inPlaceIt->second.size());
+                            for (std::size_t dw : inPlaceIt->second)
+                            {
+                                wordDiffs.push_back("(" + field + "[" + std::to_string(dw) + "u] != " +
+                                                    previous + "[" + std::to_string(dw) + "u])");
+                            }
+                            *stream << "        if (" << joinStrings(wordDiffs, " || ") << ") {\n"
+                                    << "            synth_words[" << w << "u] |= UINT64_C(" << bitMask << ");\n"
+                                    << "            any_synth = true;\n"
+                                    << "        }\n";
+                        }
+                        else
+                        {
+                            *stream << "        if (" << field << " != " << previous << ") {\n"
+                                    << "            synth_words[" << w << "u] |= UINT64_C(" << bitMask << ");\n"
+                                    << "            any_synth = true;\n";
+                            if (senderChangeTracking && !isInputEvent)
+                            {
+                                *stream << "            " << previous << " = " << field << ";\n";
+                            }
+                            *stream << "        }\n";
+                        }
+                    }
+                    *stream << "    }\n"
+                            << "    eval_with_input_change_words_impl_(synth_words.data(), any_synth);\n"
+                            << "}\n\n"
+                            << "void " << className
+                            << "::eval_with_input_change_words(const std::uint64_t *external_input_change_words, bool any_external_input_changed)\n{\n"
+                            << "    if (!external_input_change_words) {\n"
+                            << "        eval();\n"
+                            << "        return;\n"
+                            << "    }\n"
+                            << "    if (first_eval_) input_change_tracking_mode_ = true;\n"
+                            << "    else if (!input_change_tracking_mode_)\n"
+                            << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n"
+                            << "    eval_with_input_change_words_impl_(external_input_change_words, any_external_input_changed);\n"
+                            << "}\n\n"
+                            << "void " << className
+                            << "::eval_with_input_change_words_impl_(const std::uint64_t *external_input_change_words, bool any_external_input_changed)\n{\n";
+                    emitEvalMethodBody(std::nullopt);
+                    *stream << "}\n";
+                    if (fusedPosedgeClockValue.has_value())
+                    {
+                        *stream << "\nvoid " << className
+                                << "::eval_with_fused_posedge_words(const std::uint64_t *external_input_change_words, bool any_external_input_changed)\n{\n"
+                                << "    if (!external_input_change_words)\n"
+                                << "        throw std::logic_error(\"eval_with_fused_posedge_words requires non-null input_change_words\");\n"
+                                << "    if (first_eval_) input_change_tracking_mode_ = true;\n"
+                                << "    else if (!input_change_tracking_mode_)\n"
+                                << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n";
+                        emitEvalMethodBody(fusedPosedgeClockValue);
+                        *stream << "}\n";
+                    }
                 }
                 else
                 {
-                    *stream << "void " << className
-                            << "::eval_with_input_changes(const std::int8_t *external_input_changes)\n{\n";
-                }
-                *stream << "    if (first_eval_) input_change_tracking_mode_ = external_input_changes != nullptr;\n";
-                *stream << "    else if (input_change_tracking_mode_ != (external_input_changes != nullptr))\n";
-                *stream << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n";
-                emitEvalMethodBody(std::nullopt);
-                *stream << "}\n";
-                if (model.repcutInputSummary && fusedPosedgeClockValue.has_value())
-                {
-                    *stream << "\nvoid " << className
-                            << "::eval_with_fused_posedge(const std::int8_t *external_input_changes, bool any_external_input_changed)\n{\n";
+                    *stream << "void " << className << "::eval()\n{\n";
+                    *stream << "    eval_with_input_changes(nullptr);\n";
+                    *stream << "}\n\n";
+                    if (model.repcutInputSummary)
+                    {
+                        *stream << "void " << className
+                                << "::eval_with_input_changes(const std::int8_t *external_input_changes, bool any_external_input_changed)\n{\n";
+                    }
+                    else
+                    {
+                        *stream << "void " << className
+                                << "::eval_with_input_changes(const std::int8_t *external_input_changes)\n{\n";
+                    }
                     *stream << "    if (first_eval_) input_change_tracking_mode_ = external_input_changes != nullptr;\n";
                     *stream << "    else if (input_change_tracking_mode_ != (external_input_changes != nullptr))\n";
                     *stream << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n";
-                    emitEvalMethodBody(fusedPosedgeClockValue);
+                    emitEvalMethodBody(std::nullopt);
                     *stream << "}\n";
+                    if (model.repcutInputSummary && fusedPosedgeClockValue.has_value())
+                    {
+                        *stream << "\nvoid " << className
+                                << "::eval_with_fused_posedge(const std::int8_t *external_input_changes, bool any_external_input_changed)\n{\n";
+                        *stream << "    if (first_eval_) input_change_tracking_mode_ = external_input_changes != nullptr;\n";
+                        *stream << "    else if (input_change_tracking_mode_ != (external_input_changes != nullptr))\n";
+                        *stream << "        throw std::logic_error(\"input tracking mode can change only after init()\");\n";
+                        emitEvalMethodBody(fusedPosedgeClockValue);
+                        *stream << "}\n";
+                    }
                 }
             }
             else

@@ -925,6 +925,18 @@ public:
         }
     }
 
+    using WakeKey = std::pair<EventId, std::vector<uint64_t>>;
+
+    WakeKey wakeKey(const Dag& dag, CensusNode node, EventId event) const
+    {
+        auto sources = clusters_[node].sources;
+        for (auto& key : sources)
+            key = notification(dag, key);
+        std::ranges::sort(sources);
+        sources.erase(std::ranges::unique(sources).begin(), sources.end());
+        return {event, std::move(sources)};
+    }
+
     void trackReaders(const Graph& graph, const EventAnalysis& analysis, const EventNodeOwnership& ownership,
                       const LocalValues& phaseValues)
     {
@@ -1190,6 +1202,10 @@ public:
                 consider(predecessor, node, node, predecessor, metrics.mergeIn1);
         }
         rebuildDag();
+        if (cost_ && schedule.capacity > 1) {
+            mergeSiblings(schedule.capacityLimit(), metrics.mergeSiblings);
+            rebuildDag();
+        }
         for (CensusNode node = 0; node < links_.size(); ++node) {
             auto leader = node;
             while (dag_.leaders[leader] != leader)
@@ -1202,7 +1218,8 @@ public:
             }
         }
         cost_.reset();
-        metrics.supernodes = order.size() - metrics.mergeOut1.accepted - metrics.mergeIn1.accepted;
+        metrics.supernodes = order.size() - metrics.mergeOut1.accepted - metrics.mergeIn1.accepted -
+                             metrics.mergeSiblings.accepted;
     }
 
     std::span<EventId> events() { return events_; }
@@ -1225,13 +1242,34 @@ private:
         return neighbor;
     }
 
-    // The candidate has a data edge from source to target in an acyclic DAG.
-    // A reverse path would already be a cycle, so only a surviving forward
-    // path through a third cluster can make this contraction cyclic.
+    void mergeSiblings(std::size_t limit, EventContractionPassMetrics& metrics)
+    {
+        std::map<StructuralEventCost::WakeKey, CensusNode> open;
+        // All predecessors have their final representative at insertion.
+        // A later cluster cannot reach a previously visited sibling.
+        for (const auto node : activeTopologicalOrder()) {
+            auto key = cost_->wakeKey(dag_, node, events_[node]);
+            if (key.second.empty())
+                continue;
+            auto [it, inserted] = open.try_emplace(std::move(key), node);
+            if (inserted)
+                continue;
+            const auto into = it->second;
+            if (roots_[into] + roots_[node] <= limit)
+                consider(into, node, node, into, metrics);
+            if (dag_.leaders[node] == node)
+                it->second = node;
+        }
+    }
+
+    // Only a path through a third cluster can make this contraction cyclic.
+    // Siblings need not have a direct edge, even with just one neighbor.
     Rejection cycleRejection(CensusNode source, CensusNode target)
     {
-        // Count all four edge kinds, including precedence-only neighbors.
-        if (exactCycles_ && (links_[source].outgoing.size() == 1 || links_[target].incoming.size() == 1))
+        const auto& outgoing = links_[source].outgoing;
+        const auto& incoming = links_[target].incoming;
+        if (exactCycles_ && (outgoing.empty() || incoming.empty() ||
+            ((outgoing.size() == 1 || incoming.size() == 1) && outgoing.contains(target))))
             return nullptr;
 
         const auto forwardMark = ++search_;
@@ -1460,7 +1498,7 @@ EdgeSavings singleReaderValues(const Graph& graph, const Schedule& schedule, con
     EdgeSavings savings;
     for (const auto op : schedule.units) {
         const auto source = dag.owner(ownership.ownerByOp[op.index]);
-        if (source == kNoCensusNode || dag.outgoing[source].size() < 2)
+        if (source == kNoCensusNode || dag.outgoing[source].empty())
             continue;
         for (const auto value : graph.opResults(op)) {
             if (visible.contains(value))
@@ -1486,10 +1524,24 @@ EdgeSavings singleReaderValues(const Graph& graph, const Schedule& schedule, con
 }
 
 std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId> events,
-                                        std::span<const uint32_t> originalOrder, const EdgeSavings& savings)
+                                        std::span<const uint32_t> originalOrder, const EdgeSavings& savings,
+                                        const StructuralEventCost* structural)
 {
+    // Intern exact (domain, notification set) pairs. Zero never wins a tie.
+    std::vector<uint32_t> wakeGroup(dag.leaders.size());
+    if (structural) {
+        std::map<StructuralEventCost::WakeKey, uint32_t> ids;
+        for (CensusNode node = 0; node < dag.leaders.size(); ++node) {
+            if (dag.leaders[node] != node)
+                continue;
+            auto key = structural->wakeKey(dag, node, events[node]);
+            if (!key.second.empty())
+                wakeGroup[node] = ids.try_emplace(std::move(key), ids.size() + 1).first->second;
+        }
+    }
     using RankedNode = std::pair<uint32_t, CensusNode>;
     std::map<EventId, std::set<RankedNode>> ready;
+    std::unordered_map<uint32_t, std::set<RankedNode>> siblings;
     std::set<RankedNode> heads;
     const auto insert = [&](CensusNode node) {
         auto& group = ready[events[node]];
@@ -1501,6 +1553,8 @@ std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId>
             heads.insert(rank);
         }
         group.insert(rank);
+        if (wakeGroup[node])
+            siblings[wakeGroup[node]].insert(rank);
     };
     std::vector<uint32_t> indegree(dag.outgoing.size());
     for (const auto& arcs : dag.outgoing)
@@ -1530,6 +1584,11 @@ std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId>
                     successor = candidate;
                 }
             }
+            if (!bestSavings && wakeGroup[previous]) {
+                const auto it = siblings.find(wakeGroup[previous]);
+                if (it != siblings.end())
+                    successor = *it->second.begin();
+            }
             if (successor.second != kNoCensusNode)
                 selected = successor;
         }
@@ -1538,6 +1597,12 @@ std::vector<CensusNode> orderEventNodes(const Dag& dag, std::span<const EventId>
         auto& groupReady = group->second;
         heads.erase(*groupReady.begin());
         groupReady.erase(selected);
+        if (wakeGroup[node]) {
+            const auto it = siblings.find(wakeGroup[node]);
+            it->second.erase(selected);
+            if (it->second.empty())
+                siblings.erase(it);
+        }
         if (groupReady.empty())
             ready.erase(group);
         else
@@ -1559,7 +1624,7 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
                                          std::span<const CensusNode> order,
                                          std::span<EventId> events, NodeEvents& lattice,
                                          std::span<const std::size_t> roots,
-                                         std::span<const OperationId> nba,
+                                         const LocalValues& phaseValues, StructuralEventCost* structural,
                                          EventPackingMetrics& metrics, const guide::Model& model)
 {
     const auto count = order.size();
@@ -1568,7 +1633,6 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
         rank[order[i]] = i;
     std::vector<std::size_t> publications(count);
     std::vector<std::vector<std::pair<std::size_t, std::size_t>>> lastReaders(count);
-    const auto phaseValues = phasePublications(graph, schedule, nba);
     const bool guided = model.sampleCount() != 0;
     const bool priceSources = !guided && schedule.exactWakeSources;
     std::vector<EventId> fixed(priceSources ? count : 0, emptyEvent);
@@ -1608,7 +1672,6 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
         }
     }
 
-    std::optional<StructuralEventCost> structural;
     std::optional<EventPackingCost> activity;
     if (guided) {
         activity.emplace(model, count);
@@ -1630,7 +1693,6 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
         }
         clusters.clear();
     } else if (priceSources) {
-        structural.emplace(graph, schedule, ownership, dag, analysis, phaseValues);
         metrics.structuralWakeCost = true;
     }
 
@@ -2080,9 +2142,18 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
                 guide::foldEventNeeds(folded, graph, analysis, schedule.units, {eventLattice.domains(), domains});
             }
             const auto b2Start = std::chrono::steady_clock::now();
-            const auto savings = schedule.capacity > 1 && schedule.exactWakeSources && !model.sampleCount() ?
-                singleReaderValues(graph, schedule, analysis, ownership, dag, nba) : EdgeSavings{};
-            auto finalOrder = orderEventNodes(dag, events, collectOriginalOrder(), savings);
+            LocalValues phaseValues;
+            std::optional<StructuralEventCost> structural;
+            EdgeSavings savings;
+            if (schedule.capacity > 1) {
+                phaseValues = phasePublications(graph, schedule, nba);
+                if (schedule.exactWakeSources && !model.sampleCount()) {
+                    structural.emplace(graph, schedule, ownership, dag, analysis, phaseValues);
+                    savings = singleReaderValues(graph, schedule, analysis, ownership, dag, nba);
+                }
+            }
+            auto* cost = structural ? &*structural : nullptr;
+            auto finalOrder = orderEventNodes(dag, events, collectOriginalOrder(), savings, cost);
             const auto expected = schedule.partitionMetrics.eventContraction ?
                 schedule.partitionMetrics.eventContraction->supernodes : order.size();
             if (finalOrder.size() != expected)
@@ -2095,7 +2166,7 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
                 metrics.b2PeakRssKiB = processPeakRssKiB();
                 const auto b3Start = std::chrono::steady_clock::now();
                 finalOrder = packEventClusters(graph, schedule, analysis, ownership, dag,
-                                               finalOrder, events, eventLattice, roots, nba, metrics, folded);
+                                               finalOrder, events, eventLattice, roots, phaseValues, cost, metrics, folded);
                 metrics.b3Seconds = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - b3Start).count();
                 metrics.b3PeakRssKiB = processPeakRssKiB();

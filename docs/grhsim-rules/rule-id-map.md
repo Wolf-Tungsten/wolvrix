@@ -15,8 +15,8 @@
 | A2 | P-28 | P-03、P-09、P-12，按 P-02 确定可吸收的 Compute 私有锥 | 效果超节点的 `sn_event` |
 | A3 | P-29 | P-04、P-11、P-05 的 `semantic` 第一层，按 P-02 确定跨相位读者 | `grhsim.partition.semantic-owners` 中的语义根索引 |
 | D1 | P-30 | P-07，按 P-02 的发布边继承相位需求 | 超节点的 `sn_event`、节点内成员执行序及 Compute 顺序 |
-| B1 | P-31 | 在四类边上核对无环及事件兼容，收缩唯一数据后继或前驱。零样本可按共同唤醒、末读者和事件放宽计价 | `grhsim.partition.event-contract`、`event_contraction` 两趟拒绝原因、超额簇语义根数与每箱有序成员 |
-| B2 | P-32 | 四类边上的簇拓扑序，按事件域、直接数据后继、原单位序确定就绪项 | 节点／Compute 顺序 |
+| B1 | P-31 | 在四类边上核对无环及事件兼容，收缩唯一数据后继或前驱，精确唤醒时再按容量合并同源兄弟。零样本可按共同唤醒、末读者和事件放宽计价 | `grhsim.partition.event-contract`、`event_contraction` 三趟拒绝原因、超额簇语义根数与每箱有序成员 |
+| B2 | P-32 | 四类边上的簇拓扑序，按事件域、内化收益、同源关系、直接数据后继和原序确定就绪项 | 节点／Compute 顺序 |
 | B3 | P-33 | 按语义节点容量和指导来源的发布、进入、执行代价选择连续区间 | 容量、`grhsim.partition.semantic-owners`、`grhsim.partition.semantic-oversized` |
 | C1 | P-34 | 多簇箱成员定序、解码族登记、事件与边界物化 | `sn_event`、有序成员、解码族归属、状态集合及边界 |
 | 定序及边界 | P-10 | P-10，事件模式按 P-02 判定 Output 发布 | 有序成员、按模式记录 `kind/gate` 或 `sn_event`、跨节点及跨阶段边界 |

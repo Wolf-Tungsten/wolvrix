@@ -127,12 +127,10 @@ struct Rejection {
 class OrderedGrouping {
 public:
     OrderedGrouping(const std::vector<Effect>& effects, bool recordMergeRules)
-        : sets_(effects.size()), guards_(effects.size()), outgoing_(effects.size()),
+        : sets_(effects.size()), outgoing_(effects.size()),
           memberStamp_(effects.size()), visitStamp_(effects.size()), path_(effects.size()),
           mergeRules_(recordMergeRules ? effects.size() : 0)
     {
-        for (EffectIndex i = 0; i < effects.size(); ++i)
-            guards_[i] = effects[i].guard;
     }
 
     void addEdge(OrderEdge edge) { outgoing_[edge.from].push_back(edge); }
@@ -148,23 +146,14 @@ public:
             members_.push_back(owner(member));
         std::ranges::sort(members_);
         members_.erase(std::ranges::unique(members_).begin(), members_.end());
-        const auto compatible = [&](EffectIndex root) { return kind != EffectGroup::Guard || guards_[root]; };
-        // A mixed-guard root already groups all writers of its state and event.
-        // Exclude those roots while still considering every homogeneous peer.
-        const auto excluded = std::erase_if(members_, [&](EffectIndex root) { return !compatible(root); });
-        counts.incompatible += excluded != 0;
-        counts.excludedRoots += excluded;
         if (members_.size() < 2) {
-            counts.alreadyTogether += excluded == 0;
+            ++counts.alreadyTogether;
             return;
         }
         if (contractionCycle()) {
             ++counts.rejected;
             if (!rejection_) {
-                Rejection example{kind, {}, {closingEdge_}};
-                for (const auto member : group)
-                    if (compatible(owner(member)))
-                        example.members.push_back(member);
+                Rejection example{kind, group, {closingEdge_}};
                 auto source = owner(closingEdge_.from);
                 while (memberStamp_[source] != stamp_) {
                     example.path.push_back(path_[source]);
@@ -181,8 +170,6 @@ public:
             const auto child = root == merged ? member : merged;
             if (!mergeRules_.empty())
                 mergeRules_[root] |= mergeRules_[child] | effectGroupBit(kind);
-            if (guards_[root] != guards_[child])
-                guards_[root] = {};
             auto& edges = outgoing_[root];
             auto& others = outgoing_[child];
             edges.insert(edges.end(), others.begin(), others.end());
@@ -227,7 +214,6 @@ private:
     }
 
     DisjointSets sets_;
-    std::vector<ValueId> guards_;
     std::vector<std::vector<OrderEdge>> outgoing_;
     std::vector<uint32_t> memberStamp_, visitStamp_;
     std::vector<OrderEdge> path_;
@@ -590,18 +576,6 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
             effects.push_back({operation, {}, event->selfEvent, guard, 0});
         }
     }
-    Group guardedWriters;
-    guardedWriters.reserve(writers.size());
-    for (const auto effect : writers) {
-        const auto guard = effects[effect].guard;
-        const auto producer = graph.valueDef(guard);
-        if (!producer || graph.opKind(producer) != dialect::grh::op::constant)
-            guardedWriters.push_back(effect);
-    }
-    const auto guardGroups = collectGroups(std::move(guardedWriters), [&](EffectIndex effect) {
-        const auto& port = effects[effect];
-        return std::pair{port.event, port.guard.index};
-    });
     const auto stateGroups = collectGroups(writers, [&](EffectIndex effect) {
         const auto& port = effects[effect];
         return std::pair{port.state.index, port.event};
@@ -662,32 +636,51 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     // Keep the writers of a state and event together so their private reads
     // precede the group's writes. The raw distributions are independent of order.
     std::array<GroupAttempts, 3> attempts{};
-    const std::array kinds{EffectGroup::State, EffectGroup::Guard, EffectGroup::Call};
-    const std::array<const Groups*, 3> groups{&guardGroups, &stateGroups, &callGroups};
-    for (const auto kind : kinds) {
-        const auto i = static_cast<std::size_t>(kind);
-        for (const auto& group : *groups[i]) {
-            if (kind != EffectGroup::Guard) {
-                grouping.attempt(group, kind, attempts[i]);
-                continue;
+    for (const auto& group : stateGroups)
+        grouping.attempt(group, EffectGroup::State, attempts[static_cast<std::size_t>(EffectGroup::State)]);
+
+    // Writers are in priority order. Never match just the trailing reset
+    // of a free-running state, or reorder two competing conditional writes.
+    auto& guardAttempts = attempts[static_cast<std::size_t>(EffectGroup::Guard)];
+    constexpr std::size_t maxGuards = 8;
+    Groups byRoot(effects.size());
+    for (const auto index : writers)
+        byRoot[grouping.owner(index)].push_back(index);
+    const auto conditional = [&](ValueId guard) {
+        if (!guard) return false;
+        const auto def = graph.valueDef(guard);
+        return !def || graph.opKind(def) != dialect::grh::op::constant;
+    };
+    using Signature = std::vector<uint32_t>;
+    std::map<std::pair<EventId, Signature>, Group> buckets;
+    for (EffectIndex root = 0; root < byRoot.size(); ++root) {
+        if (byRoot[root].empty()) continue;
+        Signature signature;
+        for (const auto index : byRoot[root]) {
+            const auto guard = effects[index].guard;
+            if (!conditional(guard)) {
+                signature.clear();
+                break;
             }
-            std::map<EffectIndex, Group> effectsByRoot;
-            for (const auto effect : group) effectsByRoot[grouping.owner(effect)].push_back(effect);
-            Group chunk;
-            std::size_t roots = 0;
-            for (const auto& [root, effectsForRoot] : effectsByRoot) {
-                (void)root;
-                if (roots == guardGroupLimit) {
-                    grouping.attempt(chunk, kind, attempts[i]);
-                    chunk.clear();
-                    roots = 0;
-                }
-                chunk.insert(chunk.end(), effectsForRoot.begin(), effectsForRoot.end());
-                ++roots;
-            }
-            if (!chunk.empty()) grouping.attempt(chunk, kind, attempts[i]);
+            if (signature.empty() || signature.back() != guard.index)
+                signature.push_back(guard.index);
+            if (signature.size() > maxGuards) break;
+        }
+        if (signature.empty() || signature.size() > maxGuards) {
+            ++guardAttempts.excludedRoots;
+            continue;
+        }
+        buckets[{effects[root].event, std::move(signature)}].push_back(root);
+    }
+    for (const auto& [signature, roots] : buckets) {
+        for (std::size_t begin = 0; begin < roots.size();) {
+            const auto end = begin + std::min(guardGroupLimit, roots.size() - begin);
+            grouping.attempt(Group(roots.begin() + begin, roots.begin() + end), EffectGroup::Guard, guardAttempts);
+            begin = end;
         }
     }
+    for (const auto& group : callGroups)
+        grouping.attempt(group, EffectGroup::Call, attempts[static_cast<std::size_t>(EffectGroup::Call)]);
 
     std::vector<uint32_t> compact(effects.size(), kNoCensusNode);
     const auto addEffect = [&](EffectIndex index) {
@@ -724,7 +717,11 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
         field(*writer, "groups", stateGroups.size());
         field(*writer, "multi_event_states", multiEventStates);
         writer->endObject();
-        writeGuardGroups(*writer, graph, effects, analysis, guardGroups);
+        // Keep the raw per-port census independent of root eligibility.
+        std::erase_if(writers, [&](EffectIndex index) { return !conditional(effects[index].guard); });
+        writeGuardGroups(*writer, graph, effects, analysis, collectGroups(std::move(writers), [&](EffectIndex index) {
+            return std::pair{effects[index].event, effects[index].guard.index};
+        }));
         writer->writeProperty("calls");
         writer->startObject();
         field(*writer, "ports", calls);

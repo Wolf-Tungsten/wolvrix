@@ -78,10 +78,21 @@ struct WriteGroupRun {
     bool operator==(const WriteGroupRun&) const = default;
 };
 
+struct SharedWriteCone {
+    std::size_t firstTarget;
+    std::vector<core::ValueId> enables;
+    std::vector<std::size_t> targets;
+    std::vector<std::size_t> producers;
+
+    bool operator==(const SharedWriteCone&) const = default;
+};
+
 struct GuardedWrites {
     std::unordered_map<core::OperationId, std::vector<std::size_t>, core::OperationIdHash> producers;
     std::vector<WriteGroupRun> runs;
     LocalValues deferred;
+    std::vector<SharedWriteCone> shared;
+    LocalValues sharedValues; // Moved assignments, with declarations in the enclosing scope.
 
     bool operator==(const GuardedWrites&) const = default;
 };

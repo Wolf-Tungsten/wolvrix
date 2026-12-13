@@ -803,6 +803,24 @@ void checkArrayStateSplit()
             !deadGraph.findOperation("dead_bank_read"),
             "Dead array read ports did not expose their state to S-20 cleanup");
 
+    for (const int leaves : {64, 65}) {
+        Design limit;
+        StateFixture bank(limit);
+        bank.reg("table", "'0", {ValueType::Logic, leaves * 8, false, LogicDomain::TwoState, {leaves}});
+        const auto index = bank.literal("at_zero", bank.byte, "8'h00");
+        bank.write("store", "table", 0, {bank.input("en"), index, bank.input("d", bank.byte), bank.input("clk")},
+                   grh::op::registerWriteArrayPort);
+        const auto value = bank.read("table", {index}, false);
+        const auto output = bank.graph.createTemporaryValue(bank.byte);
+        bank.op(grh::op::bitNot, "observe", {value}, output);
+        bank.graph.bindOutputPort("out", output);
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-simplify-state"})
+            run(limit, pass);
+        require(bool(bank.graph.findOperation("table$0")) == (leaves == 64) &&
+                bool(bank.graph.findOperation("table")) == (leaves == 65),
+                "Split static arrays up to and including 64 leaves");
+    }
+
     Design disabled;
     StateFixture disabledFixture(disabled);
     disabledFixture.reg("kept_bank", "16'h0000", bankType);

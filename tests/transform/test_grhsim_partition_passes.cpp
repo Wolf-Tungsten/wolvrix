@@ -569,6 +569,25 @@ void testEffectCensusConstantGuardWithinState()
             "Same-state writes with a constant guard must remain grouped in writer order");
 }
 
+void testEffectGuardTuples()
+{
+    EventFixture f;
+    const auto reset = f.input("reset");
+    const auto one = f.add(grh::op::constant, "one", {});
+    f.graph.setAttr(one, "constValue", std::string("1'h1"));
+    const auto alias = f.value(f.add(grh::op::assign, "alias", {f.enable}));
+    for (int i = 0; i < 36; ++i) {
+        const auto state = "field_" + std::to_string(i);
+        f.declareRegister(state);
+        const auto enable = i >= 34 ? f.value(one) : (i % 2 ? alias : f.enable);
+        f.write("reset_" + state, state, f.clk, i == 33 ? enable : reset, f.data, 1);
+        f.write("load_" + state, state, f.clk, i == 33 ? reset : enable, f.data, 0);
+    }
+    const auto census = effectCensus(f, "guard-tuples");
+    require(censusHas(census, {R"("effect_nodes":{"total":5,"write":5,)", R"("acyclic":true)"}),
+            "Group 33 matching tuples as 32+1, leaving reversed priority and both free-running fields separate");
+}
+
 void testEffectCensusOppositeWriteOrders()
 {
     EventFixture f;
@@ -1625,6 +1644,42 @@ void testEventContractionSharedSources()
             "Project a data notification through its producer without inheriting unrelated guards");
 }
 
+void testEventSiblings()
+{
+    EventPackingProfile f;
+    const ScopedEnvironment separateRoots("GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES", "1");
+    for (int i = 0; i < 31; ++i) {
+        const auto state = "field_" + std::to_string(i);
+        f.declareRegister(state);
+        f.write("load_" + state, state, f.clk, f.enable, f.data);
+    }
+    const auto bounded = f.pack({}, 15, true, 8, 8, false, true);
+    const auto& pass = bounded.partitionMetrics.eventContraction->mergeSiblings;
+    require(pass.accepted == 28 && pass.sameEvent == 28 && bounded.nodes.size() == 3 &&
+            std::ranges::all_of(bounded.nodes, [](const auto& n) { return n.members.size() <= 15; }),
+            "A shared nonempty wake must fill siblings only to K");
+    require(f.pack({}, 1, true, 8, 8, false, true).nodes.size() == 31,
+            "K=1 must bypass sibling contraction");
+
+    EventPackingProfile cycle;
+    cycle.write("first", "reg", cycle.clk, cycle.enable, cycle.data, 0);
+    cycle.write("middle", "reg", cycle.rst, cycle.secondEnable, cycle.data, 1);
+    cycle.write("last", "reg", cycle.clk, cycle.data, cycle.enable, 2);
+    const auto safe = cycle.pack({}, 15, true, 8, 8, false, true);
+    require(safe.partitionMetrics.eventContraction->mergeSiblings.cycles == 1 && safe.nodes.size() == 3,
+            "A sole neighbor on an indirect writer-order path cannot be skipped");
+
+    EventPackingProfile tie;
+    tie.declareRegister("third");
+    const auto a = tie.write("a", "reg", tie.clk, tie.enable, tie.data);
+    const auto b = tie.write("b", "second", tie.clk, tie.secondEnable, tie.data);
+    const auto c = tie.write("c", "third", tie.clk, tie.data, tie.enable);
+    const auto original = tie.pack({}, 2, false, 8, 8, true, false);
+    const auto ranked = tie.pack({}, 2, false, 8, 8, true, true);
+    require(ownerOf(original, b) < ownerOf(original, c) && ownerOf(ranked, a) < ownerOf(ranked, c) &&
+            ownerOf(ranked, c) < ownerOf(ranked, b), "A ready sibling should win the zero-saving tie");
+}
+
 void testEventPackingWakeAndGuard()
 {
     EventPackingProfile f;
@@ -2567,6 +2622,75 @@ void testEventWriteCones()
     node.members.insert(node.members.begin() + 3, barrier);
     require(!partition::planGuardedWrites(f.graph, node, {}, true).producers.contains(second),
             "A write-private cone cannot move past a task");
+}
+
+void testSharedWriteCones()
+{
+    EventFixture f;
+    const auto old = f.read("old", "reg");
+    const auto sum = f.add(grh::op::bitXor, "sum", {f.value(old), f.data});
+    const auto other = f.input("other");
+    const auto first = f.write("first", "reg", f.clk, f.enable, f.value(sum), 0);
+    const auto last = f.write("last", "reg", f.clk, other, f.value(sum), 1);
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto id = ownerOf(schedule, first);
+    const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+    const auto& guards = local.nodes.at(id).guards;
+    require(guards && guards->shared.size() == 1 && guards->shared[0].enables.size() == 2 &&
+            guards->shared[0].producers == std::vector<std::size_t>{0, 1} &&
+            partition::verifyLocalPlan(f.graph, schedule, local, 1).empty(),
+            "Both writes must share one preparation, including the old-state read");
+    for (const auto limit : {1, 64}) {
+        const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local,
+                                                 true, false, true, true, false, limit);
+        const auto& body = shape.nodes.at(id);
+        const auto test = std::ranges::find_if(body, [](const auto& s) {
+            return s.code.find(" || ") != std::string::npos;
+        });
+        require(test < std::ranges::find(body, first, &emit::Statement::operation) &&
+                activityStatement(body, sum) == "\n" &&
+                partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
+                "Emit one OR before either write and retain the original member slots");
+    }
+    const auto earlier = f.write("prior", "reg", f.clk, f.data, f.data, 2);
+    partition::Node node{partition::NodeKind::Combinational, {}, {old, sum, earlier, first, last}};
+    auto plan = partition::planGuardedWrites(f.graph, node, {}, true);
+    require(plan.shared.size() == 1 && plan.shared.front().producers == std::vector<std::size_t>{1},
+            "Keep the old-state read before an intervening write");
+    node.members[2] = first;
+    node.members[3] = f.task("barrier", "$display", f.clk, old, true);
+    require(partition::planGuardedWrites(f.graph, node, {}, true).shared.empty(),
+            "A union cannot straddle an external effect");
+    node.members = {old, sum, first, last};
+    f.graph.replaceOperand(last, 1, f.enable);
+    plan = partition::planGuardedWrites(f.graph, node, {}, true);
+    require(plan.shared.size() == 1 && plan.shared[0].enables == std::vector{f.enable},
+            "Deduplicate shared predicates even for independent write owners");
+
+    const auto late = f.invert("late", other);
+    node.members.insert(node.members.begin() + 3, late);
+    f.graph.replaceOperand(last, 1, f.value(late));
+    require(partition::planGuardedWrites(f.graph, node, {}, true).shared.empty(),
+            "A later write enable must be available at the first write");
+
+    const auto bounded = [](int ports, int enables, int length) {
+        EventFixture g;
+        partition::Node box;
+        auto data = g.data;
+        for (int i = 0; i < length; ++i) {
+            const auto op = g.invert("step_" + std::to_string(i), data);
+            box.members.push_back(op);
+            data = g.value(op);
+        }
+        std::vector<ValueId> inputs;
+        for (int i = 0; i < enables; ++i)
+            inputs.push_back(g.input("enable_" + std::to_string(i)));
+        for (int i = 0; i < ports; ++i)
+            box.members.push_back(g.write("port_" + std::to_string(i), "reg", g.clk, inputs[i % enables], data, i));
+        return partition::planGuardedWrites(g.graph, box, {}, true).sharedValues.size();
+    };
+    require(bounded(8, 4, 257) == 256 && bounded(9, 1, 1) == 0 && bounded(5, 5, 1) == 0,
+            "Enforce the per-block producer, owner and distinct enable limits");
 }
 
 void testEventConstantWrites()
@@ -4177,6 +4301,7 @@ int main()
         testEffectCensusConstantGuardAcrossStates();
         testEffectCensusConstantGuardWithinState();
         testEffectCensusOppositeWriteOrders();
+        testEffectGuardTuples();
         testEffectCensusExternalStateCone();
         testEffectCensusMutualStateReads();
         testPartitionStatsAndRegistration();
@@ -4196,6 +4321,7 @@ int main()
         testEventContractionPublication();
         testEventContractionSharedSources();
         testEventPackingWakeAndGuard();
+        testEventSiblings();
         testEventPackingStructuralOverlap();
         testEventPackingCrossDomain();
         testEventPackingMask();
@@ -4208,6 +4334,7 @@ int main()
         testEventArrayWriteAddress();
         testEventMixedLocalPlanning();
         testEventWriteCones();
+        testSharedWriteCones();
         testEventConstantWrites();
         testEventScalarCommit();
         testHandBuiltEventMixedPlanRoundTrip();

@@ -193,6 +193,8 @@ void writeEventContractionStats(std::ostream& output, const EventContractionMetr
     writePass("mergeOut1", metrics.mergeOut1);
     output << ',';
     writePass("mergeIn1", metrics.mergeIn1);
+    output << ',';
+    writePass("mergeSiblings", metrics.mergeSiblings);
     output << ",\n    \"semantic_nodes\": " << metrics.semanticNodes
            << ", \"supernodes\": " << metrics.supernodes
            << ", \"seconds\": " << metrics.seconds

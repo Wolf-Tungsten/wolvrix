@@ -166,7 +166,13 @@ void NodePlanner::planRegions()
         for (const auto member : producers)
             guards_[member] = owner;
     }
-    if (!guards.deferred.empty() || !guards.runs.empty())
+    for (std::size_t i = 0; i < guards.shared.size(); ++i) {
+        for (const auto member : guards.shared[i].producers)
+            guards_[member] = count + i;
+        for (const auto target : guards.shared[i].targets)
+            guards_[target] = target;
+    }
+    if (!guards.deferred.empty() || !guards.runs.empty() || !guards.shared.empty())
         plan_.guards = std::make_shared<const GuardedWrites>(std::move(guards));
 }
 

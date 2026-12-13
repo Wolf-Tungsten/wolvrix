@@ -144,8 +144,15 @@ bool LocalRules::availableIn(ValueId value, std::size_t member) const
     if (guards_.empty())
         return true;
     const auto producer = positions_->find(graph_.valueDef(plan_.canonical(value)));
-    return producer == positions_->end() || guardOf(producer->second) == partition::noNode ||
-           guardOf(producer->second) == guardOf(member);
+    if (producer == positions_->end()) return true;
+    const auto from = guardOf(producer->second);
+    const auto to = guardOf(member);
+    if (from == partition::noNode || from == to) return true;
+    // Only a recorded write owner implies the disjunction. In particular,
+    // an unguarded expression cannot reuse a conditional assignment.
+    if (from < node_.members.size() || to >= node_.members.size() || !plan_.guards) return false;
+    const auto& targets = plan_.guards->shared.at(from - node_.members.size()).targets;
+    return std::ranges::find(targets, to) != targets.end();
 }
 
 void LocalRules::simplifyArrayCreateRead(std::size_t index, std::size_t source, ValueId result,

@@ -141,6 +141,7 @@ struct EventContractionPassMetrics {
 struct EventContractionMetrics {
     EventContractionPassMetrics mergeOut1;
     EventContractionPassMetrics mergeIn1;
+    EventContractionPassMetrics mergeSiblings;
     std::size_t semanticNodes = 0;
     std::size_t supernodes = 0;
     double seconds = 0;

@@ -653,7 +653,8 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
         if (type.kind != ValueType::Logic || type.shape.empty()) continue;
         const auto leaves = shapeElements(type.shape);
         const auto leafWidth = type.leafWidth();
-        if (!leaves || *leaves == 0 || *leaves > 16384 || leafWidth <= 0 || leafWidth > 4096 ||
+        constexpr std::size_t maxSplitLeaves = 64;
+        if (!leaves || *leaves == 0 || *leaves > maxSplitLeaves || leafWidth <= 0 || leafWidth > 4096 ||
             static_cast<uint64_t>(*leaves) * static_cast<uint64_t>(leafWidth) != static_cast<uint64_t>(type.width))
             continue;
         const auto init = scalarInitialValues(graph, state.declaration, type, *leaves, leafWidth);

@@ -624,40 +624,73 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
                 !simplify::constantEnable(graph, writeEnable(graph, op)))
                 runForMember[i] = singles + i;
         }
-        // Propagate ownership backwards through the local data cone. A value
-        // is eligible only when every use is already inside the same guard.
+        // Propagate only through data uses. A run is one owner, identified
+        // by its first write, even when several of its ports use the value.
+        using OwnerSet = std::vector<std::size_t>;
+        std::vector<OwnerSet> owners(node.members.size());
+        for (std::size_t i = 0; i < node.members.size(); ++i) {
+            const auto run = runForMember[i];
+            if (run != noNode) owners[i].push_back(run < singles ? plan.runs[run].begin : i);
+        }
+        using ConeKey = std::pair<std::size_t, std::vector<uint32_t>>;
+        std::map<ConeKey, std::size_t> blocks;
+        const auto share = [&](const OwnerSet& targets, std::size_t member) {
+            std::map<uint32_t, ValueId> enables;
+            for (const auto target : targets) {
+                const auto enable = writeEnable(graph, node.members[target]);
+                const auto def = positions.find(graph.valueDef(enable));
+                if (def != positions.end() && (def->second >= targets.front() || !owners[def->second].empty()))
+                    return false;
+                const auto root = canonicalCopyRoot(graph, enable);
+                if (simplify::logicConstant(graph, root)) return false;
+                // Predicate spelling must be available in this box even if
+                // its canonical copy root is across a publication boundary.
+                enables.try_emplace(root.index, enable);
+            }
+            if (enables.size() > 4) return false;
+            ConeKey key{targets.front(), {}};
+            for (const auto& [id, enable] : enables) key.second.push_back(id);
+            const auto [it, inserted] = blocks.try_emplace(std::move(key), plan.shared.size());
+            if (inserted) {
+                auto& block = plan.shared.emplace_back();
+                block.firstTarget = targets.front();
+                for (const auto& [id, enable] : enables) block.enables.push_back(enable);
+            }
+            auto& block = plan.shared[it->second];
+            if (block.producers.size() >= 256) return false;
+            block.producers.push_back(member);
+            for (const auto target : targets)
+                if (std::ranges::find(block.targets, target) == block.targets.end())
+                    block.targets.push_back(target);
+            return true;
+        };
         for (std::size_t i = node.members.size(); i-- > 0;) {
-            if (runForMember[i] != partition::noNode) continue;
+            if (runForMember[i] != noNode) continue;
             const auto op = node.members[i];
             const auto kind = graph.opKind(op);
             const auto results = graph.opResults(op);
             if (results.size() != 1 || protectedValue(results.front()) || kind == simplify::fixedPoint)
                 continue;
             const auto value = results.front();
-            auto run = partition::noNode;
-            bool privateToRun = true;
-            const auto users = graph.valueUsers(value);
-            for (const auto& use : users) {
+            OwnerSet targets;
+            const auto owned = [&](const auto& use) {
                 const auto user = positions.find(use.operation);
-                if (user == positions.end()) {
-                    privateToRun = false;
-                    break;
+                if (user == positions.end() || user->second <= i || owners[user->second].empty()) return false;
+                if (partition::isWrite(graph.opKind(use.operation)) &&
+                    (lowerEvent ? use.operandIndex != dataOperand(graph, use.operation)
+                                : value == writeEnable(graph, use.operation)))
+                    return false;
+                for (const auto owner : owners[user->second]) {
+                    if (std::ranges::find(targets, owner) != targets.end()) continue;
+                    if (targets.size() == (lowerEvent ? 8 : 1)) return false;
+                    targets.push_back(owner);
                 }
-                const auto useRun = runForMember[user->second];
-                // Single writes test the enable, mask and indices before
-                // preparation. Shared runs prepare before per-port checks.
-                if (user->second <= i || useRun == partition::noNode ||
-                    (run != partition::noNode && useRun != run) ||
-                    (useRun < singles ? value == plan.runs[useRun].enable :
-                        user->second == useRun - singles && use.operandIndex != dataOperand(graph, use.operation))) {
-                    privateToRun = false;
-                    break;
-                }
-                run = useRun;
-            }
-            if (!privateToRun || run == partition::noNode) continue;
-            const auto target = run < singles ? plan.runs[run].begin : run - singles;
-            if (eventTwoLayer && epochs[i] != epochs[target])
+                return true;
+            };
+            if (!std::ranges::all_of(graph.valueUsers(value), owned) || targets.empty()) continue;
+            std::ranges::sort(targets);
+            const auto target = targets.front();
+            if (eventTwoLayer && (epochs[i] != epochs[target] || epochs[i] != epochs[targets.back()]))
                 continue;
             if (partition::isRead(kind)) {
                 // Reads inside the guard must still see the round-entry
@@ -668,12 +701,24 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
             } else if (operationEffect(graph, op) != OpEffect::Pure) {
                 continue;
             }
-            auto& producers = run < singles ? plan.runs[run].producers : plan.producers[node.members[target]];
-            if (run >= singles && producers.size() >= 256) continue;
-            runForMember[i] = run;
-            producers.push_back(i);
-            plan.deferred.insert(value);
+            if (targets.size() > 1) {
+                if (!share(targets, i)) continue;
+                plan.sharedValues.insert(value);
+            } else {
+                const auto run = runForMember[target];
+                auto& producers = run < singles ? plan.runs[run].producers : plan.producers[node.members[target]];
+                if (run >= singles && producers.size() >= 256) continue;
+                producers.push_back(i);
+                plan.deferred.insert(value);
+            }
+            owners[i] = std::move(targets);
         }
+        // A shared input dominates its consumers. At the same insertion
+        // point its enable set is either identical or a strict superset.
+        std::ranges::stable_sort(plan.shared, [](const auto& a, const auto& b) {
+            return a.firstTarget != b.firstTarget ? a.firstTarget < b.firstTarget : a.enables.size() > b.enables.size();
+        });
+        for (auto& block : plan.shared) std::ranges::reverse(block.producers);
         for (auto& run : plan.runs) std::ranges::reverse(run.producers);
         for (auto& [_, producers] : plan.producers) std::ranges::reverse(producers);
         if (lowerEvent) return plan;
@@ -1292,7 +1337,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             }
             commits.clear();
         };
-        std::size_t loadIndex = 0, conditionIndex = 0, runIndex = 0;
+        std::size_t loadIndex = 0, conditionIndex = 0, runIndex = 0, sharedIndex = 0;
         std::string runEnabled;
         const auto endSegment = [&] {
             const auto size = batch.statements.size();
@@ -1331,6 +1376,25 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     }
                     continue;
                 }
+            }
+            while (sharedIndex < guards.shared.size() && guards.shared[sharedIndex].firstTarget == begin) {
+                const auto& block = guards.shared[sharedIndex++];
+                privateLoads = loads ? *loads : ValueNames{};
+                privateConditions = conditions ? *conditions : ValueNames{};
+                std::string predicate, body;
+                for (const auto enable : block.enables) {
+                    if (!predicate.empty()) predicate += " || ";
+                    predicate += scope.predicate(enable);
+                }
+                for (const auto producer : block.producers) {
+                    body += emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                    body += emitProducer(inside, producer, false, false);
+                }
+                if (!body.empty()) {
+                    batch.statements.push_back({{}, guarded(predicate, body)});
+                    ++extraStatements;
+                }
+                batch.guardedValues += block.producers.size();
             }
             const bool grouped = runIndex < guards.runs.size() && guards.runs[runIndex].begin <= begin;
             const std::string* candidate = nullptr;
@@ -1432,7 +1496,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 continue;
             }
             const auto results = graph.opResults(op);
-            if (results.size() == 1 && guards.deferred.contains(results.front())) {
+            if (results.size() == 1 && (guards.deferred.contains(results.front()) ||
+                                        guards.sharedValues.contains(results.front()))) {
                 // Retain the operation's scheduled position for shape
                 // verification. The guarded writer emits its construction.
                 batch.statements.push_back({op, "\n"});
@@ -1443,6 +1508,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                                                                    : operations.size());
                 while (i < limit && arrayWrite(graph, states, operations[i]) &&
                        !guards.producers.contains(operations[i]) &&
+                       (sharedIndex == guards.shared.size() || guards.shared[sharedIndex].firstTarget != i) &&
                        (loadIndex == outerLoads.size() || outerLoads[loadIndex]->member != i) &&
                        (conditionIndex == outerConditions.size() || outerConditions[conditionIndex]->member != i)) ++i;
                 if (i - begin > maxFunctionOps || (slots && i - begin > 1)) {

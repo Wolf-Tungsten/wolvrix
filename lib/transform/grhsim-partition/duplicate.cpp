@@ -1,18 +1,23 @@
 #include "transform/grhsim-partition/partition.hpp"
 
+#include "event-semantic-nodes.hpp"
 #include "structure-phases.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-guide/size.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
+#include "transform/grhsim-partition/events.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <map>
 #include <ostream>
+#include <ranges>
 #include <stdexcept>
 #include <tuple>
 
@@ -402,6 +407,206 @@ SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::opti
     if (budget)
         StructurePhases{graph}.record("SplitSharedValues", schedule.units);
     return metrics;
+}
+
+void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::size_t threads)
+{
+    if (schedule.partitionMode != PartitionMode::EventTwoLayer ||
+        !std::isfinite(epsilon) || epsilon < 0 || epsilon > 1)
+        throw std::invalid_argument("Event write duplication requires event-two-layer and epsilon in [0, 1]");
+    if (epsilon == 0 || !schedule.copies.empty())
+        return;
+    schedule.epsilon = epsilon;
+    if (schedule.units.empty() || !schedule.boundaryCost)
+        return;
+
+    struct Reader {
+        OperationId operation;
+        std::size_t operand;
+    };
+    struct Split {
+        std::vector<OperationId> cone;
+        std::vector<Reader> readers;
+    };
+    std::vector<Split> splits;
+    {
+        const auto identities = collectDetectorIdentities(graph);
+        const auto events = analyzeEvents(graph, schedule.cones, &identities);
+        // Preview the actual A2/A3 owners. Readers sharing one destination
+        // need only one copy, even when the value occurs at many operands.
+        const auto ownership = formEventNodes(graph, schedule, events,
+                                             collectEffectAggregation(graph, schedule.cones, events), {});
+        const auto owner = [&](OperationId op) {
+            return op ? ownership.ownerByOp[op.index] : kNoCensusNode;
+        };
+        const auto operations = graph.operations();
+        const auto maxIndex = std::ranges::max(operations, {}, &OperationId::index).index;
+        std::vector<uint8_t> sharedPhase(static_cast<std::size_t>(maxIndex) + 1);
+        for (const auto op : schedule.cones.event)
+            sharedPhase[op.index] = true;
+        for (const auto op : schedule.cones.output)
+            sharedPhase[op.index] = true;
+        auto visible = simplify::externalPortValues(graph);
+        visible.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
+        for (const auto& family : schedule.decodeFamilies) {
+            visible.insert(family.input);
+            for (const auto& row : family.rows)
+                visible.insert(row.result);
+        }
+
+        const auto size = [&](OperationId op) {
+            return guide::estimateEmissionSize(graph.opKind(op), guide::emissionSizeWidth(graph, op));
+        };
+        std::size_t originalSize = 0;
+        for (const auto op : operations)
+            originalSize += size(op).value_or(1);
+        auto remaining = static_cast<std::size_t>(originalSize * epsilon);
+        const auto cloneable = [&](OperationId op) {
+            const auto* source = events.find(op);
+            if (!source || source->selfEvent != emptyEvent || source->userEvent == emptyEvent ||
+                sharedPhase[op.index] || !cheapOperation(graph, op) || !canCloneOperation(graph, op) ||
+                graph.isDeclaredSymbol(graph.operationSymbol(op)))
+                return false;
+            const auto result = graph.opResults(op).front();
+            return !visible.contains(result) && !graph.isDeclaredSymbol(graph.valueSymbol(result));
+        };
+        std::vector<uint32_t> rank(sharedPhase.size());
+        for (uint32_t i = 0; i < schedule.units.size(); ++i)
+            rank[schedule.units[i].index] = i;
+        std::vector<uint8_t> reserved(sharedPhase.size());
+        std::vector<OperationId> cone;
+        std::vector<ValueId> inputs;
+        std::map<uint32_t, std::vector<Reader>> groups;
+        std::unordered_set<uint32_t> pinned;
+        for (const auto producer : schedule.units | std::views::reverse) {
+            if (!remaining)
+                break;
+            const auto results = graph.opResults(producer);
+            if (results.size() != 1 || graph.valueUsers(results.front()).size() < 2 ||
+                reserved[producer.index] || !cloneable(producer))
+                continue;
+            const auto value = results.front();
+            const auto uses = graph.valueUsers(value);
+            const auto source = owner(producer);
+            groups.clear();
+            pinned.clear();
+            for (const auto& use : uses) {
+                const auto op = use.operation;
+                const auto* reader = events.find(op);
+                if (!reader || reader->userEvent == emptyEvent || !events.isComputeUse(op, use.operandIndex))
+                    continue;
+                const auto operands = graph.opOperands(op);
+                const auto kind = graph.opKind(op);
+                const auto data = dialect::grhsim::writerDataOperandIndex(kind, operands.size());
+                const bool writeData = data && *data == use.operandIndex && std::ranges::count(operands, value) == 1;
+                const bool pureReader = reader->selfEvent == emptyEvent && operationEffect(graph, op) == OpEffect::Pure &&
+                                        kind != simplify::fixedPoint;
+                const auto domain = reader->selfEvent == emptyEvent ? reader->userEvent : reader->selfEvent;
+                const auto destination = owner(op);
+                if ((!writeData && !pureReader) || destination == kNoCensusNode || destination == source ||
+                    ownership.decodeFamilyByNode[destination] != kNoCensusNode || sharedPhase[op.index] ||
+                    events.outsideUserReasons(op, use.operandIndex) || events.event(domain).kind != EventKind::Gate ||
+                    (writeData && eventContains(events.event(domain), events.event(events.find(producer)->userEvent)))) {
+                    pinned.insert(destination);
+                    continue;
+                }
+                groups[destination].push_back({op, use.operandIndex});
+            }
+            for (const auto destination : pinned)
+                groups.erase(destination);
+            if (groups.empty() || pinned.size() > 1 || (pinned.empty() && groups.size() == 1))
+                continue;
+
+            // Copy the complete private expression. Exposing a previously
+            // private input would merely exchange one publication for another.
+            cone.assign(1, producer);
+            inputs.clear();
+            std::size_t cost = 0;
+            bool feasible = true;
+            for (std::size_t i = 0; feasible && i < cone.size(); ++i) {
+                const auto member = cone[i];
+                const auto weight = size(member);
+                if (!weight || *weight > remaining - cost || !cloneable(member) || reserved[member.index]) {
+                    feasible = false;
+                    break;
+                }
+                cost += *weight;
+                if (static_cast<long double>(schedule.wakeCost) * cost >= schedule.boundaryCost) {
+                    feasible = false;
+                    break;
+                }
+                for (const auto input : graph.opOperands(member)) {
+                    const auto def = graph.valueDef(input);
+                    if (owner(def) == kNoCensusNode || graph.opKind(def) == op::constant)
+                        continue;
+                    if (owner(def) == source) {
+                        if (std::ranges::find(cone, def) == cone.end())
+                            cone.push_back(def);
+                    } else if (std::ranges::find(inputs, input) == inputs.end()) {
+                        inputs.push_back(input);
+                    }
+                }
+            }
+            if (!feasible)
+                continue;
+            std::ranges::sort(cone, {}, [&](OperationId op) { return rank[op.index]; });
+            // One destination removes at most one notification. Require all
+            // external inputs to be available there already. Leave an original
+            // reader in place even if every domain is eligible.
+            for (const auto& [destination, readers] : groups) {
+                const bool addsInput = std::ranges::any_of(inputs, [&](ValueId input) {
+                    return owner(graph.valueDef(input)) != destination &&
+                           std::ranges::none_of(graph.valueUsers(input), [&](const auto& use) {
+                               return owner(use.operation) == destination && events.isComputeUse(use.operation, use.operandIndex);
+                           });
+                });
+                if (addsInput)
+                    pinned.insert(destination);
+            }
+            if (pinned.size() > 1)
+                continue;
+            // Price the entire split before consuming budget. Partial splits
+            // leave a shared root published and pay for extra producer work.
+            if (pinned.empty()) {
+                const auto original = std::ranges::min_element(groups, {}, [](const auto& group) {
+                    return std::ranges::min_element(group.second, {}, [](Reader r) { return r.operation.index; })
+                        ->operation.index;
+                });
+                groups.erase(original);
+            } else {
+                groups.erase(*pinned.begin());
+            }
+            if (groups.empty() || cost > remaining / groups.size())
+                continue;
+            for (const auto& [destination, readers] : groups) {
+                splits.push_back({cone, readers});
+                remaining -= cost;
+            }
+            for (const auto member : cone)
+                reserved[member.index] = true;
+            for (const auto input : inputs)
+                reserved[graph.valueDef(input).index] = true;
+        }
+    }
+    if (splits.empty())
+        return;
+    std::unordered_map<ValueId, ValueId, ValueIdHash> replacements;
+    for (const auto& split : splits) {
+        replacements.clear();
+        for (const auto member : split.cone) {
+            const auto [copy, replica] = cloneProducer(graph, member, [&](ValueId input) {
+                const auto it = replacements.find(input);
+                return it == replacements.end() ? input : it->second;
+            });
+            replacements.emplace(graph.opResults(member).front(), replica);
+            schedule.copies.push_back({member, copy, noNode});
+        }
+        const auto root = replacements.at(graph.opResults(split.cone.back()).front());
+        for (const auto& reader : split.readers)
+            graph.replaceOperand(reader.operation, reader.operand, root);
+    }
+    schedule.cones = classifyCones(graph, threads, false, {}, true);
+    coarsenGraph(graph, schedule, threads);
 }
 
 void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& options,

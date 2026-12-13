@@ -4,6 +4,7 @@
 #include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-partition/local.hpp"
 #include "transform/grhsim-partition/shape.hpp"
+#include "transform/grhsim-partition/skeleton.hpp"
 #include "transform/pass_factory.hpp"
 
 #include "grhsim_emit_trace.hpp"
@@ -1084,8 +1085,8 @@ public:
           interpreter(fixture.design, fixture.graph, schedule, probes(fixture.graph)),
           name_(name), schedule_(schedule), model_(name), graph_(fixture.graph) {}
 
-    void checkModel(EventTwoLayerFixture& fixture, bool disk = false) {
-        model_.run(fixture.design, schedule_, disk);
+    void checkModel(EventTwoLayerFixture& fixture, bool disk = false, const EventModelOptions& options = {}) {
+        model_.run(fixture.design, schedule_, disk, options);
     }
 
     Observation check(const Inputs& inputs, std::initializer_list<ExpectedEventRound> expectedRounds) {
@@ -1481,7 +1482,8 @@ void testEventTwoLayerDerivedClock() {
     expectNumber(second.outputs, "out", 1);
     trace.check({{"clk", 0}}, {{0, true, false}});
     expectNumber(trace.check({{"clk", 1}}, {{1, true, true, false, true}, {1, true, true}}).outputs, "out", 0);
-    trace.checkModel(fixture);
+    // Put the state read and the derived detector in distinct Event scopes.
+    trace.checkModel(fixture, false, {.maxFunctionOps = 1});
 }
 
 void testEventTwoLayerLatchFeedback() {
@@ -1587,7 +1589,7 @@ void testEventTwoLayerAsyncReset() {
     expectNumber(trace.check({{"reset", 0}}, {{0, true, false}}).outputs, "out", 0);
     trace.check({{"clk", 0}}, {{0, true, false}});
     expectNumber(trace.check({{"clk", 1}}, {{1, true, true}}).outputs, "out", 58);
-    trace.checkModel(fixture);
+    trace.checkModel(fixture, false, {.maxFunctionOps = 1});
 }
 
 void testEventTwoLayerNbaWake() {
@@ -2665,7 +2667,13 @@ void checkSegmentRejection(const Graph& graph, const transform::event_staged::Se
     require(guard != fields.end(), "Missing frame-backed guard fixture field");
     fields.erase(guard);
     check("frame");
-    std::cout << "PASS verifyShape rejected invalid segment boundary and missing guard frame field\n";
+    broken = *plan.shape;
+    auto& callGuards = broken.nodeSegments[node].callGuards;
+    const auto sampled = std::ranges::find_if(callGuards, [](const auto& value) { return !value.empty(); });
+    require(sampled != callGuards.end() && callGuards.front().empty(), "Missing a guard sampled in a later segment");
+    callGuards.front() = *sampled;
+    check("frame");
+    std::cout << "PASS verifyShape rejected invalid segment boundary, missing frame field and unsampled guard\n";
 }
 
 using SegmentInspection = std::function<void(const Graph&, const transform::event_staged::SessionPlan&,
@@ -2752,7 +2760,9 @@ void testGuardSegmentation() {
             "Guard fixture must put both ordered writes and all other writers in one box");
     const std::vector<Inputs> steps{{{"clk", 0}, {"enable", 1}, {"data", 55}}, {{"clk", 1}},
                                     {{"clk", 0}, {"data", 143}}, {{"clk", 1}, {"enable", 0}},
-                                    {{"clk", 0}, {"enable", 1}}, {{"clk", 1}}};
+                                    {{"clk", 0}, {"data", 211}}, {{"clk", 1}},
+                                    {{"clk", 0}, {"enable", 1}, {"data", 99}}, {{"clk", 1}}};
+    std::vector<std::string> guardedCalls;
     checkCompiledSegmentation(fixture, schedule, node, "long-guard", steps, false,
         [&](const auto& shapedGraph, const auto& plan, auto owner) {
             const auto& shape = *plan.shape;
@@ -2761,7 +2771,8 @@ void testGuardSegmentation() {
                 return run.end - run.begin == writers.size() && !run.producers.empty();
             }), "Guard fixture needs one long sampled enable with private producers");
             const auto& statements = shape.nodes[owner];
-            const auto& fields = shape.nodeSegments[owner].fields;
+            const auto& segments = shape.nodeSegments[owner];
+            const auto& fields = segments.fields;
             const auto guard = std::ranges::find_if(fields, [](const auto& field) {
                 return field.find("grh_write_enabled_") != std::string::npos;
             });
@@ -2773,16 +2784,45 @@ void testGuardSegmentation() {
                 return s.code.find(field + " = ") != std::string::npos;
             }) == 1,
                     "The enable must be sampled once");
+            require(segments.callGuards.size() == segments.ends.size(),
+                    "The long shared enable must reach the segment callers");
+            const auto condition = "if (" + field + ")";
+            bool guardedPreparation = false;
+            bool guardedWriter = false;
             std::vector<OperationId> emitted;
-            for (const auto& statement : statements)
-                if (std::ranges::find(scheduled, statement.operation) != scheduled.end()) {
-                    require(statement.code.find("if (" + field + ")") != std::string::npos,
-                            "Write escaped the sampled guard");
-                    emitted.push_back(statement.operation);
+            std::size_t begin = 0;
+            for (std::size_t segment = 0; segment < segments.ends.size(); ++segment) {
+                const auto& callGuard = segments.callGuards[segment];
+                bool containsWriter = false;
+                for (; begin < segments.ends[segment]; ++begin) {
+                    const auto& statement = statements[begin];
+                    if (!callGuard.empty()) {
+                        require(callGuard == field && statement.code.find(field) == std::string::npos,
+                                "A guarded callee must neither sample nor retest its caller's enable");
+                    }
+                    if (std::ranges::find(scheduled, statement.operation) != scheduled.end()) {
+                        require(!callGuard.empty() || statement.code.find(condition) != std::string::npos,
+                                "Write escaped the sampled guard");
+                        containsWriter = true;
+                        emitted.push_back(statement.operation);
+                    }
                 }
+                if (callGuard.empty()) continue;
+                guardedPreparation |= !containsWriter;
+                guardedWriter |= containsWriter;
+                guardedCalls.push_back(condition + " compute_node_" + std::to_string(owner) +
+                                       "_segment_" + std::to_string(segment) + "(");
+            }
+            require(guardedPreparation && guardedWriter,
+                    "The caller must guard both private data preparation and subsequent writes");
             require(emitted == scheduled, "Segmented writes differ from the writer schedule");
             checkSegmentRejection(shapedGraph, plan, owner);
         }, 8);
+    std::string generated;
+    for (const auto& entry : fs::directory_iterator(eventModelWork / "long-guard-on/model"))
+        if (entry.path().extension() == ".cpp") generated += fileBytes(entry.path());
+    for (const auto& call : guardedCalls)
+        require(generated.find(call) != std::string::npos, "Missing guarded call in emitted model: " + call);
 }
 
 void testExpressionSegmentation(std::size_t members) {
@@ -3174,12 +3214,51 @@ void testStringConstants() {
     testDynamicStringMux();
 }
 
+void testEventComputeWordRuns() {
+    EventTwoLayerFixture fixture;
+    auto& graph = fixture.graph;
+    const auto clk = input(graph, "clk");
+    const auto data = input(graph, "data");
+    constexpr auto slots = 2 * transform::emit::activityWordBits + 1;
+    for (std::size_t i = 0; i < slots; ++i) {
+        const auto name = "q" + std::to_string(i);
+        const auto enable = input(graph, "enable_" + name);
+        state(graph, name, logic(), "1'b0");
+        write(graph, "write_" + name, name, 0, {enable, data, clk});
+        graph.bindOutputPort("out_" + name, read(graph, name, logic()));
+    }
+    SessionStore session;
+    runEventPass(fixture.design, session, "grhsim-simplify-two-state");
+    simplifyGraph(graph);
+    const auto schedule = fixture.scheduleNormalizedGraph();
+    require(schedule.compute.size() == slots, "Expected two full Compute words and a one-bit tail");
+
+    staged::SkeletonOptions options;
+    options.activityWordRegisters = true;
+    options.maxFunctionOps = 2;
+    auto shape = staged::planShape(fixture.design, graph, schedule, 1, options.maxFunctionOps,
+                                   false, nullptr, false, options.activityWordRegisters);
+    const auto skeleton = staged::planSkeleton(graph, schedule, std::move(shape), options, 1);
+    std::size_t guards = 0;
+    for (const auto& function : skeleton.functions) {
+        if (function.name.starts_with("p_compute_batch_")) {
+            for (const auto& statement : function.statements)
+                guards += statement.code.starts_with("if (has_event && ");
+        }
+        if (function.name.starts_with("compute_word_"))
+            require((function.parameters.find("eligible") != std::string::npos) == (function.name == "compute_word_2"),
+                    "Only the final partial word should require an eligibility mask");
+    }
+    require(guards == 2, "Consecutive clock-domain words must share one guard per Compute batch");
+}
+
 void testEventTwoLayerTiming() {
     struct DirectedCase {
         std::string_view name;
         void (*run)();
     };
     const DirectedCase cases[] {
+        {"compute-word-runs", testEventComputeWordRuns},
         {"counter", [] { testEventTwoLayerCounter(false); }},
         {"input-capture", testEventTwoLayerInputCapture},
         {"derived-clock", testEventTwoLayerDerivedClock},

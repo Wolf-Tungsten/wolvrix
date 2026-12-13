@@ -1296,11 +1296,14 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     schedule.compute.clear();
     schedule.states.clear();
     schedule.boundaries.clear();
-    schedule.copies.clear();
+    // A1 rewrites the graph before grouping. Repacking that graph retains its copy provenance.
+    if (schedule.partitionMode != PartitionMode::EventTwoLayer) {
+        schedule.copies.clear();
+        schedule.epsilon = 0.0;
+    }
     schedule.decodeFamilies.clear();
     schedule.duplicateMetrics.reset();
     schedule.structureCrossValuePacking.reset();
-    schedule.epsilon = 0.0;
     auto& metrics = schedule.partitionMetrics;
     metrics = {.units = units.size()};
     StructurePhases phases(graph);
@@ -1308,6 +1311,17 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         if (units.size() >= noUnit)
             throw std::invalid_argument("Too many stage-two partition units");
         partitionEventNodes(graph, schedule, threads, model, semanticOwnership);
+        if (!schedule.copies.empty()) {
+            std::unordered_map<OperationId, Copy*, OperationIdHash> pending;
+            for (auto& copy : schedule.copies)
+                pending.emplace(copy.copy, &copy);
+            for (NodeId id = 0; id < schedule.nodes.size(); ++id) {
+                for (const auto op : schedule.nodes[id].members) {
+                    if (const auto found = pending.find(op); found != pending.end())
+                        found->second->destination = id;
+                }
+            }
+        }
         phases.record("EventTwoLayer", schedule);
         return;
     }

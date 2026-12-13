@@ -47,6 +47,7 @@ constexpr std::pair<std::string_view, Step> steps[] = {
 };
 
 struct ShapeOptions {
+    emit::ComputeDispatch dispatch = emit::ComputeDispatch::Switch;
     std::size_t maxFunctionOps = 64;
     std::optional<std::size_t> segmentMaxOps;
     bool dynamicCounts = false;
@@ -101,6 +102,7 @@ struct Options {
     std::filesystem::path partitionProfile;
     std::filesystem::path semanticOwnershipOutput;
     std::optional<bool> eventContract;
+    bool requirePublicationSaving = false;
 };
 
 struct SessionEffectCensus {
@@ -178,12 +180,14 @@ void writeEventContractionStats(std::ostream& output, const EventContractionMetr
                << ", \"accepted\": " << pass.accepted
                << ", \"same_event\": " << pass.sameEvent
                << ", \"finite_widening\": " << pass.finiteWidening
+               << ", \"accepted_top\": " << pass.acceptedTop
                << ", \"rule1\": " << pass.rule1
                << ", \"rule2_readers\": " << pass.rule2Readers
                << ", \"rule2_upstream\": " << pass.rule2Upstream
                << ", \"cycles\": " << pass.cycles
                << ", \"cycle_budget\": " << pass.cycleBudget
-               << ", \"top_widening\": " << pass.topWidening << '}';
+               << ", \"top_widening\": " << pass.topWidening
+               << ", \"cost\": " << pass.cost << '}';
     };
     output << ",\n  \"event_contraction\": {";
     writePass("mergeOut1", metrics.mergeOut1);
@@ -236,6 +240,8 @@ void writeStats(const std::filesystem::path& path, const Graph& graph, const Sch
     output << ",\n  \"published_values\": " << published;
     if (crossNodeValues || schedule.partitionMode == PartitionMode::EventTwoLayer)
         output << ",\n  \"cross_node_values\": " << count;
+    if (schedule.partitionMode == PartitionMode::EventTwoLayer && schedule.epsilon > 0)
+        output << ",\n  \"event_write_copies\": " << schedule.copies.size();
     if (const auto& metrics = schedule.duplicateMetrics) {
         const auto writeCensus = [&](std::string_view name, const DuplicateCensus& census) {
             output << "\n    \"" << name << "\": {\"node_count\": " << census.nodes
@@ -276,8 +282,26 @@ void writeStats(const std::filesystem::path& path, const Graph& graph, const Sch
                << ", \"b2_seconds\": " << packing->b2Seconds
                << ", \"b3_seconds\": " << packing->b3Seconds
                << ", \"b2_peak_rss_kib\": " << packing->b2PeakRssKiB
-               << ", \"b3_peak_rss_kib\": " << packing->b3PeakRssKiB
-               << '}';
+               << ", \"b3_peak_rss_kib\": " << packing->b3PeakRssKiB;
+        if (packing->structuralWakeCost)
+            output << ", \"structural_wake_cost\": true"
+                   << ", \"mixed_candidates\": " << packing->mixedCandidates
+                   << ", \"mixed_upstream\": " << packing->mixedUpstream
+                   << ", \"mixed_boxes\": " << packing->mixedBoxes;
+        if (const auto& savings = packing->savings) {
+            const auto writeCuts = [&](std::string_view name, const EventPackingCuts& cuts) {
+                output << ", \"" << name << "\": {\"boxes\": " << cuts.boxes
+                       << ", \"multi_cluster_boxes\": " << cuts.multiClusterBoxes
+                       << ", \"zero_saving_boxes\": " << cuts.zeroSavingBoxes
+                       << ", \"internalized_values\": " << cuts.internalizedValues << '}';
+            };
+            output << ", \"publication_saving\": {\"cluster_publications\": " << savings->clusterPublications
+                   << ", \"rejected_intervals\": " << savings->rejectedIntervals;
+            writeCuts("unrestricted", savings->unrestricted);
+            writeCuts("selected", savings->selected);
+            output << '}';
+        }
+        output << '}';
     }
     if (const auto& guide = schedule.partitionMetrics.eventGuide) {
         output << ",\n  \"event_guide\": {\"samples\": " << guide->samples
@@ -391,6 +415,13 @@ public:
                         mode == previousMode && capacity == schedule.capacity
                             ? schedule.eventContract : mode == PartitionMode::EventTwoLayer && capacity > 1);
                     checkEventConfiguration(mode, capacity, eventContract, schedule.cones.activityDrivenOutputs);
+                    if (options_.duplication.epsilon > 0 &&
+                        (mode != PartitionMode::EventTwoLayer || guideModel.sampleCount()))
+                        throw std::invalid_argument("Stage-two merge -epsilon requires zero-sample event-two-layer");
+                    if (mode != previousMode) {
+                        schedule.copies.clear();
+                        schedule.epsilon = 0;
+                    }
                     if (!options_.semanticOwnershipOutput.empty() && mode != PartitionMode::EventTwoLayer)
                         throw std::invalid_argument("-semantic-ownership-output requires -partition-mode=event-two-layer");
                     if (!options_.partitionProfile.empty() &&
@@ -410,6 +441,7 @@ public:
                     schedule.partitionMode = mode;
                     schedule.capacity = capacity;
                     schedule.eventContract = eventContract;
+                    schedule.requirePublicationSaving = options_.requirePublicationSaving;
                     schedule.unboundedSameSource = options_.unboundedSameSource;
                     schedule.exactWakeSources = options_.exactWakeSources;
                     schedule.sameSourceAdjacent = options_.sameSourceAdjacent;
@@ -469,6 +501,8 @@ public:
                             throw std::runtime_error("Cannot open semantic ownership output " +
                                                      options_.semanticOwnershipOutput.string());
                     }
+                    if (options_.duplication.epsilon > 0)
+                        splitEventWriteData(graph, schedule, options_.duplication.epsilon, options_.threads);
                     partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr,
                                    guideModel, semanticOwnership.is_open() ? &semanticOwnership : nullptr);
                     if (semanticOwnership.is_open()) {
@@ -913,7 +947,7 @@ private:
                                 options.dynamicCounts, plan->local ? &*plan->local : nullptr,
                                 options.preciseRoundContinuation, options.activityWordRegisters,
                                 options.elidePerfCounters, segmentLargeSupernodes, options.sampleState,
-                                segmentMaxOps);
+                                segmentMaxOps, options.dispatch == emit::ComputeDispatch::GsimByte);
         if (plan->schedule.partitionMode == PartitionMode::EventTwoLayer) {
             const auto& shape = *plan->shape;
             std::size_t accumulatorNodes = 0;
@@ -1075,8 +1109,18 @@ bool applyLocalOption(LocalOptions& options, std::string_view key, std::string_v
     return true;
 }
 
+bool parseComputeDispatch(std::string_view value, emit::ComputeDispatch& dispatch)
+{
+    if (value == "switch") dispatch = emit::ComputeDispatch::Switch;
+    else if (value == "straight") dispatch = emit::ComputeDispatch::Straight;
+    else if (value == "gsim-byte") dispatch = emit::ComputeDispatch::GsimByte;
+    else return false;
+    return true;
+}
+
 bool applyShapeOption(ShapeOptions& options, std::string_view key, std::string_view value)
 {
+    if (key == "-dispatch") return parseComputeDispatch(value, options.dispatch);
     if (key == "-max-function-ops")
         return parsePositive(value, options.maxFunctionOps, std::numeric_limits<std::size_t>::max());
     if (key == "-segment-max-ops") {
@@ -1116,15 +1160,7 @@ bool applySkeletonOption(SkeletonOptions& options, std::string_view key, std::st
         return parsePositive(value, options.maxEvalRounds, maximum);
     if (key == "-max-fixed-point-rounds")
         return parsePositive(value, options.maxFixedPointRounds, maximum);
-    if (key == "-dispatch") {
-        if (value == "switch")
-            options.dispatch = emit::ComputeDispatch::Switch;
-        else if (value == "straight")
-            options.dispatch = emit::ComputeDispatch::Straight;
-        else
-            return false;
-        return true;
-    }
+    if (key == "-dispatch") return parseComputeDispatch(value, options.dispatch);
     if (key == "-activity-word-direct-dispatch") {
         if (value == "0")
             options.activityWordDispatch = emit::ActivityWordDispatch::Switch;
@@ -1283,15 +1319,15 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                     continue;
                 }
             }
+            if (key == "-epsilon" && (options.step == Step::Duplicate || options.step == Step::Partition)) {
+                const auto end = value.data() + value.size();
+                auto& epsilon = options.duplication.epsilon;
+                const auto parsed = std::from_chars(value.data(), end, epsilon);
+                if (parsed.ec == std::errc{} && parsed.ptr == end &&
+                    std::isfinite(epsilon) && epsilon >= 0 && epsilon <= 1)
+                    continue;
+            }
             if (options.step == Step::Duplicate) {
-                if (key == "-epsilon") {
-                    const auto end = value.data() + value.size();
-                    auto& epsilon = options.duplication.epsilon;
-                    const auto parsed = std::from_chars(value.data(), end, epsilon);
-                    if (parsed.ec == std::errc{} && parsed.ptr == end &&
-                        std::isfinite(epsilon) && epsilon >= 0 && epsilon <= 1)
-                        continue;
-                }
                 if (key == "-max-members" && parsePositive(value, options.duplication.maxMembers))
                     continue;
                 if (key == "-boundary-cost" && parsePositive(value, options.duplication.boundaryCost))
@@ -1363,6 +1399,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             throw std::invalid_argument(std::string("Invalid ") + name + ": " + value);
         };
         try {
+            options.requirePublicationSaving = enabled("GRHSIM_PARTITION_REQUIRE_PUBLICATION_SAVING");
             options.activityReservePrivate = enabled("GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE");
             options.expressionCapacity = enabled("GRHSIM_PARTITION_EXPRESSION_CAPACITY");
             options.splitSharedCensus = enabled("GRHSIM_PARTITION_SPLIT_SHARED_CENSUS");

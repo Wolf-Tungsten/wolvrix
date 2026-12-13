@@ -529,7 +529,20 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "    }\n}\n"
         << prefix << '~' << model.className << "()";
     if (model.dynamicCounts) {
-        out << "\n{\n    impl_->saveDynamicCounts(\".latest.bin\");\n}\n";
+        out << R"cpp(
+{
+    impl_->saveDynamicCounts(".latest.bin");
+    if (!impl_->grh_count_path_.empty()) {
+        std::fprintf(stderr, "GRHSIM_DISPATCH scanned_words=%llu nonempty_words=%llu eligible_words=%llu "
+                             "event_blocks=%llu event_total=%llu\n",
+                     static_cast<unsigned long long>(impl_->grh_count_scanned_words_),
+                     static_cast<unsigned long long>(impl_->grh_count_nonempty_words_),
+                     static_cast<unsigned long long>(impl_->grh_count_eligible_words_),
+                     static_cast<unsigned long long>(impl_->grh_count_event_blocks_),
+                     static_cast<unsigned long long>(impl_->grh_count_event_total_));
+    }
+}
+)cpp";
         renderDynamicCounts(out, model);
     } else {
         out << " = default;\n";

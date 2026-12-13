@@ -78,6 +78,7 @@ public:
     const OperationEvents* find(core::OperationId operation) const noexcept;
     const Event& event(EventId id) const { return events_.at(id); }
     std::size_t eventCount() const noexcept { return events_.size(); }
+    std::span<const Event> domains() const noexcept { return events_; }
 
     bool isComputeUse(core::OperationId consumer, std::size_t operandIndex) const noexcept;
     TopReasons outsideUserReasons(core::OperationId consumer, std::size_t operandIndex) const noexcept;

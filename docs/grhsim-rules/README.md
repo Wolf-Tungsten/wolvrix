@@ -96,20 +96,22 @@
 | `GRHSIM_OWNERSHIP_LEFT`、`GRHSIM_OWNERSHIP_RIGHT`、`GRHSIM_OWNERSHIP_EXAMPLES` | 两个输入路径均为空，样本数 5 | `compare_grhsim_semantic_ownership` 按运算身份比较两份旁表的归属与类别 | — |
 | `-capacity`／`--capacity` | 旧模式 pass 64、staged 驱动 12,288，事件模式为 1 | 旧模式合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12。事件模式为 P-33 的语义节点容量，须为正整数 | `grhsim-partition-cones`、`grhsim-partition-merge` |
 | `-unbounded-same-source`、`-unbounded-writes` | 均关 | 放宽同源组合及写组容量，P-01、P-03 | `grhsim-partition-merge` |
-| `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | 用精确集合判定唤醒源相同，P-01 | `grhsim-partition-merge` |
+| `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | P-01 用精确集合判定唤醒源相同。零样本 P-31 按当前簇的共同唤醒、末读者和事件放宽计价，P-33 按箱外唤醒源估算进入和执行代价 | `grhsim-partition-merge` |
 | `-same-source-adjacent` | 关，`GRHSIM_PARTITION_SAME_SOURCE_ADJACENT=1` 开启 | 精确模式下要求初始同源合并双方有直接数据依赖，P-01 | `grhsim-partition-merge` |
 | `-topo-mincut` | 关，`GRHSIM_PARTITION_TOPO_MINCUT=1` 开启 | 容量内按拓扑序做最小割装箱，P-05 | `grhsim-partition-merge` |
 | `-inline-capacity` | 关，`GRHSIM_PARTITION_INLINE_CAPACITY=1` 开启 | 容量中免计合格的已内化生产者，P-04、P-05 | `grhsim-partition-merge` |
 | `GRHSIM_PARTITION_EXPRESSION_CAPACITY` | 关，环境或 Make 取 `1` 开启 | 按单用途表达式给已内化的组合生产者免计容量，P-05 | — |
 | `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
-| `-epsilon`、`-max-members`、`-decisions-output`／`--duplicate-decisions` | 0、4、空，驱动可读 `GRHSIM_PARTITION_DUPLICATE_EPSILON`、`GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS`、`GRHSIM_PARTITION_DUPLICATE_DECISIONS` | 复制预算占图内运算总数的比例、生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
+| `-epsilon` | 0，驱动可读 `GRHSIM_PARTITION_DUPLICATE_EPSILON` | P-06 复制预算比例。事件模式零样本在 merge 按发码大小计，其他模式在 duplicate 按运算数计 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
+| `-max-members`、`-decisions-output`／`--duplicate-decisions` | 4、空，驱动可读 `GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS`、`GRHSIM_PARTITION_DUPLICATE_DECISIONS` | 生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
 | `GRHSIM_PARTITION_SPLIT_SHARED`、`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET`、`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS` | 0、0.01、0 | 分组前拆开共享值、限制新增运算比例、统计候选锥大小，P-06 | — |
 | `-widths`、`-cse`、`-dead`、`-selects`、`-loads`、`-known-bits`、`-wide-slices`、`-aggregates`、`-effect-nodes` | 均开 | 节点内改写和读写计划，P-13、S-11、S-13、S-14、S-16、S-23、S-24 | `grhsim-partition-local` |
 | `-max-function-ops` | 64 | 批处理和活动表分片的函数预算，P-20、P-23、P-24、E-06 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
 | `-segment-max-ops` | `event-two-layer` 为 1,024，旧模式取 `-max-function-ops` | 超节点成员切分阈值，独立选项可覆盖，P-23、E-06 | `grhsim-partition-shape` |
 | `-max-tu-functions` | 32 | 活动表分片和翻译单元预算，P-24 | `grhsim-partition-skeleton` |
 | `-max-eval-rounds`、`-max-fixed-point-rounds` | 直接 pass 均为 256 | 求值与固定点迭代上限，E-05、E-07 | `grhsim-partition-skeleton` |
-| `-dispatch`、`-inline-limits` | `switch`、关 | 活动字扫描与内联，P-24、P-25、E-08 | `grhsim-partition-skeleton` |
+| `-dispatch` | `switch` | 活动位布局与扫描，支持 `switch`、`straight` 和事件两层的 `gsim-byte`，P-24、P-25、E-08 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
+| `-inline-limits` | 关 | 活动派发内联预算，P-25、E-08 | `grhsim-partition-skeleton` |
 | `-round-continuation` | `legacy` | 续轮模式，P-14、P-18、P-25、E-19 | `grhsim-partition-shape` |
 | `-segment-large-supernodes` | `event-two-layer` 开，旧模式关 | 是否启用大箱函数切分，显式 `0` 或 `1` 覆盖缺省值，P-23、E-06 | `grhsim-partition-shape` |
 | `-activity-word-registers`、`-elide-perf-counters` | 均关 | 局部活动字与性能计数，P-18、P-25、E-08、E-09、E-19 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |

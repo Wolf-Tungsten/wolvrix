@@ -1,6 +1,10 @@
 #include "transform/grhsim-partition/skeleton.hpp"
 
+#include "../constant_index.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "shape-decisions.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "skeleton-decisions.hpp"
@@ -201,6 +205,98 @@ void appendStateWordMasks(ActivityPlan& activity, std::size_t index, const parti
         activity.stateWords.push_back(entry.second);
 }
 
+// Only complete in-range coordinates prove disjointness. A dynamic address,
+// whole-array read or row read observes all writes to the declaration.
+std::optional<uint64_t> fixedLeaf(const core::Graph& graph, core::OperationId op, const core::LogicalType& type)
+{
+    const auto kind = graph.opKind(op);
+    auto indices = graph.opOperands(op);
+    if (kind == dialect::grhsim::op::registerWriteArrayPort ||
+        kind == dialect::grhsim::op::registerWriteArrayMaskPort) {
+        indices = indices.subspan(2, shape_detail::dataOperand(graph, op) - 2);
+    } else if (kind != dialect::grh::op::registerReadArrayPort ||
+               graph.valueWidth(graph.opResults(op).front()) > type.leafWidth()) {
+        return std::nullopt;
+    }
+    if (indices.size() != type.shape.size())
+        return std::nullopt;
+    uint64_t offset = 0;
+    for (std::size_t axis = 0; axis < indices.size(); ++axis) {
+        const auto index = detail::boundedConstantIndex(graph, indices[axis]);
+        if (!index || *index >= static_cast<uint64_t>(type.shape[axis]))
+            return std::nullopt;
+        offset = offset * type.shape[axis] + *index;
+    }
+    return offset;
+}
+
+void planLeafReaders(const core::Graph& graph, const Schedule& schedule, ActivityPlan& activity)
+{
+    struct Array {
+        std::size_t state;
+        core::LogicalType type;
+        std::unordered_map<std::size_t, uint64_t> wildcard;
+        std::unordered_map<uint64_t, std::unordered_map<std::size_t, uint64_t>> fixed;
+        std::vector<std::pair<core::OperationId, uint64_t>> writes;
+    };
+    std::unordered_map<core::OperationId, Array, core::OperationIdHash> arrays;
+    for (std::size_t i = 0; i < schedule.states.size(); ++i) {
+        const auto& state = schedule.states[i];
+        if (state.readers.empty() || state.writers.empty())
+            continue;
+        const auto type = dialect::grh::stateLogicalType(graph, state.declaration);
+        if (!type.shape.empty())
+            arrays.emplace(state.declaration, Array{i, type, {}, {}, {}});
+    }
+    if (arrays.empty())
+        return;
+    for (const auto node : schedule.compute) {
+        const auto slot = activity.slots[node];
+        for (const auto op : schedule.nodes[node].members) {
+            const auto kind = graph.opKind(op);
+            if (!isRead(kind) && !isWrite(kind))
+                continue;
+            const auto entry = arrays.find(stateDeclaration(graph, op));
+            if (entry == arrays.end())
+                continue;
+            auto& array = entry->second;
+            const auto leaf = fixedLeaf(graph, op, array.type);
+            if (isRead(kind)) {
+                auto& targets = leaf ? array.fixed[*leaf] : array.wildcard;
+                targets[slot / activityWordBits] |= uint64_t{1} << (slot % activityWordBits);
+            } else if (leaf) {
+                array.writes.emplace_back(op, *leaf);
+            }
+        }
+    }
+    for (const auto& [declaration, array] : arrays) {
+        if (array.fixed.empty())
+            continue;
+        const auto all = activity.stateMasks(array.state);
+        for (const auto& [op, leaf] : array.writes) {
+            const auto match = array.fixed.find(leaf);
+            std::vector<ActivityPlan::StateWordMask> filtered;
+            for (auto word : all) {
+                const auto dynamic = array.wildcard.find(word.word);
+                word.readers = dynamic == array.wildcard.end() ? 0 : dynamic->second;
+                if (match != array.fixed.end()) {
+                    const auto same = match->second.find(word.word);
+                    if (same != match->second.end())
+                        word.readers |= same->second;
+                }
+                // Retain every competing writer. A writer can also read this
+                // leaf, in which case stateMask must retain its reader bit.
+                if (word.readers || word.writers)
+                    filtered.push_back(word);
+                if (filtered.size() > inlineActivityWords)
+                    break;
+            }
+            if (filtered.size() <= inlineActivityWords && !std::ranges::equal(filtered, all))
+                activity.leafReaders.emplace(op, std::move(filtered));
+        }
+    }
+}
+
 } // namespace
 
 namespace skeleton_detail {
@@ -328,7 +424,7 @@ ComputeWord planComputeWord(const emit::Shape& shape, std::span<const NodeId> no
     ComputeWord word;
     for (std::size_t bit = 0; bit < nodes.size(); ++bit)
         word.masks[shape.nodeGates.at(nodes[bit])] |= std::uint64_t{1} << bit;
-    if (options.dispatch == emit::ComputeDispatch::Straight)
+    if (options.dispatch != emit::ComputeDispatch::Switch)
         word.scan = ComputeWord::Scan::Straight;
     else if (shape.activity.activityWordRegisters)
         word.scan = ComputeWord::Scan::LocalSwitch;
@@ -498,6 +594,8 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedu
     activity.states.resize(schedule.states.size());
     for (std::size_t i = 0; i < schedule.states.size(); ++i)
         appendStateWordMasks(activity, i, schedule.states[i]);
+    if (activity.eventTwoLayer)
+        planLeafReaders(graph, schedule, activity);
     if (!activity.preciseRoundContinuation) return activity;
     std::unordered_set<core::OperationId, core::OperationIdHash> eventStates;
     for (const auto operation : schedule.cones.event)
@@ -518,7 +616,10 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
         throw std::invalid_argument("F54 skeleton options must be positive");
     if (shape.activity.dynamicCounts != options.dynamicCounts)
         throw std::invalid_argument("F54 shape and skeleton dynamic counting options must agree");
-    if (shape.activity.activityWordRegisters != (options.activityWordRegisters && !options.dynamicCounts) ||
+    if (shape.activity.gsimByteDispatch != (options.dispatch == emit::ComputeDispatch::GsimByte))
+        throw std::invalid_argument("Shape and skeleton must both select gsim-byte dispatch");
+    if (shape.activity.activityWordRegisters != (options.activityWordRegisters && !options.dynamicCounts &&
+                                                !shape.activity.gsimByteDispatch) ||
         shape.activity.perfCounters != (!options.elidePerfCounters || options.dynamicCounts))
         throw std::invalid_argument("F54 shape and skeleton activity word and performance counter options must agree");
 

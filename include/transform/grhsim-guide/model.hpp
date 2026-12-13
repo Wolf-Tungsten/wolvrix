@@ -13,6 +13,7 @@
 
 namespace wolvrix::lib::transform::partition {
 class EventAnalysis;
+struct Event;
 }
 
 namespace wolvrix::lib::transform::guide {
@@ -31,6 +32,11 @@ std::size_t countOr(BitView lhs, BitView rhs) noexcept;
 std::size_t countAndNot(BitView lhs, BitView rhs) noexcept;
 std::size_t countAnd(BitView lhs, BitView rhs) noexcept;
 double frequency(std::size_t activeCycles, std::size_t samples) noexcept;
+
+struct ClusterEvents {
+    std::span<const partition::Event> domains;
+    std::span<const std::uint32_t> byComputeUnit;
+};
 
 class Model {
 public:
@@ -55,7 +61,7 @@ private:
     struct EventNeeds;
     friend Model buildPredefinedModel(const core::Graph& graph);
     friend void foldEventNeeds(Model&, const core::Graph&, const partition::EventAnalysis&,
-                               std::span<const core::OperationId>);
+                               std::span<const core::OperationId>, ClusterEvents);
     friend void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,
                                      core::ValueId originalResult, core::ValueId cloneResult);
     std::shared_ptr<Data> data_;
@@ -65,7 +71,7 @@ private:
 // Fold raw activity independently in each sample window using the canonical Z1 events.
 // Other Model copies retain their own need views.
 void foldEventNeeds(Model& model, const core::Graph& graph, const partition::EventAnalysis& events,
-                    std::span<const core::OperationId> compute);
+                    std::span<const core::OperationId> compute, ClusterEvents clusters = {});
 
 // The records of a pure single-result clone are identical to those of its original.
 void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,

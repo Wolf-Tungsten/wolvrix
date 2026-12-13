@@ -437,6 +437,14 @@ public:
         return "\x1f" + number(slot) + "\x1f";
     }
 
+    void recordWriteGuard(std::size_t begin, std::size_t end, const std::string& enable) {
+        if (begin == end) return;
+        if (!guards_.empty() && guards_.back().end == begin && guards_.back().enable == enable)
+            guards_.back().end = end;
+        else
+            guards_.push_back({begin, end, enable});
+    }
+
     void finish(std::vector<Statement>& statements, std::vector<std::size_t> ends,
                 Shape::NodeSegments& segments, std::span<DecodeShape> decoders,
                 std::span<const std::size_t> families, bool poolFrame) {
@@ -449,12 +457,38 @@ public:
                 });
             }
         }
+        // Only complete leaf segments inside a single sampled-enable scope can move.
+        // Discover lifetimes first so removing a leaf's guard keeps its caller's frame slot.
+        auto guard = guards_.begin();
+        begin = 0;
+        for (std::size_t segment = 0; segment < ends.size() && guard != guards_.end(); ++segment) {
+            const auto end = ends[segment];
+            while (guard != guards_.end() && guard->end <= begin) ++guard;
+            if (guard != guards_.end() && guard->begin <= begin && end <= guard->end) {
+                if (segments.callGuards.empty()) segments.callGuards.resize(ends.size());
+                segments.callGuards[segment] = guard->enable;
+                const auto prefix = openGuard(guard->enable);
+                for (auto i = begin; i < end; ++i) {
+                    auto& code = statements[i].code;
+                    if (!code.starts_with(prefix)) throw std::logic_error("Inconsistent sampled write guard");
+                    // Keep the braces and line positions for local declarations and provenance.
+                    code.erase(0, prefix.size() - 2);
+                }
+            }
+            begin = end;
+        }
         renderSegmentStorage(statements, ends, values_, segments, poolFrame);
+        for (auto& condition : segments.callGuards) renderSegmentReferences(condition, values_);
         for (const auto family : families) renderSegmentReferences(decoders[family].input, values_);
         if (ends.size() > 1 || !segments.fields.empty()) segments.ends = std::move(ends);
     }
 
 private:
+    struct GuardRange {
+        std::size_t begin, end;
+        std::string enable;
+    };
+    std::vector<GuardRange> guards_;
     std::vector<shape_detail::SegmentValue> values_;
 };
 
@@ -716,17 +750,58 @@ std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
     return statements;
 }
 
+// Event scopes communicate through persistent slots. A changed input, state
+// or Compute boundary starts a forward traversal over just those scopes.
+void planEventBlocks(const Graph& graph, const Schedule& schedule, std::size_t blockSize, ActivityPlan& activity)
+{
+    const auto& operations = schedule.cones.event;
+    if (!activity.eventTwoLayer || operations.size() <= blockSize)
+        return;
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> blocks;
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> states;
+    for (std::size_t i = 0; i < schedule.states.size(); ++i)
+        states.emplace(schedule.states[i].declaration, i);
+    for (std::size_t i = 0; i < operations.size(); ++i) {
+        const auto op = operations[i];
+        const auto kind = graph.opKind(op);
+        if (kind != sim::op::edgeDetect && !isRead(kind) && operationEffect(graph, op) != OpEffect::Pure)
+            return;
+        blocks.emplace(op, i / blockSize);
+    }
+    activity.eventSuccessors.resize(1 + (operations.size() - 1) / blockSize);
+    const auto append = [](ActivityPlan::EventBlocks& targets, std::size_t block) {
+        if (targets.empty() || targets.back() != block)
+            targets.push_back(block);
+    };
+    for (const auto op : operations) {
+        const auto block = blocks.at(op);
+        if (isRead(graph.opKind(op))) {
+            const auto state = states.at(stateDeclaration(graph, op));
+            append(activity.eventStateBlocks[state], block);
+        }
+        for (const auto value : graph.opOperands(op)) {
+            const auto it = blocks.find(graph.valueDef(value));
+            if (it == blocks.end())
+                append(activity.eventValueBlocks[value], block);
+            else if (it->second != block)
+                append(activity.eventSuccessors[it->second], block);
+        }
+    }
+}
+
 Shape planStorageAndScopes(const Design& design, const Graph& graph, const Schedule& schedule,
                            std::size_t threads, std::size_t maxFunctionOps, std::size_t segmentMaxOps,
                            bool dynamicCounts,
                            const LocalPlan* localPlan, bool preciseRoundContinuation,
                            bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
-                           bool sampleState) {
+                           bool sampleState, bool gsimByteDispatch) {
     if (maxFunctionOps == 0 || segmentMaxOps == 0)
         throw std::invalid_argument("F54 function operation limits must be positive");
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     if (eventTwoLayer && schedule.cones.activityDrivenOutputs)
         throw std::invalid_argument("event-two-layer requires activityDrivenOutputs=0");
+    if (gsimByteDispatch && !eventTwoLayer)
+        throw std::invalid_argument("gsim-byte dispatch requires event-two-layer");
     std::unordered_set<OperationId, OperationIdHash> eventDetectors;
     if (eventTwoLayer) {
         for (std::size_t slot = 0; slot < schedule.nodes.size(); ++slot) {
@@ -755,8 +830,11 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     if (eventTwoLayer) shape.stringLiterals = planStringLiterals(graph);
     const auto& stringLiterals = shape.stringLiterals;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
+    planEventBlocks(graph, schedule, maxFunctionOps, shape.activity);
     shape.activity.dynamicCounts = dynamicCounts;
-    shape.activity.activityWordRegisters = activityWordRegisters && !dynamicCounts;
+    shape.activity.gsimByteDispatch = gsimByteDispatch;
+    shape.activity.activityWordRegisters = activityWordRegisters && !dynamicCounts &&
+        !shape.activity.gsimByteDispatch;
     shape.activity.perfCounters = !elidePerfCounters || dynamicCounts;
     const auto elements = ElementPlanner(graph).run();
     for (const auto& [value, width] : elements) {
@@ -879,7 +957,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         if (inserted) entry->second = persistent.add(privateType(type));
         const auto publication = publications.find(port.value);
         auto notify = activation(shape.activity, boundaries, port.value);
-        if (shape.activity.eventInputs.contains(port.value)) notify += "need_event_ = true;\n";
+        if (shape.activity.eventInputs.contains(port.value))
+            notify += "need_event_ = true;\n" + shape.activity.dirtyEventValue(port.value);
         shape.input.push_back({{}, inputCode(inputMembers[i], entry->second, type,
             std::move(notify),
             publication == publications.end() ? nullptr : &publication->second,
@@ -1161,6 +1240,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                         runEnabled = slots->add("bool", "grh_write_enabled_" + number(begin));
                         if (run.producers.size() >= segmentMaxOps) endSegment();
                         batch.statements.push_back({{}, assignment(runEnabled, scope.predicate(run.enable))});
+                        const auto firstProducer = batch.statements.size();
                         std::size_t count = 0;
                         for (const auto producer : run.producers) {
                             auto code = emitGuardCaches(inside, producer, privateLoads, privateConditions);
@@ -1169,6 +1249,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                 batch.statements.push_back({{}, guarded(runEnabled, code)});
                             if (++count % segmentMaxOps == 0) endSegment();
                         }
+                        if (eventTwoLayer) slots->recordWriteGuard(firstProducer, batch.statements.size(), runEnabled);
                     } else {
                         preparation = openGuard(scope.predicate(run.enable));
                         for (const auto producer : run.producers) {
@@ -1201,6 +1282,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                         batch.statements[firstWrite].code.insert(0, preparation);
                         for (auto j = firstWrite; j < batch.statements.size(); ++j)
                             batch.statements[j].code = guarded(runEnabled, batch.statements[j].code);
+                        slots->recordWriteGuard(firstWrite, batch.statements.size(), runEnabled);
                     } else {
                         batch.statements[firstWrite].code.insert(0, openGuard(runEnabled) + preparation);
                         batch.statements.back().code += closeGuard;
@@ -1385,11 +1467,12 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 }
                 if (partition::isWrite(graph.opKind(op))) {
                     const auto state = states.at(partition::stateDeclaration(graph, op)).index;
-                    if (shape.activity.states[state].tableBegin != partition::noNode) {
+                    if (shape.activity.states[state].tableBegin != partition::noNode &&
+                        !shape.activity.leafReaders.contains(op)) {
                         if (eventPublications) statePublications.try_emplace(state, true);
                         else planPublication(statePublications, state);
                     } else if (eventPublications) {
-                        for (const auto& raw : shape.activity.stateMasks(state)) {
+                        for (const auto& raw : shape.activity.stateMasks(state, op)) {
                             auto mask = shape.activity.stateMask(raw, activitySlot);
                             if (!shape.activity.preciseRoundContinuation) mask.backward = 0;
                             collectWord(mask);
@@ -1478,7 +1561,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 auto& prologue = shape.nodePrologues[slot];
                 auto& epilogue = shape.nodeEpilogues[slot];
                 appendPublications(valuePublications, "grh_value_changed_", prologue, epilogue,
-                    [&](std::size_t row) { return shape.activity.valueTableChanged(row); }, segments);
+                    [&](std::size_t row) { return shape.activity.valueTableChanged(row, activitySlot); }, segments);
                 appendPublications(statePublications, "grh_state_changed_", prologue, epilogue,
                     [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
                 shape.nodeGates[slot] = gate(graph, event, detectors(node));
@@ -1568,7 +1651,8 @@ Shape planShape(const Design& design, const Graph& graph, const Schedule& schedu
                 std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
                 const LocalPlan* localPlan, bool preciseRoundContinuation,
                 bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
-                bool sampleState, std::optional<std::size_t> requestedSegmentMaxOps) {
+                bool sampleState, std::optional<std::size_t> requestedSegmentMaxOps,
+                bool gsimByteDispatch) {
     const auto eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     const auto segmentMaxOps = requestedSegmentMaxOps.value_or(eventTwoLayer ? 1024 : maxFunctionOps);
     if (segmentMaxOps == 0)
@@ -1580,7 +1664,8 @@ Shape planShape(const Design& design, const Graph& graph, const Schedule& schedu
             shape = planStorageAndScopes(design, graph, schedule, threads, maxFunctionOps, segmentMaxOps,
                                          dynamicCounts,
                                          localPlan, preciseRoundContinuation, activityWordRegisters,
-                                         elidePerfCounters, segmentLargeSupernodes, sampleState);
+                                         elidePerfCounters, segmentLargeSupernodes, sampleState,
+                                         gsimByteDispatch);
             break;
         }
     });

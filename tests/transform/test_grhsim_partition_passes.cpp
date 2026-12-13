@@ -1283,6 +1283,18 @@ void checkGuidePhases(const Graph& graph, const transform::guide::Model& model, 
             "Unexpected need phases for " + graph.operationDisplayName(op));
 }
 
+void writeOperandNeeds(const std::string& prefix, const Graph& graph, std::span<const std::vector<uint8_t>> changes)
+{
+    sample_replay::SampleActivityPlan replay(graph);
+    std::vector<std::vector<uint8_t>> needs;
+    for (const auto& change : changes) {
+        const auto bits = replay.need(change);
+        needs.emplace_back(bits.begin(), bits.end());
+    }
+    sample_replay::SampleSignatureWriter writer(prefix + ".need", replay.operationCount(), "o", "needed_phases");
+    writeGuideWindows(writer, needs);
+}
+
 void testEventGuideWindows()
 {
     namespace guide = transform::guide;
@@ -1450,14 +1462,7 @@ void testEventGuideNotifications()
                         {{graph.findOperation("reg"), {6, 11, 70, 77}}, {array, {14}}},
                         "o", "changed_phases", true);
     // Use replay's operand fanout to produce raw need, including every pulse transition.
-    sample_replay::SampleActivityPlan replay(graph);
-    std::vector<std::vector<uint8_t>> needs;
-    for (const auto& change : changes) {
-        const auto bits = replay.need(change);
-        needs.emplace_back(bits.begin(), bits.end());
-    }
-    sample_replay::SampleSignatureWriter writer(prefix + ".need", replay.operationCount(), "o", "needed_phases");
-    writeGuideWindows(writer, needs);
+    writeOperandNeeds(prefix, graph, changes);
     std::ofstream sizes(prefix + ".size.tsv");
     sizes << "kind\twidth\tsize\ngrhsim.edgeDetect\t1\t6\ngrh.constant\t1\t1\n"
              "grh.registerReadPort\t1\t1\ngrh.registerReadArrayPort\t1\t4\n";
@@ -1492,6 +1497,282 @@ void testEventGuideNotifications()
     require(guide::count(synthetic.need(fireOnly)) == 0 && guide::count(synthetic.need(alias)) == 32 &&
             guide::count(synthetic.need(sample)) == synthetic.sampleCount(),
             "Predefined activity must distinguish the pulse operand, pulse argument and sampled functions");
+}
+
+struct EventPackingProfile : EventFixture {
+    using Rows = std::initializer_list<std::pair<ValueId, std::vector<unsigned>>>;
+    const ValueId secondEnable = input("second_enable");
+    const std::vector<unsigned> all{0, 1, 2, 3, 4, 5, 6, 7};
+
+    EventPackingProfile() { declareRegister("second"); }
+
+    transform::guide::Model profile(std::string_view name, Rows changes, Rows truth) {
+        const auto directory = std::filesystem::path(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR) / "packing" / name;
+        std::filesystem::create_directories(directory);
+        const auto prefix = (directory / "replay").string();
+        const auto phases = writeEventGuideRows(prefix, graph.values(), changes, "v", "changed_phases");
+        writeOperandNeeds(prefix, graph, phases);
+        writeEventGuideRows(prefix + ".tru", graph.values(), truth, "v", "true_phases", true);
+        writeEventGuideRows(prefix + ".state", graph.operations(),
+                            {{graph.findOperation("reg"), {}}, {graph.findOperation("second"), {}}},
+                            "o", "changed_phases", true);
+        std::ofstream sizes(prefix + ".size.tsv");
+        sizes << "kind\twidth\tsize\ngrhsim.edgeDetect\t1\t6\ngrhsim.registerWritePort\t1\t4\n"
+                 "grhsim.registerWriteMaskPort\t1\t10\ngrh.bitAnd\t1\t2\n";
+        sizes.close();
+        require(sizes.good(), "Cannot write packing profile sizes");
+        return transform::guide::Model::load(graph, prefix);
+    }
+
+    partition::Schedule pack(const transform::guide::Model& model, std::size_t k, bool contract,
+                             std::size_t boundary, std::size_t fixed, bool requireSaving = false,
+                             bool exactWakeSources = false) {
+        partition::Schedule schedule;
+        schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+        schedule.capacity = k;
+        schedule.eventContract = contract;
+        schedule.requirePublicationSaving = requireSaving;
+        schedule.exactWakeSources = exactWakeSources;
+        schedule.boundaryCost = boundary;
+        schedule.fixedCost = fixed;
+        schedule.cones = partition::classifyCones(graph, 1, false, model, true);
+        partition::coarsenGraph(graph, schedule, 1, model);
+        partition::partitionGraph(graph, schedule, 1, nullptr, model);
+        const auto verification = partition::verifyScheduleEvents(graph, schedule);
+        require(verification.diagnostics.empty(),
+                verification.diagnostics.empty() ? "" : verification.diagnostics.front());
+        return schedule;
+    }
+};
+
+void testEventContractionLargeFanout()
+{
+    EventPackingProfile f;
+    const auto producer = f.invert("shared", f.data);
+    constexpr std::size_t readers = 257;
+    for (std::size_t i = 0; i < readers; ++i) {
+        const auto suffix = std::to_string(i);
+        const auto state = "state_" + suffix;
+        f.declareRegister(state);
+        f.write("write_" + suffix, state, f.clk, f.input("guard_" + suffix), f.value(producer));
+    }
+    // Each writer has exactly one incoming edge. None can be reached via
+    // another writer, even when the producer has more than 256 outgoing edges.
+    const auto schedule = f.pack({}, 1, true, 8, 40);
+    const auto& metrics = schedule.partitionMetrics.eventContraction.value();
+    require(metrics.semanticNodes == readers + 1 && metrics.mergeIn1.cycleBudget == 0 &&
+            metrics.mergeIn1.accepted == readers && schedule.nodes.size() == 1,
+            "A large fanout alone must never reject an acyclic contraction");
+    const auto priced = f.pack({}, 1, true, 10000, 1, false, true);
+    const auto& forward = priced.partitionMetrics.eventContraction->mergeIn1;
+    require(forward.cycleBudget == 0 && forward.cost == readers && priced.nodes.size() == readers + 1,
+            "Independent guards cannot earn publication savings while other readers remain outside");
+}
+
+void testEventContractionPublication()
+{
+    EventPackingProfile f;
+    const auto producer = f.invert("shared", f.data);
+    const auto shared = f.value(producer);
+    const auto first = f.write("first", "reg", f.clk, f.data, shared);
+    const auto second = f.write("second_write", "second", f.clk, f.secondEnable, shared);
+    // The first guard is already a source of the producer. The second
+    // adds an independent wake of the 4.5-unit producer/guarded writer.
+    const auto tie = f.pack({}, 1, true, 3, 1, false, true);
+    require(tie.partitionMetrics.eventContraction->mergeIn1.cost == 1 &&
+            ownerOf(tie, producer) == ownerOf(tie, first) && ownerOf(tie, first) != ownerOf(tie, second),
+            "Insufficient last-reader savings must preserve the boundary");
+    const auto saved = f.pack({}, 1, true, 4, 1, false, true);
+    require(saved.partitionMetrics.eventContraction->mergeIn1.accepted == 2 && saved.nodes.size() == 1,
+            "Only the last reader can pay for the extra wake with a saved publication");
+    const auto partial = f.pack({}, 3, false, 3, 1, false, true);
+    const auto full = f.pack({}, 3, false, 4, 1, false, true);
+    require(partial.nodes.size() == 2 && ownerOf(partial, producer) == ownerOf(partial, first) &&
+            full.nodes.size() == 1,
+            "B3 must remove an internal wake even while an outside reader keeps the publication live");
+
+    EventPackingProfile phase;
+    const auto signal = phase.invert("signal", phase.data);
+    const auto detector = phase.edge("signal_edge", phase.value(signal));
+    phase.write("clocked", "reg", detector, phase.enable, phase.data);
+    grh::setStateLogicalType(phase.graph, phase.add(grh::op::latch, "q", {}, false), phase.bit);
+    const auto latch = phase.add(sim::op::latchWritePort, "latch", {phase.secondEnable, phase.value(signal)}, false);
+    phase.graph.setAttr(latch, "latchSymbol", std::string("q"));
+    phase.graph.setAttr(latch, "writerOrder", int64_t{0});
+    const auto pinned = phase.pack({}, 1, true, 10000, 1, false, true);
+    require(std::ranges::find(pinned.cones.visible, phase.value(signal)) != pinned.cones.visible.end() &&
+            pinned.partitionMetrics.eventContraction->mergeOut1.cost == 1 &&
+            ownerOf(pinned, signal) != ownerOf(pinned, latch),
+            "An Event reader must keep the publication live after the last Compute use");
+}
+
+void testEventContractionSharedSources()
+{
+    EventPackingProfile f;
+    const auto shared = f.value(f.add(grh::op::bitAnd, "shared", {f.data, f.input("mask")}));
+    f.write("first", "reg", f.clk, f.enable, shared);
+    f.write("second_write", "second", f.clk, f.secondEnable, shared);
+    // Both inputs of the AND can wake either writer. Only the first
+    // writer is affordable. Its private guard cannot wake the second.
+    const auto result = f.pack({}, 1, true, 0, 3, false, true);
+    const auto& forward = result.partitionMetrics.eventContraction->mergeIn1;
+    require(forward.accepted == 1 && forward.cost == 1 && result.nodes.size() == 2,
+            "Project a data notification through its producer without inheriting unrelated guards");
+}
+
+void testEventPackingWakeAndGuard()
+{
+    EventPackingProfile f;
+    const auto rhs = f.input("rhs");
+    const auto first = f.write("first", "reg", f.clk, f.enable, f.data);
+    const auto second = f.write("second_write", "second", f.clk, f.secondEnable, rhs);
+    const auto profile = [&](std::string_view name, std::vector<unsigned> firstNeed,
+                             std::vector<unsigned> secondNeed, std::vector<unsigned> enabled) {
+        return f.profile(name, {{f.data, firstNeed}, {rhs, secondNeed}},
+                         {{f.value(f.clk), f.all}, {f.enable, enabled}, {f.secondEnable, enabled}});
+    };
+    const auto separate = profile("disjoint", {0, 1, 2}, {3, 4, 5}, f.all);
+    const auto common = profile("common", {0, 1, 2}, {0, 1, 2}, f.all);
+    const auto active = profile("active-guards", {0, 1, 2}, {2, 3, 4}, f.all);
+    const auto inactive = profile("inactive-guards", {0, 1, 2}, {2, 3, 4}, {});
+    const auto baseline = f.pack({}, 2, true, 8, 8);
+    const auto one = f.pack({}, 1, true, 8, 8);
+    require(one.nodes.size() == 2 && baseline.nodes.size() == 1, "Zero-sample packing must keep its structural tie");
+    const auto restricted = f.pack({}, 2, true, 8, 8, true);
+    const auto structural = f.pack({}, 2, true, 8, 40, false, true);
+    require(structural.partitionMetrics.eventPacking->structuralWakeCost && structural.nodes.size() == 2 &&
+            structural.semanticOwners == baseline.semanticOwners,
+            "The shared fire operand cannot wake two independent writers");
+    const auto& savings = restricted.partitionMetrics.eventPacking->savings.value();
+    require(restricted.nodes.size() == 2 && restricted.semanticOwners == baseline.semanticOwners &&
+            savings.rejectedIntervals == 1 && savings.unrestricted.boxes == baseline.nodes.size() &&
+            savings.unrestricted.zeroSavingBoxes == 1 && savings.selected.zeroSavingBoxes == 0 &&
+            savings.selected.multiClusterBoxes == 0,
+            "Independent writers share no publication even when reducing box entries would be cheaper");
+    for (const auto& [model, boxes] : {std::pair{separate, 2u}, {common, 1u}, {active, 2u}, {inactive, 1u}}) {
+        const auto k1 = f.pack(model, 1, true, 8, 8);
+        const auto k2 = f.pack(model, 2, true, 8, 8, true, true);
+        require(!k2.partitionMetrics.eventPacking->structuralWakeCost, "Samples take precedence over static wakes");
+        require(!k2.partitionMetrics.eventPacking->savings, "Sampled packing must use its original objective");
+        require(k1.nodes.size() == one.nodes.size() && ownerOf(k1, first) == ownerOf(one, first) &&
+                ownerOf(k1, second) == ownerOf(one, second) && k1.compute == one.compute,
+                "A guide must preserve K=1 cluster membership and B2 order");
+        require(k2.units == baseline.units && k2.semanticOwners == baseline.semanticOwners &&
+                k2.partitionMetrics.eventContraction->supernodes == one.nodes.size() &&
+                k2.partitionMetrics.eventPacking->clusters == one.nodes.size(),
+                "Sampled B3 cuts must preserve first-layer ownership and fixed B1 clusters");
+        require(k2.nodes.size() == boxes, "B3 must price common entries, exclusive wakes and guarded bodies");
+        require(ownerOf(k2, first) <= ownerOf(k2, second), "B3 cuts must preserve B2 cluster order");
+    }
+}
+
+void testEventPackingStructuralOverlap()
+{
+    EventPackingProfile f;
+    f.write("first", "reg", f.clk, f.enable, f.data);
+    f.write("second_write", "second", f.clk, f.secondEnable, f.data);
+    // The common data source saves one entry. Each independent enable adds
+    // one test and half of the other writer's three-unit body.
+    require(f.pack({}, 2, false, 8, 4, false, true).nodes.size() == 2 &&
+            f.pack({}, 2, false, 8, 6, false, true).nodes.size() == 1,
+            "Partial overlap must trade a common entry for the two companion bodies");
+    require(f.pack({}, 2, false, 8, 40, true, true).nodes.size() == 2,
+            "An explicit publication constraint still applies to the structural cost");
+    EventPackingProfile same;
+    same.write("first", "reg", same.clk, same.enable, same.data);
+    same.write("second_write", "second", same.clk, same.data, same.enable);
+    const auto packed = same.pack({}, 2, false, 8, 1, false, true);
+    require(packed.partitionMetrics.eventPacking->clusters == 2 && packed.nodes.size() == 1,
+            "Equal source sets in different operand order must have no companion cost");
+}
+
+void testEventPackingCrossDomain()
+{
+    EventPackingProfile f;
+    f.declareRegister("third");
+    const auto shared = f.invert("shared", f.data);
+    const auto narrower = f.invert("narrower", f.value(shared));
+    const auto first = f.write("first", "reg", f.clk, f.enable, f.value(narrower));
+    f.write("second_write", "second", f.clk, f.secondEnable, f.value(narrower));
+    const auto other = f.write("other", "third", f.rst, f.enable, f.value(shared));
+    const auto one = f.pack({}, 1, false, 0, 100, false, true);
+    const auto mixed = f.pack({}, 2, false, 0, 100, false, true);
+    require(mixed.semanticOwners == one.semanticOwners && mixed.partitionMetrics.eventPacking->mixedBoxes == 1 &&
+            ownerOf(mixed, shared) == ownerOf(mixed, narrower) && ownerOf(mixed, first) != ownerOf(mixed, other),
+            "A pure reader may widen to its producer's domain without changing either fixed writer");
+    const auto& domain = mixed.nodes[ownerOf(mixed, shared)].snEvent;
+    require(domain && domain->detectors.size() == 2, "The packed box must carry the full union of detector identities");
+
+    EventPackingProfile fixed;
+    const auto a = fixed.write("first", "reg", fixed.clk, fixed.enable, fixed.data);
+    const auto b = fixed.write("second_write", "second", fixed.rst, fixed.enable, fixed.data);
+    const auto split = fixed.pack({}, 2, false, 100, 1000, false, true);
+    require(ownerOf(split, a) != ownerOf(split, b), "Shared data cannot combine distinct fixed effects");
+}
+
+void testEventPackingMask()
+{
+    EventPackingProfile f;
+    const auto mask = f.input("mask");
+    const auto rhs = f.input("rhs");
+    const auto masked = f.add(sim::op::registerWriteMaskPort, "masked",
+                              {f.value(f.clk), f.enable, f.data, mask}, false);
+    f.graph.setAttr(masked, "regSymbol", std::string("reg"));
+    f.graph.setAttr(masked, "writerOrder", int64_t{0});
+    f.write("other", "second", f.clk, f.secondEnable, rhs);
+    const auto profile = [&](std::string_view name, std::vector<unsigned> enabled, std::vector<unsigned> nonzero) {
+        return f.profile(name, {{f.data, {0, 1, 2}}, {rhs, {2, 3, 4}}},
+                         {{f.value(f.clk), f.all}, {f.enable, enabled}, {mask, nonzero}, {f.secondEnable, {}}});
+    };
+    const auto disabled = profile("mask-disabled", {}, f.all);
+    const auto zero = profile("mask-zero", f.all, {});
+    const auto nonzero = profile("mask-nonzero", f.all, f.all);
+    // Across two extra wakes for each writer, their enable tests cost 4. Testing
+    // the enabled mask adds 4, and executing the masked body adds a further 14.
+    require(f.pack(disabled, 2, true, 0, 5).nodes.size() == 1 && f.pack(zero, 2, true, 0, 5).nodes.size() == 2,
+            "An enabled masked writer must pay for testing a zero mask");
+    require(f.pack(zero, 2, true, 0, 12).nodes.size() == 1 && f.pack(nonzero, 2, true, 0, 12).nodes.size() == 2,
+            "An enabled masked writer must charge its body only when its mask is nonzero");
+}
+
+void testEventPackingPublication()
+{
+    EventPackingProfile f;
+    const auto producer = f.add(grh::op::bitAnd, "shared", {f.data, f.input("mask")});
+    const auto shared = f.value(producer);
+    const auto first = f.write("first", "reg", f.clk, f.enable, shared);
+    const auto second = f.write("second_write", "second", f.clk, f.secondEnable, shared);
+    const std::vector<unsigned> readerNeed{0, 1, 2};
+    const auto profile = [&](std::string_view name, std::vector<unsigned> changes) {
+        return f.profile(name, {{f.data, f.all}, {shared, changes},
+                                {f.enable, readerNeed}, {f.secondEnable, readerNeed}},
+                         {{f.value(f.clk), f.all}, {f.enable, f.all}, {f.secondEnable, f.all}});
+    };
+    const auto stable = profile("stable-publication", {});
+    const auto frequent = profile("frequent-publication", readerNeed);
+    const auto baseline = f.pack({}, 1, false, 20, 0);
+    require(baseline.nodes.size() == 3, "A shared producer and two independent effects need three semantic nodes");
+    const auto partial = f.pack({}, 2, false, 20, 8, true);
+    const auto allReaders = f.pack({}, 3, false, 20, 8, true);
+    const auto& savings = allReaders.partitionMetrics.eventPacking->savings.value();
+    require(partial.nodes.size() == 3 && allReaders.nodes.size() == 1 &&
+            allReaders.semanticOwners == baseline.semanticOwners && savings.clusterPublications == 1 &&
+            savings.selected.internalizedValues == 1 && savings.rejectedIntervals == 2,
+            "Reject both partial intervals but continue to the full interval that contains both readers");
+    // Including both readers saves one changed value at three phases. The two 4-op
+    // write bodies otherwise accompany five extra wakes each, costing 40 units.
+    const auto checkSplit = [&](const partition::Schedule& schedule) {
+        require(schedule.nodes.size() == 2 && ownerOf(schedule, producer) != ownerOf(schedule, first) &&
+                ownerOf(schedule, first) == ownerOf(schedule, second),
+                "A publication must be charged once until its last reader is internal");
+        require(schedule.semanticOwners == baseline.semanticOwners, "Splitting changed the semantic roots");
+    };
+    checkSplit(f.pack(stable, 3, false, 20, 0));
+    checkSplit(f.pack(frequent, 3, false, 10, 0));
+    checkSplit(f.pack(frequent, 2, false, 20, 0));
+    const auto internal = f.pack(frequent, 3, false, 20, 0);
+    require(internal.nodes.size() == 1 && internal.semanticOwners == baseline.semanticOwners,
+            "Saving a frequent publication to all readers must outweigh companion work");
 }
 
 void testInheritedPartitionCosts()
@@ -2248,6 +2529,70 @@ std::size_t countText(std::string_view code, std::string_view token)
     return count;
 }
 
+void testEventArrayWriteAddress()
+{
+    EventFixture f;
+    auto& graph = f.graph;
+    const LogicalType coordinate{ValueType::Logic, 3, false, LogicDomain::TwoState, {}};
+    const LogicalType rowType{ValueType::Logic, 2, false, LogicDomain::TwoState, {2}};
+    const auto input = [&](std::string_view name, const LogicalType& type) {
+        const auto value = graph.createValue(graph.internSymbol(name), type);
+        graph.bindInputPort(name, value);
+        return value;
+    };
+    const auto constant = [&](std::string_view name, std::string literal) {
+        const auto op = f.add(grh::op::constant, name, {}, false);
+        graph.setAttr(op, "constValue", std::move(literal));
+        graph.addResult(op, graph.createTemporaryValue(coordinate));
+        return f.value(op);
+    };
+    const auto fixed = constant("two", "3'd2");
+    const auto alias = f.add(grh::op::assign, "two_alias", {fixed}, false);
+    graph.addResult(alias, graph.createTemporaryValue(coordinate));
+    const auto outside = constant("five", "3'd5");
+    const auto index = input("index", coordinate);
+    const auto row = input("row", rowType);
+    const auto mask = input("mask", rowType);
+    const auto write = [&](std::string name, OperationKind kind, std::initializer_list<ValueId> args) {
+        const auto declaration = f.add(grh::op::registerDecl, name, {}, false);
+        grh::setStateLogicalType(graph, declaration, {ValueType::Logic, 30, false, LogicDomain::TwoState, {3, 5, 2}});
+        const auto op = f.add(kind, "write_" + name, args, false);
+        graph.setAttr(op, "regSymbol", name);
+        graph.setAttr(op, "writerOrder", int64_t{0});
+        return op;
+    };
+    const auto fire = f.value(f.clk);
+    const auto fixedRow = write("fixed", sim::op::registerWriteArrayPort, {fire, f.enable, f.value(alias), fixed, row});
+    const auto mixedRow = write("mixed", sim::op::registerWriteArrayMaskPort, {fire, f.enable, fixed, index, row, mask});
+    const auto dynamicRow = write("dynamic", sim::op::registerWriteArrayPort, {fire, f.enable, index, index, row});
+    const auto invalidRow = write("invalid", sim::op::registerWriteArrayPort, {fire, f.enable, index, outside, row});
+
+    SessionStore session;
+    buildScheduleForPlan(f.design, session, partition::PartitionMode::EventTwoLayer);
+    prepareVerifiedSchedule(f.design, session);
+    const auto& shape = requireSessionValue<transform::event_staged::SessionPlan>(
+        &session, transform::event_staged::planSessionKey(graph)).shape.value();
+    const auto body = [&](OperationId op) -> const std::string& {
+        for (const auto* groups : {&shape.nodes, &shape.nba})
+            for (const auto& statements : *groups) {
+                const auto found = std::ranges::find(statements, op, &emit::Statement::operation);
+                if (found != statements.end()) return found->code;
+            }
+        throw std::runtime_error("Missing array write body");
+    };
+    const auto& fixedCode = body(fixedRow);
+    require(fixedCode.find("base = 24;") != std::string::npos && fixedCode.find(" != 0)") != std::string::npos &&
+            fixedCode.find(" < 3)") == std::string::npos && fixedCode.find(" < 5)") == std::string::npos,
+            "An equal-width constant alias must address row (2,2) at leaf 24 under its enable");
+    const auto& mixedCode = body(mixedRow);
+    require(mixedCode.find(" < 3)") == std::string::npos && mixedCode.find(" < 5)") != std::string::npos &&
+            mixedCode.find(" * 2 + 20;") != std::string::npos && mixedCode.find("grh_runtime::any(") != std::string::npos,
+            "A mixed masked write must keep the dynamic column bound, leaf stride and mask guard");
+    for (const auto op : {dynamicRow, invalidRow})
+        require(body(op).find(" < 3)") != std::string::npos && body(op).find(" < 5)") != std::string::npos,
+                "Dynamic and out-of-range coordinates must retain their runtime bounds");
+}
+
 std::uint64_t activityLiteral(std::string_view code, std::string_view marker)
 {
     const auto found = code.find(marker);
@@ -2450,7 +2795,7 @@ void testEventActivityPlanRoundTrip()
     const auto beforeWord = word(publisher - 2);
     const auto afterWord = word(farConsumer);
     const auto field = "grh_active_mask_" + std::to_string(publisher) + "_" + std::to_string(sameWord);
-    const auto directUpdate = [](std::size_t index) { return "active_[" + std::to_string(index) + "] |= "; };
+    const auto directUpdate = [](std::size_t index) { return "activateWord(" + std::to_string(index) + ", "; };
     const auto publisherBody = std::span(shape.nodes[publisher]);
     const auto& inlineWriteCode = activityStatement(publisherBody, inlineWrite);
     const auto& writerOnlyCode = activityStatement(publisherBody, writerOnly);
@@ -2458,7 +2803,7 @@ void testEventActivityPlanRoundTrip()
     const auto& prologue = shape.nodePrologues[publisher];
     const auto& epilogue = shape.nodeEpilogues[publisher];
     require(countText(prologue, "std::uint64_t " + field + " = 0;") == 1 &&
-            countText(epilogue, directUpdate(sameWord) + field + ";") == 1,
+            countText(epilogue, directUpdate(sameWord) + field + ");") == 1,
             "State and value activity did not share one activity-word accumulator");
     requireChangedStateGuard(inlineWriteCode, field + " |= ");
     requireChangedStateGuard(writerOnlyCode, field + " |= ");
@@ -2588,7 +2933,7 @@ void testEventActivityPlanRoundTrip()
     broken.activity.stateWords[activity.states[0].begin].readers = 0;
     rejectActivity(broken, "a missing state reader activity bit");
     broken = shape;
-    const auto lost = directUpdate(sameWord) + field + ";\n";
+    const auto lost = directUpdate(sameWord) + field + ");\n";
     broken.nodeEpilogues[publisher].erase(epilogue.find(lost), lost.size());
     rejectActivity(broken, "a missing accumulated activity notification");
     broken = shape;
@@ -2656,6 +3001,121 @@ void requireUnscheduled(const partition::Schedule& schedule, OperationId operati
     require(std::ranges::none_of(schedule.nodes, [&](const auto& node) {
                 return std::ranges::find(node.members, operation) != node.members.end();
             }), "An empty-demand operation acquired a box and an activity bit");
+}
+
+void testEventWriteDataCopies()
+{
+    EventFixture f;
+    f.declareRegister("other");
+    const auto shared = f.invert("shared", f.data);
+    const auto source = f.value(shared);
+    const auto first = f.write("first", "reg", f.clk, f.enable, source);
+    const auto second = f.write("second", "other", f.rst, f.enable, source);
+    constexpr std::string_view mode[]{"-partition-mode=event-two-layer"};
+    f.runPass("grhsim-partition-cones", mode);
+    f.pass("grhsim-partition-coarsen");
+    const auto before = f.graph.operations().size();
+    const auto merge = [&](std::string_view budget, std::string_view boundary, std::string_view capacity) {
+        const std::string_view args[]{budget, boundary, capacity};
+        f.runPass("grhsim-partition-merge", args);
+        f.runPass("grhsim-partition-verify-events", {});
+        return partition::readSchedule(f.graph);
+    };
+    for (const auto epsilon : {"-epsilon=0", "-epsilon=0.001"})
+        require(merge(epsilon, "-boundary-cost=8", "-capacity=1").copies.empty(),
+                "Insufficient static budget must preserve the shared producer");
+    require(merge("-epsilon=1", "-boundary-cost=2", "-capacity=1").copies.empty(),
+            "A write copy needs strictly positive savings");
+
+    for (const auto capacity : {"-capacity=1", "-capacity=15"}) {
+        const auto schedule = merge("-epsilon=1", "-boundary-cost=8", capacity);
+        require(schedule.copies.size() == 1 && f.graph.operations().size() == before + 1,
+                "Repacking must reuse the single event write copy");
+        const auto& copy = schedule.copies.front();
+        require(copy.original == shared && copy.destination == ownerOf(schedule, copy.copy) &&
+                copy.destination == ownerOf(schedule, second) &&
+                f.graph.opOperands(first)[2] == source && f.graph.opOperands(second)[2] == f.value(copy.copy) &&
+                std::ranges::equal(f.graph.opOperands(copy.copy), f.graph.opOperands(shared)),
+                "The cloned data must feed only the second writer in its own box");
+        requireBoxEvent(schedule, shared, EventKind::Gate, {f.clk});
+        requireBoxEvent(schedule, copy.copy, EventKind::Gate, {f.rst});
+    }
+    const auto json = StoreJson().storeToString(f.design);
+    require(json.has_value(), "Cannot store the replicated event graph");
+    auto reloaded = LoadJson().load(*json);
+    const auto& graph = *reloaded.findGraph("top");
+    const auto restored = partition::readSchedule(graph);
+    require(restored.copies.size() == 1 &&
+            restored.copies.front().destination == ownerOf(restored, restored.copies.front().copy) &&
+            restored.copies.front().original == graph.findOperation("shared"),
+            "The event checkpoint must restore copy origin and owner");
+
+    EventFixture protectedUses;
+    const auto guarded = protectedUses.invert("guarded", protectedUses.data);
+    const auto direct = protectedUses.value(guarded);
+    protectedUses.write("both", "reg", protectedUses.clk, direct, direct, 0);
+    protectedUses.write("peer", "reg", protectedUses.rst, direct, direct, 1);
+    const auto port = protectedUses.invert("port", protectedUses.enable);
+    protectedUses.graph.bindOutputPort("observable", protectedUses.value(port));
+    protectedUses.write("data1", "reg", protectedUses.clk, direct, protectedUses.value(port), 2);
+    protectedUses.write("data2", "reg", protectedUses.rst, direct, protectedUses.value(port), 3);
+    SessionStore session;
+    runSchedulePass(protectedUses.design, session, "grhsim-partition-cones",
+                    {"-in-memory", "-partition-mode=event-two-layer"});
+    runSchedulePass(protectedUses.design, session, "grhsim-partition-coarsen", {"-in-memory"});
+    runSchedulePass(protectedUses.design, session, "grhsim-partition-merge", {"-in-memory", "-epsilon=1"});
+    runSchedulePass(protectedUses.design, session, "grhsim-partition-verify-events", {"-in-memory"});
+    const auto& protectedSchedule = requireSessionValue<partition::SessionSchedule>(
+        &session, partition::scheduleSessionKey(protectedUses.graph)).schedule;
+    require(protectedSchedule.copies.empty(), "Phase-shared and repeated guard/data uses must be preserved");
+}
+
+void testEventConeCopies()
+{
+    const auto pack = [](EventFixture& f, std::string_view boundary) {
+        const std::string_view mode[]{"-partition-mode=event-two-layer"};
+        f.runPass("grhsim-partition-cones", mode);
+        f.pass("grhsim-partition-coarsen");
+        const std::string_view merge[]{"-epsilon=1", "-capacity=1", boundary};
+        f.runPass("grhsim-partition-merge", merge);
+        f.runPass("grhsim-partition-verify-events", {});
+        return partition::readSchedule(f.graph);
+    };
+    EventFixture f;
+    f.declareRegister("second");
+    f.declareRegister("third");
+    const auto inner = f.invert("inner", f.data);
+    const auto outer = f.add(grh::op::bitXor, "outer", {f.value(inner), f.input("rhs")});
+    const auto source = f.value(outer);
+    f.write("first", "reg", f.clk, f.enable, source);
+    const auto second = f.write("second_write", "second", f.rst, f.enable, source);
+    const auto third = f.write("third_write", "third", f.rst, f.enable, source);
+    require(pack(f, "-boundary-cost=4").copies.empty(), "Price the entire private cone at the strict boundary");
+    const auto schedule = pack(f, "-boundary-cost=5");
+    const auto replica = f.graph.opOperands(second)[2];
+    require(schedule.copies.size() == 2 && replica == f.graph.opOperands(third)[2] && replica != source &&
+            f.graph.opOperands(f.graph.valueDef(replica))[0] != f.value(inner) &&
+            ownerOf(schedule, f.graph.valueDef(replica)) == ownerOf(schedule, third),
+            "One A2 writer group must reuse a private copy of both producer levels");
+
+    EventFixture ordinary;
+    ordinary.declareRegister("peer");
+    const auto common = ordinary.invert("common", ordinary.data);
+    const auto a = ordinary.invert("a", ordinary.value(common));
+    const auto b = ordinary.invert("b", ordinary.value(common));
+    ordinary.write("first", "reg", ordinary.clk, ordinary.enable, ordinary.value(a));
+    ordinary.write("peer_write", "peer", ordinary.rst, ordinary.enable, ordinary.value(b));
+    const auto split = pack(ordinary, "-boundary-cost=8");
+    require(split.copies.size() == 1 && ordinary.graph.opOperands(a)[0] != ordinary.graph.opOperands(b)[0],
+            "An ordinary pure reader in a different domain should receive a local producer");
+
+    EventFixture state;
+    state.declareRegister("peer");
+    const auto read = state.read("state_read", "reg");
+    const auto inverted = state.invert("inverted", state.value(read));
+    state.write("first", "reg", state.clk, state.enable, state.value(inverted));
+    state.write("peer_write", "peer", state.rst, state.enable, state.value(inverted));
+    require(pack(state, "-boundary-cost=8").copies.empty(), "Keep a private state read behind its original boundary");
 }
 
 void testEventTwoLayerWriteGroups()
@@ -3399,13 +3859,24 @@ int main()
         testIndependentWriteCapacity();
         testEventGuideWindows();
         testEventGuideNotifications();
+        testEventContractionLargeFanout();
+        testEventContractionPublication();
+        testEventContractionSharedSources();
+        testEventPackingWakeAndGuard();
+        testEventPackingStructuralOverlap();
+        testEventPackingCrossDomain();
+        testEventPackingMask();
+        testEventPackingPublication();
         testInheritedPartitionCosts();
         testSchedulePlanRoundTrip();
         testScheduleCheckpointRefusals();
         testEventMixedPlanEmits();
+        testEventArrayWriteAddress();
         testEventMixedLocalPlanning();
         testHandBuiltEventMixedPlanRoundTrip();
         testEventActivityPlanRoundTrip();
+        testEventWriteDataCopies();
+        testEventConeCopies();
         testEventTwoLayerWriteGroups();
         testEventTwoLayerPrivateCones();
         testEventTwoLayerReconvergence();

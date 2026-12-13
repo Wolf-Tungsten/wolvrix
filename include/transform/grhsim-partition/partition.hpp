@@ -128,12 +128,14 @@ struct EventContractionPassMetrics {
     std::size_t accepted = 0;
     std::size_t sameEvent = 0;
     std::size_t finiteWidening = 0;
+    std::size_t acceptedTop = 0;
     std::size_t rule1 = 0;
     std::size_t rule2Readers = 0;
     std::size_t rule2Upstream = 0;
     std::size_t cycles = 0;
     std::size_t cycleBudget = 0;
     std::size_t topWidening = 0;
+    std::size_t cost = 0;
 };
 
 struct EventContractionMetrics {
@@ -146,14 +148,33 @@ struct EventContractionMetrics {
     std::size_t peakRssKiB = 0;
 };
 
+struct EventPackingCuts {
+    std::size_t boxes = 0;
+    std::size_t multiClusterBoxes = 0;
+    std::size_t zeroSavingBoxes = 0; // Multi-cluster boxes only.
+    std::size_t internalizedValues = 0;
+};
+
+struct EventPackingSavings {
+    std::size_t clusterPublications = 0; // Publications with one box per B1 cluster.
+    std::size_t rejectedIntervals = 0;
+    EventPackingCuts unrestricted;
+    EventPackingCuts selected;
+};
+
 struct EventPackingMetrics {
     std::size_t clusters = 0;
     std::size_t boxes = 0;
     std::size_t oversizedClusters = 0;
+    bool structuralWakeCost = false;
+    std::size_t mixedCandidates = 0;
+    std::size_t mixedUpstream = 0;
+    std::size_t mixedBoxes = 0;
     double b2Seconds = 0;
     double b3Seconds = 0;
     std::size_t b2PeakRssKiB = 0;
     std::size_t b3PeakRssKiB = 0;
+    std::optional<EventPackingSavings> savings;
 };
 
 struct EventGuideMetrics {
@@ -233,6 +254,7 @@ struct Schedule {
     std::size_t capacity = defaultCapacity;
     PartitionMode partitionMode = PartitionMode::Legacy;
     bool eventContract = false;
+    bool requirePublicationSaving = false;
     bool unboundedSameSource = false;
     bool exactWakeSources = false;
     bool sameSourceAdjacent = false;
@@ -340,6 +362,7 @@ void packOrderedSemanticNodes(const core::Graph& graph, Schedule& schedule, cons
                               std::span<const std::size_t> rootWeights = {});
 SplitSharedMetrics splitSharedValues(core::Graph& graph, Schedule& schedule,
                                      std::optional<double> budget, guide::Model* model = nullptr);
+void splitEventWriteData(core::Graph& graph, Schedule& schedule, double epsilon, std::size_t threads);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
                     std::size_t threads, std::ostream* decisions = nullptr,
                     const guide::Model& model = {});

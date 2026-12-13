@@ -22,6 +22,8 @@ bool coalescesPublication(const PublicationRows* rows, std::size_t row);
 
 namespace shape_detail {
 
+core::ValueId writeEnable(const core::Graph& graph, core::OperationId op);
+
 enum class RowRead { Element, Inline, Borrow };
 enum class Concat { Flat, PairTree, WordGroups };
 enum class ConcatLeaf { Shift, NativePack, StoreLeaf, CopyLeaves, CopyBits };

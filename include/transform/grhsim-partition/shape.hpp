@@ -17,7 +17,8 @@ emit::Shape planShape(const core::Design& design, const core::Graph& graph, cons
                      bool activityWordRegisters = emit::defaultActivityWordRegisters,
                      bool elidePerfCounters = emit::defaultElidePerfCounters,
                      bool segmentLargeSupernodes = false, bool sampleState = false,
-                     std::optional<std::size_t> segmentMaxOps = std::nullopt);
+                     std::optional<std::size_t> segmentMaxOps = std::nullopt,
+                     bool gsimByteDispatch = false);
 
 std::vector<std::string> verifyLocalPlan(const core::Graph& graph, const Schedule& schedule,
                                         const LocalPlan& plan, std::size_t threads);

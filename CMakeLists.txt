@@ -178,6 +178,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/effect-census.cpp
     lib/transform/grhsim-partition/effect-census-aggregation.cpp
     lib/transform/grhsim-partition/effect-census-dag.cpp
+    lib/transform/grhsim-partition/event-packing-cost.cpp
     lib/transform/grhsim-partition/event-semantic-nodes.cpp
     lib/transform/grhsim-partition/decode.cpp
     lib/transform/grhsim-partition/duplicate.cpp

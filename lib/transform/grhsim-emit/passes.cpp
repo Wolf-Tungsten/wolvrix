@@ -225,6 +225,7 @@ void writeStatsRecord(const std::filesystem::path& path, const partition::Schedu
                << ", \"backward_sites\": " << continuation.backwardSites
                << ", \"forward_targets\": " << continuation.forwardTargets
                << ", \"backward_targets\": " << continuation.backwardTargets
+               << ", \"leaf_filtered_writes\": " << activity.leafReaders.size()
                << ", \"again_state_candidates\": " << continuation.againStateCandidates
                << ", \"again_state_points\": " << continuation.againStateSites
                << ", \"again_boundary_candidates\": " << continuation.againBoundaryCandidates

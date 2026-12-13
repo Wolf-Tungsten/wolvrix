@@ -111,6 +111,7 @@ void checkSourcesAndCalls(bool observable)
     model.p_input();
     checkResult(model, false, {topBack}, false, false, "p_input ordinary publication");
     model.active_.fill(0);
+    model.nonempty_.fill(0);
     model.p_input();
     checkResult(model, false, {}, false, false, "p_input unchanged ordinary input");
     model.model_.clock = 1;
@@ -125,10 +126,11 @@ void checkSourcesAndCalls(bool observable)
     model.p_event();
     expect(model.pulse(), "The first Event sample must deliver the rising edge");
     model.active_.fill(0);
+    model.nonempty_.fill(0);
     const auto callMask = 1ULL << (callSlot % wordBits);
     auto pending = Words{};
     pending[publisherWord] = callMask;
-    model.active_ = pending;
+    model.activateWord(publisherWord, callMask);
     bool again = model.p_compute(false);
     checkResult(model, again, pending, false, false, "gated call with stale pulse");
     expect(model.runtime_.calls == 0, "A gated call must skip a stale pulse");

@@ -767,7 +767,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         };
         const auto visitPublications = [&](OperationId operation, auto visitState, auto visitValue) {
             if (isWrite(graph.opKind(operation)))
-                visitState(states.at(stateDeclaration(graph, operation)));
+                visitState(states.at(stateDeclaration(graph, operation)), operation);
             for (const auto value : graph.opResults(operation)) {
                 if (shape.stringLiterals.contains(value)) continue;
                 const auto found = boundaries.find(value);
@@ -775,12 +775,12 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                     visitValue(found->second);
             }
         };
-        const auto includeState = [&](std::size_t state) {
-            if (activity.states[state].tableBegin != noNode) {
+        const auto includeState = [&](std::size_t state, OperationId write) {
+            if (activity.states[state].tableBegin != noNode && !activity.leafReaders.contains(write)) {
                 stateRows.insert(state);
                 return;
             }
-            for (const auto& raw : activity.stateMasks(state)) {
+            for (const auto& raw : activity.stateMasks(state, write)) {
                 auto mask = activity.stateMask(raw, slot);
                 if (!activity.preciseRoundContinuation) mask.backward = 0;
                 include(mask);
@@ -832,13 +832,13 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             const auto name = accumulator(word.word);
             if (!declare("std::uint64_t " + name + " = 0;")) invalid[node] = true;
             epilogue += activity.markComputeActive(word.word, frame + name, word.backward,
-                                                  slot / activityWordBits) + "\n";
+                                                  slot) + "\n";
         }
         const auto appendShared = [&](const std::string& flag, const std::string& notify) {
             if (!declare("bool " + flag + " = false;")) invalid[node] = true;
             epilogue += "if (" + frame + flag + ") {\n" + notify + "}\n";
         };
-        for (const auto row : valueRows) appendShared(valueFlag(row), activity.valueTableChanged(row));
+        for (const auto row : valueRows) appendShared(valueFlag(row), activity.valueTableChanged(row, slot));
         for (const auto state : stateRows) appendShared(stateFlag(state), activity.stateChanged(state, slot));
         if (hasContinuationCode(shape.nodeEpilogues[node], "need_event_ ") !=
             hasContinuationCode(epilogue, "need_event_ "))
@@ -855,11 +855,12 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             bool covered = true;
             bool needsEvent = false;
             bool maySetAgain = false;
-            const auto checkState = [&](std::size_t state) {
+            const auto checkState = [&](std::size_t state, OperationId write) {
                 const auto& row = activity.states[state];
-                needsEvent |= row.tableBegin == noNode && row.eventResample;
-                const auto notify = row.tableBegin == noNode
-                    ? activity.stateChanged(state, slot, mergedWords, frame)
+                const bool direct = row.tableBegin == noNode || activity.leafReaders.contains(write);
+                needsEvent |= direct && row.eventResample;
+                const auto notify = direct
+                    ? activity.stateChanged(state, slot, mergedWords, frame, write)
                     : frame + stateFlag(state) + " = true;\n";
                 maySetAgain |= hasContinuationCode(notify, "again ");
                 covered &= hasActivityCode(code, notify);
@@ -881,7 +882,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                     const auto mask = "change_mask & " + std::to_string(word.mask) + "ULL";
                     const auto notify = std::ranges::binary_search(mergedWords, word.word)
                         ? activity.accumulate(slot, word.word, mask, frame)
-                        : activity.markComputeActive(word.word, mask, word.backward, slot / activityWordBits) + "\n";
+                        : activity.markComputeActive(word.word, mask, word.backward, slot) + "\n";
                     maySetAgain |= hasContinuationCode(notify, "again ");
                     covered &= hasActivityCode(code, notify);
                 }
@@ -996,7 +997,8 @@ bool checkDecoderBody(const Shape& shape, const emit::DecodeShape& layout, std::
         return false;
     const auto& activity = shape.activity;
     if (layout.node >= activity.slots.size()) return false;
-    const auto word = activity.slots[layout.node] / activityWordBits;
+    const auto slot = activity.slots[layout.node];
+    const auto word = slot / activityWordBits;
     const auto localTarget = [word](const auto& entry) { return entry.word == word; };
     const bool local = activity.activityWordRegisters && std::ranges::any_of(layout.words, localTarget);
     const bool external = !layout.words.empty() && (!local || !std::ranges::all_of(layout.words, localTarget));
@@ -1004,8 +1006,16 @@ bool checkDecoderBody(const Shape& shape, const emit::DecodeShape& layout, std::
     const bool resample = std::ranges::any_of(layout.rows, &emit::DecodeShape::Row::eventResample);
     const auto localPublication = backward ? "again |= activateBackwardInWord(activeWord, word.mask, word.backward);\n"
                                            : "activeWord |= word.mask;\n";
-    const auto externalPublication = backward ? "again |= activateBackward(word.index, word.mask, word.backward);\n"
-                                             : activity.markActive("word.index", "word.mask") + "\n";
+    const auto externalPublication = activity.gsimByteDispatch
+        ? "again |= activateComputeByte(word.index, word.mask, " + std::string(backward ? "word.backward" : "0") +
+            ", " + std::to_string(slot) + ", &pendingByte, eligibleByte);\n"
+        : backward ? "again |= activateBackward(word.index, word.mask, word.backward);\n"
+                   : activity.markActive("word.index", "word.mask") + "\n";
+    if (activity.gsimByteDispatch)
+        return hasContinuationCode(code, externalPublication) == !layout.words.empty() &&
+            hasContinuationCode(code, "need_event_ ") == resample &&
+            hasContinuationCode(code, "need_event_ |= resample[row];\n") == resample &&
+            hasContinuationCode(code, "grh_count_changed = true;\n") == activity.dynamicCounts;
     return hasContinuationCode(code, localPublication) == local &&
         hasContinuationCode(code, externalPublication) == external &&
         hasContinuationCode(code, "again ") == backward &&
@@ -1323,6 +1333,8 @@ bool checkSegmentFrame(const Shape::NodeSegments& segments, const std::vector<St
     struct Field {
         std::size_t cells = 0;
         bool referenced = false;
+        bool writeEnable = false;
+        bool assigned = false;
     };
     const auto parseIndex = [](std::string_view text, std::size_t& index) {
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), index);
@@ -1334,6 +1346,7 @@ bool checkSegmentFrame(const Shape::NodeSegments& segments, const std::vector<St
         const auto initializer = declaration.find(" = ");
         auto end = initializer == std::string_view::npos ? declaration.size() - 1 : initializer;
         Field field;
+        field.writeEnable = declaration.starts_with("bool grh_write_enabled_");
         if (end != 0 && declaration[end - 1] == ']') {
             const auto bracket = declaration.rfind('[', end - 1);
             if (bracket == std::string_view::npos ||
@@ -1374,12 +1387,23 @@ bool checkSegmentFrame(const Shape::NodeSegments& segments, const std::vector<St
                 end = close + 1;
             }
             field->second.referenced = true;
+            if (field->second.writeEnable && code.substr(end).starts_with(" = ")) field->second.assigned = true;
             i = end - 1;
         }
         return true;
     };
-    return std::ranges::all_of(statements, [&](const auto& statement) { return checkReferences(statement.code); }) &&
-           checkReferences(epilogue) &&
+    std::size_t begin = 0;
+    for (std::size_t i = 0; i < segments.ends.size(); ++i) {
+        if (!segments.callGuards.empty() && !segments.callGuards[i].empty()) {
+            const std::string_view guard = segments.callGuards[i];
+            if (!guard.starts_with("frame.")) return false;
+            const auto field = fields.find(guard.substr(6));
+            if (field == fields.end() || !field->second.writeEnable || !field->second.assigned) return false;
+        }
+        for (; begin < segments.ends[i]; ++begin)
+            if (!checkReferences(statements[begin].code)) return false;
+    }
+    return checkReferences(epilogue) &&
            std::ranges::all_of(fields, [](const auto& field) { return field.second.referenced; });
 }
 
@@ -1483,9 +1507,11 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
             const auto& ends = segments.ends;
             if ((!ends.empty() && (ends.front() == 0 || ends.back() != shape.nodes[i].size() ||
                                    std::ranges::adjacent_find(ends, std::greater_equal{}) != ends.end())) ||
+                (!segments.callGuards.empty() && (segments.callGuards.size() != ends.size() ||
+                                                  schedule.partitionMode != PartitionMode::EventTwoLayer)) ||
                 (ends.empty() && !segments.fields.empty()))
                 sections[i].emplace_back(label + " has inconsistent segment boundaries");
-            if (!ends.empty() && !checkSegmentFrame(segments, shape.nodes[i], shape.nodeEpilogues[i]))
+            else if (!ends.empty() && !checkSegmentFrame(segments, shape.nodes[i], shape.nodeEpilogues[i]))
                 sections[i].emplace_back(label + " has inconsistent segment frame storage");
             const auto& members = schedule.nodes[i].members;
             if (schedule.partitionMode == PartitionMode::EventTwoLayer && local &&

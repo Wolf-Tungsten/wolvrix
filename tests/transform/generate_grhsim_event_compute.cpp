@@ -141,16 +141,19 @@ void checkPlan(const Fixture& fixture, const emit::Shape& shape, const partition
     }
 }
 
-void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_view name)
+void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_view name,
+              bool gsimByteDispatch = false)
 {
     partition::SkeletonOptions options;
-    options.dispatch = scan == Scan::Straight ? emit::ComputeDispatch::Straight : emit::ComputeDispatch::Switch;
+    options.dispatch = gsimByteDispatch ? emit::ComputeDispatch::GsimByte :
+        scan == Scan::Straight ? emit::ComputeDispatch::Straight : emit::ComputeDispatch::Switch;
     options.activityWordRegisters = scan == Scan::LocalSwitch;
     options.elidePerfCounters = true;
     // Exercise p_compute's batch-helper ABI while rendering multiple words.
     options.maxFunctionOps = 2;
     auto shape = partition::planShape(fixture.design, fixture.graph, fixture.schedule, 1, options.maxFunctionOps,
-                                     false, nullptr, false, options.activityWordRegisters, true);
+                                     false, nullptr, false, options.activityWordRegisters, true,
+                                     false, false, std::nullopt, gsimByteDispatch);
     require(shape.eventDetectorSlots.size() == fixture.detectors.size(), "Missing event pulse slots");
     std::array<std::string, 2> pulses;
     for (std::size_t i = 0; i < pulses.size(); ++i) {
@@ -163,11 +166,33 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     // slot map, dispatcher, active-bit clearing and forward scan are production code.
     for (const auto node : fixture.schedule.compute) {
         const auto slot = shape.activity.slots[node];
+        if (gsimByteDispatch) {
+            shape.nodes[node] = {{{}, "executeByte(" + std::to_string(slot) + ", pendingByte, again);"}};
+            if (slot == 0)
+                shape.nodes[node].front().code +=
+                    "\nif (wakeTail_) {"
+                    " activateComputeByte(0, 0x2ULL, 0, 0, &pendingByte, eligibleByte);"
+                    " activateComputeByte(0, 0x100ULL, 0, 0, &pendingByte, eligibleByte);"
+                    " }";
+            if (slot == 8)
+                shape.nodes[node].front().code +=
+                    "\nif (wakeHead_) again |= activateComputeByte(0, 0x1ULL, 0x1ULL, 8, &pendingByte, eligibleByte);";
+            if (slot == 128)
+                shape.nodes[node].front().code +=
+                    "\nif (wakeGate_) activateComputeByte(2, 0x2ULL, 0, 128, &pendingByte, eligibleByte);";
+            shape.nodeDispatchStatements[node] = 1;
+            continue;
+        }
         const auto word = options.activityWordRegisters ? "activeWord" : "active_[" + std::to_string(slot / wordBits) + "]";
         shape.nodes[node] = {{{}, "execute(" + std::to_string(slot) + ", " + word + ", again);"}};
+        if (slot == 0 || slot == 2 * wordBits)
+            shape.nodes[node].front().code += "\nif (wakeTail_) activateWord(3, 1);";
+        if (slot == 3 * wordBits)
+            shape.nodes[node].front().code += "\nif (wakeHead_) activateWord(0, 1);";
         shape.nodeDispatchStatements[node] = 1;
     }
     emit::Skeleton skeleton;
+    emit::skeleton_detail::addActivity(skeleton, shape.activity, options, 65536);
     emit::skeleton_detail::addCompute(skeleton, fixture.schedule, shape, options, 1);
     const auto compute = std::ranges::find(skeleton.functions, "p_compute", &emit::ModelFunction::name);
     require(compute != skeleton.functions.end() && compute->parameters == "bool has_event", "Unexpected Compute ABI");
@@ -177,8 +202,19 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
                 return statement.code.find("has_event") != std::string::npos;
             });
     }), "Generated Compute batch is missing the event guard");
+    if (scan == Scan::Straight) {
+        for (const auto& function : skeleton.functions) {
+            for (const auto& statement : function.statements) {
+                require(statement.code.find("switch (") == std::string::npos &&
+                        statement.code.find("__builtin_ctzll") == std::string::npos,
+                        "Straight Compute must test both word and slot bits in order");
+            }
+        }
+    }
 
     out << "struct " << name << " : ComputeFixture {\n";
+    for (const auto& member : skeleton.privateMembers)
+        out << "    " << member << '\n';
     for (const auto& member : shape.members)
         out << "    " << member << '\n';
     out << "    void setFired(bool a, bool b) { " << pulses[0] << " = a; " << pulses[1] << " = b; }\n";
@@ -202,6 +238,7 @@ int main(int argc, char** argv)
         generate(out, fixture, Scan::LegacySwitch, "LegacySwitch");
         generate(out, fixture, Scan::LocalSwitch, "LocalSwitch");
         generate(out, fixture, Scan::Straight, "Straight");
+        generate(out, fixture, Scan::Straight, "GsimByte", true);
         out.close();
     } catch (const std::exception& error) {
         std::cerr << "GRHSIM event Compute fixture: " << error.what() << '\n';

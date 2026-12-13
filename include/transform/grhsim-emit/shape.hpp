@@ -5,6 +5,7 @@
 #include "transform/grhsim-partition/local.hpp"
 
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace wolvrix::lib::transform::emit {
@@ -51,6 +52,8 @@ struct ActivityPlan {
         std::size_t word = 0;
         std::uint64_t readers = 0;
         std::uint64_t writers = 0;
+
+        bool operator==(const StateWordMask&) const = default;
     };
     struct StateRow {
         std::size_t begin = 0;
@@ -72,34 +75,43 @@ struct ActivityPlan {
     std::vector<std::size_t> slots; // Compute position by stage-two node.
     std::vector<std::uint64_t> topWordMask; // Event mode only, indexed by activity word.
     std::unordered_set<core::ValueId, core::ValueIdHash> eventInputs;
+    using EventBlocks = std::vector<std::size_t>;
+    std::unordered_map<core::ValueId, EventBlocks, core::ValueIdHash> eventValueBlocks;
+    std::unordered_map<std::size_t, EventBlocks> eventStateBlocks;
+    std::vector<EventBlocks> eventSuccessors;
     std::vector<ValueRow> values; // Indexed by stage-two boundary.
     std::vector<StateRow> states; // Indexed by stage-two state.
     std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
+    std::unordered_map<core::OperationId, std::vector<StateWordMask>, core::OperationIdHash> leafReaders;
     std::size_t stateTableEntries = 0;
     std::vector<ValueTableRow> valueFallbacks;
     std::vector<NodePublications> nodePublications; // Event-mode box tails, indexed by node ID.
     PublicationStats publications;
     bool eventTwoLayer = false;
+    bool gsimByteDispatch = false;
     bool preciseRoundContinuation = false;
     bool observableEventPulses = false;
     bool dynamicCounts = false;
     bool activityWordRegisters = defaultActivityWordRegisters;
     bool perfCounters = !defaultElidePerfCounters;
 
+    bool indexedWords() const { return eventTwoLayer && !gsimByteDispatch && slots.size() > activityWordBits; }
+    std::string dirtyEventValue(core::ValueId value) const;
     std::uint64_t againMask(std::size_t word, std::uint64_t mask, std::size_t publisher) const;
+    std::string bytePublicationArguments(std::size_t publisherSlot) const;
     std::string markActive(std::string_view word, std::string_view mask) const;
     std::string markComputeActive(std::size_t word, std::string_view mask,
-                                  std::uint64_t backward, std::size_t publisherWord) const;
+                                  std::uint64_t backward, std::size_t publisherSlot) const;
     std::string accumulate(std::size_t publisher, std::size_t word, std::string_view mask,
                            std::string_view frame) const;
     std::string valueChanged(std::size_t boundary) const;
-    std::string valueTableChanged(std::size_t row) const;
+    std::string valueTableChanged(std::size_t row, std::size_t publisherSlot = partition::noNode) const;
     std::span<const WordMask> valueMasks(std::size_t boundary) const;
-    std::span<const StateWordMask> stateMasks(std::size_t state) const;
+    std::span<const StateWordMask> stateMasks(std::size_t state, core::OperationId write = {}) const;
     WordMask stateMask(const StateWordMask& word, std::size_t writerSlot) const;
     std::string stateChanged(std::size_t state, std::size_t writerSlot,
                              std::span<const std::size_t> aggregatedWords = {},
-                             std::string_view frame = {}) const;
+                             std::string_view frame = {}, core::OperationId write = {}) const;
 };
 
 struct Statement {
@@ -183,6 +195,8 @@ struct Shape {
     struct NodeSegments {
         std::vector<std::size_t> ends; // Statement offsets, in execution order.
         std::vector<std::string> fields; // Caller-local storage shared by the segments.
+        // Empty, or one entry per leaf. A nonempty entry is a previously sampled frame bool.
+        std::vector<std::string> callGuards;
     };
     struct OutputPort {
         enum class Source { Input, Event, Compute };

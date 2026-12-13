@@ -1,4 +1,6 @@
 #include <array>
+#include <bit>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -13,9 +15,18 @@ constexpr std::size_t slotCount = 3 * wordBits + 3;
 using Words = std::array<std::uint64_t, 4>;
 
 struct ComputeFixture {
-    Words active_{};
+    bool wakeTail_ = false;
+    bool wakeHead_ = false;
+    bool wakeGate_ = false;
     std::array<std::uint64_t, slotCount> wakes_{};
     std::vector<std::size_t> executed_;
+
+    void executeByte(std::size_t slot, std::uint8_t pendingByte, bool&)
+    {
+        if (!(pendingByte & (std::uint8_t{1} << (slot % 8))))
+            throw std::runtime_error("byte snapshot lacks the selected slot");
+        executed_.push_back(slot);
+    }
 
     void execute(std::size_t slot, std::uint64_t& word, bool& again)
     {
@@ -43,6 +54,9 @@ void checkRound(Model& model, bool hasEvent, const Words& consumed, const Words&
         throw std::runtime_error("wrong Compute slot order or execution count");
     if (model.active_ != remaining)
         throw std::runtime_error("wrong activity bits after the Compute scan");
+    for (std::size_t word = 0; word < remaining.size(); ++word)
+        if (((model.nonempty_[0] >> word) & 1) != (remaining[word] != 0))
+            throw std::runtime_error("nonempty index does not match pending words");
 }
 
 template <class Model>
@@ -56,7 +70,8 @@ void checkScan(std::string_view name)
             for (const bool a : {false, true}) {
                 for (const bool b : {false, true}) {
                     Model model;
-                    model.active_.fill(UINT64_MAX);
+                    for (std::size_t word = 0; word < topMask.size(); ++word)
+                        model.activateWord(word, UINT64_MAX);
                     model.setFired(a, b);
                     Words eligible = topMask;
                     Words pending;
@@ -73,7 +88,7 @@ void checkScan(std::string_view name)
 
         for (const bool hasEvent : {false, true}) {
             Model model;
-            model.active_[2] = 0b001;
+            model.activateWord(2, 0b001);
             // A Top node wakes two gated slots ahead of it in the same word.
             model.wakes_[mixedStart] = 0b110;
             model.setFired(true, false);
@@ -84,9 +99,61 @@ void checkScan(std::string_view name)
             model.setFired(false, true);
             checkRound(model, true, {0, 0, 0b100, 0}, {});
         }
+        Model model;
+        model.activateWord(0, 1);
+        model.activateWord(1, 0);
+        model.wakeTail_ = true;
+        model.wakeHead_ = true;
+        checkRound(model, false, {1, 0, 0, 1}, {1, 0, 0, 0});
+        model.wakeTail_ = false;
+        checkRound(model, false, {1, 0, 0, 0}, {});
+
+        Model sameRun;
+        sameRun.activateWord(2, 1);
+        sameRun.wakeTail_ = true;
+        checkRound(sameRun, false, {0, 0, 1, 1}, {});
     } catch (const std::runtime_error& error) {
         throw std::runtime_error(std::string(name) + " scan failed at " + error.what());
     }
+}
+
+void checkGsimByte()
+{
+    GsimByte model;
+    model.setFired(false, false);
+    model.wakeTail_ = true;
+    model.activateWord(0, 1);
+    if (model.p_compute(false) || model.executed_ != std::vector<std::size_t>{0, 1, 8})
+        throw std::runtime_error("byte dispatch did not consume same-byte and later-byte forward activations");
+    for (const auto slot : {std::size_t{0}, std::size_t{1}, std::size_t{8}})
+        if (model.active_[slot / 8] & (std::uint8_t{1} << (slot % 8)))
+            throw std::runtime_error("forward byte activation remained pending");
+
+    model.executed_.clear();
+    model.wakeTail_ = false;
+    model.wakeHead_ = true;
+    model.activateWord(0, std::uint64_t{1} << 8);
+    if (!model.p_compute(false) || model.executed_ != std::vector<std::size_t>{8})
+        throw std::runtime_error("backward byte activation did not request a following round");
+    if (!(model.active_[0] & 1))
+        throw std::runtime_error("backward byte activation was not retained");
+    model.executed_.clear();
+    model.wakeHead_ = false;
+    if (model.p_compute(false) || model.executed_ != std::vector<std::size_t>{0})
+        throw std::runtime_error("backward byte activation was not consumed on the following round");
+
+    model.executed_.clear();
+    model.wakeGate_ = true;
+    model.activateWord(2, 1);
+    if (model.p_compute(false) || model.executed_ != std::vector<std::size_t>{128})
+        throw std::runtime_error("event-gated byte activation ran before its event");
+    if (!(model.active_[129 / 8] & (std::uint8_t{1} << (129 % 8))))
+        throw std::runtime_error("event-gated byte activation was not retained");
+    model.executed_.clear();
+    model.wakeGate_ = false;
+    model.setFired(true, false);
+    if (model.p_compute(true) || model.executed_ != std::vector<std::size_t>{129})
+        throw std::runtime_error("event-gated byte activation was not consumed when its event fired");
 }
 } // namespace
 
@@ -95,4 +162,5 @@ void testGrhsimEventCompute()
     checkScan<LegacySwitch>("LegacySwitch");
     checkScan<LocalSwitch>("LocalSwitch");
     checkScan<Straight>("Straight");
+    checkGsimByte();
 }

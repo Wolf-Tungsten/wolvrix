@@ -1,4 +1,5 @@
 #include "shape-internal.hpp"
+#include "../constant_index.hpp"
 #include "../grhsim-partition/shape-decisions.hpp"
 #include "../grhsim-simplify/shape-rules.hpp"
 
@@ -481,7 +482,7 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                         repeatedAttempts += std::popcount(word.mask);
                 updates = deferPublication(flag, scalar ? "change_mask != 0" : "", repeatedAttempts);
             } else {
-                updates = activity_.valueTableChanged(row);
+                updates = activity_.valueTableChanged(row, node_);
                 if (scalar) updates = guarded("change_mask != 0", updates);
             }
         } else {
@@ -494,14 +495,17 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                 } else {
                     updates += activity_.markComputeActive(row.word,
                         "change_mask & " + number(row.mask) + "ULL", row.backward,
-                        node_ / activityWordBits) + "\n";
+                        node_) + "\n";
                 }
             }
         }
         if (valueRow.eventResample) {
-            if (activity_.eventTwoLayer)
+            if (activity_.eventTwoLayer) {
                 updates += scalar ? "need_event_ |= change_mask != 0;\n" : "need_event_ = true;\n";
-            else
+                const auto dirty = activity_.dirtyEventValue(id);
+                if (!dirty.empty())
+                    updates += scalar ? guarded("change_mask != 0", dirty) : dirty;
+            } else
                 updates += scalar ? "changed |= change_mask != 0;\n" : "changed = true;\n";
         }
         if (scalar) {
@@ -1031,7 +1035,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto leaf = leafType(state.type);
     const auto maskValue = masked ? operand(args.size() - 1) : std::string{};
     const auto changedWriter = nba ? partition::noNode : node_;
-    const bool repeated = coalescesPublication(statePublications_, state.index);
+    const bool repeated = coalescesPublication(statePublications_, state.index) && !activity_.leafReaders.contains(op);
     std::size_t repeatedAttempts = 0;
     if (repeated && activity_.eventTwoLayer && activity_.dynamicCounts)
         for (const auto& word : activity_.stateMasks(state.index))
@@ -1042,7 +1046,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
         (repeated ? deferPublication("grh_state_changed_" + number(state.index), {}, repeatedAttempts)
                   : activity_.stateChanged(state.index, changedWriter,
-                        activity_.eventTwoLayer ? aggregatedWords_ : std::span<const std::size_t>{}, frame_));
+                        activity_.eventTwoLayer ? aggregatedWords_ : std::span<const std::size_t>{}, frame_, op));
     std::string guard;
     const auto appendGuard = [&](std::string predicate) {
         if (!guard.empty()) guard += " && ";
@@ -1085,11 +1089,27 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     if (indexed)
         for (std::size_t slot = 2; slot < dataSlot; ++slot)
             indices.push_back(operand(slot));
-    const auto access = address(state.type.shape, indices);
-    if (!sharedEnable || !indices.empty()) appendGuard(access.valid);
     auto cells = state.type.width / leaf.width;
     for (std::size_t axis = 0; axis < indices.size(); ++axis)
         cells /= state.type.shape[axis];
+    const auto access = [&] {
+        // A table write substitutes operands for many rows from one representative op.
+        if (activity_.eventTwoLayer && operands.empty() && !indices.empty()) {
+            std::vector<simplify::ReadIndex> axes;
+            bool folded = false;
+            for (std::size_t axis = 0; axis < indices.size(); ++axis) {
+                const auto index = detail::boundedConstantIndex(graph_, args[2 + axis]);
+                const bool known = index && *index < static_cast<uint64_t>(state.type.shape[axis]);
+                axes.push_back({indices[axis], known ? static_cast<int64_t>(*index) : -1, known, 0});
+                folded |= known;
+            }
+            if (folded) return readAddress(state.type.shape, axes);
+        }
+        auto result = address(state.type.shape, indices);
+        if (cells > 1) result.offset += " * " + number(cells);
+        return result;
+    }();
+    if (!access.valid.empty() && (!sharedEnable || !indices.empty())) appendGuard(access.valid);
     if (direct) {
         const auto next = masked ? clean("((cell & ~(" + maskValue + ")) | (" + data + " & " +
                                           maskValue + "))", leaf) : data;
@@ -1134,7 +1154,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
             "auto& cell = " + state.member + "[" + access.offset + "];\n" + withChangeCheck(notify));
     }
     return scoped(guard, preparationWithSample + "bool write_changed = false;\n" +
-        "const std::size_t base = " + access.offset + " * " + number(cells) + ";\n"
+        "const std::size_t base = " + access.offset + ";\n"
         "for (std::size_t i = 0; i < " + number(cells) + "; ++i) {\n" +
         "auto& cell = " + state.member + "[base + i];\n" +
         withChangeCheck("write_changed = true;\n") + "}\n" +
@@ -1259,7 +1279,11 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
     if (!layout.words.empty()) {
         code += "for (auto i = wordOffsets[row]; i < wordOffsets[row + 1]; ++i) {\n"
                 "const auto& word = readers[i];\n";
-        const auto publishExternal = backward ? std::string(activity.eventTwoLayer ? "again" : "changed") +
+        const auto publishExternal = activity.gsimByteDispatch
+            ? "again |= activateComputeByte(word.index, word.mask, " +
+                std::string(backward ? "word.backward" : "0") + ", " + number(activitySlot) +
+                ", &pendingByte, eligibleByte);\n"
+            : backward ? std::string(activity.eventTwoLayer ? "again" : "changed") +
                                                 " |= activateBackward(word.index, word.mask, word.backward);\n"
                                               : activity.markActive("word.index", "word.mask") + "\n";
         const auto publisherWord = activitySlot / activityWordBits;
@@ -1279,6 +1303,8 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
         code += "}\n";
     }
     if (resample) code += activity.eventTwoLayer ? "need_event_ |= resample[row];\n" : "changed |= resample[row];\n";
+    if (resample && !activity.eventSuccessors.empty())
+        code += "if (resample[row]) event_dirty_.fill(true);\n";
     code += "};\nif (previous != 0) publish(previous - 1, 0);\n"
             "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n";
     if (activity.dynamicCounts) code += "grh_count_changed = true;\n";
@@ -1418,11 +1444,12 @@ std::string Lowering::reactivate(OperationId op) const {
     if (!activity_.activityWordRegisters &&
         (activity_.eventTwoLayer || !activity_.preciseRoundContinuation || activity_.observableEventPulses))
         return "setActive(" + number(node_) + ");\n";
-    const auto self = std::uint64_t{1} << (node_ % activityWordBits);
+    const auto slot = node_;
+    const auto self = std::uint64_t{1} << (slot % activityWordBits);
     const auto backward = !activity_.eventTwoLayer && activity_.preciseRoundContinuation &&
         !activity_.observableEventPulses ? self : 0;
-    const auto word = node_ / activityWordBits;
-    return activity_.markComputeActive(word, number(self) + "ULL", backward, word) + "\n";
+    const auto word = slot / activityWordBits;
+    return activity_.markComputeActive(word, number(self) + "ULL", backward, slot) + "\n";
 }
 
 std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
@@ -1663,7 +1690,7 @@ void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, s
     if (segments) segments->fields.push_back("std::uint64_t " + mask + " = 0;");
     else prologue += "std::uint64_t " + mask + " = 0;\n";
     epilogue += activity.markComputeActive(word, segments ? "frame." + mask : mask,
-                                           backward, slot / activityWordBits) + "\n";
+                                           backward, slot) + "\n";
 }
 
 void activateSampleNode(Shape& shape, std::size_t slot) {
@@ -1829,7 +1856,7 @@ void planSamples(Shape& shape, const Graph& graph, const States& states,
     };
     // Stage two appends only pure operations and values. It preserves the
     // serialized ordinals of the simplify checkpoint entries.
-    detail::forEachSerializedOperation(graph, [&](uint32_t serial, OperationId op) {
+    core::detail::forEachSerializedOperation(graph, [&](uint32_t serial, OperationId op) {
         const auto kind = graph.opKind(op);
         if (kind == grh::op::registerDecl || kind == grh::op::latch) {
             const auto type = grh::stateLogicalType(graph, op);
@@ -1855,7 +1882,7 @@ void planSamples(Shape& shape, const Graph& graph, const States& states,
     std::unordered_set<ValueId, ValueIdHash> inputs;
     for (const auto& port : graph.inputPorts()) inputs.insert(port.value);
     for (const auto& port : graph.inoutPorts()) inputs.insert(port.in);
-    detail::forEachSerializedValue(graph, [&](uint32_t serial, ValueId value) {
+    core::detail::forEachSerializedValue(graph, [&](uint32_t serial, ValueId value) {
         const auto isInput = inputs.contains(value);
         const auto def = graph.valueDef(value);
         if (!isInput && (!def || !external(def))) return;

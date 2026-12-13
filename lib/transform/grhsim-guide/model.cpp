@@ -689,7 +689,7 @@ Model buildPredefinedModel(const core::Graph& graph)
 }
 
 void foldEventNeeds(Model& model, const core::Graph& graph, const partition::EventAnalysis& events,
-                    std::span<const core::OperationId> compute)
+                    std::span<const core::OperationId> compute, ClusterEvents clusters)
 {
     if (!model.sampleCount())
         return;
@@ -697,14 +697,17 @@ void foldEventNeeds(Model& model, const core::Graph& graph, const partition::Eve
     const auto phases = data.needed.samples;
     const auto words = data.needed.wordsPerRow;
     const auto chunks = windowWords(data.profilePrefix, phases);
-    std::vector<Word> hitRows(events.eventCount() * words);
-    for (partition::EventId event = partition::topEvent; event < events.eventCount(); ++event) {
+    const auto domains = clusters.domains.empty() ? events.domains() : clusters.domains;
+    if (!clusters.byComputeUnit.empty() && clusters.byComputeUnit.size() != compute.size())
+        throw std::invalid_argument("Mismatched event-guide compute units and cluster domains");
+    std::vector<Word> hitRows(domains.size() * words);
+    for (partition::EventId event = partition::topEvent; event < domains.size(); ++event) {
         auto row = std::span(hitRows).subspan(event * words, words);
         if (event == partition::topEvent) {
             std::ranges::fill(row, active);
             continue;
         }
-        for (const auto detector : events.event(event).detectors) {
+        for (const auto detector : domains[event].detectors) {
             const auto pulse = model.tru(graph.opResults(detector).front());
             for (std::size_t i = 0; i < words; ++i)
                 row[i] |= pulse.words[i];
@@ -727,14 +730,18 @@ void foldEventNeeds(Model& model, const core::Graph& graph, const partition::Eve
     }
     std::vector<Word> result(words);
     std::vector<Word> operandChanges(words);
-    for (const auto op : compute) {
+    for (std::size_t unit = 0; unit < compute.size(); ++unit) {
+        const auto op = compute[unit];
         const auto* annotation = events.find(op);
         if (!annotation)
             throw std::invalid_argument("Missing guide event for " + graph.operationDisplayName(op));
         const auto id = data.operations.find(data.graph, op);
         if (!id)
             throw std::invalid_argument("Missing guide record for " + graph.operationDisplayName(op));
-        const auto event = annotation->selfEvent ? annotation->selfEvent : annotation->userEvent;
+        const auto own = annotation->selfEvent ? annotation->selfEvent : annotation->userEvent;
+        const auto event = clusters.byComputeUnit.empty() ? own : clusters.byComputeUnit[unit];
+        if (event >= domains.size())
+            throw std::invalid_argument("Invalid event-guide cluster domain");
         if (event == partition::emptyEvent) {
             rows.offsets[id] = 0;
             continue;

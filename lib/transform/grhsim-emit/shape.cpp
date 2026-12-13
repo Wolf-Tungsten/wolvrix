@@ -484,13 +484,29 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
             return "{\nconst auto* next = " + normalized + ";\n" + store() + "}\n";
         return destination + " = " + normalized + ";\n";
     };
+    const auto maskedStore = [&](const std::string& updates) {
+        return "{\nauto next = " + normalized + ";\nconst auto change_mask = " +
+            "-static_cast<std::uint64_t>(next != " + destination + ")" +
+            ";\n" + (countChange ? "grh_count_changed |= change_mask != 0;\n" : "") +
+            destination + " = next;\n" + updates + "}\n";
+    };
     if (phase_ == Phase::Event || inOutput || boundary == boundaries_.end()) {
+        const auto* row = phase_ == Phase::Event && boundary != boundaries_.end() && sharedSlot
+            ? &activity_.values.at(boundary->second) : nullptr;
+        const bool scalar = useScalarPublication(type, observed) && (!row || row->fallback == partition::noNode);
+        const auto mask = scalar ? "change_mask" : "";
         std::string notify;
-        if (phase_ == Phase::Event) notify = activity_.dirtyEventValue(id);
-        if (phase_ == Phase::Event && boundary != boundaries_.end() && sharedSlot)
-            notify += activity_.valueChanged(boundary->second);
-        if (notifyOutput) notify += activity_.dirtyOutputValue(id, inOutput);
+        if (phase_ == Phase::Event) notify = activity_.dirtyEventValue(id, mask);
+        if (row) {
+            if (scalar) {
+                for (const auto& word : row->words)
+                    notify += activity_.markComputeActive({word.word, word.mask, 0},
+                        "change_mask & " + number(word.mask) + "ULL", partition::noNode) + "\n";
+            } else notify += activity_.valueChanged(boundary->second);
+        }
+        if (notifyOutput) notify += activity_.dirtyOutputValue(id, inOutput, mask);
         if (notify.empty()) return plainStore();
+        if (scalar) return maskedStore(notify);
         return "{\nconst auto& next = " + normalized + ";\n" +
             guarded(difference(), (countChange ? std::string("grh_count_changed = true;\n") :
                                    std::string{}) + store() + notify) + "}\n";
@@ -531,22 +547,12 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         if (valueRow.eventResample) {
             if (activity_.eventTwoLayer) {
                 updates += scalar ? "need_event_ |= change_mask != 0;\n" : "need_event_ = true;\n";
-                const auto dirty = activity_.dirtyEventValue(id);
-                if (!dirty.empty())
-                    updates += scalar ? guarded("change_mask != 0", dirty) : dirty;
+                updates += activity_.dirtyEventValue(id, scalar ? "change_mask" : "");
             } else
                 updates += scalar ? "changed |= change_mask != 0;\n" : "changed = true;\n";
         }
-        if (notifyOutput) {
-            const auto dirty = activity_.dirtyOutputValue(id);
-            updates += scalar ? guarded("change_mask != 0", dirty) : dirty;
-        }
-        if (scalar) {
-            return "{\nauto next = " + normalized + ";\nconst auto change_mask = " +
-                "-static_cast<std::uint64_t>(next != " + destination + ")" +
-                ";\n" + (countChange ? "grh_count_changed |= change_mask != 0;\n" : "") +
-                destination + " = next;\n" + updates + "}\n";
-        }
+        if (notifyOutput) updates += activity_.dirtyOutputValue(id, false, scalar ? "change_mask" : "");
+        if (scalar) return maskedStore(updates);
         return "{\nconst auto& next = " + normalized + ";\nif (" + difference() + ") {\n" +
                (countChange ? std::string("grh_count_changed = true;\n") : std::string{}) +
                store() + fullMask + updates + "}\n}\n";
@@ -616,6 +622,7 @@ static std::string selectConstants(const std::string& test, int32_t width,
                                    const std::array<std::uint64_t, 2>& constants) {
     const auto [zero, one] = constants;
     const auto diff = zero ^ one;
+    if (!diff) return scalarLiteral(zero, width);
     const auto wide = uintType(width, true);
     if (std::has_single_bit(diff)) {
         auto term = cast(wide, one ? test : "!" + test);
@@ -839,11 +846,34 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
     }
     case grh::op::mux: {
         const auto test = predicate(args[0]);
-        const auto trueValue = local && local->selectTrue ? local->selectTrue : args[1];
+        auto trueValue = local && local->selectTrue ? local->selectTrue : args[1];
         const auto falseValue = local && local->selectFalse ? local->selectFalse : args[2];
+        using partition::LocalSelect;
+        auto select = local ? local->select : LocalSelect::None;
+        if (!local && activity_.eventTwoLayer && (phase_ == Phase::Event || phase_ == Phase::Output) &&
+            simplify::nativeScalar(graph_, result) && simplify::nativeScalar(graph_, args[1]) &&
+            simplify::nativeScalar(graph_, args[2])) {
+            const auto ones = UINT64_MAX >> (64 - type.width);
+            const auto constant = [&](ValueId arm) -> std::optional<std::uint64_t> {
+                if (const auto bits = simplify::logicConstant(graph_, arm)) return bits->getRawPtr()[0] & ones;
+                return std::nullopt;
+            };
+            const auto yes = constant(args[1]);
+            const auto no = constant(args[2]);
+            if (yes && no) {
+                if (type.width != 1 || yes == no)
+                    return publishResult(selectConstants(test, type.width, {*no, *yes}));
+                select = *yes ? LocalSelect::Condition : LocalSelect::NotCondition;
+            } else if (no && (!*no || *no == ones)) {
+                select = *no ? LocalSelect::OnesFalse : LocalSelect::MaskTrue;
+            } else if (yes && (!*yes || *yes == ones)) {
+                select = *yes ? LocalSelect::OnesTrue : LocalSelect::MaskFalse;
+                trueValue = args[2]; // The mask cases consume only the variable arm.
+            }
+        }
         const auto onTrue = [&] { return value(trueValue); };
         const auto onFalse = [&] { return value(falseValue); };
-        switch (local ? local->select : partition::LocalSelect::None) {
+        switch (select) {
         case partition::LocalSelect::And: return publishResult("(" + test + " & " + onTrue() + ")");
         case partition::LocalSelect::Or: return publishResult("(" + test + " | " + onTrue() + ")");
         case partition::LocalSelect::AndNot: return publishResult("(!" + test + " & " + onTrue() + ")");
@@ -854,10 +884,8 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         case partition::LocalSelect::OnesTrue: case partition::LocalSelect::OnesFalse: {
             const auto wide = uintType(type.width, true);
             const auto bit = cast(wide, test);
-            const bool positive = local->select == partition::LocalSelect::MaskTrue ||
-                                  local->select == partition::LocalSelect::OnesTrue;
-            const bool maskData = local->select == partition::LocalSelect::MaskTrue ||
-                                  local->select == partition::LocalSelect::MaskFalse;
+            const bool positive = select == LocalSelect::MaskTrue || select == LocalSelect::OnesTrue;
+            const bool maskData = select == LocalSelect::MaskTrue || select == LocalSelect::MaskFalse;
             const auto bits = positive ? "(0 - " + bit + ")" : "(" + bit + " - 1)";
             return publishResult("(" + bits + (maskData ? " & " : " | ") + cast(wide, onTrue()) + ")");
         }

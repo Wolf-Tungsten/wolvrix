@@ -216,6 +216,50 @@ Code dirtyDispatch(Code calls, std::string_view field, bool pulses, bool count)
     return words;
 }
 
+// Dirty masks are only read by the caller, after this leaf returns. Match
+// complete generated lvalues at line starts, never embedded literals.
+void localizeDirtyWords(Code& body, const Origin& origin)
+{
+    std::map<std::string, std::string> locals;
+    for (auto& statement : body) {
+        auto& text = statement.code;
+        for (std::size_t pos = 0; pos < text.size();) {
+            const auto line = std::string_view(text).substr(pos);
+            std::string field, local;
+            if (line.starts_with("need_output_ |= ") || line.starts_with("need_output_ = true;")) {
+                field = "need_output_";
+                local = "grh_local_need_output";
+            } else {
+                for (std::string_view prefix : {"event_dirty_[", "output_dirty_[", "output_port_dirty_["}) {
+                    if (!line.starts_with(prefix)) continue;
+                    const auto end = line.find_first_not_of("0123456789", prefix.size());
+                    if (end == prefix.size() || end == line.npos || !line.substr(end).starts_with("] |= ")) break;
+                    field = line.substr(0, end + 1);
+                    local = "grh_local_" + field.substr(0, prefix.size() - 1) +
+                            field.substr(prefix.size(), end - prefix.size());
+                    break;
+                }
+            }
+            if (!field.empty()) {
+                locals.try_emplace(field, local);
+                text.replace(pos, field.size(), local);
+            }
+            const auto newline = text.find('\n', pos);
+            if (newline == text.npos) break;
+            pos = newline + 1;
+        }
+    }
+    if (locals.empty()) return;
+    Code declarations;
+    for (const auto& [field, local] : locals) {
+        declarations.emplace_back(field == "need_output_" ? "bool " + local + " = false;" :
+                                  "std::uint64_t " + local + " = 0;", origin);
+        body.emplace_back(field + " |= " + local + ";", origin);
+    }
+    body.insert(body.begin(), std::make_move_iterator(declarations.begin()),
+                std::make_move_iterator(declarations.end()));
+}
+
 void addCone(std::vector<ModelFunction>& functions, const std::string& name,
              std::vector<Statement>& statements, std::span<const std::size_t> blocks,
              std::size_t maxOps, bool provenance, const ActivityPlan* event = nullptr,
@@ -227,7 +271,7 @@ void addCone(std::vector<ModelFunction>& functions, const std::string& name,
     if (blocks.empty() || (blocks.size() == 1 && dirty.empty())) {
         dispatch = takeCode(statements, provenance);
     } else {
-        const std::string parameters = returnsEvent ? "[[maybe_unused]] bool& has_event" : "";
+        const std::string parameters = returnsEvent ? "[[maybe_unused]] bool& __restrict__ has_event" : "";
         const std::string arguments = returnsEvent ? "has_event" : "";
         std::size_t offset = 0;
         for (const auto end : blocks) {
@@ -236,6 +280,7 @@ void addCone(std::vector<ModelFunction>& functions, const std::string& name,
             for (; offset < end; ++offset)
                 body.push_back(takeStatement(statements[offset], provenance));
             auto origin = scaffold(firstOrigin(body));
+            localizeDirtyWords(body, origin);
             addFunction(functions, "void", leaf, parameters, std::move(body), false, {}, {}, origin);
             const auto args = returnsEvent && !dirty.empty() ? "fired" : arguments;
             dispatch.emplace_back(leaf + "(" + args + ");", std::move(origin));
@@ -279,7 +324,7 @@ std::string dirtyAll(std::string field, std::size_t blocks)
     return code;
 }
 
-std::string dirtyBlocks(std::string_view field, std::span<const std::size_t> blocks)
+std::string dirtyBlocks(std::string_view field, std::span<const std::size_t> blocks, std::string_view maskExpr = {})
 {
     std::string code;
     for (std::size_t i = 0; i < blocks.size();) {
@@ -288,7 +333,9 @@ std::string dirtyBlocks(std::string_view field, std::span<const std::size_t> blo
         do {
             mask |= std::uint64_t{1} << (blocks[i++] % activityWordBits);
         } while (i < blocks.size() && blocks[i] / activityWordBits == word);
-        code += std::string(field) + "[" + std::to_string(word) + "] |= " + wordMask(mask) + ";\n";
+        auto bits = wordMask(mask);
+        if (!maskExpr.empty()) bits = "(" + std::string(maskExpr) + " & " + bits + ")";
+        code += std::string(field) + "[" + std::to_string(word) + "] |= " + bits + ";\n";
     }
     return code;
 }
@@ -1109,6 +1156,21 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
     Code body{"bool again = false;"};
     // An empty predicate inside an engaged optional means has_event alone.
     std::optional<std::string_view> openGate;
+    // Only skip an entirely idle interval. The individual guards still
+    // observe words dirtied by earlier batches within the same group.
+    struct ActivityGroup {
+        std::size_t firstCall, prefix, firstWord, endWord;
+    };
+    std::optional<ActivityGroup> group;
+    const auto finishGroup = [&] {
+        if (group && body.size() - group->firstCall >= 4) {
+            const auto words = group->endWord - group->firstWord;
+            body[group->firstCall].code.insert(group->prefix, "if (__builtin_expect(hasActivity<" +
+                std::to_string(words) + ">(" + std::to_string(group->firstWord) + "), 0)) {\n");
+            body.back().code += "\n}";
+        }
+        group.reset();
+    };
     for (std::size_t begin = 0; begin < bytes;) {
         const auto limit = std::min(bytes, begin + batchSize);
         auto end = begin;
@@ -1149,11 +1211,21 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
         std::optional<std::string_view> gate;
         if (allGated) gate = uniformGate ? gates[begin] : std::string_view{};
         std::string call;
+        const auto firstWord = begin / bytesPerWord;
+        const auto endWord = (end + bytesPerWord - 1) / bytesPerWord;
+        if (group && (!aligned || gate != openGate || firstWord != group->endWord ||
+                      endWord - group->firstWord > 16 || firstWord - group->firstWord >= 8 ||
+                      (firstWord % 8 == 0 && body.size() - group->firstCall >= 4)))
+            finishGroup();
         if (gate != openGate) {
             if (openGate) body.back().code += "\n}";
             if (gate) call += gate->empty() ? "if (has_event) {\n" :
                 "if (has_event && (" + std::string(*gate) + ")) {\n";
             openGate = gate;
+        }
+        if (aligned && endWord - firstWord <= 16) {
+            if (!group) group = ActivityGroup{body.size(), call.size(), firstWord, endWord};
+            group->endWord = endWord;
         }
         if (singleWord)
             call += "if (__builtin_expect(hasActivity(" + std::to_string(begin / bytesPerWord) + "), 0)) ";
@@ -1168,6 +1240,7 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
         body.emplace_back(call + name + (event ? "(has_event);" : "();"), std::move(origin));
         begin = end;
     }
+    finishGroup();
     if (openGate) body.back().code += "\n}";
     body.push_back("return again;");
     addFunction(model.functions, "bool", "p_compute", "bool has_event", std::move(body));
@@ -1684,10 +1757,10 @@ void addSampling(Skeleton& model, Shape& shape, const SkeletonOptions& options)
 
 } // namespace skeleton_detail
 
-std::string ActivityPlan::dirtyEventValue(core::ValueId value) const
+std::string ActivityPlan::dirtyEventValue(core::ValueId value, std::string_view maskExpr) const
 {
     if (const auto it = eventValueBlocks.find(value); it != eventValueBlocks.end())
-        return dirtyBlocks("event_dirty_", it->second);
+        return dirtyBlocks("event_dirty_", it->second, maskExpr);
     return {};
 }
 
@@ -1701,15 +1774,17 @@ bool ActivityPlan::hasOutputDirty(core::ValueId value) const
     return outputValueBlocks.contains(value) || outputPortBlocks.contains(value);
 }
 
-std::string ActivityPlan::dirtyOutputValue(core::ValueId value, bool inOutput) const
+std::string ActivityPlan::dirtyOutputValue(core::ValueId value, bool inOutput, std::string_view maskExpr) const
 {
     std::string result;
     if (const auto it = outputValueBlocks.find(value); it != outputValueBlocks.end())
-        result += dirtyBlocks("output_dirty_", it->second);
+        result += dirtyBlocks("output_dirty_", it->second, maskExpr);
     if (const auto it = outputPortBlocks.find(value); it != outputPortBlocks.end())
-        result += dirtyBlocks("output_port_dirty_", it->second);
+        result += dirtyBlocks("output_port_dirty_", it->second, maskExpr);
     // Output's forward publications are consumed in this same pass.
-    if (!inOutput && !result.empty()) result.insert(0, "need_output_ = true;\n");
+    if (!inOutput && !result.empty())
+        result.insert(0, maskExpr.empty() ? "need_output_ = true;\n" :
+                      "need_output_ |= (" + std::string(maskExpr) + " != 0);\n");
     return result;
 }
 

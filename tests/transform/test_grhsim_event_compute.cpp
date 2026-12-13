@@ -119,6 +119,16 @@ void checkScan(std::string_view name)
 
 void checkGsimByte()
 {
+    GroupedByte grouped;
+    grouped.setFired(true, false);
+    grouped.p_compute(true);
+    grouped.activateWord(0, 1ULL << 16);
+    grouped.p_compute(false);
+    if (!grouped.executed_.empty()) throw std::runtime_error("Idle or gated group executed");
+    grouped.p_compute(true);
+    if (grouped.executed_ != std::vector<std::size_t>{16, 17, 128} || grouped.active_[16])
+        throw std::runtime_error("First batch failed to activate the third inside the group");
+
     GatedByte gated;
     gated.activateWord(0, 2);
     gated.activateWord(1, 2);

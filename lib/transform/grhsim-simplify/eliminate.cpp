@@ -11,7 +11,10 @@
 #include "dialect/grhsim/ops.hpp"
 
 #include <initializer_list>
+#include <iterator>
+#include <map>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -21,10 +24,12 @@ using namespace core;
 namespace op = dialect::grh::op;
 namespace sim = dialect::grhsim;
 
+constexpr std::string_view activityMetadata = "f54.value-activities";
+
 bool hasValueMetadata(const Graph& graph)
 {
     return std::ranges::any_of(graph.metadata(), [](const auto& entry) {
-        return entry.key == valueSourcesMetadata;
+        return entry.key == valueSourcesMetadata || entry.key == activityMetadata;
     });
 }
 
@@ -48,14 +53,247 @@ void pruneValueMetadata(Graph& graph, std::string_view key,
         graph.setMetadata(key, std::move(rows));
 }
 
+void pruneValueMetadata(Graph& graph, const std::unordered_set<std::string>& removed)
+{
+    if (removed.empty()) return;
+    pruneValueMetadata(graph, valueSourcesMetadata, removed);
+    pruneValueMetadata(graph, activityMetadata, removed);
+}
+
 template <typename Id>
 std::size_t idCapacity(std::span<const Id> ids)
 {
     return ids.empty() ? 1 : static_cast<std::size_t>(ids.back().index) + 1;
 }
 
-// Preserve edge detector input identity and distinct fixed-point interface
-// slots. The private fixed-point body's ports are frozen after normalization.
+bool binaryBit(const Graph& graph, ValueId value)
+{
+    return graph.valueType(value) == ValueType::Logic && graph.valueWidth(value) == 1 &&
+           graph.valueDomain(value) == LogicDomain::TwoState && graph.valueShape(value).empty();
+}
+
+using Aliases = std::vector<ValueId>;
+
+ValueId canonical(const Aliases& aliases, ValueId value)
+{
+    while (aliases[value.index]) value = aliases[value.index];
+    return value;
+}
+
+ValueId canonicalDetectorSignal(const Graph& graph, ValueId signal, const Aliases* aliases)
+{
+    const auto resolve = [&](ValueId value) { return aliases ? canonical(*aliases, value) : value; };
+    auto root = resolve(signal);
+    const auto limit = graph.operations().size();
+    for (std::size_t hops = 0; !graph.valueIsInput(root) && !graph.valueIsOutput(root) &&
+                               !graph.valueIsInout(root) && binaryBit(graph, root); ++hops) {
+        const auto producer = graph.valueDef(root);
+        if (!producer || graph.opKind(producer) != op::assign) break;
+        const auto args = graph.opOperands(producer);
+        if (args.size() != 1 || !binaryBit(graph, args.front())) break;
+        if (hops >= limit) throw std::runtime_error("Cyclic event signal copies");
+        root = resolve(args.front());
+    }
+    return root;
+}
+
+// The verifier keys on (signal, edge) alone. A collision with a different
+// history, or a pulse whose identity must survive, freezes the whole group.
+struct DetectorGroup {
+    ValueId root;
+    std::tuple<std::string, bool, std::string, std::string> history;
+    std::vector<OperationId> members;
+    bool frozen = false;
+};
+
+using DetectorGroups = std::map<std::tuple<uint32_t, uint32_t, std::string>, DetectorGroup>;
+
+DetectorGroups detectorGroups(const Graph& graph, const Aliases* aliases = nullptr)
+{
+    DetectorGroups groups;
+    const auto external = externalPortValues(graph);
+    for (const auto detector : graph.operations()) {
+        if (graph.opKind(detector) != sim::op::edgeDetect) continue;
+        const auto root = canonicalDetectorSignal(graph, graph.opOperands(detector).front(), aliases);
+        const auto pulse = graph.opResults(detector).front();
+        const auto attr = [&](const char* key) { return readAttribute<std::string>(graph, detector, key).value(); };
+        auto& group = groups[{root.index, root.generation, attr("edge")}];
+        auto history = std::tuple{attr("prevInit"), readAttribute<bool>(graph, detector, "prevInitFallback").value_or(false),
+                                  attr("sampleScope"), attr("historyUpdate")};
+        if (group.members.empty()) {
+            group.root = root;
+            group.history = std::move(history);
+        } else if (group.history != history) group.frozen = true;
+        group.frozen |= graph.isDeclaredSymbol(graph.operationSymbol(detector)) ||
+            graph.isDeclaredSymbol(graph.valueSymbol(pulse)) || graph.valueIsInput(pulse) ||
+            graph.valueIsOutput(pulse) || graph.valueIsInout(pulse) || external.contains(pulse);
+        group.members.push_back(detector);
+    }
+    return groups;
+}
+
+template <class Protect>
+void protectDetectorConflicts(const Graph& graph, Protect protect, const Aliases* aliases = nullptr)
+{
+    for (const auto& [key, group] : detectorGroups(graph, aliases)) {
+        if (!group.frozen) continue;
+        for (const auto detector : group.members)
+            protect(graph.opOperands(detector).front());
+    }
+}
+
+using EventSources = std::unordered_map<OperationId, std::vector<std::string>, OperationIdHash>;
+
+// A common clock can absorb thousands of annotations. Sort and publish the
+// union once per surviving detector or OR prefix.
+void collectEventSources(const Graph& graph, EventSources& sources, OperationId target, OperationId source)
+{
+    if (target == source) return;
+    using Sources = std::vector<std::string>;
+    if (auto extra = readAttribute<Sources>(graph, source, sourceAttr)) {
+        auto [it, inserted] = sources.try_emplace(target);
+        if (inserted) it->second = readAttribute<Sources>(graph, target, sourceAttr).value_or(Sources{});
+        it->second.insert(it->second.end(), std::make_move_iterator(extra->begin()),
+                          std::make_move_iterator(extra->end()));
+    }
+}
+
+using Replacements = std::unordered_map<OperationId, OperationId, OperationIdHash>;
+
+void rebuildEventGates(Graph& graph, const Replacements& replacements, std::vector<ValueId>& obsolete,
+                       EventSources& sources)
+{
+    std::vector<OperationId> consumers;
+    std::map<std::pair<uint32_t, uint32_t>, ValueId> joins;
+    for (const auto operation : graph.operations()) {
+        const auto kind = graph.opKind(operation);
+        if ((sim::isWriter(kind) && kind != sim::op::latchWritePort) ||
+            ((kind == sim::op::systemTask || kind == sim::op::dpicCall) &&
+             readAttribute<bool>(graph, operation, "eventDriven").value_or(false))) {
+            consumers.push_back(operation);
+        } else if (kind == op::bitOr) {
+            const auto args = graph.opOperands(operation);
+            const auto result = graph.opResults(operation).front();
+            if (args.size() == 2 && binaryBit(graph, result) && !graph.valueSigned(result))
+                joins.try_emplace(std::pair{args[0].index, args[1].index}, result);
+        }
+    }
+
+    // Many writers share a fire gate. Rebuild each distinct tree only once.
+    std::unordered_map<ValueId, ValueId, ValueIdHash> fires;
+    const auto rebuild = [&](ValueId fire) {
+        std::vector<ValueId> pending{fire};
+        std::vector<OperationId> leaves;
+        bool changed = false;
+        while (!pending.empty()) {
+            const auto producer = graph.valueDef(pending.back());
+            pending.pop_back();
+            if (producer && graph.opKind(producer) == sim::op::edgeDetect) {
+                const auto found = replacements.find(producer);
+                const auto detector = found == replacements.end() ? producer : found->second;
+                changed |= detector != producer || (!leaves.empty() && leaves.back().index >= detector.index);
+                leaves.push_back(detector);
+            } else {
+                if (!producer || graph.opKind(producer) != op::bitOr || graph.opOperands(producer).size() != 2)
+                    return fire; // Leave malformed gates to the verifier.
+                const auto args = graph.opOperands(producer);
+                pending.push_back(args[1]);
+                pending.push_back(args[0]);
+            }
+        }
+        if (!changed) return fire;
+        std::ranges::sort(leaves, {}, &OperationId::index);
+        leaves.erase(std::ranges::unique(leaves).begin(), leaves.end());
+        const auto origin = graph.valueDef(fire);
+        auto lhs = graph.opResults(leaves.front()).front();
+        for (std::size_t i = 1; i < leaves.size(); ++i) {
+            const auto rhs = graph.opResults(leaves[i]).front();
+            auto& join = joins[{lhs.index, rhs.index}];
+            const bool synthetic = !join;
+            if (synthetic) {
+                const auto operation = graph.createTemporaryOperation(op::bitOr);
+                const ValueId args[]{lhs, rhs};
+                graph.replaceOperands(operation, args);
+                join = graph.createTemporaryValue(graph.valueLogicalType(rhs));
+                graph.addResult(operation, join);
+            }
+            const auto operation = graph.valueDef(join);
+            collectEventSources(graph, sources, operation, origin);
+            core::detail::mergeFirrtlProvenance(graph, operation, origin, synthetic);
+            lhs = join;
+        }
+        if (graph.opKind(origin) == op::bitOr) obsolete.push_back(fire);
+        return lhs;
+    };
+    for (const auto consumer : consumers) {
+        const auto fire = graph.opOperands(consumer).front();
+        auto& canonicalFire = fires[fire];
+        if (!canonicalFire) canonicalFire = rebuild(fire);
+        if (fire != canonicalFire) graph.replaceOperand(consumer, 0, canonicalFire);
+    }
+}
+
+bool canonicalizeEdgeDetectors(Graph& graph)
+{
+    Replacements replacements;
+    EventSources sources;
+    std::vector<ValueId> obsolete;
+    for (const auto& [key, group] : detectorGroups(graph)) {
+        if (group.frozen) continue;
+        const auto representative = std::ranges::min(group.members, {}, &OperationId::index);
+        for (const auto detector : group.members) {
+            const auto signal = graph.opOperands(detector).front();
+            if (signal != group.root) obsolete.push_back(signal);
+            if (detector != representative) {
+                collectEventSources(graph, sources, representative, detector);
+                replacements.emplace(detector, representative);
+            } else if (signal != group.root) graph.replaceOperand(detector, 0, group.root);
+        }
+    }
+    rebuildEventGates(graph, replacements, obsolete, sources);
+    if (obsolete.empty() && replacements.empty()) return false;
+    for (auto& [target, names] : sources) {
+        std::ranges::sort(names);
+        names.erase(std::ranges::unique(names).begin(), names.end());
+        graph.setAttr(target, sourceAttr, std::move(names));
+    }
+
+    const bool annotated = hasValueMetadata(graph);
+    std::unordered_set<std::string> removed;
+    const auto erase = [&](OperationId operation, ValueId value) {
+        if (annotated) removed.insert(graph.valueDisplayName(value));
+        if (!graph.eraseOpUnchecked(operation) || !graph.eraseValue(value))
+            throw std::runtime_error("Cannot erase redundant event operation");
+    };
+    for (const auto& [duplicate, rep] : replacements) {
+        const auto pulse = graph.opResults(duplicate).front();
+        // replaceAllUses also merges FIRRTL provenance, including truncation counts.
+        graph.replaceAllUses(pulse, graph.opResults(rep).front());
+        erase(duplicate, pulse);
+    }
+
+    // Reclaim just the abandoned trees and clock copies, including shared
+    // prefixes once their last dead user has been removed.
+    const auto external = externalPortValues(graph);
+    std::unordered_set<ValueId, ValueIdHash> erased;
+    while (!obsolete.empty()) {
+        const auto value = obsolete.back();
+        obsolete.pop_back();
+        if (erased.contains(value) || !graph.valueUsers(value).empty() ||
+            graph.valueIsInput(value) || graph.valueIsOutput(value) || graph.valueIsInout(value) ||
+            graph.isDeclaredSymbol(graph.valueSymbol(value)) || external.contains(value)) continue;
+        const auto def = graph.valueDef(value);
+        if (!def || graph.isDeclaredSymbol(graph.operationSymbol(def)) ||
+            (graph.opKind(def) != op::assign && graph.opKind(def) != op::bitOr)) continue;
+        const auto args = graph.opOperands(def);
+        obsolete.insert(obsolete.end(), args.begin(), args.end());
+        erased.insert(value);
+        erase(def, value);
+    }
+    if (annotated) pruneValueMetadata(graph, removed);
+    return true;
+}
+
 std::vector<uint8_t> protectedValues(const Graph& graph, std::size_t threads)
 {
     const auto values = graph.values();
@@ -67,9 +305,10 @@ std::vector<uint8_t> protectedValues(const Graph& graph, std::size_t threads)
             graph.valueIsInout(value) || graph.isDeclaredSymbol(graph.valueSymbol(value)) || external.contains(value) ||
             std::ranges::any_of(graph.valueUsers(value), [&](const auto& user) {
                 const auto kind = graph.opKind(user.operation);
-                return kind == dialect::grhsim::op::edgeDetect || kind == fixedPoint;
+                return kind == fixedPoint;
             });
     });
+    protectDetectorConflicts(graph, [&](ValueId value) { protectedValue[value.index] = true; });
     return protectedValue;
 }
 
@@ -112,13 +351,6 @@ Levels topologicalLevels(const Graph& graph, std::size_t threads)
     return levels;
 }
 
-using Aliases = std::vector<ValueId>;
-
-ValueId canonical(const Aliases& aliases, ValueId value)
-{
-    while (aliases[value.index]) value = aliases[value.index];
-    return value;
-}
 
 ValueId compress(Aliases& aliases, ValueId value)
 {
@@ -133,6 +365,9 @@ ValueId compress(Aliases& aliases, ValueId value)
 
 bool commitAliases(Graph& graph, Aliases& aliases)
 {
+    // CSE can bring unrelated gated signals into the same identity group.
+    // Check the proposed roots before redirecting their last distinct inputs.
+    protectDetectorConflicts(graph, [&](ValueId value) { aliases[value.index] = {}; }, &aliases);
     std::vector<std::pair<OperationId, ValueId>> deleted;
     for (const auto operation : graph.operations()) {
         const auto results = graph.opResults(operation);
@@ -155,7 +390,7 @@ bool commitAliases(Graph& graph, Aliases& aliases)
             throw std::runtime_error("Cannot erase a redundant operation and its result");
     }
     if (hasMetadata)
-        pruneValueMetadata(graph, valueSourcesMetadata, removed);
+        pruneValueMetadata(graph, removed);
     return true;
 }
 
@@ -197,7 +432,7 @@ bool removeNamedCopies(Graph& graph, const std::vector<uint8_t>& protectedValue,
         changed = true;
     }
     if (!removed.empty())
-        pruneValueMetadata(graph, valueSourcesMetadata, removed);
+        pruneValueMetadata(graph, removed);
     return changed;
 }
 
@@ -794,7 +1029,7 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
         ++matches;
     }
     if (hasMetadata && !removedValues.empty())
-        pruneValueMetadata(graph, valueSourcesMetadata, removedValues);
+        pruneValueMetadata(graph, removedValues);
     return matches;
 }
 
@@ -1152,7 +1387,7 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
         note(AssemblyRewriteKind::DeadAssembly, 1);
     }
     if (hasMetadata && !removedValues.empty())
-        pruneValueMetadata(graph, valueSourcesMetadata, removedValues);
+        pruneValueMetadata(graph, removedValues);
     addRewriteCounts(graph, counts);
     return std::ranges::any_of(counts, [](const auto& count) { return count[0] != 0; });
 }
@@ -1322,7 +1557,7 @@ bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireDeadOperat
         if (!graph.eraseValue(value)) throw std::runtime_error("Cannot erase dead value");
     }
     if (hasMetadata)
-        pruneValueMetadata(graph, valueSourcesMetadata, removed);
+        pruneValueMetadata(graph, removed);
     return !deadOps.empty() || !deadValues.empty();
 }
 
@@ -1376,7 +1611,8 @@ bool shareGraph(Graph& graph, std::size_t threads)
         });
         begin = end;
     }
-    return commitAliases(graph, aliases);
+    const bool shared = commitAliases(graph, aliases);
+    return canonicalizeEdgeDetectors(graph) || shared;
 }
 
 bool cheapenGraph(Graph& graph, std::size_t threads)
@@ -1403,7 +1639,7 @@ bool cheapenGraph(Graph& graph, std::size_t threads)
     const bool named = removeNamedCopies(graph, protectedValue, threads);
     const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue);
     const bool reads = annotateReadAccesses(graph, threads, muxes);
-    return reads || named || aliased || assembled;
+    return canonicalizeEdgeDetectors(graph) || reads || named || aliased || assembled;
 }
 
 namespace {
@@ -1421,11 +1657,6 @@ struct Writer {
     bool declared = false;
 };
 
-bool binaryBit(const Graph& graph, ValueId value)
-{
-    return graph.valueType(value) == ValueType::Logic && graph.valueWidth(value) == 1 &&
-           graph.valueDomain(value) == LogicDomain::TwoState && graph.valueShape(value).empty();
-}
 
 bool complementary(const Graph& graph, ValueId lhs, ValueId rhs)
 {
@@ -1580,7 +1811,7 @@ bool rewriteHolds(Graph& graph, std::size_t threads, std::span<Writer> writers,
             throw std::runtime_error("Cannot erase a guarded write's unused mux");
     }
     if (!removed.empty())
-        pruneValueMetadata(graph, valueSourcesMetadata, removed);
+        pruneValueMetadata(graph, removed);
     return changed;
 }
 

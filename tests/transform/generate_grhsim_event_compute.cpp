@@ -142,7 +142,7 @@ void checkPlan(const Fixture& fixture, const emit::Shape& shape, const partition
 }
 
 void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_view name,
-              bool gsimByteDispatch = false, bool allGated = false)
+              bool gsimByteDispatch = false, bool allGated = false, bool grouped = false)
 {
     partition::SkeletonOptions options;
     options.dispatch = gsimByteDispatch ? emit::ComputeDispatch::GsimByte :
@@ -152,6 +152,7 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     // Exercise p_compute's batch-helper ABI while rendering multiple words.
     options.maxFunctionOps = gsimByteDispatch ? 16 : 2;
     if (allGated) options.gsimByteBatchBudget = 1 << 20;
+    if (grouped) options.maxFunctionOps = 8;
     auto shape = partition::planShape(fixture.design, fixture.graph, fixture.schedule, 1, options.maxFunctionOps,
                                      false, nullptr, false, options.activityWordRegisters, true,
                                      false, false, std::nullopt, gsimByteDispatch);
@@ -236,14 +237,19 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
         if (!function.name.starts_with("p_compute_batch_")) continue;
         innerEvent |= contains(function, "has_event");
         if (allGated) require(function.parameters.empty(), "Gated batch retained its event parameter");
-        if (allGated && function.name == "p_compute_batch_0_0")
+        if (allGated && !grouped && function.name == "p_compute_batch_0_0")
             require(contains(function, "hasActivity(0)") && contains(function, "hasActivity(1)") &&
                     !contains(function, pulses[0]), "Uniform batch lost a live word check or repeated its gate");
     }
     require(innerEvent != allGated, "Unexpected Compute batch event guard");
-    if (allGated)
+    if (grouped)
+        require(contains(*compute, "hasActivity<4>(0)") && contains(*compute, "hasActivity(0)") &&
+                contains(*compute, "hasActivity(2)") && contains(*compute, "hasActivity<1>(3)"),
+                "The coarse activity guard must retain live batch checks and the partial tail");
+    else if (allGated)
         require(contains(*compute, "if (has_event && (") && contains(*compute, "if (has_event) {") &&
-                contains(*compute, "hasActivity<2>(0)"), "Missing multiword or mixed gate at call site");
+                contains(*compute, "hasActivity<2>(0)") && !contains(*compute, "hasActivity<4>("),
+                "Missing multiword or mixed gate at call site");
     if (scan == Scan::Straight) {
         for (const auto& function : skeleton.functions) {
             for (const auto& statement : function.statements) {
@@ -292,6 +298,9 @@ int main(int argc, char** argv)
                 partition::Event{EventKind::Gate, {detector}};
         }
         generate(out, fixture, Scan::Straight, "GatedByte", true, true);
+        for (auto& node : fixture.schedule.nodes)
+            node.snEvent = partition::Event{EventKind::Gate, {fixture.detectors[0], fixture.detectors[1]}};
+        generate(out, fixture, Scan::Straight, "GroupedByte", true, true, true);
         out.close();
     } catch (const std::exception& error) {
         std::cerr << "GRHSIM event Compute fixture: " << error.what() << '\n';

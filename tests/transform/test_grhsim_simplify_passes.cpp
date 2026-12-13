@@ -4,6 +4,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/pass_factory.hpp"
 
@@ -15,6 +16,7 @@
 namespace {
 using namespace wolvrix::lib::core;
 namespace grh = wolvrix::lib::dialect::grh;
+namespace sim = wolvrix::lib::dialect::grhsim;
 namespace transform = wolvrix::lib::transform;
 namespace simplify = transform::simplify;
 
@@ -292,7 +294,8 @@ void checkOptimizations()
     require(!after.findOperation("named_output_copy") && !after.findValue("output_data") &&
             after.outputPortValue("out") == out && after.isDeclaredSymbol(after.valueSymbol(out)) &&
             after.valueDef(out) == after.findOperation("drive_out"), "Named copy forwarding lost the output identity");
-    require(static_cast<bool>(after.findOperation("clock_copy")), "Clock source identity was erased");
+    require(!after.findOperation("clock_copy") && !after.findValue("clock_alias"),
+            "Redundant detector input copy survived");
     require(!after.findOperation("write_hold_mux") && !after.findOperation("guarded_write_mux") &&
             after.opOperands(after.findOperation("write_q"))[1] == after.inputPortValue("select"),
             "Writer normalization retained the hold or guarded mux");
@@ -976,6 +979,88 @@ void checkUnreadWithInitialTask()
     }
 }
 
+void checkEventIdentities(bool conflict)
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
+    const auto input = [&](std::string_view name) {
+        const auto v = graph.createValue(graph.internSymbol(name), bit);
+        graph.bindInputPort(name, v);
+        return v;
+    };
+    const auto make = [&](OperationKind kind, std::initializer_list<ValueId> operands) {
+        const auto op = graph.createTemporaryOperation(kind);
+        for (auto v : operands) graph.addOperand(op, v);
+        const auto result = graph.createTemporaryValue(bit);
+        graph.addResult(op, result);
+        return result;
+    };
+    const auto clk = input("clk");
+    const auto rst = input("rst");
+    const auto en = input("en");
+    const auto gated = make(grh::op::bitAnd, {clk, en});
+    const auto copy = make(grh::op::assign, {make(grh::op::assign, {clk})});
+    const auto other = make(grh::op::bitAnd, {clk, en});
+    const auto task = [&](std::initializer_list<ValueId> events) {
+        const auto op = graph.createTemporaryOperation(grh::op::systemTask);
+        graph.addOperand(op, en);
+        for (auto v : events) graph.addOperand(op, v);
+        graph.setAttr(op, "name", std::string("display"));
+        graph.setAttr(op, "eventEdge", std::vector<std::string>(events.size(), "posedge"));
+        return op;
+    };
+    const auto single = task({clk, copy});
+    const auto multi = task({rst, gated, copy, other});
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    const auto detector = [&](ValueId v) {
+        for (const auto op : graph.operations())
+            if (graph.opKind(op) == sim::op::edgeDetect && graph.opOperands(op).front() == v) return op;
+        throw std::runtime_error("Missing detector");
+    };
+    const auto first = detector(clk);
+    const auto pulse = graph.opResults(first).front();
+    const auto aliasPulse = graph.opResults(detector(copy)).front();
+    const auto dataUse = make(grh::op::bitNot, {aliasPulse});
+    graph.bindOutputPort("inverted", dataUse);
+    graph.setMetadata("f54.value-activities", std::vector<std::string>{
+        graph.valueDisplayName(aliasPulse), "0.5", graph.valueDisplayName(pulse), "0.25"});
+    graph.setAttr(first, simplify::sourceAttr, std::vector<std::string>{"z"});
+    graph.setAttr(detector(copy), simplify::sourceAttr, std::vector<std::string>{"a"});
+    if (conflict) {
+        graph.setAttr(detector(copy), "prevInit", std::string("1'h1"));
+        graph.setAttr(detector(other), "prevInit", std::string("1'h1"));
+    }
+    for (const auto pass : {"grhsim-simplify-share", "grhsim-simplify-cheapen"}) {
+        run(design, pass);
+        run(design, "grhsim-simplify-verify");
+    }
+    const auto count = [&](OperationKind kind) {
+        return std::ranges::count_if(graph.operations(), [&](auto op) { return graph.opKind(op) == kind; });
+    };
+    if (conflict) {
+        require(count(sim::op::edgeDetect) == 5 && detector(copy) != first && detector(gated) != detector(other),
+                "Different initial histories collapsed across copies or CSE");
+        return;
+    }
+    require(count(sim::op::edgeDetect) == 3 && count(grh::op::assign) == 0 && count(grh::op::bitAnd) == 1 &&
+            count(grh::op::bitOr) == 2 && graph.opOperands(single).front() == pulse,
+            "Duplicate detectors, fire gates or clock copies survived");
+    require(readAttribute<std::vector<std::string>>(graph, first, simplify::sourceAttr) ==
+            std::vector<std::string>{"a", "z"}, "Lost detector source annotations");
+    require(graph.opOperands(graph.valueDef(dataUse)).front() == pulse &&
+            std::get<std::vector<std::string>>(*graph.metadata("f54.value-activities")) ==
+                std::vector<std::string>{graph.valueDisplayName(pulse), "0.25"},
+            "A data use or activity annotation retained an obsolete detector");
+    const auto outer = graph.opOperands(graph.valueDef(graph.opOperands(multi).front()));
+    const auto inner = graph.opOperands(graph.valueDef(outer[0]));
+    require(inner[0] == pulse && graph.valueDef(inner[1]) == detector(rst) &&
+            graph.opKind(graph.valueDef(outer[1])) == sim::op::edgeDetect,
+            "The rebuilt gate is not the sorted left fold");
+}
+
 void checkFixedPointInterface()
 {
     Design design;
@@ -1022,6 +1107,8 @@ int main()
         checkDeadOperationBatch();
         checkProjection();
         checkOptimizations();
+        checkEventIdentities(false);
+        checkEventIdentities(true);
         checkSharedReadPorts(8, false);
         checkSharedReadPorts(8, true);
         checkSharedReadPorts(129, true);

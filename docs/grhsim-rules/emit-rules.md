@@ -148,6 +148,7 @@
   | Event/Output 非增量且块数至多 1 | 正文直接进入阶段入口，保留完整作用域。 |
   | Event/Output 非增量且至少两块 | 按形态给出的块结束下标生成 `p_event_scope_N` 或 `p_output_scope_N`，作用域调用按序分批。`event-two-layer` 的 Event 作用域和批函数共享 `bool& has_event`，旧模式的 Event 和两种模式的 Output 使用无参调用。 |
   | P-15 增量 Event、Output 或端口批 | 非空流即使只有一块也生成作用域函数。各流分别以 `event_dirty_`、`output_dirty_`、`output_port_dirty_` 每 64 块一字。按字号升序，对实时非零字用 `__builtin_ctzll` 取最低位，先清位，再用 `switch` 调用该块。每次重读本字，同字和后续字的新通知均在本次扫描消费。Event 作用域单独回传 `fired`，见 E-14。 |
+  | Event 和 Output 叶函数 | 形态校验后将生成行首的脏字更新和输出请求改写到零初始化的局部变量，叶尾每个目标按位或回写一次。Event 作用域和批函数通过独立的 `bool& __restrict__ has_event` 累计脉冲。 |
   | `shape.nodeSegments[N].ends` 为空 | 节点语句直接接入正文，保留非空前序和尾序。 |
   | `shape.nodeSegments[N].ends` 非空 | 按界限生成 `[[gnu::noinline]] void compute_node_N_segment_K`。箱尾统一发布合并活动通知。各段共享事件模式的 `bool& again` 或旧模式的 `bool& changed`，按设置传入 `activeWord`、`grh_count_changed` 及帧引用。事件重采样继续使用模型成员 `need_event_`。 |
   | 事件模式的叶段 K 有 `callGuards[K]` | 在该调用点判断已在前段取值的写使能，例如 `if (frame.grh_write_enabled_3053) compute_node_245581_segment_3(again, frame);`。关闭时整个叶段跳过。调用进入批函数时条件随调用一起分批。 |
@@ -189,6 +190,7 @@
   | `gsim-byte` | 仅 `event-two-layer`。`Impl` 首成员为 64 字节对齐、长度补齐到整字的字节数组。槽 `i` 位于 `active_[i / 8]` 的位 `i % 8`。同域组共享事件门，混域组先过滤资格。仅在合格位非空时建立快照、清除入选位，随后按位序执行。其余位留在活动数组。分批和返回值见 P-25，发布见 E-19。 |
   | `gsim-byte` 内联与分批 | 默认将正文不超过 32 KiB 的未分段箱嵌入分派批。按 64 KiB 源码预算在活动字边界分批，单个字可超预算。显式内联限制及动态计数的小箱判定见 P-25。 |
   | `gsim-byte` 跳空 | 同一外层门内连续且对齐的完整 8 字节在到达该字时用 `memcpy` 读 64 位，全零即跳过。非零时仍逐字节重读，使后续字节能收到前序通知。非计数的整字单批把检查放在调用前，相邻同门批复用门。其他首字节对齐的非计数批在调用点用 `hasActivity<Words>(word)` 对连续 `Words` 个 64 位字按位或查零，首字下标为 `word`，末字按零填充。批内仍按门和实时活动字判断，部分字或跨门字按字节扫描。动态计数不做调用侧跳空。 |
+  | P-25 同门连续对齐批组 | `hasActivity<W>(start)` 读取首字号 `start` 起的 `W` 个字。全零时首批不会执行，也就不能唤醒后批。非零时逐批实时重读。例如覆盖字 0 至 7 的八批先测 `hasActivity<8>(0)`，批 0 刚置位的字 2 仍由批 2 消费。 |
   | `gsim-byte` 非计数、批首对齐 8 字节且没有 `⊤` | 在 `p_compute` 查活动字之前判断事件。同门批先判 `has_event && fired(G)`，多字批内只保留实时字和字节检查。混门批先判 `has_event`，内部同门段和混门字节只判各自的脉冲。两类批均省去事件形参。若含 `⊤`，则不外提事件门，混门资格仍逐项判 `has_event && fired(G)`。 |
   | 非 `gsim-byte` 字调用超批预算 | 调用分批，批入口透传 `bool& changed`，见 E-06。 |
 
@@ -278,6 +280,7 @@
   | 局部计划指定替换源 | 首先检查 `LocalMember::replacement`，命中时直接发布对应值 |
   | 局部计划指定替换表达式 | 依次识别行读投影、常量、状态单叶读和定宽位片。行读及单叶读见 E-13。位片仅接收单段 `concat`、`bitNot/And/Or/Xor/Xnor`、`mux`。非零 `part.low` 先右移，超宽值按需收窄，再转成对应 `part.width` 的算术承载 |
   | 已规划的标量常量臂 `mux(c,t,f)` | `b` 为 `c` 非零的无符号谓词，工作类型在结果宽 ≤32 位时为 `uint32_t`，33–64 位时为 `uint64_t`。`f=0` 取 `(0-b) & t`，`t=0` 取 `(b-1) & f`。全一臂用对应掩码按位或并在发布时归一化。双常量取 `f XOR ((0-b) AND (t XOR f))`，仅一位不同可移位翻转，零和单一置位的组合直接移位谓词或反谓词。 |
+  | `event-two-layer` 的 Event 或 Output 无局部计划 | 结果与两臂均为 1–64 位无形状二态 Logic 时用 `logicConstant` 解析两臂并截到结果宽。双常量或单零、单全一臂复用上述无符号公式，相同常量直接折叠。例如 33 位 `mux(c,x,0)` 取 `(0-b) & x`，一位 `mux(c,0,1)` 取反谓词。 |
   | `mux(c,t,f)` | 先查规范条件，可分别替换两臂。普通选择用 `?:`，条件、两臂和结果均为 ≤64 位无形状二态 Logic 且使用变量或直接槽读时，对条件加 `__builtin_unpredictable` 提示。投影表达式及其他类型用普通三目。条件仅求值一次。已有 `And/Or`、`AndNot/OrNot`、`Condition/NotCondition` 化简继续优先使用。 |
   | 普通 Compute 路径有局部计划 | 读值先解析规范别名，装载命中用缓存，否则按局部、当前阶段、Compute 顺序找存储。三处均缺时报 `Stage-three operand has no storage: …`。谓词优先读谓词缓存，其次对读值判非零 |
   | 已规划装载或谓词缓存 | 按首位置先发装载、后发谓词，通常是 `const auto grh_load_…` 和 `const bool grh_condition_…`。独立写的守卫缓存留在守卫内，分段时外层或共享守卫的缓存按寿命放入帧或片段内槽。启用来源时，独立发射的无守卫缓存记录消费者 |
@@ -422,9 +425,9 @@
   | 适用条件 | 结果 |
   | --- | --- |
   | 无活动目标、无重采样且无增量读者 | 普通归一化赋值。借用数组用 `std::copy`；须发布公开输出时先判变（借用数组用 `std::equal`，被观察的 Real 按 64 位表示比较）。固定点用 E-07 的迭代反馈。 |
-  | P-15 增量读者 | 输入、Compute 和 Event 的共享槽按实际改值通知读者。标量 Compute 在 `change_mask != 0` 时通知，其他值在判变分支内通知。同一字的目标合为一个掩码。Event 与 Output 的跨块槽只通知该值的读块，两阶段均不写 `again` 或 `need_event_`。Output 内的前向通知不再置 `need_output_`。Compute 和 NBA 改写状态时，`stateChanged` 同时标记读取该状态的 Event 和 Output 块。 |
+  | P-15 增量读者 | 输入、Compute 和 Event 的共享槽按实际改值通知读者。Compute、Event 和 Output 对未观察的窄标量执行 `dirty[w] \|= (change_mask & targets)`，其中 `w` 为读块字号，`targets` 为本值的读者位。未改值时全零掩码保留原脏位。同一字的目标合为一个掩码。Event 与 Output 的跨块槽只通知该值的读块，两阶段均不写 `again` 或 `need_event_`。Output 内的前向通知不再置 `need_output_`。Compute 和 NBA 改写状态时，`stateChanged` 同时标记读取该状态的 Event 和 Output 块。 |
   | 增量解码行 | 旧行清零和新行置一时分别按行标记对应的 Output 块与端口批。未切换时不通知。对需要 Event 重采样的行，置全部有效 Event 位，包括末字掩码。 |
-  | 普通边界值，Compute 或 Event 共用持久槽 | Compute 对无形状、未被公开输出观察且不超过 64 位的 Logic 用负的判变结果形成全零／全一 `change_mask` 并无条件保存。其余用变化分支保存，Event 共用槽也走实际变化分支。普通内联字用变化掩码筛活动目标。回退表在判变后调用，普通表内把传入的全一变化掩码与读者掩码相与，含后向位的表用完整目标行并检测新增后向位。无边界的输入省读者通知，仍可发布公开输出（E-22）。动态计数只标带节点且写该值 Compute 持久槽的变化。 |
+  | 普通边界值，Compute 或 Event 共用持久槽 | Compute 和不调用回退表的 Event、Output 对无形状、未被公开输出观察且不超过 64 位的 Logic 用负的判变结果形成全零／全一 `change_mask` 并无条件保存。其余用变化分支保存。普通内联字用变化掩码筛活动目标。回退表在判变后调用，普通表内把传入的全一变化掩码与读者掩码相与，含后向位的表用完整目标行并检测新增后向位。无边界的输入省读者通知，仍可发布公开输出（E-22）。动态计数只标带节点且写该值 Compute 持久槽的变化。 |
   | P-18 已定聚合 | 事件模式用 `grh_active_mask_NODE_WORD` 按字累积改值的值发布和状态写通知。共享表行由 `grh_value_changed_` 或 `grh_state_changed_` 标记，箱尾对置位的标记发布一次。分段箱使用共享帧。同字局部寄存器路径在共享表发布前后同步。启用动态计数时，各发布点保留 `grh_count_changed`，累计额外的置位尝试使合并前后的计数一致。 |
   | Compute 箱的解码族 | 各族结果分配在 `std::uint8_t` 池的连续持久槽。按 P-22 的偏移、序号表或压缩位判定树查序号，0 表示未命中。每族在 `grh_decode_selected_[familyId]` 保存旧序号。序号变化只清旧非零序号的行、设新非零序号的行（第 `序号-1` 行）。有活动字才生成读者行及偏移，无边界的行为空。表按需携带 `backward`、`resample[]`，有输出记录的结果按 E-22 生成即时镜像或置脏位。动态计数置 `grh_count_changed`。 |
   | `event-two-layer` 解码族的当前活动字通知 | `LocalSwitch` 对 `word.index == publisherWord` 调用 `activateBackwardInWord(activeWord, word.mask, word.backward)` 或直接将 `word.mask` 并入 `activeWord`，跨字通知更新对应 `active_` 项。`LegacySwitch` 全部更新 `active_`。各族通知与同箱普通成员共享活动字及 `again`、`need_event_`，后向掩码和重采样沿用下列规则。 |
@@ -491,6 +494,7 @@
   | 适用条件 | 结果 |
   | --- | --- |
   | 标量输入变化 | 先归一化，再比较 `next != destination`，只在不同后写入，按边界活动行通知实际读者，并更新适用的公开输出。 |
+  | 增量输出的标量发布 | 有输出读者的外部阶段按 E-19 以变化掩码更新读块和端口批，执行 `need_output_ \|= (change_mask != 0)`。Output 内部只向后续读块和端口批传播，未改值不请求输出。 |
   | 数组输入 | 按后续轴维长乘积从扁平叶号还原端口下标，逐叶清位宽后赋值。有直写记录时只写变动叶，其他路径逐叶写并累积变化（P-15）。整个输入采完后只发一次有效通知。没有边界或读者时省相应通知，适用的镜像或脏位仍更新。 |
   | 传统收敛后输出或活动驱动即时镜像 | 公开类型转换中不超过 64 位的有符号 Logic 标量及同类数组叶按实际宽解释符号。数组逐叶还原下标。由 Output 锥计算后写，或随内部值发布镜像。 |
   | P-15 指定延迟输出且有至少一个待发布源 | 以每 64 个源一字声明 `uint64_t` 脏位。收敛后用 `std::exchange` 清字、`countr_zero` 找置位、写该源全部端口，再以 `dirty &= dirty - 1` 继续。启用来源时给非空镜像代码加值来源标注。 |

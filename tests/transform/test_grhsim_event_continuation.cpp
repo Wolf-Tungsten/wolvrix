@@ -35,12 +35,27 @@ void checkDirtyCones()
     auto& ports = model.model_;
     model.init();
     expect(model.event_dirty_[0] == UINT64_MAX && model.event_dirty_[1] == 1 &&
-           model.output_dirty_[0] == 31 && model.output_port_dirty_[0] == 31, "Incorrect initial tail mask");
+           model.output_dirty_[0] == 511 && model.output_port_dirty_[0] == 127, "Incorrect initial tail mask");
     model.eval();
     expect(ports.fixed && ports.d0 && !ports.d1 && model.grh_count_event_blocks_ == 65,
            "Initial scan missed a constant, decoder row or Event scope");
     model.eval();
     expect(!model.need_output_ && model.runtime_.outputCalls == 2, "Unchanged eval called an Output phase");
+    bool fired = false;
+    model.p_event_scope_61(fired);
+    model.p_event_scope_62(fired);
+    model.p_output_scope_0();
+    model.runPublisher(publications[0].publisher);
+    expect(!model.need_output_ && !model.event_dirty_[0] && !model.event_dirty_[1] &&
+           !model.output_dirty_[0] && !model.output_port_dirty_[0], "Unchanged publication dirtied a reader");
+    expect(ports.mux_bit && ports.mux32 == 0 && ports.mux33 == 0x1ffffffffULL && ports.mux64 == 5,
+           "Constant false arm or outer mask is wrong");
+    ports.data32 = 0x80000001U;
+    ports.data33 = 0x100000001ULL;
+    ports.mux_select = 1;
+    model.eval();
+    expect(!ports.mux_bit && ports.mux32 == ports.data32 && ports.mux33 == ports.data33 &&
+           ports.mux64 == 0x8000000000000003ULL, "Constant select lost a high bit");
 
     ports.a = 1;
     model.p_input();

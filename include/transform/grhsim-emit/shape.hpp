@@ -103,11 +103,11 @@ struct ActivityPlan {
     bool perfCounters = !defaultElidePerfCounters;
 
     bool indexedWords() const { return eventTwoLayer && !gsimByteDispatch && slots.size() > activityWordBits; }
-    std::string dirtyEventValue(core::ValueId value) const;
+    std::string dirtyEventValue(core::ValueId value, std::string_view maskExpr = {}) const;
     std::string dirtyAllEvents() const;
     bool incrementalOutput() const { return outputBlockCount || afterOutputBatchCount; }
     bool hasOutputDirty(core::ValueId value) const;
-    std::string dirtyOutputValue(core::ValueId value, bool inOutput = false) const;
+    std::string dirtyOutputValue(core::ValueId value, bool inOutput = false, std::string_view maskExpr = {}) const;
     std::uint64_t againMask(std::size_t word, std::uint64_t mask, std::size_t publisher) const;
     std::string bytePublicationArguments(std::size_t publisherSlot) const;
     std::string markActive(std::string_view word, std::string_view mask) const;

@@ -131,6 +131,7 @@ struct Fixture {
             return op;
         };
         const auto one = append(event, constant("event_one", true));
+        const auto off = append(event, constant("event_zero", false));
         // Two independent sources share block 61. Only the first feeds block 62
         // and the detector in the partial second word. Block 63 reads its sibling.
         const auto pad = [&](std::size_t block) {
@@ -140,7 +141,7 @@ struct Fixture {
         pad(61);
         const auto a = append(event, operation(grh::op::assign, "copy_a", {input("a")}));
         const auto b = append(event, operation(grh::op::assign, "copy_b", {input("b")}));
-        const auto live = append(event, operation(grh::op::bitAnd, "live", {a, one}));
+        const auto live = append(event, operation(grh::op::mux, "live", {a, one, off}));
         pad(63);
         append(event, operation(grh::op::bitAnd, "sibling", {b, one}));
         pad(64);
@@ -173,6 +174,27 @@ struct Fixture {
             family.rows.push_back({i, row, value(row)});
             graph.bindOutputPort("d" + std::to_string(i), append(output,
                 operation(grh::op::assign, "decode_" + std::to_string(i), {value(row)})));
+        }
+
+        const auto selector = input("mux_select");
+        const auto zero = append(output, constant("mux_zero", false));
+        graph.bindOutputPort("mux_bit", append(output, operation(grh::op::mux, "invert", {selector, zero, fixed})));
+        for (const auto width : {32, 33, 64}) {
+            const auto size = std::to_string(width);
+            const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+            const auto literal = [&](std::string bits) {
+                const auto op = graph.createTemporaryOperation(grh::op::constant);
+                graph.addResult(op, graph.createTemporaryValue(type));
+                graph.setAttr(op, "constValue", size + "'h" + bits);
+                return append(output, op);
+            };
+            const auto t = width == 64 ? literal("8000000000000003") : graph.createTemporaryValue(type);
+            if (width != 64) graph.bindInputPort("data" + size, t);
+            const auto f = literal(width == 32 ? "0" : width == 33 ? "1ffffffff" : "5");
+            const auto mux = graph.createTemporaryOperation(grh::op::mux);
+            for (auto arg : {selector, t, f}) graph.addOperand(mux, arg);
+            graph.addResult(mux, graph.createTemporaryValue(type));
+            graph.bindOutputPort("mux" + size, append(output, mux));
         }
     }
 
@@ -281,6 +303,30 @@ void generate(std::ostream& out, bool local, bool observable, std::string_view n
     render::addNba(skeleton, shape, options, 1);
     if (dirty) {
         render::addOutput(skeleton, shape, options.maxFunctionOps);
+        std::string event, live, output, compute;
+        for (const auto& function : skeleton.functions) {
+            if (function.name.starts_with("p_event_scope_"))
+                require(function.parameters.ends_with("bool& __restrict__ has_event"), "Aliased event flag");
+            for (const auto& statement : function.statements) {
+                if (function.name == "p_event_scope_61") event += statement.code;
+                if (function.name == "p_event_scope_62") live += statement.code;
+                if (function.name.starts_with("p_output_scope_")) output += statement.code;
+                if (function.name.starts_with("compute_")) compute += statement.code;
+            }
+        }
+        const auto flush = "event_dirty_[0] |= grh_local_event_dirty_0;";
+        require(event.find("grh_local_event_dirty_0 |= (change_mask & ") != event.npos &&
+                event.find(flush) != event.npos && event.find(flush) == event.rfind(flush) &&
+                event.find("if (next !=") == event.npos, "Event mask did not flush exactly once");
+        require(live.find("grh_local_need_output |= (change_mask != 0)") != live.npos &&
+                live.find("need_output_ |= grh_local_need_output;") != live.npos &&
+                live.find("__builtin_unpredictable") == live.npos, "Event mux or Output request was branched");
+        require(output.find("grh_local_output_port_dirty_0 |= (change_mask & ") != output.npos &&
+                output.find("if (next !=") == output.npos && output.find("__builtin_unpredictable") == output.npos,
+                "Branched Output publication or constant select");
+        require(compute.find("need_output_ |= (change_mask != 0);") != compute.npos &&
+                compute.find("event_dirty_[0] |= (change_mask & ") != compute.npos &&
+                compute.find("output_dirty_[0] |= (change_mask & ") != compute.npos, "Missing Compute dirty masks");
         emit::Skeleton api;
         api.fileStem = "grhsim_continuation";
         render::addPublicApi(api, shape, options);

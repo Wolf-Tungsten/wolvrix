@@ -7043,7 +7043,7 @@ namespace wolvrix::lib::emit
             }
             for (const auto &[attribute, value] : options.attributes)
             {
-                if (attribute == "cold_assert_dpi_imports")
+                if (attribute == "cold_assert_dpi_imports" || attribute == "pgo_profile_path")
                 {
                     continue;
                 }
@@ -7054,13 +7054,15 @@ namespace wolvrix::lib::emit
                      attribute != "mux1h_table_read" && attribute != "repcut_defer_negedge" &&
                      attribute != "repcut_single_eval_fused" && attribute != "repcut_tsc_timing" &&
                      attribute != "repcut_receiver_pull" && attribute != "repcut_bitmask_boundary" &&
+                     attribute != "tzcnt_compute_dispatch" && attribute != "pgo_cold_split" &&
                      attribute != "compact_input_changes" && attribute != "emit_pgo_probe_hooks") ||
                     (value != "0" && value != "1"))
                 {
                     reportError("GrhSIM RepCut accepts only proved_zero_value_elision, input_dirty_tracking, output_dirty_tracking, "
                                 "accumulate_bank, repcut_fuse_load_epoch, repcut_skip_empty_update, sparse_batch_dispatch, "
                                 "repcut_input_summary, mux1h_table_read, repcut_defer_negedge, repcut_single_eval_fused, "
-                                "repcut_tsc_timing, repcut_receiver_pull, repcut_bitmask_boundary, compact_input_changes and "
+                                "repcut_tsc_timing, repcut_receiver_pull, repcut_bitmask_boundary, tzcnt_compute_dispatch, "
+                                "pgo_cold_split, compact_input_changes and "
                                 "emit_pgo_probe_hooks emitter attributes with values 0 or 1; "
                                 "waveform and per-model perf are disabled");
                     result.success = false;
@@ -7683,6 +7685,10 @@ namespace wolvrix::lib::emit
              *std::getenv("WOLVRIX_REPCUT_BITMASK_BOUNDARY") != '\0');
         bool repcutBitmaskBoundary =
             grhSim && parseRepcutBoolAttr("repcut_bitmask_boundary", "WOLVRIX_REPCUT_BITMASK_BOUNDARY");
+        const bool tzcntComputeDispatch =
+            grhSim && parseRepcutBoolAttr("tzcnt_compute_dispatch", "WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH");
+        const bool pgoColdSplit =
+            grhSim && parseRepcutBoolAttr("pgo_cold_split", "WOLVRIX_GRHSIM_PGO_COLD_SPLIT");
         const bool emitPgoProbeHooks =
             grhSim && parseRepcutBoolAttr("emit_pgo_probe_hooks", "WOLVRIX_GRHSIM_EMIT_PGO_HOOKS");
         const bool explicitCompactInputChanges =
@@ -8097,6 +8103,19 @@ namespace wolvrix::lib::emit
                         }
                         modelOptions.attributes["repcut_bitmask_boundary"] =
                             (receiverPullEligible && repcutBitmaskBoundary) ? "1" : "0";
+                        if (tzcntComputeDispatch)
+                        {
+                            modelOptions.attributes["tzcnt_compute_dispatch"] = "1";
+                        }
+                        if (pgoColdSplit)
+                        {
+                            modelOptions.attributes["pgo_cold_split"] = "1";
+                        }
+                        if (const auto pgoPathIt = options.attributes.find("pgo_profile_path");
+                            pgoPathIt != options.attributes.end() && !pgoPathIt->second.empty())
+                        {
+                            modelOptions.attributes["pgo_profile_path"] = pgoPathIt->second;
+                        }
                         if (emitPgoProbeHooks)
                         {
                             modelOptions.attributes["emit_pgo_probe_hooks"] = "1";

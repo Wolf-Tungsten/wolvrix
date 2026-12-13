@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <exception>
 #include <filesystem>
@@ -2027,6 +2028,230 @@ namespace wolvrix::lib::emit
                 240.0);
             const auto q4 = static_cast<std::int64_t>(std::llround(16.0 * w));
             return static_cast<std::uint32_t>(std::clamp<std::int64_t>(q4, 1, 65535));
+        }
+
+        struct PgoOpRateEntry
+        {
+            double meanRate = 0.0;
+            double peakRate = 0.0;
+            double minRate = 0.0;
+            std::uint8_t copyCount = 1;
+        };
+
+        struct PgoValRateEntry
+        {
+            double meanRate = 0.0;
+            double peakRate = 0.0;
+        };
+
+        struct PgoSupernodeProfileTable
+        {
+            std::uint64_t sampledCycles = 0;
+            std::unordered_map<std::uint64_t, PgoOpRateEntry> computeOpRateByHash;
+            std::unordered_map<std::uint64_t, PgoValRateEntry> valSliceRateByHash;
+        };
+
+        inline std::shared_ptr<const PgoSupernodeProfileTable> loadCachedPgoSupernodeProfile(
+            const std::filesystem::path &rawPath)
+        {
+            if (rawPath.empty()) return nullptr;
+            std::error_code ec;
+            const std::filesystem::path normPath = std::filesystem::weakly_canonical(rawPath, ec);
+            const std::filesystem::path effPath = ec ? rawPath : normPath;
+            const auto fsize = std::filesystem::file_size(effPath, ec);
+            if (ec || fsize < 48u) return nullptr;
+            const auto mtime = std::filesystem::last_write_time(effPath, ec);
+            if (ec) return nullptr;
+
+            struct CacheEntry
+            {
+                std::string pathKey;
+                std::uintmax_t fileSize = 0;
+                std::filesystem::file_time_type modTime{};
+                std::shared_ptr<const PgoSupernodeProfileTable> table;
+            };
+            static std::mutex cacheMu;
+            static std::vector<CacheEntry> cache;
+            const std::string key = effPath.string();
+            {
+                std::lock_guard<std::mutex> lk(cacheMu);
+                for (const auto &ce : cache)
+                {
+                    if (ce.pathKey == key && ce.fileSize == fsize && ce.modTime == mtime)
+                        return ce.table;
+                }
+            }
+
+            std::ifstream is(effPath, std::ios::binary);
+            if (!is) return nullptr;
+            char magic[16]{};
+            is.read(magic, sizeof(magic));
+            if (!is) return nullptr;
+            static constexpr char kMagicV1[16] = {'G','R','H','S','I','M','_','P','G','O','P','_','V','1','\0','\0'};
+            static constexpr char kMagicV2[16] = {'G','R','H','S','I','M','_','P','G','O','P','_','V','2','\0','\0'};
+            static constexpr char kMagicV3[16] = {'G','R','H','S','I','M','_','P','G','O','P','_','V','3','\0','\0'};
+            const bool isV1 = (std::memcmp(magic, kMagicV1, 16) == 0);
+            const bool isV2 = (std::memcmp(magic, kMagicV2, 16) == 0);
+            const bool isV3 = (std::memcmp(magic, kMagicV3, 16) == 0);
+            if (!isV1 && !isV2 && !isV3) return nullptr;
+
+            auto readPodOrFail = [&](auto &dst) -> bool {
+                is.read(reinterpret_cast<char *>(&dst), sizeof(dst));
+                return static_cast<bool>(is);
+            };
+            std::uint64_t warmupCycles = 0;
+            std::uint64_t sampledCycles = 0;
+            if (!readPodOrFail(warmupCycles) || !readPodOrFail(sampledCycles)) return nullptr;
+            (void)warmupCycles;
+            // Skip 3 x 32 doubles (partEvalMs, partInputApplyMs, partUpdatePushMs)
+            is.seekg(static_cast<std::streamoff>(32u * 3u * sizeof(double)), std::ios::cur);
+            if (!is) return nullptr;
+
+            struct RawMappedOp
+            {
+                std::uint64_t opSymHash;
+                std::uint32_t minFires;
+                std::uint32_t maxFires;
+                std::uint8_t isCommitEn;
+                std::uint8_t copyCount;
+                std::uint16_t emittedStmtQ4;
+                std::uint32_t sumFires;
+            };
+            static_assert(sizeof(RawMappedOp) == 24);
+            struct RawMappedVal
+            {
+                std::uint64_t valSymHash;
+                std::uint32_t minFires;
+                std::uint32_t pad;
+            };
+            static_assert(sizeof(RawMappedVal) == 16);
+
+            std::uint64_t nOps = 0;
+            if (!readPodOrFail(nOps) || nOps > 64000000ULL) return nullptr;
+            std::vector<RawMappedOp> ops(static_cast<std::size_t>(nOps));
+            if (nOps > 0 && !is.read(reinterpret_cast<char *>(ops.data()),
+                                     static_cast<std::streamsize>(nOps * sizeof(RawMappedOp))))
+                return nullptr;
+
+            std::uint64_t nVals = 0;
+            if (!readPodOrFail(nVals) || nVals > 64000000ULL) return nullptr;
+            std::vector<RawMappedVal> vals(static_cast<std::size_t>(nVals));
+            if (nVals > 0 && !is.read(reinterpret_cast<char *>(vals.data()),
+                                      static_cast<std::streamsize>(nVals * sizeof(RawMappedVal))))
+                return nullptr;
+
+            std::uint32_t numBuckets = 0;
+            std::uint32_t numRateProfiles = 0;
+            std::vector<std::uint16_t> bucketRateTableQ14;
+            std::vector<std::uint32_t> opBucketProfileIdx;
+            std::vector<std::uint32_t> valBucketProfileIdx;
+            if (isV3)
+            {
+                std::uint8_t cleanFlag = 0;
+                std::uint64_t nDpi = 0;
+                if (readPodOrFail(cleanFlag) && readPodOrFail(nDpi) && nDpi <= 4000000ULL)
+                {
+                    is.seekg(static_cast<std::streamoff>(nDpi * 24ULL), std::ios::cur);
+                    std::uint32_t numWorkloads = 0;
+                    if (is && readPodOrFail(numWorkloads) && readPodOrFail(numBuckets) &&
+                        readPodOrFail(numRateProfiles) && numBuckets >= 2u && numBuckets <= 64u &&
+                        numRateProfiles <= 32000000u)
+                    {
+                        auto skipPodVec = [&](std::size_t elemSz) -> bool {
+                            std::uint64_t cnt = 0;
+                            if (!readPodOrFail(cnt) || cnt > 64000000ULL) return false;
+                            is.seekg(static_cast<std::streamoff>(cnt * elemSz), std::ios::cur);
+                            return static_cast<bool>(is);
+                        };
+                        if (skipPodVec(1u) && skipPodVec(8u) && skipPodVec(8u))
+                        {
+                            std::uint64_t nTab = 0, nOpIdx = 0, nValIdx = 0;
+                            if (readPodOrFail(nTab) &&
+                                nTab == static_cast<std::uint64_t>(numRateProfiles) * numBuckets)
+                            {
+                                bucketRateTableQ14.resize(static_cast<std::size_t>(nTab));
+                                if (nTab > 0)
+                                    is.read(reinterpret_cast<char *>(bucketRateTableQ14.data()),
+                                            static_cast<std::streamsize>(nTab * sizeof(std::uint16_t)));
+                                if (is && readPodOrFail(nOpIdx) && nOpIdx == nOps)
+                                {
+                                    opBucketProfileIdx.resize(static_cast<std::size_t>(nOpIdx));
+                                    if (nOpIdx > 0)
+                                        is.read(reinterpret_cast<char *>(opBucketProfileIdx.data()),
+                                                static_cast<std::streamsize>(nOpIdx * sizeof(std::uint32_t)));
+                                }
+                                if (is && readPodOrFail(nValIdx) && nValIdx == nVals)
+                                {
+                                    valBucketProfileIdx.resize(static_cast<std::size_t>(nValIdx));
+                                    if (nValIdx > 0)
+                                        is.read(reinterpret_cast<char *>(valBucketProfileIdx.data()),
+                                                static_cast<std::streamsize>(nValIdx * sizeof(std::uint32_t)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            auto table = std::make_shared<PgoSupernodeProfileTable>();
+            table->sampledCycles = std::max<std::uint64_t>(1ULL, sampledCycles);
+            const double invCyc = 1.0 / static_cast<double>(table->sampledCycles);
+            const bool hasV3Table = (numBuckets >= 2u &&
+                                     bucketRateTableQ14.size() == static_cast<std::size_t>(numRateProfiles) * numBuckets);
+            std::vector<double> profMaxBucketRate;
+            if (hasV3Table)
+            {
+                profMaxBucketRate.assign(numRateProfiles, 0.0);
+                for (std::uint32_t p = 0; p < numRateProfiles; ++p)
+                {
+                    std::uint16_t mxQ = 0;
+                    const std::uint16_t *row = bucketRateTableQ14.data() + static_cast<std::size_t>(p) * numBuckets;
+                    for (std::uint32_t b = 0; b < numBuckets; ++b)
+                        mxQ = std::max(mxQ, row[b]);
+                    profMaxBucketRate[p] = static_cast<double>(mxQ) / 16384.0;
+                }
+            }
+
+            table->computeOpRateByHash.reserve(ops.size());
+            for (std::size_t i = 0; i < ops.size(); ++i)
+            {
+                if ((ops[i].isCommitEn & 1u) != 0u) continue;
+                const std::uint8_t cc = std::max<std::uint8_t>(1u, ops[i].copyCount);
+                const double meanR =
+                    (ops[i].sumFires > 0u)
+                        ? (static_cast<double>(ops[i].sumFires) * invCyc / static_cast<double>(cc))
+                        : (static_cast<double>(ops[i].maxFires) * invCyc);
+                double r = static_cast<double>(ops[i].maxFires) * invCyc;
+                if (hasV3Table && i < opBucketProfileIdx.size() && opBucketProfileIdx[i] < numRateProfiles)
+                    r = std::max(r, profMaxBucketRate[opBucketProfileIdx[i]]);
+                const double mnR = static_cast<double>(ops[i].minFires) * invCyc;
+                table->computeOpRateByHash.emplace(
+                    ops[i].opSymHash,
+                    PgoOpRateEntry{
+                        .meanRate = meanR,
+                        .peakRate = r,
+                        .minRate = mnR,
+                        .copyCount = cc,
+                    });
+            }
+            table->valSliceRateByHash.reserve(vals.size());
+            for (std::size_t i = 0; i < vals.size(); ++i)
+            {
+                const double meanR = static_cast<double>(vals[i].minFires) * invCyc;
+                double r = meanR;
+                if (hasV3Table && i < valBucketProfileIdx.size() && valBucketProfileIdx[i] < numRateProfiles)
+                    r = std::max(r, profMaxBucketRate[valBucketProfileIdx[i]]);
+                table->valSliceRateByHash.emplace(
+                    vals[i].valSymHash,
+                    PgoValRateEntry{
+                        .meanRate = meanR,
+                        .peakRate = r,
+                    });
+            }
+
+            std::lock_guard<std::mutex> lk(cacheMu);
+            cache.push_back(CacheEntry{key, fsize, mtime, table});
+            return table;
         }
 
         inline std::optional<std::string> writePgoIdsHeader(
@@ -5437,6 +5662,10 @@ namespace wolvrix::lib::emit
             bool repcutInputSummary = false;
             bool compactInputChanges = false;
             bool repcutBitmaskBoundary = false;
+            bool tzcntComputeDispatch = false;
+            bool pgoColdSplit = false;
+            double pgoColdThreshold = 0.001;
+            std::shared_ptr<const PgoSupernodeProfileTable> pgoProfileTable;
             bool oneBitBitwiseBytes = false;
             bool boolEagerLogic = false;
             // Logical AND/OR whose two scalar operand expressions are at most
@@ -34400,6 +34629,154 @@ template<class Index>
             return std::nullopt;
         }
 
+        struct SupernodePgoInfo
+        {
+            bool hasProfile = false;
+            bool hasObs = false;
+            double meanRate = 0.0;
+            double peakRate = 0.0;
+            std::size_t computeOps = 0;
+            bool isCold = false;
+            bool isHotLikely = false;
+            bool isWarmNeutral = false;
+        };
+
+        inline SupernodePgoInfo classifySupernodePgo(const Graph &graph,
+                                                     const EmitModel &model,
+                                                     const ScheduleRefs &schedule,
+                                                     uint32_t supernodeId)
+        {
+            SupernodePgoInfo info;
+            const auto *tab = model.pgoProfileTable.get();
+            info.hasProfile = (tab != nullptr);
+            if (supernodeId >= schedule.supernodeToOps.size()) return info;
+            bool hasUniqueObs = false;
+            double uniqueMeanRate = 0.0;
+            double uniquePeakRate = 0.0;
+            bool hasSharedObs = false;
+            double sharedMeanRate = 0.0;
+            double sharedPeakRate = 0.0;
+            for (OperationId opId : schedule.supernodeToOps[supernodeId])
+            {
+                const Operation op = graph.getOperation(opId);
+                if (isCommitPhaseOp(op) || isRegToMemIntentBypassOp(model, opId)) continue;
+                const OperationKind kind = op.kind();
+                const std::string_view sym = op.symbolText();
+                if (kind == OperationKind::kSliceStatic && sym.starts_with("repcut_in_slice_"))
+                {
+                    ++info.computeOps;
+                    if (tab != nullptr && !op.results().empty())
+                    {
+                        const ValueId resVal = op.results().front();
+                        const std::uint64_t vh = pgoFnv1a64(graph.symbolText(graph.valueSymbol(resVal)));
+                        if (const auto vit = tab->valSliceRateByHash.find(vh);
+                            vit != tab->valSliceRateByHash.end())
+                        {
+                            hasUniqueObs = true;
+                            uniqueMeanRate = std::max(uniqueMeanRate, vit->second.meanRate);
+                            uniquePeakRate = std::max(uniquePeakRate, vit->second.peakRate);
+                        }
+                    }
+                    continue;
+                }
+                if (sym.starts_with("repcut_")) continue;
+                if (kind == OperationKind::kConstant ||
+                    kind == OperationKind::kRegister ||
+                    kind == OperationKind::kLatch ||
+                    kind == OperationKind::kMemory ||
+                    kind == OperationKind::kDpicImport ||
+                    kind == OperationKind::kAssign ||
+                    kind == OperationKind::kRegisterReadPort ||
+                    kind == OperationKind::kLatchReadPort)
+                {
+                    continue;
+                }
+                ++info.computeOps;
+                if (tab != nullptr && kind != OperationKind::kDpicCall)
+                {
+                    const std::uint64_t oh = pgoFnv1a64(sym);
+                    if (const auto oit = tab->computeOpRateByHash.find(oh);
+                        oit != tab->computeOpRateByHash.end())
+                    {
+                        if (oit->second.copyCount <= 1u)
+                        {
+                            hasUniqueObs = true;
+                            uniqueMeanRate = std::max(uniqueMeanRate, oit->second.meanRate);
+                            uniquePeakRate = std::max(uniquePeakRate, oit->second.peakRate);
+                        }
+                        else
+                        {
+                            hasSharedObs = true;
+                            sharedMeanRate = std::max(sharedMeanRate, oit->second.meanRate);
+                            sharedPeakRate = std::max(sharedPeakRate, oit->second.peakRate);
+                        }
+                    }
+                }
+            }
+            if (hasUniqueObs)
+            {
+                info.hasObs = true;
+                info.meanRate = uniqueMeanRate;
+                info.peakRate = uniquePeakRate;
+            }
+            else if (hasSharedObs)
+            {
+                info.hasObs = true;
+                info.meanRate = sharedMeanRate;
+                info.peakRate = sharedPeakRate;
+            }
+            if (info.hasProfile && info.hasObs)
+            {
+                if (model.pgoColdSplit && info.peakRate < model.pgoColdThreshold)
+                {
+                    info.isCold = true;
+                }
+                else if (info.meanRate >= 0.55)
+                {
+                    info.isHotLikely = true;
+                }
+                else if (info.meanRate >= 0.35)
+                {
+                    info.isWarmNeutral = true;
+                }
+            }
+            return info;
+        }
+
+        struct BatchPgoInfo
+        {
+            bool hasProfile = false;
+            bool allCold = false;
+            double meanRate = 0.0;
+            double peakRate = 0.0;
+        };
+
+        inline BatchPgoInfo classifyComputeBatchPgo(const Graph &graph,
+                                                    const EmitModel &model,
+                                                    const ScheduleRefs &schedule,
+                                                    const ScheduleBatch &batch)
+        {
+            BatchPgoInfo bInfo;
+            bInfo.hasProfile = (model.pgoProfileTable != nullptr);
+            if (!bInfo.hasProfile || batch.phase != ScheduleBatch::Phase::kCompute || batch.supernodeIds.empty())
+                return bInfo;
+            bool anySupernode = false;
+            bool allCold = model.pgoColdSplit;
+            for (uint32_t snId : batch.supernodeIds)
+            {
+                if (model.sameBatchActivationCohortStrict &&
+                    isSameBatchActivationCohortStrictFollower(model, snId))
+                    continue;
+                anySupernode = true;
+                const auto snInfo = classifySupernodePgo(graph, model, schedule, snId);
+                bInfo.meanRate = std::max(bInfo.meanRate, snInfo.meanRate);
+                bInfo.peakRate = std::max(bInfo.peakRate, snInfo.peakRate);
+                if (!snInfo.isCold) allCold = false;
+            }
+            bInfo.allCold = (anySupernode && allCold);
+            return bInfo;
+        }
+
         std::optional<std::string> emitSchedBatchFile(const std::filesystem::path &schedPath,
                                                       const std::filesystem::path &headerPath,
                                                       const std::string &className,
@@ -34499,6 +34876,7 @@ template<class Index>
 
             for (const ScheduleBatch &batch : batches)
             {
+            const BatchPgoInfo batchPgo = classifyComputeBatchPgo(graph, model, schedule, batch);
             std::size_t pureEventEligibleWordCount = 0;
             if (model.pureEventComputeWordBypass)
             {
@@ -34526,10 +34904,34 @@ template<class Index>
                        << batch.index << "u];\n";
                 stream << "            }\n";
             };
+            const auto isWordSpanAllCold = [&](const std::vector<uint32_t> &snIds) -> bool
+            {
+                if (!model.pgoColdSplit || model.pgoProfileTable == nullptr ||
+                    batch.phase != ScheduleBatch::Phase::kCompute || snIds.empty())
+                {
+                    return false;
+                }
+                bool anySn = false;
+                for (uint32_t snId : snIds)
+                {
+                    if (model.sameBatchActivationCohortStrict &&
+                        isSameBatchActivationCohortStrictFollower(model, snId))
+                    {
+                        continue;
+                    }
+                    anySn = true;
+                    if (!classifySupernodePgo(graph, model, schedule, snId).isCold)
+                    {
+                        return false;
+                    }
+                }
+                return anySn;
+            };
             const auto emitWordBody = [&](const ScheduleBatch::Word &word,
                                           bool fullpassVariant,
                                           bool allowPureEventBypass,
-                                          bool profileWord = true)
+                                          bool profileWord = true,
+                                          bool enclosingFunctionIsCold = false)
                 -> std::optional<std::string>
             {
                 const std::uint8_t dispatchMask = scheduleBatchWordDispatchMask(model, word);
@@ -34559,7 +34961,11 @@ template<class Index>
                     }
                 }
                 const bool consumeFullActiveWord =
-                    model.fullActiveWordConsume &&
+                    (model.fullActiveWordConsume ||
+                     (model.tzcntComputeDispatch &&
+                      !model.sameBatchActivationCohortStrict &&
+                      clearMask == dispatchMask &&
+                      !model.pureEventComputeWordBypass)) &&
                     batch.phase == ScheduleBatch::Phase::kCompute &&
                     dispatchMask == UINT8_C(0xff);
                 std::optional<std::string> pureEventWordExpr;
@@ -34639,7 +35045,133 @@ template<class Index>
                 {
                     emitBatchWordProfile(false);
                 }
-                stream << "            if (unlikely(activeWordFlags != UINT8_C(0))) {\n";
+                struct WordDispatchItem
+                {
+                    uint32_t dispatchSupernodeId = 0;
+                    std::vector<uint32_t> payloadSupernodes;
+                    bool strictCohortLeader = false;
+                    std::size_t dispatchActiveId = kInvalidIndex;
+                    unsigned bit = 0;
+                    std::uint8_t supernodeMask = UINT8_C(0);
+                    SupernodePgoInfo pgo{};
+                };
+                const bool strictOrdinaryCompute =
+                    model.sameBatchActivationCohortStrict &&
+                    !fullpassVariant &&
+                    batch.phase == ScheduleBatch::Phase::kCompute;
+                const bool isOrdinaryComputeWord =
+                    !fullpassVariant &&
+                    batch.phase == ScheduleBatch::Phase::kCompute &&
+                    !model.deferredActivationCofireProbe;
+                std::vector<WordDispatchItem> dispatchItems;
+                dispatchItems.reserve(word.supernodeIds.size());
+                std::uint8_t dispatchLoopMask = UINT8_C(0);
+                std::uint8_t seenItemBits = UINT8_C(0);
+                bool allValidDistinctBits = !word.supernodeIds.empty();
+                double wordMeanRate = 0.0;
+                double wordPeakRate = 0.0;
+                bool wordHasPgoObs = false;
+                for (uint32_t dispatchSupernodeId : word.supernodeIds)
+                {
+                    if (strictOrdinaryCompute &&
+                        isSameBatchActivationCohortStrictFollower(model, dispatchSupernodeId))
+                    {
+                        continue;
+                    }
+                    WordDispatchItem item;
+                    item.dispatchSupernodeId = dispatchSupernodeId;
+                    item.payloadSupernodes.push_back(dispatchSupernodeId);
+                    if (strictOrdinaryCompute)
+                    {
+                        if (const SameBatchActivationCohort *cohort =
+                                sameBatchActivationCohortStrictLeader(model, dispatchSupernodeId))
+                        {
+                            item.payloadSupernodes = cohort->supernodes;
+                        }
+                    }
+                    item.strictCohortLeader = item.payloadSupernodes.size() > 1u;
+                    item.dispatchActiveId =
+                        dispatchSupernodeId < model.activeIdBySupernode.size()
+                            ? model.activeIdBySupernode[dispatchSupernodeId]
+                            : kInvalidIndex;
+                    item.bit = item.dispatchActiveId != kInvalidIndex
+                                   ? static_cast<unsigned>(item.dispatchActiveId % kActiveFlagBitsPerWord)
+                                   : 0u;
+                    item.supernodeMask = item.dispatchActiveId != kInvalidIndex
+                                             ? static_cast<std::uint8_t>(UINT8_C(1) << item.bit)
+                                             : UINT8_C(0);
+                    if (item.supernodeMask == UINT8_C(0) ||
+                        (seenItemBits & item.supernodeMask) != UINT8_C(0))
+                    {
+                        allValidDistinctBits = false;
+                    }
+                    seenItemBits = static_cast<std::uint8_t>(seenItemBits | item.supernodeMask);
+                    dispatchLoopMask = static_cast<std::uint8_t>(dispatchLoopMask | item.supernodeMask);
+                    if (isOrdinaryComputeWord)
+                    {
+                        item.pgo = classifySupernodePgo(graph, model, schedule, dispatchSupernodeId);
+                        if (item.strictCohortLeader)
+                        {
+                            for (std::size_t pi = 1u; pi < item.payloadSupernodes.size(); ++pi)
+                            {
+                                const auto fpgo = classifySupernodePgo(
+                                    graph, model, schedule, item.payloadSupernodes[pi]);
+                                item.pgo.computeOps += fpgo.computeOps;
+                                if (fpgo.hasObs)
+                                {
+                                    item.pgo.hasObs = true;
+                                    item.pgo.meanRate = std::max(item.pgo.meanRate, fpgo.meanRate);
+                                    item.pgo.peakRate = std::max(item.pgo.peakRate, fpgo.peakRate);
+                                }
+                                if (!fpgo.isCold) item.pgo.isCold = false;
+                                if (fpgo.isHotLikely) item.pgo.isHotLikely = true;
+                                if (fpgo.isWarmNeutral) item.pgo.isWarmNeutral = true;
+                            }
+                        }
+                        if (item.pgo.hasObs)
+                        {
+                            wordHasPgoObs = true;
+                            wordMeanRate = std::max(wordMeanRate, item.pgo.meanRate);
+                            wordPeakRate = std::max(wordPeakRate, item.pgo.peakRate);
+                        }
+                    }
+                    dispatchItems.push_back(std::move(item));
+                }
+                if (dispatchItems.empty())
+                {
+                    allValidDistinctBits = false;
+                }
+                const bool useTzcntWordDispatch =
+                    model.tzcntComputeDispatch && isOrdinaryComputeWord && allValidDistinctBits;
+                const bool singleWordSparseGuaranteedActive =
+                    isOrdinaryComputeWord &&
+                    model.sparseBatchDispatch &&
+                    model.tzcntComputeDispatch &&
+                    batch.words.size() == 1u &&
+                    !word.emitAsHelper &&
+                    !enclosingFunctionIsCold &&
+                    !batchPgo.allCold;
+                const bool wordEntryLikely =
+                    singleWordSparseGuaranteedActive ||
+                    (isOrdinaryComputeWord && !enclosingFunctionIsCold && wordHasPgoObs && wordMeanRate >= 0.55);
+                const bool wordEntryNeutral =
+                    !wordEntryLikely &&
+                    isOrdinaryComputeWord &&
+                    !enclosingFunctionIsCold &&
+                    wordHasPgoObs &&
+                    wordMeanRate >= 0.35;
+                if (wordEntryLikely)
+                {
+                    stream << "            if (GRHSIM_LIKELY(activeWordFlags != UINT8_C(0))) {\n";
+                }
+                else if (wordEntryNeutral)
+                {
+                    stream << "            if (activeWordFlags != UINT8_C(0)) {\n";
+                }
+                else
+                {
+                    stream << "            if (unlikely(activeWordFlags != UINT8_C(0))) {\n";
+                }
                 if (!fullpassVariant && profileWord)
                 {
                     emitBatchWordProfile(true);
@@ -34721,35 +35253,14 @@ template<class Index>
                            << static_cast<unsigned>(strictFollowerMask)
                            << ")));\n";
                 }
-                for (uint32_t dispatchSupernodeId : word.supernodeIds)
+                const auto emitDispatchItemPayload =
+                    [&](const WordDispatchItem &item, bool clearBitInPayload)
+                    -> std::optional<std::string>
                 {
-                    const bool strictOrdinaryCompute =
-                        model.sameBatchActivationCohortStrict &&
-                        !fullpassVariant &&
-                        batch.phase == ScheduleBatch::Phase::kCompute;
-                    if (strictOrdinaryCompute &&
-                        isSameBatchActivationCohortStrictFollower(
-                            model,
-                            dispatchSupernodeId))
-                    {
-                        continue;
-                    }
-                    std::vector<uint32_t> payloadSupernodes{dispatchSupernodeId};
-                    if (strictOrdinaryCompute)
-                    {
-                        if (const SameBatchActivationCohort *cohort =
-                                sameBatchActivationCohortStrictLeader(
-                                    model,
-                                    dispatchSupernodeId))
-                        {
-                            payloadSupernodes = cohort->supernodes;
-                        }
-                    }
-                    const bool strictCohortLeader = payloadSupernodes.size() > 1u;
-                    const std::size_t dispatchActiveIdForPgo =
-                        dispatchSupernodeId < model.activeIdBySupernode.size()
-                            ? model.activeIdBySupernode[dispatchSupernodeId]
-                            : kInvalidIndex;
+                    const uint32_t dispatchSupernodeId = item.dispatchSupernodeId;
+                    const std::vector<uint32_t> &payloadSupernodes = item.payloadSupernodes;
+                    const bool strictCohortLeader = item.strictCohortLeader;
+                    const std::size_t dispatchActiveIdForPgo = item.dispatchActiveId;
                     const std::size_t dispatchActiveBitForPgo =
                         dispatchActiveIdForPgo != kInvalidIndex
                             ? (word.activeFlagWordIndex * kActiveFlagBitsPerWord +
@@ -34761,6 +35272,7 @@ template<class Index>
                         if (word.activeFlagWordIndex > pgoRecorder->maxActiveWord)
                             pgoRecorder->maxActiveWord = word.activeFlagWordIndex;
                     }
+                    stream << "        {\n";
                     std::size_t strictPayloadWordIndex = word.activeFlagWordIndex;
                     for (std::size_t payloadIndex = 0;
                          payloadIndex < payloadSupernodes.size();
@@ -34845,11 +35357,6 @@ template<class Index>
                     {
                         stream << "    \n";
                         stream << "        // Supernode " << supernodeId << ": run when its activity flag is set.\n";
-                        stream << "        if ("
-                               << ((selectedInputDispatchMask & supernodeMask) != UINT8_C(0)
-                                       ? "GRHSIM_LIKELY"
-                                       : "unlikely")
-                               << "(activeWordFlags & UINT8_C(" << static_cast<unsigned>(supernodeMask) << "))) {\n";
                         if (strictCohortLeader)
                         {
                             stream << "        // Strict same-batch cohort leader "
@@ -34857,7 +35364,7 @@ template<class Index>
                                    << payloadSupernodes.size()
                                    << " ordered payloads under this single guard.\n";
                         }
-                        if (!consumeFullActiveWord)
+                        if (clearBitInPayload)
                         {
                             stream << "        activeWordFlags = static_cast<std::uint8_t>(\n";
                             stream << "            activeWordFlags & static_cast<std::uint8_t>(~UINT8_C("
@@ -37610,10 +38117,205 @@ template<class Index>
                                << dispatchSupernodeId << "_word_"
                                << strictPayloadWordIndex << "_flags);\n";
                     }
-                    if (payloadIndex + 1u == payloadSupernodes.size())
-                    {
-                        stream << "        }\n";
                     }
+                    stream << "        }\n";
+                    return std::nullopt;
+                };
+
+                const auto emitInlineGuardedItem = [&](const WordDispatchItem &item)
+                    -> std::optional<std::string>
+                {
+                    const char *branchHint = "unlikely";
+                    if (isOrdinaryComputeWord && item.pgo.hasProfile && item.pgo.hasObs)
+                    {
+                        if (item.pgo.isHotLikely)
+                        {
+                            branchHint = "GRHSIM_LIKELY";
+                        }
+                        else if (item.pgo.isWarmNeutral)
+                        {
+                            branchHint = "";
+                        }
+                        else
+                        {
+                            branchHint = "unlikely";
+                        }
+                    }
+                    else if ((selectedInputDispatchMask & item.supernodeMask) != UINT8_C(0))
+                    {
+                        branchHint = "GRHSIM_LIKELY";
+                    }
+                    if (branchHint[0] != '\0')
+                    {
+                        stream << "        if (" << branchHint
+                               << "((activeWordFlags & UINT8_C("
+                               << static_cast<unsigned>(item.supernodeMask) << ")) != UINT8_C(0))) {\n";
+                    }
+                    else
+                    {
+                        stream << "        if ((activeWordFlags & UINT8_C("
+                               << static_cast<unsigned>(item.supernodeMask) << ")) != UINT8_C(0)) {\n";
+                    }
+                    if (auto err = emitDispatchItemPayload(item, !consumeFullActiveWord))
+                    {
+                        return err;
+                    }
+                    stream << "        }\n";
+                    return std::nullopt;
+                };
+
+                const auto emitTzcntSwitchRange = [&](std::size_t beginIdx,
+                                                      std::size_t endIdxInclusive,
+                                                      std::uint8_t loopMask)
+                    -> std::optional<std::string>
+                {
+                    stream << "        while (const unsigned grhsim_word_db = static_cast<unsigned>(activeWordFlags & UINT8_C("
+                           << static_cast<unsigned>(loopMask) << "))) {\n"
+                           << "            const unsigned grhsim_word_bit = static_cast<unsigned>(__builtin_ctz(grhsim_word_db));\n"
+                           << "            activeWordFlags ^= static_cast<std::uint8_t>(grhsim_word_db & (0u - grhsim_word_db));\n"
+                           << "            switch (grhsim_word_bit) {\n";
+                    for (std::size_t k = beginIdx; k <= endIdxInclusive; ++k)
+                    {
+                        stream << "            case " << dispatchItems[k].bit << "u:\n";
+                        if (auto err = emitDispatchItemPayload(dispatchItems[k], false))
+                        {
+                            return err;
+                        }
+                        stream << "                break;\n";
+                    }
+                    stream << "            default:\n"
+                           << "                __builtin_unreachable();\n"
+                           << "            }\n"
+                           << "        }\n";
+                    return std::nullopt;
+                };
+
+                const bool hasWordPgoProfile = isOrdinaryComputeWord && batchPgo.hasProfile;
+                if (useTzcntWordDispatch && dispatchItems.size() == 1u &&
+                    dispatchItems[0].supernodeMask == dispatchMask)
+                {
+                    const auto &onlyItem = dispatchItems[0];
+                    if (hasWordPgoProfile && !enclosingFunctionIsCold &&
+                        onlyItem.pgo.isCold && !onlyItem.strictCohortLeader &&
+                        onlyItem.pgo.computeOps >= 3u)
+                    {
+                        stream << "        activeWordFlags = [this](std::uint8_t activeWordFlags) "
+                                  "__attribute__((noinline, cold)) -> std::uint8_t {\n";
+                        if (useDirectHotInputEventEdge(model))
+                        {
+                            stream << "            [[maybe_unused]] const bool hot_event_posedge_ = this->hot_event_posedge_;\n";
+                        }
+                        if (auto err = emitDispatchItemPayload(onlyItem, !consumeFullActiveWord))
+                        {
+                            return err;
+                        }
+                        stream << "            return activeWordFlags;\n"
+                               << "        }(activeWordFlags);\n";
+                    }
+                    else
+                    {
+                        if (auto err = emitDispatchItemPayload(onlyItem, !consumeFullActiveWord))
+                        {
+                            return err;
+                        }
+                    }
+                }
+                else if (useTzcntWordDispatch && dispatchItems.size() >= 2u && !hasWordPgoProfile)
+                {
+                    if (auto err = emitTzcntSwitchRange(0u, dispatchItems.size() - 1u, dispatchLoopMask))
+                    {
+                        return err;
+                    }
+                }
+                else if (hasWordPgoProfile && !enclosingFunctionIsCold && allValidDistinctBits)
+                {
+                    const auto isOutlineableCold = [&](std::size_t idx) -> bool
+                    {
+                        return dispatchItems[idx].pgo.isCold &&
+                               !dispatchItems[idx].strictCohortLeader;
+                    };
+                    std::size_t itemIdx = 0u;
+                    while (itemIdx < dispatchItems.size())
+                    {
+                        if (isOutlineableCold(itemIdx))
+                        {
+                            std::size_t endCold = itemIdx;
+                            std::uint8_t coldRunMask = dispatchItems[itemIdx].supernodeMask;
+                            while (endCold + 1u < dispatchItems.size() &&
+                                   isOutlineableCold(endCold + 1u))
+                            {
+                                ++endCold;
+                                coldRunMask = static_cast<std::uint8_t>(
+                                    coldRunMask | dispatchItems[endCold].supernodeMask);
+                            }
+                            if (endCold > itemIdx || dispatchItems[itemIdx].pgo.computeOps >= 3u)
+                            {
+                                const bool coversWholeWord =
+                                    itemIdx == 0u &&
+                                    endCold + 1u == dispatchItems.size() &&
+                                    coldRunMask == dispatchMask;
+                                if (!coversWholeWord)
+                                {
+                                    stream << "        if (unlikely((activeWordFlags & UINT8_C("
+                                           << static_cast<unsigned>(coldRunMask)
+                                           << ")) != UINT8_C(0))) {\n";
+                                }
+                                stream << "        activeWordFlags = [this](std::uint8_t activeWordFlags) "
+                                          "__attribute__((noinline, cold)) -> std::uint8_t {\n";
+                                if (useDirectHotInputEventEdge(model))
+                                {
+                                    stream << "            [[maybe_unused]] const bool hot_event_posedge_ = this->hot_event_posedge_;\n";
+                                }
+                                if (endCold == itemIdx)
+                                {
+                                    if (auto err = emitDispatchItemPayload(
+                                            dispatchItems[itemIdx], !consumeFullActiveWord))
+                                    {
+                                        return err;
+                                    }
+                                }
+                                else
+                                {
+                                    // Sequential topological dispatch without a while-loop prevents LLVM LICM
+                                    // from hoisting .rodata vector loads of inactive sibling cold supernodes.
+                                    for (std::size_t k = itemIdx; k <= endCold; ++k)
+                                    {
+                                        stream << "            if (unlikely((activeWordFlags & UINT8_C("
+                                               << static_cast<unsigned>(dispatchItems[k].supernodeMask)
+                                               << ")) != UINT8_C(0))) {\n";
+                                        if (auto err = emitDispatchItemPayload(
+                                                dispatchItems[k], !consumeFullActiveWord))
+                                        {
+                                            return err;
+                                        }
+                                        stream << "            }\n";
+                                    }
+                                }
+                                stream << "            return activeWordFlags;\n"
+                                       << "        }(activeWordFlags);\n";
+                                if (!coversWholeWord)
+                                {
+                                    stream << "        }\n";
+                                }
+                                itemIdx = endCold + 1u;
+                                continue;
+                            }
+                        }
+                        if (auto err = emitInlineGuardedItem(dispatchItems[itemIdx]))
+                        {
+                            return err;
+                        }
+                        ++itemIdx;
+                    }
+                }
+                else
+                {
+                    for (const auto &item : dispatchItems)
+                    {
+                        if (auto err = emitInlineGuardedItem(item))
+                        {
+                            return err;
+                        }
                     }
                 }
                 if (!fullpassVariant && !consumeFullActiveWord)
@@ -37754,25 +38456,34 @@ template<class Index>
                     chunkWord.supernodeIds.assign(
                         word.supernodeIds.begin() + static_cast<std::ptrdiff_t>(chunk.beginSupernodeIndex),
                         word.supernodeIds.begin() + static_cast<std::ptrdiff_t>(chunk.endSupernodeIndex));
-                    stream << "void " << className << "::"
-                              << scheduleBatchWordChunkHelperName(batch, wordChunkIndex, chunkIndex)
-                              << "()\n{\n";
+                    const bool chunkIsCold =
+                        batchPgo.allCold || isWordSpanAllCold(chunkWord.supernodeIds);
+                    stream << (chunkIsCold ? "__attribute__((cold)) " : "")
+                           << "void " << className << "::"
+                           << scheduleBatchWordChunkHelperName(batch, wordChunkIndex, chunkIndex)
+                           << "()\n{\n";
                     // The split-word wrapper records this dispatch once; its
                     // helper chunks must not count the same word again.
                     if (auto error = emitWordBody(chunkWord,
                                                   false,
                                                   false,
-                                                  false))
+                                                  false,
+                                                  chunkIsCold))
                     {
                         return error;
                     }
                     stream << "}\n\n";
                 }
-                  stream << "void " << className << "::"
-                      << scheduleBatchWordHelperName(batch, wordChunkIndex)
-                      << "()\n{\n";
-                if (auto error = word.helperChunks.empty() ? emitWordBody(word, false, true)
-                                                           : emitSplitWordBody(word, wordChunkIndex))
+                const bool wordHelperIsCold =
+                    batchPgo.allCold ||
+                    (word.helperChunks.empty() && isWordSpanAllCold(word.supernodeIds));
+                stream << (wordHelperIsCold ? "__attribute__((cold)) " : "")
+                       << "void " << className << "::"
+                       << scheduleBatchWordHelperName(batch, wordChunkIndex)
+                       << "()\n{\n";
+                if (auto error = word.helperChunks.empty()
+                                     ? emitWordBody(word, false, true, true, wordHelperIsCold)
+                                     : emitSplitWordBody(word, wordChunkIndex))
                 {
                     return error;
                 }
@@ -37869,7 +38580,8 @@ template<class Index>
                 }
             };
 
-                 stream << "void " << className << "::" << scheduleBatchMethodName(batch) << "()\n{\n";
+            stream << (batchPgo.allCold ? "__attribute__((cold)) " : "")
+                   << "void " << className << "::" << scheduleBatchMethodName(batch) << "()\n{\n";
                 if (model.batchActivityProfile)
                 {
                     stream << "    const std::uint64_t batch_profile_active_before = batch_activity_profile_active_words_["
@@ -37901,7 +38613,7 @@ template<class Index>
                     stream << "        " << scheduleBatchWordHelperName(batch, wordChunkIndex) << "();\n";
                     continue;
                 }
-                if (auto error = emitWordBody(word, false, true))
+                if (auto error = emitWordBody(word, false, true, true, batchPgo.allCold))
                 {
                     return error;
                 }
@@ -39858,6 +40570,33 @@ template<class Index>
             parseBooleanEmitOption(options,
                                    "repcut_bitmask_boundary",
                                    "WOLVRIX_REPCUT_BITMASK_BOUNDARY");
+        const bool tzcntComputeDispatch =
+            parseBooleanEmitOption(options,
+                                   "tzcnt_compute_dispatch",
+                                   "WOLVRIX_GRHSIM_TZCNT_COMPUTE_DISPATCH");
+        const bool pgoColdSplit =
+            parseBooleanEmitOption(options,
+                                   "pgo_cold_split",
+                                   "WOLVRIX_GRHSIM_PGO_COLD_SPLIT");
+        std::shared_ptr<const PgoSupernodeProfileTable> pgoProfileTable;
+        if (tzcntComputeDispatch || pgoColdSplit)
+        {
+            std::string rawPgoPath;
+            if (const auto attrIt = options.attributes.find("pgo_profile_path");
+                attrIt != options.attributes.end() && !attrIt->second.empty())
+            {
+                rawPgoPath = attrIt->second;
+            }
+            else if (const char *envPgoPath = std::getenv("WOLVRIX_GRHSIM_PGO_PROFILE_PATH");
+                     envPgoPath != nullptr && *envPgoPath != '\0')
+            {
+                rawPgoPath = envPgoPath;
+            }
+            if (!rawPgoPath.empty())
+            {
+                pgoProfileTable = loadCachedPgoSupernodeProfile(rawPgoPath);
+            }
+        }
         const bool decoupleColdEventSinks =
             plan == nullptr &&
             parseBooleanEmitOption(options,
@@ -40512,6 +41251,9 @@ template<class Index>
             configuredModel.repcutInputSummary = repcutInputSummary;
             configuredModel.compactInputChanges = compactInputChanges;
             configuredModel.repcutBitmaskBoundary = repcutBitmaskBoundary;
+            configuredModel.tzcntComputeDispatch = tzcntComputeDispatch;
+            configuredModel.pgoColdSplit = pgoColdSplit;
+            configuredModel.pgoProfileTable = pgoProfileTable;
             configuredModel.oneBitBitwiseBytes = oneBitBitwiseBytes;
             configuredModel.boolEagerLogic = boolEagerLogic;
             configuredModel.logicEagerOperandChars = *logicEagerOperandChars;
@@ -50279,29 +51021,118 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                             }
                             const char *uintType =
                                 chunkLen == 8u ? "std::uint64_t" : (chunkLen == 4u ? "std::uint32_t" : "std::uint16_t");
+                            std::size_t nonColdBatches = 0;
+                            double groupMeanRate = 0.0;
+                            double groupSumMeanRate = 0.0;
+                            const bool hasGroupPgo = (model.pgoProfileTable != nullptr);
+                            if (hasGroupPgo)
+                            {
+                                for (std::size_t offset = 0; offset < chunkLen; ++offset)
+                                {
+                                    const auto bp = classifyComputeBatchPgo(
+                                        graph, model, schedule, *entries[idx + offset].batch);
+                                    if (!bp.allCold) ++nonColdBatches;
+                                    groupMeanRate = std::max(groupMeanRate, bp.meanRate);
+                                    groupSumMeanRate += bp.meanRate;
+                                }
+                            }
+                            const bool useTzcntOuterGroup =
+                                model.tzcntComputeDispatch &&
+                                (chunkLen == 8u || chunkLen == 4u) &&
+                                (!hasGroupPgo ||
+                                 (nonColdBatches == 0u) ||
+                                 (groupMeanRate < 0.10 && groupSumMeanRate < 0.15));
+                            const char *groupHintMacro =
+                                (hasGroupPgo && groupMeanRate >= 0.55)
+                                    ? "GRHSIM_LIKELY"
+                                    : ((hasGroupPgo && groupMeanRate >= 0.35) ? "" : "unlikely");
                             *stream << "        if constexpr (std::endian::native == std::endian::little) {\n"
                                     << "            " << uintType << " active_group = 0;\n"
                                     << "            std::memcpy(&active_group, &supernode_active_curr_["
                                     << baseWord << "u], sizeof(active_group));\n";
-                            if (allFullByteMasks)
+                            if (useTzcntOuterGroup)
                             {
-                                *stream << "            if (unlikely(active_group != 0)) {\n";
+                                const char *ctzFn = (chunkLen == 8u) ? "__builtin_ctzll" : "__builtin_ctz";
+                                const std::string maskLit = (chunkLen == 8u)
+                                    ? ("UINT64_C(" + std::to_string(groupMask) + ")")
+                                    : ("UINT32_C(" + std::to_string(static_cast<std::uint32_t>(groupMask)) + ")");
+                                const std::string fullOnes = (chunkLen == 8u) ? "(~UINT64_C(0))" : "(~UINT32_C(0))";
+                                if (!allFullByteMasks)
+                                {
+                                    *stream << "            active_group &= " << maskLit << ";\n";
+                                }
+                                *stream << "            if (unlikely(active_group != 0)) {\n"
+                                        << "                for (;;) {\n"
+                                        << "                    const unsigned byte_off = static_cast<unsigned>("
+                                        << ctzFn << "(active_group)) >> 3u;\n"
+                                        << "                    switch (byte_off) {\n";
+                                for (std::size_t offset = 0; offset < chunkLen; ++offset)
+                                {
+                                    if (offset + 1u == chunkLen)
+                                        *stream << "                    default:\n";
+                                    else
+                                        *stream << "                    case " << offset << "u:\n";
+                                    emitPgoRecordComputeMasks("                        ", entries[idx + offset].masks);
+                                    *stream << "                        this->"
+                                            << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
+                                            << "                        break;\n";
+                                }
+                                *stream << "                    }\n"
+                                        << "                    if (byte_off >= " << (chunkLen - 1u) << "u) break;\n"
+                                        << "                    std::memcpy(&active_group, &supernode_active_curr_["
+                                        << baseWord << "u], sizeof(active_group));\n"
+                                        << "                    active_group &= static_cast<" << uintType << ">("
+                                        << maskLit << " & (" << fullOnes << " << ((byte_off + 1u) * 8u)));\n"
+                                        << "                    if (active_group == 0) break;\n"
+                                        << "                }\n"
+                                        << "            }\n";
                             }
                             else
                             {
-                                *stream << "            if (unlikely((active_group & static_cast<" << uintType
-                                        << ">(UINT64_C(" << groupMask << "))) != 0)) {\n";
+                                const std::string groupNonzeroExpr = allFullByteMasks
+                                    ? std::string("active_group != 0")
+                                    : ("(active_group & static_cast<" + std::string(uintType) +
+                                       ">(UINT64_C(" + std::to_string(groupMask) + "))) != 0");
+                                if (groupHintMacro[0] != '\0')
+                                {
+                                    *stream << "            if (" << groupHintMacro << "(" << groupNonzeroExpr << ")) {\n";
+                                }
+                                else
+                                {
+                                    *stream << "            if (" << groupNonzeroExpr << ") {\n";
+                                }
+                                for (std::size_t offset = 0; offset < chunkLen; ++offset)
+                                {
+                                    const auto &[wIdx, wMask] = entries[idx + offset].masks.front();
+                                    const std::string bExpr = byteCheckExpr(wIdx, wMask);
+                                    if (hasGroupPgo)
+                                    {
+                                        const auto bp = classifyComputeBatchPgo(
+                                            graph, model, schedule, *entries[idx + offset].batch);
+                                        if (bp.meanRate >= 0.55)
+                                        {
+                                            *stream << "                if (GRHSIM_LIKELY(" << bExpr << ")) {\n";
+                                        }
+                                        else if (bp.meanRate < 0.35)
+                                        {
+                                            *stream << "                if (unlikely(" << bExpr << ")) {\n";
+                                        }
+                                        else
+                                        {
+                                            *stream << "                if (" << bExpr << ") {\n";
+                                        }
+                                    }
+                                    else
+                                    {
+                                        *stream << "                if (" << bExpr << ") {\n";
+                                    }
+                                    emitPgoRecordComputeMasks("                    ", entries[idx + offset].masks);
+                                    *stream << "                    this->" << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
+                                            << "                }\n";
+                                }
+                                *stream << "            }\n";
                             }
-                            for (std::size_t offset = 0; offset < chunkLen; ++offset)
-                            {
-                                const auto &[wIdx, wMask] = entries[idx + offset].masks.front();
-                                *stream << "                if (" << byteCheckExpr(wIdx, wMask) << ") {\n";
-                                emitPgoRecordComputeMasks("                    ", entries[idx + offset].masks);
-                                *stream << "                    this->" << scheduleBatchMethodName(*entries[idx + offset].batch) << "();\n"
-                                        << "                }\n";
-                            }
-                            *stream << "            }\n"
-                                    << "        } else {\n";
+                            *stream << "        } else {\n";
                             for (std::size_t offset = 0; offset < chunkLen; ++offset)
                             {
                                 const auto &[wIdx, wMask] = entries[idx + offset].masks.front();
@@ -50320,7 +51151,28 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                         {
                             guards.push_back(byteCheckExpr(wIdx, wMask));
                         }
-                        *stream << "        if (unlikely(" << joinStrings(guards, " || ") << ")) {\n";
+                        const std::string joinedGuards = joinStrings(guards, " || ");
+                        if (model.pgoProfileTable != nullptr)
+                        {
+                            const auto bp = classifyComputeBatchPgo(
+                                graph, model, schedule, *entries[idx].batch);
+                            if (bp.meanRate >= 0.55)
+                            {
+                                *stream << "        if (GRHSIM_LIKELY(" << joinedGuards << ")) {\n";
+                            }
+                            else if (bp.meanRate >= 0.35)
+                            {
+                                *stream << "        if (" << joinedGuards << ") {\n";
+                            }
+                            else
+                            {
+                                *stream << "        if (unlikely(" << joinedGuards << ")) {\n";
+                            }
+                        }
+                        else
+                        {
+                            *stream << "        if (unlikely(" << joinedGuards << ")) {\n";
+                        }
                         emitPgoRecordComputeMasks("            ", entries[idx].masks);
                         *stream << "            this->" << scheduleBatchMethodName(*entries[idx].batch) << "();\n"
                                 << "        }\n";

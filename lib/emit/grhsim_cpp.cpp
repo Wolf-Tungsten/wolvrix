@@ -1903,8 +1903,10 @@ namespace wolvrix::lib::emit
         struct PgoOpMeasureState
         {
             std::ostringstream *stream = nullptr;
-            std::vector<std::pair<std::size_t, std::size_t>> coldSpans;
-            std::size_t concatFields = 0;
+            std::vector<std::tuple<std::size_t, std::size_t, double>> coldSpans;
+            double concatFields = 0.0;
+            double extraUnits = 0.0;
+            double activeWeight = 1.0;
         };
 
         thread_local PgoOpMeasureState *g_pgoOpMeasure = nullptr;
@@ -1913,13 +1915,18 @@ namespace wolvrix::lib::emit
         {
             PgoOpMeasureState *state = nullptr;
             std::size_t startPos = 0;
+            double relWeight = 1.0;
+            double prevActiveWeight = 1.0;
 
-            ScopedPgoColdSpan(std::ostream &s, bool isConditional) noexcept
+            ScopedPgoColdSpan(std::ostream &s, bool isConditional, double weight = 0.20) noexcept
             {
                 if (isConditional && g_pgoOpMeasure != nullptr &&
                     static_cast<const std::ostream *>(g_pgoOpMeasure->stream) == &s)
                 {
                     state = g_pgoOpMeasure;
+                    relWeight = std::clamp(weight, 0.0, 1.0);
+                    prevActiveWeight = state->activeWeight;
+                    state->activeWeight = prevActiveWeight * relWeight;
                     const auto pos = state->stream->tellp();
                     startPos = pos >= 0 ? static_cast<std::size_t>(pos) : 0u;
                 }
@@ -1929,11 +1936,12 @@ namespace wolvrix::lib::emit
             {
                 if (state != nullptr)
                 {
+                    state->activeWeight = prevActiveWeight;
                     const auto pos = state->stream->tellp();
                     const std::size_t endPos = pos >= 0 ? static_cast<std::size_t>(pos) : startPos;
                     if (endPos > startPos)
                     {
-                        state->coldSpans.emplace_back(startPos, endPos);
+                        state->coldSpans.emplace_back(startPos, endPos, relWeight);
                     }
                 }
             }
@@ -1960,13 +1968,15 @@ namespace wolvrix::lib::emit
             std::string_view fullBuf,
             std::size_t opStart,
             std::size_t opEnd,
-            const std::vector<std::pair<std::size_t, std::size_t>> &coldSpans,
-            std::size_t concatFields) noexcept
+            const std::vector<std::tuple<std::size_t, std::size_t, double>> &coldSpans,
+            double concatFields,
+            double extraUnits = 0.0) noexcept
         {
             if (opEnd > fullBuf.size()) opEnd = fullBuf.size();
-            if (opStart >= opEnd && concatFields == 0u) return 0u;
-            std::size_t hotSemis = 0;
-            std::size_t coldSemis = 0;
+            if (opStart >= opEnd && concatFields <= 0.0 && extraUnits <= 0.0) return 0u;
+            bool anySemi = false;
+            double hotWeight = 0.0;
+            double coldWeight = 0.0;
             bool inLineComment = false;
             bool inString = false;
             for (std::size_t i = opStart; i < opEnd; ++i)
@@ -1996,26 +2006,25 @@ namespace wolvrix::lib::emit
                 }
                 if (c == ';')
                 {
-                    bool isCold = false;
-                    for (const auto &[cb, ce] : coldSpans)
+                    anySemi = true;
+                    double semiWeight = 1.0;
+                    for (const auto &[cb, ce, cw] : coldSpans)
                     {
                         if (i >= cb && i < ce)
                         {
-                            isCold = true;
-                            break;
+                            semiWeight *= cw;
                         }
                     }
-                    if (isCold) ++coldSemis;
-                    else ++hotSemis;
+                    if (semiWeight >= 0.999999) hotWeight += 1.0;
+                    else coldWeight += semiWeight;
                 }
             }
-            if (hotSemis == 0u && coldSemis == 0u && concatFields == 0u) return 0u;
-            const std::size_t adjHot = std::max<std::size_t>(1u, hotSemis);
+            if (!anySemi && concatFields <= 0.0 && extraUnits <= 0.0) return 0u;
+            const double adjHot = (extraUnits > 0.0) ? hotWeight : std::max(1.0, hotWeight);
             const double w = std::clamp(
-                static_cast<double>(adjHot) + 0.2 * static_cast<double>(coldSemis) +
-                    1.25 * static_cast<double>(concatFields),
+                adjHot + coldWeight + 1.25 * concatFields + extraUnits,
                 1.0,
-                200.0);
+                240.0);
             const auto q4 = static_cast<std::int64_t>(std::llround(16.0 * w));
             return static_cast<std::uint32_t>(std::clamp<std::int64_t>(q4, 1, 65535));
         }
@@ -21336,7 +21345,8 @@ template<class Index>
         {
             if (g_pgoOpMeasure != nullptr)
             {
-                g_pgoOpMeasure->concatFields += operands.size();
+                g_pgoOpMeasure->concatFields +=
+                    g_pgoOpMeasure->activeWeight * static_cast<double>(operands.size());
             }
             const std::string valuesExpr = scalarConcatValueArrayExpr(operands);
             const auto uniformWidth = concatUniformOperandWidth(graph, op);
@@ -23291,19 +23301,30 @@ template<class Index>
                 const std::string name = "priority_mux_" + std::to_string(chain.result.index);
                 stream << "        // Wide priority mux chain: " << chain.arms.size() << " ordered choices.\n";
                 stream << "        " << type << " " << name << ";\n";
-                stream << "        do {\n";
-                for (const auto &arm : chain.arms)
                 {
-                    const std::string cond = armCondExpr(arm);
-                    stream << "            if (" << (arm.selectOnTrue ? "(" : "!(") << cond << ")) {\n";
-                    stream << "                " << name << " = "
-                           << resolvedScheduleValueExpr(model, arm.selected, &context) << ";\n";
-                    stream << "                break;\n";
-                    stream << "            }\n";
+                    ScopedPgoColdSpan pgoPmuxSuppress(stream, true, 0.0);
+                    stream << "        do {\n";
+                    for (const auto &arm : chain.arms)
+                    {
+                        const std::string cond = armCondExpr(arm);
+                        stream << "            if (" << (arm.selectOnTrue ? "(" : "!(") << cond << ")) {\n";
+                        stream << "                " << name << " = "
+                               << resolvedScheduleValueExpr(model, arm.selected, &context) << ";\n";
+                        stream << "                break;\n";
+                        stream << "            }\n";
+                    }
+                    stream << "            " << name << " = "
+                           << resolvedScheduleValueExpr(model, chain.fallback, &context) << ";\n";
+                    stream << "        } while (false);\n";
                 }
-                stream << "            " << name << " = "
-                       << resolvedScheduleValueExpr(model, chain.fallback, &context) << ";\n";
-                stream << "        } while (false);\n";
+                if (g_pgoOpMeasure != nullptr)
+                {
+                    g_pgoOpMeasure->extraUnits +=
+                        g_pgoOpMeasure->activeWeight *
+                        (0.70 * static_cast<double>(chain.arms.size()) +
+                         (chain.arms.size() >= 4u ? 4.0 : 0.0) +
+                         static_cast<double>(logicWordCount(resultWidth)));
+                }
                 if ((static_cast<std::uint32_t>(resultWidth) % 64u) != 0u)
                 {
                     stream << "        grhsim_trunc_words(" << name << ", " << resultWidth << "u);\n";
@@ -23324,37 +23345,46 @@ template<class Index>
             {
                 constexpr std::size_t kGroupSize = 64u;
                 stream << "        // Constant priority mux bitmap: " << chain.arms.size() << " ordered choices.\n";
-                stream << "        static constexpr " << type << " " << name << "_values[] = {\n            ";
-                for (std::size_t i = 0; i < chain.constantValues.size(); ++i)
                 {
-                    if (i != 0u) stream << (i % 8u == 0u ? ",\n            " : ", ");
-                    stream << "UINT64_C(" << chain.constantValues[i] << ")";
-                }
-                stream << "\n        };\n";
-                stream << "        " << type << " " << name << ";\n";
-                stream << "        do {\n";
-                for (std::size_t begin = 0; begin < chain.arms.size(); begin += kGroupSize)
-                {
-                    const std::size_t end = std::min(begin + kGroupSize, chain.arms.size());
-                    const std::string mask = name + "_mask_" + std::to_string(begin / kGroupSize);
-                    stream << "            const std::uint64_t " << mask << " =\n";
-                    for (std::size_t i = begin; i < end; ++i)
+                    ScopedPgoColdSpan pgoPmuxConstSuppress(stream, true, 0.0);
+                    stream << "        static constexpr " << type << " " << name << "_values[] = {\n            ";
+                    for (std::size_t i = 0; i < chain.constantValues.size(); ++i)
                     {
-                        const auto &arm = chain.arms[i];
-                        const std::string cond = armCondExpr(arm);
-                        stream << "                (static_cast<std::uint64_t>("
-                               << (arm.selectOnTrue ? "(" : "!(") << cond << ")) << " << i - begin << "u)"
-                               << (i + 1u == end ? ";\n" : " |\n");
+                        if (i != 0u) stream << (i % 8u == 0u ? ",\n            " : ", ");
+                        stream << "UINT64_C(" << chain.constantValues[i] << ")";
                     }
-                    // The nonzero guard makes ctz defined; low bits retain
-                    // priority even when several conditions are true.
-                    stream << "            if (" << mask << " != UINT64_C(0)) {\n";
-                    stream << "                " << name << " = " << name << "_values[" << begin
-                           << "u + static_cast<std::size_t>(__builtin_ctzll(" << mask << "))];\n";
-                    stream << "                break;\n            }\n";
+                    stream << "\n        };\n";
+                    stream << "        " << type << " " << name << ";\n";
+                    stream << "        do {\n";
+                    for (std::size_t begin = 0; begin < chain.arms.size(); begin += kGroupSize)
+                    {
+                        const std::size_t end = std::min(begin + kGroupSize, chain.arms.size());
+                        const std::string mask = name + "_mask_" + std::to_string(begin / kGroupSize);
+                        stream << "            const std::uint64_t " << mask << " =\n";
+                        for (std::size_t i = begin; i < end; ++i)
+                        {
+                            const auto &arm = chain.arms[i];
+                            const std::string cond = armCondExpr(arm);
+                            stream << "                (static_cast<std::uint64_t>("
+                                   << (arm.selectOnTrue ? "(" : "!(") << cond << ")) << " << i - begin << "u)"
+                                   << (i + 1u == end ? ";\n" : " |\n");
+                        }
+                        // The nonzero guard makes ctz defined; low bits retain
+                        // priority even when several conditions are true.
+                        stream << "            if (" << mask << " != UINT64_C(0)) {\n";
+                        stream << "                " << name << " = " << name << "_values[" << begin
+                               << "u + static_cast<std::size_t>(__builtin_ctzll(" << mask << "))];\n";
+                        stream << "                break;\n            }\n";
+                    }
+                    stream << "            " << name << " = " << selectedExpr(chain.fallback) << ";\n";
+                    stream << "        } while (false);\n";
                 }
-                stream << "            " << name << " = " << selectedExpr(chain.fallback) << ";\n";
-                stream << "        } while (false);\n";
+                if (g_pgoOpMeasure != nullptr)
+                {
+                    g_pgoOpMeasure->extraUnits +=
+                        g_pgoOpMeasure->activeWeight *
+                        (1.0 + 0.22 * static_cast<double>(chain.arms.size()));
+                }
                 emitLogicAssignFromScalarExpr(stream,
                                               graph,
                                               model,
@@ -23372,17 +23402,27 @@ template<class Index>
             // Keep choices in this function: outlined lambdas capture every
             // referenced slot and can turn short chains into large stack frames.
             stream << "        " << type << " " << name << ";\n";
-            stream << "        do {\n";
-            for (const auto &arm : chain.arms)
             {
-                const std::string cond = armCondExpr(arm);
-                stream << "            if (" << (arm.selectOnTrue ? "(" : "!(") << cond << ")) {\n";
-                stream << "                " << name << " = " << selectedExpr(arm.selected) << ";\n";
-                stream << "                break;\n";
-                stream << "            }\n";
+                ScopedPgoColdSpan pgoPmuxScalarSuppress(stream, true, 0.0);
+                stream << "        do {\n";
+                for (const auto &arm : chain.arms)
+                {
+                    const std::string cond = armCondExpr(arm);
+                    stream << "            if (" << (arm.selectOnTrue ? "(" : "!(") << cond << ")) {\n";
+                    stream << "                " << name << " = " << selectedExpr(arm.selected) << ";\n";
+                    stream << "                break;\n";
+                    stream << "            }\n";
+                }
+                stream << "            " << name << " = " << selectedExpr(chain.fallback) << ";\n";
+                stream << "        } while (false);\n";
             }
-            stream << "            " << name << " = " << selectedExpr(chain.fallback) << ";\n";
-            stream << "        } while (false);\n";
+            if (g_pgoOpMeasure != nullptr)
+            {
+                g_pgoOpMeasure->extraUnits +=
+                    g_pgoOpMeasure->activeWeight *
+                    (1.0 + 0.70 * static_cast<double>(chain.arms.size()) +
+                     (chain.arms.size() >= 4u ? 4.0 : 0.0));
+            }
             emitLogicAssignFromScalarExpr(stream,
                                           graph,
                                           model,
@@ -23904,6 +23944,71 @@ template<class Index>
             }
 
             return plan;
+        }
+
+        double scoreMux1HScanUnits(const Mux1HTableReadFamily &family) noexcept
+        {
+            const std::size_t count = family.selectors.size();
+            const double mOut = static_cast<double>(std::max<std::size_t>(1u, family.members.size()));
+            std::size_t idx = 0;
+            std::size_t sel8Groups = 0;
+            std::size_t sel4Groups = 0;
+            std::size_t ungroupedChecks = 0;
+            while (idx < count)
+            {
+                if (idx + 8u <= count && family.selectors[idx].boolSlotIndex.has_value())
+                {
+                    const std::size_t base = *family.selectors[idx].boolSlotIndex;
+                    bool contiguous8 = true;
+                    for (std::size_t b = 1; b < 8u; ++b)
+                    {
+                        if (!family.selectors[idx + b].boolSlotIndex.has_value() ||
+                            *family.selectors[idx + b].boolSlotIndex != base + b)
+                        {
+                            contiguous8 = false;
+                            break;
+                        }
+                    }
+                    if (contiguous8)
+                    {
+                        ++sel8Groups;
+                        idx += 8u;
+                        continue;
+                    }
+                }
+                if (idx + 4u <= count && family.selectors[idx].boolSlotIndex.has_value())
+                {
+                    const std::size_t base = *family.selectors[idx].boolSlotIndex;
+                    bool contiguous4 = true;
+                    for (std::size_t b = 1; b < 4u; ++b)
+                    {
+                        if (!family.selectors[idx + b].boolSlotIndex.has_value() ||
+                            *family.selectors[idx + b].boolSlotIndex != base + b)
+                        {
+                            contiguous4 = false;
+                            break;
+                        }
+                    }
+                    if (contiguous4)
+                    {
+                        ++sel4Groups;
+                        idx += 4u;
+                        continue;
+                    }
+                }
+                ++ungroupedChecks;
+                ++idx;
+            }
+            // Grouped contiguous bool-slot checks load 8/4 bytes at once and skip 0-words predictably;
+            // ungrouped 1-by-1 `if (unlikely(cond))` chains execute all K branches without `break` and
+            // suffer Zen 4 branch-misprediction flushes + out-of-line I-cache/BTB pressure on taken arms.
+            const double groupedUnits =
+                0.50 * static_cast<double>(sel8Groups) +
+                0.70 * static_cast<double>(sel4Groups);
+            const double ungroupedUnits =
+                (1.50 + 0.55 * mOut) * static_cast<double>(ungroupedChecks) +
+                (ungroupedChecks >= 4u ? (16.0 + 2.0 * mOut) : 0.0);
+            return std::max(0.5, groupedUnits + ungroupedUnits);
         }
 
         void emitMux1HTableReadScan(std::ostream &stream,
@@ -27632,6 +27737,10 @@ template<class Index>
                        << " sources=" << cache.sources.size() << "\n"
                        << "        if (conditional_mux_change_dirty_[" << cache.index << "u]) {\n";
             }
+            const bool hasCacheGuard =
+                (cached != model.conditionalMuxInputCaches.end()) ||
+                (changeCached != model.conditionalMuxChangeCaches.end());
+            ScopedPgoColdSpan pgoCacheSpan(stream, hasCacheGuard, 0.50);
             const std::string temporary = "grhsim_mux_result_" + std::to_string(root.id().index);
             // A capturing lambda can be outlined by the host compiler and
             // force many live locals into a pointer closure. Keep the branch
@@ -27640,30 +27749,33 @@ template<class Index>
             stream << "            // Conditional mux cone: root=" << root.id().index
                        << " true_ops=" << cone.arms[0].size() << " false_ops=" << cone.arms[1].size() << "\n";
             stream << "            if (" << resolvedScheduleValueExpr(model, root.operands()[0], &context) << ") {\n";
-            for (std::size_t arm = 0; arm < 2; ++arm)
             {
-                auto branchContext = context;
-                for (auto id : cone.arms[arm])
+                ScopedPgoColdSpan pgoArmSpan(stream, true, 0.50);
+                for (std::size_t arm = 0; arm < 2; ++arm)
                 {
-                    const auto op = graph.getOperation(id);
-                    if (model.boolLanePack && boolLanes.emit(stream,graph,model,op,branchContext,nullptr,nullptr)) continue;
-                    if (opNeedsWordLogicEmit(graph, op))
+                    auto branchContext = context;
+                    for (auto id : cone.arms[arm])
                     {
-                        stream << "                // Conditional wide operation: op=" << id.index << "\n";
-                        if (!emitWordLogicOperation(stream, graph, model, op, error, &branchContext)) return false;
-                        continue;
+                        const auto op = graph.getOperation(id);
+                        if (model.boolLanePack && boolLanes.emit(stream,graph,model,op,branchContext,nullptr,nullptr)) continue;
+                        if (opNeedsWordLogicEmit(graph, op))
+                        {
+                            stream << "                // Conditional wide operation: op=" << id.index << "\n";
+                            if (!emitWordLogicOperation(stream, graph, model, op, error, &branchContext)) return false;
+                            continue;
+                        }
+                        std::vector<std::string> operands;
+                        for (auto value : op.operands()) operands.push_back(resolvedScheduleValueExpr(model, value, &branchContext));
+                        const auto rhs = scalarAssignmentExpr(op.kind(), operands, op, graph, nullptr,
+                            model.oneBitBitwiseBytes, model.boolEagerLogic, &branchContext.boolStorageRefs, false,
+                            model.logicEagerOperandChars);
+                        emitLogicAssignFromScalarExpr(stream, graph, model, op.results()[0], rhs.expr,
+                            rhs.alreadyBoundedToResultWidth, &branchContext, nullptr, nullptr, rhs.byteBitResult);
                     }
-                    std::vector<std::string> operands;
-                    for (auto value : op.operands()) operands.push_back(resolvedScheduleValueExpr(model, value, &branchContext));
-                    const auto rhs = scalarAssignmentExpr(op.kind(), operands, op, graph, nullptr,
-                        model.oneBitBitwiseBytes, model.boolEagerLogic, &branchContext.boolStorageRefs, false,
-                        model.logicEagerOperandChars);
-                    emitLogicAssignFromScalarExpr(stream, graph, model, op.results()[0], rhs.expr,
-                        rhs.alreadyBoundedToResultWidth, &branchContext, nullptr, nullptr, rhs.byteBitResult);
+                    stream << "                " << temporary << " = " << scalarTypedInitializerExpr(graph, result,
+                        resolvedScheduleValueExpr(model, root.operands()[arm + 1], &branchContext)) << ";\n";
+                    stream << (arm == 0 ? "            } else {\n" : "            }\n");
                 }
-                stream << "                " << temporary << " = " << scalarTypedInitializerExpr(graph, result,
-                    resolvedScheduleValueExpr(model, root.operands()[arm + 1], &branchContext)) << ";\n";
-                stream << (arm == 0 ? "            } else {\n" : "            }\n");
             }
             // Keep the result at the original root, not in a later consumer.
             context.preserveLocalSnapshot.insert(result);
@@ -35283,7 +35395,9 @@ template<class Index>
                                 }
                             }
                             meas->coldSpans.clear();
-                            meas->concatFields = 0;
+                            meas->concatFields = 0.0;
+                            meas->extraUnits = 0.0;
+                            meas->activeWeight = 1.0;
                             const auto pos = meas->stream->tellp();
                             startPos = pos >= 0 ? static_cast<std::size_t>(pos) : 0u;
                             g_pgoOpMeasure = meas;
@@ -35305,7 +35419,12 @@ template<class Index>
                             }
                             if (sym.starts_with("repcut_") || kind == OperationKind::kDpicCall) return;
                             const std::uint32_t q4 = scorePgoEmittedOpQ4(
-                                meas->stream->view(), startPos, endPos, meas->coldSpans, meas->concatFields);
+                                meas->stream->view(),
+                                startPos,
+                                endPos,
+                                meas->coldSpans,
+                                meas->concatFields,
+                                meas->extraUnits);
                             if (q4 > 0u)
                             {
                                 rec->bitEntries[bit].ops.emplace_back(pgoFnv1a64(sym), q4);
@@ -35457,7 +35576,18 @@ template<class Index>
                         const auto &family = mux1hPlan.families[mux1hIt->second];
                         if (family.members.front().rootOp == opId)
                         {
+                            ScopedPgoColdSpan pgoMux1hSuppress(stream, true, 0.0);
                             emitMux1HTableReadScan(stream, graph, model, family, localExprContext);
+                        }
+                        if (g_pgoOpMeasure != nullptr)
+                        {
+                            const double scanUnits = scoreMux1HScanUnits(family);
+                            const double mOut = static_cast<double>(std::max<std::size_t>(1u, family.members.size()));
+                            const double armWords = isWideLogicValue(graph, op.results()[0])
+                                ? static_cast<double>(logicWordCount(graph.valueWidth(op.results()[0])))
+                                : 1.0;
+                            g_pgoOpMeasure->extraUnits +=
+                                g_pgoOpMeasure->activeWeight * (scanUnits / mOut + armWords);
                         }
                         emitOpComment(stream, op, "            ");
                         const std::string accName = "mux1h_acc_" + std::to_string(op.results()[0].index);

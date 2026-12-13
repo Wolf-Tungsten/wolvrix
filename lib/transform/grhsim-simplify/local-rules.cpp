@@ -221,9 +221,21 @@ std::int32_t LocalRules::expressionWidth(OperationId operation, ValueId result, 
     const auto resultWidth = graph_.valueWidth(result);
     if (rewrite.replacement.valid())
         return width(rewrite.replacement);
-    if (rewrite.select != LocalSelect::None || booleanResult(kind))
+    if (booleanResult(kind))
         return 1;
     if (kind == op::mux) {
+        if (const auto* expression = plan_.expression(rewrite);
+            expression && expression->kind == op::mux && expression->parts.empty())
+            return std::bit_width(expression->selectConstants[0] | expression->selectConstants[1]);
+        switch (rewrite.select) {
+        case LocalSelect::MaskTrue: case LocalSelect::MaskFalse:
+            return width(rewrite.selectTrue);
+        case LocalSelect::OnesTrue: case LocalSelect::OnesFalse:
+            // The working mask fills the carrier, including padding bits.
+            return resultWidth < 64 ? unknownWidth : resultWidth;
+        case LocalSelect::None: break;
+        default: return 1;
+        }
         const auto onTrue = rewrite.selectTrue.valid() ? rewrite.selectTrue : args[1];
         const auto onFalse = rewrite.selectFalse.valid() ? rewrite.selectFalse : args[2];
         return std::max(width(onTrue), width(onFalse));
@@ -341,16 +353,38 @@ void LocalRules::planSelect(std::size_t index, std::span<const ValueId> args, Va
 
     const auto onTrue = rewrite.selectTrue.valid() ? rewrite.selectTrue : args[1];
     const auto onFalse = rewrite.selectFalse.valid() ? rewrite.selectFalse : args[2];
-    if (graph_.valueWidth(result) != 1 || !nativeScalar(graph_, condition) ||
-        !nativeScalar(graph_, onTrue) || !nativeScalar(graph_, onFalse) ||
-        width(onTrue) > 1 || width(onFalse) > 1)
+    const auto size = graph_.valueWidth(result);
+    if (size < 1 || !nativeScalar(graph_, result) || !nativeScalar(graph_, condition) ||
+        !nativeScalar(graph_, onTrue) || !nativeScalar(graph_, onFalse))
         return;
 
     const auto* trueFact = fact(onTrue);
     const auto* falseFact = fact(onFalse);
     const auto trueConstant = trueFact ? trueFact->constant : std::nullopt;
     const auto falseConstant = falseFact ? falseFact->constant : std::nullopt;
-    if (trueConstant && falseConstant && *trueConstant != *falseConstant) {
+    if (size > 1 || width(onTrue) > 1 || width(onFalse) > 1) {
+        const auto ones = UINT64_MAX >> (64 - size);
+        if (trueConstant && falseConstant) {
+            LocalExpression expression{op::mux};
+            expression.selectConstants = {*falseConstant & ones, *trueConstant & ones};
+            if (expression.selectConstants[0] == expression.selectConstants[1]) {
+                expression.kind = op::constant;
+                expression.literal = std::to_string(size) + "'d" + std::to_string(expression.selectConstants[0]);
+            } else {
+                expression.condition = condition;
+            }
+            saveLocalExpression(plan_, rewrite, std::move(expression));
+            rewrite.selectTrue = {};
+        } else if (falseConstant && (*falseConstant == 0 || *falseConstant == ones)) {
+            rewrite.select = *falseConstant ? LocalSelect::OnesFalse : LocalSelect::MaskTrue;
+            rewrite.selectTrue = onTrue;
+        } else if (trueConstant && (*trueConstant == 0 || *trueConstant == ones)) {
+            rewrite.select = *trueConstant ? LocalSelect::OnesTrue : LocalSelect::MaskFalse;
+            rewrite.selectTrue = onFalse;
+        } else {
+            return;
+        }
+    } else if (trueConstant && falseConstant && *trueConstant != *falseConstant) {
         rewrite.select = *trueConstant ? LocalSelect::Condition : LocalSelect::NotCondition;
         rewrite.selectTrue = {};
     } else if (trueConstant) {
@@ -742,7 +776,8 @@ void LocalRules::simplifyExpression(std::size_t index, OperationId operation, Va
 
     auto bound = native ? expressionWidth(operation, result, rewrite, constant) : resultWidth;
     if (const auto* expression = plan_.expression(rewrite); expression && expression->kind == op::constant) {
-        bound = static_cast<int32_t>(known->one.getActiveBits());
+        bound = known ? static_cast<int32_t>(known->one.getActiveBits())
+                      : static_cast<int32_t>(std::bit_width(expression->selectConstants[0]));
     } else if (known && native && options_.widths && bound > resultWidth &&
                !rewrite.replacement && rewrite.expression < 0) {
         const auto knownBound = knownExpressionWidth(operation, result);

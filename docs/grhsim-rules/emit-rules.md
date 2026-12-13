@@ -149,11 +149,11 @@
   | `shape.nodeSegments[N].ends` 为空 | 节点语句直接接入正文，保留非空前序和尾序。 |
   | `shape.nodeSegments[N].ends` 非空 | 按界限生成 `[[gnu::noinline]] void compute_node_N_segment_K`。箱尾统一发布合并活动通知。各段共享事件模式的 `bool& again` 或旧模式的 `bool& changed`，按设置传入 `activeWord`、`grh_count_changed` 及帧引用。事件重采样继续使用模型成员 `need_event_`。 |
   | 事件模式的叶段 K 有 `callGuards[K]` | 在该调用点判断已在前段取值的写使能，例如 `if (frame.grh_write_enabled_3053) compute_node_245581_segment_3(again, frame);`。关闭时整个叶段跳过。调用进入批函数时条件随调用一起分批。 |
-  | `shape.nodeSegments[N].fields` 非空 | 声明 `GRHFrame_N` 类型，分段正文构造一个帧供各段共用。 |
+  | `shape.nodeSegments[N].fields` 非空 | 声明 `GRHFrame_N` 类型，分段正文构造一个帧供各段共用。段函数的帧和其他独立引用形参使用 `__restrict__`。每个有更新的活动字用段内 `std::uint64_t grh_seg_active_mask_…` 累加，段尾向帧按位或一次。普通模式从零开始，动态计数从帧中先前的值开始，以保留重复激活尝试的计数。 |
 
-- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647，并控制批处理。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。成员阈值由 Shape 的 `-segment-max-ops` 控制，省略时 `event-two-layer` 为 1,024，旧模式沿用 `maxFunctionOps`；独立 `--segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 可传正整数覆盖，省略时不转发。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
+- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647，并控制批处理。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。成员阈值由 Shape 的 `-segment-max-ops` 控制，省略时 `event-two-layer` 为 4,096，旧模式沿用 `maxFunctionOps`；独立 `--segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 可传正整数覆盖，省略时不转发。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
 - **例子** 节点 1071 有两段且共用帧字段，未启用活动字和动态计数 → `GRHFrame_1071 frame;`，逐次调用 `compute_node_1071_segment_0(changed, frame)` 和 `compute_node_1071_segment_1(changed, frame)`，尾序可读取帧上的通知掩码。
-- **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`、`addInput`、`addEvent`、`addOutput`、`addPhase`、`addCone`、`computeFrame`、`takeComputeBody`、`addCompute`、`addLegacyComputeWord`、`addStraightComputeWord`、`addSwitchComputeWord`。
+- **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`、`addInput`、`addEvent`、`addOutput`、`addPhase`、`addCone`、`computeFrame`、`takeComputeBody`、`localizeActivity`、`addCompute`、`addLegacyComputeWord`、`addStraightComputeWord`、`addSwitchComputeWord`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
 
 ### E-07 固定点体与迭代入口
@@ -186,7 +186,7 @@
   | `straight` | 按 8 槽一组，跳过空组并升序逐位测试当前活动字。带门槽叠加 `eligible`，分片及组守卫走 P-25。`event-two-layer` 的非空字索引也按至多 8 字一组展开为升序判断，组与字入口都读取当前索引。执行后仅清除已经为空的字对应的索引位。按原事件域和叶批次切分，续轮通过 `again` 或 `changed` 合并。 |
   | `gsim-byte` | 仅 `event-two-layer`。`Impl` 首成员为 64 字节对齐、长度补齐到整字的字节数组。槽 `i` 位于 `active_[i / 8]` 的位 `i % 8`。同域组共享事件门，混域组先过滤资格。仅在合格位非空时建立快照、清除入选位，随后按位序执行。其余位留在活动数组。分批和返回值见 P-25，发布见 E-19。 |
   | `gsim-byte` 内联与分批 | 默认将正文不超过 32 KiB 的未分段箱嵌入分派批。按 64 KiB 源码预算在活动字边界分批，单个字可超预算。显式内联限制及动态计数的小箱判定见 P-25。 |
-  | `gsim-byte` 跳空 | 同一外层门内连续且对齐的完整 8 字节在到达该字时用 `memcpy` 读 64 位，全零即跳过。非零时仍逐字节重读，使后续字节能收到前序通知。非计数的整字单批把检查放在调用前，相邻同门单批复用门。部分字或跨门字按字节扫描。 |
+  | `gsim-byte` 跳空 | 同一外层门内连续且对齐的完整 8 字节在到达该字时用 `memcpy` 读 64 位，全零即跳过。非零时仍逐字节重读，使后续字节能收到前序通知。非计数的整字单批把检查放在调用前，相邻同门单批复用门。其他首字节对齐的非计数批在调用点用 `hasActivity<Words>(word)` 对连续 `Words` 个 64 位字按位或查零，首字下标为 `word`，末字按零填充。批内仍按门和实时活动字判断，部分字或跨门字按字节扫描。动态计数不做调用侧跳空。 |
   | 非 `gsim-byte` 字调用超批预算 | 调用分批，批入口透传 `bool& changed`，见 E-06。 |
 
 - **参数** `grhsim-partition-shape` 和 `grhsim-partition-skeleton` 接收 `-dispatch=switch/straight/gsim-byte`，默认 `switch`。`--dispatch`、`--event-staged-dispatch`、`GRHSIM_PARTITION_DISPATCH` 向两阶段传递选项。`gsim-byte` 的运行时活动单元为 8 位，通知计划继续用 64 位掩码。其余两种模式的活动单元为 64 位。`-activity-word-registers`、`--activity-word-registers`、`--event-staged-activity-word-registers`、`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 直接 pass 默认 0。`-inline-limits`、`--inline-limits`、`--event-staged-inline-limits`、`GRHSIM_PARTITION_INLINE_LIMITS` 直接 pass 默认 0，动态计数关闭时可为 `switch` 开启字节预算内联，或为 `gsim-byte` 追加旧的语句数和字内预算约束。这三组选项的 GRHSIM Python 驱动缺省不转发，Make 空。`-activity-word-direct-dispatch` 及其 Make 变量 `GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH` 取值为 0（默认，位图 `switch`）、1（逐槽条件分派）、2（置位槽二分分派），适用于 `switch`。内联和局部字跨调用方式见 P-25，续轮和动态计数参数见 E-19、E-09。
@@ -254,14 +254,15 @@
   | `shl/lShr/aShr/sliceDynamic(x,s)` | 左移上限取源与结果宽的最大值，右移及动态切片取源宽。`s < 上限` 时移位，等于或超过上限时结果零，只有有符号源的 `aShr` 按源符号给全一或零。若位移宽 <32 且 `2^位移宽 ≤ 上限`，省守卫 |
   | 动态移位的宽值转换 | 位移量转 `unsigned`（超宽量经 `toNative` 取低 32 位），守卫比较原量。工作宽超宽时移后按需收窄。若工作宽为原生而结果超宽，移后先按源宽清理再转 `LargeBits`，有符号右移按源宽还原符号 |
   | `sliceStatic(x, sliceStart)` | `sliceStart ≥ 源宽` 或 `sliceStart ≤ −结果宽` 直接给零。重叠时，位串非负起点右移（超宽源按需收窄，原生源到超宽结果按源宽转 `LargeBits`）；负起点把源视为无符号，扩至两宽的最大值后左移，必要时收窄 |
+  | 无形状 ≤64 位 Logic `concat`，全部叶为 `Shift`，折叠后至多 8 项 | 合并相邻相同一位值，普通项在无符号工作类型中移位后一起按位或。例 `concat(a,b,b,c)` 中一位 `b` 重复两次，对应 `((0 - Wide(b != 0)) & 3) << width(c)`。其余拼接沿用下列分组或平铺路径。 |
   | 静态切片有数组源或目标；`assign(x)` 改变存储形状 | 切片取源起点 `max(0,sliceStart)`、目的起点 `max(0,−sliceStart)`，位数取双方剩余宽的最小值。赋值若两端均为相同总宽和叶宽的数组则直接转发，否则起点均为零，按公共长度原生投影，或清零目的后调用 `copyBits` |
   | 位串 `concat(msb,…,lsb)` | 平铺从零开始由低位实参向高位实参累加，实参转目标无符号宽并左移已累积的宽度后按位 OR。平铺的数组实参在目标总宽和源叶宽均 ≤131072 位且源叶数 ≤16 时发原生投影。满足 P-16 位条件时按最多 16 位分组，组内用 32 位无符号暂存再并入结果；`WordGroups` 用 64 位暂存；`PairTree` 以相邻两项的总宽合并并传递孤项 |
   | 元素形态的 `concat` | 先落实已选的重复叶填充，其余同叶宽且偏移对齐时，标量写槽、数组用 `std::copy`，剩余位段调用 `copyBits` |
   | `copyBits(dst,dstLeaf,dstStart,src,srcLeaf,srcStart,count)` | 两个宽度参数是叶宽，两起点和位数均以位计。源界外视为零，每批最多 64 位，跨叶拆开、尾段掩码后按位 OR 写进已准备且范围足够的目标 |
-  | `replicate(x,rep)` | 从零累加，按结果宽选类型，原生算术承载至少 32 位，结果超过 131072 位时先将原生源转 `LargeBits`。循环 `0 ≤ i < rep`，把 `x` 左移 `i*源总宽` 后按位 OR。整数 `rep` 与源宽均为正，乘积须可由 `int32_t` 表示且等于结果宽 |
+  | `replicate(x,rep)` | 结果为 ≤64 位标量时，重复一位值用无符号谓词掩码截到结果宽，其余窄值先清理源位宽再乘以重复因子。例如 `replicate(4'ha,3)` 用 `0xa * 0x111` 得 `0xaaa`。更宽结果从零累加，按结果宽选类型，原生算术承载至少 32 位，结果超过 131072 位时先将原生源转 `LargeBits`。循环 `0 ≤ i < rep`，把 `x` 左移 `i*源总宽` 后按位 OR。整数 `rep` 与源宽均为正，乘积须可由 `int32_t` 表示且等于结果宽 |
 
 - **例子** `concat(hi:UInt<1>, lo:UInt<64>)` → 65 位累加器把转成 `unsigned _BitInt(65)` 的 `lo` 并到位 0，把同类型的 `hi` 并到位 64。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::assembly`、`Lowering::publish`、`projectNative`、`addAssembly`、`declareAssembly`、`makeOperation`、`logicValue`、`signedValue`、`asLarge`、`narrowLarge`；`lib/emit/grhsim-emit/runtime_text.hpp` · `copyBits`、`getWord`、`putWord`、`wordMask`、`toNative`、`fromNative`、`signedBits`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::assembly`、`scalarConcat`、`repeatBit`、`Lowering::publish`、`projectNative`、`addAssembly`、`declareAssembly`、`makeOperation`、`logicValue`、`signedValue`、`asLarge`、`narrowLarge`；`lib/emit/grhsim-emit/runtime_text.hpp` · `copyBits`、`getWord`、`putWord`、`wordMask`、`toNative`、`fromNative`、`signedBits`。
 - **相关代码** `lib/transform/grhsim-simplify/shape-rules.hpp` · `shiftAlwaysInRange`、`sliceHasNoOverlap`、`sameFlatArrayLayout`；`lib/transform/grhsim-partition/shape.cpp` · `inlineProjection`、`planConcat`、`planConcatLeaf`、`useRepeatFill`、`emitProducer`；`lib/dialect/grh/ops.cpp` · `ReplicateDefination::verify`。
 
 ### E-12 局部选择、替换和缓存
@@ -273,13 +274,14 @@
   | --- | --- |
   | 局部计划指定替换源 | 首先检查 `LocalMember::replacement`，命中时直接发布对应值 |
   | 局部计划指定替换表达式 | 依次识别行读投影、常量、状态单叶读和定宽位片。行读及单叶读见 E-13。位片仅接收单段 `concat`、`bitNot/And/Or/Xor/Xnor`、`mux`。非零 `part.low` 先右移，超宽值按需收窄，再转成对应 `part.width` 的算术承载 |
+  | 已规划的标量常量臂 `mux(c,t,f)` | `b` 为 `c` 非零的无符号谓词，工作类型在结果宽 ≤32 位时为 `uint32_t`，33–64 位时为 `uint64_t`。`f=0` 取 `(0-b) & t`，`t=0` 取 `(b-1) & f`。全一臂用对应掩码按位或并在发布时归一化。双常量取 `f XOR ((0-b) AND (t XOR f))`，仅一位不同可移位翻转，零和单一置位的组合直接移位谓词或反谓词。 |
   | `mux(c,t,f)` | 先查规范条件，可分别替换两臂。普通选择用 `?:`，条件、两臂和结果均为 ≤64 位无形状二态 Logic 且使用变量或直接槽读时，对条件加 `__builtin_unpredictable` 提示。投影表达式及其他类型用普通三目。条件仅求值一次。已有 `And/Or`、`AndNot/OrNot`、`Condition/NotCondition` 化简继续优先使用。 |
   | 普通 Compute 路径有局部计划 | 读值先解析规范别名，装载命中用缓存，否则按局部、当前阶段、Compute 顺序找存储。三处均缺时报 `Stage-three operand has no storage: …`。谓词优先读谓词缓存，其次对读值判非零 |
   | 已规划装载或谓词缓存 | 按首位置先发装载、后发谓词，通常是 `const auto grh_load_…` 和 `const bool grh_condition_…`。独立写的守卫缓存留在守卫内，分段时外层或共享守卫的缓存按寿命放入帧或片段内槽。启用来源时，独立发射的无守卫缓存记录消费者 |
 
 - **参数** 直接 local pass 的 `-loads`、`-selects` 默认 1，GRHSIM Python 驱动与 Make 无独立转发。局部规划的其他开关见分图表。宽度、复用次数和守卫由分图规划。来源开关见 E-24。
 - **例子** `mux(c,t,f)` 使用已缓存的布尔条件 `c` 和两个 8 位变量 `t`、`f` 时发射 `__builtin_unpredictable(c) ? t : f`。`c` 为真选 `t`，否则选 `f`。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::publish`、`condition`、`cacheAssignment`、`renderSegmentStorage`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::value`、`Lowering::predicate`、`Lowering::storage`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`selectConstants`、`scalarLiteral`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::publish`、`condition`、`cacheAssignment`、`renderSegmentStorage`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::value`、`Lowering::predicate`、`Lowering::storage`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`emitCache`、`lowerWrites`；`include/transform/grhsim-partition/local.hpp` · `LocalNode::canonical`。
 
 ### E-13 扁平数组读取、构造和组合更新
@@ -396,7 +398,7 @@
   | 数组，连续多叶且无掩码；数据与目标范围的总宽和 ≤64 位逻辑叶宽均相同 | 源和目的均为相同无符号承载类型的扁平叶序列。用 `std::memcmp` 一次比较该范围，有变化才 `std::memmove` 整段并通知一次。整数组写从叶 0 开始，子数组写从已检查的扁平偏移开始。 |
   | 数组，通用单叶或连续子数组、填充 | 扁平行首为已索引的行序乘剩余叶数。按数组下标取数据／掩码叶，或从标量位串按目的叶宽移位取段。剩余一叶偏移为 0，剩余多叶为 `i*目的叶宽`。Fill 的数据总宽等于目的叶宽时复用第 0 叶或低位段。叶宽不超过 64 位走归一化比较，超过 64 位走位段比较。无掩码且源叶宽等于目标宽的宽叶路径直接赋源叶。单叶立即通知，多叶累积 `write_changed` 后通知。 |
   | 位段判变，P-17 | `stateDiffers<Width,DataWidth,MaskWidth>` 的宽度分别是目的、数据、掩码的叶宽，`MaskWidth=0` 省掩码。偏移以位计。每 64 位取字、异或、按可选掩码过滤，末字屏蔽目的宽度以外的位，有差异即返回。标量界外为零，数组可按叶号跨叶取字。小端原生宽值先读至多 8 字节，非字节对齐且仍有数据时补一个后继字节，并清填充位。窄值或其他端序移位取字，`LargeBits` 从可用 limbs 拼字。 |
-  | P-20 已定写批 | 用立即调用的按引用捕获 `noinline` lambda 承载批。表形态无变化列时按固定次数循环，有变化列时从 constexpr 行表取池下标；非表形态逐句发射。两者均保持原写口顺序及来源覆盖。 |
+  | P-20 已定写批 | 两层事件模式在当前作用域直接发射，旧模式用立即调用的按引用捕获 `noinline` lambda 承载批。表形态无变化列时按固定次数循环，有变化列时从 constexpr 行表取池下标；非表形态逐句发射。两者均保持原写口顺序及来源覆盖。 |
 
 - **参数** 写入检测无独立开关。启用性能计数时，变化的标量写同时增 `touchedScalarStateCount` 和 `touchedWriteCount`，数组写口有任一叶变化时只增一次 `touchedWriteCount`。启用动态计数且有 Compute 写者时置 `grh_count_changed`。批的行阈值（普通 8、共享守卫 2）由 P-20 选择。P-13 的 `-aggregates` 直接 local pass 默认 1。计数默认及 `-elide-perf-counters`、`-dynamic-counts` 见 E-09。
 - **例子** `registerWriteArrayPort(fire,en,i,d)` 写 352 个 1 位叶的状态：在使能成立且 `i<352` 时取 `auto& cell=q[i]`，仅 `d!=cell` 时赋值并通告。若是宽度 352 的标量全写，使用 `grh_runtime::stateDiffers<352,352>(q,d,0)` 判变。

@@ -2868,8 +2868,12 @@ void testExpressionSegmentation(std::size_t members) {
         const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
             &session, transform::event_staged::planSessionKey(graph));
         checkSegmentationSchedule(schedule, plan.schedule);
-        const auto& segments = plan.shape->nodeSegments.at(node);
-        require(segments.ends.size() == 2, "A 1,025-operation box must split at the default member budget");
+        require(plan.shape->segmentMaxOps == 4096 && plan.shape->nodeSegments.at(node).ends.empty(),
+                "A 1,025-operation box below the source budget must fit the default segment");
+        const auto limited = staged::planShape(fixture.design, graph, schedule, 1, 64, false, &local,
+                                               false, true, false, true, false, 1024);
+        const auto& segments = limited.nodeSegments.at(node);
+        require(segments.ends.size() == 2, "An explicit 1,024-operation budget must split a 1,025-operation box");
         std::cout << "PASS member budget members=" << members << " source_bytes=" << bytes
                   << " segments=" << segments.ends.size() << '\n';
         return;

@@ -585,6 +585,58 @@ std::string Lowering::projectedRead(OperationId op, ValueId result, const Logica
     return publish(result, readOrZero(access, std::move(bits), type), expressionWidth);
 }
 
+static std::string scalarLiteral(std::uint64_t bits, int32_t width) {
+    auto text = hexWord(bits);
+    if (width <= 32) text.resize(text.size() - 2); // U instead of ULL
+    return text;
+}
+
+static std::string selectConstants(const std::string& test, int32_t width,
+                                   const std::array<std::uint64_t, 2>& constants) {
+    const auto [zero, one] = constants;
+    const auto diff = zero ^ one;
+    const auto wide = uintType(width, true);
+    if (std::has_single_bit(diff)) {
+        auto term = cast(wide, one ? test : "!" + test);
+        if (diff != 1) term = "(" + term + " << " + number(std::countr_zero(diff)) + ")";
+        if (!zero || !one) return term;
+        return "(" + scalarLiteral(zero, width) + " ^ " + term + ")";
+    }
+    return "(" + scalarLiteral(zero, width) + " ^ ((0 - " + cast(wide, test) + ") & " +
+           scalarLiteral(diff, width) + "))";
+}
+
+static std::string repeatBit(const std::string& wide, const std::string& bit, int32_t count) {
+    const auto bits = "(0 - " + cast(wide, condition(bit)) + ")";
+    if (count == 64 || (count == 32 && wide == "std::uint32_t")) return bits;
+    return "(" + bits + " & " + scalarLiteral(UINT64_MAX >> (64 - count), count) + ")";
+}
+
+// Use the same bounded walk for the assembly decision and expression emission.
+template <typename Term>
+static bool scalarConcat(const Graph& graph, std::span<const ValueId> args, const LogicalType& type,
+                         const ElementWidths* elements, Term term) {
+    if (type.kind != ValueType::Logic || !type.shape.empty() || type.width > 64 || args.empty())
+        return false;
+    int32_t offset = 0, terms = 0;
+    for (auto it = args.rbegin(); it != args.rend();) {
+        const auto id = *it++;
+        const auto source = storageType(graph, id, elements);
+        if (++terms > 8 || planConcatLeaf(type, source, offset) != ConcatLeaf::Shift) return false;
+        auto width = source.width;
+        if (width == 1) {
+            while (it != args.rend() && *it == id) {
+                ++width;
+                ++it;
+            }
+        }
+        if (width <= 0 || width > type.width - offset) return false;
+        term(id, source, offset, width);
+        offset += width;
+    }
+    return offset == type.width;
+}
+
 std::string Lowering::pure(OperationId op, ValueId result, const partition::LocalMember* local) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
@@ -628,6 +680,8 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         case grh::op::bitXnor: return publishResult("~(" + project(0) + " ^ " + project(1) + ")");
         case grh::op::mux: {
             const auto test = predicate(expression->condition);
+            if (expression->parts.empty())
+                return publishResult(selectConstants(test, type.width, expression->selectConstants));
             const auto yes = project(0);
             const auto no = project(1);
             return publishResult("(" + test + " ? " + yes + " : " + no + ")");
@@ -775,6 +829,17 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         case partition::LocalSelect::OrNot: return publishResult("(!" + test + " | " + onTrue() + ")");
         case partition::LocalSelect::Condition: return publishResult(test);
         case partition::LocalSelect::NotCondition: return publishResult("!" + test);
+        case partition::LocalSelect::MaskTrue: case partition::LocalSelect::MaskFalse:
+        case partition::LocalSelect::OnesTrue: case partition::LocalSelect::OnesFalse: {
+            const auto wide = uintType(type.width, true);
+            const auto bit = cast(wide, test);
+            const bool positive = local->select == partition::LocalSelect::MaskTrue ||
+                                  local->select == partition::LocalSelect::OnesTrue;
+            const bool maskData = local->select == partition::LocalSelect::MaskTrue ||
+                                  local->select == partition::LocalSelect::MaskFalse;
+            const auto bits = positive ? "(0 - " + bit + ")" : "(" + bit + " - 1)";
+            return publishResult("(" + bits + (maskData ? " & " : " | ") + cast(wide, onTrue()) + ")");
+        }
         case partition::LocalSelect::None: {
             auto yes = onTrue();
             auto no = onFalse();
@@ -797,10 +862,39 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         }
         throw std::invalid_argument("Invalid stage-three local selection");
     }
+    case grh::op::concat: {
+        const auto wide = uintType(type.width, true);
+        std::string expr;
+        const auto append = [&](ValueId id, const LogicalType& source, int32_t offset, int32_t width) {
+            auto arg = value(id);
+            if (width > source.width) {
+                arg = repeatBit(wide, arg, width);
+            } else {
+                // Storage and literals are normalized. Conservatively clean cached inputs.
+                if (loads_ && loads_->contains(localPlan_ ? localPlan_->canonical(id) : id))
+                    arg = clean(arg, source);
+                arg = cast(wide, arg);
+            }
+            if (offset) expr += " | ";
+            expr += offset ? "(" + arg + " << " + number(offset) + ")" : arg;
+        };
+        if (!scalarConcat(graph_, args, type, elements_, append))
+            throw std::invalid_argument("Missing concat assembly");
+        return publishResult("(" + expr + ")");
+    }
     case grh::op::replicate: {
         const auto repeats = readAttribute<int64_t>(graph_, op, "rep").value();
         const auto width = operandType(0).width;
         const auto wide = uintType(type.width, true);
+        if (type.shape.empty() && type.width <= 64 && width > 0 && repeats > 0 &&
+            repeats <= 64 / width && width * repeats == type.width) {
+            if (width == 1) return publishResult(repeatBit(wide, operand(0), type.width));
+            std::uint64_t multiplier = 0;
+            for (int32_t offset = 0; offset < type.width; offset += width)
+                multiplier |= std::uint64_t{1} << offset;
+            return publishResult("(" + cast(wide, clean(operand(0), width)) + " * " +
+                                 scalarLiteral(multiplier, type.width) + ")");
+        }
         const auto item = largeWidth(type.width) ? asLarge(operand(0), width) : cast(wide, operand(0));
         return "{\n" + wide + " bits = 0;\n"
                "for (unsigned i = 0; i < " + number(repeats) + "; ++i) bits |= " +
@@ -897,6 +991,8 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
         }
     } else {
         const auto args = graph_.opOperands(op);
+        if (kind == grh::op::concat && scalarConcat(graph_, args, type, elements_, [](auto&&...) {}))
+            return std::nullopt;
         const auto representation = kind == grh::op::concat ? planConcat(graph_, args, type, elements_) : Concat::Flat;
         if (representation == Concat::PairTree) {
             // Build at the width of each pair. A flat chain would shift and

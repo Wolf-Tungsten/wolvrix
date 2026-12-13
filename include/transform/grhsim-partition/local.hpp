@@ -19,7 +19,10 @@ struct LocalOptions {
 
 // Binary forms use selectTrue as the data operand. AndNot and OrNot negate
 // the condition before combining it with the data operand.
-enum class LocalSelect : std::uint8_t { None, And, Or, AndNot, OrNot, Condition, NotCondition };
+enum class LocalSelect : std::uint8_t {
+    None, And, Or, AndNot, OrNot, Condition, NotCondition,
+    MaskTrue, MaskFalse, OnesTrue, OnesFalse
+};
 
 struct LocalProjection {
     core::ValueId value;
@@ -34,6 +37,8 @@ struct LocalExpression {
     // Constant rewrites store an explicitly sized unsigned GRH literal.
     std::string literal;
     core::ValueId condition;
+    // A mux with no projected parts selects these literals by condition.
+    std::array<std::uint64_t, 2> selectConstants{};
     std::vector<LocalProjection> parts;
     core::OperationId state;
     core::OperationId rowRead;

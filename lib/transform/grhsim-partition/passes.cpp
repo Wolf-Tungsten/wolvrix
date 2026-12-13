@@ -944,7 +944,7 @@ private:
         const bool segmentLargeSupernodes = options.segmentLargeSupernodes.value_or(
             plan->schedule.partitionMode == PartitionMode::EventTwoLayer);
         const auto segmentMaxOps = options.segmentMaxOps.value_or(
-            plan->schedule.partitionMode == PartitionMode::EventTwoLayer ? 1024 : options.maxFunctionOps);
+            plan->schedule.partitionMode == PartitionMode::EventTwoLayer ? 4096 : options.maxFunctionOps);
         plan->shape = planShape(design(), graph, plan->schedule, options_.threads, options.maxFunctionOps,
                                 options.dynamicCounts, plan->local ? &*plan->local : nullptr,
                                 options.preciseRoundContinuation, options.activityWordRegisters,

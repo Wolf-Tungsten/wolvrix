@@ -389,6 +389,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | 未发布的 `registerReadPort` 整数组快照唯一用户是同节点较后的 `sliceArray`。该用户保留、无结果替换或自定义表达式，结果为无形状二态逻辑，索引数至少为 1 且等于快照秩。两操作同域，旧模式守卫内还须同效果区间 | 省略快照，从原状态用规范索引直读一个叶。地址按原状态形状计算，越界值为零。同一匹配在一维 `arrayCreate` 上调用 S-14。 |
   | `sliceArray` 或状态读产生未发布且有用户的逻辑数组或 >64 位 Logic 标量行。源及全部用户均保留且无替换或自定义表达式，每个用户在同节点更后、同作用域且满足上述效果区间要求，均用槽 0 消费该快照并产生无形状二态结果 | 全部可投影才省略快照。`sliceArray` 合并行索引和元素索引。`sliceStatic` 要求 `0 ≤ low < 快照宽`、`结果宽 ≤ 快照宽 − low`，`assign` 要求源有形状且总宽相同。后两者要求物理叶宽及结果宽各 ≤131,072 位，覆盖叶数 `ceil((low % 叶宽 + 结果宽) / 叶宽) ≤ 16`。无形状 `registerReadArrayPort` 快照用原状态叶宽计算预算；地址越界时投影取零。 |
   | `registerWriteArrayPort`、`registerWriteArrayMaskPort` 的索引数等于状态秩，数据为等叶宽的无形状二态逻辑，可选掩码也为无形状二态逻辑。操作数依次为事件门、写使能、索引、数据、可选掩码 | 标记 `directArrayWrite`，计划没有叶宽上限。有形状状态的普通写、守卫写和数组写批可据此直接比较及更新扁平地址的单个叶，在变化时通知。NBA 不使用局部计划。 |
+  | `mux(c,t,f)` 的结果和三个输入均为 1–64 位无形状二态 Logic | `c` 非零选 `t`，否则选 `f`。一位布尔式沿用六种简化。零臂掩码的位宽上界取另一臂的有效宽度。全一臂填满工作类型，结果不足 64 位时保留归一化。两常量臂相同时折叠，否则记录常量和条件，位宽上界取两常量按位或的有效位数。例如 `mux(c,64,1)` 需要 7 位。 |
   | 同一区域内规范持久操作数或 `mux` 规范条件出现超过 1 次。旧模式按守卫分组，无守卫成员归一组；事件模式的无守卫成员按效果区间分组 | 缓存在区域内首次使用的位置。装载按仍保留的可移除成员的实际操作数计数，限 ≤64 位无形状二态输入或边界值；谓词来自仍保留、无替换或自定义表达式的 `mux`，条件为作用域可用的 ≤64 位无形状二态值。已缓存谓词的后续条件省去重复装载。缓存按首次位置排，装载同位置保持原序，来源追踪时登记消费者。 |
   | `event-two-layer` 混箱含状态读、写口、调用或其他外部副作用 | 依成员序维护状态版本和效果区间。动态数组地址生产者先于对应状态读；状态读先于同状态写；同状态写口保持 `writerOrder`；调用和外部副作用保持其原相对顺序。重复读、聚合读写、缓存与 `LocalRules` 不得跨效果边界或同状态写边界破坏读快照。`boundaries ∪ cones.visible` 中的值不得因省略或下沉而失去发布。 |
 
@@ -410,7 +411,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
 - **例子** `A` 为 4×2 的 56 位叶状态，`i` 为 3 位索引。未发布的 112 位 `r=registerReadArrayPort(A,i)` 只供同域的 `sliceStatic(r,low=48,width=24)` → 省略 `r`，直接从两叶取高 8 位与低 16 位。`i` 越界时取零。
 - **代码位置** `lib/transform/grhsim-partition/local.cpp` · `localAgenda`、`buildLocalPlan`、`NodePlanner::planRegions`、`NodePlanner::simplifyAndPlanReadsWrites`、`NodePlanner::reuseStateRead`、`NodePlanner::planAggregateRead`、`NodePlanner::planElementRead`、`NodePlanner::planRowReads`、`NodePlanner::planAggregateWrite`、`NodePlanner::planCaches`；`lib/transform/grhsim-partition/cones.cpp` · `isRead`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`、`emitCache`。
-- **相关代码** `lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::expressionRegion`、`LocalRules::commonValue`、`LocalRules::simplifyReadResult`；`lib/transform/grhsim-simplify/local-rules.hpp` · `localOperands`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::projectedRead`、`Lowering::write`、`Lowering::value`、`Lowering::predicate`。
+- **相关代码** `lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::planSelect`、`LocalRules::expressionWidth`、`LocalRules::expressionRegion`、`LocalRules::commonValue`、`LocalRules::simplifyReadResult`；`lib/transform/grhsim-simplify/local-rules.hpp` · `localOperands`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::projectedRead`、`Lowering::write`、`Lowering::value`、`Lowering::predicate`。
 
 ### P-14 规划值和状态的活动行及续轮
 
@@ -465,7 +466,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | --- | --- |
   | 根图的 `concat` 或 `assign` 首结果宽 >64 位。拟改表示的值是无形状 Logic，有用户，定义为这两种运算，且排除外部端口、输出和 inout。`assign` 的源须是同总宽 Logic。所有用户也须是这两种运算，`assign` 的结果需同宽；递归求得的用户叶宽均非零、一致并整除值总宽 | 将该值的存储形状设为 `{总宽 / 叶宽}`。递归遇到有形状的 Logic 值直接取叶宽，即使该值是端口、位宽 ≤64 或无定义或用户；固定点内图不参与分析。 |
   | `sliceArray`、局部直读或 `sliceArray` 投影，以及带形状和索引且无需打包的状态读 | 无形状结果直接取偏移处的单叶，有形状结果 ≤16 叶逐叶构造，>16 叶借用源数组的连续指针。越界时取同型零值，借用形态取 lambda 内静态零行的指针。借用只持续到当次发布，写入用 `std::copy`，需要判变时比较全部叶。标量状态或无索引整状态直接转发。 |
-  | 无形状 Logic `concat` 结果为 33–64 位，且实参数等于结果位宽、所有实参均为一位标量 | 选择 `BitGroups`，按最多 16 个一位实参组装成局部 32 位无符号字，再将各字并入结果，避免将 56 路位比较扁平地交给 Clang SLP 向量化。其他拼接形态按下列常规规则选择。 |
+  | 无形状 Logic `concat` 结果为 33–64 位，且实参数等于结果位宽、所有实参均为一位标量，按 E-11 折叠相邻同位后仍超过 8 项 | 选择 `BitGroups`，按最多 16 个一位实参组装成局部 32 位无符号字，再将各字并入结果，避免将 56 路位比较扁平地交给 Clang SLP 向量化。其他拼接形态按下列常规规则选择。 |
   | 存储形状不同且 S-16 未直接转发的 `assign`，至少一端有形状且位段重叠的 `sliceStatic`，或带索引的数组状态读打包至宽过源叶的无形状 Logic | 在两端均为 Logic、叶宽各 ≤131,072 位、目标叶数和源覆盖叶数各 ≤16 时展开投影，其他走零初始化临时量加 `grh_runtime::copyBits`。源覆盖叶数为 `ceil((from % 源叶宽 + count) / 源叶宽)`。`assign` 展开宽取两端总宽较小值，回退取目标总宽；`sliceStatic` 按重叠位段起点和长度；状态打包都取结果总宽，越界取零。局部计划已选择的位段投影直接展开。 |
   | `concat` 输出无形状，结果宽 >4096 且 ≤131,072 位，所有源存储均无形状 | 先按相邻高低项建立配对树，奇数尾项晋级，最终剩一项直接赋结果。 |
   | `concat` 输出无形状、未选配对树，结果宽 >64 且 ≤131,072 位，实参 ≥64 个且各为 ≤64 位无形状存储 | 从最低位实参向上汇聚到 64 位字，满字移入结果，跨边界的高位结转，最后并入非空尾字。 |
@@ -526,7 +527,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 至少两个相邻写口带相同的 `int64_t` 属性 `grhsim.simplify.state.write-group`，且使能 ValueId 相同。锁存写取槽 0，其余写取槽 1 | 共用一次使能采样。缺标注、非写口、组号或使能改变结束候选段。分段时跨段引用的使能放入帧。 |
+  | 至少两个相邻写口带相同的 `int64_t` 属性 `grhsim.simplify.state.write-group`，且使能 ValueId 相同。锁存写取槽 0，其余写取槽 1 | 共用一次使能采样。缺标注、非写口、组号或使能改变结束候选段。分段时跨段引用的使能放入帧。两层事件模式在生产者和写口合计至少 16 项时，先保存使能再切段，写组末尾在无条件提交前再切段。整段共用使能时由调用点判断，段内连续的同守卫语句共用外层判断，保留各自作用域与来源行。 |
   | 存在共享段。尚未入守卫的状态读或纯操作恰有一个非持久结果，排除固定点，也排除共享段使能。结果至少有一个用途，且所有用途均在本节点更后的同一共享段。如果是状态读，该状态无写口或首写不早于段首 | 自尾向首扩展守卫内生产者，已迁入的生产者也算守卫内用户。段内按原拓扑顺序执行，局部计划省略的生产者不再生成。 |
   | 旧模式或装箱成本估算中写口不在共享段内。沿数据槽逆向查找本节点严格更早的专属定义，每步要求值宽 ≥128 位、无持久槽且仅用于当前消费者的指定槽。锁存写和两种显式掩码写取倒数第二槽，其余取末槽 | 追过 `assign` 的槽 0，可再取一条 `concat`、`arrayCreate`、`combArrayUpdate`、`replicate` 或 `mux`。得到至少一条生产者时，将其按原序移入写守卫。状态读保持原采样位置，旧位置留覆盖校验占位。 |
   | `event-two-layer` 的连续成员区间含有至少两个相同写组标注和实际使能的写口 | 守卫候选仅覆盖连续写成员；缺少或改变写组标注、非写成员、使能变化或读写／效果顺序约束使区间不安全时结束候选段。候选中的写仍按原序执行，不将跨副作用或不安全写段强并到一个 `if`。 |
@@ -534,12 +535,12 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
 - **参数** 无独立开关。旧模式局部写节点计划的 `-effect-nodes` 默认 `1`，GRHSIM Python 驱动和 Make 无独立转发。事件模式的局部守卫规划按箱内实际成员执行。分段入口见 P-23。
 - **例子** 写节点的 `u=add(a,b)` 只供相邻同组同使能写之一的 8 位数据槽，且无持久槽 → 在共享使能成立后、两次写前计算 `u`。孤立写的专属 `u=assign(concat(hi:u64,lo:u64))` → 拼接和赋值都移入该写守卫。
-- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planGuardedWrites`、`writeGroupId`、`shape_detail::writeEnable`、`shape_detail::dataOperand`、`lowerWrites`、`emitProducer`；`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::planRegions`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planGuardedWrites`、`writeGroupId`、`shape_detail::writeEnable`、`shape_detail::dataOperand`、`SegmentLocals::finish`、`lowerWrites`、`emitProducer`；`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::planRegions`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::groupWrite`、`Lowering::guardedWrite`、`Lowering::write`。
 
 ### P-20 将连续数组写压成表循环或函数批
 
-- **做什么** `PlanStorageAndScopes` 在较长的数组写区间内把相同写体压成表循环，其余符合批发射条件的连续写拆成依序调用的批。两种形式都用立即调用的 `noinline` 引用捕获 lambda，保留写序、使能采样和变化通知。
+- **做什么** `PlanStorageAndScopes` 在较长的数组写区间内把相同写体压成表循环，保留写序、使能采样和变化通知。两层事件模式直接发射表循环或逐条写，旧模式使用立即调用的 `noinline` 引用捕获 lambda。
 - **何时适用** 旧模式中，原 Compute 节点或单一状态的 NBA 操作列表长度严格大于 `maxFunctionOps`，候选是连续的有形状状态写。R11 的 `event-two-layer` 在 P-13 标记符合条件的直接叶写，由 P-19 规划守卫候选及段内写序。表循环与调用批在 Shape 路径生成。
 - **变体**
 
@@ -548,7 +549,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | 普通区间在下个共享段、独立守卫的延迟数据计算、外层缓存入口或段界中止。连续数严格超过上限，或已经分段且连续数至少为 2 | 进入批发射，表循环最少 8 行。 |
   | 共享守卫段内的连续写，在守卫、分段或守卫缓存入口中止 | 可以只收一行交给批发射，成表最少 2 行。 |
   | 批中的一个连续子段，剔除已在外层处理的事件门与共享使能，并参数化可识别持久池索引后，操作数名称列表与写体完全相同且达到成表阈值 | 表列仅存各行变化的池索引，共同索引直接引用；无变化列时按重复次数循环。 |
-  | 进入批发射但未收成表的写 | 每批最多 `maxFunctionOps` 条，批内逐写发射。 |
+  | 进入批发射但未收成表的写 | 事件模式逐条生成完整写语句，按 P-23 切段。旧模式每批最多 `maxFunctionOps` 条，批内逐写发射。 |
 
 - **参数** `-max-function-ops` 默认 64 个原图操作。大箱分段缺省值按分图模式选择，入口见 P-23。
 - **例子** 一个已进入批发射的普通子段有 8 条同型写，使能和数组索引取不同的池槽，数据池槽固定 → 表只保留使能和索引的两个槽号列，循环按原顺序执行写体。
@@ -593,24 +594,24 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 ### P-23 按规模切分连续语句、超节点和调用
 
 - **做什么** 按独立的 `segmentOps` 切分超节点成员，并按 `maxFunctionOps` 切分其余有序工作。`PlanStorageAndScopes` 规划连续 Compute 函数段和跨段帧，`PlanSkeleton` 将长阶段语句或调用列表规划成连续批次和调用树。两步保持原执行序，既定段函数作为下一步的调用项。
-- **何时适用** 开启 `segmentLargeSupernodes` 后，成员数严格大于 `segmentOps` 的箱进入分段路径。省略 `-segment-max-ops` 时，`event-two-layer` 的 `segmentOps` 为 1,024，旧模式仍为 `maxFunctionOps`（默认 64）。事件模式下，原成员数在预算内的箱若生成文本超过 224 KiB，也重新按分段路径生成。混箱解码查找作为一个完整语句，包含主操作和 `additionalOperations`。各段共用原事件门和活动位，已聚合的通知在整个节点尾发布。骨架消费保留的段界，E-06 写出函数与调用。
+- **何时适用** 开启 `segmentLargeSupernodes` 后，有效成员数严格大于 `segmentOps` 的箱进入分段路径。省略 `-segment-max-ops` 时，`event-two-layer` 的 `segmentOps` 为 4,096，旧模式仍为 `maxFunctionOps`（默认 64）。事件模式下，省略项、延迟或共享准备的原位置均不计入有效成员数。有效成员数在预算内的箱若生成文本超过 224 KiB，也重新按分段路径生成。混箱解码查找作为一个完整语句，包含主操作和 `additionalOperations`。各段共用原事件门和活动位，已聚合的通知在整个节点尾发布。骨架消费保留的段界，E-06 写出函数与调用。
 
   骨架分批覆盖输入、存储初始化、Compute 活动字调用和既定分段调用、NBA 写语句及状态调用、固定点体、Event／Output 作用域调用和输出效果。NBA 只纳入非空状态。活动驱动输出分别省略空 Output 和空输出效果入口。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 遍历到非零且整除上限的原成员下标 | 尝试切段。数组写收集至多到当前段尾，遇守卫或需独立生成代码的缓存入口则截断。 |
-  | 共享段的专属生产者数 ≥ 上限 | 采样使能前尝试结束上一段；其后每处理上限数量的生产者，再尝试切段。使能只采样一次，跨段引用的各守卫复用该结果。 |
-  | 事件模式的既定段继续增长 | 引用渲染前按 224 KiB 估算追加段界。连续非规则数组写分批时也使用该预算。段界落在完整语句间，长守卫段各写语句共用已采样使能。大型组合数组更新按原序分段修改私有累加数组，末段一次发布结果。其他不可拆分的单条语句可超过预算。 |
+  | 旧模式遍历到非零且整除上限的原成员下标 | 尝试切段。数组写收集至多到当前段尾，遇守卫或需独立生成代码的缓存入口则截断。 |
+  | 事件模式按发射语句切段 | 只统计非空白语句，保留校验占位，将空段并入相邻段。以 4 为上限时，两个占位加五个有效语句分成 4 和 1。只有一段且无帧字段时直接接入节点正文。长写组边界见 P-19。 |
+  | 事件模式的既定段继续增长 | 引用渲染前按 224 KiB 估算追加段界。局部声明和帧引用展开后文本可更大。段界落在完整语句间，长守卫段各写语句共用已采样使能。大型组合数组更新按原序分段修改私有累加数组，末段一次发布结果。其他不可拆分的单条语句可超过预算。 |
   | 事件模式的最终叶段完整落在同一共享写使能覆盖的连续语句范围内 | 该范围从使能赋值后开始，包含受它保护的候选数据准备与写体。段调用读取先前保存的帧布尔值，段内保留各语句的局部作用域。含使能赋值、其他条件或无条件工作的混合段按原顺序调用。 |
   | 有非空的新段尾；段尾总数 >1 或有帧字段 | 以已生成语句数记段尾，省略、缓存、守卫及数组写展开可改变实际语句数。按实际引用让同段临时值留在段中，跨段局部值使用 `frame.`，持久值沿用原槽。事件模式的同类型跨段局部值可复用帧槽，前一值的末引用段结束后才分配给下一值。只有满足保留条件时输出段界。 |
   | 待分批项数严格大于 `maxFunctionOps` | 按该上限连续装入 `*_batch_0_N` 叶，调用层按 `max(2,maxFunctionOps)` 递归分组。计数单位为 `splitBody` 收到的原子语句或调用，包装入口的初始化、返回和空指针守卫另计。状态导出由单个 `const` 入口按 E-21 遍历描述符，表项不参与分批。 |
   | Event／Output 已有两块或以上，或 Compute 节点已有段界 | 批处理作用域调用或既定段函数调用。事件模式 Compute 段调用的批次预算为 `min(64,maxFunctionOps)`，Compute 活动字调用的批次预算为 `min(256,maxFunctionOps)`。至多一个 Event／Output 块时保留整个阶段作用域。 |
 
-- **参数** 省略 `grhsim-partition-shape -segment-large-supernodes` 时，Shape 从已读取的调度模式取缺省值，`event-two-layer` 为 `1`，旧模式为 `0`。显式 `0` 或 `1` 在两种模式下均优先。省略 `-segment-max-ops` 时，`event-two-layer` 的成员阈值为 `1,024`，旧模式沿用 `maxFunctionOps`。显式正整数通过独立 `emit.py --segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 转发。独立 `emit.py --segment-large-supernodes`、整机 `--event-staged-segment-large-supernodes` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES` 转发显式开关，缺省省略。Shape、Skeleton 的 `-max-function-ops` 默认 `64`，须为正整数，并继续控制批处理。对应独立 `--max-function-ops`、整机 `--event-staged-max-function-ops`、Make 的 `GRHSIM_EMIT_MAX_FUNCTION_OPS`，整机入口上限 `2147483647`。固定求值入口的 `-max-eval-rounds=N`、`emit.py --max-eval-rounds`、整机 `--max-round`、`GRHSIM_EVENT_MAX_EVAL_ROUNDS` 在 pass 和独立入口默认 256。整机通用脚本默认 100000，香山、ROB、LogPerf 包装默认传 256（E-05）。直接 `-max-fixed-point-rounds=N` 默认 256（E-07）。
+- **参数** 省略 `grhsim-partition-shape -segment-large-supernodes` 时，Shape 从已读取的调度模式取缺省值，`event-two-layer` 为 `1`，旧模式为 `0`。显式 `0` 或 `1` 在两种模式下均优先。省略 `-segment-max-ops` 时，`event-two-layer` 的成员阈值为 `4,096`，旧模式沿用 `maxFunctionOps`。显式正整数通过独立 `emit.py --segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 转发。独立 `emit.py --segment-large-supernodes`、整机 `--event-staged-segment-large-supernodes` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES` 转发显式开关，缺省省略。Shape、Skeleton 的 `-max-function-ops` 默认 `64`，须为正整数，并继续控制批处理。对应独立 `--max-function-ops`、整机 `--event-staged-max-function-ops`、Make 的 `GRHSIM_EMIT_MAX_FUNCTION_OPS`，整机入口上限 `2147483647`。固定求值入口的 `-max-eval-rounds=N`、`emit.py --max-eval-rounds`、整机 `--max-round`、`GRHSIM_EVENT_MAX_EVAL_ROUNDS` 在 pass 和独立入口默认 256。整机通用脚本默认 100000，香山、ROB、LogPerf 包装默认传 256（E-05）。直接 `-max-fixed-point-rounds=N` 默认 256（E-07）。
 - **例子** 开启分段且上限为 `2`，节点顺序为 `x=bitAnd(a,b)`、`v=bitXor(x,c)`、`y=bitOr(v,d)`，输入与结果均 8 位且 `y` 外发 → 第一段计算 `x,v`，第二段通过帧中的 `v` 计算 `y`，`x` 留在第一段。
-- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`、`segmentValues`、`SegmentLocals::finish`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::runShape`、`applyShapeOption`；`lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`、`limitSegmentSource`、`segmentValues`、`SegmentLocals::finish`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::runShape`、`applyShapeOption`；`lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `renderSegmentStorage`；`lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape`；`lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`。
 
 ### P-24 按资源预算分片活动表及划分翻译单元
@@ -645,6 +646,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | `switch` 和 `straight` 选择内联节点 | 这三种扫描均要求节点无分段端点且 `nodeDispatchStatements <= 8`，普通节点按发射语句数加局部省略项、减缓存语句计，解码族计 1。常规预筛要求各语句的 `additionalOperations` 为空。两种 `switch` 在关闭动态计数且开启预算内联时允许附加操作，正文 `code.size()` 之和至多 4096 字节且本字选中正文合计至多 98304 字节，接受后才计入预算。`straight` 始终用常规预筛，另要求含缩进、换行及局部字引用的正文至多 2048 字节。 |
   | `gsim-byte` 内联 | 仅用于 `event-two-layer`。默认内联无分段且各条正文 `code.size()+1` 合计不超过 `gsimByteNodeBudget` 字节的箱，当前默认 32 KiB。每箱有独立的位判断作用域。显式 `-inline-limits=1` 还要求至多 8 条派发语句，并按字节组应用每箱 4 KiB、累计 96 KiB 的正文上限。动态计数沿用小箱判定，忽略单箱字节预算。 |
   | `gsim-byte` 分批 | 每批最多 `min(maxFunctionOps, 256)` 个活动字节。累计各字节组正文（加外层门和跳空守卫前）超过 `gsimByteBatchBudget` 字节时在字边界另开批，当前默认 64 KiB。首字可独自超预算，操作上限不足 8 字节时按上限截断。批函数前按槽序放置该批的分段和非内联父函数，翻译单元仍按 P-24 切分。 |
+  | `gsim-byte` 非动态计数、批首对齐 8 字节 | 同门完整单字批维持原门控，其他批在调用前按 `ceil(批字节数 / 8)` 个活动字一起查零。批内保留实时逐字检查和事件门。例第 16 至 35 字节读第 2、3、4 字，最后一字含补零区。 |
   | `gsim-byte` 独立父函数 | 无局部更新时为 `void compute_node_N()`。只更新续轮时返回 `bool`。更新当前快照时按值接收 `pendingByte`、`eligibleByte`，按值返回 `uint8_t` 快照。两者都更新时以 `uint16_t` 的低 8 位传快照、位 8 传续轮。分段函数可引用父函数的局部状态。批函数有续轮请求时返回布尔值，需要门判断时才接收 `has_event`。 |
   | 启用局部字形态时的通知 | 内联的同字 Compute 通知用 `activeWord`，跨字或非 Compute 通知更新成员字，关闭形态后均用成员字。后向位非零走对应 `activateBackward*`，其余置位。回退表和解码族按行通知访问成员表。动态计数开启时用计数入口。 |
 

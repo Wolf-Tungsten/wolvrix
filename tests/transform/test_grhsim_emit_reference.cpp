@@ -1260,6 +1260,38 @@ void writeFixtures(const std::filesystem::path& dir) {
         }
         for (const int width : {32, 33, 48, 56, 64})
             appendConcat("hits_" + std::to_string(width), width, std::span(matches).last(width));
+        const auto bit = input(graph, "selector");
+        std::vector<ValueId> runs(62, bit);
+        runs.insert(runs.begin(), matches.front());
+        runs.push_back(matches.back());
+        appendConcat("runs", 64, runs);
+        const auto nibble = input(graph, "nibble", 4);
+        for (const int width : {2, 7, 16, 31, 32, 33, 63, 64}) {
+            const auto id = std::to_string(width);
+            const auto data = input(graph, "payload_" + id, width);
+            const auto zero = constant(graph, "zero_" + id, width, id + "'b0");
+            const auto ones = constant(graph, "ones_" + id, width, id + "'b" + std::string(width, '1'));
+            const auto high = constant(graph, "high_" + id, width,
+                                       id + "'d" + std::to_string(std::uint64_t{1} << (width - 1)));
+            const auto select = [&](std::string name, ValueId yes, ValueId no) {
+                name += id;
+                graph.bindOutputPort(name, compute(graph, grh::op::mux, name, logic(width), {bit, yes, no}));
+            };
+            select("masked_", data, zero);
+            select("inverse_", zero, data);
+            select("set_", ones, data);
+            select("clear_", data, ones);
+            select("shift_", high, zero);
+            select("xor_", high, ones);
+            select("toggle_", ones, zero);
+            const auto name = "repeat_" + id;
+            const auto value = compute(graph, grh::op::replicate, name, logic(width), {bit});
+            graph.setAttr(graph.valueDef(value), "rep", int64_t{width});
+            graph.bindOutputPort(name, value);
+        }
+        const auto product = compute(graph, grh::op::replicate, "product", logic(64), {nibble});
+        graph.setAttr(graph.valueDef(product), "rep", int64_t{16});
+        graph.bindOutputPort("product", product);
         store(design, dir / "native-wide-concat.json");
     }
     for (const auto width : {79263, 8388609}) {

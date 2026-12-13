@@ -29,6 +29,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 void testGrhsimEventCompute();
 void testGrhsimEventContinuation();
@@ -2790,6 +2791,56 @@ void testEventScalarCommit()
                 "Diagnostics, sampling and excessive spans require port-by-port comparison");
 }
 
+void testWriteSegments()
+{
+    for (const auto& [producers, writes] : {std::pair{4, 6}, std::pair{24, 4}, std::pair{24, 20}}) {
+        EventFixture f;
+        auto data = f.data;
+        for (int i = 0; i < producers; ++i)
+            data = f.value(f.invert("private_" + std::to_string(i), data));
+        OperationId last;
+        for (int i = 0; i < writes; ++i) {
+            last = f.write("port_" + std::to_string(i), "reg", f.clk, f.enable,
+                           i ? f.data : data, i);
+            f.graph.setAttr(last, simplify::writeGroupAttr, int64_t{3});
+        }
+        const auto schedule = runEventTwoLayerPartition(f);
+        const auto id = ownerOf(schedule, last);
+        const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+        const auto build = [&](std::size_t limit) {
+            return partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local,
+                                        true, false, true, true, false, limit);
+        };
+        const auto flat = build(writes);
+        require(flat.nodeSegments[id].ends.empty(), "Deferred producers must not force segmentation");
+        const auto shape = build(3);
+        require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(), "Invalid write segments");
+        const auto& segments = shape.nodeSegments[id];
+        require(!segments.ends.empty() && !segments.callGuards.empty(), "Expected sampled segment guards");
+        std::size_t begin = 0;
+        for (auto end : segments.ends) {
+            std::size_t emitted = 0;
+            for (; begin < end; ++begin) {
+                // Storage rendering can prepend local declarations to a deferred placeholder.
+                std::string_view code = shape.nodes[id][begin].code;
+                if (const auto decl = code.rfind("{};\n"); decl != code.npos) code.remove_prefix(decl + 4);
+                emitted += code.find_first_not_of(" \t\r\n") != code.npos;
+            }
+            require(emitted > 0 && emitted <= 3, "Segment limit must count only emitted statements");
+        }
+        require(segments.callGuards.front().empty() &&
+                segments.callGuards.at(1).starts_with("frame.grh_write_enabled_"),
+                "A guarded leaf must be called only after sampling the enable");
+        if (producers + writes < 16) {
+            std::string first;
+            for (std::size_t i = 0; i < segments.ends.front(); ++i) first += shape.nodes[id][i].code;
+            require(countText(first, "if (frame.grh_write_enabled_") == 1 &&
+                    first.find(") {{") != std::string::npos,
+                    "A partial segment must share one enable while preserving inner scopes");
+        }
+    }
+}
+
 void testEventMuxLowering()
 {
     for (const auto width : {8, 65}) {
@@ -2812,6 +2863,65 @@ void testEventMuxLowering()
         require(countText(code, " ? ") == 1 && countText(code, " != 0") == 1 &&
                 countText(code, "__builtin_unpredictable(") == (width <= 64 ? 1u : 0u),
                 "Only a narrow leaf mux should hint its single condition: " + code);
+    }
+}
+
+void testScalarExpressions()
+{
+    for (int width : {2, 7, 16, 31, 32, 33, 63, 64}) {
+        EventFixture f;
+        const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+        const auto data = f.input("payload");
+        f.graph.setValueLogicalType(data, type);
+        const auto literal = [&](std::string_view name, std::uint64_t bits) {
+            const auto op = f.add(grh::op::constant, name, {});
+            f.graph.setValueLogicalType(f.value(op), type);
+            f.graph.setAttr(op, "constValue", std::to_string(width) + "'d" + std::to_string(bits));
+            return f.value(op);
+        };
+        const auto zero = literal("zero", 0);
+        const auto ones = literal("ones", UINT64_MAX >> (64 - width));
+        const auto high = literal("high", std::uint64_t{1} << (width - 1));
+        const auto observe = [&](OperationId op, int bits) {
+            f.graph.setValueLogicalType(f.value(op), {ValueType::Logic, bits, false, LogicDomain::TwoState, {}});
+            f.task("show_" + std::to_string(op.index), "$display", f.clk, op, true);
+            return op;
+        };
+        const auto mux = [&](std::string_view name, ValueId yes, ValueId no) {
+            return observe(f.add(grh::op::mux, name, {f.enable, yes, no}), width);
+        };
+        const auto pos = mux("pos", data, zero), neg = mux("neg", zero, data);
+        const auto set = mux("set", ones, data), clear = mux("clear", data, ones);
+        const auto shift = mux("shift", high, zero), flip = mux("flip", zero, high);
+        const auto both = mux("both", ones, zero);
+        const auto repeat = observe(f.add(grh::op::replicate, "repeat", {f.enable}), width);
+        f.graph.setAttr(repeat, "rep", int64_t{width});
+        const auto product = observe(f.add(grh::op::replicate, "product", {data}), 2 * width);
+        f.graph.setAttr(product, "rep", int64_t{2});
+        const auto concat = observe(f.add(grh::op::concat, "concat", {f.data, f.enable, f.enable, f.data}), 4);
+        const auto schedule = runEventTwoLayerPartition(f);
+        const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+        const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local);
+        const auto code = [&](OperationId op) { return activityStatement(shape.nodes.at(ownerOf(schedule, op)), op); };
+        const auto bound = [&](OperationId op) {
+            const auto id = ownerOf(schedule, op);
+            const auto& members = schedule.nodes[id].members;
+            return local.nodes[id].members.at(std::ranges::find(members, op) - members.begin()).expressionWidth;
+        };
+        const auto carrier = width <= 32 ? "static_cast<std::uint32_t>" : "static_cast<std::uint64_t>";
+        require(bound(pos) == width && bound(neg) == width && bound(shift) == width &&
+                bound(set) == (width == 64 ? 64 : -1) && bound(clear) == bound(set),
+                "Constant-arm select bounds must cover the entire unnormalized expression");
+        require(code(pos).find("(0 - " + std::string(carrier)) != std::string::npos &&
+                code(neg).find(" - 1) & ") != std::string::npos &&
+                code(set).find(") | ") != std::string::npos && code(clear).find(" - 1) | ") != std::string::npos &&
+                code(shift).find(" << " + std::to_string(width - 1)) != std::string::npos &&
+                code(flip).find("(!") != std::string::npos && code(both).find(" ^ ((0 - ") != std::string::npos,
+                "Expected unsigned masks and single-bit select shifts");
+        require(code(repeat).find("(0 - ") != std::string::npos &&
+                (width > 32 || code(product).find(" * ") != std::string::npos) &&
+                code(concat).find("grh_c_assembly_") == std::string::npos &&
+                countText(code(concat), "(0 - ") == 1, "Expected scalar repeats and a single folded bit run");
     }
 }
 
@@ -3243,6 +3353,38 @@ void testEventActivityPlanRoundTrip()
             registers.nodeEpilogues[publisher].find("if (frame." + stateFlag + ")") != std::string::npos,
             "Segment-frame activity failed to preserve shared flags and the same-word register");
     auto brokenFrameArray = registers;
+    for (bool counts : {false, true}) {
+        auto byteShape = partition::planShape(f.design, g, memoryPlan, 1, 16, counts, &*plan.local,
+                                               true, false, true, true, false, 2, true);
+        partition::SkeletonOptions options;
+        options.maxFunctionOps = 16;
+        options.gsimByteBatchBudget = 4 * 1024 * 1024;
+        options.dispatch = emit::ComputeDispatch::GsimByte;
+        options.activityWordRegisters = false;
+        options.dynamicCounts = counts;
+        options.elidePerfCounters = true;
+        const auto model = partition::planSkeleton(g, memoryPlan, std::move(byteShape), options, 1);
+        std::string caller, batches;
+        std::size_t accumulators = 0;
+        for (const auto& function : model.functions) {
+            std::string code;
+            for (const auto& statement : function.statements) code += statement.code;
+            if (function.name == "p_compute") caller += code;
+            if (function.name.starts_with("p_compute_batch_")) batches += code;
+            if (function.name.find("_segment_") == std::string::npos) continue;
+            require(code.find_first_not_of(" \t\r\n") != std::string::npos, "Empty segment function");
+            const auto locals = countText(code, "std::uint64_t grh_seg_active_mask_");
+            if (!locals) continue;
+            require(function.parameters.find("& __restrict__ frame") != std::string::npos &&
+                    countText(code, " |= grh_seg_active_mask_") == locals,
+                    "Each segment accumulator must flush once to its private frame");
+            accumulators += locals;
+        }
+        require(accumulators && batches.find("hasActivity(") != std::string::npos &&
+                (caller.find("hasActivity<2>(0)") != std::string::npos) == !counts &&
+                (!counts || caller.find("hasActivity<") == std::string::npos),
+                "Keep live word guards and disable caller batch skipping for dynamic counts");
+    }
     brokenFrameArray.nodeSegments[publisher].fields.push_back("std::uint64_t r19_frame_probe[1];");
     brokenFrameArray.nodes[publisher].front().code += "frame.r19_frame_probe[1] = 0;\n";
     const auto frameIssues = verify(brokenFrameArray);
@@ -4331,6 +4473,8 @@ int main()
         testScheduleCheckpointRefusals();
         testEventMixedPlanEmits();
         testEventMuxLowering();
+        testWriteSegments();
+        testScalarExpressions();
         testEventArrayWriteAddress();
         testEventMixedLocalPlanning();
         testEventWriteCones();

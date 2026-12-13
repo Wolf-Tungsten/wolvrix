@@ -454,22 +454,30 @@ bool externallyObservesOutputs(const Graph& graph, OperationId op) {
 
 constexpr std::size_t segmentSourceBudget = 224 * 1024;
 
+bool placeholder(const Statement& statement) {
+    return statement.code.find_first_not_of(" \t\r\n") == std::string::npos;
+}
+
 std::vector<std::size_t> limitSegmentSource(std::span<const Statement> statements,
-                                            std::span<const std::size_t> ends)
+                                            std::span<const std::size_t> ends, std::size_t maxOps)
 {
     std::vector<std::size_t> limited;
     std::size_t begin = 0;
     for (const auto end : ends) {
-        std::size_t bytes = 0;
+        std::size_t bytes = 0, emittedOps = 0;
         for (; begin < end; ++begin) {
+            if (placeholder(statements[begin])) continue;
             const auto next = statements[begin].code.size();
-            if (bytes != 0 && bytes + next > segmentSourceBudget) {
+            if (emittedOps == maxOps || (bytes && bytes + next > segmentSourceBudget)) {
                 limited.push_back(begin);
                 bytes = 0;
+                emittedOps = 0;
             }
             bytes += next;
+            ++emittedOps;
         }
-        limited.push_back(end);
+        if (emittedOps) limited.push_back(end);
+        else if (!limited.empty()) limited.back() = end;
     }
     return limited;
 }
@@ -510,16 +518,32 @@ public:
         begin = 0;
         for (std::size_t segment = 0; segment < ends.size() && guard != guards_.end(); ++segment) {
             const auto end = ends[segment];
+            auto last = end;
+            while (begin < last && placeholder(statements[begin])) ++begin;
+            while (begin < last && placeholder(statements[last - 1])) --last;
             while (guard != guards_.end() && guard->end <= begin) ++guard;
-            if (guard != guards_.end() && guard->begin <= begin && end <= guard->end) {
-                if (segments.callGuards.empty()) segments.callGuards.resize(ends.size());
-                segments.callGuards[segment] = guard->enable;
-                const auto prefix = openGuard(guard->enable);
-                for (auto i = begin; i < end; ++i) {
+            for (auto range = guard; range != guards_.end() && range->begin < last; ++range) {
+                const auto first = std::max(begin, range->begin);
+                const auto stop = std::min(last, range->end);
+                const bool hoist = first == begin && stop == last;
+                if (hoist) {
+                    if (segments.callGuards.empty()) segments.callGuards.resize(ends.size());
+                    segments.callGuards[segment] = range->enable;
+                } else if (stop - first < 2) {
+                    continue;
+                }
+                const auto prefix = openGuard(range->enable);
+                for (auto i = first; i < stop; ++i) {
                     auto& code = statements[i].code;
                     if (!code.starts_with(prefix)) throw std::logic_error("Inconsistent sampled write guard");
-                    // Keep the braces and line positions for local declarations and provenance.
+                    // Retain each inner scope and line count. Segment declarations
+                    // are prepended outside the combined guard below.
                     code.erase(0, prefix.size() - 2);
+                }
+                if (!hoist) {
+                    statements[first].code.insert(0, prefix.substr(0, prefix.size() - 1));
+                    auto& tail = statements[stop - 1].code;
+                    tail.insert(tail.size() - 1, "}");
                 }
             }
             begin = end;
@@ -775,7 +799,7 @@ bool arrayWrite(const Graph& graph, const States& states, OperationId op) {
 std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
                                   std::span<const OperationId> operations, bool nba,
                                   std::size_t maxFunctionOps, bool sharedEnable,
-                                  std::span<const LocalMember> rewrites, bool limitSource = false) {
+                                  std::span<const LocalMember> rewrites, bool eventTwoLayer) {
     const auto direct = [&](std::size_t index) {
         return !rewrites.empty() && rewrites[index].directArrayWrite;
     };
@@ -807,14 +831,18 @@ std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
     std::size_t irregularBegin = 0;
     const auto flushIrregular = [&](std::size_t end) {
         while (irregularBegin < end) {
+            if (eventTwoLayer) {
+                const auto index = irregularBegin++;
+                const auto op = operations[index];
+                statements.push_back({op, lowering.write(op, nba, {}, {}, sharedEnable, direct(index))});
+                continue;
+            }
             const auto limit = std::min(maxFunctionOps, end - irregularBegin);
             std::size_t count = 0;
             std::string body;
             for (; count < limit; ++count) {
                 const auto index = irregularBegin + count;
                 auto write = lowering.write(operations[index], nba, {}, {}, sharedEnable, direct(index));
-                if (limitSource && count != 0 && body.size() + write.size() > segmentSourceBudget)
-                    break;
                 body += write;
             }
             statements.push_back(arrayWriteBatch(operations.subspan(irregularBegin, count), std::move(body)));
@@ -851,8 +879,12 @@ std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
                 }
             }
             const auto write = lowering.write(operations[begin], nba, names, {}, sharedEnable, direct(begin));
-            statements.push_back(arrayWriteBatch(operations.subspan(begin, rows.size()),
-                                                 arrayWriteLoop(rows, columns, write)));
+            const auto batch = operations.subspan(begin, rows.size());
+            auto loop = arrayWriteLoop(rows, columns, write);
+            if (eventTwoLayer)
+                statements.push_back({batch.front(), "{\n" + loop + "}\n", {batch.begin() + 1, batch.end()}});
+            else
+                statements.push_back(arrayWriteBatch(batch, std::move(loop)));
             irregularBegin = end;
         }
         begin = end;
@@ -1347,8 +1379,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         for (std::size_t i = 0; i < operations.size();) {
             const auto begin = i++;
             const auto op = operations[begin];
-            if (slots && begin != 0 && begin % segmentMaxOps == 0) endSegment();
-            const auto chunkEnd = slots ? begin + std::min(segmentMaxOps - begin % segmentMaxOps,
+            // Event segments are cut on complete emitted statements after lowering.
+            if (slots && !eventTwoLayer && begin != 0 && begin % segmentMaxOps == 0) endSegment();
+            const auto chunkEnd = slots && !eventTwoLayer ? begin + std::min(segmentMaxOps - begin % segmentMaxOps,
                                                               operations.size() - begin) : operations.size();
             if (local) {
                 if (local->members[begin].omit) {
@@ -1369,7 +1402,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 if (found != decoders->familyByOperation.end()) {
                     auto& lookup = decoders->statements[found->second];
                     if (lookup.operation == op) {
-                        const bool isolate = slots && lookup.additionalOperations.size() + 1 > chunkEnd - begin;
+                        const bool isolate = slots && !eventTwoLayer && lookup.additionalOperations.size() + 1 > chunkEnd - begin;
                         if (isolate) endSegment();
                         batch.statements.push_back(std::move(lookup));
                         if (isolate) endSegment();
@@ -1413,8 +1446,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     privateConditions = conditions ? *conditions : ValueNames{};
                     if (slots) {
                         runEnabled = slots->add("bool", "grh_write_enabled_" + number(begin));
-                        if (run.producers.size() >= segmentMaxOps) endSegment();
                         batch.statements.push_back({{}, assignment(runEnabled, scope.predicate(run.enable))});
+                        if (eventTwoLayer && run.producers.size() + (run.end - run.begin) >= 16) endSegment();
                         const auto firstProducer = batch.statements.size();
                         std::size_t count = 0;
                         for (const auto producer : run.producers) {
@@ -1422,7 +1455,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                             code += emitProducer(inside, producer, false, false);
                             if (!code.empty())
                                 batch.statements.push_back({{}, guarded(runEnabled, code)});
-                            if (++count % segmentMaxOps == 0) endSegment();
+                            if (!eventTwoLayer && ++count % segmentMaxOps == 0) endSegment();
                         }
                         if (eventTwoLayer) slots->recordWriteGuard(firstProducer, batch.statements.size(), runEnabled);
                     } else {
@@ -1443,7 +1476,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                            !guardedLoads.contains(i) && !guardedConditions.contains(i)) ++i;
                     auto statements = arrayWrites(graph, inside, operations.subspan(begin, i - begin),
                                                         false, maxFunctionOps, true, rewriteRange(begin, i - begin),
-                                                        eventTwoLayer && slots);
+                                                        eventTwoLayer);
                     // Keep each generated write statement a complete scope so
                     // source-size cuts can also land inside a shared run.
                     for (auto& statement : statements) batch.statements.push_back(std::move(statement));
@@ -1469,6 +1502,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 }
                 if (i == run.end) {
                     if (!slots) batch.statements.back().code += closeGuard;
+                    if (slots && eventTwoLayer && run.producers.size() + (run.end - run.begin) >= 16) endSegment();
                     finishWrites();
                     ++runIndex;
                 }
@@ -1514,7 +1548,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 if (i - begin > maxFunctionOps || (slots && i - begin > 1)) {
                     auto statements = arrayWrites(graph, scope, operations.subspan(begin, i - begin), peeled,
                                                         maxFunctionOps, false, rewriteRange(begin, i - begin),
-                                                        eventTwoLayer && slots);
+                                                        eventTwoLayer);
                     for (auto& statement : statements) batch.statements.push_back(std::move(statement));
                     continue;
                 }
@@ -1783,12 +1817,23 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     decoders.statements.empty() ? nullptr : &decoders, merged);
                 shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - extraStatements;
                 if (segments) {
-                    if (eventTwoLayer) ends = limitSegmentSource(batch.statements, ends);
+                    if (eventTwoLayer) ends = limitSegmentSource(batch.statements, ends, segmentMaxOps);
                     segmentLocals.finish(batch.statements, std::move(ends), *segments, shape.decodeFamilies,
                                          node.decodeFamilies, eventTwoLayer);
                 }
             };
-            const bool splitByMembers = segmentLargeSupernodes && node.members.size() > segmentMaxOps;
+            std::size_t activeMembers = node.members.size();
+            if (eventTwoLayer && segmentLargeSupernodes && activeMembers > segmentMaxOps) {
+                activeMembers = 0;
+                for (std::size_t i = 0; i < node.members.size(); ++i) {
+                    if (rewrite && rewrite->members[i].omit) continue;
+                    const auto results = graph.opResults(node.members[i]);
+                    if (results.size() == 1 && (guards.deferred.contains(results.front()) ||
+                                                guards.sharedValues.contains(results.front()))) continue;
+                    if (++activeMembers > segmentMaxOps) break;
+                }
+            }
+            const bool splitByMembers = segmentLargeSupernodes && activeMembers > segmentMaxOps;
             lowerNode(splitByMembers);
             if (eventTwoLayer && segmentLargeSupernodes && !splitByMembers) {
                 std::size_t bytes = shape.nodePrologues[slot].size() + shape.nodeEpilogues[slot].size();
@@ -1847,7 +1892,7 @@ Shape planShape(const Design& design, const Graph& graph, const Schedule& schedu
                 bool sampleState, std::optional<std::size_t> requestedSegmentMaxOps,
                 bool gsimByteDispatch) {
     const auto eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
-    const auto segmentMaxOps = requestedSegmentMaxOps.value_or(eventTwoLayer ? 1024 : maxFunctionOps);
+    const auto segmentMaxOps = requestedSegmentMaxOps.value_or(eventTwoLayer ? 4096 : maxFunctionOps);
     if (segmentMaxOps == 0)
         throw std::invalid_argument("F54 segment operation limit must be positive");
     Shape shape;

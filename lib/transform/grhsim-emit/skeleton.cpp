@@ -292,10 +292,18 @@ void addByteActivity(Skeleton& model, const ActivityPlan& activity)
     const auto bytes = ((activity.slots.size() + activityWordBits - 1) / activityWordBits) * 8;
     model.privateMembers.insert(model.privateMembers.begin(),
         "alignas(64) std::array<std::uint8_t, " + std::to_string(bytes) + "> active_{};");
-    model.privateMembers.emplace_back(R"CPP(bool hasActivity(std::size_t word) const {
-    std::uint64_t bits;
-    std::memcpy(&bits, active_.data() + word * 8, sizeof(bits));
-    return bits != 0;
+    model.privateMembers.emplace_back(R"CPP(template <std::size_t Words>
+bool hasActivity(std::size_t word) const {
+    std::uint64_t acc = 0;
+    for (std::size_t i = 0; i < Words; ++i) {
+        std::uint64_t bits;
+        std::memcpy(&bits, active_.data() + (word + i) * 8, sizeof(bits));
+        acc |= bits;
+    }
+    return acc != 0;
+}
+bool hasActivity(std::size_t word) const {
+    return hasActivity<1>(word);
 }
 std::uint64_t mergeActivityWord(std::size_t word, std::uint64_t mask) {
     const auto first = word * 8;
@@ -518,6 +526,41 @@ bool usesVariable(const auto& statements, std::string_view name)
     });
 }
 
+// After shape verification, redirect the statements emitted by accumulate().
+// Only match the generated lines, never the contents of a task string literal.
+void localizeActivity(std::span<Statement> statements, Code& code, bool dynamicCounts, bool provenance,
+                      const Origin& origin)
+{
+    constexpr std::string_view prefix = "frame.grh_active_mask_";
+    constexpr std::string_view attempt = "grh_count_attempts_ += __builtin_popcountll(";
+    std::map<std::string, std::string> masks;
+    for (auto& statement : statements) {
+        auto& text = statement.code;
+        std::size_t pos = 0;
+        while ((pos = text.find(prefix, pos)) != std::string::npos) {
+            const auto start = pos;
+            pos += prefix.size();
+            const auto end = text.find_first_not_of("0123456789_", pos);
+            if (end == std::string::npos) break;
+            const auto line = text.rfind('\n', start) + 1;
+            const auto before = std::string_view(text).substr(line, start - line);
+            const auto after = std::string_view(text).substr(end);
+            if (!(before.empty() && after.starts_with(" |= ")) &&
+                !(dynamicCounts && before == attempt && after.starts_with(" & "))) continue;
+            const auto field = text.substr(start, end - start);
+            auto [it, added] = masks.try_emplace(field, "grh_seg_active_mask_" + text.substr(pos, end - pos));
+            // Duplicate-attempt accounting also observes earlier segments.
+            if (added) code.emplace_back("std::uint64_t " + it->second + " = " +
+                                         (dynamicCounts ? field : "0") + ";", origin);
+            text.replace(start, end - start, it->second);
+            pos = start + it->second.size();
+        }
+    }
+    for (auto& statement : statements) code.push_back(takeStatement(statement, provenance, origin));
+    for (const auto& [field, local] : masks)
+        code.emplace_back(field + " |= " + local + ";", origin);
+}
+
 Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partition::NodeId node,
                      bool dynamicCounts, std::size_t maxOps, bool provenance, const Origin& fallback)
 {
@@ -542,6 +585,7 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
                 parameters += ", ";
             }
             arguments += variable;
+            if (type.ends_with('&')) type += " __restrict__";
             parameters += std::move(type) + " " + variable;
         };
         if (!shape.activity.gsimByteDispatch || usesVariable(statements, "again"))
@@ -567,8 +611,8 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
             const auto helper = name + "_" + std::to_string(segment);
             Code code;
             code.reserve(end - begin);
-            for (; begin < end; ++begin)
-                code.push_back(takeStatement(statements[begin], provenance, fallback));
+            localizeActivity(std::span(statements).subspan(begin, end - begin), code, dynamicCounts, provenance, fallback);
+            begin = end;
             addFunction(functions, "[[gnu::noinline]] void", helper, parameters, std::move(code),
                         false, {}, {}, fallback);
             auto call = helper + "(" + arguments + ");";
@@ -1041,6 +1085,13 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
         }
         if (singleWord)
             call += "if (__builtin_expect(hasActivity(" + std::to_string(begin / bytesPerWord) + "), 0)) ";
+        else if (!options.dynamicCounts && begin % bytesPerWord == 0) {
+            // A cold batch cannot wake itself. Keep the inner word checks for
+            // forward activations and include the zero-padded final word.
+            const auto batchWords = (end - begin + bytesPerWord - 1) / bytesPerWord;
+            call += "if (__builtin_expect(hasActivity<" + std::to_string(batchWords) + ">(" +
+                    std::to_string(begin / bytesPerWord) + "), 0)) ";
+        }
         if (again) call += "again |= ";
         body.emplace_back(call + name + (event ? "(has_event);" : "();"), std::move(origin));
         begin = end;

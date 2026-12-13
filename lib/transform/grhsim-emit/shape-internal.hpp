@@ -51,8 +51,8 @@ void nameModel(Shape& shape, const Graph& graph);
 std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
                           std::unordered_set<std::string>& names);
 void addDecoderSelection(Shape& shape, std::size_t count);
-void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, std::size_t word,
-                               std::uint64_t backward, std::string& prologue, std::string& epilogue,
+void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, ActivityPlan::WordMask target,
+                               std::string& prologue, std::string& epilogue,
                                Shape::NodeSegments* segments);
 void activateSampleNode(Shape& shape, std::size_t slot);
 void requireTwoState(const LogicalType& type, std::string_view where);

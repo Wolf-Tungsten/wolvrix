@@ -423,8 +423,7 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
         out << declaration << '\n';
     if (!model.declarations.empty()) out << '\n';
 
-    out << "struct " << model.className << "::Impl {\n"
-        << "    " << model.className << "& model_;\n";
+    out << "struct " << model.className << "::Impl {\n";
     for (const auto& declaration : model.privateMembers)
         indent(out, declaration);
     for (const auto& function : model.functions) {
@@ -510,7 +509,7 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
     out << prefix << model.className << "()\n{\n"
         << "    const auto construct = [](void* storage, " << model.className
         << "& model) __attribute__((noinline)) {\n"
-        << "        return ::new (storage) Impl{model};\n"
+        << "        return ::new (storage) Impl{.model_ = model};\n"
         << "    };\n"
         << "    constexpr auto alignment = std::align_val_t{alignof(Impl)};\n"
         << "    constexpr bool overAligned = alignof(Impl) > __STDCPP_DEFAULT_NEW_ALIGNMENT__;\n"

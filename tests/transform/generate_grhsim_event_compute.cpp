@@ -150,7 +150,7 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     options.activityWordRegisters = scan == Scan::LocalSwitch;
     options.elidePerfCounters = true;
     // Exercise p_compute's batch-helper ABI while rendering multiple words.
-    options.maxFunctionOps = 2;
+    options.maxFunctionOps = gsimByteDispatch ? 16 : 2;
     auto shape = partition::planShape(fixture.design, fixture.graph, fixture.schedule, 1, options.maxFunctionOps,
                                      false, nullptr, false, options.activityWordRegisters, true,
                                      false, false, std::nullopt, gsimByteDispatch);
@@ -164,22 +164,37 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
 
     // Substitute observable test callbacks for the node payloads. The predicates,
     // slot map, dispatcher, active-bit clearing and forward scan are production code.
+    if (gsimByteDispatch) {
+        // A table row can wake a local successor, a prior Top and a later word.
+        shape.activity.valueFallbacks.push_back({{{0, 0x20001, 1}, {2, 1, 0}}, true});
+        shape.activity.states.push_back({0, 2, 0});
+        shape.activity.stateWords = {{0, 0x2000001, 0x1000000}, {2, 1, 0}};
+        shape.activity.stateTableEntries = 4;
+    }
     for (const auto node : fixture.schedule.compute) {
         const auto slot = shape.activity.slots[node];
         if (gsimByteDispatch) {
-            shape.nodes[node] = {{{}, "executeByte(" + std::to_string(slot) + ", pendingByte, again);"}};
+            const auto& activity = shape.activity;
+            // Leave two callbacks independent of the snapshot to check the
+            // bool-only and void helper signatures.
+            auto code = slot == 7 || slot == 32 ? "executed_.push_back(" + std::to_string(slot) + ");\n" :
+                "executeByte(" + std::to_string(slot) + ", pendingByte);\n";
             if (slot == 0)
-                shape.nodes[node].front().code +=
-                    "\nif (wakeTail_) {"
-                    " activateComputeByte(0, 0x2ULL, 0, 0, &pendingByte, eligibleByte);"
-                    " activateComputeByte(0, 0x100ULL, 0, 0, &pendingByte, eligibleByte);"
-                    " }";
+                code += "if (wakeTail_) {\n" + activity.markComputeActive({0, 0x102}, "0x102ULL", slot) + "\n}";
+            if (slot == 7) {
+                const std::array rows{emit::ActivityPlan::WordMask{0, 0x101, 1}};
+                code += "const struct { std::size_t index; std::uint64_t mask; } word{0, 0x101};\n" +
+                    activity.markDecoderActive(rows, slot);
+            }
             if (slot == 8)
-                shape.nodes[node].front().code +=
-                    "\nif (wakeHead_) again |= activateComputeByte(0, 0x1ULL, 0x1ULL, 8, &pendingByte, eligibleByte);";
+                code += "if (wakeHead_) {\n" + activity.markComputeActive({0, 1, 1}, "1ULL", slot) + "\n}";
+            if (slot == 16) code += activity.valueTableChanged(0, slot);
+            if (slot == 24) code += activity.stateChanged(0, slot);
             if (slot == 128)
-                shape.nodes[node].front().code +=
-                    "\nif (wakeGate_) activateComputeByte(2, 0x2ULL, 0, 128, &pendingByte, eligibleByte);";
+                code += "if (wakeGate_) {\n" + activity.markComputeActive({2, 2}, "2ULL", slot) + "\n}";
+            // Force each return convention through a separate parent function.
+            if (slot == 7 || (slot <= 32 && slot % 8 == 0)) code.append(4097, ' ');
+            shape.nodes[node] = {{{}, std::move(code)}};
             shape.nodeDispatchStatements[node] = 1;
             continue;
         }
@@ -194,6 +209,20 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     emit::Skeleton skeleton;
     emit::skeleton_detail::addActivity(skeleton, shape.activity, options, 65536);
     emit::skeleton_detail::addCompute(skeleton, fixture.schedule, shape, options, 1);
+    if (gsimByteDispatch) {
+        for (const auto& function : skeleton.functions)
+            require(function.parameters.find('&') == std::string::npos, "Escaping byte dispatch state");
+        const auto checkReturn = [&](std::size_t slot, std::string type, bool pending) {
+            const auto helper = "compute_node_" + std::to_string(fixture.schedule.compute[slot]);
+            const auto function = std::ranges::find(skeleton.functions, helper, &emit::ModelFunction::name);
+            require(function != skeleton.functions.end() && function->result == "[[gnu::noinline]] " + type &&
+                    function->parameters.empty() == !pending, "Unexpected byte node return convention");
+        };
+        checkReturn(0, "std::uint8_t", true);
+        checkReturn(7, "bool", false);
+        checkReturn(16, "std::uint16_t", true);
+        checkReturn(32, "void", false);
+    }
     const auto compute = std::ranges::find(skeleton.functions, "p_compute", &emit::ModelFunction::name);
     require(compute != skeleton.functions.end() && compute->parameters == "bool has_event", "Unexpected Compute ABI");
     require(std::ranges::any_of(skeleton.functions, [](const emit::ModelFunction& function) {
@@ -213,6 +242,11 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     }
 
     out << "struct " << name << " : ComputeFixture {\n";
+    for (const auto& table : skeleton.tables) {
+        out << "    static constexpr std::size_t " << table.name << "[] = {";
+        for (const auto value : table.entries) out << value << "ULL, ";
+        out << "};\n";
+    }
     for (const auto& member : skeleton.privateMembers)
         out << "    " << member << '\n';
     for (const auto& member : shape.members)

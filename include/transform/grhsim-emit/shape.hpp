@@ -100,8 +100,9 @@ struct ActivityPlan {
     std::uint64_t againMask(std::size_t word, std::uint64_t mask, std::size_t publisher) const;
     std::string bytePublicationArguments(std::size_t publisherSlot) const;
     std::string markActive(std::string_view word, std::string_view mask) const;
-    std::string markComputeActive(std::size_t word, std::string_view mask,
-                                  std::uint64_t backward, std::size_t publisherSlot) const;
+    // target.mask bounds the bits that the runtime expression can set.
+    std::string markComputeActive(WordMask target, std::string_view mask, std::size_t publisherSlot) const;
+    std::string markDecoderActive(std::span<const WordMask> words, std::size_t publisherSlot) const;
     std::string accumulate(std::size_t publisher, std::size_t word, std::string_view mask,
                            std::string_view frame) const;
     std::string valueChanged(std::size_t boundary) const;

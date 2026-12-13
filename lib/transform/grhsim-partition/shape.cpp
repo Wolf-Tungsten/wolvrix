@@ -1570,8 +1570,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                               rewrite, &loads, &conditions)
                                           .withEventValues(eventTwoLayer ? &eventNames : nullptr);
                 for (std::size_t i = 0; i < aggregated.size(); ++i)
-                    appendActivityAccumulator(shape.activity, activitySlot, aggregated[i],
-                                             eventPublications ? eventPublications->words[i].backward : backwardMasks[i],
+                    appendActivityAccumulator(shape.activity, activitySlot, eventPublications ?
+                                             eventPublications->words[i] :
+                                             ActivityPlan::WordMask{aggregated[i], UINT64_MAX, backwardMasks[i]},
                                              shape.nodePrologues[slot], shape.nodeEpilogues[slot], segments);
                 // The dispatcher consumes activity only after this node returns.
                 auto& prologue = shape.nodePrologues[slot];

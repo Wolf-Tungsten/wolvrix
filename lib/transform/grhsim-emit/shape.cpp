@@ -493,9 +493,8 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                     updates += activity_.accumulate(node_, row.word,
                         "change_mask & " + number(row.mask) + "ULL", frame_);
                 } else {
-                    updates += activity_.markComputeActive(row.word,
-                        "change_mask & " + number(row.mask) + "ULL", row.backward,
-                        node_) + "\n";
+                    updates += activity_.markComputeActive(row,
+                        "change_mask & " + number(row.mask) + "ULL", node_) + "\n";
                 }
             }
         }
@@ -1306,9 +1305,7 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
         code += "for (auto i = wordOffsets[row]; i < wordOffsets[row + 1]; ++i) {\n"
                 "const auto& word = readers[i];\n";
         const auto publishExternal = activity.gsimByteDispatch
-            ? "again |= activateComputeByte(word.index, word.mask, " +
-                std::string(backward ? "word.backward" : "0") + ", " + number(activitySlot) +
-                ", &pendingByte, eligibleByte);\n"
+            ? activity.markDecoderActive(layout.words, activitySlot)
             : backward ? std::string(activity.eventTwoLayer ? "again" : "changed") +
                                                 " |= activateBackward(word.index, word.mask, word.backward);\n"
                                               : activity.markActive("word.index", "word.mask") + "\n";
@@ -1475,7 +1472,7 @@ std::string Lowering::reactivate(OperationId op) const {
     const auto backward = !activity_.eventTwoLayer && activity_.preciseRoundContinuation &&
         !activity_.observableEventPulses ? self : 0;
     const auto word = slot / activityWordBits;
-    return activity_.markComputeActive(word, number(self) + "ULL", backward, slot) + "\n";
+    return activity_.markComputeActive({word, self, backward}, number(self) + "ULL", slot) + "\n";
 }
 
 std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
@@ -1709,14 +1706,13 @@ void addDecoderSelection(Shape& shape, std::size_t count) {
     addField(shape, "std::array<std::size_t, " + number(count) + ">", "grh_decode_selected_");
 }
 
-void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, std::size_t word,
-                               std::uint64_t backward, std::string& prologue, std::string& epilogue,
+void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, ActivityPlan::WordMask target,
+                               std::string& prologue, std::string& epilogue,
                                Shape::NodeSegments* segments) {
-    const auto mask = "grh_active_mask_" + number(slot) + "_" + number(word);
+    const auto mask = "grh_active_mask_" + number(slot) + "_" + number(target.word);
     if (segments) segments->fields.push_back("std::uint64_t " + mask + " = 0;");
     else prologue += "std::uint64_t " + mask + " = 0;\n";
-    epilogue += activity.markComputeActive(word, segments ? "frame." + mask : mask,
-                                           backward, slot) + "\n";
+    epilogue += activity.markComputeActive(target, segments ? "frame." + mask : mask, slot) + "\n";
 }
 
 void activateSampleNode(Shape& shape, std::size_t slot) {

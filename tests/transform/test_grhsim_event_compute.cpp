@@ -21,7 +21,7 @@ struct ComputeFixture {
     std::array<std::uint64_t, slotCount> wakes_{};
     std::vector<std::size_t> executed_;
 
-    void executeByte(std::size_t slot, std::uint8_t pendingByte, bool&)
+    void executeByte(std::size_t slot, std::uint8_t pendingByte)
     {
         if (!(pendingByte & (std::uint8_t{1} << (slot % 8))))
             throw std::runtime_error("byte snapshot lacks the selected slot");
@@ -119,6 +119,22 @@ void checkScan(std::string_view name)
 
 void checkGsimByte()
 {
+    GsimByte decoder;
+    decoder.setFired(false, false);
+    decoder.activateWord(0, 0x80);
+    if (!decoder.p_compute(false) || decoder.executed_ != std::vector<std::size_t>{7, 8} ||
+        decoder.active_[0] != 1 || decoder.active_[1] != 0)
+        throw std::runtime_error("last-slot decoder lost a prior or later byte wake");
+
+    for (const std::size_t slot : {16, 24}) {
+        GsimByte table;
+        table.setFired(false, false);
+        table.activateWord(0, std::uint64_t{1} << slot);
+        if (!table.p_compute(false) || table.executed_ != std::vector<std::size_t>{slot, slot + 1, 128})
+            throw std::runtime_error("table dispatch lost a local, prior or remote activation");
+        if (table.active_[0] != 1 || table.active_[slot / 8] || table.active_[16])
+            throw std::runtime_error("table dispatch retained a consumed bit or woke the writer");
+    }
     GsimByte model;
     model.setFired(false, false);
     model.wakeTail_ = true;

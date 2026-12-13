@@ -831,8 +831,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         for (const auto& word : merged) {
             const auto name = accumulator(word.word);
             if (!declare("std::uint64_t " + name + " = 0;")) invalid[node] = true;
-            epilogue += activity.markComputeActive(word.word, frame + name, word.backward,
-                                                  slot) + "\n";
+            epilogue += activity.markComputeActive(word, frame + name, slot) + "\n";
         }
         const auto appendShared = [&](const std::string& flag, const std::string& notify) {
             if (!declare("bool " + flag + " = false;")) invalid[node] = true;
@@ -882,7 +881,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                     const auto mask = "change_mask & " + std::to_string(word.mask) + "ULL";
                     const auto notify = std::ranges::binary_search(mergedWords, word.word)
                         ? activity.accumulate(slot, word.word, mask, frame)
-                        : activity.markComputeActive(word.word, mask, word.backward, slot) + "\n";
+                        : activity.markComputeActive(word, mask, slot) + "\n";
                     maySetAgain |= hasContinuationCode(notify, "again ");
                     covered &= hasActivityCode(code, notify);
                 }
@@ -1007,8 +1006,7 @@ bool checkDecoderBody(const Shape& shape, const emit::DecodeShape& layout, std::
     const auto localPublication = backward ? "again |= activateBackwardInWord(activeWord, word.mask, word.backward);\n"
                                            : "activeWord |= word.mask;\n";
     const auto externalPublication = activity.gsimByteDispatch
-        ? "again |= activateComputeByte(word.index, word.mask, " + std::string(backward ? "word.backward" : "0") +
-            ", " + std::to_string(slot) + ", &pendingByte, eligibleByte);\n"
+        ? activity.markDecoderActive(layout.words, slot)
         : backward ? "again |= activateBackward(word.index, word.mask, word.backward);\n"
                    : activity.markActive("word.index", "word.mask") + "\n";
     if (activity.gsimByteDispatch)

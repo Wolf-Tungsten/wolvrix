@@ -77,7 +77,7 @@
   | 数组、Real、String | 私有 Logic 数组扁平化为 `std::array<叶类型, 总位宽/叶宽>`，公开数组按轴嵌套。Real、String 的叶类型分别为 `double`、`std::string` |
   | 持久值和已调度状态 | 已绑定公开成员的值直接复用该成员。其余值入 `grh_storage_N`，状态入独立的 `grh_state_N`，整个数组类型可占一槽。各池按 C++ 类型首次出现的顺序连续编号，同池槽按登记顺序分配。声明 `std::array<T,N>{}`，初始化时发射 `.fill({})`，状态池清零先于逐状态初始化记录 |
   | 已选自动值 | 按阶段前缀与值 ID 命名。已省略的值无局部槽，推迟声明的值在相应守卫内声明 |
-  | 构造 `Impl` | 先分配存储，再由 `noinline` lambda 用 placement new 构造 `Impl{model}` 并交给 `unique_ptr`。聚合初始化规避 Clang 的 16 位构造初始化项计数限制，单独分配用于约束优化时间。动态计数的析构快照见 E-09 |
+  | 构造 `Impl` | 先分配存储，再由 `noinline` lambda 用 placement new 构造 `Impl{.model_ = model}`，使模型引用可位于活动数组之后，并交给 `unique_ptr`。聚合初始化规避 Clang 的 16 位构造初始化项计数限制，单独分配用于约束优化时间。动态计数的析构快照见 E-09 |
   | `alignof(Impl) > __STDCPP_DEFAULT_NEW_ALIGNMENT__` | 使用带对齐参数的分配重载，小于或等于时用普通重载。构造抛异常时用对应重载释放存储并重抛 |
 - **参数** `planStorageAndScopes` 扫描整个设计的 Logic 图值和当前调度的 Logic 状态，叶宽超过 131072 位时置 `usesLargeBits`。计算 `maxNativeWidth` 时，65～131072 位的图值按 64 位的倍数向上取整，状态按精确叶宽统计。`maxNativeWidth > 64` 时，公开头要求由编译器给定的 `__BITINT_MAXWIDTH__` 已定义且不小于该宽度。模型编译器由生成 Makefile 的 `CXX`、独立入口的 `--cxx` 或 `GRHSIM_TEST_CXX` 选定。
 - **例子** 同为 `UInt<65>` 的内部持久值和公开端口 → 前者的池元素类型为 `unsigned _BitInt(65)`，后者声明为 `unsigned _BitInt(128)`。
@@ -174,7 +174,7 @@
 ### E-08 Compute 活动字分派
 
 - **做什么** 按字号升序调用有待执行槽的字入口，从假开始合并各字的续轮请求，空 Compute 直接返回假。旧模式的 `p_compute()` 归约 `changed`。`event-two-layer` 的 `p_compute(bool has_event)` 归约 `again`，用本轮 `has_event` 计算各字的 `eligible`，分批时透传给批入口。
-- **何时适用** `schedule.compute` 从零分配槽，槽 `i` 对应 `active_[i / 64]` 的 `i % 64` 位。`active_` 按 `schedule.nodes.size()` 向上取整为 64 位字数组，空槽为零长。`setActive(i)` 置该位，动态计数时经 `countActive`。资格掩码和扫描形态依 P-25。选中槽先清位再执行，资格关闭时保留活动位，在本轮被唤醒且有资格的靠后槽可立即执行，已越过的槽若被重激活则留待下轮。
+- **何时适用** `schedule.compute` 从零分配槽，除 `gsim-byte` 外，槽 `i` 对应 `active_[i / 64]` 的 `i % 64` 位。`active_` 按 `schedule.nodes.size()` 向上取整为 64 位字数组，空槽为零长。`setActive(i)` 置该位，动态计数时经 `countActive`。资格掩码和扫描形态依 P-25。选中槽先清位再执行，资格关闭时保留活动位，在本轮被唤醒且有资格的靠后槽可立即执行，已越过的槽若被重激活则留待下轮。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -184,12 +184,13 @@
   | `switch` 的直接分派值为 1 | 保留字入口、字存储及节点内联形态，按槽号升序逐位测试当前活动字，有门时叠加入口计算的 `eligible`。直接条件分支进入节点正文或叶函数，槽执行数及顺序与位图分派相同。 |
   | `switch` 的直接分派值为 2 | 每次从当前活动字、资格掩码和剩余槽范围的交集中取最低置位。按槽号经平衡二分条件分支进入节点正文或叶函数。执行前清位，执行后重新读取活动字，扫描范围只包含更晚的槽。空交集结束扫描。 |
   | `straight` | 按 8 槽一组，跳过空组并升序逐位测试当前活动字。带门槽叠加 `eligible`，分片及组守卫走 P-25。`event-two-layer` 的非空字索引也按至多 8 字一组展开为升序判断，组与字入口都读取当前索引。执行后仅清除已经为空的字对应的索引位。按原事件域和叶批次切分，续轮通过 `again` 或 `changed` 合并。 |
-  | `gsim-byte` | 仅 `event-two-layer`。`p_compute` 依次直接调用批函数。批内每 8 槽从 `std::uint8_t active_[i / 8]` 取一次快照，跳过空组，清除已进入快照的位，再按位序发射条件分支。同字节内靠后且本轮合格的通知并入局部快照。其他通知写回活动字节数组，向已扫过的 Top 槽的首次置位仍触发续轮。混域组将资格关闭的位留在数组里，同域组在批内连续复用事件门。原通知掩码继续按 64 位合并发布。 |
-  | 字调用超批预算 | 调用分批，批入口透传 `bool& changed`，见 E-06。 |
+  | `gsim-byte` | 仅 `event-two-layer`。`Impl` 首成员为 64 字节对齐、长度补齐到整字的字节数组。槽 `i` 位于 `active_[i / 8]` 的位 `i % 8`。同域组共享事件门，混域组先过滤资格。仅在合格位非空时建立快照、清除入选位，随后按位序执行。其余位留在活动数组。分批和返回值见 P-25，发布见 E-19。 |
+  | `gsim-byte` 跳空 | 同一外层门内连续且对齐的完整 8 字节在到达该字时用 `memcpy` 读 64 位，全零即跳过。非零时仍逐字节重读，使后续字节能收到前序通知。非计数的整字单批把检查放在调用前，相邻同门单批复用门。部分字或跨门字按字节扫描。 |
+  | 非 `gsim-byte` 字调用超批预算 | 调用分批，批入口透传 `bool& changed`，见 E-06。 |
 
-- **参数** `grhsim-partition-shape` 和 `grhsim-partition-skeleton` 接收 `-dispatch=switch/straight/gsim-byte`，默认 `switch`。`--dispatch`、`--event-staged-dispatch`、`GRHSIM_PARTITION_DISPATCH` 向两阶段传递选项。`gsim-byte` 的运行时活动单元为 8 位，通知计划继续用 64 位掩码。其余两种模式的活动单元为 64 位。`-activity-word-registers`、`--activity-word-registers`、`--event-staged-activity-word-registers`、`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 直接 pass 默认 0。`-inline-limits`、`--inline-limits`、`--event-staged-inline-limits`、`GRHSIM_PARTITION_INLINE_LIMITS` 直接 pass 默认 0，动态计数关闭时可为 `switch` 和 `gsim-byte` 开启字节预算内联。这三组选项的 GRHSIM Python 驱动缺省不转发，Make 空。`-activity-word-direct-dispatch` 及其 Make 变量 `GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH` 取值为 0（默认，位图 `switch`）、1（逐槽条件分派）、2（置位槽二分分派），适用于 `switch`。内联和局部字跨调用方式见 P-25，续轮和动态计数参数见 E-19、E-09。
+- **参数** `grhsim-partition-shape` 和 `grhsim-partition-skeleton` 接收 `-dispatch=switch/straight/gsim-byte`，默认 `switch`。`--dispatch`、`--event-staged-dispatch`、`GRHSIM_PARTITION_DISPATCH` 向两阶段传递选项。`gsim-byte` 的运行时活动单元为 8 位，通知计划继续用 64 位掩码。其余两种模式的活动单元为 64 位。`-activity-word-registers`、`--activity-word-registers`、`--event-staged-activity-word-registers`、`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 直接 pass 默认 0。`-inline-limits`、`--inline-limits`、`--event-staged-inline-limits`、`GRHSIM_PARTITION_INLINE_LIMITS` 直接 pass 默认 0，动态计数关闭时可为 `switch` 开启字节预算内联，或为 `gsim-byte` 追加旧的语句数和字内预算约束。这三组选项的 GRHSIM Python 驱动缺省不转发，Make 空。`-activity-word-direct-dispatch` 及其 Make 变量 `GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH` 取值为 0（默认，位图 `switch`）、1（逐槽条件分派）、2（置位槽二分分派），适用于 `switch`。内联和局部字跨调用方式见 P-25，续轮和动态计数参数见 E-19、E-09。
 - **例子** 唤醒槽 65 → 置 `active_[1]` 的 bit 1。若字 1 选局部活动字 `switch` 且是无门满字，在该字非空时执行 `changed |= compute_word_1(pending);`，其余字的请求仍可经此标记累计。值为 2 时，若槽 65 执行中唤醒槽 64 和 68，槽 68 可在本轮分派，槽 64 的置位留到下轮。
-- **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `addActivity`、`addByteActivity`、`addCompute`、`addLegacyComputeWord`、`addSwitchComputeWord`、`appendSetBitDispatch`、`addStraightComputeWord`、`addGsimByteCompute`、`indexStraightRun`、`splitBody`、`addPublicApi`、`ActivityPlan::markActive`；`include/transform/grhsim-emit/shape.hpp` · `activityWordBits`。
+- **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `addActivity`、`addByteActivity`、`addCompute`、`addLegacyComputeWord`、`addSwitchComputeWord`、`appendSetBitDispatch`、`addStraightComputeWord`、`addGsimByteCompute`、`addByteGuards`、`addByteNode`、`indexStraightRun`、`splitBody`、`addPublicApi`、`ActivityPlan::markActive`；`include/transform/grhsim-emit/shape.hpp` · `activityWordBits`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `buildActivityPlan`、`planComputeWord`。
 
 ### E-09 运行时计数与快照
@@ -203,6 +204,7 @@
   | 保留性能计数 | 每次求值进入时自增 `evalCount`，每轮自增 `totalRoundCount`，零基轮 0、1 分别计入 `round1Count`、`round2Count`。选中槽清位后、运行正文前累加 `computeBatchExecCount`。写口实际改变目标才累加 `touchedWriteCount`，标量同时累加 `touchedScalarStateCount`，多叶写只计一次。初始化在运行时复位后清 `perf_`；兼容字段 `commitBatchExecCount`、`commitEnableWordSkips`、`commitShadowExecCount` 值初始化为零。 |
   | 动态节点计数 | 为每个节点分配执行和变化两项计数。实际执行 Compute 节点时，按节点 ID 增加执行数，用局部 `grh_count_changed` 累加本次是否发生变化。变化包括有 Compute 节点且实际写入对应持久存储的值发生变化、实际改动的非 NBA 状态写以及解码选中槽的变化。初始化在存储初始化后清两数组和两项置位计数。 |
   | 动态活动计数 | `countActive(word, mask)` 按 `popcount(mask)` 统计尝试，按 `popcount(mask & ~active_[word])` 统计 0→1 变更，再把 `mask` 或入活动字。`precise` 返回新增位掩码供后向判定，`legacy` 返回 `void`。 |
+  | `gsim-byte` 动态扫描 | 计数单位仍为活动字节。在门内跳过全零字时 `grh_count_scanned_words_` 加 8，非空和合格计数不变。非零字逐字节统计扫描、原始非空与资格相交非空。同字节后继进入快照的位单独计尝试和新增，剩余掩码交给 `countActive`。 |
   | 动态观察与保存 | 模型构造时读取路径及对齐环境。求值收敛且 `endEval()` 正常返回后观察。路径非空、`evalCount >= offset` 且 `(evalCount - offset) % stride == 0` 才保存；周期为 `(evalCount - offset) / stride`。周期 0、8000、24000 分别写 `.0.bin`、`.8000.bin`、`.24000.bin`，周期 1 或能被 250 整除则另写 `.latest.bin`。析构同样通过路径和对齐检查后尝试写 `.latest.bin`。 |
   | 快照文件 | 本机字节序的 `uint64_t` 序列，七项文件头按版本 1、数组长度、周期号、eval 总数、轮总数、置位尝试、0→1 变更排列，再按节点 ID 依次存整个执行数组、整个变化数组。先以二进制写 `.tmp`，三段完整写入且关闭成功才改名，写、关闭或改名失败后尝试移除已打开的临时文件。失败诊断见末尾校验清单。 |
   | 动态计数节点表 | 已验证且具一致计数骨架时，在模型文件前写 `dynamic-count-nodes.tsv`。旧模式保持表头 `node\tkind\toperations\top_kinds\texamples\toperation_ordinals`，`kind` 为组合／写／调用。`event-two-layer` 使用 `node\tevent\toperations\top_kinds\texamples\toperation_ordinals`，`event` 为 `top` 或 `gate`，由节点的 `sn_event` 判定，不读取旧 `Node::kind` 投影。两种格式均按箱 ID 从 0 开始排列，保留成员数、按名称排序的操作种类计数、样本及按成员顺序的操作序号。操作序号按 `graph.operations()` 从 1 起。样本依次取有有效状态声明的读写或调用（调用优先用 `name`，无属性用操作显示名）、具有命名符号的结果或操作，最后按成员显示名补齐。制表、换行、回车换成空格后去重，至多 3 项。`logperf_counts.py` 同时读取旧 `kind` 和新 `event` 表头，快照数组继续以箱 ID 索引。写流诊断见末尾校验清单。 |
@@ -411,6 +413,7 @@
   | P-18 已定聚合 | 事件模式用 `grh_active_mask_NODE_WORD` 按字累积改值的值发布和状态写通知。共享表行由 `grh_value_changed_` 或 `grh_state_changed_` 标记，箱尾对置位的标记发布一次。分段箱使用共享帧。同字局部寄存器路径在共享表发布前后同步。启用动态计数时，各发布点保留 `grh_count_changed`，累计额外的置位尝试使合并前后的计数一致。 |
   | Compute 箱的解码族 | 各族结果分配在 `std::uint8_t` 池的连续持久槽。按 P-22 的偏移、序号表或压缩位判定树查序号，0 表示未命中。每族在 `grh_decode_selected_[familyId]` 保存旧序号。序号变化只清旧非零序号的行、设新非零序号的行（第 `序号-1` 行）。有活动字才生成读者行及偏移，无边界的行为空。表按需携带 `backward`、`resample[]`，有输出记录的结果按 E-22 生成即时镜像或置脏位。动态计数置 `grh_count_changed`。 |
   | `event-two-layer` 解码族的当前活动字通知 | `LocalSwitch` 对 `word.index == publisherWord` 调用 `activateBackwardInWord(activeWord, word.mask, word.backward)` 或直接将 `word.mask` 并入 `activeWord`，跨字通知更新对应 `active_` 项。`LegacySwitch` 全部更新 `active_`。各族通知与同箱普通成员共享活动字及 `again`、`need_event_`，后向掩码和重采样沿用下列规则。 |
+  | `gsim-byte` 非计数通知 | 直发和 `change_mask & C` 用目标常量作掩码上界，箱尾及解码族用各行目标的并集。共享表跳过发布字，在调用处单独发布该字。对同字上界非零的字节分别更新。仅当上界包含同字节后继时，才把实际命中的合格后继并入快照，其余写回活动字节。按更新前的字节检测新增后向位。跨字仍用 64 位合并。 |
   | 就地写或 NBA 改变状态 | 按 `readers OR (writers & ~self)` 唤醒，写者兼读者时保留自身。仅写者所在字应用 `keepMask`，其余用全一掩码，内联零掩码省略。NBA 无 Compute 槽，保留全部读写者。多叶先聚合判变（E-18）。 |
   | 带自身边沿事件的 DPI 或系统任务实际执行 | `event-two-layer` 在该调用的执行守卫内置自身活动位。DPI 先执行和发布结果，再置位。`initial` 只用一次性标记。重新激活只为下一拍留位，两个续轮信号均不受自身置位影响。旧模式按箱门和原续轮规则处理。 |
   | `effect=sample` 的系统函数所在 Compute 箱 | `p_input()` 在每次 `eval()` 置位，混箱沿用节点内的采样 epoch 守卫。 |
@@ -420,7 +423,7 @@
 
 - **参数** 值或状态的通知目标超过 8 个活动字时采用共享表（P-14），表的分片和索引见 P-24。`-round-continuation`／`--round-continuation`／`--event-staged-round-continuation`／`GRHSIM_EVENT_ROUND_CONTINUATION` 选 `legacy`（直接 Shape pass 默认）或 `precise`，GRHSIM Python 驱动缺省不传、Make 空。局部活动字开关见 E-08，动态计数开启时关闭局部字（E-09）。活动输出发布见 E-22。
 - **例子** 槽 4 写 `q:UInt<8>`，读者为槽 3、4，写者为槽 4、8：改值时置 `0x118`，自身位因读者身份保留。解码序号从 2 到 7 时，清第 1 行、置第 6 行，仅这两行发布。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`、`Lowering::reactivate`、`Lowering::systemTask`、`Lowering::dpi`、`activation`、`decoderLookup`、`lowerDecoder`、`publishOutputs`；`lib/transform/grhsim-emit/shape-internal.hpp` · `appendPublications`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::accumulate`、`ActivityPlan::markActive`、`ActivityPlan::markComputeActive`、`ActivityPlan::valueChanged`、`ActivityPlan::valueTableChanged`、`ActivityPlan::stateChanged`、`ActivityPlan::valueMasks`、`addActivity`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`、`Lowering::reactivate`、`Lowering::systemTask`、`Lowering::dpi`、`activation`、`decoderLookup`、`lowerDecoder`、`publishOutputs`；`lib/transform/grhsim-emit/shape-internal.hpp` · `appendPublications`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::accumulate`、`ActivityPlan::markActive`、`ActivityPlan::markComputeActive`、`ActivityPlan::markDecoderActive`、`publishBytes`、`ActivityPlan::valueChanged`、`ActivityPlan::valueTableChanged`、`ActivityPlan::stateChanged`、`ActivityPlan::valueMasks`、`addActivity`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planDecoder`、`useScalarPublication`；`lib/transform/grhsim-partition/skeleton.cpp` · `activityReads`、`buildActivityPlan`；`lib/transform/grhsim-partition/verify.cpp` · `checkNbaAndActivation`。
 
 ## NBA

@@ -290,8 +290,14 @@ void addByteActivity(Skeleton& model, const ActivityPlan& activity)
 {
     // Pad the final group for wide notification writes, as in the GSIM path.
     const auto bytes = ((activity.slots.size() + activityWordBits - 1) / activityWordBits) * 8;
-    model.privateMembers.push_back("std::array<std::uint8_t, " + std::to_string(bytes) + "> active_{};");
-    model.privateMembers.emplace_back(R"CPP(std::uint64_t mergeActivityWord(std::size_t word, std::uint64_t mask) {
+    model.privateMembers.insert(model.privateMembers.begin(),
+        "alignas(64) std::array<std::uint8_t, " + std::to_string(bytes) + "> active_{};");
+    model.privateMembers.emplace_back(R"CPP(bool hasActivity(std::size_t word) const {
+    std::uint64_t bits;
+    std::memcpy(&bits, active_.data() + word * 8, sizeof(bits));
+    return bits != 0;
+}
+std::uint64_t mergeActivityWord(std::size_t word, std::uint64_t mask) {
     const auto first = word * 8;
     auto* const bytes = active_.data() + first;
     if constexpr (std::endian::native == std::endian::little) {
@@ -313,7 +319,7 @@ void addByteActivity(Skeleton& model, const ActivityPlan& activity)
 void activateWord(std::size_t word, std::uint64_t mask) {
     mergeActivityWord(word, mask);
 })CPP");
-    model.privateMembers.push_back(
+    if (activity.dynamicCounts) model.privateMembers.emplace_back(
         R"CPP(bool activateComputeByte(std::size_t word, std::uint64_t mask, std::uint64_t backward,
                          std::size_t publisherSlot, std::uint8_t* pendingByte,
                          std::uint8_t eligibleByte) {
@@ -321,15 +327,13 @@ void activateWord(std::size_t word, std::uint64_t mask) {
         const auto shift = (publisherSlot % 64) & ~std::size_t{7};
         const auto later = static_cast<std::uint8_t>(0xffU << (publisherSlot % 8 + 1));
         const auto local = static_cast<std::uint8_t>((mask >> shift) & eligibleByte & later);
-)CPP" + std::string(activity.dynamicCounts
-        ? "        grh_count_attempts_ += __builtin_popcount(local);\n"
-          "        grh_count_transitions_ += __builtin_popcount(static_cast<std::uint8_t>(local & ~*pendingByte));\n" : "") +
-        R"CPP(        *pendingByte |= local;
+        grh_count_attempts_ += __builtin_popcount(local);
+        grh_count_transitions_ += __builtin_popcount(static_cast<std::uint8_t>(local & ~*pendingByte));
+        *pendingByte |= local;
         mask &= ~(static_cast<std::uint64_t>(local) << shift);
     }
-)CPP" + (activity.dynamicCounts
-        ? "    return (countActive(word, mask) & backward) != 0;\n"
-        : "    return (mergeActivityWord(word, mask) & backward) != 0;\n") + "}");
+    return (countActive(word, mask) & backward) != 0;
+})CPP");
 }
 
 } // namespace
@@ -413,15 +417,20 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         ? "active_[node / 8] |= static_cast<std::uint8_t>(1U << (node % 8));"
         : activity.markActive("node / 64", "std::uint64_t{1} << (node % 64)");
     model.privateMembers.push_back("void setActive(std::size_t node) { " + activateSlot + " }");
-    const std::string byteParameters = activity.gsimByteDispatch
+    // A byte dispatcher publishes the writer word at the call site. The shared
+    // tables handle only other words, without taking the address of the snapshot.
+    const bool localWord = activity.gsimByteDispatch && !activity.dynamicCounts;
+    const std::string byteParameters = localWord ? ", std::size_t publisherWord" : activity.gsimByteDispatch
         ? ", std::size_t publisherSlot, std::uint8_t* pendingByte, std::uint8_t eligibleByte" : "";
     const auto updateForward = [&](std::string_view word, std::string_view mask) {
+        if (localWord) return "if (" + std::string(word) + " != publisherWord) " + activity.markActive(word, mask);
         if (!activity.gsimByteDispatch) return activity.markActive(word, mask);
         return "activateComputeByte(" + std::string(word) + ", " + std::string(mask) +
                ", 0, publisherSlot, pendingByte, eligibleByte);";
     };
     const auto updateBackward = [&](std::string_view mask, std::string_view backward) {
         const std::string arguments = "word, " + std::string(mask) + ", " + std::string(backward);
+        if (localWord) return "(word != publisherWord && activateBackward(" + arguments + "));";
         return activity.gsimByteDispatch ? "activateComputeByte(" + arguments +
             ", publisherSlot, pendingByte, eligibleByte);" : "activateBackward(" + arguments + ");";
     };
@@ -430,9 +439,10 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         addMaskRows(model, "value_readers", *tables.values);
         addFunction(model.functions, "void", "activateValue", "std::size_t value, std::uint64_t changedMask" + byteParameters, {
             "const auto end = value_readers_offset(value + 1);",
-            "for (auto i = value_readers_offset(value); i < end; i += 2)",
-            "    " + updateForward("value_readers_entry(i)",
-                "changedMask & static_cast<std::uint64_t>(value_readers_entry(i + 1))")
+            "for (auto i = value_readers_offset(value); i < end; i += 2) {",
+            "    const auto word = value_readers_entry(i);",
+            "    " + updateForward("word", "changedMask & static_cast<std::uint64_t>(value_readers_entry(i + 1))"),
+            "}"
         });
         if (tables.backwardValues) {
             const auto flag = continuationFlag(activity);
@@ -501,6 +511,13 @@ std::string computeFrame(partition::NodeId node)
     return "GRHFrame_" + std::to_string(node);
 }
 
+bool usesVariable(const auto& statements, std::string_view name)
+{
+    return std::ranges::any_of(statements, [name](const auto& statement) {
+        return statement.code.find(name) != std::string::npos;
+    });
+}
+
 Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partition::NodeId node,
                      bool dynamicCounts, std::size_t maxOps, bool provenance, const Origin& fallback)
 {
@@ -518,24 +535,30 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
         for (auto& statement : statements) body.push_back(takeStatement(statement, provenance, fallback));
     } else {
         const auto name = "compute_node_" + std::to_string(node) + "_segment";
-        std::string arguments = continuationFlag(shape.activity);
-        std::string parameters = "[[maybe_unused]] bool& " + arguments;
+        std::string arguments, parameters;
+        const auto parameter = [&](std::string type, std::string variable) {
+            if (!arguments.empty()) {
+                arguments += ", ";
+                parameters += ", ";
+            }
+            arguments += variable;
+            parameters += std::move(type) + " " + variable;
+        };
+        if (!shape.activity.gsimByteDispatch || usesVariable(statements, "again"))
+            parameter("[[maybe_unused]] bool&", continuationFlag(shape.activity));
         if (shape.activity.gsimByteDispatch) {
-            parameters += ", [[maybe_unused]] std::uint8_t& pendingByte, [[maybe_unused]] std::uint8_t eligibleByte";
-            arguments += ", pendingByte, eligibleByte";
+            if (usesVariable(statements, "pendingByte")) {
+                parameter("[[maybe_unused]] std::uint8_t&", "pendingByte");
+                parameter("[[maybe_unused]] std::uint8_t", "eligibleByte");
+            }
         } else if (shape.activity.activityWordRegisters) {
-            parameters += ", [[maybe_unused]] std::uint64_t& activeWord";
-            arguments += ", activeWord";
+            parameter("[[maybe_unused]] std::uint64_t&", "activeWord");
         }
-        if (dynamicCounts) {
-            parameters += ", [[maybe_unused]] bool& grh_count_changed";
-            arguments += ", grh_count_changed";
-        }
+        if (dynamicCounts) parameter("[[maybe_unused]] bool&", "grh_count_changed");
         if (!segments.fields.empty()) {
             const auto type = computeFrame(node);
             body.emplace_back(type + " frame;", fallback);
-            parameters += ", " + type + "& frame";
-            arguments += ", frame";
+            parameter(type + "&", "frame");
         }
         Code calls;
         std::size_t begin = 0;
@@ -836,6 +859,61 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const pa
     addFunction(code, "void", name, std::string(parameters), std::move(body));
 }
 
+// Only the parent owns addressable state for its segment calls. The scan
+// passes a snapshot by value and combines monotone continuation requests.
+std::string addByteNode(std::vector<ModelFunction>& functions, partition::NodeId node, Code local,
+                        const Origin& origin)
+{
+    const auto name = "compute_node_" + std::to_string(node);
+    const bool pending = usesVariable(local, "pendingByte");
+    const bool again = usesVariable(local, "again");
+    const auto parameters = pending ? "std::uint8_t pendingByte, std::uint8_t eligibleByte" : "";
+    const auto call = name + (pending ? "(pendingByte, eligibleByte)" : "()");
+    std::string result = "void";
+    std::string statement = call + ";";
+    if (again) local.insert(local.begin(), "bool again = false;");
+    if (pending && again) {
+        result = "std::uint16_t";
+        local.emplace_back("return pendingByte | (static_cast<unsigned>(again) << 8);");
+        statement = "const auto update = " + call + ";\n"
+                    "            pendingByte = static_cast<std::uint8_t>(update);\n"
+                    "            again |= (update & 256U) != 0;";
+    } else if (pending) {
+        result = "std::uint8_t";
+        local.emplace_back("return pendingByte;");
+        statement = "pendingByte = " + statement;
+    } else if (again) {
+        result = "bool";
+        local.emplace_back("return again;");
+        statement = "again |= " + statement;
+    }
+    addFunction(functions, "[[gnu::noinline]] " + result, name, parameters, std::move(local), false, {}, {}, origin);
+    return statement;
+}
+
+void addByteGuards(Code& groups, std::span<const std::string_view> gates, std::size_t begin,
+                   std::size_t limit, bool dynamicCounts)
+{
+    const auto wrap = [&](std::size_t first, std::size_t end, std::string condition, std::string_view tail) {
+        groups[first].code.insert(0, "if (" + condition + ") {\n");
+        for (auto& site : groups[first].sites) ++site.line;
+        groups[end - 1].code += tail;
+    };
+    while (begin < limit) {
+        const auto gate = gates[begin];
+        auto end = begin + 1;
+        while (end < limit && gates[end] == gate) ++end;
+        // Only test a complete aligned word at entry to its first byte.
+        // Reload each live byte after preceding publishers have executed.
+        for (auto i = (begin + 7) / 8 * 8; i + 8 <= end; i += 8) {
+            wrap(i, i + 8, "__builtin_expect(hasActivity(" + std::to_string(i / 8) + "), 0)",
+                 dynamicCounts ? "} else { grh_count_scanned_words_ += 8; }\n" : "}\n");
+        }
+        if (!gate.empty()) wrap(begin, end, "has_event && (" + std::string(gate) + ")", "}\n");
+        begin = end;
+    }
+}
+
 void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Shape& shape,
                        const SkeletonOptions& options, std::size_t threads)
 {
@@ -843,10 +921,11 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
     const auto bytes = (schedule.compute.size() + 7) / 8;
     constexpr std::size_t bytesPerWord = activityWordBits / 8;
     const auto words = (bytes + bytesPerWord - 1) / bytesPerWord;
-    std::vector<std::vector<ModelFunction>> helpers(words);
+    std::vector<std::vector<ModelFunction>> helpers(bytes);
     Code groups(bytes);
     std::vector<std::string_view> gates(bytes);
-    const bool inlineLimits = options.inlineLimits && !options.dynamicCounts;
+    constexpr std::size_t nodeBudget = 4 * 1024;
+    constexpr std::size_t batchBudget = 32 * 1024;
     const auto append = [provenance](ModelStatement& out, const ModelStatement& statement, std::size_t& line) {
         if (provenance && statement.origin) out.sites.push_back({line, statement.origin});
         for (const auto& site : statement.sites) out.sites.push_back({line + site.line, site.origin});
@@ -855,7 +934,7 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
         if (provenance) line += 1 + std::ranges::count(statement.code, '\n');
     };
     simplify::parallelFor(words, threads, [&](std::size_t word) {
-        plan::InlineBudget inlineBudget(inlineLimits);
+        plan::InlineBudget inlineBudget(options.inlineLimits && !options.dynamicCounts);
         const auto end = std::min((word + 1) * bytesPerWord, bytes);
         for (std::size_t byte = word * bytesPerWord; byte < end; ++byte) {
             const auto begin = byte * 8;
@@ -883,33 +962,34 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
             emit("{");
             emit("    [[maybe_unused]] const auto eligibleByte = static_cast<std::uint8_t>(" + eligible + ");");
             emit("    const auto activeByte = " + active + ";");
-            emit(uniform ? "    auto pendingByte = activeByte;"
-                         : "    auto pendingByte = static_cast<std::uint8_t>(activeByte & eligibleByte);");
             if (options.dynamicCounts) {
                 emit("    ++grh_count_scanned_words_;");
                 emit("    grh_count_nonempty_words_ += activeByte != 0;");
             }
-            emit("    if (__builtin_expect(pendingByte != 0, 0)) {");
+            const std::string selected = uniform ? "activeByte" :
+                "static_cast<std::uint8_t>(activeByte & eligibleByte)";
+            emit("    if (__builtin_expect(" + selected + " != 0, 0)) {");
+            emit("        auto pendingByte = " + selected + ";");
             emit("        " + active + (uniform ? " = 0;" :
                 " = static_cast<std::uint8_t>(activeByte & ~eligibleByte);"));
             if (options.dynamicCounts) emit("        ++grh_count_eligible_words_;");
             for (std::size_t bit = 0; bit < count; ++bit) {
                 const auto node = nodes[bit];
-                const bool small = plan::isSmallComputeNode(shape, node, inlineLimits);
+                const bool small = options.dynamicCounts || options.inlineLimits ?
+                    plan::isSmallComputeNode(shape, node, !options.dynamicCounts) :
+                    shape.nodeSegments[node].ends.empty();
                 auto origin = nodeOrigin(schedule, node, provenance);
-                auto local = takeComputeBody(helpers[word], shape, node, options.dynamicCounts,
+                auto local = takeComputeBody(helpers[byte], shape, node, options.dynamicCounts,
                                              options.maxFunctionOps, provenance, origin);
                 emit({"        if (__builtin_expect((pendingByte & " + std::to_string(1U << bit) +
                       "U) != 0, 0)) {", origin});
                 if (shape.activity.perfCounters) emit("            ++perf_.computeBatchExecCount;");
-                if (small && inlineBudget.fits(local)) {
+                std::size_t size = 0;
+                for (const auto& statement : local) size += statement.code.size() + 1;
+                if (small && (options.dynamicCounts || size <= nodeBudget) && inlineBudget.fits(local)) {
                     for (const auto& statement : local) append(group, statement, line);
                 } else {
-                    const auto helper = "compute_node_" + std::to_string(node);
-                    addFunction(helpers[word], "[[gnu::noinline]] void", helper,
-                                "bool& again, std::uint8_t& pendingByte, std::uint8_t eligibleByte",
-                                std::move(local), false, {}, {}, origin);
-                    emit({"            " + helper + "(again, pendingByte, eligibleByte);", origin});
+                    emit({"            " + addByteNode(helpers[byte], node, std::move(local), origin), origin});
                 }
                 emit("        }");
             }
@@ -917,33 +997,55 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
             emit("}");
         }
     });
-    for (auto& functions : helpers) appendFunctions(model.functions, std::move(functions));
-
-    // Keep a byte and all its local wakes in the same direct-call batch.
+    // Keep aligned words intact when the operation limit permits. A single
+    // indivisible word may exceed the source budget.
     const auto batchSize = std::min<std::size_t>(options.maxFunctionOps, 256);
+    Code body{"bool again = false;"};
+    std::string_view openGate;
     for (std::size_t begin = 0; begin < bytes;) {
-        const auto gate = gates[begin];
-        auto end = begin + 1;
-        while (end < bytes && end % batchSize && gates[end] == gate) ++end;
-        if (!gate.empty()) {
-            const auto prefix = "if (has_event && (" + std::string(gate) + ")) {\n";
-            groups[begin].code.insert(0, prefix);
-            for (auto& site : groups[begin].sites) ++site.line;
-            groups[end - 1].code += "}\n";
+        const auto limit = std::min(bytes, begin + batchSize);
+        auto end = begin;
+        std::size_t size = 0;
+        while (end < limit) {
+            auto next = std::min(bytes, (end / bytesPerWord + 1) * bytesPerWord);
+            if (next > limit && end != begin) break;
+            next = std::min(next, limit);
+            for (auto i = end; i < next; ++i) size += groups[i].code.size();
+            if (size > batchBudget && end != begin) break;
+            end = next;
         }
+        // A batch covering just one complete word should pay no call or
+        // prologue cost on a miss. Pulses are stable throughout Compute.
+        const bool singleWord = !options.dynamicCounts && begin % bytesPerWord == 0 &&
+            end - begin == bytesPerWord && std::all_of(gates.begin() + begin, gates.begin() + end,
+                [&](auto gate) { return gate == gates[begin]; });
+        if (!singleWord) addByteGuards(groups, gates, begin, end, options.dynamicCounts);
+        for (auto i = begin; i < end; ++i) appendFunctions(model.functions, std::move(helpers[i]));
+        Code batch(std::make_move_iterator(groups.begin() + begin), std::make_move_iterator(groups.begin() + end));
+        auto origin = scaffold(firstOrigin(batch));
+        const auto name = "p_compute_batch_0_" + std::to_string(body.size() - 1);
+        const bool again = usesVariable(batch, "again");
+        const bool event = usesVariable(batch, "has_event");
+        if (again) {
+            batch.insert(batch.begin(), "bool again = false;");
+            batch.emplace_back("return again;");
+        }
+        addFunction(model.functions, again ? "bool" : "void", name, event ? "bool has_event" : "", std::move(batch),
+                    false, {}, {}, origin);
+        const auto gate = singleWord ? gates[begin] : std::string_view{};
+        std::string call;
+        if (gate != openGate) {
+            if (!openGate.empty()) body.back().code += "\n}";
+            if (!gate.empty()) call += "if (has_event && (" + std::string(gate) + ")) {\n";
+            openGate = gate;
+        }
+        if (singleWord)
+            call += "if (__builtin_expect(hasActivity(" + std::to_string(begin / bytesPerWord) + "), 0)) ";
+        if (again) call += "again |= ";
+        body.emplace_back(call + name + (event ? "(has_event);" : "();"), std::move(origin));
         begin = end;
     }
-    Code body{"bool again = false;"};
-    for (std::size_t begin = 0; begin < bytes; begin += batchSize) {
-        const auto first = groups.begin() + begin;
-        const auto last = first + std::min(batchSize, bytes - begin);
-        Code batch(std::make_move_iterator(first), std::make_move_iterator(last));
-        auto origin = scaffold(firstOrigin(batch));
-        const auto name = "p_compute_batch_0_" + std::to_string(begin / batchSize);
-        addFunction(model.functions, "void", name, "bool has_event, bool& again", std::move(batch),
-                    false, {}, {}, origin);
-        body.emplace_back(name + "(has_event, again);", std::move(origin));
-    }
+    if (!openGate.empty()) body.back().code += "\n}";
     body.push_back("return again;");
     addFunction(model.functions, "bool", "p_compute", "bool has_event", std::move(body));
 }
@@ -1452,16 +1554,53 @@ std::string ActivityPlan::markActive(std::string_view word, std::string_view mas
 std::string ActivityPlan::bytePublicationArguments(std::size_t publisherSlot) const
 {
     if (!gsimByteDispatch) return {};
+    if (!dynamicCounts) return publisherSlot == partition::noNode ? ", ~std::size_t{0}" :
+                              ", " + std::to_string(publisherSlot / activityWordBits);
     if (publisherSlot == partition::noNode) return ", 0, nullptr, 0";
     return ", " + std::to_string(publisherSlot) + ", &pendingByte, eligibleByte";
 }
 
-std::string ActivityPlan::markComputeActive(std::size_t word, std::string_view mask,
-                                            std::uint64_t backward, std::size_t publisherSlot) const
+namespace {
+
+// The current byte was just cleared. Never reload the containing 64-bit
+// word here. Only eligible later slots can join the live snapshot.
+std::string publishBytes(ActivityPlan::WordMask target, std::string_view mask, std::size_t publisherSlot)
 {
+    std::string code;
+    for (auto remaining = target.mask; remaining;) {
+        const auto shift = std::countr_zero(remaining) & ~7;
+        remaining &= ~(std::uint64_t{255} << shift);
+        const auto byte = target.word * 8 + shift / 8;
+        const auto bits = static_cast<std::uint8_t>(target.mask >> shift);
+        const auto backward = static_cast<std::uint8_t>(target.backward >> shift);
+        const auto later = byte == publisherSlot / 8 ?
+            static_cast<std::uint8_t>(0xffU << (publisherSlot % 8 + 1)) : 0;
+        const auto active = "active_[" + std::to_string(byte) + "]";
+        if (!code.empty()) code += "\n";
+        std::string value = "static_cast<std::uint8_t>((" + std::string(mask) + ") >> " +
+                            std::to_string(shift) + ")";
+        if (bits & later) {
+            const auto local = "eligibleByte & " + std::to_string(later) + "U";
+            code += "pendingByte |= " + value + " & " + local + ";\n";
+            value += " & ~(" + local + ")";
+        }
+        if (backward)
+            code += "again |= (" + value + " & ~" + active + " & " + std::to_string(backward) + "U) != 0;\n";
+        code += active + " |= " + value + ";";
+    }
+    return code;
+}
+
+} // namespace
+
+std::string ActivityPlan::markComputeActive(WordMask target, std::string_view mask, std::size_t publisherSlot) const
+{
+    const auto [word, knownMask, backward] = target;
     const auto index = std::to_string(word);
     const auto publisherWord = publisherSlot == partition::noNode ? partition::noNode :
                                publisherSlot / activityWordBits;
+    if (gsimByteDispatch && !dynamicCounts && word == publisherWord)
+        return publishBytes(target, mask, publisherSlot);
     if (gsimByteDispatch && word == publisherWord && publisherSlot % 8 != 7) {
         const auto flag = backward ? "again |= " : "";
         return flag + std::string("activateComputeByte(") + index + ", " + std::string(mask) +
@@ -1475,6 +1614,27 @@ std::string ActivityPlan::markComputeActive(std::size_t word, std::string_view m
     if (backward == 0) return markActive(index, mask);
     return continuationFlag(*this) + " |= activateBackward(" + index + ", " + std::string(mask) +
            ", " + wordMask(backward) + ");";
+}
+
+std::string ActivityPlan::markDecoderActive(std::span<const WordMask> words, std::size_t publisherSlot) const
+{
+    const bool backward = std::ranges::any_of(words, [](const auto& row) { return row.backward != 0; });
+    if (dynamicCounts)
+        return "again |= activateComputeByte(word.index, word.mask, " + std::string(backward ? "word.backward" : "0") +
+               bytePublicationArguments(publisherSlot) + ");\n";
+    WordMask local{publisherSlot / activityWordBits};
+    bool external = false;
+    for (const auto& row : words) {
+        if (row.word == local.word) {
+            local.mask |= row.mask;
+            local.backward |= row.backward;
+        } else external |= row.backward != 0;
+    }
+    const std::string other = external ? "again |= activateBackward(word.index, word.mask, word.backward);\n" :
+                                         "activateWord(word.index, word.mask);\n";
+    if (!local.mask) return other;
+    return "if (word.index == " + std::to_string(local.word) + ") {\n" +
+           publishBytes(local, "word.mask", publisherSlot) + "\n} else {\n" + other + "}\n";
 }
 
 std::string ActivityPlan::accumulate(std::size_t publisher, std::size_t word, std::string_view mask,
@@ -1501,9 +1661,17 @@ std::string ActivityPlan::valueChanged(std::size_t boundary) const
 std::string ActivityPlan::valueTableChanged(std::size_t row, std::size_t publisherSlot) const
 {
     const auto arguments = bytePublicationArguments(publisherSlot);
-    if (valueFallbacks.at(row).backward)
-        return continuationFlag(*this) + " |= activateBackwardValue(" + std::to_string(row) + arguments + ");\n";
-    return "activateValue(" + std::to_string(row) + ", ~std::uint64_t{0}" + arguments + ");\n";
+    const auto& table = valueFallbacks.at(row);
+    std::string result;
+    if (gsimByteDispatch && !dynamicCounts && publisherSlot != partition::noNode) {
+        const auto word = publisherSlot / activityWordBits;
+        const auto it = std::ranges::lower_bound(table.words, word, {}, &WordMask::word);
+        if (it != table.words.end() && it->word == word)
+            result = publishBytes(*it, wordMask(it->mask), publisherSlot) + "\n";
+    }
+    if (table.backward)
+        return result + continuationFlag(*this) + " |= activateBackwardValue(" + std::to_string(row) + arguments + ");\n";
+    return result + "activateValue(" + std::to_string(row) + ", ~std::uint64_t{0}" + arguments + ");\n";
 }
 
 std::span<const ActivityPlan::WordMask> ActivityPlan::valueMasks(std::size_t boundary) const
@@ -1540,6 +1708,13 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
     } else if (preciseRoundContinuation && (writerSlot == partition::noNode || row.eventResample || observableEventPulses))
         result = "changed = true;\n";
     if (row.tableBegin != partition::noNode && !leafReaders.contains(write)) {
+        if (gsimByteDispatch && !dynamicCounts && writerSlot != partition::noNode) {
+            const auto it = std::ranges::lower_bound(masks, writerWord, {}, &StateWordMask::word);
+            if (it != masks.end() && it->word == writerWord) {
+                const auto local = stateMask(*it, writerSlot);
+                result += publishBytes(local, wordMask(local.mask), writerSlot) + "\n";
+            }
+        }
         const auto change = plan::planStateTableChange(*this, state, writerSlot);
         const auto begin = std::to_string(row.tableBegin);
         const auto end = std::to_string(row.tableBegin + row.count * 2);
@@ -1561,8 +1736,8 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
             continue;
         }
         result += preciseRoundContinuation || activityWordRegisters
-            ? markComputeActive(word.word, wordMask(word.mask),
-                                preciseRoundContinuation ? word.backward : 0, writerSlot)
+            ? markComputeActive({word.word, word.mask, preciseRoundContinuation ? word.backward : 0},
+                                wordMask(word.mask), writerSlot)
             : markActive(std::to_string(word.word), std::to_string(word.mask) + "ULL");
         result += "\n";
     }
@@ -1674,6 +1849,7 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.fileStem = std::move(shape.fileStem);
     model.publicMembers = std::move(shape.publicMembers);
     model.privateMembers = std::move(shape.members);
+    model.privateMembers.insert(model.privateMembers.begin(), model.className + "& model_;");
     model.declarations = std::move(shape.declarations);
     model.maxNativeWidth = shape.maxNativeWidth;
     model.usesLargeBits = shape.usesLargeBits;

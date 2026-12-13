@@ -1160,6 +1160,10 @@ bool applySkeletonOption(SkeletonOptions& options, std::string_view key, std::st
         return parsePositive(value, options.maxEvalRounds, maximum);
     if (key == "-max-fixed-point-rounds")
         return parsePositive(value, options.maxFixedPointRounds, maximum);
+    if (key == "-gsim-byte-node-budget")
+        return parsePositive(value, options.gsimByteNodeBudget, maximum);
+    if (key == "-gsim-byte-batch-budget")
+        return parsePositive(value, options.gsimByteBatchBudget, maximum);
     if (key == "-dispatch") return parseComputeDispatch(value, options.dispatch);
     if (key == "-activity-word-direct-dispatch") {
         if (value == "0")

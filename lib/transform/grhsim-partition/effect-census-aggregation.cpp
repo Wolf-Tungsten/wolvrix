@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cstdlib>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -23,9 +26,22 @@ using namespace core;
 namespace sim = dialect::grhsim;
 
 constexpr std::array<std::string_view, 3> groupNames{"same_guard", "same_state", "calls"};
+constexpr std::size_t defaultMaxGuardGroupStates = 32;
 using EffectIndex = uint32_t;
 using Group = std::vector<EffectIndex>;
 using Groups = std::vector<Group>;
+
+std::size_t maxGuardGroupStates()
+{
+    const auto* setting = std::getenv("GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES");
+    if (!setting || !*setting) return defaultMaxGuardGroupStates;
+    const std::string_view text(setting);
+    if (text == "0") return std::numeric_limits<std::size_t>::max();
+    std::size_t value = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    return result.ec == std::errc{} && result.ptr == text.data() + text.size() && value > 0
+        ? value : defaultMaxGuardGroupStates;
+}
 
 struct Effect {
     OperationId operation;
@@ -603,6 +619,7 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     }
 
     OrderedGrouping grouping(effects, recordMergeRules);
+    const auto guardGroupLimit = maxGuardGroupStates();
     const auto orderKey = [&](EffectIndex index) {
         const auto& effect = effects[index];
         return std::tuple{effect.state.index, effect.writerOrder, effect.operation.index};
@@ -649,8 +666,27 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     const std::array<const Groups*, 3> groups{&guardGroups, &stateGroups, &callGroups};
     for (const auto kind : kinds) {
         const auto i = static_cast<std::size_t>(kind);
-        for (const auto& group : *groups[i])
-            grouping.attempt(group, kind, attempts[i]);
+        for (const auto& group : *groups[i]) {
+            if (kind != EffectGroup::Guard) {
+                grouping.attempt(group, kind, attempts[i]);
+                continue;
+            }
+            std::map<EffectIndex, Group> effectsByRoot;
+            for (const auto effect : group) effectsByRoot[grouping.owner(effect)].push_back(effect);
+            Group chunk;
+            std::size_t roots = 0;
+            for (const auto& [root, effectsForRoot] : effectsByRoot) {
+                (void)root;
+                if (roots == guardGroupLimit) {
+                    grouping.attempt(chunk, kind, attempts[i]);
+                    chunk.clear();
+                    roots = 0;
+                }
+                chunk.insert(chunk.end(), effectsForRoot.begin(), effectsForRoot.end());
+                ++roots;
+            }
+            if (!chunk.empty()) grouping.attempt(chunk, kind, attempts[i]);
+        }
     }
 
     std::vector<uint32_t> compact(effects.size(), kNoCensusNode);

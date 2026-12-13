@@ -29,6 +29,7 @@
 | S-23 | 由静态位事实省去求值或掩码 | 用静态位事实避免局部求值或结果掩码。 |
 | S-24 | 用条件化简选择臂 | 用可达条件和布尔关系缩减局部选择。 |
 | S-25 | 按静态范围化简地址和位操作 | 按静态范围折叠地址、检查或越界位段。 |
+| S-26 | 拆分纯定址寄存器数组并清理死读口 | 将静态可定位的数组状态投影为标量寄存器，并让 S-20 删除无人读取的叶。 |
 
 ## 导入前二态投影 · `grhsim-simplify-two-state`
 
@@ -428,6 +429,16 @@
 - **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`constantBits`、`preservesInitialValue`、`optimizeStateDeclarations`、`eraseState`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`roundProtection`、`isUnconditionalInitialTask`；`lib/transform/grhsim-simplify/eliminate.cpp` · `isAlwaysEnabled`。
 - **相关代码**　`lib/dialect/grh/builders.cpp` · `explicitStateInitSpec`、`stateInitSpec`。
 
+### S-26 拆分纯定址寄存器数组并清理死读口
+
+- **做什么**　把满足静态寻址条件的 `registerDecl` 数组拆成按行优先顺序命名的标量寄存器，按原写口顺序将整数组、部分轴和单叶写投影到各叶。先删除无外部观察且无消费者的寄存器与锁存器读口，使同轮 S-20 能删除拆分后无人读取的叶。
+- **何时适用**　仅 Logic 寄存器数组，所有轴为正且叶宽为 1～4096 位、叶数为 1～16384。初值恰为一个完整覆盖数组的常量或填充值步骤，不含随机种子、偏移或部分计数。动态下标、动态 `combArrayUpdate`、动态数组切片、具名或外部观察值、输入／输出数组、RAM、锁存器及无法静态分解的数据或掩码都会保留原数组。静态越界读替换为零，静态越界写删除。数组聚合读仅在其后续消费链可由静态聚合切片消解时接受。
+- **提取与顺序**　行优先叶 `i` 使用初值位区间 `[(i+1)*leafWidth-1 : i*leafWidth]`。静态聚合源提取至多递归 8 层。单叶写入已有等叶宽的无形状标量时直接复用其值，无需展开标量生产者。常量叶按字面量复用，非恒定打包数据按 `(值,叶)` 复用静态切片，`arrayCreate` 直接取子项，`mux` 逐叶投影。各新声明、读口、写口、合成常量及辅助切片继承源位置和 `grhsim.simplify.source`；开启 FIRRTL 溯源时同时保留 provenance。输出统计含 `split-arrays` 和 `split-array-leaves`。
+- **参数**　`-split-arrays=1` 默认开启，环境变量 `GRHSIM_SIMPLIFY_SPLIT_ARRAYS` 接受 0 或 1，显式参数优先，`-split-arrays=0` 关闭此规则，其他状态规则仍按原设置执行。
+- **例子**　`RegInit(VecInit(8'h12, 8'hA5))` 的常量下标写与读 → 两个标量寄存器，初值分别为 `8'h12`、`8'hA5`；若第二叶无读口，下一步由 S-20 删除第二叶及其写锥。
+- **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `splitStateArrays`、`copyableAggregateValue`、`StaticAggregate`、`removeDeadStateReadPorts`、`rewriteState`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`stateCounters`。
+- **相关代码**　`lib/transform/constant_index.hpp` · `boundedConstantIndex`、`boundedSimulationConstantIndex`。
+
 ### S-21 共享转移等价的寄存器
 
 - **做什么**　完整逻辑类型、格式化初值及有序写序列相同的标量寄存器共用较早保留的声明。改接重复状态读口的 `regSymbol`，删除重复声明和写口。
@@ -528,7 +539,7 @@
 | `grhsim-simplify-fold` | `lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph` | 删除不可达代码、折叠常量，有折叠时再清死代码。 | S-11、S-12 |
 | `grhsim-simplify-share` | `lib/transform/grhsim-simplify/eliminate.cpp` · `shareGraph` | 逐拓扑层共享等价单结果运算。 | S-13 的全图共享 |
 | `grhsim-simplify-cheapen` | `lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph` | 化简构造与提取、转接恒等式与公开副本、改写数组读取并标注下标事实。 | S-14～S-17 |
-| `grhsim-simplify-state` | `lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`；`lib/transform/grhsim-simplify/eliminate.cpp` · `optimizeStateWrites`；`lib/transform/grhsim-simplify/state-declarations.cpp` · `optimizeStateDeclarations` | 依次化简写口和声明、标记写组，记录改写计数与前后的状态数及写口数。 | S-18～S-22 |
+| `grhsim-simplify-state` | `lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`；`lib/transform/grhsim-simplify/eliminate.cpp` · `optimizeStateWrites`；`lib/transform/grhsim-simplify/state-declarations.cpp` · `optimizeStateDeclarations` | 先按 S-26 拆分纯定址数组，再化简写口和声明、标记写组，记录改写计数与前后的状态数及写口数。 | S-26、S-18～S-22 |
 | `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp` · `annotateDecodeFamilies` | 化简迭代结束后标记解码族。 | [P-01](partition-rules.md#p-01-准备解码候选并建立初始组合节点) |
 | `grhsim-simplify-verify` | `lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`；`lib/transform/grhsim-simplify/passes.cpp` · `SimplifyPass::run`、`writeCheckpoint` | 按表末清单校验，全部通过且指定路径时保存含来源位置的检查点。 | — |
 | `grhsim-stats`（`-part=simplify`） | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyStatsPass`、`SimplifyPass::run`、`writeStats` | 汇总运算、固定点、构造和读取改写及状态统计。 | — |

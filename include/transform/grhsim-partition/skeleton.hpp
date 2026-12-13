@@ -10,6 +10,8 @@ struct SkeletonOptions {
     std::size_t maxTuFunctions = 32;
     std::size_t maxEvalRounds = 256;
     std::size_t maxFixedPointRounds = 256;
+    std::size_t gsimByteNodeBudget = 32 * 1024;
+    std::size_t gsimByteBatchBudget = 64 * 1024;
     bool dynamicCounts = false;
     emit::ComputeDispatch dispatch = emit::ComputeDispatch::Switch;
     bool inlineLimits = emit::defaultInlineLimits;

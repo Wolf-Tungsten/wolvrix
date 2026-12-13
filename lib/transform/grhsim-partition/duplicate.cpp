@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <ostream>
 #include <ranges>
@@ -89,6 +90,19 @@ bool cheapIndexedStateRead(const Graph& graph, OperationId operation)
             return false;
     }
     return true;
+}
+
+bool cheapScalarStateRead(const Graph& graph, OperationId operation)
+{
+    if (graph.opKind(operation) != op::registerReadPort) return false;
+    const auto results = graph.opResults(operation);
+    if (results.size() != 1 || !cheapValue(graph, results.front())) return false;
+    const auto state = stateDeclaration(graph, operation);
+    if (!state || graph.opKind(state) != op::registerDecl) return false;
+    const auto type = dialect::grh::stateLogicalType(graph, state);
+    return type.kind == ValueType::Logic && type.domain == LogicDomain::TwoState &&
+           type.shape.empty() && type.width > 0 && type.width <= 64 &&
+           type.width == graph.valueWidth(results.front());
 }
 
 template <typename Substitute>
@@ -443,6 +457,8 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
     schedule.epsilon = epsilon;
     if (schedule.units.empty() || !schedule.boundaryCost)
         return;
+    const auto* scalarReadSetting = std::getenv("GRHSIM_PARTITION_SCALAR_STATE_READ_LOCALIZATION");
+    const bool localizeScalarStateReads = !scalarReadSetting || std::string_view(scalarReadSetting) != "0";
 
     struct Reader {
         OperationId operation;
@@ -479,6 +495,8 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         }
 
         const auto size = [&](OperationId op) {
+            if (localizeScalarStateReads && cheapScalarStateRead(graph, op))
+                return std::optional<std::size_t>{1};
             auto weight = guide::estimateEmissionSize(graph.opKind(op), guide::emissionSizeWidth(graph, op));
             if (!weight && cheapIndexedStateRead(graph, op))
                 weight = 2; // Fixed-offset scalar load and binding.
@@ -491,7 +509,8 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         const auto cloneable = [&](OperationId op) {
             const auto* source = events.find(op);
             if (!source || source->selfEvent != emptyEvent || source->userEvent == emptyEvent ||
-                sharedPhase[op.index] || (!cheapOperation(graph, op) && !cheapIndexedStateRead(graph, op)) ||
+                sharedPhase[op.index] || (!cheapOperation(graph, op) && !cheapIndexedStateRead(graph, op) &&
+                                           !(localizeScalarStateReads && cheapScalarStateRead(graph, op))) ||
                 !canCloneOperation(graph, op) ||
                 graph.isDeclaredSymbol(graph.operationSymbol(op)))
                 return false;
@@ -515,10 +534,22 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             if (results.size() == 1 && graph.valueUsers(results.front()).size() >= 2 && cloneable(producer))
                 candidates.push_back(producer);
         }
-        std::stable_partition(candidates.begin(), candidates.end(), [&](OperationId op) {
-            return graph.opKind(op) == op::registerReadArrayPort &&
-                   graph.valueUsers(graph.opResults(op).front()).size() == 2;
-        });
+        if (localizeScalarStateReads) {
+            std::stable_sort(candidates.begin(), candidates.end(), [&](OperationId left, OperationId right) {
+                const auto priority = [&](OperationId op) {
+                    const auto users = graph.valueUsers(graph.opResults(op).front()).size();
+                    if ((cheapScalarStateRead(graph, op) || cheapIndexedStateRead(graph, op)) && users == 2) return 0;
+                    if ((cheapScalarStateRead(graph, op) || cheapIndexedStateRead(graph, op)) && users <= 8) return 1;
+                    return 2;
+                };
+                return priority(left) < priority(right);
+            });
+        } else {
+            std::stable_partition(candidates.begin(), candidates.end(), [&](OperationId op) {
+                return graph.opKind(op) == op::registerReadArrayPort &&
+                       graph.valueUsers(graph.opResults(op).front()).size() == 2;
+            });
+        }
         for (const auto producer : candidates) {
             if (!remaining)
                 break;
@@ -564,7 +595,7 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             inputs.clear();
             std::size_t cost = 0;
             bool feasible = true;
-            bool indexedRead = false;
+            bool stateRead = false;
             for (std::size_t i = 0; feasible && i < cone.size(); ++i) {
                 const auto member = cone[i];
                 const auto weight = size(member);
@@ -579,14 +610,19 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
                 }
                 // cloneable proved every axis constant, including equal-width
                 // assign views. The emitted load uses only the fixed offset.
-                if (graph.opKind(member) == op::registerReadArrayPort) {
-                    indexedRead = true;
+                if (graph.opKind(member) == op::registerReadArrayPort ||
+                    graph.opKind(member) == op::registerReadPort) {
+                    stateRead = true;
                     continue;
                 }
                 for (const auto input : graph.opOperands(member)) {
                     const auto def = graph.valueDef(input);
                     if (owner(def) == kNoCensusNode || graph.opKind(def) == op::constant)
                         continue;
+                    if (localizeScalarStateReads && def != producer && cheapScalarStateRead(graph, def)) {
+                        feasible = false;
+                        break;
+                    }
                     if (owner(def) == source) {
                         if (std::ranges::find(cone, def) == cone.end())
                             cone.push_back(def);
@@ -599,7 +635,7 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
                 continue;
             // A private fixed-offset load can also remove a publication
             // between two distinct semantic nodes on the very same edge.
-            if (!indexedRead)
+            if (!stateRead)
                 pinned.insert(sameGateWrites.begin(), sameGateWrites.end());
             std::ranges::sort(cone, {}, [&](OperationId op) { return rank[op.index]; });
             // One destination removes at most one notification. Require all

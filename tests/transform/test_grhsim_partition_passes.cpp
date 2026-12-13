@@ -12,6 +12,7 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/grhsim-partition/shape.hpp"
+#include "transform/grhsim-partition/skeleton.hpp"
 #include "transform/pass_factory.hpp"
 
 #include <algorithm>
@@ -667,7 +668,8 @@ void testPartitionStatsAndRegistration()
             "skeleton pass registration missing");
     constexpr std::string_view skeletonArguments[]{"-top=top", "-threads=2", "-max-function-ops=1",
         "-max-tu-functions=1", "-max-eval-rounds=2", "-max-fixed-point-rounds=2", "-dispatch=straight",
-        "-dynamic-counts=0", "-activity-word-registers=0", "-elide-perf-counters=0", "-inline-limits=0"};
+        "-dynamic-counts=0", "-activity-word-registers=0", "-elide-perf-counters=0", "-inline-limits=0",
+        "-gsim-byte-node-budget=16384", "-gsim-byte-batch-budget=65536"};
     constexpr std::string_view verify = "grhsim-partition-verify-plan";
     require(std::ranges::count(transform::availableTransformPasses(), verify) == 1,
             "plan verification pass registration missing");
@@ -683,6 +685,9 @@ void testPartitionStatsAndRegistration()
     }
     auto skeletonPass = transform::makePass(skeleton, skeletonArguments, error);
     require(static_cast<bool>(skeletonPass), error);
+    constexpr std::string_view invalidByteBudget[]{"-gsim-byte-node-budget=0"};
+    require(!transform::makePass(skeleton, invalidByteBudget, error),
+            "The gsim-byte inline budget must be a positive integer");
     SessionStore session;
     PassManager manager(PassManagerOptions{.session = &session});
     manager.addPass(std::move(pass));
@@ -3316,6 +3321,22 @@ void testEventConeCopies()
                 "A cloned old-value read must stay with its consumer and precede the state write");
     }
 
+    EventFixture scalar;
+    scalar.declareRegister("peer");
+    const auto sharedRead = scalar.read("shared_scalar_read", "reg");
+    const auto scalarUpdate = scalar.invert("scalar_update", scalar.value(sharedRead));
+    const auto scalarSnapshot = scalar.invert("scalar_snapshot", scalar.value(sharedRead));
+    scalar.write("scalar_write_a", "reg", scalar.clk, scalar.enable, scalar.value(scalarUpdate));
+    scalar.write("scalar_write_b", "peer", scalar.rst, scalar.enable, scalar.value(scalarSnapshot));
+    const auto scalarSchedule = pack(scalar, "-boundary-cost=8");
+    const auto localizedRead = scalar.graph.valueDef(scalar.graph.opOperands(scalarSnapshot).front());
+    require(std::ranges::count_if(scalarSchedule.copies, [&](const partition::Copy& copy) {
+                return copy.original == sharedRead;
+            }) == 1 &&
+            scalar.graph.opKind(localizedRead) == grh::op::registerReadPort &&
+            ownerOf(scalarSchedule, localizedRead) == ownerOf(scalarSchedule, scalarSnapshot),
+            "A narrow scalar state read shared across write domains must be localized once");
+
     EventFixture sameGate;
     const auto table = sameGate.add(grh::op::registerDecl, "table", {}, false);
     grh::setStateLogicalType(sameGate.graph, table, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
@@ -3370,6 +3391,89 @@ void testEventTwoLayerWriteGroups()
             "Homogeneous guards must group across states without merging a mixed-guard node");
     requireBoxEvent(schedule, earlier, EventKind::Gate, {f.clk});
     requireBoxEvent(schedule, writeC, EventKind::Gate, {f.clk});
+
+    const auto checkGuardLimit = [](const char* limit, std::size_t maximum) {
+        const ScopedEnvironment setting("GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES", limit);
+        EventFixture bounded;
+        constexpr std::size_t states = 70;
+        for (std::size_t i = 0; i < states; ++i) {
+            const auto name = "guard_state_" + std::to_string(i);
+            bounded.declareRegister(name);
+            bounded.write("guard_write_" + std::to_string(i), name,
+                          bounded.clk, bounded.enable, bounded.data);
+        }
+        const auto schedule = runEventTwoLayerPartition(bounded);
+        std::vector<uint8_t> seen(states);
+        std::size_t writeNodes = 0;
+        std::size_t largestGuardGroup = 0;
+        for (const auto& node : schedule.nodes) {
+            std::unordered_set<std::string> members;
+            for (const auto operation : node.members) {
+                if (!sim::isWriter(bounded.graph.opKind(operation))) continue;
+                const auto state = readAttribute<std::string>(bounded.graph, operation, "regSymbol").value();
+                if (state.starts_with("guard_state_")) {
+                    members.insert(state);
+                    const auto index = static_cast<std::size_t>(std::stoull(state.substr(12)));
+                    seen.at(index) = true;
+                }
+            }
+            if (!members.empty()) {
+                ++writeNodes;
+                largestGuardGroup = std::max(largestGuardGroup, members.size());
+            }
+        }
+        require(std::ranges::all_of(seen, [](uint8_t value) { return value != 0; }) &&
+                writeNodes >= (maximum == states ? 1 : (states + maximum - 1) / maximum) &&
+                largestGuardGroup <= maximum,
+                "Cross-state same_guard aggregation must honor its configured state limit");
+    };
+    checkGuardLimit("16", 16);
+    checkGuardLimit("32", 32);
+    checkGuardLimit("64", 64);
+    checkGuardLimit("0", 70);
+}
+
+void testGsimByteBudgetsAndDynamicCounts()
+{
+    const partition::SkeletonOptions defaults;
+    require(defaults.gsimByteNodeBudget == 32 * 1024 && defaults.gsimByteBatchBudget == 64 * 1024,
+            "gsim-byte must default to 32 KiB per node and 64 KiB per batch");
+    const auto makeModel = [](std::size_t nodeBudget, bool dynamicCounts) {
+        EventFixture f;
+        const auto data = f.invert("byte_compute", f.data);
+        f.write("byte_write", f.clk, data);
+
+        SessionStore session;
+        buildScheduleForPlan(f.design, session, partition::PartitionMode::EventTwoLayer);
+        runSchedulePass(f.design, session, "grhsim-partition-local");
+        const auto counts = dynamicCounts ? "-dynamic-counts=1" : "-dynamic-counts=0";
+        runSchedulePass(f.design, session, "grhsim-partition-shape",
+                        {"-dispatch=gsim-byte", counts});
+        runSchedulePass(f.design, session, "grhsim-partition-verify-plan");
+        const auto nodeBudgetArg = "-gsim-byte-node-budget=" + std::to_string(nodeBudget);
+        runSchedulePass(f.design, session, "grhsim-partition-skeleton",
+                        {"-dispatch=gsim-byte", "-inline-limits=1", counts, nodeBudgetArg,
+                         "-gsim-byte-batch-budget=65536"});
+        const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
+            &session, transform::event_staged::planSessionKey(f.graph));
+        require(plan.skeleton.has_value() && !plan.skeleton->functions.empty(),
+                "gsim-byte skeleton generation must produce functions");
+        const auto helpers = std::ranges::count_if(plan.skeleton->functions, [](const auto& function) {
+            return function.name.starts_with("compute_node_");
+        });
+        bool hasDynamicChangeCount = false;
+        for (const auto& function : plan.skeleton->functions)
+            for (const auto& statement : function.statements)
+                hasDynamicChangeCount |= statement.code.find("grh_count_changed") != std::string::npos;
+        return std::pair{helpers, hasDynamicChangeCount};
+    };
+
+    const auto smallBudget = makeModel(1, false);
+    const auto largeBudget = makeModel(16384, false);
+    require(smallBudget.first > largeBudget.first,
+            "A larger gsim-byte node budget must inline more unsegmented boxes");
+    const auto counted = makeModel(1, true);
+    require(counted.second, "gsim-byte dynamic counting must retain per-node change counts");
 }
 
 void testEventTwoLayerPrivateCones()
@@ -4111,6 +4215,7 @@ int main()
         testEventWriteDataCopies();
         testEventConeCopies();
         testEventTwoLayerWriteGroups();
+        testGsimByteBudgetsAndDynamicCounts();
         testEventTwoLayerPrivateCones();
         testEventTwoLayerReconvergence();
         testEventTwoLayerCalls();

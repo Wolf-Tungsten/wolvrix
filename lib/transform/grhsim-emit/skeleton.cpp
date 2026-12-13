@@ -924,8 +924,8 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
     std::vector<std::vector<ModelFunction>> helpers(bytes);
     Code groups(bytes);
     std::vector<std::string_view> gates(bytes);
-    constexpr std::size_t nodeBudget = 4 * 1024;
-    constexpr std::size_t batchBudget = 32 * 1024;
+    const auto nodeBudget = options.gsimByteNodeBudget;
+    const auto batchBudget = options.gsimByteBatchBudget;
     const auto append = [provenance](ModelStatement& out, const ModelStatement& statement, std::size_t& line) {
         if (provenance && statement.origin) out.sites.push_back({line, statement.origin});
         for (const auto& site : statement.sites) out.sites.push_back({line + site.line, site.origin});

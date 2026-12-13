@@ -80,6 +80,7 @@ struct StateOptions {
     bool unread = true;
     bool duplicate = true;
     bool groups = true;
+    bool splitArrays = true;
 };
 struct StateStats {
     int64_t coalesce = 0;
@@ -91,11 +92,14 @@ struct StateStats {
     int64_t duplicate = 0;
     int64_t groups = 0;
     int64_t groupedWrites = 0;
+    int64_t splitArrays = 0;
+    int64_t splitArrayLeaves = 0;
 };
 inline constexpr std::string_view writeGroupAttr = "grhsim.simplify.state.write-group";
 bool isAlwaysEnabled(const core::Graph& graph, core::ValueId enable);
 bool optimizeStateWrites(core::Graph& graph, std::size_t threads,
                          const StateOptions& options, bool preserveRounds, StateStats& stats);
+bool splitStateArrays(core::Graph& graph, const StateOptions& options, StateStats& stats);
 bool optimizeStateDeclarations(core::Graph& graph, std::size_t threads,
                                const StateOptions& options, bool preserveRounds, StateStats& stats);
 std::unordered_set<core::ValueId, core::ValueIdHash> externalPortValues(const core::Graph& graph);

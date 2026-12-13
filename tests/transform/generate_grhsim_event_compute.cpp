@@ -193,7 +193,7 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
             if (slot == 128)
                 code += "if (wakeGate_) {\n" + activity.markComputeActive({2, 2}, "2ULL", slot) + "\n}";
             // Force each return convention through a separate parent function.
-            if (slot == 7 || (slot <= 32 && slot % 8 == 0)) code.append(4097, ' ');
+            if (slot == 7 || (slot <= 32 && slot % 8 == 0)) code.append(options.gsimByteNodeBudget + 1, ' ');
             shape.nodes[node] = {{{}, std::move(code)}};
             shape.nodeDispatchStatements[node] = 1;
             continue;

@@ -612,7 +612,8 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
                             emit::Shape&& shape, const SkeletonOptions& options, std::size_t threads)
 {
     if (options.maxFunctionOps == 0 || options.maxTuFunctions == 0 ||
-        options.maxEvalRounds == 0 || options.maxFixedPointRounds == 0)
+        options.maxEvalRounds == 0 || options.maxFixedPointRounds == 0 ||
+        options.gsimByteNodeBudget == 0 || options.gsimByteBatchBudget == 0)
         throw std::invalid_argument("F54 skeleton options must be positive");
     if (shape.activity.dynamicCounts != options.dynamicCounts)
         throw std::invalid_argument("F54 shape and skeleton dynamic counting options must agree");

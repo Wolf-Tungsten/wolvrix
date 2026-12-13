@@ -9,7 +9,7 @@
 | P-03 | 按状态和门分配写节点与调用节点 | 按状态和规范门归并写口，各调用单独成节点。 |
 | P-04 | 将私有生产者并入唯一组合读者 | 将只有一个组合节点读取的私有生产者移到该节点，重新建立组合拓扑和候选指纹。 |
 | P-05 | 按活动代价收缩组合节点 | 按相邻序或图边选对，用发布和节点进入收益权衡额外执行代价。可在压实后按拓扑序和跨箱值数装箱。 |
-| P-06 | 在运算数预算内复制或吸收小生产者 | 用预算内的本地运算替代可获益的跨节点传值。 |
+| P-06 | 在运算数预算内复制或吸收小生产者 | 用预算内的本地运算替代跨节点传值，并本地化窄标量状态读。 |
 | P-07 | 将交错门和成环状态的写口剥离到 NBA | 按门的交错和依赖环选出状态，将其全部写口及供数整理到 NBA 路径。 |
 | P-08 | 确定就绪节点的 Compute 顺序 | 写优先建立合法拓扑序，语义装箱可在外部效果之间推迟状态写。 |
 | P-09 | 在依赖期限内归并同标注写组 | 沿初始 Compute 序把兼容的同标注同门写节点合并，在对外依赖或终止任务之前发出待写节点。 |
@@ -31,7 +31,7 @@
 | P-25 | 规划 Compute 活动字的扫描与调用 | 为每个 Compute 活动字规划事件资格和扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。 |
 | P-26 | 合并相邻的同活动单元 | 由 `need` 匹配直接相连的组合单元，收缩合法的候选直至稳定。 |
 | P-27 | 按活动拆分组合单元 | 按 `need` 分组，拆出能节省加权陪跑且依赖无环的组合单元。 |
-| P-28 | 聚合事件效果节点 | 按状态、规范守卫和相邻调用条件聚合，按实际 Compute 读者与跨相位发布吸收私有锥。 |
+| P-28 | 聚合事件效果节点 | 按状态、规范守卫和相邻调用条件聚合，跨状态守卫组每组至多 32 个状态。 |
 | P-29 | 分配事件表达式节点 | 按 Compute 读者分配表达式归属，为专用操作和对外发布保留独立节点。 |
 | P-30 | 构建事件语义依赖 | 建立四类依赖，记录实际跨相位发布，必要时剥离写序末段，形成可独占箱或进入第二层的语义节点。 |
 | P-31 | 收缩数据相邻的事件语义节点 | B1 在当前簇依赖图上，逆拓扑收缩唯一数据后继，正拓扑收缩唯一数据前驱。 |
@@ -263,7 +263,8 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
 ### P-06 在运算数预算内复制或吸收小生产者
 
-- **事件模式 A1**　零样本 `event-two-layer` 在 merge 阶段、A2 聚合前运行 `splitEventWriteData`。`-epsilon` 为 0 时跳过。正值预算按复制前全图静态发码大小之和乘以该比例向下取整，未估价项按 1 计。候选限下列廉价纯标量及其读取的窄定址、单叶二态数组状态读口。读口要求所有轴均为已知、界内常量，结果不超过 64 位，并按固定偏移载入加绑定估价为 2。先扫描恰有两处使用的合格定址读，再扫描其余候选，各组内保持逆拓扑序，共用同一预算。沿私有计算锥向上检查复制成本，须满足 `B > W × size`。排除外部端口、声明符号、跨阶段可见值、解码输入及结果。接收方为不同节点的门控纯运算或写口数据操作数；纯计算锥的写口事件须小于原值的读者需求。锥中含上述定址读时也允许同一门控事件的写数据读者。常量下标可经等宽 `assign` 传递，发射时折入偏移，复制读口复用原下标，跳过其跨箱输入检查。其余外部输入须已在目标可用。每个目标语义节点共用一份副本，至少留一个读原件。跨状态读仍遵守 A2 的吸收约束。复制后重建锥、语义归属及状态读先于同状态写的顺序，`event_write_copies` 记录副本数。
+- **事件模式 A1**　零样本 `event-two-layer` 在 merge 阶段、A2 聚合前运行 `splitEventWriteData`。`-epsilon` 为 0 时跳过。正值预算按复制前全图静态发码大小之和乘以该比例向下取整，未估价项按 1 计。候选包括廉价纯标量、窄定址单叶二态数组读，以及无形状二态标量寄存器的 `registerReadPort`。数组读要求所有轴均为已知界内常量、结果不超过 64 位，按固定偏移载入加绑定估价为 2。标量读结果不超过 64 位，静态权重为 1。先扫描恰有两处使用的合格状态读，再扫描有 3～8 处使用的合格状态读，最后扫描其他候选，各组内保持逆拓扑序，共用同一预算。沿私有计算锥向上检查复制成本，须满足 `B > W × size`。排除外部端口、声明符号、跨阶段可见值、解码输入及结果。接收方为不同节点的门控纯运算或写口数据操作数；纯计算锥的写口事件须小于原值的读者需求。状态读作为写数据锥成员时也允许同门控事件的写数据读者。常量下标可经等宽 `assign` 传递，发射时折入偏移，复制数组读口复用原下标，跳过其跨箱输入检查。其余外部输入须已在目标可用。每个目标语义节点共用一份副本，至少留一个读原件。窄标量读单独参选，其他候选的复制锥遇到这种非恒定输入时放弃复制。跨状态读仍遵守 A2 的吸收约束。复制后重建锥、语义归属及状态读先于同状态写的顺序，`event_write_copies` 记录副本数。
+- **消融开关**　`GRHSIM_PARTITION_SCALAR_STATE_READ_LOCALIZATION=0` 关闭标量读本地化，恢复两用定址数组读优先。默认开启。
 - **例子**　`t = xor(a,b)` 同时供主时钟写口 `write(fire,en,t)` 和异域读者使用。复制后写口读 `write(fire,en,xor_copy(a,b))`，异域读者读 `t`。第一个操作数是事件资格，第二个是使能，第三个是写数据。
 - **做什么** 用消费者内的局部运算替代可获益的跨节点传值。部分接收时保留生产者，全部接收时移入一个原件并撤去生产者节点。
 - **何时适用** 分区尚无 Compute 顺序、副本和复制统计。生产者须为无门、无解码族的组合节点，`0<m≤maxMembers` 且 `m<K`。成员限 `Pure` 的 `assign`、静态位段、拼接、按位非／与／或／异或／同或、逻辑非／与／或、等／不等／大小比较、加／减、选择。每个操作至多 4 个操作数、恰 1 个结果，值均为宽度 `≤64` 的无数组形状 `Logic`。任一阶段可见结果或无 owner 的使用淘汰整个候选。接收节点非空、非调用、无解码族，成员限纯运算、状态读或无整数 `grhsim.simplify.state.write-group` 标注的写口，排除 `fixedPoint`。要求 `dstSize+m≤K`，且生产者无来自该接收节点的直接操作数。
@@ -641,12 +642,12 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | 局部活动字 `switch` | 在入口复制活动字，逐槽处理后由更晚的位重建 `pending`，末槽后为 0。满 64 槽且所有门都为真时入口只收 `pending`，其余与 `eligible` 相交。使用值回退表或状态表的节点，以及有结果活动行的解码族，执行前写回已清当前位的字、在节点内以引用更新、执行后重载；独立叶返回 `bool changed`。其余独立叶以值接收字，返回 `std::pair<std::uint64_t,bool>`。 |
   | `straight` | 每组连续 1～8 槽，先测字节组再逐位重读实时活动位。组内有带门槽时组守卫加 `eligible`，带门槽的位守卫也加。启用局部字形态时在节点内引用成员字。一个部分留在字函数内；加入下一组会使非空部分严格超过 24576 字节（组守卫和正文均计）时另开部分，多部分生成非内联函数，各入口以活动字、片掩码和 `eligible` 跳空。单组保持整体。独立节点签名同常规 `switch`。 |
   | `switch` 和 `straight` 选择内联节点 | 这三种扫描均要求节点无分段端点且 `nodeDispatchStatements <= 8`，普通节点按发射语句数加局部省略项、减缓存语句计，解码族计 1。常规预筛要求各语句的 `additionalOperations` 为空。两种 `switch` 在关闭动态计数且开启预算内联时允许附加操作，正文 `code.size()` 之和至多 4096 字节且本字选中正文合计至多 98304 字节，接受后才计入预算。`straight` 始终用常规预筛，另要求含缩进、换行及局部字引用的正文至多 2048 字节。 |
-  | `gsim-byte` 内联 | 仅用于 `event-two-layer`。默认内联无分段且各条正文 `code.size()+1` 合计不超过 4096 字节的箱，允许合并写和解码族。每箱有独立的位判断作用域。显式 `-inline-limits=1` 还要求至多 8 条派发语句，并启用每字 98304 字节预算。动态计数沿用普通预筛（无分段、至多 8 条、无附加操作）。 |
-  | `gsim-byte` 分批 | 每批最多 `min(maxFunctionOps, 256)` 个活动字节。累计各字节组正文（加外层门和跳空守卫前）超过 32 KiB 时在字边界另开批。首字可独自超预算，操作上限不足 8 字节时按上限截断。批函数前按槽序放置该批的分段和非内联父函数，翻译单元仍按 P-24 切分。 |
+  | `gsim-byte` 内联 | 仅用于 `event-two-layer`。默认内联无分段且各条正文 `code.size()+1` 合计不超过 `gsimByteNodeBudget` 字节的箱，当前默认 32 KiB。每箱有独立的位判断作用域。显式 `-inline-limits=1` 还要求至多 8 条派发语句，并按字节组应用每箱 4 KiB、累计 96 KiB 的正文上限。动态计数沿用小箱判定，忽略单箱字节预算。 |
+  | `gsim-byte` 分批 | 每批最多 `min(maxFunctionOps, 256)` 个活动字节。累计各字节组正文（加外层门和跳空守卫前）超过 `gsimByteBatchBudget` 字节时在字边界另开批，当前默认 64 KiB。首字可独自超预算，操作上限不足 8 字节时按上限截断。批函数前按槽序放置该批的分段和非内联父函数，翻译单元仍按 P-24 切分。 |
   | `gsim-byte` 独立父函数 | 无局部更新时为 `void compute_node_N()`。只更新续轮时返回 `bool`。更新当前快照时按值接收 `pendingByte`、`eligibleByte`，按值返回 `uint8_t` 快照。两者都更新时以 `uint16_t` 的低 8 位传快照、位 8 传续轮。分段函数可引用父函数的局部状态。批函数有续轮请求时返回布尔值，需要门判断时才接收 `has_event`。 |
   | 启用局部字形态时的通知 | 内联的同字 Compute 通知用 `activeWord`，跨字或非 Compute 通知更新成员字，关闭形态后均用成员字。后向位非零走对应 `activateBackward*`，其余置位。回退表和解码族按行通知访问成员表。动态计数开启时用计数入口。 |
 
-- **参数** skeleton 的 `-dispatch=switch/straight/gsim-byte` 默认 `switch`，`-inline-limits=0/1` 默认 0，对应 `emit.py --dispatch`、`--inline-limits`，整机 `--event-staged-dispatch`、`--event-staged-inline-limits` 和默认空的 `GRHSIM_PARTITION_DISPATCH`、`GRHSIM_PARTITION_INLINE_LIMITS`。shape、skeleton 的 `-activity-word-registers=0/1` 默认 0，`emit.py --activity-word-registers`、整机 `--event-staged-activity-word-registers` 缺省省略，`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 默认空，骨架核对与形态一致。shape、skeleton、emit 的 `-dynamic-counts=0/1` 三处同值且默认 0，对应 `emit.py --dynamic-counts`、整机 `--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS`；设为 1 时关闭局部字和两种 switch 的预算内联，并保留性能计数。shape、skeleton 的 `-elide-perf-counters=0/1` 默认 1，`emit.py --elide-perf-counters`、整机 `--event-staged-elide-perf-counters` 和 `GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 可覆盖，`WOLVRIX_GRHSIM_PERF=1` 时缺省保留。动态计数优先（E-09、E-18）。
+- **参数** skeleton 的 `-dispatch=switch/straight/gsim-byte` 默认 `switch`，`-inline-limits=0/1` 默认 0，对应 `emit.py --dispatch`、`--inline-limits`，整机 `--event-staged-dispatch`、`--event-staged-inline-limits` 和默认空的 `GRHSIM_PARTITION_DISPATCH`、`GRHSIM_PARTITION_INLINE_LIMITS`。`-gsim-byte-node-budget`、`-gsim-byte-batch-budget` 分别默认 32768、65536 字节并要求正整数；`emit.py` 与 Make 分别用 `--gsim-byte-node-budget`、`--gsim-byte-batch-budget`、`GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET`、`GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET` 覆盖。shape、skeleton 的 `-activity-word-registers=0/1` 默认 0，`emit.py --activity-word-registers`、整机 `--event-staged-activity-word-registers` 缺省省略，`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 默认空，骨架核对与形态一致。shape、skeleton、emit 的 `-dynamic-counts=0/1` 三处同值且默认 0，对应 `emit.py --dynamic-counts`、整机 `--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS`；设为 1 时关闭局部字和两种 switch 的预算内联，并保留性能计数。shape、skeleton 的 `-elide-perf-counters=0/1` 默认 1，`emit.py --elide-perf-counters`、整机 `--event-staged-elide-perf-counters` 和 `GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 可覆盖，`WOLVRIX_GRHSIM_PERF=1` 时缺省保留。动态计数优先（E-09、E-18）。
 - **例子** 旧模式下槽 0 无门、槽 1 和 2 共用门 `f` → 资格掩码为 `1 OR (f ? 6 : 0)`。事件模式下尾字的位 0 为 `⊤`、位 1 与 2 共用 `G1`、位 3 为 `G2` → 资格掩码为 `1 OR (has_event ? ((fired(G1) ? 6 : 0) OR (fired(G2) ? 8 : 0)) : 0)`。`has_event=false` 时各扫描方式都只可执行位 0，已置位的其余槽继续等待匹配的边沿。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `planComputeWord`、`straightGroupEnd`、`planStraightBit`、`planStraightGroup`、`isSmallComputeNode`、`InlineBudget::fits`、`fitsStraightInline`、`planLocalComputeBody`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `gate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`addGsimByteCompute`、`addByteNode`、`addByteGuards`、`ActivityPlan::markComputeActive`。
@@ -674,7 +675,9 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
 ### P-28 聚合事件效果节点
 
-- **做什么**　`event-two-layer` 先归并同状态同事件写口，再归并不同状态间同事件、同规范且非常量守卫的写组，最后按效果顺序归并相邻的同事件同条件调用。常量守卫（包括规范根为 `constant` 的 `1'b0` 和 `1'b1`）不参与跨状态写组归并，但同状态同事件写口仍归并。仅由写节点使用、且只读取本节点所写状态的操作数私有锥整体归入。按 P-02 判定相位使用，Output 本地重算保留该锥的 Compute 私有性，实际跨相位发布仍使该值对外可见。节点成员数无上限。效果成员的共同自身事件作为 v2 节点行的 `sn_event`。
+- **分组上限**　`GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES` 默认 32，正整数覆盖上限，0 取消上限。此限制只作用于跨状态的同守卫效果根。
+
+- **做什么**　`event-two-layer` 先归并同状态同事件写口，再把不同状态间同事件、同规范且非常量守卫的写组按确定顺序分成至多 32 个状态一组，最后按效果顺序归并相邻的同事件同条件调用。同状态写口归并和调用归并不受该状态数上限影响。常量守卫（包括规范根为 `constant` 的 `1'b0` 和 `1'b1`）不参与跨状态写组归并，但同状态同事件写口仍归并。每个跨状态子组独立执行依赖环检查和合并。仅由写节点使用、且只读取本节点所写状态的操作数私有锥整体归入。按 P-02 判定相位使用，Output 本地重算保留该锥的 Compute 私有性，实际跨相位发布仍使该值对外可见。效果成员的共同自身事件作为 v2 节点行的 `sn_event`。
 - **例子**　状态 `q` 和 `r` 的写口共用动态输入守卫 `en` 且事件相同，会跨状态归并；守卫为 `1'b1` 时保留两个写节点。`q` 上多个同事件写口即使共用常量守卫 `1'b1`，仍按 `writerOrder` 归并到同一写节点。`q <= q + 1` 的 `read(q)` 和加法归入 `q` 的写节点，即使顶层端口也在 Output 读取 `q`。`q <= r + 1` 中读取其他状态 `r` 的整条私有锥保留在写节点外。
 - **代码位置**　`lib/transform/grhsim-partition/effect-census-aggregation.cpp` · `collectEffectAggregation`、`absorbPrivateCones`
 

@@ -9,6 +9,7 @@
 #include "dialect/grhsim/ops.hpp"
 
 #include <charconv>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <locale>
@@ -29,6 +30,7 @@ constexpr std::pair<std::string_view, bool StateOptions::*> stateFlags[] = {
     {"-identity", &StateOptions::identity},
     {"-invariant", &StateOptions::invariant}, {"-unread", &StateOptions::unread},
     {"-duplicate", &StateOptions::duplicate}, {"-groups", &StateOptions::groups},
+    {"-split-arrays", &StateOptions::splitArrays},
 };
 
 constexpr std::pair<std::string_view, int64_t StateStats::*> stateCounters[] = {
@@ -37,6 +39,7 @@ constexpr std::pair<std::string_view, int64_t StateStats::*> stateCounters[] = {
     {"invariant", &StateStats::invariant}, {"unread", &StateStats::unread},
     {"duplicate", &StateStats::duplicate}, {"groups", &StateStats::groups},
     {"grouped-writes", &StateStats::groupedWrites},
+    {"split-arrays", &StateStats::splitArrays}, {"split-array-leaves", &StateStats::splitArrayLeaves},
 };
 
 struct StateCounts {
@@ -190,9 +193,10 @@ RoundProtection roundProtection(const Graph& graph)
 bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& options)
 {
     const auto before = countState(graph, threads);
-    const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
     StateStats stats;
-    bool changed = optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
+    bool changed = splitStateArrays(graph, options, stats);
+    const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
+    changed |= optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
     changed |= optimizeStateDeclarations(graph, threads, options, protect.unread, stats);
     const auto after = changed ? countState(graph, threads) : before;
     changed |= annotateWriteGroups(graph, threads, options.groups, stats);
@@ -478,6 +482,11 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                                       std::string& error)
 {
     Options options{.step = step};
+    if (step == Step::State) {
+        if (const auto* value = std::getenv("GRHSIM_SIMPLIFY_SPLIT_ARRAYS"); value &&
+            (std::string_view(value) == "0" || std::string_view(value) == "1"))
+            options.state.splitArrays = std::string_view(value) == "1";
+    }
     std::unordered_set<std::string_view> seen;
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');

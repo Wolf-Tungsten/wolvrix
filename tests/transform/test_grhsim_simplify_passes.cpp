@@ -1,6 +1,8 @@
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/pass_factory.hpp"
@@ -635,6 +637,187 @@ void checkStateOptimizations()
     compareStateSchedules(reference, untouched);
 }
 
+void checkArrayStateSplit()
+{
+    Design design;
+    StateFixture fixture(design);
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock");
+    const auto enable = fixture.literal("enable", fixture.bit, "1'h1");
+    const auto laneEnable = fixture.input("lane_enable");
+    const auto index0 = fixture.literal("index0", fixture.bit, "1'h0");
+    const auto index1 = fixture.literal("index1", fixture.bit, "1'h1");
+    const LogicalType bankType{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}};
+    const LogicalType packed16{ValueType::Logic, 16, false, LogicDomain::TwoState, {}};
+    fixture.reg("bank", "16'hA1B2", bankType);
+    const auto initialWrite = fixture.literal("reset_data", packed16, "16'hC3D4");
+    fixture.write("bank_reset", "bank", 0, {enable, initialWrite, clock});
+    const auto selectedData = fixture.literal("selected_data", fixture.byte, "8'h7D");
+    fixture.write("bank_lane_write", "bank", 1, {laneEnable, index1, selectedData, clock},
+                  grh::op::registerWriteArrayPort);
+
+    const auto makeReader = [&](std::string_view name, ValueId index) {
+        const auto result = graph.createTemporaryValue(fixture.byte);
+        const auto operation = fixture.op(grh::op::registerReadArrayPort, name, {index}, result);
+        graph.setAttr(operation, "regSymbol", std::string("bank"));
+        return operation;
+    };
+    const auto read0 = makeReader("bank_read0", index0);
+    const auto read1 = makeReader("bank_read1", index1);
+    const auto indexedReads = graph.createTemporaryValue(fixture.byte);
+    fixture.op(grh::op::bitXor, "consume_indexed_reads",
+               {graph.opResults(read0).front(), graph.opResults(read1).front()}, indexedReads);
+    graph.bindOutputPort("indexed_reads", indexedReads);
+    const auto whole = graph.createTemporaryValue(bankType);
+    const auto wholeRead = fixture.op(grh::op::registerReadPort, "bank_whole_read", {}, whole);
+    graph.setAttr(wholeRead, "regSymbol", std::string("bank"));
+    const auto firstIndex = fixture.literal("first_index", fixture.bit, "1'h0");
+    const auto firstLeaf = graph.createTemporaryValue(fixture.byte);
+    const auto projection = fixture.op(grh::op::sliceArray, "bank_whole_first", {whole, firstIndex}, firstLeaf);
+    (void)projection;
+    graph.bindOutputPort("bank_first", firstLeaf);
+
+    const auto singletonType = LogicalType{ValueType::Logic, 8, false, LogicDomain::TwoState, {1, 1}};
+    fixture.reg("singleton", "8'h5A", singletonType);
+    auto singleInput = fixture.input("single_input", fixture.byte);
+    for (int i = 0; i < 10; ++i) {
+        const auto next = graph.createTemporaryValue(fixture.byte);
+        fixture.op(grh::op::mux, "scalar_mux_" + std::to_string(i), {laneEnable, singleInput, selectedData}, next);
+        singleInput = next;
+    }
+    fixture.write("singleton_write", "singleton", 0, {enable, singleInput, clock});
+    const auto singletonIndex = fixture.literal("singleton_index", fixture.bit, "1'h0");
+    const auto singletonResult = graph.createTemporaryValue(fixture.byte);
+    const auto singletonRead = fixture.op(grh::op::registerReadArrayPort, "singleton_read",
+                                          {singletonIndex, singletonIndex}, singletonResult);
+    graph.setAttr(singletonRead, "regSymbol", std::string("singleton"));
+    const auto singletonUse = graph.createTemporaryValue(fixture.byte);
+    fixture.op(grh::op::bitNot, "consume_singleton_read", {singletonResult}, singletonUse);
+    graph.bindOutputPort("singleton_value", singletonUse);
+
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(design, pass);
+    require(run(design, "grhsim-simplify-state"), "Purely addressed register arrays were not scalarized");
+    run(design, "grhsim-simplify-verify");
+
+    auto& optimized = *design.findGraph("dut");
+    const auto low = optimized.findOperation("bank$0");
+    const auto high = optimized.findOperation("bank$1");
+    const bool indexedReadsOk = low && high && optimized.opResults(read0).size() == 1 &&
+        optimized.opResults(read1).size() == 1 && optimized.valueShape(optimized.opResults(read0).front()).empty() &&
+        readAttribute<std::string>(optimized, read0, "regSymbol") == "bank$0" &&
+        readAttribute<std::string>(optimized, read1, "regSymbol") == "bank$1" &&
+        !optimized.opAttrRange(read0).find(simplify::readConstantIndicesAttr) &&
+        !optimized.opAttrRange(read0).find(simplify::readInBoundsAttr);
+    if (!indexedReadsOk)
+        std::cerr << "array split debug: low=" << static_cast<bool>(low) << " high=" << static_cast<bool>(high)
+                  << " read0Kind=" << static_cast<uint32_t>(optimized.opKind(read0))
+                  << " read0Symbol=" << readAttribute<std::string>(optimized, read0, "regSymbol").value_or("<none>")
+                  << " read0ConstantIndices=" << static_cast<bool>(optimized.opAttrRange(read0).find(simplify::readConstantIndicesAttr))
+                  << " read0InBounds=" << static_cast<bool>(optimized.opAttrRange(read0).find(simplify::readInBoundsAttr))
+                  << " read1Symbol=" << readAttribute<std::string>(optimized, read1, "regSymbol").value_or("<none>") << '\n';
+    require(indexedReadsOk, "Static indexed reads retained array axes or stale index attributes");
+    require(slang::SVInt::fromString(grh::stateInitSpec(optimized, low).front().value).as<uint64_t>() == 0xB2 &&
+            slang::SVInt::fromString(grh::stateInitSpec(optimized, high).front().value).as<uint64_t>() == 0xA1,
+            "Array initializer leaves were extracted in the wrong packed bit order");
+    require(optimized.opKind(wholeRead) == grh::op::arrayCreate &&
+            optimized.opKind(projection) == grh::op::sliceArray && optimized.findOperation("singleton$0") &&
+            readAttribute<std::string>(optimized, singletonRead, "regSymbol") == "singleton$0",
+            "Whole reads, static aggregate projections, or single-element axes were not rewritten");
+
+    const auto writerData = [&](std::string_view state, int64_t order) -> std::string {
+        for (const auto operation : optimized.operations()) {
+            if (optimized.opKind(operation) != wolvrix::lib::dialect::grhsim::op::registerWritePort) continue;
+            if (readAttribute<std::string>(optimized, operation, "regSymbol") != state ||
+                readAttribute<int64_t>(optimized, operation, "writerOrder") != order)
+                continue;
+            const auto data = optimized.opOperands(operation)[2];
+            const auto producer = optimized.valueDef(data);
+            if (!producer || optimized.opKind(producer) != grh::op::constant) return {};
+            return readAttribute<std::string>(optimized, producer, "constValue").value_or("");
+        }
+        return {};
+    };
+    const auto writerLow = writerData("bank$0", 0);
+    OperationId highWriter;
+    for (const auto operation : optimized.operations())
+        if (optimized.opKind(operation) == wolvrix::lib::dialect::grhsim::op::registerWritePort &&
+            readAttribute<std::string>(optimized, operation, "regSymbol") == "bank$1")
+            highWriter = operation;
+    const auto highWriterOperands = optimized.opOperands(highWriter);
+    const auto highDataProducer = optimized.valueDef(highWriterOperands[2]);
+    const auto muxOperands = optimized.opOperands(highDataProducer);
+    const auto constantText = [&](ValueId value) {
+        const auto producer = optimized.valueDef(value);
+        return producer ? readAttribute<std::string>(optimized, producer, "constValue").value_or("") : std::string{};
+    };
+    require(writerLow == "8'hd4" && highWriter &&
+            readAttribute<int64_t>(optimized, highWriter, "writerOrder") == 1 &&
+            optimized.opKind(highDataProducer) == grh::op::mux && muxOperands.size() == 3 &&
+            constantText(muxOperands[1]) == "8'h7d" && constantText(muxOperands[2]) == "8'hc3",
+            "Whole-array writes or later indexed writes lost leaf data or writer order");
+
+    Design dynamicDesign;
+    StateFixture dynamicFixture(dynamicDesign);
+    auto& dynamicGraph = dynamicFixture.graph;
+    const auto dynamicClock = dynamicFixture.input("clock");
+    const auto dynamicIndex = dynamicFixture.input("index");
+    const auto dynamicEnable = dynamicFixture.literal("enable", dynamicFixture.bit, "1'h1");
+    dynamicFixture.reg("dynamic_read", "16'h0000", bankType);
+    const auto dynamicReadValue = dynamicGraph.createTemporaryValue(fixture.byte);
+    const auto dynamicRead = dynamicFixture.op(grh::op::registerReadArrayPort, "dynamic_read_port",
+                                               {dynamicIndex}, dynamicReadValue);
+    dynamicGraph.setAttr(dynamicRead, "regSymbol", std::string("dynamic_read"));
+    dynamicGraph.bindOutputPort("dynamic_read_value", dynamicReadValue);
+    const auto dynamicData = dynamicFixture.input("dynamic_data", dynamicFixture.byte);
+    dynamicFixture.write("dynamic_write", "dynamic_read", 0,
+                         {dynamicEnable, dynamicIndex, dynamicData, dynamicClock}, grh::op::registerWriteArrayPort);
+
+    dynamicFixture.reg("dynamic_update", "16'h0000", bankType);
+    dynamicGraph.addDeclaredSymbol(dynamicGraph.operationSymbol(dynamicGraph.findOperation("dynamic_update")));
+    const auto base = dynamicFixture.literal("base", bankType, "16'h0000");
+    const std::array update{grh::CombArrayUpdateEntry{dynamicEnable, std::span(&dynamicIndex, 1), dynamicData}};
+    const auto updated = grh::createCombArrayUpdate(dynamicGraph, base, update);
+    dynamicFixture.write("dynamic_update_write", "dynamic_update", 0,
+                         {dynamicEnable, updated, dynamicClock});
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(dynamicDesign, pass);
+    run(dynamicDesign, "grhsim-simplify-state");
+    require(dynamicGraph.findOperation("dynamic_read") && dynamicGraph.findOperation("dynamic_update") &&
+            dynamicGraph.opKind(dynamicGraph.findOperation("dynamic_read_port")) == grh::op::registerReadArrayPort,
+            "Dynamic array reads or combArrayUpdate writes were incorrectly scalarized");
+
+    Design deadDesign;
+    StateFixture deadFixture(deadDesign);
+    auto& deadGraph = deadFixture.graph;
+    const auto deadClock = deadFixture.input("clock");
+    const auto deadEnable = deadFixture.literal("enable", deadFixture.bit, "1'h1");
+    deadFixture.reg("dead_bank", "16'h0000", bankType);
+    const auto deadData = deadFixture.literal("dead_data", packed16, "16'h1234");
+    deadFixture.write("dead_bank_write", "dead_bank", 0, {deadEnable, deadData, deadClock});
+    const auto deadIndex = deadFixture.literal("dead_index", deadFixture.bit, "1'h0");
+    const auto deadResult = deadGraph.createTemporaryValue(deadFixture.byte);
+    const auto deadRead = deadFixture.op(grh::op::registerReadArrayPort, "dead_bank_read", {deadIndex}, deadResult);
+    deadGraph.setAttr(deadRead, "regSymbol", std::string("dead_bank"));
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(deadDesign, pass);
+    run(deadDesign, "grhsim-simplify-state");
+    require(!deadGraph.findOperation("dead_bank") && !deadGraph.findOperation("dead_bank_write") &&
+            !deadGraph.findOperation("dead_bank_read"),
+            "Dead array read ports did not expose their state to S-20 cleanup");
+
+    Design disabled;
+    StateFixture disabledFixture(disabled);
+    disabledFixture.reg("kept_bank", "16'h0000", bankType);
+    const auto disabledIndex = disabledFixture.literal("index", disabledFixture.bit, "1'h0");
+    const auto disabledValue = disabledFixture.graph.createTemporaryValue(disabledFixture.byte);
+    const auto disabledRead = disabledFixture.op(grh::op::registerReadArrayPort, "kept_read",
+                                                 {disabledIndex}, disabledValue);
+    disabledFixture.graph.setAttr(disabledRead, "regSymbol", std::string("kept_bank"));
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(disabled, pass);
+    run(disabled, "grhsim-simplify-state", {"-split-arrays=0"});
+    require(disabledFixture.graph.findOperation("kept_bank") &&
+            disabledFixture.graph.opKind(disabledRead) == grh::op::registerReadArrayPort,
+            "The split-arrays ablation option did not retain the original array state");
+}
+
 void checkWriteSideEffect()
 {
     Design before;
@@ -825,6 +1008,7 @@ int main()
         checkSharedReadPorts(8, true);
         checkSharedReadPorts(129, true);
         checkStateOptimizations();
+        checkArrayStateSplit();
         checkWriteSideEffect();
         checkWriteEventReplay(false);
         checkWriteEventReplay(true);

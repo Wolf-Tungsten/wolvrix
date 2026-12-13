@@ -2,10 +2,10 @@
 
 | 规则表 | 范围 | 条数 | 含待迁移内容 |
 | --- | --- | ---: | ---: |
-| [化简表](simplify-rules.md) | 导入、规范化、全图和节点内的等价改写 | 25 | 3 |
+| [化简表](simplify-rules.md) | 导入、规范化、全图和节点内的等价改写 | 26 | 3 |
 | [分图表](partition-rules.md) | 定锥、合并、拆分、复制、定序及发射前的结构规划 | 34 | 0 |
 | [发射表](emit-rules.md) | 将计划映射为 C++ 模型、清单和辅助文件 | 25 | 0 |
-| 跨表去重合计 | | 84 | 3 |
+| 跨表去重合计 | | 85 | 3 |
 
 [调度模型](scheduling-model.md) 定义求值相序、活动位、就地写与 NBA 的正确性条款。[编号对应表](rule-id-map.md) 提供历次报告和提交中旧编号的去向。各表末尾单列校验。
 
@@ -85,7 +85,7 @@
 | `-split-activity`、`-split-activity-min-members` | 关、4，GRHSIM 驱动读取 `GRHSIM_PARTITION_SPLIT_ACTIVITY` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 启用指导日程第 5 步并设置拆分分组下限，P-27 | `grhsim-partition-merge` |
 | `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
-| `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups` | 均开 | 写口、声明及写组，S-18～S-22 | `grhsim-simplify-state` |
+| `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups`、`-split-arrays` | 均开 | 写口、状态声明、寄存器数组拆分及写组，S-18～S-22、S-26 | `grhsim-simplify-state` |
 | `-in-memory` | 直接 pass 关，完整驱动开 | 阶段二从会话存取调度，校验要求同一会话有当前图修订的调度 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify,verify-events}`、`grhsim-stats -part=partition` |
 | `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动的旧模式默认开，事件模式要求关 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
 | `-partition-mode` | `legacy` | 定锥时记录模式。独立分图和代码生成入口的 `--partition-mode event-two-layer` 或 `GRHSIM_PARTITION_MODE=event-two-layer` 启用 P-28～P-34 | `grhsim-partition-cones`、`grhsim-partition-merge` |
@@ -112,6 +112,7 @@
 | `-max-eval-rounds`、`-max-fixed-point-rounds` | 直接 pass 均为 256 | 求值与固定点迭代上限，E-05、E-07 | `grhsim-partition-skeleton` |
 | `-dispatch` | `switch` | 活动位布局与扫描，支持 `switch`、`straight` 和事件两层的 `gsim-byte`，P-24、P-25、E-08 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
 | `-inline-limits` | 关 | 活动派发内联预算，P-25、E-08 | `grhsim-partition-skeleton` |
+| `-gsim-byte-node-budget`、`-gsim-byte-batch-budget` | 32768、65536 字节 | `gsim-byte` 单节点及活动字批次内联预算，P-25、E-08 | `grhsim-partition-skeleton` |
 | `-round-continuation` | `legacy` | 续轮模式，P-14、P-18、P-25、E-19 | `grhsim-partition-shape` |
 | `-segment-large-supernodes` | `event-two-layer` 开，旧模式关 | 是否启用大箱函数切分，显式 `0` 或 `1` 覆盖缺省值，P-23、E-06 | `grhsim-partition-shape` |
 | `-activity-word-registers`、`-elide-perf-counters` | 前者关，后者非统计模式默认开 | 局部活动字与性能计数，P-18、P-25、E-08、E-09、E-19 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |

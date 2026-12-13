@@ -160,7 +160,7 @@ using shape_detail::writeEnable;
 
 bool useBranchlessStateWrite(const Graph& graph, OperationId write, const LogicalType& type,
                              const ActivityPlan& activity, std::size_t state, std::size_t slot,
-                             std::span<const std::size_t> aggregatedWords, bool deferred) {
+                             bool deferred) {
     if (!activity.eventTwoLayer || activity.dynamicCounts || activity.perfCounters || slot == noNode ||
         type.kind != ValueType::Logic || type.domain != LogicDomain::TwoState || type.leafWidth() > 64)
         return false;
@@ -177,14 +177,13 @@ bool useBranchlessStateWrite(const Graph& graph, OperationId write, const Logica
     for (const auto& raw : activity.stateMasks(state, write)) {
         const auto word = activity.stateMask(raw, slot);
         if (!word.mask) continue;
-        if (!std::ranges::binary_search(aggregatedWords, word.word)) return false;
         if (word.word == slot / activityWordBits && word.mask == (uint64_t{1} << (slot % activityWordBits)))
             self = true;
         else
             others = true;
     }
     // A continuously enabled, self-only counter benefits from skipping unchanged stores.
-    if (self && !others && type.shape.empty() && type.width == 64 && !activity.states[state].eventResample &&
+    if (self && !others && type.shape.empty() && !activity.states[state].eventResample &&
         !activity.outputStateBlocks.contains(state) && simplify::constantEnable(graph, writeEnable(graph, write)))
         return false;
     return true;

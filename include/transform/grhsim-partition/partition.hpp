@@ -358,15 +358,15 @@ void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t thre
                   const guide::Model& model = {});
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                     std::istream* profile = nullptr, const guide::Model& model = {},
-                    std::ostream* semanticOwnership = nullptr);
+                    std::ostream* semanticOwnership = nullptr, bool keepDeclared = true);
 void packOrderedSemanticNodes(const core::Graph& graph, Schedule& schedule, const guide::Model& model,
                               std::span<const std::size_t> rootWeights = {});
 SplitSharedMetrics splitSharedValues(core::Graph& graph, Schedule& schedule,
-                                     std::optional<double> budget, guide::Model* model = nullptr);
-void splitEventWriteData(core::Graph& graph, Schedule& schedule, double epsilon, std::size_t threads);
+                                     std::optional<double> budget, guide::Model* model = nullptr, bool keepDeclared = true);
+void splitEventWriteData(core::Graph& graph, Schedule& schedule, double epsilon, std::size_t threads, bool keepDeclared = true);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
                     std::size_t threads, std::ostream* decisions = nullptr,
-                    const guide::Model& model = {});
+                    const guide::Model& model = {}, bool keepDeclared = true);
 WriteGrouping orderGraph(core::Graph& graph, Schedule& schedule, std::size_t threads,
                          const guide::Model& model = {});
 PartitionImprovement optimizeOrderedGraph(const core::Graph& graph, Schedule& schedule,

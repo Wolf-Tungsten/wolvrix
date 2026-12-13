@@ -265,7 +265,7 @@ void absorb(Graph& graph, Schedule& schedule, const Candidate& candidate, bool r
 } // namespace
 
 SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::optional<double> budget,
-                                     guide::Model* model)
+                                     guide::Model* model, bool keepDeclared)
 {
     constexpr std::size_t maxMembers = 4;
     const auto operations = graph.operations();
@@ -309,7 +309,7 @@ SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::opti
         unit.reader = effect == OpEffect::Pure || effect == OpEffect::ReadState;
         unit.producer = effect == OpEffect::Pure && canCloneOperation(graph, operation) &&
                         graph.opResults(operation).size() == 1 &&
-                        !graph.isDeclaredSymbol(graph.operationSymbol(operation));
+                        !(keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation)));
     }
     const auto excludePhase = [&](std::span<const OperationId> members) {
         for (const auto operation : members) {
@@ -323,7 +323,7 @@ SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::opti
     protectedValues.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
     const auto protectedValue = [&](ValueId value) {
         return graph.valueIsInput(value) || graph.valueIsOutput(value) || graph.valueIsInout(value) ||
-               graph.isDeclaredSymbol(graph.valueSymbol(value)) || protectedValues.contains(value);
+               (keepDeclared && graph.isDeclaredSymbol(graph.valueSymbol(value))) || protectedValues.contains(value);
     };
 
     struct PlannedSplit {
@@ -447,7 +447,7 @@ SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::opti
     return metrics;
 }
 
-void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::size_t threads)
+void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::size_t threads, bool keepDeclared)
 {
     if (schedule.partitionMode != PartitionMode::EventTwoLayer ||
         !std::isfinite(epsilon) || epsilon < 0 || epsilon > 1)
@@ -512,10 +512,11 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
                 sharedPhase[op.index] || (!cheapOperation(graph, op) && !cheapIndexedStateRead(graph, op) &&
                                            !(localizeScalarStateReads && cheapScalarStateRead(graph, op))) ||
                 !canCloneOperation(graph, op) ||
-                graph.isDeclaredSymbol(graph.operationSymbol(op)))
+                (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(op))))
                 return false;
             const auto result = graph.opResults(op).front();
-            return !visible.contains(result) && !graph.isDeclaredSymbol(graph.valueSymbol(result));
+            return !visible.contains(result) && !graph.valueIsInput(result) && !graph.valueIsOutput(result) &&
+                   !graph.valueIsInout(result) && !(keepDeclared && graph.isDeclaredSymbol(graph.valueSymbol(result)));
         };
         std::vector<uint32_t> rank(sharedPhase.size());
         for (uint32_t i = 0; i < schedule.units.size(); ++i)
@@ -570,17 +571,23 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
                 const auto kind = graph.opKind(op);
                 const auto data = dialect::grhsim::writerDataOperandIndex(kind, operands.size());
                 const bool writeData = data && *data == use.operandIndex && std::ranges::count(operands, value) == 1;
+                // Compute uses exclude the fire slot. One copy serves every slot in this destination.
+                const bool writerReader = localRead && dialect::grhsim::isWriter(kind);
                 const bool pureReader = reader->selfEvent == emptyEvent && operationEffect(graph, op) == OpEffect::Pure &&
                                         kind != simplify::fixedPoint;
                 const auto domain = reader->selfEvent == emptyEvent ? reader->userEvent : reader->selfEvent;
                 const auto destination = owner(op);
-                if ((!writeData && !pureReader) || destination == kNoCensusNode || destination == source ||
+                const auto eventKind = events.event(domain).kind;
+                const bool eligibleDomain = eventKind == EventKind::Gate ||
+                                            (localRead && pureReader && eventKind == EventKind::Top);
+                if ((!writeData && !writerReader && !pureReader) || destination == kNoCensusNode || destination == source ||
                     ownership.decodeFamilyByNode[destination] != kNoCensusNode || sharedPhase[op.index] ||
-                    events.outsideUserReasons(op, use.operandIndex) || events.event(domain).kind != EventKind::Gate) {
+                    events.outsideUserReasons(op, use.operandIndex) || !eligibleDomain) {
                     pinned.insert(destination);
                     continue;
                 }
-                if (writeData && eventContains(events.event(domain), events.event(events.find(producer)->userEvent)))
+                if ((writeData || writerReader) &&
+                    eventContains(events.event(domain), events.event(events.find(producer)->userEvent)))
                     sameGateWrites.push_back(destination);
                 groups[destination].push_back({op, use.operandIndex});
             }
@@ -701,7 +708,7 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
 }
 
 void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& options,
-                    std::size_t threads, std::ostream* decisions, const guide::Model& model)
+                    std::size_t threads, std::ostream* decisions, const guide::Model& model, bool keepDeclared)
 {
     if (!std::isfinite(options.epsilon) || options.epsilon < 0 || options.epsilon > 1 ||
         !options.maxMembers)
@@ -750,6 +757,8 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     std::vector<uint8_t> visible(static_cast<std::size_t>(maxValue) + 1);
     for (const auto value : schedule.cones.visible)
         visible[value.index] = 1;
+    for (const auto value : simplify::externalPortValues(graph))
+        visible[value.index] = 1;
 
     std::vector<uint8_t> receivers(nodeCount);
     simplify::parallelFor(nodeCount, threads, [&](NodeId node) {
@@ -762,7 +771,11 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         if (source.kind != NodeKind::Combinational || !source.gate.empty() || source.decodeFamily ||
             !size || size > options.maxMembers || size >= capacity ||
             !std::ranges::all_of(source.members, [&](OperationId member) {
-                return cheapOperation(graph, member);
+                if (!cheapOperation(graph, member)) return false;
+                const auto result = graph.opResults(member).front();
+                return !graph.valueIsInput(result) && !graph.valueIsOutput(result) && !graph.valueIsInout(result) &&
+                       !(keepDeclared && (graph.isDeclaredSymbol(graph.operationSymbol(member)) ||
+                                          graph.isDeclaredSymbol(graph.valueSymbol(result))));
             }))
             return;
         auto& candidate = candidates[producer];

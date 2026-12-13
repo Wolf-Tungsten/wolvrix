@@ -1980,16 +1980,18 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
     for (const auto& stateWord : masks) {
         const auto word = stateMask(stateWord, writerSlot);
         if (!word.mask) continue;
-        if (std::ranges::find(aggregatedWords, word.word) != aggregatedWords.end()) {
-            auto bits = std::to_string(word.mask) + "ULL";
-            if (!maskExpr.empty()) bits = std::string(maskExpr) + " & " + bits;
+        auto bits = std::to_string(word.mask) + "ULL";
+        if (!maskExpr.empty()) bits = std::string(maskExpr) + " & " + bits;
+        if (std::ranges::binary_search(aggregatedWords, word.word)) {
             result += accumulate(writerSlot, word.word, bits, frame);
             continue;
         }
-        result += preciseRoundContinuation || activityWordRegisters
-            ? markComputeActive({word.word, word.mask, preciseRoundContinuation ? word.backward : 0},
-                                wordMask(word.mask), writerSlot)
-            : markActive(std::to_string(word.word), std::to_string(word.mask) + "ULL");
+        if (preciseRoundContinuation || activityWordRegisters || !maskExpr.empty()) {
+            result += markComputeActive({word.word, word.mask, preciseRoundContinuation ? word.backward : 0},
+                                        maskExpr.empty() ? wordMask(word.mask) : bits, writerSlot);
+        } else {
+            result += markActive(std::to_string(word.word), bits);
+        }
         result += "\n";
     }
     return result;

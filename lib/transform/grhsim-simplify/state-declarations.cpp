@@ -68,10 +68,10 @@ std::vector<State> collectStates(const Graph& graph, std::size_t threads)
     return states;
 }
 
-bool protectedState(const Graph& graph, const State& state)
+bool protectedState(const Graph& graph, const State& state, bool keepDeclared)
 {
     const auto named = [&](OperationId operation) {
-        return graph.isDeclaredSymbol(graph.operationSymbol(operation));
+        return keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation));
     };
     if (named(state.declaration) || std::ranges::any_of(state.writers, named)) return true;
     return std::ranges::any_of(state.readers, [&](OperationId reader) {
@@ -413,7 +413,7 @@ void copyOperationMetadata(Graph& graph, OperationId target, OperationId source)
         core::detail::mergeFirrtlProvenance(graph, target, source, true);
 }
 
-bool staticAggregateConsumers(const Graph& graph, ValueId root)
+bool staticAggregateConsumers(const Graph& graph, ValueId root, bool keepDeclared)
 {
     std::unordered_set<ValueId, ValueIdHash> visited;
     std::vector<ValueId> pending{root};
@@ -423,7 +423,7 @@ bool staticAggregateConsumers(const Graph& graph, ValueId root)
         if (!visited.insert(value).second) continue;
         const bool aggregate = !graph.valueShape(value).empty();
         if (aggregate && (graph.valueIsOutput(value) || graph.valueIsInout(value) || graph.valueIsInput(value) ||
-                          graph.isDeclaredSymbol(graph.valueSymbol(value))))
+                          (keepDeclared && graph.isDeclaredSymbol(graph.valueSymbol(value)))))
             return false;
         if (!aggregate) continue;
         for (const auto& use : graph.valueUsers(value)) {
@@ -462,7 +462,7 @@ struct WriteRewrite {
     bool drop = false;
 };
 
-bool removeDeadStateReadPorts(Graph& graph)
+bool removeDeadStateReadPorts(Graph& graph, bool keepDeclared)
 {
     std::vector<ValueId> dead;
     for (const auto operation : graph.operations()) {
@@ -475,7 +475,7 @@ bool removeDeadStateReadPorts(Graph& graph)
         const auto value = results.front();
         if (graph.valueUsers(value).empty()) dead.push_back(value);
     }
-    return reclaimStateOperands(graph, std::move(dead));
+    return reclaimStateOperands(graph, std::move(dead), keepDeclared);
 }
 
 std::vector<std::string> scalarStateNames(Graph& graph, OperationId declaration, std::size_t leaves)
@@ -654,11 +654,11 @@ bool rewriteState(Graph& graph, const State& state, const LogicalType& type, std
 bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& stats)
 {
     if (!options.splitArrays) return false;
-    bool changed = removeDeadStateReadPorts(graph);
+    bool changed = removeDeadStateReadPorts(graph, options.keepDeclared);
     const auto states = collectStates(graph, 1);
     const auto external = externalPortValues(graph);
     for (const auto& state : states) {
-        if (graph.opKind(state.declaration) != grh::op::registerDecl || protectedState(graph, state)) continue;
+        if (graph.opKind(state.declaration) != grh::op::registerDecl || protectedState(graph, state, options.keepDeclared)) continue;
         const auto type = grh::stateLogicalType(graph, state.declaration);
         if (type.kind != ValueType::Logic || type.shape.empty()) continue;
         const auto leaves = shapeElements(type.shape);
@@ -678,15 +678,16 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
             const auto results = graph.opResults(reader);
             if (results.size() != 1 || external.contains(results.front()) ||
                 graph.valueIsOutput(results.front()) || graph.valueIsInout(results.front()) ||
-                graph.valueIsInput(results.front()) || graph.isDeclaredSymbol(graph.operationSymbol(reader)) ||
-                graph.isDeclaredSymbol(graph.valueSymbol(results.front()))) {
+                graph.valueIsInput(results.front()) ||
+                (options.keepDeclared && (graph.isDeclaredSymbol(graph.operationSymbol(reader)) ||
+                                          graph.isDeclaredSymbol(graph.valueSymbol(results.front()))))) {
                 valid = false;
                 break;
             }
             const auto kind = graph.opKind(reader);
             if (kind == grh::op::registerReadPort) {
                 if (!std::ranges::equal(graph.valueShape(results.front()), type.shape) ||
-                    !staticAggregateConsumers(graph, results.front())) {
+                    !staticAggregateConsumers(graph, results.front(), options.keepDeclared)) {
                     valid = false;
                     break;
                 }
@@ -737,7 +738,7 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
                 count *= static_cast<std::size_t>(type.shape[axis]);
                 rewrite.resultShape.push_back(type.shape[axis]);
             }
-            if (!rewrite.resultShape.empty() && !staticAggregateConsumers(graph, results.front())) {
+            if (!rewrite.resultShape.empty() && !staticAggregateConsumers(graph, results.front(), options.keepDeclared)) {
                 valid = false;
                 break;
             }
@@ -854,7 +855,7 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
     parallelFor(states.size(), threads, [&](std::size_t i) {
         auto& state = states[i];
         const auto& view = std::as_const(graph);
-        if (protectedState(view, state)) return;
+        if (protectedState(view, state, options.keepDeclared)) return;
         const bool scalarRegister = view.opKind(state.declaration) == grh::op::registerDecl;
         auto& candidate = candidates[i];
         if (options.unread && state.readers.empty() && (!preserveRounds || state.writers.empty())) {
@@ -929,7 +930,7 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
         } else continue;
         changed = true;
     }
-    reclaimStateOperands(graph, std::move(pending));
+    reclaimStateOperands(graph, std::move(pending), options.keepDeclared);
     return changed;
 }
 } // namespace wolvrix::lib::transform::simplify

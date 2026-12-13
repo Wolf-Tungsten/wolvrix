@@ -1,6 +1,9 @@
 #include "effect-census.hpp"
 #include "event-packing-cost.hpp"
 #include "event-semantic-nodes.hpp"
+#include "shape-decisions.hpp"
+#include "../grhsim-simplify/local-rules.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 
 #include "../grhsim-degree-one.hpp"
 #include "core/attributes.hpp"
@@ -878,6 +881,9 @@ public:
                 continue;
             const auto kind = graph.opKind(op);
             auto& cluster = clusters_[node];
+            if (kind == simplify::fixedPoint || isCall(kind) || operationEffect(graph, op) == OpEffect::External ||
+                ownership.decodeFamilyByNode[node] != kNoCensusNode)
+                cluster.guards.eligible = false;
             if (cluster.hasEffects)
                 guarded[node].push_back(op);
             else
@@ -910,6 +916,9 @@ public:
             for (const auto& row : family.rows)
                 decoderValues.insert(row.result);
         }
+        for (const auto value : decoderValues)
+            if (const auto node = owner(graph.valueDef(value)); node != kNoCensusNode)
+                clusters_[node].guards.eligible = false;
         std::vector<uint32_t> position(ownership.ownerByOp.size());
         for (CensusNode node = 0; node < clusters_.size(); ++node) {
             auto& cluster = clusters_[node];
@@ -918,6 +927,7 @@ public:
                 box.members = std::move(guarded[node]);
                 if (cluster.hasWrites)
                     orderEventMembers(graph, analysis, box, ownership.ownerByOp, dag, node, position, true);
+                cluster.guards.inspect(graph, box);
                 cluster.size = structuralWork(graph, box, phaseValues, decoderValues, cluster.hasWrites);
             }
             std::ranges::sort(cluster.sources);
@@ -959,15 +969,18 @@ public:
                 if (producer == kNoCensusNode || producer == reader)
                     continue;
                 const auto value = operands[i].index;
-                inputs_[reader].push_back(value);
+                const bool dataOnly = isWrite(graph.opKind(op)) && i == shape_detail::dataOperand(graph, op) &&
+                                      !phaseValues.contains(operands[i]);
+                inputs_[reader].push_back({value, dataOnly});
                 publications_.try_emplace(value, Publication{producer});
             }
         }
         for (auto& inputs : inputs_) {
+            // A non-data use sorts first and vetoes the discount for this reader.
             std::ranges::sort(inputs);
-            inputs.erase(std::ranges::unique(inputs).begin(), inputs.end());
-            for (const auto value : inputs)
-                ++publications_.at(value).readers;
+            inputs.erase(std::ranges::unique(inputs, {}, &Input::value).begin(), inputs.end());
+            for (const auto input : inputs)
+                ++publications_.at(input.value).readers;
         }
         for (const auto value : phaseValues) {
             const auto def = graph.valueDef(value);
@@ -1000,9 +1013,11 @@ public:
         const auto& right = clusters_[target];
         internal_.clear();
         std::size_t saved = 0;
-        for (const auto value : inputs_[target]) {
+        bool dataOnly = true;
+        for (const auto [value, dataUse] : inputs_[target]) {
             const auto& publication = publications_.at(value);
             if (publication.owner(dag) == source) {
+                dataOnly &= dataUse;
                 internal_.push_back(value);
                 saved += publication.readers == 1;
             }
@@ -1016,11 +1031,16 @@ public:
         const auto gain = static_cast<long double>(schedule_.boundaryCost) * saved +
                           static_cast<long double>(schedule_.fixedCost) * common;
         // A fully internal read replaces a boundary load on every target wake.
-        const bool localRead = left.readsState && !left.hasEffects && inputs_[source].empty() &&
-                               saved && saved == internal_.size() && saved == left.published;
+        const bool privateCone = !left.hasEffects && saved && saved == internal_.size() && saved == left.published;
+        const bool localRead = privateCone && left.readsState && inputs_[source].empty();
+        const bool guarded = privateCone && !localRead && left.guards.eligible && dataOnly &&
+                             right.guards.conditionalWriteOnly();
         const auto leftWork = localRead ? 0 : left.size;
-        const auto companion = static_cast<long double>(combined - leftWakes_.size()) * leftWork +
-                               static_cast<long double>(leftWakes_.size() - common) * right.size;
+        // The standalone cone ran on every left wake. Inside its new guard
+        // only half of the combined wakes execute it. Never credit negative work.
+        const auto weight = guarded ? 0.5L : 1.0L;
+        const auto extra = std::max(0.0L, weight * combined - leftWakes_.size());
+        const auto companion = extra * leftWork + static_cast<long double>(leftWakes_.size() - common) * right.size;
         if (gain <= schedule_.wakeCost * (companion + widenedWork))
             return false;
 
@@ -1029,14 +1049,30 @@ public:
         for (const auto value : internal_)
             --publications_.at(value).readers;
         mergedInputs_.clear();
-        std::ranges::set_union(inputs_[source], inputs_[target], std::back_inserter(mergedInputs_));
-        for (const auto value : inputs_[target])
-            if (std::ranges::binary_search(inputs_[source], value))
-                --publications_.at(value).readers;
-        std::erase_if(mergedInputs_, [&](uint32_t value) { return std::ranges::binary_search(internal_, value); });
+        // An upstream input inherits the guard only through a fully sunk
+        // cone. A second use in the target must independently qualify.
+        auto first = inputs_[source].begin();
+        const auto end = inputs_[source].end();
+        for (auto input : inputs_[target]) {
+            while (first != end && first->value < input.value) {
+                mergedInputs_.push_back({first->value, guarded || first->dataOnly});
+                ++first;
+            }
+            if (first != end && first->value == input.value) {
+                --publications_.at(input.value).readers;
+                input.dataOnly &= guarded || first->dataOnly;
+                ++first;
+            }
+            if (!std::ranges::binary_search(internal_, input.value))
+                mergedInputs_.push_back(input);
+        }
+        for (; first != end; ++first)
+            mergedInputs_.push_back({first->value, guarded || first->dataOnly});
         mergedInputs_.swap(inputs_[into]);
         clusters_[into].published = left.published + right.published - saved;
-        clusters_[into].size = leftWork + right.size;
+        clusters_[into].size = weight * leftWork + right.size;
+        clusters_[into].guards = left.guards.join(right.guards);
+        clusters_[into].hasWrites = left.hasWrites || right.hasWrites;
         clusters_[into].hasEffects = left.hasEffects || right.hasEffects;
         clusters_[into].readsState = left.readsState || right.readsState;
         sources_.swap(clusters_[into].sources);
@@ -1065,7 +1101,56 @@ private:
     static uint64_t sourceKey(Source kind, uint32_t index) {
         return (static_cast<uint64_t>(kind) << 32) | index;
     }
+    struct Input {
+        uint32_t value;
+        bool dataOnly;
+        auto operator<=>(const Input&) const = default;
+    };
+    struct Guards {
+        std::array<uint32_t, 4> roots{};
+        unsigned count = 0;
+        unsigned runs = 0;
+        bool eligible = true;
+
+        bool conditionalWriteOnly() const { return eligible && runs != 0; }
+
+        void add(uint32_t root) {
+            if (std::find(roots.begin(), roots.begin() + count, root) != roots.begin() + count) return;
+            if (count == roots.size()) eligible = false;
+            else roots[count++] = root;
+        }
+
+        void inspect(const Graph& graph, const Node& box) {
+            std::optional<int64_t> previous;
+            ValueId previousEnable;
+            for (const auto op : box.members) {
+                if (!eligible) break;
+                if (!isWrite(graph.opKind(op))) {
+                    previous.reset();
+                    continue;
+                }
+                const auto enable = shape_detail::writeEnable(graph, op);
+                const auto root = canonicalCopyRoot(graph, enable);
+                const auto group = readAttribute<int64_t>(graph, op, simplify::writeGroupAttr);
+                if (!group || group != previous || enable != previousEnable) ++runs;
+                if (runs > 8 || graph.valueWidth(root) != 1 || simplify::logicConstant(graph, root))
+                    eligible = false;
+                add(root.index);
+                previous = group;
+                previousEnable = enable;
+            }
+        }
+
+        Guards join(const Guards& other) const {
+            Guards result = *this;
+            result.runs += other.runs;
+            result.eligible &= other.eligible && result.runs <= 8;
+            for (unsigned i = 0; i < other.count; ++i) result.add(other.roots[i]);
+            return result;
+        }
+    };
     struct Cluster {
+        Guards guards;
         double size = 0;
         std::size_t published = 0;
         bool readsState = false;
@@ -1147,10 +1232,10 @@ private:
     std::unordered_set<CensusNode> expanded_;
     std::unordered_set<uint64_t> projected_;
     std::unordered_set<uint64_t> leftWakes_;
-    std::vector<std::vector<uint32_t>> inputs_;
+    std::vector<std::vector<Input>> inputs_;
     std::unordered_map<uint32_t, Publication> publications_;
     std::vector<uint32_t> internal_;
-    std::vector<uint32_t> mergedInputs_;
+    std::vector<Input> mergedInputs_;
     std::vector<uint64_t> sources_;
     std::unordered_set<uint64_t> window_;
     double size_ = 0;

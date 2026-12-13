@@ -1,4 +1,5 @@
 #include "core/attributes.hpp"
+#include "core/load.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
 #include "dialect/grh/builders.hpp"
@@ -40,7 +41,7 @@ ValueId value(Graph& graph, std::string_view name)
 }
 
 bool run(Design& design, std::string_view name, std::initializer_list<std::string_view> options = {},
-         std::size_t threads = 4)
+         std::size_t threads = 4, std::optional<bool> keepDeclared = std::nullopt)
 {
     const auto threadOption = "-threads=" + std::to_string(threads);
     std::vector<std::string_view> arguments{threadOption};
@@ -49,6 +50,7 @@ bool run(Design& design, std::string_view name, std::initializer_list<std::strin
     auto pass = transform::makePass(name, arguments, error);
     require(static_cast<bool>(pass), error);
     PassManager manager;
+    manager.options().keepDeclaredSymbols = keepDeclared;
     manager.addPass(std::move(pass));
     PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
@@ -375,6 +377,55 @@ struct StateFixture {
 
     Graph& graph;
 };
+
+void checkDeclaredStateLiveness()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const auto clock = f.input("clock");
+    const auto data = f.input("data", f.byte);
+    f.reg("probe");
+    f.write("update", "probe", 0, {f.input("enable"), data, clock});
+    const auto debug = graph.createValue(graph.internSymbol("debug"), f.byte);
+    f.op(grh::op::bitNot, "debug_driver", {f.read("probe", {}, false)}, debug);
+    graph.addDeclaredSymbol(graph.valueSymbol(debug));
+    graph.bindOutputPort("out", data);
+    const auto external = graph.createValue(graph.internSymbol("external"), f.byte);
+    f.op(grh::op::bitNot, "external_driver", {data}, external);
+    graph.setMetadata("firrtl.externalInstanceOutputPorts", std::vector<std::string>{"external"});
+
+    auto& child = design.createGraph("child");
+    const auto pin = child.createValue(child.internSymbol("pin"), f.byte);
+    const auto pout = child.createValue(child.internSymbol("pout"), f.byte);
+    child.bindInputPort("pin", pin);
+    child.bindOutputPort("pout", pout);
+    const auto invert = child.createOperation(grh::op::bitNot, child.internSymbol("invert"));
+    child.addOperand(invert, pin);
+    child.addResult(invert, pout);
+    const auto unused = graph.createValue(graph.internSymbol("unused"), f.byte);
+    const auto instance = f.op(grh::op::instance, "inst", {data}, unused);
+    graph.setAttr(instance, "moduleName", std::string("child"));
+    graph.setAttr(instance, "instanceName", std::string("u"));
+    run(design, "hier-flatten", {"-sym-protect=stateful"});
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    const auto checkpoint = StoreJson{}.storeToString(design);
+    require(bool(checkpoint), "Cannot store declaration checkpoint");
+    auto restored = LoadJson{}.load(*checkpoint);
+    for (auto* model : {&design, &restored}) {
+        run(*model, "grhsim-simplify-fold");
+        run(*model, "grhsim-simplify-state");
+        const auto& top = *model->findGraph("dut");
+        require(top.findValue("debug") && top.findOperation("probe") && !top.findValue("unused"),
+                "Default protection must retain the declared probe alone");
+        for (const auto name : {"grhsim-simplify-fold", "grhsim-simplify-state", "grhsim-simplify-verify"})
+            run(*model, name, {}, 2, false);
+        require(!top.findValue("debug") && !top.findOperation("probe") && !top.findOperation("update") &&
+                top.findValue("external") && top.inputPortValue("data") && top.outputPortValue("out") &&
+                top.validateDeclaredSymbols().empty(), "Dropping debug roots damaged an observable port or kept dead state");
+    }
+}
 
 void checkSharedReadPorts(int width, bool dynamic)
 {
@@ -1149,6 +1200,7 @@ int main()
 {
     try {
         checkElimination();
+        checkDeclaredStateLiveness();
         checkBadGraph();
         checkDeadOperationBatch();
         checkProjection();

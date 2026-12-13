@@ -471,7 +471,7 @@ public:
                     if (schedule.partitionMode != PartitionMode::Semantic &&
                         schedule.partitionMode != PartitionMode::EventTwoLayer &&
                         (options_.splitSharedBudget || options_.splitSharedCensus)) {
-                        const auto split = splitSharedValues(graph, schedule, options_.splitSharedBudget, sessionModel);
+                        const auto split = splitSharedValues(graph, schedule, options_.splitSharedBudget, sessionModel, keepDeclaredSymbols());
                         const auto& cones = split.coneSizes;
                         const auto& safe = split.effectSafeConeSizes;
                         info(graph, "partition split shared census: exact_two=" +
@@ -504,9 +504,10 @@ public:
                                                      options_.semanticOwnershipOutput.string());
                     }
                     if (options_.duplication.epsilon > 0)
-                        splitEventWriteData(graph, schedule, options_.duplication.epsilon, options_.threads);
+                        splitEventWriteData(graph, schedule, options_.duplication.epsilon, options_.threads, keepDeclaredSymbols());
                     partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr,
-                                   guideModel, semanticOwnership.is_open() ? &semanticOwnership : nullptr);
+                                   guideModel, semanticOwnership.is_open() ? &semanticOwnership : nullptr,
+                                   keepDeclaredSymbols());
                     if (semanticOwnership.is_open()) {
                         semanticOwnership.close();
                         if (!semanticOwnership)
@@ -589,7 +590,7 @@ public:
                                                      options_.decisionsOutput.string());
                     }
                     duplicateGraph(graph, schedule, options_.duplication, options_.threads,
-                                   decisions.is_open() ? &decisions : nullptr, guideModel);
+                                   decisions.is_open() ? &decisions : nullptr, guideModel, keepDeclaredSymbols());
                     if (decisions.is_open()) {
                         decisions.close();
                         if (!decisions)

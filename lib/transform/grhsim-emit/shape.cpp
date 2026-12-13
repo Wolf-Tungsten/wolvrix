@@ -380,6 +380,27 @@ Address readAddress(std::span<const int64_t> shape, std::span<const simplify::Re
     return result;
 }
 
+bool provenUnsignedInBounds(const Graph& graph, ValueId index, int64_t extent) {
+    // Public ports can contain high bits from the host's wider storage type.
+    if (extent <= 0 || graph.valueIsInput(index) || graph.valueIsInout(index) ||
+        !simplify::scalarLogic(graph, index) || graph.valueSigned(index)) return false;
+    const auto width = graph.valueWidth(index);
+    return width > 0 && width < 63 && (std::uint64_t{1} << width) <= static_cast<std::uint64_t>(extent);
+}
+
+Address writeAddress(const Graph& graph, std::span<const int64_t> shape, std::span<const ValueId> indices,
+                     std::span<const std::string> expressions) {
+    std::vector<simplify::ReadIndex> axes;
+    axes.reserve(indices.size());
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        const auto constant = detail::boundedConstantIndex(graph, indices[i]);
+        const bool known = constant && *constant < static_cast<uint64_t>(shape[i]);
+        axes.push_back({expressions[i], known ? static_cast<int64_t>(*constant) : -1,
+                        known || provenUnsignedInBounds(graph, indices[i], shape[i]), 0});
+    }
+    return readAddress(shape, axes);
+}
+
 std::string readOrZero(const Address& access, std::string expression, const LogicalType& type) {
     if (access.valid.empty()) return expression;
     const auto zero = type.shape.empty() && !largeWidth(type.width) ? "0" : privateType(type) + "{}";
@@ -1030,13 +1051,20 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
         for (const auto& update : updates) {
             std::vector<std::string> indices;
             for (const auto index : update.indices) indices.push_back(value(index));
-            const auto access = address(type.shape, indices);
+            const auto access = activity_.eventTwoLayer
+                ? writeAddress(graph_, std::span(type.shape).first(indices.size()), update.indices, indices)
+                : address(type.shape, indices);
             const auto updateType = graph_.valueLogicalType(update.data);
             const auto patch = value(update.data);
             const auto copy = updateType.shape.empty() ? bits + "[" + access.offset + "] = " + patch + ";\n"
                 : "std::copy(" + patch + ".begin(), " + patch + ".end(), " + bits + ".data() + (" +
-                    access.offset + " * " + number(updateType.width / updateType.leafWidth()) + "));\n";
-            assembly.steps.push_back(guarded(condition(value(update.enable)) + " && " + access.valid, copy));
+                    "(" + access.offset + ") * " + number(updateType.width / updateType.leafWidth()) + "));\n";
+            auto guard = access.valid;
+            if (!activity_.eventTwoLayer || !simplify::constantEnable(graph_, update.enable)) {
+                const auto enable = condition(value(update.enable));
+                guard = guard.empty() ? enable : enable + " && " + guard;
+            }
+            assembly.steps.push_back(guard.empty() ? copy : guarded(guard, copy));
         }
     } else {
         const auto args = graph_.opOperands(op);
@@ -1270,7 +1298,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     };
     const bool branchless = !nba && candidate.empty() &&
         partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_,
-                                           aggregatedWords_, coalescesPublication(statePublications_, state.index));
+                                           coalescesPublication(statePublications_, state.index));
     const auto notify = branchless
         ? activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask")
         : candidate.empty() ? writeNotification(op, state, nba) : std::string{};
@@ -1308,17 +1336,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         cells /= state.type.shape[axis];
     const auto access = [&] {
         // A table write substitutes operands for many rows from one representative op.
-        if (activity_.eventTwoLayer && operands.empty() && !indices.empty()) {
-            std::vector<simplify::ReadIndex> axes;
-            bool folded = false;
-            for (std::size_t axis = 0; axis < indices.size(); ++axis) {
-                const auto index = detail::boundedConstantIndex(graph_, args[2 + axis]);
-                const bool known = index && *index < static_cast<uint64_t>(state.type.shape[axis]);
-                axes.push_back({indices[axis], known ? static_cast<int64_t>(*index) : -1, known, 0});
-                folded |= known;
-            }
-            if (folded) return readAddress(state.type.shape, axes);
-        }
+        if (activity_.eventTwoLayer && operands.empty() && !indices.empty())
+            return writeAddress(graph_, state.type.shape, args.subspan(2, indices.size()), indices);
         auto result = address(state.type.shape, indices);
         if (cells > 1) result.offset += " * " + number(cells);
         return result;

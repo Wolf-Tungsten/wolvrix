@@ -66,11 +66,11 @@ bool importGraph(core::Graph& graph, std::size_t threads);
 bool normalizeGraph(core::Graph& graph, std::size_t threads);
 std::string verifyFixedPoint(const core::Graph& graph, core::OperationId operation);
 
-bool eliminateDeadCode(core::Graph& graph, std::size_t threads, bool requireDeadOperation = false);
-bool reclaimStateOperands(core::Graph& graph, std::vector<core::ValueId> pending);
-bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOperation);
-bool shareGraph(core::Graph& graph, std::size_t threads);
-bool cheapenGraph(core::Graph& graph, std::size_t threads);
+bool eliminateDeadCode(core::Graph& graph, std::size_t threads, bool requireDeadOperation = false, bool keepDeclared = true);
+bool reclaimStateOperands(core::Graph& graph, std::vector<core::ValueId> pending, bool keepDeclared = true);
+bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOperation, bool keepDeclared = true);
+bool shareGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
+bool cheapenGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
 std::string verifyReadAccess(const core::Graph& graph, core::OperationId operation);
 
 struct StateOptions {
@@ -82,6 +82,7 @@ struct StateOptions {
     bool duplicate = true;
     bool groups = true;
     bool splitArrays = true;
+    bool keepDeclared = true;
 };
 struct StateStats {
     int64_t coalesce = 0;

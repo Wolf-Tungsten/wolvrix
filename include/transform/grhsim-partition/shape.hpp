@@ -12,7 +12,7 @@ enum class GuardPurpose { Lowering, PackingCost };
 // For an individual Compute write, outside an ordered commit.
 bool useBranchlessStateWrite(const core::Graph& graph, core::OperationId write, const core::LogicalType& type,
                              const emit::ActivityPlan& activity, std::size_t state, std::size_t slot,
-                             std::span<const std::size_t> aggregatedWords, bool deferred);
+                             bool deferred);
 
 GuardedWrites planGuardedWrites(const core::Graph& graph, const Node& node, const LocalValues& persistent,
                                 bool eventTwoLayer = false, const LocalValues* retained = nullptr,

@@ -5,6 +5,7 @@
 #include "../../app/grhsim_sample_signature_writer.hpp"
 #include "../../lib/transform/grhsim-event-session.hpp"
 #include "dialect/grh/builders.hpp"
+#include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-partition/events.hpp"
@@ -1631,6 +1632,27 @@ void testEventContractionPublication()
             "An Event reader must keep the publication live after the last Compute use");
 }
 
+void testEventGuardedDataCost()
+{
+    // The variable address is a published input, so the read is not a free
+    // local load. A third wake from the enable is affordable only for data.
+    for (const bool data : {true, false}) {
+        EventPackingProfile f;
+        const auto bank = f.add(grh::op::registerDecl, "bank", {}, false);
+        grh::setStateLogicalType(f.graph, bank, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+        const auto index = f.value(f.invert("index", f.data));
+        const auto load = f.add(grh::op::registerReadArrayPort, "indexed", {index});
+        f.graph.setAttr(load, "regSymbol", std::string("bank"));
+        f.write("other", "second", f.rst, f.secondEnable, index);
+        const auto write = f.write("sink", "reg", f.clk, data ? f.enable : f.value(load),
+                                   data ? f.value(load) : f.enable);
+        const auto schedule = f.pack({}, 1, true, 1, 1, false, true);
+        require((ownerOf(schedule, load) == ownerOf(schedule, write)) == data,
+                data ? "Private guarded data did not receive the half-work discount" :
+                       "An enable must pay the full wake cost");
+    }
+}
+
 void testEventContractionSharedSources()
 {
     EventPackingProfile f;
@@ -2790,14 +2812,29 @@ void testEventConstantWrites()
     activity.topWordMask.push_back(3);
     activity.states.push_back({0, 1});
     activity.stateWords.push_back({0, 1, 1});
-    const std::size_t words[]{0};
     const auto masked = [&] {
         return partition::useBranchlessStateWrite(f.graph, counter,
-            grh::stateLogicalType(f.graph, f.graph.findOperation("counter")), activity, 0, 0, words, false);
+            grh::stateLogicalType(f.graph, f.graph.findOperation("counter")), activity, 0, 0, false);
     };
     require(!masked(), "Preserve the guard for continuously enabled 64-bit self-only writes");
+    require(!partition::useBranchlessStateWrite(f.graph, wide,
+                grh::stateLogicalType(f.graph, f.graph.findOperation("word")), activity, 0, 0, false),
+            "A narrow always-enabled self-only counter must keep its comparison");
     activity.stateWords.front().readers |= 2;
     require(masked(), "Another local reader should allow a masked counter write");
+    activity.gsimByteDispatch = true;
+    activity.preciseRoundContinuation = true;
+    const auto publish = [&](std::size_t slot) {
+        return activity.stateChanged(0, slot, {}, {}, counter, "change_mask");
+    };
+    const auto localBytes = publish(0);
+    require(localBytes.find("pendingByte |= ") != std::string::npos &&
+            localBytes.find("change_mask & 3ULL") != std::string::npos &&
+            localBytes.find("again |= ") != std::string::npos, "Lost masked same-byte publication");
+    require(publish(64).find("again |= activateBackward(0, change_mask & 3ULL, ") != std::string::npos,
+            "The backward Top word must request a round only on changed bits");
+    activity.topWordMask[0] = 0;
+    require(publish(64) == "activateWord(0, change_mask & 3ULL);\n", "Lost masked remote activation");
 }
 
 void testEventSingleLeafCommit()
@@ -3013,6 +3050,60 @@ void testScalarExpressions()
                 (width > 32 || code(product).find(" * ") != std::string::npos) &&
                 code(concat).find("grh_c_assembly_") == std::string::npos &&
                 countText(code(concat), "(0 - ") == 1, "Expected scalar repeats and a single folded bit run");
+    }
+}
+
+void testUnsignedWriteBounds()
+{
+    for (const bool port : {false, true}) {
+        for (const int width : {1, 2}) {
+            EventFixture f;
+            const LogicalType coord{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+            const LogicalType type{ValueType::Logic, 2, false, LogicDomain::TwoState, {2}};
+            const auto input = f.graph.createValue(f.graph.internSymbol("axis"), coord);
+            f.graph.bindInputPort("axis", input);
+            auto index = input;
+            if (!port) {
+                const auto op = f.add(grh::op::bitNot, "internal", {input}, false);
+                index = f.graph.createTemporaryValue(coord);
+                f.graph.addResult(op, index);
+            }
+            grh::setStateLogicalType(f.graph, f.add(grh::op::registerDecl, "bank", {}, false), type);
+            const auto write = f.add(sim::op::registerWriteArrayPort, "write",
+                {f.value(f.clk), f.enable, index, f.data}, false);
+            f.graph.setAttr(write, "regSymbol", std::string("bank"));
+            f.graph.setAttr(write, "writerOrder", int64_t{0});
+            const auto read = f.add(grh::op::registerReadArrayPort, "sample", {index});
+            f.graph.setAttr(read, "regSymbol", std::string("bank"));
+            f.write("consumer", "reg", f.rst, f.enable, f.value(read));
+            const auto base = f.graph.createValue(f.graph.internSymbol("base"), type);
+            f.graph.bindInputPort("base", base);
+            const auto one = f.add(grh::op::constant, "one", {});
+            f.graph.setAttr(one, "constValue", std::string("1'b1"));
+            const std::array update{grh::CombArrayUpdateEntry{f.value(one), std::span(&index, 1), f.data}};
+            const auto updated = grh::createCombArrayUpdate(f.graph, base, update);
+            const auto patch = f.graph.valueDef(updated);
+            f.graph.bindOutputPort("result", updated);
+            const auto schedule = runEventTwoLayerPartition(f);
+            const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+            const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local);
+            require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(), "Invalid index plan");
+            for (const auto op : {write, patch}) {
+                std::string code;
+                const auto collect = [&](const auto& statements) {
+                    for (const auto& line : statements)
+                        if (line.operation == op) code += line.code;
+                };
+                for (const auto& node : shape.nodes) collect(node);
+                collect(shape.output);
+                require(!code.empty() && (code.find(" < 2)") != code.npos) == (port || width > 1) &&
+                        code.find("true &&") == code.npos, "Unexpected dynamic write bound: " + code);
+                if (op == write)
+                    require(code.find("next != cell") != code.npos && code.find("if (next !=") == code.npos &&
+                            code.find("change_mask & ") != code.npos && code.find("grh_active_mask_") == code.npos,
+                            "A single leaf must notify its only Compute reader directly: " + code);
+            }
+        }
     }
 }
 
@@ -3294,15 +3385,17 @@ void testEventActivityPlanRoundTrip()
     require(countText(prologue, "std::uint64_t " + field + " = 0;") == 1 &&
             countText(epilogue, directUpdate(sameWord) + field + ");") == 1,
             "State and value activity did not share one activity-word accumulator");
-    requireChangedStateGuard(inlineWriteCode, field + " |= ");
+    require(inlineWriteCode.find("const auto change_mask = -static_cast<std::uint64_t>(next != grh_state_") !=
+                std::string::npos && inlineWriteCode.find("if (next !=") == std::string::npos,
+            "Scalar publication must mask both the accumulated word and the single-site word");
     require(writerOnlyCode.find("const auto change_mask = -static_cast<std::uint64_t>(next != grh_state_") !=
                 std::string::npos && writerOnlyCode.find("if (next !=") == std::string::npos,
             "The register-only state notification must be masked");
     require(inlineValueCode.find("-static_cast<std::uint64_t>(next != " + shape.boundarySlots[inlineBoundary] + ")") !=
             std::string::npos, "Scalar boundary notification lost the value change predicate");
 
-    const auto stateSame = activityLiteral(inlineWriteCode, field + " |= ");
-    const auto stateBefore = activityLiteral(inlineWriteCode, directUpdate(beforeWord));
+    const auto stateSame = activityLiteral(inlineWriteCode, field + " |= change_mask & ");
+    const auto stateBefore = activityLiteral(inlineWriteCode, directUpdate(beforeWord) + "change_mask & ");
     const auto valueSame = activityLiteral(inlineValueCode, field + " |= change_mask & ");
     const auto valueAfter = activityLiteral(inlineValueCode, directUpdate(afterWord) + "change_mask & ");
     require(activityLiteral(writerOnlyCode, field + " |= change_mask & ") == (bit(publisher - 1) | bit(nearConsumer)),
@@ -3700,7 +3793,7 @@ void testEventConeCopies()
             ownerOf(scalarSchedule, localizedRead) == ownerOf(scalarSchedule, scalarSnapshot),
             "A narrow scalar state read shared across write domains must be localized once");
 
-    for (const int readers : {3, 8, 9}) {
+    for (int readers = 2; readers <= 9; ++readers) {
         EventFixture multi;
         const auto load = multi.read("load", "reg");
         for (int i = 0; i < readers; ++i) {
@@ -3712,7 +3805,71 @@ void testEventConeCopies()
         const auto packed = pack(multi, "-boundary-cost=8", "-epsilon=0.000001");
         require(packed.copies.size() == (readers <= 8 ? std::size_t(readers - 1) : 0),
                 "A zero remaining budget must only exempt up to seven local read copies");
+
+        EventFixture masked;
+        const auto shared = masked.value(masked.read("load", "reg"));
+        std::vector<OperationId> writes;
+        for (int i = 0; i < readers; ++i) {
+            const auto id = std::to_string(i);
+            const auto array = masked.add(grh::op::registerDecl, "bank" + id, {}, false);
+            grh::setStateLogicalType(masked.graph, array, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+            const auto fire = masked.value(masked.edge("edge" + id, masked.input("clock" + id)));
+            const auto write = masked.add(sim::op::registerWriteArrayMaskPort, "write" + id,
+                                          {fire, shared, shared, shared, shared}, false);
+            masked.graph.setAttr(write, "regSymbol", "bank" + id);
+            masked.graph.setAttr(write, "writerOrder", int64_t{0});
+            writes.push_back(write);
+        }
+        const auto localized = pack(masked, "-boundary-cost=8", "-epsilon=0.000001");
+        std::vector<ValueId> roots;
+        for (const auto write : writes) {
+            const auto args = masked.graph.opOperands(write);
+            require(args[1] == args[2] && args[1] == args[3] && args[1] == args[4],
+                    "One writer needs the same copy for its enable, index, data and mask");
+            if (std::ranges::find(roots, args[1]) == roots.end())
+                roots.push_back(args[1]);
+        }
+        require(roots.size() == (readers <= 8 ? writes.size() : 1) && localized.copies.size() + 1 == roots.size() &&
+                std::ranges::find(roots, shared) != roots.end(), "Local read budget must count destinations, not slots");
     }
+
+    EventFixture slots;
+    slots.declareRegister("partner");
+    const auto bankOp = slots.add(grh::op::registerDecl, "mem", {}, false);
+    grh::setStateLogicalType(slots.graph, bankOp, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto root = slots.value(slots.read("load", "reg"));
+    const auto arrayWrite = slots.add(sim::op::registerWriteArrayMaskPort, "arrayWrite",
+        {slots.value(slots.clk), root, root, slots.data, root}, false);
+    slots.graph.setAttr(arrayWrite, "regSymbol", std::string("mem"));
+    slots.graph.setAttr(arrayWrite, "writerOrder", int64_t{0});
+    const auto paired = slots.write("paired", "partner", slots.clk, root, slots.data);
+    for (const auto op : {arrayWrite, paired}) slots.graph.setAttr(op, simplify::writeGroupAttr, int64_t{7});
+    const auto other = slots.write("other", "reg", slots.rst, root, root);
+    const auto splitSlots = pack(slots, "-boundary-cost=8", "-epsilon=0.000001");
+    const auto args = slots.graph.opOperands(arrayWrite);
+    const auto peer = slots.graph.opOperands(other);
+    require(args[1] == args[2] && args[1] == args[4] && args[1] == slots.graph.opOperands(paired)[1] &&
+            peer[1] == peer[2] && peer[1] != args[1] && splitSlots.copies.size() == 1 &&
+            ownerOf(splitSlots, paired) == ownerOf(splitSlots, arrayWrite) &&
+            partition::planGuardedWrites(slots.graph, splitSlots.nodes.at(ownerOf(splitSlots, arrayWrite)), {}, true)
+                .runs.size() == 1, "One read must serve enable, index and mask without splitting the shared guard");
+
+    EventFixture top;
+    const auto sharedTop = top.value(top.read("top_read", "reg"));
+    const auto gated = top.write("gated", "reg", top.clk, sharedTop, top.data);
+    for (int i = 0; i < 2; ++i) {
+        const auto id = std::to_string(i);
+        const auto inv = top.invert("invert" + id, sharedTop);
+        grh::setStateLogicalType(top.graph, top.add(grh::op::latch, "q" + id, {}, false), top.bit);
+        const auto latch = top.add(sim::op::latchWritePort, "update" + id,
+                                   {i ? top.data : top.enable, top.value(inv)}, false);
+        top.graph.setAttr(latch, "latchSymbol", "q" + id);
+        top.graph.setAttr(latch, "writerOrder", int64_t{0});
+    }
+    const auto splitTop = pack(top, "-boundary-cost=8", "-epsilon=0.000001");
+    require(splitTop.copies.size() == 2 && top.graph.opOperands(gated)[1] !=
+            top.graph.opOperands(top.graph.findOperation("invert0"))[0],
+            "Two Top readers and a gated writer must each own a private load");
 
     EventFixture sameGate;
     const auto table = sameGate.add(grh::op::registerDecl, "table", {}, false);
@@ -4573,6 +4730,7 @@ int main()
         testEventContractionLargeFanout();
         testEventContractionPublication();
         testEventContractionSharedSources();
+        testEventGuardedDataCost();
         testEventPackingWakeAndGuard();
         testEventSiblings();
         testEventPackingStructuralOverlap();
@@ -4587,6 +4745,7 @@ int main()
         testWriteSegments();
         testScalarExpressions();
         testEventArrayWriteAddress();
+        testUnsignedWriteBounds();
         testEventMixedLocalPlanning();
         testEventWriteCones();
         testSharedWriteCones();

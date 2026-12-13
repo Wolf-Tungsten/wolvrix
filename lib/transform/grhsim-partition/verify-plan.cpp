@@ -868,12 +868,14 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                 needsEvent |= direct && row.eventResample;
                 const bool masked = direct && !code.front().commitWrite && useBranchlessStateWrite(
                     graph, write, grh::stateLogicalType(graph, schedule.states[state].declaration),
-                    activity, state, slot, mergedWords, stateRows.contains(state));
+                    activity, state, slot, stateRows.contains(state));
                 const auto notify = direct
                     ? activity.stateChanged(state, slot, mergedWords, frame, write, masked ? "change_mask" : "")
                     : frame + stateFlag(state) + " = true;\n";
                 maySetAgain |= hasContinuationCode(notify, "again ");
                 covered &= hasActivityCode(code, notify);
+                if (masked && !notify.empty())
+                    covered &= hasActivityCode(code, "const auto change_mask = -static_cast<std::uint64_t>(next != ");
                 if (code.front().commitWrite) {
                     const auto tail = (activity.preciseRoundContinuation ? "" : "changed = true;\n") + notify + "}\n";
                     covered &= code.front().code.ends_with(tail);

@@ -376,6 +376,9 @@ public:
             std::array<std::array<int64_t, 2>, assemblyRewriteNames.size()> assemblyRewrites{};
             std::array<int64_t, readRewriteNames.size()> readRewrites{};
             StateReport state;
+            const bool keepDeclared = keepDeclaredSymbols();
+            auto stateOptions = options_.state;
+            stateOptions.keepDeclared = keepDeclared;
             for (auto* graph : selected) {
                 if (options_.step == Step::Projection) {
                     result.changed |= projectTwoState(*graph, options_.threads);
@@ -392,16 +395,16 @@ public:
                         result.changed |= normalizeGraph(*graph, options_.threads);
                         break;
                     case Step::Eliminate:
-                        result.changed |= eliminateGraph(*graph, options_.threads, options_.requireDeadOperation);
+                        result.changed |= eliminateGraph(*graph, options_.threads, options_.requireDeadOperation, keepDeclared);
                         break;
                     case Step::Share:
-                        result.changed |= shareGraph(*graph, options_.threads);
+                        result.changed |= shareGraph(*graph, options_.threads, keepDeclared);
                         break;
                     case Step::Cheapen:
-                        result.changed |= cheapenGraph(*graph, options_.threads);
+                        result.changed |= cheapenGraph(*graph, options_.threads, keepDeclared);
                         break;
                     case Step::State:
-                        result.changed |= optimizeState(*graph, options_.threads, options_.state);
+                        result.changed |= optimizeState(*graph, options_.threads, stateOptions);
                         break;
                     case Step::Verify:
                         for (const auto& issue : verifyGraph(*graph, options_.threads)) {

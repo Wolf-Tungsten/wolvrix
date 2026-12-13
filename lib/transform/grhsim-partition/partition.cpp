@@ -165,7 +165,7 @@ bool foldsIntoStaticSlice(const Graph& graph, OperationId producer, OperationId 
 }
 
 uint32_t inlineReader(const Graph& graph, OperationId producer, std::span<const uint32_t> positions,
-                      const simplify::LocalValueSet& protectedValues)
+                      const simplify::LocalValueSet& protectedValues, bool keepDeclared)
 {
     const auto kind = graph.opKind(producer);
     if (kind != op::assign && kind != op::concat && kind != op::bitNot)
@@ -177,8 +177,8 @@ uint32_t inlineReader(const Graph& graph, OperationId producer, std::span<const 
     if (operationEffect(graph, producer) != OpEffect::Pure ||
         !simplify::scalarLogic(graph, result) || protectedValues.contains(result) ||
         graph.valueIsInput(result) || graph.valueIsOutput(result) || graph.valueIsInout(result) ||
-        graph.isDeclaredSymbol(graph.valueSymbol(result)) ||
-        graph.isDeclaredSymbol(graph.operationSymbol(producer)))
+        (keepDeclared && (graph.isDeclaredSymbol(graph.valueSymbol(result)) ||
+                          graph.isDeclaredSymbol(graph.operationSymbol(producer)))))
         return noUnit;
     const auto users = graph.valueUsers(result);
     if (users.empty())
@@ -208,12 +208,12 @@ bool nativeExpression(const Graph& graph, OperationId operation)
 }
 
 uint32_t expressionReader(const Graph& graph, OperationId producer, std::span<const uint32_t> positions,
-                          const simplify::LocalValueSet& protectedValues)
+                          const simplify::LocalValueSet& protectedValues, bool keepDeclared)
 {
     const auto result = graph.opResults(producer).front();
     if (protectedValues.contains(result) || graph.valueIsInput(result) || graph.valueIsOutput(result) ||
-        graph.valueIsInout(result) || graph.isDeclaredSymbol(graph.valueSymbol(result)) ||
-        graph.isDeclaredSymbol(graph.operationSymbol(producer)))
+        graph.valueIsInout(result) || (keepDeclared && (graph.isDeclaredSymbol(graph.valueSymbol(result)) ||
+                          graph.isDeclaredSymbol(graph.operationSymbol(producer)))))
         return noUnit;
     const auto users = graph.valueUsers(result);
     return users.size() == 1 ? positions[users.front().operation.index] : noUnit;
@@ -1285,7 +1285,7 @@ void packOrderedSemanticNodes(const Graph& graph, Schedule& schedule, const guid
 }
 
 void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads, std::istream* profileInput,
-                    const guide::Model& model, std::ostream* semanticOwnership)
+                    const guide::Model& model, std::ostream* semanticOwnership, bool keepDeclared)
 {
     const auto capacity = schedule.capacityLimit();
     const bool legacy = schedule.partitionMode == PartitionMode::Legacy;
@@ -1925,7 +1925,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 simplify::parallelFor(units.size(), threads, [&](std::size_t i) {
                     if (!native[i])
                         return;
-                    const auto reader = expressionReader(graph, units[i], positions, protectedValues);
+                    const auto reader = expressionReader(graph, units[i], positions, protectedValues, keepDeclared);
                     if (reader != noUnit && native[reader] && intervals[i] == intervals[reader])
                         inlineReaders[i] = reader;
                 });
@@ -1944,7 +1944,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 simplify::parallelFor(units.size(), threads, [&](std::size_t i) {
                     if (rows[i].kind == NodeKind::Combinational && !rows[i].external &&
                         !fixedPointComponents[rows[i].component])
-                        inlineReaders[i] = inlineReader(graph, units[i], positions, protectedValues);
+                        inlineReaders[i] = inlineReader(graph, units[i], positions, protectedValues, keepDeclared);
                 });
             }
             capacityWeights = weights;

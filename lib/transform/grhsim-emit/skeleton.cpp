@@ -1939,18 +1939,21 @@ std::span<const ActivityPlan::StateWordMask> ActivityPlan::stateMasks(std::size_
 
 std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot,
                                        std::span<const std::size_t> aggregatedWords, std::string_view frame,
-                                       core::OperationId write) const
+                                       core::OperationId write, std::string_view maskExpr) const
 {
     const auto& row = states.at(state);
     const auto writerWord = writerSlot == partition::noNode ? partition::noNode : writerSlot / activityWordBits;
     const auto masks = stateMasks(state, write);
     std::string result;
     if (eventTwoLayer) {
-        if (row.eventResample) result = "need_event_ = true;\n";
+        const auto request = [&] {
+            return maskExpr.empty() ? std::string(" = true;\n") : " |= (" + std::string(maskExpr) + " != 0);\n";
+        };
+        if (row.eventResample) result = "need_event_" + request();
         if (const auto it = eventStateBlocks.find(state); it != eventStateBlocks.end())
-            result += dirtyBlocks("event_dirty_", it->second);
+            result += dirtyBlocks("event_dirty_", it->second, maskExpr);
         if (const auto it = outputStateBlocks.find(state); it != outputStateBlocks.end())
-            result += "need_output_ = true;\n" + dirtyBlocks("output_dirty_", it->second);
+            result += "need_output_" + request() + dirtyBlocks("output_dirty_", it->second, maskExpr);
     } else if (preciseRoundContinuation && (writerSlot == partition::noNode || row.eventResample || observableEventPulses))
         result = "changed = true;\n";
     if (row.tableBegin != partition::noNode && !leafReaders.contains(write)) {
@@ -1978,7 +1981,9 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
         const auto word = stateMask(stateWord, writerSlot);
         if (!word.mask) continue;
         if (std::ranges::find(aggregatedWords, word.word) != aggregatedWords.end()) {
-            result += accumulate(writerSlot, word.word, std::to_string(word.mask) + "ULL", frame);
+            auto bits = std::to_string(word.mask) + "ULL";
+            if (!maskExpr.empty()) bits = std::string(maskExpr) + " & " + bits;
+            result += accumulate(writerSlot, word.word, bits, frame);
             continue;
         }
         result += preciseRoundContinuation || activityWordRegisters

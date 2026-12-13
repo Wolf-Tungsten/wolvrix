@@ -35,7 +35,7 @@ void checkDirtyCones()
     auto& ports = model.model_;
     model.init();
     expect(model.event_dirty_[0] == UINT64_MAX && model.event_dirty_[1] == 1 &&
-           model.output_dirty_[0] == 511 && model.output_port_dirty_[0] == 127, "Incorrect initial tail mask");
+           model.output_dirty_[0] == 1023 && model.output_port_dirty_[0] == 127, "Incorrect initial tail mask");
     model.eval();
     expect(ports.fixed && ports.d0 && !ports.d1 && model.grh_count_event_blocks_ == 65,
            "Initial scan missed a constant, decoder row or Event scope");
@@ -96,6 +96,21 @@ void checkDirtyCones()
     expect(model.need_output_ && model.output_dirty_[0] == 4, "NBA state publication");
     model.eval();
     expect(ports.nba_gate_out, "NBA output import");
+
+    ports.event_state = 1;
+    model.p_input();
+    model.runPublisher(publications[8].publisher);
+    expect(model.need_event_ && model.need_output_ && model.event_dirty_[0] == 2 &&
+           model.output_dirty_[0] == 512, "Changed state did not wake both phases");
+    // Check the same write before sampling the edge, which schedules pulse clearing.
+    auto unchanged = model;
+    unchanged.need_event_ = unchanged.need_output_ = false;
+    unchanged.event_dirty_[0] = unchanged.output_dirty_[0] = 0;
+    unchanged.runPublisher(publications[8].publisher);
+    expect(!unchanged.need_event_ && !unchanged.need_output_ &&
+           !unchanged.event_dirty_[0] && !unchanged.output_dirty_[0], "Unchanged state dirtied a reader");
+    model.eval();
+    expect(ports.state_out, "Missing changed state output");
 
     constexpr auto decoder = slot(publisherWord, 23);
     model.runPublisher(decoder);

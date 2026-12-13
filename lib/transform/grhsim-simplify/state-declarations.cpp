@@ -143,30 +143,47 @@ std::size_t mixHash(std::size_t hash, std::size_t argument)
     return hash ^ (argument + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2));
 }
 
-std::size_t transitionHash(const Graph& graph, const State& state, const Candidate& candidate)
+// Retargeting a duplicate preserves read result IDs. Compare identical scalar
+// views of the same register as one operand on the next sweep.
+using ReadAliases = std::unordered_map<ValueId, ValueId, ValueIdHash>;
+
+ValueId transitionOperand(const ReadAliases& aliases, ValueId value)
+{
+    const auto found = aliases.find(value);
+    return found == aliases.end() ? value : found->second;
+}
+
+std::size_t transitionHash(const Graph& graph, const State& state, const Candidate& candidate,
+                           const ReadAliases& aliases)
 {
     auto hash = std::hash<std::string>{}(candidate.initial);
     hash = mixHash(hash, candidate.type.isSigned);
     hash = mixHash(hash, static_cast<std::size_t>(candidate.type.domain));
     for (const auto writer : state.writers) {
         hash = mixHash(hash, static_cast<std::size_t>(graph.opKind(writer)));
-        for (const auto operand : graph.opOperands(writer)) hash = mixHash(hash, operand.index);
+        for (const auto operand : graph.opOperands(writer))
+            hash = mixHash(hash, transitionOperand(aliases, operand).index);
     }
     return hash;
 }
 
-bool sameTransition(const Graph& graph, const State& first, const State& second)
+bool sameTransition(const Graph& graph, const State& first, const State& second, const ReadAliases& aliases)
 {
     return std::ranges::equal(first.writers, second.writers, [&](OperationId left, OperationId right) {
         return graph.opKind(left) == graph.opKind(right) &&
-               std::ranges::equal(graph.opOperands(left), graph.opOperands(right));
+               std::ranges::equal(graph.opOperands(left), graph.opOperands(right), [&](ValueId a, ValueId b) {
+                   return a == b || transitionOperand(aliases, a) == transitionOperand(aliases, b);
+               });
     });
 }
 
-void eraseState(Graph& graph, const State& state)
+void eraseState(Graph& graph, const State& state, std::vector<ValueId>& pending)
 {
-    for (const auto writer : state.writers)
+    for (const auto writer : state.writers) {
+        const auto operands = graph.opOperands(writer);
+        pending.insert(pending.end(), operands.begin(), operands.end());
         if (!graph.eraseOpUnchecked(writer)) throw std::runtime_error("Cannot erase redundant state writer");
+    }
     if (!graph.eraseOpUnchecked(state.declaration)) throw std::runtime_error("Cannot erase redundant state");
 }
 
@@ -447,8 +464,7 @@ struct WriteRewrite {
 
 bool removeDeadStateReadPorts(Graph& graph)
 {
-    const auto external = externalPortValues(graph);
-    std::vector<OperationId> dead;
+    std::vector<ValueId> dead;
     for (const auto operation : graph.operations()) {
         const auto kind = graph.opKind(operation);
         if (kind != grh::op::registerReadPort && kind != grh::op::registerReadArrayPort &&
@@ -457,15 +473,9 @@ bool removeDeadStateReadPorts(Graph& graph)
         const auto results = graph.opResults(operation);
         if (results.size() != 1) continue;
         const auto value = results.front();
-        if (!graph.valueUsers(value).empty() || external.contains(value) || graph.valueIsOutput(value) ||
-            graph.valueIsInout(value) || graph.isDeclaredSymbol(graph.operationSymbol(operation)) ||
-            graph.isDeclaredSymbol(graph.valueSymbol(value)))
-            continue;
-        dead.push_back(operation);
+        if (graph.valueUsers(value).empty()) dead.push_back(value);
     }
-    for (const auto operation : dead)
-        if (!graph.eraseOpUnchecked(operation)) throw std::runtime_error("Cannot erase dead state reader");
-    return !dead.empty();
+    return reclaimStateOperands(graph, std::move(dead));
 }
 
 std::vector<std::string> scalarStateNames(Graph& graph, OperationId declaration, std::size_t leaves)
@@ -826,6 +836,20 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
 {
     if (!options.invariant && !options.unread && !options.duplicate) return false;
     auto states = collectStates(graph, threads);
+    ReadAliases aliases;
+    if (options.duplicate) {
+        for (const auto& state : states) {
+            if (state.readers.size() < 2) continue;
+            ValueId first;
+            for (const auto op : state.readers) {
+                if (graph.opKind(op) != grh::op::registerReadPort) continue;
+                const auto result = graph.opResults(op).front();
+                if (!graph.valueShape(result).empty()) continue;
+                if (!first) first = result;
+                else if (graph.sameValueType(first, result)) aliases.emplace(result, first);
+            }
+        }
+    }
     std::vector<Candidate> candidates(states.size());
     parallelFor(states.size(), threads, [&](std::size_t i) {
         auto& state = states[i];
@@ -865,18 +889,19 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
             std::ranges::sort(state.writers, {}, [&](OperationId writer) {
                 return readAttribute<int64_t>(view, writer, "writerOrder").value();
             });
-        candidate.hash = transitionHash(view, state, candidate);
+        candidate.hash = transitionHash(view, state, candidate, aliases);
     });
 
     // Compare signatures against earlier retained declarations and commit in
     // graph order. The hash is only an index for the exact transition check.
     std::unordered_multimap<std::size_t, std::size_t> representatives;
+    std::vector<ValueId> pending;
     bool changed = false;
     for (std::size_t i = 0; i < states.size(); ++i) {
         const auto& state = states[i];
         const auto& candidate = candidates[i];
         if (candidate.unread) {
-            eraseState(graph, state);
+            eraseState(graph, state, pending);
             ++stats.unread;
         } else if (candidate.invariant) {
             for (const auto reader : state.readers) {
@@ -884,14 +909,14 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
                 graph.setOpKind(reader, grh::op::constant);
                 graph.setAttr(reader, "constValue", candidate.initial);
             }
-            eraseState(graph, state);
+            eraseState(graph, state, pending);
             ++stats.invariant;
         } else if (candidate.duplicate) {
             const auto [begin, end] = representatives.equal_range(candidate.hash);
             const auto match = std::find_if(begin, end, [&](const auto& entry) {
                 const auto other = entry.second;
                 return candidate.type == candidates[other].type && candidate.initial == candidates[other].initial &&
-                       sameTransition(graph, state, states[other]);
+                       sameTransition(graph, state, states[other], aliases);
             });
             if (match == end) {
                 representatives.emplace(candidate.hash, i);
@@ -899,11 +924,12 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
             }
             const auto name = graph.operationDisplayName(states[match->second].declaration);
             for (const auto reader : state.readers) graph.setAttr(reader, "regSymbol", name);
-            eraseState(graph, state);
+            eraseState(graph, state, pending);
             ++stats.duplicate;
         } else continue;
         changed = true;
     }
+    reclaimStateOperands(graph, std::move(pending));
     return changed;
 }
 } // namespace wolvrix::lib::transform::simplify

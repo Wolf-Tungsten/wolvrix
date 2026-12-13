@@ -196,6 +196,9 @@ struct Fixture {
             graph.addResult(mux, graph.createTemporaryValue(type));
             graph.bindOutputPort("mux" + size, append(output, mux));
         }
+        const auto state = operation(grh::op::registerReadPort, "event_state_output", {});
+        graph.setAttr(state, "regSymbol", std::string("event_state_storage"));
+        graph.bindOutputPort("state_out", append(output, state));
     }
 
     void addBoundary(ValueId source, std::size_t producer, const std::vector<partition::NodeId>& consumers, bool event)
@@ -327,6 +330,9 @@ void generate(std::ostream& out, bool local, bool observable, std::string_view n
         require(compute.find("need_output_ |= (change_mask != 0);") != compute.npos &&
                 compute.find("event_dirty_[0] |= (change_mask & ") != compute.npos &&
                 compute.find("output_dirty_[0] |= (change_mask & ") != compute.npos, "Missing Compute dirty masks");
+        require(compute.find("need_event_ |= (change_mask != 0);") != compute.npos &&
+                compute.find("const auto change_mask = -static_cast<std::uint64_t>(next != grh_state_") != compute.npos,
+                "Missing masked state resample");
         emit::Skeleton api;
         api.fileStem = "grhsim_continuation";
         render::addPublicApi(api, shape, options);

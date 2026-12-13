@@ -970,9 +970,14 @@ public:
                 ++publications_.at(value).readers;
         }
         for (const auto value : phaseValues) {
-            if (auto it = publications_.find(value.index); it != publications_.end())
-                ++it->second.readers;
+            const auto def = graph.valueDef(value);
+            if (!def) continue;
+            const auto producer = ownership.ownerByOp[def.index];
+            if (producer != kNoCensusNode)
+                ++publications_.try_emplace(value.index, Publication{producer}).first->second.readers;
         }
+        for (const auto& [_, publication] : publications_)
+            ++clusters_[publication.producer].published;
     }
 
     long double widening(CensusNode node, const Event& before, const Event& after) const
@@ -1010,7 +1015,11 @@ public:
         const auto combined = distinctWakes(dag, sources_);
         const auto gain = static_cast<long double>(schedule_.boundaryCost) * saved +
                           static_cast<long double>(schedule_.fixedCost) * common;
-        const auto companion = static_cast<long double>(combined - leftWakes_.size()) * left.size +
+        // A fully internal read replaces a boundary load on every target wake.
+        const bool localRead = left.readsState && !left.hasEffects && inputs_[source].empty() &&
+                               saved && saved == internal_.size() && saved == left.published;
+        const auto leftWork = localRead ? 0 : left.size;
+        const auto companion = static_cast<long double>(combined - leftWakes_.size()) * leftWork +
                                static_cast<long double>(leftWakes_.size() - common) * right.size;
         if (gain <= schedule_.wakeCost * (companion + widenedWork))
             return false;
@@ -1026,7 +1035,9 @@ public:
                 --publications_.at(value).readers;
         std::erase_if(mergedInputs_, [&](uint32_t value) { return std::ranges::binary_search(internal_, value); });
         mergedInputs_.swap(inputs_[into]);
-        clusters_[into].size = left.size + right.size;
+        clusters_[into].published = left.published + right.published - saved;
+        clusters_[into].size = leftWork + right.size;
+        clusters_[into].hasEffects = left.hasEffects || right.hasEffects;
         clusters_[into].readsState = left.readsState || right.readsState;
         sources_.swap(clusters_[into].sources);
         return true;
@@ -1056,6 +1067,7 @@ private:
     }
     struct Cluster {
         double size = 0;
+        std::size_t published = 0;
         bool readsState = false;
         bool hasEffects = false;
         bool hasWrites = false;
@@ -1183,28 +1195,33 @@ public:
             cost_->trackReaders(graph, analysis, ownership, phaseValues);
         }
         metrics.semanticNodes = order.size();
-        for (const auto node : order | std::views::reverse) {
-            if (dag_.leaders[node] != node)
-                continue;
-            const auto successor = singleDataNeighbor(links_[node].outgoing);
-            if (successor != kNoCensusNode)
-                consider(node, successor, node, successor, metrics.mergeOut1);
-        }
-        rebuildDag();
-        // A newly contracted cluster can have predecessors that were not
-        // predecessors of its representative in the initial D1 order.
-        const auto afterOut = activeTopologicalOrder();
-        for (const auto node : afterOut) {
-            if (dag_.leaders[node] != node)
-                continue;
-            const auto predecessor = singleDataNeighbor(links_[node].incoming);
-            if (predecessor != kNoCensusNode)
-                consider(predecessor, node, node, predecessor, metrics.mergeIn1);
-        }
-        rebuildDag();
-        if (cost_ && schedule.capacity > 1) {
+        const auto mergeDegreeOne = [&](std::span<const CensusNode> current) {
+            const auto out = metrics.mergeOut1.accepted;
+            for (const auto node : current | std::views::reverse) {
+                if (dag_.leaders[node] != node) continue;
+                const auto successor = singleDataNeighbor(links_[node].outgoing);
+                if (successor != kNoCensusNode)
+                    consider(node, successor, node, successor, metrics.mergeOut1);
+            }
+            if (metrics.mergeOut1.accepted != out) rebuildDag();
+            const auto in = metrics.mergeIn1.accepted;
+            for (const auto node : activeTopologicalOrder()) {
+                if (dag_.leaders[node] != node) continue;
+                const auto predecessor = singleDataNeighbor(links_[node].incoming);
+                if (predecessor != kNoCensusNode)
+                    consider(predecessor, node, node, predecessor, metrics.mergeIn1);
+            }
+            if (metrics.mergeIn1.accepted != in) rebuildDag();
+            return metrics.mergeOut1.accepted != out || metrics.mergeIn1.accepted != in;
+        };
+        mergeDegreeOne(order);
+        // Joining sibling readers can leave a producer with just one successor.
+        for (unsigned round = 0; cost_ && schedule.capacity > 1 && round < 2; ++round) {
+            const auto before = metrics.mergeSiblings.accepted;
             mergeSiblings(schedule.capacityLimit(), metrics.mergeSiblings);
+            if (metrics.mergeSiblings.accepted == before) break;
             rebuildDag();
+            if (!mergeDegreeOne(activeTopologicalOrder())) break;
         }
         for (CensusNode node = 0; node < links_.size(); ++node) {
             auto leader = node;

@@ -1493,6 +1493,44 @@ std::unordered_set<ValueId, ValueIdHash> externalPortValues(const Graph& graph)
     return values;
 }
 
+bool reclaimStateOperands(Graph& graph, std::vector<ValueId> pending)
+{
+    if (pending.empty()) return false;
+    const auto external = externalPortValues(graph);
+    const bool annotated = hasValueMetadata(graph);
+    std::unordered_set<std::string> removed;
+    std::unordered_set<ValueId, ValueIdHash> erased;
+    std::vector<ValueId> results;
+    while (!pending.empty()) {
+        const auto value = pending.back();
+        pending.pop_back();
+        // A still-live operand may reappear after losing its last user.
+        if (erased.contains(value) || !graph.valueUsers(value).empty()) continue;
+        const auto producer = graph.valueDef(value);
+        if (!producer || graph.isDeclaredSymbol(graph.operationSymbol(producer))) continue;
+        const auto kind = graph.opKind(producer);
+        if (kind == fixedPoint || (!dialect::grh::isRegisterReadPortKind(kind) && kind != op::latchReadPort &&
+                                   operationEffect(graph, producer) != OpEffect::Pure)) continue;
+        const auto outputs = graph.opResults(producer);
+        if (std::ranges::any_of(outputs, [&](ValueId result) {
+                return !graph.valueUsers(result).empty() || graph.valueIsInput(result) ||
+                       graph.valueIsOutput(result) || graph.valueIsInout(result) || external.contains(result) ||
+                       graph.isDeclaredSymbol(graph.valueSymbol(result));
+            })) continue;
+        results.assign(outputs.begin(), outputs.end());
+        const auto inputs = graph.opOperands(producer);
+        pending.insert(pending.end(), inputs.begin(), inputs.end());
+        if (!graph.eraseOpUnchecked(producer)) throw std::runtime_error("Cannot erase dead state operand producer");
+        for (const auto result : results) {
+            if (annotated) removed.insert(graph.valueDisplayName(result));
+            erased.insert(result);
+            if (!graph.eraseValue(result)) throw std::runtime_error("Cannot erase dead state operand");
+        }
+    }
+    pruneValueMetadata(graph, removed);
+    return !erased.empty();
+}
+
 bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireDeadOperation)
 {
     const auto operations = graph.operations();

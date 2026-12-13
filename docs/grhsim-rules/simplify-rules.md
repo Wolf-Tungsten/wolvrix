@@ -416,6 +416,8 @@
 ### S-20 删除无需保存的状态
 
 - **做什么**　无观察者的状态直接删除。能证明恒定的状态以初值替代各读口后删除。两种形式均删除声明及全部剩余写口。
+- **级联清理**　S-20、S-21 将被删写口的全部操作数加入工作队列。沿定义逆向回收未声明且不属于固定点的 Pure 运算、寄存器读和锁存读。每个结果都须没有用户、未声明且不被端口或外部映射保护。一起删除结果值并按展示名裁剪 `grhsim.simplify.value-sources` 和 `f54.value-activities`。例如末级写消失后，若其数据仅由 `not(read(q))` 提供，依次回收反相和读口，下一趟即可删除无人读取的 `q`。
+- **收敛**　单次 state 最多执行 16 趟数组拆分与死读清理、写口优化、声明优化。每趟重算轮数保护，拆分清理和声明优化都无改动时停止。入口和出口各计一次规模，命中数跨趟累计，写组在末尾标注。全部独立开关关闭时直接返回。
 - **何时适用**　写口改写后收集状态引用。声明、写口或读口的运算符号已声明，或读结果直接供给 `fixedPoint`，均保护该状态。
 - **变体**
 
@@ -445,7 +447,8 @@
 ### S-21 共享转移等价的寄存器
 
 - **做什么**　完整逻辑类型、格式化初值及有序写序列相同的标量寄存器共用较早保留的声明。改接重复状态读口的 `regSymbol`，删除重复声明和写口。
-- **何时适用**　沿用 S-20 恒定寄存器的符号和固定点保护、声明、读口及初值条件。状态未命中 S-20 的任一删除变体，写口改写后至少有一条写。以哈希索引此前保留的声明，再精确比较完整类型、格式化初值和写序列。序列按 `writerOrder` 排序，序号仅决定顺序，逐条比较写口种类及全部操作数 ID（事件门、使能、数据，以及适用的索引、掩码）。
+- **转移比较**　同一寄存器的同型标量普通读在签名哈希及精确比较中共用首个读结果的 ID。只在比较时替换 ID。上游合并后，下一趟可识别分别使用两个读口的等价下游状态。
+- **何时适用**　沿用 S-20 恒定寄存器的符号和固定点保护、声明、读口及初值条件。状态未命中 S-20 的任一删除变体，写口改写后至少有一条写。以哈希索引此前保留的声明，再精确比较完整类型、格式化初值和写序列。序列按 `writerOrder` 排序，序号仅决定顺序，逐条比较写口种类及全部操作数的规范 ID（事件门、使能、数据，以及适用的索引、掩码）。
 - **参数**　`-duplicate=1`。关闭 `-invariant` 后，能证明保持初值的状态也可参与共享。
 - **例子**　两个同型寄存器 `q0,q1` 初值均为 `8'h00`，分别仅有 `registerWritePort(f,en,d; q0,0)` 和 `registerWritePort(f,en,d; q1,4)`，同用事件门 `f`、使能 `en` 和非恒定数据 `d`。图序先保留 `q0`，`q1` 的读口改指 `q0`，删除 `q1` 及其写口。
 - **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`transitionHash`、`sameTransition`、`optimizeStateDeclarations`、`eraseState`。
@@ -549,7 +552,7 @@
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp` · `buildLocalPlan` | 在已定序节点内执行局部化简，供读写和缓存规划使用。 | S-13、S-14、S-16、S-23、S-24 交错应用，收尾时 S-11 |
 | `grhsim-partition-shape` | `lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::projectedRead` | 在形态扫描中调用化简规则并落实到计划。 | S-16 的布局转发、S-25 的范围化简 |
 
-`scripts/grhsim/simplify.py` 的 `run_simplify` 和 `optimization_loop` 按 `fold → share → cheapen → state` 循环，最多两轮。全轮无改动时结束。驱动采集规范化后和每轮 state 后的统计及各 pass 的改动结果。开启详细 FIRRTL 来源时，也在其余改动的 pass 之后采集来源统计。计时 `simplify/timing.json` 使用 `wolvrix.grhsim.simplify-timing.v1`，计时和来源中的各 pass 标签采用注册名，统计探针与最终统计均用 `grhsim-stats/simplify`。迭代后依次执行 `grhsim-partition-decode`、`grhsim-simplify-verify` 和 `grhsim-stats -part=simplify`。F55 §3.1 的目标是运行至无规则可用。
+`scripts/grhsim/simplify.py` 的 `run_simplify` 和 `optimization_loop` 按 `fold → share → cheapen → state` 循环，最多八轮。全轮无改动时以 `fixed-point` 结束。若第八轮仍有改动则记录 `round-limit`，末次 state 有改动时追加一次带 `-require-dead-operation` 的 fold（迭代编号 9）。驱动采集规范化后和每轮 state 后的统计及各 pass 的改动结果。开启详细 FIRRTL 来源时，也在其余改动的 pass 之后采集来源统计。计时 `simplify/timing.json` 使用 `wolvrix.grhsim.simplify-timing.v1`，计时和来源中的各 pass 标签采用注册名，统计探针与最终统计均用 `grhsim-stats/simplify`。迭代后依次执行 `grhsim-partition-decode`、`grhsim-simplify-verify` 和 `grhsim-stats -part=simplify`。F55 §3.1 的目标是运行至无规则可用。
 
 ## 开关清单
 

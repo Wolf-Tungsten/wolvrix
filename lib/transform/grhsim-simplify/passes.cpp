@@ -192,12 +192,18 @@ RoundProtection roundProtection(const Graph& graph)
 
 bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& options)
 {
+    if (std::ranges::none_of(stateFlags, [&](const auto& flag) { return options.*flag.second; })) return false;
     const auto before = countState(graph, threads);
     StateStats stats;
-    bool changed = splitStateArrays(graph, options, stats);
-    const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
-    changed |= optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
-    changed |= optimizeStateDeclarations(graph, threads, options, protect.unread, stats);
+    bool changed = false;
+    for (unsigned round = 0; round < 16; ++round) {
+        const bool split = splitStateArrays(graph, options, stats);
+        const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
+        const bool writes = optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
+        const bool declarations = optimizeStateDeclarations(graph, threads, options, protect.unread, stats);
+        changed |= split || writes || declarations;
+        if (!split && !declarations) break;
+    }
     const auto after = changed ? countState(graph, threads) : before;
     changed |= annotateWriteGroups(graph, threads, options.groups, stats);
     publishStateCounts(graph, "before", before);

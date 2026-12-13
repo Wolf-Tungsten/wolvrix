@@ -1268,7 +1268,18 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         if (masked) call += ", " + maskValue + ", " + maskOffset;
         return call + ")";
     };
-    const auto notify = candidate.empty() ? writeNotification(op, state, nba) : std::string{};
+    const bool branchless = !nba && candidate.empty() &&
+        partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_,
+                                           aggregatedWords_, coalescesPublication(statePublications_, state.index));
+    const auto notify = branchless
+        ? activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask")
+        : candidate.empty() ? writeNotification(op, state, nba) : std::string{};
+    const auto storeLeaf = [&](const std::string& destination, const std::string& replacement) {
+        if (notify.empty()) return assignment(destination, replacement);
+        return "const auto next = " + replacement + ";\n" +
+               "const auto change_mask = -static_cast<std::uint64_t>(next != " + destination + ");\n" +
+               assignment(destination, "next") + notify;
+    };
     if (state.type.shape.empty()) {
         const auto& current = candidate.empty() ? state.member : candidate;
         const auto scalarNotify = activity_.perfCounters ? "++perf_.touchedScalarStateCount;\n" + notify : notify;
@@ -1277,6 +1288,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
             : data;
         if (!candidate.empty())
             return scoped(guard, preparationWithSample + assignment(candidate, clean(replacement, leaf)));
+        if (branchless)
+            return scoped(guard, preparationWithSample + storeLeaf(state.member, clean(replacement, leaf)));
         if (useBitRangeWrite(leaf, false)) {
             const auto next = masked ? clean(replacement, leaf) : data;
             return scoped(guard, preparationWithSample +
@@ -1314,6 +1327,9 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     if (direct) {
         const auto next = masked ? clean("((cell & ~(" + maskValue + ")) | (" + data + " & " +
                                           maskValue + "))", leaf) : data;
+        if (branchless)
+            return scoped(guard, preparationWithSample +
+                "auto& cell = " + state.member + "[" + access.offset + "];\n" + storeLeaf("cell", next));
         return scoped(guard, preparationWithSample +
             "auto& cell = " + state.member + "[" + access.offset + "];\n" +
             "const auto& next = " + next + ";\n" + guarded("next != cell", "cell = next;\n" + notify));
@@ -1349,6 +1365,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         replacement = clean("((" + destination + " & ~(" + bits + ")) | (" + source + " & " + bits + "))", leaf);
     }
     const auto withChangeCheck = [&](const std::string& onChange) {
+        if (branchless) return storeLeaf(destination, replacement);
         if (useBitRangeWrite(leaf, true)) {
             if (!masked && dataStorage.leafWidth() == leaf.width) replacement = source;
             return guarded(difference(destination, dataOffset, maskOffset),

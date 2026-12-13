@@ -640,6 +640,52 @@ void checkStateOptimizations()
     compareStateSchedules(reference, untouched);
 }
 
+void checkStatePipelines()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const auto clock = f.input("clock");
+    const auto enable = f.input("enable");
+    const auto input = f.input("data", f.byte);
+    auto constant = f.literal("zero", f.byte, "8'h0");
+    auto dead = input, left = input, right = input;
+    for (unsigned i = 0; i < 5; ++i) {
+        const auto stage = [&](std::string prefix, ValueId data, bool output) {
+            const auto name = prefix + std::to_string(i);
+            f.reg(name);
+            f.write(name + "_write", name, 0, {enable, data, clock});
+            return f.read(name, {}, output);
+        };
+        const auto inverted = graph.createTemporaryValue(f.byte);
+        f.op(grh::op::bitNot, "invert" + std::to_string(i), {dead}, inverted);
+        dead = stage("dead", inverted, false);
+        constant = stage("constant", constant, i == 4);
+        left = stage("left", left, i == 4);
+        right = stage("right", right, i == 4);
+    }
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    const auto deadName = graph.valueDisplayName(graph.opResults(graph.findOperation("invert2")).front());
+    const std::vector<std::string> keep{"data", "source"};
+    for (const auto key : {simplify::valueSourcesMetadata, std::string_view("f54.value-activities")})
+        graph.setMetadata(key, std::vector<std::string>{deadName, "dead", "data", "source"});
+    const auto before = StoreJson{}.storeToString(design);
+    require(before && !run(design, "grhsim-simplify-state", {"-coalesce=0", "-self-hold=0", "-identity=0",
+                "-invariant=0", "-unread=0", "-duplicate=0", "-groups=0", "-split-arrays=0"}) &&
+                before == StoreJson{}.storeToString(design), "Disabled state pass edited the pipeline");
+    require(run(design, "grhsim-simplify-state"), "State pipelines were not optimized");
+    run(design, "grhsim-simplify-verify");
+    for (const auto key : {simplify::valueSourcesMetadata, std::string_view("f54.value-activities")})
+        require(graph.metadata(key) == AttributeValue(keep), "Dead operand annotations survived");
+    for (const auto key : {"after.states", "after.writes", "invariant", "duplicate", "unread"})
+        require(graph.metadata("grhsim.simplify.state." + std::string(key)) == AttributeValue(int64_t{5}),
+                "Unexpected state pipeline count for " + std::string(key));
+    require(!graph.findOperation("invert0") && !graph.findOperation("dead0_read") &&
+            graph.opKind(graph.valueDef(graph.outputPortValue("constant4"))) == grh::op::constant &&
+            !run(design, "grhsim-simplify-state"), "One pass did not converge on the pipeline");
+}
+
 void checkArrayStateSplit()
 {
     Design design;
@@ -1113,6 +1159,7 @@ int main()
         checkSharedReadPorts(8, true);
         checkSharedReadPorts(129, true);
         checkStateOptimizations();
+        checkStatePipelines();
         checkArrayStateSplit();
         checkWriteSideEffect();
         checkWriteEventReplay(false);

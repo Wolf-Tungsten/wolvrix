@@ -4,6 +4,7 @@
 #include "../grhsim-emit/shape-internal.hpp"
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "skeleton-decisions.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
@@ -865,8 +866,11 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                 const auto& row = activity.states[state];
                 const bool direct = row.tableBegin == noNode || activity.leafReaders.contains(write);
                 needsEvent |= direct && row.eventResample;
+                const bool masked = direct && !code.front().commitWrite && useBranchlessStateWrite(
+                    graph, write, grh::stateLogicalType(graph, schedule.states[state].declaration),
+                    activity, state, slot, mergedWords, stateRows.contains(state));
                 const auto notify = direct
-                    ? activity.stateChanged(state, slot, mergedWords, frame, write)
+                    ? activity.stateChanged(state, slot, mergedWords, frame, write, masked ? "change_mask" : "")
                     : frame + stateFlag(state) + " = true;\n";
                 maySetAgain |= hasContinuationCode(notify, "again ");
                 covered &= hasActivityCode(code, notify);

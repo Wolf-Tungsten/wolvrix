@@ -123,7 +123,8 @@ struct ActivityPlan {
     WordMask stateMask(const StateWordMask& word, std::size_t writerSlot) const;
     std::string stateChanged(std::size_t state, std::size_t writerSlot,
                              std::span<const std::size_t> aggregatedWords = {},
-                             std::string_view frame = {}, core::OperationId write = {}) const;
+                             std::string_view frame = {}, core::OperationId write = {},
+                             std::string_view maskExpr = {}) const;
 };
 
 struct Statement {

@@ -526,8 +526,7 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         std::map<uint32_t, std::vector<Reader>> groups;
         std::unordered_set<uint32_t> pinned;
         std::vector<uint32_t> sameGateWrites;
-        // Two-use fixed loads can eliminate an entire boundary with one
-        // replica. Give them first claim on the same global size budget.
+        // Visit two-use loads first to localize them before larger cones.
         std::vector<OperationId> candidates;
         for (const auto producer : schedule.units | std::views::reverse) {
             const auto results = graph.opResults(producer);
@@ -551,10 +550,11 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             });
         }
         for (const auto producer : candidates) {
-            if (!remaining)
-                break;
             if (reserved[producer.index])
                 continue;
+            const bool localRead = localizeScalarStateReads &&
+                (cheapScalarStateRead(graph, producer) || cheapIndexedStateRead(graph, producer));
+            if (!remaining && !localRead) continue;
             const auto value = graph.opResults(producer).front();
             const auto uses = graph.valueUsers(value);
             const auto source = owner(producer);
@@ -599,7 +599,8 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             for (std::size_t i = 0; feasible && i < cone.size(); ++i) {
                 const auto member = cone[i];
                 const auto weight = size(member);
-                if (!weight || *weight > remaining - cost || !cloneable(member) || reserved[member.index]) {
+                if (!weight || (!localRead && *weight > remaining - cost) ||
+                    !cloneable(member) || reserved[member.index]) {
                     feasible = false;
                     break;
                 }
@@ -664,11 +665,13 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             } else {
                 groups.erase(*pinned.begin());
             }
-            if (groups.empty() || cost > remaining / groups.size())
+            // Each fixed load replaces a storage load and removes the shared publication.
+            const bool freeRead = localRead && stateRead && cone.size() == 1 && groups.size() <= 7;
+            if (groups.empty() || (!freeRead && cost > remaining / groups.size()))
                 continue;
             for (const auto& [destination, readers] : groups) {
                 splits.push_back({cone, readers});
-                remaining -= cost;
+                if (!freeRead) remaining -= cost;
             }
             for (const auto member : cone)
                 reserved[member.index] = true;

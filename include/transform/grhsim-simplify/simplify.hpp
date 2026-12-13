@@ -67,6 +67,7 @@ bool normalizeGraph(core::Graph& graph, std::size_t threads);
 std::string verifyFixedPoint(const core::Graph& graph, core::OperationId operation);
 
 bool eliminateDeadCode(core::Graph& graph, std::size_t threads, bool requireDeadOperation = false);
+bool reclaimStateOperands(core::Graph& graph, std::vector<core::ValueId> pending);
 bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOperation);
 bool shareGraph(core::Graph& graph, std::size_t threads);
 bool cheapenGraph(core::Graph& graph, std::size_t threads);

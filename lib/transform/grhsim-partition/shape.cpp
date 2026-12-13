@@ -158,6 +158,38 @@ ValueId writeEnable(const Graph& graph, OperationId op) {
 using shape_detail::dataOperand;
 using shape_detail::writeEnable;
 
+bool useBranchlessStateWrite(const Graph& graph, OperationId write, const LogicalType& type,
+                             const ActivityPlan& activity, std::size_t state, std::size_t slot,
+                             std::span<const std::size_t> aggregatedWords, bool deferred) {
+    if (!activity.eventTwoLayer || activity.dynamicCounts || activity.perfCounters || slot == noNode ||
+        type.kind != ValueType::Logic || type.domain != LogicDomain::TwoState || type.leafWidth() > 64)
+        return false;
+    if (!type.shape.empty()) {
+        const auto kind = graph.opKind(write);
+        const bool indexed = kind == sim::op::registerWriteArrayPort || kind == sim::op::registerWriteArrayMaskPort;
+        const auto axes = indexed ? dataOperand(graph, write) - 2 : 0;
+        if (std::ranges::any_of(std::span(type.shape).subspan(axes), [](auto extent) { return extent != 1; }))
+            return false;
+    }
+    if ((deferred || activity.states.at(state).tableBegin != noNode) && !activity.leafReaders.contains(write))
+        return false;
+    bool self = false, others = false;
+    for (const auto& raw : activity.stateMasks(state, write)) {
+        const auto word = activity.stateMask(raw, slot);
+        if (!word.mask) continue;
+        if (!std::ranges::binary_search(aggregatedWords, word.word)) return false;
+        if (word.word == slot / activityWordBits && word.mask == (uint64_t{1} << (slot % activityWordBits)))
+            self = true;
+        else
+            others = true;
+    }
+    // A continuously enabled, self-only counter benefits from skipping unchanged stores.
+    if (self && !others && type.shape.empty() && type.width == 64 && !activity.states[state].eventResample &&
+        !activity.outputStateBlocks.contains(state) && simplify::constantEnable(graph, writeEnable(graph, write)))
+        return false;
+    return true;
+}
+
 LogicalType storageType(const Graph& graph, ValueId value, const ElementWidths* elements) {
     auto type = graph.valueLogicalType(value);
     if (elements) {

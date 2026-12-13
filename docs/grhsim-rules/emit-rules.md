@@ -207,7 +207,7 @@
   | 快照文件 | 本机字节序的 `uint64_t` 序列，七项文件头按版本 1、数组长度、周期号、eval 总数、轮总数、置位尝试、0→1 变更排列，再按节点 ID 依次存整个执行数组、整个变化数组。先以二进制写 `.tmp`，三段完整写入且关闭成功才改名，写、关闭或改名失败后尝试移除已打开的临时文件。失败诊断见末尾校验清单。 |
   | 动态计数节点表 | 已验证且具一致计数骨架时，在模型文件前写 `dynamic-count-nodes.tsv`。旧模式保持表头 `node\tkind\toperations\top_kinds\texamples\toperation_ordinals`，`kind` 为组合／写／调用。`event-two-layer` 使用 `node\tevent\toperations\top_kinds\texamples\toperation_ordinals`，`event` 为 `top` 或 `gate`，由节点的 `sn_event` 判定，不读取旧 `Node::kind` 投影。两种格式均按箱 ID 从 0 开始排列，保留成员数、按名称排序的操作种类计数、样本及按成员顺序的操作序号。操作序号按 `graph.operations()` 从 1 起。样本依次取有有效状态声明的读写或调用（调用优先用 `name`，无属性用操作显示名）、具有命名符号的结果或操作，最后按成员显示名补齐。制表、换行、回车换成空格后去重，至多 3 项。`logperf_counts.py` 同时读取旧 `kind` 和新 `event` 表头，快照数组继续以箱 ID 索引。写流诊断见末尾校验清单。 |
 
-- **参数** `-dynamic-counts`、`--dynamic-counts`、`--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS` 默认 0。`-elide-perf-counters`、`--elide-perf-counters`、`--event-staged-elide-perf-counters`、`GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 直接 pass 默认 0，GRHSIM Python 驱动默认不传，Make 空。运行时 `WOLVRIX_GRHSIM_COUNTS_PATH` 默认空，`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET` 默认 0，`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` 默认 1。环境数字须完整解析为无符号十进制数，失败取默认，实际步长至少为 1。
+- **参数** `-dynamic-counts`、`--dynamic-counts`、`--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS` 默认 0。`-elide-perf-counters`、`--elide-perf-counters`、`--event-staged-elide-perf-counters`、`GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 默认省略计数（1）。动态计数强制保留。其余情况先取显式选项，再取非空环境开关，0 保留、1 省略。未指定时 `WOLVRIX_GRHSIM_PERF=1` 或驱动的 `-DWOLVRIX_GRHSIM_PERF=1` 令 shape 和 skeleton 都保留计数。运行时 `WOLVRIX_GRHSIM_COUNTS_PATH` 默认空，`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET` 默认 0，`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` 默认 1。环境数字须完整解析为无符号十进制数，失败取默认，实际步长至少为 1。
 - **例子** 在路径前缀 `run/counts`、offset 为 98、stride 为 2 时成功收敛到 `evalCount=16098` → 周期 8000，同次写 `run/counts.8000.bin` 和 `run/counts.latest.bin`。
 - **窗口采样** `GRHSIM_EVENT_SAMPLE=1` 给形态规划和发射 pass 传 `-sample-state=1`，两处默认 0，取值须一致。开启时从求值入口选择普通调用路径或采样调用路径，后者记录化简图对象的窗口期初值、取值变化、守卫通过的写入及外部调用。稳定对象键、位宽及未覆盖原因写入 `sample-objects.tsv`。关闭时沿用原模型文件。
 - **窗口参数** `GRHSIM_SAMPLE_PATH` 指定二进制记录路径，空路径关闭运行时记录。`GRHSIM_SAMPLE_START` 的零基起始周期默认 0，`GRHSIM_SAMPLE_LENGTH` 的窗口长度默认 0，`GRHSIM_SAMPLE_COUNT` 的窗口数默认 1，`GRHSIM_SAMPLE_INTERVAL` 的起点间隔默认等于长度，非空窗口要求间隔至少等于长度。`GRHSIM_SAMPLE_EVALS_PER_CYCLE` 默认 1，独立 ROB 回放传 2，先低相位再高相位。
@@ -270,13 +270,13 @@
   | --- | --- |
   | 局部计划指定替换源 | 首先检查 `LocalMember::replacement`，命中时直接发布对应值 |
   | 局部计划指定替换表达式 | 依次识别行读投影、常量、状态单叶读和定宽位片。行读及单叶读见 E-13。位片仅接收单段 `concat`、`bitNot/And/Or/Xor/Xnor`、`mux`。非零 `part.low` 先右移，超宽值按需收窄，再转成对应 `part.width` 的算术承载 |
-  | `mux(c,t,f)` | 先查规范条件，可分别替换两臂。普通及定宽位片选择在结果和两臂为至多 64 位的二态标量时，用 `mask = -U(c != 0)`，发射 `(U(t) & mask) \| (U(f) & ~mask)`；`U` 为无符号算术承载类型。其他类型走 `?:`。已有 `And/Or`、`AndNot/OrNot`、`Condition/NotCondition` 化简继续优先使用。 |
+  | `mux(c,t,f)` | 先查规范条件，可分别替换两臂。普通选择用 `?:`，条件、两臂和结果均为 ≤64 位无形状二态 Logic 且使用变量或直接槽读时，对条件加 `__builtin_unpredictable` 提示。投影表达式及其他类型用普通三目。条件仅求值一次。已有 `And/Or`、`AndNot/OrNot`、`Condition/NotCondition` 化简继续优先使用。 |
   | 普通 Compute 路径有局部计划 | 读值先解析规范别名，装载命中用缓存，否则按局部、当前阶段、Compute 顺序找存储。三处均缺时报 `Stage-three operand has no storage: …`。谓词优先读谓词缓存，其次对读值判非零 |
   | 已规划装载或谓词缓存 | 按首位置先发装载、后发谓词，通常是 `const auto grh_load_…` 和 `const bool grh_condition_…`。独立写的守卫缓存留在守卫内，分段时外层或共享守卫的缓存按寿命放入帧或片段内槽。启用来源时，独立发射的无守卫缓存记录消费者 |
 
 - **参数** 直接 local pass 的 `-loads`、`-selects` 默认 1，GRHSIM Python 驱动与 Make 无独立转发。局部规划的其他开关见分图表。宽度、复用次数和守卫由分图规划。来源开关见 E-24。
-- **例子** `mux(c,t,f)` 的两个候选均为 8 位标量时，`c=1` 生成全一掩码保留 `t`，`c=0` 生成全零掩码保留 `f`。仍可复用已缓存的条件 `grh_condition_c`。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`scalarSelect`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::publish`、`condition`、`cacheAssignment`、`renderSegmentStorage`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::value`、`Lowering::predicate`、`Lowering::storage`。
+- **例子** `mux(c,t,f)` 使用已缓存的布尔条件 `c` 和两个 8 位变量 `t`、`f` 时发射 `__builtin_unpredictable(c) ? t : f`。`c` 为真选 `t`，否则选 `f`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::publish`、`condition`、`cacheAssignment`、`renderSegmentStorage`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::value`、`Lowering::predicate`、`Lowering::storage`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`emitCache`、`lowerWrites`；`include/transform/grhsim-partition/local.hpp` · `LocalNode::canonical`。
 
 ### E-13 扁平数组读取、构造和组合更新
@@ -446,7 +446,7 @@
 
 ### E-21 初始化与状态导出
 
-- **做什么** `init()` 复位运行时和调度状态并执行有序初值记录；`dumpState(stream)` 按已定语句将当前状态写入宿主文件流。
+- **做什么** `init()` 复位运行时和调度状态并执行有序初值记录；`dumpState(stream)` 依声明顺序遍历静态常量描述符表，将当前状态写入宿主文件流。
 - **何时适用** `init()` 依序运行 `runtime_.reset()`、按需清性能计数、将活动字全置一、在 `event-two-layer` 下置 `need_event_ = true`、调用 `initialize_storage()`，按需清动态计数和采样状态。运行时标识取模型文件名去掉 `grhsim_` 前缀；复位会关文件、求值次数归零、将 RNG 恢复为 `0x9e3779b97f4a7c15`、启用监视并清待刷新标记、回调、旧快照及 strobe 队列。状态池先 `.fill({})`，再按记录初始化。显式记录须满足末尾的 InitSpec 校验。
 - **变体**
 
@@ -457,11 +457,11 @@
   | 省略初值，或数组首条是文件读取／只覆盖部分叶的非常量项 | 先按类型合成缺省常量或整数组填充，两态逻辑／Real 为 0，String 为空；GRH 的四态缺省为 `x`，本发射路线要求二态逻辑。文件初始化及状态导出按下列变体。 |
   | 文件初始化（Readmem） | 显式 `InitSpec` 的类型属性向量须齐全、等长，`-1` 表示缺省范围。要求有效数组、非空路径及 `hex/bin` 格式（16/2），首项为 readmem 时先补缺省填充。缺省 `first=0,count=rows-first`，范围合法且 `count>0` 才调用 `readmem(ptr,rows,path,radix,0,first,first+count-1)` 并逐叶清理整个状态数组的位宽 |
   | 文件 token 读取 | 按空白切词、跳过行/块注释，`@address` 设十六进制地址。起始地址 `max(origin,start)`，仅在 `address≥origin`、`address-origin<count`、`start≤address≤end` 时解析数据并写入。数据词忽略下划线，X/Z/? 当零。地址达到 `size_t` 最大值后停止推进，下一显式地址恢复访问 |
-  | 状态导出 | `stream` 为 `nullptr` 时返回，否则按已定顺序输出。标量 `dump`、数组 `dumpArray` 输出 `名称=值` 后换行。标量 Logic 用十六进制，Real、String 用各自格式；数组从扁平最高位按十六进制输出，省前导零，全零为 `0`。初始化和导出按 P-23 分批。 |
+  | 状态导出 | `stream` 为 `nullptr` 时返回，否则按已定顺序输出。标量 `dump`、数组 `dumpArray` 输出 `名称=值` 后换行。标量 Logic 用十六进制，Real、String 用各自格式；数组从扁平最高位按十六进制输出，省前导零，全零为 `0`。初始化按 P-23 分批。导出表每行依次为显示名、类型池号、池内槽、逻辑叶宽及符号标志。Real 和 String 的叶宽字段填 0。每次导出只绑定当前实例的池首址与类型读取函数，通过常量引用访问标量、扁平数组、原生 `_BitInt` 和 `LargeBits`。无状态时省去表和循环。 |
 
 - **参数** 范围默认 `start=0` 和 `count=叶数-start`，标量算一叶。随机标志只用于 Fill，种子只用于 Random 或随机 Fill。初始化和状态导出无独立开关，计数控制见 E-09。
-- **例子** `q:4×UInt<8>` 的首条记录为 `Fill(value=3,start=1,count=2)` 时，先将四叶填 0，再写 `q[1]`、`q[2]` 为 3。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `addState`、`literal`、`clean`、`quoteCpp`、`displayArgument`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addPhase`；`lib/emit/grhsim-emit/runtime_text.hpp` · `nextRandom`、`Runtime::random`、`Runtime::reset`、`Runtime::closeFiles`、`readmem`、`ReadmemTokens::next`、`detail::visitReadmem`、`detail::parseReadmem`、`detail::readmemDigit`、`readAddress`、`dump`、`renderArgument`、`dumpArray`。
+- **例子** `q:4×UInt<8>` 的首条记录为 `Fill(value=3,start=1,count=2)` 时，先将四叶填 0，再写 `q[1]`、`q[2]` 为 3。若 `q` 在池 0 的槽 2 中，导出表项为 `{"q",0,2,8,false}`，输出 `q=30300` 和换行。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `addState`、`finishStateDump`、`literal`、`clean`、`quoteCpp`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addPhase`；`lib/emit/grhsim-emit/runtime_text.hpp` · `nextRandom`、`Runtime::random`、`Runtime::reset`、`Runtime::closeFiles`、`readmem`、`ReadmemTokens::next`、`detail::visitReadmem`、`detail::parseReadmem`、`detail::readmemDigit`、`readAddress`、`dump`、`renderArgument`、`dumpArray`、`dumpPool`、`dumpFields`。
 - **相关代码** `lib/dialect/grh/builders.cpp` · `stateInitSpec`、`explicitStateInitSpec`、`validateInitSpec`。
 
 ### E-22 端口采样与公开输出发布

@@ -506,18 +506,30 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         std::vector<ValueId> inputs;
         std::map<uint32_t, std::vector<Reader>> groups;
         std::unordered_set<uint32_t> pinned;
+        std::vector<uint32_t> sameGateWrites;
+        // Two-use fixed loads can eliminate an entire boundary with one
+        // replica. Give them first claim on the same global size budget.
+        std::vector<OperationId> candidates;
         for (const auto producer : schedule.units | std::views::reverse) {
+            const auto results = graph.opResults(producer);
+            if (results.size() == 1 && graph.valueUsers(results.front()).size() >= 2 && cloneable(producer))
+                candidates.push_back(producer);
+        }
+        std::stable_partition(candidates.begin(), candidates.end(), [&](OperationId op) {
+            return graph.opKind(op) == op::registerReadArrayPort &&
+                   graph.valueUsers(graph.opResults(op).front()).size() == 2;
+        });
+        for (const auto producer : candidates) {
             if (!remaining)
                 break;
-            const auto results = graph.opResults(producer);
-            if (results.size() != 1 || graph.valueUsers(results.front()).size() < 2 ||
-                reserved[producer.index] || !cloneable(producer))
+            if (reserved[producer.index])
                 continue;
-            const auto value = results.front();
+            const auto value = graph.opResults(producer).front();
             const auto uses = graph.valueUsers(value);
             const auto source = owner(producer);
             groups.clear();
             pinned.clear();
+            sameGateWrites.clear();
             for (const auto& use : uses) {
                 const auto op = use.operation;
                 const auto* reader = events.find(op);
@@ -533,11 +545,12 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
                 const auto destination = owner(op);
                 if ((!writeData && !pureReader) || destination == kNoCensusNode || destination == source ||
                     ownership.decodeFamilyByNode[destination] != kNoCensusNode || sharedPhase[op.index] ||
-                    events.outsideUserReasons(op, use.operandIndex) || events.event(domain).kind != EventKind::Gate ||
-                    (writeData && eventContains(events.event(domain), events.event(events.find(producer)->userEvent)))) {
+                    events.outsideUserReasons(op, use.operandIndex) || events.event(domain).kind != EventKind::Gate) {
                     pinned.insert(destination);
                     continue;
                 }
+                if (writeData && eventContains(events.event(domain), events.event(events.find(producer)->userEvent)))
+                    sameGateWrites.push_back(destination);
                 groups[destination].push_back({op, use.operandIndex});
             }
             for (const auto destination : pinned)
@@ -551,6 +564,7 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             inputs.clear();
             std::size_t cost = 0;
             bool feasible = true;
+            bool indexedRead = false;
             for (std::size_t i = 0; feasible && i < cone.size(); ++i) {
                 const auto member = cone[i];
                 const auto weight = size(member);
@@ -562,6 +576,12 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
                 if (static_cast<long double>(schedule.wakeCost) * cost >= schedule.boundaryCost) {
                     feasible = false;
                     break;
+                }
+                // cloneable proved every axis constant, including equal-width
+                // assign views. The emitted load uses only the fixed offset.
+                if (graph.opKind(member) == op::registerReadArrayPort) {
+                    indexedRead = true;
+                    continue;
                 }
                 for (const auto input : graph.opOperands(member)) {
                     const auto def = graph.valueDef(input);
@@ -577,6 +597,10 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             }
             if (!feasible)
                 continue;
+            // A private fixed-offset load can also remove a publication
+            // between two distinct semantic nodes on the very same edge.
+            if (!indexedRead)
+                pinned.insert(sameGateWrites.begin(), sameGateWrites.end());
             std::ranges::sort(cone, {}, [&](OperationId op) { return rank[op.index]; });
             // One destination removes at most one notification. Require all
             // external inputs to be available there already. Leave an original

@@ -114,7 +114,7 @@
 | `-inline-limits` | 关 | 活动派发内联预算，P-25、E-08 | `grhsim-partition-skeleton` |
 | `-round-continuation` | `legacy` | 续轮模式，P-14、P-18、P-25、E-19 | `grhsim-partition-shape` |
 | `-segment-large-supernodes` | `event-two-layer` 开，旧模式关 | 是否启用大箱函数切分，显式 `0` 或 `1` 覆盖缺省值，P-23、E-06 | `grhsim-partition-shape` |
-| `-activity-word-registers`、`-elide-perf-counters` | 均关 | 局部活动字与性能计数，P-18、P-25、E-08、E-09、E-19 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
+| `-activity-word-registers`、`-elide-perf-counters` | 前者关，后者非统计模式默认开 | 局部活动字与性能计数，P-18、P-25、E-08、E-09、E-19 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
 | `-dynamic-counts` | 关 | 动态计数开启时保留性能计数，关闭局部活动字与预算内联。三处设置须一致，P-25、E-09 | `grhsim-partition-shape`、`grhsim-partition-skeleton`、`grhsim-emit` |
 | `-sample-state`、`GRHSIM_EVENT_SAMPLE` | 关 | 发射窗口采样模型及对象旁表，E-09 | `grhsim-partition-shape`、`grhsim-emit` |
 | `-activity-word-direct-dispatch`、`GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH` | 0 | `switch` 的活动字分派形态：0 位图 `switch`，1 逐槽条件分派，2 置位槽二分分派，E-08 | `grhsim-partition-skeleton` |

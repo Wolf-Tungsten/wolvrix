@@ -1297,8 +1297,8 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
                     "        observeDynamicCounts();");
     addFunction(model.functions, "void", "eval", "", std::move(eval), true);
 
-    auto dump = splitBody(model.functions, "dumpState", "std::FILE* stream", "stream", " const",
-                          takeCode(shape.dumpState, model.provenanceGraph), options.maxFunctionOps);
+    // Descriptor rows retain per-state provenance and share one initializer.
+    auto dump = takeCode(shape.dumpState, model.provenanceGraph);
     dump.insert(dump.begin(), "if (!stream) return;");
     addFunction(model.functions, "void", "dumpState", "std::FILE* stream", std::move(dump), true, " const", "stream");
     addFunction(model.functions, model.className + "::PerfCounters", "perf_counters", "",

@@ -432,6 +432,35 @@ void dumpArray(std::FILE* stream, std::string_view name, const std::array<T, Siz
     std::fputc('\n', stream);
 }
 
+struct DumpField {
+    const char* name;
+    std::uint32_t pool;
+    std::uint32_t slot;
+    std::uint32_t width;
+    bool isSigned;
+};
+
+struct DumpPool {
+    const void* base;
+    void (*write)(std::FILE*, const void*, const DumpField&);
+};
+
+template<class T, std::size_t Size>
+DumpPool dumpPool(const std::array<T, Size>& pool)
+{
+    return {pool.data(), [](std::FILE* stream, const void* base, const DumpField& field) {
+        const auto& cell = static_cast<const T*>(base)[field.slot];
+        if constexpr (std::is_same_v<T, double> || std::is_same_v<T, std::string>)
+            dump(stream, field.name, arg(cell));
+        else if constexpr (requires { dumpArray(stream, field.name, cell, field.width); })
+            dumpArray(stream, field.name, cell, field.width);
+        else
+            dump(stream, field.name, arg(cell, field.width, field.isSigned));
+    }};
+}
+
+void dumpFields(std::FILE* stream, const DumpPool* pools, std::span<const DumpField> fields);
+
 std::uint64_t nextRandom(std::uint64_t& state) noexcept;
 
 template<class Step>
@@ -729,6 +758,14 @@ void dump(std::FILE* stream, std::string_view name, const Argument& value)
     renderArgument(&text, value, {'h'});
     text.push_back('\n');
     std::fwrite(text.data(), 1, text.size(), stream);
+}
+
+void dumpFields(std::FILE* stream, const DumpPool* pools, std::span<const DumpField> fields)
+{
+    for (const auto& field : fields) {
+        const auto& pool = pools[field.pool];
+        pool.write(stream, pool.base, field);
+    }
 }
 
 unsigned detail::readmemDigit(char ch, unsigned radix)

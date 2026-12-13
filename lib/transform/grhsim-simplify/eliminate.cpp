@@ -1348,8 +1348,7 @@ bool shareGraph(Graph& graph, std::size_t threads)
         std::vector<Candidate> candidates(end - begin);
         parallelFor(candidates.size(), candidates.size() < 1024 ? 1 : threads, [&](std::size_t i) {
             const auto operation = levels.operations[begin + i];
-            // Keep independently generated indexed reads available to their consumers.
-            if (cseCandidate(graph, operation) && graph.opKind(operation) != op::registerReadArrayPort)
+            if (cseCandidate(graph, operation))
                 candidates[i] = {operation, expressionHash(graph, operation, aliases)};
         });
         for (const auto& candidate : candidates)

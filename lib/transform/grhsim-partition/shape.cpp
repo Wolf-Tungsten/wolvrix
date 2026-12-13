@@ -240,11 +240,15 @@ class Storage {
 public:
     explicit Storage(std::string prefix) : prefix_(std::move(prefix)) {}
 
-    std::string add(const std::string& type) {
+    std::pair<std::size_t, std::size_t> allocate(const std::string& type) {
         const auto [entry, inserted] = byType_.try_emplace(type, pools_.size());
         if (inserted) pools_.push_back({type, 0});
-        auto& pool = pools_[entry->second];
-        return storageCellName(prefix_, entry->second, pool.cells++);
+        return {entry->second, pools_[entry->second].cells++};
+    }
+
+    std::string add(const std::string& type) {
+        const auto [pool, cell] = allocate(type);
+        return storageCellName(prefix_, pool, cell);
     }
 
     void declare(Shape& shape) const {
@@ -868,7 +872,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     }
 
     States states;
-    Storage stateStorage("grh_state_");
+    constexpr auto statePrefix = "grh_state_";
+    Storage stateStorage(statePrefix);
+    std::size_t statePoolCount = 0;
     for (std::size_t i = 0; i < schedule.states.size(); ++i) {
         const auto declaration = schedule.states[i].declaration;
         const auto type = grh::stateLogicalType(graph, declaration);
@@ -879,10 +885,13 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             else
                 shape.maxNativeWidth = std::max(shape.maxNativeWidth, width);
         }
-        StateShape state{type, stateStorage.add(privateType(type)), i};
+        const auto [pool, cell] = stateStorage.allocate(privateType(type));
+        statePoolCount = std::max(statePoolCount, pool + 1);
+        StateShape state{type, storageCellName(statePrefix, pool, cell), i};
         states.emplace(declaration, std::move(state));
-        addState(shape, graph, declaration, states.at(declaration));
+        addState(shape, graph, declaration, states.at(declaration), pool, cell);
     }
+    finishStateDump(shape, statePrefix, statePoolCount);
     for (const auto op : graph.operations()) {
         if (!partition::isWrite(graph.opKind(op))) continue;
         const auto& state = states.at(partition::stateDeclaration(graph, op));

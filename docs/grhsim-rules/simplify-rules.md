@@ -255,12 +255,12 @@
 ### S-13 共享等价单结果运算
 
 - **做什么**　按表达式等价键复用已有定义。全图按拓扑层查重，局部计划还按守卫和效果区间限制复用。
-- **何时适用**　全图变体处理已导入的无环外图。候选为符号未声明且定义允许 CSE 的单结果 Pure 或 ReadState 运算，排除 `fixedPoint` 和 `registerReadArrayPort`。为确保寄存器索引读跟随各自使用者进入语义节点，本 pass 不合并两个数组状态读。分图 P-04、P-06 可以按合法的事件需求将窄、固定下标数组读吸收到消费者或复制到同事件消费者。输入、输出、双向端口、已声明值、可解析的外部实例端口、`edgeDetect` 或 `fixedPoint` 的操作数均受保护。满足候选条件的受保护值可以充当代表，被取代的结果须未受保护。`share` 固定启用，GRHSIM 驱动每轮调用，Make 沿用驱动。
+- **何时适用**　全图变体处理已导入的无环外图。候选为符号未声明且定义允许 CSE 的单结果 Pure 或 ReadState 运算，排除 `fixedPoint`。`registerReadArrayPort` 的常量或动态下标读、宽读及其下游纯运算均参与全图共享。分图 P-04、P-06 可以按合法的事件需求将窄、固定下标数组读吸收到消费者或复制到同事件消费者。输入、输出、双向端口、已声明值、可解析的外部实例端口、`edgeDetect` 或 `fixedPoint` 的操作数均受保护。满足候选条件的受保护值可以充当代表，被取代的结果须未受保护。`share` 固定启用，GRHSIM 驱动每轮调用，Make 沿用驱动。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
-| 全图 `share` 在同一拓扑层，以种类、有序代表操作数、完整结果类型及语义属性判等 | 等价 Pure 运算和非数组 ReadState 运算重连到已登记代表中结果 ID 索引最小者，移除重复定义、值及图级值来源；`registerReadArrayPort` 独立保留。`grhsim.simplify.source` 和 FIRRTL 来源不参与比较 |
+| 全图 `share` 在同一拓扑层，以种类、有序代表操作数、完整结果类型及语义属性判等 | 等价 Pure 运算和 ReadState 运算重连到已登记代表中结果 ID 索引最小者，移除重复定义、值及图级值来源。`grhsim.simplify.source` 和 FIRRTL 来源不参与比较 |
 
   局部变体要求可移除的单结果运算，结果为 ≤64 位无形状二态。发布根在原位置用替身发布，其他结果登记规范别名并省略原成员。
 
@@ -269,7 +269,7 @@
   | 除已按 S-16 处理的复制外，同域且操作种类、结果位宽及符号、有序规范操作数、参数相同。范围为常量、复制、加减乘除余、位逻辑、三种移位、选择、拼接、重复、静态／动态／数组切片、普通／case／wildcard 相等族、关系比较、逻辑和归约 | 按键复用首个定义。常量须有可物化的 `constValue`，键取位型。静态切片取起点，重复取次数，数组索引随操作数入键 |
 
 - **参数**　`-cse=1`、`-effect-nodes=1`。`GRHSIM_TRACK_PROVENANCE=1` 时，若省略的未发布结果有带定义的替身，将原操作来源挂到该定义。本节点常规路径发射该定义时将来源附到语句。环境变量缺省为关，LogPerf Make 包装默认传 `1`。
-- **例子**　已先登记临时值 `x = add(a,b)`，同层另有 `y = add(a,b)` → `out = bitXor(x,y)` 改接为 `out = bitXor(x,x)`，删除 `y` 的定义和值。分别供两个使用者的 `registerReadArrayPort` 保留各自定义和使用边。
+- **例子**　已先登记临时值 `x = add(a,b)`，同层另有 `y = add(a,b)` → `out = bitXor(x,y)` 改接为 `out = bitXor(x,x)`，删除 `y` 的定义和值。同理，`a = registerReadArrayPort(i){regSymbol=q}`、`b = registerReadArrayPort(i){regSymbol=q}` 中 `i` 为同一个数组下标，`q` 为同一状态，结果同型时 `bitNot(a)` 与 `bitNot(b)` 也可共享。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `shareGraph`、`topologicalLevels`、`cseCandidate`、`expressionHash`、`equivalent`、`canonical`、`semanticAttribute`、`protectedValues`、`commitAliases`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyMember`、`simplifyExpression`、`availableIn`、`published`、`sameNativeType`、`commonExpression`、`booleanResult`、`constantBits`、`commonValue`、`expressionRegion`。
 - **相关代码**　`lib/core/op_definition.cpp` · `canCseOperation`；`lib/core/wolvrix.cpp` · `Graph::replaceAllUses`；`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::planRegions`、`planMember`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::value`、`pure`。
 

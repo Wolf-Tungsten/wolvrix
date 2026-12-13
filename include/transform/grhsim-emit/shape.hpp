@@ -14,7 +14,7 @@ inline constexpr std::size_t activityWordBits = 64;
 inline constexpr std::size_t inlineActivityWords = 8;
 inline constexpr bool defaultInlineLimits = false;
 inline constexpr bool defaultActivityWordRegisters = false;
-inline constexpr bool defaultElidePerfCounters = false;
+inline constexpr bool defaultElidePerfCounters = true;
 // Bound the Clang backend's native operations above the largest model values.
 inline constexpr int32_t nativeWidthLimit = 131'072;
 // Bound the number of lane expressions emitted for a layout conversion.

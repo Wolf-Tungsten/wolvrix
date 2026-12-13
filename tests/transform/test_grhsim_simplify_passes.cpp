@@ -371,30 +371,34 @@ struct StateFixture {
     Graph& graph;
 };
 
-void checkIndependentReadPorts()
+void checkSharedReadPorts(int width, bool dynamic)
 {
     Design design;
     StateFixture fixture(design);
     auto& graph = fixture.graph;
-    const auto index = fixture.literal("index", fixture.bit, "1'b1");
-    const auto bank = LogicalType{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}};
-    fixture.reg("bank", "16'h0", bank);
+    const auto index = dynamic ? fixture.input("index") : fixture.literal("index", fixture.bit, "1'b1");
+    const auto leaf = LogicalType{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+    fixture.reg("bank", "'0", {ValueType::Logic, width * 2, false, LogicDomain::TwoState, {2}});
     const auto makeRead = [&](std::string_view name) {
-        const auto result = graph.createTemporaryValue(fixture.byte);
+        const auto result = graph.createTemporaryValue(leaf);
         const auto read = fixture.op(grh::op::registerReadArrayPort, name, {index}, result);
         graph.setAttr(read, "regSymbol", std::string("bank"));
         return result;
     };
     const auto forUpdate = makeRead("read_for_update");
     const auto forSnapshot = makeRead("read_for_snapshot");
-    const auto out = graph.createTemporaryValue(fixture.byte);
-    const auto consumer = fixture.op(grh::op::bitXor, "consumer", {forUpdate, forSnapshot}, out);
+    const auto a = graph.createTemporaryValue(leaf);
+    const auto b = graph.createTemporaryValue(leaf);
+    const auto first = fixture.op(grh::op::bitNot, "invert_update", {forUpdate}, a);
+    fixture.op(grh::op::bitNot, "invert_snapshot", {forSnapshot}, b);
+    const auto out = graph.createTemporaryValue(leaf);
+    const auto consumer = fixture.op(grh::op::bitXor, "consumer", {a, b}, out);
     graph.bindOutputPort("out", out);
     for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-simplify-share"})
         run(design, pass);
     const auto operands = graph.opOperands(consumer);
-    require(operands[0] == forUpdate && operands[1] == forSnapshot,
-            "Global sharing must leave the state read ports available to their consumers");
+    require(graph.opOperands(first).front() == forUpdate && operands[0] == a && operands[1] == a,
+            "Equivalent indexed reads and their downstream pure expressions must share representatives");
 }
 
 void makeStateGraph(Design& design)
@@ -817,7 +821,9 @@ int main()
         checkDeadOperationBatch();
         checkProjection();
         checkOptimizations();
-        checkIndependentReadPorts();
+        checkSharedReadPorts(8, false);
+        checkSharedReadPorts(8, true);
+        checkSharedReadPorts(129, true);
         checkStateOptimizations();
         checkWriteSideEffect();
         checkWriteEventReplay(false);

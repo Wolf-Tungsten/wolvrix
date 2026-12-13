@@ -1374,6 +1374,17 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
         return nullptr;
     }
+    if ((step == Step::Shape || step == Step::Skeleton) && !seen.contains("-elide-perf-counters")) {
+        const auto* elide = std::getenv("GRHSIM_EVENT_ELIDE_PERF_COUNTERS");
+        const auto* perf = std::getenv("WOLVRIX_GRHSIM_PERF");
+        if (elide && *elide && std::string_view(elide) != "0" && std::string_view(elide) != "1") {
+            error = "Invalid GRHSIM_EVENT_ELIDE_PERF_COUNTERS: " + std::string(elide);
+            return nullptr;
+        }
+        const bool omit = elide && *elide ? *elide == '1' :
+            emit::defaultElidePerfCounters && !(perf && std::string_view(perf) == "1");
+        options.shape.elidePerfCounters = options.skeleton.elidePerfCounters = omit;
+    }
     if (options.eventCensusOnly && (options.eventCensusOutput.empty() ||
                                      !options.statsOutput.empty() || !options.structureOutput.empty() ||
                                      options.crossNodeValues)) {

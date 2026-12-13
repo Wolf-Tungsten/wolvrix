@@ -551,6 +551,28 @@ target_compile_definitions(grhsim-partition-pass-tests PRIVATE
     WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partition-passes")
 register_test_exe(grhsim-partition-pass-tests)
 
+add_executable(grhsim-state-dump-fixture tests/transform/generate_grhsim_state_dump.cpp)
+target_link_libraries(grhsim-state-dump-fixture PRIVATE wolvrix-lib)
+set(GRHSIM_DUMP_DIR "${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-state-dump")
+set(GRHSIM_DUMP_FILES
+    "${GRHSIM_DUMP_DIR}/grhsim_dump.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_internal.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_large_bits.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_runtime.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_tables.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_tu0.cpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_api.cpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_runtime.cpp")
+add_custom_command(OUTPUT ${GRHSIM_DUMP_FILES}
+    COMMAND grhsim-state-dump-fixture "${GRHSIM_DUMP_DIR}"
+    DEPENDS grhsim-state-dump-fixture
+    VERBATIM)
+add_executable(grhsim-state-dump-test tests/transform/test_grhsim_state_dump.cpp ${GRHSIM_DUMP_FILES})
+target_include_directories(grhsim-state-dump-test PRIVATE "${GRHSIM_DUMP_DIR}")
+target_compile_definitions(grhsim-state-dump-test PRIVATE
+    WOLVRIX_GRHSIM_DUMP_FILE="${GRHSIM_DUMP_DIR}/state.txt")
+register_test_exe(grhsim-state-dump-test)
+
 add_executable(grhsim-partition-order-test tests/transform/test_grhsim_partition_order.cpp)
 target_link_libraries(grhsim-partition-order-test PRIVATE wolvrix-lib)
 register_test_exe(grhsim-partition-order-test)

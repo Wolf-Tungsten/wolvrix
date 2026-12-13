@@ -210,14 +210,6 @@ std::string condition(std::string_view expr) {
     return "(" + std::string(expr) + " != 0)";
 }
 
-std::string scalarSelect(const std::string& test, const std::string& yes,
-                         const std::string& no, int32_t width) {
-    const auto carrier = uintType(width, true);
-    const auto selected = "(-" + cast(carrier, test) + ")";
-    return "((" + cast(carrier, yes) + " & " + selected + ") | (" +
-           cast(carrier, no) + " & ~" + selected + "))";
-}
-
 std::string displayArgument(std::string_view value, const LogicalType& type) {
     std::string args(value);
     if (type.kind == ValueType::Logic)
@@ -626,8 +618,6 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
             const auto test = predicate(expression->condition);
             const auto yes = project(0);
             const auto no = project(1);
-            if (type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64)
-                return publishResult(scalarSelect(test, yes, no, type.width));
             return publishResult("(" + test + " ? " + yes + " : " + no + ")");
         }
         default: throw std::invalid_argument("Invalid stage-three projected expression");
@@ -781,8 +771,10 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                     const auto arm = storageType(graph_, value, elements_);
                     return arm.kind == ValueType::Logic && arm.shape.empty() && arm.width <= 64;
                 };
-                if (narrowLogic(trueValue) && narrowLogic(falseValue))
-                    return publishResult(scalarSelect(test, yes, no, type.width));
+                // Ordinary value() operands are storage slots or cached locals.
+                // Projected bit slices use the separate lowering above.
+                if (narrowLogic(args[0]) && narrowLogic(trueValue) && narrowLogic(falseValue))
+                    return publishResult("(__builtin_unpredictable(" + test + ") ? " + yes + " : " + no + ")");
             }
             if (type.kind == ValueType::String && (stringLiteral(trueValue) || stringLiteral(falseValue))) {
                 yes = cast("std::string_view", yes);
@@ -1798,7 +1790,8 @@ void requireTwoState(const LogicalType& type, std::string_view where) {
         throw std::invalid_argument("Four-state Logic is unsupported by event-staged at " + std::string(where));
 }
 
-void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state) {
+void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
+              std::size_t pool, std::size_t slot) {
     const auto name = graph.operationDisplayName(op);
     requireTwoState(state.type, name);
     const auto leaf = leafType(state.type);
@@ -1850,12 +1843,20 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         }
         if (!code.empty()) shape.initialize.push_back({op, std::move(code)});
     }
-    const auto dump = scalar
-        ? "grh_runtime::dump(stream, " + quoteCpp(name) + ", " +
-            displayArgument(state.member, state.type) + ");\n"
-        : "grh_runtime::dumpArray(stream, " + quoteCpp(name) + ", " + state.member + ", " +
-            number(leaf.width) + ");\n";
-    shape.dumpState.push_back({op, std::move(dump)});
+    if (shape.dumpState.empty())
+        shape.dumpState.push_back({{}, "static constexpr grh_runtime::DumpField fields[] = {\n"});
+    shape.dumpState.push_back({op, "    {" + quoteCpp(name) + ", " + number(pool) + ", " +
+        number(slot) + ", " + number(leaf.kind == ValueType::Logic ? leaf.width : 0) + ", " +
+        (leaf.isSigned ? "true" : "false") + "},\n"});
+}
+
+void finishStateDump(Shape& shape, std::string_view prefix, std::size_t poolCount) {
+    if (!poolCount) return;
+    std::string code = "};\nconst grh_runtime::DumpPool pools[] = {\n";
+    for (std::size_t pool = 0; pool < poolCount; ++pool)
+        code += "    grh_runtime::dumpPool(" + std::string(prefix) + number(pool) + "),\n";
+    code += "};\ngrh_runtime::dumpFields(stream, pools, fields);\n";
+    shape.dumpState.push_back({{}, std::move(code)});
 }
 
 void planSamples(Shape& shape, const Graph& graph, const States& states,

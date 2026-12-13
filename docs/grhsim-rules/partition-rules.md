@@ -263,7 +263,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
 ### P-06 在运算数预算内复制或吸收小生产者
 
-- **事件模式 A1**　零样本 `event-two-layer` 在 merge 阶段、A2 聚合前运行 `splitEventWriteData`。`-epsilon` 为 0 时跳过。正值预算按复制前全图静态发码大小之和乘以该比例向下取整，未估价项按 1 计。候选限下列廉价纯标量及其读取的窄定址、单叶二态数组状态读口。读口要求所有轴均为已知、界内常量，结果不超过 64 位，并按固定偏移载入加绑定估价为 2。沿唯一私有计算锥向上检查复制成本，须满足 `B > W × size`。排除外部端口、声明符号、跨阶段可见值、解码输入及结果。接收方为不同节点的门控纯运算或写口数据操作数；写口事件须小于原值的读者需求。完整复制不会引入新的跨箱输入；每个目标箱共用一份副本，至少保留一个目标读原件。复制后重建锥、语义归属及状态读先于同状态写的顺序，`event_write_copies` 记录副本数。
+- **事件模式 A1**　零样本 `event-two-layer` 在 merge 阶段、A2 聚合前运行 `splitEventWriteData`。`-epsilon` 为 0 时跳过。正值预算按复制前全图静态发码大小之和乘以该比例向下取整，未估价项按 1 计。候选限下列廉价纯标量及其读取的窄定址、单叶二态数组状态读口。读口要求所有轴均为已知、界内常量，结果不超过 64 位，并按固定偏移载入加绑定估价为 2。先扫描恰有两处使用的合格定址读，再扫描其余候选，各组内保持逆拓扑序，共用同一预算。沿私有计算锥向上检查复制成本，须满足 `B > W × size`。排除外部端口、声明符号、跨阶段可见值、解码输入及结果。接收方为不同节点的门控纯运算或写口数据操作数；纯计算锥的写口事件须小于原值的读者需求。锥中含上述定址读时也允许同一门控事件的写数据读者。常量下标可经等宽 `assign` 传递，发射时折入偏移，复制读口复用原下标，跳过其跨箱输入检查。其余外部输入须已在目标可用。每个目标语义节点共用一份副本，至少留一个读原件。跨状态读仍遵守 A2 的吸收约束。复制后重建锥、语义归属及状态读先于同状态写的顺序，`event_write_copies` 记录副本数。
 - **例子**　`t = xor(a,b)` 同时供主时钟写口 `write(fire,en,t)` 和异域读者使用。复制后写口读 `write(fire,en,xor_copy(a,b))`，异域读者读 `t`。第一个操作数是事件资格，第二个是使能，第三个是写数据。
 - **做什么** 用消费者内的局部运算替代可获益的跨节点传值。部分接收时保留生产者，全部接收时移入一个原件并撤去生产者节点。
 - **何时适用** 分区尚无 Compute 顺序、副本和复制统计。生产者须为无门、无解码族的组合节点，`0<m≤maxMembers` 且 `m<K`。成员限 `Pure` 的 `assign`、静态位段、拼接、按位非／与／或／异或／同或、逻辑非／与／或、等／不等／大小比较、加／减、选择。每个操作至多 4 个操作数、恰 1 个结果，值均为宽度 `≤64` 的无数组形状 `Logic`。任一阶段可见结果或无 owner 的使用淘汰整个候选。接收节点非空、非调用、无解码族，成员限纯运算、状态读或无整数 `grhsim.simplify.state.write-group` 标注的写口，排除 `fixedPoint`。要求 `dstSize+m≤K`，且生产者无来自该接收节点的直接操作数。
@@ -589,7 +589,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 - **做什么** 按独立的 `segmentOps` 切分超节点成员，并按 `maxFunctionOps` 切分其余有序工作。`PlanStorageAndScopes` 规划连续 Compute 函数段和跨段帧，`PlanSkeleton` 将长阶段语句或调用列表规划成连续批次和调用树。两步保持原执行序，既定段函数作为下一步的调用项。
 - **何时适用** 开启 `segmentLargeSupernodes` 后，成员数严格大于 `segmentOps` 的箱进入分段路径。省略 `-segment-max-ops` 时，`event-two-layer` 的 `segmentOps` 为 1,024，旧模式仍为 `maxFunctionOps`（默认 64）。事件模式下，原成员数在预算内的箱若生成文本超过 224 KiB，也重新按分段路径生成。混箱解码查找作为一个完整语句，包含主操作和 `additionalOperations`。各段共用原事件门和活动位，已聚合的通知在整个节点尾发布。骨架消费保留的段界，E-06 写出函数与调用。
 
-  骨架分批覆盖输入、存储初始化、状态导出、Compute 活动字调用和既定分段调用、NBA 写语句及状态调用、固定点体、Event／Output 作用域调用和输出效果。NBA 只纳入非空状态。活动驱动输出分别省略空 Output 和空输出效果入口。
+  骨架分批覆盖输入、存储初始化、Compute 活动字调用和既定分段调用、NBA 写语句及状态调用、固定点体、Event／Output 作用域调用和输出效果。NBA 只纳入非空状态。活动驱动输出分别省略空 Output 和空输出效果入口。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -599,7 +599,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | 事件模式的既定段继续增长 | 引用渲染前按 224 KiB 估算追加段界。连续非规则数组写分批时也使用该预算。段界落在完整语句间，长守卫段各写语句共用已采样使能。大型组合数组更新按原序分段修改私有累加数组，末段一次发布结果。其他不可拆分的单条语句可超过预算。 |
   | 事件模式的最终叶段完整落在同一共享写使能覆盖的连续语句范围内 | 该范围从使能赋值后开始，包含受它保护的候选数据准备与写体。段调用读取先前保存的帧布尔值，段内保留各语句的局部作用域。含使能赋值、其他条件或无条件工作的混合段按原顺序调用。 |
   | 有非空的新段尾；段尾总数 >1 或有帧字段 | 以已生成语句数记段尾，省略、缓存、守卫及数组写展开可改变实际语句数。按实际引用让同段临时值留在段中，跨段局部值使用 `frame.`，持久值沿用原槽。事件模式的同类型跨段局部值可复用帧槽，前一值的末引用段结束后才分配给下一值。只有满足保留条件时输出段界。 |
-  | 待分批项数严格大于 `maxFunctionOps` | 按该上限连续装入 `*_batch_0_N` 叶，调用层按 `max(2,maxFunctionOps)` 递归分组。计数单位为 `splitBody` 收到的原子语句或调用，包装入口的初始化、返回和空指针守卫另计；状态导出叶保留 `const`。 |
+  | 待分批项数严格大于 `maxFunctionOps` | 按该上限连续装入 `*_batch_0_N` 叶，调用层按 `max(2,maxFunctionOps)` 递归分组。计数单位为 `splitBody` 收到的原子语句或调用，包装入口的初始化、返回和空指针守卫另计。状态导出由单个 `const` 入口按 E-21 遍历描述符，表项不参与分批。 |
   | Event／Output 已有两块或以上，或 Compute 节点已有段界 | 批处理作用域调用或既定段函数调用。事件模式 Compute 段调用的批次预算为 `min(64,maxFunctionOps)`，Compute 活动字调用的批次预算为 `min(256,maxFunctionOps)`。至多一个 Event／Output 块时保留整个阶段作用域。 |
 
 - **参数** 省略 `grhsim-partition-shape -segment-large-supernodes` 时，Shape 从已读取的调度模式取缺省值，`event-two-layer` 为 `1`，旧模式为 `0`。显式 `0` 或 `1` 在两种模式下均优先。省略 `-segment-max-ops` 时，`event-two-layer` 的成员阈值为 `1,024`，旧模式沿用 `maxFunctionOps`。显式正整数通过独立 `emit.py --segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 转发。独立 `emit.py --segment-large-supernodes`、整机 `--event-staged-segment-large-supernodes` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES` 转发显式开关，缺省省略。Shape、Skeleton 的 `-max-function-ops` 默认 `64`，须为正整数，并继续控制批处理。对应独立 `--max-function-ops`、整机 `--event-staged-max-function-ops`、Make 的 `GRHSIM_EMIT_MAX_FUNCTION_OPS`，整机入口上限 `2147483647`。固定求值入口的 `-max-eval-rounds=N`、`emit.py --max-eval-rounds`、整机 `--max-round`、`GRHSIM_EVENT_MAX_EVAL_ROUNDS` 在 pass 和独立入口默认 256。整机通用脚本默认 100000，香山、ROB、LogPerf 包装默认传 256（E-05）。直接 `-max-fixed-point-rounds=N` 默认 256（E-07）。
@@ -639,7 +639,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | 选择内联节点 | 三种扫描均要求节点无分段端点且 `nodeDispatchStatements <= 8`，普通节点按发射语句数加局部省略项、减缓存语句计，解码族计 1。常规预筛要求各语句的 `additionalOperations` 为空。两种 `switch` 在关闭动态计数且开启预算内联时允许附加操作，正文 `code.size()` 之和至多 4096 字节且本字选中正文合计至多 98304 字节，接受后才计入预算。`straight` 始终用常规预筛，另要求含缩进、换行及局部字引用的正文至多 2048 字节。 |
   | 启用局部字形态时的通知 | 内联的同字 Compute 通知用 `activeWord`，跨字或非 Compute 通知更新成员字，关闭形态后均用成员字。后向位非零走对应 `activateBackward*`，其余置位。回退表和解码族按行通知访问成员表。动态计数开启时用计数入口。 |
 
-- **参数** skeleton 的 `-dispatch=switch/straight` 默认 `switch`，`-inline-limits=0/1` 默认 0，对应 `emit.py --dispatch`、`--inline-limits`，整机 `--event-staged-dispatch`、`--event-staged-inline-limits` 和默认空的 `GRHSIM_PARTITION_DISPATCH`、`GRHSIM_PARTITION_INLINE_LIMITS`。shape、skeleton 的 `-activity-word-registers=0/1` 默认 0，`emit.py --activity-word-registers`、整机 `--event-staged-activity-word-registers` 缺省省略，`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 默认空，骨架核对与形态一致。shape、skeleton、emit 的 `-dynamic-counts=0/1` 三处同值且默认 0，对应 `emit.py --dynamic-counts`、整机 `--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS`；设为 1 时关闭局部字和两种 switch 的预算内联，并保留性能计数。shape、skeleton 的 `-elide-perf-counters=0/1` 默认 0，`emit.py --elide-perf-counters`、整机 `--event-staged-elide-perf-counters` 缺省省略，`GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 默认空，动态计数优先（E-09、E-18）。
+- **参数** skeleton 的 `-dispatch=switch/straight` 默认 `switch`，`-inline-limits=0/1` 默认 0，对应 `emit.py --dispatch`、`--inline-limits`，整机 `--event-staged-dispatch`、`--event-staged-inline-limits` 和默认空的 `GRHSIM_PARTITION_DISPATCH`、`GRHSIM_PARTITION_INLINE_LIMITS`。shape、skeleton 的 `-activity-word-registers=0/1` 默认 0，`emit.py --activity-word-registers`、整机 `--event-staged-activity-word-registers` 缺省省略，`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 默认空，骨架核对与形态一致。shape、skeleton、emit 的 `-dynamic-counts=0/1` 三处同值且默认 0，对应 `emit.py --dynamic-counts`、整机 `--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS`；设为 1 时关闭局部字和两种 switch 的预算内联，并保留性能计数。shape、skeleton 的 `-elide-perf-counters=0/1` 默认 1，`emit.py --elide-perf-counters`、整机 `--event-staged-elide-perf-counters` 和 `GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 可覆盖，`WOLVRIX_GRHSIM_PERF=1` 时缺省保留。动态计数优先（E-09、E-18）。
 - **例子** 旧模式下槽 0 无门、槽 1 和 2 共用门 `f` → 资格掩码为 `1 OR (f ? 6 : 0)`。事件模式下尾字的位 0 为 `⊤`、位 1 与 2 共用 `G1`、位 3 为 `G2` → 资格掩码为 `1 OR (has_event ? ((fired(G1) ? 6 : 0) OR (fired(G2) ? 8 : 0)) : 0)`。`has_event=false` 时三种扫描都只可执行位 0，已置位的其余槽继续等待匹配的边沿。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `planComputeWord`、`straightGroupEnd`、`planStraightBit`、`planStraightGroup`、`isSmallComputeNode`、`InlineBudget::fits`、`fitsStraightInline`、`planLocalComputeBody`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `gate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`ActivityPlan::markComputeActive`。

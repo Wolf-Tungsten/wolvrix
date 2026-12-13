@@ -2529,6 +2529,31 @@ std::size_t countText(std::string_view code, std::string_view token)
     return count;
 }
 
+void testEventMuxLowering()
+{
+    for (const auto width : {8, 65}) {
+        EventFixture f;
+        const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+        const auto arm = [&](std::string_view name) {
+            const auto value = f.graph.createValue(f.graph.internSymbol(name), type);
+            f.graph.bindInputPort(name, value);
+            return value;
+        };
+        const auto mux = f.add(grh::op::mux, "select", {f.data, arm("yes"), arm("no")}, false);
+        f.graph.addResult(mux, f.graph.createTemporaryValue(type));
+        f.task("display", "$display", f.clk, mux, true);
+        SessionStore session;
+        buildScheduleForPlan(f.design, session, partition::PartitionMode::EventTwoLayer);
+        const auto& schedule = prepareVerifiedSchedule(f.design, session);
+        const auto& shape = requireSessionValue<transform::event_staged::SessionPlan>(
+            &session, transform::event_staged::planSessionKey(f.graph)).shape.value();
+        const auto& code = activityStatement(shape.nodes.at(ownerOf(schedule, mux)), mux);
+        require(countText(code, " ? ") == 1 && countText(code, " != 0") == 1 &&
+                countText(code, "__builtin_unpredictable(") == (width <= 64 ? 1u : 0u),
+                "Only a narrow leaf mux should hint its single condition: " + code);
+    }
+}
+
 void testEventArrayWriteAddress()
 {
     EventFixture f;
@@ -2959,6 +2984,8 @@ void testEventActivityPlanRoundTrip()
                 return issue.find("inconsistent segment frame storage") != std::string::npos;
             }), "verifyShape accepted an out-of-range occupied frame-array slot");
     const auto dynamic = partition::planShape(f.design, g, memoryPlan, 1, 64, true, &*plan.local);
+    require(!shape.activity.perfCounters && registers.activity.perfCounters && dynamic.activity.perfCounters,
+            "Only explicit or dynamic counting should enable performance counters");
     require(verify(dynamic).empty() &&
             activityStatement(dynamic.nodes[publisher], inlineWrite).find("grh_count_changed = true;") !=
                 std::string::npos &&
@@ -3151,6 +3178,26 @@ void testEventConeCopies()
         require(ownerOf(indexedSchedule, reader) == ownerOf(indexedSchedule, consumer) && beforeWrite,
                 "A cloned old-value read must stay with its consumer and precede the state write");
     }
+
+    EventFixture sameGate;
+    const auto table = sameGate.add(grh::op::registerDecl, "table", {}, false);
+    grh::setStateLogicalType(sameGate.graph, table, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto one = sameGate.add(grh::op::constant, "one", {});
+    sameGate.graph.setAttr(one, "constValue", std::string("1'b1"));
+    const auto alias = sameGate.add(grh::op::assign, "alias", {sameGate.value(one)});
+    const auto old = sameGate.add(grh::op::registerReadArrayPort, "old", {sameGate.value(alias)});
+    sameGate.graph.setAttr(old, "regSymbol", std::string("table"));
+    const auto keep = sameGate.invert("keep", sameGate.value(old));
+    sameGate.write("update", "reg", sameGate.clk, sameGate.value(alias), sameGate.value(keep));
+    const auto save = sameGate.add(sim::op::registerWriteArrayPort, "save",
+        {sameGate.value(sameGate.clk), sameGate.enable, sameGate.data, sameGate.value(old)}, false);
+    sameGate.graph.setAttr(save, "regSymbol", std::string("table"));
+    sameGate.graph.setAttr(save, "writerOrder", int64_t{0});
+    const auto local = pack(sameGate, "-boundary-cost=8");
+    const auto copied = sameGate.graph.valueDef(sameGate.graph.opOperands(save).back());
+    require(copied != old && sameGate.graph.opKind(copied) == grh::op::registerReadArrayPort &&
+            ownerOf(local, copied) == ownerOf(local, save) && ownerOf(local, old) == ownerOf(local, keep),
+            "Separate update and snapshot nodes on one edge must use local fixed-offset reads");
 
     EventFixture dynamic;
     dynamic.declareRegister("peer");
@@ -3916,6 +3963,7 @@ int main()
         testSchedulePlanRoundTrip();
         testScheduleCheckpointRefusals();
         testEventMixedPlanEmits();
+        testEventMuxLowering();
         testEventArrayWriteAddress();
         testEventMixedLocalPlanning();
         testHandBuiltEventMixedPlanRoundTrip();

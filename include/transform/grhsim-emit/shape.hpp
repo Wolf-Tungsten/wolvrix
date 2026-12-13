@@ -75,10 +75,17 @@ struct ActivityPlan {
     std::vector<std::size_t> slots; // Compute position by stage-two node.
     std::vector<std::uint64_t> topWordMask; // Event mode only, indexed by activity word.
     std::unordered_set<core::ValueId, core::ValueIdHash> eventInputs;
-    using EventBlocks = std::vector<std::size_t>;
-    std::unordered_map<core::ValueId, EventBlocks, core::ValueIdHash> eventValueBlocks;
-    std::unordered_map<std::size_t, EventBlocks> eventStateBlocks;
-    std::vector<EventBlocks> eventSuccessors;
+    using Blocks = std::vector<std::size_t>;
+    using ValueBlocks = std::unordered_map<core::ValueId, Blocks, core::ValueIdHash>;
+    using StateBlocks = std::unordered_map<std::size_t, Blocks>;
+    ValueBlocks eventValueBlocks;
+    StateBlocks eventStateBlocks;
+    std::size_t eventBlockCount = 0;
+    ValueBlocks outputValueBlocks, outputPortBlocks;
+    StateBlocks outputStateBlocks;
+    std::unordered_set<core::ValueId, core::ValueIdHash> outputDefinitions;
+    std::size_t outputBlockCount = 0;
+    std::size_t afterOutputBatchCount = 0;
     std::vector<ValueRow> values; // Indexed by stage-two boundary.
     std::vector<StateRow> states; // Indexed by stage-two state.
     std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
@@ -97,6 +104,10 @@ struct ActivityPlan {
 
     bool indexedWords() const { return eventTwoLayer && !gsimByteDispatch && slots.size() > activityWordBits; }
     std::string dirtyEventValue(core::ValueId value) const;
+    std::string dirtyAllEvents() const;
+    bool incrementalOutput() const { return outputBlockCount || afterOutputBatchCount; }
+    bool hasOutputDirty(core::ValueId value) const;
+    std::string dirtyOutputValue(core::ValueId value, bool inOutput = false) const;
     std::uint64_t againMask(std::size_t word, std::uint64_t mask, std::size_t publisher) const;
     std::string bytePublicationArguments(std::size_t publisherSlot) const;
     std::string markActive(std::string_view word, std::string_view mask) const;

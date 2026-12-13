@@ -12,6 +12,7 @@
 #include <cctype>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <tuple>
 
 #include "shape-internal.hpp"
@@ -186,13 +187,44 @@ void addPhase(std::vector<ModelFunction>& functions, const std::string& name,
     addFunction(functions, "void", name, parameters, std::move(body), false, {}, {}, std::move(origin));
 }
 
+// Clear a bit before calling its producer. Publications can set later bits
+// in this very word, so each iteration must consult the live mask.
+Code dirtyDispatch(Code calls, std::string_view field, bool pulses, bool count)
+{
+    Code words;
+    for (std::size_t begin = 0; begin < calls.size(); begin += activityWordBits) {
+        const auto dirty = std::string(field) + "[" + std::to_string(begin / activityWordBits) + "]";
+        std::string code = "{\n";
+        if (pulses) code += "std::uint64_t pulseMask = 0;\n";
+        code += "while (const auto bits = " + dirty + ") {\n"
+                "    const auto bit = static_cast<unsigned>(__builtin_ctzll(bits));\n"
+                "    const auto mask = std::uint64_t{1} << bit;\n"
+                "    " + dirty + " &= ~mask;\n";
+        if (pulses) code += "    bool fired = false;\n";
+        code += "    switch (bit) {\n";
+        const auto end = std::min(begin + activityWordBits, calls.size());
+        for (auto i = begin; i < end; ++i)
+            code += "    case " + std::to_string(i - begin) + ": " + calls[i].code + " break;\n";
+        code += "    }\n";
+        if (pulses) code += "    has_event |= fired;\n    if (fired) pulseMask |= mask;\n";
+        if (count) code += "    ++grh_count_event_blocks_;\n";
+        code += "}\n";
+        // Revisit delivered pulses on the next scan, even in an unrelated domain.
+        if (pulses) code += dirty + " |= pulseMask;\n";
+        words.emplace_back(code + "}", calls[begin].origin);
+    }
+    return words;
+}
+
 void addCone(std::vector<ModelFunction>& functions, const std::string& name,
              std::vector<Statement>& statements, std::span<const std::size_t> blocks,
-             std::size_t maxOps, bool provenance, const ActivityPlan* event = nullptr)
+             std::size_t maxOps, bool provenance, const ActivityPlan* event = nullptr,
+             std::string_view dirty = {})
 {
     const bool returnsEvent = event && event->eventTwoLayer;
+    if (returnsEvent && event->eventBlockCount) dirty = "event_dirty_";
     Code dispatch;
-    if (blocks.size() <= 1) {
+    if (blocks.empty() || (blocks.size() == 1 && dirty.empty())) {
         dispatch = takeCode(statements, provenance);
     } else {
         const std::string parameters = returnsEvent ? "[[maybe_unused]] bool& has_event" : "";
@@ -205,23 +237,12 @@ void addCone(std::vector<ModelFunction>& functions, const std::string& name,
                 body.push_back(takeStatement(statements[offset], provenance));
             auto origin = scaffold(firstOrigin(body));
             addFunction(functions, "void", leaf, parameters, std::move(body), false, {}, {}, origin);
-            if (returnsEvent && !event->eventSuccessors.empty()) {
-                const auto index = dispatch.size();
-                const auto dirty = "event_dirty_[" + std::to_string(index) + "]";
-                auto code = "if (" + dirty + ") {\n    bool fired = false;\n    " + leaf + "(fired);\n";
-                // A delivered pulse must be cleared on the next Event scan,
-                // even when that scan was requested by an unrelated domain.
-                code += "    has_event |= fired;\n    " + dirty + " = fired;\n";
-                if (event->dynamicCounts)
-                    code += "    ++grh_count_event_blocks_;\n";
-                for (const auto successor : event->eventSuccessors.at(index))
-                    code += "    event_dirty_[" + std::to_string(successor) + "] = true;\n";
-                dispatch.emplace_back(code + "}", std::move(origin));
-            } else {
-                dispatch.emplace_back(leaf + "(" + arguments + ");", std::move(origin));
-            }
+            const auto args = returnsEvent && !dirty.empty() ? "fired" : arguments;
+            dispatch.emplace_back(leaf + "(" + args + ");", std::move(origin));
         }
         statements = {};
+        if (!dirty.empty())
+            dispatch = dirtyDispatch(std::move(dispatch), dirty, returnsEvent, returnsEvent && event->dynamicCounts);
         dispatch = splitBody(functions, name, parameters, arguments, "", std::move(dispatch), maxOps);
     }
     auto origin = scaffold(firstOrigin(dispatch));
@@ -233,7 +254,7 @@ void addCone(std::vector<ModelFunction>& functions, const std::string& name,
             if (event->dynamicCounts) {
                 const auto count = std::max<std::size_t>(1, blocks.size());
                 dispatch.insert(dispatch.begin(), "grh_count_event_total_ += " + std::to_string(count) + ";");
-                if (event->eventSuccessors.empty())
+                if (!event->eventBlockCount)
                     dispatch.insert(dispatch.begin(), "grh_count_event_blocks_ += " + std::to_string(count) + ";");
             }
             dispatch.emplace_back("return has_event;");
@@ -248,6 +269,28 @@ std::string wordMask(std::uint64_t mask)
     std::array<char, 16> digits{};
     const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), mask, 16).ptr;
     return "0x" + std::string(digits.data(), end) + "ULL";
+}
+
+std::string dirtyAll(std::string field, std::size_t blocks)
+{
+    std::string code = field + ".fill(~std::uint64_t{0});\n";
+    if (const auto tail = blocks % activityWordBits)
+        code += field + ".back() = " + wordMask((std::uint64_t{1} << tail) - 1) + ";\n";
+    return code;
+}
+
+std::string dirtyBlocks(std::string_view field, std::span<const std::size_t> blocks)
+{
+    std::string code;
+    for (std::size_t i = 0; i < blocks.size();) {
+        const auto word = blocks[i] / activityWordBits;
+        std::uint64_t mask = 0;
+        do {
+            mask |= std::uint64_t{1} << (blocks[i++] % activityWordBits);
+        } while (i < blocks.size() && blocks[i] / activityWordBits == word);
+        code += std::string(field) + "[" + std::to_string(word) + "] |= " + wordMask(mask) + ";\n";
+    }
+    return code;
 }
 
 void addTable(Skeleton& model, const std::string& name, const plan::ActivityTable& table)
@@ -366,9 +409,17 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
     }
     if (activity.eventTwoLayer)
         model.privateMembers.push_back("bool need_event_ = false;");
-    if (!activity.eventSuccessors.empty())
-        model.privateMembers.push_back("std::array<bool, " + std::to_string(activity.eventSuccessors.size()) +
-                                       "> event_dirty_{};");
+    const auto addDirty = [&](std::string name, std::size_t count) {
+        if (count)
+            model.privateMembers.push_back("std::array<std::uint64_t, " +
+                std::to_string(1 + (count - 1) / activityWordBits) + "> " + name + "{};");
+    };
+    addDirty("event_dirty_", activity.eventBlockCount);
+    if (activity.incrementalOutput()) {
+        model.privateMembers.push_back("bool need_output_ = true;");
+        addDirty("output_dirty_", activity.outputBlockCount);
+        addDirty("output_port_dirty_", activity.afterOutputBatchCount);
+    }
     if (options.dynamicCounts) {
         const auto nodes = std::to_string(activity.slots.size());
         model.privateMembers.push_back("std::array<std::uint64_t, " + nodes + "> grh_count_exec_{};");
@@ -936,7 +987,7 @@ std::string addByteNode(std::vector<ModelFunction>& functions, partition::NodeId
 }
 
 void addByteGuards(Code& groups, std::span<const std::string_view> gates, std::size_t begin,
-                   std::size_t limit, bool dynamicCounts)
+                   std::size_t limit, bool dynamicCounts, bool allGated, bool uniformGate)
 {
     const auto wrap = [&](std::size_t first, std::size_t end, std::string condition, std::string_view tail) {
         groups[first].code.insert(0, "if (" + condition + ") {\n");
@@ -953,7 +1004,8 @@ void addByteGuards(Code& groups, std::span<const std::string_view> gates, std::s
             wrap(i, i + 8, "__builtin_expect(hasActivity(" + std::to_string(i / 8) + "), 0)",
                  dynamicCounts ? "} else { grh_count_scanned_words_ += 8; }\n" : "}\n");
         }
-        if (!gate.empty()) wrap(begin, end, "has_event && (" + std::string(gate) + ")", "}\n");
+        if (!gate.empty() && !uniformGate)
+            wrap(begin, end, (allGated ? "(" : "has_event && (") + std::string(gate) + ")", "}\n");
         begin = end;
     }
 }
@@ -968,6 +1020,12 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
     std::vector<std::vector<ModelFunction>> helpers(bytes);
     Code groups(bytes);
     std::vector<std::string_view> gates(bytes);
+    struct ByteHeader {
+        bool hasTop = false;
+        std::string normal;
+        std::string onEvent;
+    };
+    std::vector<ByteHeader> headers(bytes);
     const auto nodeBudget = options.gsimByteNodeBudget;
     const auto batchBudget = options.gsimByteBatchBudget;
     const auto append = [provenance](ModelStatement& out, const ModelStatement& statement, std::size_t& line) {
@@ -986,25 +1044,29 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
             const auto nodes = std::span(schedule.compute).subspan(begin, count);
             const auto layout = plan::planComputeWord(shape, nodes, options);
             const bool uniform = layout.masks.size() == 1;
-            if (uniform && !layout.masks.contains("true")) gates[byte] = shape.nodeGates[nodes.front()];
-            std::string eligible;
-            if (uniform) {
-                eligible = std::to_string((1U << count) - 1) + "U";
-            } else {
+            auto& header = headers[byte];
+            header.hasTop = layout.masks.contains("true");
+            if (uniform && !header.hasTop) gates[byte] = shape.nodeGates[nodes.front()];
+            const auto makeHeader = [&](bool onEvent) {
+                std::string eligible;
                 for (const auto& [gate, mask] : layout.masks) {
                     if (!eligible.empty()) eligible += " | ";
                     const auto bits = std::to_string(mask) + "U";
-                    eligible += gate == "true" ? bits : "((has_event && (" + gate + ")) ? " + bits + " : 0U)";
+                    if (uniform || gate == "true") eligible += bits;
+                    else eligible += (onEvent ? "((" : "((has_event && (") + gate +
+                                     (onEvent ? ") ? " : ")) ? ") + bits + " : 0U)";
                 }
-            }
+                return "{\n    [[maybe_unused]] const auto eligibleByte = static_cast<std::uint8_t>(" +
+                       eligible + ");\n";
+            };
+            header.normal = makeHeader(false);
+            if (!options.dynamicCounts && !uniform && !header.hasTop) header.onEvent = makeHeader(true);
 
             const auto active = "active_[" + std::to_string(byte) + "]";
             auto& group = groups[byte];
             group.origin = nodeOrigin(schedule, nodes.front(), provenance);
-            std::size_t line = 0;
+            std::size_t line = 2; // The two header lines are inserted after choosing the batch.
             const auto emit = [&](ModelStatement statement) { append(group, statement, line); };
-            emit("{");
-            emit("    [[maybe_unused]] const auto eligibleByte = static_cast<std::uint8_t>(" + eligible + ");");
             emit("    const auto activeByte = " + active + ";");
             if (options.dynamicCounts) {
                 emit("    ++grh_count_scanned_words_;");
@@ -1045,7 +1107,8 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
     // indivisible word may exceed the source budget.
     const auto batchSize = std::min<std::size_t>(options.maxFunctionOps, 256);
     Code body{"bool again = false;"};
-    std::string_view openGate;
+    // An empty predicate inside an engaged optional means has_event alone.
+    std::optional<std::string_view> openGate;
     for (std::size_t begin = 0; begin < bytes;) {
         const auto limit = std::min(bytes, begin + batchSize);
         auto end = begin;
@@ -1054,16 +1117,23 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
             auto next = std::min(bytes, (end / bytesPerWord + 1) * bytesPerWord);
             if (next > limit && end != begin) break;
             next = std::min(next, limit);
-            for (auto i = end; i < next; ++i) size += groups[i].code.size();
+            for (auto i = end; i < next; ++i) size += headers[i].normal.size() + groups[i].code.size();
             if (size > batchBudget && end != begin) break;
             end = next;
         }
-        // A batch covering just one complete word should pay no call or
-        // prologue cost on a miss. Pulses are stable throughout Compute.
-        const bool singleWord = !options.dynamicCounts && begin % bytesPerWord == 0 &&
-            end - begin == bytesPerWord && std::all_of(gates.begin() + begin, gates.begin() + end,
-                [&](auto gate) { return gate == gates[begin]; });
-        if (!singleWord) addByteGuards(groups, gates, begin, end, options.dynamicCounts);
+        // Pulses are stable throughout Compute. Activity words can change under us.
+        const bool aligned = !options.dynamicCounts && begin % bytesPerWord == 0;
+        const bool same = aligned && std::all_of(gates.begin() + begin, gates.begin() + end,
+            [&](auto gate) { return gate == gates[begin]; });
+        const bool uniformGate = same && !gates[begin].empty();
+        const bool allGated = aligned && std::none_of(headers.begin() + begin, headers.begin() + end,
+            [](const auto& header) { return header.hasTop; });
+        for (auto i = begin; i < end; ++i) {
+            const auto& header = headers[i];
+            groups[i].code.insert(0, allGated && !header.onEvent.empty() ? header.onEvent : header.normal);
+        }
+        const bool singleWord = same && end - begin == bytesPerWord;
+        if (!singleWord) addByteGuards(groups, gates, begin, end, options.dynamicCounts, allGated, uniformGate);
         for (auto i = begin; i < end; ++i) appendFunctions(model.functions, std::move(helpers[i]));
         Code batch(std::make_move_iterator(groups.begin() + begin), std::make_move_iterator(groups.begin() + end));
         auto origin = scaffold(firstOrigin(batch));
@@ -1076,16 +1146,18 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
         }
         addFunction(model.functions, again ? "bool" : "void", name, event ? "bool has_event" : "", std::move(batch),
                     false, {}, {}, origin);
-        const auto gate = singleWord ? gates[begin] : std::string_view{};
+        std::optional<std::string_view> gate;
+        if (allGated) gate = uniformGate ? gates[begin] : std::string_view{};
         std::string call;
         if (gate != openGate) {
-            if (!openGate.empty()) body.back().code += "\n}";
-            if (!gate.empty()) call += "if (has_event && (" + std::string(gate) + ")) {\n";
+            if (openGate) body.back().code += "\n}";
+            if (gate) call += gate->empty() ? "if (has_event) {\n" :
+                "if (has_event && (" + std::string(*gate) + ")) {\n";
             openGate = gate;
         }
         if (singleWord)
             call += "if (__builtin_expect(hasActivity(" + std::to_string(begin / bytesPerWord) + "), 0)) ";
-        else if (!options.dynamicCounts && begin % bytesPerWord == 0) {
+        else if (aligned) {
             // A cold batch cannot wake itself. Keep the inner word checks for
             // forward activations and include the zero-padded final word.
             const auto batchWords = (end - begin + bytesPerWord - 1) / bytesPerWord;
@@ -1096,7 +1168,7 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
         body.emplace_back(call + name + (event ? "(has_event);" : "();"), std::move(origin));
         begin = end;
     }
-    if (!openGate.empty()) body.back().code += "\n}";
+    if (openGate) body.back().code += "\n}";
     body.push_back("return again;");
     addFunction(model.functions, "bool", "p_compute", "bool has_event", std::move(body));
 }
@@ -1118,6 +1190,16 @@ void addEvent(Skeleton& model, Shape& shape, std::size_t maxOps)
 
 void addOutput(Skeleton& model, Shape& shape, std::size_t maxOps)
 {
+    if (shape.activity.incrementalOutput()) {
+        addCone(model.functions, "p_output", shape.output, shape.outputBlockEnds, maxOps,
+                model.provenanceGraph, nullptr, "output_dirty_");
+        std::vector<std::size_t> ends;
+        for (std::size_t begin = 0; begin < shape.afterOutput.size(); begin += maxOps)
+            ends.push_back(std::min(begin + maxOps, shape.afterOutput.size()));
+        addCone(model.functions, "p_output_effects", shape.afterOutput, ends, maxOps,
+                model.provenanceGraph, nullptr, "output_port_dirty_");
+        return;
+    }
     if (!model.activityDrivenOutputs || !shape.output.empty())
         addCone(model.functions, "p_output", shape.output, shape.outputBlockEnds, maxOps, model.provenanceGraph);
     if (!model.activityDrivenOutputs || !shape.afterOutput.empty())
@@ -1370,7 +1452,14 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     };
     if (shape.activity.perfCounters) init.insert(init.begin() + 1, "perf_ = {};");
     if (shape.activity.eventTwoLayer) init.insert(init.end() - 1, "need_event_ = true;");
-    if (!shape.activity.eventSuccessors.empty()) init.insert(init.end() - 1, "event_dirty_.fill(true);");
+    if (shape.activity.eventBlockCount) init.insert(init.end() - 1, shape.activity.dirtyAllEvents());
+    if (shape.activity.incrementalOutput()) {
+        init.insert(init.end() - 1, "need_output_ = true;");
+        if (shape.activity.outputBlockCount)
+            init.insert(init.end() - 1, dirtyAll("output_dirty_", shape.activity.outputBlockCount));
+        if (shape.activity.afterOutputBatchCount)
+            init.insert(init.end() - 1, dirtyAll("output_port_dirty_", shape.activity.afterOutputBatchCount));
+    }
     if (shape.activity.indexedWords()) {
         init.insert(init.end() - 1, "nonempty_.fill(~std::uint64_t{0});");
         if (const auto bits = shape.activity.slots.size() % activityWordBits)
@@ -1426,10 +1515,20 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
                                                       "    if (!computeChanged && !nbaChanged) {",
         });
     }
-    if (!model.activityDrivenOutputs || !shape.output.empty())
-        eval.push_back("        p_output();");
-    if (!model.activityDrivenOutputs || !shape.afterOutput.empty())
-        eval.push_back("        p_output_effects();");
+    if (shape.activity.incrementalOutput()) {
+        eval.insert(eval.end(), {
+            "        if (need_output_) {",
+            "            need_output_ = false;",
+            "            p_output();",
+            "            p_output_effects();",
+            "        }"
+        });
+    } else {
+        if (!model.activityDrivenOutputs || !shape.output.empty())
+            eval.push_back("        p_output();");
+        if (!model.activityDrivenOutputs || !shape.afterOutput.empty())
+            eval.push_back("        p_output_effects();");
+    }
     if (shape.activity.eventTwoLayer && options.dynamicCounts)
         eval.push_back("        observeDynamicCounts();");
     eval.insert(eval.end(), {
@@ -1587,10 +1686,30 @@ void addSampling(Skeleton& model, Shape& shape, const SkeletonOptions& options)
 
 std::string ActivityPlan::dirtyEventValue(core::ValueId value) const
 {
-    std::string result;
     if (const auto it = eventValueBlocks.find(value); it != eventValueBlocks.end())
-        for (const auto block : it->second)
-            result += "event_dirty_[" + std::to_string(block) + "] = true;\n";
+        return dirtyBlocks("event_dirty_", it->second);
+    return {};
+}
+
+std::string ActivityPlan::dirtyAllEvents() const
+{
+    return dirtyAll("event_dirty_", eventBlockCount);
+}
+
+bool ActivityPlan::hasOutputDirty(core::ValueId value) const
+{
+    return outputValueBlocks.contains(value) || outputPortBlocks.contains(value);
+}
+
+std::string ActivityPlan::dirtyOutputValue(core::ValueId value, bool inOutput) const
+{
+    std::string result;
+    if (const auto it = outputValueBlocks.find(value); it != outputValueBlocks.end())
+        result += dirtyBlocks("output_dirty_", it->second);
+    if (const auto it = outputPortBlocks.find(value); it != outputPortBlocks.end())
+        result += dirtyBlocks("output_port_dirty_", it->second);
+    // Output's forward publications are consumed in this same pass.
+    if (!inOutput && !result.empty()) result.insert(0, "need_output_ = true;\n");
     return result;
 }
 
@@ -1754,8 +1873,9 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
     if (eventTwoLayer) {
         if (row.eventResample) result = "need_event_ = true;\n";
         if (const auto it = eventStateBlocks.find(state); it != eventStateBlocks.end())
-            for (const auto block : it->second)
-                result += "event_dirty_[" + std::to_string(block) + "] = true;\n";
+            result += dirtyBlocks("event_dirty_", it->second);
+        if (const auto it = outputStateBlocks.find(state); it != outputStateBlocks.end())
+            result += "need_output_ = true;\n" + dirtyBlocks("output_dirty_", it->second);
     } else if (preciseRoundContinuation && (writerSlot == partition::noNode || row.eventResample || observableEventPulses))
         result = "changed = true;\n";
     if (row.tableBegin != partition::noNode && !leafReaders.contains(write)) {

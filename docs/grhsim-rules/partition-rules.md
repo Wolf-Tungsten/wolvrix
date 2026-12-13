@@ -442,7 +442,9 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 已定序的 Event 或 Output 锥 | 沿原操作顺序连续分块，每块至多 `maxFunctionOps` 个原图操作，块数向上取整，空锥为零块。无持久槽的结果在块入口声明。块尾记录累计形态语句数，相邻块尾可相同。至少两块时 E-06 按既定块尾生成独立作用域函数，零块或一块沿用统一阶段路径。Event 在轮首采样，Output 在收敛后运行。 |
+  | 已定序的 Event 或 Output 锥 | 沿原操作顺序连续分块，每块至多 `maxFunctionOps` 个原图操作，块数向上取整，空锥为零块。无持久槽的结果在块入口声明。块尾记录累计形态语句数，相邻块尾可相同。至少两块时 E-06 按既定块尾生成独立作用域函数，零块或非增量单块沿用统一阶段路径。Event 在轮首采样，Output 在收敛后运行。 |
+  | `event-two-layer` 的多块 Event 锥只含边沿检测、状态读和纯运算 | 按操作序号除以块上限取整，建立状态到读块、外来值及跨块值到读块的有序去重表。同块使用、常量和字符串字面量不登记。块执行后按各持久槽判变，只唤醒该值的后继读块。 |
+  | `event-two-layer` 关闭活动驱动输出，Output 操作数目或端口发布语句数严格超过块上限 | 仅当全锥为状态读或纯运算时对 Output 建相同的读块表，采样或有副作用的系统函数保留全量路径。另按 `afterOutput` 顺序每 `maxFunctionOps` 项分一批，双向端口的输出和使能各占一项。为非常量源登记端口批。独立重算的值只从本锥通知其读者。 |
   | Compute 边界、图输入、DPI 调用结果、`effect=sample` 的系统函数结果及解码行 | 分配或复用持久槽。先处理输入，再按节点原序处理普通成员和解码行。事件模式按 v2 有序成员和 `sn_event` 识别混箱发布，不依赖旧 `NodeKind` 或 `node.gate`。含写口／调用的混箱中，对外可重算的纯值按 E-19 发布到对应 Compute 边界槽，未形成边界的私有纯值保持局部。边沿 DPI 的返回值及 output/inout 结果使用调用保持槽，仅在调用执行时更新。每族解码行占连续 `std::uint8_t` 槽。 |
   | Event、Output 的结果跨本锥的块、被本锥外读取，或是 Event 结果且有分图边界 | 分配或复用本阶段持久槽。Event 外读包括事件检测结果及 NBA 全部操作数；活动驱动输出开启时也包括公开输出和延迟显示的槽 2 起的数据。Output 外读始终包括后两类。Compute 优先用自己的同值槽，再借 Event 同值槽。共享 Event/Compute 定义且两边均有槽时分别采样。事件模式 Output 对共享 `ValueId` 的重算拥有独立本地或 Output 持久槽，即使同值同时有 Compute 边界槽，也不得读取或覆盖 Compute 槽。收敛后发布按来源取 Output 槽、真实跨相位 Compute 槽或顶层输入槽。 |
   | `event-two-layer` 存活箱的 `sn_event = G` | 将 `G` 的每个规范检测器结果加入 Event 外读集合。写口或调用提供的自身事件、纯组合箱继承的读者事件都按同一规则分配持久脉冲槽，由 `p_event()` 写入。同一检测器可供多个箱读取。 |
@@ -454,7 +456,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
 - **参数** 活动驱动输出取 `schedule.cones.activityDrivenOutputs`，入口及默认见 P-02。形态块大小取 `-max-function-ops`，默认 64，见 P-23。分段选项见 P-23。
 - **例子** Event 成员依次计算一位 `u=bitXor(clk,g)`、`v=bitOr(u,reset)`、`e=edgeDetect(v; posedge)`，上限取 `2` → 前两项成首块，`u` 存在首块、`v` 取得跨块持久槽。另有 `r=add(a,b)` 的 8 位结果接同型 `outA,outB`，开启活动驱动输出且无外部观察任务 → `outA` 作主槽，变化时写镜像 `outB`，添加 DPI 调用则改为共用脏位的收敛后发布。
-- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`blocks`、`lowerCone`、`addConeFields`、`localValues`、`segmentValues`、`SegmentLocals::finish`、`externallyObservesOutputs`、`afterOutput`；`lib/transform/grhsim-partition/passes.cpp` · `runShape`、`runVerifyPlan`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`planBlockReaders`、`planEventBlocks`、`planOutputBlocks`、`blocks`、`lowerCone`、`addConeFields`、`localValues`、`segmentValues`、`SegmentLocals::finish`、`externallyObservesOutputs`、`afterOutput`；`lib/transform/grhsim-partition/passes.cpp` · `runShape`、`runVerifyPlan`。
 - **相关代码** `include/transform/grhsim-emit/shape.hpp` · `Shape::outputPorts`；`lib/transform/grhsim-emit/shape.cpp` · `mergeCone`、`Lowering::storage`、`Lowering::publish`、`inputCode`、`lowerDeferredOutputs`；`lib/transform/grhsim-emit/skeleton.cpp` · `addCone`。
 
 ### P-16 选择聚合表示与元素搬运
@@ -646,7 +648,8 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | `switch` 和 `straight` 选择内联节点 | 这三种扫描均要求节点无分段端点且 `nodeDispatchStatements <= 8`，普通节点按发射语句数加局部省略项、减缓存语句计，解码族计 1。常规预筛要求各语句的 `additionalOperations` 为空。两种 `switch` 在关闭动态计数且开启预算内联时允许附加操作，正文 `code.size()` 之和至多 4096 字节且本字选中正文合计至多 98304 字节，接受后才计入预算。`straight` 始终用常规预筛，另要求含缩进、换行及局部字引用的正文至多 2048 字节。 |
   | `gsim-byte` 内联 | 仅用于 `event-two-layer`。默认内联无分段且各条正文 `code.size()+1` 合计不超过 `gsimByteNodeBudget` 字节的箱，当前默认 32 KiB。每箱有独立的位判断作用域。显式 `-inline-limits=1` 还要求至多 8 条派发语句，并按字节组应用每箱 4 KiB、累计 96 KiB 的正文上限。动态计数沿用小箱判定，忽略单箱字节预算。 |
   | `gsim-byte` 分批 | 每批最多 `min(maxFunctionOps, 256)` 个活动字节。累计各字节组正文（加外层门和跳空守卫前）超过 `gsimByteBatchBudget` 字节时在字边界另开批，当前默认 64 KiB。首字可独自超预算，操作上限不足 8 字节时按上限截断。批函数前按槽序放置该批的分段和非内联父函数，翻译单元仍按 P-24 切分。 |
-  | `gsim-byte` 非动态计数、批首对齐 8 字节 | 同门完整单字批维持原门控，其他批在调用前按 `ceil(批字节数 / 8)` 个活动字一起查零。批内保留实时逐字检查和事件门。例第 16 至 35 字节读第 2、3、4 字，最后一字含补零区。 |
+  | `gsim-byte` 非动态计数、批首对齐 8 字节 | 同门完整单字批维持原门控，其他批在调用前按 `ceil(批字节数 / 8)` 个活动字一起查零。多字批内保留同门完整字的实时逐字检查。例第 16 至 35 字节读第 2、3、4 字，最后一字含补零区。 |
+  | 上述对齐批的事件门 | 所有有效槽同属非空门 `G` 时，单字、多字和尾批都在调用侧先判 `has_event && fired(G)`。门不同且无 `⊤` 时只外提 `has_event`，各门仍按脉冲筛选。相邻相同外层条件合并，以上两类批均无事件形参。只要有一个 `⊤` 槽，就保留批内所需的事件资格判断。 |
   | `gsim-byte` 独立父函数 | 无局部更新时为 `void compute_node_N()`。只更新续轮时返回 `bool`。更新当前快照时按值接收 `pendingByte`、`eligibleByte`，按值返回 `uint8_t` 快照。两者都更新时以 `uint16_t` 的低 8 位传快照、位 8 传续轮。分段函数可引用父函数的局部状态。批函数有续轮请求时返回布尔值，需要门判断时才接收 `has_event`。 |
   | 启用局部字形态时的通知 | 内联的同字 Compute 通知用 `activeWord`，跨字或非 Compute 通知更新成员字，关闭形态后均用成员字。后向位非零走对应 `activateBackward*`，其余置位。回退表和解码族按行通知访问成员表。动态计数开启时用计数入口。 |
 

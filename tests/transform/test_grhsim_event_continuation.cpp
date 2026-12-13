@@ -13,6 +13,11 @@ using namespace grhsim_continuation_test;
 
 struct TaskRecorder {
     std::size_t calls = 0;
+    std::size_t outputCalls = 0;
+
+    void reset() { *this = {}; }
+    void beginEval() {}
+    void endEval() {}
 
     void task(std::string_view, std::initializer_list<int>) { ++calls; }
 };
@@ -22,6 +27,75 @@ struct TaskRecorder {
 void expect(bool ok, std::string_view context)
 {
     if (!ok) throw std::runtime_error(std::string(context));
+}
+
+void checkDirtyCones()
+{
+    DirtyCones model;
+    auto& ports = model.model_;
+    model.init();
+    expect(model.event_dirty_[0] == UINT64_MAX && model.event_dirty_[1] == 1 &&
+           model.output_dirty_[0] == 31 && model.output_port_dirty_[0] == 31, "Incorrect initial tail mask");
+    model.eval();
+    expect(ports.fixed && ports.d0 && !ports.d1 && model.grh_count_event_blocks_ == 65,
+           "Initial scan missed a constant, decoder row or Event scope");
+    model.eval();
+    expect(!model.need_output_ && model.runtime_.outputCalls == 2, "Unchanged eval called an Output phase");
+
+    ports.a = 1;
+    model.p_input();
+    expect(model.event_dirty_[0] == (1ULL << 61) && !model.need_output_, "Imprecise Event source");
+    model.need_event_ = false;
+    expect(model.p_event() && model.grh_count_event_blocks_ == 68 && model.event_dirty_[1] == 1,
+           "Event scan missed a successor, woke a sibling or lost a pulse");
+    expect(model.need_output_ && model.output_dirty_[0] == 2 && !model.need_event_, "Event data publication");
+    ports.b = 1;
+    model.p_input();
+    model.need_event_ = false;
+    expect(!model.p_event() && model.grh_count_event_blocks_ == 71 && model.grh_count_event_total_ == 195 &&
+           !model.event_dirty_[0] && !model.event_dirty_[1], "Pulse did not clear on unrelated Event scan");
+    model.eval();
+    expect(ports.via_event && !model.need_output_, "Missing Event import");
+
+    ports.plain = 1;
+    model.p_input();
+    expect(model.need_output_ && model.output_dirty_[0] == 1 && model.output_port_dirty_[0] == 1,
+           "Input did not wake its exact Output and port readers");
+    model.eval();
+    expect(ports.raw && ports.chain && !model.need_output_ && !model.output_dirty_[0] &&
+           !model.output_port_dirty_[0], "Cross-block output or direct port did not settle");
+
+    ports.inline_value = 1;
+    ports.enable = 1;
+    ports.inline_state = 1;
+    ports.nba_gate = 1;
+    model.p_input();
+    model.runPublisher(publications[0].publisher);
+    expect(model.need_output_ && model.output_dirty_[0] == 8, "Compute value publication");
+    model.fire();
+    model.runPublisher(publications[6].publisher);
+    expect(model.output_dirty_[0] == 12, "Compute state publication");
+    model.eval();
+    expect(ports.via_compute && ports.inline_state_out && !ports.nba_gate_out, "Compute output imports");
+    model.p_nba(true);
+    expect(model.need_output_ && model.output_dirty_[0] == 4, "NBA state publication");
+    model.eval();
+    expect(ports.nba_gate_out, "NBA output import");
+
+    constexpr auto decoder = slot(publisherWord, 23);
+    model.runPublisher(decoder);
+    expect(!model.need_output_, "Unchanged decoder woke Output");
+    ports.select_row = 1;
+    model.p_input();
+    model.runPublisher(decoder);
+    expect(model.need_output_ && model.output_dirty_[0] == 24, "Decoder must wake both changed rows");
+    model.eval();
+    expect(!ports.d0 && ports.d1, "Decoder port batches did not settle");
+    ports.fixed = 0;
+    model.init();
+    model.eval();
+    expect(ports.fixed && !ports.chain && ports.d0 && !ports.d1 && !model.need_output_,
+           "init failed to republish Output from reset inputs");
 }
 
 template <class Model>
@@ -168,6 +242,7 @@ void checkModel(std::string_view name, bool observable = false)
 
 void testGrhsimEventContinuation()
 {
+    checkDirtyCones();
     checkModel<MemberWordContinuation>("member activity word");
     checkModel<LocalWordContinuation>("local activity word");
     checkModel<ObservablePulseContinuation>("observable Event pulse", true);

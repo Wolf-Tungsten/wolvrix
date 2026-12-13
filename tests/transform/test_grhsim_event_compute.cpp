@@ -119,6 +119,23 @@ void checkScan(std::string_view name)
 
 void checkGsimByte()
 {
+    GatedByte gated;
+    gated.activateWord(0, 2);
+    gated.activateWord(1, 2);
+    gated.activateWord(2, 12);
+    gated.activateWord(3, 4);
+    gated.setFired(true, true);
+    gated.p_compute(false);
+    if (!gated.executed_.empty())
+        throw std::runtime_error("stale pulses entered a gated byte batch");
+    gated.setFired(false, true);
+    gated.p_compute(true);
+    gated.setFired(true, false);
+    gated.p_compute(true);
+    gated.p_compute(true);
+    if (gated.executed_ != std::vector<std::size_t>{131, 1, 65, 130, 194})
+        throw std::runtime_error("uniform, mixed or partial byte lost or repeated a gated activation");
+
     GsimByte decoder;
     decoder.setFired(false, false);
     decoder.activateWord(0, 0x80);

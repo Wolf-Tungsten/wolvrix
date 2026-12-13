@@ -116,6 +116,66 @@ struct Fixture {
         schedule.cones.operations.emplace(member, partition::Cone::Compute);
     }
 
+    void addDirtyCones()
+    {
+        const auto append = [&](partition::Cone cone, OperationId op) {
+            (cone == partition::Cone::Event ? schedule.cones.event : schedule.cones.output).push_back(op);
+            schedule.cones.operations.emplace(op, cone);
+            return value(op);
+        };
+        const auto event = partition::Cone::Event;
+        const auto output = partition::Cone::Output;
+        const auto constant = [&](std::string_view name, bool bitValue) {
+            const auto op = operation(grh::op::constant, name, {});
+            graph.setAttr(op, "constValue", std::string(bitValue ? "1'h1" : "1'h0"));
+            return op;
+        };
+        const auto one = append(event, constant("event_one", true));
+        // Two independent sources share block 61. Only the first feeds block 62
+        // and the detector in the partial second word. Block 63 reads its sibling.
+        const auto pad = [&](std::size_t block) {
+            while (schedule.cones.event.size() < block * 2)
+                append(event, operation(grh::op::assign, "pad_" + std::to_string(ordinal++), {one}));
+        };
+        pad(61);
+        const auto a = append(event, operation(grh::op::assign, "copy_a", {input("a")}));
+        const auto b = append(event, operation(grh::op::assign, "copy_b", {input("b")}));
+        const auto live = append(event, operation(grh::op::bitAnd, "live", {a, one}));
+        pad(63);
+        append(event, operation(grh::op::bitAnd, "sibling", {b, one}));
+        pad(64);
+        detector("live_edge", live);
+
+        const auto fixed = append(output, constant("output_one", true));
+        const auto copy = append(output, operation(grh::op::assign, "copy_plain", {plain}));
+        graph.bindOutputPort("fixed", fixed);
+        graph.bindOutputPort("raw", plain);
+        graph.bindOutputPort("chain", append(output, operation(grh::op::bitAnd, "chain_op", {copy, fixed})));
+        graph.bindOutputPort("via_event", append(output, operation(grh::op::assign, "event_data", {live})));
+        for (const auto* name : {"inline_state", "nba_gate"}) {
+            const auto read = operation(grh::op::registerReadPort, std::string(name) + "_read", {});
+            graph.setAttr(read, "regSymbol", std::string(name) + "_storage");
+            graph.bindOutputPort(std::string(name) + "_out", append(output, read));
+        }
+        const auto source = value(graph.findOperation("inline_value_publication"));
+        graph.bindOutputPort("via_compute", append(output, operation(grh::op::assign, "compute_data", {source})));
+
+        // Adjacent decoder rows feed distinct Output scopes and port batches.
+        const auto select = input("select_row");
+        constexpr auto decoder = slot(publisherWord, 23);
+        schedule.boundaries.push_back({select, partition::noNode, {decoder}, false});
+        schedule.nodes[decoder].decodeFamily = 0;
+        auto& family = schedule.decodeFamilies.emplace_back(partition::DecodeFamily{select, {}});
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto key = value(constant("key_" + std::to_string(i), i != 0));
+            const auto row = operation(grh::op::eq, "row_" + std::to_string(i), {select, key});
+            addMember(decoder, row);
+            family.rows.push_back({i, row, value(row)});
+            graph.bindOutputPort("d" + std::to_string(i), append(output,
+                operation(grh::op::assign, "decode_" + std::to_string(i), {value(row)})));
+        }
+    }
+
     void addBoundary(ValueId source, std::size_t producer, const std::vector<partition::NodeId>& consumers, bool event)
     {
         schedule.boundaries.push_back({source, producer, consumers, event});
@@ -184,9 +244,10 @@ bool hasFunction(const emit::Skeleton& skeleton, std::string_view name)
     return std::ranges::find(skeleton.functions, name, &emit::ModelFunction::name) != skeleton.functions.end();
 }
 
-void generate(std::ostream& out, bool local, bool observable, std::string_view name)
+void generate(std::ostream& out, bool local, bool observable, std::string_view name, bool dirty = false)
 {
-    const Fixture fixture(observable);
+    Fixture fixture(observable);
+    if (dirty) fixture.addDirtyCones();
     partition::SkeletonOptions options;
     options.activityWordRegisters = local;
     options.elidePerfCounters = true;
@@ -205,9 +266,28 @@ void generate(std::ostream& out, bool local, bool observable, std::string_view n
     skeleton.fileStem = "continuation";
     render::addActivity(skeleton, shape.activity, options, 65536);
     render::addInput(skeleton, shape, options.maxFunctionOps);
+    if (dirty) {
+        const auto one = fixture.value(fixture.graph.findOperation("event_one"));
+        const auto fixed = fixture.value(fixture.graph.findOperation("output_one"));
+        require(!shape.activity.eventValueBlocks.contains(one) && !shape.activity.hasOutputDirty(fixed),
+                "Constants must not wake other scopes");
+        // Count Event visits independently of the Compute dispatch configuration.
+        shape.activity.dynamicCounts = true;
+        skeleton.privateMembers.push_back("std::uint64_t grh_count_event_blocks_{}, grh_count_event_total_{};");
+    }
     render::addEvent(skeleton, shape, options.maxFunctionOps);
+    shape.activity.dynamicCounts = false;
     render::addCompute(skeleton, fixture.schedule, shape, options, 1);
     render::addNba(skeleton, shape, options, 1);
+    if (dirty) {
+        render::addOutput(skeleton, shape, options.maxFunctionOps);
+        emit::Skeleton api;
+        api.fileStem = "grhsim_continuation";
+        render::addPublicApi(api, shape, options);
+        for (auto& function : api.functions)
+            if (function.name == "init" || function.name == "eval" || function.name.starts_with("initialize_storage"))
+                skeleton.functions.push_back(std::move(function));
+    }
     require(hasFunction(skeleton, "activateBackwardValue"), "Missing backward value table helper");
     require(hasFunction(skeleton, "activateBackwardState"), "Missing backward state table helper");
     const auto compute = std::ranges::find(skeleton.functions, "p_compute", &emit::ModelFunction::name);
@@ -259,6 +339,8 @@ void generate(std::ostream& out, bool local, bool observable, std::string_view n
     out << "    }\n";
     for (const auto& function : skeleton.functions) {
         out << function.result << ' ' << function.name << '(' << function.parameters << ") {\n";
+        if (function.name == "p_output" || function.name == "p_output_effects")
+            out << "++runtime_.outputCalls;\n";
         for (const auto& statement : function.statements) out << statement.code << '\n';
         out << "}\n";
     }
@@ -275,6 +357,7 @@ int main(int argc, char** argv)
         generate(out, false, false, "MemberWordContinuation");
         generate(out, true, false, "LocalWordContinuation");
         generate(out, true, true, "ObservablePulseContinuation");
+        generate(out, true, false, "DirtyCones", true);
         out.close();
     } catch (const std::exception& error) {
         std::cerr << "GRHSIM event continuation fixture: " << error.what() << '\n';

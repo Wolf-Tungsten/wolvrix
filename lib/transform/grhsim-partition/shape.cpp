@@ -893,43 +893,85 @@ std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
     return statements;
 }
 
-// Event scopes communicate through persistent slots. A changed input, state
-// or Compute boundary starts a forward traversal over just those scopes.
-void planEventBlocks(const Graph& graph, const Schedule& schedule, std::size_t blockSize, ActivityPlan& activity)
+void appendBlock(ActivityPlan::Blocks& targets, std::size_t block)
 {
-    const auto& operations = schedule.cones.event;
-    if (!activity.eventTwoLayer || operations.size() <= blockSize)
-        return;
-    std::unordered_map<OperationId, std::size_t, OperationIdHash> blocks;
-    std::unordered_map<OperationId, std::size_t, OperationIdHash> states;
+    if (targets.empty() || targets.back() != block) targets.push_back(block);
+}
+
+bool immutable(const Graph& graph, ValueId value, const ValueNames& strings)
+{
+    const auto def = graph.valueDef(value);
+    return (def && graph.opKind(def) == grh::op::constant) || strings.contains(value);
+}
+
+// Scan in topological order. Only persistent, nonconstant slots can wake
+// another block. The initial full scan also populates all constant slots.
+void planBlockReaders(const Graph& graph, const Schedule& schedule, std::span<const OperationId> operations,
+                      std::size_t blockSize, const ValueNames& strings,
+                      ActivityPlan::ValueBlocks& values, ActivityPlan::StateBlocks& reads)
+{
+    if (operations.empty()) return;
+    OperationPositions blocks, states;
     for (std::size_t i = 0; i < schedule.states.size(); ++i)
         states.emplace(schedule.states[i].declaration, i);
     for (std::size_t i = 0; i < operations.size(); ++i) {
         const auto op = operations[i];
+        const auto block = i / blockSize;
+        blocks.emplace(op, block);
+        if (isRead(graph.opKind(op))) {
+            const auto state = states.at(stateDeclaration(graph, op));
+            appendBlock(reads[state], block);
+        }
+        for (const auto value : graph.opOperands(op)) {
+            if (immutable(graph, value, strings)) continue;
+            const auto it = blocks.find(graph.valueDef(value));
+            if (it == blocks.end() || it->second != block)
+                appendBlock(values[value], block);
+        }
+    }
+}
+
+void planEventBlocks(const Graph& graph, const Schedule& schedule, std::size_t blockSize, Shape& shape)
+{
+    const auto& operations = schedule.cones.event;
+    auto& activity = shape.activity;
+    if (!activity.eventTwoLayer || operations.size() <= blockSize) return;
+    for (const auto op : operations) {
         const auto kind = graph.opKind(op);
         if (kind != sim::op::edgeDetect && !isRead(kind) && operationEffect(graph, op) != OpEffect::Pure)
             return;
-        blocks.emplace(op, i / blockSize);
     }
-    activity.eventSuccessors.resize(1 + (operations.size() - 1) / blockSize);
-    const auto append = [](ActivityPlan::EventBlocks& targets, std::size_t block) {
-        if (targets.empty() || targets.back() != block)
-            targets.push_back(block);
-    };
+    activity.eventBlockCount = 1 + (operations.size() - 1) / blockSize;
+    planBlockReaders(graph, schedule, operations, blockSize, shape.stringLiterals,
+                     activity.eventValueBlocks, activity.eventStateBlocks);
+}
+
+void planOutputBlocks(const Graph& graph, const Schedule& schedule, std::span<const Port> ports,
+                      std::size_t blockSize, Shape& shape)
+{
+    const auto& operations = schedule.cones.output;
+    auto& activity = shape.activity;
+    if (!activity.eventTwoLayer || schedule.cones.activityDrivenOutputs ||
+        (operations.size() <= blockSize && ports.size() <= blockSize)) return;
     for (const auto op : operations) {
-        const auto block = blocks.at(op);
-        if (isRead(graph.opKind(op))) {
-            const auto state = states.at(stateDeclaration(graph, op));
-            append(activity.eventStateBlocks[state], block);
-        }
-        for (const auto value : graph.opOperands(op)) {
-            const auto it = blocks.find(graph.valueDef(value));
-            if (it == blocks.end())
-                append(activity.eventValueBlocks[value], block);
-            else if (it->second != block)
-                append(activity.eventSuccessors[it->second], block);
-        }
+        const auto kind = graph.opKind(op);
+        if (!isRead(kind) && operationEffect(graph, op) != OpEffect::Pure) return;
+        if ((kind == sim::op::systemFunction || kind == grh::op::systemFunction) &&
+            grh::systemFunctionEffect(graph, op) != "pure") return;
     }
+    activity.outputBlockCount = operations.empty() ? 0 : 1 + (operations.size() - 1) / blockSize;
+    activity.afterOutputBatchCount = ports.empty() ? 0 : 1 + (ports.size() - 1) / blockSize;
+    planBlockReaders(graph, schedule, operations, blockSize, shape.stringLiterals,
+                     activity.outputValueBlocks, activity.outputStateBlocks);
+    // afterOutput emits exactly one statement per port in this order, including inouts.
+    for (std::size_t i = 0; i < ports.size(); ++i) {
+        const auto value = ports[i].value;
+        if (!immutable(graph, value, shape.stringLiterals))
+            appendBlock(activity.outputPortBlocks[value], i / blockSize);
+    }
+    for (const auto op : operations)
+        for (const auto value : graph.opResults(op))
+            if (activity.hasOutputDirty(value)) activity.outputDefinitions.insert(value);
 }
 
 Shape planStorageAndScopes(const Design& design, const Graph& graph, const Schedule& schedule,
@@ -974,7 +1016,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     if (eventTwoLayer) shape.stringLiterals = planStringLiterals(graph);
     const auto& stringLiterals = shape.stringLiterals;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
-    planEventBlocks(graph, schedule, maxFunctionOps, shape.activity);
+    planEventBlocks(graph, schedule, maxFunctionOps, shape);
     shape.activity.dynamicCounts = dynamicCounts;
     shape.activity.gsimByteDispatch = gsimByteDispatch;
     shape.activity.activityWordRegisters = activityWordRegisters && !dynamicCounts &&
@@ -1056,6 +1098,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         outputs.push_back({port.name + "_out", port.out});
         outputs.push_back({port.name + "_oe", port.oe});
     }
+    planOutputBlocks(graph, schedule, outputs, maxFunctionOps, shape);
     std::unordered_set<std::string> ports;
     ValueNames computeNames, eventNames, outputNames;
     Storage persistent("grh_storage_");
@@ -1108,6 +1151,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         auto notify = activation(shape.activity, boundaries, port.value);
         if (shape.activity.eventInputs.contains(port.value))
             notify += "need_event_ = true;\n" + shape.activity.dirtyEventValue(port.value);
+        notify += shape.activity.dirtyOutputValue(port.value);
         shape.input.push_back({{}, inputCode(inputMembers[i], entry->second, type,
             std::move(notify),
             publication == publications.end() ? nullptr : &publication->second,
@@ -1858,7 +1902,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         for (const auto& port : outputs) {
             const auto member = addPublicPort(shape, graph, port, ports);
             auto code = stringLiterals.contains(port.value) ? assignment(member, output.value(port.value)) :
-                outputCode(member, output.value(port.value), graph.valueLogicalType(port.value));
+                outputCode(member, output.storage(port.value), graph.valueLogicalType(port.value));
             shape.afterOutput.push_back({{}, std::move(code), {}, port.value});
         }
     }

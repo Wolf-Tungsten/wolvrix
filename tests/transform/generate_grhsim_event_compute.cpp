@@ -142,7 +142,7 @@ void checkPlan(const Fixture& fixture, const emit::Shape& shape, const partition
 }
 
 void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_view name,
-              bool gsimByteDispatch = false)
+              bool gsimByteDispatch = false, bool allGated = false)
 {
     partition::SkeletonOptions options;
     options.dispatch = gsimByteDispatch ? emit::ComputeDispatch::GsimByte :
@@ -151,6 +151,7 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     options.elidePerfCounters = true;
     // Exercise p_compute's batch-helper ABI while rendering multiple words.
     options.maxFunctionOps = gsimByteDispatch ? 16 : 2;
+    if (allGated) options.gsimByteBatchBudget = 1 << 20;
     auto shape = partition::planShape(fixture.design, fixture.graph, fixture.schedule, 1, options.maxFunctionOps,
                                      false, nullptr, false, options.activityWordRegisters, true,
                                      false, false, std::nullopt, gsimByteDispatch);
@@ -160,7 +161,7 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
         require(shape.eventDetectorSlots[i].first == fixture.detectors[i], "Unexpected event pulse order");
         pulses[i] = shape.eventDetectorSlots[i].second;
     }
-    checkPlan(fixture, shape, options, scan, pulses);
+    if (!allGated) checkPlan(fixture, shape, options, scan, pulses);
 
     // Substitute observable test callbacks for the node payloads. The predicates,
     // slot map, dispatcher, active-bit clearing and forward scan are production code.
@@ -225,12 +226,24 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     }
     const auto compute = std::ranges::find(skeleton.functions, "p_compute", &emit::ModelFunction::name);
     require(compute != skeleton.functions.end() && compute->parameters == "bool has_event", "Unexpected Compute ABI");
-    require(std::ranges::any_of(skeleton.functions, [](const emit::ModelFunction& function) {
-        return function.name.starts_with("p_compute_batch_") &&
-            std::ranges::any_of(function.statements, [](const emit::ModelStatement& statement) {
-                return statement.code.find("has_event") != std::string::npos;
-            });
-    }), "Generated Compute batch is missing the event guard");
+    const auto contains = [](const auto& function, std::string_view text) {
+        return std::ranges::any_of(function.statements, [&](const auto& statement) {
+            return statement.code.find(text) != std::string::npos;
+        });
+    };
+    bool innerEvent = false;
+    for (const auto& function : skeleton.functions) {
+        if (!function.name.starts_with("p_compute_batch_")) continue;
+        innerEvent |= contains(function, "has_event");
+        if (allGated) require(function.parameters.empty(), "Gated batch retained its event parameter");
+        if (allGated && function.name == "p_compute_batch_0_0")
+            require(contains(function, "hasActivity(0)") && contains(function, "hasActivity(1)") &&
+                    !contains(function, pulses[0]), "Uniform batch lost a live word check or repeated its gate");
+    }
+    require(innerEvent != allGated, "Unexpected Compute batch event guard");
+    if (allGated)
+        require(contains(*compute, "if (has_event && (") && contains(*compute, "if (has_event) {") &&
+                contains(*compute, "hasActivity<2>(0)"), "Missing multiword or mixed gate at call site");
     if (scan == Scan::Straight) {
         for (const auto& function : skeleton.functions) {
             for (const auto& statement : function.statements) {
@@ -266,13 +279,19 @@ int main(int argc, char** argv)
 {
     try {
         require(argc == 2, "Expected an output path for generated event Compute fixtures");
-        const Fixture fixture;
+        Fixture fixture;
         std::ofstream out(argv[1]);
         out.exceptions(std::ios::failbit | std::ios::badbit);
         generate(out, fixture, Scan::LegacySwitch, "LegacySwitch");
         generate(out, fixture, Scan::LocalSwitch, "LocalSwitch");
         generate(out, fixture, Scan::Straight, "Straight");
         generate(out, fixture, Scan::Straight, "GsimByte", true);
+        for (std::size_t slot = 0; slot < slotCount; ++slot) {
+            const auto detector = fixture.detectors[slot < 2 * wordBits ? 0 : slot % 2];
+            fixture.schedule.nodes[fixture.schedule.compute[slot]].snEvent =
+                partition::Event{EventKind::Gate, {detector}};
+        }
+        generate(out, fixture, Scan::Straight, "GatedByte", true, true);
         out.close();
     } catch (const std::exception& error) {
         std::cerr << "GRHSIM event Compute fixture: " << error.what() << '\n';

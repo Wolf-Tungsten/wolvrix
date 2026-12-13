@@ -219,6 +219,8 @@ std::string displayArgument(std::string_view value, const LogicalType& type) {
 }
 
 std::string Lowering::argument(ValueId id) const {
+    if (phase_ == Phase::Output && activity_.eventTwoLayer && !stringLiteral(id))
+        return displayArgument(storage(id), graph_.valueLogicalType(id));
     return displayArgument(value(id), graph_.valueLogicalType(id));
 }
 
@@ -261,7 +263,8 @@ std::string Lowering::value(ValueId id) const {
     if (const auto* text = stringLiteral(id)) return *text;
     if (loads_)
         if (const auto found = loads_->find(id); found != loads_->end()) return found->second;
-    if (activity_.eventTwoLayer && phase_ == Phase::Compute && node_ != partition::noNode &&
+    if (activity_.eventTwoLayer && (phase_ == Phase::Event || phase_ == Phase::Output ||
+        (phase_ == Phase::Compute && node_ != partition::noNode)) &&
         (!elements_ || !elements_->contains(id))) {
         if (const auto bits = simplify::logicConstant(graph_, id)) return literal(*bits);
     }
@@ -439,11 +442,17 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
     const auto external = compute_.find(id);
     const auto* publication = outputPublication(id);
     const bool observed = publication && external != compute_.end() && external->second == destination;
+    // A recomputed Output definition has an independent slot, even if the
+    // same IR value also occurs in Event or Compute.
+    const bool inOutput = phase_ == Phase::Output;
+    const bool sharedSlot = external != compute_.end() && external->second == destination;
+    const bool notifyOutput = activity_.hasOutputDirty(id) &&
+        (inOutput || (sharedSlot && !activity_.outputDefinitions.contains(id)));
     const bool inRange = expressionWidth >= 0 && expressionWidth <= type.width &&
                          type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64;
     const auto normalized = inRange ? cast(uintType(type.width), expr) : clean(expr, type);
     const auto difference = [&] {
-        if (observed && type.kind == ValueType::Real)
+        if ((observed || notifyOutput) && type.kind == ValueType::Real)
             return "std::bit_cast<std::uint64_t>(next) != std::bit_cast<std::uint64_t>(" + destination + ")";
         return borrowedArray
             ? "!std::equal(next, next + " + destination + ".size(), " + destination + ".begin())"
@@ -475,11 +484,19 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
             return "{\nconst auto* next = " + normalized + ";\n" + store() + "}\n";
         return destination + " = " + normalized + ";\n";
     };
-    if (boundary == boundaries_.end() || phase_ == Phase::Output ||
-        (phase_ == Phase::Event && (external == compute_.end() || external->second != destination)))
-        return plainStore();
+    if (phase_ == Phase::Event || inOutput || boundary == boundaries_.end()) {
+        std::string notify;
+        if (phase_ == Phase::Event) notify = activity_.dirtyEventValue(id);
+        if (phase_ == Phase::Event && boundary != boundaries_.end() && sharedSlot)
+            notify += activity_.valueChanged(boundary->second);
+        if (notifyOutput) notify += activity_.dirtyOutputValue(id, inOutput);
+        if (notify.empty()) return plainStore();
+        return "{\nconst auto& next = " + normalized + ";\n" +
+            guarded(difference(), (countChange ? std::string("grh_count_changed = true;\n") :
+                                   std::string{}) + store() + notify) + "}\n";
+    }
     const auto& valueRow = activity_.values[boundary->second];
-    if (valueRow.fallback == partition::noNode && valueRow.words.empty() && !valueRow.eventResample)
+    if (valueRow.fallback == partition::noNode && valueRow.words.empty() && !valueRow.eventResample && !notifyOutput)
         return plainStore();
     if (phase_ == Phase::Compute && node_ != partition::noNode) {
         const auto scalar = useScalarPublication(type, observed);
@@ -519,6 +536,10 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                     updates += scalar ? guarded("change_mask != 0", dirty) : dirty;
             } else
                 updates += scalar ? "changed |= change_mask != 0;\n" : "changed = true;\n";
+        }
+        if (notifyOutput) {
+            const auto dirty = activity_.dirtyOutputValue(id);
+            updates += scalar ? guarded("change_mask != 0", dirty) : dirty;
         }
         if (scalar) {
             return "{\nauto next = " + normalized + ";\nconst auto change_mask = " +
@@ -1428,13 +1449,17 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
         "const auto publish = [&](std::size_t row, std::uint8_t value) {\n" +
         layout.resultPool + "[" + number(layout.resultBase) + " + row] = value;\n";
     std::string outputCases;
-    if (!publications.empty()) {
+    if (!publications.empty() || activity.incrementalOutput()) {
         for (std::size_t row = 0; row < family.rows.size(); ++row) {
             const auto id = family.rows[row].result;
             const auto port = publications.find(id);
+            std::string update;
             if (port != publications.end())
-                outputCases += "case " + number(row) + ":\n" +
-                    publishOutputs(port->second, "value", graph.valueLogicalType(id)) + "break;\n";
+                update = publishOutputs(port->second, "value", graph.valueLogicalType(id));
+            if (!activity.outputDefinitions.contains(id))
+                update += activity.dirtyOutputValue(id);
+            if (!update.empty())
+                outputCases += "case " + number(row) + ":\n" + update + "break;\n";
         }
     }
     if (!outputCases.empty()) code += "switch (row) {\n" + outputCases + "}\n";
@@ -1463,8 +1488,8 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
         code += "}\n";
     }
     if (resample) code += activity.eventTwoLayer ? "need_event_ |= resample[row];\n" : "changed |= resample[row];\n";
-    if (resample && !activity.eventSuccessors.empty())
-        code += "if (resample[row]) event_dirty_.fill(true);\n";
+    if (resample && activity.eventBlockCount)
+        code += guarded("resample[row]", activity.dirtyAllEvents());
     code += "};\nif (previous != 0) publish(previous - 1, 0);\n"
             "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n";
     if (activity.dynamicCounts) code += "grh_count_changed = true;\n";

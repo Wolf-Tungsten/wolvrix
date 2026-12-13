@@ -263,7 +263,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
 ### P-06 在运算数预算内复制或吸收小生产者
 
-- **事件模式 A1**　零样本 `event-two-layer` 在 merge 阶段、A2 聚合前运行 `splitEventWriteData`。`-epsilon` 为 0 时跳过。正值预算按复制前全图静态发码大小之和乘以该比例向下取整，未估价项按 1 计。候选限下列廉价纯标量中的单个可估价生产者，须满足 `B > W × size`。排除外部端口、声明符号、跨阶段可见值、解码输入及结果。只改写数据操作数，写口必须是门控事件，且原值的读者需求超出该事件。按单位序、写口索引依次扣费，至少保留一个读者使用原件。复制后重建锥和语义归属，`event_write_copies` 记录副本数。
+- **事件模式 A1**　零样本 `event-two-layer` 在 merge 阶段、A2 聚合前运行 `splitEventWriteData`。`-epsilon` 为 0 时跳过。正值预算按复制前全图静态发码大小之和乘以该比例向下取整，未估价项按 1 计。候选限下列廉价纯标量及其读取的窄定址、单叶二态数组状态读口。读口要求所有轴均为已知、界内常量，结果不超过 64 位，并按固定偏移载入加绑定估价为 2。沿唯一私有计算锥向上检查复制成本，须满足 `B > W × size`。排除外部端口、声明符号、跨阶段可见值、解码输入及结果。接收方为不同节点的门控纯运算或写口数据操作数；写口事件须小于原值的读者需求。完整复制不会引入新的跨箱输入；每个目标箱共用一份副本，至少保留一个目标读原件。复制后重建锥、语义归属及状态读先于同状态写的顺序，`event_write_copies` 记录副本数。
 - **例子**　`t = xor(a,b)` 同时供主时钟写口 `write(fire,en,t)` 和异域读者使用。复制后写口读 `write(fire,en,xor_copy(a,b))`，异域读者读 `t`。第一个操作数是事件资格，第二个是使能，第三个是写数据。
 - **做什么** 用消费者内的局部运算替代可获益的跨节点传值。部分接收时保留生产者，全部接收时移入一个原件并撤去生产者节点。
 - **何时适用** 分区尚无 Compute 顺序、副本和复制统计。生产者须为无门、无解码族的组合节点，`0<m≤maxMembers` 且 `m<K`。成员限 `Pure` 的 `assign`、静态位段、拼接、按位非／与／或／异或／同或、逻辑非／与／或、等／不等／大小比较、加／减、选择。每个操作至多 4 个操作数、恰 1 个结果，值均为宽度 `≤64` 的无数组形状 `Logic`。任一阶段可见结果或无 owner 的使用淘汰整个候选。接收节点非空、非调用、无解码族，成员限纯运算、状态读或无整数 `grhsim.simplify.state.write-group` 标注的写口，排除 `fixedPoint`。要求 `dstSize+m≤K`，且生产者无来自该接收节点的直接操作数。
@@ -283,7 +283,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 - **参数** `-epsilon` 为 `[0,1]` 内有限数，默认 0，预算为 `epsilon × 复制前图内运算总数`。`epsilon=0` 跳过变换。驱动使用显式 `--duplicate-epsilon` 或 `--event-staged-duplicate-epsilon`，缺省读 `GRHSIM_PARTITION_DUPLICATE_EPSILON`。LogPerf 显式传 0。驱动可通过 `GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS` 覆盖成员上限。直接 duplicate 的 `-max-members=4`、`-boundary-cost=4` 为正整数，`-fixed-cost=4`、`-wake-cost=1` 可为 0。这些整数参数上限为 `INT64_MAX`，由 `grhsim-partition-duplicate` 独立解析，外部同名分图代价只传给 `grhsim-partition-merge`。`-decisions-output` 默认空。驱动用 `GRHSIM_PARTITION_DUPLICATE_DECISIONS=1` 或 `partition.py run --duplicate-decisions` 开启决定表，写出 `duplicate-decisions.csv`。`GRHSIM_TRACK_PROVENANCE` 的来源处理见开关清单。
 - **分组前参数** `GRHSIM_PARTITION_SPLIT_SHARED=1` 启用，默认关。拆分的克隆继承原运算及其结果的指导记录。独立的分图频率画像要求关闭此拆分。`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET` 取 `[0,1]` 内有限数，默认 `0.01`。预算基数为复制前图内运算总数。`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS=1` 请求输出候选锥大小统计，可与拆分开关独立使用。
 - **例子** `P:[v=and(a,b)]` 的两个合格消费者 `D1,D2` 各读一次 `v`，也各自读取 `a,b`。分组前有至少一个运算的预算时，保留 D1 对 `v` 的读取，并将 D2 的读取改到 `v2=and(a,b)`。如果进入分组后的复制步骤，默认代价得收益 16、代价 1，新增工作不超预算时 → 低编号 D1 接收原 `v`，D2 得副本，清空 P。
-- **代码位置** `lib/transform/grhsim-partition/duplicate.cpp` · `splitSharedValues`、`cloneProducer`、`cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`duplicateScore`、`absorb`、`census`、`duplicateAgenda`、`DuplicateProducers`、`duplicateGraph`、`duplicateProducer`；`lib/transform/grhsim-partition/partition.cpp` · `addSource`、`sourceWeight`、`buildBoundaries`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `DuplicateOptions`、`Schedule::capacityLimit`。
+- **代码位置** `lib/transform/grhsim-partition/duplicate.cpp` · `splitEventWriteData`、`splitSharedValues`、`cloneProducer`、`cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`duplicateScore`、`absorb`、`census`、`duplicateAgenda`、`DuplicateProducers`、`duplicateGraph`、`duplicateProducer`；`lib/transform/grhsim-partition/partition.cpp` · `addSource`、`sourceWeight`、`buildBoundaries`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `DuplicateOptions`、`Schedule::capacityLimit`。
 
 ### P-07 将交错门和成环状态的写口剥离到 NBA
 
@@ -463,6 +463,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | --- | --- |
   | 根图的 `concat` 或 `assign` 首结果宽 >64 位。拟改表示的值是无形状 Logic，有用户，定义为这两种运算，且排除外部端口、输出和 inout。`assign` 的源须是同总宽 Logic。所有用户也须是这两种运算，`assign` 的结果需同宽；递归求得的用户叶宽均非零、一致并整除值总宽 | 将该值的存储形状设为 `{总宽 / 叶宽}`。递归遇到有形状的 Logic 值直接取叶宽，即使该值是端口、位宽 ≤64 或无定义或用户；固定点内图不参与分析。 |
   | `sliceArray`、局部直读或 `sliceArray` 投影，以及带形状和索引且无需打包的状态读 | 无形状结果直接取偏移处的单叶，有形状结果 ≤16 叶逐叶构造，>16 叶借用源数组的连续指针。越界时取同型零值，借用形态取 lambda 内静态零行的指针。借用只持续到当次发布，写入用 `std::copy`，需要判变时比较全部叶。标量状态或无索引整状态直接转发。 |
+  | 无形状 Logic `concat` 结果为 33–64 位，且实参数等于结果位宽、所有实参均为一位标量 | 选择 `BitGroups`，按最多 16 个一位实参组装成局部 32 位无符号字，再将各字并入结果，避免将 56 路位比较扁平地交给 Clang SLP 向量化。其他拼接形态按下列常规规则选择。 |
   | 存储形状不同且 S-16 未直接转发的 `assign`，至少一端有形状且位段重叠的 `sliceStatic`，或带索引的数组状态读打包至宽过源叶的无形状 Logic | 在两端均为 Logic、叶宽各 ≤131,072 位、目标叶数和源覆盖叶数各 ≤16 时展开投影，其他走零初始化临时量加 `grh_runtime::copyBits`。源覆盖叶数为 `ceil((from % 源叶宽 + count) / 源叶宽)`。`assign` 展开宽取两端总宽较小值，回退取目标总宽；`sliceStatic` 按重叠位段起点和长度；状态打包都取结果总宽，越界取零。局部计划已选择的位段投影直接展开。 |
   | `concat` 输出无形状，结果宽 >4096 且 ≤131,072 位，所有源存储均无形状 | 先按相邻高低项建立配对树，奇数尾项晋级，最终剩一项直接赋结果。 |
   | `concat` 输出无形状、未选配对树，结果宽 >64 且 ≤131,072 位，实参 ≥64 个且各为 ≤64 位无形状存储 | 从最低位实参向上汇聚到 64 位字，满字移入结果，跨边界的高位结转，最后并入非空尾字。 |

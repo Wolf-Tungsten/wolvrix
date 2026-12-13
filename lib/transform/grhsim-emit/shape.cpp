@@ -210,6 +210,14 @@ std::string condition(std::string_view expr) {
     return "(" + std::string(expr) + " != 0)";
 }
 
+std::string scalarSelect(const std::string& test, const std::string& yes,
+                         const std::string& no, int32_t width) {
+    const auto carrier = uintType(width, true);
+    const auto selected = "(-" + cast(carrier, test) + ")";
+    return "((" + cast(carrier, yes) + " & " + selected + ") | (" +
+           cast(carrier, no) + " & ~" + selected + "))";
+}
+
 std::string displayArgument(std::string_view value, const LogicalType& type) {
     std::string args(value);
     if (type.kind == ValueType::Logic)
@@ -614,8 +622,14 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         case grh::op::bitOr: return publishResult("(" + project(0) + " | " + project(1) + ")");
         case grh::op::bitXor: return publishResult("(" + project(0) + " ^ " + project(1) + ")");
         case grh::op::bitXnor: return publishResult("~(" + project(0) + " ^ " + project(1) + ")");
-        case grh::op::mux:
-            return publishResult("(" + predicate(expression->condition) + " ? " + project(0) + " : " + project(1) + ")");
+        case grh::op::mux: {
+            const auto test = predicate(expression->condition);
+            const auto yes = project(0);
+            const auto no = project(1);
+            if (type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64)
+                return publishResult(scalarSelect(test, yes, no, type.width));
+            return publishResult("(" + test + " ? " + yes + " : " + no + ")");
+        }
         default: throw std::invalid_argument("Invalid stage-three projected expression");
         }
     }
@@ -762,6 +776,14 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         case partition::LocalSelect::None: {
             auto yes = onTrue();
             auto no = onFalse();
+            if (type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64) {
+                const auto narrowLogic = [&](ValueId value) {
+                    const auto arm = storageType(graph_, value, elements_);
+                    return arm.kind == ValueType::Logic && arm.shape.empty() && arm.width <= 64;
+                };
+                if (narrowLogic(trueValue) && narrowLogic(falseValue))
+                    return publishResult(scalarSelect(test, yes, no, type.width));
+            }
             if (type.kind == ValueType::String && (stringLiteral(trueValue) || stringLiteral(falseValue))) {
                 yes = cast("std::string_view", yes);
                 no = cast("std::string_view", no);
@@ -871,7 +893,6 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
         }
     } else {
         const auto args = graph_.opOperands(op);
-        constexpr int32_t wordWidth = 64;
         const auto representation = kind == grh::op::concat ? planConcat(graph_, args, type, elements_) : Concat::Flat;
         if (representation == Concat::PairTree) {
             // Build at the width of each pair. A flat chain would shift and
@@ -911,10 +932,13 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
             assembly.steps.push_back(bits + ".fill(" + value(args.front()) + ");\n");
             return assembly;
         }
-        if (representation == Concat::WordGroups) {
-            // Keep the native wide operations proportional to the number of words.
+        if (representation == Concat::WordGroups || representation == Concat::BitGroups) {
+            // Narrow partial masks before combining them in the result's carrier.
+            const bool bitGroups = representation == Concat::BitGroups;
+            const int32_t wordWidth = bitGroups ? 16 : 64;
+            const auto wordType = uintType(wordWidth, true);
             const auto word = bits + "_word";
-            assembly.steps.push_back("std::uint64_t " + word + " = 0;\n");
+            assembly.steps.push_back(wordType + " " + word + " = 0;\n");
             const auto appendWord = [&](int32_t offset) {
                 assembly.steps.push_back(bits + " |= " + cast(wide, word) + " << " + number(offset) + ";\n");
             };
@@ -922,7 +946,7 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
             for (auto arg = args.rbegin(); arg != args.rend(); ++arg) {
                 const auto width = graph_.valueWidth(*arg);
                 const auto shift = offset % wordWidth;
-                const auto item = cast("std::uint64_t", value(*arg));
+                const auto item = cast(wordType, value(*arg));
                 assembly.steps.push_back(word + " |= " + item + " << " + number(shift) + ";\n");
                 offset += width;
                 if (shift + width < wordWidth) continue;
@@ -1116,6 +1140,16 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         return scoped(guard, preparationWithSample +
             "auto& cell = " + state.member + "[" + access.offset + "];\n" +
             "const auto& next = " + next + ";\n" + guarded("next != cell", "cell = next;\n" + notify));
+    }
+    if (cells > 1 && !masked && leaf.kind == ValueType::Logic && leaf.width <= 64 &&
+        dataStorage.kind == ValueType::Logic && !dataStorage.shape.empty() &&
+        dataStorage.leafWidth() == leaf.width && dataStorage.width == cells * leaf.width) {
+        const auto bytes = number(cells) + " * sizeof(" + uintType(leaf.width) + ")";
+        return scoped(guard, preparationWithSample +
+            "auto* destination = " + state.member + ".data() + (" + access.offset + ");\n" +
+            "const auto* source = " + data + ".data();\n" +
+            guarded("std::memcmp(destination, source, " + bytes + ") != 0",
+                    "std::memmove(destination, source, " + bytes + ");\n" + notify));
     }
     const auto destination = std::string("cell");
     const auto dataOffset = (cells == 1 || (fill && dataStorage.width == leaf.width))

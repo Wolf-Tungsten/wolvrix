@@ -44,6 +44,13 @@ Concat planConcat(const Graph& graph, std::span<const ValueId> args,
         }))
         return Concat::PairTree;
     constexpr int32_t wordWidth = 64;
+    // Clang 22.1.2 miscompiles the 56-way one-bit StoreQueue match-mask concat;
+    // isolate short groups so the SLP pass cannot mix comparison-result lanes.
+    if (type.width > 32 && type.width <= wordWidth && args.size() == static_cast<std::size_t>(type.width) &&
+        std::ranges::all_of(args, [&](ValueId arg) {
+            return graph.valueWidth(arg) == 1 && storageType(graph, arg, elements).shape.empty();
+        }))
+        return Concat::BitGroups;
     if (type.width > wordWidth && args.size() >= wordWidth && std::ranges::all_of(args, [&](ValueId arg) {
             const auto source = storageType(graph, arg, elements);
             return source.shape.empty() && source.width <= wordWidth;

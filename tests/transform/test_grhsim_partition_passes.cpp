@@ -2581,9 +2581,11 @@ void testEventArrayWriteAddress()
         throw std::runtime_error("Missing array write body");
     };
     const auto& fixedCode = body(fixedRow);
-    require(fixedCode.find("base = 24;") != std::string::npos && fixedCode.find(" != 0)") != std::string::npos &&
+    require(fixedCode.find(".data() + (24);") != std::string::npos && fixedCode.find(" != 0)") != std::string::npos &&
+            fixedCode.find("std::memcmp(destination, source, 2 * sizeof(std::uint8_t))") != std::string::npos &&
+            fixedCode.find("std::memmove(destination, source, 2 * sizeof(std::uint8_t))") != std::string::npos &&
             fixedCode.find(" < 3)") == std::string::npos && fixedCode.find(" < 5)") == std::string::npos,
-            "An equal-width constant alias must address row (2,2) at leaf 24 under its enable");
+            "A bulk write must compare and copy exactly two leaves from row (2,2) under its enable");
     const auto& mixedCode = body(mixedRow);
     require(mixedCode.find(" < 3)") == std::string::npos && mixedCode.find(" < 5)") != std::string::npos &&
             mixedCode.find(" * 2 + 20;") != std::string::npos && mixedCode.find("grh_runtime::any(") != std::string::npos,
@@ -3116,6 +3118,49 @@ void testEventConeCopies()
     state.write("first", "reg", state.clk, state.enable, state.value(inverted));
     state.write("peer_write", "peer", state.rst, state.enable, state.value(inverted));
     require(pack(state, "-boundary-cost=8").copies.empty(), "Keep a private state read behind its original boundary");
+
+    EventFixture indexed;
+    indexed.declareRegister("peer");
+    const auto bank = indexed.add(grh::op::registerDecl, "bank", {}, false);
+    grh::setStateLogicalType(indexed.graph, bank, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto index = indexed.add(grh::op::constant, "index", {});
+    indexed.graph.setAttr(index, "constValue", std::string("1'b1"));
+    const auto slot = indexed.add(grh::op::registerReadArrayPort, "slot", {indexed.value(index)});
+    indexed.graph.setAttr(slot, "regSymbol", std::string("bank"));
+    const auto update = indexed.invert("update", indexed.value(slot));
+    const auto snapshot = indexed.invert("snapshot", indexed.value(slot));
+    indexed.write("update_out", "reg", indexed.clk, indexed.enable, indexed.value(update));
+    indexed.write("snapshot_out", "peer", indexed.rst, indexed.enable, indexed.value(snapshot));
+    const auto overwrite = indexed.add(sim::op::registerWriteArrayPort, "overwrite",
+        {indexed.value(indexed.clk), indexed.enable, indexed.value(index), indexed.data}, false);
+    indexed.graph.setAttr(overwrite, "regSymbol", std::string("bank"));
+    indexed.graph.setAttr(overwrite, "writerOrder", int64_t{0});
+    const auto indexedSchedule = pack(indexed, "-boundary-cost=8");
+    require(indexedSchedule.copies.size() == 1 && indexedSchedule.copies.front().original == slot &&
+            indexed.graph.opOperands(update).front() != indexed.graph.opOperands(snapshot).front(),
+            "Each gated cone must have its own fixed-index read");
+    const auto position = [&](OperationId op) {
+        return std::ranges::find(indexedSchedule.compute, ownerOf(indexedSchedule, op));
+    };
+    for (const auto consumer : {update, snapshot}) {
+        const auto reader = indexed.graph.valueDef(indexed.graph.opOperands(consumer).front());
+        const auto& members = indexedSchedule.nodes.at(ownerOf(indexedSchedule, reader)).members;
+        const bool beforeWrite = position(reader) == position(overwrite)
+            ? std::ranges::find(members, reader) < std::ranges::find(members, overwrite)
+            : position(reader) < position(overwrite);
+        require(ownerOf(indexedSchedule, reader) == ownerOf(indexedSchedule, consumer) && beforeWrite,
+                "A cloned old-value read must stay with its consumer and precede the state write");
+    }
+
+    EventFixture dynamic;
+    dynamic.declareRegister("peer");
+    const auto array = dynamic.add(grh::op::registerDecl, "bank", {}, false);
+    grh::setStateLogicalType(dynamic.graph, array, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto variable = dynamic.add(grh::op::registerReadArrayPort, "variable", {dynamic.data});
+    dynamic.graph.setAttr(variable, "regSymbol", std::string("bank"));
+    dynamic.write("first", "reg", dynamic.clk, dynamic.enable, dynamic.value(variable));
+    dynamic.write("second", "peer", dynamic.rst, dynamic.enable, dynamic.value(variable));
+    require(pack(dynamic, "-boundary-cost=8").copies.empty(), "Do not duplicate a dynamic array read");
 }
 
 void testEventTwoLayerWriteGroups()

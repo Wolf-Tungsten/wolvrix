@@ -252,7 +252,7 @@
   | 动态移位的宽值转换 | 位移量转 `unsigned`（超宽量经 `toNative` 取低 32 位），守卫比较原量。工作宽超宽时移后按需收窄。若工作宽为原生而结果超宽，移后先按源宽清理再转 `LargeBits`，有符号右移按源宽还原符号 |
   | `sliceStatic(x, sliceStart)` | `sliceStart ≥ 源宽` 或 `sliceStart ≤ −结果宽` 直接给零。重叠时，位串非负起点右移（超宽源按需收窄，原生源到超宽结果按源宽转 `LargeBits`）；负起点把源视为无符号，扩至两宽的最大值后左移，必要时收窄 |
   | 静态切片有数组源或目标；`assign(x)` 改变存储形状 | 切片取源起点 `max(0,sliceStart)`、目的起点 `max(0,−sliceStart)`，位数取双方剩余宽的最小值。赋值若两端均为相同总宽和叶宽的数组则直接转发，否则起点均为零，按公共长度原生投影，或清零目的后调用 `copyBits` |
-  | 位串 `concat(msb,…,lsb)` | 平铺从零开始由低位实参向高位实参累加，实参转目标无符号宽并左移已累积的宽度后按位 OR。平铺的数组实参在目标总宽和源叶宽均 ≤131072 位且源叶数 ≤16 时发原生投影。字内汇聚用 64 位暂存字后并入结果，配对树以相邻两项的总宽合并并传递孤项 |
+  | 位串 `concat(msb,…,lsb)` | 平铺从零开始由低位实参向高位实参累加，实参转目标无符号宽并左移已累积的宽度后按位 OR。平铺的数组实参在目标总宽和源叶宽均 ≤131072 位且源叶数 ≤16 时发原生投影。满足 P-16 位条件时按最多 16 位分组，组内用 32 位无符号暂存再并入结果；`WordGroups` 用 64 位暂存；`PairTree` 以相邻两项的总宽合并并传递孤项 |
   | 元素形态的 `concat` | 先落实已选的重复叶填充，其余同叶宽且偏移对齐时，标量写槽、数组用 `std::copy`，剩余位段调用 `copyBits` |
   | `copyBits(dst,dstLeaf,dstStart,src,srcLeaf,srcStart,count)` | 两个宽度参数是叶宽，两起点和位数均以位计。源界外视为零，每批最多 64 位，跨叶拆开、尾段掩码后按位 OR 写进已准备且范围足够的目标 |
   | `replicate(x,rep)` | 从零累加，按结果宽选类型，原生算术承载至少 32 位，结果超过 131072 位时先将原生源转 `LargeBits`。循环 `0 ≤ i < rep`，把 `x` 左移 `i*源总宽` 后按位 OR。整数 `rep` 与源宽均为正，乘积须可由 `int32_t` 表示且等于结果宽 |
@@ -270,13 +270,13 @@
   | --- | --- |
   | 局部计划指定替换源 | 首先检查 `LocalMember::replacement`，命中时直接发布对应值 |
   | 局部计划指定替换表达式 | 依次识别行读投影、常量、状态单叶读和定宽位片。行读及单叶读见 E-13。位片仅接收单段 `concat`、`bitNot/And/Or/Xor/Xnor`、`mux`。非零 `part.low` 先右移，超宽值按需收窄，再转成对应 `part.width` 的算术承载 |
-  | `mux(c,t,f)` | 先查规范条件。可分别替换两臂。缺省用 `c ? t : f`；`And/Or` 用 `c` 与真臂按位与／或，`AndNot/OrNot` 用反条件与真臂按位与／或，`Condition/NotCondition` 只用条件／反条件 |
+  | `mux(c,t,f)` | 先查规范条件，可分别替换两臂。普通及定宽位片选择在结果和两臂为至多 64 位的二态标量时，用 `mask = -U(c != 0)`，发射 `(U(t) & mask) \| (U(f) & ~mask)`；`U` 为无符号算术承载类型。其他类型走 `?:`。已有 `And/Or`、`AndNot/OrNot`、`Condition/NotCondition` 化简继续优先使用。 |
   | 普通 Compute 路径有局部计划 | 读值先解析规范别名，装载命中用缓存，否则按局部、当前阶段、Compute 顺序找存储。三处均缺时报 `Stage-three operand has no storage: …`。谓词优先读谓词缓存，其次对读值判非零 |
   | 已规划装载或谓词缓存 | 按首位置先发装载、后发谓词，通常是 `const auto grh_load_…` 和 `const bool grh_condition_…`。独立写的守卫缓存留在守卫内，分段时外层或共享守卫的缓存按寿命放入帧或片段内槽。启用来源时，独立发射的无守卫缓存记录消费者 |
 
 - **参数** 直接 local pass 的 `-loads`、`-selects` 默认 1，GRHSIM Python 驱动与 Make 无独立转发。局部规划的其他开关见分图表。宽度、复用次数和守卫由分图规划。来源开关见 E-24。
-- **例子** 局部计划缓存 `mux(c,t,f)` 的条件 `c` 和真值 `t` → `const auto grh_load_t = t; const bool grh_condition_c = (c != 0);`，结果表达式为 `grh_condition_c ? grh_load_t : f`。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::publish`、`condition`、`cacheAssignment`、`renderSegmentStorage`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::value`、`Lowering::predicate`、`Lowering::storage`。
+- **例子** `mux(c,t,f)` 的两个候选均为 8 位标量时，`c=1` 生成全一掩码保留 `t`，`c=0` 生成全零掩码保留 `f`。仍可复用已缓存的条件 `grh_condition_c`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`scalarSelect`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::publish`、`condition`、`cacheAssignment`、`renderSegmentStorage`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::value`、`Lowering::predicate`、`Lowering::storage`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`emitCache`、`lowerWrites`；`include/transform/grhsim-partition/local.hpp` · `LocalNode::canonical`。
 
 ### E-13 扁平数组读取、构造和组合更新
@@ -376,7 +376,7 @@
 
 ### E-18 守卫写入与状态判变
 
-- **做什么** 将已定写口的使能、地址、数据和可选掩码映射为原地写入。先判有效写，再只更新实际变化的标量或叶，按写口聚合通知。
+- **做什么** 将已定写口的使能、地址、数据和可选掩码映射为原地写入。先判有效写，再检查标量、单叶或连续叶范围是否变化，按写口聚合通知。
 - **何时适用** Compute 写在节点事件门通过后执行，已合并的同使能写口由共享守卫检查使能。锁存写槽 0 为使能并自带掩码，其他写槽 1 为使能，剥离到 NBA 后另检查槽 0 的 `fire`（E-20）。无掩码时数据在末槽，带掩码时数据在倒数第二槽、掩码在末槽且须非零（数组掩码用 `any`）。索引数组写从槽 2 取下标至数据槽前，逐轴验上界并按行主序计算偏移。共享使能且无索引时省地址守卫。
 - **变体**
 
@@ -385,6 +385,7 @@
   | 标量，无掩码或有掩码 | 候选分别为数据、`(old & ~mask) \| (data & mask)`。非 Logic 或不超过 64 位时归一化后用 `next != old`。Logic 超过 64 位时比较位段，数据、掩码的位偏移均为 0。 |
   | 数组，P-13 已选直接单叶 | 直接用 `auto& cell` 定位，比较 `next != cell` 后写入。 |
   | 两层事件分图，逐口生成的索引数组写 | 从每轴的 IR 操作数追溯字面常量及等宽 assign。已知非负且小于该轴长度时，把坐标乘以后续所有轴长度的乘积，计入常量叶偏移。其余轴保留原边界检查，表驱动写按每行的实际操作数取址。 |
+  | 数组，连续多叶且无掩码；数据与目标范围的总宽和 ≤64 位逻辑叶宽均相同 | 源和目的均为相同无符号承载类型的扁平叶序列。用 `std::memcmp` 一次比较该范围，有变化才 `std::memmove` 整段并通知一次。整数组写从叶 0 开始，子数组写从已检查的扁平偏移开始。 |
   | 数组，通用单叶或连续子数组、填充 | 扁平行首为已索引的行序乘剩余叶数。按数组下标取数据／掩码叶，或从标量位串按目的叶宽移位取段。剩余一叶偏移为 0，剩余多叶为 `i*目的叶宽`。Fill 的数据总宽等于目的叶宽时复用第 0 叶或低位段。叶宽不超过 64 位走归一化比较，超过 64 位走位段比较。无掩码且源叶宽等于目标宽的宽叶路径直接赋源叶。单叶立即通知，多叶累积 `write_changed` 后通知。 |
   | 位段判变，P-17 | `stateDiffers<Width,DataWidth,MaskWidth>` 的宽度分别是目的、数据、掩码的叶宽，`MaskWidth=0` 省掩码。偏移以位计。每 64 位取字、异或、按可选掩码过滤，末字屏蔽目的宽度以外的位，有差异即返回。标量界外为零，数组可按叶号跨叶取字。小端原生宽值先读至多 8 字节，非字节对齐且仍有数据时补一个后继字节，并清填充位。窄值或其他端序移位取字，`LargeBits` 从可用 limbs 拼字。 |
   | P-20 已定写批 | 用立即调用的按引用捕获 `noinline` lambda 承载批。表形态无变化列时按固定次数循环，有变化列时从 constexpr 行表取池下标；非表形态逐句发射。两者均保持原写口顺序及来源覆盖。 |

@@ -1248,6 +1248,18 @@ void writeFixtures(const std::filesystem::path& dir) {
         };
         appendConcat("full", 4096, parts);
         appendConcat("partial", 4079, std::span(parts).subspan(1));
+        // The two match bits at offsets 0 and 48 must remain independent.
+        const auto query = input(graph, "query", 50);
+        std::vector<ValueId> matches;
+        for (int i = 63; i >= 0; --i) {
+            const auto id = std::to_string(i);
+            const auto address = input(graph, "address_" + id, 50);
+            const auto hit = compute(graph, grh::op::eq, "hit_" + id, logic(), {address, query});
+            matches.push_back(compute(graph, grh::op::bitAnd, "enabled_" + id, logic(),
+                                      {hit, input(graph, "enable_" + id)}));
+        }
+        for (const int width : {32, 33, 48, 56, 64})
+            appendConcat("hits_" + std::to_string(width), width, std::span(matches).last(width));
         store(design, dir / "native-wide-concat.json");
     }
     for (const auto width : {79263, 8388609}) {
@@ -2040,6 +2052,14 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
                 else if (port == "index") sample = step / 2 % 4;
                 else if (port == "select") sample = (step / 4) % 2;
                 else sample = next();
+            } else if (name == "native-wide-concat" && port == "query") {
+                sample = 0x80003ae0;
+            } else if (name == "native-wide-concat" && port.starts_with("address_")) {
+                const auto lane = std::stoul(port.substr(8));
+                const auto selected = step == 0 ? 0 : step == 1 ? 48 : step * 17 % 64;
+                sample = lane == selected || (step > 2 && (next() & 1)) ? 0x80003ae0 : 0x80003960;
+            } else if (name == "native-wide-concat" && port.starts_with("enable_")) {
+                sample = step < 3 ? 1 : next() & 1;
             } else if (decoder) {
                 constexpr std::array denseValues{0, 1, 2, 8, 31, 7, 1, 0};
                 constexpr std::array sparseValues{0, 2, 5, 3, 8, 24, 2, 31};

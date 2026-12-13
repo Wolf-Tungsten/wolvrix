@@ -1,10 +1,12 @@
 #include "transform/grhsim-partition/partition.hpp"
 
+#include "../constant_index.hpp"
 #include "event-semantic-nodes.hpp"
 #include "structure-phases.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
@@ -65,6 +67,28 @@ bool cheapOperation(const Graph& graph, OperationId operation)
            graph.opResults(operation).size() == 1 &&
            std::ranges::all_of(operands, [&](ValueId value) { return cheapValue(graph, value); }) &&
            cheapValue(graph, graph.opResults(operation).front());
+}
+
+bool cheapIndexedStateRead(const Graph& graph, OperationId operation)
+{
+    if (graph.opKind(operation) != op::registerReadArrayPort)
+        return false;
+    const auto result = graph.opResults(operation).front();
+    if (!cheapValue(graph, result))
+        return false;
+    const auto state = stateDeclaration(graph, operation);
+    if (!state)
+        return false;
+    const auto type = dialect::grh::stateLogicalType(graph, state);
+    const auto indices = graph.opOperands(operation);
+    if (indices.size() != type.shape.size() || graph.valueWidth(result) != type.leafWidth())
+        return false;
+    for (std::size_t axis = 0; axis < indices.size(); ++axis) {
+        const auto index = detail::boundedConstantIndex(graph, indices[axis]);
+        if (!index || *index >= static_cast<uint64_t>(type.shape[axis]))
+            return false;
+    }
+    return true;
 }
 
 template <typename Substitute>
@@ -455,7 +479,10 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         }
 
         const auto size = [&](OperationId op) {
-            return guide::estimateEmissionSize(graph.opKind(op), guide::emissionSizeWidth(graph, op));
+            auto weight = guide::estimateEmissionSize(graph.opKind(op), guide::emissionSizeWidth(graph, op));
+            if (!weight && cheapIndexedStateRead(graph, op))
+                weight = 2; // Fixed-offset scalar load and binding.
+            return weight;
         };
         std::size_t originalSize = 0;
         for (const auto op : operations)
@@ -464,7 +491,8 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         const auto cloneable = [&](OperationId op) {
             const auto* source = events.find(op);
             if (!source || source->selfEvent != emptyEvent || source->userEvent == emptyEvent ||
-                sharedPhase[op.index] || !cheapOperation(graph, op) || !canCloneOperation(graph, op) ||
+                sharedPhase[op.index] || (!cheapOperation(graph, op) && !cheapIndexedStateRead(graph, op)) ||
+                !canCloneOperation(graph, op) ||
                 graph.isDeclaredSymbol(graph.operationSymbol(op)))
                 return false;
             const auto result = graph.opResults(op).front();

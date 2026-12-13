@@ -371,6 +371,32 @@ struct StateFixture {
     Graph& graph;
 };
 
+void checkIndependentReadPorts()
+{
+    Design design;
+    StateFixture fixture(design);
+    auto& graph = fixture.graph;
+    const auto index = fixture.literal("index", fixture.bit, "1'b1");
+    const auto bank = LogicalType{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}};
+    fixture.reg("bank", "16'h0", bank);
+    const auto makeRead = [&](std::string_view name) {
+        const auto result = graph.createTemporaryValue(fixture.byte);
+        const auto read = fixture.op(grh::op::registerReadArrayPort, name, {index}, result);
+        graph.setAttr(read, "regSymbol", std::string("bank"));
+        return result;
+    };
+    const auto forUpdate = makeRead("read_for_update");
+    const auto forSnapshot = makeRead("read_for_snapshot");
+    const auto out = graph.createTemporaryValue(fixture.byte);
+    const auto consumer = fixture.op(grh::op::bitXor, "consumer", {forUpdate, forSnapshot}, out);
+    graph.bindOutputPort("out", out);
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-simplify-share"})
+        run(design, pass);
+    const auto operands = graph.opOperands(consumer);
+    require(operands[0] == forUpdate && operands[1] == forSnapshot,
+            "Global sharing must leave the state read ports available to their consumers");
+}
+
 void makeStateGraph(Design& design)
 {
     StateFixture fixture(design);
@@ -791,6 +817,7 @@ int main()
         checkDeadOperationBatch();
         checkProjection();
         checkOptimizations();
+        checkIndependentReadPorts();
         checkStateOptimizations();
         checkWriteSideEffect();
         checkWriteEventReplay(false);

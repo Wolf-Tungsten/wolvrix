@@ -129,6 +129,7 @@ struct Statement {
     std::vector<ValueSite> valueSites = {};
     std::vector<core::OperationId> provenanceOperations = {};
     std::optional<std::size_t> decodeFamily = std::nullopt;
+    core::OperationId commitWrite = {}; // Last port of an ordered scalar commit.
 };
 
 struct FixedPointShape {
@@ -236,6 +237,7 @@ struct Shape {
     std::vector<Statement> dumpState;
     std::vector<std::vector<Statement>> nodes; // Indexed by partition node ID.
     std::vector<NodeSegments> nodeSegments;
+    std::size_t segmentMaxOps = 0; // Also bounds ordered scalar write spans.
     std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
     std::vector<std::uint8_t> nodeUsesActivityTables;
     std::vector<std::string> nodePrologues; // Per-node activity-mask declarations.

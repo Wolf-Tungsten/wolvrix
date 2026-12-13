@@ -2304,11 +2304,13 @@ void testEventMixedLocalPlanning()
             "Event local statistics must not project mixed boxes through NodeKind");
     const auto& node = plan.nodes.front();
     require(node.guards && node.guards->runs == std::vector{partition::WriteGroupRun{
-                indexOf(firstWrite), indexOf(secondWrite) + 1, 7, f.enable, {indexOf(groupData)}}} &&
-            node.guards->deferred == partition::LocalValues{f.value(groupData)},
-            "Only the contiguous same-enable write group and its private producer may share a guard");
-    require(executionOrder(node) == std::vector{address, arrayRead, scalarRead, earlyPrivate, arrayData,
-                arrayWrite, boundary, groupData, firstWrite, secondWrite, postWriteRead, beforeCall,
+                indexOf(firstWrite), indexOf(secondWrite) + 1, 7, f.enable, {indexOf(earlyPrivate), indexOf(groupData)}}} &&
+            node.guards->producers.at(arrayWrite) == std::vector{indexOf(arrayRead), indexOf(arrayData)} &&
+            node.guards->deferred == partition::LocalValues{f.value(earlyPrivate), f.value(groupData),
+                                                           f.value(arrayRead), f.value(arrayData)},
+            "Independent guard cones must retain their snapshots and leave the write address outside");
+    require(executionOrder(node) == std::vector{address, scalarRead, arrayRead, arrayData,
+                arrayWrite, boundary, earlyPrivate, groupData, firstWrite, secondWrite, postWriteRead, beforeCall,
                 beforeMux, firstCall, afterCall, afterMux, secondCall, published},
             "The effective order must preserve address, read snapshots, writerOrder, calls and publications");
     require(!node.members[indexOf(postWriteRead)].replacement &&
@@ -2527,6 +2529,136 @@ std::size_t countText(std::string_view code, std::string_view token)
     for (auto pos = code.find(token); pos != std::string_view::npos; pos = code.find(token, pos + token.size()))
         ++count;
     return count;
+}
+
+void testEventWriteCones()
+{
+    EventFixture f;
+    const auto old = f.read("old_q", "reg");
+    const auto update = f.invert("update", f.value(old));
+    const auto first = f.write("clear", "reg", f.clk, f.data, f.data, 0);
+    const auto second = f.write("sample", "reg", f.clk, f.enable, f.value(update), 1);
+    const auto addr = f.invert("address", f.enable);
+    const auto mask = f.invert("mask", f.data);
+    const auto enable = f.invert("enable_value", f.enable);
+    const auto shared = f.add(grh::op::bitAnd, "shared", {f.value(addr), f.value(mask)});
+    const auto data = f.add(grh::op::bitXor, "payload", {f.value(shared), f.value(enable)});
+    const auto array = f.add(grh::op::registerDecl, "array", {}, false);
+    grh::setStateLogicalType(f.graph, array, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto write = f.add(sim::op::registerWriteArrayMaskPort, "array_write",
+        {f.value(f.clk), f.value(enable), f.value(addr), f.value(data), f.value(mask)}, false);
+    f.graph.setAttr(write, "regSymbol", std::string("array"));
+    f.graph.setAttr(write, "writerOrder", int64_t{0});
+    partition::Node node{partition::NodeKind::Combinational, {},
+                         {old, update, first, second, addr, mask, enable, shared, data, write}};
+    const auto guards = partition::planGuardedWrites(f.graph, node, {}, true);
+    require(guards.producers.at(second) == std::vector<std::size_t>{1} &&
+            guards.producers.at(write) == std::vector<std::size_t>{7, 8} && guards.deferred.size() == 3,
+            "Sink pure data across a write, retaining the old read, mask, enable and index");
+    const auto cost = partition::planGuardedWrites(f.graph, node, {}, true, nullptr,
+                                                  partition::GuardPurpose::PackingCost);
+    require(cost.deferred.empty(), "Stage-three motion must not change the packing cost model");
+    const auto barrier = f.task("barrier", "$display", f.clk, old, true);
+    node.members.insert(node.members.begin() + 3, barrier);
+    require(!partition::planGuardedWrites(f.graph, node, {}, true).producers.contains(second),
+            "A write-private cone cannot move past a task");
+}
+
+void testEventConstantWrites()
+{
+    EventFixture f;
+    const auto typed = [&](OperationId op, int width, bool sign = false) {
+        f.graph.setValueLogicalType(f.value(op), {ValueType::Logic, width, sign, LogicDomain::TwoState, {}});
+        return f.value(op);
+    };
+    const auto bits = f.add(grh::op::constant, "negative", {});
+    f.graph.setAttr(bits, "constValue", std::string("4'hf"));
+    const auto negative = typed(bits, 4, true);
+    const auto full = typed(f.add(grh::op::assign, "extended", {negative}), 8);
+    const auto positive = typed(f.add(grh::op::assign, "unsigned_extension", {full}), 16);
+    const auto yes = typed(f.add(grh::op::assign, "yes", {positive}), 1);
+    const auto mux = f.add(grh::op::mux, "pick", {f.data, yes, f.enable});
+    const auto test = f.add(grh::op::eq, "same", {positive, positive});
+    partition::Schedule synthetic;
+    synthetic.partitionMode = partition::PartitionMode::EventTwoLayer;
+    synthetic.nodes.push_back({partition::NodeKind::Combinational, {}, {mux, test}});
+    synthetic.cones.visible = {f.value(mux), f.value(test)};
+    synthetic.boundaries.push_back({positive, 0, {}, true});
+    const auto facts = partition::buildLocalPlan(f.graph, synthetic, {}, 1);
+    require(facts.nodes.front().members[0].select == partition::LocalSelect::Or &&
+            facts.nodes.front().loads.empty(), "Cross-node constant arms must fold without loads");
+
+    const auto target = [&](std::string name, int width) {
+        const auto state = f.add(grh::op::registerDecl, name, {}, false);
+        grh::setStateLogicalType(f.graph, state, {ValueType::Logic, width, false, LogicDomain::TwoState, {}});
+    };
+    target("byte", 8);
+    target("word", 16);
+    const auto write = f.add(sim::op::registerWriteMaskPort, "full_write",
+        {f.value(f.clk), yes, full, full}, false);
+    f.graph.setAttr(write, "regSymbol", std::string("byte"));
+    f.graph.setAttr(write, "writerOrder", int64_t{0});
+    const auto wide = f.write("wide_write", "word", f.clk, yes, positive);
+    f.write("use_mux", "reg", f.clk, f.value(test), f.value(mux));
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+    const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local);
+    for (const auto op : {write, wide}) {
+        const auto& code = activityStatement(shape.nodes.at(ownerOf(schedule, op)), op);
+        require(code.find("0xffULL") != std::string::npos && code.find(" != 0)") == std::string::npos &&
+                code.find(" & ~") == std::string::npos,
+                "Signed then unsigned extension must produce 0xff without full-mask RMW or enable test: " + code);
+    }
+}
+
+void testEventScalarCommit()
+{
+    EventFixture f;
+    const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
+    grh::setStateLogicalType(f.graph, f.graph.findOperation("reg"), byte);
+    const auto mask = f.input("partial_mask");
+    const auto initial = f.input("initial_value");
+    const auto patch = f.input("patch");
+    for (const auto input : {mask, initial, patch}) f.graph.setValueLogicalType(input, byte);
+    const auto first = f.write("first", "reg", f.clk, f.enable, initial, 0);
+    const auto middle = f.add(sim::op::registerWriteMaskPort, "middle",
+        {f.value(f.clk), f.data, patch, mask}, false);
+    f.graph.setAttr(middle, "regSymbol", std::string("reg"));
+    f.graph.setAttr(middle, "writerOrder", int64_t{1});
+    const auto last = f.add(sim::op::registerWriteMaskPort, "last",
+        {f.value(f.clk), f.data, mask, initial}, false);
+    f.graph.setAttr(last, "regSymbol", std::string("reg"));
+    f.graph.setAttr(last, "writerOrder", int64_t{2});
+    for (const auto op : {middle, last}) f.graph.setAttr(op, simplify::writeGroupAttr, int64_t{7});
+    const auto read = f.read("q_read", "reg");
+    f.graph.setValueLogicalType(f.value(read), byte);
+    f.task("observer", "$display", f.rst, read, true);
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+    const auto node = ownerOf(schedule, first);
+    const auto build = [&](bool dynamic, bool perf, bool sample, std::size_t span) {
+        return partition::planShape(f.design, f.graph, schedule, 1, 64, dynamic, &local,
+                                    true, false, !perf, true, sample, span);
+    };
+    auto shape = build(false, false, false, 64);
+    auto& body = shape.nodes.at(node);
+    const auto commit = std::ranges::find(body, last, &emit::Statement::commitWrite);
+    require(commit != body.end() && activityStatement(body, first).find("grh_next_") != std::string::npos &&
+            activityStatement(body, middle).find("grh_next_0 & ~") != std::string::npos &&
+            activityStatement(body, last).find("grh_next_0 & ~") != std::string::npos &&
+            activityStatement(body, last).ends_with("}\n}\n") &&
+            countText(commit->code, " != grh_state_") == 1 && shape.nodeEpilogues[node].empty() &&
+            shape.rewrites.scalarChangeCheckedWrites == 1 &&
+            partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
+            "Preserve masked accumulation, close the run, and publish the final state exactly once");
+    commit->code = "\n";
+    require(!partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
+            "Verification must reject a missing scalar commit");
+    for (const auto& fallback : {build(true, false, false, 64), build(false, true, false, 64),
+                                 build(false, false, true, 64), build(false, false, false, 2)})
+        require(fallback.rewrites.scalarChangeCheckedWrites == 3 &&
+                std::ranges::none_of(fallback.nodes[node], [](const auto& s) { return bool(s.commitWrite); }),
+                "Diagnostics, sampling and excessive spans require port-by-port comparison");
 }
 
 void testEventMuxLowering()
@@ -2876,9 +3008,14 @@ void testEventActivityPlanRoundTrip()
     }
     for (const auto op : {sharedWriteA, sharedWriteB}) {
         const auto& code = activityStatement(publisherBody, op);
-        requireChangedStateGuard(code, stateFlag + " = true;");
+        require(code.find("grh_next_2 = ") != std::string::npos && code.find(stateFlag) == std::string::npos,
+                "A merged port may only update the candidate");
         require(code.find("activateState(") == std::string::npos, "Shared state published before the box epilogue");
     }
+    const auto commit = std::ranges::find(publisherBody, sharedWriteB, &emit::Statement::commitWrite);
+    require(commit != publisherBody.end() && commit->code.starts_with("if (grh_next_2 != grh_state_") &&
+            commit->code.ends_with(stateFlag + " = true;\n}\n"),
+            "The final scalar change check must guard the shared publication flag");
     const auto& nearEpilogue = shape.nodeEpilogues[nearConsumer];
     const auto& nbaCode = activityStatement(shape.nba[2], nba);
     requireChangedStateGuard(activityStatement(shape.nodes[nearConsumer], sharedWriteOther), stateFlag + " = true;");
@@ -3966,6 +4103,9 @@ int main()
         testEventMuxLowering();
         testEventArrayWriteAddress();
         testEventMixedLocalPlanning();
+        testEventWriteCones();
+        testEventConstantWrites();
+        testEventScalarCommit();
         testHandBuiltEventMixedPlanRoundTrip();
         testEventActivityPlanRoundTrip();
         testEventWriteDataCopies();

@@ -130,13 +130,7 @@ public:
           statePublications_(statePublications), localPlan_(localPlan), loads_(loads),
           conditions_(conditions) {}
 
-    std::string value(ValueId id) const {
-        if (localPlan_) id = localPlan_->canonical(id);
-        if (const auto* literal = stringLiteral(id)) return *literal;
-        if (loads_)
-            if (const auto found = loads_->find(id); found != loads_->end()) return found->second;
-        return storage(id);
-    }
+    std::string value(ValueId id) const;
 
     std::string storage(ValueId id, bool writing = false) const {
         if (locals_)
@@ -160,7 +154,8 @@ public:
     Statement make(OperationId operation, bool nba = false, const partition::LocalMember* local = nullptr) const;
     std::string write(OperationId operation, bool nba,
                       std::span<const std::string> operands = {}, std::string_view preparation = {},
-                      bool sharedEnable = false, bool direct = false) const;
+                      bool sharedEnable = false, bool direct = false, const std::string& candidate = {}) const;
+    Statement commitWrite(OperationId operation, const std::string& candidate) const;
     std::optional<Assembly> assembly(OperationId operation, std::string_view accumulator) const;
     std::string systemTask(OperationId operation, const Lowering& output) const;
     std::pair<std::string, std::string> dpi(OperationId operation) const;
@@ -222,6 +217,7 @@ private:
                               const partition::LocalExpression& expression, int32_t expressionWidth) const;
     std::string systemFunction(OperationId operation, ValueId result) const;
     std::string argument(ValueId id) const;
+    std::string writeNotification(OperationId op, const StateShape& state, bool nba) const;
     std::string sampleWrite(OperationId state) const;
     std::string sampleSource(ValueId result) const;
     std::string sampleEffect(OperationId operation) const;
@@ -280,6 +276,7 @@ struct ShapeBatch {
     std::vector<Statement> initialize;
     std::vector<FixedPointShape> fixedPoints;
     std::size_t guardedValues = 0;
+    std::size_t mergedPorts = 0;
     std::size_t groupedWrites = 0;
     ReadShapeStats reads;
     std::vector<int64_t> writeGroupIds;

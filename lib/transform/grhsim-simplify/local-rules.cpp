@@ -73,20 +73,47 @@ std::optional<std::uint64_t> constantBits(const Graph& graph, OperationId operat
     const auto text = readAttribute<std::string>(graph, operation, "constValue");
     if (!text)
         return std::nullopt;
-    const auto width = graph.valueWidth(result);
-    if (*text == "'1")
-        return width == 64 ? UINT64_MAX : (std::uint64_t{1} << width) - 1;
-    if (*text == "'0" || *text == "x" || *text == "X" || *text == "z" || *text == "Z" ||
-        *text == "?" || *text == "'x" || *text == "'X" || *text == "'z" || *text == "'Z")
-        return 0;
-    auto bits = slang::SVInt::fromString(*text);
-    bits.setSigned(graph.valueSigned(result));
-    bits = bits.resize(width);
-    bits.flattenUnknowns();
-    return bits.getRawPtr()[0];
+    return localConstantBits(*text, graph.valueWidth(result), graph.valueSigned(result)).getRawPtr()[0];
 }
 
 } // namespace
+
+std::optional<slang::SVInt> logicConstant(const Graph& graph, ValueId value)
+{
+    // Keep each intermediate type. A narrowing or signedness change can
+    // affect every subsequent extension, even across a node boundary.
+    ValueId views[16];
+    std::size_t depth = 0;
+    while (value && supportsKnownBits(graph, value) && graph.valueWidth(value) > 0) {
+        const auto def = graph.valueDef(value);
+        if (!def)
+            break;
+        if (graph.opKind(def) == op::constant) {
+            const auto text = readAttribute<std::string>(graph, def, "constValue");
+            if (!text)
+                break;
+            auto bits = localConstantBits(*text, graph.valueWidth(value), graph.valueSigned(value));
+            while (depth) {
+                bits.setSigned(graph.valueSigned(value));
+                value = views[--depth];
+                bits = bits.resize(graph.valueWidth(value));
+            }
+            bits.setSigned(false);
+            return bits;
+        }
+        if (graph.opKind(def) != op::assign || depth == std::size(views) || graph.opOperands(def).size() != 1)
+            break;
+        views[depth++] = value;
+        value = graph.opOperands(def).front();
+    }
+    return std::nullopt;
+}
+
+bool constantEnable(const Graph& graph, ValueId value)
+{
+    const auto bits = logicConstant(graph, value);
+    return bits && bool(bits->reductionOr());
+}
 
 bool removableLocally(const Graph& graph, OperationId operation)
 {
@@ -127,7 +154,7 @@ void LocalRules::simplifyArrayCreateRead(std::size_t index, std::size_t source, 
     const auto elements = graph_.opOperands(create);
     const auto* constant = fact(args[1]);
     std::optional<std::uint64_t> selected = constant ? constant->constant : std::nullopt;
-    if (!selected && nativeScalar(graph_, args[1])) {
+    if (!selected && nativeScalar(graph_, args[1]) && !(retained_ && retained_->contains(args[1]))) {
         const auto def = graph_.valueDef(args[1]);
         if (def && graph_.opKind(def) == op::constant)
             selected = constantBits(graph_, def, args[1]);
@@ -139,6 +166,22 @@ void LocalRules::simplifyArrayCreateRead(std::size_t index, std::size_t source, 
     rewrite.expressionWidth = graph_.valueWidth(result);
     plan_.members[source].omit = true;
     ++stats_.aggregateReads;
+}
+
+void LocalRules::importConstants(std::span<const ValueId> args)
+{
+    for (const auto value : args) {
+        if (facts_.contains(value) || (retained_ && retained_->contains(value)) ||
+            positions_->contains(graph_.valueDef(value)))
+            continue;
+        if (auto bits = logicConstant(graph_, value)) {
+            Fact fact{partition::noNode, static_cast<int32_t>(bits->getActiveBits())};
+            if (bits->getBitWidth() <= 64)
+                fact.constant = bits->getRawPtr()[0];
+            fact.bits = KnownBits::constant(std::move(*bits));
+            facts_.emplace(value, std::move(fact));
+        }
+    }
 }
 
 const LocalRules::Fact* LocalRules::fact(ValueId value) const
@@ -266,7 +309,7 @@ void LocalRules::planSelect(std::size_t index, std::span<const ValueId> args, Va
     const auto condition = plan_.canonical(args[0]);
     const auto simplify = [&](ValueId branch, bool onTrue) {
         const auto* known = fact(branch);
-        if (!known || !sameRegion(index, known->member))
+        if (!known || known->member == partition::noNode || !sameRegion(index, known->member))
             return ValueId{};
         const auto producer = node_.members[known->member];
         if (graph_.opKind(producer) != op::mux)
@@ -551,7 +594,7 @@ void LocalRules::planWideSlice(std::size_t index, OperationId operation, ValueId
     if (!scalarLogic(graph_, value) || graph_.valueWidth(value) <= 64 || published(value))
         return;
     const auto* source = fact(value);
-    if (!source || !sameRegion(source->member, index))
+    if (!source || source->member == partition::noNode || !sameRegion(source->member, index))
         return;
     const auto& sourceRewrite = plan_.members[source->member];
     if (sourceRewrite.omit || sourceRewrite.replacement || sourceRewrite.expression >= 0 ||

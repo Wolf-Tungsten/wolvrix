@@ -40,7 +40,8 @@ void chargeWork(const core::Graph& graph, const Node& node, const LocalValues& p
     std::vector<Predicate> enclosing;
     std::vector<bool> sharedTest;
     if (hasWrites) {
-        const auto plan = planGuardedWrites(graph, node, phaseValues, true, &decoderValues);
+        // Keep the canonical packing cost independent of Stage-three code motion.
+        const auto plan = planGuardedWrites(graph, node, phaseValues, true, &decoderValues, GuardPurpose::PackingCost);
         enclosing.resize(node.members.size());
         sharedTest.resize(node.members.size());
         for (const auto& run : plan.runs) {

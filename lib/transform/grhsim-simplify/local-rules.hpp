@@ -21,6 +21,8 @@ inline bool nativeScalar(const core::Graph& graph, core::ValueId value)
     return scalarLogic(graph, value) && graph.valueWidth(value) <= 64;
 }
 
+std::optional<slang::SVInt> logicConstant(const core::Graph& graph, core::ValueId value);
+bool constantEnable(const core::Graph& graph, core::ValueId value);
 bool removableLocally(const core::Graph& graph, core::OperationId operation);
 
 inline void saveLocalExpression(partition::LocalNode& plan, partition::LocalMember& rewrite,
@@ -73,6 +75,7 @@ public:
     {}
 
     void reserve(std::size_t members);
+    void importConstants(std::span<const core::ValueId> args);
     void simplifyMember(std::size_t index, core::OperationId operation, core::OperationKind kind,
                         core::ValueId result, std::span<const core::ValueId> args, bool native);
     void simplifyReadResult(std::size_t index, core::OperationId operation, core::ValueId result,

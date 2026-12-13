@@ -1,6 +1,7 @@
 #include "shape-internal.hpp"
 #include "../constant_index.hpp"
 #include "../grhsim-partition/shape-decisions.hpp"
+#include "../grhsim-simplify/local-rules.hpp"
 #include "../grhsim-simplify/shape-rules.hpp"
 
 #include "core/attributes.hpp"
@@ -253,6 +254,18 @@ std::string literal(const slang::SVInt& bits) {
         expr += "(" + cast(type, hexWord(word)) + " << " + number(shift) + ")";
     }
     return expr.empty() ? cast(type, "0") : "(" + expr + ")";
+}
+
+std::string Lowering::value(ValueId id) const {
+    if (localPlan_) id = localPlan_->canonical(id);
+    if (const auto* text = stringLiteral(id)) return *text;
+    if (loads_)
+        if (const auto found = loads_->find(id); found != loads_->end()) return found->second;
+    if (activity_.eventTwoLayer && phase_ == Phase::Compute && node_ != partition::noNode &&
+        (!elements_ || !elements_->contains(id))) {
+        if (const auto bits = simplify::logicConstant(graph_, id)) return literal(*bits);
+    }
+    return storage(id);
 }
 
 std::string literal(std::string_view text, const LogicalType& type) {
@@ -770,7 +783,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                     const auto arm = storageType(graph_, value, elements_);
                     return arm.kind == ValueType::Logic && arm.shape.empty() && arm.width <= 64;
                 };
-                // Ordinary value() operands are storage slots or cached locals.
+                // These operands are slots, cached locals or literals.
                 // Projected bit slices use the separate lowering above.
                 if (narrowLogic(args[0]) && narrowLogic(trueValue) && narrowLogic(falseValue))
                     return publishResult("(__builtin_unpredictable(" + test + ") ? " + yes + " : " + no + ")");
@@ -1032,15 +1045,50 @@ std::string Lowering::sampleEffect(OperationId operation) const {
     return sampleOnly("grh_sample_.source(" + number(found->second) + ");\n");
 }
 
+std::string Lowering::writeNotification(OperationId op, const StateShape& state, bool nba) const {
+    const auto changedWriter = nba ? partition::noNode : node_;
+    const bool repeated = coalescesPublication(statePublications_, state.index) && !activity_.leafReaders.contains(op);
+    std::size_t repeatedAttempts = 0;
+    if (repeated && activity_.eventTwoLayer && activity_.dynamicCounts)
+        for (const auto& word : activity_.stateMasks(state.index))
+            repeatedAttempts += std::popcount(activity_.stateMask(word, changedWriter).mask);
+    return std::string(activity_.dynamicCounts && changedWriter != partition::noNode
+        ? "grh_count_changed = true;\n" : "") +
+        (activity_.preciseRoundContinuation ? "" : "changed = true;\n") +
+        (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
+        (repeated ? deferPublication("grh_state_changed_" + number(state.index), {}, repeatedAttempts)
+                  : activity_.stateChanged(state.index, changedWriter,
+                        activity_.eventTwoLayer ? aggregatedWords_ : std::span<const std::size_t>{}, frame_, op));
+}
+
+Statement Lowering::commitWrite(OperationId op, const std::string& candidate) const {
+    const auto& state = states_.at(partition::stateDeclaration(graph_, op));
+    Statement statement{{}, guarded(candidate + " != " + state.member,
+        assignment(state.member, candidate) + writeNotification(op, state, false))};
+    statement.commitWrite = op;
+    statement.provenanceOperations.push_back(op);
+    return statement;
+}
+
 std::string Lowering::write(OperationId op, bool nba, std::span<const std::string> operands,
-                            std::string_view preparation, bool sharedEnable, bool direct) const {
+                            std::string_view preparation, bool sharedEnable, bool direct,
+                            const std::string& candidate) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
     const auto declaration = partition::stateDeclaration(graph_, op);
     const auto& state = states_.at(declaration);
     const bool latch = kind == sim::op::latchWritePort;
     const bool indexed = kind == sim::op::registerWriteArrayPort || kind == sim::op::registerWriteArrayMaskPort;
-    const bool masked = latch || kind == sim::op::registerWriteMaskPort || kind == sim::op::registerWriteArrayMaskPort;
+    const bool inPlace = activity_.eventTwoLayer && !nba;
+    bool masked = latch || kind == sim::op::registerWriteMaskPort || kind == sim::op::registerWriteArrayMaskPort;
+    if (inPlace && masked) {
+        // A packed write can span several leaves. Prove coverage of the entire target.
+        auto width = state.type.width;
+        if (indexed)
+            for (std::size_t i = 0; i < args.size() - 4; ++i) width /= state.type.shape[i];
+        if (const auto bits = simplify::logicConstant(graph_, args.back()))
+            masked = width > bits->getBitWidth() || !bool(bits->resize(width).reductionAnd());
+    }
     const bool fill = kind == sim::op::registerFillPort;
     const std::size_t dataSlot = partition::shape_detail::dataOperand(graph_, op);
     const auto operand = [&](std::size_t slot) {
@@ -1049,19 +1097,6 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto data = operand(dataSlot);
     const auto leaf = leafType(state.type);
     const auto maskValue = masked ? operand(args.size() - 1) : std::string{};
-    const auto changedWriter = nba ? partition::noNode : node_;
-    const bool repeated = coalescesPublication(statePublications_, state.index) && !activity_.leafReaders.contains(op);
-    std::size_t repeatedAttempts = 0;
-    if (repeated && activity_.eventTwoLayer && activity_.dynamicCounts)
-        for (const auto& word : activity_.stateMasks(state.index))
-            repeatedAttempts += std::popcount(activity_.stateMask(word, changedWriter).mask);
-    const auto notify = std::string(activity_.dynamicCounts && changedWriter != partition::noNode
-        ? "grh_count_changed = true;\n" : "") +
-        (activity_.preciseRoundContinuation ? "" : "changed = true;\n") +
-        (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
-        (repeated ? deferPublication("grh_state_changed_" + number(state.index), {}, repeatedAttempts)
-                  : activity_.stateChanged(state.index, changedWriter,
-                        activity_.eventTwoLayer ? aggregatedWords_ : std::span<const std::size_t>{}, frame_, op));
     std::string guard;
     const auto appendGuard = [&](std::string predicate) {
         if (!guard.empty()) guard += " && ";
@@ -1071,7 +1106,9 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         if (activity_.eventTwoLayer) appendGuard("has_event");
         appendGuard(condition(operand(0)));
     }
-    if (!sharedEnable) appendGuard(condition(operand(latch ? 0 : 1)));
+    const auto enable = latch ? 0 : 1;
+    if (!sharedEnable && !(inPlace && simplify::constantEnable(graph_, args[enable])))
+        appendGuard(condition(operand(enable)));
     if (masked)
         appendGuard(graph_.valueLogicalType(args.back()).shape.empty() ? condition(maskValue)
                          : "grh_runtime::any(" + maskValue + ")");
@@ -1086,11 +1123,15 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         if (masked) call += ", " + maskValue + ", " + maskOffset;
         return call + ")";
     };
+    const auto notify = candidate.empty() ? writeNotification(op, state, nba) : std::string{};
     if (state.type.shape.empty()) {
+        const auto& current = candidate.empty() ? state.member : candidate;
         const auto scalarNotify = activity_.perfCounters ? "++perf_.touchedScalarStateCount;\n" + notify : notify;
         const auto replacement = masked
-            ? "((" + state.member + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
+            ? "((" + current + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
             : data;
+        if (!candidate.empty())
+            return scoped(guard, preparationWithSample + assignment(candidate, clean(replacement, leaf)));
         if (useBitRangeWrite(leaf, false)) {
             const auto next = masked ? clean(replacement, leaf) : data;
             return scoped(guard, preparationWithSample +
@@ -1418,7 +1459,8 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
             addRow("&" + name, "0", 0, false, "grh_runtime::loadStringArgument<std::string_view>");
             continue;
         }
-        const auto source = value(id);
+        // Table rows take addresses, including for known Logic constants.
+        const auto source = storage(localPlan_ ? localPlan_->canonical(id) : id);
         const auto type = graph_.valueLogicalType(id);
         std::string base = "&" + source;
         std::string_view index = "0";
@@ -2138,6 +2180,7 @@ void append(ShapeBatch& batch, OperationShape&& operation) {
 
 void finishBatch(Shape& shape, ShapeBatch& batch, std::unordered_set<std::string>& declarations) {
     shape.rewrites.guardedValues += batch.guardedValues;
+    shape.rewrites.scalarChangeCheckedWrites -= batch.mergedPorts;
     shape.rewrites.writeGroupRuns += batch.writeGroupIds.size();
     shape.rewrites.groupedWrites += batch.groupedWrites;
     auto& reads = shape.rewrites.reads;

@@ -737,6 +737,9 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         }
         const auto& scheduled = schedule.nodes[node];
         const auto& planned = activity.nodePublications[node];
+        const auto ordered = shape_detail::planMergedWrites(graph, scheduled, shape);
+        std::unordered_set<OperationId, OperationIdHash> commits;
+        for (const auto& [_, span] : ordered) commits.insert(scheduled.members[span.last]);
         const auto slot = activity.slots[node];
         std::unordered_set<OperationId, OperationIdHash> decoderOperations;
         bool decoderTables = false;
@@ -766,8 +769,11 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             ++sites.count;
         };
         const auto visitPublications = [&](OperationId operation, auto visitState, auto visitValue) {
-            if (isWrite(graph.opKind(operation)))
-                visitState(states.at(stateDeclaration(graph, operation)), operation);
+            if (isWrite(graph.opKind(operation))) {
+                const auto declaration = stateDeclaration(graph, operation);
+                if (!ordered.contains(declaration) || commits.contains(operation))
+                    visitState(states.at(declaration), operation);
+            }
             for (const auto value : graph.opResults(operation)) {
                 if (shape.stringLiterals.contains(value)) continue;
                 const auto found = boundaries.find(value);
@@ -846,6 +852,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             invalid[node] |= wrongPublication;
         if (invalid[node]) return;
 
+        std::unordered_set<OperationId, OperationIdHash> pendingCommits;
         const auto selfBit = std::to_string(std::uint64_t{1} << (slot % activityWordBits)) + "ULL;\n";
         const auto self = activity.activityWordRegisters ? "activeWord |= " + selfBit
                                                         : "setActive(" + std::to_string(slot) + ");\n";
@@ -863,6 +870,10 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                     : frame + stateFlag(state) + " = true;\n";
                 maySetAgain |= hasContinuationCode(notify, "again ");
                 covered &= hasActivityCode(code, notify);
+                if (code.front().commitWrite) {
+                    const auto tail = (activity.preciseRoundContinuation ? "" : "changed = true;\n") + notify + "}\n";
+                    covered &= code.front().code.ends_with(tail);
+                }
             };
             const auto checkValue = [&](std::size_t boundary) {
                 const auto& row = activity.values[boundary];
@@ -887,7 +898,13 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                 }
             };
             const auto visit = [&](OperationId operation) {
-                visitPublications(operation, checkState, checkValue);
+                if (isWrite(graph.opKind(operation)) && ordered.contains(stateDeclaration(graph, operation))) {
+                    if (commits.contains(operation)) pendingCommits.insert(operation);
+                    covered &= !hasActivityCode(code, "grh_active_mask_") && !hasActivityCode(code, "active_[") &&
+                               !hasActivityCode(code, "grh_state_changed_");
+                } else {
+                    visitPublications(operation, checkState, checkValue);
+                }
                 if (isCall(graph.opKind(operation))) {
                     const auto reactivates = reactivate(operation);
                     covered &= hasActivityCode(code, self) == reactivates;
@@ -911,12 +928,30 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                         epoch + " = runtime_.evaluationCount();\n");
                 }
             };
+            if (const auto write = code.front().commitWrite) {
+                if (first || !extra.empty() || !pendingCommits.erase(write) || !commits.erase(write)) return false;
+                if (!segments.callGuards.empty()) {
+                    const auto index = static_cast<std::size_t>(code.data() - shape.nodes[node].data());
+                    const auto segment = std::ranges::upper_bound(segments.ends, index) - segments.ends.begin();
+                    if (segment >= segments.callGuards.size() || !segments.callGuards[segment].empty()) return false;
+                }
+                const auto& body = code.front().code;
+                const auto state = states.at(stateDeclaration(graph, write));
+                const auto compare = body.find(" != grh_state_");
+                if (!body.starts_with("if (") || compare == std::string::npos) return false;
+                const auto end = body.find(") {\n", compare);
+                if (end == std::string::npos) return false;
+                const auto target = body.substr(compare + 4, end - compare - 4);
+                if (!body.substr(end + 4).starts_with(target + " = " + body.substr(4, compare - 4) + ";\n"))
+                    return false;
+                checkState(state, write);
+            }
             if (first) visit(first);
             for (const auto operation : extra) visit(operation);
             if (hasContinuationCode(code, "need_event_ ") != needsEvent)
                 invalid[node] |= wrongNeedEvent;
             return covered && hasContinuationCode(code, "again ") == maySetAgain;
-        }))
+        }) || !commits.empty())
             invalid[node] |= wrongPublication;
     });
     for (std::size_t i = 0; i < invalid.size(); ++i) {

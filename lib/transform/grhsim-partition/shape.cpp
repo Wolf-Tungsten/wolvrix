@@ -5,6 +5,7 @@
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
@@ -30,6 +31,41 @@ using emit::inlineActivityWords;
 using emit::inlineReadLanes;
 
 namespace shape_detail {
+
+MergedWrites planMergedWrites(const Graph& graph, const Node& node, const Shape& shape) {
+    MergedWrites writes;
+    const auto& activity = shape.activity;
+    if (!activity.eventTwoLayer || activity.perfCounters || activity.dynamicCounts ||
+        shape.sampling || node.members.size() < 2) return writes;
+
+    std::size_t epoch = 0;
+    for (std::size_t i = 0; i < node.members.size(); ++i) {
+        const auto op = node.members[i];
+        const auto kind = graph.opKind(op);
+        if (kind == simplify::fixedPoint) return {};
+        if (isWrite(kind)) {
+            const auto state = stateDeclaration(graph, op);
+            auto& span = writes.try_emplace(state, WriteSpan{i, i, epoch}).first->second;
+            span.last = i;
+            span.eligible &= span.epoch == epoch &&
+                (kind == sim::op::registerWritePort || kind == sim::op::registerWriteMaskPort);
+        } else if (isRead(kind)) {
+            if (const auto it = writes.find(stateDeclaration(graph, op)); it != writes.end())
+                it->second.eligible = false;
+        } else if (!simplify::removableLocally(graph, op)) {
+            ++epoch;
+        }
+    }
+    std::erase_if(writes, [&](const auto& entry) {
+        const auto& [state, span] = entry;
+        if (!span.eligible || span.first == span.last || span.last - span.first >= shape.segmentMaxOps)
+            return true;
+        const auto type = grh::stateLogicalType(graph, state);
+        return !type.shape.empty() || type.kind != ValueType::Logic ||
+               type.domain != LogicDomain::TwoState || useBitRangeWrite(type, false);
+    });
+    return writes;
+}
 
 RowRead planRowRead(const LogicalType& type) {
     if (type.shape.empty()) return RowRead::Element;
@@ -534,7 +570,9 @@ std::optional<int64_t> writeGroupId(const Graph& graph, OperationId op) {
 } // namespace
 
 GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
-                                const LocalValues& persistent, bool eventTwoLayer, const LocalValues* retained) {
+                                const LocalValues& persistent, bool eventTwoLayer, const LocalValues* retained,
+                                GuardPurpose purpose) {
+    const bool lowerEvent = eventTwoLayer && purpose == GuardPurpose::Lowering;
     partition::GuardedWrites plan;
     if (!eventTwoLayer && node.kind != partition::NodeKind::Write) return plan;
     OperationPositions positions;
@@ -551,7 +589,8 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
         std::size_t epoch = 0;
         for (std::size_t i = 0; i < node.members.size(); ++i) {
             epochs[i] = epoch;
-            if (!simplify::removableLocally(graph, node.members[i]))
+            if ((!lowerEvent || !partition::isWrite(graph.opKind(node.members[i]))) &&
+                !simplify::removableLocally(graph, node.members[i]))
                 ++epoch;
         }
     }
@@ -565,18 +604,25 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
         while (i < node.members.size() && writeGroupId(graph, node.members[i]) == id &&
                writeEnable(graph, node.members[i]) == enable)
             ++i;
-        if (i - begin < 2) continue;
+        if (i - begin < 2 || (lowerEvent && simplify::constantEnable(graph, enable))) continue;
         if (runForMember.empty()) runForMember.resize(node.members.size(), partition::noNode);
         std::fill(runForMember.begin() + begin, runForMember.begin() + i, plan.runs.size());
         plan.runs.push_back({begin, i, *id, enable, {}});
     }
 
-    if (!plan.runs.empty()) {
+    if (lowerEvent || !plan.runs.empty()) {
+        // Owners below runs.size() denote shared guards. The rest encode
+        // individual writes by their member position.
+        const auto singles = plan.runs.size();
+        if (runForMember.empty()) runForMember.resize(node.members.size(), partition::noNode);
         std::unordered_map<OperationId, std::size_t, OperationIdHash> firstWrites;
         for (std::size_t i = 0; i < node.members.size(); ++i) {
             const auto op = node.members[i];
-            if (partition::isWrite(graph.opKind(op)))
-                firstWrites.try_emplace(partition::stateDeclaration(graph, op), i);
+            if (!partition::isWrite(graph.opKind(op))) continue;
+            firstWrites.try_emplace(partition::stateDeclaration(graph, op), i);
+            if (lowerEvent && runForMember[i] == partition::noNode &&
+                !simplify::constantEnable(graph, writeEnable(graph, op)))
+                runForMember[i] = singles + i;
         }
         // Propagate ownership backwards through the local data cone. A value
         // is eligible only when every use is already inside the same guard.
@@ -598,30 +644,39 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
                     break;
                 }
                 const auto useRun = runForMember[user->second];
+                // Single writes test the enable, mask and indices before
+                // preparation. Shared runs prepare before per-port checks.
                 if (user->second <= i || useRun == partition::noNode ||
-                    (run != partition::noNode && useRun != run) || value == plan.runs[useRun].enable) {
+                    (run != partition::noNode && useRun != run) ||
+                    (useRun < singles ? value == plan.runs[useRun].enable :
+                        user->second == useRun - singles && use.operandIndex != dataOperand(graph, use.operation))) {
                     privateToRun = false;
                     break;
                 }
                 run = useRun;
             }
             if (!privateToRun || run == partition::noNode) continue;
-            if (eventTwoLayer && epochs[i] != epochs[plan.runs[run].begin])
+            const auto target = run < singles ? plan.runs[run].begin : run - singles;
+            if (eventTwoLayer && epochs[i] != epochs[target])
                 continue;
             if (partition::isRead(kind)) {
                 // Reads inside the guard must still see the round-entry
                 // state. Any earlier write in this node forbids the move.
                 const auto state = partition::stateDeclaration(graph, op);
                 const auto first = firstWrites.find(state);
-                if (first != firstWrites.end() && first->second < plan.runs[run].begin) continue;
+                if (first != firstWrites.end() && first->second < target) continue;
             } else if (operationEffect(graph, op) != OpEffect::Pure) {
                 continue;
             }
+            auto& producers = run < singles ? plan.runs[run].producers : plan.producers[node.members[target]];
+            if (run >= singles && producers.size() >= 256) continue;
             runForMember[i] = run;
-            plan.runs[run].producers.push_back(i);
+            producers.push_back(i);
             plan.deferred.insert(value);
         }
         for (auto& run : plan.runs) std::ranges::reverse(run.producers);
+        for (auto& [_, producers] : plan.producers) std::ranges::reverse(producers);
+        if (lowerEvent) return plan;
     }
 
     for (std::size_t i = 0; i < node.members.size(); ++i) {
@@ -838,6 +893,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         return eventTwoLayer ? node.snEvent.value().detectors : node.gate;
     };
     Shape shape;
+    shape.segmentMaxOps = segmentMaxOps;
     if (eventTwoLayer) shape.stringLiterals = planStringLiterals(graph);
     const auto& stringLiterals = shape.stringLiterals;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
@@ -1126,7 +1182,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                  const partition::LocalNode* local = nullptr, ValueNames* loads = nullptr,
                                  ValueNames* conditions = nullptr, std::size_t* omitted = nullptr,
                                  SegmentLocals* slots = nullptr, std::vector<std::size_t>* ends = nullptr,
-                                 NodeDecoders* decoders = nullptr) {
+                                 NodeDecoders* decoders = nullptr,
+                                 const shape_detail::MergedWrites& merged = {}) {
         const auto emitCache = [&](const Lowering& reader, const partition::LocalCache& cache, bool predicate,
                                    ValueNames& names) {
             auto name = std::string(predicate ? "grh_condition_" : "grh_load_") + number(cache.value.index);
@@ -1205,6 +1262,36 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         ValueNames privateLoads, privateConditions;
         auto inside = scope.withCaches(privateLoads, privateConditions);
         std::size_t extraStatements = 0;
+        // Initialize before opening a shared guard and commit after closing
+        // it. Neither statement belongs to a conditional segment call.
+        std::unordered_map<OperationId, std::string, OperationIdHash> candidates;
+        std::vector<OperationId> commits;
+        const auto prepareWrites = [&](std::size_t begin, std::size_t end) {
+            for (auto i = begin; i < end; ++i) {
+                const auto state = stateDeclaration(graph, operations[i]);
+                const auto it = merged.find(state);
+                if (it == merged.end()) continue;
+                if (i == it->second.first) {
+                    const auto& layout = states.at(state);
+                    auto name = "grh_next_" + number(layout.index);
+                    const auto type = privateType(layout.type);
+                    if (slots) name = slots->add(type, std::move(name));
+                    batch.statements.push_back({{}, (slots ? "" : type + " ") + assignment(name, layout.member)});
+                    candidates.emplace(state, std::move(name));
+                    ++extraStatements;
+                }
+                if (i == it->second.last) commits.push_back(operations[i]);
+                else ++batch.mergedPorts;
+            }
+        };
+        const auto finishWrites = [&] {
+            for (const auto write : commits) {
+                const auto state = stateDeclaration(graph, write);
+                batch.statements.push_back(scope.commitWrite(write, candidates.at(state)));
+                ++extraStatements;
+            }
+            commits.clear();
+        };
         std::size_t loadIndex = 0, conditionIndex = 0, runIndex = 0;
         std::string runEnabled;
         const auto endSegment = [&] {
@@ -1245,7 +1332,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     continue;
                 }
             }
-            if (runIndex < guards.runs.size() && guards.runs[runIndex].begin <= begin) {
+            const bool grouped = runIndex < guards.runs.size() && guards.runs[runIndex].begin <= begin;
+            const std::string* candidate = nullptr;
+            if (!merged.empty() && isWrite(graph.opKind(op))) {
+                if (!grouped) prepareWrites(begin, i);
+                else if (guards.runs[runIndex].begin == begin) prepareWrites(begin, guards.runs[runIndex].end);
+                const auto found = candidates.find(stateDeclaration(graph, op));
+                if (found != candidates.end()) candidate = &found->second;
+            }
+            if (grouped) {
                 const auto& run = guards.runs[runIndex];
                 const auto first = batch.statements.size();
                 std::string preparation;
@@ -1288,6 +1383,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     // Keep each generated write statement a complete scope so
                     // source-size cuts can also land inside a shared run.
                     for (auto& statement : statements) batch.statements.push_back(std::move(statement));
+                } else if (candidate) {
+                    batch.statements.push_back({op, inside.write(op, false, {}, {}, true, false, *candidate)});
                 } else {
                     batch.statements.push_back(inside.groupWrite(op, direct(begin)));
                 }
@@ -1308,21 +1405,30 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 }
                 if (i == run.end) {
                     if (!slots) batch.statements.back().code += closeGuard;
+                    finishWrites();
                     ++runIndex;
                 }
                 continue;
             }
-            if (const auto found = guards.producers.find(op); found != guards.producers.end()) {
+            const auto found = guards.producers.find(op);
+            if (candidate || found != guards.producers.end()) {
                 privateLoads = loads ? *loads : ValueNames{};
                 privateConditions = conditions ? *conditions : ValueNames{};
                 std::string preparation;
-                for (const auto producer : found->second) {
+                const auto producers = found == guards.producers.end() ? std::span<const std::size_t>{}
+                    : std::span<const std::size_t>{found->second};
+                for (const auto producer : producers) {
                     preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
                     preparation += emitProducer(inside, producer, true);
                 }
                 preparation += emitGuardCaches(inside, begin, privateLoads, privateConditions);
-                batch.statements.push_back(scope.guardedWrite(op, preparation, direct(begin)));
-                batch.guardedValues += found->second.size();
+                if (candidate) {
+                    batch.statements.push_back({op, scope.write(op, false, {}, preparation, false, false, *candidate)});
+                    finishWrites();
+                } else {
+                    batch.statements.push_back(scope.guardedWrite(op, preparation, direct(begin)));
+                }
+                batch.guardedValues += producers.size();
                 continue;
             }
             const auto results = graph.opResults(op);
@@ -1470,6 +1576,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 aggregate.backward |= mask.backward;
                 ++sites;
             };
+            const auto merged = shape_detail::planMergedWrites(graph, node, shape);
             const auto activitySlot = activitySlots[slot];
             for (const auto op : node.members) {
                 // Decoder rows publish through the family's lookup table. A
@@ -1482,7 +1589,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     }
                 }
                 if (partition::isWrite(graph.opKind(op))) {
-                    const auto state = states.at(partition::stateDeclaration(graph, op)).index;
+                    const auto declaration = partition::stateDeclaration(graph, op);
+                    if (const auto it = merged.find(declaration);
+                        it != merged.end() && op != node.members[it->second.last]) continue;
+                    const auto state = states.at(declaration).index;
                     if (shape.activity.states[state].tableBegin != partition::noNode &&
                         !shape.activity.leafReaders.contains(op)) {
                         if (eventPublications) statePublications.try_emplace(state, true);
@@ -1604,7 +1714,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 }
                 const auto extraStatements = lowerWrites(scope, node.members, batch, false, guards, rewrite,
                     &loads, &conditions, &omitted, splitNode ? &segmentLocals : nullptr, splitNode ? &ends : nullptr,
-                    decoders.statements.empty() ? nullptr : &decoders);
+                    decoders.statements.empty() ? nullptr : &decoders, merged);
                 shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - extraStatements;
                 if (segments) {
                     if (eventTwoLayer) ends = limitSegmentSource(batch.statements, ends);

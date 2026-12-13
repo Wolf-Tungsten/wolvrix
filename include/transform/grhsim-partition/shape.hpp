@@ -7,8 +7,11 @@
 
 namespace wolvrix::lib::transform::partition {
 
+enum class GuardPurpose { Lowering, PackingCost };
+
 GuardedWrites planGuardedWrites(const core::Graph& graph, const Node& node, const LocalValues& persistent,
-                                bool eventTwoLayer = false, const LocalValues* retained = nullptr);
+                                bool eventTwoLayer = false, const LocalValues* retained = nullptr,
+                                GuardPurpose purpose = GuardPurpose::Lowering);
 
 emit::Shape planShape(const core::Design& design, const core::Graph& graph, const Schedule& schedule,
                      std::size_t threads, std::size_t maxFunctionOps = 64,

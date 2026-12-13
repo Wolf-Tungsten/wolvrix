@@ -22,6 +22,15 @@ bool coalescesPublication(const PublicationRows* rows, std::size_t row);
 
 namespace shape_detail {
 
+struct WriteSpan {
+    std::size_t first;
+    std::size_t last;
+    std::size_t epoch;
+    bool eligible = true;
+};
+using MergedWrites = std::unordered_map<core::OperationId, WriteSpan, core::OperationIdHash>;
+MergedWrites planMergedWrites(const core::Graph& graph, const Node& node, const emit::Shape& shape);
+
 core::ValueId writeEnable(const core::Graph& graph, core::OperationId op);
 
 enum class RowRead { Element, Inline, Borrow };

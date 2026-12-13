@@ -196,7 +196,10 @@ void NodePlanner::planAggregateRead(std::size_t index, bool planElementReads)
     const auto found = positions_.find(read);
     if (found == positions_.end() || found->second >= index || !rules_.sameRegion(found->second, index))
         return;
-    if (rules_.guardOf(index) != noNode && epochs_[found->second] != epochs_[index])
+    // Event guard ownership already proves no prior write to the
+    // sampled state and no intervening external effect. Outside guards
+    // sameRegion still distinguishes every state write.
+    if (!eventTwoLayer_ && rules_.guardOf(index) != noNode && epochs_[found->second] != epochs_[index])
         return;
     const auto kind = graph_.opKind(read);
     if (kind == op::registerReadPort && planElementReads) {
@@ -273,7 +276,7 @@ void NodePlanner::planRowReads()
             const auto found = positions_.find(user.operation);
             if (found == positions_.end() || found->second <= index || user.operandIndex != 0 ||
                 !rules_.sameRegion(index, found->second) ||
-                (!epochs_.empty() && epochs_[index] != epochs_[found->second]))
+                (!eventTwoLayer_ && !epochs_.empty() && epochs_[index] != epochs_[found->second]))
                 break;
             const auto useIndex = found->second;
             const auto& usePlan = plan_.members[useIndex];
@@ -341,6 +344,8 @@ void NodePlanner::planMember(std::size_t index, bool reuseStateReads)
     const bool native = nativeScalar(graph_, result);
     if (!native && !options_.knownBits && !options_.wideSlices)
         return;
+    if (eventTwoLayer_)
+        rules_.importConstants(args);
     if (isRead(kind)) {
         if (native && options_.loads && reuseStateReads) {
             const Action action{reuseStateReadAction, alwaysLegal, alwaysWorthwhile,
@@ -368,6 +373,9 @@ void NodePlanner::reuseStateRead(std::size_t index, OperationId operation, Opera
 void NodePlanner::planCaches()
 {
     const bool provenance = core::detail::firrtlProvenanceEnabled();
+    const auto constant = [&](ValueId value) {
+        return eventTwoLayer_ && !retainedDecoderValues_.contains(value) && simplify::logicConstant(graph_, value);
+    };
     const auto regionOf = [&](std::size_t member) {
         return eventTwoLayer_ ? rules_.expressionRegion(member) : rules_.guardOf(member);
     };
@@ -378,7 +386,7 @@ void NodePlanner::planCaches()
         if (rewrite.omit || rewrite.replacement.valid() || rewrite.expression >= 0 || graph_.opKind(operation) != op::mux)
             continue;
         const auto condition = plan_.canonical(graph_.opOperands(operation).front());
-        if (nativeScalar(graph_, condition) && rules_.availableIn(condition, i))
+        if (nativeScalar(graph_, condition) && rules_.availableIn(condition, i) && !constant(condition))
             conditionUses[regionOf(i)].add(condition, i, provenance ? operation : OperationId{});
     }
     if (options_.selects) {
@@ -412,7 +420,7 @@ void NodePlanner::planCaches()
                         return;
                 }
             }
-            if (persistentOperand(operand))
+            if (persistentOperand(operand) && !constant(operand))
                 loadUses[region].add(operand, i, provenance ? operation : OperationId{});
         });
     }

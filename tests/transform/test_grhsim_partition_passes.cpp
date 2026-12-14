@@ -51,6 +51,23 @@ void require(bool condition, std::string_view message)
         throw std::runtime_error(std::string(message));
 }
 
+void testNativeInsertion()
+{
+    using namespace partition::shape_detail;
+    const LogicalType scalar{ValueType::Logic, 64, false, LogicDomain::TwoState, {}};
+    const LogicalType bits{ValueType::Logic, 64, false, LogicDomain::TwoState, {64}};
+    const LogicalType halves{ValueType::Logic, 32, false, LogicDomain::TwoState, {2}};
+    const LogicalType fragment{ValueType::Logic, 14, false, LogicDomain::TwoState, {}};
+    require(planConcatLeaf(halves, fragment, 11) == ConcatLeaf::NativeInsert &&
+            planConcatLeaf(bits, scalar, 0) == ConcatLeaf::NativeInsert &&
+            planConcatLeaf(bits, bits, 0) == ConcatLeaf::CopyLeaves,
+            "Bounded insertion must retain aligned copies");
+    require(partition::inlineProjection(bits, scalar, 0, 64) &&
+            partition::inlineProjection(scalar, bits, 0, 64) &&
+            !partition::inlineProjection(bits, bits, 0, 64),
+            "Only scalar and narrow array projections can exceed sixteen lanes");
+}
+
 class ScopedEnvironment {
 public:
     ScopedEnvironment(const char* name, const char* value) : name_(name)
@@ -3861,8 +3878,10 @@ void testEventActivityPlanRoundTrip()
                     code.find("0x100000001ULL") != code.npos,
                     "Shared candidate lost its mask, natural alignment or continuation parameter");
             const std::string end = backward ? "], again);" : "]);";
-            require(code.find("pendingByte & 254U; grh_m; grh_m &= grh_m - 1U") != code.npos &&
-                    code.find("0U + static_cast<unsigned>(__builtin_ctz(grh_m)) - 1U" + end) != code.npos &&
+            require(code.find("(pendingByte >> 1U) & 127U") != code.npos &&
+                    code.find("compute_shared_mask_0(grh_m, kSharedParams_0 + 0") != code.npos &&
+                    code.find("grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))]") != code.npos &&
+                    code.find("grh_m &= grh_m - 1U;") != code.npos &&
                     code.find("compute_shared_0(kSharedParams_0[63" + end) != code.npos,
                     "Dispatch must iterate only the current byte in increasing slot order");
         };
@@ -3874,7 +3893,7 @@ void testEventActivityPlanRoundTrip()
         for (const auto& function : model.functions) {
             std::string code;
             for (const auto& statement : function.statements) code += statement.code;
-            if (function.name == "p_compute") caller += code;
+            if (function.name == (counts ? "p_compute" : "p_compute_event")) caller += code;
             if (function.name.starts_with("p_compute_batch_")) batches += code;
             if (function.name.find("_segment_") == std::string::npos) continue;
             require(code.find_first_not_of(" \t\r\n") != std::string::npos, "Empty segment function");
@@ -5020,6 +5039,7 @@ void testWriteGroupDependency()
 int main()
 {
     try {
+        testNativeInsertion();
         testZeroInitializerElision();
         testCones();
         testEventAnnotationGates();

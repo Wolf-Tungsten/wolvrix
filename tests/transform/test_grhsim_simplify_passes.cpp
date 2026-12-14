@@ -65,6 +65,68 @@ bool run(Design& design, std::string_view name, std::initializer_list<std::strin
     return result.changed;
 }
 
+void checkArithmeticPrefixes()
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    auto input = [&](std::string_view name, int32_t width, bool sign = false) {
+        const auto v = graph.createValue(graph.internSymbol(name),
+            {ValueType::Logic, width, sign, LogicDomain::TwoState, {}});
+        graph.bindInputPort(name, v);
+        return v;
+    };
+    auto make = [&](OperationKind kind, int32_t width, std::initializer_list<ValueId> args) {
+        const auto op = graph.createTemporaryOperation(kind);
+        const auto v = graph.createTemporaryValue({ValueType::Logic, width, false, LogicDomain::TwoState, {}});
+        for (auto arg : args) graph.addOperand(op, arg);
+        graph.addResult(op, v);
+        return v;
+    };
+    auto output = [&](std::string_view name, ValueId v, int64_t low, int32_t size) {
+        const auto result = make(grh::op::sliceStatic, size, {v});
+        graph.setAttr(graph.valueDef(result), "sliceStart", low);
+        graph.setAttr(graph.valueDef(result), "sliceEnd", low + size - 1);
+        graph.bindOutputPort(name, result);
+    };
+    const auto a = input("a", 64);
+    const auto b = input("b", 64);
+    const auto zero = make(grh::op::constant, 1, {});
+    graph.setAttr(graph.valueDef(zero), "constValue", std::string("1'h0"));
+    const auto x = make(grh::op::concat, 65, {zero, a});
+    const auto y = make(grh::op::concat, 65, {zero, b});
+    const auto sum = make(grh::op::add, 65, {x, y});
+    const auto diff = make(grh::op::sub, 65, {x, y});
+    const auto shift = make(grh::op::shl, 65, {x, b});
+    const auto unsafe = make(grh::op::mul, 65, {a, input("s", 8, true)});
+    const auto carry = make(grh::op::add, 65, {a, b});
+    output("sum", sum, 0, 64);
+    output("lo", diff, 0, 32);
+    output("hi", diff, 32, 32);
+    output("shift", shift, 0, 31);
+    output("product", unsafe, 0, 64);
+    output("carry", carry, 64, 1);
+    output("low", carry, 0, 3);
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    run(design, "grhsim-simplify-cheapen");
+    require(graph.valueWidth(sum) == 64 && !graph.valueSigned(sum) &&
+            std::ranges::equal(graph.opOperands(graph.valueDef(sum)), std::array{a, b}),
+            "The dead carry and both zero extensions should disappear");
+    require(graph.valueWidth(diff) == 64 && graph.valueUsers(diff).size() == 2,
+            "Both halves should use one narrow difference");
+    require(graph.valueWidth(shift) == 31 && graph.opOperands(graph.valueDef(shift))[1] == b,
+            "Left shift narrowing lost high distance bits");
+    require(graph.valueWidth(unsafe) == 65 && graph.valueWidth(carry) == 65,
+            "Signed extension and a live carry must survive");
+    run(design, "grhsim-simplify-verify");
+    PassManager manager;
+    std::string error;
+    manager.addPass(transform::makePass("grh.verify", {}, error));
+    PassDiagnostics diagnostics;
+    require(manager.run(design, diagnostics).success, "Dialect verification failed after narrowing");
+}
+
 void checkElimination()
 {
     Design design;
@@ -1467,6 +1529,7 @@ void checkFixedPointInterface()
 int main()
 {
     try {
+        checkArithmeticPrefixes();
         checkElimination();
         checkDeclaredStateLiveness();
         checkBadGraph();

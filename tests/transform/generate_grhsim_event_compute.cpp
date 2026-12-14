@@ -196,6 +196,13 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
                 code += "if (wakeGate_) {\n" + activity.markComputeActive({2, 2}, "2ULL", slot) + "\n}";
             // Force each return convention through a separate parent function.
             if (slot == 7 || (slot <= 32 && slot % 8 == 0)) code.append(options.gsimByteNodeBudget + 1, ' ');
+            if (!allGated && (slot == 34 || slot == 35)) {
+                const auto enabled = "grh_write_enabled_" + std::to_string(slot);
+                code = "const bool " + enabled + " = wakeGate_;\nexecuteByte(" + std::to_string(slot) +
+                    "U, pendingByte);\nif (" + enabled + ") pendingByte |= eligibleByte & " +
+                    std::to_string(slot == 34 ? 8 : 0) + "U;\n";
+                code.append(options.gsimByteNodeBudget + 1, ' ');
+            }
             shape.nodes[node] = {{{}, std::move(code)}};
             shape.nodeDispatchStatements[node] = 1;
             continue;
@@ -209,11 +216,22 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
         shape.nodeDispatchStatements[node] = 1;
     }
     emit::Skeleton skeleton;
+    skeleton.className = name;
     emit::skeleton_detail::addActivity(skeleton, shape.activity, options, 65536);
     emit::skeleton_detail::addCompute(skeleton, fixture.schedule, shape, options, 1);
     if (gsimByteDispatch) {
-        for (const auto& function : skeleton.functions)
-            require(function.parameters.find('&') == std::string::npos, "Escaping byte dispatch state");
+        std::size_t shared = 0;
+        for (const auto& function : skeleton.functions) {
+            if (function.name.starts_with("compute_shared_")) {
+                ++shared;
+                require(function.name == "compute_shared_mask_0" &&
+                        function.parameters.find("std::uint8_t& pendingByte") != std::string::npos,
+                        "An outlined pair needs just one pending-mask helper");
+            } else {
+                require(function.parameters.find('&') == std::string::npos, "Escaping byte dispatch state");
+            }
+        }
+        require(shared == (allGated ? 0 : 1), "Unexpected number of shared helpers");
         const auto checkReturn = [&](std::size_t slot, std::string type, bool pending) {
             const auto helper = "compute_node_" + std::to_string(fixture.schedule.compute[slot]);
             const auto function = std::ranges::find(skeleton.functions, helper, &emit::ModelFunction::name);
@@ -242,14 +260,28 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
                     !contains(function, pulses[0]), "Uniform batch lost a live word check or repeated its gate");
     }
     require(innerEvent != allGated, "Unexpected Compute batch event guard");
-    if (grouped)
-        require(contains(*compute, "hasActivity<4>(0)") && contains(*compute, "hasActivity(0)") &&
-                contains(*compute, "hasActivity(2)") && contains(*compute, "hasActivity<1>(3)"),
-                "The coarse activity guard must retain live batch checks and the partial tail");
-    else if (allGated)
-        require(contains(*compute, "if (has_event && (") && contains(*compute, "if (has_event) {") &&
-                contains(*compute, "hasActivity<2>(0)") && !contains(*compute, "hasActivity<4>("),
-                "Missing multiword or mixed gate at call site");
+    if (gsimByteDispatch) {
+        const auto top = std::ranges::find(skeleton.functions, "p_compute_top", &emit::ModelFunction::name);
+        const auto event = std::ranges::find(skeleton.functions, "p_compute_event", &emit::ModelFunction::name);
+        require(top != skeleton.functions.end() && event != skeleton.functions.end() &&
+                contains(*compute, "has_event ? p_compute_event() : p_compute_top()") &&
+                !contains(*event, "has_event") && !contains(*top, "has_event"),
+                "Byte dispatch must specialize both paths");
+        if (allGated)
+            require(contains(*top, "return false;") && !contains(*top, "hasActivity"),
+                    "Empty Top path must not scan activity");
+        if (grouped)
+            require(contains(*event, "hasActivity<4>(0)") && contains(*event, "hasActivity(0)") &&
+                    contains(*event, "hasActivity(2)") && contains(*event, "hasActivity<1>(3)"),
+                    "The coarse activity guard must retain live batch checks and the partial tail");
+        else if (allGated)
+            require(contains(*event, "if ((" + pulses[0] + " != 0) || (" + pulses[1] + " != 0))") &&
+                    contains(*event, "hasActivity<2>(0)") && !contains(*event, "hasActivity<4>("),
+                    "Missing multiword or mixed gate at call site");
+        else
+            require(contains(*top, "(false);") && contains(*event, "(true);"),
+                    "Mixed batches must receive constant event flags");
+    }
     if (scan == Scan::Straight) {
         for (const auto& function : skeleton.functions) {
             for (const auto& statement : function.statements) {
@@ -278,6 +310,13 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
         out << "    }\n";
     }
     out << "};\n";
+    for (const auto& function : skeleton.functions) {
+        // The fixture has no nested Impl.
+        auto table = function.tableDefinition;
+        for (auto pos = table.find("::Impl::"); pos != table.npos; pos = table.find("::Impl::"))
+            table.erase(pos, 6);
+        out << table;
+    }
 }
 } // namespace
 

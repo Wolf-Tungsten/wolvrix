@@ -223,6 +223,12 @@ ConcatLeaf planConcatLeaf(const LogicalType& type, const LogicalType& source, in
             return ConcatLeaf::NativePack;
     } else if (offset % type.leafWidth() == 0 && source.leafWidth() == type.leafWidth()) {
         return source.shape.empty() ? ConcatLeaf::StoreLeaf : ConcatLeaf::CopyLeaves;
+    } else if (type.kind == ValueType::Logic && source.kind == ValueType::Logic &&
+               type.leafWidth() <= 64 && source.leafWidth() <= 64) {
+        const auto leaf = type.leafWidth();
+        const auto cells = (int64_t{source.width} + offset % leaf + leaf - 1) / leaf;
+        const auto limit = leaf == 1 && source.shape.empty() ? 64 : 32;
+        if (cells <= limit && source.width / source.leafWidth() <= 32) return ConcatLeaf::NativeInsert;
     }
     return ConcatLeaf::CopyBits;
 }
@@ -323,11 +329,15 @@ bool isEdgeDrivenCall(const Graph& graph, OperationId operation) {
 
 bool inlineProjection(const LogicalType& source, const LogicalType& dest,
                       int64_t from, int64_t count) {
+    const auto narrowPair = [](const LogicalType& scalar, const LogicalType& array) {
+        return scalar.shape.empty() && scalar.width <= 64 && !array.shape.empty() && array.leafWidth() <= 8;
+    };
+    const auto limit = narrowPair(source, dest) || narrowPair(dest, source) ? 64 : inlineReadLanes;
     return source.kind == ValueType::Logic && dest.kind == ValueType::Logic &&
            !largeWidth(source.leafWidth()) && !largeWidth(dest.leafWidth()) &&
-           dest.width / dest.leafWidth() <= inlineReadLanes &&
+           dest.width / dest.leafWidth() <= limit &&
            (from % source.leafWidth() + count + source.leafWidth() - 1) /
-               source.leafWidth() <= inlineReadLanes;
+               source.leafWidth() <= limit;
 }
 
 namespace {

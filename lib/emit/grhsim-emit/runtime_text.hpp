@@ -320,12 +320,14 @@ template<class Scalar>
 std::uint64_t getWord(std::span<const Scalar> cells, std::size_t width, std::size_t offset)
 {
     std::uint64_t word = 0;
-    for (unsigned first = 0; first < 64 && offset < width * cells.size();) {
-        const auto bit = offset % width;
+    auto index = offset / width;
+    auto bit = offset % width;
+    for (unsigned first = 0; first < 64 && index < cells.size();) {
         const unsigned count = std::min<std::size_t>(width - bit, 64 - first);
-        word |= (getWord(cells[offset / width], width, bit) & wordMask(count)) << first;
+        word |= (getWord(cells[index], width, bit) & wordMask(count)) << first;
         first += count;
-        offset += count;
+        ++index;
+        bit = 0;
     }
     return word;
 }
@@ -346,12 +348,14 @@ template<class Scalar>
 void putWord(std::span<Scalar> cells, std::size_t width, std::uint64_t word,
              unsigned count, std::size_t offset)
 {
+    auto index = offset / width;
+    auto bit = offset % width;
     for (unsigned first = 0; first < count;) {
-        const auto bit = offset % width;
         const unsigned step = std::min<std::size_t>(width - bit, count - first);
-        putWord(cells[offset / width], word >> first, step, bit);
+        putWord(cells[index], word >> first, step, bit);
         first += step;
-        offset += step;
+        ++index;
+        bit = 0;
     }
 }
 
@@ -466,12 +470,14 @@ template<std::size_t Width, class Scalar>
 std::uint64_t stateWord(std::span<const Scalar> cells, std::size_t offset)
 {
     std::uint64_t result = 0;
-    for (unsigned shift = 0; shift < 64 && offset < Width * cells.size(); ) {
-        const auto first = offset % Width;
+    auto index = offset / Width;
+    auto first = offset % Width;
+    for (unsigned shift = 0; shift < 64 && index < cells.size(); ) {
         const auto count = std::min<std::size_t>(Width - first, 64 - shift);
-        result |= (stateWord<Width>(cells[offset / Width], first) & wordMask(count)) << shift;
+        result |= (stateWord<Width>(cells[index], first) & wordMask(count)) << shift;
         shift += count;
-        offset += count;
+        ++index;
+        first = 0;
     }
     return result;
 }

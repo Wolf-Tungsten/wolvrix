@@ -1173,6 +1173,22 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
                                              ".end(), " + destination + ");\n");
                     break;
                 }
+                case ConcatLeaf::NativeInsert: {
+                    const auto src = source.leafWidth();
+                    const auto dst = type.leafWidth();
+                    for (int32_t bit = 0; bit < source.width;) {
+                        const auto from = bit % src;
+                        const auto into = (offset + bit) % dst;
+                        const auto take = std::min({source.width - bit, src - from, dst - into});
+                        auto item = source.shape.empty() ? arg : cellAt(arg, "0", bit / src);
+                        if (from) item = "(" + item + " >> " + number(from) + ")";
+                        item = cast(uintType(dst, true), clean(item, take));
+                        if (into) item += " << " + number(into);
+                        assembly.steps.push_back(cellAt(bits, "0", (offset + bit) / dst) + " |= " + item + ";\n");
+                        bit += take;
+                    }
+                    break;
+                }
                 case ConcatLeaf::CopyBits:
                     assembly.steps.push_back("grh_runtime::copyBits(" + bits + ", " +
                         number(type.leafWidth()) + ", " + number(offset) + ", " + arg + ", " +

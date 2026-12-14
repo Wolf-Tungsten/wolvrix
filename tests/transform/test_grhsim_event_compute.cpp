@@ -119,6 +119,16 @@ void checkScan(std::string_view name)
 
 void checkGsimByte()
 {
+    GsimByte chain;
+    chain.wakeGate_ = true;
+    chain.activateWord(0, std::uint64_t{1} << 34);
+    if (chain.p_compute(false) || chain.executed_ != std::vector<std::size_t>{34, 35} || chain.active_[4])
+        throw std::runtime_error("Shared mask missed a same-byte successor or repeated a slot");
+    chain.executed_.clear();
+    chain.activateWord(0, std::uint64_t{1} << 35);
+    if (chain.p_compute(false) || chain.executed_ != std::vector<std::size_t>{35})
+        throw std::runtime_error("Shared mask selected the wrong parameter row");
+
     GroupedByte grouped;
     grouped.setFired(true, false);
     grouped.p_compute(true);

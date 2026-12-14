@@ -1124,6 +1124,84 @@ void setCopy(Graph& graph, OperationId operation, ValueId value)
     graph.setOpKind(operation, op::assign);
 }
 
+// These operations commute with reduction modulo 2^width. The shift distance
+// is a control operand and must retain every bit, even for a one-bit result.
+int32_t prefixWidth(const Graph& graph, OperationId operation, const std::vector<uint8_t>& protectedValue)
+{
+    const auto kind = graph.opKind(operation);
+    switch (kind) {
+    case op::add: case op::sub: case op::mul:
+    case op::bitAnd: case op::bitOr: case op::bitXor: case op::bitXnor:
+    case op::bitNot: case op::shl:
+        break;
+    default:
+        return 0;
+    }
+    if (graph.opResults(operation).size() != 1 || graph.opOperands(operation).size() != (kind == op::bitNot ? 1 : 2))
+        return 0;
+    const auto result = graph.opResults(operation).front();
+    const auto original = graph.valueWidth(result);
+    if (original <= 1 || protectedValue[result.index] || !detail::scalarIndex(graph, result)) return 0;
+    int32_t width = 0;
+    for (const auto& user : graph.valueUsers(result)) {
+        const auto slice = user.operation;
+        if (graph.opKind(slice) != op::sliceStatic) return 0;
+        const auto low = readAttribute<int64_t>(graph, slice, "sliceStart").value_or(-1);
+        const auto size = graph.valueWidth(graph.opResults(slice).front());
+        if (size <= 0 || low < 0 || low >= original - size ||
+            readAttribute<int64_t>(graph, slice, "sliceEnd") != low + size - 1) return 0;
+        width = std::max(width, static_cast<int32_t>(low + size));
+    }
+    if (!width) return 0;
+    const auto args = graph.opOperands(operation);
+    for (const auto arg : kind == op::shl ? args.first(1) : args) {
+        if (!detail::scalarIndex(graph, arg) || (graph.valueSigned(arg) && graph.valueWidth(arg) < width))
+            return 0;
+    }
+    return width;
+}
+
+bool narrowPrefixes(Graph& graph, const std::vector<uint8_t>& protectedValue)
+{
+    // Creating views can invalidate the operation list and operand spans.
+    std::vector<std::pair<OperationId, int32_t>> plans;
+    for (const auto operation : graph.operations()) {
+        if (const auto width = prefixWidth(graph, operation, protectedValue))
+            plans.emplace_back(operation, width);
+    }
+    for (const auto& [operation, width] : plans) {
+        const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+        const auto result = graph.opResults(operation).front();
+        const auto args = graph.opOperands(operation);
+        const auto count = args.size();
+        std::array<ValueId, 2> inputs{};
+        std::ranges::copy(args, inputs.begin());
+        for (std::size_t i = 0; i < count; ++i) {
+            if (i == 1 && graph.opKind(operation) == op::shl) break;
+            const auto arg = inputs[i];
+            if (graph.valueWidth(arg) <= width && !graph.valueSigned(arg)) continue;
+            const auto slice = graph.createTemporaryOperation(op::sliceStatic);
+            inputs[i] = graph.createTemporaryValue(type);
+            graph.addOperand(slice, arg);
+            graph.addResult(slice, inputs[i]);
+            graph.setAttr(slice, "sliceStart", int64_t{0});
+            graph.setAttr(slice, "sliceEnd", int64_t{width - 1});
+            core::detail::mergeFirrtlProvenance(graph, slice, operation);
+        }
+        graph.replaceOperands(operation, std::span(inputs).first(count));
+        graph.setValueLogicalType(result, type);
+        for (const auto& user : graph.valueUsers(result)) {
+            const auto slice = user.operation;
+            if (graph.sameValueType(result, graph.opResults(slice).front())) {
+                graph.eraseAttr(slice, "sliceStart");
+                graph.eraseAttr(slice, "sliceEnd");
+                graph.setOpKind(slice, op::assign);
+            }
+        }
+    }
+    return !plans.empty();
+}
+
 using RewriteCount = std::array<int64_t, 2>;
 using RewriteCounts = std::array<RewriteCount, assemblyRewriteNames.size()>;
 
@@ -1775,7 +1853,10 @@ bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 
 bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 {
-    const bool assembled = rewriteAssemblies(graph, protectedValues(graph, threads, keepDeclared), threads, keepDeclared);
+    auto before = protectedValues(graph, threads, keepDeclared);
+    const bool narrowed = narrowPrefixes(graph, before);
+    if (narrowed) before = protectedValues(graph, threads, keepDeclared);
+    const bool assembled = rewriteAssemblies(graph, before, threads, keepDeclared);
     const auto protectedValue = protectedValues(graph, threads, keepDeclared);
     const auto levels = topologicalLevels(graph, threads);
     Aliases aliases(idCapacity(graph.values()));
@@ -1797,7 +1878,7 @@ bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
     const bool named = keepDeclared && removeNamedCopies(graph, protectedValue, threads);
     const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue);
     const bool reads = annotateReadAccesses(graph, threads, muxes);
-    return canonicalizeEdgeDetectors(graph, keepDeclared) || reads || named || aliased || assembled;
+    return canonicalizeEdgeDetectors(graph, keepDeclared) || reads || named || aliased || assembled || narrowed;
 }
 
 namespace {

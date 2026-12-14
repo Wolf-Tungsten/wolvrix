@@ -67,6 +67,95 @@ MergedWrites planMergedWrites(const Graph& graph, const Node& node, const Shape&
     return writes;
 }
 
+void PublicationPlanner::include(const Activity::WordMask& mask) {
+    if (!mask.mask) return;
+    auto& [aggregate, sites] = words_[mask.word];
+    aggregate.word = mask.word;
+    aggregate.mask |= mask.mask;
+    aggregate.backward |= mask.backward;
+    ++sites;
+}
+
+void PublicationPlanner::value(ValueId id, OperationId operation, std::size_t boundary,
+                               const LogicalType& type) {
+    const auto& activity = shape_.activity;
+    const auto& row = activity.values[boundary];
+    // Event-two-layer ports are observed only in Output. A recomputed
+    // Output definition has a separate slot from its Compute producer.
+    const bool output = activity.hasOutputDirty(id) && !activity.outputDefinitions.contains(id);
+    if (activity.dynamicCounts || !useScalarPublication(type, false) ||
+        (row.words.empty() && !row.eventResample && !output)) {
+        if (!row.readsProducer)
+            for (const auto& mask : row.words) include(mask);
+        return;
+    }
+    Activity::Notification key;
+    key.words = row.words;
+    key.readsProducer = row.readsProducer;
+    key.eventResample = row.eventResample;
+    key.notifyOutput = output;
+    if (const auto it = activity.eventValueBlocks.find(id); it != activity.eventValueBlocks.end())
+        key.eventBlocks = it->second;
+    if (const auto it = activity.outputValueBlocks.find(id); it != activity.outputValueBlocks.end())
+        key.outputBlocks = it->second;
+    if (const auto it = activity.outputPortBlocks.find(id); it != activity.outputPortBlocks.end())
+        key.portBlocks = it->second;
+    candidates_[std::move(key)].push_back({operation, id});
+}
+
+void PublicationPlanner::state(const Graph& graph, OperationId operation, std::size_t index, bool commit) {
+    const auto& activity = shape_.activity;
+    const auto type = grh::stateLogicalType(graph, stateDeclaration(graph, operation));
+    const bool eligible = !activity.dynamicCounts && !activity.perfCounters && !shape_.sampling &&
+        type.shape.empty() && (commit || useBranchlessStateWrite(graph, operation, type, activity, index, slot_, false));
+    Activity::Notification key;
+    for (const auto& raw : activity.stateMasks(index, operation)) {
+        auto mask = activity.stateMask(raw, slot_);
+        if (!activity.preciseRoundContinuation) mask.backward = 0;
+        if (!mask.mask) continue;
+        if (eligible) key.words.push_back(mask);
+        else include(mask);
+    }
+    if (!eligible) return;
+    key.state = true;
+    key.eventResample = activity.states[index].eventResample;
+    if (const auto it = activity.eventStateBlocks.find(index); it != activity.eventStateBlocks.end())
+        key.eventBlocks = it->second;
+    if (const auto it = activity.outputStateBlocks.find(index); it != activity.outputStateBlocks.end()) {
+        key.notifyOutput = true;
+        key.outputBlocks = it->second;
+    }
+    if (!key.words.empty() || key.eventResample || !key.eventBlocks.empty() || key.notifyOutput)
+        candidates_[std::move(key)].push_back({operation, {}});
+}
+
+void PublicationPlanner::finish(Activity::NodePublications& plan) {
+    for (const auto& [target, sites] : candidates_) {
+        if (!target.readsProducer)
+            for (const auto& mask : target.words) include(mask);
+        if (sites.size() < 2) continue;
+        const auto id = plan.groups.size();
+        auto& group = plan.groups.emplace_back(target, std::vector<OperationId>{});
+        for (const auto& site : sites) {
+            group.operations.push_back(site.operation);
+            if (target.state) writes_.emplace(site.operation, id);
+            else values_.emplace(site.value, id);
+        }
+    }
+    for (const auto& [_, entry] : words_)
+        if (entry.second >= 2) plan.words.push_back(entry.first);
+}
+
+std::string PublicationPlanner::change(ValueId value, std::string_view frame) const {
+    const auto it = values_.find(value);
+    return it == values_.end() ? "" : std::string(frame) + Activity::changeName(slot_, it->second);
+}
+
+std::string PublicationPlanner::change(OperationId op, std::string_view frame) const {
+    const auto it = writes_.find(op);
+    return it == writes_.end() ? "" : std::string(frame) + Activity::changeName(slot_, it->second);
+}
+
 RowRead planRowRead(const LogicalType& type) {
     if (type.shape.empty()) return RowRead::Element;
     return type.width / type.leafWidth() > inlineReadLanes ? RowRead::Borrow : RowRead::Inline;
@@ -1752,15 +1841,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             std::size_t wordCount = 0;
             PublicationRows valuePublications, statePublications;
             auto* eventPublications = eventTwoLayer ? &shape.activity.nodePublications[slot] : nullptr;
-            std::map<std::size_t, std::pair<ActivityPlan::WordMask, std::size_t>> eventWords;
-            const auto collectWord = [&](const ActivityPlan::WordMask& mask) {
-                if (!mask.mask) return;
-                auto& [aggregate, sites] = eventWords[mask.word];
-                aggregate.word = mask.word;
-                aggregate.mask |= mask.mask;
-                aggregate.backward |= mask.backward;
-                ++sites;
-            };
+            shape_detail::PublicationPlanner planner(shape, activitySlots[slot]);
             const auto merged = shape_detail::planMergedWrites(graph, node, shape);
             const auto activitySlot = activitySlots[slot];
             for (const auto op : node.members) {
@@ -1783,11 +1864,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                         if (eventPublications) statePublications.try_emplace(state, true);
                         else planPublication(statePublications, state);
                     } else if (eventPublications) {
-                        for (const auto& raw : shape.activity.stateMasks(state, op)) {
-                            auto mask = shape.activity.stateMask(raw, activitySlot);
-                            if (!shape.activity.preciseRoundContinuation) mask.backward = 0;
-                            collectWord(mask);
-                        }
+                        planner.state(graph, op, state, merged.contains(declaration));
                     }
                 }
                 if (eventPublications && isEdgeDrivenCall(graph, op))
@@ -1804,8 +1881,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                         continue;
                     }
                     if (eventPublications) {
-                        for (const auto& mask : row.words)
-                            collectWord(mask);
+                        planner.value(id, op, boundary->second, storageType(graph, id, &elements));
                         continue;
                     }
                     if (row.readsProducer || wordCount > inlineActivityWords) continue;
@@ -1819,22 +1895,18 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     }
                 }
             }
-            std::vector<std::size_t> eventAggregated;
+            std::vector<ActivityPlan::WordMask> legacyWords;
+            if (!eventPublications && wordCount <= inlineActivityWords)
+                for (std::size_t i = 0; i < wordCount; ++i)
+                    legacyWords.push_back({words[i], UINT64_MAX, backwardMasks[i]});
             if (eventPublications) {
-                for (const auto& [word, target] : eventWords) {
-                    const auto& [aggregate, sites] = target;
-                    if (sites < 2) continue;
-                    eventPublications->words.push_back(aggregate);
-                    eventAggregated.push_back(word);
-                }
+                planner.finish(*eventPublications);
                 for (const auto& [row, _] : valuePublications)
                     eventPublications->valueRows.push_back(row);
                 for (const auto& [row, _] : statePublications)
                     eventPublications->stateRows.push_back(row);
             }
-            const std::span<const std::size_t> aggregated = eventPublications ?
-                std::span<const std::size_t>(eventAggregated) :
-                std::span<const std::size_t>(words).first(wordCount <= inlineActivityWords ? wordCount : 0);
+            const auto& aggregated = eventPublications ? eventPublications->words : legacyWords;
             const auto* rewrite = localPlan ? &localPlan->nodes.at(slot) : nullptr;
             const auto fallback = [&] {
                 if (rewrite && rewrite->guards) return GuardedWrites{};
@@ -1864,21 +1936,28 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                               &elements, aggregated, &valuePublications, &statePublications,
                                               rewrite, &loads, &conditions)
                                           .withEventValues(eventTwoLayer ? &eventNames : nullptr);
-                for (std::size_t i = 0; i < aggregated.size(); ++i)
-                    appendActivityAccumulator(shape.activity, activitySlot, eventPublications ?
-                                             eventPublications->words[i] :
-                                             ActivityPlan::WordMask{aggregated[i], UINT64_MAX, backwardMasks[i]},
-                                             shape.nodePrologues[slot], shape.nodeEpilogues[slot], segments);
-                // The dispatcher consumes activity only after this node returns.
                 auto& prologue = shape.nodePrologues[slot];
                 auto& epilogue = shape.nodeEpilogues[slot];
+                if (eventPublications) {
+                    for (std::size_t i = 0; i < eventPublications->groups.size(); ++i) {
+                        const auto name = ActivityPlan::changeName(activitySlot, i);
+                        const auto field = "std::uint8_t " + name + " = 0;";
+                        if (segments) segments->fields.push_back(field);
+                        else prologue += field + "\n";
+                        epilogue += shape.activity.flushChange(*eventPublications, activitySlot, i,
+                                                              segments ? "frame." : "");
+                    }
+                }
+                // Group notifications must reach shared words before their flush.
+                for (const auto& word : aggregated)
+                    appendActivityAccumulator(shape.activity, activitySlot, word, prologue, epilogue, segments);
                 appendPublications(valuePublications, "grh_value_changed_", prologue, epilogue,
                     [&](std::size_t row) { return shape.activity.valueTableChanged(row, activitySlot); }, segments);
                 appendPublications(statePublications, "grh_state_changed_", prologue, epilogue,
                     [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
                 shape.nodeGates[slot] = gate(graph, event, detectors(node));
                 const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)
-                                          .withSegmentFrame(splitNode).withSamples(shape.sampling)
+                                          .withPublications(planner).withSegmentFrame(splitNode).withSamples(shape.sampling)
                                           .withStringLiterals(stringLiterals);
                 // Each family reads one common input. Its earliest row follows
                 // that input and precedes every row consumer, so one lookup can

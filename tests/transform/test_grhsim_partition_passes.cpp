@@ -2835,6 +2835,13 @@ void testEventConstantWrites()
             "The backward Top word must request a round only on changed bits");
     activity.topWordMask[0] = 0;
     require(publish(64) == "activateWord(0, change_mask & 3ULL);\n", "Lost masked remote activation");
+    const auto remote = activity.publishWord({1, (1ULL << 60) | 3, 1}, 128, {}, {}, "change_mask", "change_bit");
+    require(remote.find("active_[15] |= static_cast<std::uint8_t>(change_bit << 4)") != remote.npos &&
+            remote.find("active_[8] |= static_cast<std::uint8_t>(-change_bit) & 3U") != remote.npos &&
+            remote.find("again |= ") != remote.npos && remote.find("activateWord") == remote.npos,
+            "Two-byte publication lost the change bit or the backward check");
+    require(activity.publishWord({1, 1ULL << 63}, 0, {}, {}) == "active_[15] |= 128U;\n",
+            "Constant publication did not use a byte immediate");
 }
 
 void testEventSingleLeafCommit()
@@ -3346,13 +3353,17 @@ void testEventActivityPlanRoundTrip()
     const auto highData = f.input("shared_state_data");
     f.declareRegister("writer_only");
     f.declareRegister("many_readers");
+    f.declareRegister("commit_a");
+    f.declareRegister("commit_b");
 
     partition::Schedule schedule;
     schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
     schedule.capacity = 1;
     schedule.states = {{g.findOperation("reg"), {}, {}, {}},
                        {g.findOperation("writer_only"), {}, {}, {}},
-                       {g.findOperation("many_readers"), {}, {}, {}}};
+                       {g.findOperation("many_readers"), {}, {}, {}},
+                       {g.findOperation("commit_a"), {}, {}, {}},
+                       {g.findOperation("commit_b"), {}, {}, {}}};
     const auto appendBox = [&](std::vector<OperationId> members, bool edge = true) {
         schedule.compute.push_back(schedule.nodes.size());
         auto& node = schedule.nodes.emplace_back();
@@ -3400,14 +3411,23 @@ void testEventActivityPlanRoundTrip()
             read(2, "many_readers");
         if (slot == publisher - 2)
             read(0, "reg");
-        if (slot == publisher - 1)
+        if (slot == publisher - 1) {
             read(1, "writer_only");
+            read(3, "commit_a");
+            read(4, "commit_b");
+        }
         members.push_back(task(label, args));
         appendBox(std::move(members));
     }
     const auto readSelf = f.read("read_self", "reg");
     const auto readSharedSelf = f.read("read_shared_self", "many_readers");
     const auto inlineValue = f.invert("inline_value", publishData);
+    const auto pairA = f.invert("pair_a", writerOnlyData);
+    const auto pairB = f.invert("pair_b", highData);
+    const auto portA = f.write("a_first", "commit_a", f.clk, f.enable, f.data, 0);
+    const auto lastA = f.write("a_last", "commit_a", f.clk, f.enable, highData, 1);
+    const auto portB = f.write("b_first", "commit_b", f.clk, f.enable, f.data, 0);
+    const auto lastB = f.write("b_last", "commit_b", f.clk, f.enable, writerOnlyData, 1);
     const auto sharedA = f.invert("shared_a", f.data);
     const auto sharedB = f.add(grh::op::bitXor, "shared_b", {f.data, f.enable});
     const auto strobeEnable = f.invert("strobe_enable", writerOnlyData);
@@ -3420,10 +3440,11 @@ void testEventActivityPlanRoundTrip()
     const auto sharedWriteB = f.write("shared_write_b", "many_readers", f.clk, f.enable, f.data, 1);
     schedule.states[0].readers.push_back(publisher);
     schedule.states[2].readers.push_back(publisher);
-    for (auto& state : schedule.states)
+    for (auto& state : std::span(schedule.states).first(3))
         state.writers = {publisher, nearConsumer};
+    schedule.states[3].writers = schedule.states[4].writers = {publisher};
     appendBox({readSelf, readSharedSelf, inlineValue, sharedA, sharedB, strobeEnable, edgeTask, edgeDpi,
-               inlineWrite, writerOnly, sharedWriteA, sharedWriteB});
+               inlineWrite, writerOnly, sharedWriteA, sharedWriteB, pairA, pairB, portA, lastA, portB, lastB});
 
     OperationId sharedWriteOther;
     for (std::size_t slot = nearConsumer; slot <= lastConsumer; ++slot) {
@@ -3439,6 +3460,10 @@ void testEventActivityPlanRoundTrip()
             g.replaceOperand(delayed, 1, f.value(strobeEnable));
             appendBox({delayed});
             continue;
+        }
+        if (slot == nearConsumer) {
+            args.push_back(f.value(pairA));
+            args.push_back(f.value(pairB));
         }
         std::vector<OperationId> members{task(label, args)};
         if (slot == nearConsumer) {
@@ -3516,6 +3541,12 @@ void testEventActivityPlanRoundTrip()
     const auto& inlineValueCode = activityStatement(publisherBody, inlineValue);
     const auto& prologue = shape.nodePrologues[publisher];
     const auto& epilogue = shape.nodeEpilogues[publisher];
+    const auto& groups = activity.nodePublications[publisher].groups;
+    require(groups.size() == 2 && groups[1].operations == std::vector{pairA, pairB} &&
+            groups[0].operations == std::vector{lastA, lastB} &&
+            countText(prologue, "std::uint8_t grh_chg_") == 2 && countText(epilogue, "if (grh_chg_") == 2 &&
+            epilogue.find("if (grh_chg_") < epilogue.find(directUpdate(sameWord)),
+            "Equal scalar and commit notifications must flush once per kind before shared words");
     require(countText(prologue, "std::uint64_t " + field + " = 0;") == 1 &&
             countText(epilogue, directUpdate(sameWord) + field + ");") == 1,
             "State and value activity did not share one activity-word accumulator");
@@ -3650,6 +3681,17 @@ void testEventActivityPlanRoundTrip()
         }), "verifyShape accepted " + std::string(description));
     };
     auto broken = shape;
+    auto& pairCode = std::ranges::find(broken.nodes[publisher], pairA, &emit::Statement::operation)->code;
+    pairCode.replace(pairCode.find("grh_chg_"), 8, "invalid_");
+    rejectActivity(broken, "a missing group member");
+    broken = shape;
+    auto& commitCode = std::ranges::find(broken.nodes[publisher], lastB, &emit::Statement::commitWrite)->code;
+    commitCode.replace(commitCode.find(" |= 1U;"), 7, " |= 0U;");
+    rejectActivity(broken, "a commit that never sets its group");
+    broken = shape;
+    broken.nodeEpilogues[publisher].erase(0, epilogue.find(directUpdate(sameWord)));
+    rejectActivity(broken, "a missing group flush");
+    broken = shape;
     auto& unmasked = std::ranges::find(broken.nodes[publisher], writerOnly, &emit::Statement::operation)->code;
     unmasked.erase(unmasked.find("change_mask & "), std::string_view("change_mask & ").size());
     rejectActivity(broken, "a state publication without its change mask");
@@ -3680,6 +3722,15 @@ void testEventActivityPlanRoundTrip()
     for (bool counts : {false, true}) {
         auto byteShape = partition::planShape(f.design, g, memoryPlan, 1, 16, counts, &*plan.local,
                                                true, false, true, true, false, 2, true);
+        require(verify(byteShape).empty(), "Byte activity verification failed");
+        if (!counts) {
+            auto wrongWidth = byteShape;
+            auto& fields = wrongWidth.nodeSegments[publisher].fields;
+            const auto it = std::ranges::find(fields, "std::uint8_t " + field + " = 0;");
+            require(it != fields.end(), "Missing byte accumulator in the segment frame");
+            *it = "std::uint64_t " + field + " = 0;";
+            rejectActivity(wrongWidth, "a widened byte accumulator");
+        }
         partition::SkeletonOptions options;
         options.maxFunctionOps = 16;
         options.gsimByteBatchBudget = 4 * 1024 * 1024;
@@ -3697,7 +3748,10 @@ void testEventActivityPlanRoundTrip()
             if (function.name.starts_with("p_compute_batch_")) batches += code;
             if (function.name.find("_segment_") == std::string::npos) continue;
             require(code.find_first_not_of(" \t\r\n") != std::string::npos, "Empty segment function");
-            const auto locals = countText(code, "std::uint64_t grh_seg_active_mask_");
+            const auto locals = countText(code, counts ? "std::uint64_t grh_seg_active_mask_" :
+                                                         "std::uint8_t grh_seg_active_mask_");
+            require(countText(code, "std::uint8_t grh_seg_chg_") == countText(code, " |= grh_seg_chg_"),
+                    "Each local change bit must flush once");
             if (!locals) continue;
             require(function.parameters.find("& __restrict__ frame") != std::string::npos &&
                     countText(code, " |= grh_seg_active_mask_") == locals,

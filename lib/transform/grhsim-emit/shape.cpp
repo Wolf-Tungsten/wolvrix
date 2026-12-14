@@ -456,6 +456,14 @@ std::string Lowering::deferPublication(std::string flag, std::string_view guard,
     return flag + " = true;\n";
 }
 
+static std::string changeCode(bool bytes, const std::string& target, const std::string& updates) {
+    if (!bytes) return "const auto change_mask = -static_cast<std::uint64_t>(next != " + target + ");\n";
+    auto code = "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != " + target + ");\n";
+    if (updates.find("change_mask") != std::string::npos)
+        code += "const auto change_mask = -static_cast<std::uint64_t>(change_bit);\n";
+    return code;
+}
+
 std::string Lowering::publish(ValueId id, std::string_view expr, int32_t expressionWidth,
                               bool borrowedArray) const {
     const auto destination = storage(id, true);
@@ -506,9 +514,9 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         return destination + " = " + normalized + ";\n";
     };
     const auto maskedStore = [&](const std::string& updates) {
-        return "{\nauto next = " + normalized + ";\nconst auto change_mask = " +
-            "-static_cast<std::uint64_t>(next != " + destination + ")" +
-            ";\n" + (countChange ? "grh_count_changed |= change_mask != 0;\n" : "") +
+        return "{\nauto next = " + normalized + ";\n" + changeCode(activity_.byteDispatch() &&
+            phase_ == Phase::Compute && node_ != partition::noNode, destination, updates) +
+            (countChange ? "grh_count_changed |= change_mask != 0;\n" : "") +
             destination + " = next;\n" + updates + "}\n";
     };
     if (phase_ == Phase::Event || inOutput || boundary == boundaries_.end()) {
@@ -537,8 +545,13 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         return plainStore();
     if (phase_ == Phase::Compute && node_ != partition::noNode) {
         const auto scalar = useScalarPublication(type, observed);
+        if (scalar && publications_) {
+            const auto flag = publications_->change(id, frame_);
+            if (!flag.empty())
+                return "{\nauto next = " + normalized + ";\n" + flag +
+                    " |= static_cast<std::uint8_t>(next != " + destination + ");\n" + store() + "}\n";
+        }
         std::string updates;
-        std::string fullMask;
         if (valueRow.fallback != partition::noNode) {
             const auto row = valueRow.fallback;
             const auto flag = "grh_value_changed_" + number(row);
@@ -553,17 +566,10 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                 if (scalar) updates = guarded("change_mask != 0", updates);
             }
         } else {
-            fullMask = "const auto change_mask = ~std::uint64_t{0};\n";
-            for (const auto& row : valueRow.words) {
-                if (!valueRow.readsProducer &&
-                    std::ranges::find(aggregatedWords_, row.word) != aggregatedWords_.end()) {
-                    updates += activity_.accumulate(node_, row.word,
-                        "change_mask & " + number(row.mask) + "ULL", frame_);
-                } else {
-                    updates += activity_.markComputeActive(row,
-                        "change_mask & " + number(row.mask) + "ULL", node_) + "\n";
-                }
-            }
+            const auto aggregates = valueRow.readsProducer ? std::span<const ActivityPlan::WordMask>{} : aggregatedWords_;
+            for (const auto& row : valueRow.words)
+                updates += activity_.publishWord(row, node_, aggregates, frame_, scalar ? "change_mask" : "",
+                                                  scalar && activity_.byteDispatch() ? "change_bit" : "");
         }
         if (valueRow.eventResample) {
             if (activity_.eventTwoLayer) {
@@ -576,7 +582,7 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         if (scalar) return maskedStore(updates);
         return "{\nconst auto& next = " + normalized + ";\nif (" + difference() + ") {\n" +
                (countChange ? std::string("grh_count_changed = true;\n") : std::string{}) +
-               store() + fullMask + updates + "}\n}\n";
+               store() + updates + "}\n}\n";
     }
     return "{\n" + std::string(type.shape.empty() ? "auto" : "const auto&") +
            " next = " + normalized + ";\n" +
@@ -1231,13 +1237,14 @@ std::string Lowering::writeNotification(OperationId op, const StateShape& state,
         (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
         (repeated ? deferPublication("grh_state_changed_" + number(state.index), {}, repeatedAttempts)
                   : activity_.stateChanged(state.index, changedWriter,
-                        activity_.eventTwoLayer ? aggregatedWords_ : std::span<const std::size_t>{}, frame_, op));
+                        activity_.eventTwoLayer ? aggregatedWords_ : std::span<const ActivityPlan::WordMask>{}, frame_, op));
 }
 
 Statement Lowering::commitWrite(OperationId op, const std::string& candidate) const {
     const auto& state = states_.at(partition::stateDeclaration(graph_, op));
-    Statement statement{{}, guarded(candidate + " != " + state.member,
-        assignment(state.member, candidate) + writeNotification(op, state, false))};
+    const auto flag = publications_ ? publications_->change(op, frame_) : std::string{};
+    const auto notify = flag.empty() ? writeNotification(op, state, false) : flag + " |= 1U;\n";
+    Statement statement{{}, guarded(candidate + " != " + state.member, assignment(state.member, candidate) + notify)};
     statement.commitWrite = op;
     statement.provenanceOperations.push_back(op);
     return statement;
@@ -1299,13 +1306,25 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const bool branchless = !nba && candidate.empty() &&
         partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_,
                                            coalescesPublication(statePublications_, state.index));
+    if (branchless && publications_) {
+        const auto flag = publications_->change(op, frame_);
+        if (!flag.empty()) {
+            const auto replacement = masked
+                ? "((" + state.member + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
+                : data;
+            return scoped(guard, preparationWithSample + "const auto next = " + clean(replacement, leaf) + ";\n" +
+                flag + " |= static_cast<std::uint8_t>(next != " + state.member + ");\n" +
+                assignment(state.member, "next"));
+        }
+    }
     const auto notify = branchless
-        ? activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask")
+        ? activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask",
+                                 activity_.byteDispatch() ? "change_bit" : "")
         : candidate.empty() ? writeNotification(op, state, nba) : std::string{};
     const auto storeLeaf = [&](const std::string& destination, const std::string& replacement) {
         if (notify.empty()) return assignment(destination, replacement);
         return "const auto next = " + replacement + ";\n" +
-               "const auto change_mask = -static_cast<std::uint64_t>(next != " + destination + ");\n" +
+               changeCode(activity_.byteDispatch(), destination, notify) +
                assignment(destination, "next") + notify;
     };
     if (state.type.shape.empty()) {
@@ -1937,9 +1956,10 @@ void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, A
                                std::string& prologue, std::string& epilogue,
                                Shape::NodeSegments* segments) {
     const auto mask = "grh_active_mask_" + number(slot) + "_" + number(target.word);
-    if (segments) segments->fields.push_back("std::uint64_t " + mask + " = 0;");
-    else prologue += "std::uint64_t " + mask + " = 0;\n";
-    epilogue += activity.markComputeActive(target, segments ? "frame." + mask : mask, slot) + "\n";
+    const auto field = (activity.byteAccumulator(target) ? "std::uint8_t " : "std::uint64_t ") + mask + " = 0;";
+    if (segments) segments->fields.push_back(field);
+    else prologue += field + "\n";
+    epilogue += activity.flushAccumulator(target, segments ? "frame." + mask : mask, slot) + "\n";
 }
 
 void activateSampleNode(Shape& shape, std::size_t slot) {

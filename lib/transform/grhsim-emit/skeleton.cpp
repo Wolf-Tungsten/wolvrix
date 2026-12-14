@@ -627,9 +627,9 @@ bool usesVariable(const auto& statements, std::string_view name)
 // After shape verification, redirect the statements emitted by accumulate().
 // Only match the generated lines, never the contents of a task string literal.
 void localizeActivity(std::span<Statement> statements, Code& code, bool dynamicCounts, bool provenance,
-                      const Origin& origin)
+                      const Origin& origin, const std::unordered_set<std::string>& byteMasks)
 {
-    constexpr std::string_view prefix = "frame.grh_active_mask_";
+    constexpr std::string_view prefix = "frame.grh_";
     constexpr std::string_view attempt = "grh_count_attempts_ += __builtin_popcountll(";
     std::map<std::string, std::string> masks;
     for (auto& statement : statements) {
@@ -638,7 +638,10 @@ void localizeActivity(std::span<Statement> statements, Code& code, bool dynamicC
         while ((pos = text.find(prefix, pos)) != std::string::npos) {
             const auto start = pos;
             pos += prefix.size();
-            const auto end = text.find_first_not_of("0123456789_", pos);
+            const auto suffix = std::string_view(text).substr(pos);
+            const bool change = suffix.starts_with("chg_");
+            if (!change && !suffix.starts_with("active_mask_")) continue;
+            const auto end = text.find_first_not_of("0123456789_", pos + (change ? 4 : 12));
             if (end == std::string::npos) break;
             const auto line = text.rfind('\n', start) + 1;
             const auto before = std::string_view(text).substr(line, start - line);
@@ -646,10 +649,12 @@ void localizeActivity(std::span<Statement> statements, Code& code, bool dynamicC
             if (!(before.empty() && after.starts_with(" |= ")) &&
                 !(dynamicCounts && before == attempt && after.starts_with(" & "))) continue;
             const auto field = text.substr(start, end - start);
-            auto [it, added] = masks.try_emplace(field, "grh_seg_active_mask_" + text.substr(pos, end - pos));
+            auto [it, added] = masks.try_emplace(field, "grh_seg_" + text.substr(pos, end - pos));
             // Duplicate-attempt accounting also observes earlier segments.
-            if (added) code.emplace_back("std::uint64_t " + it->second + " = " +
-                                         (dynamicCounts ? field : "0") + ";", origin);
+            if (added) {
+                const auto type = change || byteMasks.contains(field) ? "std::uint8_t " : "std::uint64_t ";
+                code.emplace_back(type + it->second + " = " + (dynamicCounts ? field : "0") + ";", origin);
+            }
             text.replace(start, end - start, it->second);
             pos = start + it->second.size();
         }
@@ -675,6 +680,13 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
     if (segments.ends.empty()) {
         for (auto& statement : statements) body.push_back(takeStatement(statement, provenance, fallback));
     } else {
+        std::unordered_set<std::string> byteMasks;
+        if (shape.activity.byteDispatch()) {
+            for (const auto& word : shape.activity.nodePublications.at(node).words)
+                if (shape.activity.byteAccumulator(word))
+                    byteMasks.insert("frame.grh_active_mask_" + std::to_string(shape.activity.slots[node]) +
+                                     "_" + std::to_string(word.word));
+        }
         const auto name = "compute_node_" + std::to_string(node) + "_segment";
         std::string arguments, parameters;
         const auto parameter = [&](std::string type, std::string variable) {
@@ -709,7 +721,7 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
             const auto helper = name + "_" + std::to_string(segment);
             Code code;
             code.reserve(end - begin);
-            localizeActivity(std::span(statements).subspan(begin, end - begin), code, dynamicCounts, provenance, fallback);
+            localizeActivity(std::span(statements).subspan(begin, end - begin), code, dynamicCounts, provenance, fallback, byteMasks);
             begin = end;
             addFunction(functions, "[[gnu::noinline]] void", helper, parameters, std::move(code),
                         false, {}, {}, fallback);
@@ -725,6 +737,18 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
         body.insert(body.end(), std::make_move_iterator(calls.begin()), std::make_move_iterator(calls.end()));
     }
     statements = {};
+    if (provenance && shape.activity.eventTwoLayer && node < shape.activity.nodePublications.size()) {
+        const auto& plan = shape.activity.nodePublications[node];
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < plan.groups.size(); ++i) {
+            const auto& ops = plan.groups[i].operations;
+            auto code = shape.activity.flushChange(plan, shape.activity.slots[node], i,
+                                                  segments.ends.empty() ? "" : "frame.");
+            offset += code.size();
+            body.emplace_back(std::move(code), makeOrigin(true, ops.front(), {ops.begin() + 1, ops.end()}, node));
+        }
+        epilogue.erase(0, offset);
+    }
     if (!epilogue.empty()) body.emplace_back(std::move(epilogue), fallback);
     if (dynamicCounts)
         body.emplace_back("grh_count_changed_[" + std::to_string(node) + "] += grh_count_changed;", fallback);
@@ -1809,7 +1833,26 @@ namespace {
 
 // The current byte was just cleared. Never reload the containing 64-bit
 // word here. Only eligible later slots can join the live snapshot.
-std::string publishBytes(ActivityPlan::WordMask target, std::string_view mask, std::size_t publisherSlot)
+enum class ByteSource { Word, Constant, Change, Accumulator };
+
+unsigned nonzeroBytes(std::uint64_t mask)
+{
+    unsigned count = 0;
+    for (; mask; mask >>= 8) count += (mask & 255) != 0;
+    return count;
+}
+
+std::string byteBits(std::uint8_t bits, std::string_view change)
+{
+    if (change.empty()) return std::to_string(bits) + "U";
+    if (bits == 1) return std::string(change);
+    if (std::has_single_bit(bits))
+        return "static_cast<std::uint8_t>(" + std::string(change) + " << " + std::to_string(std::countr_zero(bits)) + ")";
+    return "static_cast<std::uint8_t>(-" + std::string(change) + ") & " + std::to_string(bits) + "U";
+}
+
+std::string publishBytes(ActivityPlan::WordMask target, std::string_view mask, std::size_t publisherSlot,
+                         ByteSource source = ByteSource::Word)
 {
     std::string code;
     for (auto remaining = target.mask; remaining;) {
@@ -1822,8 +1865,13 @@ std::string publishBytes(ActivityPlan::WordMask target, std::string_view mask, s
             static_cast<std::uint8_t>(0xffU << (publisherSlot % 8 + 1)) : 0;
         const auto active = "active_[" + std::to_string(byte) + "]";
         if (!code.empty()) code += "\n";
-        std::string value = "static_cast<std::uint8_t>((" + std::string(mask) + ") >> " +
-                            std::to_string(shift) + ")";
+        std::string value;
+        if (source == ByteSource::Word)
+            value = "static_cast<std::uint8_t>((" + std::string(mask) + ") >> " + std::to_string(shift) + ")";
+        else if (source == ByteSource::Accumulator)
+            value = mask;
+        else
+            value = byteBits(bits, source == ByteSource::Change ? mask : std::string_view{});
         if (bits & later) {
             const auto local = "eligibleByte & " + std::to_string(later) + "U";
             code += "pendingByte |= " + value + " & " + local + ";\n";
@@ -1844,7 +1892,12 @@ std::string ActivityPlan::markComputeActive(WordMask target, std::string_view ma
     const auto index = std::to_string(word);
     const auto publisherWord = publisherSlot == partition::noNode ? partition::noNode :
                                publisherSlot / activityWordBits;
-    if (gsimByteDispatch && !dynamicCounts && word == publisherWord)
+    if (mask.empty()) {
+        if (byteDispatch() && (word == publisherWord || nonzeroBytes(knownMask) <= 4))
+            return publishBytes(target, {}, publisherSlot, ByteSource::Constant);
+        return markComputeActive(target, wordMask(knownMask), publisherSlot);
+    }
+    if (byteDispatch() && word == publisherWord)
         return publishBytes(target, mask, publisherSlot);
     if (gsimByteDispatch && word == publisherWord && publisherSlot % 8 != 7) {
         const auto flag = backward ? "again |= " : "";
@@ -1859,6 +1912,38 @@ std::string ActivityPlan::markComputeActive(WordMask target, std::string_view ma
     if (backward == 0) return markActive(index, mask);
     return continuationFlag(*this) + " |= activateBackward(" + index + ", " + std::string(mask) +
            ", " + wordMask(backward) + ");";
+}
+
+bool ActivityPlan::byteAccumulator(WordMask target) const
+{
+    return byteDispatch() && nonzeroBytes(target.mask) == 1;
+}
+
+std::string ActivityPlan::flushAccumulator(WordMask target, std::string_view name, std::size_t slot) const
+{
+    if (byteAccumulator(target)) return publishBytes(target, name, slot, ByteSource::Accumulator);
+    return markComputeActive(target, name, slot);
+}
+
+std::string ActivityPlan::publishWord(WordMask target, std::size_t slot, std::span<const WordMask> aggregates,
+                                       std::string_view frame, std::string_view maskExpr,
+                                       std::string_view changeBit) const
+{
+    const auto merged = std::ranges::find(aggregates, target.word, &WordMask::word);
+    if (merged != aggregates.end() && byteAccumulator(*merged)) {
+        const auto shift = std::countr_zero(merged->mask) & ~7;
+        const auto bits = static_cast<std::uint8_t>(target.mask >> shift);
+        const auto value = maskExpr.empty() || !changeBit.empty() ? byteBits(bits, changeBit) :
+            std::string(maskExpr) + " & " + byteBits(bits, {});
+        return accumulate(slot, target.word, value, frame);
+    }
+    if (merged == aggregates.end() && byteDispatch() && !changeBit.empty() && nonzeroBytes(target.mask) <= 2)
+        return publishBytes(target, changeBit, slot, ByteSource::Change) + "\n";
+    std::string bits;
+    if (!maskExpr.empty()) bits = std::string(maskExpr) + " & " + std::to_string(target.mask) + "ULL";
+    if (merged != aggregates.end())
+        return accumulate(slot, target.word, bits.empty() ? wordMask(target.mask) : bits, frame);
+    return markComputeActive(target, bits, slot) + "\n";
 }
 
 std::string ActivityPlan::markDecoderActive(std::span<const WordMask> words, std::size_t publisherSlot) const
@@ -1893,13 +1978,41 @@ std::string ActivityPlan::accumulate(std::size_t publisher, std::size_t word, st
     return result + target + " |= " + std::string(mask) + ";\n";
 }
 
+std::string ActivityPlan::changeName(std::size_t slot, std::size_t group)
+{
+    return "grh_chg_" + std::to_string(slot) + "_" + std::to_string(group);
+}
+
+std::string ActivityPlan::flushChange(const NodePublications& plan, std::size_t slot, std::size_t group,
+                                      std::string_view frame) const
+{
+    const auto& target = plan.groups[group].target;
+    const auto flag = std::string(frame) + changeName(slot, group);
+    std::string result;
+    if (target.eventResample) result += "need_event_ = true;\n";
+    if (target.state || target.eventResample) result += dirtyBlocks("event_dirty_", target.eventBlocks);
+    if (target.notifyOutput) {
+        result += "need_output_ = true;\n";
+        result += dirtyBlocks("output_dirty_", target.outputBlocks);
+        result += dirtyBlocks("output_port_dirty_", target.portBlocks);
+    }
+    for (const auto& word : target.words) {
+        const auto aggregates = target.readsProducer ? std::span<const WordMask>{} : std::span(plan.words);
+        if (result.empty() && target.words.size() == 1 && !word.backward && byteAccumulator(word) &&
+            !std::ranges::binary_search(aggregates, word.word, {}, &WordMask::word))
+            return publishBytes(word, flag, slot, ByteSource::Change) + "\n";
+        result += publishWord(word, slot, aggregates, frame);
+    }
+    return "if (" + flag + ") {\n" + result + "}\n";
+}
+
 std::string ActivityPlan::valueChanged(std::size_t boundary) const
 {
     const auto& target = values.at(boundary);
     if (target.fallback != partition::noNode) return valueTableChanged(target.fallback);
     std::string result;
     for (const auto& word : target.words)
-        result += markActive(std::to_string(word.word), "(~std::uint64_t{0}) & " + wordMask(word.mask)) + "\n";
+        result += markComputeActive({word.word, word.mask, 0}, {}, partition::noNode) + "\n";
     return result;
 }
 
@@ -1912,7 +2025,7 @@ std::string ActivityPlan::valueTableChanged(std::size_t row, std::size_t publish
         const auto word = publisherSlot / activityWordBits;
         const auto it = std::ranges::lower_bound(table.words, word, {}, &WordMask::word);
         if (it != table.words.end() && it->word == word)
-            result = publishBytes(*it, wordMask(it->mask), publisherSlot) + "\n";
+            result = publishBytes(*it, {}, publisherSlot, ByteSource::Constant) + "\n";
     }
     if (table.backward)
         return result + continuationFlag(*this) + " |= activateBackwardValue(" + std::to_string(row) + arguments + ");\n";
@@ -1938,8 +2051,9 @@ std::span<const ActivityPlan::StateWordMask> ActivityPlan::stateMasks(std::size_
 }
 
 std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot,
-                                       std::span<const std::size_t> aggregatedWords, std::string_view frame,
-                                       core::OperationId write, std::string_view maskExpr) const
+                                       std::span<const WordMask> aggregatedWords, std::string_view frame,
+                                       core::OperationId write, std::string_view maskExpr,
+                                       std::string_view changeBit) const
 {
     const auto& row = states.at(state);
     const auto writerWord = writerSlot == partition::noNode ? partition::noNode : writerSlot / activityWordBits;
@@ -1961,7 +2075,7 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
             const auto it = std::ranges::lower_bound(masks, writerWord, {}, &StateWordMask::word);
             if (it != masks.end() && it->word == writerWord) {
                 const auto local = stateMask(*it, writerSlot);
-                result += publishBytes(local, wordMask(local.mask), writerSlot) + "\n";
+                result += publishBytes(local, {}, writerSlot, ByteSource::Constant) + "\n";
             }
         }
         const auto change = plan::planStateTableChange(*this, state, writerSlot);
@@ -1980,19 +2094,8 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
     for (const auto& stateWord : masks) {
         const auto word = stateMask(stateWord, writerSlot);
         if (!word.mask) continue;
-        auto bits = std::to_string(word.mask) + "ULL";
-        if (!maskExpr.empty()) bits = std::string(maskExpr) + " & " + bits;
-        if (std::ranges::binary_search(aggregatedWords, word.word)) {
-            result += accumulate(writerSlot, word.word, bits, frame);
-            continue;
-        }
-        if (preciseRoundContinuation || activityWordRegisters || !maskExpr.empty()) {
-            result += markComputeActive({word.word, word.mask, preciseRoundContinuation ? word.backward : 0},
-                                        maskExpr.empty() ? wordMask(word.mask) : bits, writerSlot);
-        } else {
-            result += markActive(std::to_string(word.word), bits);
-        }
-        result += "\n";
+        result += publishWord({word.word, word.mask, preciseRoundContinuation ? word.backward : 0},
+                              writerSlot, aggregatedWords, frame, maskExpr, changeBit);
     }
     return result;
 }

@@ -119,7 +119,7 @@ public:
              std::size_t node = partition::noNode,
              bool eventGated = false, const ValueNames* locals = nullptr,
              const ElementWidths* elements = nullptr,
-             std::span<const std::size_t> aggregatedWords = {},
+             std::span<const ActivityPlan::WordMask> aggregatedWords = {},
              const PublicationRows* valuePublications = nullptr,
              const PublicationRows* statePublications = nullptr,
              const partition::LocalNode* localPlan = nullptr,
@@ -182,6 +182,11 @@ public:
         scope.eventValues_ = values;
         return scope;
     }
+    Lowering withPublications(const partition::shape_detail::PublicationPlanner& plan) const {
+        auto scope = *this;
+        scope.publications_ = &plan;
+        return scope;
+    }
     Lowering withSegmentFrame(bool split) const {
         auto scope = *this;
         if (split) scope.frame_ = "frame.";
@@ -241,13 +246,14 @@ private:
     bool eventGated_;
     const ValueNames* locals_;
     const ElementWidths* elements_;
-    std::span<const std::size_t> aggregatedWords_;
+    std::span<const ActivityPlan::WordMask> aggregatedWords_;
     const PublicationRows* valuePublications_;
     const PublicationRows* statePublications_;
     const partition::LocalNode* localPlan_;
     const ValueNames* loads_;
     const ValueNames* conditions_;
     ReadShapeStats* readStats_ = nullptr;
+    const partition::shape_detail::PublicationPlanner* publications_ = nullptr;
     const OutputPublications* outputPublications_ = nullptr;
     const ValueNames* eventValues_ = nullptr;
     const SamplingShape* sampling_ = nullptr;

@@ -40,7 +40,7 @@ struct ActivityPlan {
         std::uint64_t mask = 0;
         std::uint64_t backward = 0; // Event mode: only previously scanned Top targets.
 
-        bool operator==(const WordMask&) const = default;
+        auto operator<=>(const WordMask&) const = default;
     };
     struct ValueRow {
         std::vector<WordMask> words;
@@ -65,7 +65,25 @@ struct ActivityPlan {
         std::vector<WordMask> words;
         bool backward = false;
     };
+    using Blocks = std::vector<std::size_t>;
+    struct Notification {
+        std::vector<WordMask> words;
+        bool state = false;
+        bool readsProducer = false;
+        bool eventResample = false;
+        bool notifyOutput = false;
+        Blocks eventBlocks, outputBlocks, portBlocks;
+
+        auto operator<=>(const Notification&) const = default;
+    };
+    struct ChangeGroup {
+        Notification target;
+        std::vector<core::OperationId> operations;
+
+        bool operator==(const ChangeGroup&) const = default;
+    };
     struct NodePublications {
+        std::vector<ChangeGroup> groups;
         std::vector<WordMask> words;
         std::vector<std::size_t> valueRows;
         std::vector<std::size_t> stateRows;
@@ -75,7 +93,6 @@ struct ActivityPlan {
     std::vector<std::size_t> slots; // Compute position by stage-two node.
     std::vector<std::uint64_t> topWordMask; // Event mode only, indexed by activity word.
     std::unordered_set<core::ValueId, core::ValueIdHash> eventInputs;
-    using Blocks = std::vector<std::size_t>;
     using ValueBlocks = std::unordered_map<core::ValueId, Blocks, core::ValueIdHash>;
     using StateBlocks = std::unordered_map<std::size_t, Blocks>;
     ValueBlocks eventValueBlocks;
@@ -113,18 +130,27 @@ struct ActivityPlan {
     std::string markActive(std::string_view word, std::string_view mask) const;
     // target.mask bounds the bits that the runtime expression can set.
     std::string markComputeActive(WordMask target, std::string_view mask, std::size_t publisherSlot) const;
+    bool byteDispatch() const { return gsimByteDispatch && !dynamicCounts; }
+    bool byteAccumulator(WordMask target) const;
+    std::string flushAccumulator(WordMask target, std::string_view name, std::size_t slot) const;
+    std::string publishWord(WordMask target, std::size_t slot, std::span<const WordMask> aggregates,
+                            std::string_view frame, std::string_view maskExpr = {},
+                            std::string_view changeBit = {}) const;
     std::string markDecoderActive(std::span<const WordMask> words, std::size_t publisherSlot) const;
     std::string accumulate(std::size_t publisher, std::size_t word, std::string_view mask,
                            std::string_view frame) const;
+    static std::string changeName(std::size_t slot, std::size_t group);
+    std::string flushChange(const NodePublications& plan, std::size_t slot, std::size_t group,
+                            std::string_view frame) const;
     std::string valueChanged(std::size_t boundary) const;
     std::string valueTableChanged(std::size_t row, std::size_t publisherSlot = partition::noNode) const;
     std::span<const WordMask> valueMasks(std::size_t boundary) const;
     std::span<const StateWordMask> stateMasks(std::size_t state, core::OperationId write = {}) const;
     WordMask stateMask(const StateWordMask& word, std::size_t writerSlot) const;
     std::string stateChanged(std::size_t state, std::size_t writerSlot,
-                             std::span<const std::size_t> aggregatedWords = {},
+                             std::span<const WordMask> aggregatedWords = {},
                              std::string_view frame = {}, core::OperationId write = {},
-                             std::string_view maskExpr = {}) const;
+                             std::string_view maskExpr = {}, std::string_view changeBit = {}) const;
 };
 
 struct Statement {

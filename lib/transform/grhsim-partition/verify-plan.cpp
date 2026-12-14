@@ -684,6 +684,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
     for (std::size_t state = 0; state < schedule.states.size(); ++state)
         states.emplace(schedule.states[state].declaration, state);
 
+    const auto elements = planElements(graph);
     std::vector<std::size_t> sampleActivations(nodeCount);
     constexpr std::string_view samplePrefix = "setActive(";
     constexpr std::string_view sampleSuffix = ");\n";
@@ -754,21 +755,9 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             decoderTables |= !shape.decodeFamilies[id].words.empty();
         }
 
-        struct WordSites {
-            ActivityPlan::WordMask targets;
-            std::size_t count = 0;
-        };
-        std::map<std::size_t, WordSites> words;
+        shape_detail::PublicationPlanner planner(shape, slot);
         std::set<std::size_t> valueRows, stateRows;
         std::vector<OperationId> calls;
-        const auto include = [&](const ActivityPlan::WordMask& mask) {
-            if (mask.mask == 0) return;
-            auto& sites = words[mask.word];
-            sites.targets.word = mask.word;
-            sites.targets.mask |= mask.mask;
-            sites.targets.backward |= mask.backward;
-            ++sites.count;
-        };
         const auto visitPublications = [&](OperationId operation, auto visitState, auto visitValue) {
             if (isWrite(graph.opKind(operation))) {
                 const auto declaration = stateDeclaration(graph, operation);
@@ -787,16 +776,15 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                 stateRows.insert(state);
                 return;
             }
-            for (const auto& raw : activity.stateMasks(state, write)) {
-                auto mask = activity.stateMask(raw, slot);
-                if (!activity.preciseRoundContinuation) mask.backward = 0;
-                include(mask);
-            }
+            planner.state(graph, write, state, commits.contains(write));
         };
         const auto includeValue = [&](std::size_t boundary) {
             const auto& row = activity.values[boundary];
             if (row.fallback != noNode) valueRows.insert(row.fallback);
-            else for (const auto& word : row.words) include(word);
+            else {
+                const auto id = schedule.boundaries[boundary].value;
+                planner.value(id, graph.valueDef(id), boundary, storageType(graph, id, &elements));
+            }
         };
         bool samples = false;
         for (const auto operation : scheduled.members) {
@@ -805,15 +793,11 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             if (reactivate(operation)) calls.push_back(operation);
             samples |= sample(operation);
         }
-        std::vector<ActivityPlan::WordMask> merged;
-        std::vector<std::size_t> mergedWords;
-        for (const auto& [word, sites] : words) {
-            if (sites.count >= 2) {
-                merged.push_back(sites.targets);
-                mergedWords.push_back(word);
-            }
-        }
-        if (planned.words != merged || !std::ranges::equal(planned.valueRows, valueRows) ||
+        ActivityPlan::NodePublications expected;
+        planner.finish(expected);
+        const auto& merged = expected.words;
+        if (planned.groups != expected.groups || planned.words != merged ||
+            !std::ranges::equal(planned.valueRows, valueRows) ||
             !std::ranges::equal(planned.stateRows, stateRows) || planned.reactivateSites != calls ||
             shape.nodeUsesActivityTables[node] != (decoderTables || !valueRows.empty() || !stateRows.empty()) ||
             sampleActivations[slot] != static_cast<std::size_t>(samples)) {
@@ -835,10 +819,15 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             prologue += field + "\n";
             return true;
         };
+        for (std::size_t i = 0; i < expected.groups.size(); ++i) {
+            if (!declare("std::uint8_t " + ActivityPlan::changeName(slot, i) + " = 0;")) invalid[node] = true;
+            epilogue += activity.flushChange(expected, slot, i, frame);
+        }
         for (const auto& word : merged) {
             const auto name = accumulator(word.word);
-            if (!declare("std::uint64_t " + name + " = 0;")) invalid[node] = true;
-            epilogue += activity.markComputeActive(word, frame + name, slot) + "\n";
+            const auto type = activity.byteAccumulator(word) ? "std::uint8_t " : "std::uint64_t ";
+            if (!declare(type + name + " = 0;")) invalid[node] = true;
+            epilogue += activity.flushAccumulator(word, frame + name, slot) + "\n";
         }
         const auto appendShared = [&](const std::string& flag, const std::string& notify) {
             if (!declare("bool " + flag + " = false;")) invalid[node] = true;
@@ -853,6 +842,24 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             invalid[node] |= wrongPublication;
         if (invalid[node]) return;
 
+        // Reject duplicate or stray updates even in a multi-operation statement.
+        std::size_t updates = 0;
+        for (const auto& statement : shape.nodes[node]) {
+            const std::string_view text = statement.code;
+            for (auto pos = text.find("grh_chg_"); pos != text.npos; pos = text.find("grh_chg_", pos + 8)) {
+                const auto line = text.rfind('\n', pos) + 1;
+                if (text.substr(line, pos - line) == frame) ++updates;
+            }
+        }
+        for (const auto& group : expected.groups) {
+            if (updates < group.operations.size()) {
+                invalid[node] |= wrongPublication;
+                return;
+            }
+            updates -= group.operations.size();
+        }
+        if (updates) invalid[node] |= wrongPublication;
+
         std::unordered_set<OperationId, OperationIdHash> pendingCommits;
         const auto selfBit = std::to_string(std::uint64_t{1} << (slot % activityWordBits)) + "ULL;\n";
         const auto self = activity.activityWordRegisters ? "activeWord |= " + selfBit
@@ -864,18 +871,29 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             bool maySetAgain = false;
             const auto checkState = [&](std::size_t state, OperationId write) {
                 const auto& row = activity.states[state];
+                const auto flag = planner.change(write, frame);
+                if (!flag.empty()) {
+                    if (code.front().commitWrite)
+                        covered &= code.front().code.ends_with(flag + " |= 1U;\n}\n");
+                    else
+                        covered &= hasActivityCode(code, flag + " |= static_cast<std::uint8_t>(next != grh_state_");
+                    return;
+                }
                 const bool direct = row.tableBegin == noNode || activity.leafReaders.contains(write);
                 needsEvent |= direct && row.eventResample;
                 const bool masked = direct && !code.front().commitWrite && useBranchlessStateWrite(
                     graph, write, grh::stateLogicalType(graph, schedule.states[state].declaration),
                     activity, state, slot, stateRows.contains(state));
                 const auto notify = direct
-                    ? activity.stateChanged(state, slot, mergedWords, frame, write, masked ? "change_mask" : "")
+                    ? activity.stateChanged(state, slot, merged, frame, write, masked ? "change_mask" : "",
+                                            masked && activity.byteDispatch() ? "change_bit" : "")
                     : frame + stateFlag(state) + " = true;\n";
                 maySetAgain |= hasContinuationCode(notify, "again ");
                 covered &= hasActivityCode(code, notify);
                 if (masked && !notify.empty())
-                    covered &= hasActivityCode(code, "const auto change_mask = -static_cast<std::uint64_t>(next != ");
+                    covered &= hasActivityCode(code, activity.byteDispatch() ?
+                        "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != " :
+                        "const auto change_mask = -static_cast<std::uint64_t>(next != ");
                 if (code.front().commitWrite) {
                     const auto tail = (activity.preciseRoundContinuation ? "" : "changed = true;\n") + notify + "}\n";
                     covered &= code.front().code.ends_with(tail);
@@ -883,6 +901,13 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             };
             const auto checkValue = [&](std::size_t boundary) {
                 const auto& row = activity.values[boundary];
+                const auto flag = planner.change(schedule.boundaries[boundary].value, frame);
+                if (!flag.empty()) {
+                    const auto& destination = shape.boundarySlots.at(boundary);
+                    covered &= hasActivityCode(code, flag + " |= static_cast<std::uint8_t>(next != " +
+                                               destination + ");\n" + destination + " = next;\n");
+                    return;
+                }
                 needsEvent |= row.eventResample;
                 if (row.eventResample &&
                     !hasContinuationCode(code, "need_event_ |= change_mask != 0;\n") &&
@@ -894,11 +919,11 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                         hasActivityCode(code, prefix + " |= change_mask != 0;\n");
                     return;
                 }
+                const auto id = schedule.boundaries[boundary].value;
+                const bool scalar = shape_detail::useScalarPublication(storageType(graph, id, &elements), false);
                 for (const auto& word : row.words) {
-                    const auto mask = "change_mask & " + std::to_string(word.mask) + "ULL";
-                    const auto notify = std::ranges::binary_search(mergedWords, word.word)
-                        ? activity.accumulate(slot, word.word, mask, frame)
-                        : activity.markComputeActive(word, mask, slot) + "\n";
+                    const auto notify = activity.publishWord(word, slot, merged, frame, scalar ? "change_mask" : "",
+                                                             scalar && activity.byteDispatch() ? "change_bit" : "");
                     maySetAgain |= hasContinuationCode(notify, "again ");
                     covered &= hasActivityCode(code, notify);
                 }
@@ -906,7 +931,8 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             const auto visit = [&](OperationId operation) {
                 if (isWrite(graph.opKind(operation)) && ordered.contains(stateDeclaration(graph, operation))) {
                     if (commits.contains(operation)) pendingCommits.insert(operation);
-                    covered &= !hasActivityCode(code, "grh_active_mask_") && !hasActivityCode(code, "active_[") &&
+                    covered &= !hasActivityCode(code, "grh_chg_") &&
+                               !hasActivityCode(code, "grh_active_mask_") && !hasActivityCode(code, "active_[") &&
                                !hasActivityCode(code, "grh_state_changed_");
                 } else {
                     visitPublications(operation, checkState, checkValue);

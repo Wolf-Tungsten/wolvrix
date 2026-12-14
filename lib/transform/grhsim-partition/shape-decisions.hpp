@@ -32,6 +32,33 @@ struct WriteSpan {
 using MergedWrites = std::unordered_map<core::OperationId, WriteSpan, core::OperationIdHash>;
 MergedWrites planMergedWrites(const core::Graph& graph, const Node& node, const emit::Shape& shape);
 
+// One planner per Compute box. Number groups in signature order and count
+// each distinct tail publication once, including ungrouped sites.
+class PublicationPlanner {
+public:
+    PublicationPlanner(const emit::Shape& shape, std::size_t slot) : shape_(shape), slot_(slot) {}
+    void value(core::ValueId id, core::OperationId operation, std::size_t boundary,
+               const core::LogicalType& type);
+    void state(const core::Graph& graph, core::OperationId operation, std::size_t index, bool commit);
+    void finish(emit::ActivityPlan::NodePublications& plan);
+    std::string change(core::ValueId value, std::string_view frame) const;
+    std::string change(core::OperationId op, std::string_view frame) const;
+
+private:
+    using Activity = emit::ActivityPlan;
+    struct Site {
+        core::OperationId operation;
+        core::ValueId value;
+    };
+    void include(const Activity::WordMask& mask);
+    const emit::Shape& shape_;
+    std::size_t slot_;
+    std::map<Activity::Notification, std::vector<Site>> candidates_;
+    std::map<std::size_t, std::pair<Activity::WordMask, std::size_t>> words_;
+    std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash> values_;
+    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> writes_;
+};
+
 core::ValueId writeEnable(const core::Graph& graph, core::OperationId op);
 
 enum class RowRead { Element, Inline, Borrow };

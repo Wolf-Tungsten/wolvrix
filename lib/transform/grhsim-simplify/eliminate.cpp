@@ -1126,80 +1126,117 @@ void setCopy(Graph& graph, OperationId operation, ValueId value)
 
 // These operations commute with reduction modulo 2^width. The shift distance
 // is a control operand and must retain every bit, even for a one-bit result.
-int32_t prefixWidth(const Graph& graph, OperationId operation, const std::vector<uint8_t>& protectedValue)
+bool prefixCompatible(const Graph& graph, OperationId operation, int32_t width)
 {
     const auto kind = graph.opKind(operation);
+    const auto args = graph.opOperands(operation);
     switch (kind) {
+    case op::assign:
+        if (!bitsView(graph, operation)) return false;
+        break;
+    case op::concat:
+        return std::ranges::all_of(args, [&](ValueId arg) { return detail::scalarIndex(graph, arg); });
     case op::add: case op::sub: case op::mul:
     case op::bitAnd: case op::bitOr: case op::bitXor: case op::bitXnor:
     case op::bitNot: case op::shl:
+        if (args.size() != (kind == op::bitNot ? 1 : 2)) return false;
         break;
     default:
-        return 0;
+        return false;
     }
-    if (graph.opResults(operation).size() != 1 || graph.opOperands(operation).size() != (kind == op::bitNot ? 1 : 2))
-        return 0;
-    const auto result = graph.opResults(operation).front();
-    const auto original = graph.valueWidth(result);
-    if (original <= 1 || protectedValue[result.index] || !detail::scalarIndex(graph, result)) return 0;
-    int32_t width = 0;
-    for (const auto& user : graph.valueUsers(result)) {
-        const auto slice = user.operation;
-        if (graph.opKind(slice) != op::sliceStatic) return 0;
-        const auto low = readAttribute<int64_t>(graph, slice, "sliceStart").value_or(-1);
-        const auto size = graph.valueWidth(graph.opResults(slice).front());
-        if (size <= 0 || low < 0 || low >= original - size ||
-            readAttribute<int64_t>(graph, slice, "sliceEnd") != low + size - 1) return 0;
-        width = std::max(width, static_cast<int32_t>(low + size));
-    }
-    if (!width) return 0;
-    const auto args = graph.opOperands(operation);
     for (const auto arg : kind == op::shl ? args.first(1) : args) {
         if (!detail::scalarIndex(graph, arg) || (graph.valueSigned(arg) && graph.valueWidth(arg) < width))
-            return 0;
+            return false;
     }
-    return width;
+    return true;
 }
 
-bool narrowPrefixes(Graph& graph, const std::vector<uint8_t>& protectedValue)
+bool narrowPrefixes(Graph& graph, const std::vector<uint8_t>& protectedValue, std::size_t threads)
 {
-    // Creating views can invalidate the operation list and operand spans.
+    const auto levels = topologicalLevels(graph, threads);
+    std::vector<int32_t> required(idCapacity(graph.values()));
     std::vector<std::pair<OperationId, int32_t>> plans;
-    for (const auto operation : graph.operations()) {
-        if (const auto width = prefixWidth(graph, operation, protectedValue))
-            plans.emplace_back(operation, width);
+    // Push each user's demand once. Walking concat operands from the low end
+    // avoids rescanning the suffix for every use of a wide assembly.
+    for (auto it = levels.operations.rbegin(); it != levels.operations.rend(); ++it) {
+        const auto operation = *it;
+        const auto kind = graph.opKind(operation);
+        const auto args = graph.opOperands(operation);
+        const auto results = graph.opResults(operation);
+        const auto demand = [&](ValueId arg, int32_t width) {
+            auto& need = required[arg.index];
+            need = std::max(need, std::min(width, graph.valueWidth(arg)));
+        };
+        if (kind == op::sliceStatic && args.size() == 1 && results.size() == 1) {
+            const auto low = readAttribute<int64_t>(graph, operation, "sliceStart").value_or(-1);
+            const auto size = graph.valueWidth(results.front());
+            if (size > 0 && low >= 0 && low <= graph.valueWidth(args.front()) - size &&
+                readAttribute<int64_t>(graph, operation, "sliceEnd") == low + size - 1) {
+                demand(args.front(), static_cast<int32_t>(low + size));
+                continue;
+            }
+        }
+        if (results.size() == 1) {
+            const auto result = results.front();
+            const auto width = required[result.index];
+            if (width > 0 && width < graph.valueWidth(result) && !protectedValue[result.index] &&
+                detail::scalarIndex(graph, result) && prefixCompatible(graph, operation, width)) {
+                plans.emplace_back(operation, width);
+                auto remaining = width;
+                for (auto arg = args.rbegin(); arg != args.rend(); ++arg) {
+                    demand(*arg, kind == op::shl && arg == args.rbegin() ? graph.valueWidth(*arg) : remaining);
+                    if (kind == op::concat) remaining = std::max(0, remaining - graph.valueWidth(*arg));
+                }
+                continue;
+            }
+        }
+        for (const auto arg : args) demand(arg, graph.valueWidth(arg));
     }
-    for (const auto& [operation, width] : plans) {
-        const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+    bool changed = false;
+    // Rewrite producers first so that equal-width consumers reuse them.
+    for (auto it = plans.rbegin(); it != plans.rend(); ++it) {
+        const auto [operation, width] = *it;
         const auto result = graph.opResults(operation).front();
         const auto args = graph.opOperands(operation);
-        const auto count = args.size();
-        std::array<ValueId, 2> inputs{};
-        std::ranges::copy(args, inputs.begin());
-        for (std::size_t i = 0; i < count; ++i) {
-            if (i == 1 && graph.opKind(operation) == op::shl) break;
-            const auto arg = inputs[i];
-            if (graph.valueWidth(arg) <= width && !graph.valueSigned(arg)) continue;
-            const auto slice = graph.createTemporaryOperation(op::sliceStatic);
-            inputs[i] = graph.createTemporaryValue(type);
-            graph.addOperand(slice, arg);
-            graph.addResult(slice, inputs[i]);
-            graph.setAttr(slice, "sliceStart", int64_t{0});
-            graph.setAttr(slice, "sliceEnd", int64_t{width - 1});
-            core::detail::mergeFirrtlProvenance(graph, slice, operation);
+        const auto kind = graph.opKind(operation);
+        if (kind == op::assign || kind == op::concat) {
+            // Keep the view's width consistent if a producer shrank. Only
+            // dead high bits can move. The demanded suffix keeps its offsets.
+            int32_t total = 0;
+            for (const auto arg : args) total += graph.valueWidth(arg);
+            if (total == graph.valueWidth(result)) continue;
+            graph.setValueLogicalType(result, {ValueType::Logic, total, false, LogicDomain::TwoState, {}});
+        } else {
+            const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+            const auto count = args.size();
+            std::array<ValueId, 2> inputs{};
+            std::ranges::copy(args, inputs.begin());
+            for (std::size_t i = 0; i < count; ++i) {
+                if (i == 1 && graph.opKind(operation) == op::shl) break;
+                const auto arg = inputs[i];
+                if (graph.valueWidth(arg) <= width && !graph.valueSigned(arg)) continue;
+                const auto slice = graph.createTemporaryOperation(op::sliceStatic);
+                inputs[i] = graph.createTemporaryValue(type);
+                graph.addOperand(slice, arg);
+                graph.addResult(slice, inputs[i]);
+                graph.setAttr(slice, "sliceStart", int64_t{0});
+                graph.setAttr(slice, "sliceEnd", int64_t{width - 1});
+                core::detail::mergeFirrtlProvenance(graph, slice, operation);
+            }
+            graph.replaceOperands(operation, std::span(inputs).first(count));
+            graph.setValueLogicalType(result, type);
         }
-        graph.replaceOperands(operation, std::span(inputs).first(count));
-        graph.setValueLogicalType(result, type);
+        changed = true;
         for (const auto& user : graph.valueUsers(result)) {
             const auto slice = user.operation;
-            if (graph.sameValueType(result, graph.opResults(slice).front())) {
+            if (graph.opKind(slice) == op::sliceStatic && graph.sameValueType(result, graph.opResults(slice).front())) {
                 graph.eraseAttr(slice, "sliceStart");
                 graph.eraseAttr(slice, "sliceEnd");
                 graph.setOpKind(slice, op::assign);
             }
         }
     }
-    return !plans.empty();
+    return changed;
 }
 
 using RewriteCount = std::array<int64_t, 2>;
@@ -1854,7 +1891,7 @@ bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 {
     auto before = protectedValues(graph, threads, keepDeclared);
-    const bool narrowed = narrowPrefixes(graph, before);
+    const bool narrowed = narrowPrefixes(graph, before, threads);
     if (narrowed) before = protectedValues(graph, threads, keepDeclared);
     const bool assembled = rewriteAssemblies(graph, before, threads, keepDeclared);
     const auto protectedValue = protectedValues(graph, threads, keepDeclared);

@@ -100,6 +100,21 @@ void checkArithmeticPrefixes()
     const auto shift = make(grh::op::shl, 65, {x, b});
     const auto unsafe = make(grh::op::mul, 65, {a, input("s", 8, true)});
     const auto carry = make(grh::op::add, 65, {a, b});
+    const auto inner = make(grh::op::add, 65, {x, y});
+    const auto low = make(grh::op::sliceStatic, 64, {inner});
+    graph.setAttr(graph.valueDef(low), "sliceStart", int64_t{0});
+    graph.setAttr(graph.valueDef(low), "sliceEnd", int64_t{63});
+    const auto extended = make(grh::op::concat, 65, {zero, low});
+    const auto outer = make(grh::op::add, 65, {extended, y});
+    const auto view = make(grh::op::assign, 65, {outer});
+    auto chain = view;
+    for (int i = 0; i < 20; ++i) chain = make(grh::op::bitOr, 65, {chain, x});
+    output("chain", chain, 0, 64);
+    const auto field = make(grh::op::sub, 65, {x, y});
+    const auto packed = make(grh::op::concat, 130, {field, x});
+    output("packed", packed, 64, 8);
+    const auto distance = make(grh::op::add, 65, {x, y});
+    output("by_sum", make(grh::op::shl, 65, {x, distance}), 0, 32);
     output("sum", sum, 0, 64);
     output("lo", diff, 0, 32);
     output("hi", diff, 32, 32);
@@ -110,6 +125,9 @@ void checkArithmeticPrefixes()
     run(design, "grhsim-simplify-import");
     run(design, "grhsim-simplify-normalize");
     run(design, "grhsim-simplify-cheapen");
+    require(graph.valueWidth(inner) == 64 && graph.valueWidth(outer) == 64 &&
+            graph.valueWidth(chain) == 64 && graph.valueWidth(field) == 7 && graph.valueWidth(distance) == 65,
+            "One pass must propagate through views and concat offsets while preserving shift amounts");
     require(graph.valueWidth(sum) == 64 && !graph.valueSigned(sum) &&
             std::ranges::equal(graph.opOperands(graph.valueDef(sum)), std::array{a, b}),
             "The dead carry and both zero extensions should disappear");

@@ -1145,6 +1145,14 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
         int32_t offset = 0;
         for (std::size_t i = 0; i < args.size(); ++i) {
             const auto slot = kind == grh::op::concat ? args.size() - i - 1 : i;
+            // The flat accumulator starts at zero, including every array leaf.
+            if (graph_.valueDomain(args[slot]) == LogicDomain::TwoState) {
+                const auto bits = simplify::logicConstant(graph_, args[slot]);
+                if (bits && !bits->hasUnknown() && bits->countOnes() == 0) {
+                    offset += graph_.valueWidth(args[slot]);
+                    continue;
+                }
+            }
             const auto arg = value(args[slot]);
             if (kind == grh::op::concat) {
                 const auto source = storageType(graph_, args[slot], elements_);

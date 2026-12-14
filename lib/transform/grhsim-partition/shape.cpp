@@ -224,7 +224,7 @@ ConcatLeaf planConcatLeaf(const LogicalType& type, const LogicalType& source, in
     } else if (offset % type.leafWidth() == 0 && source.leafWidth() == type.leafWidth()) {
         return source.shape.empty() ? ConcatLeaf::StoreLeaf : ConcatLeaf::CopyLeaves;
     } else if (type.kind == ValueType::Logic && source.kind == ValueType::Logic &&
-               type.leafWidth() <= 64 && source.leafWidth() <= 64) {
+               !largeWidth(type.leafWidth()) && !largeWidth(source.leafWidth())) {
         const auto leaf = type.leafWidth();
         const auto cells = (int64_t{source.width} + offset % leaf + leaf - 1) / leaf;
         const auto limit = leaf == 1 && source.shape.empty() ? 64 : 32;

@@ -3226,6 +3226,26 @@ void testZeroInitializerElision()
     require(rejected, "Zero elision must preserve InitSpec range validation and diagnostics");
 }
 
+void testWideConcat()
+{
+    EventFixture f;
+    const auto input = f.input("wide");
+    f.graph.setValueLogicalType(input, {ValueType::Logic, 95, false, LogicDomain::TwoState, {}});
+    const auto zero = f.add(grh::op::constant, "padding", {});
+    f.graph.setValueLogicalType(f.value(zero), {ValueType::Logic, 512, false, LogicDomain::TwoState, {}});
+    f.graph.setAttr(zero, "constValue", std::string("512'h0"));
+    const auto op = f.add(grh::op::concat, "packed", {f.value(zero), input, f.enable});
+    f.graph.setValueLogicalType(f.value(op), {ValueType::Logic, 608, false, LogicDomain::TwoState, {8}});
+    f.task("observe", "$display", f.clk, op, true);
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+    const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local);
+    const auto code = activityStatement(shape.nodes.at(ownerOf(schedule, op)), op);
+    require(code.find("std::array<unsigned _BitInt(76), 8>") != std::string::npos &&
+            code.find("copyBits") == std::string::npos && countText(code, "] |= static_cast<unsigned _BitInt(76)>") == 3 &&
+            code.find(" >> 75") != std::string::npos, "Expected three nonzero native pieces: " + code);
+}
+
 void testScalarExpressions()
 {
     for (int width : {2, 7, 16, 31, 32, 33, 63, 64}) {
@@ -5084,6 +5104,7 @@ int main()
         testEventMuxLowering();
         testWriteSegments();
         testBoundedWideLoadCaches();
+        testWideConcat();
         testScalarExpressions();
         testEventArrayWriteAddress();
         testUnsignedWriteBounds();

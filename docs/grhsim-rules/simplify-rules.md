@@ -298,11 +298,13 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
   | --- | --- |
   | `sliceStatic` 的整个范围落在 `concat` 或 `arrayCreate` 的单字段内 | 从该字段相对偏移切片 |
   | `sliceArray` 自 `concat` 或 `arrayCreate` 静态取值，索引数不超过原基值秩，各轴为可解析的标量 Logic 常量，至多 4096 位，二态投影后须无未知位、可转 `uint64_t` 且严格小于轴长 | 从原基值位宽起，每轴步长除以轴长并累加 `index × stride`，末级步长须等于结果宽度，整段须落在单字段内。原地改写时清除两项旧下标证明 |
+  | 等宽同域视图后的 `sliceStatic` 或常量 `sliceArray`，底层与结果均为二态标量 Logic，范围合法且无自引用 | 可直接取顶层输入。未定位构造字段时，保留覆盖整个底层 `mux` 的视图和多用户视图的 `sliceStatic`。其余整宽按类型转接或复制，部分宽度改为 `sliceStatic`，静态位切片遇标量字面量直接取位。共享视图的部分数组投影先让 S-17 合并下标，下一轮利用剩余常量下标事实继续折叠。 |
+  | 常量 `sliceArray` 从独占二态数组 `mux` 取标量叶，双臂与选择结果形状及位宽相同，包括等宽单叶 | 保留条件并改写为标量选择。两臂均须解析为无形状标量字段、视图底层标量或常量位段。任一臂仍为数组时保留原选择与投影，避免拆开共享数组。常量及切片均计入新增成本。清除旧下标属性并回收死下标。 |
   | `sliceStatic` 直接读取仅供它使用的宽二态 `mux`，结果严格更窄。宽结果未保护且定义未声明，宽结果和窄结果无 shape，双臂为与宽结果等宽的二态标量 Logic | 改写成原条件的窄 `mux`。每臂可经视图定位同一范围的字段，已删代表值回退为原臂切片。字段偏移为零且类型与结果相同可直接使用，否则新建切片 |
 
   单字段的定义不能是原取值，且取用宽度须小于底层构造宽度，或取用的字段须不同于原基值。取整字段且结果未保护、完整类型相同时转接，否则原地保留结果并改成 `assign`。随后从旧基值及各下标回收已死构造、等宽同域 Logic `assign` 和常量，逐项确认定义未声明、仍与候选匹配、值仍存在且未保护、无使用，递归检查被删定义的操作数，按被删值的展示名清理 `grhsim.simplify.value-sources`。
 
-  窄选择提交时重新确认宽选择及独占关系，新增切片数至多为 `1 + 可删臂定义数`。可删臂未保护、定义未声明、仅供旧宽选择，且新双臂和条件均无需它，同一个旧值只计一次。删旧宽选择及可删臂。分图后仍须满足 F54 P1/P2 的可见性和激活。
+  窄选择提交时重新确认宽选择及独占关系，新增切片与常量总数至多为 `1 + 可删臂定义数`。可删臂未保护、定义未声明、仅供旧宽选择，且新双臂和条件均无需它，同一个旧值只计一次。删旧宽选择及可删臂。分图后仍须满足 F54 P1/P2 的可见性和激活。
 
   局部变体要求中间值未发布，图中的唯一用户为同节点同域的提取。提取结果为无形状二态，尚无替身或自定义表达式。
 
@@ -401,7 +403,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 ### S-19 归并有序同门标量写
 
 - **做什么**　逐条累计同状态、同门的兼容写，结果保留在最后成功折入的写口，沿用其目标、掩码和 `writerOrder`，合并来源并删除其前的写。`grhsim.simplify.source` 合并后排序去重，详细 FIRRTL 来源按开关合并。遵守 F54 P3 的后写优先、P4 的轮首读和 P5 的可观察轮次。
-- **何时适用**　按目标及 `writerOrder` 排序后，至少两条实际存在、未声明符号的标量寄存器写连续成段。标量及全零、全一证明见 S-18。已删写的位置中断成段。同段各写与段首事件门 ID、数据完整类型一致，使能为无形状一位二态 Logic。掩码相同可为无掩码、二态掩码或可证全一掩码。掩码不同时各自须缺失或全一。
+- **何时适用**　按目标及 `writerOrder` 排序后，至少两条实际存在、未声明符号的标量寄存器写连续成段。标量及全零、全一证明见 S-18。已删写的位置中断成段。同段各写与段首事件门 ID、数据完整类型一致，使能为无形状一位二态 Logic。掩码相同可为无掩码、二态掩码或可证全一掩码。掩码不同时各自须缺失或全一。S-26 标记 `grhsim.simplify.state.keep-guards` 的单叶多写表保留独立使能，避免把有整读的回流与复位合为无条件写。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -443,8 +445,11 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 ### S-26 拆分纯定址寄存器数组并清理死读口
 
 - **做什么**　把满足静态寻址条件的 `registerDecl` 数组拆成按行优先顺序命名的标量寄存器，按原写口顺序将整数组、部分轴和单叶写投影到各叶。先删除无外部观察且无消费者的寄存器与锁存器读口，使同轮 S-20 能删除拆分后无人读取的叶。
-- **何时适用**　仅 Logic 寄存器数组，所有轴为正且叶宽为 1～4096 位、各轴叶数的乘积为 1～64。超过 64 叶的定址表保留数组，以限制广播写带来的标量状态和写箱数量。初值恰为一个完整覆盖数组的常量或填充值步骤，不含随机种子、偏移或部分计数。动态下标、动态 `combArrayUpdate`、动态数组切片、具名或外部观察值、输入／输出数组、RAM、锁存器及无法静态分解的数据或掩码都会保留原数组。静态越界读替换为零，静态越界写删除。数组聚合读仅在其后续消费链可由静态聚合切片消解时接受。
-- **提取与顺序**　行优先叶 `i` 使用初值位区间 `[(i+1)*leafWidth-1 : i*leafWidth]`。静态聚合源提取至多递归 8 层。单叶写入已有等叶宽的无形状标量时直接复用其值，无需展开标量生产者。常量叶按字面量复用，非恒定打包数据按 `(值,叶)` 复用静态切片，`arrayCreate` 直接取子项，`mux` 逐叶投影。各新声明、读口、写口、合成常量及辅助切片继承源位置和 `grhsim.simplify.source`；开启 FIRRTL 溯源时同时保留 provenance。输出统计含 `split-arrays` 和 `split-array-leaves`。
+- **何时适用**　Logic 寄存器数组各轴为正，1～64 叶，每叶 1～4096 位。初值为一次覆盖全部叶的常量或填充，不带随机种子。保留受保护声明、固定点依赖、动态下标状态口、RAM 和锁存器。
+- **二态单叶**　整读和整写不限制下游用户或写表达式，各轴寻址只接受常量零。写数据与掩码分别解出唯一叶，符号不同时插入 `assign`。解开同宽视图、单项构造、常量和单用户选择，共享选择及其他未解开的数组经等宽 `assign` 取唯一叶。整读且写口多于一个时，在新声明标记 `grhsim.simplify.state.keep-guards`，保留 S-19 之前的写使能。整读的零下标标量投影直接读取新寄存器，其他用户经等宽 `assign` 恢复原形状。例如 `b[1,1] ← mux(c,a[1,1],d)` 可写成 `b$0 ← mux(c,a$0,d[0,0])`，其中 `c` 是选择条件，`a` 是另一状态，`d` 是数组输入。
+- **单叶有序更新**　非输出、非双向且只有一个用户的 `combArrayUpdate`，各更新项启用条件均为二态、所有下标可证明为零、数据均为同符号标量时，按原序逐项选择。首操作数为旧数组，其后每组依次为使能、各轴下标与新数据。例如 `update(q,e0,0,x,e1,0,y)` 取唯一叶得到 `mux(e1,y,mux(e0,x,q$0))`，两次同时使能时后写优先。动态下标保留原更新。
+- **多叶**　保留动态更新、无法静态分解的数据或掩码、外部观察的整读。静态越界读置零，越界写删除。整读可直接接常量投影。同形状 `assign` 或 `mux` 回流的每个中间值只能通往本状态的整写数据或掩码，所有写口的数据及掩码中参与分解的数组选择合计至多四个，按运算去重。例如 `write(fire,en,mux(c,16'ha51b,read(q)))` 将事件、使能和数据依次传给写口，`q` 有两个字节，叶 0 的真臂是 `8'h1b`。若同一选择还供外部切片使用，保留整个数组。按用户清零顺序回收旧数据锥与读口，最后删除声明。
+- **提取与顺序**　行优先叶 `i` 使用初值及数组常量位区间 `[(i+1)*leafWidth-1 : i*leafWidth]`。多叶静态聚合源提取至多递归 8 层。单叶写入已有等叶宽的无形状标量时直接复用其值，无需展开标量生产者。常量叶按字面量复用，非恒定打包数据按 `(值,叶)` 复用静态切片，`arrayCreate` 直接取子项，`mux` 逐叶投影。各新声明、读口、写口、合成常量及辅助切片继承源位置和 `grhsim.simplify.source`；开启 FIRRTL 溯源时同时保留 provenance。输出统计含 `split-arrays` 和 `split-array-leaves`。
 - **参数**　`-split-arrays=1` 默认开启，环境变量 `GRHSIM_SIMPLIFY_SPLIT_ARRAYS` 接受 0 或 1，显式参数优先，`-split-arrays=0` 关闭此规则，其他状态规则仍按原设置执行。
 - **例子**　`RegInit(VecInit(8'h12, 8'hA5))` 的常量下标写与读 → 两个标量寄存器，初值分别为 `8'h12`、`8'hA5`；若第二叶无读口，下一步由 S-20 删除第二叶及其写锥。
 - **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `splitStateArrays`、`copyableAggregateValue`、`StaticAggregate`、`removeDeadStateReadPorts`、`rewriteState`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`stateCounters`。
@@ -558,7 +563,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp` · `buildLocalPlan` | 在已定序节点内执行局部化简，供读写和缓存规划使用。 | S-13、S-14、S-16、S-23、S-24 交错应用，收尾时 S-11 |
 | `grhsim-partition-shape` | `lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::projectedRead` | 在形态扫描中调用化简规则并落实到计划。 | S-16 的布局转发、S-25 的范围化简 |
 
-`scripts/grhsim/simplify.py` 的 `run_simplify` 和 `optimization_loop` 按 `fold → share → cheapen → state` 循环，最多八轮。全轮无改动时以 `fixed-point` 结束。若第八轮仍有改动则记录 `round-limit`，末次 state 有改动时追加一次带 `-require-dead-operation` 的 fold（迭代编号 9）。驱动采集规范化后和每轮 state 后的统计及各 pass 的改动结果。开启详细 FIRRTL 来源时，也在其余改动的 pass 之后采集来源统计。计时 `simplify/timing.json` 使用 `wolvrix.grhsim.simplify-timing.v1`，计时和来源中的各 pass 标签采用注册名，统计探针与最终统计均用 `grhsim-stats/simplify`。迭代后依次执行 `grhsim-partition-decode`、`grhsim-simplify-verify` 和 `grhsim-stats -part=simplify`。F55 §3.1 的目标是运行至无规则可用。
+`scripts/grhsim/simplify.py` 的 `run_simplify` 和 `optimization_loop` 按 `fold → share → cheapen → state` 循环，最多 16 轮。全轮无改动时以 `fixed-point` 结束。若第 16 轮仍有改动则记录 `round-limit`，末次 state 有改动时追加一次带 `-require-dead-operation` 的 fold（迭代编号 17）。驱动采集规范化后和每轮 state 后的统计及各 pass 的改动结果。开启详细 FIRRTL 来源时，也在其余改动的 pass 之后采集来源统计。计时 `simplify/timing.json` 使用 `wolvrix.grhsim.simplify-timing.v1`，计时和来源中的各 pass 标签采用注册名，统计探针与最终统计均用 `grhsim-stats/simplify`。迭代后依次执行 `grhsim-partition-decode`、`grhsim-simplify-verify` 和 `grhsim-stats -part=simplify`。F55 §3.1 的目标是运行至无规则可用。
 
 ## 开关清单
 

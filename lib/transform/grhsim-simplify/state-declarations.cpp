@@ -1,9 +1,11 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "../constant_index.hpp"
+#include "../scalar-logic.hpp"
 #include "core/attributes.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grh/builders.hpp"
+#include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "slang/numeric/SVInt.h"
@@ -197,7 +199,16 @@ std::optional<std::size_t> shapeElements(std::span<const int64_t> shape)
     return count;
 }
 
-bool copyableAggregateValue(const Graph& graph, ValueId value, std::size_t leaves,
+std::optional<slang::SVInt> aggregateConstantBits(const Graph& graph, ValueId value)
+{
+    if (graph.valueShape(value).empty()) return {};
+    return detail::logicLiteral(graph, value, graph.valueWidth(value));
+}
+
+using MuxSet = std::unordered_set<OperationId, OperationIdHash>;
+
+bool copyableAggregateValue(const Graph& graph, OperationId declaration, MuxSet& muxes,
+                            ValueId value, std::size_t leaves,
                             int32_t leafWidth, LogicDomain domain, unsigned depth,
                             bool packedSource = false)
 {
@@ -211,7 +222,13 @@ bool copyableAggregateValue(const Graph& graph, ValueId value, std::size_t leave
     if (!producer) return packedSource && shape.empty();
     const auto kind = graph.opKind(producer);
     const auto operands = graph.opOperands(producer);
-    if (kind == grh::op::constant) return shape.empty() && constantBits(graph, value).has_value();
+    if (kind == grh::op::constant)
+        return shape.empty() ? constantBits(graph, value).has_value() : aggregateConstantBits(graph, value).has_value();
+    if (kind == grh::op::registerReadPort && !shape.empty()) {
+        const auto symbol = graph.opAttrRange(producer).find("regSymbol");
+        return symbol && graph.findOperation(symbol->value().asString()) == declaration &&
+               std::ranges::equal(shape, grh::stateLogicalType(graph, declaration).shape);
+    }
     if (kind == grh::op::assign && operands.size() == 1) {
         const auto source = operands.front();
         if (graph.valueShape(source).empty()) {
@@ -219,9 +236,10 @@ bool copyableAggregateValue(const Graph& graph, ValueId value, std::size_t leave
             if (sourceDef && (graph.opKind(sourceDef) == grh::op::combArrayUpdate ||
                               graph.opKind(sourceDef) == grh::op::sliceArray))
                 return false;
-            return copyableAggregateValue(graph, source, leaves, leafWidth, domain, depth + 1, true);
+            return copyableAggregateValue(graph, declaration, muxes, source, leaves, leafWidth, domain, depth + 1, true);
         }
-        return copyableAggregateValue(graph, source, leaves, leafWidth, domain, depth + 1);
+        return std::ranges::equal(graph.valueShape(source), shape) &&
+               copyableAggregateValue(graph, declaration, muxes, source, leaves, leafWidth, domain, depth + 1);
     }
     if (kind == grh::op::arrayCreate && !shape.empty()) {
         if (operands.size() != static_cast<std::size_t>(shape.front())) return false;
@@ -230,13 +248,16 @@ bool copyableAggregateValue(const Graph& graph, ValueId value, std::size_t leave
         if (!childLeaves || operands.empty()) return false;
         return std::ranges::all_of(operands, [&](ValueId child) {
             return std::ranges::equal(graph.valueShape(child), childShape) &&
-                   copyableAggregateValue(graph, child, *childLeaves, leafWidth, domain, depth + 1);
+                   copyableAggregateValue(graph, declaration, muxes, child, *childLeaves, leafWidth, domain, depth + 1);
         });
     }
     if (kind == grh::op::mux && operands.size() == 3) {
+        if (!shape.empty() && muxes.insert(producer).second && muxes.size() > 4) return false;
         return graph.valueShape(operands[0]).empty() &&
-               copyableAggregateValue(graph, operands[1], leaves, leafWidth, domain, depth + 1) &&
-               copyableAggregateValue(graph, operands[2], leaves, leafWidth, domain, depth + 1);
+               std::ranges::equal(graph.valueShape(operands[1]), shape) &&
+               std::ranges::equal(graph.valueShape(operands[2]), shape) &&
+               copyableAggregateValue(graph, declaration, muxes, operands[1], leaves, leafWidth, domain, depth + 1) &&
+               copyableAggregateValue(graph, declaration, muxes, operands[2], leaves, leafWidth, domain, depth + 1);
     }
     return packedSource && shape.empty() && kind != grh::op::combArrayUpdate && kind != grh::op::sliceArray;
 }
@@ -254,19 +275,75 @@ struct AggregateKeyHash {
     }
 };
 
+ValueId createRead(Graph& graph, std::string_view stateName, const LogicalType& type, OperationId origin,
+                   ValueId sourceValue);
+
 class StaticAggregate {
 public:
-    StaticAggregate(Graph& graph, int32_t leafWidth, LogicDomain domain, OperationId origin)
-        : graph_(graph), leafWidth_(leafWidth), domain_(domain), origin_(origin)
+    StaticAggregate(Graph& graph, int32_t leafWidth, LogicDomain domain, std::span<const std::string> names)
+        : graph_(graph), leafWidth_(leafWidth), domain_(domain), names_(names),
+          reads_(names.size())
     {
-    }
-
-    bool accepts(ValueId value, std::size_t leaves) const
-    {
-        return copyableAggregateValue(graph_, value, leaves, leafWidth_, domain_, 0);
     }
 
     void setOrigin(OperationId origin) { origin_ = origin; }
+
+    ValueId extractSingleLeaf(ValueId value, bool isSigned)
+    {
+        const LogicalType type{ValueType::Logic, leafWidth_, isSigned, domain_, {}};
+        const auto producer = graph_.valueDef(value);
+        const auto kind = producer ? graph_.opKind(producer) : grh::op::assign;
+        if (graph_.valueShape(value).empty()) {
+            if (graph_.valueSigned(value) == isSigned) return value;
+        } else if (producer) {
+            const auto args = graph_.opOperands(producer);
+            const bool privateUse = graph_.valueUsers(value).size() == 1 &&
+                                    !graph_.valueIsOutput(value) && !graph_.valueIsInout(value);
+            if (kind == grh::op::combArrayUpdate && privateUse) {
+                const grh::CombArrayUpdateView updates(graph_, producer);
+                // Snapshot the ordered writes before mutating the operand arena.
+                std::vector<std::pair<ValueId, ValueId>> steps;
+                steps.reserve(updates.size());
+                for (const auto entry : updates) {
+                    if (graph_.valueDomain(entry.enable) != domain_ || !graph_.valueShape(entry.data).empty() ||
+                        graph_.valueSigned(entry.data) != isSigned ||
+                        !std::ranges::all_of(entry.indices, [&](ValueId index) {
+                            return detail::boundedSimulationConstantIndex(graph_, index) == 0;
+                        })) {
+                        steps.clear();
+                        break;
+                    }
+                    steps.emplace_back(entry.enable, entry.data);
+                }
+                if (!steps.empty()) {
+                    auto result = extractSingleLeaf(updates.base(), isSigned);
+                    for (const auto& [enable, data] : steps) result = makeMux(enable, data, result);
+                    return result;
+                }
+            }
+            if (kind == grh::op::constant && aggregateConstantBits(graph_, value))
+                return extractSingleLeaf(constantLeaf(value, 0), isSigned);
+            if ((kind == grh::op::arrayCreate || kind == grh::op::assign) && args.size() == 1 &&
+                graph_.valueType(args.front()) == ValueType::Logic && graph_.valueWidth(args.front()) == leafWidth_ &&
+                graph_.valueDomain(args.front()) == domain_ && shapeElements(graph_.valueShape(args.front())) == 1)
+                return extractSingleLeaf(args.front(), isSigned);
+            if (kind == grh::op::mux && args.size() == 3 && privateUse) {
+                const auto condition = args[0];
+                const auto yes = args[1];
+                const auto no = args[2];
+                const auto trueLeaf = extractSingleLeaf(yes, isSigned);
+                const auto falseLeaf = extractSingleLeaf(no, isSigned);
+                return makeMux(condition, trueLeaf, falseLeaf);
+            }
+        }
+        // Preserve arbitrary producers, including shared muxes and other states.
+        const auto operation = graph_.createTemporaryOperation(grh::op::assign);
+        const auto result = graph_.createTemporaryValue(type);
+        graph_.addOperand(operation, value);
+        graph_.addResult(operation, result);
+        copyOrigin(operation, result, value);
+        return result;
+    }
 
     ValueId extract(ValueId value, std::size_t leaf)
     {
@@ -311,11 +388,13 @@ private:
 
     ValueId constantLeaf(ValueId source, std::size_t leaf)
     {
-        const auto full = constantBits(graph_, source);
+        const auto full = graph_.valueShape(source).empty() ? constantBits(graph_, source)
+                                                           : aggregateConstantBits(graph_, source);
         if (!full) throw std::logic_error("Static aggregate constant became nonconstant");
         const auto bits = full->slice(static_cast<int32_t>((leaf + 1) * leafWidth_ - 1),
                                       static_cast<int32_t>(leaf * leafWidth_));
-        const auto literal = bits.toString(slang::LiteralBase::Hex, true, leafWidth_);
+        const auto literal = bits.toString(bits.hasUnknown() ? slang::LiteralBase::Binary : slang::LiteralBase::Hex,
+                                           true, leafWidth_);
         const auto cacheKey = std::to_string(leafWidth_) + ":" + std::to_string(graph_.valueSigned(source)) + ":" +
                               std::to_string(static_cast<int>(domain_)) + ":" + literal;
         if (const auto found = constants_.find(cacheKey); found != constants_.end()) return found->second;
@@ -369,6 +448,15 @@ private:
         if (kind == grh::op::constant) return constantLeaf(source, leaf);
         // A scalar write already supplies its leaf. Its producer is outside the aggregate.
         if (graph_.valueShape(source).empty() && graph_.valueWidth(source) == leafWidth_) return source;
+        if (kind == grh::op::registerReadPort && !graph_.valueShape(source).empty()) {
+            // Only a whole read of this declaration can pass the aggregate probe.
+            auto& read = reads_.at(leaf);
+            if (!read) {
+                const LogicalType type{ValueType::Logic, leafWidth_, graph_.valueSigned(source), domain_, {}};
+                read = createRead(graph_, names_[leaf], type, producer, source);
+            }
+            return read;
+        }
         const auto operands = graph_.opOperands(producer);
         if (kind == grh::op::arrayCreate) {
             const auto childShape = graph_.valueShape(source).subspan(1);
@@ -397,7 +485,9 @@ private:
     Graph& graph_;
     int32_t leafWidth_;
     LogicDomain domain_;
-    OperationId origin_;
+    std::span<const std::string> names_;
+    std::vector<ValueId> reads_;
+    OperationId origin_{};
     std::unordered_map<AggregateKey, ValueId, AggregateKeyHash> extracted_;
     std::unordered_map<AggregateKey, ValueId, AggregateKeyHash> slices_;
     std::unordered_map<std::string, ValueId> constants_;
@@ -413,7 +503,9 @@ void copyOperationMetadata(Graph& graph, OperationId target, OperationId source)
         core::detail::mergeFirrtlProvenance(graph, target, source, true);
 }
 
-bool staticAggregateConsumers(const Graph& graph, ValueId root, bool keepDeclared)
+bool staticAggregateConsumers(const Graph& graph, ValueId root, bool keepDeclared,
+                              const std::unordered_set<ValueId, ValueIdHash>& external,
+                              const State* self = nullptr)
 {
     std::unordered_set<ValueId, ValueIdHash> visited;
     std::vector<ValueId> pending{root};
@@ -422,18 +514,30 @@ bool staticAggregateConsumers(const Graph& graph, ValueId root, bool keepDeclare
         pending.pop_back();
         if (!visited.insert(value).second) continue;
         const bool aggregate = !graph.valueShape(value).empty();
-        if (aggregate && (graph.valueIsOutput(value) || graph.valueIsInout(value) || graph.valueIsInput(value) ||
+        if (aggregate && (external.contains(value) || graph.valueIsOutput(value) || graph.valueIsInout(value) || graph.valueIsInput(value) ||
                           (keepDeclared && graph.isDeclaredSymbol(graph.valueSymbol(value)))))
             return false;
         if (!aggregate) continue;
+        const bool whole = self && std::ranges::equal(graph.valueShape(value), graph.valueShape(root));
+        if (whole && value != root && graph.valueUsers(value).empty()) return false;
         for (const auto& use : graph.valueUsers(value)) {
             const auto kind = graph.opKind(use.operation);
             const auto operands = graph.opOperands(use.operation);
-            if (kind == grh::op::assign && operands.size() == 1 && operands.front() == value) {
-                pending.push_back(graph.opResults(use.operation).front());
+            if (whole && (kind == sim::op::registerWritePort || kind == sim::op::registerWriteMaskPort) &&
+                (use.operandIndex == 2 || (kind == sim::op::registerWriteMaskPort && use.operandIndex == 3)) &&
+                std::ranges::find(self->writers, use.operation) != self->writers.end())
+                continue;
+            if ((kind == grh::op::assign && operands.size() == 1) ||
+                (whole && kind == grh::op::mux && operands.size() == 3 && use.operandIndex != 0)) {
+                const auto result = graph.opResults(use.operation).front();
+                if (!graph.sameValueType(result, value) ||
+                    (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(use.operation)))) return false;
+                pending.push_back(result);
                 continue;
             }
             if (kind == grh::op::sliceArray && !operands.empty() && operands.front() == value) {
+                // Only a direct projection may escape a whole-state feedback chain.
+                if (whole && value != root) return false;
                 if (!std::ranges::all_of(operands.subspan(1), [&](ValueId index) {
                         return detail::boundedConstantIndex(graph, index).has_value();
                     }))
@@ -571,24 +675,66 @@ void clearReadAttributes(Graph& graph, OperationId operation)
     graph.eraseAttr(operation, readInBoundsAttr);
 }
 
-bool rewriteState(Graph& graph, const State& state, const LogicalType& type, std::size_t leaves,
+void rewriteState(Graph& graph, const State& state, const LogicalType& type, std::size_t leaves,
                   int32_t leafWidth, const std::vector<std::string>& initial,
                   const std::vector<std::string>& names,
                   const std::vector<ReadRewrite>& readPlans,
-                  const std::vector<WriteRewrite>& writePlans)
+                  const std::vector<WriteRewrite>& writePlans, std::vector<ValueId>& pending)
 {
     const LogicalType scalarType{ValueType::Logic, leafWidth, type.isSigned, type.domain, {}};
-    std::vector<OperationId> declarations;
-    declarations.reserve(leaves);
+    const bool single = leaves == 1 && type.domain == LogicDomain::TwoState;
+    // Do not turn a shared enable/reset pair into an unconditional feedback cone.
+    const bool keepGuards = single && state.writers.size() > 1 &&
+        std::ranges::any_of(state.readers, [&](OperationId reader) {
+            return graph.opKind(reader) == grh::op::registerReadPort;
+        });
     for (std::size_t leaf = 0; leaf < leaves; ++leaf) {
         const auto declaration = graph.createOperation(grh::op::registerDecl, graph.internSymbol(names[leaf]));
         copyOperationMetadata(graph, declaration, state.declaration);
+        if (keepGuards) graph.setAttr(declaration, "grhsim.simplify.state.keep-guards", true);
         grh::setStateLogicalType(graph, declaration, scalarType);
         grh::setStateInitSpec(graph, declaration, {{grh::InitKind::Constant, initial[leaf]}});
-        declarations.push_back(declaration);
     }
 
-    StaticAggregate extract(graph, leafWidth, type.domain, {});
+    StaticAggregate extract(graph, leafWidth, type.domain, names);
+    // Extract feedback while the original whole reads still name the declaration.
+    for (const auto& plan : writePlans) {
+        const auto original = plan.operation;
+        extract.setOrigin(original);
+        const auto operands = graph.opOperands(original);
+        pending.push_back(operands[plan.dataOperand]);
+        if (plan.maskOperand) pending.push_back(operands[*plan.maskOperand]);
+        if (plan.drop) {
+            if (!graph.eraseOpUnchecked(original)) throw std::runtime_error("Cannot erase out-of-range array write");
+            continue;
+        }
+        const auto kind = graph.opKind(original);
+        const bool masked = kind == sim::op::registerWriteMaskPort || kind == sim::op::registerWriteArrayMaskPort;
+        const auto data = operands[plan.dataOperand];
+        const auto mask = plan.maskOperand ? operands[*plan.maskOperand] : ValueId{};
+        const auto fire = operands[0];
+        const auto enable = operands[1];
+        for (std::size_t n = 0; n < plan.leaves.size(); ++n) {
+            const auto leaf = plan.leaves[n];
+            const auto project = [&](ValueId value) {
+                return single ? extract.extractSingleLeaf(value, type.isSigned) : extract.extract(value, n);
+            };
+            const auto dataLeaf = project(data);
+            const auto maskLeaf = masked ? project(mask) : ValueId{};
+
+            const auto writer = graph.createTemporaryOperation(masked ? sim::op::registerWriteMaskPort
+                                                                       : sim::op::registerWritePort);
+            graph.addOperand(writer, fire);
+            graph.addOperand(writer, enable);
+            graph.addOperand(writer, dataLeaf);
+            if (masked) graph.addOperand(writer, maskLeaf);
+            graph.setAttr(writer, "regSymbol", names[leaf]);
+            graph.setAttr(writer, "writerOrder", readAttribute<int64_t>(graph, original, "writerOrder").value());
+            copyOperationMetadata(graph, writer, original);
+        }
+        if (!graph.eraseOpUnchecked(original)) throw std::runtime_error("Cannot erase original array writer");
+    }
+
     for (const auto& plan : readPlans) {
         const auto operation = plan.operation;
         const auto result = graph.opResults(operation).front();
@@ -606,48 +752,46 @@ bool rewriteState(Graph& graph, const State& state, const LogicalType& type, std
             graph.eraseAttr(operation, readConstantIndicesAttr);
             graph.eraseAttr(operation, readInBoundsAttr);
             graph.setAttr(operation, "regSymbol", names[leaf]);
+        } else if (single) {
+            // Keep the result identity for ports and any unsliced array users.
+            std::vector<OperationId> projections;
+            for (const auto& use : graph.valueUsers(result)) {
+                if (use.operandIndex || graph.opKind(use.operation) != grh::op::sliceArray) continue;
+                const auto indices = graph.opOperands(use.operation).subspan(1);
+                if (indices.size() == plan.resultShape.size() &&
+                    std::ranges::all_of(indices, [&](ValueId index) {
+                        return detail::boundedSimulationConstantIndex(graph, index) == 0;
+                    })) projections.push_back(use.operation);
+            }
+            for (const auto slice : projections) {
+                graph.replaceOperands(slice, {});
+                clearReadAttributes(graph, slice);
+                graph.setOpKind(slice, grh::op::registerReadPort);
+                graph.setAttr(slice, "regSymbol", names.front());
+            }
+            const auto scalar = createRead(graph, names.front(), scalarType, operation, result);
+            graph.replaceOperands(operation, std::span(&scalar, 1));
+            clearReadAttributes(graph, operation);
+            graph.setOpKind(operation, grh::op::assign);
+            pending.push_back(result);
         } else {
+            const bool whole = graph.opKind(operation) == grh::op::registerReadPort;
+            if (whole && std::ranges::none_of(graph.valueUsers(result), [&](const auto& use) {
+                    return graph.opKind(use.operation) == grh::op::sliceArray;
+                })) {
+                // Only the old feedback cone still refers to this read.
+                pending.push_back(result);
+                continue;
+            }
             std::vector<ValueId> values;
             values.reserve(plan.leaves.size());
             for (const auto leaf : plan.leaves)
-                values.push_back(createRead(graph, names[leaf], scalarType, operation, result));
+                values.push_back(whole ? extract.extract(result, leaf)
+                                       : createRead(graph, names[leaf], scalarType, operation, result));
             clearReadAttributes(graph, operation);
             assembleArray(graph, values, plan.resultShape, operation, result);
         }
     }
-
-    for (const auto& plan : writePlans) {
-        const auto original = plan.operation;
-        extract.setOrigin(original);
-        const auto operands = graph.opOperands(original);
-        if (plan.drop) {
-            if (!graph.eraseOpUnchecked(original)) throw std::runtime_error("Cannot erase out-of-range array write");
-            continue;
-        }
-        const auto kind = graph.opKind(original);
-        const bool masked = kind == sim::op::registerWriteMaskPort || kind == sim::op::registerWriteArrayMaskPort;
-        const auto data = operands[plan.dataOperand];
-        const auto mask = plan.maskOperand ? operands[*plan.maskOperand] : ValueId{};
-        const auto fire = operands[0];
-        const auto enable = operands[1];
-        for (std::size_t n = 0; n < plan.leaves.size(); ++n) {
-            const auto leaf = plan.leaves[n];
-            const auto dataLeaf = extract.extract(data, n);
-            const auto maskLeaf = !masked ? ValueId{} : extract.extract(mask, n);
-            const auto writer = graph.createTemporaryOperation(masked ? sim::op::registerWriteMaskPort
-                                                                       : sim::op::registerWritePort);
-            graph.addOperand(writer, fire);
-            graph.addOperand(writer, enable);
-            graph.addOperand(writer, dataLeaf);
-            if (masked) graph.addOperand(writer, maskLeaf);
-            graph.setAttr(writer, "regSymbol", names[leaf]);
-            graph.setAttr(writer, "writerOrder", readAttribute<int64_t>(graph, original, "writerOrder").value());
-            copyOperationMetadata(graph, writer, original);
-        }
-        if (!graph.eraseOpUnchecked(original)) throw std::runtime_error("Cannot erase original array writer");
-    }
-    if (!graph.eraseOpUnchecked(state.declaration)) throw std::runtime_error("Cannot erase original array declaration");
-    return true;
 }
 } // namespace
 
@@ -657,6 +801,8 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
     bool changed = removeDeadStateReadPorts(graph, options.keepDeclared);
     const auto states = collectStates(graph, 1);
     const auto external = externalPortValues(graph);
+    std::vector<OperationId> replaced;
+    std::vector<ValueId> pending;
     for (const auto& state : states) {
         if (graph.opKind(state.declaration) != grh::op::registerDecl || protectedState(graph, state, options.keepDeclared)) continue;
         const auto type = grh::stateLogicalType(graph, state.declaration);
@@ -669,15 +815,16 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
             continue;
         const auto init = scalarInitialValues(graph, state.declaration, type, *leaves, leafWidth);
         if (!init) continue;
-        StaticAggregate aggregateProbe(graph, leafWidth, type.domain, {});
+        const bool single = *leaves == 1 && type.domain == LogicDomain::TwoState;
+        MuxSet muxes;
         const auto names = scalarStateNames(graph, state.declaration, *leaves);
         bool valid = true;
         std::vector<ReadRewrite> reads;
         reads.reserve(state.readers.size());
         for (const auto reader : state.readers) {
             const auto results = graph.opResults(reader);
-            if (results.size() != 1 || external.contains(results.front()) ||
-                graph.valueIsOutput(results.front()) || graph.valueIsInout(results.front()) ||
+            if (results.size() != 1 || (!single && (external.contains(results.front()) ||
+                graph.valueIsOutput(results.front()))) || graph.valueIsInout(results.front()) ||
                 graph.valueIsInput(results.front()) ||
                 (options.keepDeclared && (graph.isDeclaredSymbol(graph.operationSymbol(reader)) ||
                                           graph.isDeclaredSymbol(graph.valueSymbol(results.front()))))) {
@@ -687,7 +834,7 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
             const auto kind = graph.opKind(reader);
             if (kind == grh::op::registerReadPort) {
                 if (!std::ranges::equal(graph.valueShape(results.front()), type.shape) ||
-                    !staticAggregateConsumers(graph, results.front(), options.keepDeclared)) {
+                    (!single && !staticAggregateConsumers(graph, results.front(), options.keepDeclared, external, &state))) {
                     valid = false;
                     break;
                 }
@@ -723,6 +870,7 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
             if (!valid) break;
             ReadRewrite rewrite{reader, {}, {}, outOfBounds};
             if (outOfBounds) {
+                if (single) { valid = false; break; }
                 reads.push_back(std::move(rewrite));
                 continue;
             }
@@ -738,7 +886,7 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
                 count *= static_cast<std::size_t>(type.shape[axis]);
                 rewrite.resultShape.push_back(type.shape[axis]);
             }
-            if (!rewrite.resultShape.empty() && !staticAggregateConsumers(graph, results.front(), options.keepDeclared)) {
+            if (!single && !rewrite.resultShape.empty() && !staticAggregateConsumers(graph, results.front(), options.keepDeclared, external)) {
                 valid = false;
                 break;
             }
@@ -789,6 +937,7 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
                 }
                 if (!valid) break;
                 if (outOfBounds) {
+                    if (single) { valid = false; break; }
                     rewrite.drop = true;
                     writes.push_back(std::move(rewrite));
                     continue;
@@ -813,7 +962,12 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
                     graph.valueType(value) != ValueType::Logic) { valid = false; break; }
                 const bool scalarLeaf = count == 1 && graph.valueShape(value).empty() &&
                                         graph.valueWidth(value) == leafWidth;
-                if (!scalarLeaf && !aggregateProbe.accepts(value, count)) {
+                const auto shape = graph.valueShape(value);
+                const auto expected = std::span(type.shape).subspan(*dataOperand - 2);
+                if (single && shapeElements(shape) == 1) continue;
+                if ((!shape.empty() && !std::ranges::equal(shape, expected)) ||
+                    (!scalarLeaf && !copyableAggregateValue(graph, state.declaration, muxes, value, count,
+                                                             leafWidth, type.domain, 0))) {
                     valid = false;
                     break;
                 }
@@ -824,11 +978,17 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
         if (!valid) continue;
 
         // All inputs and all consumers are validated before mutating the graph.
-        rewriteState(graph, state, type, *leaves, leafWidth, *init, names, reads, writes);
+        rewriteState(graph, state, type, *leaves, leafWidth, *init, names, reads, writes, pending);
+        replaced.push_back(state.declaration);
         ++stats.splitArrays;
         stats.splitArrayLeaves += static_cast<int64_t>(*leaves);
         changed = true;
     }
+    // Reclaim only after processing the complete reader census. Shared producers
+    // can lose their last use in a different state. No old read may outlive its symbol.
+    reclaimStateOperands(graph, std::move(pending), options.keepDeclared);
+    for (const auto declaration : replaced)
+        if (!graph.eraseOpUnchecked(declaration)) throw std::runtime_error("Cannot erase original array declaration");
     return changed;
 }
 

@@ -1165,19 +1165,38 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             const auto base = graph.opOperands(operation).front();
             const auto source = throughViews(graph, base);
             const auto producer = graph.valueDef(source);
-            if (!producer || (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation))) ||
+            if ((keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation))) ||
                 graph.valueDomain(source) != LogicDomain::TwoState) continue;
             const auto found = layouts.find(source);
-            const bool mux = graph.opKind(producer) == op::mux;
-            if (found == layouts.end() && !mux) continue;
+            const bool mux = producer && graph.opKind(producer) == op::mux;
+            if (found == layouts.end() && !mux && base == source) continue;
             const auto low = extractionOffset(graph, operation);
             if (!low) continue;
-            const auto width = graph.valueWidth(graph.opResults(operation).front());
-            if (mux) {
-                if (base == source && kind == op::sliceStatic && width < graph.valueWidth(source) &&
+            const auto result = graph.opResults(operation).front();
+            const auto width = graph.valueWidth(result);
+            const auto piece = found == layouts.end() ? std::nullopt : fieldSlice(found->second, *low, width);
+            if (!piece && source != base && graph.valueType(source) == ValueType::Logic &&
+                graph.valueShape(source).empty() && graph.valueShape(result).empty() &&
+                *low >= 0 && *low + width <= graph.valueWidth(source) && producer != operation) {
+                // Keep a full mux view and shared scalar slices together. Exposing
+                // a partial use here can split the next round's common producer.
+                if ((mux && width == graph.valueWidth(source)) ||
+                    (kind == op::sliceStatic && graph.valueUsers(base).size() > 1)) continue;
+                // First let S-17 combine sibling reads of a shared view. Its
+                // constant index facts also identify any remaining projections.
+                if (kind == op::sliceArray && width < graph.valueWidth(source) &&
+                    graph.valueUsers(base).size() > 1 && !graph.opAttrRange(operation).find(readConstantIndicesAttr))
+                    continue;
+                plans[shard].push_back({operation, {
+                    kind == op::sliceArray ? AssemblyRewriteKind::ArrayElement : AssemblyRewriteKind::ConcatSlice,
+                    {source, *low, width}}});
+            } else if (mux) {
+                const bool scalarSlice = kind == op::sliceStatic && width < graph.valueWidth(source);
+                const bool arrayLeaf = kind == op::sliceArray && graph.valueShape(result).empty();
+                if (base == source && (scalarSlice || arrayLeaf) &&
                     exclusivelyUsed(graph, protectedValue, source, operation))
                     plans[shard].push_back({operation, {AssemblyRewriteKind::MuxSlice, {source, *low, width}}});
-            } else if (const auto piece = fieldSlice(found->second, *low, width)) {
+            } else if (piece) {
                 if (graph.valueDef(piece->value) == operation) continue;
                 if (piece->width < graph.valueWidth(source) || piece->value != base)
                     plans[shard].push_back({operation, {
@@ -1233,6 +1252,16 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 continue;
             }
             setCopy(graph, operation, piece.value);
+        } else if (const auto bits = graph.opKind(operation) == op::sliceStatic
+                                         ? literal(graph, piece.value) : std::nullopt) {
+            const auto field = bits->slice(piece.low + piece.width - 1, piece.low);
+            graph.replaceOperands(operation, {});
+            graph.eraseAttr(operation, readConstantIndicesAttr);
+            graph.eraseAttr(operation, readInBoundsAttr);
+            graph.eraseAttr(operation, "sliceStart");
+            graph.eraseAttr(operation, "sliceEnd");
+            graph.setOpKind(operation, op::constant);
+            graph.setAttr(operation, "constValue", field.toString(slang::LiteralBase::Hex, true, piece.width));
         } else {
             setExtraction(graph, operation, piece);
         }
@@ -1267,21 +1296,44 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 {inputs[1], low, pieceWidth}, {inputs[2], low, pieceWidth},
             }};
             if (graph.valueWidth(inputs[1]) != width || graph.valueWidth(inputs[2]) != width ||
-                !graph.valueShape(inputs[1]).empty() || !graph.valueShape(inputs[2]).empty() ||
+                !std::ranges::equal(graph.valueShape(inputs[1]), graph.valueShape(base)) ||
+                !std::ranges::equal(graph.valueShape(inputs[2]), graph.valueShape(base)) ||
                 graph.valueType(inputs[1]) != ValueType::Logic || graph.valueType(inputs[2]) != ValueType::Logic ||
                 graph.valueDomain(inputs[1]) != LogicDomain::TwoState ||
                 graph.valueDomain(inputs[2]) != LogicDomain::TwoState ||
-                !graph.valueShape(base).empty() || !type.shape.empty()) continue;
-            for (auto& piece : pieces) {
-                const auto layout = layouts.find(throughViews(graph, piece.value));
-                if (layout == layouts.end()) continue;
-                if (auto field = fieldSlice(layout->second, low, pieceWidth)) {
-                    field->value = canonical(aliases, field->value);
-                    if (!erasedValues.contains(field->value)) piece = *field;
+                !type.shape.empty()) continue;
+            const bool array = !graph.valueShape(base).empty();
+            if (array != (graph.opKind(operation) == op::sliceArray)) continue;
+            std::array<std::optional<Constant>, 2> constants;
+            for (std::size_t arm = 0; arm < pieces.size(); ++arm) {
+                auto& piece = pieces[arm];
+                const auto unwrapped = throughViews(graph, piece.value);
+                const auto layout = layouts.find(unwrapped);
+                if (layout != layouts.end()) {
+                    if (auto field = fieldSlice(layout->second, low, pieceWidth)) {
+                        field->value = canonical(aliases, field->value);
+                        if (!erasedValues.contains(field->value) && graph.valueShape(field->value).empty()) {
+                            piece = *field;
+                            continue;
+                        }
+                    }
+                }
+                if (!array) continue;
+                if (unwrapped != piece.value && graph.valueShape(unwrapped).empty()) {
+                    piece.value = unwrapped;
+                } else if (auto bits = detail::logicLiteral(graph, unwrapped, width)) {
+                    constants[arm] = bits->slice(low + pieceWidth - 1, low);
+                    piece.value = {}; // A new literal does not retain the original array.
                 }
             }
+            // Splitting only one arm exposes shared aggregate lanes as independent roots.
+            const auto scalarArm = [&](std::size_t arm) {
+                const auto value = pieces[arm].value;
+                return constants[arm].has_value() || (value && graph.valueShape(value).empty());
+            };
+            if (array && (!scalarArm(0) || !scalarArm(1))) continue;
             const auto direct = [&](AssemblyPiece piece) {
-                return piece.low == 0 && graph.sameValueType(piece.value, result);
+                return piece.value && piece.low == 0 && graph.sameValueType(piece.value, result);
             };
             const int32_t added = !direct(pieces[0]) + !direct(pieces[1]);
             const bool removesYes = pieces[0].value != inputs[1] && pieces[1].value != inputs[1] &&
@@ -1300,9 +1352,22 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             if (removesNo) core::detail::mergeFirrtlProvenance(graph, operation, no);
             std::array args{inputs[0], pieces[0].value, pieces[1].value};
             for (std::size_t arm = 0; arm < pieces.size(); ++arm) {
-                if (direct(pieces[arm])) continue;
-                args[arm + 1] = addOp(op::sliceStatic, type, std::span(&pieces[arm].value, 1), operation);
-                setExtraction(graph, graph.valueDef(args[arm + 1]), pieces[arm]);
+                const auto& piece = pieces[arm];
+                if (direct(piece)) continue;
+                auto& value = args[arm + 1];
+                if (constants[arm]) {
+                    value = addOp(op::constant, type, {}, operation);
+                    graph.setAttr(graph.valueDef(value), "constValue",
+                                  constants[arm]->toString(slang::LiteralBase::Hex, true, pieceWidth));
+                } else {
+                    value = addOp(op::sliceStatic, type, std::span(&piece.value, 1), operation);
+                    setExtraction(graph, graph.valueDef(value), piece);
+                }
+            }
+            if (array) {
+                for (const auto index : graph.opOperands(operation).subspan(1)) eraseCandidate(index);
+                graph.eraseAttr(operation, readConstantIndicesAttr);
+                graph.eraseAttr(operation, readInBoundsAttr);
             }
             graph.eraseAttr(operation, "sliceStart");
             graph.eraseAttr(operation, "sliceEnd");
@@ -1884,7 +1949,8 @@ bool coalesceWriters(Graph& graph, std::size_t threads, std::span<const Writer> 
         for (std::size_t start = begin; start < end;) {
             const auto& first = writers[start];
             std::size_t finish = start + 1;
-            if (first.operation && !first.declared && first.scalar && binaryBit(graph, first.enable)) {
+            if (first.operation && !first.declared && first.scalar && binaryBit(graph, first.enable) &&
+                !graph.opAttrRange(first.target).find("grhsim.simplify.state.keep-guards")) {
                 while (finish < end) {
                     const auto& next = writers[finish];
                     if (!next.operation || next.declared || !next.scalar || first.fire != next.fire ||

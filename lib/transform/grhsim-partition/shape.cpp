@@ -483,7 +483,7 @@ bool externallyObservesOutputs(const Graph& graph, OperationId op) {
     return task == "finish" || task == "stop" || task == "fatal";
 }
 
-constexpr std::size_t segmentSourceBudget = 224 * 1024;
+constexpr std::size_t segmentSourceBudget = 256 * 1024;
 
 bool placeholder(const Statement& statement) {
     return statement.code.find_first_not_of(" \t\r\n") == std::string::npos;
@@ -1909,16 +1909,26 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 }
             }
             const bool splitByMembers = segmentLargeSupernodes && activeMembers > segmentMaxOps;
-            lowerNode(splitByMembers);
-            if (eventTwoLayer && segmentLargeSupernodes && !splitByMembers) {
+            const auto clearNode = [&] {
+                batch = {};
+                shape.nodePrologues[slot].clear();
+                shape.nodeEpilogues[slot].clear();
+                shape.nodeSegments[slot] = {};
+            };
+            if (!splitByMembers) {
+                lowerNode(false);
+                if (!eventTwoLayer || !segmentLargeSupernodes) return;
                 std::size_t bytes = shape.nodePrologues[slot].size() + shape.nodeEpilogues[slot].size();
                 for (const auto& statement : batch.statements) bytes += statement.code.size();
-                if (bytes > segmentSourceBudget) {
-                    batch = {};
-                    shape.nodePrologues[slot].clear();
-                    shape.nodeEpilogues[slot].clear();
-                    lowerNode(true);
-                }
+                if (bytes <= segmentSourceBudget) return;
+                clearNode();
+            }
+            lowerNode(true);
+            // A single indivisible statement can exceed either budget.
+            // No value needs frame storage unless it crosses a real cut.
+            if (shape.nodeSegments[slot].ends.size() <= 1) {
+                clearNode();
+                lowerNode(false);
             }
             return;
         }

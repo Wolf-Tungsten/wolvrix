@@ -2960,6 +2960,31 @@ void testInvalidSegmentBudgets() {
 }
 
 void testDecodeSegmentation() {
+    {
+        // Each family has several row operations but lowers to one lookup.
+        MixedDecoderFixture single(MixedDecoderFixture::table);
+        SessionStore session;
+        runEventPass(single.design, session, "grhsim-simplify-two-state");
+        simplify::importGraph(single.graph, 1);
+        require(staged::annotateDecodeFamilies(single.graph), "Missing decoder rows");
+        const auto schedule = single.scheduleNormalizedGraph();
+        const auto local = staged::buildLocalPlan(single.graph, schedule, {}, 1);
+        const auto shape = staged::planShape(single.design, single.graph, schedule, 1, 64, false, &local,
+                                             false, true, false, true, false, 1);
+        bool exercised = false;
+        for (const auto& family : schedule.decodeFamilies) {
+            const auto& box = computeNodeFor(schedule, family.rows.front().operation);
+            if (box.members.size() != family.rows.size()) continue;
+            const auto id = static_cast<std::size_t>(&box - schedule.nodes.data());
+            const auto& segments = shape.nodeSegments[id];
+            require(box.members.size() > 1 && segments.ends.empty() && segments.fields.empty() &&
+                    segments.callGuards.empty() && shape.nodes[id].size() == 1 &&
+                    shape.nodes[id].front().code.find("frame.") == std::string::npos,
+                    "A single decoder lookup retained a segment frame");
+            exercised = true;
+        }
+        require(exercised, "Expected a standalone decoder family above the member budget");
+    }
     MixedDecoderFixture fixture(MixedDecoderFixture::table);
     const auto schedule = fixture.mixedSchedule();
     std::optional<transform::emit::Shape> unsplit;
@@ -3000,7 +3025,7 @@ void testSourceBudgetSegmentation() {
     const auto first = input(graph, "first", 64);
     const auto second = input(graph, "second", 64);
     std::vector<OperationId> calls;
-    for (std::size_t i = 0; i < 6; ++i) {
+    for (std::size_t i = 0; i < 8; ++i) {
         const auto call = op(graph, grh::op::systemTask, "wide_display_" + std::to_string(i), {enable});
         for (std::size_t j = 0; j < 900; ++j)
             graph.addOperand(call, (i + j) % 2 == 0 ? first : second);
@@ -3041,7 +3066,7 @@ void testArrayUpdateSegmentation() {
     const auto result = graph.createTemporaryValue(logic(32, {2}));
     op(graph, grh::op::arrayCreate, "base", {first, second}, {base});
     const auto update = op(graph, grh::op::combArrayUpdate, "update", {base}, {result});
-    constexpr std::size_t updates = 3100;
+    constexpr std::size_t updates = 4100;
     for (std::size_t i = 0; i < updates; ++i) {
         const bool odd = i % 2 != 0;
         graph.addOperand(update, odd ? secondEnable : firstEnable);

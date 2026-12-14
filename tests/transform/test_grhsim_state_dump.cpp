@@ -1,6 +1,10 @@
 #include "grhsim_dump.hpp"
 #include "grhsim_dump_runtime.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -23,6 +27,131 @@ bool checkWords()
 }
 #endif
 
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 4096
+template<unsigned Width>
+std::string nativeDigits(unsigned _BitInt(Width) value, bool isSigned, unsigned base)
+{
+    const bool negative = base == 10 && isSigned && (value >> (Width - 1));
+    if (negative) value = -value;
+    std::string result;
+    do {
+        result.push_back("0123456789abcdef"[static_cast<unsigned>(value % base)]);
+        value /= base;
+    } while (value);
+    if (negative) result.push_back('-');
+    std::reverse(result.begin(), result.end());
+    return result;
+}
+
+template<unsigned Width>
+bool checkWide()
+{
+    using Bits = unsigned _BitInt(Width);
+    const Bits top = Bits{1} << (Width - 1);
+    const Bits pattern = top | (Bits{1} << (Width / 2)) | 0xfedcba9876543210ULL;
+    for (const Bits value : std::array<Bits, 7>{0, 1, top - 1, top, top + 1, pattern, ~Bits{0}}) {
+        for (const unsigned base : {2, 8, 10, 16}) {
+            for (const bool sign : {false, true}) {
+                const auto arg = grh_runtime::arg(value, Width, sign);
+                const auto expected = "prefix" + nativeDigits<Width>(value, sign, base);
+                std::string direct = "prefix", forwarded = "prefix";
+                if constexpr (std::endian::native == std::endian::little) {
+                    if (arg.renderBits != grh_runtime::detail::renderLittleEndianBits) return false;
+                }
+                arg.renderBits(&direct, arg.data, arg.width, arg.isSigned, base);
+                grh_runtime::detail::renderBits<Bits>(&forwarded, &value, Width, sign, base);
+                if (direct != expected || forwarded != expected) {
+                    std::cerr << "Rendering failed at width " << Width << " base " << base << '\n';
+                    return false;
+                }
+            }
+        }
+    }
+    // Force both a partial last byte and nonzero bits in the trailing storage.
+    constexpr unsigned used = Width % 8 ? Width : Width - 1;
+    const Bits clean = pattern & ((Bits{2} << (used - 1)) - 1);
+    Bits dirty = clean;
+    if constexpr (std::endian::native == std::endian::little) {
+        auto* bytes = reinterpret_cast<unsigned char*>(&dirty);
+        for (unsigned bit = used; bit < sizeof(Bits) * 8; ++bit)
+            bytes[bit / 8] |= 1u << (bit % 8);
+        std::string digits;
+        grh_runtime::detail::renderLittleEndianBits(&digits, &dirty, used, false, 16);
+        if (digits != nativeDigits<Width>(clean, false, 16)) return false;
+    }
+    for (unsigned i = 0; i <= used; ++i) {
+        const auto expected = i == used ? 0 : static_cast<std::uint64_t>(clean >> i);
+        if (grh_runtime::stateWord<used>(dirty, i) != expected) return false;
+    }
+    return !grh_runtime::stateDiffers<used, used>(clean, dirty, 0) &&
+           grh_runtime::stateDiffers<used, used>(clean ^ Bits{1}, dirty, 0);
+}
+
+bool checkPacked()
+{
+    using Bits = unsigned _BitInt(95);
+    using Wide = unsigned _BitInt(285);
+    const std::array<Bits, 3> source{~Bits{0}, Bits{1} << 94, 0x123456789abcdefULL};
+    const Wide packed = Wide{source[0]} | (Wide{source[1]} << 95) | (Wide{source[2]} << 190);
+    std::array<std::uint16_t, 24> dest{};
+    dest.front() = 3;
+    grh_runtime::copyBits(dest, 13, 7, source, 95, 61, 230);
+    for (unsigned i = 0; i < dest.size(); ++i) {
+        const Wide expected = ((packed >> 61) << 7) | 3;
+        if (dest[i] != (i * 13 >= 285 ? 0 : static_cast<unsigned>(expected >> (i * 13)) & 8191))
+            return false;
+    }
+    Wide scalar = 0;
+    grh_runtime::copyBits(scalar, 285, 0, source, 95, 0, 285);
+    if (scalar != packed) return false;
+    std::array<Bits, 4> back{};
+    grh_runtime::copyBits(back, 95, 0, scalar, 285, 0, 285);
+    if (!std::equal(source.begin(), source.end(), back.begin()) || back.back()) return false;
+    for (unsigned i = 0; i <= 285; ++i) {
+        const auto expected = i == 285 ? 0 : static_cast<std::uint64_t>(packed >> i);
+        if (grh_runtime::getWord(source, 95, i) != expected ||
+            grh_runtime::stateWord<95>(source, i) != expected) return false;
+    }
+    const Bits current = static_cast<Bits>(packed >> 63);
+    std::array<std::uint16_t, 11> mask{};
+    for (unsigned i = 0; i < 95; ++i) {
+        const Bits changed = current ^ (Bits{1} << i);
+        mask.fill(0xe000); // Padding in each 13-bit mask leaf must be ignored.
+        if (grh_runtime::stateDiffers<95, 95>(current, source, 63) ||
+            !grh_runtime::stateDiffers<95, 95>(changed, source, 63) ||
+            grh_runtime::stateDiffers<95, 95, 13>(changed, source, 63, mask, 17)) return false;
+        mask[(i + 17) / 13] |= 1u << ((i + 17) % 13);
+        if (!grh_runtime::stateDiffers<95, 95, 13>(changed, source, 63, mask, 17)) return false;
+    }
+    const auto path = WOLVRIX_GRHSIM_DUMP_FILE;
+    auto* stream = std::fopen(path, "wb");
+    if (!stream) return false;
+    grh_runtime::dumpArray(stream, "wide", source, 95);
+    grh_runtime::dumpArray(stream, "narrow", std::array<std::uint8_t, 3>{0xf3, 0xfa, 5}, 3);
+    grh_runtime::dumpArray(stream, "zero", std::array<Bits, 2>{}, 95);
+    grh_runtime::dumpArray(stream, "empty", std::array<Bits, 0>{}, 95);
+    if (std::fclose(stream)) return false;
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>{input}, {}) ==
+        "wide=" + nativeDigits<285>(packed, false, 16) + "\nnarrow=153\nzero=0\nempty=0\n";
+}
+
+bool checkRenderLimits()
+{
+    std::string text;
+    grh_runtime::detail::renderLittleEndianBits(&text, nullptr, 0, true, 10);
+    if (text != "0") return false;
+    if constexpr (std::endian::native == std::endian::little) {
+        std::array<unsigned char, 513> bytes{};
+        bytes.back() = 0xff;
+        text.clear();
+        grh_runtime::detail::renderLittleEndianBits(&text, bytes.data(), 4097, false, 16);
+        if (text != "1" + std::string(1024, '0')) return false;
+    }
+    return true;
+}
+#endif
+
 std::string dump(const GrhSIM_dump& model)
 {
     const auto path = WOLVRIX_GRHSIM_DUMP_FILE;
@@ -37,6 +166,13 @@ std::string dump(const GrhSIM_dump& model)
 
 int main()
 {
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 4096
+    if (!checkRenderLimits() || !checkWide<65>() || !checkWide<95>() || !checkWide<128>() ||
+        !checkWide<345>() || !checkWide<512>() || !checkWide<4096>() || !checkPacked()) {
+        std::cerr << "Incorrect rendering or packed state operation\n";
+        return 1;
+    }
+#endif
 #if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 128
     if (!checkWords<65>() || !checkWords<95>() || !checkWords<128>()) {
         std::cerr << "Incorrect wide word extraction\n";

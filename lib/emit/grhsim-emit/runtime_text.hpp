@@ -148,8 +148,21 @@ struct Unsigned<T, true> {
 };
 
 template<class T>
+inline constexpr bool nativeWideLittleEndian =
+    std::endian::native == std::endian::little && sizeof(T) > sizeof(std::uint64_t) &&
+    !requires { typename Unsigned<T>::type::backend_type; };
+
+void renderLittleEndianBits(std::string* out, const void* data, std::size_t width,
+                            bool isSigned, unsigned base);
+void dumpLittleEndianArray(std::FILE* stream, std::string_view name, const void* data,
+                           std::size_t stride, std::size_t size, std::size_t width);
+
+template<class T>
 void renderBits(std::string* out, const void* data, std::size_t width, bool isSigned, unsigned base)
 {
+    if constexpr (nativeWideLittleEndian<T>)
+        return renderLittleEndianBits(out, data, width, isSigned, base);
+
     using U = typename Unsigned<T>::type;
     U value = static_cast<U>(*static_cast<const T*>(data));
     const U top = width ? static_cast<U>(U{1} << (width - 1)) : U{0};
@@ -220,7 +233,10 @@ void parseReadmem(T* out, std::string_view token, unsigned radix)
 template<class T>
 Argument arg(const T& value, std::size_t width, bool isSigned)
 {
-    return {Argument::Kind::Bits, &value, width, isSigned, detail::renderBits<T>, {}, 0};
+    if constexpr (detail::nativeWideLittleEndian<T>)
+        return {Argument::Kind::Bits, &value, width, isSigned, detail::renderLittleEndianBits, {}, 0};
+    else
+        return {Argument::Kind::Bits, &value, width, isSigned, detail::renderBits<T>, {}, 0};
 }
 
 inline Argument arg(std::string_view value)
@@ -300,11 +316,11 @@ std::uint64_t getWord(const Scalar& bits, std::size_t width, std::size_t offset)
     return static_cast<std::uint64_t>(bits >> offset) & wordMask(width - offset);
 }
 
-template<class Scalar, std::size_t Size>
-std::uint64_t getWord(const std::array<Scalar, Size>& cells, std::size_t width, std::size_t offset)
+template<class Scalar>
+std::uint64_t getWord(std::span<const Scalar> cells, std::size_t width, std::size_t offset)
 {
     std::uint64_t word = 0;
-    for (unsigned first = 0; first < 64 && offset < width * Size;) {
+    for (unsigned first = 0; first < 64 && offset < width * cells.size();) {
         const auto bit = offset % width;
         const unsigned count = std::min<std::size_t>(width - bit, 64 - first);
         word |= (getWord(cells[offset / width], width, bit) & wordMask(count)) << first;
@@ -314,14 +330,20 @@ std::uint64_t getWord(const std::array<Scalar, Size>& cells, std::size_t width, 
     return word;
 }
 
+template<class Scalar, std::size_t Size>
+std::uint64_t getWord(const std::array<Scalar, Size>& cells, std::size_t width, std::size_t offset)
+{
+    return getWord(std::span<const Scalar>(cells), width, offset);
+}
+
 template<class Scalar>
 void putWord(Scalar& bits, std::uint64_t word, unsigned count, std::size_t offset)
 {
     bits |= static_cast<Scalar>(static_cast<Scalar>(word & wordMask(count)) << offset);
 }
 
-template<class Scalar, std::size_t Size>
-void putWord(std::array<Scalar, Size>& cells, std::size_t width, std::uint64_t word,
+template<class Scalar>
+void putWord(std::span<Scalar> cells, std::size_t width, std::uint64_t word,
              unsigned count, std::size_t offset)
 {
     for (unsigned first = 0; first < count;) {
@@ -333,24 +355,63 @@ void putWord(std::array<Scalar, Size>& cells, std::size_t width, std::uint64_t w
     }
 }
 
+template<class Scalar, std::size_t Size>
+void putWord(std::array<Scalar, Size>& cells, std::size_t width, std::uint64_t word,
+             unsigned count, std::size_t offset)
+{
+    putWord(std::span<Scalar>(cells), width, word, count, offset);
+}
+
 template<class Scalar>
 void putWord(Scalar& bits, std::size_t, std::uint64_t word, unsigned count, std::size_t offset)
 {
     putWord(bits, word, count, offset);
 }
 
+namespace detail {
+
+template<class Scalar>
+Scalar& unwrapSpan(Scalar& value)
+{
+    return value;
+}
+
+template<class Scalar, std::size_t Size>
+std::span<Scalar> unwrapSpan(std::array<Scalar, Size>& cells)
+{
+    return cells;
+}
+
+template<class Scalar, std::size_t Size>
+std::span<const Scalar> unwrapSpan(const std::array<Scalar, Size>& cells)
+{
+    return cells;
+}
+
 // The width for an array is its element width. Copy packed bit ranges using
 // at most one word of scratch, without creating an array-wide integer.
 template<class Destination, class Source>
-void copyBits(Destination& destination, std::size_t destinationWidth, std::size_t destinationOffset,
-              const Source& source, std::size_t sourceWidth, std::size_t sourceOffset,
-              std::size_t count)
+void copyBitsSpan(Destination&& destination, std::size_t destinationWidth, std::size_t destinationOffset,
+                  const Source& source, std::size_t sourceWidth, std::size_t sourceOffset,
+                  std::size_t count)
 {
     for (std::size_t i = 0; i < count; i += 64) {
         const auto word = getWord(source, sourceWidth, sourceOffset + i);
         putWord(destination, destinationWidth, word, std::min<std::size_t>(count - i, 64),
                 destinationOffset + i);
     }
+}
+
+} // namespace detail
+
+// Inline the extent-dependent wrappers so Clang keeps the shared loops out of them.
+template<class Destination, class Source>
+[[gnu::always_inline]] inline void copyBits(
+    Destination& destination, std::size_t destinationWidth, std::size_t destinationOffset,
+    const Source& source, std::size_t sourceWidth, std::size_t sourceOffset, std::size_t count)
+{
+    detail::copyBitsSpan(detail::unwrapSpan(destination), destinationWidth, destinationOffset,
+                         detail::unwrapSpan(source), sourceWidth, sourceOffset, count);
 }
 
 template<class T, std::size_t Size>
@@ -390,7 +451,10 @@ std::uint64_t stateWord(const Scalar& bits, std::size_t offset)
         const auto shift = offset % 8;
         const auto* bytes = reinterpret_cast<const unsigned char*>(&bits);
         std::uint64_t result = 0;
-        std::memcpy(&result, bytes + first, std::min(sizeof(result), byteCount - first));
+        if (first + sizeof(result) <= sizeof(Scalar))
+            std::memcpy(&result, bytes + first, sizeof(result));
+        else
+            std::memcpy(&result, bytes + first, std::min(sizeof(result), byteCount - first));
         result >>= shift;
         if (shift && first + sizeof(result) < byteCount)
             result |= std::uint64_t{bytes[first + sizeof(result)]} << (64 - shift);
@@ -398,11 +462,11 @@ std::uint64_t stateWord(const Scalar& bits, std::size_t offset)
     }
 }
 
-template<std::size_t Width, class Scalar, std::size_t Size>
-std::uint64_t stateWord(const std::array<Scalar, Size>& cells, std::size_t offset)
+template<std::size_t Width, class Scalar>
+std::uint64_t stateWord(std::span<const Scalar> cells, std::size_t offset)
 {
     std::uint64_t result = 0;
-    for (unsigned shift = 0; shift < 64 && offset < Width * Size; ) {
+    for (unsigned shift = 0; shift < 64 && offset < Width * cells.size(); ) {
         const auto first = offset % Width;
         const auto count = std::min<std::size_t>(Width - first, 64 - shift);
         result |= (stateWord<Width>(cells[offset / Width], first) & wordMask(count)) << shift;
@@ -412,10 +476,18 @@ std::uint64_t stateWord(const std::array<Scalar, Size>& cells, std::size_t offse
     return result;
 }
 
-template<std::size_t Width, std::size_t DataWidth, std::size_t MaskWidth = 0,
-         class Element, class Data, class Mask = std::nullptr_t>
-bool stateDiffers(const Element& current, const Data& data, std::size_t dataOffset,
-                  const Mask& mask = nullptr, std::size_t maskOffset = 0)
+template<std::size_t Width, class Scalar, std::size_t Size>
+std::uint64_t stateWord(const std::array<Scalar, Size>& cells, std::size_t offset)
+{
+    return stateWord<Width>(std::span<const Scalar>(cells), offset);
+}
+
+namespace detail {
+
+template<std::size_t Width, std::size_t DataWidth, std::size_t MaskWidth,
+         class Element, class Data, class Mask>
+bool stateDiffersSpan(const Element& current, const Data& data, std::size_t dataOffset,
+                      const Mask& mask, std::size_t maskOffset)
 {
     for (std::size_t bit = 0; bit < Width; bit += 64) {
         auto difference = stateWord<Width>(current, bit) ^ stateWord<DataWidth>(data, dataOffset + bit);
@@ -426,23 +498,18 @@ bool stateDiffers(const Element& current, const Data& data, std::size_t dataOffs
     return false;
 }
 
-template<class T, std::size_t Size>
-void dumpArray(std::FILE* stream, std::string_view name, const std::array<T, Size>& cells,
-               std::size_t width)
+template<class ReadBit>
+void dumpPacked(std::FILE* stream, std::string_view name, std::size_t allBits, ReadBit readBit)
 {
     std::fwrite(name.data(), 1, name.size(), stream);
     std::fputc('=', stream);
     bool started = false;
     constexpr char digits[] = "0123456789abcdef";
-    const auto allBits = width * Size;
     for (auto top = (allBits + 3) / 4; top > 0; --top) {
         unsigned nibble = 0;
         const auto base = (top - 1) * 4;
-        for (unsigned bit = 0; bit < 4 && base + bit < allBits; ++bit) {
-            const auto position = base + bit;
-            const auto& cell = cells[position / width];
-            nibble |= (static_cast<unsigned>(cell >> (position % width)) & 1u) << bit;
-        }
+        for (unsigned bit = 0; bit < 4 && base + bit < allBits; ++bit)
+            nibble |= readBit(base + bit) << bit;
         if (started || nibble != 0) {
             std::fputc(digits[nibble], stream);
             started = true;
@@ -450,6 +517,32 @@ void dumpArray(std::FILE* stream, std::string_view name, const std::array<T, Siz
     }
     if (!started) std::fputc('0', stream);
     std::fputc('\n', stream);
+}
+
+} // namespace detail
+
+template<std::size_t Width, std::size_t DataWidth, std::size_t MaskWidth = 0,
+         class Element, class Data, class Mask = std::nullptr_t>
+[[gnu::always_inline]] inline bool stateDiffers(
+    const Element& current, const Data& data, std::size_t dataOffset,
+    const Mask& mask = nullptr, std::size_t maskOffset = 0)
+{
+    return detail::stateDiffersSpan<Width, DataWidth, MaskWidth>(
+        detail::unwrapSpan(current), detail::unwrapSpan(data), dataOffset,
+        detail::unwrapSpan(mask), maskOffset);
+}
+
+template<class T, std::size_t Size>
+void dumpArray(std::FILE* stream, std::string_view name, const std::array<T, Size>& cells,
+               std::size_t width)
+{
+    if constexpr (std::endian::native == std::endian::little && !requires { typename T::backend_type; }) {
+        detail::dumpLittleEndianArray(stream, name, cells.data(), sizeof(T), Size, width);
+    } else {
+        detail::dumpPacked(stream, name, width * Size, [&](std::size_t position) {
+            return static_cast<unsigned>(cells[position / width] >> (position % width)) & 1u;
+        });
+    }
 }
 
 struct DumpField {
@@ -762,6 +855,59 @@ std::size_t readAddress(std::string_view text)
 }
 
 } // namespace
+
+void detail::renderLittleEndianBits(std::string* out, const void* data, std::size_t width,
+                                    bool isSigned, unsigned base)
+{
+    if (!width) {
+        out->push_back('0');
+        return;
+    }
+    std::array<std::uint64_t, 64> local;
+    std::vector<std::uint64_t> extra;
+    auto limbs = (width + 63) / 64;
+    if (limbs > local.size()) extra.resize(limbs);
+    auto* words = extra.empty() ? local.data() : extra.data();
+    auto& high = words[limbs - 1];
+    high = 0;
+    std::memcpy(words, data, (width + 7) / 8);
+    const auto mask = wordMask(width - (limbs - 1) * 64);
+    high &= mask;
+    if (base == 10 && isSigned && ((high >> ((width - 1) % 64)) & 1u)) {
+        out->push_back('-');
+        bool carry = true;
+        for (std::size_t i = 0; i < limbs; ++i) {
+            words[i] = ~words[i] + carry;
+            carry = carry && words[i] == 0;
+        }
+        high &= mask;
+    }
+
+    const auto first = out->size();
+    constexpr char digits[] = "0123456789abcdef";
+    do {
+        unsigned __int128 remainder = 0;
+        for (auto i = limbs; i > 0; --i) {
+            const auto dividend = (remainder << 64) | words[i - 1];
+            words[i - 1] = static_cast<std::uint64_t>(dividend / base);
+            remainder = dividend % base;
+        }
+        out->push_back(digits[remainder]);
+        while (limbs && !words[limbs - 1]) --limbs;
+    } while (limbs);
+    std::reverse(out->begin() + first, out->end());
+}
+
+void detail::dumpLittleEndianArray(std::FILE* stream, std::string_view name, const void* data,
+                                   std::size_t stride, std::size_t size, std::size_t width)
+{
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    dumpPacked(stream, name, width * size, [&](std::size_t position) {
+        const auto bit = position % width;
+        const auto byte = bytes[(position / width) * stride + bit / 8];
+        return (byte >> (bit % 8)) & 1u;
+    });
+}
 
 std::uint64_t nextRandom(std::uint64_t& state) noexcept
 {

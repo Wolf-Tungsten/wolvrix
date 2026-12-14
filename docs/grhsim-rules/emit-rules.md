@@ -263,11 +263,11 @@
   | 静态切片有数组源或目标；`assign(x)` 改变存储形状 | 切片取源起点 `max(0,sliceStart)`、目的起点 `max(0,−sliceStart)`，位数取双方剩余宽的最小值。赋值若两端均为相同总宽和叶宽的数组则直接转发，否则起点均为零，按公共长度原生投影，或清零目的后调用 `copyBits` |
   | 位串 `concat(msb,…,lsb)` | 平铺从零开始由低位实参向高位实参累加，实参转目标无符号宽并左移已累积的宽度后按位 OR。平铺的数组实参在目标总宽和源叶宽均 ≤131072 位且源叶数 ≤16 时发原生投影。满足 P-16 位条件时按最多 16 位分组，组内用 32 位无符号暂存再并入结果；`WordGroups` 用 64 位暂存；`PairTree` 以相邻两项的总宽合并并传递孤项 |
   | 元素形态的 `concat` | 先落实已选的重复叶填充，其余同叶宽且偏移对齐时，标量写槽、数组用 `std::copy`，剩余位段调用 `copyBits` |
-  | `copyBits(dst,dstLeaf,dstStart,src,srcLeaf,srcStart,count)` | 两个宽度参数是叶宽，两起点和位数均以位计。源界外视为零，每批最多 64 位，跨叶拆开、尾段掩码后按位 OR 写进已准备且范围足够的目标 |
+  | `copyBits(dst,dstLeaf,dstStart,src,srcLeaf,srcStart,count)` | 两个宽度参数是叶宽，两起点和位数均以位计。源界外视为零，每批最多 64 位，跨叶拆开、尾段掩码后按位 OR 写进已准备且范围足够的目标。数组转为动态长度 `std::span`，同一叶类型的不同数组长度共用复制循环 |
   | `replicate(x,rep)` | 结果为 ≤64 位标量时，重复一位值用无符号谓词掩码截到结果宽，其余窄值先清理源位宽再乘以重复因子。例如 `replicate(4'ha,3)` 用 `0xa * 0x111` 得 `0xaaa`。更宽结果从零累加，按结果宽选类型，原生算术承载至少 32 位，结果超过 131072 位时先将原生源转 `LargeBits`。循环 `0 ≤ i < rep`，把 `x` 左移 `i*源总宽` 后按位 OR。整数 `rep` 与源宽均为正，乘积须可由 `int32_t` 表示且等于结果宽 |
 
 - **例子** `concat(hi:UInt<1>, lo:UInt<64>)` → 65 位累加器把转成 `unsigned _BitInt(65)` 的 `lo` 并到位 0，把同类型的 `hi` 并到位 64。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::assembly`、`scalarConcat`、`repeatBit`、`Lowering::publish`、`projectNative`、`addAssembly`、`declareAssembly`、`makeOperation`、`logicValue`、`signedValue`、`asLarge`、`narrowLarge`；`lib/emit/grhsim-emit/runtime_text.hpp` · `copyBits`、`getWord`、`putWord`、`wordMask`、`toNative`、`fromNative`、`signedBits`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::assembly`、`scalarConcat`、`repeatBit`、`Lowering::publish`、`projectNative`、`addAssembly`、`declareAssembly`、`makeOperation`、`logicValue`、`signedValue`、`asLarge`、`narrowLarge`；`lib/emit/grhsim-emit/runtime_text.hpp` · `copyBits`、`detail::unwrapSpan`、`detail::copyBitsSpan`、`getWord`、`putWord`、`wordMask`、`toNative`、`fromNative`、`signedBits`。
 - **相关代码** `lib/transform/grhsim-simplify/shape-rules.hpp` · `shiftAlwaysInRange`、`sliceHasNoOverlap`、`sameFlatArrayLayout`；`lib/transform/grhsim-partition/shape.cpp` · `inlineProjection`、`planConcat`、`planConcatLeaf`、`useRepeatFill`、`emitProducer`；`lib/dialect/grh/ops.cpp` · `ReplicateDefination::verify`。
 
 ### E-12 局部选择、替换和缓存
@@ -309,7 +309,7 @@
   | 组合更新的各组均有效 | 各组依次将 `offset` 从零按 `offset*轴长+索引` 递推，索引须都小于轴长且使能非零。标量写目标槽，子数组复制到 `offset*子数组叶数` 起的连续段 |
 
 - **例子** 从 `UInt<8>[352][8]` 读取 `registerReadArrayPort(i,j=1)`，其中 `i` 为未证界内的无符号索引 → `i < 352 ? state[static_cast<std::size_t>(i)*8 + 1] : 0`。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::assembly`、`Lowering::publish`、`address`、`readAddress`、`readOrZero`、`cellAt`、`projectNative`、`addAssembly`、`makeOperation`；`lib/emit/grhsim-emit/runtime_text.hpp` · `copyBits`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::assembly`、`Lowering::publish`、`address`、`readAddress`、`readOrZero`、`cellAt`、`projectNative`、`addAssembly`、`makeOperation`；`lib/emit/grhsim-emit/runtime_text.hpp` · `copyBits`、`detail::unwrapSpan`、`detail::copyBitsSpan`。
 - **相关代码** `lib/dialect/grh/ops.cpp` · `ArrayCreateDefination::verify`、`CombArrayUpdateView::CombArrayUpdateView`、`CombArrayUpdateDefination::verifyLayout`；`lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-simplify/shape-rules.hpp` · `foldReadAddress`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`planRowRead`、`emitProducer`。
 
 ### E-14 边沿脉冲与事件门
@@ -347,6 +347,7 @@
 - **参数** 随机状态依次异或自身左移 13、右移 7、左移 17 的结果，重置种子为 `0x9e3779b97f4a7c15`。
 - **例子** 同一 `$time()` 操作在第 7 次求值被访问两轮 → 首次在 `epoch != 7` 时将 epoch 和该操作结果设为 7，下一轮继续读该结果。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::systemFunction`、`Lowering::publish`、`sampleEpoch`、`makeOperation`、`activateSampleNode`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addInput`、`addActivity`、`ActivityPlan::markActive`；`lib/emit/grhsim-emit/runtime_text.hpp` · `nextRandom`、`Runtime::random`、`Runtime::evaluationCount`、`Runtime::beginEval`、`Runtime::reset`、`Runtime::open`。
+- **关联规则** 采样结果作为任务实参时，格式化见 E-16 的 `arg`、`detail::renderBits`、`detail::renderLittleEndianBits`。
 - **相关代码** `lib/dialect/grhsim/ops.cpp` · `functionVerifier`；`include/dialect/grh/system_function.hpp` · `systemFunctionEffect`；`lib/transform/grhsim-partition/shape.cpp` · `planShape`、`planStorageAndScopes`。
 
 ### E-16 系统任务的调用时机与输出
@@ -368,7 +369,7 @@
 
 - **参数** 实参数加字面格式属性存在位达到 128 时用描述符表，空字面格式也计一项。格式字段宽度和精度的上限均为 1048576（含），Real 默认精度 6。
 - **例子** `$strobe("%04h",data)` 的使能有效时注册回调，`data:UInt<8>` 在收敛后为 `0x2a` → 输出 `002a\n`。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::systemTask`、`Lowering::taskArgumentTable`、`Lowering::argument`、`condition`、`displayArgument`、`initialSite`、`makeOperation`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::reactivate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`；`lib/emit/grhsim-emit/runtime_text.hpp` · `arg`、`collectArguments`、`Runtime::task`、`Runtime::taskArguments`、`Runtime::reset`、`Runtime::beginEval`、`Runtime::endEval`、`Runtime::monitor`、`Runtime::strobe`、`Runtime::showMonitor`、`Runtime::showMonitorArguments`、`format`、`fieldNumber`、`takeField`、`renderArgument`、`detail::renderBits`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::systemTask`、`Lowering::taskArgumentTable`、`Lowering::argument`、`condition`、`displayArgument`、`initialSite`、`makeOperation`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::reactivate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`；`lib/emit/grhsim-emit/runtime_text.hpp` · `arg`、`collectArguments`、`Runtime::task`、`Runtime::taskArguments`、`Runtime::reset`、`Runtime::beginEval`、`Runtime::endEval`、`Runtime::monitor`、`Runtime::strobe`、`Runtime::showMonitor`、`Runtime::showMonitorArguments`、`format`、`fieldNumber`、`takeField`、`renderArgument`、`detail::nativeWideLittleEndian`、`detail::renderBits`、`detail::renderLittleEndianBits`。
 - **相关代码** `lib/dialect/grhsim/ops.cpp` · `taskVerifier`、`validConsumerFire`；`lib/transform/grhsim-partition/shape.cpp` · `useTaskArgumentTable`。
 
 ### E-17 DPI 导入、传参与结果发布
@@ -388,6 +389,7 @@
 - **参数** 空类型向量与缺省 `returnType` 按 `logic`，`hasReturn` 默认 false，显式调用返回标记须与导入一致。Logic 返回值不得超过 64 位。`VPI_VECVAL` 缺省未定义，此时运行时头提供 `t_vpi_vecval` 及该宏，已有宿主声明时复用。
 - **例子** `dpiCall(target=r05_packed_logic, fire, enable, x:UInt<96>)`，签名有 96 位 `logic` 输入和输出 → 用两个三字 `t_vpi_vecval` 数组，打包 `x` 后传两数组的 `.data()`，返回后解包输出并发布。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::dpi`、`identifier`、`portableScalarType`、`signedValue`、`condition`、`initialSite`、`Lowering::publish`、`makeOperation`、`finishBatch`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::reactivate`；`lib/emit/grhsim-emit/runtime_text.hpp` · `dpiPack`、`dpiUnpack`。
+- **关联规则** 数组位段在 DPI 调用前后的布局转换见 E-11 的 `getWord`、`putWord`、`detail::copyBitsSpan`。
 - **相关代码** `lib/dialect/grhsim/ops.cpp` · `dpiVerifier`、`verifyDpiSignature`、`dpiSignature`。
 
 ### E-18 守卫写入与状态判变
@@ -416,7 +418,7 @@
 - **参数** 写入检测无独立开关。启用性能计数时，变化的标量写同时增 `touchedScalarStateCount` 和 `touchedWriteCount`，数组写口有任一叶变化时只增一次 `touchedWriteCount`。启用动态计数且有 Compute 写者时置 `grh_count_changed`。批的行阈值（普通 8、共享守卫 2）由 P-20 选择。P-13 的 `-aggregates` 直接 local pass 默认 1。计数默认及 `-elide-perf-counters`、`-dynamic-counts` 见 E-09。
 - **例子** `registerWriteArrayPort(fire,en,i,d)` 写 352 个 1 位叶的状态：在使能成立且 `i<352` 时取 `auto& cell=q[i]`，仅 `d!=cell` 时赋值并通告。若是宽度 352 的标量全写，使用 `grh_runtime::stateDiffers<352,352>(q,d,0)` 判变。
 - **部分维度写入** 对形状 `[3,5,2]`，`registerWriteArrayMaskPort(fire,en,2,j,d,m)` 用两叶数据 `d` 和掩码 `m` 更新一行。事件与使能通过、掩码非零且 `j<5` 时，起始叶为 `20 + j*2`。若 `j` 也恒为 2，则行起始叶为 24。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::write`、`Lowering::groupWrite`、`Lowering::guardedWrite`、`openGuard`、`assignment`、`address`、`arrayWriteLoop`、`arrayWriteBatch`；`lib/emit/grhsim-emit/runtime_text.hpp` · `any`、`stateDiffers`、`stateWord`、`wordMask`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::write`、`Lowering::groupWrite`、`Lowering::guardedWrite`、`openGuard`、`assignment`、`address`、`arrayWriteLoop`、`arrayWriteBatch`；`lib/emit/grhsim-emit/runtime_text.hpp` · `any`、`stateDiffers`、`detail::unwrapSpan`、`detail::stateDiffersSpan`、`stateWord`、`wordMask`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `writeEnable`、`dataOperand`、`useBitRangeWrite`。
 
 ## 活动通知和续轮
@@ -491,7 +493,7 @@
 
 - **参数** 范围默认 `start=0` 和 `count=叶数-start`，标量算一叶。随机标志只用于 Fill，种子只用于 Random 或随机 Fill。初始化和状态导出无独立开关，计数控制见 E-09。
 - **例子** `q:4×UInt<8>` 的首条记录为 `Fill(value=3,start=1,count=2)` 时，先将四叶填 0，再写 `q[1]`、`q[2]` 为 3。若 `q` 在池 0 的槽 2 中，导出表项为 `{"q",0,2,8,false}`，输出 `q=30300` 和换行。
-- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `addState`、`finishStateDump`、`literal`、`clean`、`quoteCpp`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addPhase`；`lib/emit/grhsim-emit/runtime_text.hpp` · `nextRandom`、`Runtime::random`、`Runtime::reset`、`Runtime::closeFiles`、`readmem`、`ReadmemTokens::next`、`detail::visitReadmem`、`detail::parseReadmem`、`detail::readmemDigit`、`readAddress`、`dump`、`renderArgument`、`dumpArray`、`dumpPool`、`dumpFields`。
+- **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `addState`、`finishStateDump`、`literal`、`clean`、`quoteCpp`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addPhase`；`lib/emit/grhsim-emit/runtime_text.hpp` · `nextRandom`、`Runtime::random`、`Runtime::reset`、`Runtime::closeFiles`、`readmem`、`ReadmemTokens::next`、`detail::visitReadmem`、`detail::parseReadmem`、`detail::readmemDigit`、`readAddress`、`dump`、`renderArgument`、`dumpArray`、`detail::dumpPacked`、`detail::dumpLittleEndianArray`、`detail::renderBits`、`detail::renderLittleEndianBits`、`dumpPool`、`dumpFields`。
 - **相关代码** `lib/dialect/grh/builders.cpp` · `stateInitSpec`、`explicitStateInitSpec`、`validateInitSpec`。
 
 ### E-22 端口采样与公开输出发布

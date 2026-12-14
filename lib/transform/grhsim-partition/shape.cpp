@@ -33,10 +33,14 @@ using emit::inlineReadLanes;
 namespace shape_detail {
 
 MergedWrites planMergedWrites(const Graph& graph, const Node& node, const Shape& shape) {
-    MergedWrites writes;
     const auto& activity = shape.activity;
-    if (!activity.eventTwoLayer || activity.perfCounters || activity.dynamicCounts ||
-        shape.sampling || node.members.size() < 2) return writes;
+    if (!activity.eventTwoLayer || activity.perfCounters || activity.dynamicCounts || shape.sampling) return {};
+    return planMergedWrites(graph, node, shape.segmentMaxOps);
+}
+
+MergedWrites planMergedWrites(const Graph& graph, const Node& node, std::size_t segmentMaxOps) {
+    MergedWrites writes;
+    if (segmentMaxOps < 2 || node.members.size() < 2) return writes;
 
     std::size_t epoch = 0;
     for (std::size_t i = 0; i < node.members.size(); ++i) {
@@ -58,7 +62,7 @@ MergedWrites planMergedWrites(const Graph& graph, const Node& node, const Shape&
     }
     std::erase_if(writes, [&](const auto& entry) {
         const auto& [state, span] = entry;
-        if (!span.eligible || span.first == span.last || span.last - span.first >= shape.segmentMaxOps)
+        if (!span.eligible || span.first == span.last || span.last - span.first >= segmentMaxOps)
             return true;
         const auto type = grh::stateLogicalType(graph, state);
         return !type.shape.empty() || type.kind != ValueType::Logic ||
@@ -603,7 +607,7 @@ bool externallyObservesOutputs(const Graph& graph, OperationId op) {
     return task == "finish" || task == "stop" || task == "fatal";
 }
 
-constexpr std::size_t segmentSourceBudget = 256 * 1024;
+constexpr std::size_t segmentSourceBudget = 512 * 1024;
 
 bool placeholder(const Statement& statement) {
     return statement.code.find_first_not_of(" \t\r\n") == std::string::npos;
@@ -746,7 +750,7 @@ std::optional<int64_t> writeGroupId(const Graph& graph, OperationId op) {
 
 GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
                                 const LocalValues& persistent, bool eventTwoLayer, const LocalValues* retained,
-                                GuardPurpose purpose) {
+                                GuardPurpose purpose, std::size_t segmentMaxOps) {
     const bool lowerEvent = eventTwoLayer && purpose == GuardPurpose::Lowering;
     partition::GuardedWrites plan;
     if (!eventTwoLayer && node.kind != partition::NodeKind::Write) return plan;
@@ -799,6 +803,8 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
                 !simplify::constantEnable(graph, writeEnable(graph, op)))
                 runForMember[i] = singles + i;
         }
+        const auto merged = lowerEvent ? shape_detail::planMergedWrites(graph, node, segmentMaxOps)
+                                       : shape_detail::MergedWrites{};
         // Propagate only through data uses. A run is one owner, identified
         // by its first write, even when several of its ports use the value.
         using OwnerSet = std::vector<std::size_t>;
@@ -867,12 +873,17 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
             const auto target = targets.front();
             if (eventTwoLayer && (epochs[i] != epochs[target] || epochs[i] != epochs[targets.back()]))
                 continue;
+            std::size_t mergeSpan = 0;
             if (partition::isRead(kind)) {
-                // Reads inside the guard must still see the round-entry
-                // state. Any earlier write in this node forbids the move.
                 const auto state = partition::stateDeclaration(graph, op);
                 const auto first = firstWrites.find(state);
-                if (first != firstWrites.end() && first->second < target) continue;
+                if (first != firstWrites.end() && first->second < target) {
+                    // Earlier ports update only the candidate. Even the last
+                    // guard reads the entry value before commitWrite runs.
+                    const auto span = merged.find(state);
+                    if (span == merged.end() || targets.back() > span->second.last) continue;
+                    mergeSpan = span->second.last - span->second.first + 1;
+                }
             } else if (operationEffect(graph, op) != OpEffect::Pure) {
                 continue;
             }
@@ -886,6 +897,7 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
                 producers.push_back(i);
                 plan.deferred.insert(value);
             }
+            plan.requiredMergeSpan = std::max(plan.requiredMergeSpan, mergeSpan);
             owners[i] = std::move(targets);
         }
         // A shared input dominates its consumers. At the same insertion
@@ -1939,17 +1951,22 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             }
             const auto& aggregated = eventPublications ? eventPublications->words : legacyWords;
             const auto* rewrite = localPlan ? &localPlan->nodes.at(slot) : nullptr;
+            // A local plan precedes shape options. Diagnostics disable merging,
+            // and a shorter segment can invalidate a previously legal span.
+            const auto mergeLimit = merged.empty() ? 0 : segmentMaxOps;
+            const bool reuseGuards = rewrite && rewrite->guards && rewrite->guards->requiredMergeSpan <= mergeLimit;
             const auto fallback = [&] {
-                if (rewrite && rewrite->guards) return GuardedWrites{};
+                if (reuseGuards) return GuardedWrites{};
                 ValueSet decoderInputs;
                 for (const auto family : node.decodeFamilies)
                     for (const auto& row : schedule.decodeFamilies[family].rows) {
                         decoderInputs.insert(row.result);
                         decoderInputs.insert(schedule.decodeFamilies[family].input);
                     }
-                return planGuardedWrites(graph, node, persistentValues, eventTwoLayer, &decoderInputs);
+                return planGuardedWrites(graph, node, persistentValues, eventTwoLayer, &decoderInputs,
+                                         GuardPurpose::Lowering, mergeLimit);
             }();
-            const auto& guards = rewrite && rewrite->guards ? *rewrite->guards : fallback;
+            const auto& guards = reuseGuards ? *rewrite->guards : fallback;
             const auto lowerNode = [&](bool splitNode) {
                 auto* segments = splitNode ? &shape.nodeSegments[slot] : nullptr;
                 SegmentLocals segmentLocals;

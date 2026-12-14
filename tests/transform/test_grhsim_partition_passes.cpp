@@ -1,3 +1,4 @@
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/load.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
@@ -18,6 +19,7 @@
 #include "transform/pass_factory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cctype>
 #include <charconv>
@@ -2696,9 +2698,13 @@ void testEventWriteCones()
     partition::Node node{partition::NodeKind::Combinational, {},
                          {old, update, first, second, addr, mask, enable, shared, data, write}};
     const auto guards = partition::planGuardedWrites(f.graph, node, {}, true);
-    require(guards.producers.at(second) == std::vector<std::size_t>{1} &&
-            guards.producers.at(write) == std::vector<std::size_t>{7, 8} && guards.deferred.size() == 3,
-            "Sink pure data across a write, retaining the old read, mask, enable and index");
+    require(guards.producers.at(second) == std::vector<std::size_t>{0, 1} &&
+            guards.producers.at(write) == std::vector<std::size_t>{7, 8} && guards.deferred.size() == 4 &&
+            guards.requiredMergeSpan == 2, "Sink entry reads only within a merged span");
+    const auto shortSpan = partition::planGuardedWrites(f.graph, node, {}, true, nullptr,
+                                                         partition::GuardPurpose::Lowering, 1);
+    require(shortSpan.producers.at(second) == std::vector<std::size_t>{1} && !shortSpan.requiredMergeSpan,
+            "A short segment must retain the entry read before the first write");
     const auto cost = partition::planGuardedWrites(f.graph, node, {}, true, nullptr,
                                                   partition::GuardPurpose::PackingCost);
     require(cost.deferred.empty(), "Stage-three motion must not change the packing cost model");
@@ -2739,8 +2745,14 @@ void testSharedWriteCones()
     const auto earlier = f.write("prior", "reg", f.clk, f.data, f.data, 2);
     partition::Node node{partition::NodeKind::Combinational, {}, {old, sum, earlier, first, last}};
     auto plan = partition::planGuardedWrites(f.graph, node, {}, true);
+    require(plan.shared.size() == 1 && plan.shared.front().producers == std::vector<std::size_t>{0, 1},
+            "A shared read may cross an uncommitted candidate update");
+    f.declareRegister("other_reg");
+    f.graph.setAttr(last, "regSymbol", std::string("other_reg"));
+    plan = partition::planGuardedWrites(f.graph, node, {}, true);
     require(plan.shared.size() == 1 && plan.shared.front().producers == std::vector<std::size_t>{1},
-            "Keep the old-state read before an intervening write");
+            "Do not move a read whose last owner follows the commit");
+    f.graph.setAttr(last, "regSymbol", std::string("reg"));
     node.members[2] = first;
     node.members[3] = f.task("barrier", "$display", f.clk, old, true);
     require(partition::planGuardedWrites(f.graph, node, {}, true).shared.empty(),
@@ -2964,6 +2976,30 @@ void testEventSingleLeafCommit()
         code.replace(code.find("next != cell"), 12, "next == cell");
         require(!partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
                 "Verification accepted an inverted cell change bit");
+    }
+}
+
+void testMergedEntryRead()
+{
+    EventFixture f;
+    const auto read = f.read("old", "reg");
+    const auto update = f.invert("increment", f.value(read));
+    const auto first = f.write("clear", "reg", f.clk, f.data, f.data, 0);
+    const auto last = f.write("sample", "reg", f.clk, f.enable, f.value(update), 1);
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+    const auto node = ownerOf(schedule, first);
+    require(local.nodes[node].guards && local.nodes[node].guards->requiredMergeSpan == 2,
+            "Expected the private read to depend on both writes merging");
+    for (const auto [limit, counts] : {std::pair{2, false}, {1, false}, {2, true}}) {
+        const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, counts, &local,
+                                                true, false, true, true, false, limit);
+        const auto& body = shape.nodes[node];
+        const bool merged = limit == 2 && !counts;
+        require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty() &&
+                (activityStatement(body, read).find("grh_state_") == std::string::npos) == merged &&
+                (activityStatement(body, last).find("grh_next_") != std::string::npos) == merged,
+                "Entry reads must return to their original position when merging is disabled");
     }
 }
 
@@ -3412,8 +3448,8 @@ void testEventArrayWriteAddress()
     };
     const auto& fixedCode = body(fixedRow);
     require(fixedCode.find(".data() + (24);") != std::string::npos && fixedCode.find(" != 0)") != std::string::npos &&
-            fixedCode.find("std::memcmp(destination, source, 2 * sizeof(std::uint8_t))") != std::string::npos &&
-            fixedCode.find("std::memmove(destination, source, 2 * sizeof(std::uint8_t))") != std::string::npos &&
+            fixedCode.find("grh_runtime::updateBytes<2>(destination, source)") != std::string::npos &&
+            fixedCode.find("std::mem") == std::string::npos &&
             fixedCode.find(" < 3)") == std::string::npos && fixedCode.find(" < 5)") == std::string::npos,
             "A bulk write must compare and copy exactly two leaves from row (2,2) under its enable");
     const auto& mixedCode = body(mixedRow);
@@ -3907,6 +3943,54 @@ void testEventActivityPlanRoundTrip()
         };
         sharedModel(false);
         sharedModel(true);
+        if (!counts && !detail::firrtlProvenanceEnabled()) {
+            auto config = options;
+            config.gsimByteNodeBudget = 1;
+            auto test = byteShape;
+            const auto setBody = [&](std::size_t slot, std::string body) {
+                const auto node = memoryPlan.compute[slot];
+                test.nodes[node] = {{{}, std::move(body)}};
+                test.nodeSegments[node] = {};
+                test.nodePrologues[node].clear();
+                test.nodeEpilogues[node].clear();
+            };
+            // Six clones may share a wide row. Five with the same fixed size may not.
+            for (std::size_t slot = 8; slot < 25; ++slot) {
+                const auto bytes = slot < 14 ? 3 : 6;
+                std::string body = "grh_runtime::updateBytes<" + std::to_string(bytes) +
+                                   ">(destination, source);\n";
+                body += "std::memmove(destination, source, " + std::to_string(slot < 20 ? 20 : 21) +
+                        "U * sizeof(std::uint8_t));\n";
+                for (int i = 0; i < 100; ++i)
+                    body += "grh_storage_0[" + std::to_string(100 * slot + i) + "] = 1U;\n";
+                setBody(slot, std::move(body));
+            }
+            const std::array<std::string, 3> notifications{
+                "change_bit", "static_cast<std::uint8_t>(change_bit << 3)",
+                "static_cast<std::uint8_t>(-change_bit) & 5U"};
+            for (std::size_t i = 0; i < notifications.size(); ++i) {
+                const auto& bits = notifications[i];
+                setBody(i + 1, "const std::uint8_t change_bit = changed;\n"
+                    "pendingByte |= " + bits + " & eligibleByte;\n"
+                    "again |= (" + bits + " & ~active_[1]) != 0;\n"
+                    "active_[1] |= " + bits + ";\n");
+            }
+            const auto result = partition::planSkeleton(g, memoryPlan, std::move(test), config, 1);
+            std::string code;
+            for (const auto& function : result.functions)
+                for (const auto& statement : function.statements) code += statement.code;
+            require(countText(code, "grh_runtime::updateBytes<3>") == 1 &&
+                    countText(code, "grh_runtime::updateBytes<6>") == 6 &&
+                    countText(code, "20U * sizeof(std::uint8_t)") == 2 &&
+                    countText(code, "21U * sizeof(std::uint8_t)") == 5,
+                    "Wide outlined clones must respect fixed sizes and the six-site threshold");
+            const auto helper = std::ranges::find(result.functions, "compute_shared_mask_0", &emit::ModelFunction::name);
+            require(helper != result.functions.end() &&
+                    code.find("compute_shared_mask_0(1U, 14U, kSharedParams_0 + 0") != code.npos &&
+                    helper->tableDefinition.find("    {1U,},\n    {8U,},\n    {5U,},") != code.npos &&
+                    countText(code, "static_cast<std::uint8_t>(-change_bit) & static_cast<std::uint32_t>(p.f0)") == 3,
+                    "Bare, shifted and multibit notifications must share one mask column in slot order");
+        }
         const auto model = partition::planSkeleton(g, memoryPlan, std::move(byteShape), options, 1);
         std::string caller, batches;
         std::size_t accumulators = 0;
@@ -5114,6 +5198,7 @@ int main()
         testEventConstantWrites();
         testPublicationCosts();
         testEventSingleLeafCommit();
+        testMergedEntryRead();
         testEventScalarCommit();
         testHandBuiltEventMixedPlanRoundTrip();
         testEventActivityPlanRoundTrip();

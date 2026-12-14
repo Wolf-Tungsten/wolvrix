@@ -3025,7 +3025,7 @@ void testSourceBudgetSegmentation() {
     const auto first = input(graph, "first", 64);
     const auto second = input(graph, "second", 64);
     std::vector<OperationId> calls;
-    for (std::size_t i = 0; i < 8; ++i) {
+    for (std::size_t i = 0; i < 16; ++i) {
         const auto call = op(graph, grh::op::systemTask, "wide_display_" + std::to_string(i), {enable});
         for (std::size_t j = 0; j < 900; ++j)
             graph.addOperand(call, (i + j) % 2 == 0 ? first : second);
@@ -3066,7 +3066,8 @@ void testArrayUpdateSegmentation() {
     const auto result = graph.createTemporaryValue(logic(32, {2}));
     op(graph, grh::op::arrayCreate, "base", {first, second}, {base});
     const auto update = op(graph, grh::op::combArrayUpdate, "update", {base}, {result});
-    constexpr std::size_t updates = 4100;
+    // Keep the expanded update above the 512 KiB source budget.
+    constexpr std::size_t updates = 8200;
     for (std::size_t i = 0; i < updates; ++i) {
         const bool odd = i % 2 != 0;
         graph.addOperand(update, odd ? secondEnable : firstEnable);

@@ -154,7 +154,7 @@
   | 事件模式的叶段 K 有 `callGuards[K]` | 在该调用点判断已在前段取值的写使能，例如 `if (frame.grh_write_enabled_3053) compute_node_245581_segment_3(again, frame);`。关闭时整个叶段跳过。调用进入批函数时条件随调用一起分批。 |
   | `shape.nodeSegments[N].fields` 非空 | 声明 `GRHFrame_N` 类型，分段正文构造一个帧供各段共用。段函数的帧和其他独立引用形参使用 `__restrict__`。每个有更新的活动字用段内 `std::uint64_t grh_seg_active_mask_…` 累加，段尾向帧按位或一次。普通模式从零开始，动态计数从帧中先前的值开始，以保留重复激活尝试的计数。 |
 
-- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647，并控制批处理。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。成员阈值由 Shape 的 `-segment-max-ops` 控制，省略时 `event-two-layer` 为 4,096，旧模式沿用 `maxFunctionOps`。事件模式另按 256 KiB 源码预算尝试切段。独立 `--segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 可传正整数覆盖，省略时不转发。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
+- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647，并控制批处理。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。成员阈值由 Shape 的 `-segment-max-ops` 控制，省略时 `event-two-layer` 为 4,096，旧模式沿用 `maxFunctionOps`。事件模式另按 512 KiB 源码预算尝试切段。独立 `--segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 可传正整数覆盖，省略时不转发。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
 - **例子** 节点 1071 有两段且共用帧字段，未启用活动字和动态计数 → `GRHFrame_1071 frame;`，逐次调用 `compute_node_1071_segment_0(changed, frame)` 和 `compute_node_1071_segment_1(changed, frame)`，尾序可读取帧上的通知掩码。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`、`addInput`、`addEvent`、`addOutput`、`addPhase`、`addCone`、`dirtyDispatch`、`computeFrame`、`takeComputeBody`、`localizeActivity`、`addCompute`、`addLegacyComputeWord`、`addStraightComputeWord`、`addSwitchComputeWord`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
@@ -176,7 +176,7 @@
 
 ### E-08 Compute 活动字分派
 
-- **同构槽共享**　仅在关闭溯源、动态计数、性能计数与状态采样时，按槽号扫描未切段槽体，内联与外提分开成组。排除外部条件、帧、任务、表和编译期表达式等依赖。保留池名和裸位宽及移位，按首次出现顺序规范化局部名（含归并写候选 `grh_next_<stateId>` 与 `grh_write_enabled_<序号>`，其他 `grh_write_` 名称拒绝共享），仅抽取数组常数下标、`activateWord` 和 `activateBackward` 的首参数及无符号字面量。内联规范化正文至少 560 字节、至少 32 槽且有 1 到 36 个不同变化列时共享函数。外提阈值依次为 120 字节、2 槽和 1 到 96 列。未命中仍生成原父函数。引用 `pendingByte` 或 `eligibleByte` 时传入可更新的字节引用和只读资格字节。仅当正文含独立标识符 `again` 时增加 `bool& again` 形参，逐位和连续派发均传入同一续轮标志。
+- **同构槽共享**　仅在关闭溯源、动态计数、性能计数与状态采样时，按槽号扫描未切段槽体，内联与外提分开成组。排除外部条件、帧、任务、表和编译期表达式等依赖。保留池名和裸位宽及移位，按首次出现顺序规范化局部名（含归并写候选 `grh_next_<stateId>` 与 `grh_write_enabled_<序号>`，其他 `grh_write_` 名称拒绝共享），仅抽取数组常数下标、`activateWord` 和 `activateBackward` 的首参数及无符号字面量。内联规范化正文至少 360 字节、至少 20 槽且有 1 到 48 个不同变化列时共享函数。外提正文至少 120 字节，2～5 槽允许 1 到 96 列，至少 6 槽允许 1 到 384 列。允许 `grh_runtime::` 与 `std::mem` 调用，模板实参及 `sizeof` 前的倍数留在结构键中，例如 `updateBytes<3>` 与 `updateBytes<6>` 分组不同。仅在共享候选中，将单比特通知 `change_bit` 和 `static_cast<std::uint8_t>(change_bit << D)`（D 为 1～7）统一成 `static_cast<std::uint8_t>(-change_bit) & M`，M 分别为 `1U` 和 `2^D` 的无符号字面量，与多位通知共用掩码列。未命中仍生成原父函数。引用 `pendingByte` 或 `eligibleByte` 时传入可更新的字节引用和只读资格字节。仅当正文含独立标识符 `again` 时增加 `bool& again` 形参，逐位和连续派发均传入同一续轮标志。
 - **共享参数表**　常量留在函数内，相同列共用字段。各列按最大值选最窄无符号类型，按宽度降序稳定排列。每行自然对齐，静态断言行大小等于字段总字节数向上取整到首字段宽度的倍数。例如 8、2、1 字节三列共 11 字节，行步长为 16 字节。下标还原为 `size_t`，任一 `ULL` 或超过 32 位的列还原为 `uint64_t`，其余为 `uint32_t`。
 - **连续派发**　同字节内至少两个相邻同组槽且参数行号连续时，生成一次 `compute_shared_mask_J` 调用。无快照依赖时，将 `pendingByte` 右移到段首并截取段宽，非零才调用，循环按最低置位索引首行起的行表并清位。依赖快照时传入段首位、原位段掩码、首行指针、快照和资格，每次从实时快照取段内未执行的最低位，先标记再执行，允许向前唤醒。例如位 2、3 对应行 8、9，位 2 唤醒位 3 后，位 3 用行 `8+(3−2)`。孤立槽调用 `compute_shared_J`。各组按实际调用形态生成函数，同一张表只定义一次。
 
@@ -417,7 +417,7 @@
   | 标量，无掩码或有掩码 | 候选分别为数据、`(old & ~mask) \| (data & mask)`。非 Logic 或不超过 64 位时归一化后用 `next != old`。Logic 超过 64 位时比较位段，数据、掩码的位偏移均为 0。 |
   | 数组，P-13 已选直接单叶 | 直接用 `auto& cell` 定位，按 P-17 选择直存、掩码通知或判变分支。 |
   | 两层事件分图，逐口生成的索引数组写 | 从每轴的 IR 操作数追溯字面常量及等宽 assign。已知非负且小于该轴长度时，把坐标乘以后续所有轴长度的乘积，计入常量叶偏移。内部无形状二态无符号 Logic、位宽 w 在 1 到 62 且 `2^w ≤ 轴长` 时省去该轴检查。动态项按各自后缀步长相加。例如形状 `[3,8,2]` 写行 `(i,j)` 的叶偏移为 `16*i + 2*j`，内部 3 位无符号 j 可免检。公开输入、双向口及其他未证界内的轴保留严格上界，表驱动写按每行实际操作数取址。 |
-  | 数组，连续多叶且无掩码；数据与目标范围的总宽和 ≤64 位逻辑叶宽均相同 | 源和目的均为相同无符号承载类型的扁平叶序列。用 `std::memcmp` 一次比较该范围，有变化才 `std::memmove` 整段并通知一次。整数组写从叶 0 开始，子数组写从已检查的扁平偏移开始。 |
+  | 数组，连续多叶且无掩码；数据与目标范围的总宽和 ≤64 位逻辑叶宽均相同 | 源和目的均为相同无符号承载类型的扁平叶序列。总长 1～16 字节用 `grh_runtime::updateBytes<Bytes>(destination, source)`，先以 `memcpy` 读完首尾一至两个无符号字，再在不等时写回并通知一次。两字可重叠，如 6 字节用偏移 0 和 2 的两个 4 字节字。更长范围用 `std::memcmp` 比较，有变化才 `std::memmove` 整段并通知一次。整数组写从叶 0 开始，子数组写从已检查的扁平偏移开始。 |
   | 数组，通用单叶或连续子数组、填充 | 扁平行首为已索引的行序乘剩余叶数。按数组下标取数据／掩码叶，或从标量位串按目的叶宽移位取段。剩余一叶偏移为 0，剩余多叶为 `i*目的叶宽`。Fill 的数据总宽等于目的叶宽时复用第 0 叶或低位段。叶宽不超过 64 位走归一化比较，超过 64 位走位段比较。无掩码且源叶宽等于目标宽的宽叶路径直接赋源叶。单叶立即通知，多叶累积 `write_changed` 后通知。 |
   | 位段判变，P-17 | `stateDiffers<Width,DataWidth,MaskWidth>` 的宽度分别是目的、数据、掩码的叶宽，`MaskWidth=0` 省掩码。偏移以位计。每 64 位取字、异或、按可选掩码过滤，末字屏蔽目的宽度以外的位，有差异即返回。标量界外为零，数组可按叶号跨叶取字。小端原生宽值先读至多 8 字节，非字节对齐且仍有数据时补一个后继字节，并清填充位。窄值或其他端序移位取字，`LargeBits` 从可用 limbs 拼字。 |
   | P-20 已定写批 | 两层事件模式在当前作用域直接发射，旧模式用立即调用的按引用捕获 `noinline` lambda 承载批。表形态无变化列时按固定次数循环，有变化列时从 constexpr 行表取池下标；非表形态逐句发射。两者均保持原写口顺序及来源覆盖。 |

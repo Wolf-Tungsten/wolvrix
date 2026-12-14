@@ -119,6 +119,17 @@ void checkScan(std::string_view name)
 
 void checkGsimByte()
 {
+    for (bool changed : {false, true}) {
+        for (unsigned mask = 0; mask < 8; ++mask) {
+            GsimByte shared, direct;
+            shared.wakeGate_ = direct.wakeGate_ = changed;
+            shared.active_[5] = direct.active_[6] = mask;
+            const auto expected = changed ? ((mask & 1) | ((mask & 2) ? 8 : 0) | ((mask & 4) ? 5 : 0)) : 0;
+            if (shared.p_compute(false) != direct.p_compute(false) || shared.active_[1] != expected ||
+                shared.active_ != direct.active_ || shared.executed_.size() != direct.executed_.size())
+                throw std::runtime_error("Shared byte notifications differ from unshared slots");
+        }
+    }
     GsimByte chain;
     chain.wakeGate_ = true;
     chain.activateWord(0, std::uint64_t{1} << 34);

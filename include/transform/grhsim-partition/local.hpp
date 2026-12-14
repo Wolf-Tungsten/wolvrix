@@ -99,6 +99,9 @@ struct GuardedWrites {
     std::vector<SharedWriteCone> shared;
     LocalValues sharedValues; // Moved assignments, with declarations in the enclosing scope.
 
+    // A moved entry-state read can depend on deferring a whole write span.
+    std::size_t requiredMergeSpan = 0;
+
     bool operator==(const GuardedWrites&) const = default;
 };
 

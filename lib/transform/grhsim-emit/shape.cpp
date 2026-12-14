@@ -1393,10 +1393,15 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     if (cells > 1 && !masked && leaf.kind == ValueType::Logic && leaf.width <= 64 &&
         dataStorage.kind == ValueType::Logic && !dataStorage.shape.empty() &&
         dataStorage.leafWidth() == leaf.width && dataStorage.width == cells * leaf.width) {
-        const auto bytes = number(cells) + " * sizeof(" + uintType(leaf.width) + ")";
-        return scoped(guard, preparationWithSample +
+        const auto pointers = preparationWithSample +
             "auto* destination = " + state.member + ".data() + (" + access.offset + ");\n" +
-            "const auto* source = " + data + ".data();\n" +
+            "const auto* source = " + data + ".data();\n";
+        const auto total = cells * (leaf.width <= 8 ? 1 : leaf.width <= 16 ? 2 : leaf.width <= 32 ? 4 : 8);
+        if (total <= 16)
+            return scoped(guard, pointers +
+                guarded("grh_runtime::updateBytes<" + number(total) + ">(destination, source)", notify));
+        const auto bytes = number(cells) + " * sizeof(" + uintType(leaf.width) + ")";
+        return scoped(guard, pointers +
             guarded("std::memcmp(destination, source, " + bytes + ") != 0",
                     "std::memmove(destination, source, " + bytes + ");\n" + notify));
     }

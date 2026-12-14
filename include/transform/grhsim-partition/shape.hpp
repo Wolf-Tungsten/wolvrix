@@ -16,7 +16,7 @@ bool useBranchlessStateWrite(const core::Graph& graph, core::OperationId write, 
 
 GuardedWrites planGuardedWrites(const core::Graph& graph, const Node& node, const LocalValues& persistent,
                                 bool eventTwoLayer = false, const LocalValues* retained = nullptr,
-                                GuardPurpose purpose = GuardPurpose::Lowering);
+                                GuardPurpose purpose = GuardPurpose::Lowering, std::size_t segmentMaxOps = 4096);
 
 emit::Shape planShape(const core::Design& design, const core::Graph& graph, const Schedule& schedule,
                      std::size_t threads, std::size_t maxFunctionOps = 64,

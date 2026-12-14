@@ -203,6 +203,14 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
                     std::to_string(slot == 34 ? 8 : 0) + "U;\n";
                 code.append(options.gsimByteNodeBudget + 1, ' ');
             }
+            if (!allGated && slot >= 40 && slot <= 50 && slot % 8 < 3) {
+                // Emit the same notifications once outlined and once inline.
+                const std::array<std::string, 3> bits{"change_bit", "static_cast<std::uint8_t>(change_bit << 3)",
+                                                      "static_cast<std::uint8_t>(-change_bit) & 5U"};
+                code = "executeByte(" + std::to_string(slot) + "U, pendingByte);\n"
+                       "const std::uint8_t change_bit = wakeGate_;\nactive_[1] |= " + bits[slot % 8] + ";\n";
+                if (slot < 48) code.append(options.gsimByteNodeBudget + 1, ' ');
+            }
             shape.nodes[node] = {{{}, std::move(code)}};
             shape.nodeDispatchStatements[node] = 1;
             continue;
@@ -224,14 +232,14 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
         for (const auto& function : skeleton.functions) {
             if (function.name.starts_with("compute_shared_")) {
                 ++shared;
-                require(function.name == "compute_shared_mask_0" &&
+                require(function.name == "compute_shared_mask_" + std::to_string(shared - 1) &&
                         function.parameters.find("std::uint8_t& pendingByte") != std::string::npos,
-                        "An outlined pair needs just one pending-mask helper");
+                        "Each outlined group needs just one pending-mask helper");
             } else {
                 require(function.parameters.find('&') == std::string::npos, "Escaping byte dispatch state");
             }
         }
-        require(shared == (allGated ? 0 : 1), "Unexpected number of shared helpers");
+        require(shared == (allGated ? 0 : 2), "Unexpected number of shared helpers");
         const auto checkReturn = [&](std::size_t slot, std::string type, bool pending) {
             const auto helper = "compute_node_" + std::to_string(fixture.schedule.compute[slot]);
             const auto function = std::ranges::find(skeleton.functions, helper, &emit::ModelFunction::name);

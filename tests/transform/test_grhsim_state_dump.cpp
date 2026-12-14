@@ -6,12 +6,34 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <string>
 
 namespace {
+template<std::size_t Bytes>
+bool checkUpdates()
+{
+    for (int shift : {-1, 0, 1}) {
+        std::array<unsigned char, Bytes + 4> data{};
+        for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<unsigned char>(i);
+        auto expected = data;
+        auto* dst = data.data() + 2;
+        const auto* src = dst + shift;
+        std::memmove(expected.data() + 2, expected.data() + 2 + shift, Bytes);
+        if (grh_runtime::updateBytes<Bytes>(dst, src) != (shift != 0) || data != expected) return false;
+        for (std::size_t i = 0; i < Bytes; ++i) {
+            dst[i] ^= 1;
+            if (!grh_runtime::updateBytes<Bytes>(dst, expected.data() + 2) || data != expected ||
+                grh_runtime::updateBytes<Bytes>(dst, expected.data() + 2)) return false;
+        }
+    }
+    if constexpr (Bytes < 16) return checkUpdates<Bytes + 1>();
+    return true;
+}
+
 #if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 128
 template<unsigned Width>
 bool checkWords()
@@ -166,6 +188,7 @@ std::string dump(const GrhSIM_dump& model)
 
 int main()
 {
+    if (!checkUpdates<1>()) return 1;
 #if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 4096
     if (!checkRenderLimits() || !checkWide<65>() || !checkWide<95>() || !checkWide<128>() ||
         !checkWide<345>() || !checkWide<512>() || !checkWide<4096>() || !checkPacked()) {

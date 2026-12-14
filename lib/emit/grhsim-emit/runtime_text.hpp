@@ -98,6 +98,34 @@ typedef struct t_vpi_vecval {
 
 namespace grh_runtime {
 
+// Load both ends before either store, including for overlapping source and
+// destination. The two words cover the range without reading past its end.
+template<std::size_t Bytes>
+[[gnu::always_inline]] inline bool updateBytes(void* dst, const void* src)
+{
+    static_assert(Bytes >= 1 && Bytes <= 16);
+    using Word = std::conditional_t<(Bytes >= 8), std::uint64_t,
+                 std::conditional_t<(Bytes >= 4), std::uint32_t,
+                 std::conditional_t<(Bytes >= 2), std::uint16_t, std::uint8_t>>>;
+    using Tail = std::conditional_t<Bytes == 3, std::uint8_t, Word>;
+    constexpr auto offset = Bytes - sizeof(Tail);
+    Word d0, s0;
+    std::memcpy(&d0, dst, sizeof(Word));
+    std::memcpy(&s0, src, sizeof(Word));
+    if constexpr (Bytes == sizeof(Word)) {
+        if (d0 == s0) return false;
+    } else {
+        Tail d1, s1;
+        auto* end = static_cast<std::byte*>(dst) + offset;
+        std::memcpy(&d1, end, sizeof(Tail));
+        std::memcpy(&s1, static_cast<const std::byte*>(src) + offset, sizeof(Tail));
+        if (((d0 ^ s0) | (d1 ^ s1)) == 0) return false;
+        std::memcpy(end, &s1, sizeof(Tail));
+    }
+    std::memcpy(dst, &s0, sizeof(Word));
+    return true;
+}
+
 template<class Word, std::size_t Count, class Bits>
 void dpiPack(std::array<Word, Count>& words, const Bits& bits)
 {

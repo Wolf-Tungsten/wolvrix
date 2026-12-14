@@ -1114,6 +1114,34 @@ bool localIdentifier(std::string_view token)
     return false;
 }
 
+// Only normalize the candidate copy. Unshared slots retain byteBits' direct shifts.
+void normalizeByteBits(std::string& text)
+{
+    constexpr std::string_view cast = "static_cast<std::uint8_t>(";
+    constexpr std::string_view shift = " << ";
+    constexpr std::string_view bit = "change_bit";
+    constexpr std::string_view mask = "static_cast<std::uint8_t>(-change_bit) & ";
+    for (std::size_t pos = 0; (pos = text.find(bit, pos)) != text.npos;) {
+        const std::string_view src = text;
+        const auto before = src.substr(0, pos);
+        const auto after = src.substr(pos + bit.size());
+        const auto digit = shift.size();
+        if (before.ends_with(cast) && after.starts_with(shift) && after.size() >= digit + 2 &&
+            after[digit] >= '1' && after[digit] <= '7' && after[digit + 1] == ')') {
+            pos -= cast.size();
+            const auto value = std::to_string(1U << (after[digit] - '0')) + "U";
+            text.replace(pos, cast.size() + bit.size() + shift.size() + 2, std::string(mask) + value);
+            pos += mask.size() + value.size();
+        } else if ((before.ends_with("|= ") && (after.starts_with(';') || after.starts_with(" & "))) ||
+                   (before.ends_with('(') && after.starts_with(" & ~"))) {
+            text.replace(pos, bit.size(), std::string(mask) + "1U");
+            pos += mask.size() + 2;
+        } else {
+            pos += bit.size();
+        }
+    }
+}
+
 SharedBody parseSharedBody(const Code& local)
 {
     std::string text;
@@ -1122,11 +1150,12 @@ SharedBody parseSharedBody(const Code& local)
         text += '\n';
     }
     for (const auto excluded : {"compute_node_", "frame.",
-            "grh_decode", "grh_value_changed_", "grh_state_changed_", "grh_runtime::", "grh_task",
-            "model_.", "std::mem", "std::string", "constexpr", "consteval", "grh_seg_",
+            "grh_decode", "grh_value_changed_", "grh_state_changed_", "grh_task",
+            "model_.", "std::string", "constexpr", "consteval", "grh_seg_",
             "grh_local_", "\"", "'", "has_event", "activeByte", "//", "/*", "\x1d", "\x1e"})
         if (text.find(excluded) != text.npos) return {};
 
+    normalizeByteBits(text);
     std::unordered_map<std::string_view, std::size_t> locals;
     SharedBody body;
     body.key.reserve(text.size());
@@ -1160,7 +1189,9 @@ SharedBody parseSharedBody(const Code& local)
             (letter(src[start - 2]) || digit(src[start - 2]) || src[start - 2] == ']');
         const bool word = (before.ends_with("activateWord(") || before.ends_with("activateBackward(")) &&
                           src[i] == ',';
-        const bool literal = token.ends_with('U') || token.ends_with("ULL");
+        // Keep template sizes and byte counts part of the structural key.
+        const bool fixed = (before.ends_with('<') && src[i] == '>') || src.substr(i).starts_with(" * sizeof(");
+        const bool literal = !fixed && (token.ends_with('U') || token.ends_with("ULL"));
         if (!literal && !subscript && !word) {
             body.key += token;
             continue;
@@ -1219,18 +1250,18 @@ std::vector<SharedCall> shareBodies(Skeleton& model, const std::vector<SharedBod
     std::array<std::unordered_map<std::string_view, std::vector<std::size_t>>, 2> cohorts;
     for (std::size_t slot = 0; slot < bodies.size(); ++slot) {
         const auto& body = bodies[slot];
-        if (!body.integers.empty() && body.key.size() >= (body.outlined ? 120 : 560))
+        if (!body.integers.empty() && body.key.size() >= (body.outlined ? 120 : 360))
             cohorts[body.outlined][body.key].push_back(slot);
     }
     std::size_t group = 0;
     for (std::size_t slot = 0; slot < bodies.size(); ++slot) {
         const auto& first = bodies[slot];
-        const std::size_t minSites = first.outlined ? 2 : 32;
-        const std::size_t maxFields = first.outlined ? 96 : 36;
+        const std::size_t minSites = first.outlined ? 2 : 20;
         const auto& pool = cohorts[first.outlined];
         const auto it = pool.find(first.key);
         if (it == pool.end() || it->second.front() != slot || it->second.size() < minSites) continue;
         const auto& slots = it->second;
+        const std::size_t maxFields = first.outlined ? (slots.size() >= 6 ? 384 : 96) : 48;
         struct Field {
             std::size_t column;
             unsigned bytes;
@@ -1431,7 +1462,8 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
     const auto bytes = (schedule.compute.size() + 7) / 8;
     constexpr std::size_t bytesPerWord = activityWordBits / 8;
     const auto words = (bytes + bytesPerWord - 1) / bytesPerWord;
-    std::vector<std::vector<ModelFunction>> helpers(bytes);
+    std::vector<std::vector<ModelFunction>> sharedHelpers(bytes);
+    std::vector<std::vector<ModelFunction>> outlinedHelpers(bytes);
     Code groups(bytes);
     std::vector<std::string_view> gates(bytes);
     struct ByteHeader {
@@ -1454,7 +1486,7 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
                 plan::isSmallComputeNode(shape, node, !options.dynamicCounts) : shape.nodeSegments[node].ends.empty();
             auto origin = nodeOrigin(schedule, node, provenance);
             auto& local = bodies[slot];
-            auto& functions = helpers[slot / 8];
+            auto& functions = outlinedHelpers[slot / 8];
             local = takeComputeBody(functions, shape, node, options.dynamicCounts,
                                     options.maxFunctionOps, provenance, origin);
             std::size_t size = 0;
@@ -1469,11 +1501,11 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
             }
         }
     });
-    const auto calls = shareBodies(model, candidates, helpers);
+    const auto calls = shareBodies(model, candidates, sharedHelpers);
     for (std::size_t slot = 0; slot < candidates.size(); ++slot) {
         if (!candidates[slot].outlined || calls[slot].group != partition::noNode) continue;
         auto& local = bodies[slot];
-        const auto call = addByteNode(helpers[slot / 8], schedule.compute[slot], std::move(local), {});
+        const auto call = addByteNode(outlinedHelpers[slot / 8], schedule.compute[slot], std::move(local), {});
         local = {"            " + call};
     }
     candidates.clear();
@@ -1581,7 +1613,7 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
         }
         const bool singleWord = same && end - begin == bytesPerWord;
         if (!singleWord) addByteGuards(groups, gates, begin, end, options.dynamicCounts, allGated, uniformGate);
-        for (auto i = begin; i < end; ++i) appendFunctions(model.functions, std::move(helpers[i]));
+        for (auto i = begin; i < end; ++i) appendFunctions(model.functions, std::move(sharedHelpers[i]));
         Code batch(std::make_move_iterator(groups.begin() + begin), std::make_move_iterator(groups.begin() + end));
         auto origin = scaffold(firstOrigin(batch));
         const auto name = "p_compute_batch_0_" + std::to_string(events.body.size() - 1);
@@ -1621,6 +1653,7 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
     } else {
         addFunction(model.functions, "bool", "p_compute", "bool has_event", events.finish());
     }
+    for (auto& group : outlinedHelpers) appendFunctions(model.functions, std::move(group));
 }
 
 } // namespace

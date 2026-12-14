@@ -57,6 +57,10 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options)
         std::size_t bytes = 0;
         while (first + count < functions.size() && count < options.maxTuFunctions) {
             const auto& function = functions[first + count];
+            // Keep the first outlined body out of the dispatcher's translation unit.
+            if (count && options.dispatch == emit::ComputeDispatch::GsimByte &&
+                functions[first + count - 1].name == "p_compute" && function.name.starts_with("compute_node_"))
+                break;
             std::size_t next = 128 + function.name.size() + function.parameters.size();
             for (const auto& statement : function.statements) {
                 next += statement.code.size() + 8;

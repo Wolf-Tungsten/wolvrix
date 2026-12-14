@@ -30,6 +30,7 @@ struct WriteSpan {
     bool eligible = true;
 };
 using MergedWrites = std::unordered_map<core::OperationId, WriteSpan, core::OperationIdHash>;
+MergedWrites planMergedWrites(const core::Graph& graph, const Node& node, std::size_t segmentMaxOps);
 MergedWrites planMergedWrites(const core::Graph& graph, const Node& node, const emit::Shape& shape);
 
 // One planner per Compute box. Number groups in signature order and count

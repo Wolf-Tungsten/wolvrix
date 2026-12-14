@@ -565,6 +565,7 @@ void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const M
     for (const auto& function : functions) {
         out << '\n';
         if (!provenance) {
+            if (!function.tableDefinition.empty()) out << function.tableDefinition << '\n';
             writeSignature(out, function, prefix);
             out << "\n{\n";
             for (const auto& statement : function.statements) indent(out, statement.code);

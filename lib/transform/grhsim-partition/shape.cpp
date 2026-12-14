@@ -107,7 +107,7 @@ void PublicationPlanner::state(const Graph& graph, OperationId operation, std::s
     const auto& activity = shape_.activity;
     const auto type = grh::stateLogicalType(graph, stateDeclaration(graph, operation));
     const bool eligible = !activity.dynamicCounts && !activity.perfCounters && !shape_.sampling &&
-        type.shape.empty() && (commit || useBranchlessStateWrite(graph, operation, type, activity, index, slot_, false));
+        (commit ? type.shape.empty() : useBranchlessStateWrite(graph, operation, type, activity, index, slot_, false));
     Activity::Notification key;
     for (const auto& raw : activity.stateMasks(index, operation)) {
         auto mask = activity.stateMask(raw, slot_);
@@ -126,16 +126,22 @@ void PublicationPlanner::state(const Graph& graph, OperationId operation, std::s
         key.outputBlocks = it->second;
     }
     if (!key.words.empty() || key.eventResample || !key.eventBlocks.empty() || key.notifyOutput)
-        candidates_[std::move(key)].push_back({operation, {}});
+        candidates_[std::move(key)].push_back({operation, {}, commit});
 }
 
 void PublicationPlanner::finish(Activity::NodePublications& plan) {
     for (const auto& [target, sites] : candidates_) {
+        const auto count = sites.size();
+        const auto cost = target.words.size() + target.eventResample + target.notifyOutput +
+            !target.eventBlocks.empty() + !target.outputBlocks.empty() + !target.portBlocks.empty();
+        const bool commits = std::ranges::all_of(sites, &Site::commit);
+        const bool groupSites = count >= 2 && (commits ? cost >= 2 || count >= 5
+                                                       : count * cost >= count + cost + 2);
         if (!target.readsProducer)
             for (const auto& mask : target.words) include(mask);
-        if (sites.size() < 2) continue;
+        if (!groupSites) continue;
         const auto id = plan.groups.size();
-        auto& group = plan.groups.emplace_back(target, std::vector<OperationId>{});
+        auto& group = plan.groups.emplace_back(target, std::vector<OperationId>{}, commits);
         for (const auto& site : sites) {
             group.operations.push_back(site.operation);
             if (target.state) writes_.emplace(site.operation, id);

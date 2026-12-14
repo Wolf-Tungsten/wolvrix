@@ -47,6 +47,7 @@ struct ModelFunction {
     bool isPublic = false;
     std::string arguments;
     std::shared_ptr<const CppOrigin> entryOrigin;
+    std::string tableDefinition{};
 };
 
 struct ModelTable {

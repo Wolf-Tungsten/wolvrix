@@ -846,6 +846,17 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         std::size_t updates = 0;
         for (const auto& statement : shape.nodes[node]) {
             const std::string_view text = statement.code;
+            // A table loop renders a single store for several ordered array writes.
+            if (!statement.additionalOperations.empty() && statement.operation &&
+                isWrite(graph.opKind(statement.operation)) &&
+                (text.find("for (const auto& row : write_rows)") != text.npos ||
+                 text.find("for (std::size_t repeat = 0;") != text.npos)) {
+                const auto flag = planner.change(statement.operation, frame);
+                for (const auto op : statement.additionalOperations) {
+                    if (planner.change(op, frame) != flag) invalid[node] |= wrongPublication;
+                    if (!flag.empty()) ++updates;
+                }
+            }
             for (auto pos = text.find("grh_chg_"); pos != text.npos; pos = text.find("grh_chg_", pos + 8)) {
                 const auto line = text.rfind('\n', pos) + 1;
                 if (text.substr(line, pos - line) == frame) ++updates;
@@ -875,6 +886,9 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                 if (!flag.empty()) {
                     if (code.front().commitWrite)
                         covered &= code.front().code.ends_with(flag + " |= 1U;\n}\n");
+                    else if (!grh::stateLogicalType(graph, schedule.states[state].declaration).shape.empty())
+                        covered &= hasActivityCode(code, "auto& cell = grh_state_") &&
+                            hasActivityCode(code, flag + " |= static_cast<std::uint8_t>(next != cell);\ncell = next;\n");
                     else
                         covered &= hasActivityCode(code, flag + " |= static_cast<std::uint8_t>(next != grh_state_");
                     return;

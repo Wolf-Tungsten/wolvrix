@@ -2836,17 +2836,18 @@ void testEventConstantWrites()
     activity.topWordMask[0] = 0;
     require(publish(64) == "activateWord(0, change_mask & 3ULL);\n", "Lost masked remote activation");
     const auto remote = activity.publishWord({1, (1ULL << 60) | 3, 1}, 128, {}, {}, "change_mask", "change_bit");
-    require(remote.find("active_[15] |= static_cast<std::uint8_t>(change_bit << 4)") != remote.npos &&
-            remote.find("active_[8] |= static_cast<std::uint8_t>(-change_bit) & 3U") != remote.npos &&
-            remote.find("again |= ") != remote.npos && remote.find("activateWord") == remote.npos,
-            "Two-byte publication lost the change bit or the backward check");
+    require(remote.starts_with("again |= activateBackward(1, change_mask & ") &&
+            remote.find("active_[") == remote.npos &&
+            activity.publishWord({1, 257}, 0, {}, {}).starts_with("activateWord(1, "),
+            "Cross-word masks spanning two bytes require one word update");
     require(activity.publishWord({1, 1ULL << 63}, 0, {}, {}) == "active_[15] |= 128U;\n",
             "Constant publication did not use a byte immediate");
 }
 
 void testEventSingleLeafCommit()
 {
-    for (const bool observed : {false, true}) {
+    for (const auto writes : {0, 1, 2, 4}) {
+        const bool observed = writes != 0;
         EventFixture f;
         const auto bank = f.add(grh::op::registerDecl, "bank", {}, false);
         grh::setStateLogicalType(f.graph, bank, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
@@ -2855,6 +2856,12 @@ void testEventSingleLeafCommit()
             {f.value(f.clk), f.enable, index, f.data}, false);
         f.graph.setAttr(write, "regSymbol", std::string("bank"));
         f.graph.setAttr(write, "writerOrder", int64_t{0});
+        for (int64_t i = 1; i < writes; ++i) {
+            const auto op = f.add(sim::op::registerWriteArrayPort, "update_" + std::to_string(i),
+                {f.value(f.clk), f.enable, index, f.data}, false);
+            f.graph.setAttr(op, "regSymbol", std::string("bank"));
+            f.graph.setAttr(op, "writerOrder", i);
+        }
         if (observed) {
             const auto read = f.add(grh::op::registerReadArrayPort, "read", {index});
             f.graph.setAttr(read, "regSymbol", std::string("bank"));
@@ -2862,17 +2869,39 @@ void testEventSingleLeafCommit()
             f.graph.bindOutputPort("other", f.data);
         }
         const auto schedule = runEventTwoLayerPartition(f);
-        for (const bool direct : {false, true}) {
-            const auto local = partition::buildLocalPlan(f.graph, schedule, {.aggregates = direct}, 1);
-            const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 1, false, &local);
-            const auto& code = activityStatement(shape.nodes.at(ownerOf(schedule, write)), write);
-            require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty() &&
-                    code.find("cell = ") != code.npos && code.find("if (next !=") == code.npos &&
-                    code.find("auto& next") == code.npos &&
-                    (code.find("next != cell") != code.npos) == observed &&
-                    (code.find("need_output_ |= (change_mask != 0)") != code.npos) == observed,
-                    "Single-leaf store must mask only observable changes: " + code);
+        if (writes < 4) {
+            for (const bool direct : {false, true}) {
+                const auto local = partition::buildLocalPlan(f.graph, schedule, {.aggregates = direct}, 1);
+                const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 1, false, &local);
+                const auto& code = activityStatement(shape.nodes.at(ownerOf(schedule, write)), write);
+                require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty() &&
+                        code.find("cell = ") != code.npos && code.find("if (next !=") == code.npos &&
+                        code.find("auto& next") == code.npos &&
+                        (code.find("next != cell") != code.npos) == observed &&
+                        (code.find("need_output_ |= (change_mask != 0)") != code.npos) == observed,
+                        "Single-leaf store must mask only observable changes: " + code);
+            }
+            continue;
         }
+        const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+        auto shape = partition::planShape(f.design, f.graph, schedule, 1, 1, false, &local);
+        const auto node = ownerOf(schedule, write);
+        auto& body = shape.nodes.at(node);
+        const auto& groups = shape.activity.nodePublications.at(node).groups;
+        require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
+                "Invalid ordered cell notifications");
+        if (writes == 2) {
+            require(groups.empty(), "Two cheap writes should retain direct notifications");
+            continue;
+        }
+        require(groups.size() == 1 && groups.front().operations.size() == 4 && !groups.front().allCommits &&
+                shape.nodeEpilogues[node].find("need_output_ |= (grh_chg_") != std::string::npos &&
+                shape.nodeEpilogues[node].find("if (grh_chg_") == std::string::npos,
+                "Repeated guarded cells should share one masked output notification");
+        auto& code = std::ranges::find(body, write, &emit::Statement::operation)->code;
+        code.replace(code.find("next != cell"), 12, "next == cell");
+        require(!partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
+                "Verification accepted an inverted cell change bit");
     }
 }
 
@@ -3413,6 +3442,8 @@ void testEventActivityPlanRoundTrip()
             read(0, "reg");
         if (slot == publisher - 1) {
             read(1, "writer_only");
+        }
+        if (slot == publisher - 1 || slot == 1) {
             read(3, "commit_a");
             read(4, "commit_b");
         }
@@ -3461,7 +3492,8 @@ void testEventActivityPlanRoundTrip()
             appendBox({delayed});
             continue;
         }
-        if (slot == nearConsumer) {
+        if (slot >= nearConsumer + 2 * wordBits && slot <= nearConsumer + 5 * wordBits &&
+            (slot - nearConsumer) % wordBits == 0) {
             args.push_back(f.value(pairA));
             args.push_back(f.value(pairB));
         }
@@ -3544,6 +3576,7 @@ void testEventActivityPlanRoundTrip()
     const auto& groups = activity.nodePublications[publisher].groups;
     require(groups.size() == 2 && groups[1].operations == std::vector{pairA, pairB} &&
             groups[0].operations == std::vector{lastA, lastB} &&
+            groups[0].allCommits && !groups[1].allCommits &&
             countText(prologue, "std::uint8_t grh_chg_") == 2 && countText(epilogue, "if (grh_chg_") == 2 &&
             epilogue.find("if (grh_chg_") < epilogue.find(directUpdate(sameWord)),
             "Equal scalar and commit notifications must flush once per kind before shared words");
@@ -3681,6 +3714,9 @@ void testEventActivityPlanRoundTrip()
         }), "verifyShape accepted " + std::string(description));
     };
     auto broken = shape;
+    broken.activity.nodePublications[publisher].groups[0].allCommits = false;
+    rejectActivity(broken, "an unguarded commit group");
+    broken = shape;
     auto& pairCode = std::ranges::find(broken.nodes[publisher], pairA, &emit::Statement::operation)->code;
     pairCode.replace(pairCode.find("grh_chg_"), 8, "invalid_");
     rejectActivity(broken, "a missing group member");
@@ -3738,6 +3774,46 @@ void testEventActivityPlanRoundTrip()
         options.activityWordRegisters = false;
         options.dynamicCounts = counts;
         options.elidePerfCounters = true;
+        const auto sharedModel = [&] {
+            auto test = byteShape;
+            auto config = options;
+            config.inlineLimits = false;
+            for (std::size_t slot = 1; slot <= 64; ++slot) {
+                const auto node = memoryPlan.compute[slot];
+                const auto mask = slot == 64 ? "0x100000001ULL" : "1U";
+                std::string body = "const bool grh_condition_1_2 = grh_storage_0[" +
+                    std::to_string(slot) + "] != 0;\n";
+                for (int i = 0; i < 64; ++i)
+                    body += "if (grh_condition_1_2) activateWord(" + std::to_string(500 + slot) + ", " + mask + ");\n";
+                test.nodes[node] = {{{}, std::move(body)}};
+                test.nodeSegments[node] = {};
+                test.nodePrologues[node].clear();
+                test.nodeEpilogues[node].clear();
+            }
+            const auto result = partition::planSkeleton(g, memoryPlan, std::move(test), config, 2);
+            std::string code, members;
+            for (const auto& field : result.privateMembers) members += field;
+            for (const auto& function : result.functions) {
+                code += function.tableDefinition + function.parameters;
+                for (const auto& statement : function.statements) code += statement.code;
+            }
+            if (counts || result.provenanceGraph) {
+                require(code.find("SharedParams_") == code.npos, "Diagnostic code must retain the original slots");
+                return;
+            }
+            require(members.find("uint64_t f2;") < members.find("uint16_t f1;") &&
+                    members.find("uint16_t f1;") < members.find("uint8_t f0;") &&
+                    members.find("sizeof(SharedParams_0) == 11") != members.npos &&
+                    code.find("const SharedParams_0& __restrict__ p") != code.npos &&
+                    code.find("static_cast<std::uint64_t>(p.f2)") != code.npos &&
+                    code.find("0x100000001ULL") != code.npos,
+                    "Shared mask must retain its high bit and packed row layout");
+            require(code.find("pendingByte & 254U; grh_m; grh_m &= grh_m - 1U") != code.npos &&
+                    code.find("0U + static_cast<unsigned>(__builtin_ctz(grh_m)) - 1U") != code.npos &&
+                    code.find("compute_shared_0(kSharedParams_0[63]);") != code.npos,
+                    "Dispatch must iterate only the current byte in increasing slot order");
+        };
+        sharedModel();
         const auto model = partition::planSkeleton(g, memoryPlan, std::move(byteShape), options, 1);
         std::string caller, batches;
         std::size_t accumulators = 0;
@@ -3750,7 +3826,8 @@ void testEventActivityPlanRoundTrip()
             require(code.find_first_not_of(" \t\r\n") != std::string::npos, "Empty segment function");
             const auto locals = countText(code, counts ? "std::uint64_t grh_seg_active_mask_" :
                                                          "std::uint8_t grh_seg_active_mask_");
-            require(countText(code, "std::uint8_t grh_seg_chg_") == countText(code, " |= grh_seg_chg_"),
+            require(countText(code, "std::uint64_t grh_seg_chg_") ==
+                    countText(code, " |= static_cast<std::uint8_t>(grh_seg_chg_"),
                     "Each local change bit must flush once");
             if (!locals) continue;
             require(function.parameters.find("& __restrict__ frame") != std::string::npos &&

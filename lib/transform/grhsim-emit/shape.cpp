@@ -1306,22 +1306,16 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const bool branchless = !nba && candidate.empty() &&
         partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_,
                                            coalescesPublication(statePublications_, state.index));
-    if (branchless && publications_) {
-        const auto flag = publications_->change(op, frame_);
-        if (!flag.empty()) {
-            const auto replacement = masked
-                ? "((" + state.member + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
-                : data;
-            return scoped(guard, preparationWithSample + "const auto next = " + clean(replacement, leaf) + ";\n" +
-                flag + " |= static_cast<std::uint8_t>(next != " + state.member + ");\n" +
-                assignment(state.member, "next"));
-        }
-    }
-    const auto notify = branchless
+    const auto flag = branchless && publications_ ? publications_->change(op, frame_) : std::string{};
+    const auto notify = !flag.empty() ? std::string{} : branchless
         ? activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask",
                                  activity_.byteDispatch() ? "change_bit" : "")
         : candidate.empty() ? writeNotification(op, state, nba) : std::string{};
     const auto storeLeaf = [&](const std::string& destination, const std::string& replacement) {
+        if (!flag.empty())
+            return "const auto next = " + replacement + ";\n" +
+                flag + " |= static_cast<std::uint8_t>(next != " + destination + ");\n" +
+                assignment(destination, "next");
         if (notify.empty()) return assignment(destination, replacement);
         return "const auto next = " + replacement + ";\n" +
                changeCode(activity_.byteDispatch(), destination, notify) +

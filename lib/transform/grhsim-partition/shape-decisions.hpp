@@ -49,6 +49,7 @@ private:
     struct Site {
         core::OperationId operation;
         core::ValueId value;
+        bool commit = false;
     };
     void include(const Activity::WordMask& mask);
     const emit::Shape& shape_;

@@ -79,6 +79,7 @@ struct ActivityPlan {
     struct ChangeGroup {
         Notification target;
         std::vector<core::OperationId> operations;
+        bool allCommits = false;
 
         bool operator==(const ChangeGroup&) const = default;
     };

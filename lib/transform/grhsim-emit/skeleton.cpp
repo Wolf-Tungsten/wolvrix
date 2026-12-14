@@ -652,16 +652,23 @@ void localizeActivity(std::span<Statement> statements, Code& code, bool dynamicC
             auto [it, added] = masks.try_emplace(field, "grh_seg_" + text.substr(pos, end - pos));
             // Duplicate-attempt accounting also observes earlier segments.
             if (added) {
-                const auto type = change || byteMasks.contains(field) ? "std::uint8_t " : "std::uint64_t ";
+                const auto type = byteMasks.contains(field) ? "std::uint8_t " : "std::uint64_t ";
                 code.emplace_back(type + it->second + " = " + (dynamicCounts ? field : "0") + ";", origin);
             }
+            // Wide OR reductions avoid scalar extraction of individual vector predicate bits.
+            constexpr std::string_view cast = " |= static_cast<std::uint8_t>";
+            if (change && after.starts_with(cast))
+                text.replace(end, cast.size(), " |= static_cast<std::uint64_t>");
             text.replace(start, end - start, it->second);
             pos = start + it->second.size();
         }
     }
     for (auto& statement : statements) code.push_back(takeStatement(statement, provenance, origin));
-    for (const auto& [field, local] : masks)
-        code.emplace_back(field + " |= " + local + ";", origin);
+    for (const auto& [field, local] : masks) {
+        const auto bits = local.starts_with("grh_seg_chg_") ?
+            "static_cast<std::uint8_t>(" + local + " != 0)" : local;
+        code.emplace_back(field + " |= " + bits + ";", origin);
+    }
 }
 
 Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partition::NodeId node,
@@ -1081,6 +1088,193 @@ void addByteGuards(Code& groups, std::span<const std::string_view> gates, std::s
     }
 }
 
+// Parse only the integer positions allowed to vary in an inline Compute body.
+// Index and literal placeholders are distinct, including in the grouping key.
+struct SharedBody {
+    struct Integer {
+        std::uint64_t value;
+        std::string spelling;
+    };
+    std::string key;
+    std::vector<Integer> integers;
+    static constexpr char index = '\x1d', literal = '\x1e';
+};
+
+bool localIdentifier(std::string_view token)
+{
+    for (std::string_view prefix : {"grh_l_", "grh_load_", "grh_condition_", "grh_c_assembly_",
+                                    "grh_active_mask_", "grh_chg_"}) {
+        if (!token.starts_with(prefix)) continue;
+        const auto suffix = token.substr(prefix.size());
+        return !suffix.empty() && suffix.find_first_not_of("0123456789_") == suffix.npos;
+    }
+    return false;
+}
+
+SharedBody parseSharedBody(const Code& local)
+{
+    std::string text;
+    for (const auto& statement : local) {
+        text += statement.code;
+        text += '\n';
+    }
+    for (const auto excluded : {"pendingByte", "eligibleByte", "again", "compute_node_", "frame.",
+            "grh_decode", "grh_value_changed_", "grh_state_changed_", "grh_runtime::", "grh_task",
+            "model_.", "std::mem", "std::string", "constexpr", "consteval", "grh_write_", "grh_seg_",
+            "grh_local_", "\"", "'", "has_event", "activeByte", "//", "/*", "\x1d", "\x1e"})
+        if (text.find(excluded) != text.npos) return {};
+
+    std::unordered_map<std::string_view, std::size_t> locals;
+    SharedBody body;
+    body.key.reserve(text.size());
+    const std::string_view src = text;
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    const auto letter = [](char c) { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    for (std::size_t i = 0; i < src.size();) {
+        if (!letter(src[i]) && !digit(src[i])) {
+            body.key += src[i++];
+            continue;
+        }
+        const auto start = i++;
+        while (i < src.size() && (digit(src[i]) || letter(src[i]))) ++i;
+        auto token = src.substr(start, i - start);
+        const auto before = src.substr(0, start);
+        if (letter(token.front())) {
+            if (!localIdentifier(token)) {
+                if (token.starts_with("grh_condition_")) return {};
+                body.key += token;
+                continue;
+            }
+            const auto [it, inserted] = locals.try_emplace(token, locals.size());
+            if (inserted && token.starts_with("grh_condition_") && !before.ends_with("const bool ")) return {};
+            body.key += "grh_v" + std::to_string(it->second);
+            continue;
+        }
+        if (i == src.size() || before.ends_with(".") || src[i] == '.') return {};
+        const bool subscript = start >= 2 && before.ends_with("[") && src[i] == ']' &&
+            (letter(src[start - 2]) || digit(src[start - 2]) || src[start - 2] == ']');
+        const bool word = before.ends_with("activateWord(") && src[i] == ',';
+        const bool literal = token.ends_with('U') || token.ends_with("ULL");
+        if (!literal && !subscript && !word) {
+            body.key += token;
+            continue;
+        }
+        auto digits = token;
+        if (literal) digits.remove_suffix(token.ends_with('U') ? 1 : 3);
+        const bool hex = literal && (digits.starts_with("0x") || digits.starts_with("0X"));
+        if (hex) digits.remove_prefix(2);
+        if (!hex && digits.size() > 1 && digits.front() == '0') return {};
+        std::uint64_t value = 0;
+        const auto end = digits.data() + digits.size();
+        const auto parsed = std::from_chars(digits.data(), end, value, hex ? 16 : 10);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+        body.key += literal ? SharedBody::literal : SharedBody::index;
+        body.integers.push_back({value, std::string(token)});
+    }
+    return body;
+}
+
+struct SharedCall {
+    std::size_t group = partition::noNode;
+    std::size_t row = 0;
+
+    std::string call(std::string index) const {
+        const auto id = std::to_string(group);
+        return "compute_shared_" + id + "(kSharedParams_" + id + "[" + index + "]);";
+    }
+};
+
+std::vector<SharedCall> shareBodies(Skeleton& model, const std::vector<SharedBody>& bodies,
+                                    std::vector<std::vector<ModelFunction>>& helpers)
+{
+    constexpr std::size_t minSites = 64, maxFields = 36, minBodyBytes = 1280;
+    std::vector<SharedCall> calls(bodies.size());
+    std::unordered_map<std::string_view, std::vector<std::size_t>> cohorts;
+    for (std::size_t slot = 0; slot < bodies.size(); ++slot) {
+        const auto& body = bodies[slot];
+        if (!body.integers.empty() && body.key.size() >= minBodyBytes) cohorts[body.key].push_back(slot);
+    }
+    std::size_t group = 0;
+    for (std::size_t slot = 0; slot < bodies.size(); ++slot) {
+        const auto& first = bodies[slot];
+        const auto it = cohorts.find(first.key);
+        if (it == cohorts.end() || it->second.front() != slot || it->second.size() < minSites) continue;
+        const auto& slots = it->second;
+        struct Field {
+            std::size_t column;
+            unsigned bytes;
+        };
+        std::vector<Field> fields;
+        std::string code;
+        std::size_t column = 0;
+        for (const auto ch : first.key) {
+            if (ch != SharedBody::index && ch != SharedBody::literal) {
+                code += ch;
+                continue;
+            }
+            const auto c = column++;
+            const auto& original = first.integers[c];
+            bool varies = false, wide = false;
+            std::uint64_t maximum = 0;
+            for (const auto site : slots) {
+                const auto& item = bodies[site].integers[c];
+                varies |= item.value != original.value;
+                maximum = std::max(maximum, item.value);
+                wide |= item.spelling.ends_with("ULL") || item.value > UINT32_MAX;
+            }
+            if (!varies) {
+                code += wide && !original.spelling.ends_with("ULL") ?
+                    std::to_string(original.value) + "ULL" : original.spelling;
+                continue;
+            }
+            // Repeated accesses to the same varying cell can reuse one field.
+            const auto match = std::ranges::find_if(fields, [&](const Field& field) {
+                return std::ranges::all_of(slots, [&](auto site) {
+                    const auto& row = bodies[site].integers;
+                    return row[c].value == row[field.column].value;
+                });
+            });
+            const auto field = match == fields.end() ? c : match->column;
+            if (field == c)
+                fields.push_back({c, maximum <= UINT8_MAX ? 1U : maximum <= UINT16_MAX ? 2U :
+                                     maximum <= UINT32_MAX ? 4U : 8U});
+            if (fields.size() > maxFields) break;
+            const auto type = ch == SharedBody::index ? "size_t" : wide ? "uint64_t" : "uint32_t";
+            code += "static_cast<std::" + std::string(type) + ">(p.f" + std::to_string(field) + ")";
+        }
+        if (fields.empty() || fields.size() > maxFields) continue;
+        std::stable_sort(fields.begin(), fields.end(), [](auto a, auto b) { return a.bytes > b.bytes; });
+        const auto id = std::to_string(group);
+        const auto type = "SharedParams_" + id;
+        const auto table = "kSharedParams_" + id + "[" + std::to_string(slots.size()) + "]";
+        auto declaration = "struct [[gnu::packed]] " + type + " {\n";
+        std::size_t bytes = 0;
+        for (const auto& field : fields) {
+            bytes += field.bytes;
+            declaration += "    std::uint" + std::to_string(field.bytes * 8) + "_t f" +
+                           std::to_string(field.column) + ";\n";
+        }
+        model.privateMembers.push_back(declaration + "};\nstatic_assert(sizeof(" + type + ") == " +
+            std::to_string(bytes) + ");\nstatic const " + type + " " + table + ";");
+        const auto prefix = model.className + "::Impl::";
+        auto definition = "const " + prefix + type + " " + prefix + table + " = {\n";
+        for (std::size_t row = 0; row < slots.size(); ++row) {
+            const auto site = slots[row];
+            calls[site] = {group, row};
+            definition += "    {";
+            for (const auto& field : fields)
+                definition += bodies[site].integers[field.column].spelling + ",";
+            definition += "},\n";
+        }
+        auto& functions = helpers[slot / 8];
+        addFunction(functions, "[[gnu::noinline]] void", "compute_shared_" + id,
+                    "const " + type + "& __restrict__ p", {std::move(code)});
+        functions.back().tableDefinition = definition + "};\n";
+        ++group;
+    }
+    return calls;
+}
+
 void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Shape& shape,
                        const SkeletonOptions& options, std::size_t threads)
 {
@@ -1099,6 +1293,33 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
     std::vector<ByteHeader> headers(bytes);
     const auto nodeBudget = options.gsimByteNodeBudget;
     const auto batchBudget = options.gsimByteBatchBudget;
+    const bool share = !provenance && !options.dynamicCounts && !shape.activity.perfCounters && !model.sampleState;
+    std::vector<Code> bodies(schedule.compute.size());
+    std::vector<SharedBody> candidates(share ? bodies.size() : 0);
+    simplify::parallelFor(words, threads, [&](std::size_t word) {
+        plan::InlineBudget inlineBudget(options.inlineLimits && !options.dynamicCounts);
+        const auto end = std::min((word + 1) * activityWordBits, bodies.size());
+        for (auto slot = word * activityWordBits; slot < end; ++slot) {
+            const auto node = schedule.compute[slot];
+            const bool small = options.dynamicCounts || options.inlineLimits ?
+                plan::isSmallComputeNode(shape, node, !options.dynamicCounts) : shape.nodeSegments[node].ends.empty();
+            auto origin = nodeOrigin(schedule, node, provenance);
+            auto& local = bodies[slot];
+            auto& functions = helpers[slot / 8];
+            local = takeComputeBody(functions, shape, node, options.dynamicCounts,
+                                    options.maxFunctionOps, provenance, origin);
+            std::size_t size = 0;
+            for (const auto& statement : local) size += statement.code.size() + 1;
+            if (small && (options.dynamicCounts || size <= nodeBudget) && inlineBudget.fits(local)) {
+                if (share && shape.nodeSegments[node].ends.empty()) candidates[slot] = parseSharedBody(local);
+            } else {
+                const auto call = addByteNode(functions, node, std::move(local), origin);
+                local = {ModelStatement{"            " + call, origin}};
+            }
+        }
+    });
+    const auto calls = shareBodies(model, candidates, helpers);
+    candidates.clear();
     const auto append = [provenance](ModelStatement& out, const ModelStatement& statement, std::size_t& line) {
         if (provenance && statement.origin) out.sites.push_back({line, statement.origin});
         for (const auto& site : statement.sites) out.sites.push_back({line + site.line, site.origin});
@@ -1107,7 +1328,6 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
         if (provenance) line += 1 + std::ranges::count(statement.code, '\n');
     };
     simplify::parallelFor(words, threads, [&](std::size_t word) {
-        plan::InlineBudget inlineBudget(options.inlineLimits && !options.dynamicCounts);
         const auto end = std::min((word + 1) * bytesPerWord, bytes);
         for (std::size_t byte = word * bytesPerWord; byte < end; ++byte) {
             const auto begin = byte * 8;
@@ -1152,22 +1372,27 @@ void addGsimByteCompute(Skeleton& model, const partition::Schedule& schedule, Sh
             if (options.dynamicCounts) emit("        ++grh_count_eligible_words_;");
             for (std::size_t bit = 0; bit < count; ++bit) {
                 const auto node = nodes[bit];
-                const bool small = options.dynamicCounts || options.inlineLimits ?
-                    plan::isSmallComputeNode(shape, node, !options.dynamicCounts) :
-                    shape.nodeSegments[node].ends.empty();
+                const auto slot = begin + bit;
+                if (share && calls[slot].group != partition::noNode) {
+                    const auto& call = calls[slot];
+                    auto limit = bit + 1;
+                    while (limit < count && calls[begin + limit].group == call.group) ++limit;
+                    if (limit - bit >= 3) {
+                        const auto mask = (1U << limit) - (1U << bit);
+                        const auto row = std::to_string(call.row) + "U + static_cast<unsigned>(__builtin_ctz(grh_m)) - " +
+                                         std::to_string(bit) + "U";
+                        emit("        for (unsigned grh_m = pendingByte & " + std::to_string(mask) +
+                             "U; grh_m; grh_m &= grh_m - 1U)\n            " + call.call(row));
+                        bit = limit - 1;
+                        continue;
+                    }
+                    bodies[slot] = {"            " + call.call(std::to_string(call.row))};
+                }
                 auto origin = nodeOrigin(schedule, node, provenance);
-                auto local = takeComputeBody(helpers[byte], shape, node, options.dynamicCounts,
-                                             options.maxFunctionOps, provenance, origin);
                 emit({"        if (__builtin_expect((pendingByte & " + std::to_string(1U << bit) +
                       "U) != 0, 0)) {", origin});
                 if (shape.activity.perfCounters) emit("            ++perf_.computeBatchExecCount;");
-                std::size_t size = 0;
-                for (const auto& statement : local) size += statement.code.size() + 1;
-                if (small && (options.dynamicCounts || size <= nodeBudget) && inlineBudget.fits(local)) {
-                    for (const auto& statement : local) append(group, statement, line);
-                } else {
-                    emit({"            " + addByteNode(helpers[byte], node, std::move(local), origin), origin});
-                }
+                for (const auto& statement : bodies[slot]) append(group, statement, line);
                 emit("        }");
             }
             emit("    }");
@@ -1893,7 +2118,7 @@ std::string ActivityPlan::markComputeActive(WordMask target, std::string_view ma
     const auto publisherWord = publisherSlot == partition::noNode ? partition::noNode :
                                publisherSlot / activityWordBits;
     if (mask.empty()) {
-        if (byteDispatch() && (word == publisherWord || nonzeroBytes(knownMask) <= 4))
+        if (byteDispatch() && (word == publisherWord || nonzeroBytes(knownMask) == 1))
             return publishBytes(target, {}, publisherSlot, ByteSource::Constant);
         return markComputeActive(target, wordMask(knownMask), publisherSlot);
     }
@@ -1937,7 +2162,8 @@ std::string ActivityPlan::publishWord(WordMask target, std::size_t slot, std::sp
             std::string(maskExpr) + " & " + byteBits(bits, {});
         return accumulate(slot, target.word, value, frame);
     }
-    if (merged == aggregates.end() && byteDispatch() && !changeBit.empty() && nonzeroBytes(target.mask) <= 2)
+    if (merged == aggregates.end() && byteDispatch() && !changeBit.empty() &&
+        (target.word == slot / activityWordBits || nonzeroBytes(target.mask) == 1))
         return publishBytes(target, changeBit, slot, ByteSource::Change) + "\n";
     std::string bits;
     if (!maskExpr.empty()) bits = std::string(maskExpr) + " & " + std::to_string(target.mask) + "ULL";
@@ -1988,22 +2214,37 @@ std::string ActivityPlan::flushChange(const NodePublications& plan, std::size_t 
 {
     const auto& target = plan.groups[group].target;
     const auto flag = std::string(frame) + changeName(slot, group);
+    const auto aggregates = target.readsProducer ? std::span<const WordMask>{} : std::span(plan.words);
+    const auto calls = std::ranges::count_if(target.words, [&](const WordMask& word) {
+        return word.word != slot / activityWordBits && !byteAccumulator(word) &&
+               !std::ranges::binary_search(aggregates, word.word, {}, &WordMask::word);
+    });
+    const auto rows = [](const Blocks& blocks) {
+        std::size_t count = 0, last = partition::noNode;
+        for (const auto block : blocks) {
+            const auto word = block / activityWordBits;
+            count += word != last;
+            last = word;
+        }
+        return count;
+    };
+    const bool masked = !plan.groups[group].allCommits && calls <= 2 &&
+        rows(target.eventBlocks) + rows(target.outputBlocks) + rows(target.portBlocks) <= 2;
+    const std::string_view mask = masked ? "grh_cm" : "";
+    const auto request = masked ? " |= (" + flag + " != 0);\n" : " = true;\n";
     std::string result;
-    if (target.eventResample) result += "need_event_ = true;\n";
-    if (target.state || target.eventResample) result += dirtyBlocks("event_dirty_", target.eventBlocks);
+    if (target.eventResample) result += "need_event_" + request;
+    if (target.state || target.eventResample) result += dirtyBlocks("event_dirty_", target.eventBlocks, mask);
     if (target.notifyOutput) {
-        result += "need_output_ = true;\n";
-        result += dirtyBlocks("output_dirty_", target.outputBlocks);
-        result += dirtyBlocks("output_port_dirty_", target.portBlocks);
+        result += "need_output_" + request;
+        result += dirtyBlocks("output_dirty_", target.outputBlocks, mask);
+        result += dirtyBlocks("output_port_dirty_", target.portBlocks, mask);
     }
-    for (const auto& word : target.words) {
-        const auto aggregates = target.readsProducer ? std::span<const WordMask>{} : std::span(plan.words);
-        if (result.empty() && target.words.size() == 1 && !word.backward && byteAccumulator(word) &&
-            !std::ranges::binary_search(aggregates, word.word, {}, &WordMask::word))
-            return publishBytes(word, flag, slot, ByteSource::Change) + "\n";
-        result += publishWord(word, slot, aggregates, frame);
-    }
-    return "if (" + flag + ") {\n" + result + "}\n";
+    for (const auto& word : target.words)
+        result += publishWord(word, slot, aggregates, frame, mask, masked ? std::string_view(flag) : "");
+    if (!masked) return "if (" + flag + ") {\n" + result + "}\n";
+    if (result.find(mask) == std::string::npos) return result;
+    return "{\nconst auto grh_cm = -static_cast<std::uint64_t>(" + flag + ");\n" + result + "}\n";
 }
 
 std::string ActivityPlan::valueChanged(std::size_t boundary) const

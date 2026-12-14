@@ -4,6 +4,7 @@
 #include "../../app/grhsim_sample_activity.hpp"
 #include "../../app/grhsim_sample_signature_writer.hpp"
 #include "../../lib/transform/grhsim-event-session.hpp"
+#include "../../lib/transform/grhsim-partition/shape-decisions.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
@@ -2844,6 +2845,53 @@ void testEventConstantWrites()
             "Constant publication did not use a byte immediate");
 }
 
+void testPublicationCosts()
+{
+    using Activity = emit::ActivityPlan;
+    const auto check = [](std::vector<Activity::WordMask> words, uint32_t count, bool grouped,
+                          bool dirty = false) {
+        emit::Shape shape;
+        auto& activity = shape.activity;
+        activity.eventTwoLayer = activity.gsimByteDispatch = true;
+        activity.values.resize(count);
+        partition::shape_detail::PublicationPlanner planner(shape, 0);
+        for (uint32_t i = 0; i < count; ++i) {
+            const ValueId value{i + 1};
+            activity.values[i].words = words;
+            if (dirty) activity.eventValueBlocks[value] = {0};
+            planner.value(value, OperationId{i + 1}, i, {ValueType::Logic, 1, false, LogicDomain::TwoState, {}});
+        }
+        Activity::NodePublications plan;
+        planner.finish(plan);
+        require(plan.groups.size() == (grouped ? 1 : 0) &&
+                (!grouped || plan.groups.front().operations.size() == count),
+                "Incorrect publication cost threshold");
+        if (grouped || count == 1) {
+            require(plan.words.empty(), "A single tail must publish directly");
+            return;
+        }
+        require(plan.words == words, "Ungrouped sites must count separately for every target word");
+        for (const auto& word : words) {
+            const auto code = activity.publishWord(word, 0, plan.words, {}, "change_mask");
+            require(code.starts_with("grh_active_mask_0_" + std::to_string(word.word) + " |= "),
+                    "Repeated single-target notifications lost their accumulator");
+        }
+    };
+    check({{1, 512}}, 2, false);
+    check({{1, 257}}, 2, false);
+    check({{1, 512}}, 3, true);
+    check({{1, 256}}, 3, false);
+    check({{1, 256}}, 4, true);
+    check({{1, 256, 256}}, 3, true);
+    check({{1, 1}, {2, 2}}, 2, false);
+    check({{1, 1}, {2, 2}}, 3, true);
+    check({{1, 1, 1}, {2, 2}}, 2, true);
+    check({{1, 1}, {2, 257}}, 2, true);
+    check({{1, 1}}, 2, true, true);
+    check({{1, 1}, {2, 2}, {3, 4}}, 1, false);
+    check({{1, 1}, {2, 2}, {3, 4}}, 2, true);
+}
+
 void testEventSingleLeafCommit()
 {
     for (const auto writes : {0, 1, 2, 4}) {
@@ -2869,7 +2917,7 @@ void testEventSingleLeafCommit()
             f.graph.bindOutputPort("other", f.data);
         }
         const auto schedule = runEventTwoLayerPartition(f);
-        if (writes < 4) {
+        if (writes < 2) {
             for (const bool direct : {false, true}) {
                 const auto local = partition::buildLocalPlan(f.graph, schedule, {.aggregates = direct}, 1);
                 const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 1, false, &local);
@@ -2890,11 +2938,8 @@ void testEventSingleLeafCommit()
         const auto& groups = shape.activity.nodePublications.at(node).groups;
         require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
                 "Invalid ordered cell notifications");
-        if (writes == 2) {
-            require(groups.empty(), "Two cheap writes should retain direct notifications");
-            continue;
-        }
-        require(groups.size() == 1 && groups.front().operations.size() == 4 && !groups.front().allCommits &&
+        require(groups.size() == 1 && groups.front().operations.size() == writes && !groups.front().allCommits &&
+                !groups.front().target.outputBlocks.empty() &&
                 shape.nodeEpilogues[node].find("need_output_ |= (grh_chg_") != std::string::npos &&
                 shape.nodeEpilogues[node].find("if (grh_chg_") == std::string::npos,
                 "Repeated guarded cells should share one masked output notification");
@@ -3774,17 +3819,20 @@ void testEventActivityPlanRoundTrip()
         options.activityWordRegisters = false;
         options.dynamicCounts = counts;
         options.elidePerfCounters = true;
-        const auto sharedModel = [&] {
+        const auto sharedModel = [&](bool backward) {
             auto test = byteShape;
             auto config = options;
             config.inlineLimits = false;
             for (std::size_t slot = 1; slot <= 64; ++slot) {
                 const auto node = memoryPlan.compute[slot];
                 const auto mask = slot == 64 ? "0x100000001ULL" : "1U";
-                std::string body = "const bool grh_condition_1_2 = grh_storage_0[" +
-                    std::to_string(slot) + "] != 0;\n";
+                const auto next = "grh_next_" + std::to_string(slot);
+                std::string body = "auto " + next + " = grh_storage_0[" + std::to_string(slot) + "];\n" +
+                    "const bool try_again = " + next + " != 0;\n";
+                const std::string call = backward ? "again |= activateBackward(" : "activateWord(";
                 for (int i = 0; i < 64; ++i)
-                    body += "if (grh_condition_1_2) activateWord(" + std::to_string(500 + slot) + ", " + mask + ");\n";
+                    body += "if (try_again) " + call + std::to_string(500 + slot) + ", " + mask +
+                            (backward ? ", 1ULL);\n" : ");\n");
                 test.nodes[node] = {{{}, std::move(body)}};
                 test.nodeSegments[node] = {};
                 test.nodePrologues[node].clear();
@@ -3803,17 +3851,23 @@ void testEventActivityPlanRoundTrip()
             }
             require(members.find("uint64_t f2;") < members.find("uint16_t f1;") &&
                     members.find("uint16_t f1;") < members.find("uint8_t f0;") &&
-                    members.find("sizeof(SharedParams_0) == 11") != members.npos &&
+                    members.find("struct SharedParams_0 {") != members.npos &&
+                    members.find("sizeof(SharedParams_0) == 16") != members.npos &&
+                    code.find("auto grh_v0 = grh_storage_0[") != code.npos &&
                     code.find("const SharedParams_0& __restrict__ p") != code.npos &&
+                    (code.find("__restrict__ p, bool& again") != code.npos) == backward &&
+                    (!backward || code.find("again |= activateBackward(static_cast<std::size_t>(p.f1)") != code.npos) &&
                     code.find("static_cast<std::uint64_t>(p.f2)") != code.npos &&
                     code.find("0x100000001ULL") != code.npos,
-                    "Shared mask must retain its high bit and packed row layout");
+                    "Shared candidate lost its mask, natural alignment or continuation parameter");
+            const std::string end = backward ? "], again);" : "]);";
             require(code.find("pendingByte & 254U; grh_m; grh_m &= grh_m - 1U") != code.npos &&
-                    code.find("0U + static_cast<unsigned>(__builtin_ctz(grh_m)) - 1U") != code.npos &&
-                    code.find("compute_shared_0(kSharedParams_0[63]);") != code.npos,
+                    code.find("0U + static_cast<unsigned>(__builtin_ctz(grh_m)) - 1U" + end) != code.npos &&
+                    code.find("compute_shared_0(kSharedParams_0[63" + end) != code.npos,
                     "Dispatch must iterate only the current byte in increasing slot order");
         };
-        sharedModel();
+        sharedModel(false);
+        sharedModel(true);
         const auto model = partition::planSkeleton(g, memoryPlan, std::move(byteShape), options, 1);
         std::string caller, batches;
         std::size_t accumulators = 0;
@@ -5017,6 +5071,7 @@ int main()
         testEventWriteCones();
         testSharedWriteCones();
         testEventConstantWrites();
+        testPublicationCosts();
         testEventSingleLeafCommit();
         testEventScalarCommit();
         testHandBuiltEventMixedPlanRoundTrip();

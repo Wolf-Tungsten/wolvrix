@@ -51,7 +51,7 @@ private:
         core::ValueId value;
         bool commit = false;
     };
-    void include(const Activity::WordMask& mask);
+    void include(const Activity::WordMask& mask, std::size_t weight = 1);
     const emit::Shape& shape_;
     std::size_t slot_;
     std::map<Activity::Notification, std::vector<Site>> candidates_;

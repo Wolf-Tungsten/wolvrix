@@ -67,13 +67,13 @@ MergedWrites planMergedWrites(const Graph& graph, const Node& node, const Shape&
     return writes;
 }
 
-void PublicationPlanner::include(const Activity::WordMask& mask) {
+void PublicationPlanner::include(const Activity::WordMask& mask, std::size_t weight) {
     if (!mask.mask) return;
     auto& [aggregate, sites] = words_[mask.word];
     aggregate.word = mask.word;
     aggregate.mask |= mask.mask;
     aggregate.backward |= mask.backward;
-    ++sites;
+    sites += weight;
 }
 
 void PublicationPlanner::value(ValueId id, OperationId operation, std::size_t boundary,
@@ -135,10 +135,25 @@ void PublicationPlanner::finish(Activity::NodePublications& plan) {
         const auto cost = target.words.size() + target.eventResample + target.notifyOutput +
             !target.eventBlocks.empty() + !target.outputBlocks.empty() + !target.portBlocks.empty();
         const bool commits = std::ranges::all_of(sites, &Site::commit);
-        const bool groupSites = count >= 2 && (commits ? cost >= 2 || count >= 5
-                                                       : count * cost >= count + cost + 2);
-        if (!target.readsProducer)
-            for (const auto& mask : target.words) include(mask);
+        const bool groupSites = [&] {
+            if (count < 2) return false;
+            if (commits) return cost >= 2 || count >= 5;
+            if (cost >= 3) return true;
+            if (cost == 2) {
+                const bool hasHeavyUnit = !target.eventBlocks.empty() || !target.outputBlocks.empty() ||
+                    !target.portBlocks.empty() || std::ranges::any_of(target.words, [&](const auto& word) {
+                        return word.backward != 0 || !shape_.activity.byteAccumulator(word);
+                    });
+                return count >= 3 || hasHeavyUnit;
+            }
+            const bool trivialBit0Byte = target.words.size() == 1 && !target.words[0].backward &&
+                shape_.activity.byteAccumulator(target.words[0]) && std::has_single_bit(target.words[0].mask) &&
+                std::countr_zero(target.words[0].mask) % 8 == 0;
+            return cost == 1 && (count >= 4 || (count == 3 && !trivialBit0Byte));
+        }();
+        if (!target.readsProducer) {
+            for (const auto& mask : target.words) include(mask, groupSites ? 1 : count);
+        }
         if (!groupSites) continue;
         const auto id = plan.groups.size();
         auto& group = plan.groups.emplace_back(target, std::vector<OperationId>{}, commits);

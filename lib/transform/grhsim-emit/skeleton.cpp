@@ -1097,13 +1097,14 @@ struct SharedBody {
     };
     std::string key;
     std::vector<Integer> integers;
+    bool usesAgain = false;
     static constexpr char index = '\x1d', literal = '\x1e';
 };
 
 bool localIdentifier(std::string_view token)
 {
     for (std::string_view prefix : {"grh_l_", "grh_load_", "grh_condition_", "grh_c_assembly_",
-                                    "grh_active_mask_", "grh_chg_"}) {
+                                    "grh_active_mask_", "grh_chg_", "grh_next_"}) {
         if (!token.starts_with(prefix)) continue;
         const auto suffix = token.substr(prefix.size());
         return !suffix.empty() && suffix.find_first_not_of("0123456789_") == suffix.npos;
@@ -1118,7 +1119,7 @@ SharedBody parseSharedBody(const Code& local)
         text += statement.code;
         text += '\n';
     }
-    for (const auto excluded : {"pendingByte", "eligibleByte", "again", "compute_node_", "frame.",
+    for (const auto excluded : {"pendingByte", "eligibleByte", "compute_node_", "frame.",
             "grh_decode", "grh_value_changed_", "grh_state_changed_", "grh_runtime::", "grh_task",
             "model_.", "std::mem", "std::string", "constexpr", "consteval", "grh_write_", "grh_seg_",
             "grh_local_", "\"", "'", "has_event", "activeByte", "//", "/*", "\x1d", "\x1e"})
@@ -1142,6 +1143,7 @@ SharedBody parseSharedBody(const Code& local)
         if (letter(token.front())) {
             if (!localIdentifier(token)) {
                 if (token.starts_with("grh_condition_")) return {};
+                if (token == "again") body.usesAgain = true;
                 body.key += token;
                 continue;
             }
@@ -1153,7 +1155,8 @@ SharedBody parseSharedBody(const Code& local)
         if (i == src.size() || before.ends_with(".") || src[i] == '.') return {};
         const bool subscript = start >= 2 && before.ends_with("[") && src[i] == ']' &&
             (letter(src[start - 2]) || digit(src[start - 2]) || src[start - 2] == ']');
-        const bool word = before.ends_with("activateWord(") && src[i] == ',';
+        const bool word = (before.ends_with("activateWord(") || before.ends_with("activateBackward(")) &&
+                          src[i] == ',';
         const bool literal = token.ends_with('U') || token.ends_with("ULL");
         if (!literal && !subscript && !word) {
             body.key += token;
@@ -1177,17 +1180,19 @@ SharedBody parseSharedBody(const Code& local)
 struct SharedCall {
     std::size_t group = partition::noNode;
     std::size_t row = 0;
+    bool usesAgain = false;
 
     std::string call(std::string index) const {
         const auto id = std::to_string(group);
-        return "compute_shared_" + id + "(kSharedParams_" + id + "[" + index + "]);";
+        return "compute_shared_" + id + "(kSharedParams_" + id + "[" + index + "]" +
+               (usesAgain ? ", again);" : ");");
     }
 };
 
 std::vector<SharedCall> shareBodies(Skeleton& model, const std::vector<SharedBody>& bodies,
                                     std::vector<std::vector<ModelFunction>>& helpers)
 {
-    constexpr std::size_t minSites = 64, maxFields = 36, minBodyBytes = 1280;
+    constexpr std::size_t minSites = 32, maxFields = 36, minBodyBytes = 560;
     std::vector<SharedCall> calls(bodies.size());
     std::unordered_map<std::string_view, std::vector<std::size_t>> cohorts;
     for (std::size_t slot = 0; slot < bodies.size(); ++slot) {
@@ -1247,20 +1252,22 @@ std::vector<SharedCall> shareBodies(Skeleton& model, const std::vector<SharedBod
         const auto id = std::to_string(group);
         const auto type = "SharedParams_" + id;
         const auto table = "kSharedParams_" + id + "[" + std::to_string(slots.size()) + "]";
-        auto declaration = "struct [[gnu::packed]] " + type + " {\n";
+        auto declaration = "struct " + type + " {\n";
         std::size_t bytes = 0;
         for (const auto& field : fields) {
             bytes += field.bytes;
             declaration += "    std::uint" + std::to_string(field.bytes * 8) + "_t f" +
                            std::to_string(field.column) + ";\n";
         }
+        const auto align = fields.front().bytes;
+        const auto stride = ((bytes + align - 1) / align) * align;
         model.privateMembers.push_back(declaration + "};\nstatic_assert(sizeof(" + type + ") == " +
-            std::to_string(bytes) + ");\nstatic const " + type + " " + table + ";");
+            std::to_string(stride) + ");\nstatic const " + type + " " + table + ";");
         const auto prefix = model.className + "::Impl::";
         auto definition = "const " + prefix + type + " " + prefix + table + " = {\n";
         for (std::size_t row = 0; row < slots.size(); ++row) {
             const auto site = slots[row];
-            calls[site] = {group, row};
+            calls[site] = {group, row, first.usesAgain};
             definition += "    {";
             for (const auto& field : fields)
                 definition += bodies[site].integers[field.column].spelling + ",";
@@ -1268,7 +1275,8 @@ std::vector<SharedCall> shareBodies(Skeleton& model, const std::vector<SharedBod
         }
         auto& functions = helpers[slot / 8];
         addFunction(functions, "[[gnu::noinline]] void", "compute_shared_" + id,
-                    "const " + type + "& __restrict__ p", {std::move(code)});
+                    "const " + type + "& __restrict__ p" + (first.usesAgain ? ", bool& again" : ""),
+                    {std::move(code)});
         functions.back().tableDefinition = definition + "};\n";
         ++group;
     }

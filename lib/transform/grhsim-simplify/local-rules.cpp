@@ -109,6 +109,12 @@ std::optional<slang::SVInt> logicConstant(const Graph& graph, ValueId value)
     return std::nullopt;
 }
 
+bool constantZero(const Graph& graph, ValueId value)
+{
+    const auto bits = logicConstant(graph, value);
+    return bits && !bits->hasUnknown() && !bool(bits->reductionOr());
+}
+
 bool constantEnable(const Graph& graph, ValueId value)
 {
     const auto bits = logicConstant(graph, value);

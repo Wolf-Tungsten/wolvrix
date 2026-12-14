@@ -44,6 +44,12 @@ over that addressed width. Fill accepts the existing leaf-width broadcast or
 full-width packed form. An equal-width `assign` expresses a shape view without
 changing the state or source type. State reads and declarations remain GRH ops.
 
+In an event-staged graph only, `grh.assign(x) {grhsim.zeroExtend=true}`
+widens an unsigned two-state scalar to a strictly wider unsigned two-state
+scalar. Operand 0 supplies the low bits of result 0 and the remaining bits are
+zero. For example, `concat(3'b000, x:5)` becomes a marked assignment with an
+8-bit result. Unmarked assignments still require equal widths.
+
 ```text
 Before:
   grh.registerWritePort @q(enable, data, clk) {eventEdge=[posedge]}

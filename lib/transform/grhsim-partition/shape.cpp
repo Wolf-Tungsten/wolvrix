@@ -608,6 +608,13 @@ bool externallyObservesOutputs(const Graph& graph, OperationId op) {
 }
 
 constexpr std::size_t segmentSourceBudget = 512 * 1024;
+// Long runs of independent scalar slices can dominate LLVM constraint
+// elimination well before the source budget is exhausted.
+constexpr std::size_t segmentLimbStatements = 512;
+
+bool usesLimbLoad(const Statement& statement) {
+    return statement.code.find("grh_runtime::loadBitIntLimb(") != std::string::npos;
+}
 
 bool placeholder(const Statement& statement) {
     return statement.code.find_first_not_of(" \t\r\n") == std::string::npos;
@@ -619,16 +626,20 @@ std::vector<std::size_t> limitSegmentSource(std::span<const Statement> statement
     std::vector<std::size_t> limited;
     std::size_t begin = 0;
     for (const auto end : ends) {
-        std::size_t bytes = 0, emittedOps = 0;
+        std::size_t bytes = 0, emittedOps = 0, limbStatements = 0;
         for (; begin < end; ++begin) {
             if (placeholder(statements[begin])) continue;
             const auto next = statements[begin].code.size();
-            if (emittedOps == maxOps || (bytes && bytes + next > segmentSourceBudget)) {
+            const bool limb = usesLimbLoad(statements[begin]);
+            if (emittedOps == maxOps || (bytes && bytes + next > segmentSourceBudget) ||
+                (limb && limbStatements == segmentLimbStatements)) {
                 limited.push_back(begin);
                 bytes = 0;
                 emittedOps = 0;
+                limbStatements = 0;
             }
             bytes += next;
+            limbStatements += limb;
             ++emittedOps;
         }
         if (emittedOps) limited.push_back(end);
@@ -778,15 +789,17 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
     for (std::size_t i = 0; i < node.members.size();) {
         const auto begin = i++;
         const auto id = writeGroupId(graph, node.members[begin]);
-        if (!id) continue;
+        if (!id && (!eventTwoLayer || !isWrite(graph.opKind(node.members[begin])))) continue;
         const auto enable = writeEnable(graph, node.members[begin]);
-        while (i < node.members.size() && writeGroupId(graph, node.members[i]) == id &&
+        if (eventTwoLayer && simplify::logicConstant(graph, enable)) continue;
+        while (i < node.members.size() && isWrite(graph.opKind(node.members[i])) &&
+               (eventTwoLayer || writeGroupId(graph, node.members[i]) == id) &&
                writeEnable(graph, node.members[i]) == enable)
             ++i;
-        if (i - begin < 2 || (lowerEvent && simplify::constantEnable(graph, enable))) continue;
+        if (i - begin < 2) continue;
         if (runForMember.empty()) runForMember.resize(node.members.size(), partition::noNode);
         std::fill(runForMember.begin() + begin, runForMember.begin() + i, plan.runs.size());
-        plan.runs.push_back({begin, i, *id, enable, {}});
+        plan.runs.push_back({begin, i, id.value_or(-static_cast<int64_t>(enable.index) - 1), enable, {}});
     }
 
     if (lowerEvent || !plan.runs.empty()) {
@@ -2057,7 +2070,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 if (!eventTwoLayer || !segmentLargeSupernodes) return;
                 std::size_t bytes = shape.nodePrologues[slot].size() + shape.nodeEpilogues[slot].size();
                 for (const auto& statement : batch.statements) bytes += statement.code.size();
-                if (bytes <= segmentSourceBudget) return;
+                if (bytes <= segmentSourceBudget && (batch.statements.size() <= segmentLimbStatements ||
+                    std::ranges::count_if(batch.statements, usesLimbLoad) <=
+                        static_cast<std::ptrdiff_t>(segmentLimbStatements))) return;
                 clearNode();
             }
             lowerNode(true);

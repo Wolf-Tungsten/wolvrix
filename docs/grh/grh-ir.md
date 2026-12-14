@@ -933,6 +933,8 @@ res[0] = oper[0] ? oper[1] : oper[2]
   路径，逻辑域投影使用显式转换流程。
 - **例子**：`assign : Logic<16,shape=[2]> → Logic<16,shape=[]>` 将两个 8 位元素
   解释成一个 16 位向量，元素 0 仍位于低 8 位；`16 → 8` 非法。
+- **GRHSIM 扩展**：仅在 `grhsim.model=event-staged` 图中，带 `grhsim.zeroExtend=true`
+  的赋值可将二态无符号逻辑标量零扩展到更宽的同类标量，见 [GRHSIM 方言](grhsim-dialect.md)。
 - **优化约束**：只有完整类型（kind / width / isSigned / domain / shape）相同才能
   直接替换 SSA uses。异型 assign 保留显式的类型视图。
 

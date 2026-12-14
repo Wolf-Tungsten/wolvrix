@@ -302,7 +302,7 @@ void generate(std::ostream& out, bool local, bool observable, std::string_view n
     }
     render::addEvent(skeleton, shape, options.maxFunctionOps);
     shape.activity.dynamicCounts = false;
-    render::addCompute(skeleton, fixture.schedule, shape, options, 1);
+    render::addCompute(skeleton, fixture.graph, fixture.schedule, shape, options, 1);
     render::addNba(skeleton, shape, options, 1);
     if (dirty) {
         render::addOutput(skeleton, shape, options.maxFunctionOps);

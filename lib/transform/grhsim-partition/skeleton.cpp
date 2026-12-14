@@ -48,7 +48,7 @@ void planTableGroups(emit::Skeleton& model, std::size_t maxTuFunctions, std::siz
     }
 }
 
-void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options)
+void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, std::size_t coldBegin)
 {
     constexpr std::size_t sourceBudget = 512 * 1024;
     const auto& functions = model.functions;
@@ -57,9 +57,8 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options)
         std::size_t bytes = 0;
         while (first + count < functions.size() && count < options.maxTuFunctions) {
             const auto& function = functions[first + count];
-            // Keep the first outlined body out of the dispatcher's translation unit.
             if (count && options.dispatch == emit::ComputeDispatch::GsimByte &&
-                functions[first + count - 1].name == "p_compute" && function.name.starts_with("compute_node_"))
+                (first + count == coldBegin || function.name == "p_input" || function.name == "p_nba"))
                 break;
             std::size_t next = 128 + function.name.size() + function.parameters.size();
             for (const auto& statement : function.statements) {
@@ -81,7 +80,9 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options)
 void planTranslationUnits(emit::Skeleton& model, const SkeletonOptions& options, std::size_t tableShardSize)
 {
     planTableGroups(model, options.maxTuFunctions, tableShardSize);
-    planFunctionGroups(model, options);
+    const auto coldBegin = options.dispatch == emit::ComputeDispatch::GsimByte ?
+        emit::skeleton_detail::orderByteFunctions(model) : model.functions.size();
+    planFunctionGroups(model, options, coldBegin);
 }
 
 using ValueSet = std::unordered_set<core::ValueId, core::ValueIdHash>;
@@ -640,7 +641,7 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addActivity(skeleton, shape.activity, options, tableShardSize);
             render::addInput(skeleton, shape, options.maxFunctionOps);
             render::addEvent(skeleton, shape, options.maxFunctionOps);
-            render::addCompute(skeleton, schedule, shape, options, threads);
+            render::addCompute(skeleton, graph, schedule, shape, options, threads);
             render::addNba(skeleton, shape, options, threads);
             render::addOutput(skeleton, shape, options.maxFunctionOps);
             render::addFixedPoints(skeleton, shape, options, threads);

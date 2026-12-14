@@ -226,7 +226,7 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     emit::Skeleton skeleton;
     skeleton.className = name;
     emit::skeleton_detail::addActivity(skeleton, shape.activity, options, 65536);
-    emit::skeleton_detail::addCompute(skeleton, fixture.schedule, shape, options, 1);
+    emit::skeleton_detail::addCompute(skeleton, fixture.graph, fixture.schedule, shape, options, 1);
     if (gsimByteDispatch) {
         std::size_t shared = 0;
         for (const auto& function : skeleton.functions) {

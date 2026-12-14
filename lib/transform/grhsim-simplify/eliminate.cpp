@@ -3,6 +3,7 @@
 #include "../constant_index.hpp"
 #include "../logic_eval.hpp"
 #include "../scalar-logic.hpp"
+#include "local-rules.hpp"
 #include "core/attributes.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
@@ -1894,6 +1895,21 @@ bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
     const bool narrowed = narrowPrefixes(graph, before, threads);
     if (narrowed) before = protectedValues(graph, threads, keepDeclared);
     const bool assembled = rewriteAssemblies(graph, before, threads, keepDeclared);
+    // Preserve concat field boundaries until low-prefix users have been rewritten.
+    bool extended = false;
+    for (const auto op : graph.operations()) {
+        if (graph.opKind(op) != dialect::grh::op::concat ||
+            (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(op)))) continue;
+        const auto args = graph.opOperands(op);
+        const auto result = graph.opResults(op).front();
+        if (args.size() < 2 || !scalarLogic(graph, result) || graph.valueSigned(result) ||
+            !scalarLogic(graph, args.back()) || graph.valueSigned(args.back())) continue;
+        if (std::ranges::all_of(args.first(args.size() - 1), [&](ValueId id) { return constantZero(graph, id); })) {
+            setCopy(graph, op, args.back());
+            graph.setAttr(op, "grhsim.zeroExtend", true);
+            extended = true;
+        }
+    }
     const auto protectedValue = protectedValues(graph, threads, keepDeclared);
     const auto levels = topologicalLevels(graph, threads);
     Aliases aliases(idCapacity(graph.values()));
@@ -1915,7 +1931,7 @@ bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
     const bool named = keepDeclared && removeNamedCopies(graph, protectedValue, threads);
     const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue);
     const bool reads = annotateReadAccesses(graph, threads, muxes);
-    return canonicalizeEdgeDetectors(graph, keepDeclared) || reads || named || aliased || assembled || narrowed;
+    return canonicalizeEdgeDetectors(graph, keepDeclared) || reads || named || aliased || assembled || narrowed || extended;
 }
 
 namespace {

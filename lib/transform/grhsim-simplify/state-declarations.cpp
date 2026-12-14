@@ -2,6 +2,7 @@
 
 #include "../constant_index.hpp"
 #include "../scalar-logic.hpp"
+#include "local-rules.hpp"
 #include "core/attributes.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grh/builders.hpp"
@@ -179,13 +180,16 @@ bool sameTransition(const Graph& graph, const State& first, const State& second,
     });
 }
 
+void eraseWriter(Graph& graph, OperationId writer, std::vector<ValueId>& pending)
+{
+    const auto operands = graph.opOperands(writer);
+    pending.insert(pending.end(), operands.begin(), operands.end());
+    if (!graph.eraseOpUnchecked(writer)) throw std::runtime_error("Cannot erase redundant state writer");
+}
+
 void eraseState(Graph& graph, const State& state, std::vector<ValueId>& pending)
 {
-    for (const auto writer : state.writers) {
-        const auto operands = graph.opOperands(writer);
-        pending.insert(pending.end(), operands.begin(), operands.end());
-        if (!graph.eraseOpUnchecked(writer)) throw std::runtime_error("Cannot erase redundant state writer");
-    }
+    for (const auto writer : state.writers) eraseWriter(graph, writer, pending);
     if (!graph.eraseOpUnchecked(state.declaration)) throw std::runtime_error("Cannot erase redundant state");
 }
 
@@ -997,6 +1001,18 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
 {
     if (!options.invariant && !options.unread && !options.duplicate) return false;
     auto states = collectStates(graph, threads);
+    std::vector<ValueId> pending;
+    if (options.invariant) {
+        for (auto& state : states) {
+            if (protectedState(graph, state, options.keepDeclared)) continue;
+            std::erase_if(state.writers, [&](OperationId writer) {
+                const auto enable = graph.opKind(writer) == sim::op::latchWritePort ? 0 : 1;
+                if (!constantZero(graph, graph.opOperands(writer)[enable])) return false;
+                eraseWriter(graph, writer, pending);
+                return true;
+            });
+        }
+    }
     ReadAliases aliases;
     if (options.duplicate) {
         for (const auto& state : states) {
@@ -1056,8 +1072,7 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
     // Compare signatures against earlier retained declarations and commit in
     // graph order. The hash is only an index for the exact transition check.
     std::unordered_multimap<std::size_t, std::size_t> representatives;
-    std::vector<ValueId> pending;
-    bool changed = false;
+    bool changed = !pending.empty();
     for (std::size_t i = 0; i < states.size(); ++i) {
         const auto& state = states[i];
         const auto& candidate = candidates[i];

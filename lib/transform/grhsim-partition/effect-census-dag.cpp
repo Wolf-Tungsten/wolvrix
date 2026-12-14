@@ -8,6 +8,7 @@
 #include "../grhsim-degree-one.hpp"
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
@@ -841,6 +842,150 @@ LocalValues phasePublications(const Graph& graph, const Schedule& schedule, std:
         for (const auto value : graph.opOperands(op))
             values.insert(value);
     return values;
+}
+
+// Hash independent streams in member order. A collision can affect locality
+// only: eligibility always comes from the full dependency graph.
+struct BoxShape {
+    uint64_t reads = 0, pure = 0, writes = 0;
+    uint32_t families = 0, nonWriteCount = 0, writeCount = 0;
+
+    static void mix(uint64_t& hash, uint64_t item) {
+        hash = (hash ^ item) * 1099511628211ULL;
+    }
+    void append(const Graph& graph, OperationId op) {
+        const auto kind = graph.opKind(op);
+        const bool read = isRead(kind), write = isWrite(kind);
+        auto& hash = read ? reads : write ? writes : pure;
+        ++(write ? writeCount : nonWriteCount);
+        mix(hash, static_cast<uint32_t>(kind));
+        mix(hash, graph.opOperands(op).size());
+        for (const auto value : graph.opResults(op)) {
+            mix(hash, graph.valueWidth(value));
+            mix(hash, graph.valueSigned(value));
+        }
+        if (read || write) {
+            const auto type = dialect::grh::stateLogicalType(graph, stateDeclaration(graph, op));
+            mix(hash, type.width);
+            mix(hash, type.shape.size());
+        }
+    }
+    uint64_t signature(EventId domain) const {
+        uint64_t hash = domain;
+        mix(hash, families);
+        mix(hash, nonWriteCount);
+        mix(hash, writeCount);
+        mix(hash, reads);
+        mix(hash, pure);
+        mix(hash, writes);
+        return hash;
+    }
+};
+
+void orderSimilarBoxes(const Graph& graph, const Schedule& schedule, const EventNodeOwnership& ownership,
+                       Dag& dag, std::span<const EventId> events, std::vector<CensusNode>& order)
+{
+    // B3 remaps destinations but outgoing arcs still live on the old clusters.
+    const auto count = dag.leaders.size();
+    for (CensusNode node = 0; node < count; ++node)
+        if (dag.owner(node) != node && !dag.outgoing[node].empty()) dag.merge(node, dag.owner(node));
+    std::vector<BoxShape> shapes(count);
+    for (CensusNode node = 0; node < ownership.decodeFamilyByNode.size(); ++node)
+        if (ownership.decodeFamilyByNode[node] != kNoCensusNode) ++shapes[dag.owner(node)].families;
+    for (const auto op : schedule.units) {
+        const auto box = dag.owner(ownership.ownerByOp[op.index]);
+        if (box != kNoCensusNode) shapes[box].append(graph, op);
+    }
+    using Rank = std::pair<uint32_t, CensusNode>;
+    using Key = std::pair<EventId, uint64_t>;
+    std::vector<Key> keys(count);
+    std::vector<uint32_t> rank(count), indegree(count);
+    std::map<Key, uint32_t> multiplicity;
+    for (uint32_t i = 0; i < order.size(); ++i) {
+        const auto box = order[i];
+        dag.coalesce(box);
+        for (const auto arc : dag.outgoing[box]) ++indegree[arc.to];
+        rank[box] = i;
+        keys[box] = {events[box], shapes[box].signature(events[box])};
+        ++multiplicity[keys[box]];
+    }
+    std::set<Rank> heads;
+    std::map<EventId, std::set<Rank>> ready;
+    std::map<Key, std::set<Rank>> siblings;
+    const auto insert = [&](CensusNode box) {
+        auto& queue = ready[events[box]];
+        if (!queue.empty()) heads.erase(*queue.begin());
+        const Rank item{rank[box], box};
+        queue.insert(item);
+        heads.insert(*queue.begin());
+        if (multiplicity.at(keys[box]) > 1) siblings[keys[box]].insert(item);
+    };
+    for (const auto box : order)
+        if (!indegree[box]) insert(box);
+    std::vector<CensusNode> reordered;
+    reordered.reserve(order.size());
+    while (!heads.empty()) {
+        auto next = *heads.begin();
+        if (!reordered.empty()) {
+            const auto previous = reordered.back();
+            if (const auto it = ready.find(events[previous]); it != ready.end()) {
+                next = *it->second.begin();
+                const auto same = siblings.find(keys[previous]);
+                if (same != siblings.end()) next = *same->second.begin();
+            }
+        }
+        const auto box = next.second;
+        reordered.push_back(box);
+        auto& queue = ready.at(events[box]);
+        heads.erase(*queue.begin());
+        queue.erase(next);
+        if (queue.empty()) ready.erase(events[box]);
+        else heads.insert(*queue.begin());
+        if (const auto it = siblings.find(keys[box]); it != siblings.end()) {
+            it->second.erase(next);
+            if (it->second.empty()) siblings.erase(it);
+        }
+        for (const auto arc : dag.outgoing[box])
+            if (--indegree[arc.to] == 0) insert(arc.to);
+    }
+    if (reordered.size() != order.size()) throw std::logic_error("Dependency cycle after event box packing");
+    order = std::move(reordered);
+}
+
+void groupWriteGuards(const Graph& graph, std::span<OperationId> writes)
+{
+    if (writes.size() < 2 || writes.size() >= 4096) return;
+    // Input is in writerKey order. Only a single-writer state may move to
+    // a different rank, so no pair of writes to one state can cross.
+    struct Writer {
+        OperationId op;
+        uint32_t state, enable;
+        std::size_t bucket, first = 0;
+    };
+    std::map<uint32_t, std::size_t> sizes, earliest;
+    std::vector<Writer> ordered;
+    ordered.reserve(writes.size());
+    for (const auto op : writes) {
+        const auto state = stateDeclaration(graph, op).index;
+        const auto enable = shape_detail::writeEnable(graph, op);
+        ordered.push_back({op, state, enable.index, sizes[state]++});
+    }
+    for (const auto& writer : ordered) {
+        if (sizes.at(writer.state) == 1 || simplify::logicConstant(graph, shape_detail::writeEnable(graph, writer.op)))
+            continue;
+        auto& rank = earliest.try_emplace(writer.enable, writer.bucket).first->second;
+        rank = std::min(rank, writer.bucket);
+    }
+    std::map<std::pair<std::size_t, uint32_t>, std::size_t> appearances;
+    for (auto& writer : ordered) {
+        if (sizes.at(writer.state) == 1 && earliest.contains(writer.enable)) writer.bucket = earliest.at(writer.enable);
+        const auto key = std::pair{writer.bucket, writer.enable};
+        writer.first = appearances.try_emplace(key, appearances.size()).first->second;
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](const Writer& a, const Writer& b) {
+        return std::pair{a.bucket, a.first} < std::pair{b.bucket, b.first};
+    });
+    std::ranges::transform(ordered, writes.begin(), &Writer::op);
 }
 
 void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& box,
@@ -1956,6 +2101,7 @@ void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& 
                                                  [&](OperationId op) { return !write(op); });
     std::stable_sort(firstWrite, box.members.end(),
                      [&](OperationId a, OperationId b) { return writerKey(graph, a) < writerKey(graph, b); });
+    groupWriteGuards(graph, {firstWrite, box.members.end()});
     const auto computeCount = static_cast<uint32_t>(firstWrite - box.members.begin());
     const auto member = [&](OperationId op) {
         return op && dag.owner(owners[op.index]) == node;
@@ -2269,6 +2415,7 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
                 const auto b3Start = std::chrono::steady_clock::now();
                 finalOrder = packEventClusters(graph, schedule, analysis, ownership, dag,
                                                finalOrder, events, eventLattice, roots, phaseValues, cost, metrics, folded);
+                if (!model.sampleCount()) orderSimilarBoxes(graph, schedule, ownership, dag, events, finalOrder);
                 metrics.b3Seconds = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - b3Start).count();
                 metrics.b3PeakRssKiB = processPeakRssKiB();

@@ -2760,8 +2760,10 @@ void testSharedWriteCones()
     node.members = {old, sum, first, last};
     f.graph.replaceOperand(last, 1, f.enable);
     plan = partition::planGuardedWrites(f.graph, node, {}, true);
-    require(plan.shared.size() == 1 && plan.shared[0].enables == std::vector{f.enable},
-            "Deduplicate shared predicates even for independent write owners");
+    require(plan.shared.empty() && plan.runs.size() == 1 && plan.runs.front().enable == f.enable &&
+            plan.runs.front().begin == 2 && plan.runs.front().end == 4 &&
+            plan.runs.front().producers == std::vector<std::size_t>{1} && !plan.deferred.contains(f.value(old)),
+            "Unmarked same-enable writes should share one run and its preparation");
 
     const auto late = f.invert("late", other);
     node.members.insert(node.members.begin() + 3, late);
@@ -2785,7 +2787,7 @@ void testSharedWriteCones()
             box.members.push_back(g.write("port_" + std::to_string(i), "reg", g.clk, inputs[i % enables], data, i));
         return partition::planGuardedWrites(g.graph, box, {}, true).sharedValues.size();
     };
-    require(bounded(8, 4, 257) == 256 && bounded(9, 1, 1) == 0 && bounded(5, 5, 1) == 0,
+    require(bounded(8, 4, 257) == 256 && bounded(9, 2, 1) == 0 && bounded(5, 5, 1) == 0,
             "Enforce the per-block producer, owner and distinct enable limits");
 }
 
@@ -3936,10 +3938,13 @@ void testEventActivityPlanRoundTrip()
             const std::string end = backward ? "], again);" : "]);";
             require(code.find("(pendingByte >> 1U) & 127U") != code.npos &&
                     code.find("compute_shared_mask_0(grh_m, kSharedParams_0 + 0") != code.npos &&
+                    code.find("compute_shared_bytes_0(1U, 7U, kSharedParams_0 + 7") != code.npos &&
+                    code.find("!hasActivity(grh_byte >> 3)") != code.npos &&
+                    code.find("active_[grh_byte] = 0;") != code.npos &&
                     code.find("grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))]") != code.npos &&
                     code.find("grh_m &= grh_m - 1U;") != code.npos &&
                     code.find("compute_shared_0(kSharedParams_0[63" + end) != code.npos,
-                    "Dispatch must iterate only the current byte in increasing slot order");
+                    "Shared spans must check each live byte in increasing slot order");
         };
         sharedModel(false);
         sharedModel(true);
@@ -3955,6 +3960,14 @@ void testEventActivityPlanRoundTrip()
                 test.nodeEpilogues[node].clear();
             };
             // Six clones may share a wide row. Five with the same fixed size may not.
+            for (std::size_t slot : {32, 34, 40, 42}) {
+                const auto index = std::to_string(slot);
+                setBody(slot, "auto word = grh_runtime::loadBitIntLimb(grh_storage_7[0], " + index + "U);\n"
+                              "grh_storage_8[" + index + "] = word;\n"
+                              "activateWord(500, 123456789ULL);\n");
+            }
+            setBody(33, "grh_storage_9[0] = 1U;\n");
+            setBody(41, "grh_storage_8[0] = 2U;\n");
             for (std::size_t slot = 8; slot < 25; ++slot) {
                 const auto bytes = slot < 14 ? 3 : 6;
                 std::string body = "grh_runtime::updateBytes<" + std::to_string(bytes) +
@@ -3985,6 +3998,11 @@ void testEventActivityPlanRoundTrip()
                     countText(code, "21U * sizeof(std::uint8_t)") == 5,
                     "Wide outlined clones must respect fixed sizes and the six-site threshold");
             const auto helper = std::ranges::find(result.functions, "compute_shared_mask_0", &emit::ModelFunction::name);
+            require(code.find("compute_shared_sparse_") != code.npos &&
+                    code.find("(grh_m, 64U, kSharedParams_") != code.npos &&
+                    code.find("grh_rows[(grh_map >> (grh_b * 3U)) & 7U]") != code.npos &&
+                    code.find("grh_storage_8[0] = 2U;") != code.npos,
+                    "Sparse bits 0 and 2 must map to rows 0 and 1 only across independent slots");
             require(helper != result.functions.end() &&
                     code.find("compute_shared_mask_0(1U, 14U, kSharedParams_0 + 0") != code.npos &&
                     helper->tableDefinition.find("    {1U,},\n    {8U,},\n    {5U,},") != code.npos &&

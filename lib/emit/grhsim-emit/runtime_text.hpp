@@ -98,6 +98,19 @@ typedef struct t_vpi_vecval {
 
 namespace grh_runtime {
 
+template<class T>
+[[gnu::always_inline]] inline std::uint64_t loadBitIntLimb(const T& src, std::size_t byteOffset) noexcept
+{
+    if constexpr (std::endian::native != std::endian::little)
+        return static_cast<std::uint64_t>(src >> (byteOffset * 8));
+    std::uint64_t word = 0;
+    if (byteOffset < sizeof(T)) {
+        const auto avail = std::min(sizeof(word), sizeof(T) - byteOffset);
+        std::memcpy(&word, reinterpret_cast<const unsigned char*>(&src) + byteOffset, avail);
+    }
+    return word;
+}
+
 // Load both ends before either store, including for overlapping source and
 // destination. The two words cover the range without reading past its end.
 template<std::size_t Bytes>

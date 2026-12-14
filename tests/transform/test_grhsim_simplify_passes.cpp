@@ -95,6 +95,10 @@ void checkArithmeticPrefixes()
     graph.setAttr(graph.valueDef(zero), "constValue", std::string("1'h0"));
     const auto x = make(grh::op::concat, 65, {zero, a});
     const auto y = make(grh::op::concat, 65, {zero, b});
+    const auto padded = make(grh::op::concat, 66, {zero, zero, a});
+    graph.bindOutputPort("padded", padded);
+    const auto signedPad = make(grh::op::concat, 9, {zero, input("signed_data", 8, true)});
+    graph.bindOutputPort("signed_pad", signedPad);
     const auto sum = make(grh::op::add, 65, {x, y});
     const auto diff = make(grh::op::sub, 65, {x, y});
     const auto shift = make(grh::op::shl, 65, {x, b});
@@ -125,6 +129,11 @@ void checkArithmeticPrefixes()
     run(design, "grhsim-simplify-import");
     run(design, "grhsim-simplify-normalize");
     run(design, "grhsim-simplify-cheapen");
+    require(graph.opKind(graph.valueDef(padded)) == grh::op::assign &&
+            readAttribute<bool>(graph, graph.valueDef(padded), "grhsim.zeroExtend") == true &&
+            graph.opOperands(graph.valueDef(padded)).front() == a &&
+            graph.opKind(graph.valueDef(signedPad)) == grh::op::concat,
+            "Only unsigned padding can become a widening assign");
     require(graph.valueWidth(inner) == 64 && graph.valueWidth(outer) == 64 &&
             graph.valueWidth(chain) == 64 && graph.valueWidth(field) == 7 && graph.valueWidth(distance) == 65,
             "One pass must propagate through views and concat offsets while preserving shift amounts");
@@ -570,6 +579,8 @@ void makeStateGraph(Design& design)
     fixture.write("interleaved_first", "interleaved", 0, {select, a, clock});
     fixture.write("interleaved_reset", "interleaved", 1, {one, resetValue, reset});
     fixture.write("interleaved_last", "interleaved", 2, {enable, b, clock});
+    const auto off = fixture.literal("disabled", fixture.bit, "1'b0");
+    fixture.write("disabled_write", "interleaved", 3, {off, a, mask, reset}, grh::op::registerWriteMaskPort);
     fixture.write("mask_first", "same_mask", 0, {one, a, mask, clock}, grh::op::registerWriteMaskPort);
     fixture.write("mask_last", "same_mask", 1, {enable, b, mask, clock}, grh::op::registerWriteMaskPort);
 
@@ -715,6 +726,7 @@ void checkStateOptimizations()
     require(run(optimized, "grhsim-simplify-state"), "State pass made no changes");
     run(optimized, "grhsim-simplify-verify");
     auto& graph = *optimized.findGraph("dut");
+    require(!graph.findOperation("disabled_write"), "Constant-false masked write survived");
     require(writers(graph, "priority") == 1 && writers(graph, "exclusive") == 1 &&
                 writers(graph, "same_mask") == 1 && writers(graph, "interleaved") == 3 &&
                 writers(graph, "restore") == 2 && count(graph, "coalesce") >= 3 &&

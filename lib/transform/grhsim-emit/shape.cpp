@@ -692,6 +692,19 @@ static bool scalarConcat(const Graph& graph, std::span<const ValueId> args, cons
     return offset == type.width;
 }
 
+static bool simpleLvalue(std::string_view text) {
+    if (text.empty() || (!std::isalpha(static_cast<unsigned char>(text.front())) && text.front() != '_'))
+        return false;
+    int depth = 0;
+    for (const unsigned char ch : text) {
+        if (ch == '[') ++depth;
+        else if (ch == ']') {
+            if (--depth < 0) return false;
+        } else if (ch != '_' && ch != '.' && !std::isalnum(ch)) return false;
+    }
+    return depth == 0;
+}
+
 std::string Lowering::pure(OperationId op, ValueId result, const partition::LocalMember* local) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
@@ -942,6 +955,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         const auto wide = uintType(type.width, true);
         std::string expr;
         const auto append = [&](ValueId id, const LogicalType& source, int32_t offset, int32_t width) {
+            if (simplify::constantZero(graph_, id)) return;
             auto arg = value(id);
             if (width > source.width) {
                 arg = repeatBit(wide, arg, width);
@@ -951,12 +965,12 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                     arg = clean(arg, source);
                 arg = cast(wide, arg);
             }
-            if (offset) expr += " | ";
+            if (!expr.empty()) expr += " | ";
             expr += offset ? "(" + arg + " << " + number(offset) + ")" : arg;
         };
         if (!scalarConcat(graph_, args, type, elements_, append))
             throw std::invalid_argument("Missing concat assembly");
-        return publishResult("(" + expr + ")");
+        return publishResult(expr.empty() ? "0" : "(" + expr + ")");
     }
     case grh::op::replicate: {
         const auto repeats = readAttribute<int64_t>(graph_, op, "rep").value();
@@ -998,7 +1012,25 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                    ", " + number(count) + ");\n" + publishResult("sliced") + "}\n";
         }
         if (low >= 0) {
-            auto shifted = "(" + operand(0) + " >> " + number(low) + ")";
+            const auto src = operand(0);
+            if (source.domain == LogicDomain::TwoState && type.domain == LogicDomain::TwoState &&
+                source.width > 64 && !largeWidth(source.width) && type.width > 0 && type.width <= 64 &&
+                (!local || local->expression < 0) && simpleLvalue(src)) {
+                // _BitInt padding above the declared width is unspecified.
+                const auto bits = std::min<int64_t>(type.width, source.width - low);
+                const auto offset = low / 64 * 8;
+                const auto shift = low % 64;
+                const auto limb = [&](int64_t byte) {
+                    return "grh_runtime::loadBitIntLimb(" + src + ", " + number(byte) + "U)";
+                };
+                auto expr = limb(offset);
+                if (shift) expr = "(" + expr + " >> " + number(shift) + "U)";
+                if (shift + bits > 64)
+                    expr = "(" + expr + " | (" + limb(offset + 8) + " << " + number(64 - shift) + "U))";
+                if (bits < 64) expr = "(" + expr + " & " + mask(bits) + ")";
+                return publishResult(cast(uintType(type.width, true), expr));
+            }
+            auto shifted = "(" + src + " >> " + number(low) + ")";
             if (largeWidth(source.width)) shifted = narrowLarge(shifted, type.width);
             else if (largeWidth(type.width)) shifted = asLarge(shifted, source.width);
             return publishResult(std::move(shifted));
@@ -1211,6 +1243,12 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
             }
             offset += graph_.valueWidth(args[slot]);
         }
+        // Flat concat fields are disjoint. Insert large bit planes MSB first
+        // to avoid quadratic SLP searches on long low-to-high _BitInt chains.
+        if (kind == grh::op::concat && args.size() >= 1024 && !type.shape.empty() &&
+            type.leafWidth() > 64 && !largeWidth(type.leafWidth()) &&
+            std::ranges::all_of(args, [&](ValueId arg) { return graph_.valueWidth(arg) == 1; }))
+            std::ranges::reverse(assembly.steps);
     }
     return assembly;
 }

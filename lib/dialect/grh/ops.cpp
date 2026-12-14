@@ -671,7 +671,7 @@ class AssignDefination final : public OpDefination {
 public:
     // Forward the source bits into the result's structural view.
     // Pure. CSE and cloning allowed. One source operand and one result.
-    // No op-specific attribute constraints.
+    // Only the event-staged dialect can mark an unsigned zero extension.
     AssignDefination()
         : OpDefination(assign, "grh.assign", "grh", OpEffect::Pure, true, true, 1, 1, 1, 1) {}
 
@@ -679,6 +679,16 @@ public:
     {
         const auto source = graph.opOperands(op).front();
         const auto result = graph.opResults(op).front();
+        if (readAttribute<bool>(graph, op, "grhsim.zeroExtend").value_or(false)) {
+            const auto scalar = [&](ValueId value) {
+                return graph.valueType(value) == ValueType::Logic && graph.valueShape(value).empty() &&
+                       graph.valueDomain(value) == LogicDomain::TwoState && !graph.valueSigned(value);
+            };
+            if (graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")) ||
+                !scalar(source) || !scalar(result) || graph.valueWidth(source) >= graph.valueWidth(result))
+                return "grhsim.zeroExtend requires widening unsigned two-state scalars in an event-staged graph";
+            return {};
+        }
         if (graph.valueWidth(source) != graph.valueWidth(result) ||
             graph.valueType(source) != graph.valueType(result) ||
             graph.valueDomain(source) != graph.valueDomain(result))

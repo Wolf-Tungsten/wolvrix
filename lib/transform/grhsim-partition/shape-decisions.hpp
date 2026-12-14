@@ -15,6 +15,7 @@ using ElementWidths = std::unordered_map<core::ValueId, int32_t, core::ValueIdHa
 using Boundaries = std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash>;
 using PublicationRows = std::map<std::size_t, bool>; // Row index to whether it occurs more than once.
 
+ElementWidths planElements(const core::Graph& graph);
 core::LogicalType storageType(const core::Graph& graph, core::ValueId value, const ElementWidths* elements);
 bool inlineProjection(const core::LogicalType& source, const core::LogicalType& dest,
                       int64_t from, int64_t count);

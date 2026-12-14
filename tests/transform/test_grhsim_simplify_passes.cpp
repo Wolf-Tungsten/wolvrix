@@ -794,6 +794,51 @@ void checkArrayViewFolding()
             "Array mux projected the wrong constant or field");
 }
 
+void checkSingleLeafAssignFolding()
+{
+    {
+        Design design;
+        StateFixture f(design);
+        auto& graph = f.graph;
+        const LogicalType single{ValueType::Logic, 8, false, LogicDomain::TwoState, {1}};
+        const auto source = f.input("source", f.byte);
+        const auto wrapper = graph.createTemporaryValue(single);
+        f.op(grh::op::assign, "wrapper", {source}, wrapper);
+        const auto copied = graph.createTemporaryValue(f.byte);
+        f.op(grh::op::assign, "assign_projection", {wrapper}, copied);
+        const auto zero = f.literal("zero", f.bit, "1'b0");
+        const auto indexed = graph.createTemporaryValue(f.byte);
+        f.op(grh::op::sliceArray, "array_projection", {wrapper, zero}, indexed);
+        const auto output = graph.createTemporaryValue(f.byte);
+        const auto combine = f.op(grh::op::bitXor, "combine", {copied, indexed}, output);
+        graph.bindOutputPort("out", output);
+
+        require(simplify::cheapenGraph(graph, 2), "Expected all scalar users of a singleton wrapper to fold");
+        require(!graph.findOperation("wrapper") && graph.opOperands(combine)[0] == source &&
+                graph.opOperands(combine)[1] == source,
+                "All scalar projections must fold together and retire their singleton wrapper");
+    }
+    {
+        Design design;
+        StateFixture f(design);
+        auto& graph = f.graph;
+        const LogicalType single{ValueType::Logic, 8, false, LogicDomain::TwoState, {1}};
+        const auto source = f.input("source", f.byte);
+        const auto wrapper = graph.createTemporaryValue(single);
+        const auto wrapperOp = f.op(grh::op::assign, "wrapper", {source}, wrapper);
+        const auto copied = graph.createTemporaryValue(f.byte);
+        const auto projection = f.op(grh::op::assign, "projection", {wrapper}, copied);
+        const auto arrayCopy = graph.createTemporaryValue(single);
+        f.op(grh::op::assign, "array_consumer", {wrapper}, arrayCopy);
+        graph.bindOutputPort("out", arrayCopy);
+
+        simplify::cheapenGraph(graph, 2);
+        require(graph.findOperation("wrapper") == wrapperOp &&
+                graph.opKind(projection) == grh::op::assign && graph.opOperands(projection).front() == wrapper,
+                "A non-projection array consumer must keep the shared wrapper intact");
+    }
+}
+
 void checkUnresolvedArrayArms()
 {
     for (bool reverse : {false, true}) {
@@ -1437,6 +1482,7 @@ int main()
         checkStatePipelines();
         checkArrayStateSplit();
         checkArrayViewFolding();
+        checkSingleLeafAssignFolding();
         checkUnresolvedArrayArms();
         checkSingletonUpdatePriority();
         checkArrayFeedback();

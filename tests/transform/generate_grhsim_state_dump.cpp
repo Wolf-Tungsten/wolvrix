@@ -41,6 +41,8 @@ int main(int argc, char** argv)
     options.maxFunctionOps = 2;
     options.maxTuFunctions = 256;
     auto shape = partition::planShape(design, graph, schedule, 1, options.maxFunctionOps);
+    // Dirty both four-element arrays so a second init must clear the zero-initialized one.
+    shape.afterOutput.push_back({{}, "for (auto& row : grh_state_1) row.fill(7);\n"});
     const auto model = partition::planSkeleton(graph, schedule, std::move(shape), options, 1);
     if (model.functionGroups.size() != 1 || !model.tableGroups.empty())
         throw std::runtime_error("Unexpected dump fixture translation units");

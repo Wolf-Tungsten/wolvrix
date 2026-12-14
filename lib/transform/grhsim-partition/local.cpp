@@ -9,6 +9,7 @@
 
 #include "../grhsim-simplify/local-rules.hpp"
 #include "local-internal.hpp"
+#include "shape-decisions.hpp"
 
 #include <algorithm>
 
@@ -67,8 +68,9 @@ struct Uses {
 class NodePlanner {
 public:
     NodePlanner(const Graph& graph, const Schedule& schedule, const Node& node, const ValueSet& boundaries,
-                const ValueSet& visible, const LocalOptions& options, const ActionContext& context)
-        : graph_(graph), node_(node), boundaries_(boundaries), visible_(visible), options_(options),
+                const ValueSet& visible, const ElementWidths& elements,
+                const LocalOptions& options, const ActionContext& context)
+        : graph_(graph), node_(node), boundaries_(boundaries), visible_(visible), elements_(elements), options_(options),
           context_(context), eventTwoLayer_(schedule.partitionMode == PartitionMode::EventTwoLayer),
           rules_(graph, node, boundaries, visible, options, plan_, stats_, &retainedDecoderValues_)
     {
@@ -103,6 +105,7 @@ private:
     const Node& node_;
     const ValueSet& boundaries_;
     const ValueSet& visible_;
+    const ElementWidths& elements_;
     const LocalOptions& options_;
     const ActionContext& context_;
     bool eventTwoLayer_;
@@ -333,7 +336,11 @@ void NodePlanner::planRowReads()
 
 bool NodePlanner::persistentOperand(ValueId value) const
 {
-    return nativeScalar(graph_, value) && (boundaries_.contains(value) || graph_.valueIsInput(value));
+    if (!scalarLogic(graph_, value) || (!boundaries_.contains(value) && !graph_.valueIsInput(value)))
+        return false;
+    const auto width = graph_.valueWidth(value);
+    return width <= 64 ||
+        (width <= 128 && node_.members.size() <= 1024 && !elements_.contains(value));
 }
 
 void NodePlanner::planMember(std::size_t index, bool reuseStateReads)
@@ -548,6 +555,7 @@ LocalPlan buildLocalPlan(const Graph& graph, const Schedule& schedule,
     const guide::Model model;
     const ActionContext context{schedule, model};
     const auto boundaries = boundaryValues(schedule);
+    const auto elements = options.loads ? planElements(graph) : ElementWidths{};
     auto visible = boundaries;
     visible.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
     LocalPlan plan;
@@ -555,7 +563,8 @@ LocalPlan buildLocalPlan(const Graph& graph, const Schedule& schedule,
     plan.nodes.resize(schedule.nodes.size());
     std::vector<LocalStats> stats(schedule.nodes.size());
     simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t i) {
-        auto result = NodePlanner(graph, schedule, schedule.nodes[i], boundaries, visible, options, context).run();
+        auto result = NodePlanner(graph, schedule, schedule.nodes[i], boundaries, visible,
+                                  elements, options, context).run();
         plan.nodes[i] = std::move(result.first);
         stats[i] = result.second;
     });
@@ -578,11 +587,12 @@ void replayLocalNodes(const Graph& graph, const Schedule& schedule, const LocalO
     const guide::Model model;
     const ActionContext context{schedule, model};
     const auto boundaries = boundaryValues(schedule);
+    const auto elements = options.loads ? planElements(graph) : ElementWidths{};
     auto visible = boundaries;
     visible.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
     simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t i) {
         const auto [node, stats] = NodePlanner(graph, schedule, schedule.nodes[i], boundaries, visible,
-                                               options, context).run();
+                                               elements, options, context).run();
         check(i, node, stats);
     });
 }

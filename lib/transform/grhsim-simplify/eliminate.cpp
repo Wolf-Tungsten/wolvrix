@@ -1161,18 +1161,67 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                     plans[shard].push_back({operation, {AssemblyRewriteKind::FieldCompare, {}}});
                 continue;
             }
-            if (kind != op::sliceStatic && kind != op::sliceArray) continue;
+            if (kind != op::sliceStatic && kind != op::sliceArray && kind != op::assign) continue;
             const auto base = graph.opOperands(operation).front();
+            const auto result = graph.opResults(operation).front();
+            const bool singleLeafAssign = kind == op::assign;
+            if (singleLeafAssign) {
+                const auto shape = graph.valueShape(base);
+                if (shape.empty() || !graph.valueShape(result).empty() ||
+                    !std::ranges::all_of(shape, [](int64_t extent) { return extent == 1; }) ||
+                    !bitsView(graph, operation) || graph.valueDomain(base) != LogicDomain::TwoState ||
+                    graph.valueDomain(result) != LogicDomain::TwoState) continue;
+            }
             const auto source = throughViews(graph, base);
             const auto producer = graph.valueDef(source);
+            const bool multiUserProjection = [&] {
+                if (!singleLeafAssign || graph.valueIsOutput(base) || protectedValue[base.index] ||
+                    (keepDeclared && graph.isDeclaredSymbol(graph.valueSymbol(base)))) return false;
+                const auto users = graph.valueUsers(base);
+                if (users.size() < 2) return false;
+                if (producer && graph.opKind(producer) == op::mux) return false;
+                const auto sourceIsScalar = graph.valueType(source) == ValueType::Logic &&
+                    graph.valueDomain(source) == LogicDomain::TwoState && graph.valueShape(source).empty();
+                const auto sourceLayout = layouts.find(source);
+                if (!sourceIsScalar && sourceLayout == layouts.end()) return false;
+                return std::ranges::all_of(users, [&](const auto& user) {
+                    const auto userKind = graph.opKind(user.operation);
+                    const auto userArgs = graph.opOperands(user.operation);
+                    const auto userResults = graph.opResults(user.operation);
+                    if (userArgs.empty() || userArgs.front() != base || userResults.size() != 1 ||
+                        (keepDeclared && (graph.isDeclaredSymbol(graph.operationSymbol(user.operation)) ||
+                                          graph.isDeclaredSymbol(graph.valueSymbol(userResults.front())))) ||
+                        protectedValue[userResults.front().index]) return false;
+                    const auto userResult = userResults.front();
+                    if (graph.valueType(userResult) != ValueType::Logic ||
+                        graph.valueDomain(userResult) != LogicDomain::TwoState ||
+                        !graph.valueShape(userResult).empty()) return false;
+                    const auto low = userKind == op::assign ? std::optional<int64_t>{0} :
+                        (userKind == op::sliceArray ? extractionOffset(graph, user.operation) : std::nullopt);
+                    if (!low || *low != 0) return false;
+                    if (userKind == op::assign) {
+                        const auto userShape = graph.valueShape(base);
+                        if (!bitsView(graph, user.operation) ||
+                            !std::ranges::all_of(userShape, [](int64_t extent) { return extent == 1; }) ||
+                            graph.valueWidth(userResult) != graph.valueWidth(base)) return false;
+                    } else if (userKind != op::sliceArray) {
+                        return false;
+                    }
+                    if (sourceIsScalar)
+                        return graph.valueWidth(userResult) == graph.valueWidth(source);
+                    return fieldSlice(sourceLayout->second, *low, graph.valueWidth(userResult)).has_value();
+                });
+            }();
             if ((keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation))) ||
                 graph.valueDomain(source) != LogicDomain::TwoState) continue;
+            if (singleLeafAssign && !multiUserProjection &&
+                (graph.valueUsers(base).size() > 1 || graph.valueIsOutput(base))) continue;
             const auto found = layouts.find(source);
             const bool mux = producer && graph.opKind(producer) == op::mux;
+            if (singleLeafAssign && graph.valueUsers(base).size() > 1 && !multiUserProjection) continue;
             if (found == layouts.end() && !mux && base == source) continue;
-            const auto low = extractionOffset(graph, operation);
+            const auto low = singleLeafAssign ? std::optional<int64_t>{0} : extractionOffset(graph, operation);
             if (!low) continue;
-            const auto result = graph.opResults(operation).front();
             const auto width = graph.valueWidth(result);
             const auto piece = found == layouts.end() ? std::nullopt : fieldSlice(found->second, *low, width);
             if (!piece && source != base && graph.valueType(source) == ValueType::Logic &&
@@ -1180,7 +1229,7 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 *low >= 0 && *low + width <= graph.valueWidth(source) && producer != operation) {
                 // Keep a full mux view and shared scalar slices together. Exposing
                 // a partial use here can split the next round's common producer.
-                if ((mux && width == graph.valueWidth(source)) ||
+                if ((!singleLeafAssign && mux && width == graph.valueWidth(source)) ||
                     (kind == op::sliceStatic && graph.valueUsers(base).size() > 1)) continue;
                 // First let S-17 combine sibling reads of a shared view. Its
                 // constant index facts also identify any remaining projections.
@@ -1188,11 +1237,12 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                     graph.valueUsers(base).size() > 1 && !graph.opAttrRange(operation).find(readConstantIndicesAttr))
                     continue;
                 plans[shard].push_back({operation, {
-                    kind == op::sliceArray ? AssemblyRewriteKind::ArrayElement : AssemblyRewriteKind::ConcatSlice,
+                    kind != op::sliceStatic ? AssemblyRewriteKind::ArrayElement : AssemblyRewriteKind::ConcatSlice,
                     {source, *low, width}}});
             } else if (mux) {
                 const bool scalarSlice = kind == op::sliceStatic && width < graph.valueWidth(source);
-                const bool arrayLeaf = kind == op::sliceArray && graph.valueShape(result).empty();
+                const bool arrayLeaf = (kind == op::sliceArray || singleLeafAssign) &&
+                    graph.valueShape(result).empty();
                 if (base == source && (scalarSlice || arrayLeaf) &&
                     exclusivelyUsed(graph, protectedValue, source, operation))
                     plans[shard].push_back({operation, {AssemblyRewriteKind::MuxSlice, {source, *low, width}}});
@@ -1200,7 +1250,7 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 if (graph.valueDef(piece->value) == operation) continue;
                 if (piece->width < graph.valueWidth(source) || piece->value != base)
                     plans[shard].push_back({operation, {
-                        kind == op::sliceArray || graph.opKind(producer) == op::arrayCreate
+                        kind != op::sliceStatic || graph.opKind(producer) == op::arrayCreate
                             ? AssemblyRewriteKind::ArrayElement : AssemblyRewriteKind::ConcatSlice,
                         *piece}});
             }
@@ -1303,7 +1353,8 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 graph.valueDomain(inputs[2]) != LogicDomain::TwoState ||
                 !type.shape.empty()) continue;
             const bool array = !graph.valueShape(base).empty();
-            if (array != (graph.opKind(operation) == op::sliceArray)) continue;
+            const auto operationKind = graph.opKind(operation);
+            if (array != (operationKind == op::sliceArray || operationKind == op::assign)) continue;
             std::array<std::optional<Constant>, 2> constants;
             for (std::size_t arm = 0; arm < pieces.size(); ++arm) {
                 auto& piece = pieces[arm];
@@ -1329,7 +1380,8 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             // Splitting only one arm exposes shared aggregate lanes as independent roots.
             const auto scalarArm = [&](std::size_t arm) {
                 const auto value = pieces[arm].value;
-                return constants[arm].has_value() || (value && graph.valueShape(value).empty());
+                return constants[arm].has_value() || (value && graph.valueShape(value).empty() &&
+                    graph.valueType(value) == ValueType::Logic && graph.valueDomain(value) == LogicDomain::TwoState);
             };
             if (array && (!scalarArm(0) || !scalarArm(1))) continue;
             const auto direct = [&](AssemblyPiece piece) {

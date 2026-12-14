@@ -57,7 +57,8 @@ void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, A
 void activateSampleNode(Shape& shape, std::size_t slot);
 void requireTwoState(const LogicalType& type, std::string_view where);
 void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
-              std::size_t pool, std::size_t cell);
+              std::size_t pool, std::size_t cell,
+              std::vector<std::vector<OperationId>>& zeroedInitializers);
 void finishStateDump(Shape& shape, std::string_view prefix, std::size_t poolCount);
 void planSamples(Shape& shape, const Graph& graph, const States& states,
                  const ValueNames& compute, const ValueNames& event, const ValueNames& output,

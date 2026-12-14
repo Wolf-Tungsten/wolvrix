@@ -2994,6 +2994,140 @@ void testEventMuxLowering()
     }
 }
 
+void testBoundedWideLoadCaches()
+{
+    for (const auto width : {65, 72, 128, 129}) {
+        for (const bool oversized : {false, true}) {
+            if (oversized && width != 128) continue;
+            Fixture f;
+            const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState};
+            const auto input = f.input("payload");
+            f.graph.setValueLogicalType(input, type);
+            const auto producer = f.add(grh::op::bitNot, "invert", {input});
+            const auto boundary = f.value(producer);
+            f.graph.setValueLogicalType(boundary, type);
+            const auto packed = f.add(grh::op::concat, "packed", {input, input});
+            f.graph.setValueLogicalType(f.value(packed),
+                {ValueType::Logic, width * 2, false, LogicDomain::TwoState});
+            partition::Schedule schedule;
+            schedule.nodes.resize(2);
+            schedule.nodes[0].members = {producer, packed};
+            schedule.boundaries = {{boundary, 0, {1}}, {f.value(packed), 0, {1}}};
+            for (int i : {0, 1}) {
+                const auto suffix = std::to_string(i);
+                const auto use = f.add(i ? grh::op::bitXor : grh::op::bitOr, "use" + suffix, {input, boundary});
+                f.graph.setValueLogicalType(f.value(use), type);
+                const auto view = f.add(grh::op::assign, "view" + suffix, {f.value(packed)});
+                f.graph.setValueLogicalType(f.value(view),
+                    {ValueType::Logic, width * 2, false, LogicDomain::TwoState, {2}});
+                schedule.nodes[1].members.push_back(use);
+                schedule.nodes[1].members.push_back(view);
+            }
+            if (oversized) {
+                for (std::size_t i = 0; i < 1021; ++i) {
+                    const auto filler = f.add(grh::op::constant, "padding" + std::to_string(i), {});
+                    f.graph.setAttr(filler, "constValue", std::string("1'h0"));
+                    schedule.nodes[1].members.push_back(filler);
+                }
+            }
+            const auto plan = partition::buildLocalPlan(f.graph, schedule, {.dead = false}, 2);
+            const auto& loads = plan.nodes[1].loads;
+            const bool shouldCache = width <= 128 && !oversized;
+            if (shouldCache) {
+                require(loads.size() == 2 && loads[0].value == input && loads[1].value == boundary,
+                        "Eligible 65..128-bit scalars should cache, excluding element-backed values");
+            } else {
+                require(loads.empty(), "A scalar above 128 bits or in a node above 1024 members was cached");
+            }
+        }
+    }
+}
+
+void testZeroInitializerElision()
+{
+    Fixture f;
+    auto& graph = f.graph;
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    const auto logicType = [](int32_t width, std::vector<int64_t> shape = {}) {
+        return LogicalType{ValueType::Logic, width, false, LogicDomain::TwoState, std::move(shape)};
+    };
+    const auto state = [&](std::string_view name, LogicalType type, grh::InitSpec initializers) {
+        const auto operation = graph.createOperation(grh::op::registerDecl, graph.internSymbol(name));
+        grh::setStateLogicalType(graph, operation, std::move(type));
+        grh::setStateInitSpec(graph, operation, initializers);
+        schedule.states.push_back({operation});
+        return operation;
+    };
+
+    const auto zeroScalar = state("zero_scalar", logicType(8),
+        {{grh::InitKind::Constant, "8'h00"}});
+    const auto zeroArray = state("zero_array", logicType(16, {2}),
+        {{grh::InitKind::Fill, "8'h00"}});
+    grh::InitStep nonzero{grh::InitKind::Fill, "8'h5a"};
+    grh::InitStep partialZero{grh::InitKind::Fill, "8'h00"};
+    partialZero.start = 1;
+    partialZero.count = 1;
+    const auto overlay = state("overlay", logicType(32, {4}), {nonzero, partialZero});
+    grh::InitStep random{grh::InitKind::Random};
+    random.seed = 53;
+    grh::InitStep zeroAfterRandom{grh::InitKind::Fill, "8'h00"};
+    zeroAfterRandom.start = 0;
+    zeroAfterRandom.count = 1;
+    const auto randomOverlay = state("random_overlay", logicType(16, {2}),
+        {random, zeroAfterRandom});
+    grh::InitStep readmem{grh::InitKind::Readmem};
+    readmem.file = "unused.hex";
+    readmem.format = "hex";
+    const auto readmemOverlay = state("readmem_overlay", logicType(16, {2}),
+        {readmem, zeroAfterRandom});
+
+    const ScopedEnvironment provenance("GRHSIM_TRACK_PROVENANCE", "1");
+    const auto shape = partition::planShape(f.design, graph, schedule, 1, 64, false);
+    require(std::ranges::none_of(shape.initialize, [&](const auto& statement) {
+                return statement.operation == zeroScalar || statement.operation == zeroArray;
+            }), "Leading zero Constant and Fill records should be elided after parse validation");
+    const auto statementsFor = [&](OperationId operation) {
+        return std::ranges::count(shape.initialize, operation, &emit::Statement::operation);
+    };
+    require(statementsFor(overlay) == 2 && statementsFor(randomOverlay) == 2 &&
+            statementsFor(readmemOverlay) == 2,
+            "A nonzero, Random, or Readmem record must preserve following partial zero writes");
+    const auto scalarPoolClear = std::ranges::find_if(shape.initialize, [](const auto& statement) {
+        return statement.code.starts_with("grh_state_0.fill({});");
+    });
+    require(scalarPoolClear != shape.initialize.end() &&
+            std::ranges::find(scalarPoolClear->provenanceOperations, zeroScalar) !=
+                scalarPoolClear->provenanceOperations.end(),
+            "The scalar pool clear must retain the elided state provenance");
+    const auto arrayPoolClear = std::ranges::find_if(shape.initialize, [](const auto& statement) {
+        return statement.code.starts_with("grh_state_1.fill({});");
+    });
+    require(arrayPoolClear != shape.initialize.end() &&
+            std::ranges::find(arrayPoolClear->provenanceOperations, zeroArray) !=
+                arrayPoolClear->provenanceOperations.end() &&
+            std::ranges::find(arrayPoolClear->provenanceOperations, readmemOverlay) !=
+                arrayPoolClear->provenanceOperations.end(),
+            "The shared array pool clear must retain every elided declaration source");
+
+    Fixture invalid;
+    const auto invalidState = invalid.graph.createOperation(grh::op::registerDecl,
+        invalid.graph.internSymbol("invalid_range"));
+    grh::setStateLogicalType(invalid.graph, invalidState, logicType(16, {2}));
+    grh::setStateInitSpec(invalid.graph, invalidState, {{grh::InitKind::Fill, "8'h00"}});
+    invalid.graph.setAttr(invalidState, "initSpecStarts", std::vector<int64_t>{3});
+    partition::Schedule invalidSchedule;
+    invalidSchedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    invalidSchedule.states.push_back({invalidState});
+    bool rejected = false;
+    try {
+        (void)partition::planShape(invalid.design, invalid.graph, invalidSchedule, 1, 64, false);
+    } catch (const std::invalid_argument& error) {
+        rejected = std::string_view(error.what()) == "Initializer start is outside the state";
+    }
+    require(rejected, "Zero elision must preserve InitSpec range validation and diagnostics");
+}
+
 void testScalarExpressions()
 {
     for (int width : {2, 7, 16, 31, 32, 33, 63, 64}) {
@@ -4701,6 +4835,7 @@ void testWriteGroupDependency()
 int main()
 {
     try {
+        testZeroInitializerElision();
         testCones();
         testEventAnnotationGates();
         testCanonicalEventAnnotation();
@@ -4743,6 +4878,7 @@ int main()
         testEventMixedPlanEmits();
         testEventMuxLowering();
         testWriteSegments();
+        testBoundedWideLoadCaches();
         testScalarExpressions();
         testEventArrayWriteAddress();
         testUnsignedWriteBounds();

@@ -2014,13 +2014,15 @@ void requireTwoState(const LogicalType& type, std::string_view where) {
 }
 
 void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
-              std::size_t pool, std::size_t slot) {
+              std::size_t pool, std::size_t slot,
+              std::vector<std::vector<OperationId>>& zeroedInitializers) {
     const auto name = graph.operationDisplayName(op);
     requireTwoState(state.type, name);
     const auto leaf = leafType(state.type);
     const bool scalar = state.type.shape.empty();
     const auto rows = scalar ? 1 : state.type.width / leaf.width;
     const auto elementType = privateType(leaf);
+    bool poolZeroed = state.type.kind == ValueType::Logic && state.type.domain == LogicDomain::TwoState;
     // State storage is allocated in typed pools. Declaration identity remains in
     // the state dump and initialization records.
     for (const auto& init : grh::stateInitSpec(graph, op)) {
@@ -2034,10 +2036,26 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         std::string code;
         switch (init.kind) {
         case grh::InitKind::Constant: {
-            code = state.member + " = " + clean(literal(init.value, state.type), state.type) + ";\n";
+            const auto value = clean(literal(init.value, state.type), state.type);
+            if (state.type.kind == ValueType::Logic) {
+                const auto bits = parseBits(init.value, state.type.width, state.type.isSigned);
+                const bool zero = !bits.hasUnknown() && static_cast<bool>(bits == 0);
+                if (poolZeroed && !init.random && zero) {
+                    if (core::detail::firrtlProvenanceEnabled()) {
+                        if (zeroedInitializers.size() <= pool) zeroedInitializers.resize(pool + 1);
+                        zeroedInitializers[pool].push_back(op);
+                    }
+                    continue;
+                }
+                if (!zero || init.random) poolZeroed = false;
+            } else {
+                poolZeroed = false;
+            }
+            code = state.member + " = " + value + ";\n";
             break;
         }
         case grh::InitKind::Readmem:
+            poolZeroed = false;
             if (count != 0) {
                 code = "grh_runtime::readmem(" + state.member + ".data(), " + state.member + ".size(), " +
                     quoteCpp(init.file) + ", " + (init.format == "hex" ? "16" : "2") + ", 0, " +
@@ -2048,6 +2066,7 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         case grh::InitKind::Fill:
         case grh::InitKind::Random: {
             const bool random = init.random || init.kind == grh::InitKind::Random;
+            if (random) poolZeroed = false;
             if (init.seed)
                 prefix = "std::uint64_t rng = " + hexWord(static_cast<uint64_t>(*init.seed)) + ";\n";
             if (random) {
@@ -2057,7 +2076,24 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
                         "for (unsigned shift = 0; shift < " + number(leaf.width) + "; shift += 64) bits |= " +
                         cast(elementType, generator) + " << shift;\n" + cell + " = bits;\n}\n";
                 } else expr = cell + " = " + clean(generator, leaf) + ";\n";
-            } else expr = cell + " = " + clean(literal(init.value, leaf), leaf) + ";\n";
+            } else {
+                const auto value = clean(literal(init.value, leaf), leaf);
+                if (state.type.kind == ValueType::Logic) {
+                    const auto bits = parseBits(init.value, leaf.width, leaf.isSigned);
+                    const bool zero = !bits.hasUnknown() && static_cast<bool>(bits == 0);
+                    if (poolZeroed && zero) {
+                        if (core::detail::firrtlProvenanceEnabled()) {
+                            if (zeroedInitializers.size() <= pool) zeroedInitializers.resize(pool + 1);
+                            zeroedInitializers[pool].push_back(op);
+                        }
+                        continue;
+                    }
+                    if (!zero) poolZeroed = false;
+                } else {
+                    poolZeroed = false;
+                }
+                expr = cell + " = " + value + ";\n";
+            }
             if (scalar) code = "{\n" + prefix + expr + "}\n";
             else code = "{\n" + prefix + "for (std::size_t i = " + number(first) + "; i < " +
                 number(first + count) + "; ++i) {\n" + expr + "}\n}\n";

@@ -277,6 +277,26 @@ template<class Scalar>
 std::uint64_t getWord(const Scalar& bits, std::size_t width, std::size_t offset)
 {
     if (offset >= width) return 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if constexpr (sizeof(Scalar) > sizeof(std::uint64_t) &&
+                  sizeof(Scalar) % sizeof(std::uint64_t) == 0 &&
+                  !requires { bits.backend(); } && !requires { bits.data(); }) {
+        const auto limb = offset / 64;
+        const auto shift = static_cast<unsigned>(offset % 64);
+        std::uint64_t word = 0;
+        const auto* source = reinterpret_cast<const char*>(&bits) + limb * sizeof(word);
+        std::memcpy(&word, source, sizeof(word));
+        const auto available = std::min<std::size_t>(64, width - offset);
+        if (shift && available > 64 - shift) {
+            std::uint64_t high = 0;
+            std::memcpy(&high, source + sizeof(word), sizeof(high));
+            word = (word >> shift) | (high << (64 - shift));
+        } else if (shift) {
+            word >>= shift;
+        }
+        return word & wordMask(static_cast<unsigned>(available));
+    }
+#endif
     return static_cast<std::uint64_t>(bits >> offset) & wordMask(width - offset);
 }
 

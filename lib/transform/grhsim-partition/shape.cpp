@@ -1053,7 +1053,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     shape.activity.activityWordRegisters = activityWordRegisters && !dynamicCounts &&
         !shape.activity.gsimByteDispatch;
     shape.activity.perfCounters = !elidePerfCounters || dynamicCounts;
-    const auto elements = ElementPlanner(graph).run();
+    const auto elements = planElements(graph);
     for (const auto& [value, width] : elements) {
         if (graph.opKind(graph.valueDef(value)) == grh::op::concat)
             ++shape.rewrites.elementConcats;
@@ -1080,6 +1080,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     States states;
     constexpr auto statePrefix = "grh_state_";
     Storage stateStorage(statePrefix);
+    std::vector<std::vector<OperationId>> zeroedInitializers;
     std::size_t statePoolCount = 0;
     for (std::size_t i = 0; i < schedule.states.size(); ++i) {
         const auto declaration = schedule.states[i].declaration;
@@ -1095,7 +1096,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         statePoolCount = std::max(statePoolCount, pool + 1);
         StateShape state{type, storageCellName(statePrefix, pool, cell), i};
         states.emplace(declaration, std::move(state));
-        addState(shape, graph, declaration, states.at(declaration), pool, cell);
+        addState(shape, graph, declaration, states.at(declaration), pool, cell, zeroedInitializers);
     }
     finishStateDump(shape, statePrefix, statePoolCount);
     for (const auto op : graph.operations()) {
@@ -1109,6 +1110,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     // Clear the pools before applying per-declaration initializers.
     Shape statePools;
     stateStorage.declare(statePools);
+    if (core::detail::firrtlProvenanceEnabled()) {
+        for (std::size_t pool = 0; pool < zeroedInitializers.size(); ++pool) {
+            if (zeroedInitializers[pool].empty()) continue;
+            auto& provenance = statePools.initialize.at(pool).provenanceOperations;
+            for (const auto operation : zeroedInitializers[pool])
+                if (std::ranges::find(provenance, operation) == provenance.end())
+                    provenance.push_back(operation);
+        }
+    }
     shape.members = std::move(statePools.members);
     shape.initialize.insert(shape.initialize.begin(),
                             std::make_move_iterator(statePools.initialize.begin()),
@@ -1969,6 +1979,11 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
 }
 
 } // namespace
+
+ElementWidths planElements(const Graph& graph)
+{
+    return ElementPlanner(graph).run();
+}
 
 Shape planShape(const Design& design, const Graph& graph, const Schedule& schedule,
                 std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,

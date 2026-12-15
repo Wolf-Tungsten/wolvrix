@@ -61,8 +61,12 @@ struct DriverPiece {
     int64_t end = 0;
     ValueId value;
     int definedGuard = 1;
+    int64_t sourceOffset = 0;
 };
-using DriverPieces = std::map<int64_t, DriverPiece>;
+struct DriverPieces {
+    std::map<int64_t, DriverPiece> intervals;
+    Range range;
+};
 struct DriverUpdates {
     std::vector<ValueId> operands;
     std::vector<int64_t> indexCounts;
@@ -222,6 +226,8 @@ private:
     ValueId guard(int id, Range range);
     bool tracksInvalidation(const Driver& driver, const AccessPath& path) const;
     void connect(const Connection& connection);
+    ValueId packedDriverValue(Driver& driver, const LogicalType& fullType, Range range);
+    ValueId pieceValue(int64_t begin, const DriverPiece& piece, Range range);
     void appendUpdate(Driver& driver, ValueId enable, std::span<const ExprId> indices,
                       ValueId data, const LogicalType& fullType, Range range);
     void finishUpdates();
@@ -725,11 +731,27 @@ void Lowerer::cover(Driver& driver, int64_t begin, int64_t end, int guard) {
     const auto first = split(begin), last = split(end);
     for (auto at = first; at != last; ++at) at->second = semantics_.guards.disjunction(at->second, guard);
 }
+ValueId Lowerer::pieceValue(int64_t begin, const DriverPiece& piece, Range range) {
+    return slice(piece.value, piece.sourceOffset, piece.end - begin, false, range);
+}
+ValueId Lowerer::packedDriverValue(Driver& driver, const LogicalType& fullType, Range range) {
+    if (driver.current) return driver.current;
+    if (!driver.pieces) return invalid(fullType, range);
+    const auto& pieces = *driver.pieces;
+    std::vector<ValueId> parts;
+    parts.reserve(pieces.intervals.size());
+    for (auto it = pieces.intervals.rbegin(); it != pieces.intervals.rend(); ++it)
+        parts.push_back(pieceValue(it->first, it->second, pieces.range));
+    const LogicalType flatType{core::ValueType::Logic, fullType.width, false};
+    const auto packed = parts.size() == 1 ? parts.front() :
+        op(::wolvrix::lib::dialect::grh::op::concat, flatType, parts, pieces.range);
+    return view(packed, fullType, pieces.range);
+}
 void Lowerer::appendUpdate(Driver& driver, ValueId enable, std::span<const ExprId> indices,
                           ValueId data, const LogicalType& fullType, Range range) {
     if (!driver.updates) {
         driver.updates = std::make_unique<DriverUpdates>();
-        auto base = driver.current ? view(driver.current, fullType, range) : invalid(fullType, range);
+        const auto base = packedDriverValue(driver, fullType, range);
         driver.updates->operands.push_back(base);
         driver.pieces.reset();
         pendingUpdates_.push_back(&driver);
@@ -888,43 +910,39 @@ void Lowerer::connect(const Connection& connection) {
     }
 
     auto flatType = fullType; flatType.shape.clear(); flatType.isSigned = false;
-    auto materializePieces = [&]() {
-        if (!driver.pieces) return;
-        std::vector<ValueId> parts;
-        parts.reserve(driver.pieces->size());
-        for (auto it = driver.pieces->rbegin(); it != driver.pieces->rend(); ++it)
-            parts.push_back(it->second.value);
-        const auto packed = parts.size() == 1 ? parts.front() : op(::wolvrix::lib::dialect::grh::op::concat, flatType, parts, connection.range);
-        driver.current = view(packed, fullType, connection.range);
+    // FIRRTL expressions read the final declaration value. Keep static writes in
+    // intervals until a whole-value consumer needs to see the accumulated bits.
+    auto piecesChanged = [&]() {
+        driver.current = {};
+        driver.pieces->range = connection.range;
     };
     auto splitPiece = [&](int64_t position) {
         if (position <= 0 || position >= fullType.width || !driver.pieces) return;
-        auto next = driver.pieces->upper_bound(position);
-        if (next == driver.pieces->begin()) return;
+        auto next = driver.pieces->intervals.upper_bound(position);
+        if (next == driver.pieces->intervals.begin()) return;
         auto piece = std::prev(next);
         if (position == piece->first || position >= piece->second.end) return;
         const auto begin = piece->first;
         auto upper = piece->second;
-        upper.value = slice(upper.value, position - begin, upper.end - position, false, connection.range);
-        piece->second.value = slice(piece->second.value, 0, position - begin, false, connection.range);
+        upper.sourceOffset += position - begin;
         piece->second.end = position;
-        driver.pieces->emplace(position, upper);
+        driver.pieces->intervals.emplace(position, upper);
     };
     auto ensurePieces = [&]() {
         if (driver.pieces) return;
         const auto base = driver.current ? view(driver.current, flatType, connection.range) : invalid(flatType, connection.range);
         driver.pieces = std::make_unique<DriverPieces>();
         const int defined = driver.current || !driver.trackPieceDefinedGuards;
-        driver.pieces->emplace(0, DriverPiece{fullType.width, base, defined});
+        driver.pieces->intervals.emplace(0, DriverPiece{fullType.width, base, defined});
     };
     auto replacePieceRange = [&](ValueId value, int definedGuard = 1) {
         ensurePieces();
         splitPiece(offset); splitPiece(offset + dataType.width);
-        auto first = driver.pieces->lower_bound(offset);
-        auto last = driver.pieces->lower_bound(offset + dataType.width);
-        driver.pieces->erase(first, last);
-        driver.pieces->emplace(offset, DriverPiece{offset + dataType.width, value, definedGuard});
-        materializePieces();
+        auto first = driver.pieces->intervals.lower_bound(offset);
+        auto last = driver.pieces->intervals.lower_bound(offset + dataType.width);
+        driver.pieces->intervals.erase(first, last);
+        driver.pieces->intervals.emplace(offset, DriverPiece{offset + dataType.width, value, definedGuard});
+        piecesChanged();
     };
     if ((connection.invalid || driver.trackPieceDefinedGuards) && !fullType.shape.empty() &&
         !connection.define && tracksInvalidation(driver, path)) {
@@ -942,8 +960,8 @@ void Lowerer::connect(const Connection& connection) {
         const auto end = offset + dataType.width;
         splitPiece(offset);
         splitPiece(end);
-        const auto first = driver.pieces->lower_bound(offset);
-        const auto last = driver.pieces->lower_bound(end);
+        const auto first = driver.pieces->intervals.lower_bound(offset);
+        const auto last = driver.pieces->intervals.lower_bound(end);
         const auto keep = semantics_.guards.negate(connection.guard);
         auto partType = dataType;
         partType.shape.clear();
@@ -975,21 +993,18 @@ void Lowerer::connect(const Connection& connection) {
             const auto incoming = slice(part, at->first - offset, partType.width, false, connection.range);
             if (previous) {
                 piece.value = op(::wolvrix::lib::dialect::grh::op::mux, partType,
-                    {enable, incoming, piece.value}, connection.range);
+                    {enable, incoming, pieceValue(at->first, piece, connection.range)}, connection.range);
                 graph_.setAttr(graph_.valueDef(piece.value), "firrtl.when", true);
             } else {
                 piece.value = incoming;
             }
+            piece.sourceOffset = 0;
             piece.definedGuard = connection.invalid ? 0 : semantics_.guards.disjunction(previous, connection.guard);
         }
-        materializePieces();
+        piecesChanged();
         return;
     }
-    auto current = driver.current;
-    if (!current) current = invalid(fullType, connection.range);
-    const auto enable = wholeConnect && connection.guard != 1
-        ? ValueId{} : guard(connection.guard, connection.range);
-    if (!path.indices.empty() && staticWrite) {
+    if (!path.indices.empty()) {
         // Guard only the written slice. An array-wide mux would introduce
         // false dependencies from the condition to untouched elements.
         auto partType = dataType; partType.shape.clear(); partType.isSigned = false;
@@ -998,26 +1013,31 @@ void Lowerer::connect(const Connection& connection) {
         if (connection.guard != 1) {
             // Keep the old arm local to the written range, without retaining a whole-array snapshot.
             splitPiece(offset); splitPiece(offset + dataType.width);
-            const auto first = driver.pieces->lower_bound(offset);
-            auto last = driver.pieces->lower_bound(offset + dataType.width);
+            const auto first = driver.pieces->intervals.lower_bound(offset);
+            auto last = driver.pieces->intervals.lower_bound(offset + dataType.width);
             std::vector<ValueId> priorParts;
-            while (last != first) priorParts.push_back((--last)->second.value);
+            while (last != first) {
+                --last;
+                priorParts.push_back(pieceValue(last->first, last->second, connection.range));
+            }
             const auto prior = priorParts.size() == 1 ? view(priorParts.front(), partType, connection.range) :
                 op(::wolvrix::lib::dialect::grh::op::concat, partType, priorParts, connection.range);
             part = op(::wolvrix::lib::dialect::grh::op::mux, partType,
-                {enable, part, prior}, connection.range);
+                {guard(connection.guard, connection.range), part, prior}, connection.range);
             graph_.setAttr(graph_.valueDef(part), "firrtl.when", true);
         }
         replacePieceRange(part);
-        data = driver.current;
+        return;
     }
-    if (!(staticWrite && !path.indices.empty())) {
-        driver.current = wholeConnect ? data :
-            op(::wolvrix::lib::dialect::grh::op::mux, fullType, {enable, data, view(current, fullType, connection.range)}, connection.range);
-        if (!wholeConnect) graph_.setAttr(graph_.valueDef(driver.current), "firrtl.when", true);
-        driver.pieces = std::make_unique<DriverPieces>();
-        driver.pieces->emplace(0, DriverPiece{fullType.width, view(driver.current, flatType, connection.range)});
+    if (wholeConnect) {
+        driver.current = data;
+    } else {
+        const auto prior = packedDriverValue(driver, fullType, connection.range);
+        driver.current = op(::wolvrix::lib::dialect::grh::op::mux, fullType,
+            {guard(connection.guard, connection.range), data, prior}, connection.range);
+        graph_.setAttr(graph_.valueDef(driver.current), "firrtl.when", true);
     }
+    driver.pieces.reset();
 }
 void Lowerer::drive(ValueId target, ValueId source, Range range, bool root,
                     core::SemanticId directSource) {
@@ -1681,6 +1701,11 @@ ModuleSignature Lowerer::run() {
     }
     for (const auto& connection : semantics_.connections) connect(connection);
     finishUpdates();
+    for (auto& [key, driver] : drivers_) {
+        if (!driver.pieces || driver.current) continue;
+        SemanticScope scope(currentSemantic_, driver.semantic);
+        driver.current = packedDriverValue(driver, graph_.valueLogicalType(driver.value), driver.range);
+    }
     // Reset is a final whole-state writer barrier, independent of declaration
     // placement and ordinary connect priority. Every operand still reads old state.
     for (const auto& name : semantics_.declarationOrder) {

@@ -35,6 +35,9 @@ void mixedRanksAndFinalConnectivity() {
     wire w : UInt<4>[3][2]
     node observed = w[0][0]
     connect w, base
+    connect w[0][1], UInt<4>(14)
+    when en : connect w, other
+    connect w[0][0], UInt<4>(12)
     connect w[i][j], data
     when en : connect w[i], rowData
     when whole : connect w, other
@@ -68,7 +71,9 @@ int main() {
     model.data = 11;
     for (unsigned i = 0; i < 4; ++i) for (unsigned j = 0; j < 5; ++j)
         for (unsigned en = 0; en < 2; ++en) for (unsigned whole = 0; whole < 2; ++whole) {
-            std::array<std::array<unsigned, 3>, 2> expected{{{1, 2, 3}, {4, 5, 6}}};
+            std::array<std::array<unsigned, 3>, 2> expected{{{1, 14, 3}, {4, 5, 6}}};
+            if (en) expected = {{{4, 5, 6}, {7, 8, 9}}};
+            expected[0][0] = 12;
             if (i < 2 && j < 3) expected[i][j] = 11;
             if (en && i < 2) expected[i] = {13, 14, 15};
             if (whole) expected = {{{4, 5, 6}, {7, 8, 9}}};
@@ -90,6 +95,25 @@ int main() {
     const auto output = artifact("firrtl-array-update");
     simulate(*result.design, output / "mixed-ranks", driver);
     simulate(restored, output / "mixed-ranks-json", driver);
+}
+
+void staticWritesPackOnce() {
+    constexpr unsigned lanes = 256;
+    std::string body = "    input data : UInt<1>\n    output y : UInt<1>[" +
+        std::to_string(lanes) + "]\n";
+    for (unsigned i = 0; i < lanes; ++i)
+        body += "    connect y[" + std::to_string(i) + "], data\n";
+    auto result = text("array-update-static-writes", body);
+    require(result.success(), diagnostics(result));
+    const auto& graph = *result.design->findGraph("top");
+    std::size_t concats = 0, operands = 0;
+    for (const auto operation : graph.operations()) {
+        if (graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::concat) continue;
+        ++concats;
+        operands += graph.opOperands(operation).size();
+    }
+    require(concats == 1 && operands == lanes, "static writes retained intermediate packed vectors");
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
 }
 
 void wideIndexAndSingleBatch() {
@@ -465,6 +489,7 @@ int main() {
 int main() {
     try {
         mixedRanksAndFinalConnectivity();
+        staticWritesPackOnce();
         wideIndexAndSingleBatch();
         chirrtlLaneWriters();
         systemVerilogRejectsArrayUpdate();

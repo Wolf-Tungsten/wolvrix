@@ -13,6 +13,9 @@ enum class GuardPurpose { Lowering, PackingCost };
 bool useBranchlessStateWrite(const core::Graph& graph, core::OperationId write, const core::LogicalType& type,
                              const emit::ActivityPlan& activity, std::size_t state, std::size_t slot,
                              bool deferred);
+bool useBranchlessWriteGuard(const core::Graph& graph, core::OperationId write, const core::LogicalType& type,
+                             const emit::ActivityPlan& activity, std::size_t state, std::size_t slot,
+                             bool deferred);
 
 GuardedWrites planGuardedWrites(const core::Graph& graph, const Node& node, const LocalValues& persistent,
                                 bool eventTwoLayer = false, const LocalValues* retained = nullptr,

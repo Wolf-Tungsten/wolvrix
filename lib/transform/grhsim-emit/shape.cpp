@@ -358,16 +358,33 @@ Address address(std::span<const int64_t> shape, std::span<const std::string> ind
     return result;
 }
 
-Address readAddress(std::span<const int64_t> shape, std::span<const simplify::ReadIndex> indexes) {
+bool smallLeafArray(const LogicalType& type) {
+    const auto width = type.leafWidth();
+    const int bytes = width <= 8 ? 1 : width <= 16 ? 2 : width <= 32 ? 4 : 8;
+    return !type.shape.empty() && width > 0 && width <= 64 && type.width >= width &&
+           type.width / width <= 4096 / bytes;
+}
+
+static void addPredicate(std::string& guard, const std::string& clause, bool bitwise) {
+    if (!guard.empty()) guard += bitwise ? " & " : " && ";
+    guard += bitwise ? cast("bool", clause) : clause;
+}
+
+static std::string safeOffset(const Address& access, std::string_view enable) {
+    if (access.valid.empty()) return access.offset;
+    return "__builtin_unpredictable(" + std::string(enable) + ") ? " +
+            cast("std::size_t", access.offset) + " : std::size_t{0}";
+}
+
+Address readAddress(std::span<const int64_t> shape, std::span<const simplify::ReadIndex> indexes,
+                    bool bitwise = false) {
     Address result;
     result.valid.clear();
     result.offset.clear();
     const auto offset = simplify::foldReadAddress(shape, indexes,
         [&](const simplify::ReadIndex& index, int64_t limit, int64_t cells) {
-            if (!index.inBounds) {
-                if (!result.valid.empty()) result.valid += " && ";
-                result.valid += "(" + index.expression + " < " + number(limit) + ")";
-            }
+            if (!index.inBounds)
+                addPredicate(result.valid, "(" + index.expression + " < " + number(limit) + ")", bitwise);
             if (!result.offset.empty()) result.offset += " + ";
             result.offset += cast("std::size_t", index.expression);
             if (cells != 1) result.offset += " * " + number(cells);
@@ -389,7 +406,7 @@ bool provenUnsignedInBounds(const Graph& graph, ValueId index, int64_t extent) {
 }
 
 Address writeAddress(const Graph& graph, std::span<const int64_t> shape, std::span<const ValueId> indices,
-                     std::span<const std::string> expressions) {
+                     std::span<const std::string> expressions, bool bitwise) {
     std::vector<simplify::ReadIndex> axes;
     axes.reserve(indices.size());
     for (std::size_t i = 0; i < indices.size(); ++i) {
@@ -398,7 +415,7 @@ Address writeAddress(const Graph& graph, std::span<const int64_t> shape, std::sp
         axes.push_back({expressions[i], known ? static_cast<int64_t>(*constant) : -1,
                         known || provenUnsignedInBounds(graph, indices[i], shape[i]), 0});
     }
-    return readAddress(shape, axes);
+    return readAddress(shape, axes, bitwise);
 }
 
 std::string readOrZero(const Address& access, std::string expression, const LogicalType& type) {
@@ -1089,19 +1106,32 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
         for (const auto& update : updates) {
             std::vector<std::string> indices;
             for (const auto index : update.indices) indices.push_back(value(index));
-            const auto access = activity_.eventTwoLayer
-                ? writeAddress(graph_, std::span(type.shape).first(indices.size()), update.indices, indices)
-                : address(type.shape, indices);
             const auto updateType = graph_.valueLogicalType(update.data);
+            const bool select = activity_.eventTwoLayer && updateType.shape.empty() &&
+                updateType.kind == ValueType::Logic && updateType.domain == LogicDomain::TwoState &&
+                updateType.width <= 64 && smallLeafArray(type);
+            const auto access = activity_.eventTwoLayer
+                ? writeAddress(graph_, std::span(type.shape).first(indices.size()), update.indices, indices, select)
+                : address(type.shape, indices);
             const auto patch = value(update.data);
+            std::string guard;
+            if (!activity_.eventTwoLayer || !simplify::constantEnable(graph_, update.enable))
+                addPredicate(guard, condition(value(update.enable)), select);
+            if (!access.valid.empty()) {
+                if (!guard.empty()) guard += select ? " & " : " && ";
+                guard += access.valid;
+            }
+            if (select && !guard.empty()) {
+                const auto element = uintType(type.leafWidth());
+                assembly.steps.push_back("{\nconst bool grh_ok = " + guard + ";\n" +
+                    "auto& grh_slot = " + bits + "[" + safeOffset(access, "grh_ok") + "];\n" +
+                    assignment("grh_slot", cast(element, "__builtin_unpredictable(grh_ok) ? " +
+                        cast(element, patch) + " : grh_slot")) + "}\n");
+                continue;
+            }
             const auto copy = updateType.shape.empty() ? bits + "[" + access.offset + "] = " + patch + ";\n"
                 : "std::copy(" + patch + ".begin(), " + patch + ".end(), " + bits + ".data() + (" +
                     "(" + access.offset + ") * " + number(updateType.width / updateType.leafWidth()) + "));\n";
-            auto guard = access.valid;
-            if (!activity_.eventTwoLayer || !simplify::constantEnable(graph_, update.enable)) {
-                const auto enable = condition(value(update.enable));
-                guard = guard.empty() ? enable : enable + " && " + guard;
-            }
             assembly.steps.push_back(guard.empty() ? copy : guarded(guard, copy));
         }
     } else {
@@ -1314,7 +1344,7 @@ Statement Lowering::commitWrite(OperationId op, const std::string& candidate) co
 
 std::string Lowering::write(OperationId op, bool nba, std::span<const std::string> operands,
                             std::string_view preparation, bool sharedEnable, bool direct,
-                            const std::string& candidate) const {
+                            const std::string& candidate, bool branchlessGuard, CellStep* step) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
     const auto declaration = partition::stateDeclaration(graph_, op);
@@ -1339,10 +1369,13 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto data = operand(dataSlot);
     const auto leaf = leafType(state.type);
     const auto maskValue = masked ? operand(args.size() - 1) : std::string{};
+    const bool deferred = coalescesPublication(statePublications_, state.index);
+    branchlessGuard = branchlessGuard && inPlace && !sampling_ && !sharedEnable && operands.empty() &&
+        candidate.empty() && partition::useBranchlessWriteGuard(graph_, op, state.type, activity_,
+                                                                state.index, node_, deferred);
     std::string guard;
     const auto appendGuard = [&](std::string predicate) {
-        if (!guard.empty()) guard += " && ";
-        guard += predicate;
+        addPredicate(guard, predicate, branchlessGuard);
     };
     if (nba && !latch) {
         if (activity_.eventTwoLayer) appendGuard("has_event");
@@ -1365,9 +1398,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         if (masked) call += ", " + maskValue + ", " + maskOffset;
         return call + ")";
     };
-    const bool branchless = !nba && candidate.empty() &&
-        partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_,
-                                           coalescesPublication(statePublications_, state.index));
+    const bool branchless = branchlessGuard || (!nba && candidate.empty() &&
+        partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_, deferred));
     const auto flag = branchless && publications_ ? publications_->change(op, frame_) : std::string{};
     const auto notify = !flag.empty() ? std::string{} : branchless
         ? activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask",
@@ -1383,6 +1415,22 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
                changeCode(activity_.byteDispatch(), destination, notify) +
                assignment(destination, "next") + notify;
     };
+    const auto selectLeaf = [&](const std::string& destination, const std::string& replacement,
+                                const std::string& cell = "", const std::string& index = "") {
+        const auto leafUint = uintType(leaf.width);
+        const auto prefix = preparationWithSample + index + "const bool grh_en = " + guard + ";\n";
+        const auto value = "const auto grh_val = " + cast(leafUint, replacement) + ";\n";
+        const auto select = [&](const std::string& old) {
+            return cast(leafUint, "__builtin_unpredictable(grh_en) ? grh_val : " + old);
+        };
+        if (step && !cell.empty()) {
+            step->cell = cell;
+            step->update = "{\n" + prefix + value + assignment("grh_cur", select("grh_cur")) + "}\n";
+            step->store = storeLeaf("cell", "grh_cur");
+            return std::string{};
+        }
+        return "{\n" + prefix + cell + value + storeLeaf(destination, select(destination)) + "}\n";
+    };
     if (state.type.shape.empty()) {
         const auto& current = candidate.empty() ? state.member : candidate;
         const auto scalarNotify = activity_.perfCounters ? "++perf_.touchedScalarStateCount;\n" + notify : notify;
@@ -1391,6 +1439,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
             : data;
         if (!candidate.empty())
             return scoped(guard, preparationWithSample + assignment(candidate, clean(replacement, leaf)));
+        if (branchlessGuard && !guard.empty()) return selectLeaf(state.member, clean(replacement, leaf));
         if (branchless)
             return scoped(guard, preparationWithSample + storeLeaf(state.member, clean(replacement, leaf)));
         if (useBitRangeWrite(leaf, false)) {
@@ -1411,14 +1460,19 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         cells /= state.type.shape[axis];
     const auto access = [&] {
         // A table write substitutes operands for many rows from one representative op.
-        if (activity_.eventTwoLayer && operands.empty() && !indices.empty())
-            return writeAddress(graph_, state.type.shape, args.subspan(2, indices.size()), indices);
+        if (activity_.eventTwoLayer && operands.empty() && indexed)
+            return writeAddress(graph_, state.type.shape, args.subspan(2, indices.size()), indices, branchlessGuard);
+        if (branchlessGuard && indices.empty()) return Address{"", "0"};
         auto result = address(state.type.shape, indices);
         if (cells > 1) result.offset += " * " + number(cells);
         return result;
     }();
-    if (!access.valid.empty() && (!sharedEnable || !indices.empty())) appendGuard(access.valid);
-    if (direct) {
+    if (!access.valid.empty() && (!sharedEnable || !indices.empty())) {
+        if (!guard.empty()) guard += branchlessGuard ? " & " : " && ";
+        guard += access.valid;
+    }
+    const bool select = branchlessGuard && !guard.empty();
+    if (direct && !select) {
         const auto next = masked ? clean("((cell & ~(" + maskValue + ")) | (" + data + " & " +
                                           maskValue + "))", leaf) : data;
         if (branchless)
@@ -1461,7 +1515,13 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         else if (maskOffset != "0") bits = "(" + maskValue + " >> (" + maskOffset + "))";
         if (maskStorage.shape.empty() && largeWidth(maskStorage.width) && !largeWidth(leaf.width))
             bits = narrowLarge(bits, leaf.width);
-        replacement = clean("((" + destination + " & ~(" + bits + ")) | (" + source + " & " + bits + "))", leaf);
+        const auto& old = step && select ? std::string("grh_cur") : destination;
+        replacement = clean("((" + old + " & ~(" + bits + ")) | (" + source + " & " + bits + "))", leaf);
+    }
+    if (select) {
+        const auto cell = "auto& cell = " + state.member + "[" + safeOffset(access, "grh_en") + "];\n";
+        const bool index = !dataStorage.shape.empty() || (masked && !maskStorage.shape.empty());
+        return selectLeaf("cell", replacement, cell, index ? "constexpr std::size_t i = 0;\n" : "");
     }
     const auto withChangeCheck = [&](const std::string& onChange) {
         if (branchless) return storeLeaf(destination, replacement);
@@ -1492,8 +1552,9 @@ Statement Lowering::groupWrite(OperationId op, bool direct) const {
     return {op, write(op, false, {}, {}, true, direct)};
 }
 
-Statement Lowering::guardedWrite(OperationId op, std::string_view preparation, bool direct) const {
-    return {op, write(op, false, {}, preparation, false, direct)};
+Statement Lowering::guardedWrite(OperationId op, std::string_view preparation, bool direct,
+                                 bool branchlessGuard, CellStep* step) const {
+    return {op, write(op, false, {}, preparation, false, direct, {}, branchlessGuard, step)};
 }
 
 std::string arrayWriteOperand(std::string_view pool, std::size_t column) {
@@ -2038,12 +2099,114 @@ void renderSegmentReferences(std::string& source, std::span<const SegmentValue> 
     if (copied != 0) source = code + source.substr(copied);
 }
 
+// Pool assignment can turn a long sequence of otherwise identical updates
+// into linear scans. Prove each subscript against the original sequence
+// before replacing it, without moving any access across a statement.
+static void compactFrameUpdates(std::string& code) {
+    constexpr std::string_view start = "{\nconst bool grh_ok = ";
+    constexpr std::string_view end = " : grh_slot);\n}\n";
+    constexpr std::string_view pool = "grh_locals_";
+    struct Row {
+        std::vector<std::string_view> parts;
+        std::vector<std::size_t> cells;
+        std::size_t next = 0;
+    };
+    const std::string_view text = code;
+    const auto parse = [&](std::size_t pos) {
+        Row row;
+        if (!text.substr(pos).starts_with(start)) return row;
+        const auto stop = text.find(end, pos);
+        if (stop == text.npos) return row;
+        row.next = stop + end.size();
+        for (auto at = text.find(pool, pos); at < stop; at = text.find(pool, pos)) {
+            const auto open = text.find('[', at);
+            if (open >= stop) return Row{};
+            std::size_t index;
+            const auto parsed = std::from_chars(text.data() + open + 1, text.data() + stop, index);
+            if (parsed.ec != std::errc{} || *parsed.ptr != ']') return Row{};
+            if (text.substr(pos, at - pos).ends_with("frame.")) at -= 6;
+            row.parts.push_back(text.substr(pos, at - pos));
+            row.parts.push_back(text.substr(at, open - at));
+            row.cells.push_back(index);
+            pos = parsed.ptr - text.data() + 1;
+        }
+        row.parts.push_back(text.substr(pos, row.next - pos));
+        return row;
+    };
+    std::size_t copied = 0;
+    std::string result;
+    for (auto pos = text.find(start); pos != text.npos;) {
+        const auto first = parse(pos);
+        const auto second = parse(first.next);
+        if (first.cells.empty() || first.parts != second.parts) {
+            pos = text.find(start, pos + start.size());
+            continue;
+        }
+        std::vector<std::size_t> strides;
+        for (std::size_t i = 0; i < first.cells.size(); ++i) {
+            if (second.cells[i] < first.cells[i]) break;
+            strides.push_back(second.cells[i] - first.cells[i]);
+        }
+        auto next = second.next;
+        std::size_t count = 2;
+        while (strides.size() == first.cells.size() && next < text.size()) {
+            const auto row = parse(next);
+            if (row.parts != first.parts) break;
+            bool match = true;
+            for (std::size_t i = 0; i < strides.size(); ++i)
+                match &= row.cells[i] == first.cells[i] + count * strides[i];
+            if (!match) break;
+            ++count;
+            next = row.next;
+        }
+        if (count < 16) {
+            pos = text.find(start, first.next);
+            continue;
+        }
+        result += text.substr(copied, pos - copied);
+        result += "for (std::size_t grh_row = 0; grh_row < " + number(count) + "; ++grh_row) ";
+        for (std::size_t i = 0; i < strides.size(); ++i) {
+            result += first.parts[2 * i];
+            const auto cell = std::string(first.parts[2 * i + 1]) + "[" + number(first.cells[i]) + "]";
+            result += strides[i] ? "(&" + cell + ")[grh_row * " + number(strides[i]) + "]" : cell;
+        }
+        result += first.parts.back();
+        copied = next;
+        pos = text.find(start, next);
+    }
+    if (copied) {
+        result += text.substr(copied);
+        code = std::move(result);
+    }
+}
+
 void renderSegmentStorage(std::vector<Statement>& statements, std::span<const std::size_t> ends,
                           std::span<SegmentValue> values, Shape::NodeSegments& segments, bool poolFrame) {
     std::vector<std::string> declarations(ends.size());
     std::map<std::string_view, std::vector<SegmentValue*>> pools;
+    // Assign same-segment scalar inputs directly into a typed local array in
+    // first-use order. This changes neither their lifetime nor frame size.
+    if (poolFrame) {
+        std::map<std::pair<std::size_t, std::string_view>, std::size_t> local;
+        for (const auto& statement : statements) {
+            if (statement.code.size() < 4096 || statement.code.find("const bool grh_ok = ") == std::string::npos)
+                continue;
+            visitSegmentReferences(statement.code, values, [&](auto, auto, auto& value) {
+                if (value.first != value.last || !value.type.starts_with("std::uint") ||
+                    !value.frameCell.empty()) return;
+                auto& count = local[{value.first, value.type}];
+                value.frameCell = "grh_locals_" + value.type.substr(5) +
+                                  "[" + number(count++) + "]";
+            });
+        }
+        for (const auto& [key, count] : local) {
+            const auto& [segment, type] = key;
+            declarations[segment] += std::string(type) + " grh_locals_" +
+                std::string(type.substr(5)) + "[" + number(count) + "]{};\n";
+        }
+    }
     for (auto& value : values) {
-        if (value.first == partition::noNode) continue;
+        if (value.first == partition::noNode || !value.frameCell.empty()) continue;
         const auto declaration = value.type + " " + value.name;
         if (value.first == value.last) {
             declarations[value.first] += declaration + "{};\n";
@@ -2081,7 +2244,11 @@ void renderSegmentStorage(std::vector<Statement>& statements, std::span<const st
         }
         segments.fields.push_back(std::string(type) + " " + name + "[" + number(count) + "];");
     }
-    for (auto& statement : statements) renderSegmentReferences(statement.code, values);
+    for (auto& statement : statements) {
+        renderSegmentReferences(statement.code, values);
+        if (poolFrame && statement.code.size() >= 4096 && statement.code.find("const bool grh_ok = ") != std::string::npos)
+            compactFrameUpdates(statement.code);
+    }
     std::size_t begin = 0;
     for (std::size_t segment = 0; segment < ends.size(); ++segment) {
         statements[begin].code.insert(0, declarations[segment]);

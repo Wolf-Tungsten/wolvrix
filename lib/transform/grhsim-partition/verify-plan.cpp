@@ -846,10 +846,11 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         std::size_t updates = 0;
         for (const auto& statement : shape.nodes[node]) {
             const std::string_view text = statement.code;
-            // A table loop renders a single store for several ordered array writes.
+            // A table loop or cell chain renders one store site for several ordered writes.
             if (!statement.additionalOperations.empty() && statement.operation &&
                 isWrite(graph.opKind(statement.operation)) &&
                 (text.find("for (const auto& row : write_rows)") != text.npos ||
+                 text.find("auto grh_cur = cell;\n") != text.npos ||
                  text.find("for (std::size_t repeat = 0;") != text.npos)) {
                 const auto flag = planner.change(statement.operation, frame);
                 for (const auto op : statement.additionalOperations) {

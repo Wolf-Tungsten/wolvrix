@@ -386,10 +386,17 @@ void addByteActivity(Skeleton& model, const ActivityPlan& activity)
     model.privateMembers.emplace_back(R"CPP(template <std::size_t Words>
 bool hasActivity(std::size_t word) const {
     std::uint64_t acc = 0;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
     for (std::size_t i = 0; i < Words; ++i) {
         std::uint64_t bits;
         std::memcpy(&bits, active_.data() + (word + i) * 8, sizeof(bits));
         acc |= bits;
+#if defined(__clang__) && defined(__x86_64__)
+        // Keep the reduction scalar even after unrolling exposes it to SLP.
+        __asm__("" : "+r"(acc));
+#endif
     }
     return acc != 0;
 }
@@ -427,8 +434,15 @@ bool hasByteActivity(std::size_t first) const {
 bool hasByteActivitySpan(std::size_t first, std::size_t count) const {
     const auto* p = active_.data() + first;
     std::uint64_t bits = 0;
-    for (std::size_t i = 0; i + 8 < count; i += 8)
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (std::size_t i = 0; i + 8 < count; i += 8) {
         bits |= loadActivity<std::uint64_t>(p + i);
+#if defined(__clang__) && defined(__x86_64__)
+        __asm__("" : "+r"(bits));
+#endif
+    }
     return (bits | loadActivity<std::uint64_t>(p + count - 8)) != 0;
 }
 std::uint64_t mergeActivityWord(std::size_t word, std::uint64_t mask) {
@@ -1503,6 +1517,32 @@ std::string batchPulseUnion(const Shape& shape, std::span<const partition::NodeI
 
 struct ByteDispatcher {
     Code body{"bool again = false;"};
+    bool scalarPulses = false;
+
+    // SLP may gather even disjoint pulse bytes with a full-width vector
+    // permutation, forcing a transition before every later batch call.
+    std::string pulseTest(std::string_view gate) {
+        if (std::ranges::count(gate, '|') < 6) return std::string(gate);
+        if (!scalarPulses) {
+            body.front().code += R"CPP(
+const auto grh_pulse = [](bool pulse) {
+#if defined(__clang__) && defined(__x86_64__)
+    __asm__("" : "+r"(pulse));
+#endif
+    return pulse;
+};)CPP";
+            scalarPulses = true;
+        }
+        std::string result;
+        for (;;) {
+            const auto end = gate.find(" || ");
+            if (!result.empty()) result += " || ";
+            result += "grh_pulse(" + std::string(gate.substr(0, end)) + ")";
+            if (end == gate.npos) return result;
+            gate.remove_prefix(end + 4);
+        }
+    }
+
     // An empty predicate inside an engaged optional means has_event alone.
     std::optional<std::string> openGate;
     // Only skip an entirely idle interval. The individual guards still
@@ -1532,7 +1572,7 @@ struct ByteDispatcher {
         if (gate != openGate) {
             if (openGate) body.back().code += "\n}";
             if (gate) {
-                if (onEvent) call += "if (" + *gate + ") {\n";
+                if (onEvent) call += "if (" + pulseTest(*gate) + ") {\n";
                 else call += gate->empty() ? "if (has_event) {\n" : "if (has_event && (" + *gate + ")) {\n";
             }
             openGate = gate;

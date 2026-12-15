@@ -105,6 +105,15 @@ struct Address {
     std::string offset = "0";
 };
 
+struct CellStep {
+    std::string cell;
+    std::string update;
+    std::string store;
+};
+
+bool smallLeafArray(const LogicalType& type);
+bool provenUnsignedInBounds(const Graph& graph, ValueId index, int64_t extent);
+
 struct Assembly {
     std::string type;
     std::string initial;
@@ -155,12 +164,14 @@ public:
     Statement make(OperationId operation, bool nba = false, const partition::LocalMember* local = nullptr) const;
     std::string write(OperationId operation, bool nba,
                       std::span<const std::string> operands = {}, std::string_view preparation = {},
-                      bool sharedEnable = false, bool direct = false, const std::string& candidate = {}) const;
+                      bool sharedEnable = false, bool direct = false, const std::string& candidate = {},
+                      bool branchlessGuard = true, CellStep* step = nullptr) const;
     Statement commitWrite(OperationId operation, const std::string& candidate) const;
     std::optional<Assembly> assembly(OperationId operation, std::string_view accumulator) const;
     std::string systemTask(OperationId operation, const Lowering& output) const;
     std::pair<std::string, std::string> dpi(OperationId operation) const;
-    Statement guardedWrite(OperationId operation, std::string_view preparation, bool direct) const;
+    Statement guardedWrite(OperationId operation, std::string_view preparation, bool direct,
+                           bool branchlessGuard = true, CellStep* step = nullptr) const;
     Lowering withCaches(const ValueNames& loads, const ValueNames& conditions) const {
         auto scope = *this;
         scope.loads_ = &loads;

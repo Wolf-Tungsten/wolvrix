@@ -3343,6 +3343,69 @@ void testScalarExpressions()
     }
 }
 
+void testSingleCellGuards()
+{
+    for (const int depth : {0, 4, 5}) {
+        EventFixture f;
+        auto data = f.data;
+        for (int i = 0; i < depth; ++i)
+            data = f.value(f.add(grh::op::bitXor, "producer" + std::to_string(i), {data, f.enable}));
+        const auto write = f.write("store", "reg", f.clk, f.enable, data);
+        const auto schedule = runEventTwoLayerPartition(f);
+        const auto id = ownerOf(schedule, write);
+        const auto shape = partition::planShape(f.design, f.graph, schedule, 1);
+        const auto& code = activityStatement(shape.nodes[id], write);
+        require((code.find("__builtin_unpredictable(grh_en)") != code.npos) == (depth <= 4) &&
+                code.starts_with(depth <= 4 ? "{\n" : "if (") &&
+                partition::verifyShape(f.graph, schedule, shape, 1).empty(), "Bad producer guard " + code);
+    }
+    {
+        EventFixture f;
+        const LogicalType word{ValueType::Logic, 64, false, LogicDomain::TwoState, {}};
+        grh::setStateLogicalType(f.graph, f.graph.findOperation("reg"), word);
+        const auto old = f.read("count", "reg");
+        f.graph.setValueLogicalType(f.value(old), word);
+        const auto next = f.invert("next_count", f.value(old));
+        f.graph.setValueLogicalType(f.value(next), word);
+        const auto write = f.write("write_count", f.clk, next);
+        const auto schedule = runEventTwoLayerPartition(f);
+        const auto shape = partition::planShape(f.design, f.graph, schedule, 1);
+        require(activityStatement(shape.nodes.at(ownerOf(schedule, write)), write).starts_with("if ("),
+                "A gated self-only counter must skip the idle store");
+    }
+    EventFixture f;
+    auto& graph = f.graph;
+    const auto bank = f.add(grh::op::registerDecl, "bank", {}, false);
+    grh::setStateLogicalType(graph, bank, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    const auto one = f.add(grh::op::constant, "one", {});
+    graph.setAttr(one, "constValue", std::string("1'b1"));
+    const auto store = [&](int64_t order, ValueId enable) {
+        const auto op = f.add(sim::op::registerWriteArrayMaskPort, "store" + std::to_string(order),
+                              {f.value(f.clk), enable, f.value(one), f.data, f.input("mask" + std::to_string(order))}, false);
+        graph.setAttr(op, "regSymbol", std::string("bank"));
+        graph.setAttr(op, "writerOrder", order);
+        return op;
+    };
+    const auto first = store(0, f.enable);
+    const auto second = store(1, f.input("other"));
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto id = ownerOf(schedule, first);
+    for (const auto limit : {1, 8}) {
+        const auto shape = partition::planShape(f.design, graph, schedule, 1, 64, false, nullptr,
+                                                 true, false, true, true, false, limit);
+        const auto& body = shape.nodes[id];
+        const auto& code = activityStatement(body, first);
+        require(code.find(" & static_cast<bool>(") != code.npos && code.find(" && ") == code.npos &&
+                code.find("[1];") != code.npos && countText(code, "auto& cell = ") == 1 &&
+                countText(code, "auto grh_cur = cell;") == (limit == 1 ? 0 : 1) &&
+                countText(code, "__builtin_unpredictable(grh_en)") == (limit == 1 ? 1 : 2) &&
+                partition::verifyShape(graph, schedule, shape, 1).empty(), "Invalid cell chain " + code);
+        if (limit > 1)
+            require(std::ranges::find(body, first, &emit::Statement::operation)->additionalOperations ==
+                    std::vector{second} && countText(code, "grh_cur & ~") == 2, "Lost masked write priority");
+    }
+}
+
 void testUnsignedWriteBounds()
 {
     for (const bool port : {false, true}) {
@@ -3370,7 +3433,7 @@ void testUnsignedWriteBounds()
             f.graph.bindInputPort("base", base);
             const auto one = f.add(grh::op::constant, "one", {});
             f.graph.setAttr(one, "constValue", std::string("1'b1"));
-            const std::array update{grh::CombArrayUpdateEntry{f.value(one), std::span(&index, 1), f.data}};
+            const std::array update{grh::CombArrayUpdateEntry{f.enable, std::span(&index, 1), f.data}};
             const auto updated = grh::createCombArrayUpdate(f.graph, base, update);
             const auto patch = f.graph.valueDef(updated);
             f.graph.bindOutputPort("result", updated);
@@ -3388,6 +3451,10 @@ void testUnsignedWriteBounds()
                 collect(shape.output);
                 require(!code.empty() && (code.find(" < 2)") != code.npos) == (port || width > 1) &&
                         code.find("true &&") == code.npos, "Unexpected dynamic write bound: " + code);
+                const bool checked = port || width > 1;
+                require(code.find(op == write ? "__builtin_unpredictable(grh_en)" : "__builtin_unpredictable(grh_ok)") != code.npos &&
+                        code.find(" && ") == code.npos && (code.find(" & static_cast<bool>") != code.npos) == checked &&
+                        (code.find(": std::size_t{0}") != code.npos) == checked, "Bad guarded address " + code);
                 if (op == write)
                     require(code.find("next != cell") != code.npos && code.find("if (next !=") == code.npos &&
                             code.find("change_mask & ") != code.npos && code.find("grh_active_mask_") == code.npos,
@@ -5224,6 +5291,7 @@ int main()
         testWideConcat();
         testScalarExpressions();
         testEventArrayWriteAddress();
+        testSingleCellGuards();
         testUnsignedWriteBounds();
         testEventMixedLocalPlanning();
         testEventWriteCones();

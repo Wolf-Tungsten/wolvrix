@@ -8,6 +8,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "../constant_index.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
 #include "../grhsim-emit/shape-internal.hpp"
 #include "shape-decisions.hpp"
@@ -278,6 +279,20 @@ ValueId writeEnable(const Graph& graph, OperationId op) {
 using shape_detail::dataOperand;
 using shape_detail::writeEnable;
 
+static std::pair<bool, bool> stateReaders(const ActivityPlan& activity, std::size_t state,
+                                         OperationId write, std::size_t slot) {
+    bool self = false, others = false;
+    for (const auto& raw : activity.stateMasks(state, write)) {
+        const auto word = activity.stateMask(raw, slot);
+        if (!word.mask) continue;
+        if (word.word == slot / activityWordBits && word.mask == (uint64_t{1} << (slot % activityWordBits)))
+            self = true;
+        else
+            others = true;
+    }
+    return {self, others};
+}
+
 bool useBranchlessStateWrite(const Graph& graph, OperationId write, const LogicalType& type,
                              const ActivityPlan& activity, std::size_t state, std::size_t slot,
                              bool deferred) {
@@ -293,20 +308,38 @@ bool useBranchlessStateWrite(const Graph& graph, OperationId write, const Logica
     }
     if ((deferred || activity.states.at(state).tableBegin != noNode) && !activity.leafReaders.contains(write))
         return false;
-    bool self = false, others = false;
-    for (const auto& raw : activity.stateMasks(state, write)) {
-        const auto word = activity.stateMask(raw, slot);
-        if (!word.mask) continue;
-        if (word.word == slot / activityWordBits && word.mask == (uint64_t{1} << (slot % activityWordBits)))
-            self = true;
-        else
-            others = true;
-    }
+    const auto [self, others] = stateReaders(activity, state, write, slot);
     // A continuously enabled, self-only counter benefits from skipping unchanged stores.
     if (self && !others && type.shape.empty() && !activity.states[state].eventResample &&
         !activity.outputStateBlocks.contains(state) && simplify::constantEnable(graph, writeEnable(graph, write)))
         return false;
     return true;
+}
+
+static std::optional<uint64_t> constantCell(const Graph& graph, OperationId write, const LogicalType& type) {
+    const auto args = graph.opOperands(write);
+    const auto data = dataOperand(graph, write);
+    uint64_t offset = 0;
+    for (std::size_t axis = 0; axis + 2 < data; ++axis) {
+        const auto coordinate = detail::boundedConstantIndex(graph, args[axis + 2]);
+        const auto extent = static_cast<uint64_t>(type.shape[axis]);
+        if (!coordinate || *coordinate >= extent) return std::nullopt;
+        offset = offset * extent + *coordinate;
+    }
+    return offset;
+}
+
+bool useBranchlessWriteGuard(const Graph& graph, OperationId write, const LogicalType& type,
+                             const ActivityPlan& activity, std::size_t state, std::size_t slot,
+                             bool deferred) {
+    if (!useBranchlessStateWrite(graph, write, type, activity, state, slot, deferred)) return false;
+    if (type.shape.empty() && type.width >= 32 && !activity.states[state].eventResample &&
+        !activity.outputStateBlocks.contains(state) && !stateReaders(activity, state, write, slot).second)
+        return false;
+    const auto args = graph.opOperands(write);
+    if (dataOperand(graph, write) + 1 < args.size() && !graph.valueLogicalType(args.back()).shape.empty())
+        return false;
+    return type.shape.empty() || smallLeafArray(type) || constantCell(graph, write, type).has_value();
 }
 
 LogicalType storageType(const Graph& graph, ValueId value, const ElementWidths* elements) {
@@ -611,6 +644,8 @@ constexpr std::size_t segmentSourceBudget = 512 * 1024;
 // Long runs of independent scalar slices can dominate LLVM constraint
 // elimination well before the source budget is exhausted.
 constexpr std::size_t segmentLimbStatements = 512;
+// Dense independent selects into one array are costly for LLVM's store analysis.
+constexpr std::size_t segmentCellSelects = 512;
 
 bool usesLimbLoad(const Statement& statement) {
     return statement.code.find("grh_runtime::loadBitIntLimb(") != std::string::npos;
@@ -626,20 +661,26 @@ std::vector<std::size_t> limitSegmentSource(std::span<const Statement> statement
     std::vector<std::size_t> limited;
     std::size_t begin = 0;
     for (const auto end : ends) {
-        std::size_t bytes = 0, emittedOps = 0, limbStatements = 0;
+        std::size_t bytes = 0, emittedOps = 0, limbStatements = 0, cellSelects = 0;
         for (; begin < end; ++begin) {
             if (placeholder(statements[begin])) continue;
             const auto next = statements[begin].code.size();
             const bool limb = usesLimbLoad(statements[begin]);
+            const auto& code = statements[begin].code;
+            const bool cellSelect = code.find("auto& cell = ") != code.npos &&
+                code.find(" ? grh_val : cell)") != code.npos;
             if (emittedOps == maxOps || (bytes && bytes + next > segmentSourceBudget) ||
+                (cellSelect && cellSelects == segmentCellSelects) ||
                 (limb && limbStatements == segmentLimbStatements)) {
                 limited.push_back(begin);
                 bytes = 0;
                 emittedOps = 0;
                 limbStatements = 0;
+                cellSelects = 0;
             }
             bytes += next;
             limbStatements += limb;
+            cellSelects += cellSelect;
             ++emittedOps;
         }
         if (emittedOps) limited.push_back(end);
@@ -966,6 +1007,40 @@ GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
 }
 
 namespace {
+
+bool canUnbranchProducers(const Graph& graph, std::span<const OperationId> operations,
+                          std::span<const std::size_t> producers, OperationId pending = {}) {
+    if (producers.size() > 4) return false;
+    const auto scalar = [&](ValueId value) {
+        const auto type = graph.valueLogicalType(value);
+        return type.shape.empty() && type.kind == ValueType::Logic &&
+               type.domain == LogicDomain::TwoState && type.width <= 64;
+    };
+    for (const auto index : producers) {
+        const auto op = operations[index];
+        const auto kind = graph.opKind(op);
+        const auto args = graph.opOperands(op);
+        if (kind == grh::op::div || kind == grh::op::mod || isCall(kind) ||
+            kind == grh::op::combArrayUpdate || kind == grh::op::arrayCreate ||
+            !std::ranges::all_of(args, scalar) || !std::ranges::all_of(graph.opResults(op), scalar))
+            return false;
+        if (isRead(kind)) {
+            const auto state = stateDeclaration(graph, op);
+            if (state == pending) return false;
+            const auto type = grh::stateLogicalType(graph, state);
+            if (args.size() > type.shape.size()) return false;
+            for (std::size_t axis = 0; axis < args.size(); ++axis) {
+                const auto extent = type.shape[axis];
+                const auto constant = detail::boundedConstantIndex(graph, args[axis]);
+                if (!(constant && *constant < static_cast<uint64_t>(extent)) &&
+                    !provenUnsignedInBounds(graph, args[axis], extent)) return false;
+            }
+        } else if (operationEffect(graph, op) != OpEffect::Pure) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool arrayWrite(const Graph& graph, const States& states, OperationId op) {
     return partition::isWrite(graph.opKind(op)) &&
@@ -1600,6 +1675,83 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             commits.clear();
         };
         std::size_t loadIndex = 0, conditionIndex = 0, runIndex = 0, sharedIndex = 0;
+        const auto producersOf = [&](OperationId op) -> std::span<const std::size_t> {
+            const auto found = guards.producers.find(op);
+            if (found == guards.producers.end()) return {};
+            return found->second;
+        };
+        const auto prepareSingle = [&](std::size_t member, std::span<const std::size_t> producers) {
+            privateLoads = loads ? *loads : ValueNames{};
+            privateConditions = conditions ? *conditions : ValueNames{};
+            std::string preparation;
+            for (const auto producer : producers) {
+                preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                preparation += emitProducer(inside, producer, true);
+            }
+            return preparation + emitGuardCaches(inside, member, privateLoads, privateConditions);
+        };
+        const auto barrier = [&](std::size_t member) {
+            return (runIndex < guards.runs.size() && guards.runs[runIndex].begin <= member) ||
+                   (sharedIndex < guards.shared.size() && guards.shared[sharedIndex].firstTarget <= member) ||
+                   (loadIndex < outerLoads.size() && outerLoads[loadIndex]->member <= member) ||
+                   (conditionIndex < outerConditions.size() && outerConditions[conditionIndex]->member <= member);
+        };
+        const auto sameCell = [&](std::size_t a, std::size_t b) {
+            if (b >= operations.size() || barrier(b) || (local && rewrites[b].omit) ||
+                !arrayWrite(graph, states, operations[b])) return false;
+            const auto state = stateDeclaration(graph, operations[a]);
+            if (state != stateDeclaration(graph, operations[b])) return false;
+            const auto& type = states.at(state).type;
+            const auto offset = constantCell(graph, operations[a], type);
+            return offset && offset == constantCell(graph, operations[b], type);
+        };
+        const bool chainCells = eventTwoLayer && !peeled && !shape.sampling && !dynamicCounts &&
+                                !shape.activity.perfCounters && segmentMaxOps >= 2;
+        const auto startsChain = [&](std::size_t member) {
+            return chainCells && arrayWrite(graph, states, operations[member]) && sameCell(member, member + 1);
+        };
+        // Probe only adjacent constant cells. The final store encodes the publication
+        // flag or the entire direct notification, including any frame references.
+        const auto chainEnd = [&](std::size_t begin) {
+            const auto state = stateDeclaration(graph, operations[begin]);
+            const auto limit = begin + std::min({operations.size() - begin, segmentMaxOps, std::size_t{8}});
+            CellStep chain;
+            std::size_t end = begin, guardedValues = 0;
+            for (; end < limit && (end == begin || sameCell(begin, end)); ++end) {
+                const auto op = operations[end];
+                const auto producers = producersOf(op);
+                if (!canUnbranchProducers(graph, operations, producers, end == begin ? OperationId{} : state))
+                    break;
+                CellStep step;
+                const auto preparation = prepareSingle(end, producers);
+                scope.guardedWrite(op, preparation, direct(end), true, &step);
+                if (step.update.empty()) break;
+                if (end == begin) {
+                    chain = std::move(step);
+                } else {
+                    if (step.cell != chain.cell || step.store != chain.store ||
+                        chain.cell.size() + chain.store.size() + chain.update.size() + step.update.size() + 32 >
+                            segmentSourceBudget) break;
+                    chain.update += step.update;
+                }
+                guardedValues += producers.size();
+            }
+            if (end - begin < 2) return begin;
+            Statement statement{operations[begin], "{\n" + chain.cell + "auto grh_cur = cell;\n" +
+                                chain.update + chain.store + "}\n",
+                                {operations.begin() + begin + 1, operations.begin() + end}};
+            if (local) {
+                for (const auto op : operations.subspan(begin, end - begin)) {
+                    const auto it = local->provenanceAliases.find(op);
+                    if (it != local->provenanceAliases.end())
+                        statement.provenanceOperations.insert(statement.provenanceOperations.end(),
+                                                              it->second.begin(), it->second.end());
+                }
+            }
+            batch.statements.push_back(std::move(statement));
+            batch.guardedValues += guardedValues;
+            return end;
+        };
         std::string runEnabled;
         const auto endSegment = [&] {
             const auto size = batch.statements.size();
@@ -1738,23 +1890,21 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 }
                 continue;
             }
-            const auto found = guards.producers.find(op);
-            if (candidate || found != guards.producers.end()) {
-                privateLoads = loads ? *loads : ValueNames{};
-                privateConditions = conditions ? *conditions : ValueNames{};
-                std::string preparation;
-                const auto producers = found == guards.producers.end() ? std::span<const std::size_t>{}
-                    : std::span<const std::size_t>{found->second};
-                for (const auto producer : producers) {
-                    preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
-                    preparation += emitProducer(inside, producer, true);
+            if (!candidate && startsChain(begin)) {
+                if (const auto end = chainEnd(begin); end != begin) {
+                    i = end;
+                    continue;
                 }
-                preparation += emitGuardCaches(inside, begin, privateLoads, privateConditions);
+            }
+            if (candidate || guards.producers.contains(op)) {
+                const auto producers = producersOf(op);
+                const auto preparation = prepareSingle(begin, producers);
                 if (candidate) {
                     batch.statements.push_back({op, scope.write(op, false, {}, preparation, false, false, *candidate)});
                     finishWrites();
                 } else {
-                    batch.statements.push_back(scope.guardedWrite(op, preparation, direct(begin)));
+                    batch.statements.push_back(scope.guardedWrite(op, preparation, direct(begin),
+                        canUnbranchProducers(graph, operations, producers)));
                 }
                 batch.guardedValues += producers.size();
                 continue;
@@ -1771,7 +1921,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 const auto limit = std::min(chunkEnd, runIndex < guards.runs.size() ? guards.runs[runIndex].begin
                                                                                    : operations.size());
                 while (i < limit && arrayWrite(graph, states, operations[i]) &&
-                       !guards.producers.contains(operations[i]) &&
+                       !guards.producers.contains(operations[i]) && !startsChain(i) &&
                        (sharedIndex == guards.shared.size() || guards.shared[sharedIndex].firstTarget != i) &&
                        (loadIndex == outerLoads.size() || outerLoads[loadIndex]->member != i) &&
                        (conditionIndex == outerConditions.size() || outerConditions[conditionIndex]->member != i)) ++i;

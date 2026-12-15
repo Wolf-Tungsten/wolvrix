@@ -747,6 +747,192 @@ namespace
         return 0;
     }
 
+    int testFoldScalarWriters(LogicDomain domain)
+    {
+        namespace grh = wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("priority");
+        const auto state = makeRegister(graph, "q", 8);
+        const auto clk = makeInput(graph, "clk", 1);
+        const auto rst = makeInput(graph, "rst", 1);
+        const auto a = makeInput(graph, "a", 1);
+        const auto b = makeInput(graph, "b", 1);
+        grh::WriterOrder order;
+        const auto reset = makeWholeWrite(graph, order, "reset", "q", rst,
+                                          makeConst(graph, "zero", 8, "8'd0"), clk);
+        const auto low = makeWholeWrite(graph, order, "low", "q", a,
+                                        makeConst(graph, "left", 8, "8'd42"), clk);
+        const auto high = makeWholeWrite(graph, order, "high", "q", b,
+                                         makeConst(graph, "right", 8, "8'd87"), clk);
+        graph.setAttr(reset, "writerOrder", int64_t{3});
+        graph.setAttr(reset, "firrtl.resetWriter", std::string("async"));
+        for (auto id : {low, high, reset}) {
+            auto dataType = graph.valueLogicalType(graph.opOperands(id)[1]);
+            dataType.domain = domain;
+            graph.setValueLogicalType(graph.opOperands(id)[1], dataType);
+            graph.addOperand(id, rst);
+            graph.setAttr(id, "eventEdge", std::vector<std::string>{"posedge", "posedge"});
+            graph.setAttr(id, "firrtl.clockOperand", int64_t{2});
+            graph.setAttr(id, "firrtl.asyncResetOperand", int64_t{3});
+        }
+        graph.setAttr(state, "domain", std::string(toString(domain)));
+        auto &tree = graph.getOrCreateSemanticTree("priority", "test", "top");
+        const auto current = graph.addSemanticNode({0, tree.root(), "current", {reset, state}, {}});
+        const auto next = graph.addSemanticNode({0, tree.root(), "next", {low, high}, {}});
+        const auto clock = graph.addSemanticNode({0, tree.root(), "clock", {}, {clk}});
+        for (auto id : {low, high}) {
+            graph.addSemanticBoundaryUse({next, current, {}, id, UINT32_MAX, "state_update"});
+            graph.addSemanticBoundaryUse({clock, next, clk, id, 2, "clock"});
+        }
+        graph.freeze();
+        std::vector<Inputs> samples;
+        std::vector<uint64_t> expected;
+        for (unsigned bits = 0; bits < 8; ++bits) {
+            samples.push_back({{a.index, bits & 1}, {b.index, bits >> 1 & 1}, {rst.index, bits >> 2}});
+            expected.push_back(evaluateWrites(graph, samples.back(), {127}).front());
+        }
+        PassManager manager;
+        manager.addPass(std::make_unique<RegisterWriteNormalizePass>(true, RegisterWriteNormalizePass::Mode::FoldScalarWrites));
+        PassDiagnostics diags;
+        if (!manager.run(design, diags).success || countKind(graph, grh::op::registerWritePort) != 1)
+            return fail("scalar fold: expected one writer");
+        const auto args = graph.opOperands(reset);
+        const auto edges = graph.getOperation(reset).attr("eventEdge");
+        if (args.size() != 4 || args[2] != clk || args[3] != rst || !edges ||
+            std::get<std::vector<std::string>>(*edges) != std::vector<std::string>{"posedge", "posedge"} ||
+            graph.opAttrRange(reset).find("firrtl.resetWriter"))
+            return fail("scalar fold: asynchronous events or reset priority lost");
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            if (evaluateWrites(graph, samples[i], {127}).front() != expected[i])
+                return fail("scalar fold: priority or hold changed");
+        const auto owners = graph.opSemanticIds(reset);
+        if (owners.size() != 2 || std::find(owners.begin(), owners.end(), current) == owners.end() ||
+            std::find(owners.begin(), owners.end(), next) == owners.end() ||
+            graph.semanticBoundaryUsesForOperation(reset).size() != 2 ||
+            !graph.validateSemanticTree().empty() || !graph.validateSemanticBindings().empty())
+            return fail("scalar fold: invalid source ownership or boundary");
+        if (manager.run(design, diags).changed)
+            return fail("scalar fold: second run changed the single writer");
+        return 0;
+    }
+
+    int testScalarEnableAndHold(bool premerged)
+    {
+        namespace grh = wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("reset_priority");
+        makeRegister(graph, "q", 8);
+        const auto clk = makeInput(graph, "clk", 1);
+        const auto rst = makeInput(graph, "rst", 1);
+        const auto enable = makeOp1(graph, grh::op::assign, "alias", 1,
+            makeOp1(graph, grh::op::bitNot, "negated", 1, rst));
+        const auto data = makeInput(graph, "data", 8);
+        const auto old = makeReadWhole(graph, "q", "old", 8);
+        const auto zero = makeConst(graph, "zero", 8, "8'd0");
+        grh::WriterOrder order;
+        OperationId last;
+        if (premerged) {
+            const auto always = makeOp2(graph, grh::op::bitOr, "guard", 1, rst, enable);
+            last = makeWholeWrite(graph, order, "write", "q", always,
+                                  makeMux(graph, "reset_data", 8, rst, zero, data), clk);
+        } else {
+            const auto normal = makeWholeWrite(graph, order, "normal", "q", enable,
+                                               makeMux(graph, "payload", 8, rst, old, data), clk);
+            graph.setAttr(normal, "firrtl.clockOperand", int64_t{2});
+            last = makeWholeWrite(graph, order, "reset", "q", rst, zero, clk);
+        }
+        graph.setAttr(last, "firrtl.clockOperand", int64_t{2});
+        graph.freeze();
+        PassManager manager;
+        manager.addPass(std::make_unique<RegisterWriteNormalizePass>(true, RegisterWriteNormalizePass::Mode::FoldScalarWrites));
+        PassDiagnostics diags;
+        if (!manager.run(design, diags).success || countKind(graph, grh::op::registerWritePort) != 1)
+            return fail("reset coverage: writer fold failed");
+        const auto args = graph.opOperands(last);
+        const auto enableOp = graph.valueDef(args[0]);
+        const auto dataOp = graph.valueDef(args[1]);
+        if (args[2] != clk || graph.opKind(enableOp) != grh::op::constant ||
+            graph.getOperation(enableOp).attr("constValue") != AttributeValue(std::string("1'b1")) ||
+            graph.opKind(dataOp) != grh::op::mux || graph.opOperands(dataOp)[0] != rst ||
+            graph.opOperands(dataOp)[1] != zero || graph.opOperands(dataOp)[2] != data)
+            return fail("reset coverage: expected unconditional reset-selected write");
+        if (manager.run(design, diags).changed)
+            return fail("reset coverage: normalized writer changed on replay");
+        return 0;
+    }
+
+    int testScalarWinningHold()
+    {
+        namespace grh = wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("winning_hold");
+        makeRegister(graph, "q", 8);
+        const auto clk = makeInput(graph, "clk", 1);
+        const auto a = makeInput(graph, "a", 1);
+        const auto b = makeInput(graph, "b", 1);
+        const auto data = makeInput(graph, "data", 8);
+        const auto old = makeReadWhole(graph, "q", "old", 8);
+        grh::WriterOrder order;
+        const auto low = makeWholeWrite(graph, order, "low", "q", a, data, clk);
+        const auto high = makeWholeWrite(graph, order, "hold", "q", b, old, clk);
+        for (auto id : {low, high}) graph.setAttr(id, "firrtl.clockOperand", int64_t{2});
+        PassManager manager;
+        manager.addPass(std::make_unique<RegisterWriteNormalizePass>(true, RegisterWriteNormalizePass::Mode::FoldScalarWrites));
+        PassDiagnostics diags;
+        if (!manager.run(design, diags).success || graph.opOperands(high)[1] != data ||
+            countKind(graph, grh::op::registerWritePort) != 1)
+            return fail("winning hold: expected guarded overwrite with no old data");
+        for (unsigned bits = 0; bits < 4; ++bits) {
+            Inputs inputs{{a.index, bits & 1}, {b.index, bits >> 1}, {data.index, 42}};
+            if (evaluateWrites(graph, inputs, {17}).front() != (bits == 1 ? 42u : 17u))
+                return fail("winning hold: old-state write did not suppress lower-priority write");
+        }
+        return 0;
+    }
+
+    int testFoldScalarBarriers()
+    {
+        namespace grh = wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("barriers");
+        grh::WriterOrder order;
+        const auto clock = makeInput(graph, "clk", 1);
+        const auto secondClock = makeInput(graph, "clk2", 1);
+        const auto en = makeInput(graph, "en", 1);
+        const auto data = makeInput(graph, "data", 8);
+        const auto effect = makeOp1(graph, grh::op::systemFunction, "effect", 8, data);
+        const auto fromEffect = makeOp1(graph, grh::op::bitNot, "from_effect", 8, effect);
+        for (const std::string sym : {"masked", "clock", "edge", "returned", "bound", "sv_helper"}) {
+            makeRegister(graph, sym, 8);
+            const auto first = makeWholeWrite(graph, order, sym + "_first", sym, en, data, clock);
+            const auto last = makeWholeWrite(graph, order, sym + "_last", sym, en,
+                sym == "returned" ? fromEffect : data, sym == "clock" ? secondClock : clock,
+                sym == "masked", data);
+            if (sym != "sv_helper") {
+                graph.setAttr(first, "firrtl.clockOperand", int64_t{2});
+                graph.setAttr(last, "firrtl.clockOperand", int64_t{2});
+            }
+            if (sym == "edge") graph.setAttr(last, "eventEdge", std::vector<std::string>{"negedge"});
+            if (sym == "bound") {
+                auto &tree = graph.getOrCreateSemanticTree("barriers", "test", "top");
+                SemanticBinding binding;
+                binding.semantic = graph.addSemanticNode({0, tree.root(), "next", {first}, {}});
+                binding.role = SemanticBindingRole::RegisterNext;
+                binding.operation = first;
+                binding.value = data;
+                binding.sourceWidth = 8;
+                graph.addSemanticBinding(binding);
+            }
+        }
+        PassManager manager;
+        manager.addPass(std::make_unique<RegisterWriteNormalizePass>(true, RegisterWriteNormalizePass::Mode::FoldScalarWrites));
+        PassDiagnostics diags;
+        const auto result = manager.run(design, diags);
+        if (!result.success || result.changed)
+            return fail("scalar fold: masked, mixed-event, returned-effect or observed writes were merged");
+        return 0;
+    }
+
     bool isAndOf(const ::wolvrix::lib::core::Graph &graph, ::wolvrix::lib::core::ValueId value,
                  ::wolvrix::lib::core::ValueId lhs, ::wolvrix::lib::core::ValueId rhs)
     {
@@ -1143,6 +1329,12 @@ int main()
     if (int rc = testFrozenPruningProvenance()) return rc;
     if (int rc = testIdentityOverridesEarlierWrite()) return rc;
     if (int rc = testTwoStateOptIn()) return rc;
+    if (int rc = testFoldScalarWriters(LogicDomain::TwoState)) return rc;
+    if (int rc = testFoldScalarWriters(LogicDomain::FourState)) return rc;
+    if (int rc = testScalarEnableAndHold(false)) return rc;
+    if (int rc = testScalarEnableAndHold(true)) return rc;
+    if (int rc = testScalarWinningHold()) return rc;
+    if (int rc = testFoldScalarBarriers()) return rc;
     if (int rc = testGlobalWriteFamilies()) return rc;
     if (int rc = testGuardedFoldRejections()) return rc;
     if (int rc = testWholeWriteBarrier()) return rc;

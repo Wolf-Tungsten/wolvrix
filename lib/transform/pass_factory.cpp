@@ -279,10 +279,23 @@ namespace wolvrix::lib::transform
         }
         if (normalized == "register-write-normalize")
         {
-            if (args.size() == 1 && args[0] == "-semantics=2state")
-                return std::make_unique<RegisterWriteNormalizePass>(true);
-            error = "register-write-normalize requires -semantics=2state";
-            return nullptr;
+            bool twoState = false;
+            bool foldScalarWrites = false;
+            for (const std::string_view arg : args) {
+                if (arg == "-semantics=2state") twoState = true;
+                else if (arg == "-fold-scalar-writes") foldScalarWrites = true;
+                else {
+                    error = "unknown register-write-normalize option: " + std::string(arg);
+                    return nullptr;
+                }
+            }
+            if (!twoState) {
+                error = "register-write-normalize requires -semantics=2state";
+                return nullptr;
+            }
+            using Mode = RegisterWriteNormalizePass::Mode;
+            return std::make_unique<RegisterWriteNormalizePass>(twoState,
+                foldScalarWrites ? Mode::FoldScalarWrites : Mode::ExtractGuards);
         }
         if (normalized == "blackbox-guard")
         {
@@ -941,6 +954,10 @@ namespace wolvrix::lib::transform
             for (std::size_t i = 0; i < args.size(); ++i)
             {
                 const std::string_view arg = args[i];
+                if (arg == "-split-mixed-state-arrays") {
+                    options.splitMixedStateArrays = true;
+                    continue;
+                }
                 if (arg == "-trace-semantic-nodes" || arg == "-trace-node-evolution" || arg == "-trace-input-sha256" ||
                     arg == "-trace-source-endpoints") {
                     if (++i == args.size()) {

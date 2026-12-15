@@ -17,6 +17,8 @@
 #include "slang/util/SmallVector.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
@@ -3191,6 +3193,7 @@ namespace wolvrix::lib::transform
             int64_t element = 0;
             int64_t count = 1;
             std::size_t prefixAxes = 0;
+            ValueId dynamicIndex{};
         };
 
         struct StateFamily
@@ -3232,8 +3235,9 @@ namespace wolvrix::lib::transform
         {
         public:
             StateSplitter(Graph &graph, GraphSplitter &splitter, SplitStaticArrayPass::Stats &stats,
-                          bool keepDeclared, SemanticArrayNodes &nodes, GraphEvolutionTrace *trace = nullptr)
-                : graph_(graph), splitter_(splitter), stats_(stats), keepDeclared_(keepDeclared), trace_(trace), nodes_(nodes)
+                          bool keepDeclared, bool splitMixed, SemanticArrayNodes &nodes, GraphEvolutionTrace *trace = nullptr)
+                : graph_(graph), splitter_(splitter), stats_(stats), keepDeclared_(keepDeclared),
+                  splitMixed_(splitMixed), trace_(trace), nodes_(nodes)
             {
             }
 
@@ -3264,7 +3268,7 @@ namespace wolvrix::lib::transform
                         traceRetain(family, "declared_symbol_retained");
                         continue;
                     }
-                    if (family.dynamic)
+                    if (family.dynamic || !withinMixedSplitBudget(family))
                     {
                         ++stats_.stateArraysDynamicSkipped;
                         traceRetain(family, "dynamic_state_index", dynamicBlocker);
@@ -3303,6 +3307,41 @@ namespace wolvrix::lib::transform
             }
 
         private:
+            bool withinMixedSplitBudget(const StateFamily &family) const
+            {
+                if (!splitMixed_) return true;
+                const auto dynamic = [](const IndexedStatePort &port) { return port.dynamicIndex.valid(); };
+                const auto dynamicReads = static_cast<std::size_t>(std::ranges::count_if(family.indexedReads, dynamic));
+                const auto dynamicWrites = static_cast<std::size_t>(std::ranges::count_if(family.indexedWrites, dynamic));
+                if (!dynamicReads && !dynamicWrites) return true;
+                const auto staticReads = family.indexedReads.size() - dynamicReads;
+                const auto staticAccesses = staticReads + family.indexedWrites.size() - dynamicWrites;
+                const bool fixedTargets = !family.indexedWrites.empty() && dynamicWrites == 0;
+                // A shared read view costs one read per lane. Every dynamic or
+                // whole writer, however, needs an actual writer on every lane.
+                constexpr std::size_t maxExpandedWriters = 1024;
+                if (family.type.width > 4096 || family.elements < 2 || family.elements > 256 ||
+                    dynamicReads > 256 || dynamicWrites + family.wholeWrites.size() >
+                        maxExpandedWriters / static_cast<std::size_t>(family.elements) ||
+                    staticAccesses < dynamicReads + dynamicWrites ||
+                    graph_.opAttrRange(family.declaration).find("firrtl.memoryPipeline"))
+                    return false;
+                // Even with purely dynamic reads, small static-write tables
+                // need only one machine word for the shared read view.
+                if (!staticReads && !(fixedTargets && family.elements <= 8 && family.type.width <= 64))
+                    return false;
+                // Above the usual row limit, require at least one static access
+                // per member on average and no indexed write expansion.
+                if (family.elements > 128 && !(fixedTargets && staticAccesses >= static_cast<std::size_t>(family.elements)))
+                    return false;
+                // Mixed manifests can include SystemVerilog helper modules.
+                const auto location = graph_.opSrcLoc(family.declaration);
+                return (location && location->pass == "ingest-firrtl") ||
+                    (!family.allWrites.empty() && std::ranges::all_of(family.allWrites, [&](OperationId writer) {
+                        return graph_.opAttrRange(writer).find("firrtl.clockOperand").has_value();
+                    }));
+            }
+
             void traceRetain(const StateFamily &family, const char *reason, SemanticId blocker = 0)
             {
                 const auto op = family.declaration;
@@ -3462,7 +3501,7 @@ namespace wolvrix::lib::transform
                     if (found == readBindings_.end()) continue;
                     for (const auto &binding : found->second)
                         if (binding.role == SemanticBindingRole::RegisterCurrent &&
-                            (!memberBinding(binding, family, port.element, true) ||
+                            (port.dynamicIndex || !memberBinding(binding, family, port.element, true) ||
                              !memberBinding(binding, family, port.element + port.count - 1, true))) return false;
                 }
                 const auto supportedWriter = [&](OperationId op, int64_t element, bool indexed) {
@@ -3480,9 +3519,11 @@ namespace wolvrix::lib::transform
                 };
                 for (const OperationId op : family.wholeWrites)
                     if (!supportedWriter(op, 0, false)) return false;
-                for (const auto &port : family.indexedWrites)
+                for (const auto &port : family.indexedWrites) {
+                    if (port.dynamicIndex && writerBindings_.contains(port.op)) return false;
                     if (!supportedWriter(port.op, port.element, true) ||
                         !supportedWriter(port.op, port.element + port.count - 1, true)) return false;
+                }
                 return true;
             }
 
@@ -3546,6 +3587,11 @@ namespace wolvrix::lib::transform
                 for (std::size_t i = 0; i < indices.size(); ++i)
                 {
                     const auto index = detail::constantIndex(graph_, indices[i]);
+                    if (!index && splitMixed_ && indices.size() == 1 && family.type.shape.size() == 1 &&
+                        graph_.valueType(indices[i]) == ValueType::Logic && graph_.valueShape(indices[i]).empty() &&
+                        graph_.valueWidth(indices[i]) <= 64 && !graph_.valueSigned(indices[i]) &&
+                        !detail::boundedConstantIndex(graph_, indices[i]))
+                        return IndexedStatePort{op, 0, 1, 1, indices[i]};
                     if (family.type.shape[i] <= 0 || !index ||
                         *index >= static_cast<uint64_t>(family.type.shape[i]) ||
                         linear > std::numeric_limits<int64_t>::max() / family.type.shape[i])
@@ -3953,8 +3999,25 @@ namespace wolvrix::lib::transform
                         memberTraceGeometry(family, i));
                 }
 
+                ValueId dynamicReadView;
+                bool mixed = false;
                 for (const IndexedStatePort &port : family.indexedReads)
                 {
+                    if (port.dynamicIndex) {
+                        if (!dynamicReadView) dynamicReadView = wholeReadView(family);
+                        nodes_.touch(port.op);
+                        // Prepending the base keeps original address boundary uses
+                        // on the address and leaves the result and all its uses live.
+                        graph_.insertOperand(port.op, 0, dynamicReadView);
+                        graph_.setOpKind(port.op, ::wolvrix::lib::dialect::grh::op::sliceArray);
+                        graph_.eraseAttr(port.op, "regSymbol");
+                        if (trace_) trace_->step("rewrite", "dynamic_state_read_selected",
+                            {GraphEvolutionTrace::ref(port.op)},
+                            {GraphEvolutionTrace::ref(port.op), GraphEvolutionTrace::ref(dynamicReadView)});
+                        ++stats_.stateReadsRewritten;
+                        mixed = true;
+                        continue;
+                    }
                     if (port.prefixAxes != family.type.shape.size()) {
                         rewriteWholeRead(family, port.op, scalarType, port.element, port.count, port.prefixAxes);
                         continue;
@@ -4003,6 +4066,7 @@ namespace wolvrix::lib::transform
                 for (const IndexedStatePort &port : family.indexedWrites)
                 {
                     rewriteIndexedWrite(family, port);
+                    mixed |= port.dynamicIndex.valid();
                 }
                 for (const OperationId op : family.wholeWrites)
                 {
@@ -4017,6 +4081,30 @@ namespace wolvrix::lib::transform
                 }
                 graph_.eraseOpUnchecked(family.declaration);
                 ++stats_.stateArraysSplit;
+                stats_.stateMixedArraysSplit += mixed;
+            }
+
+            ValueId wholeReadView(StateFamily &family)
+            {
+                // Dynamic reads share the same arrayCreate regardless of the
+                // number of addresses. Static reads still access one scalar.
+                for (const auto read : family.wholeReads) {
+                    const auto value = graph_.opResults(read).front();
+                    if (graph_.valueLogicalType(value) == family.type) return value;
+                }
+                const auto read = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
+                const auto value = graph_.createTemporaryValue(family.type);
+                graph_.addResult(read, value);
+                graph_.setAttr(read, "regSymbol", family.symbol);
+                graph_.setOpSemanticIds(read, family.currentNodes);
+                graph_.copyOpSrcLoc(read, graph_, family.declaration);
+                family.wholeReads.push_back(read);
+                ++stats_.opsCreated;
+                if (trace_) trace_->step("split", "dynamic_state_read_view",
+                    {GraphEvolutionTrace::ref(family.declaration)},
+                    {GraphEvolutionTrace::ref(family.declaration), GraphEvolutionTrace::ref(read),
+                     GraphEvolutionTrace::ref(value)});
+                return value;
             }
 
             void rewriteWholeRead(const StateFamily &family, OperationId op, const LogicalType &scalarType,
@@ -4201,6 +4289,55 @@ namespace wolvrix::lib::transform
                 }
             }
 
+            ValueId memberWriteEnable(const IndexedStatePort &port, ValueId enable, int64_t element,
+                                      std::span<const SemanticId> owners)
+            {
+                namespace op = ::wolvrix::lib::dialect::grh::op;
+                const auto create = [&](OperationKind kind, const LogicalType &type, std::span<const ValueId> inputs) {
+                    const auto operation = graph_.createTemporaryOperation(kind);
+                    const auto result = graph_.createTemporaryValue(type);
+                    graph_.replaceOperands(operation, inputs);
+                    graph_.addResult(operation, result);
+                    graph_.copyOpSrcLoc(operation, graph_, port.op);
+                    nodes_.operation(operation, owners, element);
+                    if (trace_) trace_->step("split", "dynamic_state_writer_decode",
+                        {GraphEvolutionTrace::ref(port.op)}, {GraphEvolutionTrace::ref(port.op),
+                         GraphEvolutionTrace::ref(operation), GraphEvolutionTrace::ref(result)});
+                    ++stats_.opsCreated;
+                    return result;
+                };
+                const auto addressType = graph_.valueLogicalType(port.dynamicIndex);
+                const auto coordinate = create(op::constant, addressType, {});
+                graph_.setAttr(graph_.valueDef(coordinate), "constValue",
+                               std::to_string(addressType.width) + "'d" + std::to_string(element));
+                auto bit = graph_.valueLogicalType(enable);
+                bit.isSigned = false;
+                if (addressType.domain == core::LogicDomain::FourState) bit.domain = addressType.domain;
+                const auto matched = create(op::eq, bit, std::array{port.dynamicIndex, coordinate});
+                return create(op::bitAnd, bit, std::array{enable, matched});
+            }
+
+            void transferDynamicWriteUses(std::span<const core::SemanticBoundaryUse> uses, OperationId writer,
+                                         ValueId guarded, std::span<const SemanticId> owners, int64_t element)
+            {
+                for (auto use : uses) {
+                    // prepareMany already projected the group's state_update relation.
+                    if (use.operandIndex == std::numeric_limits<uint32_t>::max()) continue;
+                    if (std::ranges::find(owners, use.target) != owners.end())
+                        use.target = nodes_.elementIds(std::span<const SemanticId>(&use.target, 1), element).front();
+                    if (use.operandIndex < 2) {
+                        const auto guard = graph_.valueDef(guarded);
+                        use.user = use.operandIndex == 0 ? guard : graph_.valueDef(graph_.opOperands(guard)[1]);
+                        use.operandIndex = 0;
+                    } else {
+                        use.user = writer;
+                        --use.operandIndex;
+                    }
+                    use.value = graph_.opOperands(use.user)[use.operandIndex];
+                    graph_.addSemanticBoundaryUse(std::move(use));
+                }
+            }
+
             void rewriteIndexedWrite(const StateFamily &family, const IndexedStatePort &port)
             {
                 nodes_.touch(port.op);
@@ -4224,12 +4361,20 @@ namespace wolvrix::lib::transform
                     maskType.width = family.leafWidth;
                     maskType.shape.clear();
                 }
-                for (int64_t offset = 0; offset < port.count; ++offset) {
+                const auto boundaryUses = port.dynamicIndex ? graph_.semanticBoundaryUsesForOperation(port.op) :
+                    std::vector<core::SemanticBoundaryUse>{};
+                const auto count = port.dynamicIndex ? family.elements : port.count;
+                for (int64_t offset = 0; offset < count; ++offset) {
                     const int64_t element = port.element + offset;
+                    // A narrow unsigned address cannot name the remaining rows.
+                    if (port.dynamicIndex && std::bit_width(static_cast<uint64_t>(element)) >
+                        static_cast<unsigned>(graph_.valueWidth(port.dynamicIndex))) break;
                     splitter_.setSemanticProjection(ownerIds, element);
                     const auto data = port.prefixAxes == family.type.shape.size() ? dataBase :
                         splitter_.selectStateValue(dataBase, offset * family.leafWidth, scalarType, port.op);
-                    std::vector<ValueId> operands{source.operands()[0], data};
+                    const auto guarded = port.dynamicIndex ?
+                        memberWriteEnable(port, source.operands()[0], element, ownerIds) : ValueId{};
+                    std::vector<ValueId> operands{guarded ? guarded : source.operands()[0], data};
                     if (masked) {
                         const auto maskBase = source.operands()[dataIndex + 1];
                         operands.push_back(port.prefixAxes == family.type.shape.size() ? maskBase :
@@ -4244,15 +4389,19 @@ namespace wolvrix::lib::transform
                     }
                     replaceOperationOperands(graph_, target, operands);
                     graph_.setOpKind(target, targetKind);
+                    for (const auto key : {"firrtl.clockOperand", "firrtl.asyncResetOperand"})
+                        if (const auto attribute = source.attr(key))
+                            graph_.setAttr(target, key, std::get<int64_t>(*attribute) - static_cast<int64_t>(*indexCount));
                     const auto &name = family.memberNames[static_cast<std::size_t>(element)];
                     graph_.setAttr(target, "regSymbol", name);
                     registerPortsBySymbol_[name].push_back(target);
                     bindMemberWriter(family, port.op, target, data, element, true);
                     nodes_.operation(target, ownerIds, element);
+                    if (guarded) transferDynamicWriteUses(boundaryUses, target, guarded, ownerIds, element);
                     // A FIRRTL write Node owns its write operations. A data
                     // operand can also feed named combinational consumers.
-                    nodes_.anchor(data, ownerIds, element);
-                    if (trace_) trace_->step("rewrite", "static_state_write_selected",
+                    if (!port.dynamicIndex) nodes_.anchor(data, ownerIds, element);
+                    if (trace_) trace_->step("rewrite", guarded ? "dynamic_state_write_guarded" : "static_state_write_selected",
                         {GraphEvolutionTrace::ref(port.op), GraphEvolutionTrace::ref(family.declaration),
                          GraphEvolutionTrace::ref(dataBase)},
                         {GraphEvolutionTrace::ref(target), GraphEvolutionTrace::ref(data)},
@@ -4324,6 +4473,7 @@ namespace wolvrix::lib::transform
             GraphSplitter &splitter_;
             SplitStaticArrayPass::Stats &stats_;
             bool keepDeclared_ = false;
+            bool splitMixed_ = false;
             GraphEvolutionTrace *trace_ = nullptr;
             SemanticArrayNodes &nodes_;
             bool changed_ = false;
@@ -4398,7 +4548,8 @@ namespace wolvrix::lib::transform
                 nodes.begin("array_split");
                 bool changed = splitter.splitSemanticArrays();
                 nodes.commit();
-                StateSplitter stateSplitter(*graph, splitter, stats_, keepDeclaredSymbols(), nodes, trace.get());
+                StateSplitter stateSplitter(*graph, splitter, stats_, keepDeclaredSymbols(),
+                                           options_.splitMixedStateArrays, nodes, trace.get());
                 writeSplitProgress("state-array-split:start");
                 nodes.begin("state_array_split");
                 changed = stateSplitter.run() || changed;
@@ -4464,6 +4615,8 @@ namespace wolvrix::lib::transform
                 return result;
             }
         }
+        if (options_.splitMixedStateArrays)
+            logInfo("stateMixedSplit=" + std::to_string(stats_.stateMixedArraysSplit));
         logDebug("graphs=" + std::to_string(stats_.graphs) +
                  ", changedGraphs=" + std::to_string(stats_.changedGraphs) +
                  ", slices=" + std::to_string(stats_.slicesVisited) +
@@ -4472,6 +4625,7 @@ namespace wolvrix::lib::transform
                  ", staticRewritten=" + std::to_string(stats_.staticSlicesRewritten) +
                  ", stateArrays=" + std::to_string(stats_.stateArraysVisited) +
                  ", stateSplit=" + std::to_string(stats_.stateArraysSplit) +
+                 ", stateMixedSplit=" + std::to_string(stats_.stateMixedArraysSplit) +
                  ", stateMembers=" + std::to_string(stats_.stateMembersCreated) +
                  ", semanticReplaced=" + std::to_string(stats_.semanticNodesReplaced) +
                  ", semanticMembers=" + std::to_string(stats_.semanticMembersCreated) +

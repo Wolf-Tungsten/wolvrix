@@ -13,6 +13,8 @@ namespace wolvrix::lib::transform
         std::string traceSemanticNodes;
         std::string traceInputSha256;
         bool traceSourceEndpoints = false;
+        // Enable bounded mixed-index register splitting for FIRRTL simulation.
+        bool splitMixedStateArrays = false;
     };
 
     class SplitStaticArrayPass : public core::Pass
@@ -32,6 +34,7 @@ namespace wolvrix::lib::transform
             std::size_t staticSlicesRewritten = 0;
             std::size_t stateArraysVisited = 0;
             std::size_t stateArraysSplit = 0;
+            std::size_t stateMixedArraysSplit = 0;
             std::size_t stateArraysDynamicSkipped = 0;
             std::size_t stateArraysUnsupportedSkipped = 0;
             std::size_t stateArraysDeclaredSkipped = 0;

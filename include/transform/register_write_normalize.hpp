@@ -5,22 +5,21 @@
 
 namespace wolvrix::lib::transform
 {
-    // Opt-in two-state rewrite: extract guarded element assignments from
-    // mux trees without increasing write-port count, removing identity leaves
-    // only when no earlier write can
-    // be exposed by removing that higher-priority identity assignment.
     class RegisterWriteNormalizePass : public core::Pass
     {
     public:
+        enum class Mode { ExtractGuards, FoldScalarWrites };
         explicit RegisterWriteNormalizePass(bool twoState = false);
+        RegisterWriteNormalizePass(bool twoState, Mode mode);
         core::PassResult run() override;
         bool allowsFusedGraphPipeline() const noexcept override { return true; }
         std::unique_ptr<core::Pass> cloneGraphKernel() const override {
-            return std::make_unique<RegisterWriteNormalizePass>(twoState_);
+            return std::make_unique<RegisterWriteNormalizePass>(twoState_, mode_);
         }
 
     private:
         bool twoState_;
+        Mode mode_;
     };
 }
 

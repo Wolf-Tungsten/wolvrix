@@ -44,6 +44,34 @@ write(1, e, mux(B, Y, read(e)))
 
 非保持 payload 仍依赖同一寄存器的读改写路径暂时保留；它们需要独立的汇总/算术规范化，不能当作简单覆盖写。当前数组保持识别针对同寄存器、同一常量地址、同宽度的直接数组读及透明别名；整体写识别同状态的直接整体读，不识别整数组读后的切片，也不处理动态/多维地址的别名证明。其他功能路径的旧读仍保留。
 
+## FIRRTL 标量写口合并
+
+FIRRTL 的 P22D 前端在 RepCut 之前运行 `register-write-normalize -semantics=2state -fold-scalar-writes`。此模式收集合到同一个标量寄存器的全部写口，用 `writerOrder` 排序，并对相邻优先级区间两两归并。下面的 `write` 依次接收一位使能、全宽数据和事件列表，`EB` 对应较大的 `writerOrder`。
+
+```text
+write(EA, DA, posedge clk or posedge rst)
+write(EB, DB, posedge clk or posedge rst)
+  => write(EA | EB, mux(EB, DB, DA), posedge clk or posedge rst)
+```
+
+两路同时使能时写入 `DB`，两路都关闭时寄存器保持。归并后的写口沿用原始事件操作数和边沿，因此异步复位的独立上升沿仍触发更新。所有写口都必须是 FIRRTL 的普通全宽标量写，且具有相同的事件和值类型。数组、掩码写、混合事件、显式绑定到独立写口的源端点，以及依赖外部调用返回值的写口保留原形。写口的语义所有者、时钟引用和 `state_update` 边转移到合并后的写口。
+
+两态模式识别一位使能的直接别名与取反。互补使能的并集覆盖两种输入值，写口可共用一个恒真使能，数据端仍按原优先级选择。当数据多路选择器的条件已由写使能决定时，直接使用选中的数据。已有的单写口也适用这些规则。
+
+```text
+write(assign(~rst), mux(rst, read(q), D), posedge clk)
+write(rst, 0, posedge clk)
+  => write(1, mux(rst, 0, D), posedge clk)
+```
+
+当最终写入的数据直接选择旧值时，把保持条件移到最终写使能。此步骤在合并了该状态全部写口之后执行，保留显式写回旧值对低优先级写的覆盖。下例在 `B=1` 时保留事件前的 `q`。
+
+```text
+write(A, D, posedge clk)
+write(B, read(q), posedge clk)
+  => write((A | B) & ~B, D, posedge clk)
+```
+
 ## 动态写恢复
 
 `mux-tree-fold` 的 `guarded_writes="2state"` 扩展分析 guarded payload 的各个 mux 分支，计划成功后才创建写口。例如，对每行 `e`：

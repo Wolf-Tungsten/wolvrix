@@ -546,6 +546,7 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
         compiled.extend(_compile_comb_loop_elim_kwargs(named))
     elif canonical_name == "split-static-array":
         local = dict(named)
+        _append_bool_flag(compiled, local, "split_mixed_state_arrays")
         for key in ("trace_semantic_nodes", "trace_node_evolution", "trace_input_sha256", "trace_source_endpoints"):
             value = local.pop(key, None)
             if value is not None:
@@ -554,12 +555,7 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
         _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "dead-code-elim":
         local = dict(named)
-        value = local.pop("drop_disabled_firrtl_assertions", None)
-        if value is not None:
-            if type(value) is not bool:
-                raise TypeError("drop_disabled_firrtl_assertions must be bool")
-            if value:
-                compiled.append("-drop-disabled-firrtl-assertions")
+        _append_bool_flag(compiled, local, "drop_disabled_firrtl_assertions")
         _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "simplify":
         compiled.extend(_compile_simplify_kwargs(named))
@@ -585,6 +581,8 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
         mode = _pop_named(local, key, None)
         if mode is not None:
             compiled.append(f"-{'semantics' if key == 'semantics' else 'guarded-writes'}={mode}")
+        if canonical_name == "register-write-normalize":
+            _append_bool_flag(compiled, local, "fold_scalar_writes")
         _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "stats":
         compiled.extend(_compile_stats_kwargs(named))
@@ -596,6 +594,16 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
         keys = ", ".join(sorted(named))
         raise TypeError(f"{name} does not accept named pass parameters: {keys}")
     return canonical_name, compiled
+
+
+def _append_bool_flag(compiled: list[str], named: dict[str, Any], key: str) -> None:
+    value = named.pop(key, None)
+    if value is None:
+        return
+    if type(value) is not bool:
+        raise TypeError(f"{key} must be bool")
+    if value:
+        compiled.append("-" + key.replace("_", "-"))
 
 
 _GRH_PASS_OPTIONS = {

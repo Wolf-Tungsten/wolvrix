@@ -11,6 +11,10 @@
 #include "transform/split_static_array.hpp"
 #include "transform/verify.hpp"
 
+#include "../../lib/transform/logic_eval.hpp"
+
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -21,7 +25,10 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -230,10 +237,245 @@ namespace
             read = readElement(*graph, "out", array, std::span<const ValueId>(&zero, 1));
         }
     };
+
+    // Evaluate the rewritten read/enable cones against the actual scalar initializers.
+    slang::SVInt evaluateStateValue(const Graph &graph, ValueId value,
+                                    const std::unordered_map<ValueId, uint64_t, ValueIdHash> &inputs)
+    {
+        if (const auto found = inputs.find(value); found != inputs.end())
+            return slang::SVInt(graph.valueWidth(value), found->second, graph.valueSigned(value));
+        const auto op = graph.valueDef(value);
+        namespace grh = wolvrix::lib::dialect::grh;
+        if (graph.opKind(op) == grh::op::constant)
+            return slang::SVInt::fromString(readAttribute<std::string>(graph, op, "constValue").value());
+        if (graph.opKind(op) == grh::op::registerReadPort) {
+            const auto target = readAttribute<std::string>(graph, op, "regSymbol").value();
+            const auto init = grh::stateInitSpec(graph, graph.findOperation(target));
+            return slang::SVInt::fromString(init.at(0).value);
+        }
+        std::vector<slang::SVInt> operands;
+        for (const auto operand : graph.opOperands(op))
+            operands.push_back(evaluateStateValue(graph, operand, inputs));
+        const auto bits = wolvrix::lib::transform::detail::evaluateLogicOperation(graph, op, operands, graph.opKind(op));
+        if (!bits) throw std::runtime_error("cannot evaluate mixed-state read or write enable");
+        return *bits;
+    }
+
+    int testStaticWriteTargets(int rows, int bits, int fixedWrites, bool hasStaticRead, bool expectSplit)
+    {
+        namespace grh = wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("indexed_table");
+        const LogicalType type{ValueType::Logic, rows * bits, false, LogicDomain::FourState, {rows}};
+        const LogicalType element{ValueType::Logic, bits, false, LogicDomain::FourState, {}};
+        const auto state = makeState(graph, "table", type, {grh::InitKind::Fill, std::to_string(bits) + "'d1"});
+        graph.setOpSrcLoc(state, {.file = "table.fir", .line = 1, .pass = "ingest-firrtl"});
+        const auto addr = graph.createValue(graph.internSymbol("addr"), 9, false);
+        graph.bindInputPort("addr", addr);
+        const auto selected = readState(graph, "selected", "table", element, std::array{addr});
+        const auto clk = graph.createValue(graph.internSymbol("clk"), 1, false);
+        graph.bindInputPort("clk", clk);
+        const auto en = constant(graph, "active", 1, "1'b1");
+        const auto data = constant(graph, "scalar", bits, std::to_string(bits) + "'d1");
+        for (int i = 0; i < fixedWrites; ++i) {
+            const auto index = constant(graph, "index_" + std::to_string(i), 9, "9'd" + std::to_string(i));
+            writeState(graph, "writer_" + std::to_string(i), "table", grh::op::registerWriteArrayPort,
+                       std::array{en, index, data, clk}, i + 1);
+            if (hasStaticRead && i == 0)
+                readState(graph, "first", "table", element, std::array{index});
+        }
+        if (hasStaticRead) {
+            const auto full = graph.createValue(graph.internSymbol("full"), type);
+            graph.bindInputPort("full", full);
+            writeState(graph, "whole", "table", grh::op::registerWritePort, std::array{en, full, clk}, 0);
+        }
+
+        PassManager manager;
+        SplitStaticArrayOptions options;
+        options.splitMixedStateArrays = true;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>(options));
+        manager.addPass(std::make_unique<GrhVerifyPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (!result.success || diagnostics.hasError() || result.changed != expectSplit ||
+            graph.findOperation("table").valid() == expectSplit)
+            return fail("unexpected eligibility of a table with static indexed writers");
+        if (!expectSplit) return 0;
+        if (evaluateStateValue(graph, selected, {{addr, static_cast<uint64_t>(rows - 1)}}).as<int>() != 1 ||
+            evaluateStateValue(graph, selected, {{addr, static_cast<uint64_t>(rows)}}).as<int>() != 0)
+            return fail("dynamic read lost the highest row or its out-of-range behavior");
+        std::map<std::pair<std::string, int64_t>, OperationId> writers;
+        for (auto op : graph.operations()) {
+            if (!grh::isRegisterWritePortKind(graph.opKind(op))) continue;
+            const auto name = readAttribute<std::string>(graph, op, "regSymbol").value();
+            const auto order = readAttribute<int64_t>(graph, op, "writerOrder").value();
+            const auto operands = graph.opOperands(op);
+            if (graph.opKind(op) != grh::op::registerWritePort || operands.size() != 3 ||
+                operands[0] != en || operands[2] != clk || (order > 0 && operands[1] != data) ||
+                !writers.emplace(std::pair{name, order}, op).second)
+                return fail("static indexed write changed its enable, payload, clock, or priority");
+        }
+        for (int row = 0; row < rows; ++row) {
+            const auto name = "table_" + std::to_string(row);
+            if (!graph.findOperation(name) || writers.contains({name, row + 1}) != (row < fixedWrites) ||
+                writers.contains({name, 0}) != hasStaticRead)
+                return fail("wrong scalar write targets for indexed and whole writes");
+        }
+        return 0;
+    }
+
+    int testMixedStateSplit(bool enabled, bool memory, int rows, bool firrtl = true)
+    {
+        namespace grh = wolvrix::lib::dialect::grh;
+        Design design;
+        auto &graph = design.createGraph("mixed");
+        const LogicalType rowType{ValueType::Logic, 8, false, LogicDomain::FourState, {}};
+        const auto state = makeState(graph, "r", {ValueType::Logic, rows * 8, false, LogicDomain::FourState, {rows}},
+                                     rows == 3 ? grh::InitStep{grh::InitKind::Constant, "24'h563412"}
+                                               : grh::InitStep{grh::InitKind::Fill, "8'h0"});
+        if (firrtl) graph.setOpSrcLoc(state, {.file = "mixed.fir", .line = 1, .pass = "ingest-firrtl"});
+        if (memory) graph.setAttr(state, "firrtl.memory", std::string("r"));
+        const auto input = [&](const char *name, int width) {
+            const auto value = graph.createValue(graph.internSymbol(name), width, false);
+            graph.bindInputPort(name, value);
+            return value;
+        };
+        const auto index = input("index", 2), narrowIndex = input("narrowIndex", 1), enable = input("enable", 1);
+        const auto data = input("data", 8), mask = input("mask", 8);
+        const auto clock = input("clock", 1), reset = input("reset", 1);
+        const auto result = readState(graph, "selected", "r", rowType, std::array{index});
+        const auto second = readState(graph, "other", "r", rowType, std::array{narrowIndex});
+        std::array<ValueId, 3> staticReads;
+        for (int row = 0; row < 3; ++row) {
+            const auto name = "row" + std::to_string(row);
+            const auto number = constant(graph, name + "_index", 2, "2'd" + std::to_string(row));
+            staticReads[row] = readState(graph, name, "r", rowType, std::array{number});
+        }
+        const auto masked = writeState(graph, "masked", "r", grh::op::registerWriteArrayMaskPort,
+                                       std::array{enable, index, data, mask, clock, reset}, 9);
+        graph.setAttr(masked, "eventEdge", std::vector<std::string>{"posedge", "negedge"});
+        const auto narrow = writeState(graph, "narrow", "r", grh::op::registerWriteArrayPort,
+                                       std::array{enable, narrowIndex, data, clock}, 2);
+        const auto staticIndex = constant(graph, "staticIndex", 2, "2'd2");
+        const auto fixed = writeState(graph, "fixed", "r", grh::op::registerWriteArrayPort,
+                                      std::array{enable, staticIndex, data, clock}, 4);
+        if (firrtl) {
+            graph.setAttr(masked, "firrtl.clockOperand", int64_t{4});
+            graph.setAttr(masked, "firrtl.asyncResetOperand", int64_t{5});
+            graph.setAttr(narrow, "firrtl.clockOperand", int64_t{3});
+            graph.setAttr(fixed, "firrtl.clockOperand", int64_t{3});
+        }
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto current = tree.addNode(tree.root(), "r"), next = tree.addNode(tree.root(), "r$NEXT");
+        const auto consumer = tree.addNode(tree.root(), "selected");
+        graph.setOpSemanticIds(state, {&current, 1});
+        for (const auto writer : {masked, narrow, fixed}) graph.setOpSemanticIds(writer, {&next, 1});
+        graph.setOpSemanticIds(graph.valueDef(result), {&consumer, 1});
+        graph.setValueSemanticIds(result, {&consumer, 1});
+        for (const auto &[slot, input] : std::array{std::pair{0u, enable}, std::pair{1u, index}, std::pair{3u, mask}}) {
+            const auto source = tree.addNode(tree.root(), graph.valueDisplayName(input));
+            graph.setValueSemanticIds(input, {&source, 1});
+            graph.addSemanticBoundaryUse({source, next, input, masked, slot, "data"});
+        }
+
+        SplitStaticArrayOptions options;
+        options.splitMixedStateArrays = enabled;
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>(options));
+        manager.addPass(std::make_unique<GrhVerifyPass>());
+        PassDiagnostics diagnostics;
+        const auto run = manager.run(design, diagnostics);
+        if (!run.success || diagnostics.hasError() || !graph.validateSemanticTree().empty()) {
+            for (const auto &message : diagnostics.messages()) std::cerr << message.message << '\n';
+            return fail("mixed-state split produced an invalid graph");
+        }
+        if (!enabled || memory || rows > 128 || !firrtl) {
+            if (run.changed || !graph.findOperation("r") || !tree.contains(current) || !tree.contains(next))
+                return fail("default mode, FIRRTL memory, SystemVerilog, or over-budget family was split");
+            return 0;
+        }
+        if (!run.changed || graph.findOperation("r") || tree.contains(current) || tree.contains(next) ||
+            !tree.contains(consumer) || graph.outputPortValue("selected") != result)
+            return fail("mixed split lost the selected output or retained the original state family");
+        if (graph.opKind(graph.valueDef(result)) != grh::op::sliceArray ||
+            graph.opKind(graph.valueDef(second)) != grh::op::sliceArray ||
+            graph.opOperands(graph.valueDef(result)).front() != graph.opOperands(graph.valueDef(second)).front())
+            return fail("dynamic reads did not share the scalar-state view");
+        const std::array<int, 4> expected{0x12, 0x34, 0x56, 0};
+        for (uint64_t address = 0; address < expected.size(); ++address)
+            if (evaluateStateValue(graph, result, {{index, address}}).as<int>() != expected[address])
+                return fail("dynamic read returned the wrong row or out-of-range value");
+        std::map<std::string, std::map<int64_t, OperationId>> writers;
+        for (const auto op : graph.operations()) {
+            if (grh::isRegisterReadPortKind(graph.opKind(op)) && graph.opKind(op) != grh::op::registerReadPort)
+                return fail("indexed state read remains after mixed split");
+            if (grh::isRegisterWritePortKind(graph.opKind(op))) {
+                const auto target = readAttribute<std::string>(graph, op, "regSymbol").value();
+                const auto order = readAttribute<int64_t>(graph, op, "writerOrder").value();
+                if (!writers[target].emplace(order, op).second)
+                    return fail("mixed split duplicated a writer on one row");
+            }
+        }
+        for (int row = 0; row < 3; ++row) {
+            const auto name = "r_" + std::to_string(row);
+            if (readAttribute<std::string>(graph, graph.valueDef(staticReads[row]), "regSymbol") != name ||
+                !tree.findNode(tree.root(), name) || !tree.findNode(tree.root(), "r$NEXT_" + std::to_string(row)))
+                return fail("static read or SemanticTree member targets the wrong row");
+            const auto &ports = writers.at(name);
+            if (ports.contains(4) != (row == 2))
+                return fail("static override changed priority or target");
+            const auto writer = ports.at(9);
+            const auto ops = graph.opOperands(writer);
+            if (graph.opKind(writer) != grh::op::registerWriteMaskPort || ops.size() != 5 ||
+                ops[1] != data || ops[2] != mask || ops[3] != clock || ops[4] != reset ||
+                readAttribute<std::vector<std::string>>(graph, writer, "eventEdge") !=
+                    std::vector<std::string>{"posedge", "negedge"} ||
+                readAttribute<int64_t>(graph, writer, "firrtl.clockOperand") != 3 ||
+                readAttribute<int64_t>(graph, writer, "firrtl.asyncResetOperand") != 4)
+                return fail("dynamic masked write lost payload, mask, or event metadata");
+            const auto guard = graph.valueDef(ops[0]);
+            const auto hit = graph.valueDef(graph.opOperands(guard)[1]);
+            const auto member = tree.findNode(tree.root(), "r$NEXT_" + std::to_string(row));
+            for (const auto &[user, slot, input] : std::array{
+                     std::tuple{guard, 0u, enable}, std::tuple{hit, 0u, index}, std::tuple{writer, 2u, mask}}) {
+                const auto uses = graph.semanticBoundaryUsesForOperation(user);
+                if (!std::ranges::any_of(uses, [&](const auto &use) {
+                        return use.value == input && use.operandIndex == slot && use.target == member &&
+                               use.source == graph.valueSemanticIds(input).front();
+                    }))
+                    return fail("dynamic writer boundary use lost its source, scalar target, or operand");
+            }
+            for (int address = 0; address < 4; ++address) {
+                for (uint64_t active : {0, 1}) {
+                    if (evaluateStateValue(graph, ops[0], {{index, address}, {enable, active}}).as<int>() !=
+                        int(active && address == row))
+                        return fail("dynamic writer guard selected an incorrect row or ignored its enable");
+                }
+            }
+            if (row == 2 && !ports.contains(2)) continue;
+            const auto lo = ports.at(2);
+            if (graph.opKind(lo) != grh::op::registerWritePort || graph.opOperands(lo).size() != 3 ||
+                graph.opOperands(lo)[1] != data || graph.opOperands(lo)[2] != clock)
+                return fail("narrow index writer lost its payload or clock");
+            for (int address = 0; address < 2; ++address)
+                if (evaluateStateValue(graph, graph.opOperands(lo)[0], {{narrowIndex, address}, {enable, 1}}).as<int>() !=
+                    int(address == row))
+                    return fail("narrow index aliased an unrepresentable row");
+        }
+        return 0;
+    }
 }
 
 int main()
 {
+    if (testStaticWriteTargets(6, 7, 6, false, true) || testStaticWriteTargets(8, 9, 8, false, false) ||
+        testStaticWriteTargets(160, 2, 160, true, true) || testStaticWriteTargets(160, 2, 1, true, false) ||
+        testStaticWriteTargets(257, 2, 257, true, false))
+        return 1;
+    if (testMixedStateSplit(false, false, 3) || testMixedStateSplit(true, false, 3) ||
+        testMixedStateSplit(true, true, 3) || testMixedStateSplit(true, false, 129) ||
+        testMixedStateSplit(true, false, 3, false))
+        return 1;
     // Each execution entry replaces one aggregate object with all sibling
     // members, including the member that has no static consumer.
     for (int entry = 0; entry < 3; ++entry) {

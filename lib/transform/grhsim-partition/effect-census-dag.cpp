@@ -955,8 +955,7 @@ void orderSimilarBoxes(const Graph& graph, const Schedule& schedule, const Event
 void groupWriteGuards(const Graph& graph, std::span<OperationId> writes)
 {
     if (writes.size() < 2 || writes.size() >= 4096) return;
-    // Input is in writerKey order. Only a single-writer state may move to
-    // a different rank, so no pair of writes to one state can cross.
+    // Shift each state's ranks together so its highest-priority writer is in the last bucket.
     struct Writer {
         OperationId op;
         uint32_t state, enable;
@@ -965,14 +964,19 @@ void groupWriteGuards(const Graph& graph, std::span<OperationId> writes)
     std::map<uint32_t, std::size_t> sizes, earliest;
     std::vector<Writer> ordered;
     ordered.reserve(writes.size());
+    std::size_t maxWrites = 0;
     for (const auto op : writes) {
         const auto state = stateDeclaration(graph, op).index;
         const auto enable = shape_detail::writeEnable(graph, op);
-        ordered.push_back({op, state, enable.index, sizes[state]++});
+        auto& size = sizes[state];
+        ordered.push_back({op, state, enable.index, size++});
+        maxWrites = std::max(maxWrites, size);
     }
-    for (const auto& writer : ordered) {
-        if (sizes.at(writer.state) == 1 || simplify::logicConstant(graph, shape_detail::writeEnable(graph, writer.op)))
-            continue;
+    for (auto& writer : ordered) {
+        const auto size = sizes.at(writer.state);
+        if (size == 1) continue;
+        writer.bucket += maxWrites - size;
+        if (simplify::logicConstant(graph, shape_detail::writeEnable(graph, writer.op))) continue;
         auto& rank = earliest.try_emplace(writer.enable, writer.bucket).first->second;
         rank = std::min(rank, writer.bucket);
     }

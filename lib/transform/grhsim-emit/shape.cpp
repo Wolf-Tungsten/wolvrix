@@ -794,6 +794,10 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         };
         const auto left = read(0, aType);
         const auto right = read(1, bType);
+        if (divide && !sign && !largeWidth(width) && width <= 64) {
+            const auto helper = kind == grh::op::div ? "grh_runtime::udivFast(" : "grh_runtime::umodFast(";
+            return publishResult(helper + left + ", " + right + ")");
+        }
         auto expression = "(" + left + " " + std::string(symbol) + " " + right + ")";
         if (divide) expression = "(" + right + " == 0 ? 0 : " + expression + ")";
         if (kind == grh::op::bitXnor) expression = "~" + expression;
@@ -1335,16 +1339,45 @@ std::string Lowering::writeNotification(OperationId op, const StateShape& state,
 Statement Lowering::commitWrite(OperationId op, const std::string& candidate) const {
     const auto& state = states_.at(partition::stateDeclaration(graph_, op));
     const auto flag = publications_ ? publications_->change(op, frame_) : std::string{};
-    const auto notify = flag.empty() ? writeNotification(op, state, false) : flag + " |= 1U;\n";
-    Statement statement{{}, guarded(candidate + " != " + state.member, assignment(state.member, candidate) + notify)};
+    const bool deferred = coalescesPublication(statePublications_, state.index);
+    const bool branchless = !sampling_ && partition::useBranchlessCommitWrite(
+        graph_, op, state.type, activity_, state.index, node_, deferred);
+    Statement statement{};
+    if (!branchless) {
+        const auto notify = flag.empty() ? writeNotification(op, state, false) : flag + " |= 1U;\n";
+        statement.code = guarded(candidate + " != " + state.member, assignment(state.member, candidate) + notify);
+    } else if (!flag.empty()) {
+        statement.code = flag + " |= static_cast<std::uint8_t>(" + candidate + " != " + state.member +
+                         ");\n" + assignment(state.member, candidate);
+    } else {
+        const auto notify = activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask",
+                                                   activity_.byteDispatch() ? "change_bit" : "");
+        statement.code = notify.empty() ? assignment(state.member, candidate) :
+            scoped({}, "const auto next = " + candidate + ";\n" +
+                   changeCode(activity_.byteDispatch(), state.member, notify) +
+                   assignment(state.member, "next") + notify);
+    }
     statement.commitWrite = op;
     statement.provenanceOperations.push_back(op);
     return statement;
 }
 
+bool Lowering::canSelectWrite(OperationId op, bool candidate) const {
+    const auto& state = states_.at(partition::stateDeclaration(graph_, op));
+    if (candidate) {
+        // planMergedWrites already proved scalar storage and an unobserved local candidate.
+        const auto args = graph_.opOperands(op);
+        return state.type.shape.empty() && (partition::shape_detail::dataOperand(graph_, op) + 1 == args.size() ||
+                                             graph_.valueLogicalType(args.back()).shape.empty());
+    }
+    return partition::useBranchlessWriteGuard(graph_, op, state.type, activity_, state.index, node_,
+                                               coalescesPublication(statePublications_, state.index));
+}
+
 std::string Lowering::write(OperationId op, bool nba, std::span<const std::string> operands,
                             std::string_view preparation, bool sharedEnable, bool direct,
-                            const std::string& candidate, bool branchlessGuard, CellStep* step) const {
+                            const std::string& candidate, bool branchlessGuard, CellStep* step,
+                            std::string_view sampledEnable) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
     const auto declaration = partition::stateDeclaration(graph_, op);
@@ -1371,8 +1404,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto maskValue = masked ? operand(args.size() - 1) : std::string{};
     const bool deferred = coalescesPublication(statePublications_, state.index);
     branchlessGuard = branchlessGuard && inPlace && !sampling_ && !sharedEnable && operands.empty() &&
-        candidate.empty() && partition::useBranchlessWriteGuard(graph_, op, state.type, activity_,
-                                                                state.index, node_, deferred);
+        canSelectWrite(op, !candidate.empty());
     std::string guard;
     const auto appendGuard = [&](std::string predicate) {
         addPredicate(guard, predicate, branchlessGuard);
@@ -1382,7 +1414,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         appendGuard(condition(operand(0)));
     }
     const auto enable = latch ? 0 : 1;
-    if (!sharedEnable && !(inPlace && simplify::constantEnable(graph_, args[enable])))
+    if (!sampledEnable.empty()) appendGuard(std::string(sampledEnable));
+    else if (!sharedEnable && !(inPlace && simplify::constantEnable(graph_, args[enable])))
         appendGuard(condition(operand(enable)));
     if (masked)
         appendGuard(graph_.valueLogicalType(args.back()).shape.empty() ? condition(maskValue)
@@ -1398,8 +1431,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         if (masked) call += ", " + maskValue + ", " + maskOffset;
         return call + ")";
     };
-    const bool branchless = branchlessGuard || (!nba && candidate.empty() &&
-        partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_, deferred));
+    const bool branchless = candidate.empty() && (branchlessGuard || (!nba &&
+        partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_, deferred)));
     const auto flag = branchless && publications_ ? publications_->change(op, frame_) : std::string{};
     const auto notify = !flag.empty() ? std::string{} : branchless
         ? activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask",
@@ -1423,6 +1456,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         const auto select = [&](const std::string& old) {
             return cast(leafUint, "__builtin_unpredictable(grh_en) ? grh_val : " + old);
         };
+        if (!candidate.empty())
+            return "{\n" + prefix + value + assignment(candidate, select(candidate)) + "}\n";
         if (step && !cell.empty()) {
             step->cell = cell;
             step->update = "{\n" + prefix + value + assignment("grh_cur", select("grh_cur")) + "}\n";
@@ -1437,9 +1472,9 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         const auto replacement = masked
             ? "((" + current + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
             : data;
+        if (branchlessGuard && !guard.empty()) return selectLeaf(current, clean(replacement, leaf));
         if (!candidate.empty())
             return scoped(guard, preparationWithSample + assignment(candidate, clean(replacement, leaf)));
-        if (branchlessGuard && !guard.empty()) return selectLeaf(state.member, clean(replacement, leaf));
         if (branchless)
             return scoped(guard, preparationWithSample + storeLeaf(state.member, clean(replacement, leaf)));
         if (useBitRangeWrite(leaf, false)) {
@@ -1877,12 +1912,27 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
         const auto function = monitor ? "monitor" : "strobe";
         body = "runtime_." + std::string(function) + "([this] {\n" + call + "});\n";
     }
-    auto guard = callGuard(op);
+    auto guard = condition(value(args[1]));
     if (process == "initial") {
         const auto once = initialSite(op);
         guard += " && !" + once;
         body = once + " = true;\n" + body;
-    } else body += reactivate(op);
+    }
+    if (!sampling_) {
+        guard = "__builtin_expect(" + cast("bool", guard) + ", 0)";
+        if (!monitor && !strobe) {
+            // In C++20 trailing standard attributes apply to the function
+            // type, so use the GNU spelling on the call operator itself.
+            body = "#if __cplusplus > 202002L\n"
+                   "([&] [[gnu::noinline, gnu::cold]] () {\n"
+                   "#else\n"
+                   "([&]() __attribute__((noinline, cold)) {\n"
+                   "#endif\n" + body + "})();\n";
+        }
+    }
+    if (eventValues_ && readAttribute<bool>(graph_, op, "eventDriven").value_or(false))
+        guard = condition(eventValues_->at(args.front())) + " && " + guard;
+    if (process != "initial") body += reactivate(op);
     auto sample = sampleEffect(op);
     if (!sample.empty() && (name == "finish" || name == "stop" || name == "fatal"))
         sample += sampleOnly("grh_sample_.terminate();\n");

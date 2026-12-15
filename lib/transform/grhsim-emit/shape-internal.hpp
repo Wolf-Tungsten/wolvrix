@@ -162,10 +162,12 @@ public:
                         bool borrowedArray = false) const;
 
     Statement make(OperationId operation, bool nba = false, const partition::LocalMember* local = nullptr) const;
+    bool canSelectWrite(OperationId operation, bool candidate) const;
     std::string write(OperationId operation, bool nba,
                       std::span<const std::string> operands = {}, std::string_view preparation = {},
                       bool sharedEnable = false, bool direct = false, const std::string& candidate = {},
-                      bool branchlessGuard = true, CellStep* step = nullptr) const;
+                      bool branchlessGuard = true, CellStep* step = nullptr,
+                      std::string_view sampledEnable = {}) const;
     Statement commitWrite(OperationId operation, const std::string& candidate) const;
     std::optional<Assembly> assembly(OperationId operation, std::string_view accumulator) const;
     std::string systemTask(OperationId operation, const Lowering& output) const;

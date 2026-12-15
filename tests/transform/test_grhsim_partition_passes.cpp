@@ -6,6 +6,7 @@
 #include "../../app/grhsim_sample_signature_writer.hpp"
 #include "../../lib/transform/grhsim-event-session.hpp"
 #include "../../lib/transform/grhsim-partition/shape-decisions.hpp"
+#include "../../lib/transform/grhsim-partition/skeleton-decisions.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
@@ -3037,14 +3038,18 @@ void testEventScalarCommit()
     auto shape = build(false, false, false, 64);
     auto& body = shape.nodes.at(node);
     const auto commit = std::ranges::find(body, last, &emit::Statement::commitWrite);
-    require(commit != body.end() && activityStatement(body, first).find("grh_next_") != std::string::npos &&
+    require(commit != body.end() &&
+            activityStatement(body, first).find(" ? grh_val : grh_next_") != std::string::npos &&
+            activityStatement(body, middle).starts_with("const bool grh_write_enabled_") &&
             activityStatement(body, middle).find("grh_next_0 & ~") != std::string::npos &&
             activityStatement(body, last).find("grh_next_0 & ~") != std::string::npos &&
-            activityStatement(body, last).ends_with("}\n}\n") &&
+            activityStatement(body, last).find("grh_write_enabled_") != std::string::npos &&
+            activityStatement(body, last).find(" ? grh_val : grh_next_") != std::string::npos &&
+            commit->code.starts_with("{\nconst auto next = grh_next_") &&
             countText(commit->code, " != grh_state_") == 1 && shape.nodeEpilogues[node].empty() &&
             shape.rewrites.scalarChangeCheckedWrites == 1 &&
             partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
-            "Preserve masked accumulation, close the run, and publish the final state exactly once");
+            "Sample the enable once, select masked candidates, then publish only the final state");
     commit->code = "\n";
     require(!partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
             "Verification must reject a missing scalar commit");
@@ -3053,6 +3058,52 @@ void testEventScalarCommit()
         require(fallback.rewrites.scalarChangeCheckedWrites == 3 &&
                 std::ranges::none_of(fallback.nodes[node], [](const auto& s) { return bool(s.commitWrite); }),
                 "Diagnostics, sampling and excessive spans require port-by-port comparison");
+}
+
+void testShortWriteRuns()
+{
+    for (const int count : {2, 3, 4, 5}) {
+        EventFixture f;
+        const auto data = f.invert("payload", f.data);
+        OperationId last;
+        for (int i = 0; i < count; ++i)
+            last = f.write("port_" + std::to_string(i), "reg", f.clk, f.enable, i ? f.data : f.value(data), i);
+        const auto schedule = runEventTwoLayerPartition(f);
+        const auto node = ownerOf(schedule, last);
+        const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+        for (const auto limit : {1, 64}) {
+            const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local,
+                                                     true, false, true, true, false, limit);
+            require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty(),
+                    "Invalid short write run");
+            std::string code;
+            for (const auto& part : shape.nodes[node]) code += part.code;
+            if (count <= 4) {
+                require(countText(code, " ? grh_val : ") == count &&
+                        countText(code, "grh_write_enabled_") == count + 1 &&
+                        shape.nodeSegments[node].callGuards.empty(),
+                        "Sample once across each short run, including segment boundaries: " + code);
+            } else {
+                require(code.find(" ? grh_val : ") == code.npos, "Keep longer shared guards intact");
+            }
+        }
+    }
+
+    EventFixture f;
+    const auto write = f.write("wide", "reg", f.clk, f.enable, f.data);
+    emit::ActivityPlan activity;
+    activity.eventTwoLayer = true;
+    activity.perfCounters = false;
+    activity.topWordMask = {3};
+    activity.states.push_back({0, 1});
+    activity.stateWords.push_back({0, 1, 1});
+    const auto eligible = [&](int width) {
+        return partition::useBranchlessCommitWrite(f.graph, write,
+            {ValueType::Logic, width, false, LogicDomain::TwoState, {}}, activity, 0, 0, false);
+    };
+    require(eligible(31) && !eligible(32) && !eligible(64), "Keep idle wide counter stores guarded");
+    activity.stateWords[0].readers |= 2;
+    require(eligible(32) && eligible(64) && !eligible(65), "External scalar readers allow masked commits");
 }
 
 void testWriteSegments()
@@ -3312,6 +3363,8 @@ void testScalarExpressions()
         const auto set = mux("set", ones, data), clear = mux("clear", data, ones);
         const auto shift = mux("shift", high, zero), flip = mux("flip", zero, high);
         const auto both = mux("both", ones, zero);
+        const auto quotient = observe(f.add(grh::op::div, "quotient", {data, high}), width);
+        const auto remainder = observe(f.add(grh::op::mod, "remainder", {data, high}), width);
         const auto repeat = observe(f.add(grh::op::replicate, "repeat", {f.enable}), width);
         f.graph.setAttr(repeat, "rep", int64_t{width});
         const auto product = observe(f.add(grh::op::replicate, "product", {data}), 2 * width);
@@ -3327,6 +3380,9 @@ void testScalarExpressions()
             return local.nodes[id].members.at(std::ranges::find(members, op) - members.begin()).expressionWidth;
         };
         const auto carrier = width <= 32 ? "static_cast<std::uint32_t>" : "static_cast<std::uint64_t>";
+        require(code(quotient).find("grh_runtime::udivFast(") != std::string::npos &&
+                code(remainder).find("grh_runtime::umodFast(") != std::string::npos,
+                "Unsigned scalar division and remainder must use the runtime fast paths");
         require(bound(pos) == width && bound(neg) == width && bound(shift) == width &&
                 bound(set) == (width == 64 ? 64 : -1) && bound(clear) == bound(set),
                 "Constant-arm select bounds must cover the entire unnormalized expression");
@@ -3340,6 +3396,87 @@ void testScalarExpressions()
                 (width > 32 || code(product).find(" * ") != std::string::npos) &&
                 code(concat).find("grh_c_assembly_") == std::string::npos &&
                 countText(code(concat), "(0 - ") == 1, "Expected scalar repeats and a single folded bit run");
+    }
+}
+
+void testActivityTableShards()
+{
+    using namespace partition::skeleton_detail;
+    const auto limit = activityTableShardSize({});
+    require(limit == 1048576, "Unexpected activity table floor");
+    emit::ActivityPlan plan;
+    plan.valueFallbacks.resize(2);
+    plan.valueFallbacks.front().words.push_back({0, 1, 0});
+    const auto direct = planValueActivityTables(plan, limit);
+    const auto sharded = planValueActivityTables(plan, 2);
+    require(direct.values && sharded.values &&
+            direct.values->offsets.lookup == ActivityTable::Lookup::Direct &&
+            sharded.values->offsets.lookup == ActivityTable::Lookup::Sharded &&
+            sharded.values->entries.lookup == ActivityTable::Lookup::Direct &&
+            direct.values->offsets.entries == sharded.values->offsets.entries,
+            "Only tables exceeding the shard budget should require indirection");
+}
+
+void testBytePulseDispatch()
+{
+    EventFixture f;
+    for (std::size_t batches : {4, 8, 260}) {
+        partition::Schedule schedule;
+        schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+        const auto count = batches * 64;
+        schedule.nodes.resize(count);
+        emit::Shape shape;
+        shape.className = "GrhSIM_Pulses";
+        shape.fileStem = "grhsim_Pulses";
+        shape.activity.eventTwoLayer = shape.activity.gsimByteDispatch = true;
+        shape.activity.perfCounters = shape.activity.activityWordRegisters = false;
+        shape.activity.topWordMask.resize(batches);
+        shape.activity.nodePublications.resize(count);
+        shape.nodes.resize(count);
+        shape.nodeSegments.resize(count);
+        shape.nodePrologues.resize(count);
+        shape.nodeEpilogues.resize(count);
+        shape.nodeDispatchStatements.resize(count, 1);
+        for (std::size_t i = 0; i < count; ++i) {
+            schedule.compute.push_back(i);
+            shape.activity.slots.push_back(i);
+            shape.nodeGates.emplace_back(batches == 4 ? "(p != 0) || (q != 0) || (r != 0) || (s != 0)" :
+                i < 128 ? "(q != 0)" :
+                i < 192 ? "(p != 0) || (q != 0)" : "(p != 0)");
+            shape.nodes[i].push_back({{}, "again |= true;\n"});
+        }
+        partition::SkeletonOptions options;
+        options.maxFunctionOps = 8;
+        options.dispatch = emit::ComputeDispatch::GsimByte;
+        options.elidePerfCounters = true;
+        const auto model = partition::planSkeleton(f.graph, schedule, std::move(shape), options, 1);
+        std::string root, fast, slow;
+        for (const auto& function : model.functions) {
+            if (!function.name.starts_with("p_compute_event")) continue;
+            std::string code;
+            for (const auto& line : function.statements) code += line.code;
+            require(countText(code, "p_compute_batch_") <= 256, "Oversized event dispatcher");
+            if (function.name == "p_compute_event") root = code;
+            else if (function.name.starts_with("p_compute_event_fast")) fast += code;
+            else slow += code;
+        }
+        if (batches == 4) {
+            require(countText(root, " = grh_pulse(") == 4 && countText(root, " : : \"memory\"") == 1 &&
+                    root.find("if (grh_clause(grh_p0) || grh_clause(grh_p1) || grh_clause(grh_p2) || "
+                              "grh_clause(grh_p3))") != root.npos,
+                    "Separate pulse loads and constrain each term of a four-way gate");
+        } else if (batches == 8) {
+            require(countText(root, "const bool grh_p") == 2 && countText(root, "(p != 0)") == 1 &&
+                    countText(root, "p_compute_batch_") == batches && fast.empty() && slow.empty(),
+                    "Small dispatchers must cache without splitting");
+        } else {
+            require(root.find("(p != 0) ? p_compute_event_fast() : p_compute_event_slow()") != root.npos &&
+                    fast.find("p_compute_event_fast_1();") != fast.npos &&
+                    countText(fast, "p_compute_batch_") == batches && countText(slow, "p_compute_batch_") == 3 &&
+                    countText(slow, "p_compute_batch_0_2(") == 1 && countText(slow, "(q != 0)") == 1 &&
+                    countText(fast, "(q != 0)") == 1 && (fast + slow).find("(p != 0)") == root.npos,
+                    "Cofactoring must preserve mixed gates and omit only false batches");
+        }
     }
 }
 
@@ -3763,9 +3900,9 @@ void testEventActivityPlanRoundTrip()
     const auto& groups = activity.nodePublications[publisher].groups;
     require(groups.size() == 2 && groups[1].operations == std::vector{pairA, pairB} &&
             groups[0].operations == std::vector{lastA, lastB} &&
-            groups[0].allCommits && !groups[1].allCommits &&
-            countText(prologue, "std::uint8_t grh_chg_") == 2 && countText(epilogue, "if (grh_chg_") == 2 &&
-            epilogue.find("if (grh_chg_") < epilogue.find(directUpdate(sameWord)),
+            !groups[0].allCommits && !groups[1].allCommits &&
+            countText(prologue, "std::uint8_t grh_chg_") == 2 && countText(epilogue, "if (grh_chg_") == 1 &&
+            epilogue.find("const auto grh_cm = ") < epilogue.find(directUpdate(sameWord)),
             "Equal scalar and commit notifications must flush once per kind before shared words");
     require(countText(prologue, "std::uint64_t " + field + " = 0;") == 1 &&
             countText(epilogue, directUpdate(sameWord) + field + ");") == 1,
@@ -3865,9 +4002,13 @@ void testEventActivityPlanRoundTrip()
             const auto call = code.find(op == edgeDpi ? "::activity_foreign(" : "runtime_.task(");
             const auto notify = code.find(activation);
             require(code.starts_with("if (" + fire + " && ") && guardEnd < call &&
-                    call < notify && notify < code.find("\n}", call) &&
+                    call < notify && code.ends_with(activation + "\n}\n") &&
                     code.find("changed") == std::string::npos,
                     "Event call did not self-activate solely after executing inside the enable guard: " + code);
+            if (op == edgeTask)
+                require(code.find("__builtin_expect(static_cast<bool>(") < guardEnd &&
+                        code.find("[[gnu::noinline, gnu::cold]]") < call && code.find("})();") < notify,
+                        "Immediate task must return from its cold call before reactivation");
         }
         for (const auto op : {plainTask, initialTask, plainDpi, initialDpi}) {
             const auto& code = activityStatement(lowered.nodes[sampleSlot], op);
@@ -3901,16 +4042,16 @@ void testEventActivityPlanRoundTrip()
         }), "verifyShape accepted " + std::string(description));
     };
     auto broken = shape;
-    broken.activity.nodePublications[publisher].groups[0].allCommits = false;
-    rejectActivity(broken, "an unguarded commit group");
+    broken.activity.nodePublications[publisher].groups[0].allCommits = true;
+    rejectActivity(broken, "a masked commit group marked as branched");
     broken = shape;
     auto& pairCode = std::ranges::find(broken.nodes[publisher], pairA, &emit::Statement::operation)->code;
     pairCode.replace(pairCode.find("grh_chg_"), 8, "invalid_");
     rejectActivity(broken, "a missing group member");
     broken = shape;
     auto& commitCode = std::ranges::find(broken.nodes[publisher], lastB, &emit::Statement::commitWrite)->code;
-    commitCode.replace(commitCode.find(" |= 1U;"), 7, " |= 0U;");
-    rejectActivity(broken, "a commit that never sets its group");
+    commitCode.replace(commitCode.find(" != "), 4, " == ");
+    rejectActivity(broken, "a commit with an inverted group predicate");
     broken = shape;
     broken.nodeEpilogues[publisher].erase(0, epilogue.find(directUpdate(sameWord)));
     rejectActivity(broken, "a missing group flush");
@@ -4009,7 +4150,7 @@ void testEventActivityPlanRoundTrip()
                     code.find("__builtin_expect(hasByteActivity<7>(1U), 0)") != code.npos &&
                     code.find("__builtin_expect((pendingByte &") == code.npos &&
                     code.find("compute_shared_bytes_0(1U, 7U, kSharedParams_0 + 7") != code.npos &&
-                    code.find("!hasActivity(grh_byte >> 3)") != code.npos &&
+                    code.find("!(grh_byte & 7U) && !hasActivity(grh_byte >> 3)") != code.npos &&
                     code.find("active_[grh_byte] = 0;") != code.npos &&
                     code.find("grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))]") != code.npos &&
                     code.find("grh_m &= grh_m - 1U;") != code.npos &&
@@ -4446,6 +4587,24 @@ void testEventConeCopies()
 
 void testEventTwoLayerWriteGroups()
 {
+    {
+        EventPackingProfile aligned;
+        const auto clear = aligned.enable;
+        const auto reset = aligned.secondEnable;
+        const auto set = aligned.input("set");
+        aligned.write("clear_a", "reg", aligned.clk, clear, aligned.data, 0);
+        aligned.write("reset_a", "reg", aligned.clk, reset, aligned.data, 1);
+        const auto first = aligned.write("set_b", "second", aligned.clk, set, aligned.data, 0);
+        aligned.write("clear_b", "second", aligned.clk, clear, aligned.data, 1);
+        aligned.write("reset_b", "second", aligned.clk, reset, aligned.data, 2);
+        const auto schedule = aligned.pack({}, 15, true, 8, 100, false, true);
+        const auto& box = schedule.nodes.at(ownerOf(schedule, first));
+        const auto guards = partition::planGuardedWrites(aligned.graph, box, {}, true);
+        require(box.members.size() == 5 && box.members.front() == first && guards.runs.size() == 2 &&
+                guards.runs[0].enable == clear && guards.runs[0].begin == 1 && guards.runs[0].end == 3 &&
+                guards.runs[1].enable == reset && guards.runs[1].begin == 3 && guards.runs[1].end == 5,
+                "Two- and three-write states must align their clear and reset guards in priority order");
+    }
     EventFixture f;
     f.declareRegister("b");
     f.declareRegister("c");
@@ -5292,6 +5451,8 @@ int main()
         testScalarExpressions();
         testEventArrayWriteAddress();
         testSingleCellGuards();
+        testBytePulseDispatch();
+        testActivityTableShards();
         testUnsignedWriteBounds();
         testEventMixedLocalPlanning();
         testEventWriteCones();
@@ -5301,6 +5462,7 @@ int main()
         testEventSingleLeafCommit();
         testMergedEntryRead();
         testEventScalarCommit();
+        testShortWriteRuns();
         testHandBuiltEventMixedPlanRoundTrip();
         testEventActivityPlanRoundTrip();
         testEventWriteDataCopies();

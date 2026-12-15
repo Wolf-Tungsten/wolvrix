@@ -491,7 +491,8 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 ### P-17 选择边界和状态写的变化检测
 
-- **就地状态写**　两层事件 Compute 关闭动态及性能计数时，`useBranchlessStateWrite` 检查非归并写的二态 Logic 标量或单叶数组（叶宽 ≤64）。逐叶读者可替代共享表及延迟通知，否则这两种发布路径保留分支。扣除仅写者自身后，多站点字用寄存器累加，单站点字直接发布掩码。符合条件时空通知直接存储，有通知则按 P-18 掩码提交。仅唤醒自身、无 Event 重采样及 Output 读块的常使能窄标量保留判变分支，以跳过未改值的计数器存储。
+- **就地状态写**　两层事件 Compute 关闭动态及性能计数时，`useBranchlessStateWrite` 检查二态 Logic 标量或单叶数组（叶宽 ≤64）。逐叶读者可替代共享表及延迟通知，否则这两种发布路径保留分支。扣除仅写者自身后，多站点字用寄存器累加，单站点字直接发布掩码。符合条件时空通知直接存储，有通知则按 P-18 掩码提交。仅唤醒自身、无 Event 重采样及 Output 读块的常使能窄标量保留判变分支，以跳过未改值的计数器存储。
+- **标量提交**　`useBranchlessCommitWrite` 要求上述检查通过且无形状。位宽至少 32 且无重采样、输出读块或其他槽读者时，末口仍在终值改变时才存储。例如只唤醒自身的 64 位计数器在空闲周期跳过写回。
 
 - **做什么** `PlanStorageAndScopes` 按值的宽度、形状、公开观察和写入方式选择变化检测，保留原更新顺序、通知与公开发布时机。
 - **变体**
@@ -506,18 +507,18 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 - **参数** 64 位为固定判据。`-dynamic-counts` 及 `GRHSIM_EVENT_DYNAMIC_COUNTS` 默认 `0`，GRHSIM Python 驱动默认关闭。单叶直写由 `-aggregates` 控制，直接 local pass 默认 `1`，GRHSIM Python 驱动和 Make 无独立转发。
 - **例子** 8 位边界 `r=add(x,y)` 的活动读者掩码为 `4` 且无公开观察者 → 用 `change_mask & 4` 通知并直接回写。352 位无掩码寄存器写 → `stateDiffers<352,352>(q,d,0)` 成立后才赋 `q=d`。
-- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `shape_detail::useScalarPublication`、`shape_detail::useBitRangeWrite`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `shape_detail::useScalarPublication`、`shape_detail::useBitRangeWrite`、`useBranchlessStateWrite`、`useBranchlessCommitWrite`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`。
 
 ### P-18 合并节点内的活动通知
 
 - **同目标通知**　两层事件 Compute 在关闭动态计数时，`PublicationPlanner` 按种类、完整目标字（含后向位）、自读、重采样和输出请求及对应脏块排序分组。仅收集内联的未观察标量值。状态还须关闭性能计数及采样，限标量末口提交和 P-17 无分支标量或单叶数组写。相同目标的标量写和单叶写可混合。表回退另行处理。排除自读行后，每个目标字按实际发布点计数，成组计一次，未成组计全部 n 次。至少两次就使用字累加器。
-- **通知成本**　令 n 为站点数，t 为目标字数、重采样与输出请求数及非空 Event、Output、端口脏块列表数之和。归并均要求 n ≥ 2。全为末口提交时要求 t ≥ 2 或 n ≥ 5。其余按以下条件归并。
+- **通知成本**　令 n 为站点数，t 为目标字数、重采样与输出请求数及非空 Event、Output、端口脏块列表数之和。归并均要求 n ≥ 2。仅当全为有分支的末口提交时要求 t ≥ 2 或 n ≥ 5。其余按以下条件归并。
   - t ≥ 3 时直接归并。
   - t = 2 时要求 n ≥ 3，或 n = 2 且有非空脏块列表、后向位或无法使用字节累加器的目标字。
   - t = 1 时要求 n ≥ 4，或 n = 3 且目标不是仅置单个前向字节最低位的单字通知（可用字节累加器、无后向位、掩码仅有一位且位号为 8 的倍数）。例如仅唤醒槽 9 的两个站点共用字节累加器，三个站点共用变化位。仅唤醒槽 8 时四个站点才共用变化位。
 
-- **单口通知**　P-17 命中的就地写先按值保存归一化结果，比较旧值后无条件写回，用全零或全一 `change_mask` 屏蔽寄存器字与读块通知。校验器 `checkState` 和发射器共用判据。归并末口的 `commitWrite` 仍按终态判变。
+- **单口通知**　P-17 命中的就地写先按值保存归一化结果，比较旧值后无条件写回，用全零或全一 `change_mask` 屏蔽寄存器字与读块通知。校验器 `checkState` 和发射器共用判据。归并末口的 `commitWrite` 仅按终态判变。无分支提交与普通单叶写共用成本门槛，混合组的 `allCommits` 为假。
 
 - **做什么** `PlanStorageAndScopes` 在 Compute 节点中累积已判变的活动通知，退出节点时集中发布。分段时累积字段进入帧。旧精确模式同时维持 Event 重采样。
 - **有序标量提交**　`shape_detail::planMergedWrites` 只处理两层事件 Compute 箱。性能计数、动态计数、状态采样、固定点或 NBA 均禁用。对无形状二态 Logic 且宽度不超过 64 的状态，箱内所有写须为普通或掩码寄存器写，至少两口，首写后无同状态读，首末写之间无外部效果，位置差严格小于 `segmentMaxOps`。资格独立于源码切段。按 E-18 累计，只有末口代表的提交算一个发布点，其他未归并写各算一点。仅有一个内联发布点时无需箱尾活动字读改写。计数模式保留每口原判变。
@@ -536,6 +537,8 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 - **相关代码** `lib/transform/grhsim-emit/shape-internal.hpp` · `appendPublications`、`appendActivityAccumulator`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::markComputeActive`。
 
 ### P-19 共用写使能并推迟专属数据计算
+
+- **短段选择写**　两层事件 Compute 关闭计数及采样时，连续 2 至 4 口、专属生产者符合 E-18、无省略写、受守卫缓存或解码族，且每口均为标量掩码或无掩码的归并候选或满足 `useBranchlessWriteGuard` 时，先保存一次使能，再无条件计算专属数据，逐口选择写入。若分段帧中所需的联合准备可能被跳过，保留守卫。跨段使能用布尔帧槽传递，允许在完整语句间切段。例如两口共享 `en`，首口改写使能来源，次口仍取原 `en`。
 
 - **做什么** `PlanStorageAndScopes` 选择可共用使能的相邻写，并将只供该守卫的生产者移入守卫。每个写保留原有顺序、地址和掩码检查。
 - **何时适用** 旧模式限 Write 节点的原成员，shape 优先使用 local 的守卫记录，缺少时重算。`event-two-layer` 在阶段三按箱内实际写口建立并发射守卫。S-23 证明使能恒真时跳过共享段和单口下沉。阶段二的 `chargeWork` 使用 `GuardPurpose::PackingCost` 保持原成本估算，包括按每次写分区间、保留常量使能测试和下述旧单口规则。
@@ -646,8 +649,8 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
   | 活动表 | `Skeleton.tableGroups` 每组至多 `maxTuFunctions` 张表，沿用分片的 `shardSize` 作为总项数预算，恰等于上限可入组，单表超限报错。写为 `<stem>_tablesN.cpp`，组号从 0 起。 |
   | 空列表 | 不建立组。 |
 
-- **参数** `shardSize=max(65536,maxFunctionOps*maxTuFunctions)` 个 `std::size_t` 元素，要求两参数为正且乘积可用 `size_t` 表示。`-max-function-ops` 见 P-23。`grhsim-partition-skeleton -max-tu-functions=N`、`emit.py --max-tu-functions`、整机 `--event-staged-max-tu-functions`、`GRHSIM_EMIT_MAX_TU_FUNCTIONS` 默认 32，整机上限 `2147483647`，LogPerf 包装的 `LOGPERF_TU_FUNCTIONS` 默认 256。分派默认见 P-25。
-- **例子** 65537 项在默认预算下 → 两片分别有 65536 和 1 项，下标 65536 读取第二片首项。两片仍因项数预算分属两个翻译单元。
+- **参数** `shardSize=max(1048576,maxFunctionOps*maxTuFunctions)` 个 `std::size_t` 元素，要求两参数为正且乘积可用 `size_t` 表示。`-max-function-ops` 见 P-23。`grhsim-partition-skeleton -max-tu-functions=N`、`emit.py --max-tu-functions`、整机 `--event-staged-max-tu-functions`、`GRHSIM_EMIT_MAX_TU_FUNCTIONS` 默认 32，整机上限 `2147483647`，LogPerf 包装的 `LOGPERF_TU_FUNCTIONS` 默认 256。分派默认见 P-25。
+- **例子** 1048577 项在默认预算下 → 两片分别有 1048576 和 1 项，下标 1048576 读取第二片首项。两片仍因项数预算分属两个翻译单元。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `planValueActivityTables`、`planStateActivityTable`、`activityTableShardSize`、`planActivityTable`、`planMaskRows`、`skeletonAgenda`、`planTranslationUnits`、`planFunctionGroups`、`planTableGroups`；`lib/transform/grhsim-partition/passes.cpp` · `applySkeletonOption`。
 
 ### P-25 规划 Compute 活动字的扫描与调用
@@ -753,7 +756,7 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 ### P-34 定事件箱内序并物化边界
 
 - **做什么**　C1 排列箱内全部成员，SSA 数据先于读者、地址先于对应状态读取、状态读先于同状态写、同一状态写口按 `writerOrder`、调用与外部效果保持相对顺序。箱内登记全部解码族。重算箱事件和状态读者、写者、跨箱及跨阶段发布边界。
-- **写口排序**　写后缀有 2 至 4095 项时，多写状态按状态内写序从 0 分桶，单写状态放进使能相同的首个非常量桶，未匹配则进桶 0。桶内按使能首次出现顺序稳定分组。例如 `q` 依次按 `reset` 和 `fire` 更新，`d` 仅按 `fire` 更新，两次 `fire` 写相邻且仍在 `q` 的复位写之后。
+- **写口排序**　写后缀有 2 至 4095 项时，标量与数组都按状态声明统计写数。令最大写数为 `M`，多写状态的 `n` 次写按原写序依次放入 `M-n` 至 `M-1` 桶，单写状态放进使能相同的首个非常量桶，未匹配则进桶 0。桶内按使能首次出现顺序稳定分组。例如 `q` 的写使能为 `clear,reset`，`d` 为 `set,clear,reset`。桶 0 仅含 `set`，桶 1 包含两个 `clear`，桶 2 包含两个 `reset`，同状态的写序不变。
 - **例子**　同一个箱包含解码族、组合值和写口时，解码族和组合值先于其使用者计算，先完成对所写状态的读取，再按写序执行写口。
 - **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `orderEventMembers`、`publishEventBoxes`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`。
 

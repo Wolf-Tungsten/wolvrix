@@ -1,3 +1,4 @@
+#include "../../lib/emit/grhsim-emit/runtime_text.hpp"
 #include "../../lib/transform/grhsim-partition/skeleton-decisions.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -283,7 +284,9 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
                     contains(*event, "hasActivity(2)") && contains(*event, "hasActivity<1>(3)"),
                     "The coarse activity guard must retain live batch checks and the partial tail");
         else if (allGated)
-            require(contains(*event, "if ((" + pulses[0] + " != 0) || (" + pulses[1] + " != 0))") &&
+            require(contains(*event, "const bool grh_p0 = (" + pulses[0] + " != 0);") &&
+                    contains(*event, "const bool grh_p1 = (" + pulses[1] + " != 0);") &&
+                    contains(*event, "if (grh_p0 || grh_p1)") &&
                     contains(*event, "hasActivity<2>(0)") && !contains(*event, "hasActivity<4>("),
                     "Missing multiword or mixed gate at call site");
         else
@@ -335,6 +338,7 @@ int main(int argc, char** argv)
         Fixture fixture;
         std::ofstream out(argv[1]);
         out.exceptions(std::ios::failbit | std::ios::badbit);
+        out << emit::runtimeHeader;
         generate(out, fixture, Scan::LegacySwitch, "LegacySwitch");
         generate(out, fixture, Scan::LocalSwitch, "LocalSwitch");
         generate(out, fixture, Scan::Straight, "Straight");

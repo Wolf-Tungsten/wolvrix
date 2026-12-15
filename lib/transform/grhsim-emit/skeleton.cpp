@@ -1490,9 +1490,11 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
 }
 
 // shape_detail::gate emits a flat disjunction of stable pulse tests.
-std::string batchPulseUnion(const Shape& shape, std::span<const partition::NodeId> nodes)
+using Pulses = std::vector<std::string_view>;
+std::optional<Pulses> batchPulseUnion(const Shape& shape, std::span<const partition::NodeId> nodes,
+                                      bool uniform)
 {
-    std::vector<std::string_view> clauses;
+    Pulses clauses;
     for (const auto node : nodes) {
         std::string_view gate = shape.nodeGates[node];
         for (;;) {
@@ -1500,32 +1502,35 @@ std::string batchPulseUnion(const Shape& shape, std::span<const partition::NodeI
             const auto clause = gate.substr(0, end);
             if (clause.empty() || clause == "true") return {};
             if (std::ranges::find(clauses, clause) == clauses.end()) {
-                if (clauses.size() == 8) return {};
+                if (!uniform && clauses.size() == 8) return {};
                 clauses.push_back(clause);
             }
             if (end == gate.npos) break;
             gate.remove_prefix(end + 4);
         }
+        if (uniform) break;
     }
-    std::string result;
-    for (const auto clause : clauses) {
-        if (!result.empty()) result += " || ";
-        result += clause;
-    }
-    return result;
+    return clauses;
 }
+
+struct EventBatch {
+    std::size_t firstWord, endWord;
+    bool aligned, singleWord;
+    std::optional<Pulses> pulses;
+    std::string invocation;
+    Origin origin;
+};
 
 struct ByteDispatcher {
     Code body{"bool again = false;"};
     bool scalarPulses = false;
 
-    // SLP may gather even disjoint pulse bytes with a full-width vector
-    // permutation, forcing a transition before every later batch call.
+    // Keep long gates scalar even when cached pulses spill to the stack.
     std::string pulseTest(std::string_view gate) {
         if (std::ranges::count(gate, '|') < 6) return std::string(gate);
         if (!scalarPulses) {
             body.front().code += R"CPP(
-const auto grh_pulse = [](bool pulse) {
+const auto grh_clause = [](bool pulse) {
 #if defined(__clang__) && defined(__x86_64__)
     __asm__("" : "+r"(pulse));
 #endif
@@ -1537,7 +1542,7 @@ const auto grh_pulse = [](bool pulse) {
         for (;;) {
             const auto end = gate.find(" || ");
             if (!result.empty()) result += " || ";
-            result += "grh_pulse(" + std::string(gate.substr(0, end)) + ")";
+            result += "grh_clause(" + std::string(gate.substr(0, end)) + ")";
             if (end == gate.npos) return result;
             gate.remove_prefix(end + 4);
         }
@@ -1561,19 +1566,23 @@ const auto grh_pulse = [](bool pulse) {
         group.reset();
     }
 
+    bool extendsGroup(std::size_t firstWord, std::size_t endWord, bool aligned,
+                      const std::optional<std::string>& gate) const {
+        return group && aligned && gate == openGate && firstWord == group->endWord &&
+               endWord - group->firstWord <= 16 && firstWord - group->firstWord < 8 &&
+               (firstWord % 8 != 0 || body.size() - group->firstCall < 4);
+    }
+
     void append(std::size_t firstWord, std::size_t endWord, bool aligned, bool singleWord,
                 const std::optional<std::string>& gate, bool onEvent, const std::string& invocation,
                 const Origin& origin) {
         std::string call;
-        if (group && (!aligned || gate != openGate || firstWord != group->endWord ||
-                      endWord - group->firstWord > 16 || firstWord - group->firstWord >= 8 ||
-                      (firstWord % 8 == 0 && body.size() - group->firstCall >= 4)))
-            finishGroup();
+        if (group && !extendsGroup(firstWord, endWord, aligned, gate)) finishGroup();
         if (gate != openGate) {
             if (openGate) body.back().code += "\n}";
             if (gate) {
                 if (onEvent) call += "if (" + pulseTest(*gate) + ") {\n";
-                else call += gate->empty() ? "if (has_event) {\n" : "if (has_event && (" + *gate + ")) {\n";
+                else call += gate->empty() ? "if (has_event) {\n" : "if (has_event && (" + pulseTest(*gate) + ")) {\n";
             }
             openGate = gate;
         }
@@ -1597,6 +1606,99 @@ const auto grh_pulse = [](bool pulse) {
         return std::move(body);
     }
 };
+
+// Only detector pulses are invariant across the opaque calls. Keep every
+// activity load in the original order, including within a grouped span.
+void emitEventDispatch(Skeleton& model, std::span<const EventBatch> batches)
+{
+    std::map<std::string_view, std::size_t> frequency;
+    for (const auto& batch : batches)
+        if (batch.pulses)
+            for (auto pulse : *batch.pulses) ++frequency[pulse];
+    std::string_view dominant;
+    std::size_t maximum = 31;
+    for (const auto& [pulse, count] : frequency) {
+        if (count <= maximum) continue;
+        maximum = count;
+        dominant = pulse;
+    }
+    const auto emit = [&](const std::string& name, bool fast) {
+        std::vector<EventBatch> calls;
+        for (auto batch : batches) {
+            if (batch.pulses && std::erase(*batch.pulses, dominant)) {
+                if (fast) batch.pulses.reset();
+                else if (batch.pulses->empty()) continue;
+            }
+            calls.push_back(std::move(batch));
+        }
+        const bool split = calls.size() > 256;
+        Code parent{"bool again = false;"};
+        std::size_t chunk = 0;
+        std::size_t i = 0;
+        do {
+            ByteDispatcher dispatch;
+            std::map<std::string_view, std::string> cache;
+            Code body;
+            const auto begin = i;
+            for (; i < calls.size(); ++i) {
+                const auto& batch = calls[i];
+                std::optional<std::string> gate;
+                if (batch.pulses) {
+                    gate.emplace();
+                    for (const auto pulse : *batch.pulses) {
+                        const auto [it, added] = cache.try_emplace(pulse, "grh_p" + std::to_string(cache.size()));
+                        if (added) {
+                            std::string test(pulse);
+                            // Separate the loads themselves, before SLP can gather disjoint pulse bytes.
+                            if (frequency.size() >= 4) {
+                                if (body.empty()) body.emplace_back(R"CPP(const auto grh_pulse = [](bool pulse) {
+#if defined(__clang__) && defined(__x86_64__)
+    __asm__ volatile("" : "+r"(pulse) : : "memory");
+#endif
+    return pulse;
+};)CPP");
+                                test = "grh_pulse(" + test + ")";
+                            }
+                            body.emplace_back("const bool " + it->second + " = " + test + ";", batch.origin);
+                        }
+                        if (!gate->empty()) *gate += " || ";
+                        *gate += it->second;
+                    }
+                }
+                dispatch.append(batch.firstWord, batch.endWord, batch.aligned, batch.singleWord, gate,
+                                true, batch.invocation, batch.origin);
+                // Leave room for the rest of an at most eight-call word group.
+                if (split && i + 1 - begin >= 240 && i + 1 < calls.size()) {
+                    const auto& next = calls[i + 1];
+                    if (batch.pulses != next.pulses ||
+                        !dispatch.extendsGroup(next.firstWord, next.endWord, next.aligned, gate)) {
+                        ++i;
+                        break;
+                    }
+                }
+            }
+            auto code = dispatch.finish();
+            body.insert(body.end(), std::make_move_iterator(code.begin()), std::make_move_iterator(code.end()));
+            if (!split) {
+                addFunction(model.functions, "bool", name, "", std::move(body));
+                return;
+            }
+            const auto child = name + "_" + std::to_string(chunk++);
+            addFunction(model.functions, "[[gnu::noinline]] bool", child, "", std::move(body));
+            parent.emplace_back("again |= " + child + "();");
+        } while (i < calls.size());
+        parent.emplace_back("return again;");
+        addFunction(model.functions, "bool", name, "", std::move(parent));
+    };
+    if (dominant.empty()) {
+        emit("p_compute_event", false);
+    } else {
+        addFunction(model.functions, "bool", "p_compute_event", "",
+                    {"return " + std::string(dominant) + " ? p_compute_event_fast() : p_compute_event_slow();"});
+        emit("p_compute_event_fast", true);
+        emit("p_compute_event_slow", false);
+    }
+}
 
 struct PoolAccess {
     std::string_view pool;
@@ -1826,6 +1928,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     const auto batchSize = std::min<std::size_t>(options.maxFunctionOps, 256);
     const bool split = !options.dynamicCounts && !shape.activity.perfCounters && !model.sampleState;
     ByteDispatcher top, events;
+    std::vector<EventBatch> batches;
     for (std::size_t begin = 0; begin < bytes;) {
         const auto limit = std::min(bytes, begin + batchSize);
         auto end = begin;
@@ -1890,7 +1993,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         if (!singleWord) addByteGuards(groups, gates, begin, end, options.dynamicCounts, allGated, uniformGate);
         Code batch(std::make_move_iterator(groups.begin() + begin), std::make_move_iterator(groups.begin() + end));
         auto origin = scaffold(firstOrigin(batch));
-        const auto name = "p_compute_batch_0_" + std::to_string(events.body.size() - 1);
+        const auto name = "p_compute_batch_0_" + std::to_string(split ? batches.size() : events.body.size() - 1);
         const bool again = usesVariable(batch, "again");
         const bool event = usesVariable(batch, "has_event");
         if (again) {
@@ -1899,21 +2002,24 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         }
         addFunction(model.functions, again ? "bool" : "void", name, event ? "bool has_event" : "", std::move(batch),
                     false, {}, {}, origin);
-        std::optional<std::string> gate;
-        if (allGated) {
-            if (uniformGate) gate = gates[begin];
-            else if (!split) gate = "";
-            else {
-                const auto stop = std::min(end * 8, schedule.compute.size());
-                auto pulses = batchPulseUnion(shape, std::span(schedule.compute).subspan(begin * 8, stop - begin * 8));
-                if (!pulses.empty()) gate = std::move(pulses);
-            }
-        }
         const auto firstWord = begin / bytesPerWord;
         const auto endWord = (end + bytesPerWord - 1) / bytesPerWord;
         const auto call = (again ? "again |= " : "") + name;
-        events.append(firstWord, endWord, aligned, singleWord, gate, split,
-                      call + (!event ? "();" : split ? "(true);" : "(has_event);"), origin);
+        if (split) {
+            std::optional<Pulses> pulses;
+            if (allGated) {
+                const auto stop = std::min(end * 8, schedule.compute.size());
+                pulses = batchPulseUnion(shape, std::span(schedule.compute).subspan(begin * 8, stop - begin * 8),
+                                         uniformGate);
+            }
+            batches.push_back({firstWord, endWord, aligned, singleWord, std::move(pulses),
+                               call + (event ? "(true);" : "();"), origin});
+        } else {
+            std::optional<std::string> gate;
+            if (allGated) gate = uniformGate ? gates[begin] : "";
+            events.append(firstWord, endWord, aligned, singleWord, gate, false,
+                          call + (event ? "(has_event);" : "();"), origin);
+        }
         if (split && hasTop)
             top.append(firstWord, endWord, aligned, singleWord, {}, false,
                        call + (event ? "(false);" : "();"), origin);
@@ -1921,7 +2027,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     }
     if (split) {
         addFunction(model.functions, "bool", "p_compute_top", "", top.finish());
-        addFunction(model.functions, "bool", "p_compute_event", "", events.finish());
+        emitEventDispatch(model, batches);
         addFunction(model.functions, "bool", "p_compute", "bool has_event",
                     {"return has_event ? p_compute_event() : p_compute_top();"});
     } else {
@@ -2417,7 +2523,8 @@ std::size_t orderByteFunctions(Skeleton& model)
     for (const auto name : {"eval", "sampled_eval"}) tree(tree, name, {});
     phase("p_input");
     phase("p_event");
-    for (const auto name : {"p_compute", "p_compute_top", "p_compute_event"}) tree(tree, name, {});
+    for (const auto name : {"p_compute", "p_compute_top"}) tree(tree, name, {});
+    tree(tree, "p_compute_event", "p_compute_event_");
     for (const auto& function : functions)
         if (function.name.starts_with("p_compute_batch_")) tree(tree, function.name, "compute_shared_");
     std::unordered_map<std::string_view, std::size_t> lastHelper;
@@ -2442,10 +2549,22 @@ std::size_t orderByteFunctions(Skeleton& model)
             name == "top_activity_mask" || name == "state_activity_entry") add(i);
     }
     const auto coldBegin = order.size();
+    std::vector<std::size_t> callers(functions.size());
     for (const auto& function : functions) {
-        const auto& name = function.name;
-        if (name.starts_with("compute_node_") && name.find("_segment") == std::string::npos)
-            tree(tree, name, "compute_node_");
+        for (const auto& statement : function.statements) {
+            if (statement.code.find("compute_node_") == std::string::npos) continue;
+            visitModelCalls(statement.code, [&](std::size_t, std::string_view child) {
+                if (child.starts_with("compute_node_") && names.contains(child)) ++callers[names.at(child)];
+            });
+        }
+    }
+    for (const bool shared : {true, false}) {
+        for (std::size_t i = 0; i < functions.size(); ++i) {
+            const auto& name = functions[i].name;
+            if ((callers[i] >= 2) == shared && name.starts_with("compute_node_") &&
+                name.find("_segment") == std::string::npos)
+                tree(tree, name, "compute_node_");
+        }
     }
     for (const auto name : {"init", "initialize_storage", "dumpState"}) phase(name);
     for (std::size_t i = 0; i < functions.size(); ++i) add(i);

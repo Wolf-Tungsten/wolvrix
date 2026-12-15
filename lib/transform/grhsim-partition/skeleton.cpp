@@ -325,7 +325,7 @@ std::size_t activityTableShardSize(const SkeletonOptions& options)
         throw std::invalid_argument("F54 translation-unit limits overflow");
     // Numeric initializer lists are cheap to compile compared with operation
     // bodies. Larger shards reduce both compiler starts and lookup metadata.
-    return std::max<std::size_t>(65536, options.maxFunctionOps * options.maxTuFunctions);
+    return std::max<std::size_t>(1U << 20, options.maxFunctionOps * options.maxTuFunctions);
 }
 
 namespace {

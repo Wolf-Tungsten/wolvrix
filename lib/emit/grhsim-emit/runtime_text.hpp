@@ -99,6 +99,20 @@ typedef struct t_vpi_vecval {
 namespace grh_runtime {
 
 template<class T>
+constexpr T udivFast(T lhs, T rhs) noexcept
+{
+    static_assert(std::is_unsigned_v<T>);
+    return (rhs == 0 || lhs < rhs) ? T{0} : static_cast<T>(lhs / rhs);
+}
+
+template<class T>
+constexpr T umodFast(T lhs, T rhs) noexcept
+{
+    static_assert(std::is_unsigned_v<T>);
+    return rhs == 0 ? T{0} : (lhs < rhs ? lhs : static_cast<T>(lhs % rhs));
+}
+
+template<class T>
 [[gnu::always_inline]] inline std::uint64_t loadBitIntLimb(const T& src, std::size_t byteOffset) noexcept
 {
     if constexpr (std::endian::native != std::endian::little)

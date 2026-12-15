@@ -79,7 +79,7 @@ struct ActivityPlan {
     struct ChangeGroup {
         Notification target;
         std::vector<core::OperationId> operations;
-        bool allCommits = false;
+        bool allCommits = false; // Every site commits inside a change branch.
 
         bool operator==(const ChangeGroup&) const = default;
     };

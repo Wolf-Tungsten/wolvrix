@@ -9,10 +9,13 @@ namespace wolvrix::lib::transform::partition {
 
 enum class GuardPurpose { Lowering, PackingCost };
 
-// For an individual Compute write, outside an ordered commit.
+// Shared store eligibility, followed by the stricter commit and guard checks.
 bool useBranchlessStateWrite(const core::Graph& graph, core::OperationId write, const core::LogicalType& type,
                              const emit::ActivityPlan& activity, std::size_t state, std::size_t slot,
                              bool deferred);
+bool useBranchlessCommitWrite(const core::Graph& graph, core::OperationId write, const core::LogicalType& type,
+                              const emit::ActivityPlan& activity, std::size_t state, std::size_t slot,
+                              bool deferred);
 bool useBranchlessWriteGuard(const core::Graph& graph, core::OperationId write, const core::LogicalType& type,
                              const emit::ActivityPlan& activity, std::size_t state, std::size_t slot,
                              bool deferred);

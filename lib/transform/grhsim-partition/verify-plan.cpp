@@ -681,8 +681,15 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         boundaries.emplace(schedule.boundaries[boundary].value, boundary);
     std::unordered_map<OperationId, std::size_t, OperationIdHash> states;
     states.reserve(schedule.states.size());
-    for (std::size_t state = 0; state < schedule.states.size(); ++state)
-        states.emplace(schedule.states[state].declaration, state);
+    std::vector<std::string> members;
+    std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> pools;
+    for (std::size_t state = 0; state < schedule.states.size(); ++state) {
+        const auto declaration = schedule.states[state].declaration;
+        states.emplace(declaration, state);
+        const auto type = emit::shape_detail::privateType(grh::stateLogicalType(graph, declaration));
+        auto& [pool, cell] = pools.try_emplace(type, pools.size(), 0).first->second;
+        members.push_back(emit::shape_detail::storageCellName("grh_state_", pool, cell++));
+    }
 
     const auto elements = planElements(graph);
     std::vector<std::size_t> sampleActivations(nodeCount);
@@ -843,9 +850,20 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         if (invalid[node]) return;
 
         // Reject duplicate or stray updates even in a multi-operation statement.
+        std::unordered_map<std::string_view, std::string_view> frameCandidates;
         std::size_t updates = 0;
         for (const auto& statement : shape.nodes[node]) {
             const std::string_view text = statement.code;
+            // A cross-segment candidate may share a frame pool with other live values.
+            if (split && !ordered.empty() && !statement.operation && !statement.commitWrite) {
+                const auto init = text.rfind(" = grh_state_");
+                if (init != text.npos && text.ends_with("];\n")) {
+                    const auto line = text.rfind('\n', init) + 1;
+                    const auto name = text.substr(line, init - line);
+                    if (name.starts_with("frame.grh_next_") || name.starts_with("frame.grh_locals_"))
+                        frameCandidates.emplace(text.substr(init + 3, text.size() - init - 5), name);
+                }
+            }
             // A table loop or cell chain renders one store site for several ordered writes.
             if (!statement.additionalOperations.empty() && statement.operation &&
                 isWrite(graph.opKind(statement.operation)) &&
@@ -884,21 +902,52 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             const auto checkState = [&](std::size_t state, OperationId write) {
                 const auto& row = activity.states[state];
                 const auto flag = planner.change(write, frame);
+                const auto type = grh::stateLogicalType(graph, schedule.states[state].declaration);
+                const bool commit = bool(code.front().commitWrite);
+                const bool direct = row.tableBegin == noNode || activity.leafReaders.contains(write);
+                const bool masked = direct && (commit ?
+                    !shape.sampling && useBranchlessCommitWrite(graph, write, type, activity, state, slot,
+                                                                stateRows.contains(state)) :
+                    useBranchlessStateWrite(graph, write, type, activity, state, slot, stateRows.contains(state)));
+                const auto& member = members[state];
+                std::string_view commitBody = code.front().code;
+                if (commit && split) {
+                    // The first statement of a segment also declares its locals.
+                    const auto declarations = commitBody.rfind("{};\n");
+                    if (declarations != commitBody.npos) commitBody.remove_prefix(declarations + 4);
+                }
+                const auto expectedCommit = [&](const std::string& notify) {
+                    const auto it = frameCandidates.find(member);
+                    const auto candidate = it == frameCandidates.end() ? "grh_next_" + std::to_string(state)
+                                                                       : std::string(it->second);
+                    const auto store = member + " = " + candidate + ";\n";
+                    if (!masked)
+                        return "if (" + candidate + " != " + member + ") {\n" + store +
+                            (activity.preciseRoundContinuation ? "" : "changed = true;\n") + notify + "}\n";
+                    if (!flag.empty())
+                        return flag + " |= static_cast<std::uint8_t>(" + candidate + " != " + member + ");\n" + store;
+                    if (notify.empty()) return store;
+                    auto body = "{\nconst auto next = " + candidate + ";\n";
+                    if (activity.byteDispatch()) {
+                        body += "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != " + member + ");\n";
+                        if (notify.find("change_mask") != notify.npos)
+                            body += "const auto change_mask = -static_cast<std::uint64_t>(change_bit);\n";
+                    } else {
+                        body += "const auto change_mask = -static_cast<std::uint64_t>(next != " + member + ");\n";
+                    }
+                    return body + member + " = next;\n" + notify + "}\n";
+                };
                 if (!flag.empty()) {
-                    if (code.front().commitWrite)
-                        covered &= code.front().code.ends_with(flag + " |= 1U;\n}\n");
-                    else if (!grh::stateLogicalType(graph, schedule.states[state].declaration).shape.empty())
+                    if (commit)
+                        covered &= commitBody == expectedCommit(flag + " |= 1U;\n");
+                    else if (!type.shape.empty())
                         covered &= hasActivityCode(code, "auto& cell = grh_state_") &&
                             hasActivityCode(code, flag + " |= static_cast<std::uint8_t>(next != cell);\ncell = next;\n");
                     else
                         covered &= hasActivityCode(code, flag + " |= static_cast<std::uint8_t>(next != grh_state_");
                     return;
                 }
-                const bool direct = row.tableBegin == noNode || activity.leafReaders.contains(write);
                 needsEvent |= direct && row.eventResample;
-                const bool masked = direct && !code.front().commitWrite && useBranchlessStateWrite(
-                    graph, write, grh::stateLogicalType(graph, schedule.states[state].declaration),
-                    activity, state, slot, stateRows.contains(state));
                 const auto notify = direct
                     ? activity.stateChanged(state, slot, merged, frame, write, masked ? "change_mask" : "",
                                             masked && activity.byteDispatch() ? "change_bit" : "")
@@ -909,10 +958,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                     covered &= hasActivityCode(code, activity.byteDispatch() ?
                         "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != " :
                         "const auto change_mask = -static_cast<std::uint64_t>(next != ");
-                if (code.front().commitWrite) {
-                    const auto tail = (activity.preciseRoundContinuation ? "" : "changed = true;\n") + notify + "}\n";
-                    covered &= code.front().code.ends_with(tail);
-                }
+                if (commit) covered &= commitBody == expectedCommit(notify);
             };
             const auto checkValue = [&](std::size_t boundary) {
                 const auto& row = activity.values[boundary];
@@ -982,15 +1028,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                     const auto segment = std::ranges::upper_bound(segments.ends, index) - segments.ends.begin();
                     if (segment >= segments.callGuards.size() || !segments.callGuards[segment].empty()) return false;
                 }
-                const auto& body = code.front().code;
                 const auto state = states.at(stateDeclaration(graph, write));
-                const auto compare = body.find(" != grh_state_");
-                if (!body.starts_with("if (") || compare == std::string::npos) return false;
-                const auto end = body.find(") {\n", compare);
-                if (end == std::string::npos) return false;
-                const auto target = body.substr(compare + 4, end - compare - 4);
-                if (!body.substr(end + 4).starts_with(target + " = " + body.substr(4, compare - 4) + ";\n"))
-                    return false;
                 checkState(state, write);
             }
             if (first) visit(first);

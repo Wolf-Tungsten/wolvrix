@@ -38,7 +38,27 @@ struct ComputeFixture {
     }
 };
 
+} // namespace
+
 #include "grhsim_event_compute_generated.hpp"
+
+namespace {
+template<class T>
+constexpr bool checkUnsignedDivision()
+{
+    constexpr auto max = std::numeric_limits<T>::max();
+    constexpr T values[] = {0, 1, 2, 3, 7, max / 2, max - 1, max};
+    for (const T lhs : values) {
+        for (const T rhs : values) {
+            if (grh_runtime::udivFast(lhs, rhs) != (rhs ? lhs / rhs : 0) ||
+                grh_runtime::umodFast(lhs, rhs) != (rhs ? lhs % rhs : 0))
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(checkUnsignedDivision<std::uint32_t>());
+static_assert(checkUnsignedDivision<std::uint64_t>());
 
 template <class Model>
 void checkRound(Model& model, bool hasEvent, const Words& consumed, const Words& remaining)

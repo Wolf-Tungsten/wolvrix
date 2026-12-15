@@ -111,6 +111,8 @@ void PublicationPlanner::value(ValueId id, OperationId operation, std::size_t bo
 void PublicationPlanner::state(const Graph& graph, OperationId operation, std::size_t index, bool commit) {
     const auto& activity = shape_.activity;
     const auto type = grh::stateLogicalType(graph, stateDeclaration(graph, operation));
+    const bool branchedCommit = commit &&
+        !useBranchlessCommitWrite(graph, operation, type, activity, index, slot_, false);
     const bool eligible = !activity.dynamicCounts && !activity.perfCounters && !shape_.sampling &&
         (commit ? type.shape.empty() : useBranchlessStateWrite(graph, operation, type, activity, index, slot_, false));
     Activity::Notification key;
@@ -131,7 +133,7 @@ void PublicationPlanner::state(const Graph& graph, OperationId operation, std::s
         key.outputBlocks = it->second;
     }
     if (!key.words.empty() || key.eventResample || !key.eventBlocks.empty() || key.notifyOutput)
-        candidates_[std::move(key)].push_back({operation, {}, commit});
+        candidates_[std::move(key)].push_back({operation, {}, branchedCommit});
 }
 
 void PublicationPlanner::finish(Activity::NodePublications& plan) {
@@ -139,7 +141,7 @@ void PublicationPlanner::finish(Activity::NodePublications& plan) {
         const auto count = sites.size();
         const auto cost = target.words.size() + target.eventResample + target.notifyOutput +
             !target.eventBlocks.empty() + !target.outputBlocks.empty() + !target.portBlocks.empty();
-        const bool commits = std::ranges::all_of(sites, &Site::commit);
+        const bool commits = std::ranges::all_of(sites, &Site::branchedCommit);
         const bool groupSites = [&] {
             if (count < 2) return false;
             if (commits) return cost >= 2 || count >= 5;
@@ -316,6 +318,16 @@ bool useBranchlessStateWrite(const Graph& graph, OperationId write, const Logica
     return true;
 }
 
+bool useBranchlessCommitWrite(const Graph& graph, OperationId write, const LogicalType& type,
+                              const ActivityPlan& activity, std::size_t state, std::size_t slot,
+                              bool deferred) {
+    if (!type.shape.empty() || !useBranchlessStateWrite(graph, write, type, activity, state, slot, deferred))
+        return false;
+    // Avoid dirtying idle, self-only wide counters.
+    return type.width < 32 || activity.states[state].eventResample ||
+           activity.outputStateBlocks.contains(state) || stateReaders(activity, state, write, slot).second;
+}
+
 static std::optional<uint64_t> constantCell(const Graph& graph, OperationId write, const LogicalType& type) {
     const auto args = graph.opOperands(write);
     const auto data = dataOperand(graph, write);
@@ -332,10 +344,9 @@ static std::optional<uint64_t> constantCell(const Graph& graph, OperationId writ
 bool useBranchlessWriteGuard(const Graph& graph, OperationId write, const LogicalType& type,
                              const ActivityPlan& activity, std::size_t state, std::size_t slot,
                              bool deferred) {
-    if (!useBranchlessStateWrite(graph, write, type, activity, state, slot, deferred)) return false;
-    if (type.shape.empty() && type.width >= 32 && !activity.states[state].eventResample &&
-        !activity.outputStateBlocks.contains(state) && !stateReaders(activity, state, write, slot).second)
-        return false;
+    if (type.shape.empty()) {
+        if (!useBranchlessCommitWrite(graph, write, type, activity, state, slot, deferred)) return false;
+    } else if (!useBranchlessStateWrite(graph, write, type, activity, state, slot, deferred)) return false;
     const auto args = graph.opOperands(write);
     if (dataOperand(graph, write) + 1 < args.size() && !graph.valueLogicalType(args.back()).shape.empty())
         return false;
@@ -644,8 +655,17 @@ constexpr std::size_t segmentSourceBudget = 512 * 1024;
 // Long runs of independent scalar slices can dominate LLVM constraint
 // elimination well before the source budget is exhausted.
 constexpr std::size_t segmentLimbStatements = 512;
-// Dense independent selects into one array are costly for LLVM's store analysis.
+// Dense selects are costly for LLVM's store analysis.
 constexpr std::size_t segmentCellSelects = 512;
+
+std::size_t selectCount(const Statement& statement) {
+    constexpr std::string_view select = " ? grh_val : ";
+    std::size_t count = 0;
+    const auto& code = statement.code;
+    for (auto pos = code.find(select); pos != code.npos; pos = code.find(select, pos + select.size()))
+        ++count;
+    return count;
+}
 
 bool usesLimbLoad(const Statement& statement) {
     return statement.code.find("grh_runtime::loadBitIntLimb(") != std::string::npos;
@@ -666,11 +686,9 @@ std::vector<std::size_t> limitSegmentSource(std::span<const Statement> statement
             if (placeholder(statements[begin])) continue;
             const auto next = statements[begin].code.size();
             const bool limb = usesLimbLoad(statements[begin]);
-            const auto& code = statements[begin].code;
-            const bool cellSelect = code.find("auto& cell = ") != code.npos &&
-                code.find(" ? grh_val : cell)") != code.npos;
+            const auto selects = selectCount(statements[begin]);
             if (emittedOps == maxOps || (bytes && bytes + next > segmentSourceBudget) ||
-                (cellSelect && cellSelects == segmentCellSelects) ||
+                (cellSelects + selects > segmentCellSelects) ||
                 (limb && limbStatements == segmentLimbStatements)) {
                 limited.push_back(begin);
                 bytes = 0;
@@ -680,7 +698,7 @@ std::vector<std::size_t> limitSegmentSource(std::span<const Statement> statement
             }
             bytes += next;
             limbStatements += limb;
-            cellSelects += cellSelect;
+            cellSelects += selects;
             ++emittedOps;
         }
         if (emittedOps) limited.push_back(end);
@@ -1707,6 +1725,12 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         };
         const bool chainCells = eventTwoLayer && !peeled && !shape.sampling && !dynamicCounts &&
                                 !shape.activity.perfCounters && segmentMaxOps >= 2;
+        // Frame storage, unlike typed locals, can be uninitialized if a
+        // shared preparation was skipped. Do not speculate its consumers.
+        std::unordered_set<std::size_t> guardedFrameInputs;
+        if (slots)
+            for (const auto& block : guards.shared)
+                guardedFrameInputs.insert(block.targets.begin(), block.targets.end());
         const auto startsChain = [&](std::size_t member) {
             return chainCells && arrayWrite(graph, states, operations[member]) && sameCell(member, member + 1);
         };
@@ -1720,7 +1744,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             for (; end < limit && (end == begin || sameCell(begin, end)); ++end) {
                 const auto op = operations[end];
                 const auto producers = producersOf(op);
-                if (!canUnbranchProducers(graph, operations, producers, end == begin ? OperationId{} : state))
+                if (guardedFrameInputs.contains(end) ||
+                    !canUnbranchProducers(graph, operations, producers, end == begin ? OperationId{} : state))
                     break;
                 CellStep step;
                 const auto preparation = prepareSingle(end, producers);
@@ -1752,6 +1777,20 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             batch.guardedValues += guardedValues;
             return end;
         };
+        const auto canSelectRun = [&](const WriteGroupRun& run) {
+            if (!eventTwoLayer || peeled || shape.sampling || dynamicCounts || shape.activity.perfCounters ||
+                run.end - run.begin < 2 || run.end - run.begin > 4 ||
+                guardedFrameInputs.contains(run.begin) ||
+                !canUnbranchProducers(graph, operations, run.producers)) return false;
+            for (auto m = run.begin; m < run.end; ++m) {
+                const auto write = operations[m];
+                if ((local && rewrites[m].omit) || guardedLoads.contains(m) || guardedConditions.contains(m) ||
+                    (decoders && decoders->familyByOperation.contains(write)) ||
+                    !scope.canSelectWrite(write, merged.contains(stateDeclaration(graph, write)))) return false;
+            }
+            return true;
+        };
+        bool selectRun = false;
         std::string runEnabled;
         const auto endSegment = [&] {
             const auto size = batch.statements.size();
@@ -1826,30 +1865,49 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 if (run.begin == begin) {
                     privateLoads = loads ? *loads : ValueNames{};
                     privateConditions = conditions ? *conditions : ValueNames{};
+                    selectRun = canSelectRun(run);
+                    runEnabled = "grh_write_enabled_" + number(begin);
                     if (slots) {
-                        runEnabled = slots->add("bool", "grh_write_enabled_" + number(begin));
+                        runEnabled = slots->add("bool", std::move(runEnabled));
                         batch.statements.push_back({{}, assignment(runEnabled, scope.predicate(run.enable))});
+                        if (selectRun) ++extraStatements;
                         if (eventTwoLayer && run.producers.size() + (run.end - run.begin) >= 16) endSegment();
                         const auto firstProducer = batch.statements.size();
                         std::size_t count = 0;
                         for (const auto producer : run.producers) {
                             auto code = emitGuardCaches(inside, producer, privateLoads, privateConditions);
                             code += emitProducer(inside, producer, false, false);
-                            if (!code.empty())
-                                batch.statements.push_back({{}, guarded(runEnabled, code)});
+                            if (!code.empty()) {
+                                if (selectRun) ++extraStatements;
+                                else code = guarded(runEnabled, code);
+                                batch.statements.push_back({{}, std::move(code)});
+                            }
                             if (!eventTwoLayer && ++count % segmentMaxOps == 0) endSegment();
                         }
-                        if (eventTwoLayer) slots->recordWriteGuard(firstProducer, batch.statements.size(), runEnabled);
+                        if (eventTwoLayer && !selectRun)
+                            slots->recordWriteGuard(firstProducer, batch.statements.size(), runEnabled);
                     } else {
-                        preparation = openGuard(scope.predicate(run.enable));
+                        preparation = selectRun ? "const bool " + assignment(runEnabled, scope.predicate(run.enable))
+                                                : openGuard(scope.predicate(run.enable));
                         for (const auto producer : run.producers) {
                             preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
-                            preparation += emitProducer(inside, producer, false);
+                            preparation += emitProducer(inside, producer, selectRun);
                         }
                     }
                     batch.guardedValues += run.producers.size();
                     batch.groupedWrites += run.end - run.begin;
                     batch.writeGroupIds.push_back(run.id);
+                }
+                if (selectRun) {
+                    // The first store may overwrite an input of the shared predicate.
+                    auto code = inside.write(op, false, {}, {}, false, direct(begin),
+                                             candidate ? *candidate : std::string{}, true, nullptr, runEnabled);
+                    batch.statements.push_back({op, preparation + code});
+                    if (i == run.end) {
+                        finishWrites();
+                        ++runIndex;
+                    }
+                    continue;
                 }
                 preparation += emitGuardCaches(inside, begin, privateLoads, privateConditions);
                 const auto firstWrite = batch.statements.size();
@@ -1899,12 +1957,14 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             if (candidate || guards.producers.contains(op)) {
                 const auto producers = producersOf(op);
                 const auto preparation = prepareSingle(begin, producers);
+                const bool select = !guardedFrameInputs.contains(begin) &&
+                                    canUnbranchProducers(graph, operations, producers);
                 if (candidate) {
-                    batch.statements.push_back({op, scope.write(op, false, {}, preparation, false, false, *candidate)});
+                    batch.statements.push_back({op, scope.write(op, false, {}, preparation, false, false, *candidate,
+                                                               select)});
                     finishWrites();
                 } else {
-                    batch.statements.push_back(scope.guardedWrite(op, preparation, direct(begin),
-                        canUnbranchProducers(graph, operations, producers)));
+                    batch.statements.push_back(scope.guardedWrite(op, preparation, direct(begin), select));
                 }
                 batch.guardedValues += producers.size();
                 continue;
@@ -2219,8 +2279,13 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 lowerNode(false);
                 if (!eventTwoLayer || !segmentLargeSupernodes) return;
                 std::size_t bytes = shape.nodePrologues[slot].size() + shape.nodeEpilogues[slot].size();
-                for (const auto& statement : batch.statements) bytes += statement.code.size();
-                if (bytes <= segmentSourceBudget && (batch.statements.size() <= segmentLimbStatements ||
+                std::size_t selects = 0;
+                for (const auto& statement : batch.statements) {
+                    bytes += statement.code.size();
+                    selects += selectCount(statement);
+                }
+                if (selects <= segmentCellSelects && bytes <= segmentSourceBudget &&
+                    (batch.statements.size() <= segmentLimbStatements ||
                     std::ranges::count_if(batch.statements, usesLimbLoad) <=
                         static_cast<std::ptrdiff_t>(segmentLimbStatements))) return;
                 clearNode();

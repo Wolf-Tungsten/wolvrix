@@ -50,7 +50,7 @@ private:
     struct Site {
         core::OperationId operation;
         core::ValueId value;
-        bool commit = false;
+        bool branchedCommit = false;
     };
     void include(const Activity::WordMask& mask, std::size_t weight = 1);
     const emit::Shape& shape_;

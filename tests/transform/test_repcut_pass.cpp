@@ -1,5 +1,6 @@
 #include "core/grh.hpp"
 #include "core/transform.hpp"
+#include "transform/clock_gate_fold.hpp"
 #include "transform/repcut.hpp"
 
 #include <filesystem>
@@ -54,7 +55,7 @@ namespace
     }
 
     void populateBasicRepcutDesign(wolvrix::lib::grh::Design &design, const std::string &topName,
-                                  int32_t width = 8)
+                                   int32_t width = 8, int sinkCount = 6, int sharedDepth = 1)
     {
         wolvrix::lib::grh::Graph &graph = design.createGraph(topName);
 
@@ -65,11 +66,17 @@ namespace
         graph.bindInputPort("b", inB);
         graph.bindInputPort("en", en);
 
-        const auto shared = makeValue(graph, "shared", width);
+        auto shared = makeValue(graph, "shared", width);
         makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kAdd, "shared_add", inA, inB, shared);
+        for (int i = 1; i < sharedDepth; ++i)
+        {
+            const auto next = makeValue(graph, "shared_" + std::to_string(i), width);
+            makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kAdd,
+                         "shared_add_" + std::to_string(i), shared, inB, next);
+            shared = next;
+        }
 
-        constexpr int kSinkCount = 6;
-        for (int i = 0; i < kSinkCount; ++i)
+        for (int i = 0; i < sinkCount; ++i)
         {
             const std::string suffix = std::to_string(i);
             const auto datav = makeValue(graph, "wr_data_" + suffix, width);
@@ -290,6 +297,67 @@ namespace
 
 int main()
 {
+    // Exercise the parallel inversion and the phase-B consistency checks.
+    // All sinks share the whole chain and each has one private data op.
+    {
+        constexpr uint32_t sinkCount = 512, depth = 512, parts = 4;
+        wolvrix::lib::grh::Design design;
+        populateBasicRepcutDesign(design, "fanout", 8, sinkCount, depth);
+        RepcutReplayAssignment replay;
+        for (uint32_t i = 0; i < sinkCount; ++i) replay.atomPartitions.push_back(i % parts);
+        SessionStore session;
+        session.emplace("fanout.repcut.replay_assignment",
+                        std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(std::move(replay)));
+        RepcutOptions opts;
+        opts.path = "fanout";
+        opts.partitionCount = parts;
+        opts.partitioner = "assignment-replay";
+        opts.fastReplayMaterializeOnly = false;
+        PassManager mgr;
+        mgr.options().session = &session;
+        mgr.addPass(std::make_unique<RepcutPass>(opts));
+        PassDiagnostics diags;
+        if (!mgr.run(design, diags).success || diags.hasError())
+            return fail("fanout cone indexing failed");
+        const std::string prefix = "fanout_repcut_part";
+        if (countOpSymbolInGraphsWithPrefix(design, prefix, "shared_add") != parts ||
+            countOpSymbolInGraphsWithPrefix(design, prefix, "shared_add_" + std::to_string(depth - 1)) != parts ||
+            countOpSymbolInGraphsWithPrefix(design, prefix, "sink_add_0") != 1)
+            return fail("incorrect shared or private ownership after cone indexing");
+    }
+    // Each pair of sinks revisits one shared cone. Exercise both the high
+    // bit of the replay mask and the wider PartitionSet path.
+    for (const uint32_t parts : {64u, 65u})
+    {
+        wolvrix::lib::grh::Design sharedDesign;
+        populateBasicRepcutDesign(sharedDesign, "shared_cone");
+        RepcutReplayAssignment replay;
+        const uint32_t last = parts - 1;
+        replay.atomPartitions = {last, 0, last, 1, 0, 1};
+        SessionStore session;
+        session.emplace("shared_cone.repcut.replay_assignment",
+                        std::make_unique<SessionSlotValue<RepcutReplayAssignment>>(std::move(replay)));
+        RepcutOptions opts;
+        opts.path = "shared_cone";
+        opts.partitionCount = parts;
+        opts.partitioner = "assignment-replay";
+        opts.fastReplayMaterializeOnly = true;
+        PassManager mgr;
+        mgr.options().session = &session;
+        mgr.addPass(std::make_unique<RepcutPass>(opts));
+        PassDiagnostics diags;
+        if (!mgr.run(sharedDesign, diags).success || diags.hasError())
+            return fail("shared cone replay failed for " + std::to_string(parts) + " partitions");
+        const std::string prefix = "shared_cone_repcut_part";
+        if (countOpSymbolInGraphsWithPrefix(sharedDesign, prefix, "shared_add") != 3)
+            return fail("shared cone must be cloned exactly once per consuming partition");
+        for (const auto id : {0u, 1u, last})
+        {
+            const auto *part = sharedDesign.findGraph(prefix + std::to_string(id));
+            if (!part || !graphHasOpSymbol(*part, "shared_add"))
+                return fail("missing shared cone in consuming partition");
+        }
+    }
 #if !WOLVRIX_HAVE_MT_KAHYPAR
     std::cout << "[repcut-tests] mt-kahypar backend unavailable, skip test.\n";
     return 0;
@@ -1107,6 +1175,7 @@ int main()
     effectOptions.mtKaHyParPreset = "quality";
     effectOptions.mtKaHyParThreads = 0;
     effectOptions.keepIntermediateFiles = true;
+    effectOptions.scopeGeneratedOps = true;
     effectManager.addPass(std::make_unique<RepcutPass>(effectOptions));
 
     PassDiagnostics effectDiags;
@@ -1141,6 +1210,13 @@ int main()
     if (returnedCallPart == nullptr)
     {
         return fail("expected partition graph containing returned kDpicCall after effect-sink repcut");
+    }
+    // The source call is still addressable by its original symbol. New local operations
+    // must not alias an anonymous source op in a different partition's PGO ledger.
+    const auto helperSym = returnedCallPart->makeInternalOpSym();
+    if (!returnedCallPart->symbolText(helperSym).starts_with("repcut_local_"))
+    {
+        return fail("post-cut helper is not scoped separately from the PGO source");
     }
     auto *sysTaskPart = findGraphWithPrefixAndOpSymbol(effectDesign, "top_effect_sink_repcut_part", "sys_task");
     if (sysTaskPart == nullptr)
@@ -1618,6 +1694,30 @@ int main()
         {
             return fail("expected Part 2 to contain local clones of both cascaded clock-gate latches, got " +
                         std::to_string(part2LatchCount));
+        }
+
+        // Folding replicated gates should also remove orphaned latches in
+        // partitions that no longer have any local consumers.
+        PassManager foldMgr;
+        foldMgr.addPass(std::make_unique<ClockGateFoldPass>());
+        PassDiagnostics foldDiags;
+        if (!foldMgr.run(cgDesign, foldDiags).success || foldDiags.hasError())
+        {
+            return fail("post-repcut ClockGateFoldPass failed on cascaded replicated clock-gate design");
+        }
+        for (const auto &[pName, pg] : cgDesign.graphs())
+        {
+            if (pName == cgDesign.topGraphs().front()) continue;
+            for (const auto opId : pg->operations())
+            {
+                const auto k = pg->opKind(opId);
+                if (k == Kind::kLatch || k == Kind::kLatchReadPort || k == Kind::kLatchWritePort ||
+                    k == Kind::kNot || k == Kind::kLogicNot)
+                {
+                    return fail(std::string("orphaned clock-gate latch or !CK op survived ClockGateFoldPass in ") +
+                                pName);
+                }
+            }
         }
     }
 

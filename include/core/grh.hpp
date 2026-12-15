@@ -695,6 +695,8 @@ public:
         base.append(kind);
         return base;
     }
+    // Scope future synthesized operations without changing the names of imported operations.
+    void setInternalOpPrefix(std::string_view prefix) { internalOpPrefix_ = prefix; }
     SymbolId makeInternalOpSym();
     SymbolId makeInternalValSym();
     void addDeclaredSymbol(SymbolId sym);
@@ -821,6 +823,7 @@ private:
     mutable bool valuesCacheDirty_ = true;
     mutable bool operationsCacheDirty_ = true;
     mutable bool portsCacheDirty_ = true;
+    std::string internalOpPrefix_;
     uint32_t nextInternalOpSym_ = 0;
     uint32_t nextInternalValSym_ = 0;
 };

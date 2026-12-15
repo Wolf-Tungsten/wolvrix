@@ -1013,8 +1013,17 @@ int main() {
         const auto aMask = addConst(partA, "mask", 64, "64'hffffffffffffffff");
         const auto aFmt = partA.createValue(partA.internSymbol("fmt"), 0, false, ValueType::String);
         const auto aFmtOp = partA.createOperation(OperationKind::kConstant, partA.internSymbol("fmt_op"));
-        partA.setAttr(aFmtOp, "constValue", std::string("\"LOCAL=%0d\""));
+        partA.setAttr(aFmtOp, "constValue", std::string("\"T=%0d LOCAL=%0d\""));
         partA.addResult(aFmtOp, aFmt);
+        const auto aOne64 = addConst(partA, "one64", 64, "64'h1");
+        const auto timerCnt = addCounter(partA, "timer", aClk, aClean, aOne64, aOne, aZero, aMask);
+        // Second separate kRegisterReadPort on "timer" feeding cold printA directly: when cold sinks are
+        // decoupled, this read must resolve directly to visible state without materializing a value_u64_slot copy.
+        const auto timerColdQ = value(partA, "timer_cold_q", 64);
+        const auto timerColdRead = partA.createOperation(OperationKind::kRegisterReadPort, partA.internSymbol("timer_cold_r"));
+        partA.addResult(timerColdRead, timerColdQ);
+        partA.setAttr(timerColdRead, "regSymbol", std::string("timer"));
+        (void)timerCnt;
         const auto localCnt = addCounter(partA, "local_cnt", aClk, aClean, aStep0, aOne, aZero, aMask);
         const auto escapedCnt = addCounter(partA, "escaped_cnt", aClk, aClean, aStep1, aOne, aZero, aMask);
         partA.bindOutputPort("escaped_out", escapedCnt.first);
@@ -1024,7 +1033,7 @@ int main() {
         partA.setAttr(printA, "hasTiming", false);
         partA.setAttr(printA, "hasSideEffects", true);
         partA.setAttr(printA, "eventEdge", std::vector<std::string>{"posedge"});
-        for (ValueId v : {aDump, aFmt, localCnt.second, aClk}) partA.addOperand(printA, v);
+        for (ValueId v : {aDump, aFmt, timerColdQ, localCnt.second, aClk}) partA.addOperand(printA, v);
 
         auto &partB = design.createGraph("BankPartB");
         const auto bClk = input(partB, "clock", 1);
@@ -1081,17 +1090,28 @@ int main() {
         }
 
         std::string baselineOut;
-        for (const bool enableBank : {false, true})
+        for (const int modeIdx : {0, 1, 2})
         {
-            const std::string tag = enableBank ? "on" : "off";
+            const bool enableBank = (modeIdx == 1);
+            const bool decoupleCold = (modeIdx == 2);
+            const std::string tag = (modeIdx == 0) ? "off" : ((modeIdx == 1) ? "on" : "cold_direct");
             const auto pkg = caseRoot / tag;
             EmitOptions options;
             options.outputDir = pkg.string();
             options.topOverrides = {"BankTop"};
             options.attributes["accumulate_bank"] = enableBank ? "1" : "0";
+            if (decoupleCold)
+            {
+                ::setenv("WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS", "1", 1);
+            }
             EmitDiagnostics diagnostics;
             EmitGrhSimRepCutPackage emitter(&diagnostics);
-            if (!emitter.emit(design, options).success || diagnostics.hasError())
+            const auto emitResult = emitter.emit(design, options);
+            if (decoupleCold)
+            {
+                ::unsetenv("WOLVRIX_GRHSIM_DECOUPLE_COLD_EVENT_SINKS");
+            }
+            if (!emitResult.success || diagnostics.hasError())
                 return fail("accumulate_bank " + tag + " emit failed: " + diagnosticsSummary(diagnostics));
             const auto hdrA = readFile(pkg / "grhsim_Gu_a_model.hpp");
             const bool hasBankA = hdrA.find("state_reg_to_mem_grhsim_accumulate_bank_") != std::string::npos;
@@ -1099,6 +1119,12 @@ int main() {
                 return fail("accumulate_bank " + tag + " unexpected bank presence in Gu_a");
             if (readFile(pkg / "grhsim_Gu_b_model.hpp").find("state_reg_to_mem_grhsim_accumulate_bank_") != std::string::npos)
                 return fail("accumulate_bank " + tag + " unexpectedly banked Gu_b");
+            if (decoupleCold)
+            {
+                const auto coldCpp = readFile(pkg / "grhsim_Gu_a_model_cold_sinks_0.cpp");
+                if (coldCpp.find("state_logic_storage_.") == std::string::npos)
+                    return fail("cold_direct did not read timer directly from state_logic_storage_ in cold_sinks_0.cpp");
+            }
 
             const auto log = caseRoot / (tag + ".log");
             const auto out = caseRoot / (tag + ".out");
@@ -1112,11 +1138,11 @@ int main() {
             if (std::system(cmd.c_str()) != 0)
                 return fail("accumulate_bank " + tag + " build/run failed:\n" + readFile(log));
             const auto text = readFile(out);
-            if (text.find("LOCAL=12") == std::string::npos || text.find("ESCAPED=30") == std::string::npos)
+            if (text.find("T=2 LOCAL=12") == std::string::npos || text.find("ESCAPED=30") == std::string::npos)
                 return fail("accumulate_bank " + tag + " wrong printed values:\n" + text);
-            if (!enableBank) baselineOut = text;
+            if (modeIdx == 0) baselineOut = text;
             else if (text != baselineOut)
-                return fail("accumulate_bank on disagrees with off:\n" + text + "\nvs\n" + baselineOut);
+                return fail("accumulate_bank " + tag + " disagrees with off:\n" + text + "\nvs\n" + baselineOut);
         }
         return 0;
     }
@@ -1319,6 +1345,694 @@ int main() {
             else if (text != baselineOut)
             {
                 return fail("mux1h_table_read on disagrees with off:\n" + text + "\nvs\n" + baselineOut);
+            }
+        }
+        return 0;
+    }
+
+    int runMux1HTzcntIndexedCase(const std::filesystem::path &artifactRoot, const std::string &compiler)
+    {
+        Design design;
+        auto addConst = [&](Graph &g, const std::string &name, int32_t width, const std::string &lit) {
+            const auto v = value(g, name, width);
+            const auto op = g.createOperation(OperationKind::kConstant, g.internSymbol(name + "_op"));
+            g.setAttr(op, "constValue", lit);
+            g.addResult(op, v);
+            return v;
+        };
+
+        auto &partA = design.createGraph("Mux1HTzcntPart");
+        const auto aClk = input(partA, "clock", 1);
+        const auto aWe = input(partA, "we", 1);
+        const auto aWIdx = input(partA, "w_idx", 8);
+        const auto aWData = input(partA, "w_data", 6);
+        const auto aWordSel = input(partA, "word_sel64", 64);
+        const auto aSeed = input(partA, "seed", 6);
+        const auto aOne = addConst(partA, "one", 1, "1'b1");
+        const auto aZero6 = addConst(partA, "zero6", 6, "6'h0");
+        const auto aMask6 = addConst(partA, "mask6", 6, "6'h3f");
+        const auto aMask16 = addConst(partA, "mask16", 16, "16'hffff");
+
+        // 1) 64-entry 6-bit register bank + 1-bit valid bank read via unmaterialized
+        //    64-way word-bit slices of an internal 64-bit register (exercising
+        //    in-supernode kWordBitSlice + kStateOffsetTable + width==1 kAnd swap).
+        const auto aMask64 = addConst(partA, "mask64", 64, "64'hffffffffffffffff");
+        const std::string selRegSym = "word_sel64_reg";
+        const auto selReg = partA.createOperation(OperationKind::kRegister, partA.internSymbol(selRegSym));
+        partA.setAttr(selReg, "width", static_cast<int64_t>(64));
+        partA.setAttr(selReg, "isSigned", false);
+        const auto selRegW = partA.createOperation(OperationKind::kRegisterWritePort, partA.internSymbol("sel_reg_w"));
+        partA.setAttr(selRegW, "regSymbol", selRegSym);
+        partA.setAttr(selRegW, "eventEdge", std::vector<std::string>{"posedge"});
+        partA.addOperand(selRegW, aOne);
+        partA.addOperand(selRegW, aWordSel);
+        partA.addOperand(selRegW, aMask64);
+        partA.addOperand(selRegW, aClk);
+        const auto selRegQ = value(partA, "word_sel64_q", 64);
+        const auto selRegR = partA.createOperation(OperationKind::kRegisterReadPort, partA.internSymbol("sel_reg_r"));
+        partA.setAttr(selRegR, "regSymbol", selRegSym);
+        partA.addResult(selRegR, selRegQ);
+
+        std::vector<ValueId> bankDataQ(64);
+        std::vector<ValueId> bankValQ(64);
+        std::vector<ValueId> unmatSlices(64);
+        for (int i = 0; i < 64; ++i)
+        {
+            const std::string dSym = "bank_d_" + std::to_string(i);
+            const auto dReg = partA.createOperation(OperationKind::kRegister, partA.internSymbol(dSym));
+            partA.setAttr(dReg, "width", static_cast<int64_t>(6));
+            partA.setAttr(dReg, "isSigned", false);
+
+            const auto idxC = addConst(partA, "idx64_" + std::to_string(i), 8, "8'd" + std::to_string(i));
+            const auto eqV = value(partA, "eq64_" + std::to_string(i), 1);
+            const auto eqOp = partA.createOperation(OperationKind::kEq, partA.internSymbol("eq64_op_" + std::to_string(i)));
+            partA.addOperand(eqOp, aWIdx);
+            partA.addOperand(eqOp, idxC);
+            partA.addResult(eqOp, eqV);
+            const auto enV = value(partA, "en64_" + std::to_string(i), 1);
+            const auto enOp = partA.createOperation(OperationKind::kAnd, partA.internSymbol("en64_op_" + std::to_string(i)));
+            partA.addOperand(enOp, aWe);
+            partA.addOperand(enOp, eqV);
+            partA.addResult(enOp, enV);
+
+            const auto dW = partA.createOperation(OperationKind::kRegisterWritePort, partA.internSymbol("dw_" + std::to_string(i)));
+            partA.setAttr(dW, "regSymbol", dSym);
+            partA.setAttr(dW, "eventEdge", std::vector<std::string>{"posedge"});
+            partA.addOperand(dW, enV);
+            partA.addOperand(dW, aWData);
+            partA.addOperand(dW, aMask6);
+            partA.addOperand(dW, aClk);
+
+            const auto dQ = value(partA, "dq_" + std::to_string(i), 6);
+            const auto dR = partA.createOperation(OperationKind::kRegisterReadPort, partA.internSymbol("dr_" + std::to_string(i)));
+            partA.setAttr(dR, "regSymbol", dSym);
+            partA.addResult(dR, dQ);
+            bankDataQ[i] = dQ;
+
+            const std::string vSym = "bank_v_" + std::to_string(i);
+            const auto vReg = partA.createOperation(OperationKind::kRegister, partA.internSymbol(vSym));
+            partA.setAttr(vReg, "width", static_cast<int64_t>(1));
+            partA.setAttr(vReg, "isSigned", false);
+            const auto vBit = value(partA, "vbit_" + std::to_string(i), 1);
+            const auto vSl = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("vsl_" + std::to_string(i)));
+            partA.setAttr(vSl, "sliceStart", static_cast<int64_t>(0));
+            partA.setAttr(vSl, "sliceEnd", static_cast<int64_t>(0));
+            partA.addOperand(vSl, aWData);
+            partA.addResult(vSl, vBit);
+            const auto vW = partA.createOperation(OperationKind::kRegisterWritePort, partA.internSymbol("vw_" + std::to_string(i)));
+            partA.setAttr(vW, "regSymbol", vSym);
+            partA.setAttr(vW, "eventEdge", std::vector<std::string>{"posedge"});
+            partA.addOperand(vW, enV);
+            partA.addOperand(vW, vBit);
+            partA.addOperand(vW, aOne);
+            partA.addOperand(vW, aClk);
+
+            const auto vQ = value(partA, "vq_" + std::to_string(i), 1);
+            const auto vR = partA.createOperation(OperationKind::kRegisterReadPort, partA.internSymbol("vr_" + std::to_string(i)));
+            partA.setAttr(vR, "regSymbol", vSym);
+            partA.addResult(vR, vQ);
+            bankValQ[i] = vQ;
+
+            // Unmaterialized 1-bit slice of internal 64-bit register read inside the same supernode.
+            const auto slV = value(partA, "wsel_" + std::to_string(i), 1);
+            const auto slOp = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("wsel_op_" + std::to_string(i)));
+            partA.setAttr(slOp, "sliceStart", static_cast<int64_t>(i));
+            partA.setAttr(slOp, "sliceEnd", static_cast<int64_t>(i));
+            partA.addOperand(slOp, selRegQ);
+            partA.addResult(slOp, slV);
+            unmatSlices[i] = slV;
+        }
+
+        // Build 64-way data Mux1H and 64-way 1-bit valid Mux1H (with state bool as op0 and slice as op1).
+        ValueId dataAcc = ValueId::invalid();
+        ValueId valAcc = ValueId::invalid();
+        for (int i = 0; i < 64; ++i)
+        {
+            const auto leafD = value(partA, "leaf_d_" + std::to_string(i), 6);
+            const auto muxD = partA.createOperation(OperationKind::kMux, partA.internSymbol("mux_d_" + std::to_string(i)));
+            partA.addOperand(muxD, unmatSlices[i]);
+            partA.addOperand(muxD, bankDataQ[i]);
+            partA.addOperand(muxD, aZero6);
+            partA.addResult(muxD, leafD);
+            if (!dataAcc.valid()) dataAcc = leafD;
+            else
+            {
+                const auto orD = value(partA, "or_d_" + std::to_string(i), 6);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_d_op_" + std::to_string(i)));
+                partA.addOperand(orOp, dataAcc);
+                partA.addOperand(orOp, leafD);
+                partA.addResult(orOp, orD);
+                dataAcc = orD;
+            }
+
+            const auto leafV = value(partA, "leaf_v_" + std::to_string(i), 1);
+            const auto andV = partA.createOperation(OperationKind::kAnd, partA.internSymbol("and_v_" + std::to_string(i)));
+            // Put state register bool FIRST and word-slice SECOND to test 1-bit operand swap!
+            partA.addOperand(andV, bankValQ[i]);
+            partA.addOperand(andV, unmatSlices[i]);
+            partA.addResult(andV, leafV);
+            if (!valAcc.valid()) valAcc = leafV;
+            else
+            {
+                const auto orV = value(partA, "or_v_" + std::to_string(i), 1);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_v_op_" + std::to_string(i)));
+                partA.addOperand(orOp, valAcc);
+                partA.addOperand(orOp, leafV);
+                partA.addResult(orOp, orV);
+                valAcc = orV;
+            }
+        }
+
+        // 2) 96-way (> 64 multi-word wmask!) materialized bool-slot selectors (sourced from
+        //    96 slice supernodes of 64-bit + 32-bit inputs, like StdFreeList/Rob) mixing
+        //    state_scalar, materialized value_slot, and constant-0 choices across 2 outputs!
+        const auto aBoolSelLo = input(partA, "bool_sel_lo", 64);
+        const auto aBoolSelHi = input(partA, "bool_sel_hi", 32);
+        std::vector<ValueId> boolSels96(96);
+        std::vector<ValueId> choices96(96);
+        for (int i = 0; i < 96; ++i)
+        {
+            const auto bSel = value(partA, "m96_sel_" + std::to_string(i), 1);
+            const auto sl96 = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("m96_sl_" + std::to_string(i)));
+            const int bitPos = (i < 64) ? i : (i - 64);
+            partA.setAttr(sl96, "sliceStart", static_cast<int64_t>(bitPos));
+            partA.setAttr(sl96, "sliceEnd", static_cast<int64_t>(bitPos));
+            partA.addOperand(sl96, (i < 64) ? aBoolSelLo : aBoolSelHi);
+            partA.addResult(sl96, bSel);
+            boolSels96[i] = bSel;
+
+            if (i % 7 == 0)
+            {
+                choices96[i] = aZero6; // Zero sentinel test
+            }
+            else if (i % 2 == 0)
+            {
+                choices96[i] = bankDataQ[i % 64]; // State storage field
+            }
+            else
+            {
+                const auto cAdd = addConst(partA, "m96_k_" + std::to_string(i), 6, "6'd" + std::to_string((i * 5 + 1) & 63));
+                const auto matV = value(partA, "m96_val_" + std::to_string(i), 6);
+                // Slicing an input forces a separate source supernode so matV is materialized into value_u8_slots_!
+                const auto addOp = partA.createOperation(OperationKind::kAdd, partA.internSymbol("m96_add_" + std::to_string(i)));
+                partA.addOperand(addOp, aSeed);
+                partA.addOperand(addOp, cAdd);
+                partA.addResult(addOp, matV);
+                choices96[i] = matV;
+            }
+        }
+
+        ValueId mixAcc0 = ValueId::invalid();
+        ValueId mixAcc1 = ValueId::invalid();
+        for (int i = 0; i < 96; ++i)
+        {
+            const auto leaf0 = value(partA, "leaf_m96_0_" + std::to_string(i), 6);
+            const auto mux0 = partA.createOperation(OperationKind::kMux, partA.internSymbol("mux_m96_0_" + std::to_string(i)));
+            partA.addOperand(mux0, boolSels96[i]);
+            partA.addOperand(mux0, choices96[i]);
+            partA.addOperand(mux0, aZero6);
+            partA.addResult(mux0, leaf0);
+            if (!mixAcc0.valid()) mixAcc0 = leaf0;
+            else
+            {
+                const auto orM = value(partA, "or_m96_0_" + std::to_string(i), 6);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_m96_0_op_" + std::to_string(i)));
+                partA.addOperand(orOp, mixAcc0);
+                partA.addOperand(orOp, leaf0);
+                partA.addResult(orOp, orM);
+                mixAcc0 = orM;
+            }
+
+            const auto leaf1 = value(partA, "leaf_m96_1_" + std::to_string(i), 6);
+            const auto mux1 = partA.createOperation(OperationKind::kMux, partA.internSymbol("mux_m96_1_" + std::to_string(i)));
+            partA.addOperand(mux1, boolSels96[i]);
+            partA.addOperand(mux1, choices96[(i + 1) % 96]);
+            partA.addOperand(mux1, aZero6);
+            partA.addResult(mux1, leaf1);
+            if (!mixAcc1.valid()) mixAcc1 = leaf1;
+            else
+            {
+                const auto orM = value(partA, "or_m96_1_" + std::to_string(i), 6);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_m96_1_op_" + std::to_string(i)));
+                partA.addOperand(orOp, mixAcc1);
+                partA.addOperand(orOp, leaf1);
+                partA.addResult(orOp, orM);
+                mixAcc1 = orM;
+            }
+        }
+
+        const auto mixAcc = value(partA, "mix_xor6", 6);
+        const auto mixXor = partA.createOperation(OperationKind::kXor, partA.internSymbol("mix_xor_op"));
+        partA.addOperand(mixXor, mixAcc0);
+        partA.addOperand(mixXor, mixAcc1);
+        partA.addResult(mixXor, mixAcc);
+
+        // 3) Direct word-bit mask folding ((sel & (data_word >> 16)) != 0),
+        //    inverted state-bool table lookup (kNot(bankValQ[i])), and
+        //    wide-vector static bit-offset table lookup (kWideBitSliceTable).
+        const auto aZero1 = addConst(partA, "zero1", 1, "1'b0");
+        const auto aZero4 = addConst(partA, "zero4", 4, "4'h0");
+        const auto aData64 = input(partA, "data64_in", 64);
+        const auto aWide128 = input(partA, "wide128_in", 128);
+        ValueId directMaskAcc = ValueId::invalid();
+        for (int i = 0; i < 64; ++i)
+        {
+            const int srcBit = (i < 32) ? (i + 16) : ((i - 32) + 8);
+            const auto dBit = value(partA, "dm_bit_" + std::to_string(i), 1);
+            const auto dSl = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("dm_sl_" + std::to_string(i)));
+            partA.setAttr(dSl, "sliceStart", static_cast<int64_t>(srcBit));
+            partA.setAttr(dSl, "sliceEnd", static_cast<int64_t>(srcBit));
+            partA.addOperand(dSl, aData64);
+            partA.addResult(dSl, dBit);
+
+            const auto leafDm = value(partA, "leaf_dm_" + std::to_string(i), 1);
+            const auto muxDm = partA.createOperation(OperationKind::kMux, partA.internSymbol("mux_dm_" + std::to_string(i)));
+            partA.addOperand(muxDm, (i < 32) ? unmatSlices[i] : boolSels96[i]);
+            partA.addOperand(muxDm, dBit);
+            partA.addOperand(muxDm, aZero1);
+            partA.addResult(muxDm, leafDm);
+            if (!directMaskAcc.valid()) directMaskAcc = leafDm;
+            else
+            {
+                const auto orDm = value(partA, "or_dm_" + std::to_string(i), 1);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_dm_op_" + std::to_string(i)));
+                partA.addOperand(orOp, directMaskAcc);
+                partA.addOperand(orOp, leafDm);
+                partA.addResult(orOp, orDm);
+                directMaskAcc = orDm;
+            }
+        }
+
+        ValueId invValAcc = ValueId::invalid();
+        for (int i = 0; i < 64; ++i)
+        {
+            const auto notV = value(partA, "not_vq_" + std::to_string(i), 1);
+            const auto notOp = partA.createOperation(OperationKind::kNot, partA.internSymbol("not_vq_op_" + std::to_string(i)));
+            partA.addOperand(notOp, bankValQ[i]);
+            partA.addResult(notOp, notV);
+
+            const auto leafInv = value(partA, "leaf_inv_" + std::to_string(i), 1);
+            const auto andInv = partA.createOperation(OperationKind::kAnd, partA.internSymbol("and_inv_" + std::to_string(i)));
+            partA.addOperand(andInv, unmatSlices[i]);
+            partA.addOperand(andInv, notV);
+            partA.addResult(andInv, leafInv);
+            if (!invValAcc.valid()) invValAcc = leafInv;
+            else
+            {
+                const auto orInv = value(partA, "or_inv_" + std::to_string(i), 1);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_inv_op_" + std::to_string(i)));
+                partA.addOperand(orOp, invValAcc);
+                partA.addOperand(orOp, leafInv);
+                partA.addResult(orOp, orInv);
+                invValAcc = orInv;
+            }
+        }
+
+        ValueId wideSliceAcc4 = ValueId::invalid();
+        for (int i = 0; i < 16; ++i)
+        {
+            const int bOff = i * 7 + 3;
+            const auto wbVal = value(partA, "wb_val4_" + std::to_string(i), 4);
+            const auto wbSl = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("wb_sl4_" + std::to_string(i)));
+            partA.setAttr(wbSl, "sliceStart", static_cast<int64_t>(bOff));
+            partA.setAttr(wbSl, "sliceEnd", static_cast<int64_t>(bOff + 3));
+            partA.addOperand(wbSl, aWide128);
+            partA.addResult(wbSl, wbVal);
+
+            const auto leafWb = value(partA, "leaf_wb4_" + std::to_string(i), 4);
+            const auto muxWb = partA.createOperation(OperationKind::kMux, partA.internSymbol("mux_wb4_" + std::to_string(i)));
+            partA.addOperand(muxWb, unmatSlices[i]);
+            partA.addOperand(muxWb, wbVal);
+            partA.addOperand(muxWb, aZero4);
+            partA.addResult(muxWb, leafWb);
+            if (!wideSliceAcc4.valid()) wideSliceAcc4 = leafWb;
+            else
+            {
+                const auto orWb = value(partA, "or_wb4_" + std::to_string(i), 4);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_wb4_op_" + std::to_string(i)));
+                partA.addOperand(orOp, wideSliceAcc4);
+                partA.addOperand(orOp, leafWb);
+                partA.addResult(orOp, orWb);
+                wideSliceAcc4 = orWb;
+            }
+        }
+        const auto wideBitAcc = value(partA, "wb_any1", 1);
+        const auto wbNeOp = partA.createOperation(OperationKind::kNe, partA.internSymbol("wb_ne_op"));
+        partA.addOperand(wbNeOp, wideSliceAcc4);
+        partA.addOperand(wbNeOp, aZero4);
+        partA.addResult(wbNeOp, wideBitAcc);
+
+        // 4) 16-way 1-bit Mux1H mixing 1-bit kMux(..., 0), kSliceStatic without sliceEnd,
+        //    kSliceDynamic with signed-MSB=1 constant index ("4'sh8".."4'shf"), and two
+        //    in-supernode local uint8_t temporaries (2-group kDirectWordBitMask), PLUS
+        //    16-way 1-bit Mux1H with common 1-bit kAnd(bankValQ[i], commonGate) peeling.
+        const auto localSel16 = value(partA, "local_sel16", 16);
+        {
+            const auto sLo = value(partA, "local_sel16_lo", 16);
+            const auto sLoOp = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("local_sel16_lo_op"));
+            partA.setAttr(sLoOp, "sliceStart", static_cast<int64_t>(0));
+            partA.setAttr(sLoOp, "sliceEnd", static_cast<int64_t>(15));
+            partA.addOperand(sLoOp, selRegQ);
+            partA.addResult(sLoOp, sLo);
+            const auto dHi = value(partA, "local_sel16_hi", 16);
+            const auto dHiOp = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("local_sel16_hi_op"));
+            partA.setAttr(dHiOp, "sliceStart", static_cast<int64_t>(16));
+            partA.setAttr(dHiOp, "sliceEnd", static_cast<int64_t>(31));
+            partA.addOperand(dHiOp, aData64);
+            partA.addResult(dHiOp, dHi);
+            const auto xorOp = partA.createOperation(OperationKind::kXor, partA.internSymbol("local_sel16_xor_op"));
+            partA.addOperand(xorOp, sLo);
+            partA.addOperand(xorOp, dHi);
+            partA.addResult(xorOp, localSel16);
+        }
+        const auto localData8A = value(partA, "local_data8_a", 8);
+        const auto localData8B = value(partA, "local_data8_b", 8);
+        {
+            const auto dA0 = value(partA, "ld8_a0", 8);
+            const auto dA0Op = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("ld8_a0_op"));
+            partA.setAttr(dA0Op, "sliceStart", static_cast<int64_t>(0));
+            partA.setAttr(dA0Op, "sliceEnd", static_cast<int64_t>(7));
+            partA.addOperand(dA0Op, aData64);
+            partA.addResult(dA0Op, dA0);
+            const auto dA1 = value(partA, "ld8_a1", 8);
+            const auto dA1Op = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("ld8_a1_op"));
+            partA.setAttr(dA1Op, "sliceStart", static_cast<int64_t>(8));
+            partA.setAttr(dA1Op, "sliceEnd", static_cast<int64_t>(15));
+            partA.addOperand(dA1Op, aData64);
+            partA.addResult(dA1Op, dA1);
+            const auto xorA = partA.createOperation(OperationKind::kXor, partA.internSymbol("ld8_xa_op"));
+            partA.addOperand(xorA, dA0);
+            partA.addOperand(xorA, dA1);
+            partA.addResult(xorA, localData8A);
+
+            const auto dB0 = value(partA, "ld8_b0", 8);
+            const auto dB0Op = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("ld8_b0_op"));
+            partA.setAttr(dB0Op, "sliceStart", static_cast<int64_t>(32));
+            partA.setAttr(dB0Op, "sliceEnd", static_cast<int64_t>(39));
+            partA.addOperand(dB0Op, aData64);
+            partA.addResult(dB0Op, dB0);
+            const auto xorB = partA.createOperation(OperationKind::kXor, partA.internSymbol("ld8_xb_op"));
+            partA.addOperand(xorB, dB0);
+            partA.addOperand(xorB, dA1);
+            partA.addResult(xorB, localData8B);
+        }
+        ValueId localTwoGroupAcc = ValueId::invalid();
+        ValueId commonGateAcc = ValueId::invalid();
+        const auto commonGateBit = value(partA, "common_gate_bit", 1);
+        {
+            const auto cgOp = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("cg_sl_op"));
+            partA.setAttr(cgOp, "sliceStart", static_cast<int64_t>(2));
+            partA.setAttr(cgOp, "sliceEnd", static_cast<int64_t>(2));
+            partA.addOperand(cgOp, aSeed);
+            partA.addResult(cgOp, commonGateBit);
+        }
+        for (int i = 0; i < 16; ++i)
+        {
+            const auto selBit = value(partA, "lsel16_b_" + std::to_string(i), 1);
+            if (i < 8)
+            {
+                // kSliceStatic with sliceEnd intentionally omitted!
+                const auto slOp = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("lsel16_st_" + std::to_string(i)));
+                partA.setAttr(slOp, "sliceStart", static_cast<int64_t>(i));
+                partA.addOperand(slOp, localSel16);
+                partA.addResult(slOp, selBit);
+            }
+            else
+            {
+                // kSliceDynamic with signed-MSB=1 constant literal ("4'sh8".."4'shf")!
+                static constexpr const char *kHex = "0123456789abcdef";
+                const auto idxC = addConst(partA, "lsel16_didx_" + std::to_string(i), 4, std::string("4'sh") + kHex[i]);
+                const auto dynOp = partA.createOperation(OperationKind::kSliceDynamic, partA.internSymbol("lsel16_dy_" + std::to_string(i)));
+                partA.setAttr(dynOp, "sliceWidth", static_cast<int64_t>(1));
+                partA.addOperand(dynOp, localSel16);
+                partA.addOperand(dynOp, idxC);
+                partA.addResult(dynOp, selBit);
+            }
+            const auto chBit = value(partA, "lch16_b_" + std::to_string(i), 1);
+            const auto chSl = partA.createOperation(OperationKind::kSliceStatic, partA.internSymbol("lch16_sl_" + std::to_string(i)));
+            partA.setAttr(chSl, "sliceStart", static_cast<int64_t>(i % 8));
+            partA.addOperand(chSl, (i < 8) ? localData8A : localData8B);
+            partA.addResult(chSl, chBit);
+
+            const auto leafLg = value(partA, "leaf_lg_" + std::to_string(i), 1);
+            if (i % 2 == 0)
+            {
+                // 1-bit kMux(chBit, selBit, 0) with data FIRST and word-slice SECOND to test 1-bit kMux swap!
+                const auto muxLg = partA.createOperation(OperationKind::kMux, partA.internSymbol("mux_lg_" + std::to_string(i)));
+                partA.addOperand(muxLg, chBit);
+                partA.addOperand(muxLg, selBit);
+                partA.addOperand(muxLg, aZero1);
+                partA.addResult(muxLg, leafLg);
+            }
+            else
+            {
+                const auto andLg = partA.createOperation(OperationKind::kAnd, partA.internSymbol("and_lg_" + std::to_string(i)));
+                partA.addOperand(andLg, selBit);
+                partA.addOperand(andLg, chBit);
+                partA.addResult(andLg, leafLg);
+            }
+            if (!localTwoGroupAcc.valid()) localTwoGroupAcc = leafLg;
+            else
+            {
+                const auto orLg = value(partA, "or_lg_" + std::to_string(i), 1);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_lg_op_" + std::to_string(i)));
+                partA.addOperand(orOp, localTwoGroupAcc);
+                partA.addOperand(orOp, leafLg);
+                partA.addResult(orOp, orLg);
+                localTwoGroupAcc = orLg;
+            }
+
+            // Common 1-bit kAnd(bankValQ[i], commonGateBit) choice!
+            const auto gatedVal = value(partA, "cg_val_" + std::to_string(i), 1);
+            const auto gatedAnd = partA.createOperation(OperationKind::kAnd, partA.internSymbol("cg_and_" + std::to_string(i)));
+            partA.addOperand(gatedAnd, (i % 2 == 0) ? bankValQ[i + 16] : commonGateBit);
+            partA.addOperand(gatedAnd, (i % 2 == 0) ? commonGateBit : bankValQ[i + 16]);
+            partA.addResult(gatedAnd, gatedVal);
+
+            const auto leafCg = value(partA, "leaf_cg_" + std::to_string(i), 1);
+            const auto muxCg = partA.createOperation(OperationKind::kMux, partA.internSymbol("mux_cg_" + std::to_string(i)));
+            partA.addOperand(muxCg, unmatSlices[i + 16]);
+            partA.addOperand(muxCg, gatedVal);
+            partA.addOperand(muxCg, aZero1);
+            partA.addResult(muxCg, leafCg);
+            if (!commonGateAcc.valid()) commonGateAcc = leafCg;
+            else
+            {
+                const auto orCg = value(partA, "or_cg_" + std::to_string(i), 1);
+                const auto orOp = partA.createOperation(OperationKind::kOr, partA.internSymbol("or_cg_op_" + std::to_string(i)));
+                partA.addOperand(orOp, commonGateAcc);
+                partA.addOperand(orOp, leafCg);
+                partA.addResult(orOp, orCg);
+                commonGateAcc = orCg;
+            }
+        }
+
+        const auto extraFold0 = value(partA, "wb_any1_fold", 1);
+        {
+            const auto xOp = partA.createOperation(OperationKind::kXor, partA.internSymbol("wb_fold_op"));
+            partA.addOperand(xOp, wideBitAcc);
+            partA.addOperand(xOp, localTwoGroupAcc);
+            partA.addResult(xOp, extraFold0);
+        }
+        const auto extraFold1 = value(partA, "inv_fold", 1);
+        {
+            const auto xOp = partA.createOperation(OperationKind::kXor, partA.internSymbol("inv_fold_op"));
+            partA.addOperand(xOp, invValAcc);
+            partA.addOperand(xOp, commonGateAcc);
+            partA.addResult(xOp, extraFold1);
+        }
+
+        const auto packed16 = value(partA, "packed16", 16);
+        const auto catOp = partA.createOperation(OperationKind::kConcat, partA.internSymbol("cat16"));
+        partA.addOperand(catOp, extraFold0);
+        partA.addOperand(catOp, extraFold1);
+        partA.addOperand(catOp, directMaskAcc);
+        partA.addOperand(catOp, valAcc);
+        partA.addOperand(catOp, mixAcc);
+        partA.addOperand(catOp, dataAcc);
+        partA.addResult(catOp, packed16);
+
+        const std::string outRegSym = "out_reg16";
+        const auto outReg = partA.createOperation(OperationKind::kRegister, partA.internSymbol(outRegSym));
+        partA.setAttr(outReg, "width", static_cast<int64_t>(16));
+        partA.setAttr(outReg, "isSigned", false);
+        const auto outW = partA.createOperation(OperationKind::kRegisterWritePort, partA.internSymbol("out_w16"));
+        partA.setAttr(outW, "regSymbol", outRegSym);
+        partA.setAttr(outW, "eventEdge", std::vector<std::string>{"posedge"});
+        partA.addOperand(outW, aOne);
+        partA.addOperand(outW, packed16);
+        partA.addOperand(outW, aMask16);
+        partA.addOperand(outW, aClk);
+        const auto outQ = value(partA, "out_q16", 16);
+        const auto outR = partA.createOperation(OperationKind::kRegisterReadPort, partA.internSymbol("out_r16"));
+        partA.setAttr(outR, "regSymbol", outRegSym);
+        partA.addResult(outR, outQ);
+        partA.bindOutputPort("res16", outQ);
+
+        auto &top = design.createGraph("Mux1HTzcntTop");
+        design.markAsTop("Mux1HTzcntTop");
+        const auto tClk = input(top, "clock", 1);
+        const auto tWe = input(top, "we", 1);
+        const auto tWIdx = input(top, "w_idx", 8);
+        const auto tWData = input(top, "w_data", 6);
+        const auto tWordSel = input(top, "word_sel64", 64);
+        const auto tBoolLo = input(top, "bool_sel_lo", 64);
+        const auto tBoolHi = input(top, "bool_sel_hi", 32);
+        const auto tSeed = input(top, "seed", 6);
+        const auto tData64 = input(top, "data64_in", 64);
+        const auto tWide128 = input(top, "wide128_in", 128);
+        const auto tOut = value(top, "res16_w", 16);
+        instance(top, "u_tz", "Mux1HTzcntPart",
+                 {tClk, tWe, tWIdx, tWData, tWordSel, tSeed, tBoolLo, tBoolHi, tData64, tWide128}, {tOut},
+                 {"clock", "we", "w_idx", "w_data", "word_sel64", "seed", "bool_sel_lo", "bool_sel_hi", "data64_in", "wide128_in"}, {"res16"});
+        top.bindOutputPort("result", tOut);
+
+        const auto caseRoot = artifactRoot / "mux1h_tzcnt_indexed";
+        std::filesystem::create_directories(caseRoot);
+        const auto harnessPath = caseRoot / "harness.cpp";
+        {
+            std::ofstream h(harnessPath);
+            h << R"cpp(
+#include "grhsim_Mux1HTzcntTop.hpp"
+#include <cstdint>
+#include <iostream>
+int main() {
+    GrhSIM_Mux1HTzcntTop sim;
+    sim.init();
+    for (unsigned i = 0; i < 64u; ++i) {
+        sim.clock = false;
+        sim.we = true;
+        sim.w_idx = static_cast<std::uint8_t>(i);
+        sim.w_data = static_cast<std::uint8_t>((i * 11u + 3u) & 0x3Fu);
+        sim.word_sel64 = 0;
+        sim.bool_sel_lo = 0;
+        sim.bool_sel_hi = 0;
+        sim.seed = 0;
+        sim.data64_in = 0;
+        sim.wide128_in = {0, 0};
+        sim.eval();
+        sim.clock = true;
+        sim.eval();
+    }
+    sim.we = false;
+    const std::uint64_t masks[] = {
+        UINT64_C(0),
+        UINT64_C(1) << 0,
+        UINT64_C(1) << 1,
+        UINT64_C(1) << 31,
+        UINT64_C(1) << 32,
+        UINT64_C(1) << 63,
+        (UINT64_C(1) << 5) | (UINT64_C(1) << 42),
+        (UINT64_C(1) << 0) | (UINT64_C(1) << 19) | (UINT64_C(1) << 63),
+        ~UINT64_C(0)
+    };
+    for (unsigned step = 0; step < 192u; ++step) {
+        sim.clock = false;
+        sim.w_idx = static_cast<std::uint8_t>(step % 100u);
+        sim.word_sel64 = masks[step % (sizeof(masks) / sizeof(masks[0]))] ^ (UINT64_C(1) << (step % 64u));
+        const unsigned bIdx = step % 100u;
+        sim.bool_sel_lo = (bIdx < 64u ? (UINT64_C(1) << bIdx) : UINT64_C(0)) |
+                          ((step % 11u == 0u) ? ((UINT64_C(1) << 7) | (UINT64_C(1) << 63)) : UINT64_C(0));
+        sim.bool_sel_hi = (bIdx >= 64u && bIdx < 96u ? (UINT32_C(1) << (bIdx - 64u)) : UINT32_C(0)) |
+                          ((step % 13u == 0u) ? ((UINT32_C(1) << 0) | (UINT32_C(1) << 31)) : UINT32_C(0));
+        // Cover the empty mask, every single bit, and the dense case explicitly.
+        if (step == 120u) {
+            sim.word_sel64 = 0;
+            sim.bool_sel_lo = 0;
+            sim.bool_sel_hi = 0;
+        } else if (step > 120u && step <= 184u) {
+            sim.word_sel64 = UINT64_C(1) << (step - 121u);
+        } else if (step == 191u) {
+            sim.word_sel64 = ~UINT64_C(0);
+            sim.bool_sel_lo = ~UINT64_C(0);
+            sim.bool_sel_hi = ~UINT32_C(0);
+        }
+        sim.seed = static_cast<std::uint8_t>((step * 7u + 9u) & 0x3Fu);
+        sim.data64_in = 0x9e3779b97f4a7c15ULL * (step + 1u) ^ (UINT64_C(1) << ((step + 17u) % 64u));
+        sim.wide128_in = {
+            0xbf58476d1ce4e5b9ULL ^ (0x100000001b3ULL * step),
+            0x94d049bb133111ebULL + step * 131u
+        };
+        sim.eval();
+        sim.clock = true;
+        sim.eval();
+        std::cout << step << ":" << std::hex << sim.result << "\n";
+    }
+    return 0;
+}
+)cpp";
+        }
+
+        std::string baselineOut;
+        for (const bool enableMux1H : {false, true})
+        {
+            const std::string tag = enableMux1H ? "on" : "off";
+            const auto pkg = caseRoot / tag;
+            EmitOptions options;
+            options.outputDir = pkg.string();
+            options.topOverrides = {"Mux1HTzcntTop"};
+            options.attributes["emit_pgo_probe_hooks"] = "1";
+            options.attributes["mux1h_table_read"] = enableMux1H ? "1" : "0";
+            EmitDiagnostics diagnostics;
+            EmitGrhSimRepCutPackage emitter(&diagnostics);
+            if (!emitter.emit(design, options).success || diagnostics.hasError())
+            {
+                return fail("mux1h_tzcnt_indexed " + tag + " emit failed: " + diagnosticsSummary(diagnostics));
+            }
+            if (enableMux1H)
+            {
+                bool sawCtz = false;
+                bool sawOffsetTable = false;
+                bool sawMultiWordPack = false;
+                bool sawDirectWordMask = false;
+                bool sawMultiGroupDirectMask = false;
+                bool sawPostGate = false;
+                bool sawWideSliceTable = false;
+                bool sawAnySwitchFallback = false;
+                for (const auto &entry : std::filesystem::directory_iterator(pkg))
+                {
+                    if (entry.path().extension() != ".cpp" ||
+                        entry.path().filename().string().find("grhsim_Gu_tz_model_sched_") != 0)
+                    {
+                        continue;
+                    }
+                    const std::string txt = readFile(entry.path());
+                    if (txt.find("__builtin_ctzll(") != std::string::npos) sawCtz = true;
+                    if (txt.find("offsetof(state_logic_storage_t,") != std::string::npos) sawOffsetTable = true;
+                    if (txt.find("grhsim_pack_bool64(") != std::string::npos &&
+                        txt.find("__builtin_ctz(") != std::string::npos) sawMultiWordPack = true;
+                    if (txt.find("(mux1h_dw_ >> 16u)") != std::string::npos) sawDirectWordMask = true;
+                    if (txt.find("(mux1h_dw_ << 8u)") != std::string::npos) sawMultiGroupDirectMask = true;
+                    if (txt.find("mux1h_pgate_") != std::string::npos) sawPostGate = true;
+                    if (txt.find("mux1h_vsrc_") != std::string::npos) sawWideSliceTable = true;
+                    if (txt.find("switch (mux1h_bit_)") != std::string::npos) sawAnySwitchFallback = true;
+                }
+                if (!sawCtz || !sawOffsetTable || !sawMultiWordPack || !sawDirectWordMask ||
+                    !sawMultiGroupDirectMask || !sawPostGate || !sawWideSliceTable || sawAnySwitchFallback)
+                {
+                    return fail("mux1h_tzcnt_indexed missing expected tzcnt/offsetof/pack64/directMask/multiGroup/postGate/wideSlice codegen or fell back to switch");
+                }
+            }
+
+            const auto log = caseRoot / (tag + ".log");
+            const auto out = caseRoot / (tag + ".out");
+            const auto exe = caseRoot / (tag + "_exe");
+            const auto cmd = "timeout 120s make -C " + shellQuote(pkg.string()) + " -j2 CXX=" + shellQuote(compiler) +
+                " CXXFLAGS='-std=c++20 -O2' > " + shellQuote(log.string()) + " 2>&1 && " +
+                shellQuote(compiler) + " -std=c++20 -O2 -pthread -I" + shellQuote(pkg.string()) + " " +
+                shellQuote(harnessPath.string()) + " " + shellQuote((pkg / "libgrhsim_Mux1HTzcntTop.a").string()) +
+                " -o " + shellQuote(exe.string()) + " >> " + shellQuote(log.string()) +
+                " 2>&1 && XS_EMU_THREADS=1 " + shellQuote(exe.string()) + " > " + shellQuote(out.string()) +
+                " 2>> " + shellQuote(log.string());
+            if (std::system(cmd.c_str()) != 0)
+            {
+                return fail("mux1h_tzcnt_indexed " + tag + " build/run failed:\n" + readFile(log));
+            }
+            const auto text = readFile(out);
+            if (!enableMux1H) baselineOut = text;
+            else if (text != baselineOut)
+            {
+                return fail("mux1h_tzcnt_indexed on disagrees with off:\n" + text + "\nvs\n" + baselineOut);
             }
         }
         return 0;
@@ -2581,6 +3295,7 @@ int main()
     if (runInputDirtyTrackingCase(artifactRoot, compiler) != 0 ||
         runAccumulateBankCase(artifactRoot, compiler) != 0 ||
         runMux1HTableReadCase(artifactRoot, compiler) != 0 ||
+        runMux1HTzcntIndexedCase(artifactRoot, compiler) != 0 ||
         runRuntimeFastpathCase(artifactRoot, compiler, reference) != 0 ||
         runDeferNegedgeFusionCase(artifactRoot, compiler) != 0 ||
         runNameCollisionCase(artifactRoot, compiler, "Gpart_0_model_runtime",

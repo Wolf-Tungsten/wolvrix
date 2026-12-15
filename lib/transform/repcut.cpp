@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1445,7 +1446,6 @@ namespace wolvrix::lib::transform
             wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
             wolvrix::lib::grh::OperationId defOp = wolvrix::lib::grh::OperationId::invalid();
             wolvrix::lib::grh::OperationKind defKind = wolvrix::lib::grh::OperationKind::kConstant;
-            bool defKindKnown = false;
             wolvrix::lib::grh::OperationId useOp = wolvrix::lib::grh::OperationId::invalid();
             uint32_t srcPart = 0;
             uint32_t dstPart = 0;
@@ -3084,42 +3084,92 @@ namespace wolvrix::lib::transform
 
             const auto nodeToAscsStart = std::chrono::steady_clock::now();
             const size_t ascProgressEvery = phaseB.ascs.size() < 2000 ? 200 : 1000;
-            for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
-            {
-                const AscInfo &asc = phaseB.ascs[aid];
-
-                for (const size_t sinkIndex : asc.sinks)
+            const size_t ascCount = phaseB.ascs.size();
+            const auto forEachPin = [&](size_t lo, size_t hi, auto append) {
+                for (AscId aid = lo; aid < hi; ++aid)
                 {
-                    const SinkRef &sink = phaseB.sinks[sinkIndex];
-                    if (sink.kind != SinkRef::Kind::Operation)
+                    const AscInfo &asc = phaseB.ascs[aid];
+                    for (const size_t sinkIndex : asc.sinks)
                     {
-                        continue;
-                    }
-                    const NodeId node = phaseA.findNode(sink.op);
-                    if (node != kInvalidNode)
-                    {
-                        auto &list = phaseB.nodeToAscs[node];
-                        if (list.empty() || list.back() != aid)
+                        const SinkRef &sink = phaseB.sinks[sinkIndex];
+                        if (sink.kind == SinkRef::Kind::Operation)
                         {
-                            list.push_back(aid);
+                            const NodeId node = phaseA.findNode(sink.op);
+                            if (node != kInvalidNode) append(node, aid);
                         }
                     }
+                    for (const NodeId node : asc.combOps) append(node, aid);
                 }
-                for (const NodeId node : asc.combOps)
-                {
-                    auto &list = phaseB.nodeToAscs[node];
-                    if (list.empty() || list.back() != aid)
-                    {
-                        list.push_back(aid);
-                    }
-                }
+            };
 
-                if (progressLogger && aid > 0 && (aid % ascProgressEvery) == 0)
+            // Each contiguous ASC range owns a disjoint slice of each node's
+            // sorted list. Bound the temporary offsets by the number of pins.
+            size_t pins = 0;
+            for (const auto &asc : phaseB.ascs) pins += asc.combOps.size() + asc.sinks.size();
+            constexpr size_t minPinsPerWorker = 1u << 16;
+            const size_t workers = std::min<size_t>({kMaxConeCollectThreads, std::thread::hardware_concurrency(),
+                                                     pins / std::max(minPinsPerWorker, 2 * nodeCount), ascCount});
+            if (workers < 2)
+            {
+                forEachPin(0, ascCount, [&](NodeId node, AscId aid) {
+                    auto &list = phaseB.nodeToAscs[node];
+                    if (list.empty() || list.back() != aid) list.push_back(aid);
+                });
+            }
+            else
+            {
+                auto parallel = [&](auto task) {
+                    std::vector<std::future<void>> pending;
+                    for (size_t t = 1; t < workers; ++t)
+                        pending.push_back(std::async(std::launch::async, task, t));
+                    task(0);
+                    for (auto &part : pending) part.get();
+                };
+                // Balance by pin count. Keeping ranges contiguous avoids a sort
+                // after filling the lists, even for heavily shared cones.
+                std::vector<size_t> cut(workers + 1);
+                size_t total = 0, next = 1;
+                for (size_t i = 0; i < ascCount; ++i)
                 {
-                    progressLogger("repcut phase-b/pieces: build_node_to_ascs_progress=" +
-                                   std::to_string(aid) + "/" + std::to_string(phaseB.ascs.size()) +
-                                   " elapsed_ms=" + std::to_string(msSince(nodeToAscsStart)));
+                    total += phaseB.ascs[i].combOps.size() + phaseB.ascs[i].sinks.size();
+                    while (next < workers && total >= next * (pins / workers)) cut[next++] = i + 1;
                 }
+                cut.back() = ascCount;
+                std::vector<std::vector<size_t>> offsets(workers);
+                parallel([&](size_t t) {
+                    auto &row = offsets[t];
+                    row.resize(nodeCount);
+                    forEachPin(cut[t], cut[t + 1], [&](NodeId node, AscId) { ++row[node]; });
+                });
+                // Convert local counts to exclusive offsets. Lists are sized
+                // once before concurrent writers touch disjoint elements.
+                parallel([&](size_t t) {
+                    for (size_t n = nodeCount * t / workers; n < nodeCount * (t + 1) / workers; ++n)
+                    {
+                        size_t sum = 0;
+                        for (auto &row : offsets)
+                        {
+                            const size_t count = row[n];
+                            row[n] = sum;
+                            sum += count;
+                        }
+                        phaseB.nodeToAscs[n].resize(sum);
+                    }
+                });
+                parallel([&](size_t t) {
+                    auto &row = offsets[t];
+                    forEachPin(cut[t], cut[t + 1], [&](NodeId node, AscId aid) {
+                        phaseB.nodeToAscs[node][row[node]++] = aid;
+                    });
+                });
+                parallel([&](size_t t) {
+                    for (size_t n = nodeCount * t / workers; n < nodeCount * (t + 1) / workers; ++n)
+                    {
+                        // Keep the same-ASC duplicate suppression of the serial path.
+                        auto &list = phaseB.nodeToAscs[n];
+                        list.erase(std::unique(list.begin(), list.end()), list.end());
+                    }
+                });
             }
             if (progressLogger)
             {
@@ -3139,12 +3189,8 @@ namespace wolvrix::lib::transform
                     std::size_t operator()(NodeId repNode) const noexcept
                     {
                         const auto &v = (*table)[repNode];
-                        std::size_t h = 1469598103934665603ULL ^ v.size();
-                        for (const AscId a : v)
-                        {
-                            h ^= static_cast<std::size_t>(a) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-                        }
-                        return h;
+                        return std::hash<std::string_view>{}(
+                            {reinterpret_cast<const char *>(v.data()), v.size() * sizeof(AscId)});
                     }
                 };
                 struct AscListEq
@@ -6537,6 +6583,12 @@ namespace wolvrix::lib::transform
             opPartitionSet[opId].add(partId);
         };
 
+        // Overlapping cones can visit the same node in one partition thousands
+        // of times. Keep the first visit in ASC order (it determines ownership)
+        // and skip the repeated hash lookups. Wider layouts use PartitionSet.
+        std::vector<uint64_t> seenCombParts;
+        if (fastReplayMaterialize && options_.partitionCount <= 64)
+            seenCombParts.resize(data.nodeToOp.size());
         for (AscId aid = 0; aid < phaseB.ascs.size(); ++aid)
         {
             uint32_t partId = 0;
@@ -6553,10 +6605,16 @@ namespace wolvrix::lib::transform
                     assignOpPartition(sink.op, partId);
                 }
             }
+            const uint64_t partBit = seenCombParts.empty() ? 0 : (uint64_t{1} << partId);
             for (const NodeId node : phaseB.ascs[aid].combOps)
             {
                 if (node < data.nodeToOp.size())
                 {
+                    if (partBit)
+                    {
+                        if (seenCombParts[node] & partBit) continue;
+                        seenCombParts[node] |= partBit;
+                    }
                     assignOpPartition(data.nodeToOp[node], partId);
                 }
             }
@@ -6903,35 +6961,6 @@ namespace wolvrix::lib::transform
         }
         const uint64_t phaseEMapMs = msSince(phaseEMapStart);
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, uint32_t, wolvrix::lib::grh::ValueIdHash> valueDefPartition;
-        std::unordered_map<wolvrix::lib::grh::ValueId, PartitionSet, wolvrix::lib::grh::ValueIdHash> valueDefPartSet;
-        valueDefPartition.reserve(graph->values().size());
-        valueDefPartSet.reserve(graph->values().size());
-        for (const auto &[opId, pid] : opPartition)
-        {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-            for (const auto resultValue : op.results())
-            {
-                valueDefPartition.emplace(resultValue, pid);
-            }
-        }
-        for (const auto &[opId, partSet] : opPartitionSet)
-        {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-            for (const auto resultValue : op.results())
-            {
-                valueDefPartSet[resultValue].merge(partSet);
-                if (valueDefPartition.find(resultValue) == valueDefPartition.end() && !partSet.empty())
-                {
-                    const std::optional<uint32_t> firstPart = partSet.first();
-                    if (firstPart)
-                    {
-                        valueDefPartition.emplace(resultValue, *firstPart);
-                    }
-                }
-            }
-        }
-
         std::vector<CrossPartitionValue> crossValues;
         bool hasForbiddenCross = false;
         std::size_t forbiddenMemoryReadCrossCount = 0;
@@ -6941,33 +6970,25 @@ namespace wolvrix::lib::transform
         forbiddenCrossSamples.reserve(kForbiddenCrossDiagLimit);
         const auto phaseECrossStart = std::chrono::steady_clock::now();
 
-        for (const auto &[value, defPartSet] : valueDefPartSet)
+        // A GRH value has at most one defining operation. Its replicas
+        // therefore share the operation's partition set. Graph inputs
+        // without a definition are handled separately below.
+        const auto values = graph->values();
+        for (const auto value : values)
         {
-            uint32_t defPart = 0;
-            auto itDefPart = valueDefPartition.find(value);
-            if (itDefPart != valueDefPartition.end())
-            {
-                defPart = itDefPart->second;
-            }
-            else if (const std::optional<uint32_t> firstPart = defPartSet.first(); firstPart)
-            {
-                defPart = *firstPart;
-            }
-
-            const wolvrix::lib::grh::Value val = graph->getValue(value);
-            const wolvrix::lib::grh::OperationId defOpId = val.definingOp();
-            wolvrix::lib::grh::OperationKind defKind = wolvrix::lib::grh::OperationKind::kConstant;
-            bool defKindKnown = false;
-            bool defIsResultProducingEffect = false;
-            if (defOpId.valid())
-            {
-                const wolvrix::lib::grh::Operation defOp = graph->getOperation(defOpId);
-                defKind = defOp.kind();
-                defIsResultProducingEffect = opProducesEffectResult(defOp);
-                defKindKnown = true;
-            }
-
-            for (const auto &user : val.users())
+            const auto defOpId = graph->valueDef(value);
+            if (!defOpId.valid()) continue;
+            const auto itDefSet = opPartitionSet.find(defOpId);
+            if (itDefSet == opPartitionSet.end() || itDefSet->second.empty()) continue;
+            const PartitionSet &defPartSet = itDefSet->second;
+            const auto defKind = graph->opKind(defOpId);
+            const bool requiresPort =
+                defKind == grh::OperationKind::kRegisterReadPort ||
+                defKind == grh::OperationKind::kLatchReadPort ||
+                (defKind == grh::OperationKind::kMemoryReadPort && phaseB.cuttableMemReadOps.contains(defOpId)) ||
+                (isEffectOpKind(defKind) && opProducesEffectResultFast(*graph, defOpId));
+            const bool allowCross = requiresPort || defKind == grh::OperationKind::kConstant;
+            for (const auto &user : graph->valueUsers(value))
             {
                 auto itUserSet = opPartitionSet.find(user.operation);
                 if (itUserSet == opPartitionSet.end() || itUserSet->second.empty())
@@ -6981,58 +7002,13 @@ namespace wolvrix::lib::transform
                         return;
                     }
 
-                    bool allowCross = false;
-                    bool requiresPort = false;
-                    if (defKindKnown)
-                    {
-                        if (defKind == wolvrix::lib::grh::OperationKind::kRegisterReadPort ||
-                            defKind == wolvrix::lib::grh::OperationKind::kLatchReadPort)
-                        {
-                            allowCross = true;
-                            requiresPort = true;
-                        }
-                        else if (defKind == wolvrix::lib::grh::OperationKind::kMemoryReadPort)
-                        {
-                            if (phaseB.cuttableMemReadOps.contains(defOpId))
-                            {
-                                allowCross = true;
-                                requiresPort = true;
-                            }
-                            else
-                            {
-                                allowCross = false;
-                            }
-                        }
-                        else if (defKind == wolvrix::lib::grh::OperationKind::kConstant)
-                        {
-                            allowCross = true;
-                            requiresPort = false;
-                        }
-                        else if (defIsResultProducingEffect)
-                        {
-                            allowCross = true;
-                            requiresPort = true;
-                        }
-                        else
-                        {
-                            allowCross = false;
-                        }
-                    }
-                    else if (val.isInput() || inoutInputValues.find(value) != inoutInputValues.end())
-                    {
-                        allowCross = true;
-                        requiresPort = true;
-                    }
-
+                    const uint32_t defPart = opPartition.at(defOpId);
                     if (!allowCross)
                     {
                         hasForbiddenCross = true;
                         ++forbiddenCrossCount;
-                        if (defKindKnown)
-                        {
-                            forbiddenCrossByDefKind[defKind] += 1;
-                        }
-                        if (defKindKnown && defKind == wolvrix::lib::grh::OperationKind::kMemoryReadPort)
+                        ++forbiddenCrossByDefKind[defKind];
+                        if (defKind == grh::OperationKind::kMemoryReadPort)
                         {
                             ++forbiddenMemoryReadCrossCount;
                         }
@@ -7042,7 +7018,6 @@ namespace wolvrix::lib::transform
                             sample.value = value;
                             sample.defOp = defOpId;
                             sample.defKind = defKind;
-                            sample.defKindKnown = defKindKnown;
                             sample.useOp = user.operation;
                             sample.srcPart = defPart;
                             sample.dstPart = usePart;
@@ -7165,9 +7140,7 @@ namespace wolvrix::lib::transform
                 detail << "repcut phase-e forbidden[" << i << "]"
                        << " value=" << formatValueId(sample.value)
                        << " value_symbol=" << value.symbolText()
-                       << " def_kind="
-                       << (sample.defKindKnown ? std::string(wolvrix::lib::grh::toString(sample.defKind))
-                                               : std::string("<unknown>"))
+                       << " def_kind=" << wolvrix::lib::grh::toString(sample.defKind)
                        << " src_part=" << sample.srcPart
                        << " dst_part=" << sample.dstPart
                        << " def_op=" << formatOperationRef(*graph, sample.defOp)
@@ -7242,34 +7215,12 @@ namespace wolvrix::lib::transform
                 " partition_count=" + std::to_string(partitionOps.size()) +
                 " op_partitioned=" + std::to_string(opPartition.size()) +
                 " cross_values_need_ports=" + std::to_string(crossNeedsPortCount));
-        struct DefInfo
-        {
-            uint32_t owner = std::numeric_limits<uint32_t>::max();
-            uint32_t count = 0;
-        };
-
-        const auto values = graph->values();
-        std::unordered_map<wolvrix::lib::grh::ValueId, ValueInfo, wolvrix::lib::grh::ValueIdHash> valueInfos;
-        valueInfos.reserve(values.size());
-        for (const auto valueId : values)
-        {
-            valueInfos.emplace(valueId, captureValueInfo(*graph, valueId));
-        }
-        logInfo("repcut phase-e rebuild: captured value metadata values=" +
-                std::to_string(valueInfos.size()) +
-                " elapsed_ms=" + std::to_string(msSince(phaseERebuildStart)));
-
         for (const auto opId : graph->operations())
         {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-            if (op.kind() != wolvrix::lib::grh::OperationKind::kConstant)
+            if (graph->opKind(opId) != grh::OperationKind::kConstant) continue;
+            for (const auto resultValue : graph->opResults(opId))
             {
-                continue;
-            }
-            for (const auto resultValue : op.results())
-            {
-                const wolvrix::lib::grh::Value value = graph->getValue(resultValue);
-                for (const auto &user : value.users())
+                for (const auto &user : graph->valueUsers(resultValue))
                 {
                     auto itUserSet = opPartitionSet.find(user.operation);
                     if (itUserSet == opPartitionSet.end() || itUserSet->second.empty())
@@ -7294,18 +7245,14 @@ namespace wolvrix::lib::transform
         std::size_t dpicImportMisses = 0;
         for (const auto opId : graph->operations())
         {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-            if (op.kind() != wolvrix::lib::grh::OperationKind::kDpicCall)
-            {
-                continue;
-            }
+            if (graph->opKind(opId) != grh::OperationKind::kDpicCall) continue;
             auto itSet = opPartitionSet.find(opId);
             if (itSet == opPartitionSet.end() || itSet->second.empty())
             {
                 continue;
             }
 
-            const wolvrix::lib::grh::OperationId importOpId = findMatchingDpicImport(*graph, op);
+            const auto importOpId = findMatchingDpicImport(*graph, graph->getOperation(opId));
             if (!importOpId.valid())
             {
                 ++dpicImportMisses;
@@ -7328,37 +7275,6 @@ namespace wolvrix::lib::transform
         logInfo("repcut phase-e rebuild: dpi import propagation done assigned=" +
                 std::to_string(dpicImportAssignments) +
                 " missing=" + std::to_string(dpicImportMisses) +
-                " elapsed_ms=" + std::to_string(msSince(phaseERebuildStart)));
-
-        std::unordered_map<wolvrix::lib::grh::ValueId, DefInfo, wolvrix::lib::grh::ValueIdHash> defInfo;
-        defInfo.reserve(values.size());
-        for (std::size_t p = 0; p < partitionOps.size(); ++p)
-        {
-            for (const auto opId : partitionOps[p])
-            {
-                const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-                for (const auto resultValue : op.results())
-                {
-                    if (!resultValue.valid())
-                    {
-                        continue;
-                    }
-                    auto &info = defInfo[resultValue];
-                    if (info.count == 0)
-                    {
-                        info.owner = static_cast<uint32_t>(p);
-                        info.count = 1;
-                    }
-                    else if (info.owner != p)
-                    {
-                        info.owner = std::numeric_limits<uint32_t>::max();
-                        info.count += 1;
-                    }
-                }
-            }
-        }
-        logInfo("repcut phase-e rebuild: def ownership table ready defs=" +
-                std::to_string(defInfo.size()) +
                 " elapsed_ms=" + std::to_string(msSince(phaseERebuildStart)));
 
         std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> origInputs;
@@ -7413,13 +7329,6 @@ namespace wolvrix::lib::transform
 
         auto primaryOwnerOfValue =
             [&](wolvrix::lib::grh::ValueId valueId) -> std::optional<uint32_t> {
-            auto it = defInfo.find(valueId);
-            if (it != defInfo.end() &&
-                it->second.owner != std::numeric_limits<uint32_t>::max())
-            {
-                return it->second.owner;
-            }
-
             const wolvrix::lib::grh::OperationId defOp = graph->valueDef(valueId);
             if (!defOp.valid())
             {
@@ -7507,8 +7416,7 @@ namespace wolvrix::lib::transform
                     resetStampVector(localInMarks, localInStamp);
                     for (const auto opId : partitionOps[p])
                     {
-                        const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-                        for (const auto operand : op.operands())
+                        for (const auto operand : graph->opOperands(opId))
                         {
                             if (!operand.valid()) continue;
                             appendUniqueValue(partRequiredValueCandidates[p], localReqMarks, localReqStamp, operand);
@@ -7530,7 +7438,7 @@ namespace wolvrix::lib::transform
                                 }
                             }
                         }
-                        for (const auto resultValue : op.results())
+                        for (const auto resultValue : graph->opResults(opId))
                         {
                             if (!resultValue.valid()) continue;
                             appendUniqueValue(partRequiredValueCandidates[p], localReqMarks, localReqStamp, resultValue);
@@ -7599,6 +7507,16 @@ namespace wolvrix::lib::transform
             }
         }
 
+        // Only ports and boundary links need a metadata snapshot when
+        // the original graph is replaced. Interior values are cloned directly.
+        std::unordered_map<grh::ValueId, ValueInfo, grh::ValueIdHash> valueInfos;
+        valueInfos.reserve(boundaryValues.size() + origInputs.size() + origOutputs.size());
+        for (const auto *ids : {&boundaryValues, &origInputs, &origOutputs})
+        {
+            for (const auto valueId : *ids)
+                if (valueId.valid()) valueInfos.try_emplace(valueId, captureValueInfo(*graph, valueId));
+        }
+
         std::unordered_map<wolvrix::lib::grh::ValueId, uint32_t, wolvrix::lib::grh::ValueIdHash> ownerByValue;
         std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::OperationId, wolvrix::lib::grh::ValueIdHash>
             defOpByValue;
@@ -7620,7 +7538,7 @@ namespace wolvrix::lib::transform
                 continue;
             }
             defOpByValue.emplace(valueId, defOp);
-            defKindByValue.emplace(valueId, graph->getOperation(defOp).kind());
+            defKindByValue.emplace(valueId, graph->opKind(defOp));
         }
 
         std::unordered_map<wolvrix::lib::grh::ValueId, PartitionSet, wolvrix::lib::grh::ValueIdHash> consumerPartsByValue;
@@ -7783,6 +7701,12 @@ namespace wolvrix::lib::transform
             preallocatedPartNames[p] =
                 uniqueGraphName(design(), graph->symbol() + "_repcut_part" + std::to_string(p));
             preallocatedPartGraphs[p] = &design().createGraph(preallocatedPartNames[p]);
+            if (options_.scopeGeneratedOps)
+            {
+                // Clones retain their source symbols. Later passes may allocate local anonymous
+                // operations whose ordinary names would alias source operations in other parts.
+                preallocatedPartGraphs[p]->setInternalOpPrefix("repcut_local_" + std::to_string(p));
+            }
         }
 
         std::vector<std::string> cloneErrors(partitionOps.size());

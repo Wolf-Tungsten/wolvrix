@@ -642,15 +642,7 @@ namespace wolvrix::lib::transform
         std::size_t totalRewrittenSinks = 0;
         std::size_t totalGraphsTouched = 0;
 
-        for (const auto &graphName : design().graphOrder())
-        {
-            Graph *graphPtr = design().findGraph(graphName);
-            if (!graphPtr)
-            {
-                continue;
-            }
-            Graph &graph = *graphPtr;
-
+        const auto foldOnce = [&](Graph &graph) {
             struct LatchGroup
             {
                 OperationId declOp;
@@ -742,7 +734,7 @@ namespace wolvrix::lib::transform
 
             if (latches.empty())
             {
-                continue;
+                return false;
             }
 
             std::vector<std::string> sortedSyms;
@@ -759,7 +751,7 @@ namespace wolvrix::lib::transform
             for (const std::string &latchSym : sortedSyms)
             {
                 const LatchGroup &lg = latches.at(latchSym);
-                if (!lg.declOp.valid() || lg.width != 1 || lg.writePorts.size() != 1u || lg.readPorts.empty())
+                if (!lg.declOp.valid() || lg.width != 1 || lg.writePorts.size() != 1u)
                 {
                     continue;
                 }
@@ -984,7 +976,7 @@ namespace wolvrix::lib::transform
                         break;
                     }
                 }
-                if (!readPatternOk || qQueue.empty())
+                if (!readPatternOk)
                 {
                     continue;
                 }
@@ -1041,7 +1033,7 @@ namespace wolvrix::lib::transform
                         vec.push_back(user.operandIndex);
                     }
                 }
-                if (!readPatternOk || leafOpsOrder.empty())
+                if (!readPatternOk)
                 {
                     continue;
                 }
@@ -1288,7 +1280,6 @@ namespace wolvrix::lib::transform
 
             if (graphFolded > 0)
             {
-                ++totalGraphsTouched;
                 // Worklist cleanup of dead ICG / !CK / Q ops and unused internal values.
                 std::unordered_set<OperationId, OperationIdHash> erasedOps;
                 std::vector<OperationId> worklist(deadSeedOps.rbegin(), deadSeedOps.rend());
@@ -1392,6 +1383,17 @@ namespace wolvrix::lib::transform
                 }
                 graph.freeze();
             }
+            // Folding a child gate can leave its parent without readers.
+            return graphFolded > 0 && graphFolded < latches.size();
+        };
+
+        for (const auto &graphName : design().graphOrder())
+        {
+            Graph *graph = design().findGraph(graphName);
+            if (!graph) continue;
+            const auto before = totalFoldedLatches;
+            while (foldOnce(*graph)) {}
+            if (totalFoldedLatches != before) ++totalGraphsTouched;
         }
 
         if (totalFoldedLatches > 0)

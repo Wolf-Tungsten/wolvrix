@@ -45,6 +45,8 @@ namespace wolvrix::lib::transform
         // graphs, skip piece construction, hypergraph construction, HGR disk output,
         // and post-partition static feature summaries.
         bool fastReplayMaterializeOnly = false;
+        // Separate partition-local helpers from source operation names in native PGO.
+        bool scopeGeneratedOps = false;
         // Independent GrhSIM initial construction. The ordinary solver result
         // supplies structural budgets and a fallback, never core labels.
         std::string initialAssignment = "solver";

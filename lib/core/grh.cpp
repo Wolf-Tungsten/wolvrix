@@ -3154,7 +3154,7 @@ namespace wolvrix::lib::grh
 
     SymbolId Graph::makeInternalOpSym()
     {
-        std::string base = Graph::makeInternalBase("op");
+        std::string base = internalOpPrefix_ + Graph::makeInternalBase("op");
         for (;;)
         {
             std::string candidate = base;

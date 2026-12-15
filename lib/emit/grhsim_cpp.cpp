@@ -1,6 +1,7 @@
 #include "core/behavior_state_group.hpp"
 #include "core/behavior_compute_group.hpp"
 #include "core/decode_table.hpp"
+#include "core/mux1h.hpp"
 #include "emit/grhsim_cpp.hpp"
 #include "grhsim_compiler_compat.hpp"
 #include "grhsim_bool_lane_pack.hpp"
@@ -2025,7 +2026,7 @@ namespace wolvrix::lib::emit
             const double w = std::clamp(
                 adjHot + coldWeight + 1.25 * concatFields + extraUnits,
                 1.0,
-                240.0);
+                static_cast<double>(std::numeric_limits<std::uint16_t>::max()) / 16.0);
             const auto q4 = static_cast<std::int64_t>(std::llround(16.0 * w));
             return static_cast<std::uint32_t>(std::clamp<std::int64_t>(q4, 1, 65535));
         }
@@ -5602,6 +5603,7 @@ namespace wolvrix::lib::emit
             std::array<std::size_t, static_cast<std::size_t>(ValueSlotScalarKind::kCount)> stateLogicScalarBaseOffsets{};
             std::map<std::size_t, std::size_t> stateLogicWideSlotCountsByWords;
             std::vector<StateLogicPhysicalField> stateLogicPhysicalFieldOrder;
+            std::vector<std::size_t> stateBoolPhysIndexByLogicSlot;
             std::map<std::size_t, std::size_t> stateLogicWideBaseOffsetsByWords;
             std::size_t stateLogicStorageBytes = 0;
             std::array<std::size_t, static_cast<std::size_t>(ValueSlotScalarKind::kCount)> stateMemoryScalarSlotCounts{};
@@ -7317,6 +7319,21 @@ namespace wolvrix::lib::emit
                 }
                 tierBegin = tierEnd;
             }
+            const std::size_t boolCount =
+                model.stateLogicScalarSlotCounts[static_cast<std::size_t>(ValueSlotScalarKind::kBool)];
+            model.stateBoolPhysIndexByLogicSlot.assign(boolCount, kInvalidIndex);
+            for (std::size_t physIdx = 0; physIdx < model.stateLogicPhysicalFieldOrder.size(); ++physIdx)
+            {
+                const auto &f = model.stateLogicPhysicalFieldOrder[physIdx];
+                if (!f.wide && f.scalarKind == ValueSlotScalarKind::kBool)
+                {
+                    if (f.slotIndex >= model.stateBoolPhysIndexByLogicSlot.size())
+                    {
+                        model.stateBoolPhysIndexByLogicSlot.resize(f.slotIndex + 1u, kInvalidIndex);
+                    }
+                    model.stateBoolPhysIndexByLogicSlot[f.slotIndex] = physIdx;
+                }
+            }
         }
 
         // Accumulate bank increments take a contiguous run of 64-bit value
@@ -7401,6 +7418,11 @@ namespace wolvrix::lib::emit
 
                 const ValueId valueId = entry.valueId;
                 if (!model.materializedValues.contains(valueId) || graph.valueType(valueId) != ValueType::Logic)
+                {
+                    continue;
+                }
+                if (model.directStateReadSymbolByValue.contains(valueId) &&
+                    !valueNeedsTrackedChange(model, valueId))
                 {
                     continue;
                 }
@@ -13947,23 +13969,49 @@ namespace wolvrix::lib::emit
                         !isWideLogicValue(graph, resultValue) &&
                         graph.valueWidth(resultValue) == state.width &&
                         graph.valueSigned(resultValue) == state.isSigned &&
-                        valueNeedsTrackedChange(model, resultValue) &&
                         !protectedValues.contains(resultValue) &&
                         !model.packedArrayLaneViewByValue.contains(resultValue) &&
                         !isRegToMemIntentBypassOp(model, opId);
 
-                    const auto boundaryIt = model.boundaryFanoutByValue.find(resultValue);
-                    rawEligible = rawEligible &&
-                                  boundaryIt != model.boundaryFanoutByValue.end() &&
-                                  !boundaryIt->second.empty();
                     if (rawEligible)
                     {
+                        const auto boundaryIt = model.boundaryFanoutByValue.find(resultValue);
+                        const std::vector<uint32_t> emptyBoundary;
+                        const auto &expectedBoundary =
+                            (boundaryIt != model.boundaryFanoutByValue.end()) ? boundaryIt->second : emptyBoundary;
                         std::vector<uint32_t> userActiveIds;
+                        bool hasAnyEligibleUser = false;
                         for (const auto &user : graph.valueUsers(resultValue))
                         {
                             const OperationId userOpId = user.operation;
+                            if (!userOpId.valid())
+                            {
+                                rawEligible = false;
+                                break;
+                            }
+                            if (model.coldEventSinkOps.contains(userOpId))
+                            {
+                                const Operation coldOp = graph.getOperation(userOpId);
+                                const auto coldOpnds = coldOp.operands();
+                                const std::size_t evCnt =
+                                    getAttribute<std::vector<std::string>>(coldOp, "eventEdge")
+                                        .value_or(std::vector<std::string>{})
+                                        .size();
+                                const std::size_t argEnd =
+                                    coldOpnds.size() >= evCnt ? (coldOpnds.size() - evCnt) : coldOpnds.size();
+                                // Decoupled cold event sinks execute after all compute batches and strictly before
+                                // commit/accumulate; data arguments (operandIndex in [1, argEnd)) can read visible
+                                // state directly without allocating value slots or waking compute supernodes on commit.
+                                if (user.operandIndex >= 1u && user.operandIndex < argEnd)
+                                {
+                                    hasAnyEligibleUser = true;
+                                    continue;
+                                }
+                                rawEligible = false;
+                                break;
+                            }
                             const uint32_t userSupernode =
-                                userOpId.valid() && userOpId.index < supernodeByOp.size()
+                                userOpId.index < supernodeByOp.size()
                                     ? supernodeByOp[userOpId.index]
                                     : kNoSupernode;
                             if (userSupernode == kNoSupernode || userSupernode == supernodeId ||
@@ -13974,13 +14022,25 @@ namespace wolvrix::lib::emit
                                 rawEligible = false;
                                 break;
                             }
+                            hasAnyEligibleUser = true;
                             userActiveIds.push_back(
                                 static_cast<uint32_t>(model.activeIdBySupernode[userSupernode]));
                         }
                         if (rawEligible)
                         {
                             sortUniqueVector(userActiveIds);
-                            rawEligible = userActiveIds == boundaryIt->second;
+                            if (userActiveIds.empty())
+                            {
+                                rawEligible = hasAnyEligibleUser &&
+                                              expectedBoundary.empty() &&
+                                              !valueNeedsTrackedChange(model, resultValue);
+                            }
+                            else
+                            {
+                                rawEligible = valueNeedsTrackedChange(model, resultValue) &&
+                                              !expectedBoundary.empty() &&
+                                              userActiveIds == expectedBoundary;
+                            }
                         }
                     }
 
@@ -15964,6 +16024,7 @@ namespace wolvrix::lib::emit
                     {
                         const OperationKind kind = graph.opKind(opId);
                         if (isCommitPhaseOpKind(kind) || isRegToMemIntentBypassOp(model, opId) ||
+                            model.coldEventSinkOps.contains(opId) ||
                             kind == OperationKind::kConstant)
                         {
                             continue;
@@ -16409,6 +16470,18 @@ namespace wolvrix::lib::emit
             if (model.coveredStateViewInline)
                 if (const auto view = model.coveredStateViews.find(value); view != model.coveredStateViews.end() && view->second.inlineValue)
                     return view->second.expression;
+            if (const auto directIt = model.directStateReadSymbolByValue.find(value);
+                directIt != model.directStateReadSymbolByValue.end())
+            {
+                if (const auto stateIt = model.stateBySymbol.find(directIt->second);
+                    stateIt != model.stateBySymbol.end())
+                {
+                    const auto ref = stateRef(stateIt->second);
+                    return model.directInvertedBoolStateValues.contains(value)
+                        ? "(!static_cast<bool>(" + ref + "))"
+                        : ref;
+                }
+            }
             if (auto it = model.inputFieldByValue.find(value); it != model.inputFieldByValue.end())
             {
                 return it->second;
@@ -16466,6 +16539,18 @@ namespace wolvrix::lib::emit
             if (model.coveredStateViewInline)
                 if (const auto view = model.coveredStateViews.find(value); view != model.coveredStateViews.end() && view->second.inlineValue)
                     return view->second.expression;
+            if (const auto directIt = model.directStateReadSymbolByValue.find(value);
+                directIt != model.directStateReadSymbolByValue.end())
+            {
+                if (const auto stateIt = model.stateBySymbol.find(directIt->second);
+                    stateIt != model.stateBySymbol.end())
+                {
+                    const auto ref = stateRef(stateIt->second);
+                    return model.directInvertedBoolStateValues.contains(value)
+                        ? "(!static_cast<bool>(" + ref + "))"
+                        : ref;
+                }
+            }
             if (const auto zeroIt = model.provedZeroExprByValue.find(value);
                 zeroIt != model.provedZeroExprByValue.end())
             {
@@ -23665,10 +23750,26 @@ template<class Index>
                                           suppressChangePropagation);
         }
 
+        struct Mux1HWordBitSlice
+        {
+            ValueId baseValue;
+            std::size_t wordIndex = 0;
+            std::uint8_t bitInWord = 0;
+
+            bool operator==(const Mux1HWordBitSlice &other) const noexcept
+            {
+                return baseValue == other.baseValue &&
+                       wordIndex == other.wordIndex &&
+                       bitInWord == other.bitInWord;
+            }
+        };
+
         struct Mux1HSelectorDesc
         {
             ValueId selector;
             std::optional<std::size_t> boolSlotIndex;
+            std::optional<std::size_t> stateBoolPhysIndex;
+            std::optional<Mux1HWordBitSlice> wordBitSlice;
             bool selectOnTrue = true;
             bool isMaskWord0 = false;
         };
@@ -23831,6 +23932,156 @@ template<class Index>
                 return it->second.slotIndex;
             };
 
+            const auto resolveStateBoolPhys = [&](ValueId sel, std::size_t rootPos) -> std::optional<std::size_t> {
+                if (graph.valueType(sel) != ValueType::Logic || graph.valueWidth(sel) != 1 ||
+                    isEventValue(model, sel) || model.directInvertedBoolStateValues.contains(sel) ||
+                    model.coveredStateViews.contains(sel))
+                {
+                    return std::nullopt;
+                }
+                std::string stateSym;
+                if (const auto directIt = model.directStateReadSymbolByValue.find(sel);
+                    directIt != model.directStateReadSymbolByValue.end())
+                {
+                    stateSym = directIt->second;
+                }
+                else if (!isMaterializedValue(model, sel))
+                {
+                    const OperationId defId = graph.valueDef(sel);
+                    const auto posIt = defId.valid() ? position.find(defId) : position.end();
+                    if (defId.valid() && posIt != position.end() && posIt->second < rootPos)
+                    {
+                        const Operation defOp = graph.getOperation(defId);
+                        if (defOp.kind() == OperationKind::kRegisterReadPort ||
+                            defOp.kind() == OperationKind::kLatchReadPort)
+                        {
+                            const char *attr = defOp.kind() == OperationKind::kRegisterReadPort
+                                ? "regSymbol"
+                                : "latchSymbol";
+                            if (const auto sym = getAttribute<std::string>(defOp, attr))
+                            {
+                                stateSym = *sym;
+                            }
+                        }
+                    }
+                }
+                if (stateSym.empty())
+                {
+                    return std::nullopt;
+                }
+                const auto stateIt = model.stateBySymbol.find(stateSym);
+                if (stateIt == model.stateBySymbol.end())
+                {
+                    return std::nullopt;
+                }
+                const StateDecl &state = stateIt->second;
+                if (state.regToMemIntentStorage || state.kind == StateDecl::Kind::Memory ||
+                    isWideLogicWidth(state.width) || state.scalarKind != ValueSlotScalarKind::kBool ||
+                    state.logicSlotIndex >= model.stateBoolPhysIndexByLogicSlot.size())
+                {
+                    return std::nullopt;
+                }
+                const std::size_t physIdx = model.stateBoolPhysIndexByLogicSlot[state.logicSlotIndex];
+                if (physIdx == kInvalidIndex || physIdx >= model.stateLogicPhysicalFieldOrder.size())
+                {
+                    return std::nullopt;
+                }
+                const auto &physField = model.stateLogicPhysicalFieldOrder[physIdx];
+                if (physField.wide || physField.scalarKind != ValueSlotScalarKind::kBool ||
+                    physField.slotIndex != state.logicSlotIndex)
+                {
+                    return std::nullopt;
+                }
+                return physIdx;
+            };
+
+            const auto resolveWordBitSlice = [&](ValueId sel, std::size_t rootPos)
+                -> std::optional<Mux1HWordBitSlice>
+            {
+                if (graph.valueType(sel) != ValueType::Logic || graph.valueWidth(sel) != 1 ||
+                    isEventValue(model, sel) || model.directInvertedBoolStateValues.contains(sel) ||
+                    model.coveredStateViews.contains(sel))
+                {
+                    return std::nullopt;
+                }
+                ValueId cur = sel;
+                std::size_t before = rootPos;
+                while (true)
+                {
+                    const OperationId defId = graph.valueDef(cur);
+                    const auto posIt = defId.valid() ? position.find(defId) : position.end();
+                    if (!defId.valid() || posIt == position.end() || posIt->second >= before)
+                    {
+                        return std::nullopt;
+                    }
+                    const Operation defOp = graph.getOperation(defId);
+                    if (defOp.kind() == OperationKind::kAssign && defOp.operands().size() == 1u &&
+                        defOp.results().size() == 1u && graph.valueWidth(defOp.operands()[0]) == 1)
+                    {
+                        before = posIt->second;
+                        cur = defOp.operands()[0];
+                        continue;
+                    }
+                    if ((defOp.kind() == OperationKind::kSliceStatic && defOp.operands().size() == 1u &&
+                         defOp.results().size() == 1u) ||
+                        (defOp.kind() == OperationKind::kSliceDynamic && defOp.operands().size() == 2u &&
+                         defOp.results().size() == 1u))
+                    {
+                        const ValueId baseVal = defOp.operands()[0];
+                        const int32_t baseWidth = graph.valueWidth(baseVal);
+                        int64_t bit = -1;
+                        int64_t endBit = -1;
+                        if (defOp.kind() == OperationKind::kSliceStatic)
+                        {
+                            const auto *bitPtr = getOpAttrPtr<int64_t>(graph, defId, "sliceStart");
+                            bit = bitPtr != nullptr ? *bitPtr : 0;
+                            const auto *endPtr = getOpAttrPtr<int64_t>(graph, defId, "sliceEnd");
+                            endBit = endPtr != nullptr ? *endPtr : bit;
+                        }
+                        else if (baseWidth > 0 &&
+                                 getAttribute<int64_t>(defOp, "sliceWidth").value_or(1) == 1)
+                        {
+                            if (const auto constStart = constLogicIndexValue(
+                                    graph, defOp.operands()[1], static_cast<std::size_t>(baseWidth) + 1u);
+                                constStart.has_value() && *constStart < static_cast<std::size_t>(baseWidth))
+                            {
+                                bit = static_cast<int64_t>(*constStart);
+                                endBit = bit;
+                            }
+                        }
+                        if (baseWidth < 4 || bit < 0 || bit >= baseWidth || endBit != bit ||
+                            model.coveredStateViews.contains(baseVal) ||
+                            model.directInvertedBoolStateValues.contains(baseVal) ||
+                            !canReadValueAt(baseVal, rootPos))
+                        {
+                            return std::nullopt;
+                        }
+                        const std::size_t uBit = static_cast<std::size_t>(bit);
+                        return Mux1HWordBitSlice{
+                            .baseValue = baseVal,
+                            .wordIndex = uBit / 64u,
+                            .bitInWord = static_cast<std::uint8_t>(uBit % 64u),
+                        };
+                    }
+                    return std::nullopt;
+                }
+            };
+
+            const auto makeSelectorDesc = [&](ValueId sel,
+                                              bool selectOnTrue,
+                                              bool isMaskWord0,
+                                              std::size_t rootPos) -> Mux1HSelectorDesc {
+                const bool plainTrue = !isMaskWord0 && selectOnTrue;
+                return Mux1HSelectorDesc{
+                    .selector = sel,
+                    .boolSlotIndex = plainTrue ? resolveBoolSlot(sel) : std::nullopt,
+                    .stateBoolPhysIndex = plainTrue ? resolveStateBoolPhys(sel, rootPos) : std::nullopt,
+                    .wordBitSlice = plainTrue ? resolveWordBitSlice(sel, rootPos) : std::nullopt,
+                    .selectOnTrue = selectOnTrue,
+                    .isMaskWord0 = isMaskWord0,
+                };
+            };
+
             struct RawTreeCandidate
             {
                 OperationId rootOp;
@@ -23868,9 +24119,21 @@ template<class Index>
                     continue;
                 }
 
-                std::vector<ValueId> worklist{root.operands()[1], root.operands()[0]};
-                std::vector<OperationId> treeInternalOps;
-                std::unordered_set<OperationId, OperationIdHash> visitedOps;
+                auto read = mux1h::analyze(graph, rootId,
+                    [&](OperationId id, ValueId v) {
+                        return position.contains(id) && !priorityMuxPlan.absorbed.contains(id) &&
+                               !priorityMuxPlan.roots.contains(id) && !claimedInternal.contains(id) &&
+                               !isMaterializedValue(model, v) && !valueNeedsTrackedChange(model, v) &&
+                               !model.coveredStateViews.contains(v) && !model.directInvertedBoolStateValues.contains(v);
+                    }, isZeroChoice,
+                    [&](OperationId id, ValueId lhs, ValueId rhs) -> std::optional<mux1h::Arm> {
+                        const bool right = model.allBitsEqualValues.contains(rhs);
+                        if (!right && !model.allBitsEqualValues.contains(lhs)) return std::nullopt;
+                        const auto mask = peelBroadcastMaskSelector(
+                            graph, model, position, right ? rhs : lhs, position.at(id));
+                        return mux1h::Arm{{mask.value, mask.selectOnTrue, mask.isMaskWord0}, right ? lhs : rhs};
+                    });
+                if (!read) continue;
                 struct LeafPair
                 {
                     Mux1HSelectorDesc sel;
@@ -23878,169 +24141,191 @@ template<class Index>
                     std::optional<ValueId> altSel1Bit;
                 };
                 std::vector<LeafPair> leaves;
-                bool ok = true;
-
-                while (!worklist.empty())
+                leaves.reserve(read->arms.size());
+                for (const auto &arm : read->arms)
                 {
-                    const ValueId v = worklist.back();
-                    worklist.pop_back();
-                    const OperationId defId = graph.valueDef(v);
-                    if (!defId.valid() || !position.contains(defId) || visitedOps.contains(defId) ||
-                        priorityMuxPlan.absorbed.contains(defId) || priorityMuxPlan.roots.contains(defId) ||
-                        claimedInternal.contains(defId) ||
-                        isMaterializedValue(model, v) || valueNeedsTrackedChange(model, v) ||
-                        model.coveredStateViews.contains(v) || model.directInvertedBoolStateValues.contains(v) ||
-                        graph.getValue(v).users().size() != 1u ||
-                        graph.valueType(v) != ValueType::Logic || graph.valueWidth(v) != width)
-                    {
-                        ok = false;
-                        break;
-                    }
-                    const Operation defOp = graph.getOperation(defId);
-                    if (defOp.kind() == OperationKind::kOr && defOp.operands().size() == 2u &&
-                        defOp.results().size() == 1u)
-                    {
-                        visitedOps.insert(defId);
-                        treeInternalOps.push_back(defId);
-                        worklist.push_back(defOp.operands()[1]);
-                        worklist.push_back(defOp.operands()[0]);
-                    }
-                    else if (defOp.kind() == OperationKind::kMux && defOp.operands().size() == 3u &&
-                             defOp.results().size() == 1u &&
-                             isScalarLogicValue(graph, defOp.operands()[0]) &&
-                             graph.valueWidth(defOp.operands()[0]) == 1 &&
-                             graph.valueType(defOp.operands()[1]) == ValueType::Logic &&
-                             graph.valueWidth(defOp.operands()[1]) == width &&
-                             graph.valueWidth(defOp.operands()[2]) == width &&
-                             isZeroChoice(defOp.operands()[2]))
-                    {
-                        visitedOps.insert(defId);
-                        treeInternalOps.push_back(defId);
-                        leaves.push_back(LeafPair{
-                            .sel = Mux1HSelectorDesc{
-                                .selector = defOp.operands()[0],
-                                .boolSlotIndex = resolveBoolSlot(defOp.operands()[0]),
-                                .selectOnTrue = true,
-                                .isMaskWord0 = false,
-                            },
-                            .data = defOp.operands()[1],
-                            .altSel1Bit = std::nullopt,
-                        });
-                    }
-                    else if (width == 1 && defOp.kind() == OperationKind::kAnd && defOp.operands().size() == 2u &&
-                             defOp.results().size() == 1u &&
-                             graph.valueWidth(defOp.operands()[0]) == 1 &&
-                             graph.valueWidth(defOp.operands()[1]) == 1)
-                    {
-                        visitedOps.insert(defId);
-                        treeInternalOps.push_back(defId);
-                        const ValueId op0 = defOp.operands()[0];
-                        const ValueId op1 = defOp.operands()[1];
-                        const auto s0 = resolveBoolSlot(op0);
-                        const auto s1 = resolveBoolSlot(op1);
-                        const bool preferOp1 = !s0.has_value() && s1.has_value();
-                        const ValueId primary = preferOp1 ? op1 : op0;
-                        const ValueId secondary = preferOp1 ? op0 : op1;
-                        leaves.push_back(LeafPair{
-                            .sel = Mux1HSelectorDesc{
-                                .selector = primary,
-                                .boolSlotIndex = preferOp1 ? s1 : s0,
-                                .selectOnTrue = true,
-                                .isMaskWord0 = false,
-                            },
-                            .data = secondary,
-                            .altSel1Bit = (s0.has_value() && s1.has_value())
-                                              ? std::optional<ValueId>(secondary)
-                                              : std::nullopt,
-                        });
-                    }
-                    else if (width > 1 && defOp.kind() == OperationKind::kAnd && defOp.operands().size() == 2u &&
-                             defOp.results().size() == 1u &&
-                             graph.valueWidth(defOp.operands()[0]) == width &&
-                             graph.valueWidth(defOp.operands()[1]) == width)
-                    {
-                        std::optional<std::size_t> maskIdx;
-                        if (model.allBitsEqualValues.contains(defOp.operands()[1]))
-                            maskIdx = 1u;
-                        else if (model.allBitsEqualValues.contains(defOp.operands()[0]))
-                            maskIdx = 0u;
-                        if (!maskIdx.has_value())
-                        {
-                            ok = false;
-                            break;
-                        }
-                        const ValueId maskVal = defOp.operands()[*maskIdx];
-                        const ValueId dataVal = defOp.operands()[1u - *maskIdx];
-                        const auto peeled = peelBroadcastMaskSelector(
-                            graph, model, position, maskVal, position.at(defId));
-                        visitedOps.insert(defId);
-                        treeInternalOps.push_back(defId);
-                        leaves.push_back(LeafPair{
-                            .sel = Mux1HSelectorDesc{
-                                .selector = peeled.value,
-                                .boolSlotIndex = (!peeled.isMaskWord0 && peeled.selectOnTrue)
-                                                     ? resolveBoolSlot(peeled.value)
-                                                     : std::nullopt,
-                                .selectOnTrue = peeled.selectOnTrue,
-                                .isMaskWord0 = peeled.isMaskWord0,
-                            },
-                            .data = dataVal,
-                            .altSel1Bit = std::nullopt,
-                        });
-                    }
-                    else
-                    {
-                        ok = false;
-                        break;
-                    }
-                }
-
-                if (!ok || leaves.size() < 16u)
-                {
-                    continue;
+                    const auto &sel = arm.selector;
+                    const bool alternate = arm.interchangeable && !isEventValue(model, sel.value) &&
+                                           !isEventValue(model, arm.data);
+                    leaves.push_back({makeSelectorDesc(sel.value, sel.selectOnTrue, sel.isMaskWord0, i),
+                                      arm.data, alternate ? std::optional<ValueId>(arm.data) : std::nullopt});
                 }
 
                 if (width == 1)
                 {
-                    std::vector<std::size_t> allSlots;
-                    allSlots.reserve(leaves.size() * 2u);
-                    for (const auto &leaf : leaves)
-                    {
-                        if (leaf.sel.boolSlotIndex.has_value())
-                            allSlots.push_back(*leaf.sel.boolSlotIndex);
-                        if (leaf.altSel1Bit.has_value())
+                    std::unordered_map<std::size_t, std::size_t> boolSlotCounts;
+                    std::unordered_map<std::size_t, std::size_t> statePhysCounts;
+                    std::map<std::pair<std::uint32_t, std::size_t>, std::uint64_t> wordBitMasks;
+                    std::map<std::pair<std::uint32_t, std::size_t>, bool> wordHasCollision;
+                    std::unordered_map<ValueId, std::size_t, ValueIdHash> chosenSelectorCount;
+                    std::vector<std::optional<Mux1HSelectorDesc>> altDescs(leaves.size());
+
+                    const auto recordDesc = [&](const Mux1HSelectorDesc &d) {
+                        if (d.boolSlotIndex.has_value())
                         {
-                            if (const auto sAlt = resolveBoolSlot(*leaf.altSel1Bit))
-                                allSlots.push_back(*sAlt);
+                            ++boolSlotCounts[*d.boolSlotIndex];
+                        }
+                        if (d.stateBoolPhysIndex.has_value())
+                        {
+                            ++statePhysCounts[*d.stateBoolPhysIndex];
+                        }
+                        if (d.wordBitSlice.has_value())
+                        {
+                            const auto key = std::make_pair(
+                                d.wordBitSlice->baseValue.index,
+                                d.wordBitSlice->wordIndex);
+                            const std::uint64_t bitMask = UINT64_C(1) << d.wordBitSlice->bitInWord;
+                            std::uint64_t &mask = wordBitMasks[key];
+                            if ((mask & bitMask) != 0u)
+                            {
+                                wordHasCollision[key] = true;
+                            }
+                            mask |= bitMask;
+                        }
+                    };
+
+                    for (std::size_t lIdx = 0; lIdx < leaves.size(); ++lIdx)
+                    {
+                        const auto &leaf = leaves[lIdx];
+                        ++chosenSelectorCount[leaf.sel.selector];
+                        recordDesc(leaf.sel);
+                        if (leaf.altSel1Bit.has_value() && *leaf.altSel1Bit != leaf.sel.selector)
+                        {
+                            altDescs[lIdx] = makeSelectorDesc(*leaf.altSel1Bit, true, false, i);
+                            recordDesc(*altDescs[lIdx]);
                         }
                     }
-                    std::sort(allSlots.begin(), allSlots.end());
-                    const auto neighborScore = [&](std::size_t slot) {
+
+                    std::vector<std::size_t> allBoolSlots;
+                    std::vector<std::size_t> allStatePhys;
+                    allBoolSlots.reserve(boolSlotCounts.size());
+                    allStatePhys.reserve(statePhysCounts.size());
+                    for (const auto &[slot, cnt] : boolSlotCounts)
+                    {
+                        if (cnt == 1u) allBoolSlots.push_back(slot);
+                    }
+                    for (const auto &[phys, cnt] : statePhysCounts)
+                    {
+                        if (cnt == 1u) allStatePhys.push_back(phys);
+                    }
+                    std::sort(allBoolSlots.begin(), allBoolSlots.end());
+                    std::sort(allStatePhys.begin(), allStatePhys.end());
+
+                    const auto neighborCount = [](const std::vector<std::size_t> &sorted, std::size_t slot) {
                         const std::size_t lo = slot >= 7u ? slot - 7u : 0u;
                         const std::size_t hi = slot + 7u;
                         return static_cast<std::size_t>(
-                            std::upper_bound(allSlots.begin(), allSlots.end(), hi) -
-                            std::lower_bound(allSlots.begin(), allSlots.end(), lo));
+                            std::upper_bound(sorted.begin(), sorted.end(), hi) -
+                            std::lower_bound(sorted.begin(), sorted.end(), lo));
                     };
+                    const auto descScore = [&](const Mux1HSelectorDesc &d) -> std::pair<int, std::size_t> {
+                        if (d.wordBitSlice.has_value())
+                        {
+                            const auto key = std::make_pair(
+                                d.wordBitSlice->baseValue.index,
+                                d.wordBitSlice->wordIndex);
+                            if (!wordHasCollision[key])
+                            {
+                                const auto maskIt = wordBitMasks.find(key);
+                                const std::size_t bits = maskIt != wordBitMasks.end()
+                                    ? static_cast<std::size_t>(__builtin_popcountll(maskIt->second))
+                                    : 0u;
+                                if (bits >= 4u)
+                                {
+                                    return {3, bits};
+                                }
+                            }
+                        }
+                        if (d.boolSlotIndex.has_value() && boolSlotCounts[*d.boolSlotIndex] == 1u)
+                        {
+                            const std::size_t nb = neighborCount(allBoolSlots, *d.boolSlotIndex);
+                            if (nb >= 4u) return {2, nb};
+                        }
+                        if (d.stateBoolPhysIndex.has_value() && statePhysCounts[*d.stateBoolPhysIndex] == 1u)
+                        {
+                            const std::size_t nb = neighborCount(allStatePhys, *d.stateBoolPhysIndex);
+                            if (nb >= 4u) return {1, nb};
+                        }
+                        return {0, d.boolSlotIndex.has_value() ? 2u : (d.stateBoolPhysIndex.has_value() ? 1u : 0u)};
+                    };
+
+                    for (std::size_t lIdx = 0; lIdx < leaves.size(); ++lIdx)
+                    {
+                        if (!altDescs[lIdx].has_value()) continue;
+                        auto &leaf = leaves[lIdx];
+                        const Mux1HSelectorDesc &altDesc = *altDescs[lIdx];
+                        if (chosenSelectorCount[altDesc.selector] > 0u)
+                        {
+                            continue;
+                        }
+                        const bool curColliding = chosenSelectorCount[leaf.sel.selector] > 1u;
+                        if (curColliding || descScore(altDesc) > descScore(leaf.sel))
+                        {
+                            --chosenSelectorCount[leaf.sel.selector];
+                            ++chosenSelectorCount[altDesc.selector];
+                            leaf.data = leaf.sel.selector;
+                            leaf.sel = altDesc;
+                        }
+                    }
+                }
+
+                {
+                    std::map<std::pair<std::uint32_t, std::size_t>, std::uint64_t> seenWordBits;
+                    std::map<std::pair<std::uint32_t, std::size_t>, std::size_t> distinctBitCounts;
                     for (auto &leaf : leaves)
                     {
-                        if (!leaf.altSel1Bit.has_value()) continue;
-                        const auto sAlt = resolveBoolSlot(*leaf.altSel1Bit);
-                        if (!sAlt.has_value() || !leaf.sel.boolSlotIndex.has_value()) continue;
-                        if (neighborScore(*sAlt) > neighborScore(*leaf.sel.boolSlotIndex))
+                        if (!leaf.sel.wordBitSlice.has_value()) continue;
+                        const auto key = std::make_pair(
+                            leaf.sel.wordBitSlice->baseValue.index,
+                            leaf.sel.wordBitSlice->wordIndex);
+                        const std::uint64_t bitMask = UINT64_C(1) << leaf.sel.wordBitSlice->bitInWord;
+                        std::uint64_t &seen = seenWordBits[key];
+                        if ((seen & bitMask) != 0u)
                         {
-                            std::swap(leaf.sel.selector, leaf.data);
-                            leaf.sel.boolSlotIndex = sAlt;
+                            leaf.sel.wordBitSlice.reset();
+                        }
+                        else
+                        {
+                            seen |= bitMask;
+                            ++distinctBitCounts[key];
+                        }
+                    }
+                    for (auto &leaf : leaves)
+                    {
+                        if (!leaf.sel.wordBitSlice.has_value()) continue;
+                        const auto key = std::make_pair(
+                            leaf.sel.wordBitSlice->baseValue.index,
+                            leaf.sel.wordBitSlice->wordIndex);
+                        if (distinctBitCounts[key] < 4u)
+                        {
+                            leaf.sel.wordBitSlice.reset();
                         }
                     }
                 }
 
                 std::sort(leaves.begin(), leaves.end(), [](const LeafPair &a, const LeafPair &b) {
-                    const bool aHas = a.sel.boolSlotIndex.has_value();
-                    const bool bHas = b.sel.boolSlotIndex.has_value();
-                    if (aHas != bHas) return aHas > bHas;
-                    if (aHas && *a.sel.boolSlotIndex != *b.sel.boolSlotIndex)
+                    const bool aWord = a.sel.wordBitSlice.has_value();
+                    const bool bWord = b.sel.wordBitSlice.has_value();
+                    if (aWord != bWord) return aWord > bWord;
+                    if (aWord)
+                    {
+                        if (a.sel.wordBitSlice->baseValue.index != b.sel.wordBitSlice->baseValue.index)
+                            return a.sel.wordBitSlice->baseValue.index < b.sel.wordBitSlice->baseValue.index;
+                        if (a.sel.wordBitSlice->wordIndex != b.sel.wordBitSlice->wordIndex)
+                            return a.sel.wordBitSlice->wordIndex < b.sel.wordBitSlice->wordIndex;
+                        if (a.sel.wordBitSlice->bitInWord != b.sel.wordBitSlice->bitInWord)
+                            return a.sel.wordBitSlice->bitInWord < b.sel.wordBitSlice->bitInWord;
+                    }
+                    const bool aBool = a.sel.boolSlotIndex.has_value();
+                    const bool bBool = b.sel.boolSlotIndex.has_value();
+                    if (aBool != bBool) return aBool > bBool;
+                    if (aBool && *a.sel.boolSlotIndex != *b.sel.boolSlotIndex)
                         return *a.sel.boolSlotIndex < *b.sel.boolSlotIndex;
+                    const bool aSt = a.sel.stateBoolPhysIndex.has_value();
+                    const bool bSt = b.sel.stateBoolPhysIndex.has_value();
+                    if (aSt != bSt) return aSt > bSt;
+                    if (aSt && *a.sel.stateBoolPhysIndex != *b.sel.stateBoolPhysIndex)
+                        return *a.sel.stateBoolPhysIndex < *b.sel.stateBoolPhysIndex;
                     if (a.sel.selector.index != b.sel.selector.index)
                         return a.sel.selector.index < b.sel.selector.index;
                     return a.sel.selectOnTrue > b.sel.selectOnTrue;
@@ -24059,7 +24344,10 @@ template<class Index>
                 }
                 if (!uniqueSelectors ||
                     !std::all_of(leaves.begin(), leaves.end(), [&](const LeafPair &leaf) {
-                        return canReadValueAt(leaf.sel.selector, i) && canReadValueAt(leaf.data, i);
+                        const bool selReady = leaf.sel.wordBitSlice.has_value()
+                            ? canReadValueAt(leaf.sel.wordBitSlice->baseValue, i)
+                            : canReadValueAt(leaf.sel.selector, i);
+                        return selReady && canReadValueAt(leaf.data, i);
                     }))
                 {
                     continue;
@@ -24071,7 +24359,7 @@ template<class Index>
                     .result = rootResult,
                     .selectors = {},
                     .choices = {},
-                    .internalOps = std::move(treeInternalOps),
+                    .internalOps = std::move(read->internals),
                 };
                 cand.selectors.reserve(leaves.size());
                 cand.choices.reserve(leaves.size());
@@ -24105,6 +24393,9 @@ template<class Index>
                     for (std::size_t j = 0; j < fam.selectors.size(); ++j)
                     {
                         if (fam.selectors[j].selector != cand.selectors[j].selector ||
+                            fam.selectors[j].boolSlotIndex != cand.selectors[j].boolSlotIndex ||
+                            fam.selectors[j].stateBoolPhysIndex != cand.selectors[j].stateBoolPhysIndex ||
+                            fam.selectors[j].wordBitSlice != cand.selectors[j].wordBitSlice ||
                             fam.selectors[j].selectOnTrue != cand.selectors[j].selectOnTrue ||
                             fam.selectors[j].isMaskWord0 != cand.selectors[j].isMaskWord0)
                             return false;
@@ -24128,7 +24419,13 @@ template<class Index>
                     }
                 }
 
-                for (const auto &s : cand.selectors) mux1hLiveOperands.insert(s.selector);
+                for (const auto &s : cand.selectors)
+                {
+                    if (s.wordBitSlice.has_value())
+                        mux1hLiveOperands.insert(s.wordBitSlice->baseValue);
+                    else
+                        mux1hLiveOperands.insert(s.selector);
+                }
                 for (const ValueId ch : cand.choices) mux1hLiveOperands.insert(ch);
                 mux1hRootSet.insert(cand.rootOp);
 
@@ -24175,69 +24472,1282 @@ template<class Index>
             return plan;
         }
 
-        double scoreMux1HScanUnits(const Mux1HTableReadFamily &family) noexcept
+        enum class Mux1HSelectorRunKind
         {
+            kWordBitSlice,
+            kValueBoolContiguous,
+            kStateBoolContiguous,
+            kSingle,
+        };
+
+        struct Mux1HSelectorRun
+        {
+            Mux1HSelectorRunKind kind = Mux1HSelectorRunKind::kSingle;
+            std::size_t start = 0;
+            std::size_t len = 1;
+        };
+
+        std::vector<Mux1HSelectorRun> segmentMux1HSelectorRuns(
+            const EmitModel &model,
+            const Mux1HTableReadFamily &family)
+        {
+            std::vector<Mux1HSelectorRun> runs;
             const std::size_t count = family.selectors.size();
-            const double mOut = static_cast<double>(std::max<std::size_t>(1u, family.members.size()));
             std::size_t idx = 0;
-            std::size_t sel8Groups = 0;
-            std::size_t sel4Groups = 0;
-            std::size_t ungroupedChecks = 0;
+            constexpr std::size_t kMaxBoolRun = 64u * 32u;
+            const auto validStateBoolPhys = [&](std::size_t physIdx) -> bool {
+                if (physIdx >= model.stateLogicPhysicalFieldOrder.size()) return false;
+                const auto &f = model.stateLogicPhysicalFieldOrder[physIdx];
+                return !f.wide && f.scalarKind == ValueSlotScalarKind::kBool;
+            };
             while (idx < count)
             {
-                if (idx + 8u <= count && family.selectors[idx].boolSlotIndex.has_value())
+                if (family.selectors[idx].wordBitSlice.has_value())
                 {
-                    const std::size_t base = *family.selectors[idx].boolSlotIndex;
-                    bool contiguous8 = true;
-                    for (std::size_t b = 1; b < 8u; ++b)
+                    const ValueId baseVal = family.selectors[idx].wordBitSlice->baseValue;
+                    const std::size_t wordIdx = family.selectors[idx].wordBitSlice->wordIndex;
+                    std::size_t len = 1u;
+                    std::uint64_t seen = UINT64_C(1) << family.selectors[idx].wordBitSlice->bitInWord;
+                    while (idx + len < count &&
+                           family.selectors[idx + len].wordBitSlice.has_value() &&
+                           family.selectors[idx + len].wordBitSlice->baseValue == baseVal &&
+                           family.selectors[idx + len].wordBitSlice->wordIndex == wordIdx)
                     {
-                        if (!family.selectors[idx + b].boolSlotIndex.has_value() ||
-                            *family.selectors[idx + b].boolSlotIndex != base + b)
-                        {
-                            contiguous8 = false;
-                            break;
-                        }
+                        const std::uint8_t bit = family.selectors[idx + len].wordBitSlice->bitInWord;
+                        if ((seen & (UINT64_C(1) << bit)) != 0u) break;
+                        seen |= (UINT64_C(1) << bit);
+                        ++len;
                     }
-                    if (contiguous8)
+                    if (len >= 4u)
                     {
-                        ++sel8Groups;
-                        idx += 8u;
+                        runs.push_back(Mux1HSelectorRun{
+                            .kind = Mux1HSelectorRunKind::kWordBitSlice,
+                            .start = idx,
+                            .len = len,
+                        });
+                        idx += len;
                         continue;
                     }
                 }
-                if (idx + 4u <= count && family.selectors[idx].boolSlotIndex.has_value())
+                if (!family.selectors[idx].wordBitSlice.has_value() &&
+                    family.selectors[idx].boolSlotIndex.has_value())
                 {
                     const std::size_t base = *family.selectors[idx].boolSlotIndex;
-                    bool contiguous4 = true;
-                    for (std::size_t b = 1; b < 4u; ++b)
+                    std::size_t len = 1u;
+                    while (idx + len < count && len < kMaxBoolRun &&
+                           !family.selectors[idx + len].wordBitSlice.has_value() &&
+                           family.selectors[idx + len].boolSlotIndex.has_value() &&
+                           *family.selectors[idx + len].boolSlotIndex == base + len)
                     {
-                        if (!family.selectors[idx + b].boolSlotIndex.has_value() ||
-                            *family.selectors[idx + b].boolSlotIndex != base + b)
-                        {
-                            contiguous4 = false;
-                            break;
-                        }
+                        ++len;
                     }
-                    if (contiguous4)
+                    if (len >= 4u)
                     {
-                        ++sel4Groups;
-                        idx += 4u;
+                        runs.push_back(Mux1HSelectorRun{
+                            .kind = Mux1HSelectorRunKind::kValueBoolContiguous,
+                            .start = idx,
+                            .len = len,
+                        });
+                        idx += len;
                         continue;
                     }
                 }
-                ++ungroupedChecks;
+                if (!family.selectors[idx].wordBitSlice.has_value() &&
+                    !family.selectors[idx].boolSlotIndex.has_value() &&
+                    family.selectors[idx].stateBoolPhysIndex.has_value() &&
+                    validStateBoolPhys(*family.selectors[idx].stateBoolPhysIndex))
+                {
+                    const std::size_t base = *family.selectors[idx].stateBoolPhysIndex;
+                    std::size_t len = 1u;
+                    while (idx + len < count && len < kMaxBoolRun &&
+                           !family.selectors[idx + len].wordBitSlice.has_value() &&
+                           !family.selectors[idx + len].boolSlotIndex.has_value() &&
+                           family.selectors[idx + len].stateBoolPhysIndex.has_value() &&
+                           *family.selectors[idx + len].stateBoolPhysIndex == base + len &&
+                           validStateBoolPhys(base + len))
+                    {
+                        ++len;
+                    }
+                    if (len >= 4u)
+                    {
+                        runs.push_back(Mux1HSelectorRun{
+                            .kind = Mux1HSelectorRunKind::kStateBoolContiguous,
+                            .start = idx,
+                            .len = len,
+                        });
+                        idx += len;
+                        continue;
+                    }
+                }
+                runs.push_back(Mux1HSelectorRun{
+                    .kind = Mux1HSelectorRunKind::kSingle,
+                    .start = idx,
+                    .len = 1u,
+                });
                 ++idx;
             }
-            // Grouped contiguous bool-slot checks load 8/4 bytes at once and skip 0-words predictably;
-            // ungrouped 1-by-1 `if (unlikely(cond))` chains execute all K branches without `break` and
-            // suffer Zen 4 branch-misprediction flushes + out-of-line I-cache/BTB pressure on taken arms.
-            const double groupedUnits =
-                0.50 * static_cast<double>(sel8Groups) +
-                0.70 * static_cast<double>(sel4Groups);
-            const double ungroupedUnits =
-                (1.50 + 0.55 * mOut) * static_cast<double>(ungroupedChecks) +
-                (ungroupedChecks >= 4u ? (16.0 + 2.0 * mOut) : 0.0);
-            return std::max(0.5, groupedUnits + ungroupedUnits);
+            return runs;
+        }
+
+        enum class Mux1HMemberLookupMode
+        {
+            kConstTable,
+            kDirectWordBitMask,
+            kWordBitShiftTable,
+            kWideBitSliceTable,
+            kValueSlotArray,
+            kStateOffsetTable,
+            kMixedStateAndValue,
+        };
+
+        struct Mux1HDirectWordMaskGroup
+        {
+            std::string auxSourceExpr;
+            int32_t shiftDelta = 0;
+            std::uint64_t activeSlotMask = ~UINT64_C(0);
+            bool invert = false;
+        };
+
+        struct Mux1HMemberLookupPlan
+        {
+            Mux1HMemberLookupMode mode = Mux1HMemberLookupMode::kConstTable;
+            ValueSlotScalarKind scalarKind = ValueSlotScalarKind::kU64;
+            int32_t width = 0;
+            std::uint32_t bitShift = 0;
+            bool hasZeroSentinel = false;
+            bool hasInvert = false;
+            std::string auxSourceExpr;
+            int32_t directShiftDelta = 0;
+            std::uint64_t directActiveSlotMask = ~UINT64_C(0);
+            std::vector<Mux1HDirectWordMaskGroup> directMaskGroups;
+            std::string postGateExpr;
+            std::vector<std::string> tableEntries;
+        };
+
+        std::optional<Mux1HMemberLookupPlan> tryBuildMux1HMemberLookupPlan(
+            const Graph &graph,
+            const EmitModel &model,
+            const SupernodeLocalExprContext &context,
+            const Mux1HRootMember &member,
+            const std::vector<std::optional<std::size_t>> &armForSlot,
+            bool allowDirectWordMask = false,
+            bool allowCommonGatePeel = true)
+        {
+            if (isWideLogicValue(graph, member.result) || armForSlot.empty())
+            {
+                return std::nullopt;
+            }
+            const int32_t mWidth = graph.valueWidth(member.result);
+            if (mWidth < 1 || mWidth > 64)
+            {
+                return std::nullopt;
+            }
+            if (armForSlot.size() > 64u)
+            {
+                allowDirectWordMask = false;
+            }
+            const std::uint64_t outMask = (mWidth == 64)
+                ? ~UINT64_C(0)
+                : ((UINT64_C(1) << static_cast<unsigned>(mWidth)) - UINT64_C(1));
+
+            struct WordBitChoiceInfo
+            {
+                std::string wordExpr;
+                std::uint8_t bitInWord = 0;
+                bool invert = false;
+            };
+
+            struct WideSliceChoiceInfo
+            {
+                std::string wideExpr;
+                std::uint32_t bitOffset = 0;
+                bool invert = false;
+            };
+
+            struct ScalarStorageChoiceInfo
+            {
+                bool isState = false;
+                ValueSlotScalarKind scalarKind = ValueSlotScalarKind::kU64;
+                std::uint32_t bitShift = 0;
+                bool invert = false;
+                std::string stateFieldName;
+                std::size_t valueSlotIndex = 0;
+            };
+
+            struct ResolvedArmChoice
+            {
+                bool isConst = false;
+                std::uint64_t constU64 = 0;
+                std::optional<WordBitChoiceInfo> wordBit;
+                std::optional<WideSliceChoiceInfo> wideSlice;
+                std::optional<ScalarStorageChoiceInfo> scalarStorage;
+            };
+
+            const auto resolveConstScalar = [&](ValueId val) -> std::optional<std::uint64_t> {
+                ValueId cur = val;
+                bool inv1 = false;
+                bool hasOuterSlice = false;
+                std::uint32_t outerSliceLow = 0;
+                int32_t expectedW = mWidth;
+                for (std::size_t hop = 0; hop < 16u; ++hop)
+                {
+                    const auto finishConst = [&](std::uint64_t rawVal) -> std::uint64_t {
+                        std::uint64_t v = hasOuterSlice ? (rawVal >> outerSliceLow) : rawVal;
+                        v &= outMask;
+                        if (inv1) v ^= UINT64_C(1);
+                        return v & outMask;
+                    };
+                    if (model.provedZeroValues.contains(cur) ||
+                        model.provedZeroExprByValue.contains(cur))
+                    {
+                        return finishConst(UINT64_C(0));
+                    }
+                    const OperationId defId = graph.valueDef(cur);
+                    if (!defId.valid()) return std::nullopt;
+                    const Operation defOp = graph.getOperation(defId);
+                    if (defOp.kind() == OperationKind::kConstant)
+                    {
+                        const int32_t w = graph.valueWidth(cur);
+                        if (w < 1 || w > 64) return std::nullopt;
+                        if (const auto bits = constLogicValue(graph, cur, w))
+                        {
+                            const std::uint64_t wMask = (w == 64)
+                                ? ~UINT64_C(0)
+                                : ((UINT64_C(1) << static_cast<unsigned>(w)) - UINT64_C(1));
+                            return finishConst(bits->getRawPtr()[0] & wMask);
+                        }
+                        return std::nullopt;
+                    }
+                    if (defOp.kind() == OperationKind::kAssign &&
+                        defOp.operands().size() == 1u &&
+                        graph.valueWidth(defOp.operands()[0]) == expectedW)
+                    {
+                        cur = defOp.operands()[0];
+                        continue;
+                    }
+                    if (defOp.kind() == OperationKind::kNot &&
+                        !hasOuterSlice && expectedW == 1 &&
+                        defOp.operands().size() == 1u &&
+                        graph.valueWidth(defOp.operands()[0]) == 1)
+                    {
+                        inv1 = !inv1;
+                        cur = defOp.operands()[0];
+                        continue;
+                    }
+                    if ((defOp.kind() == OperationKind::kSliceStatic && defOp.operands().size() == 1u) ||
+                        (defOp.kind() == OperationKind::kSliceDynamic && defOp.operands().size() == 2u))
+                    {
+                        if (hasOuterSlice) return std::nullopt;
+                        const ValueId srcV = defOp.operands()[0];
+                        const int32_t srcW = graph.valueWidth(srcV);
+                        int64_t sliceLo = -1;
+                        int64_t sliceHi = -1;
+                        if (defOp.kind() == OperationKind::kSliceStatic)
+                        {
+                            const auto *stPtr = getOpAttrPtr<int64_t>(graph, defId, "sliceStart");
+                            sliceLo = stPtr != nullptr ? *stPtr : 0;
+                            const auto *enPtr = getOpAttrPtr<int64_t>(graph, defId, "sliceEnd");
+                            sliceHi = enPtr != nullptr ? *enPtr : sliceLo;
+                        }
+                        else if (srcW >= 1 && srcW <= 64)
+                        {
+                            const int64_t sliceW = getAttribute<int64_t>(defOp, "sliceWidth").value_or(1);
+                            if (sliceW == expectedW)
+                            {
+                                if (const auto constStart = constLogicIndexValue(
+                                        graph, defOp.operands()[1], static_cast<std::size_t>(srcW) + 1u);
+                                    constStart.has_value() &&
+                                    *constStart + static_cast<std::size_t>(sliceW) <= static_cast<std::size_t>(srcW))
+                                {
+                                    sliceLo = static_cast<int64_t>(*constStart);
+                                    sliceHi = sliceLo + sliceW - 1;
+                                }
+                            }
+                        }
+                        if (srcW < 1 || srcW > 64 ||
+                            sliceLo < 0 || sliceHi < sliceLo || sliceHi >= srcW ||
+                            (sliceHi - sliceLo + 1) != expectedW)
+                        {
+                            return std::nullopt;
+                        }
+                        hasOuterSlice = true;
+                        outerSliceLow = static_cast<std::uint32_t>(sliceLo);
+                        expectedW = srcW;
+                        cur = srcV;
+                        continue;
+                    }
+                    return std::nullopt;
+                }
+                return std::nullopt;
+            };
+
+            const auto isImmutableComputeSource = [&](ValueId v) -> bool {
+                const ValueId canonV = canonicalMaterializedStorageValue(model, v);
+                if (model.inputFieldByValue.contains(v) || model.inputFieldByValue.contains(canonV))
+                {
+                    return true;
+                }
+                if (const auto directIt = model.directStateReadSymbolByValue.find(v);
+                    directIt != model.directStateReadSymbolByValue.end())
+                {
+                    const auto stIt = model.stateBySymbol.find(directIt->second);
+                    return stIt != model.stateBySymbol.end() &&
+                           !stIt->second.regToMemIntentStorage &&
+                           stIt->second.kind == StateDecl::Kind::Register;
+                }
+                const OperationId defId = graph.valueDef(v);
+                if (defId.valid())
+                {
+                    const Operation defOp = graph.getOperation(defId);
+                    if (defOp.kind() == OperationKind::kRegisterReadPort)
+                    {
+                        if (const auto sym = getAttribute<std::string>(defOp, "regSymbol"))
+                        {
+                            const auto stIt = model.stateBySymbol.find(*sym);
+                            return stIt != model.stateBySymbol.end() &&
+                                   !stIt->second.regToMemIntentStorage &&
+                                   stIt->second.kind == StateDecl::Kind::Register;
+                        }
+                    }
+                }
+                return false;
+            };
+
+            const auto tryResolveDirectScalarStorage = [&](ValueId v,
+                                                           int32_t leafWidth,
+                                                           std::uint32_t sliceShift,
+                                                           bool outerInvert,
+                                                           bool requireImmutable)
+                -> std::optional<ScalarStorageChoiceInfo>
+            {
+                if (leafWidth < 1 || leafWidth > 64 || isWideLogicValue(graph, v))
+                {
+                    return std::nullopt;
+                }
+                if (!model.accumulateInlineExprByValue.empty() &&
+                    model.accumulateInlineExprByValue.contains(v))
+                {
+                    return std::nullopt;
+                }
+                const ValueSlotScalarKind leafKind = valueScalarSlotKindForWidth(leafWidth);
+                const std::string actualExpr = resolvedScheduleValueExpr(model, v, &context);
+
+                std::optional<std::string> stateSymbolOpt;
+                bool isDirectStateRead = false;
+                bool isImmutableReg = false;
+                bool effInvert = outerInvert;
+
+                if (const auto directIt = model.directStateReadSymbolByValue.find(v);
+                    directIt != model.directStateReadSymbolByValue.end())
+                {
+                    if (model.directInvertedBoolStateValues.contains(v))
+                    {
+                        if (mWidth != 1 || leafWidth != 1 || sliceShift != 0u) return std::nullopt;
+                        effInvert = !effInvert;
+                    }
+                    stateSymbolOpt = directIt->second;
+                    isDirectStateRead = true;
+                }
+                else
+                {
+                    const OperationId defId = graph.valueDef(v);
+                    if (defId.valid())
+                    {
+                        const Operation defOp = graph.getOperation(defId);
+                        if ((defOp.kind() == OperationKind::kRegisterReadPort ||
+                             (defOp.kind() == OperationKind::kLatchReadPort &&
+                              !isMaterializedValue(model, v) &&
+                              !context.storedValueRefByValue.contains(v))) &&
+                            defOp.results().size() == 1u &&
+                            graph.valueWidth(v) == leafWidth)
+                        {
+                            const char *attr = defOp.kind() == OperationKind::kRegisterReadPort
+                                ? "regSymbol"
+                                : "latchSymbol";
+                            stateSymbolOpt = getAttribute<std::string>(defOp, attr);
+                            isImmutableReg = (defOp.kind() == OperationKind::kRegisterReadPort);
+                        }
+                    }
+                }
+
+                if (stateSymbolOpt.has_value())
+                {
+                    const auto stateIt = model.stateBySymbol.find(*stateSymbolOpt);
+                    if (stateIt == model.stateBySymbol.end()) return std::nullopt;
+                    const StateDecl &state = stateIt->second;
+                    if (state.regToMemIntentStorage || state.kind == StateDecl::Kind::Memory ||
+                        isWideLogicWidth(state.width) || state.scalarKind != leafKind)
+                    {
+                        return std::nullopt;
+                    }
+                    if (state.kind == StateDecl::Kind::Register)
+                    {
+                        isImmutableReg = true;
+                    }
+                    if (requireImmutable && !isImmutableReg)
+                    {
+                        return std::nullopt;
+                    }
+                    if (isDirectStateRead)
+                    {
+                        const std::string rawRef = stateRef(state);
+                        const auto aliasIt = context.stateRefBySymbol.find(state.symbol);
+                        const bool isInvDirect = model.directInvertedBoolStateValues.contains(v);
+                        auto matchesRef = [&](const std::string &r) -> bool {
+                            return isInvDirect
+                                ? (actualExpr == ("(!static_cast<bool>(" + r + "))"))
+                                : (actualExpr == r);
+                        };
+                        if (!matchesRef(rawRef) &&
+                            (aliasIt == context.stateRefBySymbol.end() || !matchesRef(aliasIt->second)))
+                        {
+                            return std::nullopt;
+                        }
+                    }
+                    return ScalarStorageChoiceInfo{
+                        .isState = true,
+                        .scalarKind = leafKind,
+                        .bitShift = sliceShift,
+                        .invert = effInvert,
+                        .stateFieldName = stateScalarStorageFieldName(
+                            state.scalarKind, std::to_string(state.logicSlotIndex)),
+                        .valueSlotIndex = 0,
+                    };
+                }
+
+                if (requireImmutable || model.inputFieldByValue.contains(v))
+                {
+                    return std::nullopt;
+                }
+                const ValueId canon = canonicalMaterializedStorageValue(model, v);
+                if (!context.storedValueRefByValue.contains(v) &&
+                    !context.storedValueRefByValue.contains(canon) &&
+                    findSupernodeLocalExpr(&context, v) != nullptr)
+                {
+                    return std::nullopt;
+                }
+                const auto slotIt = model.valueScalarSlotByValue.find(canon);
+                if (slotIt == model.valueScalarSlotByValue.end() || slotIt->second.kind != leafKind)
+                {
+                    return std::nullopt;
+                }
+                const std::string rawSlotExpr =
+                    valueScalarSlotRefExpr(leafKind, std::to_string(slotIt->second.slotIndex));
+                const std::string expectedAliasCanon =
+                    "grhsim_value_" + std::to_string(canon.index) + "_" +
+                    std::to_string(canon.generation) + "_slot";
+                const std::string expectedAliasVal =
+                    "grhsim_value_" + std::to_string(v.index) + "_" +
+                    std::to_string(v.generation) + "_slot";
+                if (actualExpr != rawSlotExpr &&
+                    actualExpr != ("this->" + rawSlotExpr) &&
+                    actualExpr != expectedAliasCanon &&
+                    actualExpr != expectedAliasVal)
+                {
+                    return std::nullopt;
+                }
+                return ScalarStorageChoiceInfo{
+                    .isState = false,
+                    .scalarKind = leafKind,
+                    .bitShift = sliceShift,
+                    .invert = effInvert,
+                    .stateFieldName = {},
+                    .valueSlotIndex = slotIt->second.slotIndex,
+                };
+            };
+
+            const auto isForeignMaterializedSlot = [&](ValueId v) -> bool {
+                const ValueId canonV = canonicalMaterializedStorageValue(model, v);
+                const bool hasInlineLocal =
+                    !context.storedValueRefByValue.contains(v) &&
+                    !context.storedValueRefByValue.contains(canonV) &&
+                    findSupernodeLocalExpr(&context, v) != nullptr;
+                if (hasInlineLocal)
+                {
+                    return false;
+                }
+                return isMaterializedValue(model, v) ||
+                       context.storedValueRefByValue.contains(v) ||
+                       context.storedValueRefByValue.contains(canonV);
+            };
+
+            const auto canEmitScheduleExprHere = [&](ValueId v, bool crossedMatSlot) -> bool {
+                if (!v.valid() || isEventValue(model, v))
+                {
+                    return false;
+                }
+                if (!model.accumulateInlineExprByValue.empty() &&
+                    model.accumulateInlineExprByValue.contains(v))
+                {
+                    return false;
+                }
+                const ValueId canonV = canonicalMaterializedStorageValue(model, v);
+                if (model.provedZeroExprByValue.contains(v) ||
+                    model.directStateReadSymbolByValue.contains(v) ||
+                    model.inputFieldByValue.contains(v) ||
+                    model.valueFieldByValue.contains(v) ||
+                    model.packedArrayLaneFieldByValue.contains(v) ||
+                    context.storedValueRefByValue.contains(v) ||
+                    context.storedValueRefByValue.contains(canonV) ||
+                    findSupernodeLocalExpr(&context, v) != nullptr)
+                {
+                    return true;
+                }
+                if (model.coveredStateViewInline)
+                {
+                    if (const auto view = model.coveredStateViews.find(v);
+                        view != model.coveredStateViews.end() && view->second.inlineValue)
+                    {
+                        return true;
+                    }
+                }
+                if (!crossedMatSlot &&
+                    v.index < model.isLocalValueByIndex.size() &&
+                    model.isLocalValueByIndex[v.index] != 0u)
+                {
+                    return true;
+                }
+                return false;
+            };
+
+            const auto tryPeelCommonAndGate = [&]() -> std::optional<Mux1HMemberLookupPlan> {
+                if (!allowCommonGatePeel || mWidth != 1)
+                {
+                    return std::nullopt;
+                }
+                std::vector<ValueId> candidates;
+                bool initializedCandidates = false;
+                std::size_t gatedArmCount = 0;
+                struct ArmAndOps
+                {
+                    bool active = false;
+                    bool isZero = false;
+                    ValueId op0;
+                    ValueId op1;
+                };
+                std::vector<ArmAndOps> armOps(armForSlot.size());
+                for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                {
+                    if (!armForSlot[s].has_value()) continue;
+                    const ValueId origCh = member.choices[*armForSlot[s]];
+                    if (!model.accumulateInlineExprByValue.empty() &&
+                        model.accumulateInlineExprByValue.contains(origCh))
+                    {
+                        return std::nullopt;
+                    }
+                    if (const auto cVal = resolveConstScalar(origCh); cVal.has_value())
+                    {
+                        if (((*cVal) & UINT64_C(1)) != 0u) return std::nullopt;
+                        armOps[s] = ArmAndOps{.active = true, .isZero = true};
+                        continue;
+                    }
+                    ValueId cur = origCh;
+                    bool foundAnd = false;
+                    for (std::size_t hop = 0; hop < 8u; ++hop)
+                    {
+                        if (isForeignMaterializedSlot(cur)) break;
+                        const OperationId defId = graph.valueDef(cur);
+                        if (!defId.valid()) break;
+                        const Operation defOp = graph.getOperation(defId);
+                        if (defOp.kind() == OperationKind::kAssign &&
+                            defOp.operands().size() == 1u &&
+                            graph.valueWidth(defOp.operands()[0]) == 1)
+                        {
+                            cur = defOp.operands()[0];
+                            continue;
+                        }
+                        if (defOp.kind() == OperationKind::kAnd &&
+                            defOp.operands().size() == 2u &&
+                            graph.valueWidth(defOp.operands()[0]) == 1 &&
+                            graph.valueWidth(defOp.operands()[1]) == 1)
+                        {
+                            armOps[s] = ArmAndOps{
+                                .active = true,
+                                .isZero = false,
+                                .op0 = defOp.operands()[0],
+                                .op1 = defOp.operands()[1],
+                            };
+                            if (!initializedCandidates)
+                            {
+                                candidates.push_back(defOp.operands()[0]);
+                                if (defOp.operands()[1] != defOp.operands()[0])
+                                {
+                                    candidates.push_back(defOp.operands()[1]);
+                                }
+                                initializedCandidates = true;
+                            }
+                            else
+                            {
+                                std::vector<ValueId> next;
+                                for (ValueId cand : candidates)
+                                {
+                                    if (cand == defOp.operands()[0] || cand == defOp.operands()[1])
+                                    {
+                                        next.push_back(cand);
+                                    }
+                                }
+                                candidates = std::move(next);
+                            }
+                            foundAnd = true;
+                            ++gatedArmCount;
+                        }
+                        break;
+                    }
+                    if (!foundAnd || candidates.empty())
+                    {
+                        return std::nullopt;
+                    }
+                }
+                if (gatedArmCount < 2u || candidates.empty())
+                {
+                    return std::nullopt;
+                }
+                for (ValueId commonGate : candidates)
+                {
+                    if (!canEmitScheduleExprHere(commonGate, /*crossedMatSlot=*/false) ||
+                        model.coveredStateViews.contains(commonGate))
+                    {
+                        continue;
+                    }
+                    Mux1HRootMember peeledMember = member;
+                    for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                    {
+                        if (!armForSlot[s].has_value() || !armOps[s].active || armOps[s].isZero) continue;
+                        const std::size_t armIdx = *armForSlot[s];
+                        peeledMember.choices[armIdx] =
+                            (armOps[s].op0 == commonGate) ? armOps[s].op1 : armOps[s].op0;
+                    }
+                    auto subPlan = tryBuildMux1HMemberLookupPlan(
+                        graph, model, context, peeledMember, armForSlot,
+                        allowDirectWordMask, /*allowCommonGatePeel=*/false);
+                    if (subPlan.has_value())
+                    {
+                        subPlan->postGateExpr = truthyLogicValueExpr(graph, model, commonGate, &context);
+                        return subPlan;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            std::vector<std::optional<ResolvedArmChoice>> resolved(armForSlot.size());
+            std::size_t nonConstCount = 0;
+            bool anyNonZeroConst = false;
+            bool anyZeroConst = false;
+
+            for (std::size_t s = 0; s < armForSlot.size(); ++s)
+            {
+                if (!armForSlot[s].has_value()) continue;
+                const ValueId origCh = member.choices[*armForSlot[s]];
+                if (!model.accumulateInlineExprByValue.empty() &&
+                    model.accumulateInlineExprByValue.contains(origCh))
+                {
+                    return std::nullopt;
+                }
+                if (const auto cVal = resolveConstScalar(origCh); cVal.has_value())
+                {
+                    const std::uint64_t v = (*cVal) & outMask;
+                    resolved[s] = ResolvedArmChoice{.isConst = true, .constU64 = v};
+                    if (v == 0u) anyZeroConst = true;
+                    else anyNonZeroConst = true;
+                    continue;
+                }
+
+                ResolvedArmChoice armOut{};
+                ValueId cur = origCh;
+                bool armInvert = false;
+                bool hasSlice = false;
+                std::uint32_t armSliceLow = 0;
+                int32_t expectedW = mWidth;
+                bool usedMaterializedWrapper = false;
+
+                for (std::size_t hop = 0; hop < 16u; ++hop)
+                {
+                    if (!model.accumulateInlineExprByValue.empty() &&
+                        model.accumulateInlineExprByValue.contains(cur))
+                    {
+                        break;
+                    }
+                    if (auto directScalar = tryResolveDirectScalarStorage(
+                            cur, expectedW, armSliceLow, armInvert, usedMaterializedWrapper);
+                        directScalar.has_value())
+                    {
+                        armOut.scalarStorage = std::move(*directScalar);
+                        if (hasSlice && mWidth == 1 && expectedW <= 64 && armSliceLow < 64u &&
+                            (!usedMaterializedWrapper || isImmutableComputeSource(cur)) &&
+                            canEmitScheduleExprHere(cur, usedMaterializedWrapper))
+                        {
+                            if (!model.directInvertedBoolStateValues.contains(cur))
+                            {
+                                armOut.wordBit = WordBitChoiceInfo{
+                                    .wordExpr = "static_cast<std::uint64_t>(" +
+                                                resolvedScheduleValueExpr(model, cur, &context) + ")",
+                                    .bitInWord = static_cast<std::uint8_t>(armSliceLow),
+                                    .invert = armInvert,
+                                };
+                            }
+                        }
+                        break;
+                    }
+
+                    if (isForeignMaterializedSlot(cur))
+                    {
+                        usedMaterializedWrapper = true;
+                    }
+
+                    const OperationId defId = graph.valueDef(cur);
+                    if (!defId.valid()) break;
+                    const Operation defOp = graph.getOperation(defId);
+                    if (defOp.kind() == OperationKind::kAssign &&
+                        defOp.operands().size() == 1u &&
+                        graph.valueWidth(defOp.operands()[0]) == expectedW)
+                    {
+                        cur = defOp.operands()[0];
+                        continue;
+                    }
+                    if (defOp.kind() == OperationKind::kNot &&
+                        !hasSlice && expectedW == 1 &&
+                        defOp.operands().size() == 1u &&
+                        graph.valueWidth(defOp.operands()[0]) == 1)
+                    {
+                        armInvert = !armInvert;
+                        cur = defOp.operands()[0];
+                        continue;
+                    }
+                    if (!hasSlice &&
+                        ((defOp.kind() == OperationKind::kSliceStatic && defOp.operands().size() == 1u) ||
+                         (defOp.kind() == OperationKind::kSliceDynamic && defOp.operands().size() == 2u)))
+                    {
+                        const ValueId srcV = defOp.operands()[0];
+                        const int32_t srcW = graph.valueWidth(srcV);
+                        int64_t sliceLo = -1;
+                        int64_t sliceHi = -1;
+                        if (defOp.kind() == OperationKind::kSliceStatic)
+                        {
+                            const auto *stPtr = getOpAttrPtr<int64_t>(graph, defId, "sliceStart");
+                            sliceLo = stPtr != nullptr ? *stPtr : 0;
+                            const auto *enPtr = getOpAttrPtr<int64_t>(graph, defId, "sliceEnd");
+                            sliceHi = enPtr != nullptr ? *enPtr : sliceLo;
+                        }
+                        else if (srcW > 0)
+                        {
+                            const int64_t sliceW = getAttribute<int64_t>(defOp, "sliceWidth").value_or(1);
+                            if (sliceW == expectedW)
+                            {
+                                if (const auto constStart = constLogicIndexValue(
+                                        graph, defOp.operands()[1], static_cast<std::size_t>(srcW) + 1u);
+                                    constStart.has_value() &&
+                                    *constStart + static_cast<std::size_t>(sliceW) <= static_cast<std::size_t>(srcW))
+                                {
+                                    sliceLo = static_cast<int64_t>(*constStart);
+                                    sliceHi = sliceLo + sliceW - 1;
+                                }
+                            }
+                        }
+                        if (sliceLo < 0 || sliceHi < sliceLo || sliceHi >= srcW ||
+                            (sliceHi - sliceLo + 1) != expectedW ||
+                            (!model.accumulateInlineExprByValue.empty() &&
+                             model.accumulateInlineExprByValue.contains(srcV)))
+                        {
+                            break;
+                        }
+                        const auto uStart = static_cast<std::uint64_t>(sliceLo);
+                        if (isWideLogicValue(graph, srcV))
+                        {
+                            if (uStart >= UINT64_C(0x40000000)) break;
+                            if (usedMaterializedWrapper && !isImmutableComputeSource(srcV)) break;
+                            if (!canEmitScheduleExprHere(srcV, usedMaterializedWrapper)) break;
+                            const std::string wExpr = resolvedScheduleValueExpr(model, srcV, &context);
+                            armOut.wideSlice = WideSliceChoiceInfo{
+                                .wideExpr = wExpr,
+                                .bitOffset = static_cast<std::uint32_t>(uStart),
+                                .invert = armInvert,
+                            };
+                            if (mWidth == 1)
+                            {
+                                armOut.wordBit = WordBitChoiceInfo{
+                                    .wordExpr = "(" + wExpr + ")[" + std::to_string(uStart / 64u) + "u]",
+                                    .bitInWord = static_cast<std::uint8_t>(uStart % 64u),
+                                    .invert = armInvert,
+                                };
+                            }
+                            break;
+                        }
+                        if (srcW >= 1 && srcW <= 64)
+                        {
+                            if (mWidth == 1 && uStart < 64u &&
+                                (!usedMaterializedWrapper || isImmutableComputeSource(srcV)) &&
+                                canEmitScheduleExprHere(srcV, usedMaterializedWrapper) &&
+                                !model.directInvertedBoolStateValues.contains(srcV))
+                            {
+                                armOut.wordBit = WordBitChoiceInfo{
+                                    .wordExpr = "static_cast<std::uint64_t>(" +
+                                                resolvedScheduleValueExpr(model, srcV, &context) + ")",
+                                    .bitInWord = static_cast<std::uint8_t>(uStart),
+                                    .invert = armInvert,
+                                };
+                            }
+                            hasSlice = true;
+                            armSliceLow = static_cast<std::uint32_t>(uStart);
+                            expectedW = srcW;
+                            cur = srcV;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                if (!armOut.wordBit.has_value() &&
+                    !armOut.wideSlice.has_value() &&
+                    !armOut.scalarStorage.has_value())
+                {
+                    return tryPeelCommonAndGate();
+                }
+                resolved[s] = std::move(armOut);
+                ++nonConstCount;
+            }
+
+            Mux1HMemberLookupPlan out;
+            out.scalarKind = valueScalarSlotKindForWidth(mWidth);
+            out.width = mWidth;
+            out.tableEntries.resize(armForSlot.size(), "UINT32_C(0)");
+
+            if (nonConstCount == 0u)
+            {
+                out.mode = Mux1HMemberLookupMode::kConstTable;
+                const std::string accType = cppTypeForValue(graph, member.result);
+                for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                {
+                    const std::uint64_t v = resolved[s].has_value() ? resolved[s]->constU64 : UINT64_C(0);
+                    out.tableEntries[s] = "static_cast<" + accType + ">(UINT64_C(" + std::to_string(v) + "))";
+                }
+                return out;
+            }
+
+            if (anyNonZeroConst)
+            {
+                return std::nullopt;
+            }
+            out.hasZeroSentinel = anyZeroConst;
+
+            // Priority 1: Single-word 1-bit slices from 1..4 64-bit words
+            // -> O(1) branchless bitwise mask test (kDirectWordBitMask) or uint8_t shift table (kWordBitShiftTable).
+            if (mWidth == 1)
+            {
+                bool allWordBit = true;
+                bool allSameWord = true;
+                std::string commonWordExpr;
+                bool anyWordInv = false;
+                std::vector<Mux1HDirectWordMaskGroup> directGroups;
+
+                for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                {
+                    if (!resolved[s].has_value() || resolved[s]->isConst) continue;
+                    if (!resolved[s]->wordBit.has_value())
+                    {
+                        allWordBit = false;
+                        allSameWord = false;
+                        break;
+                    }
+                    const auto &wb = *resolved[s]->wordBit;
+                    if (commonWordExpr.empty()) commonWordExpr = wb.wordExpr;
+                    else if (commonWordExpr != wb.wordExpr) allSameWord = false;
+                    if (wb.invert) anyWordInv = true;
+                    if (allowDirectWordMask && s < 64u)
+                    {
+                        const int32_t delta = static_cast<int32_t>(wb.bitInWord) - static_cast<int32_t>(s);
+                        if (delta < -63 || delta > 63)
+                        {
+                            directGroups.resize(5u);
+                        }
+                        else if (directGroups.size() <= 4u)
+                        {
+                            bool merged = false;
+                            for (auto &g : directGroups)
+                            {
+                                if (g.auxSourceExpr == wb.wordExpr &&
+                                    g.shiftDelta == delta &&
+                                    g.invert == wb.invert)
+                                {
+                                    g.activeSlotMask |= (UINT64_C(1) << static_cast<unsigned>(s));
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                            if (!merged)
+                            {
+                                directGroups.push_back(Mux1HDirectWordMaskGroup{
+                                    .auxSourceExpr = wb.wordExpr,
+                                    .shiftDelta = delta,
+                                    .activeSlotMask = (UINT64_C(1) << static_cast<unsigned>(s)),
+                                    .invert = wb.invert,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if (allWordBit && allowDirectWordMask &&
+                    !directGroups.empty() && directGroups.size() <= 4u)
+                {
+                    out.mode = Mux1HMemberLookupMode::kDirectWordBitMask;
+                    out.auxSourceExpr = directGroups.front().auxSourceExpr;
+                    out.directShiftDelta = directGroups.front().shiftDelta;
+                    out.directActiveSlotMask = directGroups.front().activeSlotMask;
+                    out.hasInvert = directGroups.front().invert;
+                    out.directMaskGroups = std::move(directGroups);
+                    out.tableEntries.clear();
+                    return out;
+                }
+
+                if (allWordBit && allSameWord && !commonWordExpr.empty())
+                {
+                    out.mode = Mux1HMemberLookupMode::kWordBitShiftTable;
+                    out.auxSourceExpr = commonWordExpr;
+                    out.hasInvert = anyWordInv;
+                    for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                    {
+                        if (!resolved[s].has_value())
+                        {
+                            out.tableEntries[s] = "UINT8_C(0)";
+                        }
+                        else if (resolved[s]->isConst)
+                        {
+                            out.tableEntries[s] = "UINT8_C(0xFF)";
+                        }
+                        else
+                        {
+                            const auto &wb = *resolved[s]->wordBit;
+                            const unsigned code = static_cast<unsigned>(wb.bitInWord & 63u) |
+                                                  (wb.invert ? 0x80u : 0x00u);
+                            out.tableEntries[s] = "UINT8_C(" + std::to_string(code) + ")";
+                        }
+                    }
+                    return out;
+                }
+            }
+
+            // Priority 2: Scalar state/value storage table (supports uniform slice bitShift & 1-bit invert flag).
+            {
+                bool allScalarStorage = true;
+                bool anyState = false;
+                bool anyValue = false;
+                bool anyInv = false;
+                std::optional<ValueSlotScalarKind> commonKind;
+                std::optional<std::uint32_t> commonShift;
+                for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                {
+                    if (!resolved[s].has_value() || resolved[s]->isConst) continue;
+                    if (!resolved[s]->scalarStorage.has_value())
+                    {
+                        allScalarStorage = false;
+                        break;
+                    }
+                    const auto &ss = *resolved[s]->scalarStorage;
+                    if (!commonKind.has_value())
+                    {
+                        commonKind = ss.scalarKind;
+                        commonShift = ss.bitShift;
+                    }
+                    else if (*commonKind != ss.scalarKind || *commonShift != ss.bitShift)
+                    {
+                        allScalarStorage = false;
+                        break;
+                    }
+                    if (ss.isState) anyState = true;
+                    else anyValue = true;
+                    if (ss.invert) anyInv = true;
+                }
+
+                if (allScalarStorage && commonKind.has_value())
+                {
+                    out.scalarKind = *commonKind;
+                    out.bitShift = *commonShift;
+                    out.hasInvert = anyInv;
+                    const std::string storageCppType = scalarLogicObjectCppType(out.scalarKind);
+                    const auto withInv = [&](const std::string &baseCode, bool inv) -> std::string {
+                        return (anyInv && inv) ? ("(UINT32_C(0x40000000) | (" + baseCode + "))") : baseCode;
+                    };
+
+                    if (anyState && !anyValue)
+                    {
+                        out.mode = Mux1HMemberLookupMode::kStateOffsetTable;
+                        for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                        {
+                            if (!resolved[s].has_value()) out.tableEntries[s] = "UINT32_C(0)";
+                            else if (resolved[s]->isConst) out.tableEntries[s] = "UINT32_MAX";
+                            else
+                            {
+                                const auto &ss = *resolved[s]->scalarStorage;
+                                out.tableEntries[s] = withInv(
+                                    "static_cast<std::uint32_t>(offsetof(state_logic_storage_t, " +
+                                        ss.stateFieldName + "))",
+                                    ss.invert);
+                            }
+                        }
+                        return out;
+                    }
+                    if (!anyState && anyValue)
+                    {
+                        out.mode = Mux1HMemberLookupMode::kValueSlotArray;
+                        for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                        {
+                            if (!resolved[s].has_value()) out.tableEntries[s] = "UINT32_C(0)";
+                            else if (resolved[s]->isConst) out.tableEntries[s] = "UINT32_MAX";
+                            else
+                            {
+                                const auto &ss = *resolved[s]->scalarStorage;
+                                out.tableEntries[s] = withInv(
+                                    "UINT32_C(" + std::to_string(ss.valueSlotIndex) + ")",
+                                    ss.invert);
+                            }
+                        }
+                        return out;
+                    }
+                    out.mode = Mux1HMemberLookupMode::kMixedStateAndValue;
+                    for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                    {
+                        if (!resolved[s].has_value()) out.tableEntries[s] = "UINT32_C(0)";
+                        else if (resolved[s]->isConst) out.tableEntries[s] = "UINT32_MAX";
+                        else
+                        {
+                            const auto &ss = *resolved[s]->scalarStorage;
+                            if (ss.isState)
+                            {
+                                out.tableEntries[s] = withInv(
+                                    "static_cast<std::uint32_t>(offsetof(state_logic_storage_t, " +
+                                        ss.stateFieldName + "))",
+                                    ss.invert);
+                            }
+                            else
+                            {
+                                out.tableEntries[s] = withInv(
+                                    "(UINT32_C(0x80000000) | static_cast<std::uint32_t>(UINT32_C(" +
+                                        std::to_string(ss.valueSlotIndex) + ") * sizeof(" + storageCppType + ")))",
+                                    ss.invert);
+                            }
+                        }
+                    }
+                    return out;
+                }
+            }
+
+            // Priority 3: Static bit-offset slices from the exact same wide vector/port (kWideBitSliceTable).
+            {
+                bool allSameWide = true;
+                std::string commonWideExpr;
+                bool anyWideInv = false;
+                for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                {
+                    if (!resolved[s].has_value() || resolved[s]->isConst) continue;
+                    if (!resolved[s]->wideSlice.has_value())
+                    {
+                        allSameWide = false;
+                        break;
+                    }
+                    const auto &ws = *resolved[s]->wideSlice;
+                    if (commonWideExpr.empty()) commonWideExpr = ws.wideExpr;
+                    else if (commonWideExpr != ws.wideExpr)
+                    {
+                        allSameWide = false;
+                        break;
+                    }
+                    if (ws.invert) anyWideInv = true;
+                }
+                if (allSameWide && !commonWideExpr.empty())
+                {
+                    out.mode = Mux1HMemberLookupMode::kWideBitSliceTable;
+                    out.auxSourceExpr = commonWideExpr;
+                    out.hasInvert = anyWideInv;
+                    for (std::size_t s = 0; s < armForSlot.size(); ++s)
+                    {
+                        if (!resolved[s].has_value()) out.tableEntries[s] = "UINT32_C(0)";
+                        else if (resolved[s]->isConst) out.tableEntries[s] = "UINT32_MAX";
+                        else
+                        {
+                            const auto &ws = *resolved[s]->wideSlice;
+                            const std::uint32_t code = (ws.bitOffset & UINT32_C(0x3FFFFFFF)) |
+                                                       (ws.invert ? UINT32_C(0x40000000) : UINT32_C(0));
+                            out.tableEntries[s] = "UINT32_C(" + std::to_string(code) + ")";
+                        }
+                    }
+                    return out;
+                }
+            }
+
+            return std::nullopt;
+        }
+
+        double scoreMux1HScanUnits(const Graph &graph,
+                                   const EmitModel &model,
+                                   const Mux1HTableReadFamily &family,
+                                   const SupernodeLocalExprContext &context)
+        {
+            const double mOut = static_cast<double>(std::max<std::size_t>(1u, family.members.size()));
+            const auto runs = segmentMux1HSelectorRuns(model, family);
+            double totalUnits = 0.0;
+            std::size_t ungroupedChecks = 0;
+
+            const auto buildRunPlans = [&](const Mux1HSelectorRun &run,
+                                           std::size_t subOff,
+                                           std::size_t subLen) -> std::vector<Mux1HMemberLookupPlan> {
+                std::vector<std::optional<std::size_t>> armForSlot;
+                bool allowDirectMask = false;
+                if (run.kind == Mux1HSelectorRunKind::kWordBitSlice)
+                {
+                    std::size_t maxBit = 0;
+                    for (std::size_t k = 0; k < subLen; ++k)
+                        maxBit = std::max<std::size_t>(maxBit, family.selectors[run.start + subOff + k].wordBitSlice->bitInWord);
+                    armForSlot.assign(maxBit + 1u, std::nullopt);
+                    for (std::size_t k = 0; k < subLen; ++k)
+                        armForSlot[family.selectors[run.start + subOff + k].wordBitSlice->bitInWord] = run.start + subOff + k;
+                    allowDirectMask = true;
+                }
+                else
+                {
+                    armForSlot.resize(subLen);
+                    for (std::size_t k = 0; k < subLen; ++k) armForSlot[k] = run.start + subOff + k;
+                    allowDirectMask = (subLen <= 64u);
+                }
+                std::vector<Mux1HMemberLookupPlan> plans;
+                plans.reserve(family.members.size());
+                for (const auto &m : family.members)
+                {
+                    auto p = tryBuildMux1HMemberLookupPlan(graph, model, context, m, armForSlot, allowDirectMask);
+                    if (!p.has_value())
+                    {
+                        plans.clear();
+                        break;
+                    }
+                    plans.push_back(std::move(*p));
+                }
+                return plans;
+            };
+
+            double totalOutWords = 0.0;
+            for (const auto &m : family.members)
+            {
+                totalOutWords += isWideLogicValue(graph, m.result)
+                    ? static_cast<double>(logicWordCount(graph.valueWidth(m.result)))
+                    : 1.0;
+            }
+
+            const auto scorePlansGatherCost = [&](const std::vector<Mux1HMemberLookupPlan> &plans,
+                                                  std::size_t armSpan,
+                                                  bool wordSlice) -> double {
+                mux1h::ScanCost cost;
+                for (const auto &lp : plans)
+                {
+                    if (!lp.postGateExpr.empty()) cost.postGate();
+                    if (lp.mode == Mux1HMemberLookupMode::kDirectWordBitMask)
+                        cost.directMask(lp.directMaskGroups.size());
+                    else if (lp.mode == Mux1HMemberLookupMode::kConstTable ||
+                             lp.mode == Mux1HMemberLookupMode::kWordBitShiftTable)
+                        cost.table();
+                    else
+                        cost.gather(armSpan);
+                }
+                return cost.units(wordSlice, armSpan);
+            };
+
+            for (const auto &run : runs)
+            {
+                if (run.kind == Mux1HSelectorRunKind::kSingle)
+                {
+                    ++ungroupedChecks;
+                    continue;
+                }
+                const auto plans = buildRunPlans(run, 0u, run.len);
+                if (run.kind == Mux1HSelectorRunKind::kWordBitSlice)
+                {
+                    if (!plans.empty())
+                    {
+                        totalUnits += scorePlansGatherCost(plans, run.len, true);
+                    }
+                    else
+                    {
+                        totalUnits += mux1h::ScanCost::fallback(run.len, totalOutWords, mOut);
+                    }
+                }
+                else
+                {
+                    if (!plans.empty())
+                    {
+                        totalUnits += scorePlansGatherCost(plans, run.len, false);
+                    }
+                    else
+                    {
+                        for (std::size_t cOff = 0; cOff < run.len; cOff += 64u)
+                        {
+                            const std::size_t cLen = std::min<std::size_t>(64u, run.len - cOff);
+                            if (cLen < 4u)
+                            {
+                                ungroupedChecks += cLen;
+                                continue;
+                            }
+                            const auto cPlans = (run.len > 64u) ? buildRunPlans(run, cOff, cLen) : std::vector<Mux1HMemberLookupPlan>{};
+                            if (!cPlans.empty())
+                            {
+                                totalUnits += scorePlansGatherCost(cPlans, cLen, false);
+                            }
+                            else
+                            {
+                                totalUnits += mux1h::ScanCost::fallback(cLen, totalOutWords, mOut);
+                            }
+                        }
+                    }
+                }
+            }
+            if (ungroupedChecks > 0u)
+            {
+                totalUnits += (0.70 + 0.30 * (totalOutWords / mOut)) * static_cast<double>(ungroupedChecks);
+            }
+            return std::max(0.5, totalUnits);
+        }
+
+        std::string emitPackContiguousBoolsExpr(const std::string &ptrExpr,
+                                                std::size_t offset,
+                                                std::size_t len)
+        {
+            const auto ptrAt = [&](std::size_t off) -> std::string {
+                return off == 0u ? ptrExpr : ("(" + ptrExpr + " + " + std::to_string(off) + "u)");
+            };
+            if (len == 64u)
+            {
+                return "grhsim_pack_bool64(" + ptrAt(offset) + ")";
+            }
+            std::vector<std::string> parts;
+            std::size_t cur = 0u;
+            std::size_t rem = len;
+            const auto appendChunk = [&](std::size_t chunk, const char *fn) {
+                if (rem >= chunk)
+                {
+                    const std::string call = std::string(fn) + "(" + ptrAt(offset + cur) + ")";
+                    parts.push_back(cur == 0u ? call : ("(" + call + " << " + std::to_string(cur) + "u)"));
+                    cur += chunk;
+                    rem -= chunk;
+                }
+            };
+            appendChunk(32u, "grhsim_pack_bool32");
+            appendChunk(16u, "grhsim_pack_bool16");
+            appendChunk(8u, "grhsim_pack_bool8");
+            appendChunk(4u, "grhsim_pack_bool4");
+            while (rem > 0u)
+            {
+                const std::string bitExpr =
+                    "static_cast<std::uint64_t>((" + ptrExpr + ")[" + std::to_string(offset + cur) + "u] != 0)";
+                parts.push_back(cur == 0u ? bitExpr : ("(" + bitExpr + " << " + std::to_string(cur) + "u)"));
+                ++cur;
+                --rem;
+            }
+            if (parts.empty()) return "UINT64_C(0)";
+            if (parts.size() == 1u) return parts[0];
+            std::string joined = "(" + parts[0];
+            for (std::size_t i = 1; i < parts.size(); ++i)
+            {
+                joined += " | " + parts[i];
+            }
+            joined += ")";
+            return joined;
         }
 
         void emitMux1HTableReadScan(std::ostream &stream,
@@ -24307,77 +25817,535 @@ template<class Index>
                 }
             };
 
-            const std::size_t count = family.selectors.size();
-            std::size_t idx = 0;
-            while (idx < count)
+            const auto emitTableDeclarations = [&](const std::string &runTag,
+                                                   const std::vector<Mux1HMemberLookupPlan> &plans,
+                                                   std::string_view indent) {
+                for (std::size_t mIdx = 0; mIdx < plans.size(); ++mIdx)
+                {
+                    const auto &lp = plans[mIdx];
+                    if (lp.mode == Mux1HMemberLookupMode::kDirectWordBitMask)
+                    {
+                        continue;
+                    }
+                    if (!lp.postGateExpr.empty())
+                    {
+                        stream << indent << "const bool mux1h_pgate_" << runTag << "_" << mIdx
+                               << " = static_cast<bool>(" << lp.postGateExpr << ");\n";
+                    }
+                    if (lp.mode == Mux1HMemberLookupMode::kWordBitShiftTable)
+                    {
+                        stream << indent << "const std::uint64_t mux1h_wsrc_" << runTag << "_" << mIdx
+                               << " = " << lp.auxSourceExpr << ";\n";
+                    }
+                    else if (lp.mode == Mux1HMemberLookupMode::kWideBitSliceTable)
+                    {
+                        stream << indent << "const auto &mux1h_vsrc_" << runTag << "_" << mIdx
+                               << " = " << lp.auxSourceExpr << ";\n";
+                    }
+                    const std::string elemType = (lp.mode == Mux1HMemberLookupMode::kConstTable)
+                        ? cppTypeForValue(graph, family.members[mIdx].result)
+                        : ((lp.mode == Mux1HMemberLookupMode::kWordBitShiftTable)
+                               ? std::string("std::uint8_t")
+                               : std::string("std::uint32_t"));
+                    stream << indent << "static constexpr std::array<" << elemType << ", "
+                           << lp.tableEntries.size() << "> mux1h_tbl_" << runTag << "_" << mIdx << " = {\n"
+                           << indent << "    ";
+                    for (std::size_t e = 0; e < lp.tableEntries.size(); ++e)
+                    {
+                        if (e != 0u) stream << (e % 8u == 0u ? (",\n" + std::string(indent) + "    ") : ", ");
+                        stream << lp.tableEntries[e];
+                    }
+                    stream << "\n" << indent << "};\n";
+                }
+            };
+
+            const auto emitTableAccumulateAt = [&](const std::string &runTag,
+                                                   const std::vector<Mux1HMemberLookupPlan> &plans,
+                                                   const std::string &idxVar,
+                                                   std::string_view baseIndent) {
+                for (std::size_t mIdx = 0; mIdx < plans.size(); ++mIdx)
+                {
+                    const auto &lp = plans[mIdx];
+                    if (lp.mode == Mux1HMemberLookupMode::kDirectWordBitMask)
+                    {
+                        continue;
+                    }
+                    std::string indentStr(baseIndent);
+                    if (!lp.postGateExpr.empty())
+                    {
+                        stream << indentStr << "if (mux1h_pgate_" << runTag << "_" << mIdx << ") {\n";
+                        indentStr += "    ";
+                    }
+                    const std::string_view indent(indentStr);
+                    const auto closePostGate = [&]() {
+                        if (!lp.postGateExpr.empty())
+                        {
+                            stream << baseIndent << "}\n";
+                        }
+                    };
+                    const auto &member = family.members[mIdx];
+                    const std::string accName = "mux1h_acc_" + std::to_string(member.result.index);
+                    const std::string accType = cppTypeForValue(graph, member.result);
+                    const std::string tblName =
+                        "mux1h_tbl_" + runTag + "_" + std::to_string(mIdx);
+                    if (lp.mode == Mux1HMemberLookupMode::kConstTable)
+                    {
+                        stream << indent << accName << " = static_cast<" << accType << ">("
+                               << accName << " | " << tblName << "[" << idxVar << "]);\n";
+                        closePostGate();
+                        continue;
+                    }
+                    if (lp.mode == Mux1HMemberLookupMode::kWordBitShiftTable)
+                    {
+                        const std::string wSrc = "mux1h_wsrc_" + runTag + "_" + std::to_string(mIdx);
+                        if (!lp.hasZeroSentinel && !lp.hasInvert)
+                        {
+                            stream << indent << accName << " = static_cast<bool>(" << accName
+                                   << " | (((" << wSrc << " >> " << tblName << "[" << idxVar
+                                   << "]) & UINT64_C(1)) != UINT64_C(0)));\n";
+                        }
+                        else
+                        {
+                            stream << indent << "{\n";
+                            stream << indent << "    const std::uint8_t mux1h_ent_ = " << tblName << "[" << idxVar << "];\n";
+                            std::string innerIndent = std::string(indent) + "    ";
+                            if (lp.hasZeroSentinel)
+                            {
+                                stream << innerIndent << "if (mux1h_ent_ != UINT8_C(0xFF)) {\n";
+                                innerIndent += "    ";
+                            }
+                            const std::string bitVal = lp.hasInvert
+                                ? ("(((" + wSrc + " >> (mux1h_ent_ & 63u)) ^ static_cast<std::uint64_t>(mux1h_ent_ >> 7u)) & UINT64_C(1))")
+                                : ("((" + wSrc + " >> mux1h_ent_) & UINT64_C(1))");
+                            stream << innerIndent << accName << " = static_cast<bool>(" << accName
+                                   << " | (" << bitVal << " != UINT64_C(0)));\n";
+                            if (lp.hasZeroSentinel)
+                            {
+                                stream << indent << "    }\n";
+                            }
+                            stream << indent << "}\n";
+                        }
+                        closePostGate();
+                        continue;
+                    }
+                    if (lp.mode == Mux1HMemberLookupMode::kWideBitSliceTable)
+                    {
+                        const std::string vSrc = "mux1h_vsrc_" + runTag + "_" + std::to_string(mIdx);
+                        stream << indent << "{\n";
+                        stream << indent << "    const std::uint32_t mux1h_ent_ = " << tblName << "[" << idxVar << "];\n";
+                        std::string innerIndent = std::string(indent) + "    ";
+                        if (lp.hasZeroSentinel)
+                        {
+                            stream << innerIndent << "if (mux1h_ent_ != UINT32_MAX) {\n";
+                            innerIndent += "    ";
+                        }
+                        if (lp.width == 1)
+                        {
+                            const std::string offExpr = lp.hasInvert
+                                ? "static_cast<std::size_t>(mux1h_ent_ & UINT32_C(0x3FFFFFFF))"
+                                : "static_cast<std::size_t>(mux1h_ent_)";
+                            const std::string bitExpr = lp.hasInvert
+                                ? ("(grhsim_get_bit_words(" + vSrc + ", " + offExpr + ") != ((mux1h_ent_ & UINT32_C(0x40000000)) != 0u))")
+                                : ("grhsim_get_bit_words(" + vSrc + ", " + offExpr + ")");
+                            stream << innerIndent << accName << " = static_cast<bool>("
+                                   << accName << " | " << bitExpr << ");\n";
+                        }
+                        else
+                        {
+                            const std::string sliceExpr =
+                                "grhsim_slice_words<1>(" + vSrc + ", static_cast<std::size_t>(mux1h_ent_), " +
+                                std::to_string(lp.width) + "u)[0]";
+                            const std::string truncSlice = scalarTruncExpr(
+                                sliceExpr, static_cast<std::size_t>(lp.width));
+                            stream << innerIndent << accName << " = static_cast<" << accType << ">("
+                                   << accName << " | static_cast<" << accType << ">(" << truncSlice << "));\n";
+                        }
+                        if (lp.hasZeroSentinel)
+                        {
+                            stream << indent << "    }\n";
+                        }
+                        stream << indent << "}\n";
+                        closePostGate();
+                        continue;
+                    }
+                    const std::string storageType = scalarLogicObjectCppType(lp.scalarKind);
+                    const std::string valArrName = scalarLogicSlotFieldName("value_", lp.scalarKind);
+                    stream << indent << "{\n";
+                    stream << indent << "    const std::uint32_t mux1h_ent_ = " << tblName << "[" << idxVar << "];\n";
+                    std::string innerIndent = std::string(indent) + "    ";
+                    if (lp.hasZeroSentinel)
+                    {
+                        stream << innerIndent << "if (mux1h_ent_ != UINT32_MAX) {\n";
+                        innerIndent += "    ";
+                    }
+                    if (lp.mode == Mux1HMemberLookupMode::kValueSlotArray)
+                    {
+                        const std::string idxExpr = lp.hasInvert
+                            ? "(mux1h_ent_ & UINT32_C(0x3FFFFFFF))"
+                            : "mux1h_ent_";
+                        stream << innerIndent << "const " << storageType << " mux1h_raw_ = this->"
+                               << valArrName << "[" << idxExpr << "];\n";
+                    }
+                    else if (lp.mode == Mux1HMemberLookupMode::kStateOffsetTable)
+                    {
+                        const std::string offExpr = lp.hasInvert
+                            ? "(mux1h_ent_ & UINT32_C(0x3FFFFFFF))"
+                            : "mux1h_ent_";
+                        stream << innerIndent << "const " << storageType
+                               << " mux1h_raw_ = *reinterpret_cast<const " << storageType << " *>(\n"
+                               << innerIndent << "    reinterpret_cast<const char *>(&this->state_logic_storage_) + "
+                               << offExpr << ");\n";
+                    }
+                    else
+                    {
+                        const std::string offMask = lp.hasInvert ? "UINT32_C(0x3FFFFFFF)" : "UINT32_C(0x7FFFFFFF)";
+                        stream << innerIndent << "const char *const mux1h_base_ = ((mux1h_ent_ & UINT32_C(0x80000000)) != 0u)\n"
+                               << innerIndent << "    ? reinterpret_cast<const char *>(this->" << valArrName << ".data())\n"
+                               << innerIndent << "    : reinterpret_cast<const char *>(&this->state_logic_storage_);\n";
+                        stream << innerIndent << "const " << storageType
+                               << " mux1h_raw_ = *reinterpret_cast<const " << storageType << " *>(\n"
+                               << innerIndent << "    mux1h_base_ + (mux1h_ent_ & " << offMask << "));\n";
+                    }
+                    std::string u64Expr = "static_cast<std::uint64_t>(mux1h_raw_)";
+                    if (lp.bitShift > 0u)
+                    {
+                        u64Expr = "(" + u64Expr + " >> " + std::to_string(lp.bitShift) + "u)";
+                    }
+                    if (lp.hasInvert)
+                    {
+                        u64Expr = "((" + u64Expr + ") ^ static_cast<std::uint64_t>((mux1h_ent_ >> 30u) & 1u))";
+                    }
+                    const std::string truncRaw = scalarTruncExpr(
+                        u64Expr, static_cast<std::size_t>(lp.width));
+                    stream << innerIndent << accName << " = static_cast<" << accType << ">("
+                           << accName << " | static_cast<" << accType << ">(" << truncRaw << "));\n";
+                    if (lp.hasZeroSentinel)
+                    {
+                        stream << indent << "    }\n";
+                    }
+                    stream << indent << "}\n";
+                    closePostGate();
+                }
+            };
+
+            const auto emitSingleWordPlanBody = [&](const std::string &runTag,
+                                                    const std::string &mVar,
+                                                    std::uint64_t knownValidMask,
+                                                    const std::vector<Mux1HMemberLookupPlan> &plans,
+                                                    const char *idxVarName,
+                                                    std::string_view indent) {
+                bool anyTzcnt = false;
+                for (std::size_t mIdx = 0; mIdx < plans.size(); ++mIdx)
+                {
+                    const auto &lp = plans[mIdx];
+                    if (lp.mode != Mux1HMemberLookupMode::kDirectWordBitMask)
+                    {
+                        anyTzcnt = true;
+                        continue;
+                    }
+                    const auto &member = family.members[mIdx];
+                    const std::string accName = "mux1h_acc_" + std::to_string(member.result.index);
+                    std::string gIndent(indent);
+                    if (!lp.postGateExpr.empty())
+                    {
+                        stream << indent << "if (" << lp.postGateExpr << ") {\n";
+                        gIndent += "    ";
+                    }
+                    std::vector<Mux1HDirectWordMaskGroup> fallbackSingle;
+                    const auto &groups = !lp.directMaskGroups.empty()
+                        ? lp.directMaskGroups
+                        : (fallbackSingle.push_back(Mux1HDirectWordMaskGroup{
+                               .auxSourceExpr = lp.auxSourceExpr,
+                               .shiftDelta = lp.directShiftDelta,
+                               .activeSlotMask = lp.directActiveSlotMask,
+                               .invert = lp.hasInvert,
+                           }),
+                           fallbackSingle);
+                    for (const auto &dg : groups)
+                    {
+                        const std::uint64_t effMask = dg.activeSlotMask & knownValidMask;
+                        if (effMask == UINT64_C(0)) continue;
+                        stream << gIndent << "{\n";
+                        stream << gIndent << "    const std::uint64_t mux1h_dw_ = " << dg.auxSourceExpr << ";\n";
+                        std::string alignedExpr = "mux1h_dw_";
+                        if (dg.shiftDelta > 0)
+                        {
+                            alignedExpr = "(mux1h_dw_ >> " + std::to_string(dg.shiftDelta) + "u)";
+                        }
+                        else if (dg.shiftDelta < 0)
+                        {
+                            alignedExpr = "(mux1h_dw_ << " + std::to_string(-dg.shiftDelta) + "u)";
+                        }
+                        if (dg.invert)
+                        {
+                            alignedExpr = "(~" + alignedExpr + ")";
+                        }
+                        const std::string lhsMask = (effMask == knownValidMask)
+                            ? mVar
+                            : ("(" + mVar + " & UINT64_C(" + std::to_string(effMask) + "))");
+                        stream << gIndent << "    if ((" << lhsMask << " & " << alignedExpr << ") != UINT64_C(0)) {\n";
+                        stream << gIndent << "        " << accName << " = true;\n";
+                        stream << gIndent << "    }\n";
+                        stream << gIndent << "}\n";
+                    }
+                    if (!lp.postGateExpr.empty())
+                    {
+                        stream << indent << "}\n";
+                    }
+                }
+                if (anyTzcnt)
+                {
+                    emitTableDeclarations(runTag, plans, indent);
+                    stream << indent << "do {\n";
+                    stream << indent << "    const unsigned " << idxVarName
+                           << " = static_cast<unsigned>(__builtin_ctzll(" << mVar << "));\n";
+                    stream << indent << "    " << mVar << " &= (" << mVar << " - UINT64_C(1));\n";
+                    emitTableAccumulateAt(runTag, plans, idxVarName, std::string(indent) + "    ");
+                    stream << indent << "} while (unlikely(" << mVar << " != UINT64_C(0)));\n";
+                }
+            };
+
+            const auto runs = segmentMux1HSelectorRuns(model, family);
+            for (std::size_t rIdx = 0; rIdx < runs.size(); ++rIdx)
             {
-                if (idx + 8u <= count && family.selectors[idx].boolSlotIndex.has_value())
+                const auto &run = runs[rIdx];
+                const std::string runTag = std::to_string(rIdx);
+                if (run.kind == Mux1HSelectorRunKind::kSingle)
                 {
-                    const std::size_t base = *family.selectors[idx].boolSlotIndex;
-                    bool contiguous8 = true;
-                    for (std::size_t b = 1; b < 8u; ++b)
+                    const std::string cond = selectorCondExpr(family.selectors[run.start]);
+                    stream << "            if (unlikely(" << cond << ")) {\n";
+                    emitArmBody(run.start, "                ");
+                    stream << "            }\n";
+                    continue;
+                }
+
+                if (run.kind == Mux1HSelectorRunKind::kWordBitSlice)
+                {
+                    const ValueId baseVal = family.selectors[run.start].wordBitSlice->baseValue;
+                    const std::size_t wordIdx = family.selectors[run.start].wordBitSlice->wordIndex;
+                    std::uint64_t validMask = 0;
+                    std::size_t maxBit = 0;
+                    for (std::size_t k = 0; k < run.len; ++k)
                     {
-                        if (!family.selectors[idx + b].boolSlotIndex.has_value() ||
-                            *family.selectors[idx + b].boolSlotIndex != base + b)
+                        const std::uint8_t bit = family.selectors[run.start + k].wordBitSlice->bitInWord;
+                        validMask |= (UINT64_C(1) << bit);
+                        maxBit = std::max<std::size_t>(maxBit, bit);
+                    }
+                    std::vector<std::optional<std::size_t>> armForBit(maxBit + 1u, std::nullopt);
+                    for (std::size_t k = 0; k < run.len; ++k)
+                    {
+                        armForBit[family.selectors[run.start + k].wordBitSlice->bitInWord] = run.start + k;
+                    }
+
+                    std::vector<Mux1HMemberLookupPlan> memberPlans;
+                    memberPlans.reserve(family.members.size());
+                    for (const auto &member : family.members)
+                    {
+                        auto mp = tryBuildMux1HMemberLookupPlan(
+                            graph, model, context, member, armForBit, /*allowDirectWordMask=*/true);
+                        if (!mp.has_value())
                         {
-                            contiguous8 = false;
+                            memberPlans.clear();
                             break;
                         }
+                        memberPlans.push_back(std::move(*mp));
                     }
-                    if (contiguous8)
+
+                    const std::string baseExpr = resolvedScheduleValueExpr(model, baseVal, &context);
+                    const std::string rawWordExpr = isWideLogicValue(graph, baseVal)
+                        ? ("(" + baseExpr + ")[" + std::to_string(wordIdx) + "u]")
+                        : ("static_cast<std::uint64_t>(" + baseExpr + ")");
+                    const std::string maskedWordExpr = (validMask == ~UINT64_C(0))
+                        ? rawWordExpr
+                        : ("((" + rawWordExpr + ") & UINT64_C(" + std::to_string(validMask) + "))");
+                    const std::string mVar = "mux1h_w_" + runTag;
+                    stream << "            std::uint64_t " << mVar << " = " << maskedWordExpr << ";\n";
+                    stream << "            if (" << mVar << " != UINT64_C(0)) {\n";
+                    if (!memberPlans.empty())
                     {
-                        const std::string wName = "mux1h_sel8_" + std::to_string(idx);
-                        stream << "            std::uint64_t " << wName << " = UINT64_C(0);\n";
-                        stream << "            __builtin_memcpy(&" << wName << ", &this->value_bool_slots_[" << base << "u], 8u);\n";
-                        stream << "            if (unlikely(" << wName << " != UINT64_C(0))) {\n";
-                        for (std::size_t b = 0; b < 8u; ++b)
-                        {
-                            const std::string cond = selectorCondExpr(family.selectors[idx + b]);
-                            stream << "                if (" << cond << ") {\n";
-                            emitArmBody(idx + b, "                    ");
-                            stream << "                }\n";
-                        }
-                        stream << "            }\n";
-                        idx += 8u;
-                        continue;
+                        emitSingleWordPlanBody(runTag, mVar, validMask, memberPlans, "mux1h_bit_", "                ");
                     }
+                    else
+                    {
+                        stream << "                do {\n";
+                        stream << "                    const unsigned mux1h_bit_ = static_cast<unsigned>(__builtin_ctzll(" << mVar << "));\n";
+                        stream << "                    " << mVar << " &= (" << mVar << " - UINT64_C(1));\n";
+                        stream << "                    switch (mux1h_bit_) {\n";
+                        for (std::size_t k = 0; k < run.len; ++k)
+                        {
+                            const unsigned bit = family.selectors[run.start + k].wordBitSlice->bitInWord;
+                            stream << "                        case " << bit << "u: {\n";
+                            emitArmBody(run.start + k, "                            ");
+                            stream << "                            break;\n";
+                            stream << "                        }\n";
+                        }
+                        stream << "                        default: break;\n";
+                        stream << "                    }\n";
+                        stream << "                } while (unlikely(" << mVar << " != UINT64_C(0)));\n";
+                    }
+                    stream << "            }\n";
+                    continue;
                 }
-                if (idx + 4u <= count && family.selectors[idx].boolSlotIndex.has_value())
+
+                // Contiguous bool run (value_bool_slots_ or state_logic_storage_.bool_slots_*)
+                std::string boolPtrExpr;
+                if (run.kind == Mux1HSelectorRunKind::kValueBoolContiguous)
                 {
-                    const std::size_t base = *family.selectors[idx].boolSlotIndex;
-                    bool contiguous4 = true;
-                    for (std::size_t b = 1; b < 4u; ++b)
+                    const std::size_t base = *family.selectors[run.start].boolSlotIndex;
+                    boolPtrExpr = "reinterpret_cast<const unsigned char *>(&this->value_bool_slots_[" + std::to_string(base) + "u])";
+                }
+                else
+                {
+                    const std::size_t phys0 = *family.selectors[run.start].stateBoolPhysIndex;
+                    const std::size_t physLast = phys0 + run.len - 1u;
+                    const std::string f0 = stateScalarStorageFieldName(
+                        ValueSlotScalarKind::kBool,
+                        std::to_string(model.stateLogicPhysicalFieldOrder[phys0].slotIndex));
+                    const std::string fLast = stateScalarStorageFieldName(
+                        ValueSlotScalarKind::kBool,
+                        std::to_string(model.stateLogicPhysicalFieldOrder[physLast].slotIndex));
+                    stream << "            static_assert(offsetof(state_logic_storage_t, " << fLast
+                           << ") - offsetof(state_logic_storage_t, " << f0 << ") == " << (run.len - 1u) << "u);\n";
+                    // Adjacent members are not an array of bool. Address the enclosing
+                    // storage as bytes, just as for the generated offset tables.
+                    boolPtrExpr = "(reinterpret_cast<const unsigned char *>(&this->state_logic_storage_) + "
+                                  "offsetof(state_logic_storage_t, " + f0 + "))";
+                }
+
+                std::vector<std::optional<std::size_t>> armForIdx(run.len);
+                for (std::size_t k = 0; k < run.len; ++k) armForIdx[k] = run.start + k;
+                std::vector<Mux1HMemberLookupPlan> memberPlans;
+                memberPlans.reserve(family.members.size());
+                for (const auto &member : family.members)
+                {
+                    auto mp = tryBuildMux1HMemberLookupPlan(
+                        graph, model, context, member, armForIdx, /*allowDirectWordMask=*/run.len <= 64u);
+                    if (!mp.has_value())
                     {
-                        if (!family.selectors[idx + b].boolSlotIndex.has_value() ||
-                            *family.selectors[idx + b].boolSlotIndex != base + b)
-                        {
-                            contiguous4 = false;
-                            break;
-                        }
+                        memberPlans.clear();
+                        break;
                     }
-                    if (contiguous4)
+                    memberPlans.push_back(std::move(*mp));
+                }
+
+                if (!memberPlans.empty() && run.len <= 64u)
+                {
+                    const std::string mVar = "mux1h_bm_" + runTag;
+                    const std::uint64_t validMask = (run.len == 64u)
+                        ? ~UINT64_C(0)
+                        : ((UINT64_C(1) << static_cast<unsigned>(run.len)) - UINT64_C(1));
+                    stream << "            std::uint64_t " << mVar << " = "
+                           << emitPackContiguousBoolsExpr(boolPtrExpr, 0u, run.len) << ";\n";
+                    const bool coldChunk = (family.selectors.size() >= 128u && run.len * 4u <= family.selectors.size());
+                    stream << "            if (" << (coldChunk ? "unlikely(" : "(") << mVar << " != UINT64_C(0))) {\n";
+                    emitSingleWordPlanBody(runTag, mVar, validMask, memberPlans, "mux1h_idx_", "                ");
+                    stream << "            }\n";
+                }
+                else if (!memberPlans.empty())
+                {
+                    const std::size_t nWords = (run.len + 63u) / 64u;
+                    const std::string pVar = "mux1h_bp_" + runTag;
+                    const std::string wArr = "mux1h_bw_" + runTag;
+                    const std::string wmVar = "mux1h_wm_" + runTag;
+                    stream << "            const auto *const " << pVar << " = " << boolPtrExpr << ";\n";
+                    stream << "            const std::uint64_t " << wArr << "[" << nWords << "] = {\n";
+                    for (std::size_t w = 0; w < nWords; ++w)
                     {
-                        const std::string wName = "mux1h_sel4_" + std::to_string(idx);
-                        stream << "            std::uint32_t " << wName << " = UINT32_C(0);\n";
-                        stream << "            __builtin_memcpy(&" << wName << ", &this->value_bool_slots_[" << base << "u], 4u);\n";
-                        stream << "            if (unlikely(" << wName << " != UINT32_C(0))) {\n";
-                        for (std::size_t b = 0; b < 4u; ++b)
+                        const std::size_t wOff = w * 64u;
+                        const std::size_t wLen = std::min<std::size_t>(64u, run.len - wOff);
+                        stream << "                " << emitPackContiguousBoolsExpr(pVar, wOff, wLen)
+                               << (w + 1u == nWords ? "\n" : ",\n");
+                    }
+                    stream << "            };\n";
+                    stream << "            std::uint32_t " << wmVar << " =\n";
+                    for (std::size_t w = 0; w < nWords; ++w)
+                    {
+                        stream << "                (static_cast<std::uint32_t>(" << wArr << "[" << w << "u] != UINT64_C(0)) << " << w << "u)"
+                               << (w + 1u == nWords ? ";\n" : " |\n");
+                    }
+                    stream << "            if (" << wmVar << " != UINT32_C(0)) {\n";
+                    emitTableDeclarations(runTag, memberPlans, "                ");
+                    stream << "                do {\n";
+                    stream << "                    const unsigned mux1h_wi_ = static_cast<unsigned>(__builtin_ctz(" << wmVar << "));\n";
+                    stream << "                    " << wmVar << " &= (" << wmVar << " - UINT32_C(1));\n";
+                    stream << "                    std::uint64_t mux1h_m_ = " << wArr << "[mux1h_wi_];\n";
+                    stream << "                    do {\n";
+                    stream << "                        const unsigned mux1h_idx_ = (mux1h_wi_ << 6u) + static_cast<unsigned>(__builtin_ctzll(mux1h_m_));\n";
+                    stream << "                        mux1h_m_ &= (mux1h_m_ - UINT64_C(1));\n";
+                    emitTableAccumulateAt(runTag, memberPlans, "mux1h_idx_", "                        ");
+                    stream << "                    } while (unlikely(mux1h_m_ != UINT64_C(0)));\n";
+                    stream << "                } while (unlikely(" << wmVar << " != UINT32_C(0)));\n";
+                    stream << "            }\n";
+                }
+                else
+                {
+                    const std::string pVar = "mux1h_bp_" + runTag;
+                    stream << "            const auto *const " << pVar << " = " << boolPtrExpr << ";\n";
+                    for (std::size_t cOff = 0; cOff < run.len; cOff += 64u)
+                    {
+                        const std::size_t cLen = std::min<std::size_t>(64u, run.len - cOff);
+                        if (cLen < 4u)
                         {
-                            const std::string cond = selectorCondExpr(family.selectors[idx + b]);
-                            stream << "                if (" << cond << ") {\n";
-                            emitArmBody(idx + b, "                    ");
-                            stream << "                }\n";
+                            for (std::size_t t = 0; t < cLen; ++t)
+                            {
+                                const std::string cond = selectorCondExpr(family.selectors[run.start + cOff + t]);
+                                stream << "            if (unlikely(" << cond << ")) {\n";
+                                emitArmBody(run.start + cOff + t, "                ");
+                                stream << "            }\n";
+                            }
+                            continue;
+                        }
+                        std::vector<Mux1HMemberLookupPlan> chunkPlans;
+                        if (run.len > 64u)
+                        {
+                            std::vector<std::optional<std::size_t>> chunkArms(cLen);
+                            for (std::size_t k = 0; k < cLen; ++k) chunkArms[k] = run.start + cOff + k;
+                            chunkPlans.reserve(family.members.size());
+                            for (const auto &member : family.members)
+                            {
+                                auto cp = tryBuildMux1HMemberLookupPlan(
+                                    graph, model, context, member, chunkArms, /*allowDirectWordMask=*/true);
+                                if (!cp.has_value())
+                                {
+                                    chunkPlans.clear();
+                                    break;
+                                }
+                                chunkPlans.push_back(std::move(*cp));
+                            }
+                        }
+                        const std::string chunkTag = runTag + "_c" + std::to_string(cOff);
+                        const std::string mVar = "mux1h_cm_" + runTag + "_" + std::to_string(cOff);
+                        stream << "            std::uint64_t " << mVar << " = "
+                               << emitPackContiguousBoolsExpr(pVar, cOff, cLen) << ";\n";
+                        const bool coldChunk = (family.selectors.size() >= 128u);
+                        stream << "            if (" << (coldChunk ? "unlikely(" : "(") << mVar << " != UINT64_C(0))) {\n";
+                        if (!chunkPlans.empty())
+                        {
+                            const std::uint64_t cValidMask = (cLen == 64u)
+                                ? ~UINT64_C(0)
+                                : ((UINT64_C(1) << static_cast<unsigned>(cLen)) - UINT64_C(1));
+                            emitSingleWordPlanBody(chunkTag, mVar, cValidMask, chunkPlans, "mux1h_bit_", "                ");
+                        }
+                        else
+                        {
+                            stream << "                do {\n";
+                            stream << "                    const unsigned mux1h_bit_ = static_cast<unsigned>(__builtin_ctzll(" << mVar << "));\n";
+                            stream << "                    " << mVar << " &= (" << mVar << " - UINT64_C(1));\n";
+                            stream << "                    switch (mux1h_bit_) {\n";
+                            for (std::size_t k = 0; k < cLen; ++k)
+                            {
+                                stream << "                        case " << k << "u: {\n";
+                                emitArmBody(run.start + cOff + k, "                            ");
+                                stream << "                            break;\n";
+                                stream << "                        }\n";
+                            }
+                            stream << "                        default: break;\n";
+                            stream << "                    }\n";
+                            stream << "                } while (unlikely(" << mVar << " != UINT64_C(0)));\n";
                         }
                         stream << "            }\n";
-                        idx += 4u;
-                        continue;
                     }
                 }
-                const std::string cond = selectorCondExpr(family.selectors[idx]);
-                stream << "            if (unlikely(" << cond << ")) {\n";
-                emitArmBody(idx, "                ");
-                stream << "            }\n";
-                ++idx;
             }
             for (const auto &member : family.members)
             {
@@ -31752,6 +33720,7 @@ template<class Index>
                 const auto &f = fields[i];
                 if (!f.wide) positions[static_cast<std::size_t>(f.scalarKind)][f.slotIndex] = i;
             }
+            model.stateBoolPhysIndexByLogicSlot = positions[static_cast<std::size_t>(ValueSlotScalarKind::kBool)];
         }
 
         struct CommitCompareLane
@@ -35254,7 +37223,7 @@ template<class Index>
                            << ")));\n";
                 }
                 const auto emitDispatchItemPayload =
-                    [&](const WordDispatchItem &item, bool clearBitInPayload)
+                    [&](const WordDispatchItem &item, bool clearBitInPayload, bool emitLeaderComment = true)
                     -> std::optional<std::string>
                 {
                     const uint32_t dispatchSupernodeId = item.dispatchSupernodeId;
@@ -35355,8 +37324,11 @@ template<class Index>
                         static_cast<std::uint8_t>(UINT8_C(1) << (activeId % kActiveFlagBitsPerWord));
                     if (payloadIndex == 0u)
                     {
-                        stream << "    \n";
-                        stream << "        // Supernode " << supernodeId << ": run when its activity flag is set.\n";
+                        if (emitLeaderComment)
+                        {
+                            stream << "    \n";
+                            stream << "        // Supernode " << supernodeId << ": run when its activity flag is set.\n";
+                        }
                         if (strictCohortLeader)
                         {
                             stream << "        // Strict same-batch cohort leader "
@@ -36088,13 +38060,10 @@ template<class Index>
                         }
                         if (g_pgoOpMeasure != nullptr)
                         {
-                            const double scanUnits = scoreMux1HScanUnits(family);
+                            const double scanUnits = scoreMux1HScanUnits(graph, model, family, localExprContext);
                             const double mOut = static_cast<double>(std::max<std::size_t>(1u, family.members.size()));
-                            const double armWords = isWideLogicValue(graph, op.results()[0])
-                                ? static_cast<double>(logicWordCount(graph.valueWidth(op.results()[0])))
-                                : 1.0;
                             g_pgoOpMeasure->extraUnits +=
-                                g_pgoOpMeasure->activeWeight * (scanUnits / mOut + armWords);
+                                g_pgoOpMeasure->activeWeight * (scanUnits / mOut);
                         }
                         emitOpComment(stream, op, "            ");
                         const std::string accName = "mux1h_acc_" + std::to_string(op.results()[0].index);
@@ -38145,18 +40114,20 @@ template<class Index>
                     {
                         branchHint = "GRHSIM_LIKELY";
                     }
+                    stream << "    \n";
+                    stream << "        // Supernode " << item.dispatchSupernodeId << ": run when its activity flag is set.\n";
                     if (branchHint[0] != '\0')
                     {
                         stream << "        if (" << branchHint
-                               << "((activeWordFlags & UINT8_C("
-                               << static_cast<unsigned>(item.supernodeMask) << ")) != UINT8_C(0))) {\n";
+                               << "(activeWordFlags & UINT8_C("
+                               << static_cast<unsigned>(item.supernodeMask) << "))) {\n";
                     }
                     else
                     {
                         stream << "        if ((activeWordFlags & UINT8_C("
                                << static_cast<unsigned>(item.supernodeMask) << ")) != UINT8_C(0)) {\n";
                     }
-                    if (auto err = emitDispatchItemPayload(item, !consumeFullActiveWord))
+                    if (auto err = emitDispatchItemPayload(item, !consumeFullActiveWord, false))
                     {
                         return err;
                     }
@@ -42727,6 +44698,67 @@ inline std::array<std::uint64_t, std::tuple_size_v<Words>> grhsim_gray_decode_wo
             *stream << "    const std::uint64_t trueMask = static_cast<std::uint64_t>(-static_cast<std::int64_t>(cond != 0));\n";
             *stream << "    return (trueValue & trueMask) | (falseValue & ~trueMask);\n";
             *stream << "}\n\n";
+            *stream << R"PACK(static_assert(sizeof(bool) == 1, "Mux1H packing requires byte-sized bool");
+
+inline std::uint64_t grhsim_pack_bool4(const unsigned char *p) noexcept
+{
+    return static_cast<std::uint64_t>(p[0] != 0) |
+           (static_cast<std::uint64_t>(p[1] != 0) << 1u) |
+           (static_cast<std::uint64_t>(p[2] != 0) << 2u) |
+           (static_cast<std::uint64_t>(p[3] != 0) << 3u);
+}
+
+inline std::uint64_t grhsim_pack_bool8(const unsigned char *p) noexcept
+{
+    std::uint64_t w = 0;
+    __builtin_memcpy(&w, p, 8u);
+#if defined(__BMI2__) && defined(__x86_64__)
+    return __builtin_ia32_pext_di(w, UINT64_C(0x0101010101010101));
+#elif defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    return ((w & UINT64_C(0x0101010101010101)) * UINT64_C(0x0102040810204080)) >> 56u;
+#else
+    std::uint64_t m = 0;
+    for (unsigned i = 0; i < 8u; ++i) m |= static_cast<std::uint64_t>(p[i] != 0) << i;
+    return m;
+#endif
+}
+
+inline std::uint64_t grhsim_pack_bool16(const unsigned char *p) noexcept
+{
+#if defined(__SSE2__) && (defined(__clang__) || defined(__GNUC__))
+    using v16qi = char __attribute__((__vector_size__(16)));
+    v16qi v;
+    __builtin_memcpy(&v, p, 16u);
+    const v16qi zero{};
+    const v16qi cmp = (v == zero);
+    const auto eqMask = static_cast<std::uint32_t>(__builtin_ia32_pmovmskb128(cmp));
+    return static_cast<std::uint64_t>((~eqMask) & UINT32_C(0xFFFF));
+#else
+    return grhsim_pack_bool8(p) | (grhsim_pack_bool8(p + 8u) << 8u);
+#endif
+}
+
+inline std::uint64_t grhsim_pack_bool32(const unsigned char *p) noexcept
+{
+#if defined(__AVX2__) && (defined(__clang__) || defined(__GNUC__))
+    using v32qi = char __attribute__((__vector_size__(32)));
+    v32qi v;
+    __builtin_memcpy(&v, p, 32u);
+    const v32qi zero{};
+    const v32qi cmp = (v == zero);
+    const auto eqMask = static_cast<std::uint32_t>(__builtin_ia32_pmovmskb256(cmp));
+    return static_cast<std::uint64_t>(~eqMask);
+#else
+    return grhsim_pack_bool16(p) | (grhsim_pack_bool16(p + 16u) << 16u);
+#endif
+}
+
+inline std::uint64_t grhsim_pack_bool64(const unsigned char *p) noexcept
+{
+    return grhsim_pack_bool32(p) | (grhsim_pack_bool32(p + 32u) << 32u);
+}
+
+)PACK";
             if (model.scalarLeafMuxUnpredictable)
             {
                 // Equal-length helper names keep local-expression size limits

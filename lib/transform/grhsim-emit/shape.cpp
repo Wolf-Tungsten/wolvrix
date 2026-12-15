@@ -1878,7 +1878,34 @@ std::string Lowering::reactivate(OperationId op) const {
     return activity_.markComputeActive({word, self, backward}, number(self) + "ULL", slot) + "\n";
 }
 
-std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
+static std::string coldTask(const std::string& body) {
+    // C++20 needs the attribute on the call operator.
+    return "#if __cplusplus > 202002L\n"
+           "([&] [[gnu::noinline, gnu::cold]] () {\n"
+           "#else\n"
+           "([&]() __attribute__((noinline, cold)) {\n"
+           "#endif\n" + body + "})();\n";
+}
+
+std::string Lowering::immediateTasks(std::span<const OperationId> tasks) const {
+    const auto first = tasks.front();
+    std::string enabled, body;
+    for (const auto task : tasks) {
+        const auto test = condition(value(graph_.opOperands(task)[1]));
+        if (!enabled.empty()) enabled += " | ";
+        enabled += test;
+        const auto call = systemTask(task, *this, true);
+        body += tasks.size() == 1 ? call : guarded(test, call);
+    }
+    auto guard = cast("bool", enabled);
+    if (eventValues_ && partition::isEdgeDrivenCall(graph_, first)) {
+        const auto fire = condition(eventValues_->at(graph_.opOperands(first).front()));
+        guard = cast("bool", fire) + " & " + guard;
+    }
+    return guarded("__builtin_expect(" + guard + ", 0)", coldTask(body) + reactivate(first));
+}
+
+std::string Lowering::systemTask(OperationId op, const Lowering& output, bool callOnly) const {
     const auto args = graph_.opOperands(op);
     auto name = readAttribute<std::string>(graph_, op, "name").value();
     if (name.starts_with('$')) name.erase(0, 1);
@@ -1907,6 +1934,7 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
         call = "runtime_." + std::string(monitor ? "showMonitor" : "task") +
             "(" + quoteCpp(name) + ", {" + arguments + "});\n";
     }
+    if (callOnly) return call;
     std::string body = call;
     if (monitor || strobe) {
         const auto function = monitor ? "monitor" : "strobe";
@@ -1920,15 +1948,7 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
     }
     if (!sampling_) {
         guard = "__builtin_expect(" + cast("bool", guard) + ", 0)";
-        if (!monitor && !strobe) {
-            // In C++20 trailing standard attributes apply to the function
-            // type, so use the GNU spelling on the call operator itself.
-            body = "#if __cplusplus > 202002L\n"
-                   "([&] [[gnu::noinline, gnu::cold]] () {\n"
-                   "#else\n"
-                   "([&]() __attribute__((noinline, cold)) {\n"
-                   "#endif\n" + body + "})();\n";
-        }
+        if (!monitor && !strobe) body = coldTask(body);
     }
     if (eventValues_ && readAttribute<bool>(graph_, op, "eventDriven").value_or(false))
         guard = condition(eventValues_->at(args.front())) + " && " + guard;
@@ -2260,10 +2280,10 @@ void renderSegmentStorage(std::vector<Statement>& statements, std::span<const st
         const auto declaration = value.type + " " + value.name;
         if (value.first == value.last) {
             declarations[value.first] += declaration + "{};\n";
-        } else if (poolFrame && value.type != "bool") {
+        } else if (poolFrame && !value.zeroInit && value.type != "bool") {
             pools[value.type].push_back(&value);
         } else {
-            segments.fields.push_back(declaration + ";");
+            segments.fields.push_back(declaration + (value.zeroInit ? "{};" : ";"));
             value.frameCell = "frame." + value.name;
         }
     }

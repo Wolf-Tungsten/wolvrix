@@ -170,7 +170,8 @@ public:
                       std::string_view sampledEnable = {}) const;
     Statement commitWrite(OperationId operation, const std::string& candidate) const;
     std::optional<Assembly> assembly(OperationId operation, std::string_view accumulator) const;
-    std::string systemTask(OperationId operation, const Lowering& output) const;
+    std::string systemTask(OperationId operation, const Lowering& output, bool callOnly = false) const;
+    std::string immediateTasks(std::span<const OperationId> tasks) const;
     std::pair<std::string, std::string> dpi(OperationId operation) const;
     Statement guardedWrite(OperationId operation, std::string_view preparation, bool direct,
                            bool branchlessGuard = true, CellStep* step = nullptr) const;

@@ -4001,7 +4001,9 @@ void testEventActivityPlanRoundTrip()
             const auto guardEnd = code.find(" {\n");
             const auto call = code.find(op == edgeDpi ? "::activity_foreign(" : "runtime_.task(");
             const auto notify = code.find(activation);
-            require(code.starts_with("if (" + fire + " && ") && guardEnd < call &&
+            const auto prefix = op == edgeTask && !detail::firrtlProvenanceEnabled()
+                ? "if (__builtin_expect(static_cast<bool>(" + fire + ") & " : "if (" + fire + " && ";
+            require(code.starts_with(prefix) && guardEnd < call &&
                     call < notify && code.ends_with(activation + "\n}\n") &&
                     code.find("changed") == std::string::npos,
                     "Event call did not self-activate solely after executing inside the enable guard: " + code);
@@ -4159,6 +4161,35 @@ void testEventActivityPlanRoundTrip()
         };
         sharedModel(false);
         sharedModel(true);
+        if (!counts && !detail::firrtlProvenanceEnabled()) {
+            auto test = byteShape;
+            for (std::size_t slot = 8; slot < 32; ++slot) {
+                const auto node = memoryPlan.compute[slot];
+                const auto flag = "grh_chg_" + std::to_string(slot) + "_0";
+                std::string body = "std::uint8_t " + flag + " = 0;\n";
+                for (auto i : {0, 1}) {
+                    const auto index = std::to_string(slot * 2 + i);
+                    const auto next = "grh_next_" + index;
+                    const auto state = "grh_state_0[" + index + "]";
+                    body += "const auto " + next + " = grh_storage_0[" + index + "];\n" +
+                        flag + " |= static_cast<std::uint8_t>(" + next + " != " + state + ");\n" +
+                        state + " = " + next + ";\n";
+                }
+                body += "active_[99] |= " + (slot % 8 ? "static_cast<std::uint8_t>(" + flag +
+                    " << " + std::to_string(slot % 8) + ")" : flag) + ";\n";
+                test.nodes[node] = {{{}, body}};
+                test.nodeSegments[node] = {};
+                test.nodePrologues[node].clear();
+                test.nodeEpilogues[node].clear();
+            }
+            const auto result = partition::planSkeleton(g, memoryPlan, std::move(test), options, 1);
+            std::string code;
+            for (const auto& function : result.functions)
+                for (const auto& statement : function.statements) code += statement.code;
+            require(code.find("(1U, 3U, kSharedParams_") != code.npos &&
+                    code.find("active_[99] |= static_cast<std::uint8_t>(-grh_v") != code.npos,
+                    "Grouped commits for bits 0..7 must use one contiguous parameter table");
+        }
         if (!counts && !detail::firrtlProvenanceEnabled()) {
             auto config = options;
             config.gsimByteNodeBudget = 1;
@@ -4791,8 +4822,35 @@ void testEventTwoLayerReconvergence()
     }
 }
 
+void testImmediateTaskGroup()
+{
+    EventFixture f;
+    const auto arg = f.invert("arg", f.data);
+    const auto first = f.task("print_first", "$display", f.clk, arg, true);
+    const auto second = f.task("then_finish", "$finish", f.clk, arg, true);
+    const auto schedule = runEventTwoLayerPartition(f);
+    const auto firstBox = ownerOf(schedule, first);
+    const auto shape = partition::planShape(f.design, f.graph, schedule, 1);
+    const auto& statements = shape.nodes[firstBox];
+    const auto call = std::ranges::find(statements, first, &emit::Statement::operation);
+    require(call != statements.end() && partition::verifyShape(f.graph, schedule, shape, 1).empty(),
+            "Task group failed shape verification");
+    if (!detail::firrtlProvenanceEnabled()) {
+        const auto& code = call->code;
+        require(call->additionalOperations == std::vector{second} &&
+                countText(code, "gnu::cold") == 1 && countText(code, "setActive(") == 1 &&
+                code.find("task(\"display\"") < code.find("task(\"finish\"") &&
+                code.find("task(\"finish\"") < code.find("setActive("),
+                "Grouped task ordering or reactivation changed: " + code);
+    } else {
+        require(std::ranges::find(statements, second, &emit::Statement::operation) != statements.end(),
+                "Provenance needs both scheduled task sites");
+    }
+}
+
 void testEventTwoLayerCalls()
 {
+    testImmediateTaskGroup();
     EventFixture f;
     const auto arg = f.invert("arg", f.data);
     const auto first = f.task("first", "$display", f.clk, arg, true);

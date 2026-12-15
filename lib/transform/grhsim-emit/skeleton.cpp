@@ -1173,10 +1173,31 @@ void normalizeByteBits(std::string& text)
 {
     constexpr std::string_view cast = "static_cast<std::uint8_t>(";
     constexpr std::string_view shift = " << ";
-    constexpr std::string_view bit = "change_bit";
-    constexpr std::string_view mask = "static_cast<std::uint8_t>(-change_bit) & ";
-    for (std::size_t pos = 0; (pos = text.find(bit, pos)) != text.npos;) {
+    const auto digitChar = [](char c) { return c >= '0' && c <= '9'; };
+    const auto identifier = [&](char c) {
+        return digitChar(c) || c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    for (std::size_t pos = 0; pos < text.size();) {
         const std::string_view src = text;
+        if (!identifier(src[pos])) {
+            ++pos;
+            continue;
+        }
+        auto end = pos + 1;
+        while (end < src.size() && identifier(src[end])) ++end;
+        const auto bit = src.substr(pos, end - pos);
+        // Unsegmented publication groups start at zero and only OR in
+        // comparisons or 1U. Require the complete slot_group identifier.
+        if (bit != "change_bit") {
+            const auto split = bit.find('_', 8);
+            if (!bit.starts_with("grh_chg_") || split == bit.npos || split <= 8 || split + 1 == bit.size() ||
+                !std::ranges::all_of(bit.substr(8, split - 8), digitChar) ||
+                !std::ranges::all_of(bit.substr(split + 1), digitChar)) {
+                pos = end;
+                continue;
+            }
+        }
+        const auto mask = std::string(cast) + "-" + std::string(bit) + ") & ";
         const auto before = src.substr(0, pos);
         const auto after = src.substr(pos + bit.size());
         const auto digit = shift.size();
@@ -1184,11 +1205,11 @@ void normalizeByteBits(std::string& text)
             after[digit] >= '1' && after[digit] <= '7' && after[digit + 1] == ')') {
             pos -= cast.size();
             const auto value = std::to_string(1U << (after[digit] - '0')) + "U";
-            text.replace(pos, cast.size() + bit.size() + shift.size() + 2, std::string(mask) + value);
+            text.replace(pos, cast.size() + bit.size() + shift.size() + 2, mask + value);
             pos += mask.size() + value.size();
         } else if ((before.ends_with("|= ") && (after.starts_with(';') || after.starts_with(" & "))) ||
                    (before.ends_with('(') && after.starts_with(" & ~"))) {
-            text.replace(pos, bit.size(), std::string(mask) + "1U");
+            text.replace(pos, bit.size(), mask + "1U");
             pos += mask.size() + 2;
         } else {
             pos += bit.size();

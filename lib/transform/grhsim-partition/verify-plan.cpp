@@ -1007,7 +1007,13 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                             covered = false;
                             return;
                         }
-                        const auto guard = "if ((" + shape.boundarySlots[fire->second] + " != 0) && ";
+                        const auto pulse = "(" + shape.boundarySlots[fire->second] + " != 0)";
+                        const bool immediate = graph.opKind(operation) == sim::op::systemTask &&
+                            !isDelayedDisplay(graph, operation) && !shape.sampling &&
+                            !core::detail::firrtlProvenanceEnabled();
+                        const auto guard = immediate ?
+                            "if (__builtin_expect(static_cast<bool>(" + pulse + ") & static_cast<bool>(" :
+                            "if (" + pulse + " && ";
                         covered &= std::ranges::any_of(code, [&](const Statement& statement) {
                             const auto start = statement.code.find(guard);
                             return start != std::string::npos && (start == 0 || statement.code[start - 1] == '\n') &&
@@ -1463,6 +1469,7 @@ bool checkSegmentFrame(const Shape::NodeSegments& segments, const std::vector<St
         if (!declaration.ends_with(';')) return false;
         const auto initializer = declaration.find(" = ");
         auto end = initializer == std::string_view::npos ? declaration.size() - 1 : initializer;
+        if (declaration.ends_with("{};")) end -= 2;
         Field field;
         field.writeEnable = declaration.starts_with("bool grh_write_enabled_");
         if (end != 0 && declaration[end - 1] == ']') {

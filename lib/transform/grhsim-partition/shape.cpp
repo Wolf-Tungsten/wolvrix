@@ -711,9 +711,10 @@ std::vector<std::size_t> limitSegmentSource(std::span<const Statement> statement
 // live values, including the operands introduced by local rewrites.
 class SegmentLocals {
 public:
-    std::string add(std::string type, std::string name) {
+    std::string add(std::string type, std::string name, bool zeroInit = false) {
         const auto slot = values_.size();
         values_.push_back({std::move(type), std::move(name)});
+        values_.back().zeroInit = zeroInit;
         return "\x1f" + number(slot) + "\x1f";
     }
 
@@ -804,7 +805,8 @@ ValueNames segmentValues(const Graph& graph, std::span<const OperationId> operat
             if (persistent.contains(value) || stringLiterals.contains(value)) continue;
             auto name = "grh_l_" + number(value.index);
             if (!privateWrites.contains(value))
-                name = slots.add(privateType(storageType(graph, value, &elements)), std::move(name));
+                name = slots.add(privateType(storageType(graph, value, &elements)), std::move(name),
+                                 guards.sharedValues.contains(value));
             names.emplace(value, std::move(name));
         }
     }
@@ -1725,12 +1727,26 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         };
         const bool chainCells = eventTwoLayer && !peeled && !shape.sampling && !dynamicCounts &&
                                 !shape.activity.perfCounters && segmentMaxOps >= 2;
-        // Frame storage, unlike typed locals, can be uninitialized if a
-        // shared preparation was skipped. Do not speculate its consumers.
+        // A skipped shared preparation has a defined zero value. Keep dynamic
+        // state addresses guarded even when their bit width proves a bound.
+        const auto dynamicRead = [&](std::span<const std::size_t> producers) {
+            return std::ranges::any_of(producers, [&](auto member) {
+                const auto op = operations[member];
+                return isRead(graph.opKind(op)) && std::ranges::any_of(graph.opOperands(op), [&](auto value) {
+                    return !detail::boundedConstantIndex(graph, value);
+                });
+            });
+        };
         std::unordered_set<std::size_t> guardedFrameInputs;
-        if (slots)
-            for (const auto& block : guards.shared)
-                guardedFrameInputs.insert(block.targets.begin(), block.targets.end());
+        if (slots) {
+            for (const auto& block : guards.shared) {
+                for (const auto target : block.targets) {
+                    if (dynamicRead(producersOf(operations[target]))) guardedFrameInputs.insert(target);
+                }
+            }
+            for (const auto& run : guards.runs)
+                if (dynamicRead(run.producers)) guardedFrameInputs.insert(run.begin);
+        }
         const auto startsChain = [&](std::size_t member) {
             return chainCells && arrayWrite(graph, states, operations[member]) && sameCell(member, member + 1);
         };
@@ -1790,6 +1806,13 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             }
             return true;
         };
+        const auto immediate = [&](OperationId task) {
+            if (graph.opKind(task) != sim::op::systemTask || shape.sampling || peeled ||
+                isDelayedDisplay(graph, task) || !graph.opResults(task).empty()) return false;
+            const auto process = readAttribute<std::string>(graph, task, "procKind");
+            return process != "initial" && process != "final";
+        };
+        const bool provenance = core::detail::firrtlProvenanceEnabled();
         bool selectRun = false;
         std::string runEnabled;
         const auto endSegment = [&] {
@@ -1946,6 +1969,57 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     finishWrites();
                     ++runIndex;
                 }
+                continue;
+            }
+            if (!provenance && immediate(op)) {
+                const bool edge = isEdgeDrivenCall(graph, op);
+                std::vector<OperationId> tasks{op};
+                const auto tableTask = [&](OperationId task) {
+                    return shape_detail::useTaskArgumentTable(graph.opOperands(task).size() - 2,
+                        readAttribute<std::string>(graph, task, sim::kLiteralFormat).has_value());
+                };
+                // A large argument table needs an independent source-size cut.
+                const auto stop = tableTask(op) ? i : begin + std::min(chunkEnd - begin, segmentMaxOps);
+                for (auto j = i; j < stop && tasks.size() < 64 && !barrier(j); ++j) {
+                    const auto next = operations[j];
+                    const auto kind = graph.opKind(next);
+                    if ((local && rewrites[j].omit) || (decoders && decoders->familyByOperation.contains(next)) ||
+                        guardedLoads.contains(j) || guardedConditions.contains(j) || guards.producers.contains(next))
+                        break;
+                    if (immediate(next)) {
+                        // Same pulse identity and edge class imply identical
+                        // fire and reactivation expressions in this scope.
+                        if (tableTask(next) || edge != isEdgeDrivenCall(graph, next) ||
+                            (edge && graph.opOperands(next).front() != graph.opOperands(op).front())) break;
+                        tasks.push_back(next);
+                        i = j + 1;
+                    } else if (isCall(kind) || isWrite(kind) || kind == grh::op::combArrayUpdate ||
+                               kind == simplify::fixedPoint || operationEffect(graph, next) != OpEffect::Pure ||
+                               std::ranges::any_of(graph.opResults(next), [&](auto result) {
+                                   return guards.deferred.contains(result) || guards.sharedValues.contains(result);
+                               })) {
+                        break;
+                    }
+                }
+                // Only the emitted pure computations move. Preserve the exact
+                // scheduled sequence, including intervening IDs, for verify-plan.
+                Statement group{op, {}, {operations.begin() + begin + 1, operations.begin() + i}};
+                for (auto j = begin; j < i; ++j) {
+                    const auto member = operations[j];
+                    if (local) {
+                        const auto it = local->provenanceAliases.find(member);
+                        if (it != local->provenanceAliases.end())
+                            group.provenanceOperations.insert(group.provenanceOperations.end(),
+                                                              it->second.begin(), it->second.end());
+                    }
+                    if (graph.opKind(member) == sim::op::systemTask) continue;
+                    auto pure = lower(scope, member, Phase::Compute, false, local ? &rewrites[j] : nullptr);
+                    for (const auto& statement : pure.statements) group.code += statement.code;
+                    pure.statements.clear();
+                    append(batch, std::move(pure));
+                }
+                group.code += scope.immediateTasks(tasks);
+                batch.statements.push_back(std::move(group));
                 continue;
             }
             if (!candidate && startsChain(begin)) {

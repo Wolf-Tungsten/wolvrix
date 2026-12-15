@@ -3909,21 +3909,27 @@ namespace wolvrix::lib::emit
             const int32_t width = layout.rowWidth;
             const std::size_t rowCount = layout.rowCount;
             rowExprs.clear();
-            if (layout.init.size() == 1)
-            {
-                const auto &step = layout.init.front();
-                if (step.kind == grh::InitKind::Fill && !step.random &&
-                    (step.value == "0" || step.value == "x"))
+            const auto initializesToZero = [&](const grh::InitStep &step) {
+                if (step.kind != grh::InitKind::Constant &&
+                    (step.kind != grh::InitKind::Fill || step.random))
+                    return false;
+                if (step.value == "0" || step.value == "x")
                     return true;
-            }
+                // FIRRTL emits a sized binary zero or X for the entire SRAM.
+                // Both project to zero without constructing an SVInt as wide as the memory.
+                const std::string_view literal(step.value);
+                return step.kind == grh::InitKind::Constant &&
+                    (literal.ends_with("'b0") || literal.ends_with("'bx")) &&
+                    literal.substr(0, literal.size() - 3) == std::to_string(layout.type.width);
+            };
+            if (layout.init.size() == 1 && initializesToZero(layout.init.front()))
+                return true;
             rowExprs.assign(rowCount, std::nullopt);
             for (const auto &step : layout.init)
             {
                 const auto lower = static_cast<std::size_t>(step.start.value_or(0));
                 const auto upper = step.count ? lower + static_cast<std::size_t>(*step.count) : rowCount;
-                if ((step.kind == grh::InitKind::Constant ||
-                     (step.kind == grh::InitKind::Fill && !step.random)) &&
-                    (step.value == "0" || step.value == "x"))
+                if (initializesToZero(step))
                 {
                     std::fill(rowExprs.begin() + lower, rowExprs.begin() + upper, std::nullopt);
                     continue;

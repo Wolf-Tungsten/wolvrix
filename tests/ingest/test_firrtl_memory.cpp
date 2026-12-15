@@ -513,7 +513,59 @@ int main()
 }
 )CPP");
 }
+void largeSramConstantAnalysis() {
+    auto result = text("memory-large-sram", R"FIR(    input clk : Clock
+    input addr : UInt<17>
+    input wen : UInt<1>
+    input data : UInt<512>
+    output out : UInt<512>
+    smem m : UInt<512>[131072]
+    when wen :
+      write mport w = m[addr], clk
+      connect w, data
+    read mport r = m[addr], clk
+    connect out, r
+)FIR");
+    require(result.success(), diagnostics(result));
+    ::wolvrix::lib::core::SessionStore session;
+    pass(*result.design, session, "constant-analysis", {"-semantics=2state"});
+    const auto& graph = *result.design->findGraph("top");
+    const auto operations = graph.operations();
+    require(std::ranges::any_of(operations, [&](auto op) {
+        return graph.opAttrRange(op).find("firrtl.memory") &&
+            ::wolvrix::lib::dialect::grh::stateLogicalType(graph, op).width == 512 * 131072;
+    }), "constant analysis lost the large SRAM");
+    simulate(*result.design, artifact("firrtl-memory") / "large-sram", R"CPP(
+#include <memory>
+int main()
+{
+    auto model = std::make_unique<GrhSIM_top>();
+    model->init();
+    const auto cycle = [&] {
+        model->clk = 0;
+        model->eval();
+        model->clk = 1;
+        model->eval();
+    };
+    model->addr = 131071;
+    cycle();
+    if (model->out[7] != 0) return 1;
+    model->data[7] = 0xbeef;
+    model->wen = 1;
+    cycle();
+    model->wen = 0;
+    model->addr = 0;
+    cycle();
+    if (model->out[7] != 0) return 1;
+    model->addr = 131071;
+    cycle();
+    return model->out[7] == 0xbeef ? 0 : 1;
+}
+)CPP");
+}
+
 void test() {
+    largeSramConstantAnalysis();
     partialArrayPort();
     synchronousLaneRdwr();
     bundleRdwr();

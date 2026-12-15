@@ -93,7 +93,8 @@ void updatePartialInvariant(SVInt& invariant, uint32_t offset, const SVInt& regi
 
 Bits initialBits(const Graph& graph, OperationId declaration, const LogicalType& type, bool twoState)
 {
-    if (type.kind != ValueType::Logic) return {};
+    // The proof tracks the entire state in one SVInt, including every array row.
+    if (type.kind != ValueType::Logic || type.width > SVInt::MAX_BITS) return {};
     // Start unknown, rather than inventing zero for an uncovered InitSpec row.
     // Even in two-state mode every row must have a supported initializer.
     SVInt bits = SVInt::createFillX(type.width, type.isSigned);

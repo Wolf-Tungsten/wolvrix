@@ -2784,9 +2784,10 @@ namespace wolvrix::lib::core
 
     std::size_t GraphStore::valueIndex(ValueId value) const
     {
-        value.assertGraph(graphId_);
+        if (!value.valid() || !graphId_.valid() || value.graph != graphId_) [[unlikely]]
+            value.assertGraph(graphId_);
         const std::size_t index = static_cast<std::size_t>(value.index);
-        if (index == 0 || index > values_.size())
+        if (index > values_.size())
         {
             throw std::runtime_error("ValueId out of range");
         }
@@ -2795,9 +2796,10 @@ namespace wolvrix::lib::core
 
     std::size_t GraphStore::opIndex(OperationId op) const
     {
-        op.assertGraph(graphId_);
+        if (!op.valid() || !graphId_.valid() || op.graph != graphId_) [[unlikely]]
+            op.assertGraph(graphId_);
         const std::size_t index = static_cast<std::size_t>(op.index);
-        if (index == 0 || index > operations_.size())
+        if (index > operations_.size())
         {
             throw std::runtime_error("OperationId out of range");
         }
@@ -4443,6 +4445,28 @@ namespace wolvrix::lib::core
                                                        std::span<const SemanticNodeState> after)
     {
         if (!semanticTree_) throw std::invalid_argument("Graph has no SemanticTree");
+        if (after.empty() && !before.empty() && before.size() == semanticTree_->size() &&
+            !semanticNodeObserver_ && !semanticExchangeObserver_ &&
+            std::ranges::equal(before, semanticTree_->nodeIds())) {
+            const bool hasMembers = std::ranges::any_of(before, [&](SemanticId id) {
+                const auto& node = semanticTree_->node(id);
+                return node.operationCount || node.anchorCount;
+            });
+            auto& builder = mutableStore(hasMembers);
+            if (hasMembers) {
+                std::ranges::fill(builder.operations_.semantics_, Range{});
+                std::ranges::fill(builder.values_.semantics_, Range{});
+                semanticTree_->clearMembers();
+            }
+            for (std::size_t index = 0; index < semanticBoundaryUses_.size(); ++index)
+                eraseSemanticBoundaryUse(index);
+            semanticBindings_.clear();
+            semanticBindingValues_.clear();
+            semanticBindingOps_.clear();
+            semanticBindingNodes_.clear();
+            for (const auto id : before) semanticTree_->eraseNode(id);
+            return {};
+        }
         std::unordered_set<SemanticId> removed, retained;
         for (const auto id : before) {
             if (!semanticTree_->contains(id) || !removed.insert(id).second)

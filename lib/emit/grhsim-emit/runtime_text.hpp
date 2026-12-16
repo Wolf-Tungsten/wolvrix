@@ -153,12 +153,16 @@ template<std::size_t Bytes>
     return true;
 }
 
-template<std::size_t Count, class Enable, class Data>
+template<std::size_t Count, bool Bitwise = false, class Enable, class Data>
 [[gnu::always_inline]] inline constexpr std::uint8_t maskedOrBytes(const Enable* enables, const Data* data)
 {
     std::uint8_t result = 0;
-    for (std::size_t index = 0; index < Count; ++index)
-        result |= enables[index] != 0 ? static_cast<std::uint8_t>(data[index]) : 0;
+    for (std::size_t index = 0; index < Count; ++index) {
+        if constexpr (Bitwise)
+            result |= static_cast<std::uint8_t>(enables[index]) & static_cast<std::uint8_t>(data[index]);
+        else
+            result |= enables[index] != 0 ? static_cast<std::uint8_t>(data[index]) : 0;
+    }
     return result;
 }
 

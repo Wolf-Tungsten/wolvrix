@@ -345,6 +345,28 @@ void testNodeEdits() {
     const auto next = graph.addSemanticNode({0, tree.root(), "next", {}, {}});
     require(next > children.back(), "fresh Node allocation reused a hole");
     valid(graph);
+
+    graph.setOpSemanticIds(op, std::array{shared, next});
+    graph.setValueSemanticIds(input, std::array{shared, next});
+    graph.addSemanticBoundaryUse({shared, next, input, op, 0, "data"});
+    SemanticBinding binding;
+    binding.semantic = shared;
+    binding.value = input;
+    binding.sourceWidth = 8;
+    graph.addSemanticBinding(binding);
+    require(graph.semanticBoundaryUsesForOperation(op).size() == 1 &&
+            graph.semanticBoundaryUsesForValue(input).size() == 1 &&
+            graph.semanticBoundaryUseIndicesForSource(shared).size() == 1, "missing boundary indexes");
+    const auto all = tree.nodeIds();
+    require(graph.replaceSemanticNodes(all, {}).empty() && !tree.size(), "bulk deletion retained Nodes");
+    require(graph.opSemanticIds(op).empty() && graph.valueSemanticIds(input).empty() &&
+            graph.semanticBindings().empty() && graph.semanticBoundaryUsesForOperation(op).empty() &&
+            graph.semanticBoundaryUsesForValue(input).empty() && graph.semanticBoundaryUsesForNode(next).empty() &&
+            graph.semanticBoundaryUseIndicesForSource(shared).empty(), "bulk deletion retained semantic references");
+    const auto fresh = graph.addSemanticNode({0, tree.root(), "next", {op}, {result}});
+    require(fresh > next && tree.operations(fresh).size() == 1 && tree.anchors(fresh).size() == 1,
+            "bulk deletion reused a retired identity or lost new memberships");
+    valid(graph);
 }
 
 void testNativeNodeTrace() {

@@ -470,6 +470,54 @@ struct StateFixture {
     Graph& graph;
 };
 
+void checkBooleanMux()
+{
+    Design design;
+    StateFixture fixture(design);
+    auto& graph = fixture.graph;
+    const auto select = fixture.input("select");
+    const auto data = fixture.input("data");
+    const auto other = fixture.input("other");
+    const auto zero = fixture.literal("zero", fixture.bit, "1'b0");
+    const auto one = fixture.literal("one", fixture.bit, "1'b1");
+    const auto mux = [&](std::string name, ValueId high, ValueId low, const LogicalType& type, bool direct = false) {
+        const auto result = graph.createTemporaryValue(type);
+        const auto operation = fixture.op(grh::op::mux, name, {select, high, low}, result);
+        const auto output = direct ? result : graph.createTemporaryValue(type);
+        if (!direct) fixture.op(grh::op::bitNot, name + "_invert", {result}, output);
+        graph.bindOutputPort(name + "_out", output);
+        return operation;
+    };
+    const auto andZero = mux("and_zero", data, zero, fixture.bit);
+    const auto andSelf = mux("and_self", data, select, fixture.bit);
+    const auto orOne = mux("or_one", one, data, fixture.bit);
+    const auto orSelf = mux("or_self", select, data, fixture.bit);
+    const auto ordinary = mux("ordinary", data, other, fixture.bit);
+    const auto output = mux("output", data, zero, fixture.bit, true);
+    const auto attributed = mux("attributed", data, zero, fixture.bit);
+    graph.setAttr(attributed, "custom", true);
+    const auto declared = mux("declared", one, data, fixture.bit);
+    graph.addDeclaredSymbol(graph.operationSymbol(declared));
+    const LogicalType fourState{ValueType::Logic, 1, false, LogicDomain::FourState, {}};
+    const auto four = mux("four", fixture.input("four_data", fourState),
+                          fixture.literal("four_zero", fourState, "1'b0"), fourState);
+    const LogicalType signedBit{ValueType::Logic, 1, true, LogicDomain::TwoState, {}};
+    const auto signedData = mux("signed_mux", fixture.input("signed_data", signedBit),
+                                fixture.literal("signed_zero", signedBit, "1'b0"), signedBit);
+    const auto wide = mux("wide", fixture.input("byte_data", fixture.byte),
+                          fixture.literal("byte_zero", fixture.byte, "8'h00"), fixture.byte);
+    require(simplify::cheapenGraph(graph, 4), "Boolean muxes should be cheaper as gates");
+    for (const auto operation : {andZero, andSelf, orOne, orSelf}) {
+        const auto kind = operation == andZero || operation == andSelf ? grh::op::bitAnd : grh::op::bitOr;
+        require(graph.opKind(operation) == kind &&
+                std::ranges::equal(graph.opOperands(operation), std::array{select, data}),
+                "A Boolean gate must use the selector and the other arm");
+    }
+    for (const auto operation : {ordinary, output, attributed, declared, four, signedData, wide})
+        require(graph.opKind(operation) == grh::op::mux, "An ineligible mux must stay intact");
+    require(!simplify::cheapenGraph(graph, 1), "Boolean mux simplification must converge");
+}
+
 void checkDeclaredStateLiveness()
 {
     Design design;
@@ -1561,6 +1609,7 @@ int main()
     try {
         checkArithmeticPrefixes();
         checkElimination();
+        checkBooleanMux();
         checkDeclaredStateLiveness();
         checkBadGraph();
         checkDeadOperationBatch();

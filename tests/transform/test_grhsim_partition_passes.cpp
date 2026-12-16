@@ -4343,7 +4343,8 @@ void testEventActivityPlanRoundTrip()
         bulk(false, true);
         bulk(false, false, true);
         bulk(false, false, false, true);
-        const auto maskedChain = [&](bool gap, std::size_t extraUse, std::size_t bitCount = 0) {
+        const auto maskedChain = [&](bool gap, std::size_t extraUse, std::size_t bitCount = 0,
+                                     std::size_t bitwiseCount = 0) {
             auto test = byteShape;
             const auto node = memoryPlan.compute[16];
             auto& statements = test.nodes[node];
@@ -4354,6 +4355,12 @@ void testEventActivityPlanRoundTrip()
             statements = {{{}, declarations + "grh_l_0 = 0;\n"}};
             for (std::size_t id = 1; id <= 16; ++id) {
                 const auto enable = std::to_string(40 + id + (gap && id >= 8));
+                if (id <= bitwiseCount) {
+                    statements.push_back({{}, local(id) +
+                        " = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_storage_2[" + enable +
+                        "]) & static_cast<std::uint32_t>(frame.grh_locals_3[" + std::to_string(id) + "])));\n"});
+                    continue;
+                }
                 if (id <= bitCount) {
                     statements.push_back({{}, local(id) +
                         " = static_cast<std::uint8_t>(((grh_storage_2[" + enable +
@@ -4385,11 +4392,14 @@ void testEventActivityPlanRoundTrip()
                 for (const auto& statement : function.statements) code += statement.code;
             }
             require(!code.empty(), "Missing masked chain segment");
-            if (counts || model.provenanceGraph || gap || extraUse || (bitCount && bitCount != 16)) {
+            if (counts || model.provenanceGraph || gap || extraUse || (bitCount && bitCount != 16) ||
+                (bitwiseCount && bitwiseCount != 16)) {
                 require(code.find("maskedOrBytes<") == code.npos && code.find("grh_l_24 = ") != code.npos,
                         "Discontinuous, observed or diagnostic byte chains must stay scalar");
             } else {
-                require(code.find("grh_runtime::maskedOrBytes<16>(&grh_storage_2[41], &frame.grh_locals_3[1])") != code.npos &&
+                const auto arguments = bitwiseCount ? "16, true" : "16";
+                require(code.find(std::string("grh_runtime::maskedOrBytes<") + arguments +
+                                  ">(&grh_storage_2[41], &frame.grh_locals_3[1])") != code.npos &&
                         (code.find("&frame.grh_locals_3[1]) & 1U;") != code.npos) == (bitCount == 16) &&
                         code.find("grh_l_32 = static_cast<std::uint8_t>(grh_l_0 | grh_l_1);") != code.npos &&
                         code.find("grh_l_24") == code.npos && code.find("grh_l_16") == code.npos,
@@ -4402,6 +4412,11 @@ void testEventActivityPlanRoundTrip()
         maskedChain(false, 24);
         maskedChain(false, 0, 16);
         maskedChain(false, 0, 8);
+        maskedChain(false, 0, 0, 16);
+        maskedChain(false, 0, 0, 8);
+        maskedChain(false, 0, 16, 8);
+        maskedChain(true, 0, 0, 16);
+        maskedChain(false, 24, 0, 16);
         if (!counts && !detail::firrtlProvenanceEnabled()) {
             auto test = byteShape;
             for (std::size_t slot = 8; slot < 32; ++slot) {

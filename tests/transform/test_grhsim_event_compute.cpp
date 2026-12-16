@@ -66,11 +66,15 @@ void checkMaskedOrBytes()
     std::array<std::uint8_t, 19> data{};
     for (std::uint32_t pattern = 0; pattern < 65536; ++pattern) {
         std::uint8_t expected = 0;
+        std::uint8_t bitwise = 0;
         for (unsigned index = 0; index < 16; ++index) {
             enable[index + 1] = (pattern & (1U << index)) ? 256 + index : 0;
             data[index + 2] = static_cast<std::uint8_t>(1U << (index % 8));
             if (enable[index + 1]) expected |= data[index + 2];
+            bitwise |= enable[index + 1] & data[index + 2];
         }
+        if (grh_runtime::maskedOrBytes<16, true>(&enable[1], &data[2]) != bitwise)
+            throw std::runtime_error("bitwise byte OR must not treat a nonzero mask as all ones");
         if (grh_runtime::maskedOrBytes<16>(&enable[1], &data[2]) != expected)
             throw std::runtime_error("masked byte OR dropped a selected term");
     }

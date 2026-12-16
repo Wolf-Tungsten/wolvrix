@@ -785,16 +785,19 @@ void compactMaskedOrs(std::span<Statement> statements)
     constexpr std::size_t minimum = 16;
     constexpr std::string_view mask = " = static_cast<std::uint8_t>(((0 - static_cast<std::uint32_t>((grh_storage_";
     constexpr std::string_view lowBit = " = static_cast<std::uint8_t>(((grh_storage_";
+    constexpr std::string_view bitAnd = " = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_storage_";
     if (statements.size() < minimum * 2 || !std::ranges::any_of(statements, [&](const auto& statement) {
-            return statement.code.find(mask) != std::string::npos || statement.code.find(lowBit) != std::string::npos;
+            return statement.code.find(mask) != std::string::npos || statement.code.find(lowBit) != std::string::npos ||
+                   statement.code.find(bitAnd) != std::string::npos;
         })) return;
+    enum class Mode { Mask, LowBit, BitAnd };
     struct Lane {
         std::size_t position = partition::noNode;
         std::size_t pool = 0, enable = 0, field = 0, data = 0;
-        bool bit = false;
+        Mode mode = Mode::Mask;
         bool follows(const Lane& other) const
         {
-            return position == other.position + 1 && bit == other.bit && pool == other.pool && enable == other.enable + 1 &&
+            return position == other.position + 1 && mode == other.mode && pool == other.pool && enable == other.enable + 1 &&
                    field == other.field && data == other.data + 1;
         }
     };
@@ -832,12 +835,15 @@ void compactMaskedOrs(std::span<Statement> statements)
         ByteLine line{code};
         Lane lane{index};
         if (!line.local(result) || !locals.contains(result)) continue;
-        lane.bit = line.take(lowBit);
-        if (!lane.bit && !line.take(mask)) continue;
-        if (line.number(lane.pool) && line.take("[") && line.number(lane.enable) &&
-            line.take(lane.bit ? "] != 0) & frame.grh_locals_" : "] != 0))) & static_cast<std::uint32_t>(frame.grh_locals_") &&
+        if (line.take(lowBit)) lane.mode = Mode::LowBit;
+        else if (line.take(bitAnd)) lane.mode = Mode::BitAnd;
+        else if (!line.take(mask)) continue;
+        const auto dataPrefix = lane.mode == Mode::LowBit ? "] != 0) & frame.grh_locals_" :
+            lane.mode == Mode::BitAnd ? "]) & static_cast<std::uint32_t>(frame.grh_locals_" :
+                                        "] != 0))) & static_cast<std::uint32_t>(frame.grh_locals_";
+        if (line.number(lane.pool) && line.take("[") && line.number(lane.enable) && line.take(dataPrefix) &&
             line.number(lane.field) && line.take("[") && line.number(lane.data) &&
-            line.rest == (lane.bit ? "]));\n" : "])));\n"))
+            line.rest == (lane.mode == Mode::LowBit ? "]));\n" : "])));\n"))
             locals.at(result).lane = lane;
     }
     struct Link {
@@ -852,9 +858,10 @@ void compactMaskedOrs(std::span<Statement> statements)
             const auto& last = chain.back();
             const auto& lane = locals.at(first.right).lane;
             statements[lane.position].code = name(first.right) + " = grh_runtime::maskedOrBytes<" +
-                std::to_string(chain.size()) + ">(&grh_storage_" + std::to_string(lane.pool) + "[" +
+                std::to_string(chain.size()) + (lane.mode == Mode::BitAnd ? ", true" : "") +
+                ">(&grh_storage_" + std::to_string(lane.pool) + "[" +
                 std::to_string(lane.enable) + "], &frame.grh_locals_" + std::to_string(lane.field) + "[" +
-                std::to_string(lane.data) + "])" + (lane.bit ? " & 1U;\n" : ";\n");
+                std::to_string(lane.data) + "])" + (lane.mode == Mode::LowBit ? " & 1U;\n" : ";\n");
             for (const auto& link : chain) {
                 if (link.position != first.position) {
                     auto& term = locals.at(link.right);

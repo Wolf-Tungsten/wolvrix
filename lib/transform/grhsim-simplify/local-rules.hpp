@@ -46,6 +46,8 @@ void localOperands(const core::Graph& graph, const partition::LocalNode& plan,
             use(expression->condition);
         if (expression->array)
             use(expression->array);
+        if (expression->priorityFallback)
+            use(expression->priorityFallback);
         for (const auto& part : expression->parts)
             use(part.value);
         return;
@@ -128,6 +130,7 @@ private:
         core::ValueId result;
     };
 
+    void foldPriorityRun(std::size_t index, core::ValueId result);
     std::int32_t width(core::ValueId value) const;
     const Fact* fact(core::ValueId value) const;
     std::int32_t expressionWidth(core::OperationId operation, core::ValueId result,

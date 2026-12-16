@@ -2,9 +2,11 @@
 
 #include "local-internal.hpp"
 #include "../grhsim-emit/shape-internal.hpp"
+#include "../grhsim-simplify/local-rules.hpp"
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "skeleton-decisions.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
@@ -1639,6 +1641,30 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
             else if (!ends.empty() && !checkSegmentFrame(segments, shape.nodes[i], shape.nodeEpilogues[i]))
                 sections[i].emplace_back(label + " has inconsistent segment frame storage");
             const auto& members = schedule.nodes[i].members;
+            if (segments.taskEnableBoundary) {
+                const auto boundary = *segments.taskEnableBoundary;
+                const auto validTaskGuard = [&] {
+                    if (ends.size() < 2 || !shape.activity.eventTwoLayer || shape.sampling ||
+                        shape.activity.dynamicCounts || shape.activity.perfCounters ||
+                        boundary >= schedule.boundaries.size() || boundary >= shape.boundarySlots.size() ||
+                        shape.boundarySlots[boundary].empty()) return false;
+                    if (std::ranges::any_of(schedule.boundaries, [i](const auto& row) { return row.producer == i; }))
+                        return false;
+                    bool found = false;
+                    for (const auto operation : members) {
+                        const auto kind = graph.opKind(operation);
+                        if (!isInputSample(graph, operation) && simplify::removableLocally(graph, operation)) continue;
+                        if (kind != sim::op::systemTask || isDelayedDisplay(graph, operation) ||
+                            !graph.opResults(operation).empty() ||
+                            graph.opOperands(operation)[1] != schedule.boundaries[boundary].value) return false;
+                        const auto process = readAttribute<std::string>(graph, operation, "procKind");
+                        if (process == "initial" || process == "final") return false;
+                        found = true;
+                    }
+                    return found;
+                };
+                if (!validTaskGuard()) sections[i].emplace_back(label + " has an invalid task enable boundary");
+            }
             if (schedule.partitionMode == PartitionMode::EventTwoLayer && local &&
                 local->nodes[i].members.size() != members.size()) {
                 sections[i].emplace_back(label + " has an inconsistent local member plan");

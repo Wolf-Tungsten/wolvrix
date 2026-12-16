@@ -60,6 +60,27 @@ constexpr bool checkUnsignedDivision()
 static_assert(checkUnsignedDivision<std::uint32_t>());
 static_assert(checkUnsignedDivision<std::uint64_t>());
 
+void checkMaskedOrBytes()
+{
+    std::array<std::uint16_t, 19> enable{};
+    std::array<std::uint8_t, 19> data{};
+    for (std::uint32_t pattern = 0; pattern < 65536; ++pattern) {
+        std::uint8_t expected = 0;
+        for (unsigned index = 0; index < 16; ++index) {
+            enable[index + 1] = (pattern & (1U << index)) ? 256 + index : 0;
+            data[index + 2] = static_cast<std::uint8_t>(1U << (index % 8));
+            if (enable[index + 1]) expected |= data[index + 2];
+        }
+        if (grh_runtime::maskedOrBytes<16>(&enable[1], &data[2]) != expected)
+            throw std::runtime_error("masked byte OR dropped a selected term");
+    }
+    enable[17] = 1;
+    data[18] = 0xce;
+    if (grh_runtime::maskedOrBytes<17>(&enable[1], &data[2]) != 255 ||
+        grh_runtime::maskedOrBytes<1>(&enable[17], &data[18]) != 0xce)
+        throw std::runtime_error("masked byte OR changed its extent");
+}
+
 template <class Model>
 void checkRound(Model& model, bool hasEvent, const Words& consumed, const Words& remaining)
 {
@@ -137,8 +158,32 @@ void checkScan(std::string_view name)
     }
 }
 
+template <std::size_t Bytes>
+void checkByteSnapshot()
+{
+    GsimByte model;
+    for (std::size_t first = 0; first + Bytes <= model.active_.size(); ++first) {
+        for (unsigned pattern = 0; pattern != 256; ++pattern) {
+            model.active_.fill(0xa5);
+            std::uint64_t expected = 0;
+            for (std::size_t index = 0; index < Bytes; ++index) {
+                const auto bits = static_cast<std::uint8_t>(pattern * (index * 2 + 1));
+                model.active_[first + index] = bits;
+                expected |= static_cast<std::uint64_t>(bits) << (index * 8);
+            }
+            auto remaining = model.active_;
+            std::memset(remaining.data() + first, 0, Bytes);
+            if (model.takeByteActivity<Bytes>(first) != expected || model.active_ != remaining ||
+                model.takeByteActivity<Bytes>(first) != 0)
+                throw std::runtime_error("shared mask damaged a neighbor or reversed slot order");
+        }
+    }
+    if constexpr (Bytes < 8) checkByteSnapshot<Bytes + 1>();
+}
+
 void checkGsimByte()
 {
+    checkByteSnapshot<1>();
     for (bool changed : {false, true}) {
         for (unsigned mask = 0; mask < 8; ++mask) {
             GsimByte shared, direct;
@@ -243,6 +288,7 @@ void checkGsimByte()
 
 void testGrhsimEventCompute()
 {
+    checkMaskedOrBytes();
     checkScan<LegacySwitch>("LegacySwitch");
     checkScan<LocalSwitch>("LocalSwitch");
     checkScan<Straight>("Straight");

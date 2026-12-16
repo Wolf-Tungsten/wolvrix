@@ -803,6 +803,41 @@ void LocalRules::simplifyExpression(std::size_t index, OperationId operation, Va
     facts_.emplace(result, Fact{index, std::min(bound, normalized), knownConstant, std::move(known)});
 }
 
+void LocalRules::foldPriorityRun(std::size_t index, ValueId result)
+{
+    if (!nativeScalar(graph_, result) || graph_.valueWidth(result) < 1 || graph_.valueSigned(result)) return;
+    LocalExpression expression{op::mux};
+    auto member = index;
+    while (expression.parts.size() < 64) {
+        const auto operation = node_.members[member];
+        const auto& original = plan_.members[member];
+        if (original.omit || original.replacement || original.expression >= 0 ||
+            graph_.opKind(operation) != op::mux || !sameRegion(index, member)) break;
+        const auto args = graph_.opOperands(operation);
+        if (args.size() != 3 || graph_.opResults(operation).size() != 1) break;
+        const auto* literal = fact(args[1]);
+        if (!literal || !literal->constant || !sameNativeType(graph_, result, args[1]) ||
+            !sameNativeType(graph_, result, args[2]) || graph_.valueWidth(args[0]) != 1 ||
+            !nativeScalar(graph_, args[0]) || !availableIn(args[0], index) || !availableIn(args[2], index)) break;
+        if (expression.parts.empty()) expression.selectConstants[1] = *literal->constant;
+        else if (expression.selectConstants[1] != *literal->constant) break;
+        expression.parts.push_back({plan_.canonical(args[0]), 0, 1});
+        expression.priorityFallback = plan_.canonical(args[2]);
+        const auto* next = fact(args[2]);
+        if (!next || next->member >= member || args[2] != expression.priorityFallback ||
+            published(args[2]) || graph_.valueUsers(args[2]).size() != 1) break;
+        member = next->member;
+    }
+    if (expression.parts.size() < 4) return;
+    auto& rewrite = plan_.members[index];
+    rewrite.selectTrue = {};
+    rewrite.selectFalse = {};
+    rewrite.select = LocalSelect::None;
+    rewrite.expressionWidth = options_.widths ? graph_.valueWidth(result) : -1;
+    ++stats_.selectChains;
+    saveLocalExpression(plan_, rewrite, std::move(expression));
+}
+
 void LocalRules::dropDead()
 {
     LocalValueSet used;
@@ -819,6 +854,9 @@ void LocalRules::dropDead()
             ++stats_.dead;
             continue;
         }
+        if (options_.selects && !rewrite.replacement && rewrite.expression < 0 && results.size() == 1 &&
+            graph_.opKind(operation) == op::mux && !core::detail::firrtlProvenanceEnabled())
+            foldPriorityRun(index, results.front());
         localOperands(graph_, plan_, operation, rewrite, [&](ValueId operand) { used.emplace(operand); });
     }
 }

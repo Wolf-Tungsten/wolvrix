@@ -35,6 +35,39 @@ void annotations() {
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|missing"})JSON", "unknown module");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top","x":"\ud800"})JSON", "surrogate");
 
+    const auto chisel = [&](std::string_view json) {
+        std::ofstream(path) << "FIRRTL version 3.3.0\ncircuit top :%[[\n  " << json <<
+            "\n]]\n  module top :\n    input state : UInt<2>\n    output result : UInt<2>\n    connect result, state\n";
+        return read(path, false);
+    };
+    auto legacy = chisel(R"JSON(
+        {"class":"chisel3.experimental.EnumAnnotations$EnumDefAnnotation","typeName":"State","definition":{"Idle":0,"Busy":1}},
+        {"class":"chisel3.experimental.EnumAnnotations$EnumComponentAnnotation","target":"top.top.state","enumTypeName":"State"},
+        {"class":"chisel3.experimental.EnumAnnotations$EnumVecAnnotation","target":"top.top.state","typeName":"State","fields":[["a","b"],["c"]]},
+        {"class":"sifive.enterprise.firrtl.NestedPrefixModulesAnnotation","target":"~top|top","prefix":"chip_","inclusive":true},
+        {"class":"firrtl.transforms.DontTouchAnnotation","target":"top.top.state"}
+    )JSON");
+    require(legacy.success(), diagnostics(legacy));
+    auto chiselDesign = roundTrip(*legacy.design);
+    auto& chiselGraph = *chiselDesign.findGraph("top");
+    const auto raw = chiselGraph.metadata("firrtl.annotations");
+    require(raw && chiselGraph.declaredSymbols().size() == 1, "dotted DontTouch did not anchor its target");
+    const auto& json = std::get<std::vector<std::string>>(*raw);
+    require(json.size() == 5 && json[0].find("\"Busy\":1") != std::string::npos &&
+            json[1].find("top.top.state") != std::string::npos && json[3].find("\"inclusive\":true") != std::string::npos,
+            "Chisel annotations lost raw payload or order");
+    for (const auto malformed : {
+             R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"other.top"})JSON",
+             R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"top..state"})JSON",
+             R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"top.missing"})JSON",
+             R"JSON({"class":"chisel3.experimental.EnumAnnotations$EnumDefAnnotation","typeName":"State","definition":{"Idle":false}})JSON",
+             R"JSON({"class":"chisel3.experimental.EnumAnnotations$EnumDefAnnotation","typeName":"State","definition":{"Idle":0,"Idle":1}})JSON",
+             R"JSON({"class":"chisel3.experimental.EnumAnnotations$EnumVecAnnotation","target":"top.top.state","typeName":"State","fields":[0]})JSON",
+             R"JSON({"class":"sifive.enterprise.firrtl.NestedPrefixModulesAnnotation","target":"~top|top","prefix":"chip_","inclusive":"true"})JSON"}) {
+        auto invalid = chisel(malformed);
+        require(!invalid.success() && !invalid.design, "invalid Chisel annotation accepted");
+    }
+
     const std::string zeroWidth = R"FIR(FIRRTL version 6.0.0
 circuit top :%[[
   {"class":"firrtl.transforms.DontTouchAnnotation","target":"~|top>packet.mask"},

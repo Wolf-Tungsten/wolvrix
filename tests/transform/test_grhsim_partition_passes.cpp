@@ -1671,6 +1671,9 @@ void testEventGuardedDataCost()
         require((ownerOf(schedule, load) == ownerOf(schedule, write)) == data,
                 data ? "Private guarded data did not receive the half-work discount" :
                        "An enable must pay the full wake cost");
+        const auto zeroCredit = f.pack({}, 1, true, 0, 0, false, true);
+        require((ownerOf(zeroCredit, load) == ownerOf(zeroCredit, write)) == data,
+                "Only private guarded data may sink without publication credit");
     }
 }
 
@@ -2680,6 +2683,45 @@ std::size_t countText(std::string_view code, std::string_view token)
 
 void testEventWriteCones()
 {
+    for (const auto combine : {grh::op::bitAnd, grh::op::bitOr}) {
+        EventFixture counters;
+        const auto position = counters.input("position");
+        const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
+        counters.graph.setValueLogicalType(position, byte);
+        const auto literal = [&](unsigned value) {
+            const auto code = std::to_string(value);
+            const auto op = counters.add(grh::op::constant, "limit_" + code, {});
+            counters.graph.setValueLogicalType(counters.value(op), byte);
+            counters.graph.setAttr(op, "constValue", "8'd" + code);
+            return counters.value(op);
+        };
+        const auto first = literal(3), middle = literal(8), last = literal(12);
+        const auto interval = [&](const std::string& name, ValueId lower, ValueId upper) {
+            const auto from = counters.add(grh::op::ge, name + "_ge", {position, lower});
+            const auto to = counters.add(grh::op::lt, name + "_lt", {position, upper});
+            const auto test = counters.add(combine, name, {counters.value(from), counters.value(to)});
+            return counters.value(test);
+        };
+        const auto clear = counters.write("clear", "reg", counters.clk, counters.enable, counters.enable);
+        counters.write("one", "reg", counters.clk, interval("early", first, middle), counters.data, 1);
+        counters.write("two", "reg", counters.clk, interval("late", middle, last), counters.enable, 2);
+        const auto schedule = runEventTwoLayerPartition(counters);
+        const auto local = partition::buildLocalPlan(counters.graph, schedule, {}, 1);
+        const auto shape = partition::planShape(counters.design, counters.graph, schedule, 1, 64, false, &local,
+                                                true, false, true, true, false, 64);
+        const auto& statements = shape.nodes.at(ownerOf(schedule, clear));
+        const bool guarded = std::ranges::any_of(statements, [](const auto& statement) {
+            return !statement.operation && statement.code.find(" - 3ULL) < 9ULL)") != std::string::npos;
+        });
+        const auto guard = shape.privateWrites.find(ownerOf(schedule, clear));
+        const bool flush = guard != shape.privateWrites.end() && guard->second.flushBeforeClose < statements.size();
+        require(partition::verifyShape(counters.graph, schedule, shape, 1, &local).empty() &&
+                flush == !detail::firrtlProvenanceEnabled() &&
+                (!flush || guarded == !guard->second.index.empty()) &&
+                guarded == (combine == grh::op::bitAnd && !detail::firrtlProvenanceEnabled()),
+                "Only a disjunction of proven bounds can guard all private comparisons");
+    }
+
     EventFixture f;
     const auto old = f.read("old_q", "reg");
     const auto update = f.invert("update", f.value(old));
@@ -2794,6 +2836,31 @@ void testSharedWriteCones()
 
 void testEventConstantWrites()
 {
+    for (const auto split : {false, true}) {
+        EventFixture priority;
+        auto prior = priority.input("original");
+        const auto literal = priority.add(grh::op::constant, "always", {});
+        priority.graph.setAttr(literal, "constValue", std::string("1'b1"));
+        partition::Schedule chain;
+        chain.partitionMode = partition::PartitionMode::EventTwoLayer;
+        auto& box = chain.nodes.emplace_back();
+        for (std::size_t index = 0; index < 6; ++index) {
+            const auto key = std::to_string(index);
+            const auto control = priority.input("control_" + key);
+            const auto select = priority.add(grh::op::mux, "select_" + key, {control, priority.value(literal), prior});
+            box.members.push_back(select);
+            prior = priority.value(select);
+            if (index == 2 && split) chain.cones.visible.push_back(prior);
+        }
+        chain.cones.visible.push_back(prior);
+        const auto plan = partition::buildLocalPlan(priority.graph, chain, {}, 1);
+        const auto& local = plan.nodes.front();
+        const auto* expression = local.expression(local.members.back());
+        const bool folded = expression && expression->priorityFallback && expression->parts.size() == 6;
+        require(folded == (!split && !detail::firrtlProvenanceEnabled()) &&
+                plan.stats.dead == (folded ? 5 : 0),
+                "Merge equal priority arms only through unobserved intermediate selections");
+    }
     EventFixture f;
     const auto typed = [&](OperationId op, int width, bool sign = false) {
         f.graph.setValueLogicalType(f.value(op), {ValueType::Logic, width, sign, LogicDomain::TwoState, {}});
@@ -3269,7 +3336,6 @@ void testZeroInitializerElision()
     const auto readmemOverlay = state("readmem_overlay", logicType(16, {2}),
         {readmem, zeroAfterRandom});
 
-    const ScopedEnvironment provenance("GRHSIM_TRACK_PROVENANCE", "1");
     const auto shape = partition::planShape(f.design, graph, schedule, 1, 64, false);
     require(std::ranges::none_of(shape.initialize, [&](const auto& statement) {
                 return statement.operation == zeroScalar || statement.operation == zeroArray;
@@ -3280,22 +3346,24 @@ void testZeroInitializerElision()
     require(statementsFor(overlay) == 2 && statementsFor(randomOverlay) == 2 &&
             statementsFor(readmemOverlay) == 2,
             "A nonzero, Random, or Readmem record must preserve following partial zero writes");
-    const auto scalarPoolClear = std::ranges::find_if(shape.initialize, [](const auto& statement) {
-        return statement.code.starts_with("grh_state_0.fill({});");
-    });
-    require(scalarPoolClear != shape.initialize.end() &&
-            std::ranges::find(scalarPoolClear->provenanceOperations, zeroScalar) !=
-                scalarPoolClear->provenanceOperations.end(),
-            "The scalar pool clear must retain the elided state provenance");
-    const auto arrayPoolClear = std::ranges::find_if(shape.initialize, [](const auto& statement) {
-        return statement.code.starts_with("grh_state_1.fill({});");
-    });
-    require(arrayPoolClear != shape.initialize.end() &&
-            std::ranges::find(arrayPoolClear->provenanceOperations, zeroArray) !=
-                arrayPoolClear->provenanceOperations.end() &&
-            std::ranges::find(arrayPoolClear->provenanceOperations, readmemOverlay) !=
-                arrayPoolClear->provenanceOperations.end(),
-            "The shared array pool clear must retain every elided declaration source");
+    if (detail::firrtlProvenanceEnabled()) {
+        const auto scalarPoolClear = std::ranges::find_if(shape.initialize, [](const auto& statement) {
+            return statement.code.starts_with("grh_state_0.fill({});");
+        });
+        require(scalarPoolClear != shape.initialize.end() &&
+                std::ranges::find(scalarPoolClear->provenanceOperations, zeroScalar) !=
+                    scalarPoolClear->provenanceOperations.end(),
+                "The scalar pool clear must retain the elided state provenance");
+        const auto arrayPoolClear = std::ranges::find_if(shape.initialize, [](const auto& statement) {
+            return statement.code.starts_with("grh_state_1.fill({});");
+        });
+        require(arrayPoolClear != shape.initialize.end() &&
+                std::ranges::find(arrayPoolClear->provenanceOperations, zeroArray) !=
+                    arrayPoolClear->provenanceOperations.end() &&
+                std::ranges::find(arrayPoolClear->provenanceOperations, readmemOverlay) !=
+                    arrayPoolClear->provenanceOperations.end(),
+                "The shared array pool clear must retain every elided declaration source");
+    }
 
     Fixture invalid;
     const auto invalidState = invalid.graph.createOperation(grh::op::registerDecl,
@@ -3415,6 +3483,14 @@ void testActivityTableShards()
             sharded.values->entries.lookup == ActivityTable::Lookup::Direct &&
             direct.values->offsets.entries == sharded.values->offsets.entries,
             "Only tables exceeding the shard budget should require indirection");
+    emit::Skeleton model;
+    model.fileStem = "reader";
+    emit::skeleton_detail::addActivity(model, plan, {}, 2);
+    require(std::ranges::find(model.privateMembers, "static std::size_t value_readers_entry(std::size_t index) "
+                              "{ return reader_value_readers_entry_data_0[index]; }") != model.privateMembers.end() &&
+            std::ranges::find(model.functions, "value_readers_entry", &emit::ModelFunction::name) == model.functions.end() &&
+            std::ranges::find(model.functions, "value_readers_offset", &emit::ModelFunction::name) != model.functions.end(),
+            "Single-shard lookups must be inline while multi-shard indexing stays out of line");
 }
 
 void testBytePulseDispatch()
@@ -3766,6 +3842,8 @@ void testEventActivityPlanRoundTrip()
             read(0, "reg");
         if (slot == publisher - 1) {
             read(1, "writer_only");
+            members.push_back(f.invert("private_task_data", args.back()));
+            args.back() = f.value(members.back());
         }
         if (slot == publisher - 1 || slot == 1) {
             read(3, "commit_a");
@@ -4089,6 +4167,22 @@ void testEventActivityPlanRoundTrip()
         auto byteShape = partition::planShape(f.design, g, memoryPlan, 1, 16, counts, &*plan.local,
                                                true, false, true, true, false, 2, true);
         require(verify(byteShape).empty(), "Byte activity verification failed");
+        const auto& valueCode = activityStatement(byteShape.nodes[publisher], inlineValue);
+        const auto comparison = !counts && !detail::firrtlProvenanceEnabled() ? "next ^ " : "next != ";
+        require(valueCode.find(comparison + byteShape.boundarySlots[inlineBoundary]) != std::string::npos,
+                "One-bit notification changed its byte or counted comparison");
+        const auto guard = byteShape.nodeSegments[publisher - 1].taskEnableBoundary;
+        const auto outer = guard ? "if (__builtin_expect((" + byteShape.boundarySlots.at(*guard) +
+            " != 0), 0)) {" : std::string{};
+        require(guard.has_value() == (!counts && !detail::firrtlProvenanceEnabled()) &&
+                (!guard || memoryPlan.boundaries[*guard].value == f.enable) &&
+                !byteShape.nodeSegments[publisher].taskEnableBoundary,
+                "Only private segmented task data cones may be skipped as a unit");
+        if (guard) {
+            auto wrongEnable = byteShape;
+            wrongEnable.nodeSegments[publisher - 1].taskEnableBoundary = inlineBoundary;
+            require(!verify(wrongEnable).empty(), "Verification accepted another task enable");
+        }
         if (!counts) {
             auto wrongWidth = byteShape;
             auto& fields = wrongWidth.nodeSegments[publisher].fields;
@@ -4104,8 +4198,13 @@ void testEventActivityPlanRoundTrip()
         options.activityWordRegisters = false;
         options.dynamicCounts = counts;
         options.elidePerfCounters = true;
-        const auto sharedModel = [&](bool backward) {
+        const auto sharedModel = [&](bool backward, bool forward, bool ranges = false, bool bits = false) {
             auto test = byteShape;
+            auto order = memoryPlan;
+            for (const std::size_t target : {forward ? 24 : 8, 16, 64}) {
+                order.boundaries.push_back({{}, order.compute[16]});
+                test.activity.values.emplace_back().words.push_back({word(target), bit(target)});
+            }
             auto config = options;
             config.inlineLimits = false;
             for (std::size_t slot = 1; slot <= 64; ++slot) {
@@ -4114,16 +4213,26 @@ void testEventActivityPlanRoundTrip()
                 const auto next = "grh_next_" + std::to_string(slot);
                 std::string body = "auto " + next + " = grh_storage_0[" + std::to_string(slot) + "];\n" +
                     "const bool try_again = " + next + " != 0;\n";
+                if (bits) body += next + (slot <= 32 ? " |= 0x0ULL;\n" : " |= 0x1ULL;\n");
                 const std::string call = backward ? "again |= activateBackward(" : "activateWord(";
                 for (int i = 0; i < 64; ++i)
                     body += "if (try_again) " + call + std::to_string(500 + slot) + ", " + mask +
                             (backward ? ", 1ULL);\n" : ");\n");
+                body += next + " |= grh_storage_0[" + std::to_string(slot + 260) + "] | grh_storage_0[" +
+                        std::to_string(slot - 1) + "] | grh_storage_0[" + std::to_string(slot + 3 + (slot == 64)) + "];\n";
                 test.nodes[node] = {{{}, std::move(body)}};
+                if (ranges) {
+                    auto& guard = test.privateWrites[node];
+                    guard.index = "grh_storage_0[42]";
+                    guard.other = backward && slot == 29 ? "reset_b" : "reset_a";
+                    guard.first = slot * 3;
+                    guard.end = guard.first + 3;
+                }
                 test.nodeSegments[node] = {};
                 test.nodePrologues[node].clear();
                 test.nodeEpilogues[node].clear();
             }
-            const auto result = partition::planSkeleton(g, memoryPlan, std::move(test), config, 2);
+            const auto result = partition::planSkeleton(g, order, std::move(test), config, 2);
             std::string code, members;
             for (const auto& field : result.privateMembers) members += field;
             for (const auto& function : result.functions) {
@@ -4134,11 +4243,21 @@ void testEventActivityPlanRoundTrip()
                 require(code.find("SharedParams_") == code.npos, "Diagnostic code must retain the original slots");
                 return;
             }
+            if (bits) {
+                require(code.find("grh_v0 |= 0x0ULL;") != code.npos &&
+                        code.find("grh_v0 |= 0x1ULL;") != code.npos &&
+                        code.find("compute_shared_mask_1(") != code.npos,
+                        "Preserve zero and one as distinct shared-body literals");
+                return;
+            }
             require(members.find("uint64_t f2;") < members.find("uint16_t f1;") &&
                     members.find("uint16_t f1;") < members.find("uint8_t f0;") &&
                     members.find("struct SharedParams_0 {") != members.npos &&
                     members.find("sizeof(SharedParams_0) == 16") != members.npos &&
                     code.find("auto grh_v0 = grh_storage_0[") != code.npos &&
+                    code.find("grh_storage_0[static_cast<std::size_t>(p.f0) + 260U]") != code.npos &&
+                    code.find("grh_storage_0[static_cast<std::size_t>(p.f0) - 1U]") != code.npos &&
+                    code.find("grh_storage_0[static_cast<std::size_t>(p.f0) + 3U]") == code.npos &&
                     code.find("const SharedParams_0& __restrict__ p") != code.npos &&
                     (code.find("__restrict__ p, bool& again") != code.npos) == backward &&
                     (!backward || code.find("again |= activateBackward(static_cast<std::size_t>(p.f1)") != code.npos) &&
@@ -4149,18 +4268,140 @@ void testEventActivityPlanRoundTrip()
             require(code.find("(pendingByte >> 1U) & 127U") != code.npos &&
                     code.find("compute_shared_mask_0(grh_m, kSharedParams_0 + 0") != code.npos &&
                     code.find("__builtin_expect(hasActivity(0), 0)") != code.npos &&
-                    code.find("__builtin_expect(hasByteActivity<7>(1U), 0)") != code.npos &&
                     code.find("__builtin_expect((pendingByte &") == code.npos &&
-                    code.find("compute_shared_bytes_0(1U, 7U, kSharedParams_0 + 7") != code.npos &&
-                    code.find("!(grh_byte & 7U) && !hasActivity(grh_byte >> 3)") != code.npos &&
-                    code.find("active_[grh_byte] = 0;") != code.npos &&
-                    code.find("grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))]") != code.npos &&
-                    code.find("grh_m &= grh_m - 1U;") != code.npos &&
                     code.find("compute_shared_0(kSharedParams_0[63" + end) != code.npos,
-                    "Shared spans must check each live byte in increasing slot order");
+                    "Shared spans must preserve partial-byte dispatch");
+            const bool filtered = code.find("grh_live & (") != code.npos;
+            require(filtered == (ranges && !forward && !backward),
+                    "Shared write filtering needs stable inputs, no forward wake and the same bypass");
+            if (filtered)
+                require(code.find("(reset_a) ? ~0ULL") != code.npos && code.find(" - 24ULL) < 168ULL") != code.npos &&
+                        code.find(" / 3ULL)") != code.npos, "Shared writes lost the unaligned range origin or stride");
+            if (forward) {
+                require(code.find("__builtin_expect(hasByteActivity<7>(1U), 0)") != code.npos &&
+                        code.find("compute_shared_bytes_0(1U, 7U, kSharedParams_0 + 7") != code.npos &&
+                        code.find("!(grh_byte & 7U) && !hasActivity(grh_byte >> 3)") != code.npos &&
+                        code.find("active_[grh_byte] = 0;") != code.npos &&
+                        code.find("grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))]") != code.npos &&
+                        code.find("grh_m &= grh_m - 1U;") != code.npos,
+                        "A wake into a later byte must retain live reads");
+            } else {
+                require(code.find("takeByteActivity<7>(1)") != code.npos &&
+                        code.find("compute_shared_mask_0(grh_bits, kSharedParams_0 + 7") != code.npos &&
+                        code.find("std::uint64_t grh_m") != code.npos &&
+                        code.find("__builtin_ctzll(grh_m)") != code.npos,
+                        "An independent shared span must issue one unaligned mask");
+            }
         };
-        sharedModel(false);
-        sharedModel(true);
+        sharedModel(false, true);
+        sharedModel(true, true);
+        sharedModel(false, false);
+        sharedModel(true, false);
+        sharedModel(false, false, true);
+        sharedModel(false, true, true);
+        sharedModel(true, false, true);
+        sharedModel(false, false, false, true);
+        const auto bulk = [&](bool gap, bool feedback, bool guarded = false, bool address = false) {
+            auto test = byteShape;
+            auto order = memoryPlan;
+            const auto node = order.compute[16];
+            const auto flag = emit::ActivityPlan::changeName(16, 0);
+            auto& members = order.nodes[node].members;
+            members = {pairA, pairB, sharedA, sharedB};
+            auto& plan = test.activity.nodePublications[node];
+            plan = {};
+            plan.groups.push_back({{}, members, false});
+            test.nodeSegments[node] = {};
+            test.nodePrologues[node] = "std::uint8_t " + flag + " = 0;\n";
+            test.nodeEpilogues[node].clear();
+            test.nodes[node].clear();
+            for (std::size_t index = 0; index < members.size(); ++index) {
+                const auto destination = "grh_storage_0[" + std::to_string(8 + index + (gap && index > 1)) + "]";
+                const std::string source = feedback && index == 2 ? "grh_storage_0[8]" : "grh_storage_0[6]";
+                test.nodes[node].push_back({members[index], "{\nauto next = static_cast<std::uint8_t>(" +
+                    source + ");\n" + flag + " |= static_cast<std::uint8_t>(next != " + destination +
+                    ");\n" + destination + " = next;\n}\n"});
+            }
+            if (address)
+                test.nodes[node].insert(test.nodes[node].begin() + 1,
+                                        emit::Statement{{}, "std::memcmp(&grh_storage_0[6], bytes, 4);\n"});
+            if (guarded) {
+                test.nodes[node].insert(test.nodes[node].begin() + 1, emit::Statement{{}, "if (enable) {\n"});
+                test.nodes[node].push_back({{}, "}\n"});
+            }
+            const auto model = partition::planSkeleton(g, order, std::move(test), options, 1);
+            std::string code;
+            for (const auto& function : model.functions)
+                for (const auto& statement : function.statements) code += statement.code;
+            const bool combined = code.find("std::memcmp(&grh_storage_0[8], grh_bulk_values") != code.npos;
+            require(combined == (!counts && !gap && !feedback && !guarded && !address &&
+                                 !detail::firrtlProvenanceEnabled()),
+                    "Bulk byte commits require a private contiguous range with no intervening reads");
+        };
+        bulk(false, false);
+        bulk(true, false);
+        bulk(false, true);
+        bulk(false, false, true);
+        bulk(false, false, false, true);
+        const auto maskedChain = [&](bool gap, std::size_t extraUse, std::size_t bitCount = 0) {
+            auto test = byteShape;
+            const auto node = memoryPlan.compute[16];
+            auto& statements = test.nodes[node];
+            std::string declarations;
+            const auto local = [](std::size_t id) { return "grh_l_" + std::to_string(id); };
+            for (std::size_t id = 0; id <= 32; ++id)
+                declarations += "std::uint8_t " + local(id) + "{};\n";
+            statements = {{{}, declarations + "grh_l_0 = 0;\n"}};
+            for (std::size_t id = 1; id <= 16; ++id) {
+                const auto enable = std::to_string(40 + id + (gap && id >= 8));
+                if (id <= bitCount) {
+                    statements.push_back({{}, local(id) +
+                        " = static_cast<std::uint8_t>(((grh_storage_2[" + enable +
+                        "] != 0) & frame.grh_locals_3[" + std::to_string(id) + "]));\n"});
+                    continue;
+                }
+                statements.push_back({{}, local(id) +
+                    " = static_cast<std::uint8_t>(((0 - static_cast<std::uint32_t>((grh_storage_2[" +
+                    enable + "] != 0))) & static_cast<std::uint32_t>(frame.grh_locals_3[" +
+                    std::to_string(id) + "])));\n"});
+            }
+            for (std::size_t id = 1; id <= 16; ++id) {
+                statements.push_back({{}, local(id + 16) +
+                    " = static_cast<std::uint8_t>((static_cast<std::uint32_t>(" +
+                    local(id == 1 ? 0 : id + 15) + ") | static_cast<std::uint32_t>(" + local(id) + ")));\n"});
+            }
+            if (extraUse) statements.push_back({{}, "consume(" + local(extraUse) + ");\n"});
+            statements.push_back({{}, "frame.grh_locals_3[0] = grh_l_32;\n"});
+            statements.push_back({{}, "consume(frame.grh_locals_3[0]);\n"});
+            auto& segments = test.nodeSegments[node];
+            segments = {};
+            segments.ends = {statements.size() - 1, statements.size()};
+            segments.fields = {"std::uint8_t grh_locals_3[17];"};
+            const auto model = partition::planSkeleton(g, memoryPlan, std::move(test), options, 1);
+            std::string code;
+            const auto name = "compute_node_" + std::to_string(node) + "_segment_0";
+            for (const auto& function : model.functions) {
+                if (function.name != name) continue;
+                for (const auto& statement : function.statements) code += statement.code;
+            }
+            require(!code.empty(), "Missing masked chain segment");
+            if (counts || model.provenanceGraph || gap || extraUse || (bitCount && bitCount != 16)) {
+                require(code.find("maskedOrBytes<") == code.npos && code.find("grh_l_24 = ") != code.npos,
+                        "Discontinuous, observed or diagnostic byte chains must stay scalar");
+            } else {
+                require(code.find("grh_runtime::maskedOrBytes<16>(&grh_storage_2[41], &frame.grh_locals_3[1])") != code.npos &&
+                        (code.find("&frame.grh_locals_3[1]) & 1U;") != code.npos) == (bitCount == 16) &&
+                        code.find("grh_l_32 = static_cast<std::uint8_t>(grh_l_0 | grh_l_1);") != code.npos &&
+                        code.find("grh_l_24") == code.npos && code.find("grh_l_16") == code.npos,
+                        "A private contiguous byte chain must preserve the incoming value and final result");
+            }
+        };
+        maskedChain(false, 0);
+        maskedChain(true, 0);
+        maskedChain(false, 8);
+        maskedChain(false, 24);
+        maskedChain(false, 0, 16);
+        maskedChain(false, 0, 8);
         if (!counts && !detail::firrtlProvenanceEnabled()) {
             auto test = byteShape;
             for (std::size_t slot = 8; slot < 32; ++slot) {
@@ -4186,7 +4427,8 @@ void testEventActivityPlanRoundTrip()
             std::string code;
             for (const auto& function : result.functions)
                 for (const auto& statement : function.statements) code += statement.code;
-            require(code.find("(1U, 3U, kSharedParams_") != code.npos &&
+            require(code.find("takeByteActivity<3>(1)") != code.npos &&
+                    countText(code, "compute_shared_mask_0(grh_bits, kSharedParams_0 + 0)") == 1 &&
                     code.find("active_[99] |= static_cast<std::uint8_t>(-grh_v") != code.npos,
                     "Grouped commits for bits 0..7 must use one contiguous parameter table");
         }
@@ -4194,6 +4436,9 @@ void testEventActivityPlanRoundTrip()
             auto config = options;
             config.gsimByteNodeBudget = 1;
             auto test = byteShape;
+            auto order = memoryPlan;
+            for (const auto slot : {32, 33, 34, 40, 41, 42})
+                order.nodes[order.compute[slot]].members = {pairA};
             const auto setBody = [&](std::size_t slot, std::string body) {
                 const auto node = memoryPlan.compute[slot];
                 test.nodes[node] = {{{}, std::move(body)}};
@@ -4204,7 +4449,8 @@ void testEventActivityPlanRoundTrip()
             // Six clones may share a wide row. Five with the same fixed size may not.
             for (std::size_t slot : {32, 34, 40, 42}) {
                 const auto index = std::to_string(slot);
-                setBody(slot, "auto word = grh_runtime::loadBitIntLimb(grh_storage_7[0], " + index + "U);\n"
+                setBody(slot, "const auto word = static_cast<std::uint64_t>("
+                              "grh_runtime::loadBitIntLimb(grh_storage_7[0], " + index + "U));\n"
                               "grh_storage_8[" + index + "] = word;\n"
                               "activateWord(500, 123456789ULL);\n");
             }
@@ -4216,8 +4462,8 @@ void testEventActivityPlanRoundTrip()
                                    ">(destination, source);\n";
                 body += "std::memmove(destination, source, " + std::to_string(slot < 20 ? 20 : 21) +
                         "U * sizeof(std::uint8_t));\n";
-                for (int i = 0; i < 100; ++i)
-                    body += "grh_storage_0[" + std::to_string(100 * slot + i) + "] = 1U;\n";
+                for (std::size_t column = 1; column <= 100; ++column)
+                    body += "grh_storage_0[" + std::to_string(slot * column) + "] = 1U;\n";
                 setBody(slot, std::move(body));
             }
             const std::array<std::string, 3> notifications{
@@ -4230,19 +4476,22 @@ void testEventActivityPlanRoundTrip()
                     "again |= (" + bits + " & ~active_[1]) != 0;\n"
                     "active_[1] |= " + bits + ";\n");
             }
-            const auto sparseCount = [&](std::string index) {
+            const auto sparseCount = [&](std::string index, bool address = false, bool effect = false) {
                 auto copy = test;
-                copy.nodes[memoryPlan.compute[41]] = {{{}, "grh_storage_8[" + index + "] = 2U;\n"}};
-                const auto model = partition::planSkeleton(g, memoryPlan, std::move(copy), config, 1);
+                const auto body = address ? "std::memcpy(&grh_storage_8[" + index + "], src, 4U);\n" :
+                                            "grh_storage_8[" + index + "] = 2U;\n";
+                copy.nodes[memoryPlan.compute[41]] = {{{}, body}};
+                const auto model = partition::planSkeleton(g, effect ? memoryPlan : order, std::move(copy), config, 1);
                 std::size_t count = 0;
                 for (const auto& function : model.functions)
                     for (const auto& statement : function.statements)
                         count += countText(statement.code, "(grh_m, 64U, kSharedParams_");
                 return count;
             };
-            require(sparseCount("0") == 2 && sparseCount("index") == 1,
-                    "Only disjoint constant cells may cross a storage access in the same pool");
-            const auto result = partition::planSkeleton(g, memoryPlan, std::move(test), config, 1);
+            require(sparseCount("0") == 2 && sparseCount("index") == 1 && sparseCount("40", true) == 1 &&
+                    sparseCount("0", false, true) == 0,
+                    "Do not cross effects, dynamic or address-taken storage even if the first cell is disjoint");
+            const auto result = partition::planSkeleton(g, order, std::move(test), config, 1);
             std::string code;
             for (const auto& function : result.functions)
                 for (const auto& statement : function.statements) code += statement.code;
@@ -4265,12 +4514,15 @@ void testEventActivityPlanRoundTrip()
         }
         const auto model = partition::planSkeleton(g, memoryPlan, std::move(byteShape), options, 1);
         std::string caller, batches;
+        bool guardedFrame = false;
         std::size_t accumulators = 0;
         for (const auto& function : model.functions) {
             std::string code;
             for (const auto& statement : function.statements) code += statement.code;
             if (function.name == (counts ? "p_compute" : "p_compute_event")) caller += code;
             if (function.name.starts_with("p_compute_batch_")) batches += code;
+            if (guard && code.find(outer + "GRHFrame_" + std::to_string(publisher - 1) + " frame;") != code.npos)
+                guardedFrame = true;
             if (function.name.find("_segment_") == std::string::npos) continue;
             require(code.find_first_not_of(" \t\r\n") != std::string::npos, "Empty segment function");
             const auto locals = countText(code, counts ? "std::uint64_t grh_seg_active_mask_" :
@@ -4284,6 +4536,7 @@ void testEventActivityPlanRoundTrip()
                     "Each segment accumulator must flush once to its private frame");
             accumulators += locals;
         }
+        require(guardedFrame == guard.has_value(), "The task enable must guard the frame and its segment calls");
         require(accumulators && batches.find("hasActivity(") != std::string::npos &&
                 (caller.find("hasActivity<2>(0)") != std::string::npos) == !counts &&
                 (!counts || caller.find("hasActivity<") == std::string::npos),
@@ -4628,13 +4881,31 @@ void testEventTwoLayerWriteGroups()
         const auto first = aligned.write("set_b", "second", aligned.clk, set, aligned.data, 0);
         aligned.write("clear_b", "second", aligned.clk, clear, aligned.data, 1);
         aligned.write("reset_b", "second", aligned.clk, reset, aligned.data, 2);
-        const auto schedule = aligned.pack({}, 15, true, 8, 100, false, true);
+        auto schedule = aligned.pack({}, 15, true, 8, 100, false, true);
         const auto& box = schedule.nodes.at(ownerOf(schedule, first));
         const auto guards = partition::planGuardedWrites(aligned.graph, box, {}, true);
         require(box.members.size() == 5 && box.members.front() == first && guards.runs.size() == 2 &&
                 guards.runs[0].enable == clear && guards.runs[0].begin == 1 && guards.runs[0].end == 3 &&
                 guards.runs[1].enable == reset && guards.runs[1].begin == 3 && guards.runs[1].end == 5,
                 "Two- and three-write states must align their clear and reset guards in priority order");
+        partition::orderGraph(aligned.graph, schedule, 1);
+        const auto local = partition::buildLocalPlan(aligned.graph, schedule, {}, 1);
+        for (const bool counts : {false, true}) {
+            const auto shape = partition::planShape(aligned.design, aligned.graph, schedule, 1, 64, counts, &local,
+                                                     true, false, true, true, false, 64);
+            const auto& body = shape.nodes.at(ownerOf(schedule, first));
+            require(partition::verifyShape(aligned.graph, schedule, shape, 1, &local).empty(),
+                    "A guarded write tail must retain both ordered state publications");
+            if (!counts) {
+                require(body.front().code.starts_with("if (") && countText(body.front().code, " | ") == 2 &&
+                        body.back().code == "}\n" && body[body.size() - 2].commitWrite &&
+                        std::ranges::count_if(body, [](const auto& statement) { return bool(statement.commitWrite); }) == 2,
+                        "All distinct enables must guard candidate loads, updates and commits together");
+            } else {
+                require(!body.front().code.starts_with("if (") || body.front().code.find(" | ") == std::string::npos,
+                        "Dynamic counts cannot skip the ordered ports");
+            }
+        }
     }
     EventFixture f;
     f.declareRegister("b");
@@ -4657,6 +4928,14 @@ void testEventTwoLayerWriteGroups()
             "Homogeneous guards must group across states without merging a mixed-guard node");
     requireBoxEvent(schedule, earlier, EventKind::Gate, {f.clk});
     requireBoxEvent(schedule, writeC, EventKind::Gate, {f.clk});
+    const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+    const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local,
+                                            true, false, true, true, false, 64);
+    const auto& writes = shape.nodes.at(sameStateBox);
+    require(partition::verifyShape(f.graph, schedule, shape, 1, &local).empty() &&
+            writes.front().code.starts_with("if (") && countText(writes.front().code, " | ") == 1 &&
+            writes.back().code == "}\n" && writes[writes.size() - 2].commitWrite,
+            "A single ordered multi-port register must skip both disabled writes together");
 
     const auto checkGuardLimit = [](const char* limit, std::size_t maximum) {
         const ScopedEnvironment setting("GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES", limit);

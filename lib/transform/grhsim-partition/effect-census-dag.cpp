@@ -1076,6 +1076,8 @@ public:
                 box.members = std::move(guarded[node]);
                 if (cluster.hasWrites)
                     orderEventMembers(graph, analysis, box, ownership.ownerByOp, dag, node, position, true);
+                else
+                    cluster.taskEnable = sharedTaskEnable(graph, box);
                 cluster.guards.inspect(graph, box);
                 cluster.size = structuralWork(graph, box, phaseValues, decoderValues, cluster.hasWrites);
             }
@@ -1190,7 +1192,11 @@ public:
         const auto weight = guarded ? 0.5L : 1.0L;
         const auto extra = std::max(0.0L, weight * combined - leftWakes_.size());
         const auto companion = extra * leftWork + static_cast<long double>(leftWakes_.size() - common) * right.size;
-        if (gain <= schedule_.wakeCost * (companion + widenedWork))
+        const auto taskEnable = !left.hasEffects && left.guards.eligible && right.taskEnable &&
+                                !std::ranges::binary_search(internal_, right.taskEnable.index)
+                                ? right.taskEnable : ValueId{};
+        const bool privateData = (taskEnable || guarded) && privateCone && !right.published && widenedWork == 0;
+        if (!privateData && gain <= schedule_.wakeCost * (companion + widenedWork))
             return false;
 
         // A shared external input loses one reader, as does a value whose
@@ -1219,6 +1225,7 @@ public:
             mergedInputs_.push_back({first->value, guarded || first->dataOnly});
         mergedInputs_.swap(inputs_[into]);
         clusters_[into].published = left.published + right.published - saved;
+        clusters_[into].taskEnable = taskEnable;
         clusters_[into].size = weight * leftWork + right.size;
         clusters_[into].guards = left.guards.join(right.guards);
         clusters_[into].hasWrites = left.hasWrites || right.hasWrites;
@@ -1246,6 +1253,25 @@ public:
     }
 
 private:
+    static ValueId sharedTaskEnable(const Graph& graph, const Node& box)
+    {
+        ValueId enable;
+        for (const auto operation : box.members) {
+            const auto kind = graph.opKind(operation);
+            if (kind != sim::op::systemTask) {
+                if (isInputSample(graph, operation) || !simplify::removableLocally(graph, operation)) return {};
+                continue;
+            }
+            if (isDelayedDisplay(graph, operation) || !graph.opResults(operation).empty()) return {};
+            const auto process = readAttribute<std::string>(graph, operation, "procKind");
+            if (process == "initial" || process == "final") return {};
+            const auto predicate = graph.opOperands(operation)[1];
+            if (enable && enable != predicate) return {};
+            enable = predicate;
+        }
+        return enable;
+    }
+
     enum class Source : uint32_t { Value, State, Reactivate, Sample, Producer };
     static uint64_t sourceKey(Source kind, uint32_t index) {
         return (static_cast<uint64_t>(kind) << 32) | index;
@@ -1300,6 +1326,7 @@ private:
     };
     struct Cluster {
         Guards guards;
+        ValueId taskEnable;
         double size = 0;
         std::size_t published = 0;
         bool readsState = false;

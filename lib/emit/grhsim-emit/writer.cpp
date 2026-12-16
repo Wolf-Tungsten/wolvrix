@@ -639,7 +639,9 @@ void renderTables(std::ostream& out, std::string_view header, std::span<const Mo
         constexpr std::size_t rowSize = 12;
         for (std::size_t i = 0; i < table.entries.size(); ++i) {
             if (i % rowSize == 0) out << "    ";
-            out << table.entries[i] << ',';
+            out << table.entries[i];
+            if (table.entries[i] > std::numeric_limits<long long>::max()) out << "ULL";
+            out << ',';
             out << (i % rowSize == rowSize - 1 || i + 1 == table.entries.size() ? '\n' : ' ');
         }
         out << "};\n";

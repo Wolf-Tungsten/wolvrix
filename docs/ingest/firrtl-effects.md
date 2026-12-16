@@ -74,7 +74,8 @@ environment. Force/release is rejected rather than silently losing source writes
 
 The parser lexically validates annotation JSON. Executable reads decode one
 record at a time with source locations and strict class/field schemas. Fields
-are strings. Unknown classes and extra/missing/non-string fields fail.
+are strings unless indicated for Chisel 6. Unknown classes, extra or missing
+fields, and wrong field types fail.
 
 | Class suffix | Additional fields | Treatment |
 | --- | --- | --- |
@@ -86,7 +87,18 @@ are strings. Unknown classes and extra/missing/non-string fields fail.
 | firrtl.transforms.BlackBoxPathAnno | path | Resolve a reachable SV source path. |
 | firrtl.transforms.BlackBoxResourceAnno | resourceId | Resolve a source under explicit resource roots. |
 
-All records also require class/target. Circuit/module targets are checked.
+For FIRRTL 3.3.0, embedded Chisel 6 annotations may use `Circuit.Module` and
+`Circuit.Module.port.field`. Resolution treats these as `~Circuit|Module` and
+`~Circuit|Module>port.field` while retaining the original JSON. Additional
+metadata covers `chisel3.experimental.EnumAnnotations$EnumComponentAnnotation`
+(`enumTypeName`), `EnumVecAnnotation` (`typeName` and `fields` as a list of
+string paths), and `EnumDefAnnotation` (`typeName` and `definition` mapping
+names to unsigned integer values). The targetless enum definition is stored
+on the circuit's top module. `sifive.enterprise.firrtl.NestedPrefixModulesAnnotation`
+records `prefix` and the boolean `inclusive` for downstream naming. Graph
+identity and simulation use the original FIRRTL module names.
+
+All other records require class and target. Circuit/module targets are checked.
 Hierarchical DontTouch is currently rejected; unresolved direct targets fail.
 Register targets anchor the state operation; its read result can use a generated
 value name. Aggregate targets anchor each surviving field declaration.

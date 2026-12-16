@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 
 namespace wolvrix::lib::ingest::firrtl::detail {
 namespace {
@@ -11,7 +12,8 @@ namespace {
 class Reader {
 public:
     explicit Reader(std::string_view text) : text_(text) {}
-    explicit Reader(const Source& source) : text_(source.annotations()) {
+    explicit Reader(const Source& source)
+        : text_(source.annotations()), circuit_(source.circuit()), chisel6_(source.version() == "3.3.0") {
         base_ = static_cast<uint64_t>(text_.data() - source.text().data());
         for (uint64_t i = 0; i < base_; ++i) {
             if (source.text()[i] == '\n') { ++line_; column_ = 1; } else ++column_;
@@ -25,14 +27,22 @@ public:
             if (!accept('}')) {
                 do {
                     auto key = string(); expect(':');
-                    if (!record.fields.emplace(std::move(key), string()).second) fail("duplicate annotation field");
+                    auto value = chisel6_ ? chiselField(key) : string();
+                    if (!record.fields.emplace(std::move(key), std::move(value)).second) fail("duplicate annotation field");
                 } while (accept(','));
                 expect('}');
             }
             record.raw = std::string(text_.substr(begin, cursor_ - begin));
             record.range.end = base_ + cursor_;
-            if (!record.fields.contains("class") || !record.fields.contains("target")) fail("annotation requires class and target");
-            record.kind = record.fields.at("class"); record.target = record.fields.at("target");
+            if (!record.fields.contains("class")) fail("annotation requires class and target");
+            record.kind = record.fields.at("class");
+            if (chisel6_ && record.kind == "chisel3.experimental.EnumAnnotations$EnumDefAnnotation") {
+                record.target = "~" + std::string(circuit_) + "|" + std::string(circuit_);
+            } else {
+                if (!record.fields.contains("target")) fail("annotation requires class and target");
+                record.target = record.fields.at("target");
+                if (chisel6_ && !record.target.starts_with('~')) normalizeNamedTarget(record.target);
+            }
             const auto separator = record.target.find('|');
             if (record.target.empty() || record.target.front() != '~' || separator == std::string::npos ||
                 record.target.find('|', separator + 1) != std::string::npos) fail("unsupported annotation target");
@@ -48,6 +58,8 @@ public:
     }
 private:
     std::string_view text_;
+    std::string_view circuit_;
+    bool chisel6_ = false;
     std::size_t cursor_ = 0;
     std::size_t located_ = 0;
     uint64_t base_ = 0, line_ = 1, column_ = 1;
@@ -61,6 +73,55 @@ private:
     void space() { while (cursor_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[cursor_]))) ++cursor_; }
     bool accept(char c) { space(); if (cursor_ == text_.size() || text_[cursor_] != c) return false; ++cursor_; return true; }
     void expect(char c) { if (!accept(c)) fail("unsupported annotation JSON schema"); }
+    void normalizeNamedTarget(std::string& target) {
+        const auto separator = target.find('.');
+        if (separator == std::string::npos || separator == 0 || target.ends_with('.') ||
+            target.find("..") != std::string::npos || target.find_first_of("~|>/") != std::string::npos) {
+            fail("unsupported annotation target");
+        }
+        target[separator] = '|';
+        const auto component = target.find('.', separator + 1);
+        if (component != std::string::npos) target[component] = '>';
+        target.insert(target.begin(), '~');
+    }
+    std::string chiselField(std::string_view key) {
+        space();
+        const auto begin = cursor_;
+        if (key == "definition") {
+            expect('{');
+            std::set<std::string> names;
+            if (!accept('}')) {
+                do {
+                    if (!names.insert(string()).second) fail("duplicate enum definition name");
+                    expect(':');
+                    space();
+                    const auto digits = cursor_;
+                    while (cursor_ < text_.size() && text_[cursor_] >= '0' && text_[cursor_] <= '9') ++cursor_;
+                    if (cursor_ == digits) fail("expected unsigned enum value");
+                } while (accept(','));
+                expect('}');
+            }
+        } else if (key == "fields") {
+            expect('[');
+            if (!accept(']')) {
+                do {
+                    expect('[');
+                    if (!accept(']')) {
+                        do { string(); } while (accept(','));
+                        expect(']');
+                    }
+                } while (accept(','));
+                expect(']');
+            }
+        } else if (key == "inclusive") {
+            if (text_.substr(cursor_, 4) == "true") cursor_ += 4;
+            else if (text_.substr(cursor_, 5) == "false") cursor_ += 5;
+            else fail("expected boolean inclusive flag");
+        } else {
+            return string();
+        }
+        return std::string(text_.substr(begin, cursor_ - begin));
+    }
     uint32_t hex4() {
         uint32_t result = 0;
         for (int i = 0; i < 4; ++i) {
@@ -117,12 +178,12 @@ private:
 AnnotationIndex readAnnotations(const Source& source) {
     if (source.annotations().empty()) return {};
     auto result = Reader(source).parse();
-    validateAnnotations(source, result);
+    validateAnnotations(source, result, true);
     return result;
 }
 AnnotationIndex parseAnnotations(std::string_view text) { return Reader(text).parse(); }
-void validateAnnotations(const Source& source, const AnnotationIndex& result) {
-    const std::map<std::string, std::vector<std::string>> schemas{
+void validateAnnotations(const Source& source, const AnnotationIndex& result, bool embedded) {
+    std::map<std::string, std::vector<std::string>> schemas{
         {"firrtl.transforms.DedupGroupAnnotation", {"class", "target", "group"}},
         {"firrtl.transforms.DontTouchAnnotation", {"class", "target"}},
         {"firrtl.passes.InlineAnnotation", {"class", "target"}},
@@ -131,6 +192,12 @@ void validateAnnotations(const Source& source, const AnnotationIndex& result) {
         {"firrtl.transforms.BlackBoxPathAnno", {"class", "target", "path"}},
         {"firrtl.transforms.BlackBoxResourceAnno", {"class", "target", "resourceId"}}
     };
+    if (embedded && source.version() == "3.3.0") {
+        schemas["chisel3.experimental.EnumAnnotations$EnumDefAnnotation"] = {"class", "typeName", "definition"};
+        schemas["chisel3.experimental.EnumAnnotations$EnumComponentAnnotation"] = {"class", "target", "enumTypeName"};
+        schemas["chisel3.experimental.EnumAnnotations$EnumVecAnnotation"] = {"class", "target", "typeName", "fields"};
+        schemas["sifive.enterprise.firrtl.NestedPrefixModulesAnnotation"] = {"class", "target", "prefix", "inclusive"};
+    }
     for (const auto& record : result.records) {
         const auto schema = schemas.find(record.kind);
         if (schema == schemas.end()) throw Error(record.range, "unsupported FIRRTL annotation class '" + record.kind + "'");

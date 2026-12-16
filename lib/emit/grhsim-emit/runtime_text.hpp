@@ -153,6 +153,15 @@ template<std::size_t Bytes>
     return true;
 }
 
+template<std::size_t Count, class Enable, class Data>
+[[gnu::always_inline]] inline constexpr std::uint8_t maskedOrBytes(const Enable* enables, const Data* data)
+{
+    std::uint8_t result = 0;
+    for (std::size_t index = 0; index < Count; ++index)
+        result |= enables[index] != 0 ? static_cast<std::uint8_t>(data[index]) : 0;
+    return result;
+}
+
 template<class Word, std::size_t Count, class Bits>
 void dpiPack(std::array<Word, Count>& words, const Bits& bits)
 {
@@ -377,6 +386,20 @@ std::uint64_t getWord(std::span<const Scalar> cells, std::size_t width, std::siz
     std::uint64_t word = 0;
     auto index = offset / width;
     auto bit = offset % width;
+#if defined(__x86_64__) && defined(__BMI2__)
+    if constexpr (std::is_same_v<Scalar, std::uint8_t>) {
+        if (!bit && width <= 8 && std::has_single_bit(width) &&
+            index < cells.size() && cells.size() - index >= 64 / width) {
+            const auto mask = 0x0101010101010101ULL * wordMask(width);
+            for (std::size_t first = 0; first < 64; first += width * 8, index += 8) {
+                std::uint64_t packed;
+                std::memcpy(&packed, cells.data() + index, sizeof(packed));
+                word |= __builtin_ia32_pext_di(packed, mask) << first;
+            }
+            return word;
+        }
+    }
+#endif
     for (unsigned first = 0; first < 64 && index < cells.size();) {
         const unsigned count = std::min<std::size_t>(width - bit, 64 - first);
         word |= (getWord(cells[index], width, bit) & wordMask(count)) << first;
@@ -396,6 +419,20 @@ std::uint64_t getWord(const std::array<Scalar, Size>& cells, std::size_t width, 
 template<class Scalar>
 void putWord(Scalar& bits, std::uint64_t word, unsigned count, std::size_t offset)
 {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if constexpr (sizeof(Scalar) > sizeof(std::uint64_t) &&
+                  sizeof(Scalar) % sizeof(std::uint64_t) == 0 &&
+                  !requires { bits.backend(); } && !requires { bits.data(); }) {
+        if (count == 64 && offset % 64 == 0) {
+            auto* target = reinterpret_cast<char*>(&bits) + offset / 8;
+            std::uint64_t old;
+            std::memcpy(&old, target, sizeof(old));
+            word |= old;
+            std::memcpy(target, &word, sizeof(word));
+            return;
+        }
+    }
+#endif
     bits |= static_cast<Scalar>(static_cast<Scalar>(word & wordMask(count)) << offset);
 }
 
@@ -405,6 +442,20 @@ void putWord(std::span<Scalar> cells, std::size_t width, std::uint64_t word,
 {
     auto index = offset / width;
     auto bit = offset % width;
+#if defined(__x86_64__) && defined(__BMI2__)
+    if constexpr (std::is_same_v<Scalar, std::uint8_t>) {
+        if (!bit && count == 64 && width <= 8 && std::has_single_bit(width)) {
+            const auto mask = 0x0101010101010101ULL * wordMask(width);
+            for (std::size_t first = 0; first < 64; first += width * 8, index += 8) {
+                std::uint64_t packed;
+                std::memcpy(&packed, cells.data() + index, sizeof(packed));
+                packed |= __builtin_ia32_pdep_di(word >> first, mask);
+                std::memcpy(cells.data() + index, &packed, sizeof(packed));
+            }
+            return;
+        }
+    }
+#endif
     for (unsigned first = 0; first < count;) {
         const unsigned step = std::min<std::size_t>(width - bit, count - first);
         putWord(cells[index], word >> first, step, bit);

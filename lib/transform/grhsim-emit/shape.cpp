@@ -473,9 +473,11 @@ std::string Lowering::deferPublication(std::string flag, std::string_view guard,
     return flag + " = true;\n";
 }
 
-static std::string changeCode(bool bytes, const std::string& target, const std::string& updates) {
+static std::string changeCode(bool bytes, const std::string& target, const std::string& updates,
+                              bool normalizedBit = false) {
     if (!bytes) return "const auto change_mask = -static_cast<std::uint64_t>(next != " + target + ");\n";
-    auto code = "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != " + target + ");\n";
+    auto code = std::string("const std::uint8_t change_bit = static_cast<std::uint8_t>(next ") +
+                (normalizedBit ? "^ " : "!= ") + target + ");\n";
     if (updates.find("change_mask") != std::string::npos)
         code += "const auto change_mask = -static_cast<std::uint64_t>(change_bit);\n";
     return code;
@@ -532,7 +534,10 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
     };
     const auto maskedStore = [&](const std::string& updates) {
         return "{\nauto next = " + normalized + ";\n" + changeCode(activity_.byteDispatch() &&
-            phase_ == Phase::Compute && node_ != partition::noNode, destination, updates) +
+            phase_ == Phase::Compute && node_ != partition::noNode, destination, updates,
+            type.kind == ValueType::Logic && type.width == 1 && type.shape.empty() && !type.isSigned &&
+            type.domain == LogicDomain::TwoState &&
+            destination.starts_with("grh_storage_") && !core::detail::firrtlProvenanceEnabled()) +
             (countChange ? "grh_count_changed |= change_mask != 0;\n" : "") +
             destination + " = next;\n" + updates + "}\n";
     };
@@ -764,6 +769,16 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         case grh::op::bitXor: return publishResult("(" + project(0) + " ^ " + project(1) + ")");
         case grh::op::bitXnor: return publishResult("~(" + project(0) + " ^ " + project(1) + ")");
         case grh::op::mux: {
+            if (expression->priorityFallback) {
+                std::string terms;
+                for (const auto& part : expression->parts) {
+                    if (!terms.empty()) terms += " | ";
+                    terms += value(part.value);
+                }
+                return publishResult("(__builtin_unpredictable((" + terms + ") != 0) ? " +
+                    scalarLiteral(expression->selectConstants[1], type.width) + " : " +
+                    value(expression->priorityFallback) + ")");
+            }
             const auto test = predicate(expression->condition);
             if (expression->parts.empty())
                 return publishResult(selectConstants(test, type.width, expression->selectConstants));

@@ -214,6 +214,12 @@ circuit External :
     require(!sidecar.success() && !sidecar.design && sidecar.diagnostics.front().location &&
         sidecar.diagnostics.front().location->file == annotation && sidecar.diagnostics.front().location->line == 2,
         "sidecar diagnostic lost its owning filename/line");
+    const auto legacy = output / "sidecar-legacy.fir";
+    std::ofstream(legacy) << "FIRRTL version 3.3.0\ncircuit top :\n  module top :\n    input data : UInt<1>\n";
+    sidecarRequest.sources.front().path = legacy;
+    std::ofstream(annotation) << R"JSON([{"class":"sifive.enterprise.firrtl.NestedPrefixModulesAnnotation",
+        "target":"~top|top","prefix":"chip_","inclusive":"true"}])JSON";
+    reject(sidecarRequest, "unsupported FIRRTL annotation class");
     auto first = ingest::readSources(good); auto second = ingest::readSources(good);
     require(first.success() && second.success() && first.dependencies == second.dependencies, "repeated mixed dependencies are unstable");
     auto owners = first.sourceOwners;

@@ -36,6 +36,21 @@ void sourceInfoScanning() {
     }
 }
 void validFixture() {
+    const std::string chisel6 =
+        "FIRRTL version 3.3.0\ncircuit Queue :\n  module Queue :\n"
+        "    input clock : Clock\n    input reset : Reset\n    output valid : UInt<1>\n"
+        "    regreset full : UInt<1>, clock, reset, UInt<1>(0h0)\n    connect valid, full\n";
+    in::FirrtlOptions options;
+    options.expectedVersion = "3.3.0";
+    const auto queue = fi::indexText(chisel6, "queue.fir", "queue", options);
+    require(queue.success() && queue.source->version() == "3.3.0" && fi::validate(queue.source).success(),
+            "Chisel 6 FIRRTL failed versioned body validation");
+    options.expectedVersion = "6.0.0";
+    const auto mismatch = fi::indexText(chisel6, "queue.fir", "queue", options);
+    require(!mismatch.success() && !mismatch.diagnostics.empty() &&
+            mismatch.diagnostics.front().message.find("expectedVersion") != std::string::npos,
+            "accepted input version bypassed the requested version");
+
     auto index = fi::indexFile(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "parser.fir", "fixture");
     if (!index.success()) print(index.diagnostics);
     require(index.success(), "fixture indexing failed");

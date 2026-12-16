@@ -550,6 +550,11 @@ target_include_directories(grhsim-partition-pass-tests PRIVATE "${WOLF_SV_TEST_A
 target_compile_definitions(grhsim-partition-pass-tests PRIVATE
     WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partition-passes")
 register_test_exe(grhsim-partition-pass-tests)
+add_test(NAME grhsim-partition-pass-provenance-tests COMMAND $<TARGET_FILE:grhsim-partition-pass-tests>)
+set_tests_properties(grhsim-partition-pass-tests PROPERTIES ENVIRONMENT "GRHSIM_TRACK_PROVENANCE=0")
+set_tests_properties(grhsim-partition-pass-provenance-tests PROPERTIES ENVIRONMENT "GRHSIM_TRACK_PROVENANCE=1")
+set_tests_properties(grhsim-partition-pass-tests grhsim-partition-pass-provenance-tests
+    PROPERTIES RESOURCE_LOCK grhsim_partition_pass_artifacts)
 
 add_executable(grhsim-state-dump-fixture tests/transform/generate_grhsim_state_dump.cpp)
 target_link_libraries(grhsim-state-dump-fixture PRIVATE wolvrix-lib)

@@ -233,11 +233,17 @@ struct SamplingShape {
 };
 
 struct Shape {
+    struct PrivateWrites {
+        std::size_t flushBeforeClose = partition::noNode;
+        std::string index, other;
+        std::uint64_t first = 0, end = 0;
+    };
     struct NodeSegments {
         std::vector<std::size_t> ends; // Statement offsets, in execution order.
         std::vector<std::string> fields; // Caller-local storage shared by the segments.
         // Empty, or one entry per leaf. A nonempty entry is a previously sampled frame bool.
         std::vector<std::string> callGuards;
+        std::optional<std::size_t> taskEnableBoundary;
     };
     struct OutputPort {
         enum class Source { Input, Event, Compute };
@@ -276,6 +282,7 @@ struct Shape {
     std::vector<Statement> dumpState;
     std::vector<std::vector<Statement>> nodes; // Indexed by partition node ID.
     std::vector<NodeSegments> nodeSegments;
+    std::unordered_map<partition::NodeId, PrivateWrites> privateWrites;
     std::size_t segmentMaxOps = 0; // Also bounds ordered scalar write spans.
     std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
     std::vector<std::uint8_t> nodeUsesActivityTables;

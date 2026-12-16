@@ -111,6 +111,32 @@ bool checkWide()
 
 bool checkPacked()
 {
+    std::array<std::uint8_t, 77> cells{};
+    for (std::size_t index = 0; index < cells.size(); ++index)
+        cells[index] = static_cast<std::uint8_t>(index * 73 + 21);
+    for (std::size_t width = 1; width <= 8; ++width) {
+        for (std::size_t start = 0; start <= cells.size() * width; ++start) {
+            std::uint64_t expected = 0;
+            const auto count = std::min<std::size_t>(64, cells.size() * width - start);
+            auto updated = cells;
+            auto actual = cells;
+            constexpr std::uint64_t input = 0xf913ba3471e05526ULL;
+            for (std::size_t bit = 0; bit < count; ++bit) {
+                const auto index = (start + bit) / width;
+                const auto shift = (start + bit) % width;
+                expected |= std::uint64_t((cells[index] >> shift) & 1) << bit;
+                updated[index] |= ((input >> bit) & 1) << shift;
+            }
+            grh_runtime::putWord(actual, width, input, count, start);
+            if (grh_runtime::getWord(cells, width, start) != expected || actual != updated)
+                return false;
+        }
+    }
+    using Packed = unsigned _BitInt(2048);
+    Packed original = (Packed{31} << 512) | (Packed{3} << 2045);
+    auto changed = original;
+    grh_runtime::putWord(changed, 0x7adbc5891234f123ULL, 64, 512);
+    if (changed != (original | (Packed{0x7adbc5891234f123ULL} << 512))) return false;
     using Bits = unsigned _BitInt(95);
     using Wide = unsigned _BitInt(285);
     const std::array<Bits, 3> source{~Bits{0}, Bits{1} << 94, 0x123456789abcdefULL};

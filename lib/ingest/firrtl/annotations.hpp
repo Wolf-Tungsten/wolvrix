@@ -21,7 +21,7 @@ struct AnnotationIndex {
 };
 AnnotationIndex readAnnotations(const Source& source);
 AnnotationIndex parseAnnotations(std::string_view text);
-void validateAnnotations(const Source& source, const AnnotationIndex& annotations);
+void validateAnnotations(const Source& source, const AnnotationIndex& annotations, bool embedded = false);
 void applyAnnotations(const Source& source, const Module& module, const AnnotationIndex& annotations, core::Graph& graph);
 } // namespace wolvrix::lib::ingest::firrtl::detail
 #endif

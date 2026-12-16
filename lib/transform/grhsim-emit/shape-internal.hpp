@@ -301,6 +301,7 @@ struct ShapeBatch {
     std::size_t groupedWrites = 0;
     ReadShapeStats reads;
     std::vector<int64_t> writeGroupIds;
+    Shape::PrivateWrites privateWrites;
 };
 
 OperationShape makeOperation(const Design& design, const Graph& graph, const Lowering& lowering,

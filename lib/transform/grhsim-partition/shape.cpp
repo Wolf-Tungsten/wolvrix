@@ -818,6 +818,129 @@ std::optional<int64_t> writeGroupId(const Graph& graph, OperationId op) {
     return readAttribute<int64_t>(graph, op, simplify::writeGroupAttr);
 }
 
+struct WriteTail {
+    std::size_t begin = partition::noNode;
+    std::vector<ValueId> enables;
+};
+
+bool immediateTask(const Graph& graph, OperationId task) {
+    if (graph.opKind(task) != sim::op::systemTask || isDelayedDisplay(graph, task) ||
+        !graph.opResults(task).empty()) return false;
+    const auto process = readAttribute<std::string>(graph, task, "procKind");
+    return process != "initial" && process != "final";
+}
+
+std::optional<std::size_t> taskReadGuard(const Graph& graph, const Node& node, const Boundaries& boundaries) {
+    ValueId enable;
+    bool reads = false;
+    for (const auto operation : node.members) {
+        const auto kind = graph.opKind(operation);
+        if (!isInputSample(graph, operation) && simplify::removableLocally(graph, operation)) {
+            for (const auto result : graph.opResults(operation))
+                if (boundaries.contains(result)) return {};
+            reads |= kind != grh::op::constant;
+        } else if (immediateTask(graph, operation)) {
+            const auto predicate = graph.opOperands(operation)[1];
+            if (enable && enable != predicate) return {};
+            enable = predicate;
+        } else {
+            return {};
+        }
+    }
+    if (!reads || !enable || !boundaries.contains(enable)) return {};
+    return boundaries.at(enable);
+}
+
+WriteTail planWriteTail(const Graph& graph, std::span<const OperationId> operations,
+                        const shape_detail::MergedWrites& merged) {
+    if (merged.empty()) return {};
+    WriteTail tail;
+    for (std::size_t index = 0; index < operations.size(); ++index) {
+        const auto operation = operations[index];
+        if (!partition::isWrite(graph.opKind(operation))) {
+            if (tail.begin != partition::noNode) return {};
+            continue;
+        }
+        if (!merged.contains(stateDeclaration(graph, operation))) return {};
+        const auto enable = writeEnable(graph, operation);
+        if (std::ranges::find(tail.enables, enable) != tail.enables.end()) continue;
+        if (tail.enables.size() == 8 || simplify::constantEnable(graph, enable)) return {};
+        if (tail.enables.empty()) tail.begin = index;
+        tail.enables.push_back(enable);
+    }
+    return tail;
+}
+
+bool privateWriteInputs(const Graph& graph, std::span<const OperationId> operations,
+                        const LocalValues& persistent) {
+    for (const auto operation : operations) {
+        if (!simplify::removableLocally(graph, operation) || isInputSample(graph, operation)) return false;
+        for (const auto result : graph.opResults(operation))
+            if (persistent.contains(result)) return false;
+    }
+    return true;
+}
+
+std::string writeRangeGuard(const Graph& graph, const LocalValues& persistent, const ValueNames& compute,
+                            const WriteTail& tail, Shape::PrivateWrites& guard) {
+    if (tail.begin < 6 || tail.enables.size() < 2) return {};
+    ValueId index;
+    std::uint64_t first = UINT64_MAX, end = 0;
+    std::size_t intervals = 0;
+    std::string other;
+    for (const auto enable : tail.enables) {
+        if (persistent.contains(enable)) {
+            if (!other.empty()) other += " | ";
+            other += condition(compute.at(enable));
+            continue;
+        }
+        std::optional<std::uint64_t> lower, upper;
+        const auto inspect = [&](auto&& self, ValueId value, unsigned depth) -> void {
+            if (!depth || persistent.contains(value)) return;
+            const auto type = graph.valueLogicalType(value);
+            if (!type.shape.empty() || type.kind != ValueType::Logic || type.width != 1 ||
+                type.domain != LogicDomain::TwoState) return;
+            const auto operation = graph.valueDef(value);
+            if (!operation) return;
+            const auto kind = graph.opKind(operation);
+            const auto args = graph.opOperands(operation);
+            if (kind == grh::op::bitAnd || kind == grh::op::logicAnd ||
+                kind == grh::op::reduceOr || kind == grh::op::assign) {
+                for (const auto arg : args) self(self, arg, depth - 1);
+            } else if (kind == grh::op::mux) {
+                if (simplify::constantZero(graph, args[1])) self(self, args[2], depth - 1);
+                else if (simplify::constantZero(graph, args[2])) {
+                    self(self, args[0], depth - 1);
+                    self(self, args[1], depth - 1);
+                }
+            } else if (kind == grh::op::ge || kind == grh::op::lt) {
+                if (!persistent.contains(args[0]) || (index && index != args[0])) return;
+                for (const auto input : args) {
+                    const auto operand = graph.valueLogicalType(input);
+                    if (!operand.shape.empty() || operand.kind != ValueType::Logic || operand.isSigned ||
+                        operand.width < 1 || operand.width > 64 || operand.domain != LogicDomain::TwoState) return;
+                }
+                const auto bits = simplify::logicConstant(graph, args[1]);
+                if (!bits || bits->hasUnknown()) return;
+                index = args[0];
+                (kind == grh::op::ge ? lower : upper) = bits->as<std::uint64_t>();
+            }
+        };
+        inspect(inspect, enable, 7);
+        if (!lower || !upper || *lower >= *upper) return {};
+        first = std::min(first, *lower);
+        end = std::max(end, *upper);
+        ++intervals;
+    }
+    if (intervals < 2) return {};
+    guard.index = compute.at(index);
+    guard.first = first;
+    guard.end = end;
+    guard.other = std::move(other);
+    return "((static_cast<std::uint64_t>(" + guard.index + ") - " + std::to_string(first) +
+           "ULL) < " + std::to_string(end - first) + "ULL)" + (guard.other.empty() ? "" : " | " + guard.other);
+}
+
 } // namespace
 
 GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
@@ -1664,6 +1787,20 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         ValueNames privateLoads, privateConditions;
         auto inside = scope.withCaches(privateLoads, privateConditions);
         std::size_t extraStatements = 0;
+        const auto tail = slots ? WriteTail{} : planWriteTail(graph, operations, merged);
+        const bool privateWrites = tail.begin != partition::noNode && local && eventTwoLayer && !peeled && !decoders &&
+            !shape.sampling && !dynamicCounts && !shape.activity.perfCounters &&
+            !core::detail::firrtlProvenanceEnabled() &&
+            privateWriteInputs(graph, operations.first(tail.begin), persistentValues);
+        bool rangeGuarded = false;
+        if (privateWrites) {
+            if (auto range = writeRangeGuard(graph, persistentValues, computeNames, tail, batch.privateWrites);
+                !range.empty()) {
+                batch.statements.push_back({{}, openGuard(range)});
+                ++extraStatements;
+                rangeGuarded = true;
+            }
+        }
         // Initialize before opening a shared guard and commit after closing
         // it. Neither statement belongs to a conditional segment call.
         std::unordered_map<OperationId, std::string, OperationIdHash> candidates;
@@ -1807,10 +1944,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             return true;
         };
         const auto immediate = [&](OperationId task) {
-            if (graph.opKind(task) != sim::op::systemTask || shape.sampling || peeled ||
-                isDelayedDisplay(graph, task) || !graph.opResults(task).empty()) return false;
-            const auto process = readAttribute<std::string>(graph, task, "procKind");
-            return process != "initial" && process != "final";
+            return !shape.sampling && !peeled && immediateTask(graph, task);
         };
         const bool provenance = core::detail::firrtlProvenanceEnabled();
         bool selectRun = false;
@@ -1823,6 +1957,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         for (std::size_t i = 0; i < operations.size();) {
             const auto begin = i++;
             const auto op = operations[begin];
+            if (begin == tail.begin) {
+                std::string predicate;
+                for (const auto enable : tail.enables) {
+                    if (!predicate.empty()) predicate += " | ";
+                    predicate += scope.predicate(enable);
+                }
+                batch.statements.push_back({{}, openGuard(predicate)});
+                ++extraStatements;
+            }
             // Event segments are cut on complete emitted statements after lowering.
             if (slots && !eventTwoLayer && begin != 0 && begin % segmentMaxOps == 0) endSegment();
             const auto chunkEnd = slots && !eventTwoLayer ? begin + std::min(segmentMaxOps - begin % segmentMaxOps,
@@ -2107,6 +2250,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 append(batch, std::move(lowered));
             }
         }
+        if (tail.begin != partition::noNode) {
+            batch.statements.push_back({{}, std::string(closeGuard)});
+            if (privateWrites) batch.privateWrites.flushBeforeClose = batch.statements.size() - 1;
+            ++extraStatements;
+        }
+        if (rangeGuarded) {
+            batch.statements.push_back({{}, std::string(closeGuard)});
+            ++extraStatements;
+        }
         if (slots) endSegment();
         return extraStatements;
     };
@@ -2329,6 +2481,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     if (eventTwoLayer) ends = limitSegmentSource(batch.statements, ends, segmentMaxOps);
                     segmentLocals.finish(batch.statements, std::move(ends), *segments, shape.decodeFamilies,
                                          node.decodeFamilies, eventTwoLayer);
+                    if (eventTwoLayer && !shape.sampling && !dynamicCounts && !shape.activity.perfCounters &&
+                        !core::detail::firrtlProvenanceEnabled() && segments->ends.size() > 1)
+                        segments->taskEnableBoundary = taskReadGuard(graph, node, boundaries);
                 }
             };
             std::size_t activeMembers = node.members.size();
@@ -2394,6 +2549,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         writeGroupIds.insert(nodeShapes[i].writeGroupIds.begin(), nodeShapes[i].writeGroupIds.end());
         finishBatch(shape, nodeShapes[i], declarations);
         shape.nodes[i] = std::move(nodeShapes[i].statements);
+        if (nodeShapes[i].privateWrites.flushBeforeClose != partition::noNode)
+            shape.privateWrites.emplace(i, std::move(nodeShapes[i].privateWrites));
         if (eventTwoLayer)
             shape.activity.publications.reactivateSites += shape.activity.nodePublications[i].reactivateSites.size();
         if (std::ranges::any_of(schedule.nodes[i].members, [&](OperationId op) {

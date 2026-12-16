@@ -43,6 +43,7 @@ struct LocalExpression {
     core::OperationId state;
     core::OperationId rowRead;
     core::ValueId array;
+    core::ValueId priorityFallback;
     std::int64_t readLow = 0;
 
     bool operator==(const LocalExpression&) const = default;

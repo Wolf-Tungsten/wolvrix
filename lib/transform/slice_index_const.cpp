@@ -1,6 +1,8 @@
 #include "transform/slice_index_const.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <cctype>
 #include <limits>
@@ -110,10 +112,10 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::optional<int64_t> evalConstInt(const wolvrix::lib::grh::Graph &graph,
-                                            wolvrix::lib::grh::ValueId valueId,
-                                            std::unordered_set<wolvrix::lib::grh::ValueId,
-                                                               wolvrix::lib::grh::ValueIdHash> &visiting)
+        std::optional<int64_t> evalConstInt(const wolvrix::lib::core::Graph &graph,
+                                            wolvrix::lib::core::ValueId valueId,
+                                            std::unordered_set<wolvrix::lib::core::ValueId,
+                                                               wolvrix::lib::core::ValueIdHash> &visiting)
         {
             if (!valueId.valid())
             {
@@ -124,19 +126,19 @@ namespace wolvrix::lib::transform
                 return std::nullopt;
             }
             visiting.insert(valueId);
-            const wolvrix::lib::grh::Value value = graph.getValue(valueId);
-            const wolvrix::lib::grh::OperationId defId = value.definingOp();
+            const wolvrix::lib::core::Value value = graph.getValue(valueId);
+            const wolvrix::lib::core::OperationId defId = value.definingOp();
             if (!defId.valid())
             {
                 visiting.erase(valueId);
                 return std::nullopt;
             }
-            const wolvrix::lib::grh::Operation defOp = graph.getOperation(defId);
+            const wolvrix::lib::core::Operation defOp = graph.getOperation(defId);
             const auto operands = defOp.operands();
 
             switch (defOp.kind())
             {
-            case wolvrix::lib::grh::OperationKind::kConstant:
+            case ::wolvrix::lib::dialect::grh::op::constant:
             {
                 auto attr = defOp.attr("constValue");
                 if (!attr)
@@ -158,7 +160,7 @@ namespace wolvrix::lib::transform
                 visiting.erase(valueId);
                 return std::nullopt;
             }
-            case wolvrix::lib::grh::OperationKind::kAssign:
+            case ::wolvrix::lib::dialect::grh::op::assign:
                 if (operands.size() != 1)
                 {
                     break;
@@ -169,7 +171,7 @@ namespace wolvrix::lib::transform
                     return val;
                 }
                 break;
-            case wolvrix::lib::grh::OperationKind::kSliceStatic:
+            case ::wolvrix::lib::dialect::grh::op::sliceStatic:
             {
                 if (operands.size() != 1)
                 {
@@ -208,7 +210,7 @@ namespace wolvrix::lib::transform
                 visiting.erase(valueId);
                 return static_cast<int64_t>(sliced);
             }
-            case wolvrix::lib::grh::OperationKind::kConcat:
+            case ::wolvrix::lib::dialect::grh::op::concat:
             {
                 if (operands.empty())
                 {
@@ -245,11 +247,11 @@ namespace wolvrix::lib::transform
                 }
                 break;
             }
-            case wolvrix::lib::grh::OperationKind::kAdd:
-            case wolvrix::lib::grh::OperationKind::kSub:
-            case wolvrix::lib::grh::OperationKind::kMul:
-            case wolvrix::lib::grh::OperationKind::kShl:
-            case wolvrix::lib::grh::OperationKind::kLShr:
+            case ::wolvrix::lib::dialect::grh::op::add:
+            case ::wolvrix::lib::dialect::grh::op::sub:
+            case ::wolvrix::lib::dialect::grh::op::mul:
+            case ::wolvrix::lib::dialect::grh::op::shl:
+            case ::wolvrix::lib::dialect::grh::op::lShr:
             {
                 if (operands.size() != 2)
                 {
@@ -268,23 +270,23 @@ namespace wolvrix::lib::transform
                 __int128 result = 0;
                 switch (defOp.kind())
                 {
-                case wolvrix::lib::grh::OperationKind::kAdd:
+                case ::wolvrix::lib::dialect::grh::op::add:
                     result = static_cast<__int128>(*lhs) + static_cast<__int128>(*rhs);
                     break;
-                case wolvrix::lib::grh::OperationKind::kSub:
+                case ::wolvrix::lib::dialect::grh::op::sub:
                     result = static_cast<__int128>(*lhs) - static_cast<__int128>(*rhs);
                     break;
-                case wolvrix::lib::grh::OperationKind::kMul:
+                case ::wolvrix::lib::dialect::grh::op::mul:
                     result = static_cast<__int128>(*lhs) * static_cast<__int128>(*rhs);
                     break;
-                case wolvrix::lib::grh::OperationKind::kShl:
+                case ::wolvrix::lib::dialect::grh::op::shl:
                     if (*rhs > 62)
                     {
                         break;
                     }
                     result = static_cast<__int128>(*lhs) << static_cast<int>(*rhs);
                     break;
-                case wolvrix::lib::grh::OperationKind::kLShr:
+                case ::wolvrix::lib::dialect::grh::op::lShr:
                     if (*rhs > 62)
                     {
                         break;
@@ -308,38 +310,38 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        std::optional<int64_t> getConstIntValue(const wolvrix::lib::grh::Graph &graph,
-                                                wolvrix::lib::grh::ValueId valueId)
+        std::optional<int64_t> getConstIntValue(const wolvrix::lib::core::Graph &graph,
+                                                wolvrix::lib::core::ValueId valueId)
         {
-            std::unordered_set<wolvrix::lib::grh::ValueId,
-                               wolvrix::lib::grh::ValueIdHash> visiting;
+            std::unordered_set<wolvrix::lib::core::ValueId,
+                               wolvrix::lib::core::ValueIdHash> visiting;
             return evalConstInt(graph, valueId, visiting);
         }
     } // namespace
 
     SliceIndexConstPass::SliceIndexConstPass()
-        : Pass("slice-index-const", "slice-index-const",
-               "Convert constant-index dynamic slices into static slices")
+        : core::Pass("slice-index-const", "slice-index-const",
+               "Convert constant-index dynamic slices into static slices", detail::validateRtlInputWithoutSemanticPartitions)
     {
     }
 
-    PassResult SliceIndexConstPass::run()
+    core::PassResult SliceIndexConstPass::run()
     {
-        PassResult result;
+        core::PassResult result;
         const std::size_t graphCount = design().graphs().size();
         logDebug("begin graphs=" + std::to_string(graphCount));
 
         for (const auto &entry : design().graphs())
         {
-            wolvrix::lib::grh::Graph &graph = *entry.second;
+            wolvrix::lib::core::Graph &graph = *entry.second;
             for (const auto opId : graph.operations())
             {
                 if (!opId.valid())
                 {
                     continue;
                 }
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kSliceDynamic)
+                const wolvrix::lib::core::Operation op = graph.getOperation(opId);
+                if (op.kind() != ::wolvrix::lib::dialect::grh::op::sliceDynamic)
                 {
                     continue;
                 }
@@ -349,9 +351,9 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                const wolvrix::lib::grh::ValueId base = operands[0];
-                const wolvrix::lib::grh::ValueId index = operands[1];
-                const wolvrix::lib::grh::ValueId resultId = results[0];
+                const wolvrix::lib::core::ValueId base = operands[0];
+                const wolvrix::lib::core::ValueId index = operands[1];
+                const wolvrix::lib::core::ValueId resultId = results[0];
                 if (!base.valid() || !index.valid() || !resultId.valid())
                 {
                     continue;
@@ -389,7 +391,7 @@ namespace wolvrix::lib::transform
                 graph.setAttr(opId, "sliceStart", start);
                 graph.setAttr(opId, "sliceEnd", end);
                 graph.eraseAttr(opId, "sliceWidth");
-                graph.setOpKind(opId, wolvrix::lib::grh::OperationKind::kSliceStatic);
+                graph.setOpKind(opId, ::wolvrix::lib::dialect::grh::op::sliceStatic);
                 graph.eraseOperand(opId, 1);
 
                 result.changed = true;

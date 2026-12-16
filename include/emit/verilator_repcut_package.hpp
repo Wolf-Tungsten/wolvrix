@@ -6,15 +6,15 @@
 namespace wolvrix::lib::emit
 {
 
-    class EmitVerilatorRepCutPackage : public Emit
+    class EmitVerilatorRepCutPackage : public core::Emit
     {
     public:
-        using Emit::Emit;
+        using core::Emit::Emit;
 
     private:
-        EmitResult emitImpl(const wolvrix::lib::grh::Design &design,
-                            std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
-                            const EmitOptions &options) override;
+        core::EmitResult emitImpl(const wolvrix::lib::core::Design &design,
+                            std::span<const wolvrix::lib::core::Graph *const> topGraphs,
+                            const core::EmitOptions &options) override;
     };
 
 } // namespace wolvrix::lib::emit

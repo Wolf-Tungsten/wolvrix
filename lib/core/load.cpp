@@ -1,14 +1,21 @@
 #include "core/load.hpp"
+#include "core/detail/json_attributes.hpp"
+#include "core/op_definition.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -21,25 +28,11 @@
 #include <variant>
 #include <vector>
 
-namespace wolvrix::lib::load
+namespace wolvrix::lib::core
 {
 
     namespace
     {
-
-        using wolvrix::lib::grh::AttributeValue;
-        using wolvrix::lib::grh::Graph;
-        using wolvrix::lib::grh::Design;
-        using wolvrix::lib::grh::OperationId;
-        using wolvrix::lib::grh::OperationKind;
-        using wolvrix::lib::grh::Port;
-        using wolvrix::lib::grh::InoutPort;
-        using wolvrix::lib::grh::SymbolId;
-        using wolvrix::lib::grh::Value;
-        using wolvrix::lib::grh::ValueId;
-        using wolvrix::lib::grh::attributeValueIsJsonSerializable;
-        using wolvrix::lib::grh::parseOperationKind;
-        using wolvrix::lib::grh::SrcLoc;
 
         using TimingClock = std::chrono::steady_clock;
 
@@ -105,9 +98,26 @@ namespace wolvrix::lib::load
             StringArray
         };
 
+        struct JsonValue;
+        class JsonFileInput;
+
+        struct JsonArray
+        {
+            class Iterator;
+            std::vector<JsonValue> entries;
+            std::shared_ptr<JsonFileInput> file;
+            uint64_t offset = 0;
+            std::size_t count = 0;
+
+            std::size_t size() const;
+            void push_back(JsonValue entry);
+            Iterator begin() const;
+            Iterator end() const;
+        };
+
         struct JsonValue
         {
-            using Array = std::vector<JsonValue>;
+            using Array = JsonArray;
             using Object = std::map<std::string, JsonValue, std::less<>>;
 
             std::variant<std::nullptr_t, bool, int64_t, double, std::string, Array, Object> value;
@@ -187,6 +197,13 @@ namespace wolvrix::lib::load
                 return std::get<Object>(value);
             }
         };
+
+        void JsonArray::push_back(JsonValue entry)
+        {
+            entries.push_back(std::move(entry));
+        }
+
+        std::size_t JsonArray::size() const { return file ? count : entries.size(); }
 
         class JsonParser
         {
@@ -560,6 +577,294 @@ namespace wolvrix::lib::load
             return parser.parse();
         }
 
+        class JsonFileInput
+        {
+        public:
+            explicit JsonFileInput(const std::filesystem::path &path) : stream_(path, std::ios::binary)
+            {
+                if (!stream_) throw std::runtime_error("Failed to open JSON file: " + path.string());
+                stream_.seekg(0, std::ios::end);
+                const auto end = stream_.tellg();
+                if (end < 0) throw std::runtime_error("Failed to determine JSON file size: " + path.string());
+                size_ = static_cast<uint64_t>(end);
+            }
+
+            uint64_t size() const { return size_; }
+            uint64_t position() const { return position_; }
+
+            void seek(uint64_t offset)
+            {
+                if (offset > size_) throw std::runtime_error("JSON file offset exceeds file size");
+                position_ = offset;
+            }
+
+            int peek()
+            {
+                if (position_ == size_) return -1;
+                if (position_ < bufferOffset_ || position_ - bufferOffset_ >= buffered_)
+                {
+                    stream_.clear();
+                    stream_.seekg(static_cast<std::streamoff>(position_));
+                    const auto length = static_cast<std::streamsize>(
+                        std::min<uint64_t>(buffer_.size(), size_ - position_));
+                    stream_.read(buffer_.data(), length);
+                    if (stream_.gcount() != length)
+                        throw std::runtime_error("Failed to read JSON file");
+                    bufferOffset_ = position_;
+                    buffered_ = static_cast<std::size_t>(length);
+                }
+                return static_cast<unsigned char>(buffer_[position_ - bufferOffset_]);
+            }
+
+            int take()
+            {
+                const int value = peek();
+                if (value != -1) ++position_;
+                return value;
+            }
+
+        private:
+            std::ifstream stream_;
+            std::array<char, 64 * 1024> buffer_{};
+            uint64_t size_ = 0;
+            uint64_t position_ = 0;
+            uint64_t bufferOffset_ = 0;
+            std::size_t buffered_ = 0;
+        };
+
+        // Arrays retain only a file interval and element count. Their iterators
+        // materialize one record, including nested lazy arrays, at a time.
+        class JsonFileParser
+        {
+        public:
+            explicit JsonFileParser(std::shared_ptr<JsonFileInput> file) : file_(std::move(file)) {}
+
+            JsonValue parse()
+            {
+                file_->seek(0);
+                skipWhitespace();
+                auto result = parseValue(true);
+                skipWhitespace();
+                if (file_->peek() != -1)
+                    throw std::runtime_error("Trailing characters after JSON document");
+                return result;
+            }
+
+            JsonValue parseElement(uint64_t offset)
+            {
+                file_->seek(offset);
+                skipWhitespace();
+                return parseValue(true);
+            }
+
+            uint64_t nextElement(uint64_t offset)
+            {
+                file_->seek(offset);
+                skipWhitespace();
+                expect(',');
+                skipWhitespace();
+                return file_->position();
+            }
+
+        private:
+            JsonValue parseValue(bool materialize)
+            {
+                switch (file_->peek())
+                {
+                case '{': return parseObject(materialize);
+                case '[': return parseArray(materialize);
+                case '"': return parseString(materialize);
+                case 't': return parseLiteral("true", JsonValue{true}, materialize);
+                case 'f': return parseLiteral("false", JsonValue{false}, materialize);
+                case 'n': return parseLiteral("null", JsonValue{nullptr}, materialize);
+                case -1: throw std::runtime_error("Unexpected end of JSON input");
+                default:
+                    if (file_->peek() == '-' || digit(file_->peek())) return parseNumber(materialize);
+                    throw std::runtime_error("Invalid JSON value");
+                }
+            }
+
+            JsonValue parseObject(bool materialize)
+            {
+                JsonValue::Object object;
+                expect('{');
+                skipWhitespace();
+                if (consume('}')) return JsonValue{std::move(object)};
+                while (true)
+                {
+                    skipWhitespace();
+                    auto key = parseString(materialize);
+                    skipWhitespace();
+                    expect(':');
+                    skipWhitespace();
+                    auto value = parseValue(materialize);
+                    if (materialize)
+                        object.emplace(std::move(std::get<std::string>(key.value)), std::move(value));
+                    skipWhitespace();
+                    if (consume('}')) break;
+                    expect(',');
+                }
+                return JsonValue{std::move(object)};
+            }
+
+            JsonValue parseArray(bool materialize)
+            {
+                expect('[');
+                skipWhitespace();
+                JsonArray array;
+                array.offset = file_->position();
+                if (!consume(']'))
+                {
+                    while (true)
+                    {
+                        parseValue(false);
+                        ++array.count;
+                        skipWhitespace();
+                        if (consume(']')) break;
+                        expect(',');
+                        skipWhitespace();
+                    }
+                }
+                if (materialize) array.file = file_;
+                return JsonValue{std::move(array)};
+            }
+
+            JsonValue parseString(bool materialize)
+            {
+                expect('"');
+                std::string token;
+                if (materialize) token.push_back('"');
+                while (true)
+                {
+                    const int value = file_->take();
+                    if (value == -1) throw std::runtime_error("Unterminated JSON string");
+                    const char ch = static_cast<char>(value);
+                    if (materialize) token.push_back(ch);
+                    if (ch == '"') break;
+                    if (value < 0x20) throw std::runtime_error("Invalid control character in string");
+                    if (ch != '\\') continue;
+                    const int escaped = file_->take();
+                    if (escaped == -1) throw std::runtime_error("Invalid escape sequence");
+                    if (materialize) token.push_back(static_cast<char>(escaped));
+                    switch (escaped)
+                    {
+                    case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't': break;
+                    case 'u':
+                        for (unsigned i = 0; i < 4; ++i)
+                        {
+                            const int hex = file_->take();
+                            if (!digit(hex) && !(hex >= 'a' && hex <= 'f') && !(hex >= 'A' && hex <= 'F'))
+                                throw std::runtime_error("Invalid unicode escape");
+                            if (materialize) token.push_back(static_cast<char>(hex));
+                        }
+                        break;
+                    default: throw std::runtime_error("Invalid escape sequence");
+                    }
+                }
+                // Reuse the text parser's Unicode and escape representation.
+                return materialize ? parseJson(token) : JsonValue{nullptr};
+            }
+
+            JsonValue parseNumber(bool materialize)
+            {
+                std::string token;
+                const auto append = [&] { token.push_back(static_cast<char>(file_->take())); };
+                if (file_->peek() == '-') append();
+                if (file_->peek() == '0') append();
+                else
+                {
+                    if (!digit(file_->peek())) throw std::runtime_error("Invalid JSON number");
+                    while (digit(file_->peek())) append();
+                }
+                if (file_->peek() == '.')
+                {
+                    append();
+                    if (!digit(file_->peek())) throw std::runtime_error("Invalid JSON number");
+                    while (digit(file_->peek())) append();
+                }
+                if (file_->peek() == 'e' || file_->peek() == 'E')
+                {
+                    append();
+                    if (file_->peek() == '+' || file_->peek() == '-') append();
+                    if (!digit(file_->peek())) throw std::runtime_error("Invalid JSON number");
+                    while (digit(file_->peek())) append();
+                }
+                auto result = parseJson(token);
+                return materialize ? std::move(result) : JsonValue{nullptr};
+            }
+
+            JsonValue parseLiteral(std::string_view literal, JsonValue value, bool materialize)
+            {
+                for (const char expected : literal)
+                    if (file_->take() != expected) throw std::runtime_error("Invalid JSON literal");
+                return materialize ? std::move(value) : JsonValue{nullptr};
+            }
+
+            static bool digit(int ch) { return ch >= '0' && ch <= '9'; }
+
+            void skipWhitespace()
+            {
+                while (file_->peek() != -1 && std::isspace(static_cast<unsigned char>(file_->peek())))
+                    file_->take();
+            }
+
+            bool consume(char ch)
+            {
+                if (file_->peek() != ch) return false;
+                file_->take();
+                return true;
+            }
+
+            void expect(char ch)
+            {
+                if (!consume(ch)) throw std::runtime_error("Unexpected character in JSON stream");
+            }
+
+            std::shared_ptr<JsonFileInput> file_;
+        };
+
+        class JsonArray::Iterator
+        {
+        public:
+            Iterator(const JsonArray &array, std::size_t index) : array_(&array), index_(index), offset_(array.offset) {}
+
+            const JsonValue &operator*()
+            {
+                if (!array_->file) return array_->entries[index_];
+                if (!value_)
+                {
+                    value_ = std::make_unique<JsonValue>(JsonFileParser(array_->file).parseElement(offset_));
+                    next_ = array_->file->position();
+                }
+                return *value_;
+            }
+
+            Iterator &operator++()
+            {
+                if (array_->file)
+                {
+                    operator*();
+                    if (index_ + 1 < array_->count)
+                        offset_ = JsonFileParser(array_->file).nextElement(next_);
+                    value_.reset();
+                }
+                ++index_;
+                return *this;
+            }
+
+            bool operator!=(const Iterator &other) const { return index_ != other.index_; }
+
+        private:
+            const JsonArray *array_;
+            std::size_t index_;
+            uint64_t offset_;
+            uint64_t next_ = 0;
+            std::unique_ptr<JsonValue> value_;
+        };
+
+        JsonArray::Iterator JsonArray::begin() const { return Iterator(*this, 0); }
+        JsonArray::Iterator JsonArray::end() const { return Iterator(*this, size()); }
+
         AttributeKind parseAttributeKind(std::string_view text)
         {
             if (text == "bool")
@@ -574,23 +879,23 @@ namespace wolvrix::lib::load
             {
                 return AttributeKind::Double;
             }
-            if (text == "string" || text == "str")
+            if (text == "string")
             {
                 return AttributeKind::String;
             }
-            if (text == "bool_array" || text == "bool[]")
+            if (text == "bool[]")
             {
                 return AttributeKind::BoolArray;
             }
-            if (text == "int_array" || text == "int[]")
+            if (text == "int[]")
             {
                 return AttributeKind::IntArray;
             }
-            if (text == "double_array" || text == "double[]")
+            if (text == "double[]")
             {
                 return AttributeKind::DoubleArray;
             }
-            if (text == "string_array" || text == "string[]")
+            if (text == "string[]")
             {
                 return AttributeKind::StringArray;
             }
@@ -600,39 +905,15 @@ namespace wolvrix::lib::load
         AttributeValue parseAttributeValue(const JsonValue &jsonAttr)
         {
             const auto &object = jsonAttr.asObject("attribute");
-            auto kindIt = object.find("t");
-            if (kindIt == object.end())
-            {
-                kindIt = object.find("k");
-            }
-            if (kindIt == object.end())
-            {
-                kindIt = object.find("kind");
-            }
-            if (kindIt == object.end())
-            {
-                throw std::runtime_error("Attribute object missing kind");
-            }
-            const char *kindContext = kindIt->first == "t"   ? "attribute.t"
-                                     : kindIt->first == "k" ? "attribute.k"
-                                                            : "attribute.kind";
-            AttributeKind kind = parseAttributeKind(kindIt->second.asString(kindContext));
-
-            auto valueIt = object.find("v");
-            if (valueIt == object.end())
-            {
-                valueIt = object.find("value");
-            }
-
-            auto valuesIt = object.find("vs");
-            if (valuesIt == object.end())
-            {
-                valuesIt = object.find("values");
-            }
+            const auto kindIt = object.find("t");
+            if (kindIt == object.end()) throw std::runtime_error("Attribute object missing t");
+            const AttributeKind kind = parseAttributeKind(kindIt->second.asString("attribute.t"));
+            const auto valueIt = object.find("v");
+            const auto valuesIt = object.find("vs");
 
             auto validateAndReturn = [](AttributeValue attr) -> AttributeValue
             {
-                if (!attributeValueIsJsonSerializable(attr))
+                if (!detail::attributeValueIsJsonSerializable(attr))
                 {
                     throw std::runtime_error("Attribute value is not JSON serializable");
                 }
@@ -672,11 +953,12 @@ namespace wolvrix::lib::load
                     throw std::runtime_error("Bool array attribute missing values");
                 }
                 std::vector<bool> arr;
+                arr.reserve(valuesIt->second.asArray("attribute.vs").size());
                 for (const auto &entry : valuesIt->second.asArray("attribute.vs"))
                 {
                     arr.push_back(entry.asBool("attribute.vs[]"));
                 }
-                return validateAndReturn(AttributeValue{arr});
+                return validateAndReturn(AttributeValue{std::move(arr)});
             }
             case AttributeKind::IntArray:
             {
@@ -685,11 +967,12 @@ namespace wolvrix::lib::load
                     throw std::runtime_error("Int array attribute missing values");
                 }
                 std::vector<int64_t> arr;
+                arr.reserve(valuesIt->second.asArray("attribute.vs").size());
                 for (const auto &entry : valuesIt->second.asArray("attribute.vs"))
                 {
                     arr.push_back(entry.asInt("attribute.vs[]"));
                 }
-                return validateAndReturn(AttributeValue{arr});
+                return validateAndReturn(AttributeValue{std::move(arr)});
             }
             case AttributeKind::DoubleArray:
             {
@@ -698,11 +981,12 @@ namespace wolvrix::lib::load
                     throw std::runtime_error("Double array attribute missing values");
                 }
                 std::vector<double> arr;
+                arr.reserve(valuesIt->second.asArray("attribute.vs").size());
                 for (const auto &entry : valuesIt->second.asArray("attribute.vs"))
                 {
                     arr.push_back(entry.asDouble("attribute.vs[]"));
                 }
-                return validateAndReturn(AttributeValue{arr});
+                return validateAndReturn(AttributeValue{std::move(arr)});
             }
             case AttributeKind::StringArray:
             {
@@ -711,14 +995,88 @@ namespace wolvrix::lib::load
                     throw std::runtime_error("String array attribute missing values");
                 }
                 std::vector<std::string> arr;
+                arr.reserve(valuesIt->second.asArray("attribute.vs").size());
                 for (const auto &entry : valuesIt->second.asArray("attribute.vs"))
                 {
                     arr.push_back(entry.asString("attribute.vs[]"));
                 }
-                return validateAndReturn(AttributeValue{arr});
+                return validateAndReturn(AttributeValue{std::move(arr)});
             }
             }
             throw std::runtime_error("Unhandled attribute kind");
+        }
+
+        void checkFields(const JsonValue::Object& object, std::string_view context,
+                         std::initializer_list<std::string_view> fields)
+        {
+            for (const auto& entry : object)
+                if (std::find(fields.begin(), fields.end(), entry.first) == fields.end())
+                    throw std::runtime_error(std::string(context) + ": unknown field " + entry.first);
+        }
+
+        // Recognize exact retired keys so unrelated user attributes remain loadable.
+        constexpr std::string_view legacyGrhsimGraphMetadata[] = {
+            "f54.decode-comparison-count",
+            "f54.decode-family-count",
+            "f54.fixedPointBody",
+            "f54.latch-reads-normalized",
+            "f54.r14.array-element.matches",
+            "f54.r14.array-element.removed-operations",
+            "f54.r14.concat-slice.matches",
+            "f54.r14.concat-slice.removed-operations",
+            "f54.r14.dead-assembly.matches",
+            "f54.r14.dead-assembly.removed-operations",
+            "f54.r14.field-compare.matches",
+            "f54.r14.field-compare.removed-operations",
+            "f54.r14.mux-slice.matches",
+            "f54.r14.mux-slice.removed-operations",
+            "f54.read.array-mux",
+            "f54.read.constant-index",
+            "f54.read.range-proof",
+            "f54.stage1-imported",
+            "f54.stage2.activity-driven-outputs",
+            "f54.stage2.decode-families",
+            "f54.stage2.duplicate-costs",
+            "f54.stage2.duplicate-counts",
+            "f54.stage2.epsilon",
+            "f54.stage2.schedule",
+            "f54.stage2.unbounded-writes",
+            "f54.state.after.states",
+            "f54.state.after.writes",
+            "f54.state.before.states",
+            "f54.state.before.writes",
+            "f54.state.coalesce",
+            "f54.state.duplicate",
+            "f54.state.grouped-writes",
+            "f54.state.groups",
+            "f54.state.identity",
+            "f54.state.invariant",
+            "f54.state.mutually-exclusive",
+            "f54.state.self-hold",
+            "f54.state.unread",
+            "f54.value-sources",
+        };
+        constexpr std::string_view legacyGrhsimOpAttrs[] = {
+            "f54.decode-family",
+            "f54.firrtl.provenance",
+            "f54.firrtl.provenance-instance",
+            "f54.firrtl.provenance-synthetic",
+            "f54.firrtl.provenance-truncated",
+            "f54.source",
+            "f54.state.write-group",
+            "f54ReadConstantIndices",
+            "f54ReadInBounds",
+        };
+
+        [[noreturn]] void rejectLegacyGrhsimCheckpoint(std::string_view context, std::string_view name)
+        {
+            throw std::runtime_error("Incompatible GRHSIM checkpoint: legacy " + std::string(context) +
+                                     " '" + std::string(name) + "'. Regenerate the checkpoint from source.");
+        }
+
+        bool isLegacyFixedPointBody(std::string_view symbol)
+        {
+            return symbol.starts_with("f54.fixedpoint.");
         }
 
         std::optional<SrcLoc> parseSrcLoc(const JsonValue &json, std::string_view context)
@@ -775,9 +1133,87 @@ namespace wolvrix::lib::load
             return info;
         }
 
+        void parseSemanticTree(Graph &graph, const JsonValue &json)
+        {
+            if (graph.semanticTree()) throw std::runtime_error("Graph SemanticTree is already initialized");
+            const auto &object = json.asObject("graph.semanticTree");
+            for (const auto &[key, ignored] : object) {
+                (void)ignored;
+                if (key != "sourceUnit" && key != "circuit" && key != "rootPath" &&
+                    key != "namesFlattened" && key != "nextNodeId" && key != "paths" && key != "nodes" &&
+                    key != "boundaryUses")
+                    throw std::runtime_error("Unknown SemanticTree field: " + key);
+            }
+            const auto parseId = [](const JsonValue &entry, std::string_view context, bool allowZero = false) {
+                const int64_t value = entry.asInt(context);
+                if (value < (allowZero ? 0 : 1) || static_cast<uint64_t>(value) > std::numeric_limits<uint32_t>::max())
+                    throw std::runtime_error(std::string(context) + ": invalid uint32 ID");
+                return static_cast<uint32_t>(value);
+            };
+            const auto root = parseId(object.at("rootPath"), "semanticTree.rootPath");
+            if (root != 1) throw std::runtime_error("SemanticTree rootPath must be 1");
+            struct PathRecord {
+                uint32_t parent;
+                std::string name;
+                std::vector<uint32_t> children;
+            };
+            std::unordered_map<uint32_t, PathRecord> paths;
+            for (const auto &entry : object.at("paths").asArray("semanticTree.paths")) {
+                const auto &path = entry.asObject("semanticTree.paths[]");
+                for (const auto &[key, ignored] : path) {
+                    (void)ignored;
+                    if (key != "id" && key != "parent" && key != "name")
+                        throw std::runtime_error("Unknown SemanticTree path field: " + key);
+                }
+                const auto id = parseId(path.at("id"), "semanticTree.path.id");
+                const auto parent = parseId(path.at("parent"), "semanticTree.path.parent", true);
+                if (!paths.emplace(id, PathRecord{parent, path.at("name").asString("semanticTree.path.name"), {}}).second)
+                    throw std::runtime_error("Duplicate SemanticTree Path ID");
+            }
+            const auto rootRecord = paths.find(root);
+            if (rootRecord == paths.end() || rootRecord->second.parent != 0)
+                throw std::runtime_error("SemanticTree root must be a parentless Path");
+            graph.getOrCreateSemanticTree(object.at("sourceUnit").asString("semanticTree.sourceUnit"),
+                                          object.at("circuit").asString("semanticTree.circuit"),
+                                          rootRecord->second.name);
+            for (const auto &[id, path] : paths) {
+                if (id == root) continue;
+                const auto parent = paths.find(path.parent);
+                if (parent == paths.end()) throw std::runtime_error("SemanticTree Path has unknown parent");
+                parent->second.children.push_back(id);
+            }
+            std::vector<uint32_t> pending{root};
+            for (std::size_t index = 0; index < pending.size(); ++index) {
+                const auto id = pending[index];
+                const auto &path = paths.at(id);
+                if (id != root) graph.semanticTree()->importPath(id, path.parent, path.name);
+                pending.insert(pending.end(), path.children.begin(), path.children.end());
+            }
+            if (pending.size() != paths.size()) throw std::runtime_error("SemanticTree Path cycle");
+            for (const auto &entry : object.at("nodes").asArray("semanticTree.nodes")) {
+                const auto &node = entry.asObject("semanticTree.nodes[]");
+                for (const auto &[key, ignored] : node) {
+                    (void)ignored;
+                    if (key != "id" && key != "parent" && key != "name" && key != "ops" && key != "anchors")
+                        throw std::runtime_error("Unknown SemanticTree Node field: " + key);
+                }
+                const auto id = parseId(node.at("id"), "semanticTree.node.id");
+                const auto parent = parseId(node.at("parent"), "semanticTree.node.parent");
+                if (graph.semanticTree()->contains(id)) throw std::runtime_error("Duplicate SemanticTree Node ID");
+                graph.semanticTree()->importNode(id, parent, node.at("name").asString("semanticTree.node.name"));
+                (void)node.at("ops").asArray("semanticTree.node.ops");
+                if (const auto anchors = node.find("anchors"); anchors != node.end())
+                    (void)anchors->second.asArray("semanticTree.node.anchors");
+            }
+            auto& tree = *graph.semanticTree();
+            tree.setNextNodeId(parseId(object.at("nextNodeId"), "semanticTree.nextNodeId"));
+            tree.setNamesFlattened(object.at("namesFlattened").asBool("semanticTree.namesFlattened"));
+        }
+
     } // namespace
 
-    wolvrix::lib::grh::Design LoadJson::load(std::string_view json)
+    template<typename Parse>
+    static Design loadDesignJson(Parse &&parse, uint64_t bytes)
     {
         const bool timingEnabled = jsonTimingEnabled();
         const std::size_t progressStep = timingEnabled ? jsonTimingStep() : 0;
@@ -792,16 +1228,16 @@ namespace wolvrix::lib::load
         {
             parseStart = TimingClock::now();
         }
-        JsonValue root = parseJson(json);
+        JsonValue root = parse();
         if (timingEnabled)
         {
             const auto parseEnd = TimingClock::now();
             std::ostringstream details;
-            details << "bytes=" << json.size();
+            details << "bytes=" << bytes;
             logJsonTiming("load_json.parse", toMillis(parseEnd - parseStart), details.str());
         }
         const auto &rootObj = root.asObject("design");
-
+        checkFields(rootObj, "design", {"graphs", "aliases", "declaredSymbols", "tops"});
         Design design;
         auto graphsIt = rootObj.find("graphs");
         if (graphsIt == rootObj.end())
@@ -833,6 +1269,8 @@ namespace wolvrix::lib::load
                 graphStart = TimingClock::now();
             }
             const auto &graphObj = graphValue.asObject("graph");
+            checkFields(graphObj, "graph", {"symbol", "semanticTree", "metadata", "declaredSymbols",
+                                            "generateGroups", "vals", "ports", "ops"});
             auto symbolIt = graphObj.find("symbol");
             if (symbolIt == graphObj.end())
             {
@@ -844,6 +1282,28 @@ namespace wolvrix::lib::load
                 throw std::runtime_error("Graph JSON symbol is empty");
             }
             Graph &graph = design.createGraph(graphSymbol);
+            if (const auto tree = graphObj.find("semanticTree"); tree != graphObj.end())
+                parseSemanticTree(graph, tree->second);
+            if (const auto metadata = graphObj.find("metadata"); metadata != graphObj.end())
+            {
+                for (const auto &[key, entry] : metadata->second.asObject("graph.metadata"))
+                {
+                    // Retired static-activity annotations can occur in old staged checkpoints.
+                    if (key == "f54.activity-default" || key == "f54.value-activities")
+                    {
+                        continue;
+                    }
+                    if (std::ranges::binary_search(legacyGrhsimGraphMetadata, key))
+                    {
+                        rejectLegacyGrhsimCheckpoint("graph metadata key", key);
+                    }
+                    if (key == "grhsim.simplify.fixed-point-body" && isLegacyFixedPointBody(graphSymbol))
+                    {
+                        rejectLegacyGrhsimCheckpoint("fixed-point body symbol", graphSymbol);
+                    }
+                    graph.setMetadata(key, parseAttributeValue(entry));
+                }
+            }
             ++totalGraphs;
             if (timingEnabled)
             {
@@ -906,12 +1366,86 @@ namespace wolvrix::lib::load
                 declaredEnd = TimingClock::now();
             }
 
-            std::unordered_map<std::string, ValueId> valueBySymbol;
+            // generateGroups is an optional field: JSON written before its
+            // introduction omits it entirely and loads as an empty set.
+            if (auto groupsIt = graphObj.find("generateGroups"); groupsIt != graphObj.end())
+            {
+                auto symbolByText = [&](const std::string &text,
+                                        std::string_view context) -> SymbolId
+                {
+                    if (text.empty())
+                    {
+                        throw std::runtime_error(std::string(context) + " symbol is empty");
+                    }
+                    SymbolId sym = graph.lookupSymbol(text);
+                    if (!sym.valid())
+                    {
+                        sym = graph.internSymbol(text);
+                    }
+                    if (!sym.valid())
+                    {
+                        throw std::runtime_error(std::string(context) +
+                                                 " symbol already bound to value/operation: " + text);
+                    }
+                    return sym;
+                };
+                const auto &groupsArray = groupsIt->second.asArray("graph.generateGroups");
+                for (const auto &entry : groupsArray)
+                {
+                    const auto &groupObj = entry.asObject("graph.generateGroups[]");
+                    const auto scopeIt = groupObj.find("scope");
+                    const auto nameIt = groupObj.find("name");
+                    const auto symbolsIt = groupObj.find("symbols");
+                    if (scopeIt == groupObj.end() || nameIt == groupObj.end() ||
+                        symbolsIt == groupObj.end())
+                    {
+                        throw std::runtime_error("Generate group entry missing required fields");
+                    }
+                    const SymbolId scope = symbolByText(
+                        scopeIt->second.asString("generateGroups.scope"), "Generate group scope");
+                    const SymbolId groupName = symbolByText(
+                        nameIt->second.asString("generateGroups.name"), "Generate group name");
+                    const std::size_t groupIndex = graph.addGenerateGroup(scope, groupName);
+                    for (const auto &symEntry : symbolsIt->second.asArray("generateGroups.symbols"))
+                    {
+                        const SymbolId member = symbolByText(
+                            symEntry.asString("generateGroups.symbols[]"),
+                            "Generate group member");
+                        graph.addGenerateGroupSymbol(groupIndex, member);
+                    }
+                }
+            }
+
             std::unordered_set<uint32_t> declaredInputs;
             std::unordered_set<uint32_t> declaredOutputs;
             std::unordered_set<uint32_t> declaredInouts;
+            std::unordered_map<uint32_t, ValueId> valueIds;
+            std::unordered_map<uint32_t, OperationId> operationIds;
+            std::unordered_map<OperationId, uint32_t, OperationIdHash> operationLocalIds;
+            valueIds.reserve(valuesArray.size() * 2 + 1);
+            operationIds.reserve(opReserve * 2 + 1);
+            operationLocalIds.reserve(opReserve * 2 + 1);
+            const auto parseLocalId = [&](const JsonValue &entry, std::string_view context) -> uint32_t {
+                const int64_t id = entry.asInt(context);
+                if (id <= 0 || static_cast<uint64_t>(id) > std::numeric_limits<uint32_t>::max())
+                    throw std::runtime_error(std::string(context) + ": expected positive 32-bit ID");
+                return static_cast<uint32_t>(id);
+            };
+            const auto parseValueRef = [&](const JsonValue &entry, std::string_view context) -> ValueId {
+                const uint32_t id = parseLocalId(entry, context);
+                const auto it = valueIds.find(id);
+                if (it == valueIds.end())
+                    throw std::runtime_error(std::string(context) + ": unknown value ID " + std::to_string(id));
+                return it->second;
+            };
+            const auto parseOperationRef = [&](const JsonValue &entry, std::string_view context) -> OperationId {
+                const uint32_t id = parseLocalId(entry, context);
+                const auto it = operationIds.find(id);
+                if (it == operationIds.end())
+                    throw std::runtime_error(std::string(context) + ": unknown operation ID " + std::to_string(id));
+                return it->second;
+            };
 
-            valueBySymbol.reserve(valuesArray.size());
             const std::size_t ioReserve = std::max<std::size_t>(32, valuesArray.size() / 32);
             declaredInputs.reserve(ioReserve);
             declaredOutputs.reserve(ioReserve);
@@ -930,29 +1464,43 @@ namespace wolvrix::lib::load
             for (const auto &valueEntry : valuesArray)
             {
                 const auto &valueObj = valueEntry.asObject("value");
+                checkFields(valueObj, "value", {"id", "sym", "w", "sgn", "domain", "type", "shape", "in",
+                                                "out", "inout", "def", "users", "loc"});
                 const auto symIt = valueObj.find("sym");
+                const auto idIt = valueObj.find("id");
                 const auto widthIt = valueObj.find("w");
                 const auto signIt = valueObj.find("sgn");
                 const auto inIt = valueObj.find("in");
                 const auto outIt = valueObj.find("out");
-                if (symIt == valueObj.end() || widthIt == valueObj.end() ||
-                    signIt == valueObj.end() || inIt == valueObj.end() || outIt == valueObj.end())
+                if (idIt == valueObj.end() || widthIt == valueObj.end() || signIt == valueObj.end() ||
+                    inIt == valueObj.end() || outIt == valueObj.end())
                 {
                     throw std::runtime_error("Value entry missing required fields");
                 }
-
-                const auto &symbol = symIt->second.asString("value.sym");
-                if (symbol.empty())
+                std::string symbol;
+                if (symIt != valueObj.end())
                 {
-                    throw std::runtime_error("Value symbol is empty");
+                    symbol = symIt->second.asString("value.sym");
+                    if (symbol.empty())
+                        throw std::runtime_error("Value symbol is empty");
                 }
                 int64_t width = widthIt->second.asInt("value.w");
+                if (width < std::numeric_limits<int32_t>::min() || width > std::numeric_limits<int32_t>::max())
+                    throw std::runtime_error("Value width exceeds int32 capacity");
                 bool isSigned = signIt->second.asBool("value.sgn");
-                wolvrix::lib::grh::ValueType valueType = wolvrix::lib::grh::ValueType::Logic;
+                auto domain = LogicDomain::FourState;
+                if (const auto entry = valueObj.find("domain"); entry != valueObj.end())
+                {
+                    const auto parsed = parseLogicDomain(entry->second.asString("value.domain"));
+                    if (!parsed) throw std::runtime_error("Unknown value domain");
+                    domain = *parsed;
+                }
+                else throw std::runtime_error("Value is missing domain");
+                ValueType valueType = ValueType::Logic;
                 if (auto typeIt = valueObj.find("type"); typeIt != valueObj.end())
                 {
                     const std::string &typeName = typeIt->second.asString("value.type");
-                    if (auto parsed = wolvrix::lib::grh::parseValueType(typeName))
+                    if (auto parsed = parseValueType(typeName))
                     {
                         valueType = *parsed;
                     }
@@ -966,13 +1514,14 @@ namespace wolvrix::lib::load
                 {
                     valueSymbolStart = TimingClock::now();
                 }
-                SymbolId valueSym = graph.internSymbol(symbol);
+                const bool temporary = symIt == valueObj.end();
+                SymbolId valueSym = temporary ? SymbolId::invalid() : graph.internSymbol(symbol);
                 if (timingEnabled)
                 {
                     const auto now = TimingClock::now();
                     valuesSymbolMs += toMillis(now - valueSymbolStart);
                 }
-                if (!valueSym.valid())
+                if (!temporary && !valueSym.valid())
                 {
                     throw std::runtime_error("Value symbol already bound to value/operation: " + symbol);
                 }
@@ -981,13 +1530,24 @@ namespace wolvrix::lib::load
                 {
                     valueCreateStart = TimingClock::now();
                 }
-                ValueId valueId = graph.createValue(valueSym, static_cast<int32_t>(width), isSigned, valueType);
+                std::vector<int64_t> valueShape;
+                if (auto shapeIt = valueObj.find("shape"); shapeIt != valueObj.end())
+                {
+                    for (const auto &dimEntry : shapeIt->second.asArray("value.shape"))
+                    {
+                        valueShape.push_back(dimEntry.asInt("value.shape[]"));
+                    }
+                }
+                ValueId valueId = graph.createTemporaryValue(valueSym, static_cast<int32_t>(width), isSigned,
+                                                              valueType, valueShape, domain);
+                const uint32_t localId = parseLocalId(idIt->second, "value.id");
+                if (!valueIds.emplace(localId, valueId).second)
+                    throw std::runtime_error("Duplicate value ID: " + std::to_string(localId));
                 if (timingEnabled)
                 {
                     const auto now = TimingClock::now();
                     valuesCreateMs += toMillis(now - valueCreateStart);
                 }
-                valueBySymbol.emplace(symbol, valueId);
 
                 bool isInput = inIt->second.asBool("value.in");
                 bool isOutput = outIt->second.asBool("value.out");
@@ -999,6 +1559,10 @@ namespace wolvrix::lib::load
                 if (isInout && (isInput || isOutput))
                 {
                     throw std::runtime_error("Value cannot be both inout and input/output in JSON");
+                }
+                if (temporary && (isInput || isOutput || isInout))
+                {
+                    throw std::runtime_error("Temporary value cannot be a graph port in JSON");
                 }
 
                 if (isInput)
@@ -1100,23 +1664,14 @@ namespace wolvrix::lib::load
                         {
                             throw std::runtime_error("Port name is empty");
                         }
-                        const std::string &valueName = valField->second.asString("graph.port.val");
-                        if (valueName.empty())
-                        {
-                            throw std::runtime_error("Port value symbol is empty");
-                        }
-                        auto valueIt = valueBySymbol.find(valueName);
-                        if (valueIt == valueBySymbol.end())
-                        {
-                            throw std::runtime_error("Port references unknown value: " + valueName);
-                        }
+                        const auto valueId = parseValueRef(valField->second, "graph.port.val");
                         if (isInput)
                         {
-                            inputPorts.push_back(Port{portNameText, valueIt->second});
+                            inputPorts.push_back(Port{portNameText, valueId});
                         }
                         else
                         {
-                            outputPorts.push_back(Port{portNameText, valueIt->second});
+                            outputPorts.push_back(Port{portNameText, valueId});
                         }
                         if (timingEnabled)
                         {
@@ -1163,22 +1718,10 @@ namespace wolvrix::lib::load
                         {
                             throw std::runtime_error("Inout port name is empty");
                         }
-                        const std::string &inName = inField->second.asString("graph.port.in");
-                        const std::string &outName = outField->second.asString("graph.port.out");
-                        const std::string &oeName = oeField->second.asString("graph.port.oe");
-                        if (inName.empty() || outName.empty() || oeName.empty())
-                        {
-                            throw std::runtime_error("Inout port value symbol is empty");
-                        }
-                        auto inIt = valueBySymbol.find(inName);
-                        auto outIt = valueBySymbol.find(outName);
-                        auto oeIt = valueBySymbol.find(oeName);
-                        if (inIt == valueBySymbol.end() || outIt == valueBySymbol.end() ||
-                            oeIt == valueBySymbol.end())
-                        {
-                            throw std::runtime_error("Inout port references unknown value");
-                        }
-                        inoutPorts.push_back(InoutPort{portNameText, inIt->second, outIt->second, oeIt->second});
+                        const auto inValue = parseValueRef(inField->second, "graph.port.in");
+                        const auto outValue = parseValueRef(outField->second, "graph.port.out");
+                        const auto oeValue = parseValueRef(oeField->second, "graph.port.oe");
+                        inoutPorts.push_back(InoutPort{portNameText, inValue, outValue, oeValue});
                         if (timingEnabled)
                         {
                             const auto now = TimingClock::now();
@@ -1351,40 +1894,43 @@ namespace wolvrix::lib::load
                 for (const auto &opEntry : *opsArray)
                 {
                     const auto &opObj = opEntry.asObject("operation");
+                    checkFields(opObj, "operation", {"id", "kind", "sym", "in", "out", "attrs", "loc"});
                     auto kindIt = opObj.find("kind");
                     if (kindIt == opObj.end())
                     {
                         throw std::runtime_error("Operation missing kind");
                     }
-                    auto kind = parseOperationKind(kindIt->second.asString("operation.kind"));
+                    const auto& kindName = kindIt->second.asString("operation.kind");
+                    const auto kind = parseOperationKind(kindName);
                     if (!kind)
                     {
-                        throw std::runtime_error("Unknown operation kind: " + kindIt->second.asString("operation.kind"));
+                        throw std::runtime_error("Unknown operation kind: " + kindName);
                     }
 
                     auto symIt = opObj.find("sym");
-                    if (symIt == opObj.end())
-                    {
-                        throw std::runtime_error("Operation missing symbol");
-                    }
+                    const auto idIt = opObj.find("id");
+                    if (idIt == opObj.end()) throw std::runtime_error("Operation entry missing id");
 
-                    const std::string &opSymbol = symIt->second.asString("operation.sym");
-                    if (opSymbol.empty())
+                    std::string opSymbol;
+                    if (symIt != opObj.end())
                     {
-                        throw std::runtime_error("Operation symbol is empty");
+                        opSymbol = symIt->second.asString("operation.sym");
+                        if (opSymbol.empty())
+                            throw std::runtime_error("Operation symbol is empty");
                     }
                     TimingClock::time_point opSymbolStart;
                     if (timingEnabled)
                     {
                         opSymbolStart = TimingClock::now();
                     }
-                    SymbolId opSym = graph.internSymbol(opSymbol);
+                    const bool temporary = symIt == opObj.end();
+                    SymbolId opSym = temporary ? SymbolId::invalid() : graph.internSymbol(opSymbol);
                     if (timingEnabled)
                     {
                         const auto now = TimingClock::now();
                         opsSymbolMs += toMillis(now - opSymbolStart);
                     }
-                    if (!opSym.valid())
+                    if (!temporary && !opSym.valid())
                     {
                         throw std::runtime_error("Operation symbol already bound to value/operation: " + opSymbol);
                     }
@@ -1393,7 +1939,12 @@ namespace wolvrix::lib::load
                     {
                         opCreateStart = TimingClock::now();
                     }
-                    OperationId opId = graph.createOperation(*kind, opSym);
+                    OperationId opId = temporary ? graph.createTemporaryOperation(*kind) :
+                        graph.createOperation(*kind, opSym);
+                    const uint32_t localId = parseLocalId(idIt->second, "operation.id");
+                    if (!operationIds.emplace(localId, opId).second)
+                        throw std::runtime_error("Duplicate operation ID: " + std::to_string(localId));
+                    operationLocalIds.emplace(opId, localId);
                     if (timingEnabled)
                     {
                         const auto now = TimingClock::now();
@@ -1416,13 +1967,8 @@ namespace wolvrix::lib::load
                     {
                         for (const auto &entry : *inputsArray)
                         {
-                            const std::string &symbol = entry.asString("operation.in[]");
-                            auto valueIt = valueBySymbol.find(symbol);
-                            if (valueIt == valueBySymbol.end())
-                            {
-                                throw std::runtime_error("Operand references unknown value: " + symbol);
-                            }
-                            graph.addOperand(opId, valueIt->second);
+                            const auto valueId = parseValueRef(entry, "operation.in[]");
+                            graph.addOperand(opId, valueId);
                             ++opsInRefs;
                         }
                     }
@@ -1448,13 +1994,8 @@ namespace wolvrix::lib::load
                     {
                         for (const auto &entry : *outputsArray)
                         {
-                            const std::string &symbol = entry.asString("operation.out[]");
-                            auto valueIt = valueBySymbol.find(symbol);
-                            if (valueIt == valueBySymbol.end())
-                            {
-                                throw std::runtime_error("Result references unknown value: " + symbol);
-                            }
-                            graph.addResult(opId, valueIt->second);
+                            const auto valueId = parseValueRef(entry, "operation.out[]");
+                            graph.addResult(opId, valueId);
                             ++opsOutRefs;
                         }
                     }
@@ -1475,7 +2016,24 @@ namespace wolvrix::lib::load
                         graph.reserveOpAttrCapacity(opId, attrsObj.size());
                         for (const auto &[attrName, attrValue] : attrsObj)
                         {
-                            graph.setAttr(opId, attrName, parseAttributeValue(attrValue));
+                            if (attrName == "f54.activity")
+                            {
+                                continue;
+                            }
+                            if (std::ranges::binary_search(legacyGrhsimOpAttrs, attrName))
+                            {
+                                rejectLegacyGrhsimCheckpoint("operation attribute key", attrName);
+                            }
+                            auto attr = parseAttributeValue(attrValue);
+                            if (kindName == "grhsim.fixedPoint" && attrName == "bodyGraph")
+                            {
+                                if (const auto *body = std::get_if<std::string>(&attr);
+                                    body && isLegacyFixedPointBody(*body))
+                                {
+                                    rejectLegacyGrhsimCheckpoint("fixed-point body reference", *body);
+                                }
+                            }
+                            graph.setAttr(opId, attrName, std::move(attr));
                             ++opsAttrCount;
                         }
                         if (timingEnabled)
@@ -1494,6 +2052,10 @@ namespace wolvrix::lib::load
                         }
                         if (auto loc = parseSrcLoc(dbgIt->second, "operation.loc"))
                         {
+                            if (loc->origin == "transform" && loc->pass == "grhsim-stage1-import")
+                            {
+                                rejectLegacyGrhsimCheckpoint("operation source label", loc->pass);
+                            }
                             graph.setOpSrcLoc(opId, std::move(*loc));
                         }
                         if (timingEnabled)
@@ -1512,6 +2074,143 @@ namespace wolvrix::lib::load
                                 << " elapsed=" << toMillis(now - opsStart) << "ms";
                         logJsonTiming("load_json.ops.progress", toMillis(now - opsStart), details.str());
                     }
+                }
+            }
+
+            if (const auto tree = graphObj.find("semanticTree"); tree != graphObj.end()) {
+                struct Membership {
+                    SemanticId node;
+                    uint32_t next;
+                };
+                std::vector<uint32_t> operationHeads(opsCount + 1), valueHeads(valuesCount + 1);
+                std::vector<Membership> memberships(1);
+                const auto append = [&](auto &heads, uint32_t index, SemanticId node) {
+                    if (memberships.size() >= std::numeric_limits<uint32_t>::max())
+                        throw std::runtime_error("Too many SemanticTree memberships");
+                    if (index >= heads.size()) heads.resize(static_cast<std::size_t>(index) + 1);
+                    memberships.push_back({node, heads[index]});
+                    heads[index] = static_cast<uint32_t>(memberships.size() - 1);
+                };
+                for (const auto &entry : tree->second.asObject("semanticTree").at("nodes").asArray("semanticTree.nodes")) {
+                    const auto &node = entry.asObject("semanticTree.nodes[]");
+                    const auto id = parseLocalId(node.at("id"), "semanticTree.node.id");
+                    std::unordered_set<uint32_t> seenOps;
+                    for (const auto &member : node.at("ops").asArray("semanticTree.node.ops")) {
+                        const auto local = parseLocalId(member, "semanticTree.node.ops[]");
+                        if (!seenOps.insert(local).second) throw std::runtime_error("Duplicate SemanticTree Node operation");
+                        const auto op = parseOperationRef(member, "semanticTree.node.ops[]");
+                        append(operationHeads, op.index, id);
+                    }
+                    if (const auto anchors = node.find("anchors"); anchors != node.end()) {
+                        std::unordered_set<uint32_t> seenValues;
+                        for (const auto &anchor : anchors->second.asArray("semanticTree.node.anchors")) {
+                            const auto local = parseLocalId(anchor, "semanticTree.node.anchors[]");
+                            if (!seenValues.insert(local).second) throw std::runtime_error("Duplicate SemanticTree Node anchor");
+                            const auto value = parseValueRef(anchor, "semanticTree.node.anchors[]");
+                            append(valueHeads, value.index, id);
+                        }
+                    }
+                }
+                // A shared op can belong to many Nodes. Publish each complete
+                // reverse row once, instead of repeatedly copying its prefix.
+                std::vector<SemanticId> ids;
+                const auto collect = [&](const auto &heads, uint32_t index) {
+                    ids.clear();
+                    for (auto member = index < heads.size() ? heads[index] : 0; member; member = memberships[member].next)
+                        ids.push_back(memberships[member].node);
+                    std::sort(ids.begin(), ids.end());
+                };
+                for (const auto op : graph.operations()) {
+                    collect(operationHeads, op.index);
+                    if (!ids.empty()) graph.setOpSemanticIds(op, ids);
+                }
+                for (const auto value : graph.values()) {
+                    collect(valueHeads, value.index);
+                    if (!ids.empty()) graph.setValueSemanticIds(value, ids);
+                }
+                const auto &treeObject = tree->second.asObject("semanticTree");
+                if (const auto references = treeObject.find("boundaryUses"); references != treeObject.end()) {
+                    for (const auto &entry : references->second.asArray("semanticTree.boundaryUses")) {
+                        const auto &reference = entry.asObject("semanticTree.boundaryUses[]");
+                        SemanticBoundaryUse use;
+                        use.source = parseLocalId(reference.at("source"), "boundaryUse.source");
+                        use.target = parseLocalId(reference.at("target"), "boundaryUse.target");
+                        if (reference.at("value").asInt("boundaryUse.value") != 0)
+                            use.value = parseValueRef(reference.at("value"), "boundaryUse.value");
+                        if (reference.at("user").asInt("boundaryUse.user") != 0)
+                            use.user = parseOperationRef(reference.at("user"), "boundaryUse.user");
+                        const auto operand = reference.at("operandIndex").asInt("boundaryUse.operandIndex");
+                        if (operand < 0 || static_cast<uint64_t>(operand) > std::numeric_limits<uint32_t>::max())
+                            throw std::runtime_error("boundaryUse.operandIndex is outside uint32");
+                        use.operandIndex = static_cast<uint32_t>(operand);
+                        use.kind = reference.at("kind").asString("boundaryUse.kind");
+                        graph.addSemanticBoundaryUse(std::move(use));
+                    }
+                }
+                const auto errors = graph.validateSemanticTree();
+                if (!errors.empty()) throw std::runtime_error("Invalid SemanticTree: " + errors.front());
+            }
+
+            // Def/use lists are redundant, checkable topology facts.
+            // Operation edges are authoritative for rebuilding the graph.
+            {
+                for (const auto &valueEntry : valuesArray)
+                {
+                    const auto &valueObj = valueEntry.asObject("value");
+                    const uint32_t valueLocalId = parseLocalId(valueObj.at("id"), "value.id");
+                    const auto valueIt = valueIds.find(valueLocalId);
+                    if (valueIt == valueIds.end())
+                        throw std::runtime_error("Value ID table is incomplete");
+                    const ValueId valueId = valueIt->second;
+                    const auto defIt = valueObj.find("def");
+                    const OperationId actualDef = graph.valueDef(valueId);
+                    if (defIt != valueObj.end())
+                    {
+                        const OperationId encodedDef = parseOperationRef(defIt->second, "value.def");
+                        if (encodedDef != actualDef)
+                            throw std::runtime_error("Value defining operation ID does not match operation edges");
+                    }
+
+                    const auto usersIt = valueObj.find("users");
+                    if (usersIt == valueObj.end()) continue;
+                    std::vector<std::pair<uint32_t, std::size_t>> encodedUsers;
+                    if (usersIt != valueObj.end())
+                    {
+                        for (const auto &userEntry : usersIt->second.asArray("value.users"))
+                        {
+                            const auto &userObj = userEntry.asObject("value.users[]");
+                            const auto opIt = userObj.find("op");
+                            const auto idxIt = userObj.find("idx");
+                            if (opIt == userObj.end() || idxIt == userObj.end())
+                                throw std::runtime_error("Value user entry missing op or idx");
+                            const int64_t idx = idxIt->second.asInt("value.users[].idx");
+                            if (idx < 0 || static_cast<uint64_t>(idx) > std::numeric_limits<std::size_t>::max())
+                                throw std::runtime_error("Value user operand index is invalid");
+                            const OperationId operation = parseOperationRef(opIt->second, "value.users[].op");
+                            const auto operationLocalIt = operationLocalIds.find(operation);
+                            if (operationLocalIt == operationLocalIds.end())
+                                throw std::runtime_error("Value user operation is missing from the local ID table");
+                            encodedUsers.emplace_back(operationLocalIt->second, static_cast<std::size_t>(idx));
+                        }
+                    }
+                    std::vector<std::pair<uint32_t, std::size_t>> actualUsers;
+                    for (const auto &user : graph.valueUsers(valueId))
+                    {
+                        const auto operationLocalIt = operationLocalIds.find(user.operation);
+                        if (operationLocalIt == operationLocalIds.end())
+                            throw std::runtime_error("Graph user operation is missing from the local ID table");
+                        actualUsers.emplace_back(operationLocalIt->second, user.operandIndex);
+                    }
+                    auto sortUsers = [](auto &users) {
+                        std::sort(users.begin(), users.end(), [](const auto &lhs, const auto &rhs) {
+                            if (lhs.first != rhs.first) return lhs.first < rhs.first;
+                            return lhs.second < rhs.second;
+                        });
+                    };
+                    sortUsers(encodedUsers);
+                    sortUsers(actualUsers);
+                    if (encodedUsers != actualUsers)
+                        throw std::runtime_error("Value user list does not match operation edges");
                 }
             }
             totalOps += opsCount;
@@ -1602,7 +2301,7 @@ namespace wolvrix::lib::load
                 {
                     throw std::runtime_error("Design alias target is empty");
                 }
-                wolvrix::lib::grh::Graph *graph = design.findGraph(target);
+                Graph *graph = design.findGraph(target);
                 if (!graph)
                 {
                     throw std::runtime_error("Design alias target graph not found: " + target);
@@ -1622,6 +2321,28 @@ namespace wolvrix::lib::load
             }
         }
 
+        for (const auto &[name, graph] : design.graphs())
+        {
+            for (const auto op : graph->operations())
+            {
+                auto problem = verifyOpDefinition(*graph, op);
+                if (problem.empty())
+                {
+                    const auto* definition = findOpDefinition(graph->opKind(op));
+                    try
+                    {
+                        problem = definition->verifyInGraph(design, *graph, op);
+                    }
+                    catch (const std::exception& error)
+                    {
+                        problem = error.what();
+                    }
+                }
+                if (!problem.empty())
+                    throw std::runtime_error(name + ": " + graph->operationDisplayName(op) + ": " + problem);
+            }
+        }
+
         if (timingEnabled)
         {
             const auto designEnd = TimingClock::now();
@@ -1637,15 +2358,21 @@ namespace wolvrix::lib::load
         return design;
     }
 
-} // namespace wolvrix::lib::load
+    Design LoadJson::load(std::string_view json)
+    {
+        return loadDesignJson([&] { return parseJson(json); }, json.size());
+    }
 
-namespace wolvrix::lib::grh
-{
+    Design LoadJson::loadFile(const std::filesystem::path &path)
+    {
+        auto file = std::make_shared<JsonFileInput>(path);
+        return loadDesignJson([&] { return JsonFileParser(file).parse(); }, file->size());
+    }
 
     Design Design::fromJsonString(std::string_view json)
     {
-        wolvrix::lib::load::LoadJson loader;
+        LoadJson loader;
         return loader.load(json);
     }
 
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::core

@@ -1,0 +1,157 @@
+# GRHSIM-event 规则索引
+
+| 规则表 | 范围 | 条数 | 含待迁移内容 |
+| --- | --- | ---: | ---: |
+| [化简表](simplify-rules.md) | 导入、规范化、全图和节点内的等价改写 | 26 | 3 |
+| [分图表](partition-rules.md) | 定锥、合并、拆分、复制、定序及发射前的结构规划 | 34 | 0 |
+| [发射表](emit-rules.md) | 将计划映射为 C++ 模型、清单和辅助文件 | 25 | 0 |
+| 跨表去重合计 | | 85 | 3 |
+
+[调度模型](scheduling-model.md) 定义求值相序、活动位、就地写与 NBA 的正确性条款。[编号对应表](rule-id-map.md) 提供历次报告和提交中旧编号的去向。各表末尾单列校验。
+
+## 四段流水线与 pass 清单
+
+**化简 → 分图指导模型 → 分图 → 发射**，共 23 个 pass。指导模型发布可选的采样签名和静态发射分量，见[分图指导模型](partition-rules.md#分图指导模型)。分图生成调度、局部计划、形态及骨架，发射写出已定模型。
+
+| 归属 | 数量 | pass |
+| --- | ---: | --- |
+| 化简 | 8 | `grhsim-simplify-two-state`、`grhsim-simplify-import`、`grhsim-simplify-normalize`、`grhsim-simplify-fold`、`grhsim-simplify-share`、`grhsim-simplify-cheapen`、`grhsim-simplify-state`、`grhsim-simplify-verify` |
+| 分图指导模型 | 1 | `grhsim-guide` |
+| 分图 | 12 | `grhsim-partition-decode`、`grhsim-partition-cones`、`grhsim-partition-coarsen`、`grhsim-partition-merge`、`grhsim-partition-duplicate`、`grhsim-partition-order`、`grhsim-partition-verify`、`grhsim-partition-verify-events`、`grhsim-partition-local`、`grhsim-partition-shape`、`grhsim-partition-verify-plan`、`grhsim-partition-skeleton` |
+| 发射 | 1 | `grhsim-emit` |
+| 结构统计 | 1 | `grhsim-stats`，以 `-part` 选择 `simplify`、`partition` 或 `emit` |
+
+完整驱动在化简迭代后先标注解码候选，再校验化简并记化简统计，随后启动指导模型和定锥。`pack` 跳过指导模型。分图定序后依次执行调度校验、分图统计、局部规划、形态规划、计划校验、发射统计和骨架规划，然后发射。独立分图的 `event-two-layer` 从定锥进入分组，在 `merge` 中形成已定序的调度，再执行事件校验与分图统计。阶段三的事件调度可从内存会话或 v2 检查点进入，依次执行 `local → shape → verify-plan → emit-stats → skeleton → emit`，计划校验按 `sn_event` 和实际混箱成员重放。
+
+## 分图日程
+
+日程按执行次序列出，同一规则可对应多个步骤。`grhsim-partition-merge` 的 `equal` 模式跳过两趟代价合并，`adjacent` 和 `graph` 可用画像。`pack` 沿 Compute 拓扑序装箱，再建效果节点。候选扫描的细节见[分图表](partition-rules.md#规则条目)。
+
+事件模式内的 P-31 在 `K>1` 时默认启用 B1，显式 `-event-contract=0` 可关闭。`partitionEventNodes` 在写出第一层归属旁表后执行逆拓扑和正拓扑两趟扫描，每趟在当前簇依赖图上核对合并条件。P-32 定簇拓扑序，P-33 按语义节点容量对其连续区间动态规划装箱，P-34 定箱内序并物化事件、解码族及边界。缺省 `K=1` 继续采用第一层独占箱的调度，显式开启 B1 时允许整簇成箱。
+
+| 步 | 所在 pass | 规则与动作 | 挑选方式 | 停止条件 | 变体 |
+| --- | --- | --- | --- | --- | --- |
+| `annotateDecodeFamilies` | `grhsim-partition-decode` | P-01 | 按输入和常量归并，保留各位模式的最小比较 ID | 扫尽比较 | 至少 8 个不同模式 |
+| `classifyCones` | `grhsim-partition-cones` | P-02 | 从根逆向回溯，再逆拓扑补齐 Compute | 根与依赖耗尽，遇环报错 | 活动驱动输出改变输出和延迟任务的根 |
+| `coarsenGraph` | `grhsim-partition-coarsen` | P-02 | 从外部效果根发起 SSA 遍历，再扫其余操作 | 扫尽外层操作，遇环报错 | 单运算 Compute 单元 |
+| `splitSharedValues` | `grhsim-partition-merge` | P-06 | 分组前扫描恰有两个 Compute 组合读者的值，为其中一个读者复制小生产锥 | 扫尽候选，应用受预算约束 | 默认关，锥最多 4 个运算 |
+| `InitialCombinational` | `grhsim-partition-merge` | P-01，`decodeFamilyMerge`、`sameSourceMerge` | 按效果区间、唤醒源键、原单位序扫描，依次试专用族、同源合并、单置 | 扫尽组合单元 | 同源可解除容量限制，唤醒源可使用精确集合 |
+| `InitialEffects` | `grhsim-partition-merge` | P-03，`writeGroup`、`callSingleton` | 按原单位序交错处理写口共组和调用单置 | 扫尽效果单元 | 写按状态与规范门共组 |
+| `SameActivity` | `grhsim-partition-merge` | P-26，`sameActivityMerge` | 应用所有有直接数据依赖且全部成员采样 `need` 相同的合法候选 | 无可应用候选 | 默认关，使用真实采样签名 |
+| `PrivateProducers` | `grhsim-partition-merge` | P-04，`privateProducerMerge` | 逆组合单位序，按当前 owner 找唯一合法读者 | 单趟扫描结束 | — |
+| `RebuildCombinational` | `grhsim-partition-merge` | P-04 | 按原单位序重填，拓扑同次就绪时取小节点号 | 排完存活组合节点，遇环报错 | `legacy` 且固定代价为 0 时沿用原指纹 |
+| `AdjacentCost` | `grhsim-partition-merge` | P-05，`adjacentCostMerge` | 按组合拓扑序试相邻项，保留合并前项 | 单趟扫描结束 | `legacy`、`adjacent`、`graph` |
+| `GraphCost` | `grhsim-partition-merge` | P-05，`graphCostMerge` | 试数据邻居及共用值的连续读者，按当前代表和秩限额查环 | 候选耗尽 | 仅 `graph` |
+| `CompactPartition` | `grhsim-partition-merge` | P-05 | 按组合拓扑序压实，按原编号附加效果节点 | 扫尽节点 | `legacy`、`equal`、`adjacent`、`graph` |
+| `TopoMinCut` | `grhsim-partition-merge` | P-05，`topoMinCutMerge` | 以去重跨箱值数为代价，按拓扑序和成员容量求最优连续分段 | 扫尽可合并区间并回溯 | 默认关，适用于执行 `CompactPartition` 的模式 |
+| `SplitActivity` | `grhsim-partition-merge` | P-27，`splitActivity` | 按节点顺序对采样 `need` 精确分组，应用合法且判据为正的候选 | 扫尽本步入口节点 | 默认关，使用真实采样签名 |
+| `DuplicateProducers` | `grhsim-partition-duplicate` | P-06，`duplicateProducer` | 先按收益／成本和编号排序，再按当前归属重算 | 扫完正分候选，每个节点至多参与一次接受变更 | 预算按运算个数计，零预算可只输出统计 |
+| `PrepareStateAccess` | `grhsim-partition-order` | P-07 | 按图序登记状态与端口，按 `writerOrder` 找交错门 | 扫尽状态和操作 | — |
+| `PeelInterleavedWriters` | `grhsim-partition-order` | P-07 | 按状态序及写口序收集交错门状态的全部写口 | 一次整批剥离 | — |
+| `BuildDependencies` | `grhsim-partition-order` | P-07 | 枚举跨节点数据、状态访问和效果的先后约束 | 建完依赖图 | — |
+| `PeelCyclicWriters` | `grhsim-partition-order` | P-07 | 在环中按标量优先、位宽、状态 ID 选取可剥离状态 | 依赖无环，若无可剥离状态则报错 | 每次剥离一个状态并增量更新 |
+| `ComputeTopologicalOrder` | `grhsim-partition-order` | P-08 | 就绪写优先，同类按节点号；语义装箱只在效果与依赖允许的区间内推迟写 | 就绪队列耗尽并完成区间定序 | — |
+| `GroupAnnotatedWrites` | `grhsim-partition-order` | P-09 | 正向扫描同标注同门写，按依赖及效果期限发出组 | 扫描和待发组清理完成 | 可解除写组的容量限制 |
+| `LegalizeAndOrder` | `grhsim-partition-order` | P-10 | 重映射顺序和副本，按原拓扑和写序排列节点成员 | 定序、映射和边界完成 | — |
+| `AnalyzeOrderedGraph` | `grhsim-partition-order` | P-11、P-12 | 收集成员权重、纯度、使用者和状态访问 | 扫尽成员 | — |
+| `SinkPrivateComputations` | `grhsim-partition-order` | P-11，`sinkPrivateCalculation` | 逆 Compute 和成员顺序试下沉到独占读者 | 单趟扫描结束 | 可解除目标容量限制 |
+| `DelayCompatibleWrites` | `grhsim-partition-order` | P-12 | 暂存兼容的无标注写，跨纯组合间隙延后 | 单趟扫描，每组累计至多跨 8 个组合节点 | 可解除组容量限制 |
+| `ContractAdjacentWrites` | `grhsim-partition-order` | P-12，`mergeAdjacentWrites` | 正序收缩相邻的兼容无标注同门节点 | 单趟扫描结束 | 可解除组容量限制 |
+| `RefreshOrderedGraph` | `grhsim-partition-order` | P-10 | 压实最终顺序并重算副本、边界和状态访问 | 映射和边界更新完成 | — |
+| `verifySchedule` | `grhsim-partition-verify` | P-10，[调度校验](partition-rules.md#校验清单) | 核对归属、门、顺序、NBA、激活、副本和边界 | 核对完成，失败即停 | 按需保存检查点 |
+| `collectStats` | `grhsim-stats` | P-10，[分图统计](partition-rules.md#分图结构统计) | 汇总节点、状态、边界和可用的解码、复制数据 | 汇总完成，按需写 JSON | `-part=partition`，可加跨节点值统计 |
+| `SimplifyAndPlanReadsWrites` | `grhsim-partition-local` | P-13，`reuseStateRead`、`planElementRead`、`planRowReads`、`planAggregateWrite`、`planCaches` | 按守卫和状态版本扫描 Compute 成员，再规划缓存 | 各节点的扫描完成 | 局部改写开关 |
+| `PlanStorageAndScopes` | `grhsim-partition-shape` | P-14～P-23 | 规划活动行与存储，再按 Event、Output、Compute、NBA 各自的成员顺序扫描 | 扫描和形态记录归并完成 | 续轮、插桩及分段选项 |
+| `runVerifyPlan` | `grhsim-partition-verify-plan` | P-13～P-23，[计划校验](emit-rules.md#校验清单) | 核对 LocalPlan、Shape 和调度 | 核对完成，失败即停 | 按需保存检查点 |
+| 发射结构统计（`writeStatsRecord`） | `grhsim-stats` | P-13～P-23，见[发射统计](emit-rules.md#e-23-模型文件清单与发射统计) | 汇总冻结计划的 Compute 成员与改写 | 汇总完成，按需写 JSON | `-part=emit` |
+| `PlanSkeleton` | `grhsim-partition-skeleton` | P-23、P-24、P-25 | 按入口及阶段次序规划，活动字并行处理后按字号归并 | 函数、表及来源记录归并完成 | `switch` 或 `straight`，可选局部活动字与内联 |
+| `PlanTranslationUnits` | `grhsim-partition-skeleton` | P-24 | 按原顺序和相应预算为函数、活动表装箱 | 所有组边界写入骨架 | 按函数数与估算字节、表数与总表项数分组 |
+
+## 阶段三统计格式
+
+事件模式 `grhsim-emit-stats-v2` 保留 `operations`、`local_rewrites`、`rewrites`、`node_operations`，按 `local_rewrites_by_event.top/gate` 分组，并用 `event_two_layer` 下的 `supernodes`、`supernodes_by_event`、`activity_words`、`activity_slots_by_event`、`event_detector_slots`、`notifications` 和 `segmentation` 记录统计。事件版 `dynamic-count-nodes.tsv` 使用 `event` 列，值为 `top` 或 `gate`，仍按箱 ID 从 0 编号。旧模式的 `grhsim-emit-stats-v1`、三类 `local_rewrites_by_kind` 和 `kind` 节点表保持原协议。`scripts/grhsim/logperf_counts.py` 同时读取两套格式，动态快照按箱 ID 对应节点行。规则细节见 [E-09](emit-rules.md#e-09-运行时计数与快照) 和 [E-23](emit-rules.md#e-23-模型文件清单与发射统计)。
+
+## 开关汇总
+
+列出直接 pass 参数和主要外围入口。命令行别名、Make 转发及各层默认值见[化简开关](simplify-rules.md#开关清单)、[分图开关](partition-rules.md#开关清单)和[发射开关](emit-rules.md#开关清单)。
+
+| 参数 | 默认或入口 | 作用与规则 | 接收 pass |
+| --- | --- | --- | --- |
+| `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
+| `-source` | `profile`，GRHSIM 驱动读取 `GRHSIM_GUIDE_SOURCE` | 选择画像或预定义指导记录 | `grhsim-guide` |
+| `-sample-signatures` | 空，GRHSIM 驱动读取 `GRHSIM_GUIDE_SAMPLE_PREFIX` | 加载分图指导模型的旁表 | `grhsim-guide` |
+| `-same-activity` | pass 关，staged 驱动开，`GRHSIM_PARTITION_SAME_ACTIVITY=0` 可关闭 | 启用指导日程第 1 步，P-26 | `grhsim-partition-merge` |
+| `GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE` | 默认关，取 `1` 开启 | 在 P-26 的合并容量中为后续 P-04 的私有生产者预留 | — |
+| `-split-activity`、`-split-activity-min-members` | 关、4，GRHSIM 驱动读取 `GRHSIM_PARTITION_SPLIT_ACTIVITY` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 启用指导日程第 5 步并设置拆分分组下限，P-27 | `grhsim-partition-merge` |
+| `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
+| `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
+| `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups`、`-split-arrays` | 均开 | 写口、状态声明、寄存器数组拆分及写组，S-18～S-22、S-26 | `grhsim-simplify-state` |
+| `-in-memory` | 直接 pass 关，完整驱动开 | 阶段二从会话存取调度，校验要求同一会话有当前图修订的调度 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify,verify-events}`、`grhsim-stats -part=partition` |
+| `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动的旧模式默认开，事件模式要求关 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
+| `-partition-mode` | `legacy` | 定锥时记录模式。独立分图和代码生成入口的 `--partition-mode event-two-layer` 或 `GRHSIM_PARTITION_MODE=event-two-layer` 启用 P-28～P-34 | `grhsim-partition-cones`、`grhsim-partition-merge` |
+| `-event-contract` | 事件模式 `K>1` 时为 `1`，其余为 `0` | `--event-contract 0/1` 或 `GRHSIM_EVENT_CONTRACT=0/1` 显式控制 P-31。整机参数为 `--event-staged-event-contract` | `grhsim-partition-cones`、`grhsim-partition-merge` |
+| `-partition-profile` | 画像默认空 | 组合合并及画像，P-01、P-04、P-05 | `grhsim-partition-merge` |
+| `-semantic-ownership-output` | 路径空 | 在 `event-two-layer` 模式下写出第一层 Compute 运算归属旁表 | `grhsim-partition-merge` |
+| `--semantic-ownership-output`、`F58_SEMANTIC_OWNERSHIP` | 路径空、默认关 | 分别在 `partition.py run` 和 `f58_event_census` 启用第一层归属旁表 | — |
+| `GRHSIM_OWNERSHIP_LEFT`、`GRHSIM_OWNERSHIP_RIGHT`、`GRHSIM_OWNERSHIP_EXAMPLES` | 两个输入路径均为空，样本数 5 | `compare_grhsim_semantic_ownership` 按运算身份比较两份旁表的归属与类别 | — |
+| `-capacity`／`--capacity` | 旧模式 pass 64、staged 驱动 12,288，事件模式为 1 | 旧模式合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12。事件模式为 P-33 的语义节点容量，须为正整数 | `grhsim-partition-cones`、`grhsim-partition-merge` |
+| `-unbounded-same-source`、`-unbounded-writes` | 均关 | 放宽同源组合及写组容量，P-01、P-03 | `grhsim-partition-merge` |
+| `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | P-01 用精确集合判定唤醒源相同。零样本 P-31 按当前簇的共同唤醒、末读者和事件放宽计价，P-33 按箱外唤醒源估算进入和执行代价 | `grhsim-partition-merge` |
+| `-same-source-adjacent` | 关，`GRHSIM_PARTITION_SAME_SOURCE_ADJACENT=1` 开启 | 精确模式下要求初始同源合并双方有直接数据依赖，P-01 | `grhsim-partition-merge` |
+| `-topo-mincut` | 关，`GRHSIM_PARTITION_TOPO_MINCUT=1` 开启 | 容量内按拓扑序做最小割装箱，P-05 | `grhsim-partition-merge` |
+| `-inline-capacity` | 关，`GRHSIM_PARTITION_INLINE_CAPACITY=1` 开启 | 容量中免计合格的已内化生产者，P-04、P-05 | `grhsim-partition-merge` |
+| `GRHSIM_PARTITION_EXPRESSION_CAPACITY` | 关，环境或 Make 取 `1` 开启 | 按单用途表达式给已内化的组合生产者免计容量，P-05 | — |
+| `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
+| `-epsilon` | 0，驱动可读 `GRHSIM_PARTITION_DUPLICATE_EPSILON` | P-06 复制预算比例。事件模式零样本在 merge 按发码大小计，其他模式在 duplicate 按运算数计 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
+| `-max-members`、`-decisions-output`／`--duplicate-decisions` | 4、空，驱动可读 `GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS`、`GRHSIM_PARTITION_DUPLICATE_DECISIONS` | 生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
+| `GRHSIM_PARTITION_SPLIT_SHARED`、`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET`、`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS` | 0、0.01、0 | 分组前拆开共享值、限制新增运算比例、统计候选锥大小，P-06 | — |
+| `-widths`、`-cse`、`-dead`、`-selects`、`-loads`、`-known-bits`、`-wide-slices`、`-aggregates`、`-effect-nodes` | 均开 | 节点内改写和读写计划，P-13、S-11、S-13、S-14、S-16、S-23、S-24 | `grhsim-partition-local` |
+| `-max-function-ops` | 64 | 批处理和活动表分片的函数预算，P-20、P-23、P-24、E-06 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
+| `-segment-max-ops` | `event-two-layer` 为 1,024，旧模式取 `-max-function-ops` | 超节点成员切分阈值，独立选项可覆盖，P-23、E-06 | `grhsim-partition-shape` |
+| `-max-tu-functions` | 32 | 活动表分片和翻译单元预算，P-24 | `grhsim-partition-skeleton` |
+| `-max-eval-rounds`、`-max-fixed-point-rounds` | 直接 pass 均为 256 | 求值与固定点迭代上限，E-05、E-07 | `grhsim-partition-skeleton` |
+| `-dispatch` | `switch` | 活动位布局与扫描，支持 `switch`、`straight` 和事件两层的 `gsim-byte`，P-24、P-25、E-08 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
+| `-inline-limits` | 关 | 活动派发内联预算，P-25、E-08 | `grhsim-partition-skeleton` |
+| `-gsim-byte-node-budget`、`-gsim-byte-batch-budget` | 32768、65536 字节 | `gsim-byte` 单节点及活动字批次内联预算，P-25、E-08 | `grhsim-partition-skeleton` |
+| `-round-continuation` | `legacy` | 续轮模式，P-14、P-18、P-25、E-19 | `grhsim-partition-shape` |
+| `-segment-large-supernodes` | `event-two-layer` 开，旧模式关 | 是否启用大箱函数切分，显式 `0` 或 `1` 覆盖缺省值，P-23、E-06 | `grhsim-partition-shape` |
+| `-activity-word-registers`、`-elide-perf-counters` | 前者关，后者非统计模式默认开 | 局部活动字与性能计数，P-18、P-25、E-08、E-09、E-19 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
+| `-dynamic-counts` | 关 | 动态计数开启时保留性能计数，关闭局部活动字与预算内联。三处设置须一致，P-25、E-09 | `grhsim-partition-shape`、`grhsim-partition-skeleton`、`grhsim-emit` |
+| `-sample-state`、`GRHSIM_EVENT_SAMPLE` | 关 | 发射窗口采样模型及对象旁表，E-09 | `grhsim-partition-shape`、`grhsim-emit` |
+| `-activity-word-direct-dispatch`、`GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH` | 0 | `switch` 的活动字分派形态：0 位图 `switch`，1 逐槽条件分派，2 置位槽二分分派，E-08 | `grhsim-partition-skeleton` |
+| `-part` | 必填 | 选择 `simplify`、`partition` 或 `emit` 的结构统计 | `grhsim-stats` |
+| `-model-output` | 路径空 | 写出结构统计 JSON | `grhsim-stats` |
+| `-cross-node-values` | 默认关 | 附加跨节点值统计，完整驱动可用 `WOLVRIX_GRHSIM_CROSS_NODE_VALUES=1` 开启 | `grhsim-stats -part=partition` |
+| `-structure-output`、`-structure-depth`、`-structure-retained-instance` | 路径空、4、实例路径空 | 额外输出 F56 分图结构三口径及模块、成员清单 | `grhsim-stats -part=partition` |
+| `-event-census-output`、`-event-census-only` | 路径空、默认关 | 写出只读 Compute 事件普查，可在定锥后单独执行 | `grhsim-stats -part=partition` |
+| `--event-census-output`、`--structure-output` | 路径均为空 | `partition.py run` 可输出定锥后的事件普查和定序后的结构统计 | — |
+| `-event-census-canonical-roots` | 关 | 按边沿种类与采样值的 SSA 根重算事件普查 | `grhsim-stats -part=partition` |
+| `--event-census-canonical-roots`、`F58_EVENT_CANONICAL_ROOTS` | 关 | 分别在 `partition.py run` 和 `f58_event_census` 启用规范根普查 | — |
+| `-effect-census-output` | 路径空 | 写出只读效果聚合、依赖与收缩统计 | `grhsim-stats -part=partition` |
+| `--effect-census-output`、`F58_EFFECT_CENSUS` | 路径空、默认关 | 分别在 `partition.py run` 和 `f58_event_census` 启用效果普查 | — |
+| `grhsim-partition-verify-events` | 默认关 | `event-two-layer` 自动调用，也可显式调用以核对 F57 事件调度规则 | — |
+| `-diagnostic-limit=N` | 无上限 | 每一违例原因保留至多 N 条诊断，计数覆盖所有违例 | `grhsim-partition-verify-events` |
+| `--verify-events`、`F58_VERIFY_EVENTS` | 默认关 | 在 `partition.py run` 或 `f58_event_census` 分图完成后调用事件校验 | — |
+| `--verify-events-diagnostic-limit`、`F58_VERIFY_EVENTS_DIAGNOSTIC_LIMIT` | 驱动无上限，Make 缺省 2 | 设置每一违例原因的诊断样本上限 | — |
+| `--legacy-verifier-report`、`F58_LEGACY_VERIFIER_REPORT` | 路径空、默认关 | 保存旧校验器的错误计数和样本 | — |
+| `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints` | pass 路径空，驱动按入口决定是否写 | 校验通过时保存检查点 | `grhsim-simplify-verify`、`grhsim-partition-verify`、`grhsim-partition-verify-events`、`grhsim-partition-verify-plan` |
+| `-output`、香山 `--emit-cpp-dir` | pass 必填，香山脚本可推导 | 模型发射和发布目录，E-23 | `grhsim-emit` |
+| `GRHSIM_TRACK_PROVENANCE`、`LOGPERF_PROVENANCE` | 默认关，LogPerf 包装默认开 | FIRRTL 来源、覆盖与旁表，E-24 | — |
+| `--from-partition`、`--resume-from-flat-grh`、`--[no-]roundtrip-verify` | 默认关 | 检查点重放、扁平 GRH 恢复及往返核对，见[计划校验](emit-rules.md#校验清单) | — |
+| `WOLVRIX_GRHSIM_COUNTS_PATH`、`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET`、`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` | 空、0、1 | 运行时快照目录前缀与周期对齐，E-09 | — |
+| `GRHSIM_MODEL_PCH`、`CXX`、`CXXFLAGS`、`CPPFLAGS`、`AR` | 见发射表 | 生成模型的构建入口，E-25 | — |
+
+## 待迁移规则
+
+S-09 的六个反馈内位依赖变体共用切点分析和物化。迁移时须保留 S-10 收缩残余环所需的依赖。
+
+| 来源 → 去向 | 旧编号 | 规则 | 待迁内容与阻碍 |
+| --- | --- | --- | --- |
+| 化简 → 分图 | P-121 | S-09 | 逐位运算按片段执行。独立分析须保留逐位映射边。 |
+| 化简 → 分图 | P-122 | S-09 | 整值多路选择按片段执行。须保留两臂及公共选择器边。 |
+| 化简 → 分图 | P-123 | S-09 | 动态数组读取重组为片段数组。须保留可达行和索引边。 |
+| 化简 → 分图 | P-124 | S-09 | 有序数组更新拆为每片段的选择链。须按写序保留基值、数据、使能和索引边。 |
+| 化简 → 分图 | P-125 | S-09 | 二态算术按低位前缀求值。须保留前缀依赖和四态整值回退。 |
+| 化简 → 分图 | P-126 | S-09 | 动态移位与位切片使用可达窗口。须保留窗口、切点和偏移依赖。 |
+| 化简 → 分图 | P-130 | S-19 | 不同使能的写口归并。须保留下游使用的累计使能、数据和转移签名。 |
+| 化简 → 分图 | P-131 | S-22 | 候选写组标注。须保留化简收敛判断、逐轮组统计和最终标签。 |

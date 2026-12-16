@@ -47,8 +47,8 @@ wolvrix --pass=latch-transparent-read input.sv
 
 | 条件 | 创建的操作 |
 |------|-----------|
-| 无掩码 | 单个 `kMux` 操作 |
-| 有掩码 | `kNot`（掩码取反）、两个 `kAnd`、一个 `kOr`、一个 `kMux` |
+| 无掩码 | 单个 `grh.mux` 操作 |
+| 有掩码 | `grh.bitNot`（掩码取反）、两个 `grh.bitAnd`、一个 `grh.bitOr`、一个 `grh.mux` |
 
 ## 注意事项
 

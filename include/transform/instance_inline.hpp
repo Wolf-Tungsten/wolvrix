@@ -13,13 +13,13 @@ namespace wolvrix::lib::transform
         std::string path;
     };
 
-    class InstanceInlinePass : public Pass
+    class InstanceInlinePass : public core::Pass
     {
     public:
         InstanceInlinePass();
         explicit InstanceInlinePass(InstanceInlineOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
     private:
         InstanceInlineOptions options_;

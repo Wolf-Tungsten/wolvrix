@@ -1,4 +1,5 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/repcut.hpp"
 
@@ -9,6 +10,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -19,9 +21,9 @@ namespace
         return 1;
     }
 
-    void buildSmallRepcutGraph(wolvrix::lib::grh::Design &design, const std::string &graphName)
+    void buildSmallRepcutGraph(wolvrix::lib::core::Design &design, const std::string &graphName)
     {
-        wolvrix::lib::grh::Graph &graph = design.createGraph(graphName);
+        wolvrix::lib::core::Graph &graph = design.createGraph(graphName);
         design.markAsTop(graphName);
 
         const auto a = graph.createValue(graph.internSymbol("a"), 8, false);
@@ -33,18 +35,18 @@ namespace
 
         const auto sum = graph.createValue(graph.internSymbol("sum"), 8, false);
         const auto sumOp =
-            graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd, graph.internSymbol("sum_add"));
+            graph.createOperation(::wolvrix::lib::dialect::grh::op::add, graph.internSymbol("sum_add"));
         graph.addOperand(sumOp, a);
         graph.addOperand(sumOp, b);
         graph.addResult(sumOp, sum);
 
         const auto latDecl =
-            graph.createOperation(wolvrix::lib::grh::OperationKind::kLatch, graph.internSymbol("lat0"));
+            graph.createOperation(::wolvrix::lib::dialect::grh::op::latch, graph.internSymbol("lat0"));
         graph.setAttr(latDecl, "width", static_cast<int64_t>(8));
         graph.setAttr(latDecl, "isSigned", false);
 
         const auto latWr =
-            graph.createOperation(wolvrix::lib::grh::OperationKind::kLatchWritePort, graph.internSymbol("lat0_wr"));
+            graph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort, graph.internSymbol("lat0_wr"));
         graph.addOperand(latWr, en);
         graph.addOperand(latWr, sum);
         graph.setAttr(latWr, "latchSymbol", std::string("lat0"));
@@ -69,7 +71,7 @@ int main()
     const std::vector<std::size_t> partitionCounts = {64, 512, 4096};
     for (const std::size_t partitionCount : partitionCounts)
     {
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         const std::string graphName = "top_" + std::to_string(partitionCount);
         buildSmallRepcutGraph(design, graphName);
 

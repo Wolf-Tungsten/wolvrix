@@ -1,9 +1,10 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <iostream>
 #include <string>
 
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -67,7 +68,8 @@ int main()
         ValueId out = src.createValue(symOut, 8, false);
         ValueId lane1 = src.createValue(symLane1, 3, false);
         ValueId lane0 = src.createValue(symLane0, 3, false);
-        ValueId packed = src.createValue(symPacked, 6, false);
+        const std::vector<int64_t> packedShape{2};
+        ValueId packed = src.createValue(symPacked, 6, false, ValueType::Logic, packedShape);
         ValueId packedIndex = src.createValue(symPackedIndex, 1, false);
         ValueId packedOut = src.createValue(symPackedOut, 3, false);
         ValueId ioIn = src.createValue(src.internSymbol("io__in"), 1, false);
@@ -83,36 +85,26 @@ int main()
         src.bindOutputPort("packed_out", packedOut);
         src.bindInoutPort("io", ioIn, ioOut, ioOe);
 
-        OperationId add = src.createOperation(OperationKind::kAdd, symAdd);
+        OperationId add = src.createOperation(::wolvrix::lib::dialect::grh::op::add, symAdd);
         src.addOperand(add, a);
         src.addOperand(add, b);
         src.addResult(add, sum);
         src.setAttr(add, "delay", AttributeValue(int64_t(3)));
         src.setAttr(add, "label", AttributeValue(std::string("fast")));
 
-        OperationId assign = src.createOperation(OperationKind::kAssign, symAssign);
+        OperationId assign = src.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssign);
         src.addOperand(assign, sum);
         src.addResult(assign, out);
 
-        OperationId packedConcat = src.createOperation(OperationKind::kConcat, src.internSymbol("packed_concat"));
+        OperationId packedConcat = src.createOperation(::wolvrix::lib::dialect::grh::op::concat, src.internSymbol("packed_concat"));
         src.addOperand(packedConcat, lane1);
         src.addOperand(packedConcat, lane0);
         src.addResult(packedConcat, packed);
-        src.setAttr(packedConcat, "svPackedArray.version", AttributeValue(int64_t(1)));
-        src.setAttr(packedConcat, "svPackedArray.elementWidth", AttributeValue(int64_t(3)));
-        src.setAttr(packedConcat, "svPackedArray.elementCount", AttributeValue(int64_t(2)));
-        src.setAttr(packedConcat, "svPackedArray.indexLow", AttributeValue(int64_t(0)));
-        src.setAttr(packedConcat, "svPackedArray.indexHigh", AttributeValue(int64_t(1)));
-        src.setAttr(packedConcat, "svPackedArray.indexDirection", AttributeValue(std::string("downto")));
-        src.setAttr(packedConcat, "svPackedArray.laneOrder", AttributeValue(std::string("lsb_index_low")));
-        src.setAttr(packedConcat, "svPackedArray.concat.operand0Index", AttributeValue(int64_t(1)));
-        src.setAttr(packedConcat, "svPackedArray.concat.operandStride", AttributeValue(int64_t(-1)));
 
-        OperationId packedSlice = src.createOperation(OperationKind::kSliceArray, src.internSymbol("packed_slice"));
+        OperationId packedSlice = src.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray, src.internSymbol("packed_slice"));
         src.addOperand(packedSlice, packed);
         src.addOperand(packedSlice, packedIndex);
         src.addResult(packedSlice, packedOut);
-        src.setAttr(packedSlice, "sliceWidth", AttributeValue(int64_t(3)));
 
         SrcLoc opLoc;
         opLoc.file = "clone.sv";
@@ -127,6 +119,18 @@ int main()
 
         src.addDeclaredSymbol(symA);
         src.addDeclaredSymbol(symSum);
+
+        const SymbolId symGenScope = src.internSymbol("gen_loop");
+        const SymbolId symGenName = src.internSymbol("sig");
+        const SymbolId symGen0 = src.internSymbol("gen_loop$0$sig");
+        const SymbolId symGen1 = src.internSymbol("gen_loop$1$sig");
+        src.createValue(symGen0, 8, false);
+        src.createValue(symGen1, 8, false);
+        src.addDeclaredSymbol(symGen0);
+        src.addDeclaredSymbol(symGen1);
+        const std::size_t genGroup = src.addGenerateGroup(symGenScope, symGenName);
+        src.addGenerateGroupSymbol(genGroup, symGen0);
+        src.addGenerateGroupSymbol(genGroup, symGen1);
 
         Graph &clone = design.cloneGraph("src", "clone");
         if (clone.symbol() != "clone")
@@ -312,6 +316,32 @@ int main()
             if (!clone.isDeclaredSymbol(clone.lookupSymbol(text)))
             {
                 return fail("Clone missing declared symbol: " + std::string(text));
+            }
+        }
+
+        if (clone.generateGroups().size() != src.generateGroups().size())
+        {
+            return fail("Clone generate group count mismatch");
+        }
+        for (std::size_t i = 0; i < src.generateGroups().size(); ++i)
+        {
+            const auto &srcGroup = src.generateGroups()[i];
+            const auto &cloneGroup = clone.generateGroups()[i];
+            if (clone.symbolText(cloneGroup.scope) != src.symbolText(srcGroup.scope) ||
+                clone.symbolText(cloneGroup.name) != src.symbolText(srcGroup.name))
+            {
+                return fail("Clone generate group scope/name mismatch");
+            }
+            if (cloneGroup.symbols.size() != srcGroup.symbols.size())
+            {
+                return fail("Clone generate group member count mismatch");
+            }
+            for (std::size_t k = 0; k < srcGroup.symbols.size(); ++k)
+            {
+                if (clone.symbolText(cloneGroup.symbols[k]) != src.symbolText(srcGroup.symbols[k]))
+                {
+                    return fail("Clone generate group member mismatch");
+                }
             }
         }
     }

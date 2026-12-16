@@ -4,10 +4,10 @@
 
 namespace wolvrix::lib::transform
 {
-    class BlackboxGuardPass final : public Pass
+    class BlackboxGuardPass final : public core::Pass
     {
     public:
         BlackboxGuardPass();
-        PassResult run() override;
+        core::PassResult run() override;
     };
 } // namespace wolvrix::lib::transform

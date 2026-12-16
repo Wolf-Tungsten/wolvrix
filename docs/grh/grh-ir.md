@@ -1,6 +1,8 @@
-# GRH IR 白皮书
+# Wolvrix IR 框架与 GRH 方言
 
-GRH（Graph RTL Hierarchy）是基于 SSA 的 RTL 中间表示，用于表示 SystemVerilog 设计的结构和行为。
+Wolvrix IR 提供基于 SSA 的通用图框架。第 1 至 5 节介绍其数据结构，
+第 6 节介绍 GRH（Graph RTL Hierarchy）方言的 RTL 操作。
+GRHSIM 扩展仿真所需的操作，同一张图可以同时容纳两个方言。
 
 # 目录
 
@@ -30,6 +32,7 @@ GRH（Graph RTL Hierarchy）是基于 SSA 的 RTL 中间表示，用于表示 Sy
 | **Operation** | 计算节点 | 顶点 |
 | **Graph** | 模块容器 | Module |
 | **Design** | 设计，Graph 的集合 | Design |
+| **SemanticTree** | 描述 op 的语义分区、层次和成员关系 | Graph 内部 |
 
 ## 1.1 Value
 
@@ -37,12 +40,13 @@ GRH（Graph RTL Hierarchy）是基于 SSA 的 RTL 中间表示，用于表示 Sy
 
 **字段**：
 - `symbol` (`SymbolId`)：信号名（字符串）。Symbol 由 Graph 符号表驻留管理，Value 和 Operation 共享同一符号表，因此信号名不能与 Operation 的符号名冲突
-- `width` (`int32_t`)：位宽，仅 Logic 类型有效，必须 > 0
+- `width` (`int32_t`)：位宽，仅 Logic 类型有效，必须 > 0（数组 Value 为总位宽，含全部维度）
 - `type` (`ValueType`)：数据类型
   - `Logic`：四态逻辑（0/1/x/z）
   - `Real`：实数
   - `String`：字符串
 - `isSigned` (`bool`)：是否有符号，仅 Logic 类型有效
+- `shape` (`int64[]`)：数组形状，空 = 标量（仅 Logic；行主序纯结构视图，元素宽 = width / ∏shape，见 §2.3）
 - `isInput/Output/Inout` (`bool`)：端口标记，通过 `bindXxxPort` 设置
 - `definingOp` (`OperationId`)：定义该 Value 的 Operation，端口 Value 为 invalid
 - `users` (`ValueUser[]`)：使用该 Value 的 Operation 列表及操作数位置
@@ -53,10 +57,10 @@ GRH（Graph RTL Hierarchy）是基于 SSA 的 RTL 中间表示，用于表示 Sy
 
 **字段**：
 - `kind` (`OperationKind`)：操作类型，决定语义。例如
-  - 组合运算：`kAdd`, `kMul`, `kAnd`, `kMux` 等
-  - 数据搬运：`kConcat`, `kSliceStatic`, `kAssign` 等
-  - 存储访问：`kRegister`, `kMemoryReadPort` 等
-  - 层次调用：`kInstance`, `kBlackbox` 等
+  - 组合运算：`grh.add`, `grh.mul`, `grh.bitAnd`, `grh.mux` 等
+  - 数据搬运：`grh.concat`, `grh.sliceStatic`, `grh.assign` 等
+  - 存储访问：`grh.registerDecl`, `grh.registerReadArrayPort` 等
+  - 层次调用：`grh.instance`, `grh.blackbox` 等
 - `symbol` (`SymbolId`)：符号名（字符串）。Symbol 由 Graph 符号表驻留管理，Value 和 Operation 共享同一符号表，因此符号名不能与 Value 的信号名冲突
 - `operands` (`ValueId[]`)：输入值列表，作为操作数的 Value 必须已定义
 - `results` (`ValueId[]`)：输出值列表，通常由本 Operation 创建并绑定
@@ -91,15 +95,15 @@ Graph "add_sub"
 ├── InputPort "sel" -> Value _sel (1-bit)
 ├── OutputPort "y" -> Value _y (8-bit)
 │
-├── Operation add (kAdd)
+├── Operation add (grh.add)
 │   ├── operands: [_a, _b]
 │   └── result: Value _add_result (8-bit)
 │
-├── Operation sub (kSub)
+├── Operation sub (grh.sub)
 │   ├── operands: [_a, _b]
 │   └── result: Value _sub_result (8-bit)
 │
-└── Operation mux (kMux)
+└── Operation mux (grh.mux)
     ├── operands: [_sel, _add_result, _sub_result]
     └── result: _y
 ```
@@ -138,11 +142,11 @@ Design
 ├── Graph "child"
 │   ├── InputPort "in"
 │   ├── OutputPort "out"
-│   └── Operation add (kConstant 1 + input)
+│   └── Operation add (grh.constant 1 + input)
 │
 ├── Graph "top" [顶层]
 │   ├── Value a, b (内部信号)
-│   └── Operation inst (kInstance of "child")
+│   └── Operation inst (grh.instance of "child")
 │       ├── operand: a → 连接到 child.in
 │       └── result: b ← 连接到 child.out
 │
@@ -155,7 +159,7 @@ Design
 
 ## 2.1 Value 是什么
 
-Value 是 GRH IR 中表示**数据流**的核心抽象，它是连接 Operation 的边，满足 SSA（静态单赋值）特性：
+Value 是 Wolvrix IR 中表示**数据流**的核心抽象，它是连接 Operation 的边，满足 SSA（静态单赋值）特性。
 
 - **单定义**：每个 Value 在 Graph 内只被定义一次（通过某个 Operation 的 result 或作为端口 Value）
 - **多使用**：可以被多个 Operation 作为操作数引用
@@ -181,6 +185,7 @@ Value 支持三种数据类型：
 - 对应 SystemVerilog 的 `logic`/`wire`/`reg`
 - 支持四态：0、1、x（未知）、z（高阻）
 - 必须指定位宽（`width > 0`）和是否有符号（`isSigned`）
+- 可为数组：`shape` 字段声明维度结构，`width` 恒为总位宽（见 §2.3）
 
 **Real**
 - 对应 SystemVerilog 的 `real`
@@ -223,27 +228,91 @@ Value 支持三种数据类型：
 - `definingOp` 为 invalid（不由 Operation 定义）
 - 由外部驱动（input/inout）或驱动外部（output/inout）
 
-## 2.3 数组扁平化
+## 2.3 数组类型（shape）
 
-SystemVerilog 的 packed array、struct、union 等复合类型在 GRH 中被扁平化为单个 Logic Value。
+完整 `LogicalType` 是 `{kind,width,isSigned,domain,shape}`，domain 为 TwoState 或
+FourState；同位宽但不同 shape、signedness 或逻辑域的值并非同型。普通 alias 和
+公共子表达式替换必须保留完整类型。Real/String 不带数组形状，其规范类型为
+width=1、unsigned、FourState。状态声明通过同一 LogicalType 接口访问类型，并通过
+有序 InitSpec 访问初始化；声明、读口及写入数据的 kind/domain 必须一致。
 
-**扁平化规则**：
-- 多维数组按 packed 布局展开为单个大位宽
-- 高位维度在前，低位维度在后
-- 结构体按字段声明顺序拼接
+Wolvrix IR 图容器通过 `OpDefination` 注册各方言的 op。每种 op 的派生类提供名称、
+effect、复制和合并许可，以及操作数、结果和属性的校验规则。GRH 与 GRHSIM op 的
+类型标识分别声明在 `dialect/grh/ops.hpp` 和 `dialect/grhsim/ops.hpp`。
 
-**示例**：`input [3:0][7:0] arr`
+GRH 的 Value 原生支持**单一元素类型、一维到多维、每维长度编译期确定**的数组，类型记作
+`UInt8[x][y]` 形式（元素类型 + 维度表 `[x, y]`）。数组 Value 仍服从 SSA：一个数组 Value
+只有一个定义 Operation。
 
-扁平化为 32 位的 Logic Value：
-```
-位范围        对应元素
-[31:24]  →  arr[3]
-[23:16]  →  arr[2]
-[15:8]   →  arr[1]
-[7:0]    →  arr[0]
-```
+**类型模型**：
 
-元素访问通过 `kSliceStatic`（常量索引）或 `kSliceDynamic`（变量索引）Operation 实现。
+- `width` 恒为**总位宽**（含全部维度），与标量语义一致；所有按总位宽消费 `width` 的
+  现存代码对数组 Value 自动正确。
+- `shape` 是 packed 优先的纯结构视图：`std::vector<int64_t>`，空 = 标量，各维 > 0。
+- 元素位宽 `elementWidth = width / ∏shape`，必须整除（构造期与 verifier 双重强制）。
+- `shape` 只配 `ValueType::Logic`；`Real`/`String` 不数组化。
+
+**行主序布局**：元素 `(i0, i1, ..., in-1)` 的线性位偏移为
+`(i0*d1*...*dn-1 + i1*d2*...*dn-1 + ... + in-1) * elementWidth`。
+shape 恒对应 "canonical index 0 = 最低元素地址" 的布局；SV 源中的维度方向
+（`[4:7]`、`[0:3]` 升序等）不进 shape，由 ingest 在下标归一化时映射掉。
+
+**width / shape 判定规则**：最内层 packed 维是元素位宽本身，不进 shape；shape 的每一维
+都是"多少个元素"。unpacked 维折平后排在 packed 维外层（SV 语法天然 unpacked 在外）：
+
+| SV 声明 | width | shape | elementWidth |
+|---------|-------|-------|--------------|
+| `logic [7:0] a` | 8 | `[]`（标量） | 8 |
+| `logic [3:0][7:0] b` | 32 | `[4]` | 8 |
+| `logic [1:0][3:0][7:0] c` | 64 | `[2,4]` | 8 |
+| `logic [3:0][7:0] d [0:5]` | 192 | `[6,4]` | 8（unpacked 维 6 在外层） |
+| `logic [7:0] e [0:3][0:5]` | 192 | `[4,6]` | 8（unpacked 二维） |
+
+位布局与 SV 完全一致：如 `b[i]` = `bits[8i+7 : 8i]`，`b[0]` 是最低字节。
+
+**ingest 视角**（stage-04）：声明层的数组维度全部进 shape（unpacked 前导、packed 内层、
+最内层 packed 维为元素位宽）；数组状态统一为 grh.registerDecl+shape 与端口族（"reg 还是 mem"
+由 grhsim 后端分类，与 ingest 无关）。struct 一律字段级拆分（SoA，`c__DOT__a` 命名、
+维度迁移到叶子字段），永不成为 GRH value；struct 端口同样拆分。规则细节见
+`docs/ingest/aggregate-types.md`。
+
+**shape 不改变任何 op 语义**（核心原则）：任何 op 对带 shape Value 的语义 ≡ 对其
+`width` 位扁平位向量的语义。这正是 SV 对 packed 聚合的 integral 语义（算术进位跨元素
+边界合法）；合法 SV 源中 unpacked 数组不可能参与算术/移位/归约（前端直接拒绝），因此
+**不设 op 白名单/黑名单**。
+
+但 shape 是 value 的**类型成分**：跨 shape（或跨符号性）的连接通过等宽
+`grh.assign`（§6.2.9）显式表达，由完整输入/输出类型区分同型传递与类型重解释。
+别名/重写通道不得把 shape 隐式回填给扁平 value（历史上
+`guardShapeAlias` 的回填曾把聚合 shape 染到输出端口与内部值上，见
+ptmp 归档的 CASE_009 / XS store 提交乱序调查）。
+
+shape 感知点（真正读 shape 的地方）包括：
+
+- `grh.sliceArray`：输入 Value 必须 shape 非空（见 §6.2.8）；
+- `grh.arrayCreate`：增加外层维度，完整元素类型和结果几何由 verifier 强制检查；
+- 声明 op 的 `shape` 属性（§6.4）与读口 result 的 shape 继承；
+- `grh.registerDecl` 数组端口族（索引读/写、部分索引、掩码、填充，§6.4）；
+- 实例端口连接的 shape 匹配（totalBits 必须一致，shape 不一致给 warning）；
+- `grh.assign` 的完整输入/输出类型（等宽类型边界，见 §6.2.9）。
+
+**shape 构造规则与推导惯例**（`grh.arrayCreate` 是 verifier 强制契约；其余项供
+ingest/pass 构造 result Value 时使用，未传播可选 shape 只损失结构信息）：
+
+- `grh.arrayCreate`：`N` 个同型元素（总宽 `W`、shape `S`）→ 总宽 `N*W`、shape `[N]+S`；
+  这是强制契约，不是可选推导。`grh.concat` 保留原有合法位拼接和既有 shaped 用法，
+  不能仅凭同宽判断数组构造。
+- `grh.mux` / `grh.registerReadPort` / `grh.latchReadPort`：result 继承相应 shape（整体读 =
+  声明的完整 shape）。
+- `grh.registerReadArrayPort`：索引数 k==rank → 标量（元素）；k<rank → result shape =
+  声明 shape 的剩余维（§6.4 端口族规则，该规则是 verifier 强制的）。
+- `grh.sliceArray`：result shape = base shape 的剩余维（§6.2.8，verifier 强制）。
+- `grh.sliceStatic` / `grh.sliceDynamic`：result 默认标量；需要时可在 totalBits 一致下声明 shape
+  （把位段重解释为数组视图）。
+- 其余 op：result 默认标量（shape 不传播）。
+
+结构体等异构聚合不产生 GRH Value：ingest 字段级拆分为 `c__DOT__a[n]` 形态的同构数组，
+类型系统无需承接异构。
 
 ---
 
@@ -251,7 +320,7 @@ SystemVerilog 的 packed array、struct、union 等复合类型在 GRH 中被扁
 
 ## 3.1 Operation 是什么
 
-Operation 是 GRH IR 的**操作节点**，Graph 的顶点，代表对数据或系统执行的各种操作。与 Value 配合形成完整的数据流图。
+Operation 是 Wolvrix IR 的**操作节点**，与 Value 配合形成数据流图。
 
 Operation 的行为由 `kind` 字段决定，不同 kind 对应不同的语义：有的执行算术运算，有的定义存储元件，有的实例化其他模块，有的与仿真环境交互。
 
@@ -264,13 +333,14 @@ Operation 的核心特性：
 
 ### `kind`
 
-操作类型，由 `OperationKind` 枚举定义，决定 Operation 的语义。主要分类：
+操作类型由 `OperationKind` 标识。每种 op 的 `OpDefination` 派生类提供名称、
+操作数和结果约束以及校验规则。GRH 操作的主要分类包括：
 
-- **组合运算**：`kAdd`, `kSub`, `kMul`, `kAnd`, `kOr`, `kMux` 等，输出仅取决于输入
-- **数据搬运**：`kConcat`, `kSliceStatic`, `kSliceDynamic`, `kAssign` 等，重组或传递数据
-- **时序存储**：`kRegister`, `kMemory`, `kLatch` 及其读写端口，涉及状态保持
-- **层次调用**：`kInstance`, `kBlackbox`, `kXMRRead/Write`，与外部模块交互
-- **系统调用**：`kSystemFunction`, `kSystemTask`, `kDpicCall`，副作用明确
+- **组合运算**：`grh.add`, `grh.sub`, `grh.mul`, `grh.bitAnd`, `grh.bitOr`, `grh.mux` 等，输出仅取决于输入
+- **数据搬运**：`grh.concat`, `grh.sliceStatic`, `grh.sliceDynamic`, `grh.assign` 等，重组或传递数据
+- **时序存储**：`grh.registerDecl`（含数组寄存器）, `grh.latch` 及其读写端口，涉及状态保持
+- **层次调用**：`grh.instance`, `grh.blackbox`, `grh.xmrRead/Write`，与外部模块交互
+- **系统调用**：`grh.systemFunction`, `grh.systemTask`, `grh.dpicCall`，副作用明确
 
 ### `symbol`
 
@@ -283,11 +353,11 @@ Operation 的核心特性：
 
 - `operands`：输入 Value 列表，表示操作的数据来源
   - 每个 operand 必须是已定义的 Value
-  - operand 的顺序通常有语义（如 kSub 的第0个是被减数，第1个是减数）
+  - operand 的顺序通常有语义（如 grh.sub 的第0个是被减数，第1个是减数）
 
 - `results`：输出 Value 列表，表示操作产生的数据
   - 通常由本 Operation 创建并绑定
-  - 结果数量由 kind 决定：大部分产生1个结果，部分（如 kInstance）可能产生多个
+  - 结果数量由 kind 决定：大部分产生1个结果，部分（如 grh.instance）可能产生多个
 
 **连接约束**：
 - operand 的 Value 必须在同一 Graph 内定义
@@ -305,14 +375,14 @@ Operation 的核心特性：
 - 数组：`bool[]`、`int64[]`、`double[]`、`string[]`
 
 **常见属性示例**：
-- `kConstant`：`{"constValue": "8'hFF"}`
-- `kSliceStatic`：`{"sliceStart": 8, "sliceEnd": 15}`
-- `kInstance`：`{"moduleName": "adder", "instanceName": "u_add"}`
-- `kRegister`：`{"initValue": "8'd0"}`
+- `grh.constant`：`{"constValue": "8'hFF"}`
+- `grh.sliceStatic`：`{"sliceStart": 8, "sliceEnd": 15}`
+- `grh.instance`：`{"moduleName": "adder", "instanceName": "u_add"}`
+- `grh.registerDecl` 的类型属性如 `{"width": 8, "isSigned": false}`
 
 ## 3.3 Operation 分类
 
-所有 OperationKind 的详细分类介绍请参考 [6. Operation 分类参考](#6-operation-分类参考)。
+第 6 节列出 GRH 操作。 [GRHSIM 方言](grhsim-dialect.md)
 
 ---
 
@@ -320,13 +390,14 @@ Operation 的核心特性：
 
 ## 4.1 Graph 是什么
 
-Graph 是 GRH IR 中**模块级别**的核心容器，对应一个 SystemVerilog 模块（`module`）。
+Graph 是 Wolvrix IR 的模块级容器。SV ingest 用它表示 SystemVerilog 模块，FIRRTL ingest 用它表示 FIRRTL 模块。
 
 一个 Graph 包含：
 - **Operation 集合**：模块内的所有操作节点
 - **Value 集合**：模块内的所有数据流边（SSA 形式）
 - **端口声明**：与外部模块交互的接口定义
 - **符号表**：管理 Value 和 Operation 的符号名
+- **SemanticTree**：记录语义分区的层次及 op 成员关系，随图持久化。改写图的 pass 负责维护相关成员关系。
 
 ## 4.2 端口系统
 
@@ -390,15 +461,15 @@ Graph "gpio_pin"
 ├── InputPort "drv_val" → Value drv_val (1-bit)
 ├── OutputPort "rd_val" → Value rd_val  (1-bit)
 │
-├── Operation pad_out_assign (kAssign)
+├── Operation pad_out_assign (grh.assign)
 │   ├── operands: [drv_val]
 │   └── result: pad_out
 │
-├── Operation pad_oe_assign (kAssign)
+├── Operation pad_oe_assign (grh.assign)
 │   ├── operands: [dir]
 │   └── result: pad_oe
 │
-└── Operation rd_val_assign (kAssign)
+└── Operation rd_val_assign (grh.assign)
     ├── operands: [pad_in]
     └── result: rd_val
 ```
@@ -468,13 +539,61 @@ endmodule
 
 即使 `temp` 未被使用，由于它是 Declared Symbol，工具可能会保留它用于调试或报告。
 
+**Generate 块内声明**：
+
+generate 块（for/if/case）内声明的网表与变量同样进入 Declared Symbol。由于同一声明在 elaboration 后存在多份副本，块内符号以**作用域限定名**登记：每一层 generate-for 轮次分量形如 `<块名>$<轮次>`，叶子为裸声明名，分量之间以 `$` 连接。
+
+```sv
+generate
+    for (i = 0; i < 2; i++) begin : gen_loop
+        logic [7:0] sig;    // 登记为 "gen_loop$0$sig"、"gen_loop$1$sig"
+    end
+endgenerate
+```
+
+嵌套 generate 作用域逐层拼接（如 `outer$2$inner$5$sig`）。standalone if/case generate 块分量只有块名、无轮次（如 `gen_if$sig`）。
+
+**Generate 副本分组（Generate Group）**：
+
+Graph 额外维护 **Generate Group** 列表（`generateGroups()`），作为 Declared Symbol 之上的纯来源注解，描述"同一 generate 块内声明的各 elaboration 副本"。每个组包含：
+- `scope`：无轮次的作用域路径（嵌套时以 `$` 连接块名，如 `gen_loop`、`outer$inner`）
+- `name`：裸声明名（如 `sig`）
+- `symbols`：按 elaboration 顺序排列的各副本 SymbolId（如 `gen_loop$0$sig`、`gen_loop$1$sig`）
+
+语义约定：
+- 组成员**同时**出现在 Declared Symbol 列表中；组只是分组视图，不改变符号的声明语义
+- 组仅在 ingest 阶段生成；`cloneGraph` 会随符号重映射复制组
+- `eraseOp`/`eraseValue` 擦除组内成员实体时，会同步把该 SymbolId 从所有组中移除；组本身保留（允许空组）
+- `setOpSymbol`/`setValueSymbol` 只改实体绑定的 Symbol，不维护组成员身份（成员身份按 SymbolId 键控）
+
+不纳入 Declared Symbol / Generate Group 的类别：`parameter`/`localparam`、过程块（always/initial 等）内的局部变量。
+
+**hier-flatten 下的形态约定**：
+
+`hier-flatten` 内联子图时，declaredSymbol 与 generateGroups 按同一路径传播：
+
+- 子图的 declared value/op 一律改名为 `$` 连接的层次路径（`inst$...$name`；generate 副本为 `inst$...$gen_loop$i$sig`，实例前缀叠加在 ingest 期已写入的 generate 分量之前）并重新登记为 declared，与 `symProtect` 模式无关（该选项目前只控制父图未声明端口值的改名）；未声明的子图符号一律改内部名 `_val_N`/`_op_N`。
+- **顶图符号保持原名**（层次路径之根）；端口映射冲突时父图 declared 名优先，子图端口名不保留（不引入双名/alias）。
+- generateGroups 随 declared 身份同路径传播：组的 `scope` 叠加实例路径前缀（如 `gen_loop` → `u_inst$gen_loop`，嵌套实例逐级叠加），`name` 保持裸声明名不变，组内成员重映射到克隆/改名后的新符号（成员名形如 `u_inst$gen_loop$i$sig`）。
+- 同一模块的多实例产生各自独立的组（`scope` 前缀不同）；成员符号在内联中被丢弃时（如子图端口名被父图名取代）相应地从组中移除；组变空则不写入主图。
+- flatten 对已展平图是幂等的：前缀只在内联 `grh.instance` 时叠加，而实例 op 随内联被删除，重复执行不会二次加前缀。
+
+**转换为仿真方言后的去向**：
+
+`grh-to-grhsim` 在同一个 Wolvrix IR Graph 上替换写口、事件和调用。
+declaredSymbols、generateGroups、完整类型和来源继续使用原有结构。
+状态打包保留原声明的 typed view，合并计算的来源采用
+有序去重 union，不能覆盖已有来源。统一 JSON 保存这些图事实，FST 和模块归属
+工具通过最终图与生成 manifest 绑定读取。见 [仿真方言](grhsim-dialect.md)及
+[标准流程](../grhsim.md)。
+
 ---
 
 # 5. Design 详解
 
 ## 5.1 Design 是什么
 
-Design 是 GRH IR 中**设计级别**的顶层容器，代表整个 SystemVerilog 设计。它是 Graph 的集合，容纳设计中的全部模块及其层次关系。
+Design 是 Wolvrix IR 的设计级容器，保存 Graph 集合、顶层图和图别名。
 
 一个 Design 包含：
 - **Graph 集合**：设计中的所有模块
@@ -511,8 +630,8 @@ Design
 ├── Graph "adder__16"  // WIDTH=16 的实例
 │   └── Value 位宽为 16
 └── Graph "top"
-    ├── Operation kInstance of "adder__8"
-    └── Operation kInstance of "adder__16"
+    ├── Operation grh.instance of "adder__8"
+    └── Operation grh.instance of "adder__16"
 ```
 
 ## 5.4 Design 符号系统
@@ -540,11 +659,11 @@ Design Symbol Table 中每个 Graph 名称必须唯一。
 
 # 6. Operation 分类参考
 
-本章按功能分类介绍所有 Operation，包括操作语义、操作数要求、结果数量及常用属性。
+本章介绍 GRH 方言操作的语义、操作数、结果和属性。
 
 ## 6.1 常量
 
-### kConstant
+### grh.constant
 
 **operands**: 无
 
@@ -578,18 +697,18 @@ res[0] = constValue
 
 | 操作符 | 语义 | `res[0]` 位宽 |
 |--------|------|---------------|
-| `kAdd` | `oper[0] + oper[1]` | `max(L, R)` |
-| `kSub` | `oper[0] - oper[1]` | `max(L, R)` |
-| `kMul` | `oper[0] * oper[1]` | `L + R` |
-| `kDiv` | `oper[0] / oper[1]` | `L`（除数 0 行为由 SV 标准定义）|
-| `kMod` | `oper[0] % oper[1]` | `L`（除数 0 行为由 SV 标准定义）|
+| `grh.add` | `oper[0] + oper[1]` | `max(L, R)` |
+| `grh.sub` | `oper[0] - oper[1]` | `max(L, R)` |
+| `grh.mul` | `oper[0] * oper[1]` | `L + R` |
+| `grh.div` | `oper[0] / oper[1]` | `L`（除数 0 行为由 SV 标准定义）|
+| `grh.mod` | `oper[0] % oper[1]` | `L`（除数 0 行为由 SV 标准定义）|
 
 
 ### 6.2.2 位运算
 
 按位逻辑运算。四态语义：遵循 SV 四态真值表；`0`/`1` 优先确定，无法确定时返回 `X`。
 
-**二元位运算（kAnd / kOr / kXor / kXnor）**
+**二元位运算（grh.bitAnd / grh.bitOr / grh.bitXor / grh.bitXnor）**
 
 - **operands**: `oper[0]` (`L`), `oper[1]` (`R`)
 - **results**: `res[0]`，位宽 `max(L, R)`
@@ -597,12 +716,12 @@ res[0] = constValue
 
 | 操作符 | 语义 |
 |--------|------|
-| `kAnd` | `oper[0] & oper[1]` |
-| `kOr` | `oper[0] \| oper[1]` |
-| `kXor` | `oper[0] ^ oper[1]` |
-| `kXnor` | `oper[0] ~^ oper[1]` |
+| `grh.bitAnd` | `oper[0] & oper[1]` |
+| `grh.bitOr` | `oper[0] \| oper[1]` |
+| `grh.bitXor` | `oper[0] ^ oper[1]` |
+| `grh.bitXnor` | `oper[0] ~^ oper[1]` |
 
-**一元位运算（kNot）**
+**一元位运算（grh.bitNot）**
 
 - **operands**: `oper[0]`
 - **results**: `res[0]`，位宽 `width(oper[0])`
@@ -625,23 +744,23 @@ res[0] = constValue
 
 | 操作符 | 语义 | 四态处理 |
 |--------|------|----------|
-| `kLt` | `oper[0] < oper[1]` | 任一位含 `X`/`Z` 时结果为 `X` |
-| `kLe` | `oper[0] <= oper[1]` | 任一位含 `X`/`Z` 时结果为 `X` |
-| `kGt` | `oper[0] > oper[1]` | 任一位含 `X`/`Z` 时结果为 `X` |
-| `kGe` | `oper[0] >= oper[1]` | 任一位含 `X`/`Z` 时结果为 `X` |
-| `kEq` | `oper[0] == oper[1]` | 任一位含 `X`/`Z` 且不形成确定不等时结果为 `X` |
-| `kNe` | `oper[0] != oper[1]` | 任一位含 `X`/`Z` 且不形成确定不等时结果为 `X` |
-| `kCaseEq` | `oper[0] === oper[1]` | 按位精确比较（含 `X`/`Z`），结果恒为 `0`/`1` |
-| `kCaseNe` | `oper[0] !== oper[1]` | 按位精确比较（含 `X`/`Z`），结果恒为 `0`/`1` |
-| `kWildcardEq` | `oper[0] ==? oper[1]` | 任一操作数的 `X`/`Z` 视为通配符，结果恒为 `0`/`1` |
-| `kWildcardNe` | `oper[0] !=? oper[1]` | 任一操作数的 `X`/`Z` 视为通配符，结果恒为 `0`/`1` |
+| `grh.lt` | `oper[0] < oper[1]` | 任一位含 `X`/`Z` 时结果为 `X` |
+| `grh.le` | `oper[0] <= oper[1]` | 任一位含 `X`/`Z` 时结果为 `X` |
+| `grh.gt` | `oper[0] > oper[1]` | 任一位含 `X`/`Z` 时结果为 `X` |
+| `grh.ge` | `oper[0] >= oper[1]` | 任一位含 `X`/`Z` 时结果为 `X` |
+| `grh.eq` | `oper[0] == oper[1]` | 任一位含 `X`/`Z` 且不形成确定不等时结果为 `X` |
+| `grh.ne` | `oper[0] != oper[1]` | 任一位含 `X`/`Z` 且不形成确定不等时结果为 `X` |
+| `grh.caseEq` | `oper[0] === oper[1]` | 按位精确比较（含 `X`/`Z`），结果恒为 `0`/`1` |
+| `grh.caseNe` | `oper[0] !== oper[1]` | 按位精确比较（含 `X`/`Z`），结果恒为 `0`/`1` |
+| `grh.wildcardEq` | `oper[0] ==? oper[1]` | 任一操作数的 `X`/`Z` 视为通配符，结果恒为 `0`/`1` |
+| `grh.wildcardNe` | `oper[0] !=? oper[1]` | 任一操作数的 `X`/`Z` 视为通配符，结果恒为 `0`/`1` |
 
 
 ### 6.2.4 逻辑运算
 
 先将操作数规约为 1-bit 逻辑值 `{0,1,X}` 再计算，`X` 保持传播。
 
-**二元逻辑运算（kLogicAnd / kLogicOr）**
+**二元逻辑运算（grh.logicAnd / grh.logicOr）**
 
 - **operands**: `oper[0]`, `oper[1]`
 - **results**: `res[0]`，1-bit
@@ -649,10 +768,10 @@ res[0] = constValue
 
 | 操作符 | 语义 |
 |--------|------|
-| `kLogicAnd` | `oper[0] && oper[1]` |
-| `kLogicOr` | `oper[0] \|\| oper[1]` |
+| `grh.logicAnd` | `oper[0] && oper[1]` |
+| `grh.logicOr` | `oper[0] \|\| oper[1]` |
 
-**一元逻辑运算（kLogicNot）**
+**一元逻辑运算（grh.logicNot）**
 
 - **operands**: `oper[0]`
 - **results**: `res[0]`，1-bit
@@ -674,12 +793,12 @@ res[0] = constValue
 
 | 操作符 | 语义 |
 |--------|------|
-| `kReduceAnd` | `&oper[0]` |
-| `kReduceNand` | `~&oper[0]` |
-| `kReduceOr` | `\|oper[0]` |
-| `kReduceNor` | `~\|oper[0]` |
-| `kReduceXor` | `^oper[0]` |
-| `kReduceXnor` | `~^oper[0]` |
+| `grh.reduceAnd` | `&oper[0]` |
+| `grh.reduceNand` | `~&oper[0]` |
+| `grh.reduceOr` | `\|oper[0]` |
+| `grh.reduceNor` | `~\|oper[0]` |
+| `grh.reduceXor` | `^oper[0]` |
+| `grh.reduceXnor` | `~^oper[0]` |
 
 ---
 
@@ -698,13 +817,13 @@ res[0] = constValue
 
 | 操作符 | 语义 |
 |--------|------|
-| `kShl` | `oper[0] << oper[1]`，逻辑左移 |
-| `kLShr` | `oper[0] >> oper[1]`，逻辑右移 |
-| `kAShr` | `oper[0] >>> oper[1]`，算术右移 |
+| `grh.shl` | `oper[0] << oper[1]`，逻辑左移 |
+| `grh.lShr` | `oper[0] >> oper[1]`，逻辑右移 |
+| `grh.aShr` | `oper[0] >>> oper[1]`，算术右移 |
 
 
 
-### 6.2.7 数据选择（kMux）
+### 6.2.7 数据选择（grh.mux）
 
 **operands**:
 - `oper[0]`: 选择条件（1-bit）
@@ -732,7 +851,7 @@ res[0] = oper[0] ? oper[1] : oper[2]
 
 位/数组切片操作，用于从信号中提取部分位或数组元素。
 
-**kSliceStatic**（静态常量切片）
+**grh.sliceStatic**（静态常量切片）
 
 **operands**:
 - `oper[0]`: 被截取信号（位宽 `W`）
@@ -750,7 +869,7 @@ res[0] = oper[0] ? oper[1] : oper[2]
 
 
 
-**kSliceDynamic**（动态偏移切片）
+**grh.sliceDynamic**（动态偏移切片）
 
 **operands**:
 - `oper[0]`: 被截取信号（位宽 `W`）
@@ -768,37 +887,58 @@ res[0] = oper[0] ? oper[1] : oper[2]
 
 
 
-**kSliceArray**（数组元素访问）
+**grh.sliceArray**（数组元素访问，stage-02 重定义）
 
 **operands**:
-- `oper[0]`: 扁平化数组信号（位宽 `W`）
-- `oper[1]`: 数组下标（无符号解释）
+- `oper[0]`: 数组 value（`shape = [d0, d1, ..., dn-1]` 非空，位宽 `W`）
+- `oper[1]`..`oper[k]` (`i0`..`ik-1`): 下标（标量 value，按无符号解释），`1 <= k <= n`
 
 **results**:
-- `res[0]`: 数组元素，位宽 `sliceWidth`
+- `res[0]`: 当 `k == n` 时为元素标量；当 `k < n` 时为 shape = `[dk, ..., dn-1]` 的子数组
 
-**attrs**:
-- `sliceWidth` (int64_t): 单个元素位宽，必须整除 `W`
+**attrs**: 无（不再有 `sliceWidth`；元素几何完全来自 oper[0] 的 shape）
 
 **语义**:
+
+元素位宽 `E = W / ∏shape`，结果等价于从 oper[0] 的扁平位表示中取出自
+`offset = (i0*d1*...*dn-1 + i1*d2*...*dn-1 + ... + ik-1*dk*...*dn-1) * E`
+开始的 `res[0].width` 位（行主序，见 §2.3）。
+
+任一下标 >= 对应维长度时行为为实现定义（仿真端按实现截断/钳位，不做跨实现约定）。
+
+**示例**（`a` 为 `UInt8[4][6]`，即 width=192、shape=[4,6]）：
 ```
-res[0] = oper[0][oper[1] * sliceWidth +: sliceWidth]
+%e = grh.sliceArray(%a, %i, %j)   // k=2=n，结果标量，width=8
+%r = grh.sliceArray(%a, %i)       // k=1<n，结果 width=48、shape=[6]（子数组）
 ```
 
-**说明**: 多维数组访问通过 `kSliceArray` 级联实现
+**分工惯例**：数组元素访问一律用 grh.sliceArray；纯位段访问用 grh.sliceStatic/grh.sliceDynamic
+（后者可用于任何 value，含带 shape 的——packed 扁平语义下合法）。verifier（`grh.verify`）
+强制：grh.sliceArray 的 oper[0] 必须 shape 非空、索引数 `1 <= k <= rank`、索引为标量、
+结果 width/shape 与 shape 几何一致。
 
 
 
 ### 6.2.9 赋值与数据重组
 
-**kAssign**（连续赋值）
+**grh.assign**（连续赋值）
 
 - **operands**: `oper[0]`（输入信号，位宽 `W`）
 - **results**: `res[0]`，位宽 `W`
 - **attrs**: 无
 - **语义**: `res[0] = oper[0]`
+- **类型契约**：输入和结果的 width、kind、domain 必须相同；isSigned 和 shape
+  可以不同。完整类型全等时表示同型传递，否则表示保持位图的显式类型视图。
+  结果保留自己的完整类型，不反向修改输入的 shape。位宽变化使用既有 resize/cast
+  路径，逻辑域投影使用显式转换流程。
+- **例子**：`assign : Logic<16,shape=[2]> → Logic<16,shape=[]>` 将两个 8 位元素
+  解释成一个 16 位向量，元素 0 仍位于低 8 位；`16 → 8` 非法。
+- **GRHSIM 扩展**：仅在 `grhsim.model=event-staged` 图中，带 `grhsim.zeroExtend=true`
+  的赋值可将二态无符号逻辑标量零扩展到更宽的同类标量，见 [GRHSIM 方言](grhsim-dialect.md)。
+- **优化约束**：只有完整类型（kind / width / isSigned / domain / shape）相同才能
+  直接替换 SSA uses。异型 assign 保留显式的类型视图。
 
-**kConcat**（位拼接）
+**grh.concat**（位拼接）
 
 - **operands**: `oper[0]`, `oper[1]`, ..., `oper[N-1]`（待拼接信号）
 - **results**: `res[0]`，位宽 `sum(width(oper[i]))`
@@ -806,7 +946,82 @@ res[0] = oper[0][oper[1] * sliceWidth +: sliceWidth]
 - **语义**: `res[0] = {oper[0], oper[1], ..., oper[N-1]}`
 - **说明**: `oper[0]` 在高位，`oper[N-1]` 在低位
 
-**kReplicate**（位复制）
+**grh.arrayCreate**（数组构造）
+
+- **operands**：`e0, e1, ..., eN-1`，`N >= 1`，均为完整同型 Logic 值：总位宽 `W`、
+  signedness 和 shape `S` 全部相同。操作数本身可为子数组。
+- **results**：唯一结果，`width=N*W`、`shape=[N]+S`，继承元素 signedness；乘积不得溢出。
+- **attrs**：无语义属性（允许 `originModules` 来源信息）。
+- **语义**：`result[i]=ei`；扁平位段 `[i*W +: W]` 来自 `ei`，对应位拼接
+  `concat(eN-1,...,e0)`。不隐式扩展、截断或重解释元素类型。
+- **示例**：`arrayCreate(8'h11,8'h22)` 的 shape 为 `[2]`，扁平位图为 `16'h2211`；
+  两个 shape `[3]` 的值组成 `[2,3]`；单个标量组成 `[1]`，不能消去该维度。
+- **性质**：纯 SSA 组合构造，不分配状态，不重新执行输入的生产者。
+  数组消费者可逐元素处理；真正的扁平消费者才需要打包。SV 发射使用反序位拼接表达相同位图。
+
+**grh.combArrayUpdate**（多维、有序组合数组更新）
+
+```text
+result = grh.combArrayUpdate(base,
+    enable0, index00, ..., index0(k0-1), data0,
+    enable1, index10, ..., index1(k1-1), data1, ...)
+    { indexCounts = [k0,k1,...] }
+```
+
+- `oper[0]` 是初始数组 `base`，必须为非空 shape 的 Logic。
+- 必需属性 `indexCounts: int64[]` 按执行顺序记录各次更新的下标数；更新次数
+  `M=indexCounts.size()` 必须至少为 1。不存在额外 updateCount、offsets 或顺序属性。
+- 每组为 `[enable, index0, ..., index(k-1), data]`，占 `k+2` 个 operand。
+  第 J 组从 `1+Σ(L<J)(kL+2)` 开始，总 operand 数必须恰好 `1+Σ(kJ+2)`。
+- `enable` 为无符号一位标量 Logic；index 为正位宽、无符号标量 Logic。
+  常量下标也使用 operand，不能藏入属性或强制截成 32 位。
+- 唯一结果的完整 LogicalType 与 base 相同。操作是 Pure，允许 CSE/clone，
+  不修改 base，不访问状态，也不带 regSymbol、事件或 writerOrder。
+
+令 base 的 shape 为 `[D0,...,D(R-1)]`、叶宽为 E。各组独立满足 `0<=k<=R`：
+`k=R` 更新一个叶元素；`0<k<R` 消费外层 k 维，更新 shape 为 `base.shape[k:]`
+的后缀子数组；`k=0` 更新整个数组，不表示标量广播。每组 data 的 shape 必须
+与该后缀完全相同，总宽为 `E*product(base.shape[k:])`，kind、signedness 与
+logic domain 均与 base 一致。TwoState base 只接受 TwoState enable/index；
+FourState base 可以接受两态控制。不同组可有不同的 k，内层 shape 和 size-one
+维不省略。任意步长、非前缀选轴、位掩码不属于本操作。
+
+**顺序与快照语义**：以 `A0=base` 为初始值，按列表顺序执行更新，得到唯一
+结果 `AM`。相交范围后写覆盖前写；某组使能为零或任一下标确定越界，仅跳过
+该组。全部 enable/index/data 是进入本 op 前的不可变输入，不读取内部累积
+数组；若后组 RHS 需要前次更新结果，应使用另一个 op 并保留显式依赖。
+后端复用输入存储时也必须保持该快照语义。
+
+**四态语义**：对完整叶坐标 t，第 J 组的定义为：
+
+```text
+matchJ(t) = enableJ & AND(L<kJ)(indexJL == tL)
+A(J+1)[t] = mux4(matchJ(t), dataJ[t[kJ:]], AJ[t])
+```
+
+`==`、`&` 和 mux4 使用已有 GRH 四态规则，空 AND 为真。比较前对 index 与
+目标坐标零扩展到共同的足够宽度，不能截断大坐标而误匹配窄 index。未知控制
+不是 false；Mux 逐位融合相同值，确定写入 data 的 X/Z 原样保留。该式定义
+结果，不要求后端实际生成逐槽相等比较或宽 shift/mask。
+
+**例子**：base 为 8 位叶、shape `[2,3]`，byte 为 8 位标量，row 为 24 位、
+shape `[3]`：
+
+```text
+r = grh.combArrayUpdate(base, e0,i,j,byte, e1,k,row) {indexCounts=[2,1]}
+```
+
+其行为是先在合法 `(i,j)` 写 byte，再在合法 k 写整行 row；若 k==i，后面的
+整行覆盖前面的 byte。base 位图为 `48'h050403020100`，第一次写 `[1][2]=aa`，
+第二次写 `[1]=24'hccbbdd`，结果为 `48'hccbbdd020100`。零元素仍在低位。
+
+core 的 `Graph::createCombArrayUpdate` 及 `CombArrayUpdateView` 共用分组契约，verifier
+独立检查布局、完整类型、逻辑域与累加溢出；loader 同样拒绝非法布局/类型。
+编译期参考求值 `evaluateCombArrayUpdate` 使用上述四态定义，不是生成仿真器的
+运行时返回数组 helper。已知静态组可按覆盖范围投影，动态组保留寻址语义；
+尚未迁移此 op 的后续转换/发射路径应明确拒绝。
+
+**grh.replicate**（位复制）
 
 - **operands**: `oper[0]`（被复制信号，位宽 `W`）
 - **results**: `res[0]`，位宽 `W * rep`
@@ -818,7 +1033,7 @@ res[0] = oper[0][oper[1] * sliceWidth +: sliceWidth]
 
 GRH IR 使用**声明 + ReadPort + WritePort**的组合建模锁存器。所有对锁存器的访问必须通过对应的 ReadPort/WritePort。
 
-### kLatch
+### grh.latch
 
 锁存器声明。Operation 的 symbol 作为锁存器名称。
 
@@ -832,17 +1047,17 @@ GRH IR 使用**声明 + ReadPort + WritePort**的组合建模锁存器。所有�
 
 
 
-### kLatchReadPort
+### grh.latchReadPort
 
 锁存器读端口。
 
 **operands**: 无
 
 **results**:
-- `res[0]`: 读出的锁存器值，位宽同目标 kLatch
+- `res[0]`: 读出的锁存器值，位宽同目标 grh.latch
 
 **attrs**:
-- `latchSymbol` (string): 指向目标 kLatch 的 symbol
+- `latchSymbol` (string): 指向目标 grh.latch 的 symbol
 
 **语义**:
 ```
@@ -851,23 +1066,25 @@ res[0] = <latchSymbol>
 
 
 
-### kLatchWritePort
+### grh.latchWritePort
 
 锁存器写端口。
 
 **operands**:
 - `oper[0]` (updateCond): 更新使能条件（1-bit），为 1 时允许更新
-- `oper[1]` (nextValue): 更新值（位宽同目标 kLatch），reset/enable 优先级需通过 `kMux` 在外部编码
-- `oper[2]` (mask): 逐位写掩码（位宽同目标 kLatch），`mask[i]=1` 时写入第 `i` 位
+- `oper[1]` (nextValue): 更新值（位宽同目标 grh.latch），reset/enable 优先级需通过 `grh.mux` 在外部编码
+- `oper[2]` (mask): 逐位写掩码（位宽同目标 grh.latch），`mask[i]=1` 时写入第 `i` 位
 
 **results**: 无
 
 **attrs**:
-- `latchSymbol` (string): 指向目标 kLatch 的 symbol
+- `latchSymbol` (string): 指向目标 grh.latch 的 symbol
+- `writerOrder` (int64): 非负写优先级，同一 latchSymbol 写组内唯一；按数值升序应用，
+  同地址重叠位由较大值覆盖，不读取 ops 数组位置作为优先级
 
 **语义**:
 
-设目标 kLatch 位宽为 `W`。以 `updateCond` 非常量（有条件更新）为例：
+设目标 grh.latch 位宽为 `W`。以 `updateCond` 非常量（有条件更新）为例：
 
 **Mask 全 1**：
 ```sv
@@ -887,9 +1104,12 @@ always_latch
 
 ## 6.4 寄存器
 
-GRH IR 使用**声明 + ReadPort + WritePort**的组合建模寄存器。所有对寄存器的访问必须通过对应的 ReadPort/WritePort。
+GRH IR 使用**声明 + 端口族**的组合建模全部时序状态。数组状态（含原"存储器"形态）
+统一由带 `shape` 的 grh.registerDecl 声明承接——**IR 层不存在独立的 memory 概念**；reg/mem 的
+存储分类（双缓冲逐行检测 vs 边界采样原地提交）是仿真后端的实现策略，由 grhsim 的
+A7 select-state-stores 重新推导，不属于 IR 语义。
 
-### kRegister
+### grh.registerDecl
 
 寄存器声明。Operation 的 symbol 作为寄存器名称。
 
@@ -897,44 +1117,97 @@ GRH IR 使用**声明 + ReadPort + WritePort**的组合建模寄存器。所有�
 
 **results**: 无
 
-**attrs**:
-- `width` (int64_t): 位宽
+**attrs**（类型契约，与 value 的 width/shape 对应）:
+- `width` (int64_t): 位宽（数组寄存器为总位宽，含全部维度）
 - `isSigned` (bool): 是否有符号
-- `initValue` (string, 可选): 初始化值
+- `shape` (int64[], 可选): 数组形状（见 §2.3），非空时声明一个数组寄存器；
+  与 `width` 同属声明的类型契约，不是可选注解
 
-**初始化语义**:
+声明可携带有序的 `InitSpec`。JSON 使用 [`initSpec` 属性数组](grh-json-spec.md#加载与校验)
+表示各步骤。
 
-`initValue` 为单值，表示寄存器的初始赋值。若源设计存在多条 initial 赋值，应在构建 IR 前规整为单值。
+**shape 语义**:
 
-**语义示例**：
-```
+`shape` 非空时，寄存器是 `width / ∏shape` 位元素的多维数组（行主序，canonical index 0 =
+最低元素地址，见 §2.3）。整体读写使用 grh.registerReadPort/grh.registerWritePort 族，
+按维度的索引读写使用 grh.registerReadArrayPort/grh.registerWriteArrayPort 族。
+
+初始化步骤按序执行，后一个步骤覆盖前一步写入的相同位置。数组按行主序将完整坐标摊平成
+叶元素地址。范围由可选的 `start` 和 `count` 指定，省略时从地址 0 开始或延伸到数组末尾。
+
+| 步骤 | 语义 |
+|------|------|
+| `Constant` | 将一个值赋给整个状态。数组字面量的最低叶位段对应地址 0。 |
+| `Fill` | 在指定的数组范围内逐个填入叶元素值。 |
+| `Readmem` | 从指定文件读取十六进制或二进制数据，写到数组范围内。 |
+| `Random` | 对标量或指定数组范围生成随机值，可给出 seed。 |
+
+例如，声明 `mem` 的总位宽为 128，形状为 `[16]`。先执行格式为 `hex`、文件为 `mem.hex`
+的 `Readmem`，再执行从地址 0 开始、长度为 1 的 `Random`，对应以下初始化。
+
+```sv
 initial begin
-    <symbol> = <initValue>;
+    $readmemh("mem.hex", mem);
+    mem[0] = $random;
 end
 ```
 
-**示例**（`initValue` = `$random`）：
-- `initValue` = "$random"
-- 语义示例：
-  ```sv
-  initial begin
-      reg_name = $random;
-  end
-  ```
+### 端口族总览与公共约定
 
+读端口：
 
+| op | operands | results |
+|----|----------|---------|
+| grh.registerReadPort | 无 | 全数组 value（shape 继承声明） |
+| grh.registerReadArrayPort | `[i0, ..., ik-1]`，1 ≤ k ≤ rank | k==rank → 元素标量；k<rank → 子数组 value（shape=剩余维） |
 
-### kRegisterReadPort
+写端口（均带 1-bit `updateCond` 与事件尾；attrs 均为 `regSymbol` + `eventEdge` + `writerOrder`）：
 
-寄存器读端口。
+| op | operands | 语义 |
+|----|----------|------|
+| grh.registerWritePort | `[updateCond, nextValue, events...]` | 整体写（nextValue=全数组 value） |
+| grh.registerWriteMaskPort | `[updateCond, nextValue, mask, events...]` | 整体写+位掩码（mask 宽=总位宽） |
+| grh.registerWriteArrayPort | `[updateCond, i0..ik-1, data, events...]` | 索引写（k ≥ 1；k<rank 时 data 为子数组） |
+| grh.registerWriteArrayMaskPort | `[updateCond, i0..ik-1, data, mask, events...]` | 索引写+位掩码（mask 宽=data 宽） |
+| grh.registerFillPort | `[updateCond, data, events...]` | 广播填充（data=元素宽，写满全部 ∏shape 元素） |
+
+公共约定：
+
+- **`regSymbol` 必须指向同图的 grh.registerDecl**（全部写端口必然与声明同图）。
+- **部分索引规则与 grh.sliceArray 完全对齐**（§6.2.8）：下标数 k < rank 时作用在高维
+  子数组上——grh.sliceArray 作用于组合 value，数组端口作用于状态，共享同一套
+  "下标不足 = 高维子数组"语义。线性位偏移一律按行主序公式（§2.3），IR 层不出现
+  grh.mul/grh.add 寻址树。
+- 索引操作数必须是标量（无 shape）。越界索引行为与 grh.sliceArray 同条款（实现定义）。
+- **事件操作数起始下标由 `firstEventOperandIndex(op)` 计算**（`dialect/grh/builders.hpp`）：
+  事件尾与 `eventEdge` attr 一一对应，数组写端口的索引数随部分索引变化，边界由
+  `eventEdge` 数量反推（声明的 rank 无法唯一确定部分索引数）。写端口的 `eventEdge`
+  必须非空——没有边沿事件的"写"应建模为组合逻辑。
+- mask 语义唯一：**位掩码**（mask[i]=1 时写入第 i 位）。不提供元素粒度掩码。
+- **写端口优先级由显式 `writerOrder` 决定**：组 = 同 regSymbol 的全部写端口（含 grh.registerFillPort），
+  不要求相同事件/边沿。`writerOrder` 是非负 int64，同组内必须唯一，但不要求连续或与创建顺序相关。
+  同轮同时激活时按 `writerOrder` 数值**升序**依次应用；同地址重叠位由数值较大者覆盖。
+  ops 数组位置、图遍历顺序、Symbol 文本、创建时间和 pass 执行顺序均不参与优先级判定。
+  pass 必须保留该属性；新建写口必须按源语义显式赋值，不能靠插入位置隐式决定优先级。
+- `writerOrder` 与 `eventEdge` 独立：前者只规定同组写口的应用顺序，后者只规定事件触发方式。
+  例如 ops 数组按 B、A 排列，A 的 `writerOrder=10`、B 的 `writerOrder=20`，仍先应用 A 再应用 B。
+  缺少 `writerOrder` 或同组值重复均为非法新图；旧图的 declaration-order fallback 仅属迁移兼容行为，
+  不是新图的语义。SV emitter 按该数值顺序输出；无法保持顺序的跨事件形式必须报告 warning。
+
+### grh.registerReadPort
+
+寄存器整体读端口。
 
 **operands**: 无
 
 **results**:
-- `res[0]`: 读出的寄存器值，位宽同目标 kRegister
+- `res[0]`: 读出的寄存器值，宽度与目标 grh.registerDecl 相同。shape 契约（stage-07 修订）：
+  整体读结果是寄存器位内容的结构视图——可以为空（扁平视图，哪怕寄存器带 shape），
+  也可以携带任意精确铺满总位宽的 tiling shape（哪怕寄存器是标量轨无 shape，
+  例如视图来自端口连接对侧的 packed 类型）。verifier 只校验位宽一致与 shape 铺满。
 
 **attrs**:
-- `regSymbol` (string): 指向目标 kRegister 的 symbol
+- `regSymbol` (string): 指向目标 grh.registerDecl 的 symbol
 
 **语义**:
 ```
@@ -943,54 +1216,62 @@ res[0] = <regSymbol>
 
 
 
-### kRegisterWritePort
+### grh.registerReadArrayPort
 
-寄存器写端口。支持多事件触发（如时钟上升沿 + 异步复位下降沿）。
+寄存器索引读端口（状态的组合读，含原"异步存储器读"语义）。
 
-**注意**: 同一个 kRegister 可以拥有多个 kRegisterWritePort，用于保留完整的语义信息（如时钟域分离、异步复位单独建模等）。
+**operands**:
+- `oper[0]`..`oper[k-1]` (i0..ik-1): 索引（标量），1 ≤ k ≤ 声明 rank
+
+**results**:
+- `res[0]` (data): k==rank → 元素标量（宽=元素宽）；k<rank → 子数组 value
+  （shape=声明 shape 的剩余维，宽=子数组总宽）
+
+**attrs**:
+- `regSymbol` (string): 指向目标 grh.registerDecl 的 symbol
+
+**语义**（声明 `width=128, shape=[4,4]`，元素 8 位）:
+```
+grh.registerReadArrayPort(%i)     → value width=32 shape=[4]   // 读一行（子数组）
+grh.registerReadArrayPort(%i, %j) → value width=8              // 读一个元素
+```
+
+**说明**: 同步读通过 grh.registerDecl 捕获本端口的输出实现（memory-read-retime pass 识别
+该模式并改写为数据侧寄存器）。
+
+
+
+### grh.registerWritePort
+
+寄存器整体写端口。支持多事件触发（如时钟上升沿 + 异步复位下降沿）。
 
 **operands**:
 - `oper[0]` (updateCond): 更新使能条件（1-bit），为 1 时允许更新
-- `oper[1]` (nextValue): 更新值（位宽同目标 kRegister），reset/enable 优先级需通过 `kMux` 在外部编码
-- `oper[2]` (mask): 逐位写掩码（位宽同目标 kRegister），`mask[i]=1` 时写入第 `i` 位
-- `oper[3]`..`oper[N-1]` (events): 触发事件信号（如时钟、复位）
+- `oper[1]` (nextValue): 更新值（宽度同目标 grh.registerDecl），reset/enable 优先级需通过 `grh.mux` 在外部编码
+- `oper[2]`..`oper[N-1]` (events): 触发事件信号（如时钟、复位）
 
 **results**: 无
 
 **attrs**:
-- `regSymbol` (string): 指向目标 kRegister 的 symbol
+- `regSymbol` (string): 指向目标 grh.registerDecl 的 symbol
 - `eventEdge` (string[]): 触发边沿列表，`"posedge"` 或 `"negedge"`，长度等于事件信号数
 
-**语义**:
-
-设目标 kRegister 位宽为 `W`。按 `eventEdge`/`events` 构建敏感列表，`updateCond` 控制是否更新，`nextValue` 为新值。
-
 **案例 1：只有时钟**
-- `events` = [clk], `eventEdge` = ["posedge"]
-- `updateCond` = 1'b1, `nextValue` = d
+- `events` = [clk], `eventEdge` = ["posedge"], `updateCond` = 1'b1, `nextValue` = d
 ```sv
 always @(posedge clk)
     reg_q <= d;
 ```
 
 **案例 2：带使能**
-- `events` = [clk], `eventEdge` = ["posedge"]
-- `updateCond` = en, `nextValue` = d
+- `events` = [clk], `eventEdge` = ["posedge"], `updateCond` = en, `nextValue` = d
 ```sv
 always @(posedge clk)
     if (en)
         reg_q <= d;
 ```
 
-**案例 3：带同步复位**
-- `events` = [clk], `eventEdge` = ["posedge"]
-- `updateCond` = 1'b1, `nextValue` = rst ? 0 : d
-```sv
-always @(posedge clk)
-    reg_q <= rst ? 0 : d;
-```
-
-**案例 4：带异步复位（低有效）**
+**案例 3：带异步复位（低有效）**
 - `events` = [clk, rst_n], `eventEdge` = ["posedge", "negedge"]
 - `updateCond` = !rst_n || en, `nextValue` = !rst_n ? 0 : d
 ```sv
@@ -1001,10 +1282,26 @@ always @(posedge clk or negedge rst_n)
         reg_q <= d;
 ```
 
-**案例 5：带写掩码**
-- `events` = [clk], `eventEdge` = ["posedge"]
-- `updateCond` = 1'b1, `nextValue` = new_val
-- `mask` 为变量，位宽 `W`
+
+
+### grh.registerWriteMaskPort
+
+寄存器整体写端口 + 逐位掩码。
+
+**operands**:
+- `oper[0]` (updateCond): 更新使能条件（1-bit）
+- `oper[1]` (nextValue): 更新值（宽度同目标 grh.registerDecl）
+- `oper[2]` (mask): 逐位写掩码（宽度同目标 grh.registerDecl），`mask[i]=1` 时写入第 `i` 位
+- `oper[3]`..`oper[N-1]` (events): 触发事件信号
+
+**results**: 无
+
+**attrs**:
+- `regSymbol` (string): 指向目标 grh.registerDecl 的 symbol
+- `eventEdge` (string[]): 触发边沿列表，长度等于事件信号数
+
+**案例**（变量掩码，寄存器位宽 W）：
+- `events` = [clk], `eventEdge` = ["posedge"], `updateCond` = 1'b1
 ```sv
 always @(posedge clk)
     for (int i = 0; i < W; i++)
@@ -1012,171 +1309,97 @@ always @(posedge clk)
             reg_q[i] <= new_val[i];
 ```
 
-## 6.5 存储器
 
-GRH IR 将存储器拆分为声明（kMemory）、读端口（kMemoryReadPort）和写端口（kMemoryWritePort）三种 Operation。所有对存储器的访问必须通过对应的 ReadPort/WritePort。
 
-### kMemory
+### grh.registerWriteArrayPort
 
-存储器声明。Operation 的 symbol 作为存储器名称。
+寄存器索引写端口（含原"存储器写"语义；无掩码变体）。
 
-**operands**: 无
+**operands**:
+- `oper[0]` (updateCond): 更新使能条件（1-bit）
+- `oper[1]`..`oper[k]` (i0..ik-1): 索引（标量），1 ≤ k ≤ 声明 rank
+- `oper[k+1]` (data): 写数据（k==rank → 元素宽；k<rank → 子数组 value）
+- `oper[k+2]`..`oper[N-1]` (events): 触发事件信号
 
 **results**: 无
 
 **attrs**:
-- `width` (int64_t): 每行（word）的位宽
-- `row` (int64_t): 总行数，决定寻址空间
-- `isSigned` (bool): 是否有符号
-- `initKind` (string[], 可选): 初始化类型数组，支持 `readmemh`/`readmemb`/`literal`
-- `initFile` (string[], 可选): 初始化文件数组（`readmemh`/`readmemb` 使用）
-- `initValue` (string[], 可选): 初始化值数组（`literal` 使用）
-- `initStart` (int64_t[], 可选): 初始化起始地址（`<0` 表示省略 readmem 范围 / literal 全量初始化）
-- `initLen` (int64_t[], 可选): 初始化长度（行数）；`initStart < 0` 时忽略；`initStart >= 0` 且 `initLen <= 0` 表示 readmem 仅给 start（读到末尾）
-
-**初始化语义**:
-
-`initKind` 为数组支持多种初始化方式混合。第 `i` 个元素按索引顺序执行，越靠后的优先级越高。
-
-**长度与默认值**：
-- `initKind` 与 `initFile` **必须同时存在且长度相同**，即使 `initKind` 是 `literal` 也需要占位的 `initFile` 项。
-- `initStart`/`initLen` **必须存在且长度等于 `initKind`**。
-- `initStart < 0`：readmem 省略范围参数；literal 表示全量初始化。
-- `initStart >= 0` 且 `initLen <= 0`：readmem 仅给起始地址（读到末尾）；literal 视为非法。
-- `initValue` 缺省或长度不足时默认 `"0"`。  
-  若需要随机初始化，请显式写成 `$random` 或 `$random(seed)`。
-
-| `initKind[i]` | 所需 attr | 等价 SV 片段 |
-|---------------|-----------|----------|
-| `readmemh` | `initFile[i]`, `initStart[i]`, `initLen[i]` | `$readmemh("<initFile[i]>", <symbol>[, start[, finish]]);` |
-| `readmemb` | `initFile[i]`, `initStart[i]`, `initLen[i]` | `$readmemb("<initFile[i]>", <symbol>[, start[, finish]]);` |
-| `literal` | `initValue[i]`, `initStart[i]`, `initLen[i]` | `<symbol>[<addr>] = <initValue[i]>;` / 区间 `for` 循环 |
-
-**示例**（从文件初始化，再用 `$random` 覆盖部分地址）：
-- `initKind` = ["readmemh", "literal"]
-- `initFile` = ["mem.hex", ""]
-- `initValue` = ["", "$random"]
-- `initStart` = [-1, 0]
-- `initLen` = [0, 1]
-- 语义示例：
-  ```sv
-  initial begin
-      $readmemh("mem.hex", mem);  // initKind[0]
-      mem[0] = $random;            // initKind[1]，覆盖地址 0
-  end
-  ```
-
-**示例**（literal 区间初始化）：
-- `initKind` = ["literal"]
-- `initFile` = [""]
-- `initValue` = ["8'hFF"]
-- `initStart` = [16]
-- `initLen` = [8]
-- 语义示例：
-  ```sv
-  initial begin
-      for (int __i = 16; __i < 24; __i = __i + 1)
-          mem[__i] = 8'hFF;
-  end
-  ```
-
-
-
-### kMemoryReadPort
-
-存储器读端口（异步读）。
-
-**operands**:
-- `oper[0]` (addr): 读地址（位宽由寻址空间决定）
-
-**results**:
-- `res[0]` (data): 读出的数据，位宽同目标 kMemory 的 `width`
-
-**attrs**:
-- `memSymbol` (string): 指向目标 kMemory 的 symbol
-
-**语义**:
-```
-res[0] = <memSymbol>[addr]
-```
-
-**说明**: 同步读通过 `kRegister` 捕获 `kMemoryReadPort` 的输出实现。
-
-
-
-### kMemoryWritePort
-
-存储器写端口。写端口不提供复位语义，复位行为由上层逻辑显式控制 `updateCond`/`data`。
-
-**operands**:
-- `oper[0]` (updateCond): 写入条件（1-bit），为 1 时允许写入
-- `oper[1]` (addr): 写地址
-- `oper[2]` (data): 写数据（位宽同目标 kMemory 的 `width`）
-- `oper[3]` (mask): 逐位写掩码（位宽同目标 kMemory 的 `width`）
-- `oper[4]`..`oper[N-1]` (events): 触发事件信号（如时钟）
-
-**results**: 无
-
-**attrs**:
-- `memSymbol` (string): 指向目标 kMemory 的 symbol
+- `regSymbol` (string): 指向目标 grh.registerDecl 的 symbol
 - `eventEdge` (string[]): 触发边沿列表，长度等于事件信号数
-- `memoryWrite.priorityGroup` (string, optional): 有序写组名称；同组写端口必须指向同一 kMemory，并使用相同的事件与边沿
-- `memoryWrite.priority` (int64_t, optional): 组内优先级，`0` 为最高优先级
 
-两个 `memoryWrite.priority*` 属性必须同时出现。同组 priority 必须唯一、非负且连续，即恰好为 `[0, N)`。调度与 emitter 必须将同组端口保留在同一顺序域，并按 priority 从大到小执行，使 priority `0` 最后写入。这样，同地址且掩码重叠时由最高优先级端口获胜；地址不同或掩码不重叠的 enabled writes 均生效。没有这两个属性的多个写端口不提供基于普通 Operation 顺序的碰撞优先级保证。
-
-**语义**:
-
-设目标 kMemory 每行位宽为 `W`。
-
-**简单写（时钟上升沿触发，无掩码）**：
-- `events` = [clk], `eventEdge` = ["posedge"]
-- `updateCond` = 1'b1
-- `mask` = {W{1'b1}}
-```sv
-always @(posedge clk)
-    mem[addr] <= data;
+**案例**（声明 `width=128, shape=[4,4]`，元素 8 位）：
 ```
-
-**带写使能**：
-- `events` = [clk], `eventEdge` = ["posedge"]
-- `updateCond` = wen, `mask` = {W{1'b1}}
-```sv
-always @(posedge clk)
-    if (wen)
-        mem[addr] <= data;
+grh.registerWriteArrayPort(%we, %i, %j, %d, %clk)   // d 8 位：写元素 [i][j]
+grh.registerWriteArrayPort(%we, %i, %row, %clk)     // row 32 位 shape=[4]：写一行
 ```
-
-**带写掩码（逐位）**：
-- `events` = [clk], `eventEdge` = ["posedge"]
-- `updateCond` = wen, `mask` 为变量
-```sv
-always @(posedge clk)
-    if (wen)
-        for (int i = 0; i < W; i++)
-            if (mask[i])
-                mem[addr][i] <= data[i];
-```
-
-**两个有序写端口**：
-- low port: `memoryWrite.priorityGroup` = `"writes"`, `memoryWrite.priority` = 1
-- high port: `memoryWrite.priorityGroup` = `"writes"`, `memoryWrite.priority` = 0
+等价 SV：
 ```sv
 always @(posedge clk) begin
-    if (low_wen)
-        mem[low_addr] <= low_data;
-    if (high_wen)
-        mem[high_addr] <= high_data;
+    if (we) r[i][j] <= d;
+    if (we) r[i]    <= row;
 end
 ```
 
-若两个地址相同，后执行的 high port 覆盖 low port；若地址不同，两次写入都保留。
+
+
+### grh.registerWriteArrayMaskPort
+
+寄存器索引写端口 + 逐位掩码（掩码宽 = data 宽）。
+
+**operands**:
+- `oper[0]` (updateCond): 更新使能条件（1-bit）
+- `oper[1]`..`oper[k]` (i0..ik-1): 索引（标量），1 ≤ k ≤ 声明 rank
+- `oper[k+1]` (data): 写数据（同 grh.registerWriteArrayPort 的宽度规则）
+- `oper[k+2]` (mask): 逐位写掩码（宽度同 data）
+- `oper[k+3]`..`oper[N-1]` (events): 触发事件信号
+
+**results**: 无
+
+**attrs**:
+- `regSymbol` (string): 指向目标 grh.registerDecl 的 symbol
+- `eventEdge` (string[]): 触发边沿列表，长度等于事件信号数
+
+**案例**（变量掩码写元素，元素宽 8 位）：
+- `events` = [clk], `eventEdge` = ["posedge"], `updateCond` = wen
+```sv
+always @(posedge clk)
+    if (wen)
+        for (int i = 0; i < 8; i++)
+            if (mask[i])
+                r[a][b][i] <= d[i];
+```
+
+
+
+### grh.registerFillPort
+
+寄存器广播填充端口：将 `data` 写满全部 ∏shape 个元素（标量寄存器退化为整体写）。
+
+**operands**:
+- `oper[0]` (updateCond): 更新使能条件（1-bit）
+- `oper[1]` (data): 填充值（宽=元素宽；标量寄存器为寄存器宽）
+- `oper[2]`..`oper[N-1]` (events): 触发事件信号
+
+**results**: 无
+
+**attrs**:
+- `regSymbol` (string): 指向目标 grh.registerDecl 的 symbol
+- `eventEdge` (string[]): 触发边沿列表，长度等于事件信号数
+
+**案例**（16 元素数组复位清零）：
+- `events` = [clk], `eventEdge` = ["posedge"], `updateCond` = rst, `data` = 8'h00
+```sv
+always @(posedge clk)
+    if (rst)
+        for (int __i = 0; __i < 16; __i++)
+            r[__i] <= 8'h00;
+```
 
 ## 6.6 层次结构
 
 用于建模模块实例化和跨层次引用。
 
-### kInstance
+### grh.instance
 
 模块实例化，用于实例化 Design 中已定义的 Graph。
 
@@ -1231,7 +1454,7 @@ assign rd_val = pad_wire;
 
 
 
-### kBlackbox
+### grh.blackbox
 
 黑盒实例化，用于实例化未定义的模块（如工艺原语、仿真模型）。
 
@@ -1270,13 +1493,13 @@ attrs:
 DFFR_X1 #(.INIT(1'b0)) u_dff (.D(d_val), .CK(clk_val), .RN(rst_n_val), .Q(q_val));
 ```
 
-**说明**: kBlackbox 与 kInstance 的区别在于 kBlackbox 不需要在 Design 中存在对应 Graph，支持参数化。
+**说明**: grh.blackbox 与 grh.instance 的区别在于 grh.blackbox 不需要在 Design 中存在对应 Graph，支持参数化。
 
 ## 6.7 XMR
 
 跨层次引用（XMR）用于访问其他模块层次中的信号或存储单元。XMR Operation 仅作为中间表示存在，必须在 resolve pass 后展开。
 
-### kXMRRead
+### grh.xmrRead
 
 XMR 读。用于读取其他模块层次中的信号。
 
@@ -1289,13 +1512,13 @@ XMR 读。用于读取其他模块层次中的信号。
 - `xmrPath` (string): 层次路径，格式为 `"u_top.u_sub.sig"`
 
 **说明**:
-- kXMRRead 必须在 resolve pass 后展开
+- grh.xmrRead 必须在 resolve pass 后展开
 - resolve pass 会为中间模块添加端口、更新实例连接；若目标为寄存器/锁存器则创建对应 ReadPort
 - **限制**: 当前实现不支持 XMR 读内存（memory），会报错要求显式地址
 
 
 
-### kXMRWrite
+### grh.xmrWrite
 
 XMR 写。用于写入其他模块层次中的信号或存储单元。
 
@@ -1304,9 +1527,9 @@ XMR 写。用于写入其他模块层次中的信号或存储单元。
 | 目标类型 | operands |
 |----------|----------|
 | 普通信号 | `oper[0]` (data) |
-| kLatch | `oper[0]` (updateCond), `oper[1]` (nextValue), `oper[2]` (mask) |
-| kRegister | `oper[0]` (updateCond), `oper[1]` (nextValue), `oper[2]` (mask), `oper[3]`.. (events) |
-| kMemory | `oper[0]` (updateCond), `oper[1]` (addr), `oper[2]` (data), `oper[3]` (mask), `oper[4]`.. (events) |
+| grh.latch | `oper[0]` (updateCond), `oper[1]` (nextValue), `oper[2]` (mask) |
+| grh.registerDecl（标量） | `oper[0]` (updateCond), `oper[1]` (nextValue), `oper[2]` (mask), `oper[3]`.. (events) |
+| grh.registerDecl（数组） | `oper[0]` (updateCond), `oper[1]` (addr), `oper[2]` (data), `oper[3]` (mask), `oper[4]`.. (events) |
 
 **results**: 无
 
@@ -1314,16 +1537,16 @@ XMR 写。用于写入其他模块层次中的信号或存储单元。
 - `xmrPath` (string): 层次路径
 - `eventEdge` (string[], 可选): 触发边沿列表
   - latch 目标: 必须为空
-  - register/memory 目标: 数量需与事件操作数匹配
+  - register（含数组寄存器）目标: 数量需与事件操作数匹配
   - 普通信号目标: 可选
 
 **说明**:
-- kXMRWrite 必须在 resolve pass 后展开
-- 对普通信号展开为 `kAssign`，对存储单元展开为对应的 WritePort
+- grh.xmrWrite 必须在 resolve pass 后展开
+- 对普通信号展开为 `grh.assign`，对存储单元展开为对应的 WritePort
 
 ## 6.8 系统调用
 
-### kSystemFunction
+### grh.systemFunction
 
 系统函数调用（表达式侧）。用于表达 `$time/$random/$sformatf` 等返回值的系统函数。
 
@@ -1363,7 +1586,7 @@ assign time_val = $time;
 
 
 
-### kSystemTask
+### grh.systemTask
 
 系统任务调用（语句侧）。用于表达 `$display/$finish` 等不返回值的系统任务。
 
@@ -1407,7 +1630,7 @@ always @(posedge clk)
 
 DPI（Direct Programming Interface）用于调用 C/C++ 函数。
 
-### kDpicImport
+### grh.dpicImport
 
 DPI 函数声明。建模 `import "DPI-C" function ...;`
 
@@ -1449,7 +1672,7 @@ import "DPI-C" function logic [31:0] add (
 
 
 
-### kDpicCall
+### grh.dpicCall
 
 DPI 函数调用。
 
@@ -1465,7 +1688,7 @@ DPI 函数调用。
 - 后续 (inoutArgs): inout 参数输出侧
 
 **attrs**:
-- `targetImportSymbol` (string): 目标 kDpicImport 的 symbol
+- `targetImportSymbol` (string): 目标 grh.dpicImport 的 symbol
 - `eventEdge` (string[]): 触发边沿列表
 - `inArgName` (string[]): 输入参数名数组
 - `outArgName` (string[]): 输出参数名数组
@@ -1473,7 +1696,7 @@ DPI 函数调用。
 - `hasReturn` (bool): 是否有返回值
 
 **约束**:
-- `targetImportSymbol` 必须在 Design 中解析到唯一的 kDpicImport
+- `targetImportSymbol` 必须在 Design 中解析到唯一的 grh.dpicImport
 - `eventEdge` 长度必须等于事件信号数
 
 **示例 1**（调用 `add` 函数）：
@@ -1492,7 +1715,7 @@ always @(posedge clk)
 ```
 
 **示例 2**（调用带 inout 参数的 `swap` 函数）：
-- kDpicImport: `swap(inout int a, inout int b)`
+- grh.dpicImport: `swap(inout int a, inout int b)`
 ```
 operands:  [1'b1, x_val, y_val, clk]
 results:   [x_out, y_out]

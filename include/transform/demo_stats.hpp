@@ -11,13 +11,13 @@ namespace wolvrix::lib::transform
         std::string outputKey;
     };
 
-    class StatsPass : public Pass
+    class StatsPass : public core::Pass
     {
     public:
         StatsPass();
         explicit StatsPass(StatsOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
     private:
         StatsOptions options_;

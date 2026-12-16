@@ -1,8 +1,8 @@
-#include "core/toposort.hpp"
+#include "core/detail/toposort.hpp"
 
 #include <stdexcept>
 
-namespace wolvrix::lib::toposort
+namespace wolvrix::lib::core::detail
 {
 
     [[noreturn]] void throwDuplicateNodeError()
@@ -25,4 +25,4 @@ namespace wolvrix::lib::toposort
         throw std::runtime_error("toposort failed: indegree exceeds uint32_t limit");
     }
 
-} // namespace wolvrix::lib::toposort
+} // namespace wolvrix::lib::core::detail

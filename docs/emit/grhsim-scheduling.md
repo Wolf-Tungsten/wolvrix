@@ -1,4 +1,8 @@
-# GrhSIM 当前调度方法
+# 历史 GrhSIM 调度方法
+
+> 本文记录已退役的 `grhsim-cpp` emitter；正文的“当前”指当时版本。
+> 现行仿真采用 [五阶段 GRHSIM 流程](../grhsim.md)。
+> 下文旧文件路径仅用于追溯，不是生产接口。
 
 本文按当前代码实现描述 GrhSIM 的调度方法。实现分两层：
 
@@ -17,13 +21,13 @@
 代码里存在枚举值 `ActivityOpClass::Source`，本文称它为 `source-class op`。
 
 `source-class op` 只是 `activity-schedule` 的内部分类名。它当前包含
-`kConstant`、`kRegisterReadPort`、`kLatchReadPort`、`kMemoryReadPort`。
-其中 `kMemoryReadPort` 有地址、使能等 operand；这些 operand 仍然是依赖，
+`grh.constant`、`grh.registerReadPort`、`grh.registerReadArrayPort`、`grh.latchReadPort`。
+其中 `grh.registerReadArrayPort` 有地址等 operand；这些 operand 仍然是依赖，
 仍然会被 compute node builder 处理。也就是说：
 
 ```text
-kMemoryReadPort 属于 ActivityOpClass::Source
-!= kMemoryReadPort 没有 operand 依赖
+grh.registerReadArrayPort 属于 ActivityOpClass::Source
+!= grh.registerReadArrayPort 没有 operand 依赖
 ```
 
 ## 总体模型
@@ -77,17 +81,17 @@ defining op 的 value 通常来自 graph input、inout input 或外部边界。
 
 | Class | 当前包含 | 调度含义 |
 | --- | --- | --- |
-| `Source` | `kConstant`、`kRegisterReadPort`、`kLatchReadPort`、`kMemoryReadPort` | 本文称 `source-class op`。它的 result 在 compute 用户侧会被 clone；builder 可把它吸收到 compute node，或为它建立 owner compute node。这个名字不表示无 operand、无依赖。 |
-| `Sink` | `kRegisterWritePort`、`kLatchWritePort`、`kMemoryWritePort`、`kMemoryFillPort` | 本文称 `sink-class op`。只进入 commit node / commit supernode。 |
-| `Compute` | 普通组合 op、`kSystemTask`、`kDpicCall` 等 | 进入 compute node / compute supernode。是否有 side effect 由 builder 和 emitter 分别处理。 |
-| `Declaration` | `kRegister`、`kMemory`、`kLatch`、`kDpicImport`、层级/XMR 类 op | 不进入 schedule；目标 graph 中不能残留层级类 op。 |
+| `Source` | `grh.constant`、`grh.registerReadPort`、`grh.registerReadArrayPort`、`grh.latchReadPort` | 本文称 `source-class op`。它的 result 在 compute 用户侧会被 clone；builder 可把它吸收到 compute node，或为它建立 owner compute node。这个名字不表示无 operand、无依赖。 |
+| `Sink` | `grh.registerWritePort`、`grh.registerWriteMaskPort`、`grh.registerWriteArrayPort`、`grh.registerWriteArrayMaskPort`、`grh.registerFillPort`、`grh.latchWritePort` | 本文称 `sink-class op`。只进入 commit node / commit supernode。 |
+| `Compute` | 普通组合 op、`grh.systemTask`、`grh.dpicCall` 等 | 进入 compute node / compute supernode。是否有 side effect 由 builder 和 emitter 分别处理。 |
+| `Declaration` | `grh.registerDecl`（含数组寄存器）、`grh.latch`、`grh.dpicImport`、层级/XMR 类 op | 不进入 schedule；目标 graph 中不能残留层级类 op。 |
 | `Unsupported` | 索引缺口或异常占位 | 不应作为正常 schedule 输入。 |
 
-`kMemoryReadPort` 的完整语义是：
+`grh.registerReadArrayPort` 的完整语义是：
 
 - 它被分类为 `ActivityOpClass::Source`。
 - 它的 result 对 compute 用户会被 clone。
-- clone 出来的 memory read 保留原 memory read 的 operand。
+- clone 出来的 array read 保留原 array read 的 operand。
 - clone 的 operand 依赖继续由 compute node builder 递归处理。
 - 如果 operand producer 不能被吸收到同一个 compute node，该 operand 会成为
   `boundaryInputs`。
@@ -102,14 +106,12 @@ supernode。
 - `ops`：该 node 内的 source-class op 和 compute op。
 - `boundaryInputs`：该 node 读取、但不由该 node 内部 op 产生的 value。
 - `commonExpr`：共享表达式 owner 标记。
-- `indivisible` / `intentGroup`：保护特定语义形态，例如 reg-to-mem intent。
 
 Builder 会从 root value 反向追依赖，尽量把局部组合 producer 吸收到当前
 compute node。以下情况会停止吸收，并把 operand 记为 boundary input：
 
 - producer 已经属于另一个 compute node。
 - producer 是共享表达式 owner，不能安全并入当前消费者。
-- 当前 node 是不可分 intent group。
 - 当前 node 达到 `maxOpInComputeNode`。
 - producer 不是可本地共享的 compute op，或有副作用。
 - producer 不在本 graph 内，或 classification 不可用于本地吸收。
@@ -157,6 +159,25 @@ value v changed -> set active bit of compute supernode S
 
 同一个 value 在同一个目标 supernode 内有多个 use，只算一个 activation target。
 同一个 value 扇出到多个目标 compute supernode，会产生多个 activation edge。
+
+当前统一 GRH emitter 输出 `activation-stats.json`，manifest 通过
+`activation_stats` 引用它。统计来自实际生成的发布路径，去重单位是
+`(value, target compute supernode)`；未生成发布代码的局部值不会计数。
+`value_change_activation_edges` 包括输入和普通值比较，
+`input_change_activation_edges`、`constant_change_activation_edges` 是其中的子集。
+`compute_compute_change_activation_edges` 只统计 nonsink 到 nonsink 的值比较，
+`unique_compute_compute_change_activation_edges` 进一步按源/目标超节点对去重。
+`compute_data_dag_edges` 和 `compute_dependency_dag_edges` 分别描述数据 DAG 和
+包含 effect-order 的调度 DAG。
+
+Event pulse、state changed 和按写入唤醒的 state 分别计入
+`event_pulse_activation_edges`、`state_change_activation_edges`、
+`state_write_activation_edges`；state 的去重单位是 `(state, target supernode)`，
+动态索引订阅仍只计算其可能激活的目标一次。`total_activation_edges` 是这三项
+与 value changed 项之和，包含不同来源的实际 activity-bit 路由。它不包含首次
+eval 的全部激活，也不把无 activity bit 的 sink/event/output 消费者作为目标。
+与 GSIM 做门禁时必须固定同一输入与配置，并显式核对其 Node、state 和各阶段
+口径；partition 的结构边数、GSIM 的 `dag_edges` 和发布边数不能互换。
 
 ### Activity bit
 
@@ -233,7 +254,7 @@ compute 用户改读 clone result。非 compute 用户不改写：
 compute node，或单独建立 owner compute node。它不改变 source-class op 自身的
 operand 依赖。
 
-对 `kMemoryReadPort`，clone 后仍然有地址、使能等 operand；这些 operand 随后仍按
+对 `grh.registerReadArrayPort`，clone 后仍然有地址等 operand；这些 operand 随后仍按
 普通依赖处理。如果发生 clone，pass 会重新 `freeze()` 并重建 topo / classification。
 
 ### 3. 构造 commit node
@@ -510,8 +531,8 @@ Commit sink 的效果：
 
 ### `ActivityOpClass::Source`
 
-`ActivityOpClass::Source` 是调度内部分类。`kMemoryReadPort` 属于这个分类，同时仍有
-地址、使能等 operand。这些 operand 参与 compute node 构造和 boundary 判定。
+`ActivityOpClass::Source` 是调度内部分类。`grh.registerReadArrayPort` 属于这个分类，同时仍有
+地址等 operand。这些 operand 参与 compute node 构造和 boundary 判定。
 
 ### Batch 调用和 body 执行
 

@@ -2,6 +2,7 @@
 
 #include "native/diagnostics/to_python.hpp"
 #include "native/session/storage.hpp"
+#include "core/load.hpp"
 
 #include <exception>
 #include <string>
@@ -33,19 +34,10 @@ namespace wolvrix::app::pybind
             return nullptr;
         }
 
-        std::string contents;
-        std::string readError;
-        if (!readFileText(path, contents, readError))
-        {
-            return makeActionResult(false,
-                                    singleDiagnostic(wolvrix::lib::diag::DiagnosticKind::Error,
-                                                     readError, "read_json_file"),
-                                    nullptr);
-        }
-
         try
         {
-            auto design = wolvrix::lib::grh::Design::fromJsonString(contents);
+            wolvrix::lib::core::LoadJson loader;
+            auto design = loader.loadFile(path);
             if (replace)
             {
                 sessionEraseKey(*session, outDesign);
@@ -57,7 +49,7 @@ namespace wolvrix::app::pybind
         catch (const std::exception &ex)
         {
             return makeActionResult(false,
-                                    singleDiagnostic(wolvrix::lib::diag::DiagnosticKind::Error,
+                                    singleDiagnostic(wolvrix::lib::core::DiagnosticKind::Error,
                                                      ex.what(), "read_json_file"),
                                     nullptr);
         }
@@ -89,7 +81,7 @@ namespace wolvrix::app::pybind
 
         try
         {
-            auto design = wolvrix::lib::grh::Design::fromJsonString(text);
+            auto design = wolvrix::lib::core::Design::fromJsonString(text);
             if (replace)
             {
                 sessionEraseKey(*session, outDesign);
@@ -101,7 +93,7 @@ namespace wolvrix::app::pybind
         catch (const std::exception &ex)
         {
             return makeActionResult(false,
-                                    singleDiagnostic(wolvrix::lib::diag::DiagnosticKind::Error,
+                                    singleDiagnostic(wolvrix::lib::core::DiagnosticKind::Error,
                                                      ex.what(), "load_json_text"),
                                     nullptr);
         }

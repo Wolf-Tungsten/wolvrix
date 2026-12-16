@@ -43,6 +43,12 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 # Ensure important runtime/artifact directories exist at configure time
 file(MAKE_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 
+# slang's mimalloc integration replaces global C++ new/delete, including GRH
+# containers. Keep the allocator choice explicit at the project boundary.
+option(SLANG_USE_MIMALLOC "Use mimalloc for global C++ allocations" ON)
+set(WOLVRIX_MIMALLOC_GENERIC_COLLECT "1000000" CACHE STRING
+    "Generic allocation slow paths between bundled mimalloc whole-heap scans")
+option(WOLVRIX_MIMALLOC_STATS "Count bundled mimalloc allocations for diagnostic runs" OFF)
 add_subdirectory(external/slang)
 
 option(WOLVRIX_MTKAHYPAR_BUILD_SHARED "Build vendored mt-kahypar as a shared library" OFF)
@@ -104,19 +110,99 @@ else()
 endif()
 
 # Libraries
-set(WOLVRIX_LIB_SOURCES
+add_library(wolvrix-grh-core-objects OBJECT
+    lib/core/allocator.cpp
     lib/core/diagnostics.cpp
-    lib/core/grh.cpp
+    lib/core/wolvrix.cpp
+    lib/core/semantic_tree.cpp
+    lib/core/op_definition.cpp
     lib/core/load.cpp
     lib/core/emit.cpp
     lib/core/toposort.cpp
-    lib/emit/grhsim_cpp.cpp
+    lib/core/store.cpp
+    lib/core/transform.cpp
+)
+target_include_directories(wolvrix-grh-core-objects PUBLIC include)
+target_link_libraries(wolvrix-grh-core-objects PUBLIC slang::slang)
+
+add_library(wolvrix-grh-core STATIC $<TARGET_OBJECTS:wolvrix-grh-core-objects>)
+target_include_directories(wolvrix-grh-core PUBLIC include)
+target_link_libraries(wolvrix-grh-core PUBLIC slang::slang)
+add_library(wolvrix::grh-core ALIAS wolvrix-grh-core)
+
+set(WOLVRIX_LIB_SOURCES
+    lib/core/sample_replay.cpp
+    lib/dialect/grh/builders.cpp
+    lib/dialect/grh/ops.cpp
+    lib/dialect/grhsim/ops.cpp
+    lib/emit/grhsim_runtime.cpp
+    lib/emit/grhsim/cpu-st-cpp.cpp
+    lib/emit/grhsim/function-writer.cpp
+    lib/emit/grhsim/readable-store.cpp
     lib/emit/system_verilog.cpp
     lib/emit/verilator_repcut_package.cpp
-    lib/core/store.cpp
-    lib/core/ingest.cpp
-    lib/core/transform.cpp
+    lib/ingest/sv.cpp
+    lib/ingest/driver.cpp
+    lib/ingest/mixed.cpp
+    lib/ingest/node_attributes.cpp
+    lib/ingest/firrtl.cpp
+    lib/ingest/firrtl/source.cpp
+    lib/ingest/firrtl/lexer.cpp
+    lib/ingest/firrtl/parser.cpp
+    lib/ingest/firrtl/semantic.cpp
+    lib/ingest/firrtl/memory.cpp
+    lib/ingest/firrtl/annotations.cpp
+    lib/ingest/firrtl/lower.cpp
+    lib/transform/pass_factory.cpp
     lib/transform/activity_schedule.cpp
+    lib/transform/grhsim/validation.cpp
+    lib/transform/grhsim/grh-to-grhsim.cpp
+    lib/transform/grhsim-simplify/eliminate.cpp
+    lib/transform/grhsim-simplify/import.cpp
+    lib/transform/grhsim-simplify/local-rules.cpp
+    lib/transform/grhsim-simplify/normalize.cpp
+    lib/transform/grhsim-simplify/passes.cpp
+    lib/transform/grhsim-simplify/shape-rules.cpp
+    lib/transform/grhsim-simplify/state-declarations.cpp
+    lib/transform/grhsim-simplify/verify.cpp
+    lib/transform/grhsim-guide/model.cpp
+    lib/transform/grhsim-guide/passes.cpp
+    lib/transform/grhsim-guide/size.cpp
+    lib/transform/grhsim-partition/checkpoint.cpp
+    lib/transform/grhsim-partition/cones.cpp
+    lib/transform/grhsim-partition/events.cpp
+    lib/transform/grhsim-partition/verify-events.cpp
+    lib/transform/grhsim-partition/verify-events-order.cpp
+    lib/transform/grhsim-partition/event-census.cpp
+    lib/transform/grhsim-partition/event-census-diagnostics.cpp
+    lib/transform/grhsim-partition/effect-census.cpp
+    lib/transform/grhsim-partition/effect-census-aggregation.cpp
+    lib/transform/grhsim-partition/effect-census-dag.cpp
+    lib/transform/grhsim-partition/event-packing-cost.cpp
+    lib/transform/grhsim-partition/event-semantic-nodes.cpp
+    lib/transform/grhsim-partition/decode.cpp
+    lib/transform/grhsim-partition/duplicate.cpp
+    lib/transform/grhsim-partition/order.cpp
+    lib/transform/grhsim-partition/local.cpp
+    lib/transform/grhsim-partition/partition.cpp
+    lib/transform/grhsim-partition/passes.cpp
+    lib/transform/grhsim-partition/structure.cpp
+    lib/transform/grhsim-partition/shape.cpp
+    lib/transform/grhsim-partition/skeleton.cpp
+    lib/transform/grhsim-partition/verify.cpp
+    lib/transform/grhsim-partition/verify-plan.cpp
+    lib/transform/grhsim-emit/passes.cpp
+    lib/transform/grhsim-emit/shape.cpp
+    lib/transform/grhsim-emit/skeleton.cpp
+    lib/emit/grhsim-emit/writer.cpp
+    lib/transform/event_exemption.cpp
+    lib/transform/expr_opt.cpp
+    lib/transform/used_bits.cpp
+    lib/transform/split_nodes.cpp
+    lib/transform/grhsim/split-event-output.cpp
+    lib/transform/grhsim/event-partition.cpp
+    lib/transform/grhsim/split-compute-nba.cpp
+    lib/transform/grhsim/activity-partition.cpp
     lib/transform/demo_stats.cpp
     lib/transform/const_fold.cpp
     lib/transform/redundant_elim.cpp
@@ -124,22 +210,31 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/simplify.cpp
     lib/transform/memory_init_check.cpp
     lib/transform/memory_read_retime.cpp
-    lib/transform/mem_to_reg.cpp
-    lib/transform/reg_to_mem.cpp
     lib/transform/multidriven_guard.cpp
     lib/transform/blackbox_guard.cpp
-    lib/transform/comb_lane_pack.cpp
     lib/transform/comb_loop_elim.cpp
+    lib/transform/alias_analysis.cpp
+    lib/transform/common_expr.cpp
+    lib/transform/constant_analysis.cpp
+    lib/transform/constant_state.cpp
+    lib/transform/pattern_detect.cpp
     lib/transform/hier_flatten.cpp
     lib/transform/instance_inline.cpp
     lib/transform/xmr_resolve.cpp
     lib/transform/latch_transparent_read.cpp
     lib/transform/slice_index_const.cpp
+    lib/transform/remove_singleton_state_axis.cpp
+    lib/transform/split_static_array.cpp
+    lib/transform/node_evolution.cpp
+    lib/transform/mux_tree_fold.cpp
+    lib/transform/register_write_normalize.cpp
     lib/transform/strip_debug.cpp
     lib/transform/repcut.cpp
+    lib/transform/semantic_exchange.cpp
+    lib/transform/verify.cpp
 )
 
-add_library(wolvrix-lib SHARED ${WOLVRIX_LIB_SOURCES})
+add_library(wolvrix-lib SHARED $<TARGET_OBJECTS:wolvrix-grh-core-objects> ${WOLVRIX_LIB_SOURCES})
 
 target_include_directories(wolvrix-lib
     PUBLIC
@@ -150,6 +245,31 @@ target_link_libraries(wolvrix-lib
     PUBLIC
         slang::slang
 )
+
+# Only change defaults on our private, bundled allocator. A shared or imported
+# mimalloc can already be in use by other threads in an embedding application.
+set(WOLVRIX_HAVE_MIMALLOC_STATS OFF)
+if (SLANG_USE_MIMALLOC AND TARGET mimalloc-static)
+    get_target_property(WOLVRIX_SLANG_LINK_LIBRARIES slang::slang LINK_LIBRARIES)
+    get_target_property(WOLVRIX_MIMALLOC_IMPORTED mimalloc-static IMPORTED)
+    if ("mimalloc-static" IN_LIST WOLVRIX_SLANG_LINK_LIBRARIES AND NOT WOLVRIX_MIMALLOC_IMPORTED)
+        if (NOT WOLVRIX_MIMALLOC_GENERIC_COLLECT MATCHES "^[1-9][0-9]*$" OR
+            WOLVRIX_MIMALLOC_GENERIC_COLLECT GREATER 1000000)
+            message(FATAL_ERROR "WOLVRIX_MIMALLOC_GENERIC_COLLECT must be in [1, 1000000]")
+        endif()
+        target_compile_definitions(wolvrix-grh-core-objects PRIVATE
+            WOLVRIX_BUNDLED_MIMALLOC_DEFAULTS
+            WOLVRIX_MIMALLOC_GENERIC_COLLECT=${WOLVRIX_MIMALLOC_GENERIC_COLLECT})
+        if (WOLVRIX_MIMALLOC_STATS)
+            target_compile_definitions(mimalloc-static PRIVATE MI_STAT=1)
+            target_compile_definitions(wolvrix-grh-core-objects PRIVATE WOLVRIX_MIMALLOC_STATS)
+            set(WOLVRIX_HAVE_MIMALLOC_STATS ON)
+        endif()
+    endif()
+endif()
+if (WOLVRIX_MIMALLOC_STATS AND NOT WOLVRIX_HAVE_MIMALLOC_STATS)
+    message(FATAL_ERROR "WOLVRIX_MIMALLOC_STATS requires the bundled static mimalloc allocator")
+endif()
 
 if (WOLVRIX_HAVE_MT_KAHYPAR)
     target_link_libraries(wolvrix-lib
@@ -172,6 +292,8 @@ target_compile_definitions(wolvrix-lib
     PRIVATE
         WOLVRIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
+set_source_files_properties(lib/transform/grhsim/activity-partition.cpp
+    PROPERTIES COMPILE_DEFINITIONS "WOLVRIX_GIT_SHA=\"${WOLVRIX_GIT_SHA}\"")
 set_target_properties(wolvrix-lib PROPERTIES
     BUILD_RPATH "$ORIGIN"
     INSTALL_RPATH "$ORIGIN"
@@ -281,6 +403,41 @@ function(register_test_exe target_name)
     add_test(NAME "${target_name}" COMMAND $<TARGET_FILE:${target_name}>)
 endfunction()
 
+# Explicit diagnostic target; allocation budgets are observations, not CTests.
+add_executable(grh-allocation-bench EXCLUDE_FROM_ALL tests/grh/bench_grh_allocations.cpp)
+target_link_libraries(grh-allocation-bench PRIVATE wolvrix-lib)
+
+# The same public-API mutation oracle runs in two independent processes. The
+# archived target must never inherit current GRH headers or link current GRH.
+add_executable(grh-storage-oracle EXCLUDE_FROM_ALL tests/grh/grh_storage_oracle.cpp)
+target_link_libraries(grh-storage-oracle PRIVATE wolvrix-lib ${CMAKE_DL_LIBS})
+set(WOLVRIX_GRH_ORACLE_LEGACY_SOURCE "" CACHE PATH "Archived GRH source for the F17 oracle")
+set(WOLVRIX_GRH_ORACLE_LEGACY_NATIVE "" CACHE PATH "Archived native libraries for the F17 oracle")
+if (WOLVRIX_GRH_ORACLE_LEGACY_SOURCE AND WOLVRIX_GRH_ORACLE_LEGACY_NATIVE)
+    if (NOT EXISTS "${WOLVRIX_GRH_ORACLE_LEGACY_SOURCE}/include/core/grh.hpp" OR
+        NOT EXISTS "${WOLVRIX_GRH_ORACLE_LEGACY_NATIVE}/libwolvrix-lib.so")
+        message(FATAL_ERROR "The GRH oracle requires archived headers and libwolvrix-lib.so")
+    endif()
+    add_library(grh-oracle-legacy-library SHARED IMPORTED)
+    set_target_properties(grh-oracle-legacy-library PROPERTIES
+        IMPORTED_LOCATION "${WOLVRIX_GRH_ORACLE_LEGACY_NATIVE}/libwolvrix-lib.so")
+    add_executable(grh-storage-oracle-legacy EXCLUDE_FROM_ALL tests/grh/grh_storage_oracle.cpp)
+    target_include_directories(grh-storage-oracle-legacy PRIVATE
+        "${WOLVRIX_GRH_ORACLE_LEGACY_SOURCE}/include")
+    # StoreDiagnostics exposes slang types. Copy only header usage requirements,
+    # including vendored Boost's single-header macro, without linking a second
+    # slang/allocator implementation into the archived executable.
+    foreach(header_target slang::slang fmt::fmt Boost::headers)
+        target_include_directories(grh-storage-oracle-legacy SYSTEM PRIVATE
+            "$<TARGET_PROPERTY:${header_target},INTERFACE_INCLUDE_DIRECTORIES>")
+        target_compile_definitions(grh-storage-oracle-legacy PRIVATE
+            "$<TARGET_PROPERTY:${header_target},INTERFACE_COMPILE_DEFINITIONS>")
+    endforeach()
+    target_link_libraries(grh-storage-oracle-legacy PRIVATE grh-oracle-legacy-library ${CMAKE_DL_LIBS})
+    set_target_properties(grh-storage-oracle-legacy PROPERTIES
+        BUILD_RPATH "${WOLVRIX_GRH_ORACLE_LEGACY_NATIVE}")
+endif()
+
 # grh tests
 add_executable(grh-tests
     tests/grh/test_grh.cpp
@@ -321,6 +478,270 @@ target_link_libraries(grh-clone-tests
 )
 
 register_test_exe(grh-clone-tests)
+
+add_executable(grh-semantic-tree tests/grh/test_semantic_tree.cpp)
+target_link_libraries(grh-semantic-tree PRIVATE wolvrix-lib)
+target_compile_definitions(grh-semantic-tree PRIVATE
+    WOLVRIX_SEMANTIC_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/semantic-nodes")
+register_test_exe(grh-semantic-tree)
+
+add_executable(grh-semantic-node-details tests/grh/test_semantic_node_details.cpp)
+target_link_libraries(grh-semantic-node-details PRIVATE wolvrix-lib)
+target_compile_definitions(grh-semantic-node-details PRIVATE
+    WOLVRIX_NODE_DETAILS_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/semantic-node-details")
+register_test_exe(grh-semantic-node-details)
+
+add_executable(grh-sim-foundation-tests tests/grh/test_grh_sim_foundation.cpp)
+target_link_libraries(grh-sim-foundation-tests PRIVATE wolvrix-lib)
+register_test_exe(grh-sim-foundation-tests)
+
+add_executable(op-definition-tests tests/grh/test_op_definition.cpp)
+target_link_libraries(op-definition-tests PRIVATE wolvrix::grh-core)
+register_test_exe(op-definition-tests)
+
+add_executable(grhsim-dialect-tests tests/transform/test_grhsim_dialect.cpp)
+target_link_libraries(grhsim-dialect-tests PRIVATE wolvrix-lib)
+register_test_exe(grhsim-dialect-tests)
+
+add_executable(grh-to-grhsim-tests tests/transform/test_grh_to_grhsim.cpp)
+target_link_libraries(grh-to-grhsim-tests PRIVATE wolvrix-lib)
+register_test_exe(grh-to-grhsim-tests)
+
+add_executable(grhsim-simplify-import-test tests/transform/test_grhsim_simplify_import.cpp)
+target_link_libraries(grhsim-simplify-import-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-import-test)
+
+add_executable(grhsim-simplify-normalize-test tests/transform/test_grhsim_simplify_normalize.cpp)
+target_link_libraries(grhsim-simplify-normalize-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-normalize-test)
+
+add_executable(grhsim-simplify-pass-tests tests/transform/test_grhsim_simplify_passes.cpp)
+target_link_libraries(grhsim-simplify-pass-tests PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-pass-tests)
+
+add_executable(grhsim-guide-model-test tests/transform/test_grhsim_guide_model.cpp)
+target_link_libraries(grhsim-guide-model-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-guide-model-test)
+
+add_executable(grhsim-event-compute-fixture tests/transform/generate_grhsim_event_compute.cpp)
+target_link_libraries(grhsim-event-compute-fixture PRIVATE wolvrix-lib)
+set(GRHSIM_EVENT_COMPUTE_HEADER "${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim_event_compute_generated.hpp")
+add_custom_command(OUTPUT "${GRHSIM_EVENT_COMPUTE_HEADER}"
+    COMMAND grhsim-event-compute-fixture "${GRHSIM_EVENT_COMPUTE_HEADER}"
+    DEPENDS grhsim-event-compute-fixture
+    VERBATIM)
+
+add_executable(grhsim-event-continuation-fixture tests/transform/generate_grhsim_event_continuation.cpp)
+target_link_libraries(grhsim-event-continuation-fixture PRIVATE wolvrix-lib)
+set(GRHSIM_EVENT_CONTINUATION_HEADER "${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim_event_continuation_generated.hpp")
+add_custom_command(OUTPUT "${GRHSIM_EVENT_CONTINUATION_HEADER}"
+    COMMAND grhsim-event-continuation-fixture "${GRHSIM_EVENT_CONTINUATION_HEADER}"
+    DEPENDS grhsim-event-continuation-fixture
+    VERBATIM)
+
+add_executable(grhsim-partition-pass-tests
+    tests/transform/test_grhsim_partition_passes.cpp
+    tests/transform/test_grhsim_event_compute.cpp
+    tests/transform/test_grhsim_event_continuation.cpp
+    "${GRHSIM_EVENT_COMPUTE_HEADER}"
+    "${GRHSIM_EVENT_CONTINUATION_HEADER}")
+target_link_libraries(grhsim-partition-pass-tests PRIVATE wolvrix-lib)
+target_include_directories(grhsim-partition-pass-tests PRIVATE "${WOLF_SV_TEST_ARTIFACT_DIR}")
+target_compile_definitions(grhsim-partition-pass-tests PRIVATE
+    WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partition-passes")
+register_test_exe(grhsim-partition-pass-tests)
+add_test(NAME grhsim-partition-pass-provenance-tests COMMAND $<TARGET_FILE:grhsim-partition-pass-tests>)
+set_tests_properties(grhsim-partition-pass-tests PROPERTIES ENVIRONMENT "GRHSIM_TRACK_PROVENANCE=0")
+set_tests_properties(grhsim-partition-pass-provenance-tests PROPERTIES ENVIRONMENT "GRHSIM_TRACK_PROVENANCE=1")
+set_tests_properties(grhsim-partition-pass-tests grhsim-partition-pass-provenance-tests
+    PROPERTIES RESOURCE_LOCK grhsim_partition_pass_artifacts)
+
+add_executable(grhsim-state-dump-fixture tests/transform/generate_grhsim_state_dump.cpp)
+target_link_libraries(grhsim-state-dump-fixture PRIVATE wolvrix-lib)
+set(GRHSIM_DUMP_DIR "${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-state-dump")
+set(GRHSIM_DUMP_FILES
+    "${GRHSIM_DUMP_DIR}/grhsim_dump.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_internal.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_large_bits.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_runtime.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_tables.hpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_tu0.cpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_api.cpp"
+    "${GRHSIM_DUMP_DIR}/grhsim_dump_runtime.cpp")
+add_custom_command(OUTPUT ${GRHSIM_DUMP_FILES}
+    COMMAND grhsim-state-dump-fixture "${GRHSIM_DUMP_DIR}"
+    DEPENDS grhsim-state-dump-fixture
+    VERBATIM)
+add_executable(grhsim-state-dump-test tests/transform/test_grhsim_state_dump.cpp ${GRHSIM_DUMP_FILES})
+target_include_directories(grhsim-state-dump-test PRIVATE "${GRHSIM_DUMP_DIR}")
+target_compile_definitions(grhsim-state-dump-test PRIVATE
+    WOLVRIX_GRHSIM_DUMP_FILE="${GRHSIM_DUMP_DIR}/state.txt")
+register_test_exe(grhsim-state-dump-test)
+
+add_executable(grhsim-partition-order-test tests/transform/test_grhsim_partition_order.cpp)
+target_link_libraries(grhsim-partition-order-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-order-test)
+
+add_executable(grhsim-partition-verify-test tests/transform/test_grhsim_partition_verify.cpp)
+target_link_libraries(grhsim-partition-verify-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-verify-test)
+
+add_executable(grhsim-partition-verify-events-test tests/transform/test_grhsim_partition_verify_events.cpp)
+target_link_libraries(grhsim-partition-verify-events-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-verify-events-test)
+
+add_executable(grhsim-partition-interpreter-test tests/transform/test_grhsim_partition_interpreter.cpp)
+target_link_libraries(grhsim-partition-interpreter-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-interpreter-test)
+add_test(NAME grhsim-partition-event-model-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-event-model-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-model;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME grhsim-partition-mixed-decoder-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-mixed-decoder-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_MIXED_DECODER_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-mixed-decoder;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME grhsim-partition-event-contract-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-event-contract-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_EVENT_CONTRACT_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-contract;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME grhsim-partition-event-packing-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-event-packing-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_EVENT_PACKING_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-packing;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME grhsim-partition-segmentation-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-segmentation-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_SEGMENTATION_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-segmentation;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME grhsim-partition-string-constants-test
+    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
+set_tests_properties(grhsim-partition-string-constants-test PROPERTIES
+    ENVIRONMENT
+        "WOLVRIX_GRHSIM_STRING_CONSTANTS_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-string-constants;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+add_executable(grhsim-emit-reference tests/transform/test_grhsim_emit_reference.cpp)
+target_link_libraries(grhsim-emit-reference PRIVATE wolvrix-lib)
+
+add_executable(grhsim-transform-tests tests/transform/test_grhsim_transforms.cpp)
+target_link_libraries(grhsim-transform-tests PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-transform-tests PRIVATE
+    WOLVRIX_GRHSIM_TRANSFORM_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-transforms")
+register_test_exe(grhsim-transform-tests)
+
+add_executable(grhsim-virtual-partition-tests tests/transform/test_grhsim_virtual_partitions.cpp)
+target_link_libraries(grhsim-virtual-partition-tests PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-virtual-partition-tests PRIVATE
+    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/virtual")
+register_test_exe(grhsim-virtual-partition-tests)
+
+add_executable(grhsim-firrtl-nodes tests/transform/test_grhsim_firrtl_nodes.cpp)
+target_link_libraries(grhsim-firrtl-nodes PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-firrtl-nodes PRIVATE
+    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/firrtl")
+register_test_exe(grhsim-firrtl-nodes)
+
+
+add_executable(grhsim-nba-schedule-tests tests/transform/test_grhsim_nba_schedule.cpp)
+target_link_libraries(grhsim-nba-schedule-tests PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-nba-schedule-tests PRIVATE
+    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/nba")
+register_test_exe(grhsim-nba-schedule-tests)
+
+add_executable(grhsim-cpu-st-cpp-tests tests/emit/test_grhsim_cpu_st_cpp.cpp)
+target_link_libraries(grhsim-cpu-st-cpp-tests PRIVATE wolvrix-lib)
+target_include_directories(grhsim-cpu-st-cpp-tests PRIVATE tests/transform lib/emit/grhsim)
+target_compile_definitions(grhsim-cpu-st-cpp-tests PRIVATE
+    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-cpu-st-cpp"
+    WOLVRIX_CPU_ST_TEST_FST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src")
+register_test_exe(grhsim-cpu-st-cpp-tests)
+
+# GRH array construction
+add_executable(array-create-tests tests/grh/test_array_create.cpp)
+target_link_libraries(array-create-tests PRIVATE wolvrix-lib)
+target_compile_definitions(array-create-tests PRIVATE
+    WOLVRIX_ARRAY_CREATE_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/array_create")
+register_test_exe(array-create-tests)
+
+add_executable(array-update-tests tests/grh/test_array_update.cpp)
+target_link_libraries(array-update-tests PRIVATE wolvrix-lib)
+register_test_exe(array-update-tests)
+
+add_executable(transform-f32-foundation tests/transform/test_f32_foundation.cpp)
+target_link_libraries(transform-f32-foundation PRIVATE wolvrix-lib)
+register_test_exe(transform-f32-foundation)
+
+add_executable(transform-f32-used-bits tests/transform/test_f32_used_bits.cpp)
+target_link_libraries(transform-f32-used-bits PRIVATE wolvrix-lib)
+register_test_exe(transform-f32-used-bits)
+
+add_executable(transform-f32-used-bits-array-state tests/transform/test_f32_used_bits_array_state.cpp)
+target_link_libraries(transform-f32-used-bits-array-state PRIVATE wolvrix-lib)
+target_compile_definitions(transform-f32-used-bits-array-state PRIVATE
+    WOLVRIX_F32_ARRAY_STATE_INPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data")
+register_test_exe(transform-f32-used-bits-array-state)
+
+add_executable(transform-f32-observable-boundaries tests/transform/test_f32_observable_boundaries.cpp)
+target_link_libraries(transform-f32-observable-boundaries PRIVATE wolvrix-lib)
+register_test_exe(transform-f32-observable-boundaries)
+
+add_executable(transform-f32-split-nodes tests/transform/test_f32_split_nodes.cpp)
+target_link_libraries(transform-f32-split-nodes PRIVATE wolvrix-lib)
+target_compile_definitions(transform-f32-split-nodes PRIVATE
+    WOLVRIX_F32_SPLIT_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes")
+register_test_exe(transform-f32-split-nodes)
+
+add_executable(transform-remove-singleton-state-axis tests/transform/test_remove_singleton_state_axis.cpp)
+target_link_libraries(transform-remove-singleton-state-axis PRIVATE wolvrix-lib)
+target_compile_definitions(transform-remove-singleton-state-axis PRIVATE
+    WOLVRIX_SINGLETON_STATE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/remove-singleton-state-axis.fir"
+    WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/remove-singleton-state-axis")
+register_test_exe(transform-remove-singleton-state-axis)
+
+add_executable(transform-f32-split-unknown-literals tests/transform/test_f32_split_unknown_literals.cpp)
+target_link_libraries(transform-f32-split-unknown-literals PRIVATE wolvrix-lib)
+register_test_exe(transform-f32-split-unknown-literals)
+
+add_executable(transform-f32-pipeline tests/transform/test_f32_pipeline.cpp)
+target_link_libraries(transform-f32-pipeline PRIVATE wolvrix-lib)
+target_compile_definitions(transform-f32-pipeline PRIVATE
+    WOLVRIX_F32_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f32-pipeline.fir"
+    WOLVRIX_F32_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-pipeline")
+register_test_exe(transform-f32-pipeline)
+
+add_executable(transform-f33-constant-analysis tests/transform/test_f33_constant_analysis.cpp)
+target_link_libraries(transform-f33-constant-analysis PRIVATE wolvrix-lib)
+register_test_exe(transform-f33-constant-analysis)
+
+add_executable(transform-f33-constant-state tests/transform/test_f33_constant_state.cpp)
+target_link_libraries(transform-f33-constant-state PRIVATE wolvrix-lib)
+register_test_exe(transform-f33-constant-state)
+
+add_executable(transform-f33-pipeline tests/transform/test_f33_pipeline.cpp)
+target_link_libraries(transform-f33-pipeline PRIVATE wolvrix-lib)
+target_compile_definitions(transform-f33-pipeline PRIVATE
+    WOLVRIX_F33_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f33-state-memory.fir"
+    WOLVRIX_F33_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f33-pipeline-trace")
+register_test_exe(transform-f33-pipeline)
+
+foreach(pass IN ITEMS alias-analysis pattern-detect common-expr)
+    string(REPLACE "-" "_" source "${pass}")
+    add_executable(transform-f34-${pass} tests/transform/f34_${source}.cpp)
+    target_link_libraries(transform-f34-${pass} PRIVATE wolvrix-lib)
+    target_compile_definitions(transform-f34-${pass} PRIVATE
+        WOLVRIX_F34_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/f34-${pass}")
+    register_test_exe(transform-f34-${pass})
+endforeach()
+
+target_compile_definitions(transform-f34-alias-analysis PRIVATE
+    WOLVRIX_F35_DECODER_ALIAS_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f35-decoder-array-alias.fir")
+target_compile_definitions(transform-f34-common-expr PRIVATE
+    WOLVRIX_F34_ARRAY_READ_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f34-common-expr-array-read.fir"
+    WOLVRIX_F35_ARRAY_BOUNDARY_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f35-common-expr-array-boundary.fir")
 
 # core: toposort
 add_executable(core-toposort
@@ -367,6 +788,16 @@ target_compile_definitions(store-json
 
 register_test_exe(store-json)
 
+add_executable(store-semantic-tree-json tests/store/test_semantic_tree_json.cpp)
+target_link_libraries(store-semantic-tree-json PRIVATE wolvrix-lib)
+target_compile_definitions(store-semantic-tree-json PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(store-semantic-tree-json)
+
+add_executable(load-json-file tests/store/test_load_json_file.cpp)
+target_link_libraries(load-json-file PRIVATE wolvrix-lib)
+target_compile_definitions(load-json-file PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(load-json-file)
+
 add_executable(store-json-ir
     tests/store/test_store_json_ir.cpp
 )
@@ -382,6 +813,22 @@ target_compile_definitions(store-json-ir
 )
 
 register_test_exe(store-json-ir)
+
+add_executable(grhsim-readable-store tests/emit/test_grhsim_readable_store.cpp)
+target_link_libraries(grhsim-readable-store PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-readable-store PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(grhsim-readable-store)
+
+add_executable(store-load-origin-attrs
+    tests/store/test_store_load_origin_attrs.cpp
+)
+
+target_link_libraries(store-load-origin-attrs
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(store-load-origin-attrs)
 
 add_executable(emit-sv-readmem
     tests/emit/test_emit_sv_readmem.cpp
@@ -431,38 +878,6 @@ target_compile_definitions(emit-sv-top-reachable
 
 register_test_exe(emit-sv-top-reachable)
 
-add_executable(emit-grhsim-cpp
-    tests/emit/test_emit_grhsim_cpp.cpp
-)
-
-target_link_libraries(emit-grhsim-cpp
-    PRIVATE
-        wolvrix-lib
-)
-
-target_compile_definitions(emit-grhsim-cpp
-    PRIVATE
-        WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}"
-)
-
-register_test_exe(emit-grhsim-cpp)
-
-add_executable(emit-grhsim-cpp-memory-fill
-    tests/emit/test_emit_grhsim_cpp_memory_fill.cpp
-)
-
-target_link_libraries(emit-grhsim-cpp-memory-fill
-    PRIVATE
-        wolvrix-lib
-)
-
-target_compile_definitions(emit-grhsim-cpp-memory-fill
-    PRIVATE
-        WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}"
-)
-
-register_test_exe(emit-grhsim-cpp-memory-fill)
-
 add_executable(emit-verilator-repcut-package
     tests/emit/test_emit_verilator_repcut_package.cpp
 )
@@ -491,6 +906,39 @@ target_link_libraries(transform-pass-manager
 
 register_test_exe(transform-pass-manager)
 
+add_executable(transform-slice-index-const
+    tests/transform/test_slice_index_const_pass.cpp
+)
+
+target_link_libraries(transform-slice-index-const
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(transform-slice-index-const)
+
+add_executable(transform-verify
+    tests/transform/test_verify_pass.cpp
+)
+
+target_link_libraries(transform-verify
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(transform-verify)
+
+add_executable(transform-const-fold
+    tests/transform/test_const_fold_pass.cpp
+)
+
+target_link_libraries(transform-const-fold
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(transform-const-fold)
+
 add_executable(transform-dead-code-elim
     tests/transform/test_dead_code_elim_pass.cpp
 )
@@ -501,6 +949,48 @@ target_link_libraries(transform-dead-code-elim
 )
 
 register_test_exe(transform-dead-code-elim)
+
+add_executable(transform-dce-array-update tests/transform/test_dce_array_update.cpp)
+target_link_libraries(transform-dce-array-update PRIVATE wolvrix-lib)
+target_compile_definitions(transform-dce-array-update PRIVATE
+    WOLVRIX_DCE_ARRAY_UPDATE_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/dce-array-update")
+register_test_exe(transform-dce-array-update)
+
+foreach(f31_case IN ITEMS alias-retirement write-coverage singleton-index singleton-state-index helper-ownership)
+    string(REPLACE "-" "_" f31_source "${f31_case}")
+    add_executable(transform-f31-dce-${f31_case}
+        tests/transform/test_f31_dce_${f31_source}.cpp)
+    target_link_libraries(transform-f31-dce-${f31_case} PRIVATE wolvrix-lib)
+    register_test_exe(transform-f31-dce-${f31_case})
+endforeach()
+
+add_executable(transform-split-static-array
+    tests/transform/test_split_static_array_pass.cpp
+)
+
+target_link_libraries(transform-split-static-array
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(transform-split-static-array)
+
+add_executable(transform-split-array-update tests/transform/test_split_array_update.cpp)
+target_link_libraries(transform-split-array-update PRIVATE wolvrix-lib)
+target_compile_definitions(transform-split-array-update PRIVATE
+    WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/array-update")
+register_test_exe(transform-split-array-update)
+
+add_executable(transform-mux-tree-fold
+    tests/transform/test_mux_tree_fold.cpp
+)
+
+target_link_libraries(transform-mux-tree-fold
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(transform-mux-tree-fold)
 
 add_executable(transform-redundant-elim
     tests/transform/test_redundant_elim_pass.cpp
@@ -528,12 +1018,26 @@ add_executable(transform-hier-flatten
     tests/transform/test_hier_flatten_pass.cpp
 )
 
+target_compile_definitions(transform-hier-flatten PRIVATE
+    WOLF_SV_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}")
+
 target_link_libraries(transform-hier-flatten
     PRIVATE
         wolvrix-lib
 )
 
 register_test_exe(transform-hier-flatten)
+
+add_executable(transform-origin-attribution
+    tests/transform/test_origin_attribution.cpp
+)
+
+target_link_libraries(transform-origin-attribution
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(transform-origin-attribution)
 
 add_executable(transform-instance-inline
     tests/transform/test_instance_inline_pass.cpp
@@ -554,19 +1058,10 @@ target_link_libraries(transform-comb-loop-elim
     PRIVATE
         wolvrix-lib
 )
+target_compile_definitions(transform-comb-loop-elim PRIVATE
+    WOLF_SV_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}")
 
 register_test_exe(transform-comb-loop-elim)
-
-add_executable(transform-comb-lane-pack
-    tests/transform/test_comb_lane_pack_pass.cpp
-)
-
-target_link_libraries(transform-comb-lane-pack
-    PRIVATE
-        wolvrix-lib
-)
-
-register_test_exe(transform-comb-lane-pack)
 
 add_executable(transform-activity-schedule
     tests/transform/test_activity_schedule_pass.cpp
@@ -588,6 +1083,9 @@ add_executable(transform-xmr-resolve-inout
     tests/transform/test_xmr_resolve_inout.cpp
 )
 
+target_compile_definitions(transform-xmr-resolve-inout PRIVATE
+    WOLF_SV_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}")
+
 target_link_libraries(transform-xmr-resolve-inout
     PRIVATE
         wolvrix-lib
@@ -605,6 +1103,17 @@ target_link_libraries(transform-xmr-resolve-storage
 )
 
 register_test_exe(transform-xmr-resolve-storage)
+
+add_executable(transform-xmr-resolve-generate
+    tests/transform/test_xmr_resolve_generate.cpp
+)
+
+target_link_libraries(transform-xmr-resolve-generate
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(transform-xmr-resolve-generate)
 
 # transform: latch-transparent-read
 add_executable(transform-latch-transparent-read
@@ -629,18 +1138,6 @@ target_link_libraries(transform-memory-read-retime
 )
 
 register_test_exe(transform-memory-read-retime)
-
-# transform: reg-to-mem
-add_executable(transform-reg-to-mem
-    tests/transform/test_reg_to_mem_pass.cpp
-)
-
-target_link_libraries(transform-reg-to-mem
-    PRIVATE
-        wolvrix-lib
-)
-
-register_test_exe(transform-reg-to-mem)
 
 # transform: strip-debug
 add_executable(transform-strip-debug
@@ -709,6 +1206,49 @@ target_compile_definitions(transform-repcut-partition-count
 
 register_test_exe(transform-repcut-partition-count)
 
+# ingest: FIRRTL syntax, combinational lowering, and semantic-tree boundaries
+foreach(test_name firrtl-node-attributes firrtl-parser firrtl-comb firrtl-aggregate firrtl-array-update firrtl-widths firrtl-state firrtl-memory firrtl-effects firrtl-semantic-tree ingest-mixed ingest-indexes)
+    string(REPLACE "-" "_" test_file ${test_name})
+    add_executable(${test_name} tests/ingest/test_${test_file}.cpp)
+    target_link_libraries(${test_name} PRIVATE wolvrix-lib)
+    target_compile_definitions(${test_name} PRIVATE
+        WOLVRIX_FIRRTL_TEST_DATA_DIR="${WOLF_SV_INGEST_TEST_DATA_DIR}/firrtl"
+        WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts"
+        WOLVRIX_FIRRTL_FST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src"
+    )
+    register_test_exe(${test_name})
+endforeach()
+
+add_test(NAME firrtl-semantic-abi COMMAND $<TARGET_FILE:ingest-mixed> --f28-abi)
+add_test(NAME firrtl-prefix-no-compaction COMMAND $<TARGET_FILE:ingest-mixed> --f30-prefix)
+
+add_executable(inspect-firrtl app/inspect_firrtl.cpp)
+target_link_libraries(inspect-firrtl PRIVATE wolvrix-lib)
+add_executable(inspect-firrtl-nodes app/inspect_firrtl_nodes.cpp)
+target_link_libraries(inspect-firrtl-nodes PRIVATE wolvrix-lib)
+
+add_executable(grhsim-sample-replay app/grhsim_sample_replay.cpp)
+target_link_libraries(grhsim-sample-replay PRIVATE wolvrix-lib)
+
+add_executable(grhsim-guide-size app/grhsim_guide_size.cpp)
+target_link_libraries(grhsim-guide-size PRIVATE wolvrix-lib)
+
+# The frozen multi-gigabyte input is optional, outside the default CTest suite.
+add_executable(firrtl-target tests/ingest/test_firrtl_target.cpp)
+target_link_libraries(firrtl-target PRIVATE wolvrix-lib)
+get_target_property(FIRRTL_TARGET_DEFINITIONS firrtl-memory COMPILE_DEFINITIONS)
+target_compile_definitions(firrtl-target PRIVATE ${FIRRTL_TARGET_DEFINITIONS})
+
+# ingest: public driver
+add_executable(ingest-driver
+    tests/ingest/test_ingest_driver.cpp
+)
+target_link_libraries(ingest-driver PRIVATE wolvrix-lib)
+target_compile_definitions(ingest-driver PRIVATE
+    WOLVRIX_INGEST_TEST_DATA_DIR="${WOLF_SV_INGEST_TEST_DATA_DIR}"
+)
+register_test_exe(ingest-driver)
+
 # ingest: symbol collector
 add_executable(ingest-symbol-collector
     tests/ingest/test_ingest_symbol_collector.cpp
@@ -756,6 +1296,20 @@ target_compile_definitions(ingest-stmt-lowerer
         WOLF_SV_INGEST_STMT_DATA_PATH="${WOLF_SV_INGEST_TEST_DATA_DIR}/stmt_lowerer.sv"
 )
 register_test_exe(ingest-stmt-lowerer)
+
+# ingest: expression width boundaries
+add_executable(ingest-expression-width
+    tests/ingest/test_ingest_expression_width.cpp
+)
+target_link_libraries(ingest-expression-width
+    PRIVATE
+        wolvrix-lib
+)
+target_compile_definitions(ingest-expression-width
+    PRIVATE
+        WOLVRIX_INGEST_EXPRESSION_WIDTH_DATA_PATH="${WOLF_SV_INGEST_TEST_DATA_DIR}/expression_width.sv"
+)
+register_test_exe(ingest-expression-width)
 
 # ingest: stmt lowerer error paths
 add_executable(ingest-stmt-lowerer-errors
@@ -857,6 +1411,20 @@ target_compile_definitions(ingest-graph-assembly-register-init
 )
 register_test_exe(ingest-graph-assembly-register-init)
 
+# ingest: generate block scope declarations
+add_executable(ingest-generate-scope
+    tests/ingest/test_ingest_generate_scope.cpp
+)
+target_link_libraries(ingest-generate-scope
+    PRIVATE
+        wolvrix-lib
+)
+target_compile_definitions(ingest-generate-scope
+    PRIVATE
+        WOLF_SV_INGEST_GENERATE_SCOPE_DATA_PATH="${WOLF_SV_INGEST_TEST_DATA_DIR}/generate_scope.sv"
+)
+register_test_exe(ingest-generate-scope)
+
 # ingest: graph assembly memory
 add_executable(ingest-graph-assembly-memory
     tests/ingest/test_ingest_graph_assembly_memory.cpp
@@ -898,6 +1466,48 @@ target_compile_definitions(ingest-graph-assembly-aggregate-port-slice
         WOLF_SV_INGEST_GRAPH_ASSEMBLY_AGGREGATE_PORT_SLICE_DATA_PATH="${WOLF_SV_INGEST_TEST_DATA_DIR}/graph_assembly_aggregate_port_slice.sv"
 )
 register_test_exe(ingest-graph-assembly-aggregate-port-slice)
+
+# ingest: struct array field-wise expression lowering (stage-07.1)
+add_executable(ingest-struct-array-fieldwise
+    tests/ingest/test_ingest_struct_array_fieldwise.cpp
+)
+target_link_libraries(ingest-struct-array-fieldwise
+    PRIVATE
+        wolvrix-lib
+)
+target_compile_definitions(ingest-struct-array-fieldwise
+    PRIVATE
+        WOLF_SV_INGEST_STRUCT_ARRAY_FIELDWISE_DATA_PATH="${WOLF_SV_INGEST_TEST_DATA_DIR}/ingest_struct_array_fieldwise.sv"
+)
+register_test_exe(ingest-struct-array-fieldwise)
+
+# ingest: input-port array element read must slice the port value (stage-07.1)
+add_executable(ingest-port-array-elem-read
+    tests/ingest/test_ingest_port_array_elem_read.cpp
+)
+target_link_libraries(ingest-port-array-elem-read
+    PRIVATE
+        wolvrix-lib
+)
+target_compile_definitions(ingest-port-array-elem-read
+    PRIVATE
+        WOLF_SV_INGEST_PORT_ARRAY_ELEM_READ_DATA_PATH="${WOLF_SV_INGEST_TEST_DATA_DIR}/ingest_port_array_elem_read.sv"
+)
+register_test_exe(ingest-port-array-elem-read)
+
+# ingest: struct-array field reads in packed instance input connections
+add_executable(ingest-instance-struct-array-field-read
+    tests/ingest/test_ingest_instance_struct_array_field_read.cpp
+)
+target_link_libraries(ingest-instance-struct-array-field-read
+    PRIVATE
+        wolvrix-lib
+)
+target_compile_definitions(ingest-instance-struct-array-field-read
+    PRIVATE
+        WOLF_SV_INGEST_INSTANCE_STRUCT_ARRAY_FIELD_READ_DATA_PATH="${WOLF_SV_INGEST_TEST_DATA_DIR}/ingest_instance_struct_array_field_read.sv"
+)
+register_test_exe(ingest-instance-struct-array-field-read)
 
 # ingest: graph assembly dpi/display
 add_executable(ingest-graph-assembly-dpi-display

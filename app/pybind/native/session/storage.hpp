@@ -26,8 +26,8 @@ namespace wolvrix::app::pybind
 
     bool readFileText(const std::string &path, std::string &out, std::string &error);
 
-    std::vector<wolvrix::lib::diag::Diagnostic> singleDiagnostic(
-        wolvrix::lib::diag::DiagnosticKind kind,
+    std::vector<wolvrix::lib::core::Diagnostic> singleDiagnostic(
+        wolvrix::lib::core::DiagnosticKind kind,
         std::string message,
         std::string passName = {},
         std::string context = {});
@@ -37,19 +37,19 @@ namespace wolvrix::app::pybind
     std::string sessionValueKind(const SessionHandle &session, std::string_view key);
     const slang::SourceManager *sessionDesignSourceManager(const SessionHandle &session,
                                                            std::string_view key);
-    wolvrix::lib::grh::Design *sessionDesign(SessionHandle &session, std::string_view key);
+    wolvrix::lib::core::Design *sessionDesign(SessionHandle &session, std::string_view key);
 
     bool ensureSessionInsertable(const SessionHandle &session,
                                  std::string_view key,
                                  bool replace,
                                  std::string &error);
     void sessionEraseKey(SessionHandle &session, std::string_view key);
-    wolvrix::lib::transform::SessionStore cloneSessionStore(
-        const wolvrix::lib::transform::SessionStore &source);
+    wolvrix::lib::core::SessionStore cloneSessionStore(
+        const wolvrix::lib::core::SessionStore &source);
 
     bool parseStringList(PyObject *obj, std::vector<std::string> &out, std::string &error);
-    wolvrix::lib::LogLevel parseLogLevel(std::string_view text, bool &ok);
-    wolvrix::lib::store::JsonPrintMode parseJsonMode(std::string_view text, bool &ok);
+    wolvrix::lib::core::LogLevel parseLogLevel(std::string_view text, bool &ok);
+    wolvrix::lib::core::JsonPrintMode parseJsonMode(std::string_view text, bool &ok);
 
 } // namespace wolvrix::app::pybind
 

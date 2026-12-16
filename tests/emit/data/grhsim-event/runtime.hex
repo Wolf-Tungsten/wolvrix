@@ -1,0 +1,4 @@
+// Initial value and an address change.
+@0
+1234_5678_9abc_def0_1234 /* cross the 64-bit boundary */
+@2 DEADBEEF0123456789AB

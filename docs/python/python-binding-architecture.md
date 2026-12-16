@@ -104,6 +104,16 @@ In this example, `stats.dut` is produced by one native stage and then consumed b
 
 ## Core Workflow
 
+Simulation follows this same workflow on an ordinary `design` key. Use
+`run_pass("grh-to-grhsim", ...)`, the simulation transforms and
+`emit_grhsim_cpu_st_cpp(...)` in the same session. `split-compute-nba`
+publishes a typed NbaSchedule bound to the current graph instance and revision.
+Run `split-compute-nba` again after loading a completed event checkpoint. The schedule
+is a session artifact. The independent `lower_grhsim`,
+`run_grhsim_pass`, `run_grhsim_pipeline`, `load_grhsim`, `store_grhsim` and
+`list_grhsim_passes` APIs have been removed from both Python and native exports.
+See the [simulation workflow](../grhsim.md) for stages, checkpoints and options.
+
 The normal workflow looks like this:
 
 1. read or load a design into the session
@@ -153,6 +163,12 @@ sess.read_sv("top.sv", out_design="design.main")
 sess.clone_design(design="design.main", out_design="design.copy")
 sess.run_pass("stats", design="design.main", out_stats="stats.main")
 ```
+
+The native `read_sv` action delegates to the shared ingest driver. A design key
+retains all frontend source owners, and cloning/copying shares those owners.
+Reading with `replace=True` publishes only a successful result, so an ingest
+error preserves the old session value. See [ingest ownership](../ingest/reading.md)
+for the C++ request boundary and current frontend support.
 
 This keeps calls readable:
 
@@ -227,6 +243,10 @@ sess.run_pass(
 ```
 
 There is no separate pipeline API. A pipeline is simply multiple `run_pass(...)` calls in sequence.
+
+`run_pass("grh.verify")` runs the structural GRH verifier (array shape invariants, declaration
+op attributes, instance port width/shape matching). It is read-only and reports violations as
+diagnostics.
 
 ### Store And Emit
 

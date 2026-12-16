@@ -5,12 +5,16 @@
 namespace wolvrix::lib::transform
 {
 
-    class LatchTransparentReadPass : public Pass
+    class LatchTransparentReadPass : public core::Pass
     {
     public:
         LatchTransparentReadPass();
 
-        PassResult run() override;
+        core::PassResult run() override;
+        bool allowsFusedGraphPipeline() const noexcept override { return true; }
+        std::unique_ptr<core::Pass> cloneGraphKernel() const override {
+            return std::make_unique<LatchTransparentReadPass>();
+        }
     };
 
 } // namespace wolvrix::lib::transform

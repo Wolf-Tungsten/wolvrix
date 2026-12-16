@@ -1,6 +1,6 @@
 #include "native/session/storage.hpp"
 
-#include "slang/ast/Compilation.h"
+#include "ingest/sv.hpp"
 
 #include <cctype>
 #include <fstream>
@@ -57,13 +57,13 @@ namespace wolvrix::app::pybind
         return true;
     }
 
-    std::vector<wolvrix::lib::diag::Diagnostic> singleDiagnostic(
-        wolvrix::lib::diag::DiagnosticKind kind,
+    std::vector<wolvrix::lib::core::Diagnostic> singleDiagnostic(
+        wolvrix::lib::core::DiagnosticKind kind,
         std::string message,
         std::string passName,
         std::string context)
     {
-        std::vector<wolvrix::lib::diag::Diagnostic> diagnostics;
+        std::vector<wolvrix::lib::core::Diagnostic> diagnostics;
         diagnostics.emplace_back(kind, std::move(passName), std::move(message), std::move(context));
         return diagnostics;
     }
@@ -117,14 +117,14 @@ namespace wolvrix::app::pybind
     {
         const std::string ownedKey(key);
         auto it = session.designs.find(ownedKey);
-        if (it == session.designs.end() || !it->second.compilation)
+        if (it == session.designs.end())
         {
             return nullptr;
         }
-        return it->second.compilation->getSourceManager();
+        return wolvrix::lib::ingest::svSourceManager(it->second.sourceOwners);
     }
 
-    wolvrix::lib::grh::Design *sessionDesign(SessionHandle &session, std::string_view key)
+    wolvrix::lib::core::Design *sessionDesign(SessionHandle &session, std::string_view key)
     {
         const std::string ownedKey(key);
         auto it = session.designs.find(ownedKey);
@@ -140,6 +140,13 @@ namespace wolvrix::app::pybind
                                  bool replace,
                                  std::string &error)
     {
+        if (replace) {
+            const auto exchange = session.semanticExchanges.find(std::string(key));
+            if (exchange != session.semanticExchanges.end() && !exchange->second.empty()) {
+                error = "finish the active SemanticNode exchange before replacing its design";
+                return false;
+            }
+        }
         if (key.empty())
         {
             error = "key must be non-empty";
@@ -156,15 +163,16 @@ namespace wolvrix::app::pybind
     void sessionEraseKey(SessionHandle &session, std::string_view key)
     {
         const std::string ownedKey(key);
+        session.semanticExchanges.erase(ownedKey);
         session.designs.erase(ownedKey);
         session.nativeValues.erase(ownedKey);
         session.pythonValues.erase(ownedKey);
     }
 
-    wolvrix::lib::transform::SessionStore cloneSessionStore(
-        const wolvrix::lib::transform::SessionStore &source)
+    wolvrix::lib::core::SessionStore cloneSessionStore(
+        const wolvrix::lib::core::SessionStore &source)
     {
-        wolvrix::lib::transform::SessionStore clone;
+        wolvrix::lib::core::SessionStore clone;
         for (const auto &[key, slot] : source)
         {
             if (!slot)
@@ -213,7 +221,7 @@ namespace wolvrix::app::pybind
         return true;
     }
 
-    wolvrix::lib::LogLevel parseLogLevel(std::string_view text, bool &ok)
+    wolvrix::lib::core::LogLevel parseLogLevel(std::string_view text, bool &ok)
     {
         ok = true;
         std::string lowered(text);
@@ -223,33 +231,33 @@ namespace wolvrix::app::pybind
         }
         if (lowered == "trace")
         {
-            return wolvrix::lib::LogLevel::Trace;
+            return wolvrix::lib::core::LogLevel::Trace;
         }
         if (lowered == "debug")
         {
-            return wolvrix::lib::LogLevel::Debug;
+            return wolvrix::lib::core::LogLevel::Debug;
         }
         if (lowered == "info")
         {
-            return wolvrix::lib::LogLevel::Info;
+            return wolvrix::lib::core::LogLevel::Info;
         }
         if (lowered == "warn" || lowered == "warning")
         {
-            return wolvrix::lib::LogLevel::Warn;
+            return wolvrix::lib::core::LogLevel::Warn;
         }
         if (lowered == "error")
         {
-            return wolvrix::lib::LogLevel::Error;
+            return wolvrix::lib::core::LogLevel::Error;
         }
         if (lowered == "off")
         {
-            return wolvrix::lib::LogLevel::Off;
+            return wolvrix::lib::core::LogLevel::Off;
         }
         ok = false;
-        return wolvrix::lib::LogLevel::Warn;
+        return wolvrix::lib::core::LogLevel::Warn;
     }
 
-    wolvrix::lib::store::JsonPrintMode parseJsonMode(std::string_view text, bool &ok)
+    wolvrix::lib::core::JsonPrintMode parseJsonMode(std::string_view text, bool &ok)
     {
         ok = true;
         std::string lowered(text);
@@ -259,18 +267,18 @@ namespace wolvrix::app::pybind
         }
         if (lowered == "compact")
         {
-            return wolvrix::lib::store::JsonPrintMode::Compact;
+            return wolvrix::lib::core::JsonPrintMode::Compact;
         }
         if (lowered == "pretty")
         {
-            return wolvrix::lib::store::JsonPrintMode::Pretty;
+            return wolvrix::lib::core::JsonPrintMode::Pretty;
         }
         if (lowered == "pretty-compact" || lowered == "pretty_compact")
         {
-            return wolvrix::lib::store::JsonPrintMode::PrettyCompact;
+            return wolvrix::lib::core::JsonPrintMode::PrettyCompact;
         }
         ok = false;
-        return wolvrix::lib::store::JsonPrintMode::PrettyCompact;
+        return wolvrix::lib::core::JsonPrintMode::PrettyCompact;
     }
 
 } // namespace wolvrix::app::pybind

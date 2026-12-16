@@ -2,11 +2,12 @@
 
 ## 功能概述
 
-`slice-index-const` pass 将常量索引的动态切片（`kSliceDynamic`）转换为静态切片（`kSliceStatic`），以便后续优化。
+`slice-index-const` pass 将位偏移为常量的动态位切片（`grh.sliceDynamic`）转换为静态位切片（`grh.sliceStatic`），以便后续优化。
+数组访问 `grh.sliceArray` 保留原操作，即使所有下标都是常量；其 shape 信息供后续数组寻址使用。
 
 ## 详细说明
 
-动态切片操作在编译时索引已知的情况下，可以转换为等效的静态切片操作。这种转换允许后续 passes 进行更多的常量传播和优化。
+动态位切片操作在编译时位偏移已知的情况下，可以转换为等效的静态位切片操作。这种转换允许后续 passes 进行更多的常量传播和优化。
 
 ### 转换条件
 
@@ -22,21 +23,21 @@
 pass 可以计算以下类型的常量表达式：
 
 - 常量字面量（如 `8'hFF`、`32'd100`）
-- 赋值传播（`kAssign`）
-- 静态切片（`kSliceStatic`）
-- 连接操作（`kConcat`）
-- 算术运算（`kAdd`、`kSub`、`kMul`、`kShl`、`kLShr`）
+- 赋值传播（`grh.assign`）
+- 静态切片（`grh.sliceStatic`）
+- 连接操作（`grh.concat`）
+- 算术运算（`grh.add`、`grh.sub`、`grh.mul`、`grh.shl`、`grh.lShr`）
 
 ## 转换效果
 
 转换前：
 ```
-%result = kSliceDynamic %base, %index { sliceWidth = 8 }
+%result = grh.sliceDynamic %base, %index { sliceWidth = 8 }
 ```
 
 转换后（假设 `%index` 计算为 16）：
 ```
-%result = kSliceStatic %base { sliceStart = 16, sliceEnd = 23 }
+%result = grh.sliceStatic %base { sliceStart = 16, sliceEnd = 23 }
 ```
 
 ## 使用示例

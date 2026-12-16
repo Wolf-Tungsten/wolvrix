@@ -19,13 +19,13 @@ namespace wolvrix::lib::transform
         std::size_t splitStopThreshold = 8;
     };
 
-    class HrbcutPass : public Pass
+    class HrbcutPass : public core::Pass
     {
     public:
         HrbcutPass();
         explicit HrbcutPass(HrbcutOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
     private:
         HrbcutOptions options_;

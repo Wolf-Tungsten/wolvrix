@@ -1,0 +1,876 @@
+#include "local-rules.hpp"
+
+#include "core/attributes.hpp"
+#include "core/detail/firrtl_provenance.hpp"
+#include "core/op_definition.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <limits>
+
+namespace wolvrix::lib::transform::simplify {
+
+using namespace core;
+using partition::LocalExpression;
+using partition::LocalMember;
+using partition::LocalSelect;
+namespace op = dialect::grh::op;
+
+namespace {
+
+constexpr std::int32_t unknownWidth = std::numeric_limits<std::int32_t>::max();
+constexpr std::int32_t maxKnownBits = 4096;
+
+bool supportsKnownBits(const Graph& graph, ValueId value)
+{
+    return scalarLogic(graph, value) && graph.valueWidth(value) <= maxKnownBits;
+}
+
+bool sameNativeType(const Graph& graph, ValueId first, ValueId second)
+{
+    return nativeScalar(graph, first) && nativeScalar(graph, second) &&
+           graph.valueWidth(first) == graph.valueWidth(second) &&
+           graph.valueSigned(first) == graph.valueSigned(second);
+}
+
+bool booleanResult(OperationKind kind)
+{
+    switch (kind) {
+    case op::eq: case op::ne: case op::caseEq: case op::caseNe:
+    case op::wildcardEq: case op::wildcardNe: case op::lt: case op::le: case op::gt: case op::ge:
+    case op::logicAnd: case op::logicOr: case op::logicNot:
+    case op::reduceAnd: case op::reduceOr: case op::reduceXor:
+    case op::reduceNor: case op::reduceNand: case op::reduceXnor:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool commonExpression(OperationKind kind)
+{
+    if (booleanResult(kind))
+        return true;
+    switch (kind) {
+    case op::constant: case op::assign:
+    case op::add: case op::sub: case op::mul: case op::div: case op::mod:
+    case op::bitAnd: case op::bitOr: case op::bitXor: case op::bitXnor: case op::bitNot:
+    case op::shl: case op::lShr: case op::aShr: case op::mux:
+    case op::concat: case op::replicate: case op::sliceStatic: case op::sliceDynamic: case op::sliceArray:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::int32_t boundedWidth(int64_t width)
+{
+    return static_cast<std::int32_t>(std::clamp<int64_t>(width, 0, unknownWidth));
+}
+
+std::optional<std::uint64_t> constantBits(const Graph& graph, OperationId operation, ValueId result)
+{
+    const auto text = readAttribute<std::string>(graph, operation, "constValue");
+    if (!text)
+        return std::nullopt;
+    return localConstantBits(*text, graph.valueWidth(result), graph.valueSigned(result)).getRawPtr()[0];
+}
+
+} // namespace
+
+std::optional<slang::SVInt> logicConstant(const Graph& graph, ValueId value)
+{
+    // Keep each intermediate type. A narrowing or signedness change can
+    // affect every subsequent extension, even across a node boundary.
+    ValueId views[16];
+    std::size_t depth = 0;
+    while (value && supportsKnownBits(graph, value) && graph.valueWidth(value) > 0) {
+        const auto def = graph.valueDef(value);
+        if (!def)
+            break;
+        if (graph.opKind(def) == op::constant) {
+            const auto text = readAttribute<std::string>(graph, def, "constValue");
+            if (!text)
+                break;
+            auto bits = localConstantBits(*text, graph.valueWidth(value), graph.valueSigned(value));
+            while (depth) {
+                bits.setSigned(graph.valueSigned(value));
+                value = views[--depth];
+                bits = bits.resize(graph.valueWidth(value));
+            }
+            bits.setSigned(false);
+            return bits;
+        }
+        if (graph.opKind(def) != op::assign || depth == std::size(views) || graph.opOperands(def).size() != 1)
+            break;
+        views[depth++] = value;
+        value = graph.opOperands(def).front();
+    }
+    return std::nullopt;
+}
+
+bool constantZero(const Graph& graph, ValueId value)
+{
+    const auto bits = logicConstant(graph, value);
+    return bits && !bits->hasUnknown() && !bool(bits->reductionOr());
+}
+
+bool constantEnable(const Graph& graph, ValueId value)
+{
+    const auto bits = logicConstant(graph, value);
+    return bits && bool(bits->reductionOr());
+}
+
+bool removableLocally(const Graph& graph, OperationId operation)
+{
+    const auto kind = graph.opKind(operation);
+    return kind != fixedPoint && (partition::isRead(kind) || operationEffect(graph, operation) == OpEffect::Pure);
+}
+
+std::size_t LocalRules::guardOf(std::size_t member) const
+{
+    return guards_.empty() ? partition::noNode : guards_[member];
+}
+
+bool LocalRules::sameRegion(std::size_t first, std::size_t second) const
+{
+    return expressionRegion(first) == expressionRegion(second);
+}
+
+std::size_t LocalRules::expressionRegion(std::size_t member) const
+{
+    const auto guard = guardOf(member);
+    if (guard != partition::noNode)
+        return node_.members.size() + 1 + guard;
+    return epochs_.empty() ? 0 : epochs_[member];
+}
+
+bool LocalRules::availableIn(ValueId value, std::size_t member) const
+{
+    if (guards_.empty())
+        return true;
+    const auto producer = positions_->find(graph_.valueDef(plan_.canonical(value)));
+    if (producer == positions_->end()) return true;
+    const auto from = guardOf(producer->second);
+    const auto to = guardOf(member);
+    if (from == partition::noNode || from == to) return true;
+    // Only a recorded write owner implies the disjunction. In particular,
+    // an unguarded expression cannot reuse a conditional assignment.
+    if (from < node_.members.size() || to >= node_.members.size() || !plan_.guards) return false;
+    const auto& targets = plan_.guards->shared.at(from - node_.members.size()).targets;
+    return std::ranges::find(targets, to) != targets.end();
+}
+
+void LocalRules::simplifyArrayCreateRead(std::size_t index, std::size_t source, ValueId result,
+                                        std::span<const ValueId> args, OperationId create)
+{
+    const auto elements = graph_.opOperands(create);
+    const auto* constant = fact(args[1]);
+    std::optional<std::uint64_t> selected = constant ? constant->constant : std::nullopt;
+    if (!selected && nativeScalar(graph_, args[1]) && !(retained_ && retained_->contains(args[1]))) {
+        const auto def = graph_.valueDef(args[1]);
+        if (def && graph_.opKind(def) == op::constant)
+            selected = constantBits(graph_, def, args[1]);
+    }
+    if (!selected || *selected >= elements.size())
+        return;
+    auto& rewrite = plan_.members[index];
+    rewrite.replacement = plan_.canonical(elements[*selected]);
+    rewrite.expressionWidth = graph_.valueWidth(result);
+    plan_.members[source].omit = true;
+    ++stats_.aggregateReads;
+}
+
+void LocalRules::importConstants(std::span<const ValueId> args)
+{
+    for (const auto value : args) {
+        if (facts_.contains(value) || (retained_ && retained_->contains(value)) ||
+            positions_->contains(graph_.valueDef(value)))
+            continue;
+        if (auto bits = logicConstant(graph_, value)) {
+            Fact fact{partition::noNode, static_cast<int32_t>(bits->getActiveBits())};
+            if (bits->getBitWidth() <= 64)
+                fact.constant = bits->getRawPtr()[0];
+            fact.bits = KnownBits::constant(std::move(*bits));
+            facts_.emplace(value, std::move(fact));
+        }
+    }
+}
+
+const LocalRules::Fact* LocalRules::fact(ValueId value) const
+{
+    const auto found = facts_.find(plan_.canonical(value));
+    return found == facts_.end() ? nullptr : &found->second;
+}
+
+std::int32_t LocalRules::width(ValueId value) const
+{
+    if (!scalarLogic(graph_, value))
+        return unknownWidth;
+    if (const auto* known = fact(value))
+        return known->width;
+    return graph_.valueWidth(value);
+}
+
+bool LocalRules::published(ValueId value) const
+{
+    return boundaries_.contains(value) || visible_.contains(value) ||
+           (retained_ && retained_->contains(value)) ||
+           graph_.valueIsOutput(value) || graph_.valueIsInout(value);
+}
+
+std::int32_t LocalRules::expressionWidth(OperationId operation, ValueId result, const LocalMember& rewrite,
+                                          std::optional<std::uint64_t> constant) const
+{
+    const auto kind = graph_.opKind(operation);
+    const auto args = graph_.opOperands(operation);
+    const auto resultWidth = graph_.valueWidth(result);
+    if (rewrite.replacement.valid())
+        return width(rewrite.replacement);
+    if (booleanResult(kind))
+        return 1;
+    if (kind == op::mux) {
+        if (const auto* expression = plan_.expression(rewrite);
+            expression && expression->kind == op::mux && expression->parts.empty())
+            return std::bit_width(expression->selectConstants[0] | expression->selectConstants[1]);
+        switch (rewrite.select) {
+        case LocalSelect::MaskTrue: case LocalSelect::MaskFalse:
+            return width(rewrite.selectTrue);
+        case LocalSelect::OnesTrue: case LocalSelect::OnesFalse:
+            // The working mask fills the carrier, including padding bits.
+            return resultWidth < 64 ? unknownWidth : resultWidth;
+        case LocalSelect::None: break;
+        default: return 1;
+        }
+        const auto onTrue = rewrite.selectTrue.valid() ? rewrite.selectTrue : args[1];
+        const auto onFalse = rewrite.selectFalse.valid() ? rewrite.selectFalse : args[2];
+        return std::max(width(onTrue), width(onFalse));
+    }
+    if (constant)
+        return std::bit_width(*constant);
+    if (partition::isRead(kind))
+        return resultWidth; // Stage-two storage is normalized at every state write.
+    if (args.empty())
+        return unknownWidth;
+    const auto first = args.front();
+    if (kind == op::sliceStatic && scalarLogic(graph_, first)) {
+        const auto low = readAttribute<int64_t>(graph_, operation, "sliceStart").value();
+        if (low >= graph_.valueWidth(first) || low <= -static_cast<int64_t>(resultWidth))
+            return 0;
+        if (low >= 0 && graph_.valueWidth(first) <= 64)
+            return boundedWidth(width(first) - low);
+        // Negative slices shift the source left. Unsigned assembly preserves its low bits.
+        if (low < 0 && graph_.valueWidth(first) <= 64)
+            return width(first) == 0 ? 0 : boundedWidth(width(first) - low);
+        return unknownWidth;
+    }
+    if (kind == op::concat || kind == op::replicate) {
+        std::int64_t offset = 0;
+        std::int32_t bound = 0;
+        if (kind == op::replicate && nativeScalar(graph_, first)) {
+            const auto repeats = readAttribute<int64_t>(graph_, operation, "rep").value();
+            if (repeats <= 0 || width(first) == 0)
+                return 0;
+            return boundedWidth(width(first) + (repeats - 1) * graph_.valueWidth(first));
+        }
+        for (auto it = args.rbegin(); it != args.rend(); ++it) {
+            if (!nativeScalar(graph_, *it))
+                return unknownWidth;
+            const auto argWidth = width(*it);
+            if (argWidth > 0)
+                bound = std::max(bound, boundedWidth(offset + argWidth));
+            offset += graph_.valueWidth(*it);
+        }
+        return bound;
+    }
+    if (!nativeScalar(graph_, first))
+        return unknownWidth;
+    const auto firstWidth = width(first);
+    const auto negative = graph_.valueSigned(first) && firstWidth >= graph_.valueWidth(first);
+    if (kind == op::assign)
+        return negative && resultWidth > graph_.valueWidth(first) ? unknownWidth : firstWidth;
+    if (kind == op::lShr || kind == op::sliceDynamic || (kind == op::aShr && !negative))
+        return firstWidth;
+    if (kind == op::shl) {
+        if (firstWidth == 0)
+            return 0;
+        if (const auto* shift = fact(args[1]); shift && shift->constant) {
+            const auto limit = std::max(graph_.valueWidth(first), resultWidth);
+            if (*shift->constant >= static_cast<std::uint64_t>(limit))
+                return 0;
+            return boundedWidth(static_cast<int64_t>(firstWidth) + *shift->constant);
+        }
+        return unknownWidth;
+    }
+    if (args.size() != 2 || !nativeScalar(graph_, args[1]))
+        return unknownWidth;
+    const auto second = args[1];
+    const auto secondWidth = width(second);
+    const bool signedOperands = graph_.valueSigned(first) && graph_.valueSigned(second);
+    const bool secondNegative = graph_.valueSigned(second) && secondWidth >= graph_.valueWidth(second);
+    const auto left = signedOperands && negative ? unknownWidth : firstWidth;
+    const auto right = signedOperands && secondNegative ? unknownWidth : secondWidth;
+    switch (kind) {
+    case op::bitAnd: return std::min(left, right);
+    case op::bitOr: case op::bitXor: return std::max(left, right);
+    case op::add:
+        if (left == 0 || right == 0)
+            return std::max(left, right);
+        return boundedWidth(static_cast<int64_t>(std::max(left, right)) + 1);
+    case op::mul:
+        if (left == 0 || right == 0)
+            return 0;
+        return boundedWidth(static_cast<int64_t>(left) + right);
+    case op::div: case op::mod:
+        return signedOperands && (negative || secondNegative) ? unknownWidth : firstWidth;
+    default:
+        return unknownWidth;
+    }
+}
+
+void LocalRules::planSelect(std::size_t index, std::span<const ValueId> args, ValueId result,
+                             LocalMember& rewrite)
+{
+    const auto condition = plan_.canonical(args[0]);
+    const auto simplify = [&](ValueId branch, bool onTrue) {
+        const auto* known = fact(branch);
+        if (!known || known->member == partition::noNode || !sameRegion(index, known->member))
+            return ValueId{};
+        const auto producer = node_.members[known->member];
+        if (graph_.opKind(producer) != op::mux)
+            return ValueId{};
+        const auto inner = graph_.opOperands(producer);
+        if (plan_.canonical(inner[0]) != condition)
+            return ValueId{};
+        const auto& innerRewrite = plan_.members[known->member];
+        if (innerRewrite.replacement || innerRewrite.expression >= 0)
+            return ValueId{};
+        const auto innerReplacement = onTrue ? innerRewrite.selectTrue : innerRewrite.selectFalse;
+        const auto selected = innerRewrite.select == LocalSelect::None && innerReplacement.valid()
+            ? innerReplacement : inner[onTrue ? 1 : 2];
+        if (!sameNativeType(graph_, branch, selected) || !availableIn(selected, index))
+            return ValueId{};
+        return selected;
+    };
+    rewrite.selectTrue = simplify(args[1], true);
+    rewrite.selectFalse = simplify(args[2], false);
+    if (rewrite.selectTrue.valid() || rewrite.selectFalse.valid())
+        ++stats_.selectChains;
+
+    const auto onTrue = rewrite.selectTrue.valid() ? rewrite.selectTrue : args[1];
+    const auto onFalse = rewrite.selectFalse.valid() ? rewrite.selectFalse : args[2];
+    const auto size = graph_.valueWidth(result);
+    if (size < 1 || !nativeScalar(graph_, result) || !nativeScalar(graph_, condition) ||
+        !nativeScalar(graph_, onTrue) || !nativeScalar(graph_, onFalse))
+        return;
+
+    const auto* trueFact = fact(onTrue);
+    const auto* falseFact = fact(onFalse);
+    const auto trueConstant = trueFact ? trueFact->constant : std::nullopt;
+    const auto falseConstant = falseFact ? falseFact->constant : std::nullopt;
+    if (size > 1 || width(onTrue) > 1 || width(onFalse) > 1) {
+        const auto ones = UINT64_MAX >> (64 - size);
+        if (trueConstant && falseConstant) {
+            LocalExpression expression{op::mux};
+            expression.selectConstants = {*falseConstant & ones, *trueConstant & ones};
+            if (expression.selectConstants[0] == expression.selectConstants[1]) {
+                expression.kind = op::constant;
+                expression.literal = std::to_string(size) + "'d" + std::to_string(expression.selectConstants[0]);
+            } else {
+                expression.condition = condition;
+            }
+            saveLocalExpression(plan_, rewrite, std::move(expression));
+            rewrite.selectTrue = {};
+        } else if (falseConstant && (*falseConstant == 0 || *falseConstant == ones)) {
+            rewrite.select = *falseConstant ? LocalSelect::OnesFalse : LocalSelect::MaskTrue;
+            rewrite.selectTrue = onTrue;
+        } else if (trueConstant && (*trueConstant == 0 || *trueConstant == ones)) {
+            rewrite.select = *trueConstant ? LocalSelect::OnesTrue : LocalSelect::MaskFalse;
+            rewrite.selectTrue = onFalse;
+        } else {
+            return;
+        }
+    } else if (trueConstant && falseConstant && *trueConstant != *falseConstant) {
+        rewrite.select = *trueConstant ? LocalSelect::Condition : LocalSelect::NotCondition;
+        rewrite.selectTrue = {};
+    } else if (trueConstant) {
+        rewrite.select = *trueConstant ? LocalSelect::Or : LocalSelect::AndNot;
+        rewrite.selectTrue = onFalse;
+    } else if (falseConstant) {
+        rewrite.select = *falseConstant ? LocalSelect::OrNot : LocalSelect::And;
+        rewrite.selectTrue = onTrue;
+    } else {
+        return;
+    }
+    rewrite.selectFalse = {};
+    ++stats_.selectLogic;
+}
+
+ValueId LocalRules::commonValue(OperationId operation, ValueId result, const Expression& expression)
+{
+    const auto args = graph_.opOperands(operation);
+    auto hash = static_cast<std::size_t>(expression.kind);
+    const auto add = [&](std::size_t field) {
+        hash ^= field + 0x9e3779b9U + (hash << 6) + (hash >> 2);
+    };
+    add(expression.width);
+    add(expression.isSigned);
+    add(std::hash<std::uint64_t>{}(expression.parameter));
+    add(OperationIdHash{}(expression.state));
+    add(expression.region);
+    add(expression.stateVersion);
+    for (const auto arg : args)
+        add(ValueIdHash{}(plan_.canonical(arg)));
+    const auto [first, last] = expressions_.equal_range(hash);
+    for (auto candidate = first; candidate != last; ++candidate) {
+        const auto& entry = candidate->second;
+        if (entry.expression == expression &&
+            std::ranges::equal(args, graph_.opOperands(entry.operation), [&](ValueId left, ValueId right) {
+                return plan_.canonical(left) == plan_.canonical(right);
+            }))
+            return entry.result;
+    }
+    expressions_.emplace(hash, AvailableExpression{expression, operation, result});
+    return {};
+}
+
+KnownBits LocalRules::bits(ValueId value) const
+{
+    if (const auto* known = fact(value); known && known->bits)
+        return *known->bits;
+    return KnownBits(graph_.valueWidth(value));
+}
+
+std::optional<KnownBits> LocalRules::knownResult(OperationId operation, ValueId result,
+                                                  const LocalMember& rewrite) const
+{
+    const auto kind = graph_.opKind(operation);
+    const auto args = graph_.opOperands(operation);
+    const auto size = graph_.valueWidth(result);
+    const auto zero = [&] { return KnownBits::constant(slang::SVInt(size, 0, false)); };
+    const auto boolean = [&](std::optional<bool> value) -> KnownBits {
+        if (value)
+            return KnownBits::constant(slang::SVInt(size, *value, false));
+        return KnownBits(1).resize(size);
+    };
+    if (rewrite.replacement)
+        return bits(rewrite.replacement);
+    if (kind == op::constant)
+        return KnownBits::constant(localConstantBits(
+            readAttribute<std::string>(graph_, operation, "constValue").value(),
+            size, graph_.valueSigned(result)));
+    if (args.empty() || !std::ranges::all_of(args, [&](ValueId arg) { return supportsKnownBits(graph_, arg); }))
+        return std::nullopt;
+
+    const auto first = args.front();
+    if (kind == op::assign)
+        return bits(first).resize(size, graph_.valueSigned(first));
+    if (kind == op::bitNot) {
+        auto value = bits(first);
+        if (size <= graph_.valueWidth(first))
+            return KnownBits{std::move(value.one), std::move(value.zero)}.resize(size);
+        return std::nullopt;
+    }
+    if (kind == op::sliceStatic)
+        return bits(first).slice(readAttribute<int64_t>(graph_, operation, "sliceStart").value(), size);
+    if (kind == op::concat) {
+        auto resultBits = zero();
+        int offset = 0;
+        for (auto it = args.rbegin(); it != args.rend() && offset < size; ++it) {
+            const auto partWidth = std::min(graph_.valueWidth(*it), size - offset);
+            const auto part = bits(*it).resize(partWidth);
+            resultBits.zero.set(offset + partWidth - 1, offset, part.zero);
+            resultBits.one.set(offset + partWidth - 1, offset, part.one);
+            offset += partWidth;
+        }
+        return resultBits;
+    }
+    if (kind == op::mux) {
+        const auto onTrue = bits(args[1]).resize(size);
+        const auto onFalse = bits(args[2]).resize(size);
+        if (const auto test = bits(first).truth())
+            return *test ? onTrue : onFalse;
+        return KnownBits{onTrue.zero & onFalse.zero, onTrue.one & onFalse.one};
+    }
+    if (kind == op::logicNot || kind == op::reduceOr || kind == op::reduceNor) {
+        auto test = bits(first).truth();
+        if (test && kind != op::reduceOr)
+            test = !*test;
+        return boolean(test);
+    }
+    if (kind == op::reduceAnd || kind == op::reduceNand) {
+        const auto value = bits(first);
+        if (bool(value.zero.reductionOr()))
+            return boolean(kind == op::reduceNand);
+        if (bool(value.one.reductionAnd()))
+            return boolean(kind == op::reduceAnd);
+        return boolean(std::nullopt);
+    }
+    if (args.size() != 2)
+        return booleanResult(kind) ? std::optional<KnownBits>(boolean(std::nullopt)) : std::nullopt;
+    const auto second = args[1];
+    const auto sign = graph_.valueSigned(first) && graph_.valueSigned(second);
+    if (kind == op::bitAnd || kind == op::bitOr || kind == op::bitXor || kind == op::bitXnor)
+        return localBitwise(kind, bits(first).resize(size, sign), bits(second).resize(size, sign));
+    if (kind == op::shl || kind == op::lShr || kind == op::aShr || kind == op::sliceDynamic) {
+        const auto shift = bits(second);
+        if (!shift.complete())
+            return std::nullopt;
+        const auto sourceWidth = graph_.valueWidth(first);
+        const auto width = kind == op::shl ? std::max(sourceWidth, size) : sourceWidth;
+        const auto amount = std::min<uint64_t>(shift.one.as<uint64_t>().value_or(UINT64_MAX), width);
+        const auto source = bits(first).resize(width);
+        if (kind == op::shl)
+            return KnownBits{~((~source.zero).shl(amount)), source.one.shl(amount)}.resize(size);
+        if (kind != op::aShr || !graph_.valueSigned(first))
+            return KnownBits{~((~source.zero).lshr(amount)), source.one.lshr(amount)}.resize(size);
+        const auto arithmetic = [&](const slang::SVInt& value) {
+            auto shifted = value;
+            // Keep at least the original sign bit when saturating the amount.
+            shifted.setSigned(true);
+            shifted = shifted.ashr(std::min<uint64_t>(amount, width - 1));
+            shifted.setSigned(false);
+            return shifted;
+        };
+        return KnownBits{arithmetic(source.zero), arithmetic(source.one)}.resize(size, true);
+    }
+    if (kind == op::logicAnd || kind == op::logicOr) {
+        const auto a = bits(first).truth();
+        const auto b = bits(second).truth();
+        if (kind == op::logicAnd) {
+            if ((a && !*a) || (b && !*b))
+                return boolean(false);
+            return boolean(a && b ? std::optional<bool>(*a && *b) : std::nullopt);
+        }
+        if ((a && *a) || (b && *b))
+            return boolean(true);
+        return boolean(a && b ? std::optional<bool>(*a || *b) : std::nullopt);
+    }
+    if (!booleanResult(kind))
+        return std::nullopt;
+    const auto compareWidth = std::max(graph_.valueWidth(first), graph_.valueWidth(second));
+    const auto a = bits(first).resize(compareWidth, sign);
+    const auto b = bits(second).resize(compareWidth, sign);
+    switch (kind) {
+    case op::eq: case op::caseEq: case op::wildcardEq:
+    case op::ne: case op::caseNe: case op::wildcardNe: {
+        const bool equal = kind == op::eq || kind == op::caseEq || kind == op::wildcardEq;
+        if (plan_.canonical(first) == plan_.canonical(second))
+            return boolean(equal);
+        if (bool(((a.zero & b.one) | (a.one & b.zero)).reductionOr()))
+            return boolean(!equal);
+        if (a.complete() && b.complete())
+            return boolean(equal);
+        return boolean(std::nullopt);
+    }
+    case op::lt: case op::le: case op::gt: case op::ge: {
+        if (!a.complete() || !b.complete())
+            return boolean(std::nullopt);
+        auto left = a.one;
+        auto right = b.one;
+        left.setSigned(sign);
+        right.setSigned(sign);
+        if (kind == op::lt) return boolean(bool(left < right));
+        if (kind == op::le) return boolean(bool(left <= right));
+        if (kind == op::gt) return boolean(bool(left > right));
+        return boolean(bool(left >= right));
+    }
+    default:
+        return std::nullopt;
+    }
+}
+
+std::int32_t LocalRules::knownExpressionWidth(OperationId operation, ValueId result) const
+{
+    const auto kind = graph_.opKind(operation);
+    if (kind != op::bitAnd && kind != op::bitOr && kind != op::bitXor)
+        return unknownWidth;
+    const auto args = graph_.opOperands(operation);
+    if (!nativeScalar(graph_, args[0]) || !nativeScalar(graph_, args[1]))
+        return unknownWidth;
+    const auto size = std::max({graph_.valueWidth(result), graph_.valueWidth(args[0]), graph_.valueWidth(args[1])});
+    const bool sign = graph_.valueSigned(args[0]) && graph_.valueSigned(args[1]);
+    if (sign)
+        return unknownWidth;
+    const auto output = localBitwise(kind, bits(args[0]).resize(size), bits(args[1]).resize(size));
+    return size - output.zero.countLeadingOnes();
+}
+
+ValueId LocalRules::knownIdentity(OperationId operation, ValueId result) const
+{
+    const auto kind = graph_.opKind(operation);
+    const auto args = graph_.opOperands(operation);
+    if (kind != op::mux && kind != op::bitAnd && kind != op::bitOr && kind != op::bitXor)
+        return {};
+    if (!std::ranges::all_of(args, [&](ValueId arg) { return scalarLogic(graph_, arg); }))
+        return {};
+    const auto sameType = [&](ValueId arg) {
+        return graph_.valueWidth(arg) == graph_.valueWidth(result) &&
+               graph_.valueSigned(arg) == graph_.valueSigned(result);
+    };
+    if (kind == op::mux) {
+        const auto condition = bits(args[0]).truth();
+        if (!condition)
+            return {};
+        const auto selected = args[*condition ? 1 : 2];
+        return sameType(selected) ? plan_.canonical(selected) : ValueId{};
+    }
+    const auto size = graph_.valueWidth(result);
+    const auto sign = graph_.valueSigned(args[0]) && graph_.valueSigned(args[1]);
+    for (std::size_t index = 0; index < 2; ++index) {
+        if (!sameType(args[index]))
+            continue;
+        const auto constant = bits(args[1 - index]).resize(size, sign);
+        // Change each bit only where the other input is not the identity.
+        if (!constant.complete())
+            continue;
+        const auto value = bits(args[index]);
+        if ((kind == op::bitAnd && bool((value.zero | constant.one).reductionAnd())) ||
+            (kind == op::bitOr && bool((value.one | constant.zero).reductionAnd())) ||
+            (kind == op::bitXor && !bool(constant.one.reductionOr())))
+            return plan_.canonical(args[index]);
+    }
+    return {};
+}
+
+void LocalRules::planWideSlice(std::size_t index, OperationId operation, ValueId result, LocalMember& rewrite)
+{
+    if (graph_.opKind(operation) != op::sliceStatic)
+        return;
+    const auto value = graph_.opOperands(operation).front();
+    if (!scalarLogic(graph_, value) || graph_.valueWidth(value) <= 64 || published(value))
+        return;
+    const auto* source = fact(value);
+    if (!source || source->member == partition::noNode || !sameRegion(source->member, index))
+        return;
+    const auto& sourceRewrite = plan_.members[source->member];
+    if (sourceRewrite.omit || sourceRewrite.replacement || sourceRewrite.expression >= 0 ||
+        sourceRewrite.select != LocalSelect::None)
+        return;
+    const auto users = graph_.valueUsers(value);
+    if (users.size() != 1 || users.front().operation != operation)
+        return;
+    const auto low = readAttribute<int64_t>(graph_, operation, "sliceStart").value();
+    const auto size = graph_.valueWidth(result);
+    if (low < 0 || low >= graph_.valueWidth(value) || size > graph_.valueWidth(value) - low)
+        return;
+    const auto producer = node_.members[source->member];
+    const auto kind = graph_.opKind(producer);
+    const auto args = graph_.opOperands(producer);
+    if (!std::ranges::all_of(args, [&](ValueId arg) {
+            return scalarLogic(graph_, arg) && availableIn(arg, index);
+        }))
+        return;
+    LocalExpression expression{kind};
+    if (kind == op::concat) {
+        int64_t offset = 0;
+        // If exactly one operand provides the entire slice, no reassembly is needed.
+        for (auto it = args.rbegin(); it != args.rend(); ++it) {
+            const auto operandWidth = graph_.valueWidth(*it);
+            if (offset <= low && low + size <= offset + operandWidth) {
+                expression.parts.push_back({plan_.canonical(*it), static_cast<int32_t>(low - offset), size});
+                break;
+            }
+            offset += operandWidth;
+        }
+        if (expression.parts.empty())
+            return;
+    } else {
+        // Pushing a nonzero shift through a binary operation would duplicate it.
+        if (kind != op::bitNot && (low != 0 ||
+            (kind != op::bitAnd && kind != op::bitOr && kind != op::bitXor &&
+             kind != op::bitXnor && kind != op::mux)))
+            return;
+        const auto inputs = kind == op::mux ? args.subspan(1) : args;
+        if (std::ranges::any_of(inputs, [&](ValueId arg) { return graph_.valueWidth(arg) < low + size; }))
+            return;
+        if (kind == op::mux)
+            expression.condition = plan_.canonical(args.front());
+        for (const auto arg : inputs)
+            expression.parts.push_back({plan_.canonical(arg), static_cast<int32_t>(low), size});
+    }
+    saveLocalExpression(plan_, rewrite, std::move(expression));
+    plan_.members[source->member].omit = true;
+    ++stats_.wideSlices;
+}
+
+void LocalRules::reserve(std::size_t members)
+{
+    facts_.reserve(members);
+    if (options_.cse || options_.loads)
+        expressions_.reserve(members);
+}
+
+void LocalRules::simplifyMember(std::size_t index, OperationId operation, OperationKind kind,
+                                ValueId result, std::span<const ValueId> args, bool native)
+{
+    const auto constant = native && kind == op::constant
+        ? constantBits(graph_, operation, result) : std::nullopt;
+    if (native && options_.cse && commonExpression(kind)) {
+        auto& rewrite = plan_.members[index];
+        if (kind == op::assign && sameNativeType(graph_, args.front(), result) && availableIn(args.front(), index)) {
+            rewrite.replacement = plan_.canonical(args.front());
+            ++stats_.copy;
+        } else if (kind != op::constant || constant) {
+            Expression expression{kind, graph_.valueWidth(result), graph_.valueSigned(result), 0, {}};
+            expression.region = expressionRegion(index);
+            if (constant)
+                expression.parameter = *constant;
+            else if (kind == op::sliceStatic)
+                expression.parameter = readAttribute<int64_t>(graph_, operation, "sliceStart").value();
+            else if (kind == op::replicate)
+                expression.parameter = readAttribute<int64_t>(graph_, operation, "rep").value();
+            rewrite.replacement = commonValue(operation, result, expression);
+            if (rewrite.replacement.valid())
+                ++stats_.cse;
+        }
+    }
+    simplifyExpression(index, operation, result, args, native, constant);
+}
+
+void LocalRules::simplifyReadResult(std::size_t index, OperationId operation, ValueId result,
+                                    std::span<const ValueId> args, bool native)
+{
+    simplifyExpression(index, operation, result, args, native, std::nullopt);
+}
+
+void LocalRules::simplifyExpression(std::size_t index, OperationId operation, ValueId result,
+                                    std::span<const ValueId> args, bool native,
+                                    std::optional<std::uint64_t> constant)
+{
+    auto& rewrite = plan_.members[index];
+    const auto kind = graph_.opKind(operation);
+    if (rewrite.replacement.valid() && !published(result)) {
+        if (core::detail::firrtlProvenanceEnabled()) {
+            if (const auto common = graph_.valueDef(rewrite.replacement))
+                plan_.provenanceAliases[common].push_back(operation);
+        }
+        rewrite.omit = true;
+        plan_.aliases.emplace(result, rewrite.replacement);
+        return;
+    }
+    const auto resultWidth = graph_.valueWidth(result);
+    std::optional<KnownBits> known;
+    if (options_.knownBits && supportsKnownBits(graph_, result)) {
+        if (constant)
+            known = KnownBits::constant(slang::SVInt(resultWidth, *constant, false));
+        else
+            known = knownResult(operation, result, rewrite);
+    }
+    if (known && !rewrite.replacement.valid() && kind != op::constant) {
+        const auto activeBits = known->one.getActiveBits();
+        if (activeBits <= 64 && known->complete()) {
+            LocalExpression expression{op::constant};
+            expression.literal = known->one.toString(slang::LiteralBase::Hex, true, resultWidth);
+            saveLocalExpression(plan_, rewrite, std::move(expression));
+            if (kind == op::mux)
+                ++stats_.knownSelects;
+            else
+                ++stats_.knownConstants;
+        } else if (const auto replacement = knownIdentity(operation, result)) {
+            rewrite.replacement = replacement;
+            if (kind == op::mux)
+                ++stats_.knownSelects;
+            else
+                ++stats_.knownIdentities;
+        }
+    }
+    if (options_.wideSlices && rewrite.expression < 0 && !rewrite.replacement)
+        planWideSlice(index, operation, result, rewrite);
+    if (native && options_.selects && kind == op::mux && !rewrite.replacement && rewrite.expression < 0)
+        planSelect(index, args, result, rewrite);
+
+    auto bound = native ? expressionWidth(operation, result, rewrite, constant) : resultWidth;
+    if (const auto* expression = plan_.expression(rewrite); expression && expression->kind == op::constant) {
+        bound = known ? static_cast<int32_t>(known->one.getActiveBits())
+                      : static_cast<int32_t>(std::bit_width(expression->selectConstants[0]));
+    } else if (known && native && options_.widths && bound > resultWidth &&
+               !rewrite.replacement && rewrite.expression < 0) {
+        const auto knownBound = knownExpressionWidth(operation, result);
+        if (knownBound <= resultWidth) {
+            bound = knownBound;
+            ++stats_.knownMasks;
+        }
+    }
+    if (native && options_.widths && bound <= resultWidth)
+        rewrite.expressionWidth = bound;
+    auto knownConstant = constant;
+    if (rewrite.replacement.valid()) {
+        if (const auto* source = fact(rewrite.replacement))
+            knownConstant = source->constant;
+    }
+    const auto normalized = known ? resultWidth - static_cast<int32_t>(known->zero.countLeadingOnes()) : resultWidth;
+    facts_.emplace(result, Fact{index, std::min(bound, normalized), knownConstant, std::move(known)});
+}
+
+void LocalRules::foldPriorityRun(std::size_t index, ValueId result)
+{
+    if (!nativeScalar(graph_, result) || graph_.valueWidth(result) < 1 || graph_.valueSigned(result)) return;
+    LocalExpression expression{op::mux};
+    auto member = index;
+    while (expression.parts.size() < 64) {
+        const auto operation = node_.members[member];
+        const auto& original = plan_.members[member];
+        if (original.omit || original.replacement || original.expression >= 0 ||
+            graph_.opKind(operation) != op::mux || !sameRegion(index, member)) break;
+        const auto args = graph_.opOperands(operation);
+        if (args.size() != 3 || graph_.opResults(operation).size() != 1) break;
+        const auto* literal = fact(args[1]);
+        if (!literal || !literal->constant || !sameNativeType(graph_, result, args[1]) ||
+            !sameNativeType(graph_, result, args[2]) || graph_.valueWidth(args[0]) != 1 ||
+            !nativeScalar(graph_, args[0]) || !availableIn(args[0], index) || !availableIn(args[2], index)) break;
+        if (expression.parts.empty()) expression.selectConstants[1] = *literal->constant;
+        else if (expression.selectConstants[1] != *literal->constant) break;
+        expression.parts.push_back({plan_.canonical(args[0]), 0, 1});
+        expression.priorityFallback = plan_.canonical(args[2]);
+        const auto* next = fact(args[2]);
+        if (!next || next->member >= member || args[2] != expression.priorityFallback ||
+            published(args[2]) || graph_.valueUsers(args[2]).size() != 1) break;
+        member = next->member;
+    }
+    if (expression.parts.size() < 4) return;
+    auto& rewrite = plan_.members[index];
+    rewrite.selectTrue = {};
+    rewrite.selectFalse = {};
+    rewrite.select = LocalSelect::None;
+    rewrite.expressionWidth = options_.widths ? graph_.valueWidth(result) : -1;
+    ++stats_.selectChains;
+    saveLocalExpression(plan_, rewrite, std::move(expression));
+}
+
+void LocalRules::dropDead()
+{
+    LocalValueSet used;
+    for (std::size_t index = node_.members.size(); index-- > 0;) {
+        auto& rewrite = plan_.members[index];
+        if (rewrite.omit)
+            continue;
+        const auto operation = node_.members[index];
+        const auto results = graph_.opResults(operation);
+        if (!results.empty() && std::ranges::none_of(results, [&](ValueId result) {
+                return published(result) || used.contains(result);
+            }) && removableLocally(graph_, operation)) {
+            rewrite.omit = true;
+            ++stats_.dead;
+            continue;
+        }
+        if (options_.selects && !rewrite.replacement && rewrite.expression < 0 && results.size() == 1 &&
+            graph_.opKind(operation) == op::mux && !core::detail::firrtlProvenanceEnabled())
+            foldPriorityRun(index, results.front());
+        localOperands(graph_, plan_, operation, rewrite, [&](ValueId operand) { used.emplace(operand); });
+    }
+}
+
+void LocalRules::countMaskElisions()
+{
+    for (std::size_t i = 0; i < node_.members.size(); ++i) {
+        const auto& rewrite = plan_.members[i];
+        if (rewrite.omit || rewrite.expressionWidth < 0)
+            continue;
+        const auto results = graph_.opResults(node_.members[i]);
+        if (results.size() == 1 && graph_.valueWidth(results.front()) < 64)
+            ++stats_.maskElisions;
+    }
+}
+
+} // namespace wolvrix::lib::transform::simplify

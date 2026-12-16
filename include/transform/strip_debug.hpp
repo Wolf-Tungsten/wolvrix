@@ -11,13 +11,13 @@ namespace wolvrix::lib::transform
         std::string path;
     };
 
-    class StripDebugPass : public Pass
+    class StripDebugPass : public core::Pass
     {
     public:
         StripDebugPass();
         explicit StripDebugPass(StripDebugOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
     private:
         StripDebugOptions options_;

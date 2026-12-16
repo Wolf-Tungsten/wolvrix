@@ -91,7 +91,7 @@ wolvrix --pass=repcut:-path=SimTop.logic_part:-partition-count=32 input.json
 ## 前置条件
 
 - 推荐在 `xmr-resolve` 之后运行
-- 当前实现要求 graph 中已经没有未处理的 `kSystemTask` / `kDpicCall`
+- 当前实现要求 graph 中已经没有未处理的 `grh.systemTask` / `grh.dpicCall`
 
 ## 注意事项
 

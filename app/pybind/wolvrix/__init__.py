@@ -144,6 +144,57 @@ class Session:
             path=path,
         )
 
+    def read_sources(
+        self,
+        sources: list[dict],
+        *,
+        tops: list[str] | None = None,
+        input_root: str = "",
+        slang_args: list[str] | None = None,
+        firrtl_options: dict | None = None,
+        external_bindings: list[dict] | None = None,
+        out_design: str = "design.main",
+        replace: bool = False,
+        pipeline: str = "ingest",
+    ) -> list[dict]:
+        self._ensure_open()
+        success, diagnostics = _native.session_read_sources(
+            self._capsule, sources=sources, out_design=out_design,
+            tops=tops or [], input_root=input_root, slang_args=slang_args or [],
+            firrtl_options=firrtl_options or {}, external_bindings=external_bindings or [],
+            replace=replace, log_level=self._log_level,
+            **({"pipeline": pipeline} if pipeline != "ingest" else {}),
+        )
+        return self._complete_action(
+            "read_sources", diagnostics, success=bool(success), out_design=out_design,
+        )
+
+    def read_firrtl(
+        self,
+        path: str,
+        *,
+        sv_sources: list[str] | None = None,
+        tops: list[str] | None = None,
+        input_root: str = "",
+        slang_args: list[str] | None = None,
+        firrtl_options: dict | None = None,
+        external_bindings: list[dict] | None = None,
+        out_design: str = "design.main",
+        replace: bool = False,
+        pipeline: str = "ingest",
+    ) -> list[dict]:
+        self._ensure_open()
+        success, diagnostics = _native.session_read_firrtl(
+            self._capsule, path=path, out_design=out_design, sv_sources=sv_sources or [],
+            tops=tops or [], input_root=input_root, slang_args=slang_args or [],
+            firrtl_options=firrtl_options or {}, external_bindings=external_bindings or [],
+            replace=replace, log_level=self._log_level,
+            **({"pipeline": pipeline} if pipeline != "ingest" else {}),
+        )
+        return self._complete_action(
+            "read_firrtl", diagnostics, success=bool(success), out_design=out_design, path=path,
+        )
+
     def read_json_file(
         self,
         path: str,
@@ -210,11 +261,27 @@ class Session:
         design: str,
         args: list[str] | None = None,
         dryrun: bool = False,
-        keep_declared_symbols: bool = True,
+        keep_declared_symbols: bool | None = None,
+        timing_output: str | None = None,
+        stage_event_fd: int | None = None,
+        stage_event_run_id: str | None = None,
+        stage_event_instance: str | None = None,
+        stage_event_boundary: str | None = None,
         **named_args,
     ) -> list[dict]:
         self._ensure_open()
         canonical_name, pass_args = _compile_run_pass(name, args or [], named_args)
+        if keep_declared_symbols is None:
+            keep_declared_symbols = canonical_name not in {
+                "dead-code-elim", "split-static-array", "expr-opt", "used-bits", "split-nodes",
+                "constant-analysis", "alias-analysis", "pattern-detect", "common-expr"
+            }
+        stage_events = {} if stage_event_fd is None else {
+            "stage_event_fd": stage_event_fd,
+            "stage_event_run_id": stage_event_run_id,
+            "stage_event_instance": stage_event_instance,
+            "stage_event_boundary": stage_event_boundary,
+        }
         success, changed, diagnostics = _native.session_run_pass(
             self._capsule,
             name=canonical_name,
@@ -223,6 +290,8 @@ class Session:
             dryrun=dryrun,
             log_level=self._log_level,
             keep_declared_symbols=bool(keep_declared_symbols),
+            timing_output=timing_output,
+            **stage_events,
         )
         return self._complete_action(
             "run_pass",
@@ -241,6 +310,8 @@ class Session:
         output: str,
         mode: str = "pretty-compact",
         top: list[str] | None = None,
+        emit_def_users: bool = False,
+        emit_source_locations: bool = False,
     ) -> list[dict]:
         self._ensure_open()
         success, diagnostics = _native.session_store_json(
@@ -249,9 +320,34 @@ class Session:
             output=output,
             mode=mode,
             top=top or [],
+            emit_def_users=bool(emit_def_users),
+            emit_source_locations=bool(emit_source_locations),
         )
         return self._complete_action(
             "store_json",
+            diagnostics,
+            success=bool(success),
+            design=design,
+            output=output,
+        )
+
+    def store_text(
+        self,
+        *,
+        design: str,
+        output: str,
+        top: list[str] | None = None,
+    ) -> list[dict]:
+        """Export readable GRH entities, provenance, partitions and the current GrhSIM schedule."""
+        self._ensure_open()
+        success, diagnostics = _native.session_store_text(
+            self._capsule,
+            design=design,
+            output=output,
+            top=top or [],
+        )
+        return self._complete_action(
+            "store_text",
             diagnostics,
             success=bool(success),
             design=design,
@@ -284,66 +380,157 @@ class Session:
             output=output,
         )
 
-    def emit_grhsim_cpp(
+    def graph_metadata(self, *, design: str, top: str | None = None) -> dict:
+        """Read the graph's serializable metadata, without copying its entities."""
+        self._ensure_open()
+        return _native.session_graph_metadata(self._capsule, design=design, top=top)
+
+    def semantic_stats(self, *, design: str) -> dict:
+        """Count Path/Node objects, actual op memberships, unique op coverage and empty Nodes."""
+        self._ensure_open()
+        return _native.session_semantic_stats(self._capsule, design=design)
+
+    def semantic_validate(self, *, design: str) -> dict:
+        """Validate SemanticTree paths, named leaves and bidirectional op/anchor memberships."""
+        self._ensure_open()
+        return _native.session_semantic_validate(self._capsule, design=design)
+
+    def semantic_graphs(self, *, design: str) -> list[str]:
+        """List the modules that have a SemanticTree."""
+        self._ensure_open()
+        return _native.session_semantic_graphs(self._capsule, design=design)
+
+    def semantic_snapshot(self, *, design: str, output: str, top: str | None = None,
+                          stage: str = "snapshot", detail_node_ids: list[int] | None = None,
+                          emit_serialization_id_map: bool = False, export_state_actions: bool = False,
+                          rhs_only: bool = False,
+                          rhs_names: str | None = None, origins_only: bool = False) -> dict:
+        """Export a static inventory, RHS signatures, or initial Node origin JSONL."""
+        self._ensure_open()
+        return _native.session_semantic_snapshot(self._capsule, design=design, output=output, top=top,
+                                                 stage=stage, detail_node_ids=detail_node_ids,
+                                                 emit_serialization_id_map=emit_serialization_id_map,
+                                                 export_state_actions=export_state_actions,
+                                                 rhs_only=rhs_only, rhs_names=rhs_names,
+                                                 **({'origins_only': True} if origins_only else {}))
+
+    def semantic_state_actions(self, *, design: str, path: str, top: str | None = None,
+                               stage: str = "snapshot") -> dict:
+        """Export only live state declarations and their read/write actions."""
+        self._ensure_open()
+        return _native.session_semantic_state_actions(self._capsule, design=design, path=path,
+                                                       top=top, stage=stage)
+
+    def semantic_exchange_start(self, *, design: str, output: str, top: str | None = None,
+                                stage: str = "flatten", pass_name: str = "comb-loop-elim,split-static-array",
+                                input_sha256: str = "", validate_at_finish: bool = True,
+                                pass_instance: str = "", connection_evidence_at_finish: bool = False,
+                                diagnostic_operation_removal_only: bool = False) -> dict:
+        """Capture native before inventory and record actual pass edits until finish."""
+        self._ensure_open()
+        return _native.session_semantic_exchange_start(self._capsule, design=design, output=output,
+            top=top, stage=stage, pass_name=pass_name, input_sha256=input_sha256,
+            validate_at_finish=validate_at_finish, pass_instance=pass_instance,
+            connection_evidence_at_finish=connection_evidence_at_finish,
+            diagnostic_operation_removal_only=diagnostic_operation_removal_only)
+
+    def semantic_exchange_finish(self, *, design: str, top: str | None = None,
+                                 stage: str = "split-static-array") -> dict:
+        """Write native after inventory and the independently replayable evolution TSV."""
+        self._ensure_open()
+        return _native.session_semantic_exchange_finish(self._capsule, design=design, top=top, stage=stage)
+
+    def emit_grhsim_cpu_st_cpp(
         self,
         *,
         design: str,
         output: str,
         top: list[str] | None = None,
-        max_cpp_file_bytes: int | None = None,
-        sched_batch_max_ops: int | None = None,
-        sched_batch_max_estimated_lines: int | None = None,
-        sched_batch_target_count: int | None = None,
-        sched_batches_per_cpp: int | None = None,
-        emit_parallelism: int | None = None,
-        perf: str | None = None,
-        input_fullpass_specialization: bool | None = None,
-        posedge_fullpass_specialization: bool | None = None,
-        full_active_word_consume: bool | None = None,
-        **named_args,
+        max_function_lines: int = 1024,
+        max_tu_bytes: int = 1024 * 1024,
+        max_round: int = 100000,
+        waveform: bool = False,
+        trace_underscore_values: bool = False,
+        execution_counters: bool = False,
+        max_output_file_bytes: int = 4 * 1024 * 1024 * 1024,
+        inline_supernodes: bool = True,
+        branchless_publications: bool = True,
+        private_mux_regions: bool = True,
+        compact_boundaries: bool = True,
+        private_mux_threshold: int = 5,
+        inspection_artifacts: bool = True,
+        sparse_compute_bytes: str = "",
+        guard_compute_batches: bool = False,
+        guard_write_arguments: bool = False,
+        inline_compute_segment_bytes: int = 0,
+        nested_private_mux_regions: bool = False,
+        guard_inline_compute_words: bool = False,
+        dense_next_arrays: bool = False,
+        sparse_next_commit: bool = False,
+        compact_supernode_expressions: bool = False,
+        compact_next_arrays: bool = False,
+        compact_compute_dispatch: bool = False,
+        group_scalar_next: bool = False,
+        small_next_array_bytes: int = 0,
+        bitmap_next_array_rows: bool = False,
+        compute_inline_max_lines: int | None = None,
     ) -> list[dict]:
+        """Emit readable C++ for the partitioned design with this session's NbaSchedule."""
         self._ensure_open()
-        if (max_cpp_file_bytes is not None or sched_batch_max_ops is not None or
-                sched_batch_max_estimated_lines is not None or sched_batch_target_count is not None or
-                sched_batches_per_cpp is not None or emit_parallelism is not None or perf is not None or
-                input_fullpass_specialization is not None or posedge_fullpass_specialization is not None or
-                full_active_word_consume is not None):
-            named_args = dict(named_args)
-        if max_cpp_file_bytes is not None:
-            named_args["max_cpp_file_bytes"] = max_cpp_file_bytes
-        if sched_batch_max_ops is not None:
-            named_args["sched_batch_max_ops"] = sched_batch_max_ops
-        if sched_batch_max_estimated_lines is not None:
-            named_args["sched_batch_max_estimated_lines"] = sched_batch_max_estimated_lines
-        if sched_batch_target_count is not None:
-            named_args["sched_batch_target_count"] = sched_batch_target_count
-        if sched_batches_per_cpp is not None:
-            named_args["sched_batches_per_cpp"] = sched_batches_per_cpp
-        if emit_parallelism is not None:
-            named_args["emit_parallelism"] = emit_parallelism
-        if perf is not None:
-            named_args["perf"] = perf
-        if input_fullpass_specialization is not None:
-            named_args["input_fullpass_specialization"] = input_fullpass_specialization
-        if posedge_fullpass_specialization is not None:
-            named_args["posedge_fullpass_specialization"] = posedge_fullpass_specialization
-        if full_active_word_consume is not None:
-            named_args["full_active_word_consume"] = full_active_word_consume
-        _compile_emit_grhsim_cpp_kwargs(named_args)
-        success, diagnostics = _native.session_emit_grhsim_cpp(
-            self._capsule,
-            design=design,
-            output=output,
-            top=top or [],
-            **named_args,
+        if not isinstance(max_output_file_bytes, int) or not 0 < max_output_file_bytes < 2**64:
+            raise ValueError("max_output_file_bytes must be a positive uint64")
+        if not isinstance(private_mux_threshold, int) or not 0 <= private_mux_threshold < 2**31:
+            raise ValueError("private_mux_threshold must be a nonnegative int32")
+        if not isinstance(inline_compute_segment_bytes, int) or not 0 <= inline_compute_segment_bytes < 2**64:
+            raise ValueError("inline_compute_segment_bytes must be a uint64")
+        if not isinstance(small_next_array_bytes, int) or not 0 <= small_next_array_bytes < 2**64:
+            raise ValueError("small_next_array_bytes must be a uint64")
+        inline_limit = {}
+        if compute_inline_max_lines is not None:
+            if not isinstance(compute_inline_max_lines, int) or not 0 <= compute_inline_max_lines < 2**31:
+                raise ValueError("compute_inline_max_lines must be a nonnegative int32")
+            inline_limit["compute_inline_max_lines"] = compute_inline_max_lines
+        success, diagnostics = _native.session_emit_grhsim_cpu_st_cpp(
+            self._capsule, design=design, output=output, top=top or [],
+            max_function_lines=max_function_lines, max_tu_bytes=max_tu_bytes,
+            max_round=max_round, waveform=bool(waveform),
+            trace_underscore_values=bool(trace_underscore_values),
+            execution_counters=bool(execution_counters),
+            max_output_file_bytes=max_output_file_bytes,
+            inline_supernodes=inline_supernodes,
+            branchless_publications=branchless_publications, private_mux_regions=private_mux_regions,
+            compact_boundaries=compact_boundaries, private_mux_threshold=private_mux_threshold,
+            inspection_artifacts=inspection_artifacts,
+            sparse_compute_bytes=sparse_compute_bytes,
+            guard_compute_batches=guard_compute_batches,
+            guard_write_arguments=guard_write_arguments,
+            inline_compute_segment_bytes=inline_compute_segment_bytes,
+            nested_private_mux_regions=nested_private_mux_regions,
+            guard_inline_compute_words=guard_inline_compute_words,
+            dense_next_arrays=dense_next_arrays,
+            sparse_next_commit=sparse_next_commit,
+            compact_supernode_expressions=compact_supernode_expressions,
+            compact_next_arrays=compact_next_arrays,
+            compact_compute_dispatch=compact_compute_dispatch,
+            group_scalar_next=group_scalar_next,
+            small_next_array_bytes=small_next_array_bytes,
+            bitmap_next_array_rows=bitmap_next_array_rows,
+            **inline_limit,
         )
         return self._complete_action(
-            "emit_grhsim_cpp",
-            diagnostics,
-            success=bool(success),
-            design=design,
-            output=output,
+            "emit_grhsim_cpu_st_cpp", diagnostics, success=bool(success),
+            design=design, output=output,
         )
+
+    def emit_grhsim_single_clock_cpu_st_cpp(
+        self, *, design: str, output: str, top: list[str] | None = None, **options,
+    ) -> list[dict]:
+        """Emit C++ from the single-clock activity partition and its NEXT layout."""
+        self._ensure_open()
+        success, diagnostics = _native.session_emit_grhsim_single_clock_cpu_st_cpp(
+            self._capsule, design=design, output=output, top=top or [], **options)
+        return self._complete_action("emit_grhsim_single_clock_cpu_st_cpp", diagnostics,
+                                     success=bool(success), design=design, output=output)
 
     def emit_verilator_repcut_package(
         self,
@@ -393,21 +580,110 @@ def list_passes() -> list[str]:
     return list(_native.list_passes())
 
 
+def _run_pass_batch(
+    sessions,
+    name: str,
+    *,
+    design: str,
+    timing_output: str,
+    stage_events: str,
+    run_id: str,
+    logical_instance: str,
+    keep_declared_symbols: bool = False,
+    **named_args,
+) -> list[dict]:
+    members = list(sessions)
+    if not 1 <= len(members) <= 256:
+        raise ValueError("F33 batch requires 1..256 sessions")
+    if any(not isinstance(member, Session) for member in members):
+        raise TypeError("F33 batch members must be Session objects")
+    if len({id(member) for member in members}) != len(members):
+        raise ValueError("F33 batch sessions must be distinct")
+    for member in members:
+        member._ensure_open()
+    if len({id(member._capsule) for member in members}) != len(members):
+        raise ValueError("F33 batch native sessions must be distinct")
+    canonical_name, pass_args = _compile_run_pass(name, [], named_args)
+    expected = {
+        "constant-analysis": ("constant-analysis#0",),
+        "alias-analysis": ("alias-analysis#0",),
+        "pattern-detect": ("pattern-detect#0",),
+        "common-expr": ("common-expr#0",),
+        "dead-code-elim": ("dead-code-elim#2", "dead-code-elim#3"),
+    }
+    if logical_instance not in expected.get(canonical_name, ()):
+        raise ValueError("batch pass and logical_instance do not match")
+    if any(not isinstance(value, str) or not value for value in
+           (design, timing_output, stage_events, run_id)):
+        raise ValueError("F33 batch design and evidence identities must be non-empty strings")
+    if timing_output == stage_events:
+        raise ValueError("F33 batch timing and event paths must differ")
+    if type(keep_declared_symbols) is not bool:
+        raise TypeError("keep_declared_symbols must be bool")
+    log_level = members[0]._log_level
+    if any(member._log_level != log_level for member in members):
+        raise ValueError("F33 batch sessions must use the same log level")
+    success, changed, diagnostics = _native.session_run_pass_batch(
+        [member._capsule for member in members], canonical_name, design,
+        args=pass_args, keep_declared_symbols=keep_declared_symbols,
+        log_level=log_level, timing_output=timing_output, stage_events=stage_events,
+        run_id=run_id, logical_instance=logical_instance,
+    )
+    result = list(diagnostics or [])
+    result.append({"action": "run_pass_batch", "success": bool(success), "changed": bool(changed),
+                   "name": canonical_name, "design": design, "batch_count": len(members)})
+    return result
+
+
 def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tuple[str, list[str]]:
     canonical_name = _canonical_pass_name(name)
     compiled = list(args)
     if canonical_name == "hier-flatten":
         compiled.extend(_compile_hier_flatten_kwargs(named))
-    elif canonical_name == "comb-lane-pack":
-        compiled.extend(_compile_comb_lane_pack_kwargs(named))
+    elif canonical_name == "alias-analysis":
+        local = dict(named)
+        for key in ("top", "trace_alias_migrations", "trace_input_sha256"):
+            value = local.pop(key, None)
+            if value is not None:
+                compiled.append(f"-{key.replace('_', '-')}={value}")
+        _ensure_no_extra_named(canonical_name, local)
+    elif canonical_name in _GRHSIM_PASS_OPTIONS:
+        allowed = _GRHSIM_PASS_OPTIONS[canonical_name]
+        local = dict(named)
+        for key in allowed:
+            value = local.pop(key, None)
+            if value is not None:
+                text = str(int(value)) if isinstance(value, bool) else str(value)
+                compiled.append(f"-{key.replace('_', '-')}={text}")
+        _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "comb-loop-elim":
         compiled.extend(_compile_comb_loop_elim_kwargs(named))
-    elif canonical_name == "mem-to-reg":
-        compiled.extend(_compile_mem_to_reg_kwargs(named))
-    elif canonical_name == "reg-to-mem":
-        compiled.extend(_compile_reg_to_mem_kwargs(named))
+    elif canonical_name == "split-static-array":
+        local = dict(named)
+        for key in ("trace_semantic_nodes", "trace_node_evolution", "trace_input_sha256", "trace_source_endpoints"):
+            value = local.pop(key, None)
+            if value is not None:
+                compiled.extend(["-" + key.replace("_", "-"),
+                                 str(int(value)) if isinstance(value, bool) else str(value)])
+        _ensure_no_extra_named(canonical_name, local)
+    elif canonical_name == "dead-code-elim":
+        local = dict(named)
+        value = local.pop("drop_disabled_firrtl_assertions", None)
+        if value is not None:
+            if type(value) is not bool:
+                raise TypeError("drop_disabled_firrtl_assertions must be bool")
+            if value:
+                compiled.append("-drop-disabled-firrtl-assertions")
+        _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "simplify":
         compiled.extend(_compile_simplify_kwargs(named))
+    elif canonical_name in ("register-write-normalize", "mux-tree-fold"):
+        local = dict(named)
+        key = "semantics" if canonical_name == "register-write-normalize" else "guarded_writes"
+        mode = _pop_named(local, key, None)
+        if mode is not None:
+            compiled.append(f"-{'semantics' if key == 'semantics' else 'guarded-writes'}={mode}")
+        _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "stats":
         compiled.extend(_compile_stats_kwargs(named))
     elif canonical_name == "repcut":
@@ -418,6 +694,25 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
         keys = ", ".join(sorted(named))
         raise TypeError(f"{name} does not accept named pass parameters: {keys}")
     return canonical_name, compiled
+
+
+_GRHSIM_PASS_OPTIONS = {
+    "event-exemption": ("top", "clock", "reset"),
+    "event-free-activity-partition": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace",
+                                      "isolate_rising_calls", "group_next_state", "change_driven_system_tasks"),
+    "grh-to-grhsim": ("top", "logic_domain"),
+    "split-event-output": ("top",),
+    "split-compute-nba": ("top",),
+    "activity-partition": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace",
+                           "absorb_state_reads"),
+    "expr-opt": ("top", "semantics"),
+    "used-bits": ("top", "semantics"),
+    "split-nodes": ("top", "semantics"),
+    "constant-analysis": ("top", "semantics"),
+    "alias-analysis": ("top", "trace_alias_migrations", "trace_input_sha256"),
+    "pattern-detect": ("top", "semantics"),
+    "common-expr": ("top",),
+}
 
 
 def _canonical_pass_name(name: str) -> str:
@@ -467,97 +762,32 @@ def _compile_comb_loop_elim_kwargs(named: dict[str, Any]) -> list[str]:
     max_fix_iterations = _pop_named(local, "max_fix_iterations", None)
     if max_fix_iterations is not None:
         out.extend(["-max-fix-iterations", str(max_fix_iterations)])
+    enable_array_fragmentation = _pop_named(local, "enable_array_fragmentation", None)
+    if enable_array_fragmentation is True:
+        out.append("-enable-array-fragmentation")
+    elif enable_array_fragmentation is False:
+        out.append("-no-array-fragmentation")
+    max_fragments_per_value = _pop_named(local, "max_fragments_per_value", None)
+    if max_fragments_per_value is not None:
+        out.extend(["-max-fragments-per-value", str(max_fragments_per_value)])
+    fix_dynamic_array_loops = _pop_named(local, "fix_dynamic_array_loops", None)
+    if fix_dynamic_array_loops is True:
+        out.append("-fix-dynamic-array-loops")
+    elif fix_dynamic_array_loops is False:
+        out.append("-no-fix-dynamic-array-loops")
     if _pop_named(local, "fail_on_true_loop", False):
         out.append("-fail-on-true-loop")
     output_key = _pop_named(local, "out_comb_loop_report", None)
     if output_key is not None:
         out.extend(["-output-key", str(output_key)])
+    fragment_map_path = _pop_named(local, "fragment_map_path", None)
+    if fragment_map_path is not None:
+        out.extend(["-fragment-map-path", str(fragment_map_path)])
+    for key in ("trace_semantic_nodes", "trace_input_sha256"):
+        value = _pop_named(local, key, None)
+        if value is not None:
+            out.extend(["-" + key.replace("_", "-"), str(value)])
     _ensure_no_extra_named("comb-loop-elim", local)
-    return out
-
-
-def _compile_comb_lane_pack_kwargs(named: dict[str, Any]) -> list[str]:
-    local = dict(named)
-    out: list[str] = []
-    min_group_size = _pop_named(local, "min_group_size", None)
-    if min_group_size is not None:
-        out.extend(["-min-group-size", str(min_group_size)])
-    max_group_size = _pop_named(local, "max_group_size", None)
-    if max_group_size is not None:
-        out.extend(["-max-group-size", str(max_group_size)])
-    min_packed_width = _pop_named(local, "min_packed_width", None)
-    if min_packed_width is not None:
-        out.extend(["-min-packed-width", str(min_packed_width)])
-    max_packed_width = _pop_named(local, "max_packed_width", None)
-    if max_packed_width is not None:
-        out.extend(["-max-packed-width", str(max_packed_width)])
-    max_tree_nodes = _pop_named(local, "max_tree_nodes", None)
-    if max_tree_nodes is not None:
-        out.extend(["-max-tree-nodes", str(max_tree_nodes)])
-    max_root_gap = _pop_named(local, "max_root_gap", None)
-    if max_root_gap is not None:
-        out.extend(["-max-root-gap", str(max_root_gap)])
-    require_declared_roots = _pop_named(local, "require_declared_roots", None)
-    if require_declared_roots is not None:
-        out.extend(["-require-declared-roots", "true" if require_declared_roots else "false"])
-    enable_declared_roots = _pop_named(local, "enable_declared_roots", None)
-    if enable_declared_roots is not None:
-        out.extend(["-enable-declared-roots", "true" if enable_declared_roots else "false"])
-    enable_storage_data_roots = _pop_named(local, "enable_storage_data_roots", None)
-    if enable_storage_data_roots is not None:
-        out.extend(["-enable-storage-data-roots", "true" if enable_storage_data_roots else "false"])
-    enable_mux = _pop_named(local, "enable_mux", None)
-    if enable_mux is not None:
-        out.extend(["-enable-mux", "true" if enable_mux else "false"])
-    output_key = _pop_named(local, "out_comb_lane_pack_report", None)
-    if output_key is not None:
-        out.extend(["-output-key", str(output_key)])
-    _ensure_no_extra_named("comb-lane-pack", local)
-    return out
-
-
-def _compile_mem_to_reg_kwargs(named: dict[str, Any]) -> list[str]:
-    local = dict(named)
-    out: list[str] = []
-    row_limit = _pop_named(local, "row_limit", None)
-    if row_limit is not None:
-        out.extend(["-row-limit", str(row_limit)])
-    strict_init = _pop_named(local, "strict_init", None)
-    if strict_init is True:
-        out.append("-strict-init")
-    elif strict_init is False:
-        out.append("-no-strict-init")
-    _ensure_no_extra_named("mem-to-reg", local)
-    return out
-
-
-def _compile_reg_to_mem_kwargs(named: dict[str, Any]) -> list[str]:
-    local = dict(named)
-    out: list[str] = []
-    intent = _pop_named(local, "intent", None)
-    if intent is True:
-        out.append("-intent")
-    elif intent is False:
-        out.append("-no-intent")
-    true_merge = _pop_named(local, "true_merge", None)
-    if true_merge is True:
-        out.append("-true-merge")
-    elif true_merge is False:
-        out.append("-no-true-merge")
-    ordered_writes = _pop_named(local, "ordered_writes", None)
-    if ordered_writes is True:
-        out.append("-ordered-writes")
-    elif ordered_writes is False:
-        out.append("-no-ordered-writes")
-    decoded_write_storage = _pop_named(local, "decoded_write_storage", None)
-    if decoded_write_storage is True:
-        out.append("-decoded-write-storage")
-    elif decoded_write_storage is False:
-        out.append("-no-decoded-write-storage")
-    min_element_count = _pop_named(local, "min_element_count", None)
-    if min_element_count is not None:
-        out.extend(["-min-element-count", str(min_element_count)])
-    _ensure_no_extra_named("reg-to-mem", local)
     return out
 
 
@@ -668,59 +898,6 @@ def _compile_emit_sv_kwargs(named: dict[str, Any]) -> None:
 def _compile_emit_verilator_repcut_package_kwargs(named: dict[str, Any]) -> None:
     local = dict(named)
     _ensure_no_extra_named("emit_verilator_repcut_package", local)
-
-
-def _compile_emit_grhsim_cpp_kwargs(named: dict[str, Any]) -> None:
-    local = dict(named)
-    max_cpp_file_bytes = local.pop("max_cpp_file_bytes", None)
-    if max_cpp_file_bytes is not None:
-        if not isinstance(max_cpp_file_bytes, int) or max_cpp_file_bytes < 0:
-            raise ValueError("emit_grhsim_cpp max_cpp_file_bytes must be a non-negative integer")
-    sched_batch_max_ops = local.pop("sched_batch_max_ops", None)
-    if sched_batch_max_ops is not None:
-        if not isinstance(sched_batch_max_ops, int) or sched_batch_max_ops < 0:
-            raise ValueError("emit_grhsim_cpp sched_batch_max_ops must be a non-negative integer")
-    sched_batch_max_estimated_lines = local.pop("sched_batch_max_estimated_lines", None)
-    if sched_batch_max_estimated_lines is not None:
-        if not isinstance(sched_batch_max_estimated_lines, int) or sched_batch_max_estimated_lines < 0:
-            raise ValueError("emit_grhsim_cpp sched_batch_max_estimated_lines must be a non-negative integer")
-    sched_batch_target_count = local.pop("sched_batch_target_count", None)
-    if sched_batch_target_count is not None:
-        if not isinstance(sched_batch_target_count, int) or sched_batch_target_count < 0:
-            raise ValueError("emit_grhsim_cpp sched_batch_target_count must be a non-negative integer")
-    sched_batches_per_cpp = local.pop("sched_batches_per_cpp", None)
-    if sched_batches_per_cpp is not None:
-        if not isinstance(sched_batches_per_cpp, int) or sched_batches_per_cpp < 0:
-            raise ValueError("emit_grhsim_cpp sched_batches_per_cpp must be a non-negative integer")
-    emit_parallelism = local.pop("emit_parallelism", None)
-    if emit_parallelism is not None:
-        if not isinstance(emit_parallelism, int) or emit_parallelism < 0:
-            raise ValueError("emit_grhsim_cpp emit_parallelism must be a non-negative integer")
-    waveform = local.pop("waveform", None)
-    if waveform is not None:
-        if not isinstance(waveform, str):
-            raise ValueError("emit_grhsim_cpp waveform must be a string")
-        if waveform not in {"off", "declared-symbols"}:
-            raise ValueError("emit_grhsim_cpp waveform must be one of: off, declared-symbols")
-    perf = local.pop("perf", None)
-    if perf is not None:
-        if not isinstance(perf, str):
-            raise ValueError("emit_grhsim_cpp perf must be a string")
-        if perf not in {"off", "eval"}:
-            raise ValueError("emit_grhsim_cpp perf must be one of: off, eval")
-    input_fullpass_specialization = local.pop("input_fullpass_specialization", None)
-    if input_fullpass_specialization is not None:
-        if not isinstance(input_fullpass_specialization, bool):
-            raise ValueError("emit_grhsim_cpp input_fullpass_specialization must be a bool")
-    posedge_fullpass_specialization = local.pop("posedge_fullpass_specialization", None)
-    if posedge_fullpass_specialization is not None:
-        if not isinstance(posedge_fullpass_specialization, bool):
-            raise ValueError("emit_grhsim_cpp posedge_fullpass_specialization must be a bool")
-    full_active_word_consume = local.pop("full_active_word_consume", None)
-    if full_active_word_consume is not None:
-        if not isinstance(full_active_word_consume, bool):
-            raise ValueError("emit_grhsim_cpp full_active_word_consume must be a bool")
-    _ensure_no_extra_named("emit_grhsim_cpp", local)
 
 
 def _normalize_diagnostics_print_min_level(level: str) -> str:

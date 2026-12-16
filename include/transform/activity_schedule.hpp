@@ -1,7 +1,7 @@
 #ifndef WOLVRIX_TRANSFORM_ACTIVITY_SCHEDULE_HPP
 #define WOLVRIX_TRANSFORM_ACTIVITY_SCHEDULE_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 #include "core/transform.hpp"
 
 #include <cstdint>
@@ -49,13 +49,13 @@ namespace wolvrix::lib::transform
 
     struct ActivityScheduleSymbolIdHash
     {
-        std::size_t operator()(wolvrix::lib::grh::SymbolId id) const noexcept
+        std::size_t operator()(wolvrix::lib::core::SymbolId id) const noexcept
         {
             return static_cast<std::size_t>(id.value);
         }
     };
 
-    using ActivityScheduleSupernodeToOps = std::vector<std::vector<wolvrix::lib::grh::OperationId>>;
+    using ActivityScheduleSupernodeToOps = std::vector<std::vector<wolvrix::lib::core::OperationId>>;
     using ActivityScheduleOpToSupernode = std::vector<uint32_t>;
     using ActivityScheduleDag = std::vector<std::vector<uint32_t>>;
     using ActivityScheduleValueFanout = std::vector<std::vector<uint32_t>>;
@@ -131,13 +131,13 @@ namespace wolvrix::lib::transform
 
     inline constexpr uint32_t kInvalidActivitySupernodeId = std::numeric_limits<uint32_t>::max();
 
-    class ActivitySchedulePass : public Pass
+    class ActivitySchedulePass : public core::Pass
     {
     public:
         ActivitySchedulePass();
         explicit ActivitySchedulePass(ActivityScheduleOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
     private:
         ActivityScheduleOptions options_;

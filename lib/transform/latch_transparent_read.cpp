@@ -1,8 +1,11 @@
 #include "transform/latch_transparent_read.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -12,54 +15,66 @@ namespace wolvrix::lib::transform
 
     namespace
     {
-        std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op,
-                                                 std::string_view key)
+        std::optional<std::string_view> getAttrString(wolvrix::lib::core::AttrRange attrs,
+                                                      std::string_view key)
         {
-            auto attr = op.attr(key);
-            if (!attr)
+            for (const auto &entry : attrs)
             {
-                return std::nullopt;
-            }
-            if (auto value = std::get_if<std::string>(&*attr))
-            {
-                return *value;
+                if (entry.key() == key)
+                {
+                    if (const auto value = entry.value().get<std::string>())
+                    {
+                        return *value;
+                    }
+                    return std::nullopt;
+                }
             }
             return std::nullopt;
         }
 
         struct LatchWritePortInfo
         {
-            wolvrix::lib::grh::OperationId opId;
-            wolvrix::lib::grh::ValueId updateCond;  // oper[0]
-            wolvrix::lib::grh::ValueId nextValue;   // oper[1]
-            wolvrix::lib::grh::ValueId mask;        // oper[2]
+            wolvrix::lib::core::OperationId opId;
+            wolvrix::lib::core::ValueId updateCond;  // oper[0]
+            wolvrix::lib::core::ValueId nextValue;   // oper[1]
+            wolvrix::lib::core::ValueId mask;        // oper[2]
         };
 
         struct LatchInfo
         {
-            wolvrix::lib::grh::OperationId latchOpId;
+            wolvrix::lib::core::OperationId latchOpId;
             int32_t width = 0;
             bool isSigned = false;
             std::vector<LatchWritePortInfo> writePorts;
-            std::vector<wolvrix::lib::grh::OperationId> readPortOps;
+            std::vector<wolvrix::lib::core::OperationId> readPortOps;
         };
     } // namespace
 
     LatchTransparentReadPass::LatchTransparentReadPass()
-        : Pass("latch-transparent-read", "latch-transparent-read",
-               "Model latch transparent read behavior by inserting mux on read ports")
+        : core::Pass("latch-transparent-read", "latch-transparent-read",
+               "Model latch transparent read behavior by inserting mux on read ports",
+               [](const core::Graph& graph) -> std::string {
+                   if (auto problem = detail::validateRtlInput(graph); !problem.empty()) return problem;
+                   if (graph.semanticTree()) {
+                       for (const auto operation : graph.operations()) {
+                           if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::latchReadPort)
+                               return "Transparent latch read requires support for SemanticTree membership";
+                       }
+                   }
+                   return {};
+               })
     {
     }
 
-    PassResult LatchTransparentReadPass::run()
+    core::PassResult LatchTransparentReadPass::run()
     {
-        PassResult result;
+        core::PassResult result;
         const std::size_t graphCount = design().graphs().size();
         logDebug("begin graphs=" + std::to_string(graphCount));
 
-        for (const auto &entry : design().graphs())
+        for (auto* selected : graphs())
         {
-            wolvrix::lib::grh::Graph &graph = *entry.second;
+            wolvrix::lib::core::Graph &graph = *selected;
             
             // Collect latch information
             std::unordered_map<std::string, LatchInfo> latchBySymbol;
@@ -70,48 +85,50 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+                const auto kind = graph.opKind(opId);
+                const auto attrs = graph.opAttrRange(opId);
                 
-                if (op.kind() == wolvrix::lib::grh::OperationKind::kLatch)
+                if (kind == ::wolvrix::lib::dialect::grh::op::latch)
                 {
-                    auto widthAttr = op.attr("width");
-                    auto signedAttr = op.attr("isSigned");
                     int32_t width = 1;
                     bool isSigned = false;
-                    if (widthAttr)
+                    for (const auto &attr : attrs)
                     {
-                        if (auto w = std::get_if<int64_t>(&*widthAttr))
+                        if (attr.key() == "width")
                         {
-                            width = static_cast<int32_t>(*w);
+                            if (const auto w = attr.value().get<int64_t>())
+                            {
+                                width = static_cast<int32_t>(*w);
+                            }
+                        }
+                        else if (attr.key() == "isSigned")
+                        {
+                            if (const auto s = attr.value().get<bool>())
+                            {
+                                isSigned = *s;
+                            }
                         }
                     }
-                    if (signedAttr)
-                    {
-                        if (auto s = std::get_if<bool>(&*signedAttr))
-                        {
-                            isSigned = *s;
-                        }
-                    }
-                    
-                    std::string symbol = std::string(op.symbolText());
+                    std::string symbol = std::string(graph.symbolText(graph.operationSymbol(opId)));
                     LatchInfo &info = latchBySymbol[symbol];
                     info.latchOpId = opId;
                     info.width = width;
                     info.isSigned = isSigned;
                 }
-                else if (op.kind() == wolvrix::lib::grh::OperationKind::kLatchWritePort)
+                else if (kind == ::wolvrix::lib::dialect::grh::op::latchWritePort)
                 {
-                    auto latchSymOpt = getAttrString(op, "latchSymbol");
+                    auto latchSymOpt = getAttrString(attrs, "latchSymbol");
                     if (!latchSymOpt)
                     {
-                        warning(graph, op, "kLatchWritePort missing latchSymbol attribute");
+                        warning(graph, graph.getOperation(opId), "grh.latchWritePort missing latchSymbol attribute");
                         continue;
                     }
                     
-                    auto operands = op.operands();
+                    const auto operands = graph.opOperands(opId);
                     if (operands.size() < 2)
                     {
-                        error(graph, op, "kLatchWritePort must have at least 2 operands (updateCond, nextValue)");
+                        error(graph, graph.getOperation(opId),
+                              "grh.latchWritePort must have at least 2 operands (updateCond, nextValue)");
                         result.failed = true;
                         continue;
                     }
@@ -120,19 +137,19 @@ namespace wolvrix::lib::transform
                     writeInfo.opId = opId;
                     writeInfo.updateCond = operands[0];
                     writeInfo.nextValue = operands[1];
-                    writeInfo.mask = operands.size() >= 3 ? operands[2] : wolvrix::lib::grh::ValueId::invalid();
+                    writeInfo.mask = operands.size() >= 3 ? operands[2] : wolvrix::lib::core::ValueId::invalid();
                     
-                    latchBySymbol[*latchSymOpt].writePorts.push_back(writeInfo);
+                    latchBySymbol[std::string(*latchSymOpt)].writePorts.push_back(writeInfo);
                 }
-                else if (op.kind() == wolvrix::lib::grh::OperationKind::kLatchReadPort)
+                else if (kind == ::wolvrix::lib::dialect::grh::op::latchReadPort)
                 {
-                    auto latchSymOpt = getAttrString(op, "latchSymbol");
+                    auto latchSymOpt = getAttrString(attrs, "latchSymbol");
                     if (!latchSymOpt)
                     {
-                        warning(graph, op, "kLatchReadPort missing latchSymbol attribute");
+                        warning(graph, graph.getOperation(opId), "grh.latchReadPort missing latchSymbol attribute");
                         continue;
                     }
-                    latchBySymbol[*latchSymOpt].readPortOps.push_back(opId);
+                    latchBySymbol[std::string(*latchSymOpt)].readPortOps.push_back(opId);
                 }
             }
 
@@ -169,24 +186,23 @@ namespace wolvrix::lib::transform
                 }
 
                 const auto &writePort = info.writePorts[0];
-                const wolvrix::lib::grh::ValueId updateCond = writePort.updateCond;
-                const wolvrix::lib::grh::ValueId nextValue = writePort.nextValue;
-                const wolvrix::lib::grh::ValueId mask = writePort.mask;
+                const wolvrix::lib::core::ValueId updateCond = writePort.updateCond;
+                const wolvrix::lib::core::ValueId nextValue = writePort.nextValue;
+                const wolvrix::lib::core::ValueId mask = writePort.mask;
                 const bool hasMask = mask.valid();
 
                 // Process each read port
                 for (const auto readPortOpId : info.readPortOps)
                 {
-                    const wolvrix::lib::grh::Operation readPortOp = graph.getOperation(readPortOpId);
-                    auto results = readPortOp.results();
+                    const auto results = graph.opResults(readPortOpId);
                     if (results.empty())
                     {
                         continue;
                     }
-                    const wolvrix::lib::grh::ValueId readResult = results[0];
-                    const wolvrix::lib::grh::Value readValue = graph.getValue(readResult);
-                    const std::vector<wolvrix::lib::grh::ValueUser> originalUsers(
-                        readValue.users().begin(), readValue.users().end());
+                    const wolvrix::lib::core::ValueId readResult = results[0];
+                    const auto users = graph.valueUsers(readResult);
+                    const std::vector<wolvrix::lib::core::ValueUser> originalUsers(
+                        users.begin(), users.end());
                     
                     // Create the transparent read logic:
                     // When updateCond is 1, return new value (with mask consideration)
@@ -202,7 +218,7 @@ namespace wolvrix::lib::transform
                     // result = updateCond ? masked_new_value : latch_value
                     // where masked_new_value = hasMask ? ((nextValue & mask) | (latch_value & ~mask)) : nextValue
                     
-                    wolvrix::lib::grh::ValueId muxTrueValue = nextValue;
+                    wolvrix::lib::core::ValueId muxTrueValue = nextValue;
                     
                     if (hasMask)
                     {
@@ -210,53 +226,53 @@ namespace wolvrix::lib::transform
                         // This represents partial update: only masked bits get new value
                         
                         // Create ~mask
-                        wolvrix::lib::grh::SymbolId notMaskSym = graph.makeInternalOpSym();
-                        wolvrix::lib::grh::OperationId notMaskOp = graph.createOperation(
-                            wolvrix::lib::grh::OperationKind::kNot, notMaskSym);
+                        wolvrix::lib::core::SymbolId notMaskSym = graph.makeInternalOpSym();
+                        wolvrix::lib::core::OperationId notMaskOp = graph.createOperation(
+                            ::wolvrix::lib::dialect::grh::op::bitNot, notMaskSym);
                         graph.addOperand(notMaskOp, mask);
-                        wolvrix::lib::grh::ValueId notMaskResult = graph.createValue(info.width, info.isSigned);
+                        wolvrix::lib::core::ValueId notMaskResult = graph.createValue(info.width, info.isSigned);
                         graph.addResult(notMaskOp, notMaskResult);
                         
                         // Create nextValue & mask
-                        wolvrix::lib::grh::SymbolId and1Sym = graph.makeInternalOpSym();
-                        wolvrix::lib::grh::OperationId and1Op = graph.createOperation(
-                            wolvrix::lib::grh::OperationKind::kAnd, and1Sym);
+                        wolvrix::lib::core::SymbolId and1Sym = graph.makeInternalOpSym();
+                        wolvrix::lib::core::OperationId and1Op = graph.createOperation(
+                            ::wolvrix::lib::dialect::grh::op::bitAnd, and1Sym);
                         graph.addOperand(and1Op, nextValue);
                         graph.addOperand(and1Op, mask);
-                        wolvrix::lib::grh::ValueId and1Result = graph.createValue(info.width, info.isSigned);
+                        wolvrix::lib::core::ValueId and1Result = graph.createValue(info.width, info.isSigned);
                         graph.addResult(and1Op, and1Result);
                         
                         // Create readValue & ~mask
-                        wolvrix::lib::grh::SymbolId and2Sym = graph.makeInternalOpSym();
-                        wolvrix::lib::grh::OperationId and2Op = graph.createOperation(
-                            wolvrix::lib::grh::OperationKind::kAnd, and2Sym);
+                        wolvrix::lib::core::SymbolId and2Sym = graph.makeInternalOpSym();
+                        wolvrix::lib::core::OperationId and2Op = graph.createOperation(
+                            ::wolvrix::lib::dialect::grh::op::bitAnd, and2Sym);
                         graph.addOperand(and2Op, readResult);
                         graph.addOperand(and2Op, notMaskResult);
-                        wolvrix::lib::grh::ValueId and2Result = graph.createValue(info.width, info.isSigned);
+                        wolvrix::lib::core::ValueId and2Result = graph.createValue(info.width, info.isSigned);
                         graph.addResult(and2Op, and2Result);
                         
                         // Create (nextValue & mask) | (readValue & ~mask)
-                        wolvrix::lib::grh::SymbolId orSym = graph.makeInternalOpSym();
-                        wolvrix::lib::grh::OperationId orOp = graph.createOperation(
-                            wolvrix::lib::grh::OperationKind::kOr, orSym);
+                        wolvrix::lib::core::SymbolId orSym = graph.makeInternalOpSym();
+                        wolvrix::lib::core::OperationId orOp = graph.createOperation(
+                            ::wolvrix::lib::dialect::grh::op::bitOr, orSym);
                         graph.addOperand(orOp, and1Result);
                         graph.addOperand(orOp, and2Result);
-                        wolvrix::lib::grh::ValueId orResult = graph.createValue(info.width, info.isSigned);
+                        wolvrix::lib::core::ValueId orResult = graph.createValue(info.width, info.isSigned);
                         graph.addResult(orOp, orResult);
                         
                         muxTrueValue = orResult;
                     }
                     
                     // Create the Mux: result = updateCond ? muxTrueValue : readResult
-                    wolvrix::lib::grh::SymbolId muxSym = graph.makeInternalOpSym();
-                    wolvrix::lib::grh::OperationId muxOp = graph.createOperation(
-                        wolvrix::lib::grh::OperationKind::kMux, muxSym);
+                    wolvrix::lib::core::SymbolId muxSym = graph.makeInternalOpSym();
+                    wolvrix::lib::core::OperationId muxOp = graph.createOperation(
+                        ::wolvrix::lib::dialect::grh::op::mux, muxSym);
                     graph.addOperand(muxOp, updateCond);      // condition
                     graph.addOperand(muxOp, muxTrueValue);    // true value
                     graph.addOperand(muxOp, readResult);      // false value (current latch value)
                     
                     // Create result value for mux
-                    wolvrix::lib::grh::ValueId muxResult = graph.createValue(info.width, info.isSigned);
+                    wolvrix::lib::core::ValueId muxResult = graph.createValue(info.width, info.isSigned);
                     graph.addResult(muxOp, muxResult);
                     
                     // Replace only the pre-existing users of readResult so the

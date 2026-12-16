@@ -1,0 +1,1592 @@
+#include "core/attributes.hpp"
+#include "core/load.hpp"
+#include "core/op_definition.hpp"
+#include "core/store.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
+#include "transform/pass_factory.hpp"
+
+#include "grhsim_partition_interpreter.hpp"
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <ranges>
+#include <stdexcept>
+
+namespace {
+using namespace wolvrix::lib::core;
+namespace grh = wolvrix::lib::dialect::grh;
+namespace sim = wolvrix::lib::dialect::grhsim;
+namespace transform = wolvrix::lib::transform;
+namespace simplify = transform::simplify;
+
+void require(bool condition, std::string_view message)
+{
+    if (!condition)
+        throw std::runtime_error(std::string(message));
+}
+
+OperationId constant(Graph& graph, std::string_view name, ValueId result)
+{
+    const auto operation = graph.createOperation(grh::op::constant, graph.internSymbol(name));
+    graph.addResult(operation, result);
+    graph.setAttr(operation, "constValue", std::string("1'h0"));
+    return operation;
+}
+
+ValueId value(Graph& graph, std::string_view name)
+{
+    return graph.createValue(graph.internSymbol(name), 1, false);
+}
+
+bool run(Design& design, std::string_view name, std::initializer_list<std::string_view> options = {},
+         std::size_t threads = 4, std::optional<bool> keepDeclared = std::nullopt)
+{
+    const auto threadOption = "-threads=" + std::to_string(threads);
+    std::vector<std::string_view> arguments{threadOption};
+    arguments.insert(arguments.end(), options.begin(), options.end());
+    std::string error;
+    auto pass = transform::makePass(name, arguments, error);
+    require(static_cast<bool>(pass), error);
+    PassManager manager;
+    manager.options().keepDeclaredSymbols = keepDeclared;
+    manager.addPass(std::move(pass));
+    PassDiagnostics diagnostics;
+    const auto result = manager.run(design, diagnostics);
+    if (!result.success) {
+        for (const auto& diagnostic : diagnostics.messages())
+            std::cerr << diagnostic.context << ' ' << diagnostic.message << '\n';
+        throw std::runtime_error("Stage-one pass failed: " + std::string(name));
+    }
+    return result.changed;
+}
+
+void checkArithmeticPrefixes()
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    auto input = [&](std::string_view name, int32_t width, bool sign = false) {
+        const auto v = graph.createValue(graph.internSymbol(name),
+            {ValueType::Logic, width, sign, LogicDomain::TwoState, {}});
+        graph.bindInputPort(name, v);
+        return v;
+    };
+    auto make = [&](OperationKind kind, int32_t width, std::initializer_list<ValueId> args) {
+        const auto op = graph.createTemporaryOperation(kind);
+        const auto v = graph.createTemporaryValue({ValueType::Logic, width, false, LogicDomain::TwoState, {}});
+        for (auto arg : args) graph.addOperand(op, arg);
+        graph.addResult(op, v);
+        return v;
+    };
+    auto output = [&](std::string_view name, ValueId v, int64_t low, int32_t size) {
+        const auto result = make(grh::op::sliceStatic, size, {v});
+        graph.setAttr(graph.valueDef(result), "sliceStart", low);
+        graph.setAttr(graph.valueDef(result), "sliceEnd", low + size - 1);
+        graph.bindOutputPort(name, result);
+    };
+    const auto a = input("a", 64);
+    const auto b = input("b", 64);
+    const auto zero = make(grh::op::constant, 1, {});
+    graph.setAttr(graph.valueDef(zero), "constValue", std::string("1'h0"));
+    const auto x = make(grh::op::concat, 65, {zero, a});
+    const auto y = make(grh::op::concat, 65, {zero, b});
+    const auto padded = make(grh::op::concat, 66, {zero, zero, a});
+    graph.bindOutputPort("padded", padded);
+    const auto signedPad = make(grh::op::concat, 9, {zero, input("signed_data", 8, true)});
+    graph.bindOutputPort("signed_pad", signedPad);
+    const auto sum = make(grh::op::add, 65, {x, y});
+    const auto diff = make(grh::op::sub, 65, {x, y});
+    const auto shift = make(grh::op::shl, 65, {x, b});
+    const auto unsafe = make(grh::op::mul, 65, {a, input("s", 8, true)});
+    const auto carry = make(grh::op::add, 65, {a, b});
+    const auto inner = make(grh::op::add, 65, {x, y});
+    const auto low = make(grh::op::sliceStatic, 64, {inner});
+    graph.setAttr(graph.valueDef(low), "sliceStart", int64_t{0});
+    graph.setAttr(graph.valueDef(low), "sliceEnd", int64_t{63});
+    const auto extended = make(grh::op::concat, 65, {zero, low});
+    const auto outer = make(grh::op::add, 65, {extended, y});
+    const auto view = make(grh::op::assign, 65, {outer});
+    auto chain = view;
+    for (int i = 0; i < 20; ++i) chain = make(grh::op::bitOr, 65, {chain, x});
+    output("chain", chain, 0, 64);
+    const auto field = make(grh::op::sub, 65, {x, y});
+    const auto packed = make(grh::op::concat, 130, {field, x});
+    output("packed", packed, 64, 8);
+    const auto distance = make(grh::op::add, 65, {x, y});
+    output("by_sum", make(grh::op::shl, 65, {x, distance}), 0, 32);
+    output("sum", sum, 0, 64);
+    output("lo", diff, 0, 32);
+    output("hi", diff, 32, 32);
+    output("shift", shift, 0, 31);
+    output("product", unsafe, 0, 64);
+    output("carry", carry, 64, 1);
+    output("low", carry, 0, 3);
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    run(design, "grhsim-simplify-cheapen");
+    require(graph.opKind(graph.valueDef(padded)) == grh::op::assign &&
+            readAttribute<bool>(graph, graph.valueDef(padded), "grhsim.zeroExtend") == true &&
+            graph.opOperands(graph.valueDef(padded)).front() == a &&
+            graph.opKind(graph.valueDef(signedPad)) == grh::op::concat,
+            "Only unsigned padding can become a widening assign");
+    require(graph.valueWidth(inner) == 64 && graph.valueWidth(outer) == 64 &&
+            graph.valueWidth(chain) == 64 && graph.valueWidth(field) == 7 && graph.valueWidth(distance) == 65,
+            "One pass must propagate through views and concat offsets while preserving shift amounts");
+    require(graph.valueWidth(sum) == 64 && !graph.valueSigned(sum) &&
+            std::ranges::equal(graph.opOperands(graph.valueDef(sum)), std::array{a, b}),
+            "The dead carry and both zero extensions should disappear");
+    require(graph.valueWidth(diff) == 64 && graph.valueUsers(diff).size() == 2,
+            "Both halves should use one narrow difference");
+    require(graph.valueWidth(shift) == 31 && graph.opOperands(graph.valueDef(shift))[1] == b,
+            "Left shift narrowing lost high distance bits");
+    require(graph.valueWidth(unsafe) == 65 && graph.valueWidth(carry) == 65,
+            "Signed extension and a live carry must survive");
+    run(design, "grhsim-simplify-verify");
+    PassManager manager;
+    std::string error;
+    manager.addPass(transform::makePass("grh.verify", {}, error));
+    PassDiagnostics diagnostics;
+    require(manager.run(design, diagnostics).success, "Dialect verification failed after narrowing");
+}
+
+void checkElimination()
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    graph.bindInputPort("in", value(graph, "in"));
+    const auto output = value(graph, "out");
+    constant(graph, "drive_out", output);
+    graph.bindOutputPort("out", output);
+    const auto visible = value(graph, "visible");
+    constant(graph, "drive_visible", visible);
+    graph.addDeclaredSymbol(graph.valueSymbol(visible));
+    const auto dead = value(graph, "unused");
+    constant(graph, "drive_unused", dead);
+    const auto task = graph.createOperation(grh::op::systemTask, graph.internSymbol("print"));
+    graph.addOperand(task, dead);
+    graph.setAttr(task, "name", std::string("display"));
+    graph.setAttr(task, "procKind", std::string("always_comb"));
+    graph.setAttr(task, "hasTiming", false);
+    const auto unrelated = value(graph, "orphan");
+    constant(graph, "drive_orphan", unrelated);
+    const auto external = value(graph, "external_port");
+    constant(graph, "drive_external", external);
+    graph.setMetadata("firrtl.externalInstanceInputPorts", std::vector<std::string>{"external_port"});
+    const auto declaration = graph.createOperation(grh::op::dpicImport, graph.internSymbol("dpi_decl"));
+
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    run(design, "grhsim-simplify-fold");
+    require(!graph.findValue("orphan") && !graph.findOperation("drive_orphan"), "Dead code remains");
+    require(graph.findOperation("dpi_decl") == declaration && graph.findOperation("print") == task &&
+            graph.findValue("unused") == dead && graph.findValue("visible") == visible &&
+            graph.findValue("external_port") == external &&
+            graph.inputPortValue("in") && graph.outputPortValue("out"), "A liveness root was removed");
+    for (const auto name : {"grhsim-simplify-share", "grhsim-simplify-cheapen", "grhsim-simplify-state",
+                            "grhsim-simplify-verify"})
+        run(design, name);
+    require(!run(design, "grhsim-stats", {"-part=simplify"}), "Statistics changed the graph");
+}
+
+void checkBadGraph()
+{
+    Design design;
+    auto& graph = design.createGraph("broken");
+    design.markAsTop("broken");
+    const auto wire = value(graph, "feedback");
+    const auto operation = graph.createOperation(grh::op::bitNot, graph.internSymbol("feedback_op"));
+    graph.addOperand(operation, wire);
+    graph.addResult(operation, wire);
+    graph.bindOutputPort("out", wire);
+    run(design, "grhsim-simplify-import");
+    const auto cycle = simplify::verifyGraph(graph, 4);
+    require(std::ranges::any_of(cycle, [](const auto& message) {
+        return message.find("feedback_op") != std::string::npos && message.find("cycle") != std::string::npos;
+    }), "A cycle was accepted or its operation was not identified");
+}
+
+void checkDeadOperationBatch()
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    const auto output = value(graph, "out");
+    constant(graph, "drive_out", output);
+    graph.bindOutputPort("out", output);
+    const auto orphan = value(graph, "orphan");
+    constant(graph, "drive_orphan", orphan);
+    value(graph, "unwritten");
+
+    run(design, "grhsim-simplify-import");
+    require(run(design, "grhsim-simplify-fold", {"-require-dead-operation"}),
+            "A dead operation batch was skipped");
+    require(!graph.findOperation("drive_orphan") && !graph.findValue("orphan") && !graph.findValue("unwritten"),
+            "A dead operation batch did not remove all dead entities");
+
+    const auto spare = value(graph, "spare");
+    const auto revision = design.revision();
+    require(!run(design, "grhsim-simplify-fold", {"-require-dead-operation"}) &&
+            revision == design.revision() && graph.findValue("spare") == spare,
+            "A value-only batch was applied with the dead-operation requirement");
+    require(run(design, "grhsim-simplify-fold") && !graph.findValue("spare"),
+            "Default elimination did not apply a value-only batch");
+}
+
+void checkProjection()
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    const auto signal = graph.createValue(graph.internSymbol("signal"), 7, true, ValueType::Logic, {},
+                                          LogicDomain::FourState);
+    graph.bindInputPort("signal", signal);
+    require(run(design, "grhsim-simplify-two-state"), "Stage-one projection skipped four-state logic");
+    const auto type = graph.valueLogicalType(signal);
+    require(type.domain == LogicDomain::TwoState && type.width == 7 && type.isSigned,
+            "Two-state projection altered the value geometry");
+    require(!run(design, "grhsim-simplify-two-state"), "Two-state projection was not idempotent");
+}
+
+void makeOptimizationGraph(Design& design)
+{
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
+    const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
+    const auto makeValue = [&](std::string_view name,
+                               const LogicalType& type = {ValueType::Logic, 8, false, LogicDomain::TwoState, {}}) {
+        return graph.createValue(graph.internSymbol(name), type);
+    };
+    const auto makeOp = [&](OperationKind kind, std::string_view name, ValueId result,
+                            std::initializer_list<ValueId> operands) {
+        const auto id = graph.createOperation(kind, graph.internSymbol(name));
+        for (const auto operand : operands) graph.addOperand(id, operand);
+        if (result) graph.addResult(id, result);
+        return id;
+    };
+    const auto literal = [&](std::string_view name, std::string bits,
+                             const LogicalType& type = {ValueType::Logic, 8, false, LogicDomain::TwoState, {}}) {
+        const auto result = makeValue(name, type);
+        const auto id = makeOp(grh::op::constant, std::string(name) + "_op", result, {});
+        graph.setAttr(id, "constValue", std::move(bits));
+        return result;
+    };
+    const auto data = makeValue("data");
+    const auto select = makeValue("select", bit);
+    const auto clock = makeValue("clock", bit);
+    graph.bindInputPort("data", data);
+    graph.bindInputPort("select", select);
+    graph.bindInputPort("clock", clock);
+
+    const auto two = literal("two", "8'h2");
+    const auto three = literal("three", "8'h3");
+    const auto five = makeValue("five");
+    makeOp(grh::op::add, "fold_sum", five, {two, three});
+    const auto mask = literal("mask", "8'ha5");
+    const auto duplicateMask = literal("duplicate_mask", "8'ha5");
+    const auto left = makeValue("left");
+    const auto right = makeValue("right");
+    makeOp(grh::op::bitXor, "left_xor", left, {data, mask});
+    makeOp(grh::op::bitXor, "right_xor", right, {data, duplicateMask});
+    const auto selected = makeValue("selected");
+    makeOp(grh::op::mux, "select_data", selected, {select, left, right});
+    const auto copied = makeValue("copied");
+    makeOp(grh::op::assign, "copy_selected", copied, {selected});
+    const auto zero = literal("zero", "8'h0");
+    const auto extended = makeValue("extended", {ValueType::Logic, 16, false, LogicDomain::TwoState, {}});
+    makeOp(grh::op::concat, "extend", extended, {zero, copied});
+    const auto sliced = makeValue("sliced");
+    const auto slice = makeOp(grh::op::sliceStatic, "slice", sliced, {extended});
+    graph.setAttr(slice, "sliceStart", int64_t{0});
+    graph.setAttr(slice, "sliceEnd", int64_t{7});
+    const auto zeroView = makeValue("zero_view");
+    makeOp(grh::op::mux, "zero_mux", zeroView, {select, zero, zero});
+    const auto masked = makeValue("masked");
+    makeOp(grh::op::bitOr, "or_zero", masked, {sliced, zeroView});
+    const auto outputData = makeValue("output_data");
+    const auto output = makeValue("out");
+    makeOp(grh::op::add, "drive_out", outputData, {masked, five});
+    makeOp(grh::op::assign, "named_output_copy", output, {outputData});
+    graph.bindOutputPort("out", output);
+    graph.addDeclaredSymbol(graph.valueSymbol(output));
+
+    const auto declaration = makeOp(grh::op::registerDecl, "q", {}, {});
+    grh::setStateLogicalType(graph, declaration, byte);
+    grh::setStateInitSpec(graph, declaration, {{grh::InitKind::Constant, "8'h0"}});
+    const auto enable = literal("enable", "1'h1", bit);
+    const auto clockAlias = makeValue("clock_alias", bit);
+    makeOp(grh::op::assign, "clock_copy", clockAlias, {clock});
+    const auto q = makeValue("read_q");
+    graph.setAttr(makeOp(grh::op::registerReadPort, "read_q_op", q, {}), "regSymbol", std::string("q"));
+    graph.bindOutputPort("read_q", q);
+    const auto hold = makeValue("write_data");
+    makeOp(grh::op::mux, "write_hold_mux", hold, {select, outputData, q});
+    const auto writer = makeOp(grh::op::registerWritePort, "write_q", {}, {enable, hold, clockAlias});
+    graph.setAttr(writer, "regSymbol", std::string("q"));
+    graph.setAttr(writer, "writerOrder", int64_t{0});
+    graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
+
+    const auto r = makeOp(grh::op::registerDecl, "r", {}, {});
+    grh::setStateLogicalType(graph, r, byte);
+    grh::setStateInitSpec(graph, r, {{grh::InitKind::Constant, "8'h0"}});
+    graph.addDeclaredSymbol(graph.operationSymbol(r));
+    const auto enabledData = makeValue("enabled_write_data");
+    makeOp(grh::op::mux, "guarded_write_mux", enabledData, {select, outputData, mask});
+    const auto writeR = makeOp(grh::op::registerWritePort, "write_r", {}, {select, enabledData, clockAlias});
+    graph.setAttr(writeR, "regSymbol", std::string("r"));
+    graph.setAttr(writeR, "writerOrder", int64_t{0});
+    graph.setAttr(writeR, "eventEdge", std::vector<std::string>{"posedge"});
+}
+
+transform::partition::Schedule makeSchedule(Graph& graph)
+{
+    namespace partition = transform::partition;
+    partition::Schedule schedule;
+    schedule.cones = partition::classifyCones(graph, 4);
+    partition::coarsenGraph(graph, schedule, 4);
+    partition::partitionGraph(graph, schedule, 4);
+    partition::duplicateGraph(graph, schedule, {}, 4);
+    partition::orderGraph(graph, schedule, 4);
+    partition::buildBoundaries(graph, schedule, 4);
+    const auto diagnostics = partition::verifySchedule(graph, schedule, 4);
+    require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());
+    return schedule;
+}
+
+void checkOptimizations()
+{
+    Design baseline;
+    Design candidate;
+    for (auto* design : {&baseline, &candidate}) {
+        makeOptimizationGraph(*design);
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
+            run(*design, pass);
+    }
+    auto& before = *baseline.findGraph("dut");
+    auto& after = *candidate.findGraph("dut");
+    const auto initialOperations = after.operations().size();
+    require(run(candidate, "grhsim-simplify-fold"), "Constant folding did not remove its producers");
+    require(after.opKind(after.findOperation("fold_sum")) == grh::op::constant && !after.findOperation("two_op") &&
+            !after.findOperation("three_op"), "Constant folding retained the original expression");
+    require(run(candidate, "grhsim-simplify-share"), "CSE did not merge repeated expressions");
+    require(!after.findOperation("right_xor") || !after.findOperation("left_xor"), "CSE retained both expressions");
+    require(run(candidate, "grhsim-simplify-cheapen"), "Identity simplification made no progress");
+    require(!after.findOperation("zero_mux") && !after.findOperation("or_zero"),
+            "Identity simplification did not propagate through the alias chain in one pass");
+    require(run(candidate, "grhsim-simplify-state"), "Writer normalization made no progress");
+    while (run(candidate, "grhsim-simplify-fold") || run(candidate, "grhsim-simplify-share") ||
+           run(candidate, "grhsim-simplify-cheapen") || run(candidate, "grhsim-simplify-state")) {}
+    require(!after.findOperation("copy_selected") && !after.findOperation("select_data") &&
+            !after.findOperation("slice") && !after.findOperation("or_zero"), "Redundant data operations remain");
+    const auto out = after.findValue("out");
+    require(!after.findOperation("named_output_copy") && !after.findValue("output_data") &&
+            after.outputPortValue("out") == out && after.isDeclaredSymbol(after.valueSymbol(out)) &&
+            after.valueDef(out) == after.findOperation("drive_out"), "Named copy forwarding lost the output identity");
+    require(!after.findOperation("clock_copy") && !after.findValue("clock_alias"),
+            "Redundant detector input copy survived");
+    require(!after.findOperation("write_hold_mux") && !after.findOperation("guarded_write_mux") &&
+            after.opOperands(after.findOperation("write_q"))[1] == after.inputPortValue("select"),
+            "Writer normalization retained the hold or guarded mux");
+    require(after.operations().size() < initialOperations, "Stage-one optimizations did not reduce the operation count");
+    run(candidate, "grhsim-simplify-verify");
+    auto baselineSchedule = makeSchedule(before);
+    auto candidateSchedule = makeSchedule(after);
+    grhsim_test::ScheduleInterpreter ref(baseline, before, baselineSchedule, {"q", "r"});
+    grhsim_test::ScheduleInterpreter opt(candidate, after, candidateSchedule, {"q", "r"});
+    for (uint64_t i = 0; i < 128; ++i) {
+        const std::map<std::string, uint64_t> inputs{{"data", (i * 13) % 256}, {"select", (i / 3) % 2}, {"clock", i % 2}};
+        const auto expected = ref.eval(inputs);
+        const auto actual = opt.eval(inputs);
+        require(expected.outputs == actual.outputs && expected.states == actual.states &&
+                expected.rounds == actual.rounds && expected.effects == actual.effects,
+                "Stage-one optimization changed the schedule interpreter's observation");
+    }
+}
+
+struct StateFixture {
+    static constexpr LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
+    static constexpr LogicalType byte{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
+
+    explicit StateFixture(Design& design) : graph(design.createGraph("dut"))
+    {
+        design.markAsTop("dut");
+    }
+
+    OperationId op(OperationKind kind, std::string_view name, std::initializer_list<ValueId> inputs,
+                   ValueId result = {})
+    {
+        const auto id = graph.createOperation(kind, graph.internSymbol(name));
+        for (const auto input : inputs) graph.addOperand(id, input);
+        if (result) graph.addResult(id, result);
+        return id;
+    }
+
+    ValueId input(std::string_view name, const LogicalType& type = bit)
+    {
+        const auto id = graph.createValue(graph.internSymbol(name), type);
+        graph.bindInputPort(name, id);
+        return id;
+    }
+
+    ValueId literal(std::string_view name, const LogicalType& type, std::string bits)
+    {
+        const auto id = graph.createTemporaryValue(type);
+        graph.setAttr(op(grh::op::constant, name, {}, id), "constValue", std::move(bits));
+        return id;
+    }
+
+    OperationId reg(std::string_view name, std::string initial = "8'h00", const LogicalType& type = byte)
+    {
+        const auto id = op(grh::op::registerDecl, name, {});
+        grh::setStateLogicalType(graph, id, type);
+        grh::setStateInitSpec(graph, id, {{grh::InitKind::Constant, std::move(initial)}});
+        return id;
+    }
+
+    ValueId read(std::string_view name, std::initializer_list<ValueId> indices = {}, bool output = true)
+    {
+        const auto id = graph.createTemporaryValue(byte);
+        const auto kind = indices.size() ? grh::op::registerReadArrayPort : grh::op::registerReadPort;
+        graph.setAttr(op(kind, std::string(name) + "_read", indices, id), "regSymbol", std::string(name));
+        if (output) graph.bindOutputPort(name, id);
+        return id;
+    }
+
+    void write(std::string_view name, std::string_view state, int64_t order,
+               std::initializer_list<ValueId> operands, OperationKind kind = grh::op::registerWritePort)
+    {
+        const auto id = op(kind, name, operands);
+        graph.setAttr(id, "regSymbol", std::string(state));
+        graph.setAttr(id, "writerOrder", order);
+        graph.setAttr(id, "eventEdge", std::vector<std::string>{"posedge"});
+    }
+
+    Graph& graph;
+};
+
+void checkDeclaredStateLiveness()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const auto clock = f.input("clock");
+    const auto data = f.input("data", f.byte);
+    f.reg("probe");
+    f.write("update", "probe", 0, {f.input("enable"), data, clock});
+    const auto debug = graph.createValue(graph.internSymbol("debug"), f.byte);
+    f.op(grh::op::bitNot, "debug_driver", {f.read("probe", {}, false)}, debug);
+    graph.addDeclaredSymbol(graph.valueSymbol(debug));
+    graph.bindOutputPort("out", data);
+    const auto external = graph.createValue(graph.internSymbol("external"), f.byte);
+    f.op(grh::op::bitNot, "external_driver", {data}, external);
+    graph.setMetadata("firrtl.externalInstanceOutputPorts", std::vector<std::string>{"external"});
+
+    auto& child = design.createGraph("child");
+    const auto pin = child.createValue(child.internSymbol("pin"), f.byte);
+    const auto pout = child.createValue(child.internSymbol("pout"), f.byte);
+    child.bindInputPort("pin", pin);
+    child.bindOutputPort("pout", pout);
+    const auto invert = child.createOperation(grh::op::bitNot, child.internSymbol("invert"));
+    child.addOperand(invert, pin);
+    child.addResult(invert, pout);
+    const auto unused = graph.createValue(graph.internSymbol("unused"), f.byte);
+    const auto instance = f.op(grh::op::instance, "inst", {data}, unused);
+    graph.setAttr(instance, "moduleName", std::string("child"));
+    graph.setAttr(instance, "instanceName", std::string("u"));
+    run(design, "hier-flatten", {"-sym-protect=stateful"});
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    const auto checkpoint = StoreJson{}.storeToString(design);
+    require(bool(checkpoint), "Cannot store declaration checkpoint");
+    auto restored = LoadJson{}.load(*checkpoint);
+    for (auto* model : {&design, &restored}) {
+        run(*model, "grhsim-simplify-fold");
+        run(*model, "grhsim-simplify-state");
+        const auto& top = *model->findGraph("dut");
+        require(top.findValue("debug") && top.findOperation("probe") && !top.findValue("unused"),
+                "Default protection must retain the declared probe alone");
+        for (const auto name : {"grhsim-simplify-fold", "grhsim-simplify-state", "grhsim-simplify-verify"})
+            run(*model, name, {}, 2, false);
+        require(!top.findValue("debug") && !top.findOperation("probe") && !top.findOperation("update") &&
+                top.findValue("external") && top.inputPortValue("data") && top.outputPortValue("out") &&
+                top.validateDeclaredSymbols().empty(), "Dropping debug roots damaged an observable port or kept dead state");
+    }
+}
+
+void checkSharedReadPorts(int width, bool dynamic)
+{
+    Design design;
+    StateFixture fixture(design);
+    auto& graph = fixture.graph;
+    const auto index = dynamic ? fixture.input("index") : fixture.literal("index", fixture.bit, "1'b1");
+    const auto leaf = LogicalType{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+    fixture.reg("bank", "'0", {ValueType::Logic, width * 2, false, LogicDomain::TwoState, {2}});
+    const auto makeRead = [&](std::string_view name) {
+        const auto result = graph.createTemporaryValue(leaf);
+        const auto read = fixture.op(grh::op::registerReadArrayPort, name, {index}, result);
+        graph.setAttr(read, "regSymbol", std::string("bank"));
+        return result;
+    };
+    const auto forUpdate = makeRead("read_for_update");
+    const auto forSnapshot = makeRead("read_for_snapshot");
+    const auto a = graph.createTemporaryValue(leaf);
+    const auto b = graph.createTemporaryValue(leaf);
+    const auto first = fixture.op(grh::op::bitNot, "invert_update", {forUpdate}, a);
+    fixture.op(grh::op::bitNot, "invert_snapshot", {forSnapshot}, b);
+    const auto out = graph.createTemporaryValue(leaf);
+    const auto consumer = fixture.op(grh::op::bitXor, "consumer", {a, b}, out);
+    graph.bindOutputPort("out", out);
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-simplify-share"})
+        run(design, pass);
+    const auto operands = graph.opOperands(consumer);
+    require(graph.opOperands(first).front() == forUpdate && operands[0] == a && operands[1] == a,
+            "Equivalent indexed reads and their downstream pure expressions must share representatives");
+}
+
+void makeStateGraph(Design& design)
+{
+    StateFixture fixture(design);
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock");
+    const auto reset = fixture.input("reset");
+    const auto select = fixture.input("select");
+    const auto enable = fixture.input("enable");
+    const auto a = fixture.input("a", fixture.byte);
+    const auto b = fixture.input("b", fixture.byte);
+    const auto index = fixture.input("index");
+    const auto mask = fixture.input("mask", fixture.byte);
+    const auto one = fixture.literal("true", fixture.bit, "1'b1");
+    const auto resetValue = fixture.literal("reset_value", fixture.byte, "8'h35");
+    const auto bank = LogicalType{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}};
+    const auto opposite = graph.createTemporaryValue(fixture.bit);
+    fixture.op(grh::op::bitNot, "not_select", {select}, opposite);
+
+    for (const auto name : {"priority", "exclusive", "interleaved", "same_mask", "restore", "hold", "identity"}) {
+        fixture.reg(name);
+        fixture.read(name);
+    }
+    // Create the last writer first, so operation ID cannot stand in for writerOrder.
+    fixture.write("priority_last", "priority", 1, {enable, b, clock});
+    fixture.write("priority_first", "priority", 0, {one, a, clock});
+    fixture.write("exclusive_first", "exclusive", 0, {opposite, a, clock});
+    fixture.write("exclusive_last", "exclusive", 1, {select, b, clock});
+    fixture.write("interleaved_first", "interleaved", 0, {select, a, clock});
+    fixture.write("interleaved_reset", "interleaved", 1, {one, resetValue, reset});
+    fixture.write("interleaved_last", "interleaved", 2, {enable, b, clock});
+    const auto off = fixture.literal("disabled", fixture.bit, "1'b0");
+    fixture.write("disabled_write", "interleaved", 3, {off, a, mask, reset}, grh::op::registerWriteMaskPort);
+    fixture.write("mask_first", "same_mask", 0, {one, a, mask, clock}, grh::op::registerWriteMaskPort);
+    fixture.write("mask_last", "same_mask", 1, {enable, b, mask, clock}, grh::op::registerWriteMaskPort);
+
+    fixture.write("restore_first", "restore", 0, {one, a, clock});
+    fixture.write("restore_lanes", "restore", 1, {enable, graph.outputPortValue("restore"), mask, clock},
+                  grh::op::registerWriteMaskPort);
+    const auto holdData = graph.createTemporaryValue(fixture.byte);
+    fixture.op(grh::op::mux, "hold_mux", {select, a, graph.outputPortValue("hold")}, holdData);
+    fixture.write("hold_write", "hold", 0, {enable, holdData, clock});
+    const auto identity = graph.outputPortValue("identity");
+    fixture.write("identity_write", "identity", 0, {one, identity, mask, clock}, grh::op::registerWriteMaskPort);
+
+    fixture.reg("never_written", "8'h35");
+    fixture.reg("constant_after_reset", "8'h35");
+    fixture.reg("different_init");
+    fixture.read("never_written");
+    fixture.read("constant_after_reset");
+    fixture.read("different_init");
+    fixture.write("constant_reset", "constant_after_reset", 0, {one, resetValue, reset});
+    fixture.write("constant_normal", "constant_after_reset", 1, {select, resetValue, clock});
+    fixture.write("different_reset", "different_init", 0, {one, resetValue, reset});
+
+    for (const auto name : {"equal_a", "equal_b", "unequal_a"}) {
+        fixture.reg(name, name == std::string_view("unequal_a") ? "8'h88" : "8'h00");
+        fixture.read(name);
+        fixture.write(std::string(name) + "_reset", name, 0, {one, resetValue, reset});
+        fixture.write(std::string(name) + "_write", name, 1, {enable, a, clock});
+    }
+
+    fixture.reg("unused_register");
+    fixture.reg("unused_memory", "16'h0", bank);
+    fixture.reg("memory", "16'h1234", bank);
+    fixture.write("unused_register_write", "unused_register", 0, {enable, a, clock});
+    fixture.write("unused_memory_write", "unused_memory", 0, {select, index, b, clock},
+                  grh::op::registerWriteArrayPort);
+    fixture.write("memory_write", "memory", 0, {select, index, a, mask, clock}, grh::op::registerWriteArrayMaskPort);
+    fixture.read("memory", {index});
+
+    const auto probe = fixture.reg("named_probe");
+    graph.addDeclaredSymbol(graph.operationSymbol(probe));
+    fixture.write("probe_write", "named_probe", 0, {select, a, clock});
+    fixture.reg("task_only");
+    fixture.write("task_write", "task_only", 0, {one, b, clock});
+    const auto task = fixture.op(grh::op::systemTask, "state_display", {enable, fixture.read("task_only", {}, false), clock});
+    graph.setAttr(task, "name", std::string("display"));
+    graph.setAttr(task, "eventEdge", std::vector<std::string>{"posedge"});
+    const auto foreign = fixture.op(grh::op::dpicImport, "observe_state", {});
+    graph.setAttr(foreign, "argsName", std::vector<std::string>{"data"});
+    graph.setAttr(foreign, "argsDirection", std::vector<std::string>{"input"});
+    graph.setAttr(foreign, "argsWidth", std::vector<int64_t>{8});
+    graph.setAttr(foreign, "argsSigned", std::vector<bool>{false});
+    graph.setAttr(foreign, "hasReturn", false);
+    fixture.reg("dpi_only");
+    fixture.write("dpi_write", "dpi_only", 0, {one, a, clock});
+    const auto dpi = fixture.op(grh::op::dpicCall, "state_dpi", {enable, fixture.read("dpi_only", {}, false), clock});
+    graph.setAttr(dpi, "targetImportSymbol", std::string("observe_state"));
+    graph.setAttr(dpi, "eventEdge", std::vector<std::string>{"posedge"});
+
+    for (const auto name : {"group_a", "group_b", "group_other_gate", "group_other_enable"}) {
+        fixture.reg(name);
+        fixture.read(name);
+    }
+    fixture.write("group_write_a", "group_a", 0, {enable, a, clock});
+    fixture.write("group_write_b", "group_b", 0, {enable, b, clock});
+    fixture.write("group_write_other_gate", "group_other_gate", 0, {enable, b, reset});
+    fixture.write("group_write_other_enable", "group_other_enable", 0, {select, b, clock});
+
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
+        run(design, pass);
+}
+
+void compareStateSchedules(Design& baseline, Design& candidate)
+{
+    auto& before = *baseline.findGraph("dut");
+    auto& after = *candidate.findGraph("dut");
+    auto beforeSchedule = makeSchedule(before);
+    auto afterSchedule = makeSchedule(after);
+    grhsim_test::ScheduleInterpreter reference(baseline, before, beforeSchedule, {"memory", "named_probe", "restore"});
+    grhsim_test::ScheduleInterpreter optimized(candidate, after, afterSchedule, {"memory", "named_probe", "restore"});
+    const auto number = [](const auto& observation, std::string_view name) {
+        const slang::SVInt value = slang::SVInt::fromString(observation.outputs.at(std::string(name)));
+        return value.as<uint64_t>();
+    };
+    const auto changes = [](auto rounds) {
+        rounds.erase(std::unique(rounds.begin(), rounds.end()), rounds.end());
+        return rounds;
+    };
+    for (uint64_t step = 0; step < 128; ++step) {
+        const auto cycle = step / 2;
+        const auto clock = step % 2;
+        const auto reset = uint64_t{clock && cycle % 7 == 1};
+        const auto select = (cycle / 2) % 2;
+        const auto enable = cycle % 2;
+        const auto a = (0xa5 + 13 * cycle) % 256;
+        const auto b = (0x3c + 19 * cycle) % 256;
+        const auto mask = cycle % 5 ? uint64_t{0x0f} : uint64_t{0};
+        const std::map<std::string, uint64_t> inputs{{"clock", clock}, {"reset", reset}, {"select", select},
+                                                    {"enable", enable}, {"a", a}, {"b", b},
+                                                    {"index", (cycle / 3) % 2}, {"mask", mask}};
+        const auto expected = reference.eval(inputs);
+        const auto actual = optimized.eval(inputs);
+        for (const auto& [name, bits] : expected.outputs) {
+            require(actual.outputs.contains(name) && actual.outputs.at(name) == bits,
+                    "State optimization changed " + name + " at evaluation " + std::to_string(step));
+        }
+        require(actual.outputs.size() == expected.outputs.size() && actual.states == expected.states &&
+                    actual.effects == expected.effects,
+                "State optimization changed named state or side effects at evaluation " + std::to_string(step));
+        require(changes(actual.rounds) == changes(expected.rounds),
+                "State optimization changed observed round-end state at evaluation " + std::to_string(step));
+        if (step == 0) {
+            require(number(actual, "never_written") == 0x35 && number(actual, "different_init") == 0 &&
+                        number(actual, "equal_a") == 0 && number(actual, "unequal_a") == 0x88,
+                    "Initial state semantics were not exercised");
+        } else if (step == 3) {
+            require(number(actual, "different_init") == 0x35 && number(actual, "interleaved") == b &&
+                        number(actual, "restore") == ((a & 0xf0) | 0x05), "Reset or mask priority was not exercised");
+        } else if (step == 7) {
+            require(number(actual, "priority") == b && number(actual, "exclusive") == b,
+                    "Overlapping enables did not exercise last-writer priority");
+        }
+    }
+}
+
+void checkStateOptimizations()
+{
+    Design baseline;
+    makeStateGraph(baseline);
+    const auto count = [](const Graph& graph, std::string_view feature) {
+        return std::get<int64_t>(graph.metadata("grhsim.simplify.state." + std::string(feature)).value_or(int64_t{0}));
+    };
+    const auto group = [](const Graph& graph, std::string_view writer) {
+        return readAttribute<int64_t>(graph, graph.findOperation(writer), simplify::writeGroupAttr);
+    };
+    const auto writers = [](const Graph& graph, std::string_view name) {
+        return std::ranges::count_if(graph.operations(), [&](OperationId id) {
+            return wolvrix::lib::dialect::grhsim::isWriter(graph.opKind(id)) &&
+                   readAttribute<std::string>(graph, id, "regSymbol") == name;
+        });
+    };
+    Design optimized;
+    makeStateGraph(optimized);
+    require(run(optimized, "grhsim-simplify-state"), "State pass made no changes");
+    run(optimized, "grhsim-simplify-verify");
+    auto& graph = *optimized.findGraph("dut");
+    require(!graph.findOperation("disabled_write"), "Constant-false masked write survived");
+    require(writers(graph, "priority") == 1 && writers(graph, "exclusive") == 1 &&
+                writers(graph, "same_mask") == 1 && writers(graph, "interleaved") == 3 &&
+                writers(graph, "restore") == 2 && count(graph, "coalesce") >= 3 &&
+                count(graph, "mutually-exclusive") > 0,
+            "Write merging missed matching gates or changed an ordered overlap");
+    require(!graph.findOperation("hold_mux") && !graph.findOperation("identity_write") &&
+                count(graph, "self-hold") > 0 && count(graph, "identity") > 0,
+            "Self-hold or identity did not simplify");
+    require(!graph.findOperation("never_written") && !graph.findOperation("constant_after_reset") &&
+                graph.findOperation("different_init") && count(graph, "invariant") >= 2,
+            "Invariant-state removal mishandled reset and initial values");
+    require(!graph.findOperation("unused_register") && !graph.findOperation("unused_memory") &&
+                !graph.findOperation("unused_register_write") && !graph.findOperation("unused_memory_write") &&
+                graph.findOperation("memory") && graph.findOperation("named_probe") &&
+                graph.findOperation("task_only") && graph.findOperation("dpi_only") && count(graph, "unread") >= 2,
+            "Unread-state removal missed dead storage or removed observed storage");
+    require(static_cast<bool>(graph.findOperation("equal_a")) != static_cast<bool>(graph.findOperation("equal_b")) &&
+                graph.findOperation("unequal_a") && count(graph, "duplicate") > 0,
+            "Duplicate-state removal ignored matching or differing initialization");
+    const auto shared = group(graph, "group_write_a");
+    require(shared && shared == group(graph, "group_write_b") && shared != group(graph, "group_write_other_gate") &&
+                shared != group(graph, "group_write_other_enable") && count(graph, "groups") > 0 &&
+                count(graph, "grouped-writes") >= 2,
+            "Write grouping did not distinguish the event gate and enable");
+    require(count(graph, "before.states") > count(graph, "after.states") &&
+                count(graph, "before.writes") > count(graph, "after.writes"),
+            "State pass did not record the graph counts before and after rewriting");
+
+    Design serial;
+    makeStateGraph(serial);
+    run(serial, "grhsim-simplify-state", {}, 1);
+    const auto serialJson = StoreJson{}.storeToString(serial);
+    require(serialJson && serialJson == StoreJson{}.storeToString(optimized),
+            "State optimization depends on the thread count");
+    compareStateSchedules(baseline, optimized);
+
+    for (const auto& [option, feature] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {"-coalesce=0", "coalesce"}, {"-self-hold=0", "self-hold"}, {"-identity=0", "identity"}, {"-invariant=0", "invariant"},
+             {"-unread=0", "unread"}, {"-duplicate=0", "duplicate"}, {"-groups=0", "groups"}}) {
+        Design disabled;
+        makeStateGraph(disabled);
+        run(disabled, "grhsim-simplify-state", {option});
+        const auto& unchanged = *disabled.findGraph("dut");
+        require(count(unchanged, feature) == 0, "Disabled state feature fired: " + std::string(feature));
+        if (feature == "groups") require(!group(unchanged, "group_write_a"), "Disabled write group was annotated");
+        Design reference;
+        makeStateGraph(reference);
+        compareStateSchedules(reference, disabled);
+    }
+
+    Design untouched;
+    makeStateGraph(untouched);
+    require(!run(untouched, "grhsim-simplify-state", {"-coalesce=0", "-self-hold=0", "-identity=0",
+                "-invariant=0", "-unread=0", "-duplicate=0", "-groups=0"}), "Fully disabled state pass changed the graph");
+    Design reference;
+    makeStateGraph(reference);
+    compareStateSchedules(reference, untouched);
+}
+
+void checkStatePipelines()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const auto clock = f.input("clock");
+    const auto enable = f.input("enable");
+    const auto input = f.input("data", f.byte);
+    auto constant = f.literal("zero", f.byte, "8'h0");
+    auto dead = input, left = input, right = input;
+    for (unsigned i = 0; i < 5; ++i) {
+        const auto stage = [&](std::string prefix, ValueId data, bool output) {
+            const auto name = prefix + std::to_string(i);
+            f.reg(name);
+            f.write(name + "_write", name, 0, {enable, data, clock});
+            return f.read(name, {}, output);
+        };
+        const auto inverted = graph.createTemporaryValue(f.byte);
+        f.op(grh::op::bitNot, "invert" + std::to_string(i), {dead}, inverted);
+        dead = stage("dead", inverted, false);
+        constant = stage("constant", constant, i == 4);
+        left = stage("left", left, i == 4);
+        right = stage("right", right, i == 4);
+    }
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    const auto deadName = graph.valueDisplayName(graph.opResults(graph.findOperation("invert2")).front());
+    const std::vector<std::string> keep{"data", "source"};
+    for (const auto key : {simplify::valueSourcesMetadata, std::string_view("f54.value-activities")})
+        graph.setMetadata(key, std::vector<std::string>{deadName, "dead", "data", "source"});
+    const auto before = StoreJson{}.storeToString(design);
+    require(before && !run(design, "grhsim-simplify-state", {"-coalesce=0", "-self-hold=0", "-identity=0",
+                "-invariant=0", "-unread=0", "-duplicate=0", "-groups=0", "-split-arrays=0"}) &&
+                before == StoreJson{}.storeToString(design), "Disabled state pass edited the pipeline");
+    require(run(design, "grhsim-simplify-state"), "State pipelines were not optimized");
+    run(design, "grhsim-simplify-verify");
+    for (const auto key : {simplify::valueSourcesMetadata, std::string_view("f54.value-activities")})
+        require(graph.metadata(key) == AttributeValue(keep), "Dead operand annotations survived");
+    for (const auto key : {"after.states", "after.writes", "invariant", "duplicate", "unread"})
+        require(graph.metadata("grhsim.simplify.state." + std::string(key)) == AttributeValue(int64_t{5}),
+                "Unexpected state pipeline count for " + std::string(key));
+    require(!graph.findOperation("invert0") && !graph.findOperation("dead0_read") &&
+            graph.opKind(graph.valueDef(graph.outputPortValue("constant4"))) == grh::op::constant &&
+            !run(design, "grhsim-simplify-state"), "One pass did not converge on the pipeline");
+}
+
+void checkArrayViewFolding()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const LogicalType pair{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}};
+    const LogicalType single{ValueType::Logic, 8, false, LogicDomain::TwoState, {1}};
+    const auto packed = f.input("packed", {ValueType::Logic, 16, false, LogicDomain::TwoState, {}});
+    const auto select = f.input("select");
+    const auto byte = f.input("byte", f.byte);
+    const auto zero = f.literal("zero", f.bit, "1'b0");
+    const auto one = f.literal("one", f.bit, "1'b1");
+    const auto view = graph.createTemporaryValue(pair);
+    f.op(grh::op::assign, "view", {packed}, view);
+    const auto high = graph.createTemporaryValue(f.byte);
+    const auto slice = f.op(grh::op::sliceArray, "high", {view, one}, high);
+    graph.bindOutputPort("high", high);
+    const auto left = graph.createTemporaryValue(single);
+    f.op(grh::op::assign, "left", {byte}, left);
+    const auto right = graph.createTemporaryValue(single);
+    f.op(grh::op::assign, "right", {high}, right);
+    const auto choice = graph.createTemporaryValue(single);
+    f.op(grh::op::mux, "choose", {select, left, right}, choice);
+    const auto result = graph.createTemporaryValue(f.byte);
+    const auto leaf = f.op(grh::op::sliceArray, "leaf", {choice, zero}, result);
+    graph.bindOutputPort("result", result);
+    const auto item = graph.createTemporaryValue(single);
+    f.op(grh::op::arrayCreate, "item", {byte}, item);
+    const auto gated = graph.createTemporaryValue(single);
+    f.op(grh::op::mux, "gated", {select, f.literal("empty", single, "8'h00"), item}, gated);
+    const auto gatedResult = graph.createTemporaryValue(f.byte);
+    const auto gatedLeaf = f.op(grh::op::sliceArray, "gated_leaf", {gated, zero}, gatedResult);
+    graph.bindOutputPort("gated_result", gatedResult);
+    const auto assembled = graph.createTemporaryValue(pair);
+    f.op(grh::op::arrayCreate, "assembled", {byte, high}, assembled);
+    const auto selected = graph.createTemporaryValue(pair);
+    f.op(grh::op::mux, "array_mux", {select, assembled, f.literal("constant", pair, "16'ha51b")}, selected);
+    const auto output = graph.createTemporaryValue(f.byte);
+    const auto projected = f.op(grh::op::sliceArray, "project", {selected, one}, output);
+    graph.bindOutputPort("output", output);
+    require(simplify::cheapenGraph(graph, 2), "Expected scalar projections");
+    require(graph.opKind(slice) == grh::op::sliceStatic && graph.opOperands(slice).front() == packed &&
+            readAttribute<int64_t>(graph, slice, "sliceStart") == 8, "Did not slice through the port view");
+    require(graph.opKind(leaf) == grh::op::mux && graph.opOperands(leaf)[0] == select &&
+            graph.opOperands(leaf)[1] == byte && graph.opOperands(leaf)[2] == high &&
+            !graph.opAttrRange(leaf).find(simplify::readConstantIndicesAttr), "Invalid singleton mux projection");
+    require(graph.opKind(gatedLeaf) == grh::op::mux && graph.opOperands(gatedLeaf)[2] == byte &&
+            graph.opKind(graph.valueDef(graph.opOperands(gatedLeaf)[1])) == grh::op::constant,
+            "Array constructor and literal did not form a scalar mux");
+    require(graph.opKind(projected) == grh::op::mux && graph.opOperands(projected)[1] == high &&
+            readAttribute<std::string>(graph, graph.valueDef(graph.opOperands(projected)[2]), "constValue") == "8'ha5",
+            "Array mux projected the wrong constant or field");
+}
+
+void checkSingleLeafAssignFolding()
+{
+    {
+        Design design;
+        StateFixture f(design);
+        auto& graph = f.graph;
+        const LogicalType single{ValueType::Logic, 8, false, LogicDomain::TwoState, {1}};
+        const auto source = f.input("source", f.byte);
+        const auto wrapper = graph.createTemporaryValue(single);
+        f.op(grh::op::assign, "wrapper", {source}, wrapper);
+        const auto copied = graph.createTemporaryValue(f.byte);
+        f.op(grh::op::assign, "assign_projection", {wrapper}, copied);
+        const auto zero = f.literal("zero", f.bit, "1'b0");
+        const auto indexed = graph.createTemporaryValue(f.byte);
+        f.op(grh::op::sliceArray, "array_projection", {wrapper, zero}, indexed);
+        const auto output = graph.createTemporaryValue(f.byte);
+        const auto combine = f.op(grh::op::bitXor, "combine", {copied, indexed}, output);
+        graph.bindOutputPort("out", output);
+
+        require(simplify::cheapenGraph(graph, 2), "Expected all scalar users of a singleton wrapper to fold");
+        require(!graph.findOperation("wrapper") && graph.opOperands(combine)[0] == source &&
+                graph.opOperands(combine)[1] == source,
+                "All scalar projections must fold together and retire their singleton wrapper");
+    }
+    {
+        Design design;
+        StateFixture f(design);
+        auto& graph = f.graph;
+        const LogicalType single{ValueType::Logic, 8, false, LogicDomain::TwoState, {1}};
+        const auto source = f.input("source", f.byte);
+        const auto wrapper = graph.createTemporaryValue(single);
+        const auto wrapperOp = f.op(grh::op::assign, "wrapper", {source}, wrapper);
+        const auto copied = graph.createTemporaryValue(f.byte);
+        const auto projection = f.op(grh::op::assign, "projection", {wrapper}, copied);
+        const auto arrayCopy = graph.createTemporaryValue(single);
+        f.op(grh::op::assign, "array_consumer", {wrapper}, arrayCopy);
+        graph.bindOutputPort("out", arrayCopy);
+
+        simplify::cheapenGraph(graph, 2);
+        require(graph.findOperation("wrapper") == wrapperOp &&
+                graph.opKind(projection) == grh::op::assign && graph.opOperands(projection).front() == wrapper,
+                "A non-projection array consumer must keep the shared wrapper intact");
+    }
+}
+
+void checkUnresolvedArrayArms()
+{
+    for (bool reverse : {false, true}) {
+        Design design;
+        StateFixture f(design);
+        auto& graph = f.graph;
+        const LogicalType pair{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}};
+        const auto shared = f.input("shared", pair);
+        const auto index = f.literal("index", f.bit, "1'b1");
+        const auto assembled = graph.createTemporaryValue(pair);
+        f.op(grh::op::arrayCreate, "assemble", {f.input("lo", f.byte), f.input("hi", f.byte)}, assembled);
+        const auto selected = graph.createTemporaryValue(pair);
+        const auto mux = f.op(grh::op::mux, "choose",
+                              {f.input("select"), reverse ? shared : assembled, reverse ? assembled : shared}, selected);
+        const auto out = graph.createTemporaryValue(f.byte);
+        const auto slice = f.op(grh::op::sliceArray, "slice", {selected, index}, out);
+        graph.bindOutputPort("out", out);
+        const auto other = graph.createTemporaryValue(f.byte);
+        f.op(grh::op::sliceArray, "other", {shared, index}, other);
+        graph.bindOutputPort("also", other);
+        simplify::cheapenGraph(graph, 2);
+        require(graph.opKind(slice) == grh::op::sliceArray && graph.opOperands(slice).front() == selected &&
+                graph.valueDef(selected) == mux && graph.opOperands(mux)[reverse ? 1 : 2] == shared,
+                "A partially resolved mux exposed a new array projection");
+    }
+}
+
+void checkSingletonUpdatePriority()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const LogicalType single{ValueType::Logic, 8, false, LogicDomain::TwoState, {1}};
+    const auto clock = f.input("clock");
+    const auto enabled = f.input("enabled");
+    const auto reset = graph.createTemporaryValue(f.bit);
+    f.op(grh::op::bitNot, "invert", {enabled}, reset);
+    const auto zero = f.literal("zero", f.bit, "1'h0");
+    const auto resetData = f.literal("reset_data", single, "8'h00");
+    f.reg("table", "8'h00", single);
+    const auto old = graph.createTemporaryValue(single);
+    graph.setAttr(f.op(grh::op::registerReadPort, "read", {}, old), "regSymbol", std::string("table"));
+    graph.bindOutputPort("out", old);
+    const std::array index{zero};
+    const std::array patches{
+        grh::CombArrayUpdateEntry{f.input("first"), index, f.input("x", f.byte)},
+        grh::CombArrayUpdateEntry{f.input("last"), index, f.input("y", f.byte)}
+    };
+    const auto next = grh::createCombArrayUpdate(graph, old, patches);
+    f.write("update", "table", 0, {enabled, next, clock});
+    f.write("reset", "table", 1, {reset, resetData, clock});
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(design, pass);
+    simplify::StateStats stats;
+    require(simplify::splitStateArrays(graph, {}, stats) && stats.splitArrays == 1, "Expected one scalar table");
+    simplify::optimizeStateWrites(graph, 2, {}, false, stats);
+    std::size_t writers = 0;
+    for (const auto op : graph.operations()) {
+        require(graph.opKind(op) != grh::op::combArrayUpdate, "Unnecessary single-leaf update");
+        if (graph.opKind(op) != sim::op::registerWritePort) continue;
+        ++writers;
+        const auto operands = graph.opOperands(op);
+        if (operands[1] == reset) continue;
+        require(operands[1] == enabled, "Lost multi-writer guard");
+        auto value = operands[2];
+        for (const auto& patch : patches | std::views::reverse) {
+            const auto mux = graph.valueDef(value);
+            require(graph.opKind(mux) == grh::op::mux && graph.opOperands(mux)[0] == patch.enable &&
+                    graph.opOperands(mux)[1] == patch.data, "Single-leaf update priority changed");
+            value = graph.opOperands(mux)[2];
+        }
+    }
+    require(writers == 2 && !stats.coalesce, "Singleton writers were coalesced");
+}
+
+void checkArrayFeedback()
+{
+    const auto build = [](Design& design) {
+        StateFixture f(design);
+        auto& graph = f.graph;
+        const auto clk = f.input("clk");
+        const auto en = f.input("en");
+        const auto sel = f.input("sel");
+        const auto d = f.input("d", f.byte);
+        const auto zero = f.literal("zero", f.bit, "1'b0");
+        const auto whole = [&](const std::string& name, LogicalType type) {
+            f.reg(name, type.width == 8 ? "8'h00" : "16'h0000", type);
+            const auto value = graph.createTemporaryValue(type);
+            graph.setAttr(f.op(grh::op::registerReadPort, name + "_read", {}, value), "regSymbol", name);
+            return value;
+        };
+        for (const auto rank : {1, 2}) {
+            const LogicalType type{ValueType::Logic, 8, false, LogicDomain::TwoState, std::vector<int64_t>(rank, 1)};
+            const auto a = "a" + std::to_string(rank);
+            const auto b = "b" + std::to_string(rank);
+            const auto prior = whole(b, type);
+            const auto read = whole(a, type);
+            const auto data = graph.createTemporaryValue(type);
+            f.op(grh::op::assign, a + "_view", {d}, data);
+            const auto choice = graph.createTemporaryValue(type);
+            f.op(grh::op::mux, b + "_choice", {sel, read, data}, choice);
+            f.write(a + "_write", a, 0, {en, data, clk});
+            f.write(b + "_write", b, 0, {en, choice, clk});
+            graph.bindOutputPort(a, read);
+            graph.bindOutputPort(b, prior);
+            graph.bindOutputPort(b + "_next", choice);
+        }
+        const LogicalType single{ValueType::Logic, 8, false, LogicDomain::TwoState, {1}};
+        const auto always = f.literal("always", f.bit, "1'h1");
+        const auto patch = f.literal("patch", f.byte, "8'h5a");
+        for (const std::string name : {"static_update", "dynamic_update"}) {
+            const auto read = whole(name, single);
+            const std::array firstIndex{zero};
+            const std::array lastIndex{name == "static_update" ? zero : sel};
+            const std::array updates{grh::CombArrayUpdateEntry{en, firstIndex, d},
+                                     grh::CombArrayUpdateEntry{sel, lastIndex, patch}};
+            const auto next = grh::createCombArrayUpdate(graph, read, updates);
+            f.write(name + "_write", name, 0, {always, next, clk});
+            graph.bindOutputPort(name, read);
+        }
+        const LogicalType type{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}};
+        const auto pair = f.literal("pair", type, "16'ha51b");
+        for (const std::string name : {"closed", "escape", "deep"}) {
+            const auto read = whole(name, type);
+            auto value = graph.createTemporaryValue(type);
+            f.op(grh::op::assign, name + "_view", {read}, value);
+            for (int i = 0; i < (name == "deep" ? 5 : 4); ++i) {
+                const auto next = graph.createTemporaryValue(type);
+                f.op(grh::op::mux, name + std::to_string(i), {sel, pair, value}, next);
+                value = next;
+            }
+            f.write(name + "_write", name, 0, {en, value, clk});
+            const auto leaf = graph.createTemporaryValue(f.byte);
+            f.op(grh::op::sliceArray, name + "_slice", {name == "escape" ? value : read, zero}, leaf);
+            graph.bindOutputPort(name, leaf);
+        }
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(design, pass);
+    };
+    Design before, after;
+    build(before);
+    build(after);
+    auto& baseline = *before.findGraph("dut");
+    auto& graph = *after.findGraph("dut");
+    simplify::StateStats stats;
+    require(simplify::splitStateArrays(graph, {}, stats) && stats.splitArrays == 7 && stats.splitArrayLeaves == 8,
+            "Only the singletons and the closed four-mux feedback should split");
+    for (const auto name : {"a1", "b1", "a2", "b2", "static_update", "dynamic_update", "closed"})
+        require(!graph.findOperation(name) && graph.findOperation(std::string(name) + "$0"), "Missing scalar state");
+    require(std::ranges::count_if(graph.operations(), [&](OperationId op) {
+        return graph.opKind(op) == grh::op::combArrayUpdate;
+    }) == 1, "Only the variable-index update should remain");
+    require(graph.findOperation("escape") && graph.findOperation("deep") && !graph.findOperation("closed3"),
+            "Feedback escaped or the mux bound was ignored");
+    for (const auto pass : {"grhsim-simplify-cheapen", "grhsim-simplify-fold", "grhsim-simplify-verify"}) run(after, pass);
+    const auto original = makeSchedule(baseline);
+    const auto optimized = makeSchedule(graph);
+    grhsim_test::ScheduleInterpreter reference(before, baseline, original, {});
+    grhsim_test::ScheduleInterpreter candidate(after, graph, optimized, {});
+    for (uint64_t cycle = 0; cycle < 32; ++cycle) {
+        for (uint64_t level : {0, 1}) {
+            const std::map<std::string, uint64_t> inputs{{"clk", level}, {"en", cycle % 3 != 0},
+                                                        {"sel", cycle % 2}, {"d", (17 * cycle + 3) & 255}};
+            require(reference.eval(inputs).outputs == candidate.eval(inputs).outputs, "Array feedback mismatch");
+        }
+    }
+}
+
+void checkArrayStateSplit()
+{
+    Design design;
+    StateFixture fixture(design);
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock");
+    const auto enable = fixture.literal("enable", fixture.bit, "1'h1");
+    const auto laneEnable = fixture.input("lane_enable");
+    const auto index0 = fixture.literal("index0", fixture.bit, "1'h0");
+    const auto index1 = fixture.literal("index1", fixture.bit, "1'h1");
+    const LogicalType bankType{ValueType::Logic, 16, false, LogicDomain::TwoState, {2}};
+    const LogicalType packed16{ValueType::Logic, 16, false, LogicDomain::TwoState, {}};
+    fixture.reg("bank", "16'hA1B2", bankType);
+    const auto initialWrite = fixture.literal("reset_data", packed16, "16'hC3D4");
+    fixture.write("bank_reset", "bank", 0, {enable, initialWrite, clock});
+    const auto selectedData = fixture.literal("selected_data", fixture.byte, "8'h7D");
+    fixture.write("bank_lane_write", "bank", 1, {laneEnable, index1, selectedData, clock},
+                  grh::op::registerWriteArrayPort);
+
+    const auto makeReader = [&](std::string_view name, ValueId index) {
+        const auto result = graph.createTemporaryValue(fixture.byte);
+        const auto operation = fixture.op(grh::op::registerReadArrayPort, name, {index}, result);
+        graph.setAttr(operation, "regSymbol", std::string("bank"));
+        return operation;
+    };
+    const auto read0 = makeReader("bank_read0", index0);
+    const auto read1 = makeReader("bank_read1", index1);
+    const auto indexedReads = graph.createTemporaryValue(fixture.byte);
+    fixture.op(grh::op::bitXor, "consume_indexed_reads",
+               {graph.opResults(read0).front(), graph.opResults(read1).front()}, indexedReads);
+    graph.bindOutputPort("indexed_reads", indexedReads);
+    const auto whole = graph.createTemporaryValue(bankType);
+    const auto wholeRead = fixture.op(grh::op::registerReadPort, "bank_whole_read", {}, whole);
+    graph.setAttr(wholeRead, "regSymbol", std::string("bank"));
+    const auto firstIndex = fixture.literal("first_index", fixture.bit, "1'h0");
+    const auto firstLeaf = graph.createTemporaryValue(fixture.byte);
+    const auto projection = fixture.op(grh::op::sliceArray, "bank_whole_first", {whole, firstIndex}, firstLeaf);
+    (void)projection;
+    graph.bindOutputPort("bank_first", firstLeaf);
+
+    const auto singletonType = LogicalType{ValueType::Logic, 8, false, LogicDomain::TwoState, {1, 1}};
+    fixture.reg("singleton", "8'h5A", singletonType);
+    auto singleInput = fixture.input("single_input", fixture.byte);
+    for (int i = 0; i < 10; ++i) {
+        const auto next = graph.createTemporaryValue(fixture.byte);
+        fixture.op(grh::op::mux, "scalar_mux_" + std::to_string(i), {laneEnable, singleInput, selectedData}, next);
+        singleInput = next;
+    }
+    fixture.write("singleton_write", "singleton", 0, {enable, singleInput, clock});
+    const auto singletonIndex = fixture.literal("singleton_index", fixture.bit, "1'h0");
+    const auto singletonResult = graph.createTemporaryValue(fixture.byte);
+    const auto singletonRead = fixture.op(grh::op::registerReadArrayPort, "singleton_read",
+                                          {singletonIndex, singletonIndex}, singletonResult);
+    graph.setAttr(singletonRead, "regSymbol", std::string("singleton"));
+    const auto singletonUse = graph.createTemporaryValue(fixture.byte);
+    fixture.op(grh::op::bitNot, "consume_singleton_read", {singletonResult}, singletonUse);
+    graph.bindOutputPort("singleton_value", singletonUse);
+
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(design, pass);
+    require(run(design, "grhsim-simplify-state"), "Purely addressed register arrays were not scalarized");
+    run(design, "grhsim-simplify-verify");
+
+    auto& optimized = *design.findGraph("dut");
+    const auto low = optimized.findOperation("bank$0");
+    const auto high = optimized.findOperation("bank$1");
+    const bool indexedReadsOk = low && high && optimized.opResults(read0).size() == 1 &&
+        optimized.opResults(read1).size() == 1 && optimized.valueShape(optimized.opResults(read0).front()).empty() &&
+        readAttribute<std::string>(optimized, read0, "regSymbol") == "bank$0" &&
+        readAttribute<std::string>(optimized, read1, "regSymbol") == "bank$1" &&
+        !optimized.opAttrRange(read0).find(simplify::readConstantIndicesAttr) &&
+        !optimized.opAttrRange(read0).find(simplify::readInBoundsAttr);
+    if (!indexedReadsOk)
+        std::cerr << "array split debug: low=" << static_cast<bool>(low) << " high=" << static_cast<bool>(high)
+                  << " read0Kind=" << static_cast<uint32_t>(optimized.opKind(read0))
+                  << " read0Symbol=" << readAttribute<std::string>(optimized, read0, "regSymbol").value_or("<none>")
+                  << " read0ConstantIndices=" << static_cast<bool>(optimized.opAttrRange(read0).find(simplify::readConstantIndicesAttr))
+                  << " read0InBounds=" << static_cast<bool>(optimized.opAttrRange(read0).find(simplify::readInBoundsAttr))
+                  << " read1Symbol=" << readAttribute<std::string>(optimized, read1, "regSymbol").value_or("<none>") << '\n';
+    require(indexedReadsOk, "Static indexed reads retained array axes or stale index attributes");
+    require(slang::SVInt::fromString(grh::stateInitSpec(optimized, low).front().value).as<uint64_t>() == 0xB2 &&
+            slang::SVInt::fromString(grh::stateInitSpec(optimized, high).front().value).as<uint64_t>() == 0xA1,
+            "Array initializer leaves were extracted in the wrong packed bit order");
+    require(optimized.opKind(wholeRead) == grh::op::arrayCreate &&
+            optimized.opKind(projection) == grh::op::sliceArray && optimized.findOperation("singleton$0") &&
+            readAttribute<std::string>(optimized, singletonRead, "regSymbol") == "singleton$0",
+            "Whole reads, static aggregate projections, or single-element axes were not rewritten");
+
+    const auto writerData = [&](std::string_view state, int64_t order) -> std::string {
+        for (const auto operation : optimized.operations()) {
+            if (optimized.opKind(operation) != wolvrix::lib::dialect::grhsim::op::registerWritePort) continue;
+            if (readAttribute<std::string>(optimized, operation, "regSymbol") != state ||
+                readAttribute<int64_t>(optimized, operation, "writerOrder") != order)
+                continue;
+            const auto data = optimized.opOperands(operation)[2];
+            const auto producer = optimized.valueDef(data);
+            if (!producer || optimized.opKind(producer) != grh::op::constant) return {};
+            return readAttribute<std::string>(optimized, producer, "constValue").value_or("");
+        }
+        return {};
+    };
+    const auto writerLow = writerData("bank$0", 0);
+    OperationId highWriter;
+    for (const auto operation : optimized.operations())
+        if (optimized.opKind(operation) == wolvrix::lib::dialect::grhsim::op::registerWritePort &&
+            readAttribute<std::string>(optimized, operation, "regSymbol") == "bank$1")
+            highWriter = operation;
+    const auto highWriterOperands = optimized.opOperands(highWriter);
+    const auto highDataProducer = optimized.valueDef(highWriterOperands[2]);
+    const auto muxOperands = optimized.opOperands(highDataProducer);
+    const auto constantText = [&](ValueId value) {
+        const auto producer = optimized.valueDef(value);
+        return producer ? readAttribute<std::string>(optimized, producer, "constValue").value_or("") : std::string{};
+    };
+    require(writerLow == "8'hd4" && highWriter &&
+            readAttribute<int64_t>(optimized, highWriter, "writerOrder") == 1 &&
+            optimized.opKind(highDataProducer) == grh::op::mux && muxOperands.size() == 3 &&
+            constantText(muxOperands[1]) == "8'h7d" && constantText(muxOperands[2]) == "8'hc3",
+            "Whole-array writes or later indexed writes lost leaf data or writer order");
+
+    Design dynamicDesign;
+    StateFixture dynamicFixture(dynamicDesign);
+    auto& dynamicGraph = dynamicFixture.graph;
+    const auto dynamicClock = dynamicFixture.input("clock");
+    const auto dynamicIndex = dynamicFixture.input("index");
+    const auto dynamicEnable = dynamicFixture.literal("enable", dynamicFixture.bit, "1'h1");
+    dynamicFixture.reg("dynamic_read", "16'h0000", bankType);
+    const auto dynamicReadValue = dynamicGraph.createTemporaryValue(fixture.byte);
+    const auto dynamicRead = dynamicFixture.op(grh::op::registerReadArrayPort, "dynamic_read_port",
+                                               {dynamicIndex}, dynamicReadValue);
+    dynamicGraph.setAttr(dynamicRead, "regSymbol", std::string("dynamic_read"));
+    dynamicGraph.bindOutputPort("dynamic_read_value", dynamicReadValue);
+    const auto dynamicData = dynamicFixture.input("dynamic_data", dynamicFixture.byte);
+    dynamicFixture.write("dynamic_write", "dynamic_read", 0,
+                         {dynamicEnable, dynamicIndex, dynamicData, dynamicClock}, grh::op::registerWriteArrayPort);
+
+    dynamicFixture.reg("dynamic_update", "16'h0000", bankType);
+    dynamicGraph.addDeclaredSymbol(dynamicGraph.operationSymbol(dynamicGraph.findOperation("dynamic_update")));
+    const auto base = dynamicFixture.literal("base", bankType, "16'h0000");
+    const std::array update{grh::CombArrayUpdateEntry{dynamicEnable, std::span(&dynamicIndex, 1), dynamicData}};
+    const auto updated = grh::createCombArrayUpdate(dynamicGraph, base, update);
+    dynamicFixture.write("dynamic_update_write", "dynamic_update", 0,
+                         {dynamicEnable, updated, dynamicClock});
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(dynamicDesign, pass);
+    run(dynamicDesign, "grhsim-simplify-state");
+    require(dynamicGraph.findOperation("dynamic_read") && dynamicGraph.findOperation("dynamic_update") &&
+            dynamicGraph.opKind(dynamicGraph.findOperation("dynamic_read_port")) == grh::op::registerReadArrayPort,
+            "Dynamic array reads or combArrayUpdate writes were incorrectly scalarized");
+
+    Design deadDesign;
+    StateFixture deadFixture(deadDesign);
+    auto& deadGraph = deadFixture.graph;
+    const auto deadClock = deadFixture.input("clock");
+    const auto deadEnable = deadFixture.literal("enable", deadFixture.bit, "1'h1");
+    deadFixture.reg("dead_bank", "16'h0000", bankType);
+    const auto deadData = deadFixture.literal("dead_data", packed16, "16'h1234");
+    deadFixture.write("dead_bank_write", "dead_bank", 0, {deadEnable, deadData, deadClock});
+    const auto deadIndex = deadFixture.literal("dead_index", deadFixture.bit, "1'h0");
+    const auto deadResult = deadGraph.createTemporaryValue(deadFixture.byte);
+    const auto deadRead = deadFixture.op(grh::op::registerReadArrayPort, "dead_bank_read", {deadIndex}, deadResult);
+    deadGraph.setAttr(deadRead, "regSymbol", std::string("dead_bank"));
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(deadDesign, pass);
+    run(deadDesign, "grhsim-simplify-state");
+    require(!deadGraph.findOperation("dead_bank") && !deadGraph.findOperation("dead_bank_write") &&
+            !deadGraph.findOperation("dead_bank_read"),
+            "Dead array read ports did not expose their state to S-20 cleanup");
+
+    for (const int leaves : {64, 65}) {
+        Design limit;
+        StateFixture bank(limit);
+        bank.reg("table", "'0", {ValueType::Logic, leaves * 8, false, LogicDomain::TwoState, {leaves}});
+        const auto index = bank.literal("at_zero", bank.byte, "8'h00");
+        bank.write("store", "table", 0, {bank.input("en"), index, bank.input("d", bank.byte), bank.input("clk")},
+                   grh::op::registerWriteArrayPort);
+        const auto value = bank.read("table", {index}, false);
+        const auto output = bank.graph.createTemporaryValue(bank.byte);
+        bank.op(grh::op::bitNot, "observe", {value}, output);
+        bank.graph.bindOutputPort("out", output);
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-simplify-state"})
+            run(limit, pass);
+        require(bool(bank.graph.findOperation("table$0")) == (leaves == 64) &&
+                bool(bank.graph.findOperation("table")) == (leaves == 65),
+                "Split static arrays up to and including 64 leaves");
+    }
+
+    Design disabled;
+    StateFixture disabledFixture(disabled);
+    disabledFixture.reg("kept_bank", "16'h0000", bankType);
+    const auto disabledIndex = disabledFixture.literal("index", disabledFixture.bit, "1'h0");
+    const auto disabledValue = disabledFixture.graph.createTemporaryValue(disabledFixture.byte);
+    const auto disabledRead = disabledFixture.op(grh::op::registerReadArrayPort, "kept_read",
+                                                 {disabledIndex}, disabledValue);
+    disabledFixture.graph.setAttr(disabledRead, "regSymbol", std::string("kept_bank"));
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"}) run(disabled, pass);
+    run(disabled, "grhsim-simplify-state", {"-split-arrays=0"});
+    require(disabledFixture.graph.findOperation("kept_bank") &&
+            disabledFixture.graph.opKind(disabledRead) == grh::op::registerReadArrayPort,
+            "The split-arrays ablation option did not retain the original array state");
+}
+
+void checkWriteSideEffect()
+{
+    Design before;
+    Design after;
+    for (auto* design : {&before, &after}) {
+        StateFixture fixture(*design);
+        auto& graph = fixture.graph;
+        const auto clock = fixture.input("clock");
+        const auto data = fixture.input("data", fixture.byte);
+        const auto one = fixture.literal("true", fixture.bit, "1'h1");
+        const auto zero = fixture.literal("zero", fixture.byte, "8'h0");
+        fixture.reg("q");
+        const auto state = fixture.read("q");
+        fixture.write("first", "q", 0, {one, data, clock});
+        fixture.write("last", "q", 1, {one, zero, clock});
+        const auto display = fixture.op(grh::op::systemTask, "display_q", {one, state});
+        graph.setAttr(display, "name", std::string("display"));
+        graph.setAttr(display, "procKind", std::string("always_comb"));
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
+            run(*design, pass);
+    }
+    run(after, "grhsim-simplify-state");
+    auto& original = *before.findGraph("dut");
+    auto& optimized = *after.findGraph("dut");
+    require(optimized.findOperation("first") && optimized.findOperation("last"),
+            "Coalescing removed a write that activates an unclocked effect");
+    auto originalSchedule = makeSchedule(original);
+    auto optimizedSchedule = makeSchedule(optimized);
+    grhsim_test::ScheduleInterpreter reference(before, original, originalSchedule, {"q"});
+    grhsim_test::ScheduleInterpreter candidate(after, optimized, optimizedSchedule, {"q"});
+    for (uint64_t step = 0; step < 4; ++step) {
+        const std::map<std::string, uint64_t> inputs{{"clock", step % 2}, {"data", 0xa5}};
+        const auto expected = reference.eval(inputs);
+        const auto actual = candidate.eval(inputs);
+        require(actual.outputs == expected.outputs && actual.states == expected.states && actual.effects == expected.effects,
+                "State write changed the unclocked system task observation");
+    }
+}
+
+void checkWriteEventReplay(bool unread)
+{
+    Design before;
+    Design after;
+    for (auto* design : {&before, &after}) {
+        StateFixture fixture(*design);
+        auto& graph = fixture.graph;
+        const auto clock = fixture.input("clock");
+        const auto gate = fixture.input("gate");
+        const auto enabled = fixture.literal("enabled", fixture.bit, "1'h1");
+        const auto one = fixture.literal("one", fixture.byte, "8'h1");
+        fixture.reg("q");
+        fixture.write("first", "q", 0, {enabled, one, clock});
+        if (!unread) {
+            fixture.read("q");
+            const auto zero = fixture.literal("zero", fixture.byte, "8'h0");
+            fixture.write("last", "q", 1, {enabled, zero, clock});
+        }
+
+        const auto foreign = fixture.op(grh::op::dpicImport, "drive_clock", {});
+        graph.setAttr(foreign, "argsName", std::vector<std::string>{"clock_value"});
+        graph.setAttr(foreign, "argsDirection", std::vector<std::string>{"input"});
+        graph.setAttr(foreign, "argsWidth", std::vector<int64_t>{1});
+        graph.setAttr(foreign, "argsSigned", std::vector<bool>{false});
+        graph.setAttr(foreign, "hasReturn", true);
+        graph.setAttr(foreign, "returnWidth", int64_t{1});
+        const auto returned = graph.createTemporaryValue(fixture.bit);
+        const auto call = fixture.op(grh::op::dpicCall, "return_clock", {enabled, enabled, clock}, returned);
+        graph.setAttr(call, "targetImportSymbol", std::string("drive_clock"));
+        graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
+        const auto generated = graph.createTemporaryValue(fixture.bit);
+        fixture.op(grh::op::bitAnd, "gated_return", {returned, gate}, generated);
+        fixture.reg("captured");
+        fixture.read("captured");
+        fixture.write("capture", "captured", 0, {enabled, one, generated});
+
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
+            run(*design, pass);
+    }
+    run(after, "grhsim-simplify-state");
+    auto& original = *before.findGraph("dut");
+    auto& optimized = *after.findGraph("dut");
+    auto originalSchedule = makeSchedule(original);
+    auto optimizedSchedule = makeSchedule(optimized);
+    grhsim_test::ScheduleInterpreter reference(before, original, originalSchedule, {"captured"});
+    grhsim_test::ScheduleInterpreter candidate(after, optimized, optimizedSchedule, {"captured"});
+    const auto returnArgument = [](std::string_view, std::span<const slang::SVInt> arguments) {
+        return std::vector<slang::SVInt>{arguments.front()};
+    };
+    reference.setDpiCallback(returnArgument);
+    candidate.setDpiCallback(returnArgument);
+    for (uint64_t clock = 0; clock <= 1; ++clock) {
+        const std::map<std::string, uint64_t> inputs{{"clock", clock}, {"gate", 1}};
+        const auto expected = reference.eval(inputs);
+        const auto actual = candidate.eval(inputs);
+        require(slang::SVInt::fromString(expected.outputs.at("captured")).as<uint64_t>() == clock,
+                "The reference did not sample the derived DPI clock in the same evaluation");
+        require(actual.outputs == expected.outputs && actual.states == expected.states && actual.effects == expected.effects,
+                unread ? "Removing unread state lost a DPI event replay" : "Coalescing writes lost a DPI event replay");
+    }
+}
+
+void checkUnreadWithInitialTask()
+{
+    Design before;
+    Design after;
+    for (auto* design : {&before, &after}) {
+        StateFixture fixture(*design);
+        auto& graph = fixture.graph;
+        const auto clock = fixture.input("clock");
+        const auto data = fixture.input("data", fixture.byte);
+        const auto enabled = fixture.literal("enabled", fixture.bit, "1'b1");
+        fixture.reg("unused");
+        fixture.write("write_unused", "unused", 0, {enabled, data, clock});
+        graph.bindOutputPort("out", data);
+        const auto display = fixture.op(grh::op::systemTask, "startup_display", {enabled, data});
+        graph.setAttr(display, "name", std::string("display"));
+        graph.setAttr(display, "procKind", std::string("initial"));
+        graph.setAttr(display, "hasTiming", false);
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
+            run(*design, pass);
+    }
+    run(after, "grhsim-simplify-state");
+    auto& original = *before.findGraph("dut");
+    auto& optimized = *after.findGraph("dut");
+    require(!optimized.findOperation("unused") && !optimized.findOperation("write_unused"),
+            "An unconditional initial task prevented removal of unread state");
+    auto originalSchedule = makeSchedule(original);
+    auto optimizedSchedule = makeSchedule(optimized);
+    grhsim_test::ScheduleInterpreter reference(before, original, originalSchedule, {});
+    grhsim_test::ScheduleInterpreter candidate(after, optimized, optimizedSchedule, {});
+    for (uint64_t step = 0; step < 4; ++step) {
+        const std::map<std::string, uint64_t> inputs{{"clock", step % 2}, {"data", 0xa5 + step}};
+        const auto expected = reference.eval(inputs);
+        const auto actual = candidate.eval(inputs);
+        require(expected.effects.size() == (step == 0 ? 1 : 0), "The reference did not run the initial task exactly once");
+        require(actual.outputs == expected.outputs && actual.effects == expected.effects,
+                "Unread-state removal changed the initial task observation");
+    }
+}
+
+void checkEventIdentities(bool conflict)
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
+    const auto input = [&](std::string_view name) {
+        const auto v = graph.createValue(graph.internSymbol(name), bit);
+        graph.bindInputPort(name, v);
+        return v;
+    };
+    const auto make = [&](OperationKind kind, std::initializer_list<ValueId> operands) {
+        const auto op = graph.createTemporaryOperation(kind);
+        for (auto v : operands) graph.addOperand(op, v);
+        const auto result = graph.createTemporaryValue(bit);
+        graph.addResult(op, result);
+        return result;
+    };
+    const auto clk = input("clk");
+    const auto rst = input("rst");
+    const auto en = input("en");
+    const auto gated = make(grh::op::bitAnd, {clk, en});
+    const auto copy = make(grh::op::assign, {make(grh::op::assign, {clk})});
+    const auto other = make(grh::op::bitAnd, {clk, en});
+    const auto task = [&](std::initializer_list<ValueId> events) {
+        const auto op = graph.createTemporaryOperation(grh::op::systemTask);
+        graph.addOperand(op, en);
+        for (auto v : events) graph.addOperand(op, v);
+        graph.setAttr(op, "name", std::string("display"));
+        graph.setAttr(op, "eventEdge", std::vector<std::string>(events.size(), "posedge"));
+        return op;
+    };
+    const auto single = task({clk, copy});
+    const auto multi = task({rst, gated, copy, other});
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    const auto detector = [&](ValueId v) {
+        for (const auto op : graph.operations())
+            if (graph.opKind(op) == sim::op::edgeDetect && graph.opOperands(op).front() == v) return op;
+        throw std::runtime_error("Missing detector");
+    };
+    const auto first = detector(clk);
+    const auto pulse = graph.opResults(first).front();
+    const auto aliasPulse = graph.opResults(detector(copy)).front();
+    const auto dataUse = make(grh::op::bitNot, {aliasPulse});
+    graph.bindOutputPort("inverted", dataUse);
+    graph.setMetadata("f54.value-activities", std::vector<std::string>{
+        graph.valueDisplayName(aliasPulse), "0.5", graph.valueDisplayName(pulse), "0.25"});
+    graph.setAttr(first, simplify::sourceAttr, std::vector<std::string>{"z"});
+    graph.setAttr(detector(copy), simplify::sourceAttr, std::vector<std::string>{"a"});
+    if (conflict) {
+        graph.setAttr(detector(copy), "prevInit", std::string("1'h1"));
+        graph.setAttr(detector(other), "prevInit", std::string("1'h1"));
+    }
+    for (const auto pass : {"grhsim-simplify-share", "grhsim-simplify-cheapen"}) {
+        run(design, pass);
+        run(design, "grhsim-simplify-verify");
+    }
+    const auto count = [&](OperationKind kind) {
+        return std::ranges::count_if(graph.operations(), [&](auto op) { return graph.opKind(op) == kind; });
+    };
+    if (conflict) {
+        require(count(sim::op::edgeDetect) == 5 && detector(copy) != first && detector(gated) != detector(other),
+                "Different initial histories collapsed across copies or CSE");
+        return;
+    }
+    require(count(sim::op::edgeDetect) == 3 && count(grh::op::assign) == 0 && count(grh::op::bitAnd) == 1 &&
+            count(grh::op::bitOr) == 2 && graph.opOperands(single).front() == pulse,
+            "Duplicate detectors, fire gates or clock copies survived");
+    require(readAttribute<std::vector<std::string>>(graph, first, simplify::sourceAttr) ==
+            std::vector<std::string>{"a", "z"}, "Lost detector source annotations");
+    require(graph.opOperands(graph.valueDef(dataUse)).front() == pulse &&
+            std::get<std::vector<std::string>>(*graph.metadata("f54.value-activities")) ==
+                std::vector<std::string>{graph.valueDisplayName(pulse), "0.25"},
+            "A data use or activity annotation retained an obsolete detector");
+    const auto outer = graph.opOperands(graph.valueDef(graph.opOperands(multi).front()));
+    const auto inner = graph.opOperands(graph.valueDef(outer[0]));
+    require(inner[0] == pulse && graph.valueDef(inner[1]) == detector(rst) &&
+            graph.opKind(graph.valueDef(outer[1])) == sim::op::edgeDetect,
+            "The rebuilt gate is not the sorted left fold");
+}
+
+void checkFixedPointInterface()
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    const auto input = value(graph, "input");
+    const auto left = value(graph, "left");
+    const auto right = value(graph, "right");
+    const auto q = value(graph, "q");
+    const auto r = value(graph, "r");
+    graph.bindInputPort("input", input);
+    graph.bindOutputPort("q", q);
+    const auto create = [&](OperationKind kind, std::string_view name, ValueId result,
+                            std::initializer_list<ValueId> inputs) {
+        const auto operation = graph.createOperation(kind, graph.internSymbol(name));
+        for (const auto operand : inputs) graph.addOperand(operation, operand);
+        graph.addResult(operation, result);
+    };
+    create(grh::op::assign, "copy_left", left, {input});
+    create(grh::op::assign, "copy_right", right, {input});
+    create(grh::op::bitAnd, "drive_q", q, {r, left});
+    create(grh::op::bitOr, "drive_r", r, {q, right});
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
+        run(design, pass);
+    const auto operations = graph.operations();
+    const auto fixed = std::ranges::find_if(operations, [&](OperationId id) { return graph.opKind(id) == simplify::fixedPoint; });
+    require(fixed != operations.end(), "Expected a contracted true combinational loop");
+    const auto unit = *fixed;
+    const auto operands = graph.opOperands(unit);
+    require(operands.size() == 2 && operands[0] != operands[1], "Expected two distinct fixed-point inputs");
+    const auto before = std::vector<ValueId>(operands.begin(), operands.end());
+    for (const auto pass : {"grhsim-simplify-fold", "grhsim-simplify-share", "grhsim-simplify-cheapen",
+                            "grhsim-simplify-state", "grhsim-simplify-verify"})
+        run(design, pass);
+    require(std::ranges::equal(graph.opOperands(unit), before), "Optimization changed the fixed-point interface");
+}
+} // namespace
+
+int main()
+{
+    try {
+        checkArithmeticPrefixes();
+        checkElimination();
+        checkDeclaredStateLiveness();
+        checkBadGraph();
+        checkDeadOperationBatch();
+        checkProjection();
+        checkOptimizations();
+        checkEventIdentities(false);
+        checkEventIdentities(true);
+        checkSharedReadPorts(8, false);
+        checkSharedReadPorts(8, true);
+        checkSharedReadPorts(129, true);
+        checkStateOptimizations();
+        checkStatePipelines();
+        checkArrayStateSplit();
+        checkArrayViewFolding();
+        checkSingleLeafAssignFolding();
+        checkUnresolvedArrayArms();
+        checkSingletonUpdatePriority();
+        checkArrayFeedback();
+        checkWriteSideEffect();
+        checkWriteEventReplay(false);
+        checkWriteEventReplay(true);
+        checkUnreadWithInitialTask();
+        checkFixedPointInterface();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

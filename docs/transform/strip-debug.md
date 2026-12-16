@@ -19,7 +19,7 @@
 多段路径的解析规则是：
 
 1. 第 1 段必须是 root graph 名
-2. 后续每一段都必须匹配当前 graph 中某个 `kInstance` 的 `instanceName`
+2. 后续每一段都必须匹配当前 graph 中某个 `grh.instance` 的 `instanceName`
 3. 通过该实例的 `moduleName` 跳到下一级 graph
 4. 最终定位到要拆分的 graph
 
@@ -32,10 +32,10 @@
 
 `strip-debug` 会把以下操作视为 debug 逻辑并迁移到 `*_debug_part`：
 
-- `kDpicCall`
-- `kSystemTask`
-- `kInstance`
-- `kBlackbox`
+- `grh.dpicCall`
+- `grh.systemTask`
+- `grh.instance`
+- `grh.blackbox`
 
 这些操作相关的边界输入、边界输出也会在 logic/debug 两个子图之间补桥接端口。
 

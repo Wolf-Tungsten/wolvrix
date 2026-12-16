@@ -7,7 +7,7 @@
 #include <string_view>
 #include <unordered_set>
 
-namespace wolvrix::lib {
+namespace wolvrix::lib::core {
 
 enum class LogLevel {
     Trace = 0,
@@ -94,6 +94,6 @@ private:
     mutable std::mutex mutex_{};
 };
 
-} // namespace wolvrix::lib
+} // namespace wolvrix::lib::core
 
 #endif // WOLVRIX_LOGGING_HPP

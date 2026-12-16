@@ -5,7 +5,7 @@
 #include <system_error>
 #include <unordered_set>
 
-namespace wolvrix::lib::emit
+namespace wolvrix::lib::core
 {
 
     Emit::Emit(EmitDiagnostics *diagnostics) : diagnostics_(diagnostics) {}
@@ -26,7 +26,7 @@ namespace wolvrix::lib::emit
         }
     }
 
-    bool Emit::validateTopGraphs(const std::vector<const wolvrix::lib::grh::Graph *> &topGraphs) const
+    bool Emit::validateTopGraphs(const std::vector<const Graph *> &topGraphs) const
     {
         if (topGraphs.empty())
         {
@@ -36,10 +36,10 @@ namespace wolvrix::lib::emit
         return true;
     }
 
-    std::vector<const wolvrix::lib::grh::Graph *> Emit::resolveTopGraphs(const wolvrix::lib::grh::Design &design,
+    std::vector<const Graph *> Emit::resolveTopGraphs(const Design &design,
                                                                          const EmitOptions &options) const
     {
-        std::vector<const wolvrix::lib::grh::Graph *> result;
+        std::vector<const Graph *> result;
         std::unordered_set<std::string> seen;
 
         auto tryAdd = [&](std::string_view name)
@@ -49,7 +49,7 @@ namespace wolvrix::lib::emit
                 return;
             }
 
-            const wolvrix::lib::grh::Graph *graph = design.findGraph(name);
+            const Graph *graph = design.findGraph(name);
             if (graph == nullptr)
             {
                 reportError("Top graph not found", std::string(name));
@@ -121,7 +121,7 @@ namespace wolvrix::lib::emit
         return stream;
     }
 
-    std::string Emit::resolveSessionPathPrefix(const wolvrix::lib::grh::Graph &graph,
+    std::string Emit::resolveSessionPathPrefix(const Graph &graph,
                                                const EmitOptions &options) const
     {
         if (options.sessionPathPrefix && !options.sessionPathPrefix->empty())
@@ -131,11 +131,11 @@ namespace wolvrix::lib::emit
         return graph.symbol();
     }
 
-    EmitResult Emit::emit(const wolvrix::lib::grh::Design &design, const EmitOptions &options)
+    EmitResult Emit::emit(const Design &design, const EmitOptions &options)
     {
         EmitResult result;
 
-        std::vector<const wolvrix::lib::grh::Graph *> topGraphs = resolveTopGraphs(design, options);
+        std::vector<const Graph *> topGraphs = resolveTopGraphs(design, options);
         if (!validateTopGraphs(topGraphs))
         {
             result.success = false;
@@ -150,4 +150,4 @@ namespace wolvrix::lib::emit
         return result;
     }
 
-} // namespace wolvrix::lib::emit
+} // namespace wolvrix::lib::core

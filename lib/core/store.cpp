@@ -1,6 +1,9 @@
 #include "core/store.hpp"
+#include "core/detail/serialization_ids.hpp"
+#include "core/op_definition.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -11,6 +14,7 @@
 #include <iostream>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <system_error>
 #include <unordered_set>
 #include <utility>
@@ -21,7 +25,7 @@
 #include "slang/numeric/SVInt.h"
 #include "slang/text/Json.h"
 
-namespace wolvrix::lib::store
+namespace wolvrix::lib::core
 {
 
     namespace
@@ -107,24 +111,100 @@ namespace wolvrix::lib::store
             std::size_t portsInoutCount = 0;
         };
 
-        template <class... Ts>
-        struct Overloaded : Ts...
-        {
-            using Ts::operator()...;
-        };
-        template <class... Ts>
-        Overloaded(Ts...) -> Overloaded<Ts...>;
-
         constexpr int kIndentSize = 2;
 
-        void appendDouble(std::string &out, double value)
+        // The same writer targets an owned string or a bounded file buffer.
+        // No graph-sized JSON string is needed for PrettyCompact file output.
+        class JsonOutput
+        {
+        public:
+            explicit JsonOutput(std::string &text) : text_(&text) {}
+            explicit JsonOutput(std::ostream &stream) : stream_(&stream) {}
+
+            void append(std::string_view text)
+            {
+                if (text_)
+                {
+                    text_->append(text);
+                }
+                else
+                {
+                    auto remaining = text;
+                    while (!remaining.empty())
+                    {
+                        if (used_ == buffer_.size()) drain();
+                        const std::size_t count = std::min(remaining.size(), buffer_.size() - used_);
+                        std::copy_n(remaining.data(), count, buffer_.data() + used_);
+                        used_ += count;
+                        remaining.remove_prefix(count);
+                    }
+                }
+                bytes_ += text.size();
+            }
+
+            void append(std::size_t count, char value)
+            {
+                bytes_ += count;
+                if (text_)
+                {
+                    text_->append(count, value);
+                    return;
+                }
+                while (count != 0)
+                {
+                    if (used_ == buffer_.size()) drain();
+                    const std::size_t part = std::min(count, buffer_.size() - used_);
+                    std::fill_n(buffer_.data() + used_, part, value);
+                    used_ += part;
+                    count -= part;
+                }
+            }
+
+            void push_back(char value)
+            {
+                if (text_)
+                {
+                    text_->push_back(value);
+                }
+                else
+                {
+                    if (used_ == buffer_.size()) drain();
+                    buffer_[used_++] = value;
+                }
+                ++bytes_;
+            }
+
+            void finish()
+            {
+                if (stream_) drain();
+            }
+
+            std::size_t size() const { return bytes_; }
+
+        private:
+            void drain()
+            {
+                if (used_ == 0) return;
+                stream_->write(buffer_.data(), static_cast<std::streamsize>(used_));
+                if (!*stream_) throw std::runtime_error("Failed to write JSON output");
+                used_ = 0;
+            }
+
+            std::string *text_ = nullptr;
+            std::ostream *stream_ = nullptr;
+            std::array<char, 64 * 1024> buffer_;
+            std::size_t used_ = 0;
+            std::size_t bytes_ = 0;
+        };
+
+        void appendDouble(JsonOutput &out, double value)
         {
             std::ostringstream oss;
             oss << value;
             out.append(oss.str());
         }
 
-        void appendQuotedString(std::string &out, std::string_view text)
+        void appendQuotedString(JsonOutput &out, std::string_view text)
         {
             out.push_back('"');
             for (char c : text)
@@ -388,7 +468,7 @@ namespace wolvrix::lib::store
             }
         }
 
-        void appendNewlineAndIndent(std::string &out, int indent)
+        void appendNewlineAndIndent(JsonOutput &out, int indent)
         {
             out.push_back('\n');
             out.append(static_cast<std::size_t>(indent * kIndentSize), ' ');
@@ -635,9 +715,9 @@ namespace wolvrix::lib::store
             return bits;
         }
 
-        std::vector<const wolvrix::lib::grh::Graph *> graphsSortedByName(const wolvrix::lib::grh::Design &design)
+        std::vector<const Graph *> graphsSortedByName(const Design &design)
         {
-            std::vector<const wolvrix::lib::grh::Graph *> graphs;
+            std::vector<const Graph *> graphs;
             graphs.reserve(design.graphs().size());
             for (const auto &symbol : design.graphOrder())
             {
@@ -649,11 +729,12 @@ namespace wolvrix::lib::store
             return graphs;
         }
 
-        std::string serializeWithJsonWriter(const wolvrix::lib::grh::Design &design,
-                                            std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
+        std::string serializeWithJsonWriter(const Design &design,
+                                            std::span<const Graph *const> topGraphs,
+                                            const StoreOptions &options,
                                             bool pretty)
         {
-            auto collectAliases = [&](const wolvrix::lib::grh::Design &source)
+            auto collectAliases = [&](const Design &source)
                 -> std::vector<std::pair<std::string, std::string>> {
                 std::vector<std::pair<std::string, std::string>> result;
                 for (const auto &graphSymbol : source.graphOrder())
@@ -671,18 +752,17 @@ namespace wolvrix::lib::store
             slang::JsonWriter writer;
             writer.setPrettyPrint(pretty);
             writer.startObject();
-
             const bool timingEnabled = jsonTimingEnabled();
             writer.writeProperty("graphs");
             writer.startArray();
-            for (const wolvrix::lib::grh::Graph *graph : graphsSortedByName(design))
+            for (const Graph *graph : graphsSortedByName(design))
             {
                 TimingClock::time_point graphStart;
                 if (timingEnabled)
                 {
                     graphStart = TimingClock::now();
                 }
-                graph->writeJson(writer);
+                graph->writeJson(writer, options.emitDefUsers, options.emitSourceLocations);
                 if (timingEnabled)
                 {
                     const auto graphEnd = TimingClock::now();
@@ -722,7 +802,7 @@ namespace wolvrix::lib::store
 
             writer.writeProperty("tops");
             writer.startArray();
-            for (const wolvrix::lib::grh::Graph *graph : topGraphs)
+            for (const Graph *graph : topGraphs)
             {
                 writer.writeValue(graph->symbol());
             }
@@ -743,7 +823,7 @@ namespace wolvrix::lib::store
         }
 
         template <typename Writer>
-        void writeInlineObject(std::string &out, JsonPrintMode mode, Writer &&writer)
+        void writeInlineObject(JsonOutput &out, JsonPrintMode mode, Writer &&writer)
         {
             out.push_back('{');
             bool first = true;
@@ -762,8 +842,8 @@ namespace wolvrix::lib::store
             out.push_back('}');
         }
 
-        void writeDebugInline(std::string &out, JsonPrintMode mode,
-                              const std::optional<wolvrix::lib::grh::SrcLoc> &debugInfo)
+        void writeDebugInline(JsonOutput &out, JsonPrintMode mode,
+                              const std::optional<SrcLoc> &debugInfo)
         {
             writeInlineObject(out, mode, [&](auto &&prop)
                               {
@@ -810,7 +890,7 @@ namespace wolvrix::lib::store
                               });
         }
 
-        std::string formatSrcAttribute(const std::optional<wolvrix::lib::grh::SrcLoc> &srcLoc)
+        std::string formatSrcAttribute(const std::optional<SrcLoc> &srcLoc)
         {
             if (!srcLoc || srcLoc->file.empty() || srcLoc->line == 0)
             {
@@ -867,13 +947,13 @@ namespace wolvrix::lib::store
             return oss.str();
         }
 
-        std::string graphSymbolRequired(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::SymbolId sym, std::string_view context)
+        std::string_view graphSymbolRequired(const Graph &graph, SymbolId sym, std::string_view context)
         {
             if (!sym.valid())
             {
                 throw std::runtime_error(std::string(context) + " symbol is invalid during emit");
             }
-            std::string text(graph.symbolText(sym));
+            const auto text = graph.symbolText(sym);
             if (!text.empty())
             {
                 return text;
@@ -881,27 +961,23 @@ namespace wolvrix::lib::store
             throw std::runtime_error(std::string(context) + " symbol is empty during emit");
         }
 
-        std::string valueSymbolRequired(const wolvrix::lib::grh::Value &value)
+        std::string valueSymbolRequired(const Graph &graph, ValueId value)
         {
-            std::string sym(value.symbolText());
-            if (!sym.empty())
-            {
-                return sym;
-            }
-            throw std::runtime_error("Value missing symbol during emit");
+            if (graph.valueSymbol(value).valid()) return std::string(graph.symbolText(graph.valueSymbol(value)));
+            const auto name = graph.valueDisplayName(value);
+            if (name.empty()) throw std::runtime_error("Value is invalid during emit");
+            return name;
         }
 
-        std::string valueSymbolRequired(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::ValueId value)
+        std::string opSymbolRequired(const Graph &graph, OperationId op)
         {
-            return graphSymbolRequired(graph, graph.valueSymbol(value), "Value");
+            if (graph.operationSymbol(op).valid()) return std::string(graph.symbolText(graph.operationSymbol(op)));
+            const auto name = graph.operationDisplayName(op);
+            if (name.empty()) throw std::runtime_error("Operation is invalid during emit");
+            return name;
         }
 
-        std::string opSymbolRequired(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::OperationId op)
-        {
-            return graphSymbolRequired(graph, graph.operationSymbol(op), "Operation");
-        }
-
-        void validateGraphSymbols(const wolvrix::lib::grh::Graph &graph)
+        void validateGraphSymbols(const Graph &graph)
         {
             if (graph.symbol().empty())
             {
@@ -909,16 +985,14 @@ namespace wolvrix::lib::store
             }
             for (const auto valueId : graph.values())
             {
-                const wolvrix::lib::grh::Value value = graph.getValue(valueId);
-                if (value.symbolText().empty())
+                if (graph.valueDisplayName(valueId).empty())
                 {
                     throw std::runtime_error("Graph value missing symbol during emit");
                 }
             }
             for (const auto opId : graph.operations())
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-                if (op.symbolText().empty())
+                if (graph.operationDisplayName(opId).empty())
                 {
                     throw std::runtime_error("Graph operation missing symbol during emit");
                 }
@@ -946,12 +1020,62 @@ namespace wolvrix::lib::store
             }
         }
 
-        void writeUsersInline(std::string &out, const wolvrix::lib::grh::Graph &graph, std::span<const wolvrix::lib::grh::ValueUser> users, JsonPrintMode mode)
+        struct GraphLocalIds
         {
+            std::vector<uint32_t> values;
+            std::vector<uint32_t> operations;
+
+            explicit GraphLocalIds(const Graph &graph)
+            {
+                uint32_t maxValueIndex = 0;
+                for (const auto id : graph.values()) maxValueIndex = std::max(maxValueIndex, id.index);
+                uint32_t maxOperationIndex = 0;
+                for (const auto id : graph.operations()) maxOperationIndex = std::max(maxOperationIndex, id.index);
+                values.assign(static_cast<std::size_t>(maxValueIndex) + 1, 0);
+                operations.assign(static_cast<std::size_t>(maxOperationIndex) + 1, 0);
+                detail::forEachSerializedValue(graph, [&](uint32_t serialized, auto id) {
+                    values[id.index] = serialized;
+                });
+                detail::forEachSerializedOperation(graph, [&](uint32_t serialized, auto id) {
+                    operations[id.index] = serialized;
+                });
+            }
+
+            uint32_t value(ValueId id) const
+            {
+                if (id.index >= values.size() || values[id.index] == 0)
+                    throw std::runtime_error("JSON value reference is not a live graph value");
+                return values[id.index];
+            }
+
+            uint32_t operation(OperationId id) const
+            {
+                if (id.index >= operations.size() || operations[id.index] == 0)
+                    throw std::runtime_error("JSON operation reference is not a live graph operation");
+                return operations[id.index];
+            }
+        };
+
+        void writeUsersInline(JsonOutput &out,
+                              const Graph &graph,
+                              const GraphLocalIds &ids,
+                              std::span<const ValueUser> users,
+                              JsonPrintMode mode)
+        {
+            std::vector<ValueUser> ordered(users.begin(), users.end());
+            std::sort(ordered.begin(), ordered.end(), [&](const auto &a, const auto &b) {
+                // Use-list order is a graph-structural property.  Sorting by
+                // display text makes temporary names (which are generated at
+                // the serialization boundary) observable and needlessly
+                // interns every operation name on this hot path.
+                if (ids.operation(a.operation) != ids.operation(b.operation))
+                    return ids.operation(a.operation) < ids.operation(b.operation);
+                return a.operandIndex < b.operandIndex;
+            });
             const char *comma = commaToken(mode);
             out.push_back('[');
             bool first = true;
-            for (const auto &user : users)
+            for (const auto &user : ordered)
             {
                 if (!first)
                 {
@@ -965,7 +1089,7 @@ namespace wolvrix::lib::store
                                                {
                                                    throw std::runtime_error("Value user missing operation during emit");
                                                }
-                                               appendQuotedString(out, opSymbolRequired(graph, user.operation));
+                                               out.append(std::to_string(ids.operation(user.operation)));
                                            });
                                       prop("idx", [&]
                                            { out.append(std::to_string(static_cast<int64_t>(user.operandIndex))); });
@@ -975,206 +1099,209 @@ namespace wolvrix::lib::store
             out.push_back(']');
         }
 
-        void writeAttrsInline(std::string &out, std::span<const wolvrix::lib::grh::AttrKV> attrs, JsonPrintMode mode)
+        AttrRef attributeRef(const AttrKV &attr)
+        {
+            return AttrRef(attr.key, &attr.value);
+        }
+
+        AttrRef attributeRef(const AttrKV *attr)
+        {
+            return attributeRef(*attr);
+        }
+
+        AttrRef attributeRef(AttrRef attr)
+        {
+            return attr;
+        }
+
+        void writeAttributeInline(JsonOutput &out, AttrValueView value, JsonPrintMode mode)
+        {
+            const char *comma = commaToken(mode);
+            writeInlineObject(out, mode, [&](auto &&prop)
+            {
+                const auto scalar = [&](std::string_view type, auto &&write)
+                {
+                    prop("t", [&] { appendQuotedString(out, type); });
+                    prop("v", write);
+                };
+                const auto list = [&](std::string_view type, const auto &values, auto &&write)
+                {
+                    prop("t", [&] { appendQuotedString(out, type); });
+                    prop("vs", [&]
+                    {
+                        out.push_back('[');
+                        bool first = true;
+                        for (const auto entry : values)
+                        {
+                            if (!first) out.append(comma);
+                            write(entry);
+                            first = false;
+                        }
+                        out.push_back(']');
+                    });
+                };
+                switch (value.kind())
+                {
+                case AttrValueKind::Bool:
+                    scalar("bool", [&] { out.append(value.asBool() ? "true" : "false"); });
+                    break;
+                case AttrValueKind::Int:
+                    scalar("int", [&] { out.append(std::to_string(value.asInt())); });
+                    break;
+                case AttrValueKind::Double:
+                    scalar("double", [&] { appendDouble(out, value.asDouble()); });
+                    break;
+                case AttrValueKind::String:
+                    scalar("string", [&] { appendQuotedString(out, value.asString()); });
+                    break;
+                case AttrValueKind::BoolList:
+                    list("bool[]", value.asBoolList(), [&](bool entry) { out.append(entry ? "true" : "false"); });
+                    break;
+                case AttrValueKind::IntList:
+                    list("int[]", value.asIntList(), [&](int64_t entry) { out.append(std::to_string(entry)); });
+                    break;
+                case AttrValueKind::DoubleList:
+                    list("double[]", value.asDoubleList(), [&](double entry) { appendDouble(out, entry); });
+                    break;
+                case AttrValueKind::StringList:
+                    list("string[]", value.asStringList(), [&](std::string_view entry) { appendQuotedString(out, entry); });
+                    break;
+                }
+            });
+        }
+
+        template <typename Range>
+        void writeAttrsInline(JsonOutput &out, const Range &attrs, JsonPrintMode mode)
         {
             out.push_back('{');
-            bool firstAttr = true;
-            const char *comma = commaToken(mode);
-            for (const auto &attr : attrs)
+            bool first = true;
+            for (const auto &entry : attrs)
             {
-                if (!firstAttr)
-                {
-                    out.append(comma);
-                }
-                appendQuotedString(out, attr.key);
+                const auto attr = attributeRef(entry);
+                if (!first) out.append(commaToken(mode));
+                appendQuotedString(out, attr.key());
                 out.append(colonToken(mode));
-                writeInlineObject(out, mode, [&](auto &&prop)
-                                  {
-                                      std::visit(
-                                          Overloaded{
-                                              [&](bool v)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "bool"); });
-                                                  prop("v", [&]
-                                                       { out.append(v ? "true" : "false"); });
-                                              },
-                                              [&](int64_t v)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "int"); });
-                                                  prop("v", [&]
-                                                       { out.append(std::to_string(v)); });
-                                              },
-                                              [&](double v)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "double"); });
-                                                  prop("v", [&]
-                                                       { appendDouble(out, v); });
-                                              },
-                                              [&](const std::string &v)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "string"); });
-                                                  prop("v", [&]
-                                                       { appendQuotedString(out, v); });
-                                              },
-                                              [&](const std::vector<bool> &arr)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "bool[]"); });
-                                                  prop("vs", [&]
-                                                       {
-                                                           out.push_back('[');
-                                                           bool first = true;
-                                                           for (bool entry : arr)
-                                                           {
-                                                               if (!first)
-                                                               {
-                                                                   out.append(comma);
-                                                               }
-                                                               out.append(entry ? "true" : "false");
-                                                               first = false;
-                                                           }
-                                                           out.push_back(']');
-                                                       });
-                                              },
-                                              [&](const std::vector<int64_t> &arr)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "int[]"); });
-                                                  prop("vs", [&]
-                                                       {
-                                                           out.push_back('[');
-                                                           bool first = true;
-                                                           for (int64_t entry : arr)
-                                                           {
-                                                               if (!first)
-                                                               {
-                                                                   out.append(comma);
-                                                               }
-                                                               out.append(std::to_string(entry));
-                                                               first = false;
-                                                           }
-                                                           out.push_back(']');
-                                                       });
-                                              },
-                                              [&](const std::vector<double> &arr)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "double[]"); });
-                                                  prop("vs", [&]
-                                                       {
-                                                           out.push_back('[');
-                                                           bool first = true;
-                                                          for (double entry : arr)
-                                                          {
-                                                              if (!first)
-                                                              {
-                                                                  out.append(comma);
-                                                              }
-                                                              appendDouble(out, entry);
-                                                              first = false;
-                                                          }
-                                                          out.push_back(']');
-                                                       });
-                                              },
-                                              [&](const std::vector<std::string> &arr)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "string[]"); });
-                                                  prop("vs", [&]
-                                                       {
-                                                           out.push_back('[');
-                                                           bool first = true;
-                                                           for (const auto &entry : arr)
-                                                           {
-                                                               if (!first)
-                                                               {
-                                                                   out.append(comma);
-                                                               }
-                                                               appendQuotedString(out, entry);
-                                                               first = false;
-                                                           }
-                                                           out.push_back(']');
-                                                       });
-                                              }},
-                                          attr.value);
-                                  });
-                firstAttr = false;
+                writeAttributeInline(out, attr.value(), mode);
+                first = false;
             }
             out.push_back('}');
         }
 
-        void writeValueInline(std::string &out, const wolvrix::lib::grh::Graph &graph, const wolvrix::lib::grh::Value &value, JsonPrintMode mode)
+        void writeValueInline(JsonOutput &out,
+                              const Graph &graph,
+                              const GraphLocalIds &ids,
+                              ValueId value,
+                              JsonPrintMode mode,
+                              const StoreOptions &options)
         {
             writeInlineObject(out, mode, [&](auto &&prop)
                               {
-                                  prop("sym", [&]
-                                       { appendQuotedString(out, valueSymbolRequired(value)); });
+                                  prop("id", [&] { out.append(std::to_string(ids.value(value))); });
+                                  if (graph.valueSymbol(value).valid())
+                                  {
+                                      prop("sym", [&]
+                                           { appendQuotedString(out, valueSymbolRequired(graph, value)); });
+                                  }
                                   prop("w", [&]
-                                       { out.append(std::to_string(value.width())); });
+                                       { out.append(std::to_string(graph.valueWidth(value))); });
                                   prop("sgn", [&]
-                                       { out.append(value.isSigned() ? "true" : "false"); });
+                                       { out.append(graph.valueSigned(value) ? "true" : "false"); });
                                   prop("type", [&]
-                                       { appendQuotedString(out, std::string(wolvrix::lib::grh::toString(value.type()))); });
+                                       { appendQuotedString(out, toString(graph.valueType(value))); });
+                                  prop("domain", [&]
+                                       { appendQuotedString(out, toString(graph.valueDomain(value))); });
                                   prop("in", [&]
-                                       { out.append(value.isInput() ? "true" : "false"); });
+                                       { out.append(graph.valueIsInput(value) ? "true" : "false"); });
                                   prop("out", [&]
-                                       { out.append(value.isOutput() ? "true" : "false"); });
+                                       { out.append(graph.valueIsOutput(value) ? "true" : "false"); });
                                   prop("inout", [&]
-                                       { out.append(value.isInout() ? "true" : "false"); });
-                                  if (value.definingOp())
+                                       { out.append(graph.valueIsInout(value) ? "true" : "false"); });
+                                  if (!graph.valueShape(value).empty())
+                                  {
+                                      prop("shape", [&]
+                                           {
+                                               out.push_back('[');
+                                               const char *comma = commaToken(mode);
+                                               bool firstDim = true;
+                                               for (const int64_t dim : graph.valueShape(value))
+                                               {
+                                                   if (!firstDim)
+                                                   {
+                                                       out.append(comma);
+                                                   }
+                                                   out.append(std::to_string(dim));
+                                                   firstDim = false;
+                                               }
+                                               out.push_back(']');
+                                           });
+                                  }
+                                  if (options.emitDefUsers && graph.valueDef(value))
                                   {
                                       prop("def", [&]
-                                           { appendQuotedString(out, opSymbolRequired(graph, value.definingOp())); });
+                                           { out.append(std::to_string(ids.operation(graph.valueDef(value)))); });
                                   }
-                                  prop("users", [&]
-                                       { writeUsersInline(out, graph, value.users(), mode); });
-                                  if (value.srcLoc())
+                                  if (options.emitDefUsers)
+                                  {
+                                      prop("users", [&]
+                                           { writeUsersInline(out, graph, ids, graph.valueUsers(value), mode); });
+                                  }
+                                  if (options.emitSourceLocations && graph.valueSrcLoc(value))
                                   {
                                       prop("loc", [&]
-                                           { writeDebugInline(out, mode, value.srcLoc()); });
+                                           { writeDebugInline(out, mode, graph.valueSrcLoc(value)); });
                                   }
                               });
         }
 
-        void writePortInline(std::string &out, std::string_view name, std::string_view valueSymbol, JsonPrintMode mode)
+        void writePortInline(JsonOutput &out, std::string_view name, uint32_t valueId, JsonPrintMode mode)
         {
             writeInlineObject(out, mode, [&](auto &&prop)
                               {
-                                  if (name.empty() || valueSymbol.empty())
+                                  if (name.empty() || valueId == 0)
                                   {
-                                      throw std::runtime_error("Port name or value symbol missing during emit");
+                                      throw std::runtime_error("Port name or value ID missing during emit");
                                   }
                                   prop("name", [&]
                                        { appendQuotedString(out, name); });
                                   prop("val", [&]
-                                       { appendQuotedString(out, valueSymbol); });
+                                       { out.append(std::to_string(valueId)); });
                               });
         }
 
-        void writeOperationInline(std::string &out, const wolvrix::lib::grh::Graph &graph, const wolvrix::lib::grh::Operation &op, JsonPrintMode mode)
+        void writeOperationInline(JsonOutput &out,
+                                  const Graph &graph,
+                                  const GraphLocalIds &ids,
+                                  OperationId op,
+                                  JsonPrintMode mode,
+                                  const StoreOptions &options)
         {
             writeInlineObject(out, mode, [&](auto &&prop)
                               {
-                                  prop("sym", [&]
-                                       { appendQuotedString(out, opSymbolRequired(graph, op.id())); });
+                                  prop("id", [&] { out.append(std::to_string(ids.operation(op))); });
+                                  if (graph.operationSymbol(op).valid())
+                                  {
+                                      prop("sym", [&]
+                                           { appendQuotedString(out, opSymbolRequired(graph, op)); });
+                                  }
                                   prop("kind", [&]
-                                       { appendQuotedString(out, wolvrix::lib::grh::toString(op.kind())); });
+                                       {
+                                           const auto* definition = findOpDefinition(graph.opKind(op));
+                                           if (!definition)
+                                               throw std::runtime_error("Cannot store an unknown operation kind");
+                                           appendQuotedString(out, definition->name);
+                                       });
                                   prop("in", [&]
                                        {
                                            out.push_back('[');
                                            bool first = true;
                                            const char *comma = commaToken(mode);
-                                           for (const auto operandId : op.operands())
+                                           for (const auto operandId : graph.opOperands(op))
                                            {
                                                if (!first)
                                                {
                                                    out.append(comma);
                                                }
-                                               appendQuotedString(out, valueSymbolRequired(graph, operandId));
+                                               out.append(std::to_string(ids.value(operandId)));
                                                first = false;
                                            }
                                            out.push_back(']');
@@ -1184,32 +1311,32 @@ namespace wolvrix::lib::store
                                            out.push_back('[');
                                            bool first = true;
                                            const char *comma = commaToken(mode);
-                                           for (const auto resultId : op.results())
+                                           for (const auto resultId : graph.opResults(op))
                                            {
                                                if (!first)
                                                {
                                                    out.append(comma);
                                                }
-                                               appendQuotedString(out, valueSymbolRequired(graph, resultId));
+                                               out.append(std::to_string(ids.value(resultId)));
                                                first = false;
                                            }
                                            out.push_back(']');
                                        });
-                                  if (!op.attrs().empty())
+                                  if (!graph.opAttrRange(op).empty())
                                   {
                                       prop("attrs", [&]
-                                           { writeAttrsInline(out, op.attrs(), mode); });
+                                           { writeAttrsInline(out, graph.opAttrRange(op), mode); });
                                   }
-                                  if (op.srcLoc())
+                                  if (options.emitSourceLocations && graph.opSrcLoc(op))
                                   {
                                       prop("loc", [&]
-                                           { writeDebugInline(out, mode, op.srcLoc()); });
+                                           { writeDebugInline(out, mode, graph.opSrcLoc(op)); });
                                   }
                               });
         }
 
         template <typename Range, typename Fn>
-        void writeInlineArray(std::string &out, JsonPrintMode mode, int elementIndent, const Range &range, Fn &&writeElement)
+        void writeInlineArray(JsonOutput &out, JsonPrintMode mode, int elementIndent, const Range &range, Fn &&writeElement)
         {
             (void)mode;
             out.push_back('[');
@@ -1231,9 +1358,10 @@ namespace wolvrix::lib::store
             out.push_back(']');
         }
 
-        void writePortsPrettyCompact(std::string &out,
-                                     const wolvrix::lib::grh::Graph &graph,
-                                     std::span<const wolvrix::lib::grh::Port> ports,
+        void writePortsPrettyCompact(JsonOutput &out,
+                                     const Graph &graph,
+                                     const GraphLocalIds &ids,
+                                     std::span<const Port> ports,
                                      JsonPrintMode mode,
                                      int indent)
         {
@@ -1249,7 +1377,7 @@ namespace wolvrix::lib::store
                 appendNewlineAndIndent(out, indent);
                 writePortInline(out,
                                 port.name,
-                                valueSymbolRequired(graph, port.value),
+                                ids.value(port.value),
                                 mode);
                 first = false;
             }
@@ -1260,9 +1388,10 @@ namespace wolvrix::lib::store
             out.push_back(']');
         }
 
-        void writeInoutPortsPrettyCompact(std::string &out,
-                                          const wolvrix::lib::grh::Graph &graph,
-                                          std::span<const wolvrix::lib::grh::InoutPort> ports,
+        void writeInoutPortsPrettyCompact(JsonOutput &out,
+                                          const Graph &graph,
+                                          const GraphLocalIds &ids,
+                                          std::span<const InoutPort> ports,
                                           JsonPrintMode mode,
                                           int indent)
         {
@@ -1287,11 +1416,11 @@ namespace wolvrix::lib::store
                                                appendQuotedString(out, port.name);
                                            });
                                       prop("in", [&]
-                                           { appendQuotedString(out, valueSymbolRequired(graph, port.in)); });
+                                           { out.append(std::to_string(ids.value(port.in))); });
                                       prop("out", [&]
-                                           { appendQuotedString(out, valueSymbolRequired(graph, port.out)); });
+                                           { out.append(std::to_string(ids.value(port.out))); });
                                       prop("oe", [&]
-                                           { appendQuotedString(out, valueSymbolRequired(graph, port.oe)); });
+                                           { out.append(std::to_string(ids.value(port.oe))); });
                                   });
                 first = false;
             }
@@ -1302,13 +1431,186 @@ namespace wolvrix::lib::store
             out.push_back(']');
         }
 
-        void writeGraphPrettyCompact(std::string &out,
-                                     const wolvrix::lib::grh::Graph &graph,
+        void writeGenerateGroupsInline(JsonOutput &out,
+                                       const Graph &graph,
+                                       int indent)
+        {
+            auto symbolTextRequired = [&](SymbolId sym) -> std::string_view
+            {
+                std::string_view text = graph.symbolText(sym);
+                if (text.empty())
+                {
+                    throw std::runtime_error("Graph generate group symbol is empty");
+                }
+                return text;
+            };
+            out.push_back('[');
+            bool firstGroup = true;
+            for (const auto &group : graph.generateGroups())
+            {
+                if (!firstGroup)
+                {
+                    out.push_back(',');
+                }
+                appendNewlineAndIndent(out, indent + 1);
+                out.push_back('{');
+                appendQuotedString(out, "scope");
+                out.append(": ");
+                appendQuotedString(out, symbolTextRequired(group.scope));
+                out.append(", ");
+                appendQuotedString(out, "name");
+                out.append(": ");
+                appendQuotedString(out, symbolTextRequired(group.name));
+                out.append(", ");
+                appendQuotedString(out, "symbols");
+                out.append(": [");
+                bool firstSym = true;
+                for (const auto sym : group.symbols)
+                {
+                    if (!firstSym)
+                    {
+                        out.append(", ");
+                    }
+                    appendQuotedString(out, symbolTextRequired(sym));
+                    firstSym = false;
+                }
+                out.append("]}");
+                firstGroup = false;
+            }
+            if (!graph.generateGroups().empty())
+            {
+                appendNewlineAndIndent(out, indent);
+            }
+            out.push_back(']');
+        }
+
+        void writeSemanticTreePrettyCompact(JsonOutput &out,
+                                            const Graph &graph,
+                                            const GraphLocalIds &ids,
+                                            int indent)
+        {
+            const auto &tree = *graph.semanticTree();
+            out.push_back('{');
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "sourceUnit");
+            out.append(": ");
+            appendQuotedString(out, tree.sourceUnit());
+            out.push_back(',');
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "circuit");
+            out.append(": ");
+            appendQuotedString(out, tree.circuit());
+            out.push_back(',');
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "rootPath");
+            out.append(": ");
+            out.append(std::to_string(tree.root()));
+            out.push_back(',');
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "namesFlattened");
+            out.append(tree.namesFlattened() ? ": true," : ": false,");
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "nextNodeId");
+            out.append(": ");
+            out.append(std::to_string(tree.nextNodeId()));
+            out.push_back(',');
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "paths");
+            out.append(": [");
+            bool first = true;
+            for (const auto id : tree.pathIds())
+            {
+                if (!first) out.push_back(',');
+                first = false;
+                appendNewlineAndIndent(out, indent + 2);
+                writeInlineObject(out, JsonPrintMode::PrettyCompact, [&](auto &&prop)
+                {
+                    prop("id", [&] { out.append(std::to_string(id)); });
+                    prop("parent", [&] { out.append(std::to_string(tree.pathEntry(id).parent)); });
+                    prop("name", [&] { appendQuotedString(out, tree.pathName(id)); });
+                });
+            }
+            if (!first) appendNewlineAndIndent(out, indent + 1);
+            out.append("],");
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "nodes");
+            out.append(": [");
+            first = true;
+            for (const auto id : tree.nodeIds())
+            {
+                if (!first) out.push_back(',');
+                first = false;
+                appendNewlineAndIndent(out, indent + 2);
+                writeInlineObject(out, JsonPrintMode::PrettyCompact, [&](auto &&prop)
+                {
+                    prop("id", [&] { out.append(std::to_string(id)); });
+                    prop("parent", [&] { out.append(std::to_string(tree.node(id).parent)); });
+                    prop("name", [&] { appendQuotedString(out, tree.name(id)); });
+                    prop("ops", [&] {
+                        std::vector<uint32_t> members;
+                        members.reserve(tree.operations(id).size());
+                        for (const auto op : graph.semanticNodeOperations(id)) members.push_back(ids.operation(op));
+                        std::sort(members.begin(), members.end());
+                        out.push_back('[');
+                        bool firstMember = true;
+                        for (const auto op : members) {
+                            if (!firstMember) out.append(", ");
+                            firstMember = false;
+                            out.append(std::to_string(op));
+                        }
+                        out.push_back(']');
+                    });
+                    prop("anchors", [&] {
+                        std::vector<uint32_t> members;
+                        members.reserve(tree.anchors(id).size());
+                        for (const auto value : graph.semanticNodeAnchors(id)) members.push_back(ids.value(value));
+                        std::sort(members.begin(), members.end());
+                        out.push_back('[');
+                        bool firstMember = true;
+                        for (const auto value : members) {
+                            if (!firstMember) out.append(", ");
+                            firstMember = false;
+                            out.append(std::to_string(value));
+                        }
+                        out.push_back(']');
+                    });
+                });
+            }
+            if (!first) appendNewlineAndIndent(out, indent + 1);
+            out.append("],");
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "boundaryUses");
+            out.append(": [");
+            first = true;
+            for (const auto &use : graph.semanticBoundaryUses()) {
+                if (!use.source || !use.target) continue;
+                if (!first) out.push_back(',');
+                first = false;
+                appendNewlineAndIndent(out, indent + 2);
+                writeInlineObject(out, JsonPrintMode::PrettyCompact, [&](auto &&prop) {
+                    prop("source", [&] { out.append(std::to_string(use.source)); });
+                    prop("target", [&] { out.append(std::to_string(use.target)); });
+                    prop("value", [&] { out.append(std::to_string(use.value ? ids.value(use.value) : 0)); });
+                    prop("user", [&] { out.append(std::to_string(use.user ? ids.operation(use.user) : 0)); });
+                    prop("operandIndex", [&] { out.append(std::to_string(use.operandIndex)); });
+                    prop("kind", [&] { appendQuotedString(out, use.kind); });
+                });
+            }
+            if (!first) appendNewlineAndIndent(out, indent + 1);
+            out.push_back(']');
+            appendNewlineAndIndent(out, indent);
+            out.push_back('}');
+        }
+
+        void writeGraphPrettyCompact(JsonOutput &out,
+                                     const Graph &graph,
                                      int baseIndent,
+                                     const StoreOptions &options,
                                      GraphWriteStats *stats,
                                      bool timingEnabled,
                                      std::size_t progressStep)
         {
+            const GraphLocalIds ids(graph);
             out.push_back('{');
             int indent = baseIndent + 1;
             const bool useTiming = timingEnabled && stats;
@@ -1329,6 +1631,24 @@ namespace wolvrix::lib::store
             appendQuotedString(out, graph.symbol());
             out.push_back(',');
 
+            if (graph.semanticTree())
+            {
+                appendNewlineAndIndent(out, indent);
+                appendQuotedString(out, "semanticTree");
+                out.append(": ");
+                writeSemanticTreePrettyCompact(out, graph, ids, indent);
+                out.push_back(',');
+            }
+            appendNewlineAndIndent(out, indent);
+            appendQuotedString(out, "metadata");
+            out.append(": ");
+            std::vector<const AttrKV *> metadata;
+            metadata.reserve(graph.metadata().size());
+            for (const auto &attr : graph.metadata()) metadata.push_back(&attr);
+            std::sort(metadata.begin(), metadata.end(), [](const auto *a, const auto *b) { return a->key < b->key; });
+            writeAttrsInline(out, metadata, JsonPrintMode::PrettyCompact);
+            out.push_back(',');
+
             TimingClock::time_point sectionStart;
             if (useTiming)
             {
@@ -1338,7 +1658,7 @@ namespace wolvrix::lib::store
             appendQuotedString(out, "declaredSymbols");
             out.append(": ");
             writeInlineArray(out, JsonPrintMode::PrettyCompact, indent + 1, graph.declaredSymbols(),
-                             [&](const wolvrix::lib::grh::SymbolId sym)
+                             [&](const SymbolId sym)
                              {
                                  std::string_view text = graph.symbolText(sym);
                                  if (text.empty())
@@ -1351,6 +1671,14 @@ namespace wolvrix::lib::store
             {
                 stats->declaredMs = toMillis(TimingClock::now() - sectionStart);
                 sectionStart = TimingClock::now();
+            }
+            if (!graph.generateGroups().empty())
+            {
+                out.push_back(',');
+                appendNewlineAndIndent(out, indent);
+                appendQuotedString(out, "generateGroups");
+                out.append(": ");
+                writeGenerateGroupsInline(out, graph, indent);
             }
             out.push_back(',');
 
@@ -1374,7 +1702,7 @@ namespace wolvrix::lib::store
                         out.push_back(',');
                     }
                     appendNewlineAndIndent(out, indent + 1);
-                    writeValueInline(out, graph, graph.getValue(valueId), JsonPrintMode::PrettyCompact);
+                    writeValueInline(out, graph, ids, valueId, JsonPrintMode::PrettyCompact, options);
                     first = false;
                     ++valueIndex;
                     if (useTiming && progressStep > 0 && (valueIndex % progressStep) == 0)
@@ -1409,7 +1737,7 @@ namespace wolvrix::lib::store
             appendNewlineAndIndent(out, portsIndent);
             appendQuotedString(out, "in");
             out.append(": ");
-            writePortsPrettyCompact(out, graph, graph.inputPorts(), JsonPrintMode::PrettyCompact, portsIndent + 1);
+            writePortsPrettyCompact(out, graph, ids, graph.inputPorts(), JsonPrintMode::PrettyCompact, portsIndent + 1);
             if (useTiming)
             {
                 stats->portsInMs = toMillis(TimingClock::now() - sectionStart);
@@ -1420,7 +1748,7 @@ namespace wolvrix::lib::store
             appendNewlineAndIndent(out, portsIndent);
             appendQuotedString(out, "out");
             out.append(": ");
-            writePortsPrettyCompact(out, graph, graph.outputPorts(), JsonPrintMode::PrettyCompact, portsIndent + 1);
+            writePortsPrettyCompact(out, graph, ids, graph.outputPorts(), JsonPrintMode::PrettyCompact, portsIndent + 1);
             if (useTiming)
             {
                 stats->portsOutMs = toMillis(TimingClock::now() - sectionStart);
@@ -1431,7 +1759,7 @@ namespace wolvrix::lib::store
             appendNewlineAndIndent(out, portsIndent);
             appendQuotedString(out, "inout");
             out.append(": ");
-            writeInoutPortsPrettyCompact(out, graph, graph.inoutPorts(), JsonPrintMode::PrettyCompact, portsIndent + 1);
+            writeInoutPortsPrettyCompact(out, graph, ids, graph.inoutPorts(), JsonPrintMode::PrettyCompact, portsIndent + 1);
             if (useTiming)
             {
                 stats->portsInoutMs = toMillis(TimingClock::now() - sectionStart);
@@ -1462,7 +1790,7 @@ namespace wolvrix::lib::store
                         out.push_back(',');
                     }
                     appendNewlineAndIndent(out, indent + 1);
-                    writeOperationInline(out, graph, graph.getOperation(opId), JsonPrintMode::PrettyCompact);
+                    writeOperationInline(out, graph, ids, opId, JsonPrintMode::PrettyCompact, options);
                     first = false;
                     ++opIndex;
                     if (useTiming && progressStep > 0 && (opIndex % progressStep) == 0)
@@ -1500,8 +1828,8 @@ namespace wolvrix::lib::store
             return names[index - 1];
         }
 
-        void writeUsersInlineIr(std::string &out,
-                                std::span<const wolvrix::lib::grh::ValueUser> users,
+        void writeUsersInlineIr(JsonOutput &out,
+                                std::span<const ValueUser> users,
                                 const std::vector<std::string> &opNames,
                                 JsonPrintMode mode)
         {
@@ -1527,149 +1855,15 @@ namespace wolvrix::lib::store
             out.push_back(']');
         }
 
-        void writeAttrsInlineIr(std::string &out,
-                                std::span<const wolvrix::lib::grh::AttrKV> attrs,
-                                JsonPrintMode mode)
+        void serializePrettyCompact(JsonOutput &out, const Design &design,
+                                    std::span<const Graph *const> topGraphs,
+                                    const StoreOptions &options)
         {
-            out.push_back('{');
-            bool firstAttr = true;
-            const char *comma = commaToken(mode);
-            for (const auto &attr : attrs)
-            {
-                if (!firstAttr)
-                {
-                    out.append(comma);
-                }
-                appendQuotedString(out, attr.key);
-                out.append(colonToken(mode));
-                writeInlineObject(out, mode, [&](auto &&prop)
-                                  {
-                                      std::visit(
-                                          Overloaded{
-                                              [&](bool v)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "bool"); });
-                                                  prop("v", [&]
-                                                       { out.append(v ? "true" : "false"); });
-                                              },
-                                              [&](int64_t v)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "int"); });
-                                                  prop("v", [&]
-                                                       { out.append(std::to_string(v)); });
-                                              },
-                                              [&](double v)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "double"); });
-                                                  prop("v", [&]
-                                                       { appendDouble(out, v); });
-                                              },
-                                              [&](const std::string &v)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "string"); });
-                                                  prop("v", [&]
-                                                       { appendQuotedString(out, v); });
-                                              },
-                                              [&](const std::vector<bool> &arr)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "bool[]"); });
-                                                  prop("vs", [&]
-                                                       {
-                                                           out.push_back('[');
-                                                           bool first = true;
-                                                           for (bool entry : arr)
-                                                           {
-                                                               if (!first)
-                                                               {
-                                                                   out.append(comma);
-                                                               }
-                                                               out.append(entry ? "true" : "false");
-                                                               first = false;
-                                                           }
-                                                           out.push_back(']');
-                                                       });
-                                              },
-                                              [&](const std::vector<int64_t> &arr)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "int[]"); });
-                                                  prop("vs", [&]
-                                                       {
-                                                           out.push_back('[');
-                                                           bool first = true;
-                                                           for (int64_t entry : arr)
-                                                           {
-                                                               if (!first)
-                                                               {
-                                                                   out.append(comma);
-                                                               }
-                                                               out.append(std::to_string(entry));
-                                                               first = false;
-                                                           }
-                                                           out.push_back(']');
-                                                       });
-                                              },
-                                              [&](const std::vector<double> &arr)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "double[]"); });
-                                                  prop("vs", [&]
-                                                       {
-                                                           out.push_back('[');
-                                                           bool first = true;
-                                                           for (double entry : arr)
-                                                           {
-                                                               if (!first)
-                                                               {
-                                                                   out.append(comma);
-                                                               }
-                                                               appendDouble(out, entry);
-                                                               first = false;
-                                                           }
-                                                           out.push_back(']');
-                                                       });
-                                              },
-                                              [&](const std::vector<std::string> &arr)
-                                              {
-                                                  prop("t", [&]
-                                                       { appendQuotedString(out, "string[]"); });
-                                                  prop("vs", [&]
-                                                       {
-                                                           out.push_back('[');
-                                                           bool first = true;
-                                                           for (const auto &entry : arr)
-                                                           {
-                                                               if (!first)
-                                                               {
-                                                                   out.append(comma);
-                                                               }
-                                                               appendQuotedString(out, entry);
-                                                               first = false;
-                                                           }
-                                                           out.push_back(']');
-                                                       });
-                                              }},
-                                          attr.value);
-                                  });
-                firstAttr = false;
-            }
-            out.push_back('}');
-        }
-
-        std::string serializePrettyCompact(const wolvrix::lib::grh::Design &design, std::span<const wolvrix::lib::grh::Graph *const> topGraphs)
-        {
-            std::string out;
             int indent = 0;
 
             out.push_back('{');
             indent = 1;
             appendNewlineAndIndent(out, indent);
-
             appendQuotedString(out, "graphs");
             out.append(": [");
 
@@ -1679,7 +1873,7 @@ namespace wolvrix::lib::store
             if (!graphs.empty())
             {
                 bool first = true;
-                for (const wolvrix::lib::grh::Graph *graph : graphs)
+                for (const Graph *graph : graphs)
                 {
                     TimingClock::time_point graphStart;
                     if (timingEnabled)
@@ -1693,7 +1887,7 @@ namespace wolvrix::lib::store
                     appendNewlineAndIndent(out, indent + 1);
                     GraphWriteStats stats{};
                     GraphWriteStats *statsPtr = timingEnabled ? &stats : nullptr;
-                    writeGraphPrettyCompact(out, *graph, indent + 1, statsPtr, timingEnabled, progressStep);
+                    writeGraphPrettyCompact(out, *graph, indent + 1, options, statsPtr, timingEnabled, progressStep);
                     if (timingEnabled)
                     {
                         const auto graphEnd = TimingClock::now();
@@ -1785,7 +1979,7 @@ namespace wolvrix::lib::store
             if (!topGraphs.empty())
             {
                 bool firstTop = true;
-                for (const wolvrix::lib::grh::Graph *graph : topGraphs)
+                for (const Graph *graph : topGraphs)
                 {
                     if (!firstTop)
                     {
@@ -1801,22 +1995,26 @@ namespace wolvrix::lib::store
 
             appendNewlineAndIndent(out, indent - 1);
             out.push_back('}');
-            return out;
         }
 
-        std::string serializeDesignJson(const wolvrix::lib::grh::Design &design,
-                                         std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
-                                         JsonPrintMode mode)
+        std::string serializeDesignJson(const Design &design,
+                                         std::span<const Graph *const> topGraphs,
+                                         const StoreOptions &options)
         {
-            switch (mode)
+            switch (options.jsonMode)
             {
             case JsonPrintMode::Compact:
-                return serializeWithJsonWriter(design, topGraphs, /* pretty */ false);
+                return serializeWithJsonWriter(design, topGraphs, options, /* pretty */ false);
             case JsonPrintMode::Pretty:
-                return serializeWithJsonWriter(design, topGraphs, /* pretty */ true);
+                return serializeWithJsonWriter(design, topGraphs, options, /* pretty */ true);
             case JsonPrintMode::PrettyCompact:
             default:
-                return serializePrettyCompact(design, topGraphs);
+            {
+                std::string text;
+                JsonOutput out(text);
+                serializePrettyCompact(out, design, topGraphs, options);
+                return text;
+            }
             }
         }
     } // namespace
@@ -1839,7 +2037,7 @@ namespace wolvrix::lib::store
         }
     }
 
-    bool Store::validateTopGraphs(const std::vector<const wolvrix::lib::grh::Graph *> &topGraphs) const
+    bool Store::validateTopGraphs(const std::vector<const Graph *> &topGraphs) const
     {
         if (topGraphs.empty())
         {
@@ -1849,10 +2047,10 @@ namespace wolvrix::lib::store
         return true;
     }
 
-    std::vector<const wolvrix::lib::grh::Graph *> Store::resolveTopGraphs(const wolvrix::lib::grh::Design &design,
+    std::vector<const Graph *> Store::resolveTopGraphs(const Design &design,
                                                            const StoreOptions &options) const
     {
-        std::vector<const wolvrix::lib::grh::Graph *> result;
+        std::vector<const Graph *> result;
         std::unordered_set<std::string> seen;
 
         auto tryAdd = [&](std::string_view name)
@@ -1862,7 +2060,7 @@ namespace wolvrix::lib::store
                 return;
             }
 
-            const wolvrix::lib::grh::Graph *graph = design.findGraph(name);
+            const Graph *graph = design.findGraph(name);
             if (graph == nullptr)
             {
                 reportError("Top graph not found", std::string(name));
@@ -1934,11 +2132,11 @@ namespace wolvrix::lib::store
         return stream;
     }
 
-    StoreResult Store::store(const wolvrix::lib::grh::Design &design, const StoreOptions &options)
+    StoreResult Store::store(const Design &design, const StoreOptions &options)
     {
         StoreResult result;
 
-        std::vector<const wolvrix::lib::grh::Graph *> topGraphs = resolveTopGraphs(design, options);
+        std::vector<const Graph *> topGraphs = resolveTopGraphs(design, options);
         if (!validateTopGraphs(topGraphs))
         {
             result.success = false;
@@ -1953,9 +2151,9 @@ namespace wolvrix::lib::store
         return result;
     }
 
-    std::optional<std::string> StoreJson::storeToString(const wolvrix::lib::grh::Design &design, const StoreOptions &options)
+    std::optional<std::string> StoreJson::storeToString(const Design &design, const StoreOptions &options)
     {
-        std::vector<const wolvrix::lib::grh::Graph *> topGraphs = resolveTopGraphs(design, options);
+        std::vector<const Graph *> topGraphs = resolveTopGraphs(design, options);
         if (!validateTopGraphs(topGraphs))
         {
             return std::nullopt;
@@ -1963,7 +2161,7 @@ namespace wolvrix::lib::store
 
         try
         {
-            return serializeDesignJson(design, topGraphs, options.jsonMode);
+            return serializeDesignJson(design, topGraphs, options);
         }
         catch (const std::exception &ex)
         {
@@ -1972,38 +2170,17 @@ namespace wolvrix::lib::store
         }
     }
 
-    StoreResult StoreJson::storeImpl(const wolvrix::lib::grh::Design &design,
-                                  std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
+    StoreResult StoreJson::storeImpl(const Design &design,
+                                  std::span<const Graph *const> topGraphs,
                                   const StoreOptions &options)
     {
         StoreResult result;
 
-        std::string jsonText;
         const bool timingEnabled = jsonTimingEnabled();
         TimingClock::time_point totalStart;
-        TimingClock::time_point serializeStart;
         if (timingEnabled)
         {
             totalStart = TimingClock::now();
-            serializeStart = totalStart;
-        }
-        try
-        {
-            jsonText = serializeDesignJson(design, topGraphs, options.jsonMode);
-        }
-        catch (const std::exception &ex)
-        {
-            reportError("Failed to serialize design to JSON: " + std::string(ex.what()));
-            result.success = false;
-            return result;
-        }
-        if (timingEnabled)
-        {
-            const auto serializeEnd = TimingClock::now();
-            std::ostringstream details;
-            details << "bytes=" << jsonText.size()
-                    << " mode=" << jsonModeName(options.jsonMode);
-            logJsonTiming("store_json.serialize", toMillis(serializeEnd - serializeStart), details.str());
         }
 
         const std::string filename = options.outputFilename.value_or(std::string("grh.json"));
@@ -2020,14 +2197,54 @@ namespace wolvrix::lib::store
         {
             writeStart = TimingClock::now();
         }
-        *stream << jsonText;
+        std::size_t bytes = 0;
+        const bool streaming = options.jsonMode == JsonPrintMode::PrettyCompact;
+        try
+        {
+            if (streaming)
+            {
+                JsonOutput out(*stream);
+                serializePrettyCompact(out, design, topGraphs, options);
+                out.finish();
+                bytes = out.size();
+            }
+            else
+            {
+                // slang::JsonWriter owns its complete output; retain its
+                // existing Compact/Pretty formatting and string path.
+                const std::string jsonText = serializeDesignJson(design, topGraphs, options);
+                bytes = jsonText.size();
+                if (timingEnabled)
+                {
+                    const auto serializeEnd = TimingClock::now();
+                    std::ostringstream details;
+                    details << "bytes=" << bytes << " mode=" << jsonModeName(options.jsonMode);
+                    logJsonTiming("store_json.serialize", toMillis(serializeEnd - writeStart), details.str());
+                    writeStart = serializeEnd;
+                }
+                *stream << jsonText;
+                if (!*stream) throw std::runtime_error("Failed to write JSON output");
+            }
+            stream->flush();
+            if (!*stream) throw std::runtime_error("Failed to flush JSON output");
+            stream->close();
+            if (stream->fail()) throw std::runtime_error("Failed to close JSON output");
+        }
+        catch (const std::exception &ex)
+        {
+            if (stream->is_open()) stream->close();
+            reportError("Failed to store design as JSON: " + std::string(ex.what()), outputPath.string());
+            result.success = false;
+            return result;
+        }
         if (timingEnabled)
         {
             const auto writeEnd = TimingClock::now();
             std::ostringstream details;
-            details << "bytes=" << jsonText.size()
+            details << "bytes=" << bytes
                     << " path=" << outputPath.string();
-            logJsonTiming("store_json.write_file", toMillis(writeEnd - writeStart), details.str());
+            logJsonTiming(streaming ? "store_json.serialize_write_file" : "store_json.write_file",
+                          toMillis(writeEnd - writeStart), details.str());
             const auto totalEnd = TimingClock::now();
             logJsonTiming("store_json.total", toMillis(totalEnd - totalStart));
         }
@@ -2035,4 +2252,4 @@ namespace wolvrix::lib::store
         return result;
     }
 
-} // namespace wolvrix::lib::store
+} // namespace wolvrix::lib::core

@@ -1,0 +1,309 @@
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_EMIT_SHAPE_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_EMIT_SHAPE_HPP
+
+#include "transform/grhsim-partition/partition.hpp"
+#include "transform/grhsim-partition/local.hpp"
+
+#include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace wolvrix::lib::transform::emit {
+
+inline constexpr std::size_t activityWordBits = 64;
+inline constexpr std::size_t inlineActivityWords = 8;
+inline constexpr bool defaultInlineLimits = false;
+inline constexpr bool defaultActivityWordRegisters = false;
+inline constexpr bool defaultElidePerfCounters = true;
+// Bound the Clang backend's native operations above the largest model values.
+inline constexpr int32_t nativeWidthLimit = 131'072;
+// Bound the number of lane expressions emitted for a layout conversion.
+inline constexpr int32_t inlineReadLanes = 16;
+
+struct PublicationStats {
+    std::size_t forwardSites = 0; // Sites with both directions count in both.
+    std::size_t backwardSites = 0;
+    std::size_t forwardTargets = 0;
+    std::size_t backwardTargets = 0;
+    std::size_t eventResampleSites = 0;
+    std::size_t backwardStateSites = 0;
+    std::size_t reactivateSites = 0;
+    std::size_t againStateCandidates = 0;
+    std::size_t againStateSites = 0;
+    std::size_t againBoundaryCandidates = 0;
+    std::size_t againBoundarySites = 0;
+};
+
+struct ActivityPlan {
+    struct WordMask {
+        std::size_t word = 0;
+        std::uint64_t mask = 0;
+        std::uint64_t backward = 0; // Event mode: only previously scanned Top targets.
+
+        auto operator<=>(const WordMask&) const = default;
+    };
+    struct ValueRow {
+        std::vector<WordMask> words;
+        std::size_t fallback = partition::noNode;
+        bool readsProducer = false;
+        bool eventResample = false;
+    };
+    struct StateWordMask {
+        std::size_t word = 0;
+        std::uint64_t readers = 0;
+        std::uint64_t writers = 0;
+
+        bool operator==(const StateWordMask&) const = default;
+    };
+    struct StateRow {
+        std::size_t begin = 0;
+        std::size_t count = 0;
+        std::size_t tableBegin = partition::noNode;
+        bool eventResample = false;
+    };
+    struct ValueTableRow {
+        std::vector<WordMask> words;
+        bool backward = false;
+    };
+    using Blocks = std::vector<std::size_t>;
+    struct Notification {
+        std::vector<WordMask> words;
+        bool state = false;
+        bool readsProducer = false;
+        bool eventResample = false;
+        bool notifyOutput = false;
+        Blocks eventBlocks, outputBlocks, portBlocks;
+
+        auto operator<=>(const Notification&) const = default;
+    };
+    struct ChangeGroup {
+        Notification target;
+        std::vector<core::OperationId> operations;
+        bool allCommits = false; // Every site commits inside a change branch.
+
+        bool operator==(const ChangeGroup&) const = default;
+    };
+    struct NodePublications {
+        std::vector<ChangeGroup> groups;
+        std::vector<WordMask> words;
+        std::vector<std::size_t> valueRows;
+        std::vector<std::size_t> stateRows;
+        std::vector<core::OperationId> reactivateSites;
+    };
+
+    std::vector<std::size_t> slots; // Compute position by stage-two node.
+    std::vector<std::uint64_t> topWordMask; // Event mode only, indexed by activity word.
+    std::unordered_set<core::ValueId, core::ValueIdHash> eventInputs;
+    using ValueBlocks = std::unordered_map<core::ValueId, Blocks, core::ValueIdHash>;
+    using StateBlocks = std::unordered_map<std::size_t, Blocks>;
+    ValueBlocks eventValueBlocks;
+    StateBlocks eventStateBlocks;
+    std::size_t eventBlockCount = 0;
+    ValueBlocks outputValueBlocks, outputPortBlocks;
+    StateBlocks outputStateBlocks;
+    std::unordered_set<core::ValueId, core::ValueIdHash> outputDefinitions;
+    std::size_t outputBlockCount = 0;
+    std::size_t afterOutputBatchCount = 0;
+    std::vector<ValueRow> values; // Indexed by stage-two boundary.
+    std::vector<StateRow> states; // Indexed by stage-two state.
+    std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
+    std::unordered_map<core::OperationId, std::vector<StateWordMask>, core::OperationIdHash> leafReaders;
+    std::size_t stateTableEntries = 0;
+    std::vector<ValueTableRow> valueFallbacks;
+    std::vector<NodePublications> nodePublications; // Event-mode box tails, indexed by node ID.
+    PublicationStats publications;
+    bool eventTwoLayer = false;
+    bool gsimByteDispatch = false;
+    bool preciseRoundContinuation = false;
+    bool observableEventPulses = false;
+    bool dynamicCounts = false;
+    bool activityWordRegisters = defaultActivityWordRegisters;
+    bool perfCounters = !defaultElidePerfCounters;
+
+    bool indexedWords() const { return eventTwoLayer && !gsimByteDispatch && slots.size() > activityWordBits; }
+    std::string dirtyEventValue(core::ValueId value, std::string_view maskExpr = {}) const;
+    std::string dirtyAllEvents() const;
+    bool incrementalOutput() const { return outputBlockCount || afterOutputBatchCount; }
+    bool hasOutputDirty(core::ValueId value) const;
+    std::string dirtyOutputValue(core::ValueId value, bool inOutput = false, std::string_view maskExpr = {}) const;
+    std::uint64_t againMask(std::size_t word, std::uint64_t mask, std::size_t publisher) const;
+    std::string bytePublicationArguments(std::size_t publisherSlot) const;
+    std::string markActive(std::string_view word, std::string_view mask) const;
+    // target.mask bounds the bits that the runtime expression can set.
+    std::string markComputeActive(WordMask target, std::string_view mask, std::size_t publisherSlot) const;
+    bool byteDispatch() const { return gsimByteDispatch && !dynamicCounts; }
+    bool byteAccumulator(WordMask target) const;
+    std::string flushAccumulator(WordMask target, std::string_view name, std::size_t slot) const;
+    std::string publishWord(WordMask target, std::size_t slot, std::span<const WordMask> aggregates,
+                            std::string_view frame, std::string_view maskExpr = {},
+                            std::string_view changeBit = {}) const;
+    std::string markDecoderActive(std::span<const WordMask> words, std::size_t publisherSlot) const;
+    std::string accumulate(std::size_t publisher, std::size_t word, std::string_view mask,
+                           std::string_view frame) const;
+    static std::string changeName(std::size_t slot, std::size_t group);
+    std::string flushChange(const NodePublications& plan, std::size_t slot, std::size_t group,
+                            std::string_view frame) const;
+    std::string valueChanged(std::size_t boundary) const;
+    std::string valueTableChanged(std::size_t row, std::size_t publisherSlot = partition::noNode) const;
+    std::span<const WordMask> valueMasks(std::size_t boundary) const;
+    std::span<const StateWordMask> stateMasks(std::size_t state, core::OperationId write = {}) const;
+    WordMask stateMask(const StateWordMask& word, std::size_t writerSlot) const;
+    std::string stateChanged(std::size_t state, std::size_t writerSlot,
+                             std::span<const WordMask> aggregatedWords = {},
+                             std::string_view frame = {}, core::OperationId write = {},
+                             std::string_view maskExpr = {}, std::string_view changeBit = {}) const;
+};
+
+struct Statement {
+    struct ValueSite {
+        std::size_t line;
+        core::ValueId value;
+    };
+
+    core::OperationId operation; // Empty for port and runtime scaffolding.
+    std::string code;
+    // Table-driven batches represent several consecutive scheduled operations.
+    std::vector<core::OperationId> additionalOperations = {};
+    core::ValueId servedValue = {};
+    std::vector<ValueSite> valueSites = {};
+    std::vector<core::OperationId> provenanceOperations = {};
+    std::optional<std::size_t> decodeFamily = std::nullopt;
+    core::OperationId commitWrite = {}; // Last port of an ordered scalar commit.
+};
+
+struct FixedPointShape {
+    core::OperationId operation;
+    std::string name;
+    std::string diagnostic; // Quoted C++ literal.
+    std::vector<Statement> body; // Each statement takes a bool& changed.
+};
+
+struct ReadShapeStats {
+    std::size_t directElementReads = 0;
+    std::size_t inlineRowReads = 0;
+    std::size_t borrowedRowReads = 0;
+    std::size_t nativePack = 0;
+    std::size_t nativeUnpack = 0;
+    std::size_t nativeArraySlices = 0;
+};
+
+struct DecodeShape {
+    enum class Lookup { Offset, SlotTable, SparseTree };
+    struct Branch {
+        std::uint64_t bit;
+        std::size_t zero;
+        std::size_t one;
+    };
+    struct Row {
+        std::size_t resultSlot = 0;
+        std::size_t wordEnd = 0;
+        bool eventResample = false;
+    };
+
+    partition::NodeId node = partition::noNode;
+    std::string input;
+    std::string resultPool;
+    std::size_t resultBase = 0;
+    std::vector<Row> rows;
+    std::vector<ActivityPlan::WordMask> words;
+    Lookup lookup = Lookup::Offset;
+    std::uint64_t first = 0;
+    std::uint64_t span = 0;
+    std::vector<std::uint32_t> slots;
+    std::vector<Branch> branches;
+};
+
+struct SampleObject {
+    std::string category;
+    int32_t bits;
+    int32_t leafBits;
+    std::string key;
+    std::string name;
+    std::string reason;
+};
+
+struct SamplingShape {
+    std::vector<SampleObject> objects;
+    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> states;
+    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> effects;
+    std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash> inputs;
+    std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash> sources;
+    std::vector<Statement> baselines;
+    std::vector<Statement> finalStates;
+};
+
+struct Shape {
+    struct PrivateWrites {
+        std::size_t flushBeforeClose = partition::noNode;
+        std::string index, other;
+        std::uint64_t first = 0, end = 0;
+    };
+    struct NodeSegments {
+        std::vector<std::size_t> ends; // Statement offsets, in execution order.
+        std::vector<std::string> fields; // Caller-local storage shared by the segments.
+        // Empty, or one entry per leaf. A nonempty entry is a previously sampled frame bool.
+        std::vector<std::string> callGuards;
+        std::optional<std::size_t> taskEnableBoundary;
+    };
+    struct OutputPort {
+        enum class Source { Input, Event, Compute };
+        core::ValueId value;
+        std::string member;
+        Source source;
+        bool direct = false;
+    };
+
+    struct Rewrites {
+        std::size_t elementConcats = 0;
+        std::size_t elementConversions = 0;
+        std::size_t guardedValues = 0;
+        std::size_t writeGroups = 0;
+        std::size_t writeGroupRuns = 0;
+        std::size_t groupedWrites = 0;
+        std::size_t scalarChangeCheckedWrites = 0;
+        std::size_t arrayChangeCheckedWrites = 0;
+        std::size_t decodeFamilies = 0;
+        std::size_t decodeComparisons = 0;
+        ReadShapeStats reads;
+    } rewrites;
+    std::string className;
+    std::string fileStem;
+    std::vector<std::string> publicMembers;
+    std::vector<std::string> members;
+    std::vector<std::string> declarations;
+    std::vector<Statement> initialize;
+    std::vector<Statement> input;
+    std::vector<Statement> event;
+    std::vector<std::size_t> eventBlockEnds;
+    std::vector<Statement> output;
+    std::vector<std::size_t> outputBlockEnds;
+    std::vector<Statement> afterOutput;
+    std::vector<OutputPort> outputPorts; // Populated for activity-driven output publication.
+    std::vector<Statement> dumpState;
+    std::vector<std::vector<Statement>> nodes; // Indexed by partition node ID.
+    std::vector<NodeSegments> nodeSegments;
+    std::unordered_map<partition::NodeId, PrivateWrites> privateWrites;
+    std::size_t segmentMaxOps = 0; // Also bounds ordered scalar write spans.
+    std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
+    std::vector<std::uint8_t> nodeUsesActivityTables;
+    std::vector<std::string> nodePrologues; // Per-node activity-mask declarations.
+    std::vector<std::string> nodeEpilogues; // Per-node coalesced activity updates.
+    std::vector<std::vector<Statement>> nba; // Indexed by partition state ID.
+    std::vector<std::string> nodeGates; // C++ predicates indexed by node ID.
+    std::vector<core::ValueId> boundaryValues; // Stage-two boundary order.
+    std::unordered_map<core::ValueId, std::string, core::ValueIdHash> stringLiterals;
+    std::vector<std::string> boundarySlots; // Persistent cells in boundary order, empty for string literals.
+    std::vector<std::pair<core::ValueId, std::string>> outputValueSlots; // Output definitions and imports with storage.
+    std::vector<std::pair<core::OperationId, std::string>> eventDetectorSlots;
+    std::vector<FixedPointShape> fixedPoints;
+    std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
+    std::optional<SamplingShape> sampling;
+    ActivityPlan activity;
+    int32_t maxNativeWidth = 0;
+    bool usesLargeBits = false;
+    bool deferredOutputs = false;
+};
+
+} // namespace wolvrix::lib::transform::emit
+
+#endif

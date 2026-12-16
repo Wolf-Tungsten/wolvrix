@@ -12,23 +12,27 @@
 
 | 类别 | 运算 |
 |------|------|
-| 算术 | `kAdd`, `kSub`, `kMul`, `kDiv`, `kMod` |
-| 比较 | `kEq`, `kNe`, `kCaseEq`, `kCaseNe`, `kWildcardEq`, `kWildcardNe`, `kLt`, `kLe`, `kGt`, `kGe` |
-| 位运算 | `kAnd`, `kOr`, `kXor`, `kXnor`, `kNot` |
-| 逻辑运算 | `kLogicAnd`, `kLogicOr`, `kLogicNot` |
-| 归约运算 | `kReduceAnd`, `kReduceOr`, `kReduceXor`, `kReduceNor`, `kReduceNand`, `kReduceXnor` |
-| 移位运算 | `kShl`, `kLShr`, `kAShr` |
-| 数据选择 | `kMux` |
-| 位操作 | `kConcat`, `kReplicate`, `kSliceStatic`, `kSliceDynamic`, `kSliceArray` |
-| 其他 | `kAssign`, `kSystemFunction` |
+| 算术 | `grh.add`, `grh.sub`, `grh.mul`, `grh.div`, `grh.mod` |
+| 比较 | `grh.eq`, `grh.ne`, `grh.caseEq`, `grh.caseNe`, `grh.wildcardEq`, `grh.wildcardNe`, `grh.lt`, `grh.le`, `grh.gt`, `grh.ge` |
+| 位运算 | `grh.bitAnd`, `grh.bitOr`, `grh.bitXor`, `grh.bitXnor`, `grh.bitNot` |
+| 逻辑运算 | `grh.logicAnd`, `grh.logicOr`, `grh.logicNot` |
+| 归约运算 | `grh.reduceAnd`, `grh.reduceOr`, `grh.reduceXor`, `grh.reduceNor`, `grh.reduceNand`, `grh.reduceXnor` |
+| 移位运算 | `grh.shl`, `grh.lShr`, `grh.aShr` |
+| 数据选择 | `grh.mux` |
+| 位操作 | `grh.concat`, `grh.replicate`, `grh.sliceStatic`, `grh.sliceDynamic`, `grh.sliceArray` |
+| 其他 | `grh.assign`, `grh.systemFunction` |
 
 ### 优化步骤
 
 1. **常量收集**：识别并收集所有常量运算
-2. **迭代折叠**：递归评估可折叠的表达式
+2. **工作队列折叠**：评估可折叠的表达式；替换结果前将用户入队，直到队列排空
 3. **切片简化**：优化冗余的切片操作
-4. **死常量消除**：移除未使用的常量
-5. **无符号比较简化**：优化无符号比较运算
+4. **无符号比较简化**：优化无符号比较运算
+5. **死常量消除**：所有常量创建结束后移除未使用的常量，避免池中条目指向已删除的值
+
+工作队列在图内去重，成功折叠的操作不再处理，最后统一擦除操作并保留声明符号。
+切片或比较简化发生在队列处理之后，通过 `needsRevisit()` 通知 `simplify`
+再次执行常量折叠；仅常量折叠或死常量删除不要求自身再扫一遍。
 
 ## 配置选项
 

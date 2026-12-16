@@ -6,12 +6,12 @@
 namespace wolvrix::lib::transform
 {
 
-    class XmrResolvePass : public Pass
+    class XmrResolvePass : public core::Pass
     {
     public:
         XmrResolvePass();
 
-        PassResult run() override;
+        core::PassResult run() override;
     };
 
 } // namespace wolvrix::lib::transform

@@ -1,5 +1,6 @@
 #include "emit/system_verilog.hpp"
-#include "core/grh.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -11,7 +12,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::emit;
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -46,7 +47,7 @@ std::size_t countSubstring(std::string_view text, std::string_view needle)
 
 void addNoPortInstance(Graph &graph, std::string_view instanceSymbol, std::string_view targetModule)
 {
-    const auto op = graph.createOperation(OperationKind::kInstance, graph.internSymbol(std::string(instanceSymbol)));
+    const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::instance, graph.internSymbol(std::string(instanceSymbol)));
     graph.setAttr(op, "moduleName", std::string(targetModule));
     graph.setAttr(op, "inputPortName", std::vector<std::string>{});
     graph.setAttr(op, "outputPortName", std::vector<std::string>{});

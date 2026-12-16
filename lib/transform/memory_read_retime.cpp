@@ -1,6 +1,11 @@
 #include "transform/memory_read_retime.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
+#include "ingest/node_attributes.hpp"
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include "slang/numeric/SVInt.h"
 
@@ -9,6 +14,7 @@
 #include <cctype>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -20,28 +26,26 @@ namespace wolvrix::lib::transform
 
     namespace
     {
-        using wolvrix::lib::grh::Operation;
-        using wolvrix::lib::grh::OperationId;
-        using wolvrix::lib::grh::OperationKind;
-        using wolvrix::lib::grh::SrcLoc;
-        using wolvrix::lib::grh::SymbolId;
-        using wolvrix::lib::grh::Value;
-        using wolvrix::lib::grh::ValueId;
-        using wolvrix::lib::grh::ValueType;
+        using wolvrix::lib::core::OperationId;
+        using wolvrix::lib::core::OperationKind;
+        using wolvrix::lib::core::SrcLoc;
+        using wolvrix::lib::core::SymbolId;
+        using wolvrix::lib::core::ValueId;
+        using wolvrix::lib::core::ValueType;
+
+        std::optional<wolvrix::lib::core::AttrValueView> findAttr(
+            const wolvrix::lib::core::Graph &graph, OperationId op, std::string_view key)
+        {
+            for (const auto &attr : graph.opAttrRange(op))
+                if (attr.key() == key) return attr.value();
+            return std::nullopt;
+        }
 
         template <typename T>
-        std::optional<T> getAttr(const Operation &op, std::string_view key)
+        std::optional<wolvrix::lib::core::AttrValueView::Borrowed<T>> getAttr(const wolvrix::lib::core::Graph &graph, OperationId op, std::string_view key)
         {
-            auto attr = op.attr(key);
-            if (!attr)
-            {
-                return std::nullopt;
-            }
-            if (const auto *value = std::get_if<T>(&*attr))
-            {
-                return *value;
-            }
-            return std::nullopt;
+            const auto attr = findAttr(graph, op, key);
+            return attr ? attr->get<T>() : std::nullopt;
         }
 
         std::optional<slang::SVInt> parseConstLiteral(std::string_view literal)
@@ -87,25 +91,23 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::optional<slang::SVInt> getConstValue(const wolvrix::lib::grh::Graph &graph,
+        std::optional<slang::SVInt> getConstValue(const wolvrix::lib::core::Graph &graph,
                                                   ValueId valueId)
         {
             if (!valueId.valid())
             {
                 return std::nullopt;
             }
-            const Value value = graph.getValue(valueId);
-            const OperationId def = value.definingOp();
+            const OperationId def = graph.valueDef(valueId);
             if (!def.valid())
             {
                 return std::nullopt;
             }
-            const Operation op = graph.getOperation(def);
-            if (op.kind() != OperationKind::kConstant)
+            if (graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::constant)
             {
                 return std::nullopt;
             }
-            auto literal = getAttr<std::string>(op, "constValue");
+            const auto literal = getAttr<std::string>(graph, def, "constValue");
             if (!literal)
             {
                 return std::nullopt;
@@ -118,27 +120,13 @@ namespace wolvrix::lib::transform
             return value.toString(slang::SVInt::MAX_BITS);
         }
 
-        std::string makeFullMaskLiteral(int32_t width)
-        {
-            const int32_t normalizedWidth = width > 0 ? width : 1;
-            std::string literal = std::to_string(normalizedWidth) + "'b";
-            literal.append(static_cast<std::size_t>(normalizedWidth), '1');
-            return literal;
-        }
-
-        std::string makeZeroLiteral(int32_t width)
-        {
-            const int32_t normalizedWidth = width > 0 ? width : 1;
-            return std::to_string(normalizedWidth) + "'d0";
-        }
-
         std::string makeIntLiteral(int32_t width, int64_t value)
         {
             const int32_t normalizedWidth = width > 0 ? width : 1;
             return std::to_string(normalizedWidth) + "'d" + std::to_string(value);
         }
 
-        ValueId createConstantValue(wolvrix::lib::grh::Graph &graph,
+        ValueId createConstantValue(wolvrix::lib::core::Graph &graph,
                                     int32_t width,
                                     bool isSigned,
                                     ValueType type,
@@ -148,16 +136,16 @@ namespace wolvrix::lib::transform
             const SymbolId valueSym = graph.makeInternalValSym();
             const SymbolId opSym = graph.makeInternalOpSym();
             const ValueId value = graph.createValue(valueSym, width > 0 ? width : 1, isSigned, type);
-            const OperationId op = graph.createOperation(OperationKind::kConstant, opSym);
+            const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, opSym);
             graph.addResult(op, value);
             graph.setAttr(op, "constValue", std::move(literal));
-            const SrcLoc srcLoc = makeTransformSrcLoc("memory-read-retime", note);
+            const SrcLoc srcLoc = core::detail::makeTransformSrcLoc("memory-read-retime", note);
             graph.setOpSrcLoc(op, srcLoc);
             graph.setValueSrcLoc(value, srcLoc);
             return value;
         }
 
-        ValueId createBinaryOp(wolvrix::lib::grh::Graph &graph,
+        ValueId createBinaryOp(wolvrix::lib::core::Graph &graph,
                                OperationKind kind,
                                ValueId lhs,
                                ValueId rhs,
@@ -176,13 +164,13 @@ namespace wolvrix::lib::transform
             graph.addOperand(op, lhs);
             graph.addOperand(op, rhs);
             graph.addResult(op, out);
-            const SrcLoc srcLoc = makeTransformSrcLoc("memory-read-retime", note);
+            const SrcLoc srcLoc = core::detail::makeTransformSrcLoc("memory-read-retime", note);
             graph.setOpSrcLoc(op, srcLoc);
             graph.setValueSrcLoc(out, srcLoc);
             return out;
         }
 
-        ValueId createMux(wolvrix::lib::grh::Graph &graph,
+        ValueId createMux(wolvrix::lib::core::Graph &graph,
                           ValueId sel,
                           ValueId whenTrue,
                           ValueId whenFalse,
@@ -197,18 +185,18 @@ namespace wolvrix::lib::transform
                                                   outWidth > 0 ? outWidth : 1,
                                                   outSigned,
                                                   outType);
-            const OperationId op = graph.createOperation(OperationKind::kMux, opSym);
+            const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::mux, opSym);
             graph.addOperand(op, sel);
             graph.addOperand(op, whenTrue);
             graph.addOperand(op, whenFalse);
             graph.addResult(op, out);
-            const SrcLoc srcLoc = makeTransformSrcLoc("memory-read-retime", note);
+            const SrcLoc srcLoc = core::detail::makeTransformSrcLoc("memory-read-retime", note);
             graph.setOpSrcLoc(op, srcLoc);
             graph.setValueSrcLoc(out, srcLoc);
             return out;
         }
 
-        ValueId createRegisterReadPort(wolvrix::lib::grh::Graph &graph,
+        ValueId createRegisterReadPort(wolvrix::lib::core::Graph &graph,
                                        std::string_view regSymbol,
                                        int32_t width,
                                        bool isSigned,
@@ -218,16 +206,16 @@ namespace wolvrix::lib::transform
             const SymbolId valueSym = graph.makeInternalValSym();
             const SymbolId opSym = graph.makeInternalOpSym();
             const ValueId out = graph.createValue(valueSym, width > 0 ? width : 1, isSigned, type);
-            const OperationId op = graph.createOperation(OperationKind::kRegisterReadPort, opSym);
+            const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort, opSym);
             graph.setAttr(op, "regSymbol", std::string(regSymbol));
             graph.addResult(op, out);
-            const SrcLoc srcLoc = makeTransformSrcLoc("memory-read-retime", note);
+            const SrcLoc srcLoc = core::detail::makeTransformSrcLoc("memory-read-retime", note);
             graph.setOpSrcLoc(op, srcLoc);
             graph.setValueSrcLoc(out, srcLoc);
             return out;
         }
 
-        ValueId createMemoryReadPort(wolvrix::lib::grh::Graph &graph,
+        ValueId createMemoryReadPort(wolvrix::lib::core::Graph &graph,
                                      std::string_view memSymbol,
                                      ValueId addr,
                                      int32_t width,
@@ -238,41 +226,41 @@ namespace wolvrix::lib::transform
             const SymbolId valueSym = graph.makeInternalValSym();
             const SymbolId opSym = graph.makeInternalOpSym();
             const ValueId out = graph.createValue(valueSym, width > 0 ? width : 1, isSigned, type);
-            const OperationId op = graph.createOperation(OperationKind::kMemoryReadPort, opSym);
+            const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, opSym);
             graph.addOperand(op, addr);
-            graph.setAttr(op, "memSymbol", std::string(memSymbol));
+            graph.setAttr(op, "regSymbol", std::string(memSymbol));
             graph.addResult(op, out);
-            const SrcLoc srcLoc = makeTransformSrcLoc("memory-read-retime", note);
+            const SrcLoc srcLoc = core::detail::makeTransformSrcLoc("memory-read-retime", note);
             graph.setOpSrcLoc(op, srcLoc);
             graph.setValueSrcLoc(out, srcLoc);
             return out;
         }
 
-        OperationId createRegisterWritePort(wolvrix::lib::grh::Graph &graph,
+        OperationId createRegisterWritePort(wolvrix::lib::core::Graph &graph,
+                                            ::wolvrix::lib::dialect::grh::WriterOrder& writerOrder,
                                             std::string_view regSymbol,
                                             ValueId updateCond,
                                             ValueId nextValue,
-                                            ValueId mask,
                                             std::span<const ValueId> events,
                                             const std::vector<std::string> &eventEdges,
                                             std::string_view note)
         {
             const SymbolId opSym = graph.makeInternalOpSym();
-            const OperationId op = graph.createOperation(OperationKind::kRegisterWritePort, opSym);
+            const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort, opSym);
             graph.setAttr(op, "regSymbol", std::string(regSymbol));
             graph.setAttr(op, "eventEdge", eventEdges);
+            writerOrder.assign(graph, op, regSymbol);
             graph.addOperand(op, updateCond);
             graph.addOperand(op, nextValue);
-            graph.addOperand(op, mask);
             for (const ValueId event : events)
             {
                 graph.addOperand(op, event);
             }
-            graph.setOpSrcLoc(op, makeTransformSrcLoc("memory-read-retime", note));
+            graph.setOpSrcLoc(op, core::detail::makeTransformSrcLoc("memory-read-retime", note));
             return op;
         }
 
-        std::string makeUniqueSymbol(const wolvrix::lib::grh::Graph &graph,
+        std::string makeUniqueSymbol(const wolvrix::lib::core::Graph &graph,
                                      std::string_view base)
         {
             std::string candidate(base);
@@ -301,7 +289,7 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        bool isFullMaskConst(const wolvrix::lib::grh::Graph &graph,
+        bool isFullMaskConst(const wolvrix::lib::core::Graph &graph,
                              ValueId valueId,
                              int32_t width)
         {
@@ -325,7 +313,7 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        std::optional<int64_t> extractConstIndex(const wolvrix::lib::grh::Graph &graph,
+        std::optional<int64_t> extractConstIndex(const wolvrix::lib::core::Graph &graph,
                                                  ValueId valueId,
                                                  int32_t width)
         {
@@ -338,149 +326,102 @@ namespace wolvrix::lib::transform
             return resized.as<int64_t>();
         }
 
-        bool anyInitAttrs(const Operation &op)
+        std::optional<std::string> literalMemoryInitializer(const ::wolvrix::lib::dialect::grh::InitSpec &steps,
+                                                           int64_t rowCount, int32_t width,
+                                                           int64_t row)
         {
-            return op.attr("initKind").has_value() ||
-                   op.attr("initFile").has_value() ||
-                   op.attr("initValue").has_value() ||
-                   op.attr("initStart").has_value() ||
-                   op.attr("initLen").has_value();
-        }
-
-        bool buildLiteralInitTable(const Operation &memoryOp,
-                                   int64_t rowCount,
-                                   int32_t width,
-                                   std::vector<std::optional<std::string>> &table,
-                                   std::string &reason)
-        {
-            table.assign(static_cast<std::size_t>(rowCount), std::nullopt);
-            if (!anyInitAttrs(memoryOp))
+            if (width > slang::SVInt::MAX_BITS) return std::nullopt;
+            for (auto it = steps.rbegin(); it != steps.rend(); ++it)
             {
-                reason = "memory init attrs missing";
-                return false;
-            }
-
-            auto kindsOpt = getAttr<std::vector<std::string>>(memoryOp, "initKind");
-            auto filesOpt = getAttr<std::vector<std::string>>(memoryOp, "initFile");
-            auto startsOpt = getAttr<std::vector<int64_t>>(memoryOp, "initStart");
-            auto lensOpt = getAttr<std::vector<int64_t>>(memoryOp, "initLen");
-            auto values = getAttr<std::vector<std::string>>(memoryOp, "initValue").value_or(std::vector<std::string>{});
-            if (!kindsOpt || !filesOpt || !startsOpt || !lensOpt)
-            {
-                reason = "memory init attrs incomplete";
-                return false;
-            }
-
-            const auto &kinds = *kindsOpt;
-            const auto &files = *filesOpt;
-            const auto &starts = *startsOpt;
-            const auto &lens = *lensOpt;
-            if (kinds.size() != files.size() ||
-                kinds.size() != starts.size() ||
-                kinds.size() != lens.size())
-            {
-                reason = "memory init attrs size mismatch";
-                return false;
-            }
-
-            for (std::size_t i = 0; i < kinds.size(); ++i)
-            {
-                if (kinds[i] != "literal")
-                {
-                    reason = "memory init kind is not literal";
-                    return false;
-                }
-                const std::string literalText =
-                    (i < values.size() && !values[i].empty()) ? values[i] : makeZeroLiteral(width);
-                auto parsed = parseConstLiteral(literalText);
-                if (!parsed)
-                {
-                    reason = "memory init literal is not statically parseable";
-                    return false;
-                }
-                std::string normalized = formatLiteral(parsed->resize(static_cast<slang::bitwidth_t>(width > 0 ? width : 1)));
-
-                const int64_t start = starts[i];
-                const int64_t len = lens[i];
-                if (start < 0)
-                {
-                    for (int64_t row = 0; row < rowCount; ++row)
-                    {
-                        table[static_cast<std::size_t>(row)] = normalized;
-                    }
+                const auto &step = *it;
+                const bool packed = step.kind == ::wolvrix::lib::dialect::grh::InitKind::Constant;
+                const auto start = step.start.value_or(0);
+                if (!packed && (row < start || row - start >= step.count.value_or(rowCount - start)))
                     continue;
-                }
-                if (len <= 0)
-                {
-                    reason = "literal init requires positive len";
-                    return false;
-                }
-                const int64_t begin = std::max<int64_t>(0, start);
-                const int64_t end = std::min<int64_t>(rowCount, start + len);
-                for (int64_t row = begin; row < end; ++row)
-                {
-                    table[static_cast<std::size_t>(row)] = normalized;
-                }
-            }
+                if (!packed && (step.kind != ::wolvrix::lib::dialect::grh::InitKind::Fill || step.random))
+                    return std::nullopt;
 
-            for (const auto &entry : table)
-            {
-                if (!entry.has_value())
-                {
-                    reason = "memory init table is incomplete";
-                    return false;
-                }
+                // Unbased literals extend across the entire assignment width.
+                if (step.value == "'1")
+                    return formatLiteral(~slang::SVInt(width, 0, false));
+                if (step.value == "'0")
+                    return formatLiteral(slang::SVInt(width, 0, false));
+                if (step.value == "x" || step.value == "'x")
+                    return formatLiteral(slang::SVInt::createFillX(width, false));
+                if (step.value == "z" || step.value == "'z")
+                    return formatLiteral(slang::SVInt::createFillZ(width, false));
+
+                const auto literalWidth = packed ? rowCount * width : width;
+                if (literalWidth > slang::SVInt::MAX_BITS)
+                    return std::nullopt;
+                const auto parsed = parseConstLiteral(step.value);
+                if (!parsed)
+                    return std::nullopt;
+
+                const auto bits = parsed->resize(static_cast<slang::bitwidth_t>(literalWidth));
+                if (!packed) return formatLiteral(bits);
+                const auto lowBit = static_cast<int32_t>(row * width);
+                return formatLiteral(bits.slice(lowBit + width - 1, lowBit));
             }
-            return true;
+            return std::nullopt;
         }
 
+        // Candidate matching finishes before rewrites; keys borrow the graph's
+        // symbol and attribute arenas throughout that read-only phase.
         struct GraphIndex
         {
-            std::unordered_map<std::string, OperationId> registerDecls;
-            std::unordered_map<std::string, OperationId> memoryDecls;
-            std::unordered_map<std::string, std::vector<OperationId>> registerReadPorts;
-            std::unordered_map<std::string, std::vector<OperationId>> registerWritePorts;
-            std::unordered_map<std::string, std::vector<OperationId>> memoryWritePorts;
+            std::unordered_map<std::string_view, OperationId> registerDecls;
+            std::unordered_map<std::string_view, OperationId> memoryDecls;
+            std::unordered_map<std::string_view, std::vector<OperationId>> registerReadPorts;
+            std::unordered_map<std::string_view, std::vector<OperationId>> registerWritePorts;
+            std::unordered_map<std::string_view, std::vector<OperationId>> memoryWritePorts;
         };
 
-        GraphIndex buildGraphIndex(const wolvrix::lib::grh::Graph &graph)
+        GraphIndex buildGraphIndex(const wolvrix::lib::core::Graph &graph)
         {
             GraphIndex index;
             for (const OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                switch (op.kind())
+                switch (graph.opKind(opId))
                 {
-                case OperationKind::kRegister:
-                    index.registerDecls.emplace(std::string(op.symbolText()), opId);
+                case ::wolvrix::lib::dialect::grh::op::registerDecl:
+                    // Array registers (shape attr) play the retired kMemory
+                    // declaration role for this pass.
+                    if (findAttr(graph, opId, "shape"))
+                    {
+                        index.memoryDecls.emplace(graph.symbolText(graph.operationSymbol(opId)), opId);
+                    }
+                    else
+                    {
+                        index.registerDecls.emplace(graph.symbolText(graph.operationSymbol(opId)), opId);
+                    }
                     break;
-                case OperationKind::kMemory:
-                    index.memoryDecls.emplace(std::string(op.symbolText()), opId);
-                    break;
-                case OperationKind::kRegisterReadPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadPort:
                 {
-                    auto regSymbol = getAttr<std::string>(op, "regSymbol");
+                    const auto regSymbol = getAttr<std::string>(graph, opId, "regSymbol");
                     if (regSymbol)
                     {
                         index.registerReadPorts[*regSymbol].push_back(opId);
                     }
                     break;
                 }
-                case OperationKind::kRegisterWritePort:
+                case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
                 {
-                    auto regSymbol = getAttr<std::string>(op, "regSymbol");
+                    const auto regSymbol = getAttr<std::string>(graph, opId, "regSymbol");
                     if (regSymbol)
                     {
                         index.registerWritePorts[*regSymbol].push_back(opId);
                     }
                     break;
                 }
-                case OperationKind::kMemoryWritePort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
                 {
-                    auto memSymbol = getAttr<std::string>(op, "memSymbol");
-                    if (memSymbol)
+                    const auto regSymbol = getAttr<std::string>(graph, opId, "regSymbol");
+                    if (regSymbol)
                     {
-                        index.memoryWritePorts[*memSymbol].push_back(opId);
+                        index.memoryWritePorts[*regSymbol].push_back(opId);
                     }
                     break;
                 }
@@ -521,7 +462,7 @@ namespace wolvrix::lib::transform
             int32_t dataWidth = 0;
             bool dataSigned = false;
             ValueType dataType = ValueType::Logic;
-            std::string dataInitValue;
+            std::optional<std::string> dataInitValue;
         };
 
         struct Stats
@@ -542,13 +483,13 @@ namespace wolvrix::lib::transform
             int64_t skipMalformed = 0;
         };
 
-        bool opStillAlive(const wolvrix::lib::grh::Graph &graph, OperationId opId)
+        bool opStillAlive(const wolvrix::lib::core::Graph &graph, OperationId opId)
         {
             const auto ops = graph.operations();
             return std::find(ops.begin(), ops.end(), opId) != ops.end();
         }
 
-        void rebindOutputPorts(wolvrix::lib::grh::Graph &graph, ValueId from, ValueId to)
+        void rebindOutputPorts(wolvrix::lib::core::Graph &graph, ValueId from, ValueId to)
         {
             std::vector<std::string> names;
             for (const auto &port : graph.outputPorts())
@@ -564,21 +505,17 @@ namespace wolvrix::lib::transform
             }
         }
 
-        OperationId createRegisterDecl(wolvrix::lib::grh::Graph &graph,
+        OperationId createRegisterDecl(wolvrix::lib::core::Graph &graph,
                                        std::string_view symbol,
-                                       int32_t width,
-                                       bool isSigned,
-                                       std::string_view initValue,
+                                       const core::LogicalType &type,
+                                       const std::optional<std::string> &initValue,
                                        std::string_view note)
         {
-            const OperationId op = graph.createOperation(OperationKind::kRegister, graph.internSymbol(symbol));
-            graph.setAttr(op, "width", static_cast<int64_t>(width));
-            graph.setAttr(op, "isSigned", isSigned);
-            if (!initValue.empty())
-            {
-                graph.setAttr(op, "initValue", std::string(initValue));
-            }
-            graph.setOpSrcLoc(op, makeTransformSrcLoc("memory-read-retime", note));
+            const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(symbol));
+            ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, op, type);
+            if (initValue)
+                ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, op, {{::wolvrix::lib::dialect::grh::InitKind::Constant, *initValue}});
+            graph.setOpSrcLoc(op, core::detail::makeTransformSrcLoc("memory-read-retime", note));
             return op;
         }
 
@@ -593,39 +530,38 @@ namespace wolvrix::lib::transform
             return resized.as<int64_t>();
         }
 
-        std::optional<Candidate> matchCandidate(const wolvrix::lib::grh::Graph &graph,
+        std::optional<Candidate> matchCandidate(const wolvrix::lib::core::Graph &graph,
                                                 const GraphIndex &index,
                                                 OperationId readOpId,
                                                 bool keepDeclaredSymbols,
                                                 Stats &stats)
         {
-            const Operation readOp = graph.getOperation(readOpId);
-            if (readOp.kind() != OperationKind::kMemoryReadPort ||
-                readOp.operands().size() != 1 ||
-                readOp.results().size() != 1)
+            const auto readOperands = graph.opOperands(readOpId);
+            const auto readResults = graph.opResults(readOpId);
+            if (graph.opKind(readOpId) != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort ||
+                readOperands.size() != 1 || readResults.size() != 1)
             {
                 ++stats.skipMalformed;
                 return std::nullopt;
             }
 
-            const ValueId addressValue = readOp.operands()[0];
-            const ValueId readResult = readOp.results()[0];
-            const Value address = graph.getValue(addressValue);
-            const Value output = graph.getValue(readResult);
-            const OperationId addressReadId = address.definingOp();
+            const ValueId addressValue = readOperands[0];
+            const ValueId readResult = readResults[0];
+            const OperationId addressReadId = graph.valueDef(addressValue);
+            const bool outputSigned = graph.valueSigned(readResult);
+            const ValueType outputType = graph.valueType(readResult);
             if (!addressReadId.valid())
             {
                 ++stats.skipNonRegisterAddr;
                 return std::nullopt;
             }
-            const Operation addressReadOp = graph.getOperation(addressReadId);
-            if (addressReadOp.kind() != OperationKind::kRegisterReadPort)
+            if (graph.opKind(addressReadId) != ::wolvrix::lib::dialect::grh::op::registerReadPort)
             {
                 ++stats.skipNonRegisterAddr;
                 return std::nullopt;
             }
 
-            auto addressRegSymbol = getAttr<std::string>(addressReadOp, "regSymbol");
+            const auto addressRegSymbol = getAttr<std::string>(graph, addressReadId, "regSymbol");
             if (!addressRegSymbol)
             {
                 ++stats.skipMalformed;
@@ -637,8 +573,9 @@ namespace wolvrix::lib::transform
                 ++stats.skipMalformed;
                 return std::nullopt;
             }
-            const Operation addressRegOp = graph.getOperation(regDeclIt->second);
-            const int32_t addrWidth = static_cast<int32_t>(getAttr<int64_t>(addressRegOp, "width").value_or(address.width()));
+            const OperationId addressRegOp = regDeclIt->second;
+            const auto widthAttr = getAttr<int64_t>(graph, addressRegOp, "width");
+            const int32_t addrWidth = static_cast<int32_t>(widthAttr ? *widthAttr : graph.valueWidth(addressValue));
             if (addrWidth <= 0)
             {
                 ++stats.skipMalformed;
@@ -649,8 +586,8 @@ namespace wolvrix::lib::transform
             if (regReadIt == index.registerReadPorts.end() ||
                 regReadIt->second.size() != 1 ||
                 regReadIt->second.front() != addressReadId ||
-                address.users().size() != 1 ||
-                address.users().front().operation != readOpId)
+                graph.valueUsers(addressValue).size() != 1 ||
+                graph.valueUsers(addressValue).front().operation != readOpId)
             {
                 ++stats.skipAddrFanout;
                 return std::nullopt;
@@ -671,19 +608,16 @@ namespace wolvrix::lib::transform
                 return std::nullopt;
             }
             const OperationId addressWriteId = regWriteIt->second.front();
-            const Operation addressWriteOp = graph.getOperation(addressWriteId);
-            if (addressWriteOp.operands().size() < 3)
-            {
-                ++stats.skipMalformed;
-                return std::nullopt;
-            }
-            if (!isFullMaskConst(graph, addressWriteOp.operands()[2], addrWidth))
+            const auto addressWriteOperands = graph.opOperands(addressWriteId);
+            // Only whole writes (no mask operand) keep the retime equivalence.
+            if (graph.opKind(addressWriteId) != ::wolvrix::lib::dialect::grh::op::registerWritePort ||
+                addressWriteOperands.size() < 2)
             {
                 ++stats.skipPartialMask;
                 return std::nullopt;
             }
 
-            auto memorySymbol = getAttr<std::string>(readOp, "memSymbol");
+            const auto memorySymbol = getAttr<std::string>(graph, readOpId, "regSymbol");
             if (!memorySymbol)
             {
                 ++stats.skipMalformed;
@@ -695,11 +629,21 @@ namespace wolvrix::lib::transform
                 ++stats.skipMalformed;
                 return std::nullopt;
             }
-            const Operation memoryOp = graph.getOperation(memoryDeclIt->second);
-            const int32_t dataWidth = static_cast<int32_t>(getAttr<int64_t>(memoryOp, "width").value_or(output.width()));
-            const int64_t rowCount = getAttr<int64_t>(memoryOp, "row").value_or(0);
-            const bool dataSigned = getAttr<bool>(memoryOp, "isSigned").value_or(output.isSigned());
-            if (dataWidth <= 0 || rowCount <= 0)
+            const OperationId memoryOp = memoryDeclIt->second;
+            const auto memoryShape = getAttr<std::vector<int64_t>>(graph, memoryOp, "shape");
+            const auto memoryWidth = getAttr<int64_t>(graph, memoryOp, "width");
+            const int64_t memoryTotalWidth = memoryWidth ? *memoryWidth : 0;
+            if (!memoryShape || memoryShape->size() != 1 || memoryShape->front() <= 0 || memoryTotalWidth <= 0 ||
+                memoryTotalWidth % memoryShape->front() != 0)
+            {
+                ++stats.skipMalformed;
+                return std::nullopt;
+            }
+            const int64_t rowCount = memoryShape->front();
+            const int32_t dataWidth = static_cast<int32_t>(memoryTotalWidth / rowCount);
+            const auto signedAttr = getAttr<bool>(graph, memoryOp, "isSigned");
+            const bool dataSigned = signedAttr ? *signedAttr : outputSigned;
+            if (dataWidth <= 0)
             {
                 ++stats.skipMalformed;
                 return std::nullopt;
@@ -715,45 +659,40 @@ namespace wolvrix::lib::transform
             candidate.addressRegisterSymbol = *addressRegSymbol;
             candidate.readResult = readResult;
             candidate.addressValue = addressValue;
-            candidate.nextAddress = addressWriteOp.operands()[1];
-            candidate.addressEnable = addressWriteOp.operands()[0];
+            candidate.nextAddress = addressWriteOperands[1];
+            candidate.addressEnable = addressWriteOperands[0];
             candidate.addrWidth = addrWidth;
             candidate.dataWidth = dataWidth;
             candidate.dataSigned = dataSigned;
-            candidate.dataType = output.type();
+            candidate.dataType = outputType;
 
             // If both address init and memory init are statically known, preserve data reg init.
             // Otherwise leave data_reg uninitialized and do not guarantee time 0 equivalence.
-            if (auto addrInit = getAttr<std::string>(addressRegOp, "initValue"))
+            const auto addrInit = ::wolvrix::lib::dialect::grh::explicitStateInitSpec(graph, addressRegOp);
+            if (!addrInit.empty() && addrInit.back().kind == ::wolvrix::lib::dialect::grh::InitKind::Constant)
             {
-                if (auto addrIndex = extractIndexFromLiteral(*addrInit, addrWidth))
+                const auto addrIndex = extractIndexFromLiteral(addrInit.back().value, addrWidth);
+                if (addrIndex && *addrIndex >= 0 && *addrIndex < rowCount)
                 {
-                    std::vector<std::optional<std::string>> initTable;
-                    std::string initReason;
-                    if (*addrIndex >= 0 &&
-                        *addrIndex < rowCount &&
-                        buildLiteralInitTable(memoryOp, rowCount, dataWidth, initTable, initReason) &&
-                        initTable[static_cast<std::size_t>(*addrIndex)].has_value())
-                    {
-                        candidate.dataInitValue = *initTable[static_cast<std::size_t>(*addrIndex)];
-                    }
+                    const auto memInit = ::wolvrix::lib::dialect::grh::explicitStateInitSpec(graph, memoryOp);
+                    candidate.dataInitValue = literalMemoryInitializer(memInit, rowCount, dataWidth, *addrIndex);
                 }
             }
 
-            auto addrEdges = getAttr<std::vector<std::string>>(addressWriteOp, "eventEdge");
-            if (!addrEdges || addrEdges->size() != addressWriteOp.operands().size() - 3)
+            const auto addrEdges = getAttr<std::vector<std::string>>(graph, addressWriteId, "eventEdge");
+            if (!addrEdges || addrEdges->size() != addressWriteOperands.size() - 2)
             {
                 ++stats.skipMalformed;
                 return std::nullopt;
             }
-            candidate.eventEdges = *addrEdges;
-            candidate.events.assign(addressWriteOp.operands().begin() + 3, addressWriteOp.operands().end());
+            candidate.eventEdges.assign(addrEdges->begin(), addrEdges->end());
+            candidate.events.assign(addressWriteOperands.begin() + 2, addressWriteOperands.end());
 
             const auto memWriteIt = index.memoryWritePorts.find(*memorySymbol);
             const std::size_t memWriteCount = memWriteIt == index.memoryWritePorts.end() ? 0 : memWriteIt->second.size();
             if (memWriteCount == 0)
             {
-                if (keepDeclaredSymbols && graph.isDeclaredSymbol(addressRegOp.symbol()))
+                if (keepDeclaredSymbols && graph.isDeclaredSymbol(graph.operationSymbol(addressRegOp)))
                 {
                     ++stats.skipDeclaredSymbol;
                     return std::nullopt;
@@ -768,33 +707,45 @@ namespace wolvrix::lib::transform
             }
 
             const OperationId memoryWriteId = memWriteIt->second.front();
-            const Operation memoryWriteOp = graph.getOperation(memoryWriteId);
-            if (memoryWriteOp.operands().size() < 4)
+            const auto memoryWriteOperands = graph.opOperands(memoryWriteId);
+            const std::optional<std::size_t> memEventStart =
+                ::wolvrix::lib::dialect::grh::firstEventOperandIndex(graph, memoryWriteId);
+            // One address index is required: layouts are
+            //   WriteArray:     [cond, addr, data, events...]
+            //   WriteArrayMask: [cond, addr, data, mask, events...]
+            if (!memEventStart)
             {
                 ++stats.skipMalformed;
                 return std::nullopt;
             }
-            const auto memEdges = getAttr<std::vector<std::string>>(memoryWriteOp, "eventEdge");
-            if (!memEdges || memEdges->size() != memoryWriteOp.operands().size() - 4)
+            const bool memWriteHasMask =
+                graph.opKind(memoryWriteId) == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
+            if (*memEventStart != (memWriteHasMask ? 4 : 3))
+            {
+                ++stats.skipMalformed;
+                return std::nullopt;
+            }
+            const auto memEdges = getAttr<std::vector<std::string>>(graph, memoryWriteId, "eventEdge");
+            if (!memEdges || memEdges->size() != memoryWriteOperands.size() - *memEventStart)
             {
                 ++stats.skipMalformed;
                 return std::nullopt;
             }
             if (!valueEq(candidate.events,
-                         std::span<const ValueId>(memoryWriteOp.operands().begin() + 4,
-                                                  memoryWriteOp.operands().size() - 4)) ||
-                *memEdges != candidate.eventEdges)
+                         memoryWriteOperands.subspan(*memEventStart)) ||
+                !std::equal(memEdges->begin(), memEdges->end(), candidate.eventEdges.begin(), candidate.eventEdges.end()))
             {
                 ++stats.skipMismatchedEventDomain;
                 return std::nullopt;
             }
-            if (!isFullMaskConst(graph, memoryWriteOp.operands()[3], dataWidth))
+            if (memWriteHasMask &&
+                !isFullMaskConst(graph, memoryWriteOperands[*memEventStart - 1], dataWidth))
             {
                 ++stats.skipWriteportPartialMask;
                 return std::nullopt;
             }
-            if (graph.getValue(memoryWriteOp.operands()[1]).width() != addrWidth ||
-                graph.getValue(memoryWriteOp.operands()[2]).width() != dataWidth)
+            if (graph.valueWidth(memoryWriteOperands[1]) != addrWidth ||
+                graph.valueWidth(memoryWriteOperands[*memEventStart - (memWriteHasMask ? 2 : 1)]) != dataWidth)
             {
                 ++stats.skipMalformed;
                 return std::nullopt;
@@ -802,20 +753,20 @@ namespace wolvrix::lib::transform
 
             candidate.mode = Candidate::Mode::SimpleRam;
             candidate.memoryWriteOp = memoryWriteId;
-            candidate.memoryWriteEnable = memoryWriteOp.operands()[0];
-            candidate.memoryWriteAddress = memoryWriteOp.operands()[1];
-            candidate.memoryWriteData = memoryWriteOp.operands()[2];
+            candidate.memoryWriteEnable = memoryWriteOperands[0];
+            candidate.memoryWriteAddress = memoryWriteOperands[1];
+            candidate.memoryWriteData = memoryWriteOperands[*memEventStart - (memWriteHasMask ? 2 : 1)];
             return candidate;
         }
 
-        bool rewriteRomCandidate(wolvrix::lib::grh::Graph &graph, const Candidate &candidate)
+        bool rewriteRomCandidate(wolvrix::lib::core::Graph &graph, ::wolvrix::lib::dialect::grh::WriterOrder& writerOrder,
+                                 const Candidate &candidate)
         {
             const std::string dataRegSymbol = makeUniqueSymbol(graph,
                                                                candidate.memorySymbol + "$retime_data");
             createRegisterDecl(graph,
                                dataRegSymbol,
-                               candidate.dataWidth,
-                               candidate.dataSigned,
+                               {candidate.dataType, candidate.dataWidth, candidate.dataSigned},
                                candidate.dataInitValue,
                                "rom_data_reg");
 
@@ -826,17 +777,11 @@ namespace wolvrix::lib::transform
                                                          candidate.dataSigned,
                                                          candidate.dataType,
                                                          "rom_mem_read");
-            const ValueId fullMask = createConstantValue(graph,
-                                                         candidate.dataWidth,
-                                                         false,
-                                                         ValueType::Logic,
-                                                         makeFullMaskLiteral(candidate.dataWidth),
-                                                         "rom_full_mask");
             createRegisterWritePort(graph,
+                                    writerOrder,
                                     dataRegSymbol,
                                     candidate.addressEnable,
                                     memData,
-                                    fullMask,
                                     candidate.events,
                                     candidate.eventEdges,
                                     "rom_data_write");
@@ -847,8 +792,9 @@ namespace wolvrix::lib::transform
                                                            candidate.dataType,
                                                            "rom_data_read");
 
-            graph.replaceAllUses(candidate.readResult, dataOut);
-            rebindOutputPorts(graph, candidate.readResult, dataOut);
+            const auto replacement = ingest::node::redirectRoots(graph, candidate.readResult, dataOut);
+            const auto view = ::wolvrix::lib::dialect::grh::replaceAllUsesWithView(graph, candidate.readResult, replacement);
+            rebindOutputPorts(graph, candidate.readResult, view);
 
             if (!graph.eraseOp(candidate.memoryReadOp))
             {
@@ -869,14 +815,14 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        bool rewriteSimpleRamCandidate(wolvrix::lib::grh::Graph &graph, const Candidate &candidate)
+        bool rewriteSimpleRamCandidate(wolvrix::lib::core::Graph &graph, ::wolvrix::lib::dialect::grh::WriterOrder& writerOrder,
+                                       const Candidate &candidate)
         {
             const std::string dataRegSymbol = makeUniqueSymbol(graph,
                                                                candidate.memorySymbol + "$retime_data");
             createRegisterDecl(graph,
                                dataRegSymbol,
-                               candidate.dataWidth,
-                               candidate.dataSigned,
+                               {candidate.dataType, candidate.dataWidth, candidate.dataSigned},
                                candidate.dataInitValue,
                                "ram_data_reg");
 
@@ -896,7 +842,7 @@ namespace wolvrix::lib::transform
                                                          candidate.dataType,
                                                          "ram_mem_read");
             const ValueId writeAddrEq = createBinaryOp(graph,
-                                                       OperationKind::kEq,
+                                                       ::wolvrix::lib::dialect::grh::op::eq,
                                                        candidate.memoryWriteAddress,
                                                        selectedAddr,
                                                        1,
@@ -904,7 +850,7 @@ namespace wolvrix::lib::transform
                                                        ValueType::Logic,
                                                        "write_hit_eq");
             const ValueId writeHit = createBinaryOp(graph,
-                                                    OperationKind::kLogicAnd,
+                                                    ::wolvrix::lib::dialect::grh::op::logicAnd,
                                                     candidate.memoryWriteEnable,
                                                     writeAddrEq,
                                                     1,
@@ -912,7 +858,7 @@ namespace wolvrix::lib::transform
                                                     ValueType::Logic,
                                                     "write_hit");
             const ValueId dataEnable = createBinaryOp(graph,
-                                                      OperationKind::kLogicOr,
+                                                      ::wolvrix::lib::dialect::grh::op::logicOr,
                                                       candidate.addressEnable,
                                                       writeHit,
                                                       1,
@@ -927,17 +873,11 @@ namespace wolvrix::lib::transform
                                                candidate.dataSigned,
                                                candidate.dataType,
                                                "data_refresh");
-            const ValueId fullMask = createConstantValue(graph,
-                                                         candidate.dataWidth,
-                                                         false,
-                                                         ValueType::Logic,
-                                                         makeFullMaskLiteral(candidate.dataWidth),
-                                                         "ram_full_mask");
             createRegisterWritePort(graph,
+                                    writerOrder,
                                     dataRegSymbol,
                                     dataEnable,
                                     nextData,
-                                    fullMask,
                                     candidate.events,
                                     candidate.eventEdges,
                                     "ram_data_write");
@@ -948,8 +888,9 @@ namespace wolvrix::lib::transform
                                                            candidate.dataType,
                                                            "ram_data_read");
 
-            graph.replaceAllUses(candidate.readResult, dataOut);
-            rebindOutputPorts(graph, candidate.readResult, dataOut);
+            const auto replacement = ingest::node::redirectRoots(graph, candidate.readResult, dataOut);
+            const auto view = ::wolvrix::lib::dialect::grh::replaceAllUsesWithView(graph, candidate.readResult, replacement);
+            rebindOutputPorts(graph, candidate.readResult, view);
             if (!graph.eraseOp(candidate.memoryReadOp))
             {
                 return false;
@@ -959,38 +900,42 @@ namespace wolvrix::lib::transform
     } // namespace
 
     MemoryReadRetimePass::MemoryReadRetimePass()
-        : Pass("memory-read-retime",
+        : core::Pass("memory-read-retime",
                "memory-read-retime",
-               "Retime dedicated memory address registers to data side when behavior is preserved")
+               "Retime dedicated memory address registers to data side when behavior is preserved", detail::validateRtlInputWithoutSemanticPartitions)
     {
     }
 
-    PassResult MemoryReadRetimePass::run()
+    core::PassResult MemoryReadRetimePass::run()
     {
-        PassResult result;
+        core::PassResult result;
         Stats stats;
-        for (const auto &entry : design().graphs())
+        for (wolvrix::lib::core::Graph* selected : graphs())
         {
-            auto &graph = *entry.second;
+            auto &graph = *selected;
             const GraphIndex index = buildGraphIndex(graph);
             std::vector<Candidate> candidates;
             for (const OperationId opId : graph.operations())
             {
-                const Operation op = graph.getOperation(opId);
-                if (op.kind() != OperationKind::kMemoryReadPort)
+                if (graph.opKind(opId) != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
                 {
                     continue;
                 }
                 ++stats.totalReadPorts;
-                auto candidate = matchCandidate(graph, index, opId, keepDeclaredSymbols(), stats);
-                if (!candidate)
-                {
-                    continue;
+                try {
+                    auto candidate = matchCandidate(graph, index, opId, keepDeclaredSymbols(), stats);
+                    if (candidate) {
+                        ++stats.candidates;
+                        candidates.push_back(std::move(*candidate));
+                    }
+                } catch (const std::invalid_argument& failure) {
+                    error(graph, graph.getOperation(opId), failure.what());
+                    result.failed = true;
                 }
-                ++stats.candidates;
-                candidates.push_back(std::move(*candidate));
             }
 
+            if (result.failed) return result;
+            ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
             for (const auto &candidate : candidates)
             {
                 if (!opStillAlive(graph, candidate.memoryReadOp))
@@ -998,8 +943,8 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const bool changed = candidate.mode == Candidate::Mode::Rom
-                                         ? rewriteRomCandidate(graph, candidate)
-                                         : rewriteSimpleRamCandidate(graph, candidate);
+                                         ? rewriteRomCandidate(graph, writerOrder, candidate)
+                                         : rewriteSimpleRamCandidate(graph, writerOrder, candidate);
                 if (!changed)
                 {
                     error(graph, graph.getOperation(candidate.memoryReadOp), "failed to rewrite candidate");
@@ -1019,6 +964,32 @@ namespace wolvrix::lib::transform
             }
         }
 
+        result.graphData = stats;
+        if (!graphKernel()) finishGraphKernels(std::span<const core::PassResult>(&result, 1));
+        return result;
+    }
+
+    void MemoryReadRetimePass::finishGraphKernels(std::span<const core::PassResult> results)
+    {
+        Stats stats;
+        for (const auto& result : results) {
+            const auto* item = std::any_cast<Stats>(&result.graphData);
+            if (!item) continue;
+            stats.totalReadPorts += item->totalReadPorts;
+            stats.candidates += item->candidates;
+            stats.retimed += item->retimed;
+            stats.retimedRom += item->retimedRom;
+            stats.retimedSimpleRam += item->retimedSimpleRam;
+            stats.skipNonRegisterAddr += item->skipNonRegisterAddr;
+            stats.skipMultiwriteAddrReg += item->skipMultiwriteAddrReg;
+            stats.skipPartialMask += item->skipPartialMask;
+            stats.skipAddrFanout += item->skipAddrFanout;
+            stats.skipMultiwriteMemory += item->skipMultiwriteMemory;
+            stats.skipWriteportPartialMask += item->skipWriteportPartialMask;
+            stats.skipMismatchedEventDomain += item->skipMismatchedEventDomain;
+            stats.skipDeclaredSymbol += item->skipDeclaredSymbol;
+            stats.skipMalformed += item->skipMalformed;
+        }
         logInfo("memory-read-retime: readport_total=" + std::to_string(stats.totalReadPorts) +
                 " candidate=" + std::to_string(stats.candidates) +
                 " retimed=" + std::to_string(stats.retimed) +
@@ -1033,7 +1004,6 @@ namespace wolvrix::lib::transform
                 " skip_mismatched_event_domain=" + std::to_string(stats.skipMismatchedEventDomain) +
                 " skip_declared_symbol=" + std::to_string(stats.skipDeclaredSymbol) +
                 " skip_malformed=" + std::to_string(stats.skipMalformed));
-        return result;
     }
 
 } // namespace wolvrix::lib::transform

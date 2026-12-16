@@ -1,5 +1,6 @@
 #include "emit/verilator_repcut_package.hpp"
-#include "core/grh.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -12,7 +13,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::emit;
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -85,7 +86,7 @@ namespace
                      std::vector<std::string> inputPortNames,
                      std::vector<std::string> outputPortNames)
     {
-        const auto op = graph.createOperation(OperationKind::kInstance, graph.internSymbol(std::string(instanceName)));
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::instance, graph.internSymbol(std::string(instanceName)));
         graph.setAttr(op, "instanceName", std::string(instanceName));
         graph.setAttr(op, "moduleName", std::string(moduleName));
         graph.setAttr(op, "inputPortName", std::move(inputPortNames));
@@ -115,11 +116,11 @@ namespace
         effect.bindInputPort("in__data", effectInput);
         effect.bindOutputPort("effect__out", effectOutput);
         const auto condConst =
-            effect.createOperation(OperationKind::kConstant, effect.internSymbol("const_true"));
+            effect.createOperation(::wolvrix::lib::dialect::grh::op::constant, effect.internSymbol("const_true"));
         effect.setAttr(condConst, "constValue", std::string("1'b1"));
         effect.addResult(condConst, effectCond);
         const auto dpiImport =
-            effect.createOperation(OperationKind::kDpicImport, effect.internSymbol("dpi_func"));
+            effect.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, effect.internSymbol("dpi_func"));
         effect.setAttr(dpiImport, "argsDirection", std::vector<std::string>{"input"});
         effect.setAttr(dpiImport, "argsWidth", std::vector<int64_t>{8});
         effect.setAttr(dpiImport, "argsName", std::vector<std::string>{"in_val"});
@@ -131,7 +132,7 @@ namespace
         effect.setAttr(dpiImport, "returnType", std::string("logic"));
         (void)dpiImport;
         const auto dpiCall =
-            effect.createOperation(OperationKind::kDpicCall, effect.internSymbol("dpi_call"));
+            effect.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall, effect.internSymbol("dpi_call"));
         effect.addOperand(dpiCall, effectCond);
         effect.addOperand(dpiCall, effectInput);
         effect.addOperand(dpiCall, effectClock);
@@ -143,7 +144,7 @@ namespace
         effect.setAttr(dpiCall, "hasReturn", true);
 
         const auto dpiImportVoid =
-            effect.createOperation(OperationKind::kDpicImport, effect.internSymbol("dpi_void_func"));
+            effect.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, effect.internSymbol("dpi_void_func"));
         effect.setAttr(dpiImportVoid, "argsDirection", std::vector<std::string>{"input"});
         effect.setAttr(dpiImportVoid, "argsWidth", std::vector<int64_t>{8});
         effect.setAttr(dpiImportVoid, "argsName", std::vector<std::string>{"in_val"});
@@ -151,7 +152,7 @@ namespace
         effect.setAttr(dpiImportVoid, "argsType", std::vector<std::string>{"logic"});
         effect.setAttr(dpiImportVoid, "hasReturn", false);
         const auto dpiCallVoid =
-            effect.createOperation(OperationKind::kDpicCall, effect.internSymbol("dpi_call_void"));
+            effect.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall, effect.internSymbol("dpi_call_void"));
         effect.addOperand(dpiCallVoid, effectCond);
         effect.addOperand(dpiCallVoid, effectInput);
         effect.addOperand(dpiCallVoid, effectClock);
@@ -185,15 +186,15 @@ namespace
         top.bindInputPort("in_data", inData);
         top.bindOutputPort("out", outAlias);
 
-        const auto clockAssign = top.createOperation(OperationKind::kAssign, top.internSymbol("assign_clock_alias"));
+        const auto clockAssign = top.createOperation(::wolvrix::lib::dialect::grh::op::assign, top.internSymbol("assign_clock_alias"));
         top.addOperand(clockAssign, clock);
         top.addResult(clockAssign, linkClock);
 
-        const auto constOp = top.createOperation(OperationKind::kConstant, top.internSymbol("const_sel"));
+        const auto constOp = top.createOperation(::wolvrix::lib::dialect::grh::op::constant, top.internSymbol("const_sel"));
         top.setAttr(constOp, "constValue", std::string("1'b1"));
         top.addResult(constOp, selConst);
 
-        const auto outAssign = top.createOperation(OperationKind::kAssign, top.internSymbol("assign_out_alias"));
+        const auto outAssign = top.createOperation(::wolvrix::lib::dialect::grh::op::assign, top.internSymbol("assign_out_alias"));
         top.addOperand(outAssign, outData);
         top.addResult(outAssign, outAlias);
 

@@ -1,4 +1,4 @@
-#include "core/ingest.hpp"
+#include "ingest/sv.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -112,7 +112,7 @@ bool buildLoweringPlan(const std::filesystem::path& sourcePath, std::string_view
         return false;
     }
 
-    wolvrix::lib::Logger logger;
+    wolvrix::lib::core::Logger logger;
     wolvrix::lib::ingest::PlanCache planCache;
     wolvrix::lib::ingest::PlanTaskQueue planQueue;
     planQueue.reset();

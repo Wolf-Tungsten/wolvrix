@@ -6769,8 +6769,13 @@ namespace
         const std::vector<std::vector<int32_t>> shapes = {
             {1, 7, 16, 72}, {64, 64, 64, 64}, {65, 7, 130, 1},
             {31, 33, 63, 65, 129}, {1, 1, 1, 130}, {257, 129, 7, 64, 3},
-            std::vector<int32_t>(128, 1), {32, 32, 31, 1}, {1, 1, 1, 61},
+            std::vector<int32_t>(128, 1), {32, 32, 31, 1},
+            {1, 1, 1, 62}, {1, 4, 9, 5, 13, 5, 31}, {7, 4, 64, 20}, {1, 1, 1, 61},
         };
+        // The two additional slice-only concats below both use wordwise stores.
+        const auto wordwiseCount = 2u + std::count_if(shapes.begin(), shapes.end(), [](const auto &shape) {
+            return shape.size() >= 4u && std::accumulate(shape.begin(), shape.end(), 0) >= 96;
+        });
         const auto baseDir = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "grhsim_cpp_wordwise_concat";
         std::map<std::string, std::string> defaultFiles;
         for (const std::string mode : {"default", "off", "on", "environment", "precedence", "perf", "bitmap", "split"})
@@ -6802,6 +6807,48 @@ namespace
                 graph.setAttr(slice, "sliceEnd", int64_t{11});
                 graph.bindOutputPort(prefix + "_slice", sliced);
             }
+            // A 65-bit slice across a word boundary and a disjoint constant
+            // dynamic slice of the partial high word. The second concat also
+            // has a runtime index, so all of its words must be retained.
+            const auto input = [&](const std::string &name, int32_t width) {
+                const auto value = makeLogicValue(graph, name, width);
+                graph.bindInputPort(name, value);
+                return value;
+            };
+            const auto head = input("head", 81), x = input("x", 64), y = input("y", 64);
+            const auto tail = input("tail", 63), index = input("index", 9);
+            const auto high = addConstant(graph, "high_op", "high", 9, "9'd256");
+            const auto concat = [&](const std::string &name, ValueId a, ValueId b) {
+                const auto value = makeLogicValue(graph, name, 272);
+                const auto op = graph.createOperation(OperationKind::kConcat);
+                for (auto arg : {head, a, b, tail}) graph.addOperand(op, arg);
+                graph.addResult(op, value);
+                return value;
+            };
+            const auto selected = concat("selected", y, x);
+            const auto variable = concat("variable", x, y);
+            const auto slice = [&](ValueId source, const std::string &name, ValueId offset) {
+                const auto op = graph.createOperation(offset.valid() ? OperationKind::kSliceDynamic
+                                                                    : OperationKind::kSliceStatic);
+                graph.addOperand(op, source);
+                if (offset.valid())
+                {
+                    graph.addOperand(op, offset);
+                    graph.setAttr(op, "sliceWidth", int64_t{16});
+                }
+                else
+                {
+                    graph.setAttr(op, "sliceStart", int64_t{62});
+                    graph.setAttr(op, "sliceEnd", int64_t{126});
+                }
+                const auto value = makeLogicValue(graph, name, offset.valid() ? 16 : 65);
+                graph.addResult(op, value);
+                graph.bindOutputPort(name, value);
+            };
+            slice(selected, "cross", ValueId::invalid());
+            slice(selected, "top_bits", high);
+            slice(variable, "high_bits", high);
+            slice(variable, "indexed", index);
             SessionStore session;
             ActivityScheduleOptions schedule;
             schedule.path = "top";
@@ -6829,13 +6876,33 @@ namespace
             if ((mode == "off" || mode == "precedence") && files != defaultFiles)
                 return fail("disabled wordwise concat changed generated code");
             const auto code = readFiles(collectSchedFiles(dir, "grhsim_top_sched_"));
-            if (countSubstring(code, "// Wordwise wide concat:") != (enabled ? shapes.size() - 1u : 0u))
+            if (countSubstring(code, "grhsim_concat_scalars_u128<") != 3u)
+                return fail("missing fixed two-word scalar concat: " + mode);
+            if (countSubstring(code, "// Wordwise wide concat:") != (enabled ? wordwiseCount : 0u))
                 return fail("wordwise concat coverage mismatch: " + mode);
+            if (enabled)
+            {
+                for (unsigned word = 0; word < 5; ++word)
+                {
+                    const auto emitted = [&](ValueId v) {
+                        const std::string prefix = "concat_wordwise_" + std::to_string(v.index) + "_word_";
+                        return code.find(prefix + std::to_string(word) + " = ") != std::string::npos;
+                    };
+                    if (emitted(selected) != (word < 2 || word == 4) || !emitted(variable))
+                        return fail("incorrect word selection in wide concat: " + mode);
+                }
+            }
             const auto harness = dir / "wordwise_harness.cpp";
             {
                 std::ofstream out(harness);
-                out << "#include \"grhsim_top.hpp\"\n#include <array>\n#include <cstdint>\n"
+                out << "#include \"grhsim_top.hpp\"\n#include \"grhsim_top_runtime.hpp\"\n#include <array>\n#include <cstdint>\n"
                        "int main(){GrhSIM_top sim;std::uint64_t rng=19;auto random=[&](){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;return rng;};"
+                       "const std::array<std::uint64_t,2> src{random(),random() | (UINT64_C(1)<<63)};\n"
+                       "for(unsigned start=0;start<=129;++start)for(unsigned width=0;width<=64;++width){\n"
+                       "std::uint64_t ref=0;for(unsigned i=0;i<width && i+start<128;++i)\n"
+                       "ref|=((src[(i+start)/64]>>((i+start)%64))&1)<<i;\n"
+                       "if(grhsim_slice_words<1>(src,start,width)[0]!=ref)return 6;}\n"
+                       "if(grhsim_slice_words<1>(src,SIZE_MAX,64)[0]!=0)return 7;\n"
                        "for(unsigned init=0;init<2;++init){sim.init();for(unsigned step=0;step<300;++step){\n";
                 for (std::size_t c = 0; c < shapes.size(); ++c)
                 {
@@ -6859,7 +6926,12 @@ namespace
                         out << ")&1;expected" << c << "[(bit+" << offset << ")/64]|=std::uint64_t(v)<<((bit+" << offset << ")%64);}\n";
                     }
                 }
-                out << "for(unsigned repeat=0;repeat<2;++repeat){sim.eval();\n";
+                out << "sim.head={random(),random()};sim.x=random();sim.y=random();sim.tail=random();"
+                       "sim.index=step%2?127:191;\n"
+                       "for(unsigned repeat=0;repeat<2;++repeat){sim.eval();\n"
+                       "if(sim.cross[0]!=((sim.x<<1)|((sim.tail>>62)&1))||sim.cross[1]!=(sim.x>>63))return 3;"
+                       "if(sim.top_bits!=((sim.head[1]>>1)&65535)||sim.high_bits!=sim.top_bits)return 4;"
+                       "if(sim.indexed!=((step%2?sim.x:sim.head[0])&65535))return 5;\n";
                 for (std::size_t c = 0; c < shapes.size(); ++c)
                 {
                     out << "if(sim.case" << c << "_out!=expected" << c;
@@ -12725,7 +12797,7 @@ int main() {
             std::size_t caseNumber = 0;
             for (const auto &widths : shapes)
             {
-                for (int family = 0; family < 5; ++family, ++caseNumber)
+                for (int family = 0; family < 9; ++family, ++caseNumber)
                 {
                     const std::string prefix = "case" + std::to_string(caseNumber);
                     int32_t totalWidth = 0;
@@ -12788,6 +12860,12 @@ int main() {
                         reduce(OperationKind::kReduceXor, "xor", "(__builtin_popcountll(" + packed + ") & 1) != 0");
                         reduce(OperationKind::kReduceXnor, "xnor", "(__builtin_popcountll(" + packed + ") & 1) == 0");
                     }
+                    // A single consumer keeps short predicates inline. Exercise
+                    // both polarities as well as the multi-consumer cases above.
+                    if (family == 5) reduce(OperationKind::kReduceAnd, "and", all);
+                    if (family == 6) reduce(OperationKind::kReduceNand, "nand", "!(" + all + ")");
+                    if (family == 7) reduce(OperationKind::kReduceOr, "or", any);
+                    if (family == 8) reduce(OperationKind::kReduceNor, "nor", "!(" + any + ")");
                 }
             }
             SessionStore session;
@@ -12814,6 +12892,10 @@ int main() {
                 return fail("concat-reduction explicit off matched the enabled default");
             if (mode == "on" && source != defaultSource)
                 return fail("concat-reduction default/on drift");
+            if (mode == "on" && source.find(" = !((static_cast<std::uint64_t>(") == std::string::npos)
+                return fail("one-bit AND concat should mask and invert the reduction once");
+            if (mode == "on" && source.find(" | static_cast<std::uint64_t>(") == std::string::npos)
+                return fail("one-bit OR concat should use a single low-bit mask");
             const auto harness = dir / "harness.cpp";
             {
                 std::ofstream out(harness);
@@ -17056,13 +17138,13 @@ int main()
         {
             return fail("scalar-concat-reduction disabled output should differ from default");
         }
-        // The enabled output must contain the integer aggregate path.  The
-        // exact expression is intentionally structural rather than tied to a
-        // module or signal name.
-        if (concatReductionSchedSources[2].find("static_cast<std::uint64_t>") == std::string::npos ||
-            concatReductionSchedSources[2].find(" ^ UINT64_C(1)") == std::string::npos)
+        // The 32 one-bit inputs share a single inversion of their low-bit AND.
+        const auto &reduced = concatReductionSchedSources[2];
+        if (reduced.find(" = !((static_cast<std::uint64_t>(") == std::string::npos ||
+            reduced.find(" & static_cast<std::uint64_t>(") == std::string::npos ||
+            reduced.find(" ^ UINT64_C(1)") != std::string::npos)
         {
-            return fail("scalar-concat-reduction enabled output missing integer aggregate expression");
+            return fail("scalar-concat-reduction should invert the aggregate AND only once");
         }
         const std::filesystem::path concatReductionHarnessPath =
             concatReductionDirs[2] / "grhsim_top_harness.cpp";

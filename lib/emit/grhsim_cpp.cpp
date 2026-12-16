@@ -1477,6 +1477,7 @@ namespace wolvrix::lib::emit
             std::map<std::size_t, std::uint64_t> *batchTriggerBoundaryMasks = nullptr;
             bool batchTriggerBoundaryAccumulate = false;
             const ConditionalMuxNotifyPlan *conditionalMuxNotifyPlan = nullptr;
+            std::size_t sparseCommitEagerMaxWrites = 0;
         };
 
         ActiveMaskGapPackProbe *resolveActiveMaskGapPackProbe(
@@ -2935,7 +2936,7 @@ namespace wolvrix::lib::emit
             std::vector<ValueId> packedShortConcatInputs;
             std::uint64_t packedScalarConcatReadStarts = 0;
             std::uint64_t packedShortConcatReadStarts = 0;
-            std::unordered_map<ValueId, std::string, ValueIdHash> packedShortConcatReductions;
+            std::unordered_map<ValueId, std::string, ValueIdHash> inlineConcatPredicates;
             std::unordered_map<ValueId, PackedConcatMaskInfo, ValueIdHash> packedConcatMaskInfoByValue;
             PlaLutRegistry *plaLutRegistry = nullptr;
             std::unordered_map<ValueId, OperationId, ValueIdHash> indexedConcatSlices;
@@ -5459,6 +5460,7 @@ namespace wolvrix::lib::emit
                 coldSinkDirtyMasksByCondValue;
             bool sparseCommitDirty = false;
             std::size_t sparseCommitMinWrites = 1;
+            std::size_t sparseCommitEagerMaxWrites = 0;
             struct SparseCommitAlwaysChunk
             {
                 std::size_t wordIndex = 0;
@@ -21211,6 +21213,10 @@ template<class Index>
                 }
             }
 
+            // With one-bit fields only bit zero of the aggregate matters.
+            // One final mask handles dirty high bits and avoids a large SLP
+            // search over per-field masks, inversions and shifts.
+            const bool bitFields = totalWidth == operands.size();
             std::vector<std::string> terms;
             terms.reserve(op.operands().size());
             for (std::size_t i = 0; i < op.operands().size(); ++i)
@@ -21219,7 +21225,11 @@ template<class Index>
                 const std::string mask = scalarMaskExpr(width);
                 const std::string value = "static_cast<std::uint64_t>(" +
                                           maskedScalarBitsExpr(operands[i]) + ")";
-                if (family == 0)
+                if (bitFields)
+                {
+                    terms.push_back(value);
+                }
+                else if (family == 0)
                 {
                     terms.push_back("((" + value + " ^ " + mask + ") & " + mask + ")");
                 }
@@ -21231,6 +21241,12 @@ template<class Index>
                 {
                     terms.push_back("((" + value + " & " + mask + ") != UINT64_C(0))");
                 }
+            }
+            if (bitFields)
+            {
+                const auto bits = joinStrings(terms, family == 0 ? " & " : " | ");
+                return family == 0 ? "!((" + bits + ") & UINT64_C(1))"
+                                   : "(((" + bits + ") & UINT64_C(1)) != UINT64_C(0))";
             }
             return joinStrings(terms, " | ");
         }
@@ -21467,7 +21483,7 @@ template<class Index>
                         2u * distinctPredicates.size() + inputs.size()) return;
             }
             auto &packedInputs = shortFields ? context.packedShortConcatInputs : context.packedScalarConcatInputs;
-            auto &reductions = shortFields ? context.packedShortConcatReductions : context.packedScalarConcatReductions;
+            auto &reductions = shortFields ? context.inlineConcatPredicates : context.packedScalarConcatReductions;
             auto &readStarts = shortFields ? context.packedShortConcatReadStarts : context.packedScalarConcatReadStarts;
             readStarts = reorderReductionMaskInputs(model, context, inputs, predicates);
             packedInputs = std::move(inputs);
@@ -21553,7 +21569,7 @@ template<class Index>
             collectPackedScalarConcatReductions(graph, model, ops, context);
             collectPackedScalarConcatReductions(graph, model, ops, context, true);
             const bool shortWord = context.packedScalarConcatInputs.empty();
-            const auto &packed = shortWord ? context.packedShortConcatReductions : context.packedScalarConcatReductions;
+            const auto &packed = shortWord ? context.inlineConcatPredicates : context.packedScalarConcatReductions;
             if (packed.size() != concats) return std::nullopt;
             auto common = shortWord ? context.packedShortConcatInputs : context.packedScalarConcatInputs;
             for (const auto id : ops)
@@ -21674,6 +21690,23 @@ template<class Index>
                     << *uniformWidth << ", "
                     << resultWidth << ")";
                 return out.str();
+            }
+            // A dynamic width array can leave an insertion loop (and a range
+            // clear per field) even after inlining. For a two-word result,
+            // keep the shifts constant and evaluate each operand just once.
+            if (resultWidth > 64 && resultWidth <= 128)
+            {
+                std::size_t total = 0;
+                std::vector<std::string> widths;
+                for (ValueId operand : op.operands())
+                {
+                    const int32_t bits = graph.valueWidth(operand);
+                    if (bits <= 0 || bits > 64) break;
+                    total += static_cast<std::size_t>(bits);
+                    widths.push_back(std::to_string(bits));
+                }
+                if (widths.size() == operands.size() && total == static_cast<std::size_t>(resultWidth))
+                    return "grhsim_concat_scalars_u128<" + joinStrings(widths, ", ") + ">(" + valuesExpr + ")";
             }
             const std::string widthsExpr = scalarConcatWidthArrayExpr(graph, op);
             std::ostringstream out;
@@ -22082,6 +22115,50 @@ template<class Index>
             return true;
         }
 
+        // An empty mask means the entire value is observable. Only omit stores
+        // to initialized, private wide slots with a complete set of constant
+        // slice readers. Local arrays may have uninitialized padding words.
+        std::vector<bool> demandedConcatWords(const Graph &graph, const EmitModel &model, ValueId result)
+        {
+            if (!model.valueWideSlotByValue.contains(result) || !model.waveformSignals.empty() ||
+                model.eventEdgeFieldByValue.contains(result) ||
+                model.packedArrayLaneViewByValue.contains(result))
+                return {};
+            const auto users = graph.valueUsers(result);
+            if (graph.valueIsInput(result) || graph.valueIsOutput(result) || graph.valueIsInout(result) ||
+                users.empty())
+                return {};
+
+            const std::size_t width = static_cast<std::size_t>(graph.valueWidth(result));
+            std::vector<bool> demanded(logicWordCount(graph.valueWidth(result)), false);
+            for (const auto &use : users)
+            {
+                if (use.operandIndex != 0u || !use.operation.valid()) return {};
+                const auto slice = graph.getOperation(use.operation);
+                if (slice.results().size() != 1u || opHasSideEffectsFast(graph, use.operation)) return {};
+                const int32_t bits = graph.valueWidth(slice.results().front());
+                if (bits <= 0) return {};
+                std::optional<std::size_t> start;
+                if (slice.kind() == OperationKind::kSliceStatic && slice.operands().size() == 1u)
+                {
+                    const auto low = getAttribute<int64_t>(slice, "sliceStart");
+                    const auto high = getAttribute<int64_t>(slice, "sliceEnd");
+                    if (!low || !high || *low < 0 || *high < *low || *high - *low != bits - 1) return {};
+                    start = static_cast<std::size_t>(*low);
+                }
+                else if (slice.kind() == OperationKind::kSliceDynamic && slice.operands().size() == 2u &&
+                         getAttribute<int64_t>(slice, "sliceWidth") == bits)
+                {
+                    start = constLogicIndexValue(graph, slice.operands()[1], width);
+                }
+                if (!start || *start >= width || static_cast<std::size_t>(bits) > width - *start) return {};
+                const std::size_t last = (*start + bits - 1u) / 64u;
+                for (std::size_t word = *start / 64u; word <= last; ++word)
+                    demanded[word] = true;
+            }
+            return demanded;
+        }
+
         bool emitWordwiseWideConcat(std::ostream &stream,
                                     const Graph &graph,
                                     const EmitModel &model,
@@ -22183,11 +22260,13 @@ template<class Index>
                             "(" + name + " >> " + std::to_string(64u - shift) + "u)"});
                 }
             }
-            stream << "        // Wordwise wide concat: one final store per destination word.\n";
+            const auto demanded = materialized ? demandedConcatWords(graph, model, result) : std::vector<bool>{};
+            stream << "        // Wordwise wide concat: one final store per live destination word.\n";
             if (!materialized) stream << "        " << wordsArrayTypeForWidth(width) << " " << lhs << ";\n";
             for (std::size_t index = words.size(); index > 0u; --index)
             {
                 const std::size_t word = index - 1u;
+                if (!demanded.empty() && !demanded[word]) continue;
                 const std::string accumulator = prefix + "_word_" + std::to_string(word);
                 stream << "        std::uint64_t " << accumulator << " = UINT64_C(0);\n";
                 for (std::size_t f = 0; f < words[word].size(); ++f)
@@ -22566,18 +22645,17 @@ template<class Index>
             {
                 return false;
             }
-            // Short concat fields were captured from immutable inputs inside
-            // this activity scope. Keep the compare inline at each reduction,
-            // without materializing the original-width concat or another temp.
+            // Short packed predicates share a snapshot. Single-use predicates
+            // below follow the ordinary scalar inlining and snapshot checks.
             if (op.kind() == OperationKind::kConcat &&
-                context->packedShortConcatReductions.contains(op.results().front()))
+                context->inlineConcatPredicates.contains(op.results().front()))
             {
                 return true;
             }
             if (op.operands().size() == 1u)
             {
-                const auto packed = context->packedShortConcatReductions.find(op.operands().front());
-                if (packed != context->packedShortConcatReductions.end())
+                const auto predicate = context->inlineConcatPredicates.find(op.operands().front());
+                if (predicate != context->inlineConcatPredicates.end())
                 {
                     const bool negate = op.kind() == OperationKind::kReduceAnd ||
                                         op.kind() == OperationKind::kReduceNor;
@@ -22585,7 +22663,7 @@ template<class Index>
                         op.kind() != OperationKind::kReduceOr)
                         return false;
                     emitLogicAssignFromScalarExpr(stream, graph, model, op.results().front(),
-                        negate ? "(!" + packed->second + ")" : packed->second,
+                        negate ? "(!" + predicate->second + ")" : predicate->second,
                         true, context, activationContext, deferredContext);
                     return true;
                 }
@@ -22637,9 +22715,9 @@ template<class Index>
             {
                 return false;
             }
-            // Do not turn an already cheap inline concat into a new long-lived
-            // temporary. This rule changes an existing snapshot's representation,
-            // not the emitter's choice of where to materialize scalar values.
+            // Keep the original lifetime. Only replace a cheap inline concat
+            // when every field is one bit and all consumers are reductions in
+            // this scope, as checked by scalarConcatReductionExpr above.
             if (graph.valueWidth(resultValue) <= 64)
             {
                 const std::string original = renderScalarAssignedExpr(graph, resultValue,
@@ -22647,7 +22725,10 @@ template<class Index>
                 if (canInlineSingleUserLocalValue(graph, model, resultValue, original,
                                                   SupernodeLocalExprKind::kScalarInline, context))
                 {
-                    return false;
+                    if (op.operands().size() != static_cast<std::size_t>(graph.valueWidth(resultValue)))
+                        return false;
+                    context->inlineConcatPredicates.emplace(resultValue, *expr);
+                    return true;
                 }
             }
             else
@@ -33365,13 +33446,25 @@ template<class Index>
                     const std::size_t activationWrites = hasReaders
                         ? estimateConditionalActivationEmitCost(headIt->second, activationContext)
                         : 0u;
-                    // Limit unconditional stores and mask updates to small scalar commits.
-                    const bool eagerCommit = model.commitScalarEagerMaxActivationWrites != 0u &&
-                        write.kind == StateDecl::Kind::Register && !state.regToMemIntentStorage &&
-                        activationWrites <= model.commitScalarEagerMaxActivationWrites;
+                    const bool scalarRegister = write.kind == StateDecl::Kind::Register && !state.regToMemIntentStorage;
+                    // The enclosing sparse guard already limits the data store.
+                    // Budget all extra writes, including merged producer banks.
+                    const auto sparseBudget = activationContext ? activationContext->sparseCommitEagerMaxWrites : 0u;
+                    bool sparseEager = false;
+                    if (scalarRegister && sparseBudget && activationWrites <= sparseBudget &&
+                        !model.conditionalMuxChangeByState.contains(write.symbol))
+                    {
+                        std::set<std::size_t> banks;
+                        if (const auto it = model.producerDirtyBitsByState.find(write.symbol);
+                            it != model.producerDirtyBitsByState.end())
+                            for (const auto &bit : it->second) banks.insert(bit.bank);
+                        sparseEager = banks.size() <= sparseBudget - activationWrites;
+                    }
+                    const bool eagerCommit = sparseEager ||
+                        (scalarRegister && model.commitScalarEagerMaxActivationWrites != 0u &&
+                         activationWrites <= model.commitScalarEagerMaxActivationWrites);
                     const bool profileSite = model.changeSitePgo && !eagerCommit &&
-                        write.kind == StateDecl::Kind::Register && !state.regToMemIntentStorage &&
-                        activationWrites <= 3u;
+                        scalarRegister && activationWrites <= 3u;
                     if (profileSite)
                     {
                         stream << innerIndent << "const bool state_changed = ("
@@ -33392,7 +33485,10 @@ template<class Index>
                         {
                             stream << innerIndent << "perf_counters_.touchedWriteCount += state_changed;\n";
                         }
-                        emitProducerDirtyStateMarks(stream, model, write.symbol, innerIndent + "    ", "state_changed");
+                        if (sparseEager)
+                            emitProducerDirtyGroupMarks(stream, model, {{write.symbol, "state_changed"}}, innerIndent);
+                        else
+                            emitProducerDirtyStateMarks(stream, model, write.symbol, innerIndent + "    ", "state_changed");
                         if (hasReaders)
                         {
                             if (trackCommitActivation)
@@ -36457,6 +36553,8 @@ template<class Index>
                 .batchTriggerBoundaryMasks = nullptr,
                 .batchTriggerBoundaryAccumulate = false,
                 .conditionalMuxNotifyPlan = nullptr,
+                .sparseCommitEagerMaxWrites = !trackCommitActivation && !model.changeSitePgo && !model.emitPgoProbeHooks
+                                                  ? model.sparseCommitEagerMaxWrites : 0u,
             };
             DeferredActivationEmitContext emptyDeferredContext{};
 
@@ -40767,7 +40865,9 @@ template<class Index>
                     ++enCounts[kEnElidedZeroMaskMemoryBodies];
                     continue;
                 }
-                if (!memory && !wide && !lockstep && !sameReader && model.commitScalarEagerMaxActivationWrites != 0)
+                if (!memory && !wide && !lockstep && !sameReader &&
+                    (model.commitScalarEagerMaxActivationWrites != 0 ||
+                     (model.sparseCommitDirty && model.sparseCommitEagerMaxWrites != 0)))
                     body.unmodeledWork = "scalar eager activation requires the late activation context";
                 const bool fullMask = write.isMemoryFill || (memory
                     ? write.memoryMaskMode == WriteDecl::MemoryMaskMode::kConstAllOnes
@@ -41044,7 +41144,7 @@ template<class Index>
                     !localContext.scopedPackedSlicesByConcat.empty() ||
                     !localContext.selectedPackedStateFieldsByConcat.empty() ||
                     !localContext.packedScalarConcatReductions.empty() ||
-                    !localContext.packedShortConcatReductions.empty())
+                    !localContext.inlineConcatPredicates.empty())
                 {
                     std::unordered_set<OperationId, OperationIdHash> opsSet(ops.begin(), ops.end());
                     const auto addOperationOwner = [&](OperationId owner) {
@@ -41058,7 +41158,7 @@ template<class Index>
                         addOperationOwner(concat);
                     for (const auto &[value, _] : localContext.packedScalarConcatReductions)
                         addOperationOwner(graph.valueDef(value));
-                    for (const auto &[value, _] : localContext.packedShortConcatReductions)
+                    for (const auto &[value, _] : localContext.inlineConcatPredicates)
                         addOperationOwner(graph.valueDef(value));
                 }
                 if (!sharedFeatures.empty() && sharedFeatureOwners.empty())
@@ -41483,11 +41583,11 @@ template<class Index>
                             addShape("scalar.indexed_concat_slice");
                             classifyStoredResult(result, kScalarResultFeatures);
                         }
-                        else if (opKind == OperationKind::kConcat && localContext.packedShortConcatReductions.contains(result))
+                        else if (opKind == OperationKind::kConcat && localContext.inlineConcatPredicates.contains(result))
                         {
                             addShape("scalar.short_reduction_concat_elided");
                         }
-                        else if (operands.size() == 1u && localContext.packedShortConcatReductions.contains(operands.front()))
+                        else if (operands.size() == 1u && localContext.inlineConcatPredicates.contains(operands.front()))
                         {
                             addShape("scalar.short_reduction_mask");
                             classifyStoredResult(result, kScalarResultFeatures);
@@ -42434,6 +42534,16 @@ template<class Index>
             result.success = false;
             return result;
         }
+        std::string invalidSparseCommitBudget;
+        const auto sparseCommitEagerMaxWrites = parseUnsignedEmitOption(
+            options, "sparse_commit_eager_max_writes",
+            "WOLVRIX_GRHSIM_SPARSE_COMMIT_EAGER_MAX_WRITES", 0u, invalidSparseCommitBudget);
+        if (!sparseCommitEagerMaxWrites)
+        {
+            reportError("invalid sparse_commit_eager_max_writes: " + invalidSparseCommitBudget);
+            result.success = false;
+            return result;
+        }
         std::string invalidSparseCommitMinWrites;
         const auto sparseCommitMinWrites = parseUnsignedEmitOption(
             options,
@@ -43196,6 +43306,7 @@ template<class Index>
                 parseBooleanEmitOption(
                     options, "sparse_commit_dirty", "WOLVRIX_GRHSIM_SPARSE_COMMIT_DIRTY");
             configuredModel.sparseCommitMinWrites = *sparseCommitMinWrites;
+            configuredModel.sparseCommitEagerMaxWrites = *sparseCommitEagerMaxWrites;
             configuredModel.sparseAccumulateBank = sparseAccumulateBank;
             configuredModel.sparseAccumulateMinRows = *sparseAccumulateMinRows;
             configuredModel.changeSitePgo = parseBooleanEmitOption(
@@ -46022,6 +46133,17 @@ GRHSIM_ALWAYS_INLINE void grhsim_insert_scalar_words(std::array<std::uint64_t, D
     }
 }
 
+template <std::size_t... Widths>
+GRHSIM_ALWAYS_INLINE std::array<std::uint64_t, 2> grhsim_concat_scalars_u128(
+    const std::array<std::uint64_t, sizeof...(Widths)> &values)
+{
+    static_assert(((Widths > 0 && Widths <= 64) && ...) && (Widths + ...) <= 128);
+    unsigned __int128 bits = 0;
+    std::size_t index = 0;
+    ((bits = (bits << Widths) | grhsim_trunc_u64(values[index++], Widths)), ...);
+    return {static_cast<std::uint64_t>(bits), static_cast<std::uint64_t>(bits >> 64u)};
+}
+
 template <std::size_t DestN, std::size_t Count>
 GRHSIM_ALWAYS_INLINE std::array<std::uint64_t, DestN> grhsim_concat_scalars_words(const std::array<std::uint64_t, Count> &values,
                                                                     const std::array<std::size_t, Count> &widths,
@@ -46199,6 +46321,18 @@ GRHSIM_ALWAYS_INLINE std::array<std::uint64_t, DestN> grhsim_slice_words(const s
     }
     const std::size_t srcWord = start / 64u;
     const std::size_t bitShift = start & 63u;
+    // Many generated functions contain hundreds of these slices. Avoid
+    // creating and later simplifying a copy loop and a truncation loop for
+    // every scalar result. Use the same rounded source bounds as below.
+    if constexpr (DestN == 1) {
+        if (srcWord >= SrcN) return out;
+        std::uint64_t bits = src[srcWord] >> bitShift;
+        if (bitShift != 0 && srcWord + 1u < SrcN) {
+            bits |= src[srcWord + 1u] << (64u - bitShift);
+        }
+        out[0] = grhsim_trunc_u64(bits, width);
+        return out;
+    }
     const std::size_t outWords = (width + 63u) / 64u;
     for (std::size_t i = 0; i < outWords && i < DestN; ++i) {
         const std::uint64_t low = (srcWord + i < SrcN) ? src[srcWord + i] : UINT64_C(0);

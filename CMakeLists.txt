@@ -579,6 +579,18 @@ target_compile_definitions(grhsim-state-dump-test PRIVATE
     WOLVRIX_GRHSIM_DUMP_FILE="${GRHSIM_DUMP_DIR}/state.txt")
 register_test_exe(grhsim-state-dump-test)
 
+# The end-to-end fixture is generated through the public SV pipeline before
+# testing. Keep a normal library-only build independent of the Python driver.
+set(GRHSIM_SNAPSHOT_FIXTURE_DIR "" CACHE PATH "Directory containing the generated SnapshotTop archive")
+if(GRHSIM_SNAPSHOT_FIXTURE_DIR AND TARGET wolvrix-libfst)
+    add_executable(grhsim-model-snapshot-test tests/transform/test_grhsim_model_snapshot.cpp)
+    target_include_directories(grhsim-model-snapshot-test PRIVATE "${GRHSIM_SNAPSHOT_FIXTURE_DIR}")
+    target_link_libraries(grhsim-model-snapshot-test PRIVATE
+        "${GRHSIM_SNAPSHOT_FIXTURE_DIR}/libgrhsim_SnapshotTop.a" wolvrix-libfst)
+    add_test(NAME grhsim-model-snapshot-test COMMAND $<TARGET_FILE:grhsim-model-snapshot-test>
+        "${CMAKE_BINARY_DIR}/artifacts/SnapshotTop.fst")
+endif()
+
 add_executable(grhsim-partition-order-test tests/transform/test_grhsim_partition_order.cpp)
 target_link_libraries(grhsim-partition-order-test PRIVATE wolvrix-lib)
 register_test_exe(grhsim-partition-order-test)

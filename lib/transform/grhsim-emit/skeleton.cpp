@@ -11,6 +11,7 @@
 #include <bit>
 #include <charconv>
 #include <cctype>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -504,6 +505,17 @@ void activateWord(std::size_t word, std::uint64_t mask) {
 void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity, const SkeletonOptions& options,
                                   std::size_t shardSize)
 {
+    if (model.snapshot) {
+        model.snapshotFields.push_back("active_");
+        if (activity.indexedWords()) model.snapshotFields.push_back("nonempty_");
+        if (activity.eventTwoLayer) model.snapshotFields.push_back("need_event_");
+        if (activity.eventBlockCount) model.snapshotFields.push_back("event_dirty_");
+        if (activity.incrementalOutput()) {
+            model.snapshotFields.push_back("need_output_");
+            if (activity.outputBlockCount) model.snapshotFields.push_back("output_dirty_");
+            if (activity.afterOutputBatchCount) model.snapshotFields.push_back("output_port_dirty_");
+        }
+    }
     const auto words = activity.slots.size() / activityWordBits +
         (activity.slots.size() % activityWordBits != 0);
     if (activity.gsimByteDispatch)
@@ -3101,6 +3113,11 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
 
     // Descriptor rows retain per-state provenance and share one initializer.
     auto dump = takeCode(shape.dumpState, model.provenanceGraph);
+    if (model.waveform) {
+        addFunction(model.functions, "void", "visitStates", "std::FILE* stream, grh_runtime::Waveform* wave",
+                    std::move(dump), false, " const");
+        dump = {"visitStates(stream, nullptr);"};
+    }
     dump.insert(dump.begin(), "if (!stream) return;");
     addFunction(model.functions, "void", "dumpState", "std::FILE* stream", std::move(dump), true, " const", "stream");
     addFunction(model.functions, model.className + "::PerfCounters", "perf_counters", "",
@@ -3110,6 +3127,22 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     addFunction(model.functions, "void", "dump_runtime_profile", "", {}, true, " const");
     addFunction(model.functions, "void", "configure_waveform", "bool enabled",
                 {"configure_waveform(enabled, nullptr);"}, true, "", "enabled");
+    if (model.waveform) {
+        model.privateMembers.push_back("std::unique_ptr<grh_runtime::Waveform> grh_waveform_{};");
+        Code open{"grh_waveform_.reset();", "if (!enabled) return;",
+                  "auto wave = std::make_unique<grh_runtime::Waveform>(path, \"" +
+                      model.fileStem.substr(filePrefix.size()) + "\");"};
+        for (auto& line : shape.waveformPorts) open.emplace_back(std::move(line));
+        open.emplace_back("visitStates(nullptr, wave.get());");
+        open.emplace_back("grh_waveform_ = std::move(wave);");
+        addFunction(model.functions, "void", "configure_waveform", "bool enabled, const char* path",
+                    std::move(open), true, "", "enabled, path");
+        addFunction(model.functions, "bool", "waveform_enabled", "",
+                    {"return bool(grh_waveform_);"}, true, " const");
+        addFunction(model.functions, "void", "dump_waveform", "std::uint64_t time",
+                    {"if (grh_waveform_) grh_waveform_->dump(time);"}, true, "", "time");
+        return;
+    }
     addFunction(model.functions, "void", "configure_waveform", "bool enabled, const char* path",
                 {"if (enabled) throw std::logic_error(\"GRH waveform capture is unsupported\");"}, true, "", "enabled, path");
     addFunction(model.functions, "bool", "waveform_enabled", "", {"return false;"}, true, " const");
@@ -3771,6 +3804,30 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.fileStem = std::move(shape.fileStem);
     model.publicMembers = std::move(shape.publicMembers);
     model.privateMembers = std::move(shape.members);
+    const auto* snapshot = std::getenv("WOLVRIX_GRHSIM_SNAPSHOT");
+    model.snapshot = snapshot && std::string_view(snapshot) == "1";
+    if (model.snapshot) {
+        // Shape contains only individual value-initialized fields. Capture these
+        // before adding references, runtime resources, helper code or tables.
+        const auto fieldName = [](const std::string& declaration) {
+            const auto space = declaration.rfind(' ');
+            if (space == std::string::npos || !declaration.ends_with("{};") || space + 4 >= declaration.size())
+                throw std::logic_error("Unexpected GRHSIM snapshot field: " + declaration);
+            return declaration.substr(space + 1, declaration.size() - space - 4);
+        };
+        for (const auto& field : model.publicMembers)
+            model.snapshotFields.push_back("model_." + fieldName(field));
+        for (const auto& field : model.privateMembers)
+            model.snapshotFields.push_back(fieldName(field));
+        if (shape.activity.perfCounters) model.snapshotFields.push_back("perf_");
+        if (options.dynamicCounts) {
+            for (const auto name : {"exec", "changed", "attempts", "transitions", "scanned_words",
+                                    "nonempty_words", "eligible_words", "event_blocks", "event_total"})
+                model.snapshotFields.push_back(std::string("grh_count_") + name + "_");
+        }
+        if (shape.sampling)
+            throw std::invalid_argument("GRHSIM snapshot cannot be combined with state sampling");
+    }
     model.privateMembers.insert(model.privateMembers.begin(), model.className + "& model_;");
     model.declarations = std::move(shape.declarations);
     model.maxNativeWidth = shape.maxNativeWidth;
@@ -3778,6 +3835,7 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.dynamicCounts = options.dynamicCounts;
     model.eventTwoLayer = shape.activity.eventTwoLayer;
     model.sampleState = shape.sampling.has_value();
+    model.waveform = shape.waveform;
     if (model.sampleState) model.sampleObjects = std::move(shape.sampling->objects);
     model.activityDrivenOutputs = schedule.cones.activityDrivenOutputs;
     model.publications = shape.activity.publications;

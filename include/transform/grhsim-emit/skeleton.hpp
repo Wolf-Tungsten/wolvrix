@@ -65,6 +65,8 @@ struct Skeleton {
     std::string fileStem;
     std::vector<std::string> publicMembers;
     std::vector<std::string> privateMembers;
+    bool snapshot = false;
+    std::vector<std::string> snapshotFields;
     std::vector<std::string> declarations;
     std::vector<ModelFunction> functions;
     std::vector<ModelTable> tables;
@@ -78,6 +80,7 @@ struct Skeleton {
     bool eventTwoLayer = false;
     bool activityDrivenOutputs = false;
     bool sampleState = false;
+    bool waveform = false;
     std::vector<SampleObject> sampleObjects;
     const core::Graph* provenanceGraph = nullptr;
     std::vector<core::detail::FirrtlProvenance> nodeProvenance;

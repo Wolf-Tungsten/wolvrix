@@ -1,6 +1,8 @@
 #include "emit/grhsim-emit/writer.hpp"
 
 #include "runtime_text.hpp"
+#include "snapshot_runtime_text.hpp"
+#include "waveform_runtime_text.hpp"
 #include "window_runtime_text.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grh/ops.hpp"
@@ -393,6 +395,7 @@ void renderHeader(std::ostream& out, const Skeleton& model)
             << model.maxNativeWidth << " bits\"\n#endif\n\n";
     if (model.usesLargeBits)
         out << "#include \"" << model.fileStem << "_large_bits.hpp\"\n\n";
+    if (model.snapshot) out << "#include <cstddef>\n#include <functional>\n\n";
     out << "class " << model.className << " {\npublic:\n";
     for (const auto& declaration : model.publicMembers)
         indent(out, declaration);
@@ -402,6 +405,9 @@ void renderHeader(std::ostream& out, const Skeleton& model)
         writeSignature(out, function);
         out << ";\n";
     }
+    if (model.snapshot)
+        out << "    void save_snapshot(const std::function<void(void*, std::size_t)>& write) const;\n"
+               "    void load_snapshot(const std::function<void(void*, std::size_t)>& read);\n";
     out << "\nprivate:\n    struct Impl;\n    std::unique_ptr<Impl> impl_;\n};\n";
 }
 
@@ -431,7 +437,52 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
         writeSignature(out, function, {}, false);
         out << ";\n";
     }
+    if (model.snapshot)
+        out << "    void snapshot(const std::function<void(void*, std::size_t)>& transfer, bool loading);\n";
     out << "};\n";
+}
+
+// Include logic and constant tables, not just names and sizes: two circuits
+// with the same state layout may compute different next states.
+std::uint64_t snapshotIdentity(const Skeleton& model)
+{
+    std::uint64_t hash = UINT64_C(14695981039346656037);
+    const auto add = [&](std::string_view text) {
+        for (const unsigned char byte : text) hash = (hash ^ byte) * UINT64_C(1099511628211);
+        hash = (hash ^ 255) * UINT64_C(1099511628211);
+    };
+    add(model.className);
+    add(runtimeHeader);
+    add(runtimeSource);
+    for (const auto& field : model.publicMembers) add(field);
+    for (const auto& field : model.privateMembers) add(field);
+    for (const auto& field : model.snapshotFields) add(field);
+    for (const auto& function : model.functions) {
+        add(function.name);
+        add(function.parameters);
+        add(function.tableDefinition);
+        for (const auto& statement : function.statements) add(statement.code);
+    }
+    for (const auto& table : model.tables) {
+        add(table.name);
+        for (const auto entry : table.entries) add(std::to_string(entry));
+    }
+    return hash;
+}
+
+void renderSnapshot(std::ostream& out, const Skeleton& model)
+{
+    const auto prefix = model.className + "::";
+    out << snapshotArchiveSource
+        << "\nvoid " << prefix << "Impl::snapshot(const std::function<void(void*, std::size_t)>& transfer, bool loading)\n"
+        << "{\n    GrhSnapshotArchive archive(transfer, loading, UINT64_C(" << snapshotIdentity(model) << "), sizeof(Impl));\n"
+        << "    runtime_.snapshot(archive);\n";
+    for (const auto& field : model.snapshotFields) out << "    archive.field(" << field << ");\n";
+    out << "    archive.finish();\n}\n"
+        << "\nvoid " << prefix << "save_snapshot(const std::function<void(void*, std::size_t)>& write) const\n"
+        << "{\n    impl_->snapshot(write, false);\n}\n"
+        << "\nvoid " << prefix << "load_snapshot(const std::function<void(void*, std::size_t)>& read)\n"
+        << "{\n    impl_->snapshot(read, true);\n}\n";
 }
 
 void renderDynamicCounts(std::ostream& out, const Skeleton& model)
@@ -554,6 +605,7 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         if (function.result != "void") out << "return ";
         out << "impl_->" << function.name << '(' << function.arguments << ");\n}\n";
     }
+    if (model.snapshot) renderSnapshot(out, model);
 }
 
 void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const ModelFunction> functions,
@@ -834,7 +886,16 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
 
     std::filesystem::create_directories(output);
     writeFile(output, headers[0], [&](auto& out) { renderHeader(out, model); });
-    writeFile(output, headers[1], [&](auto& out) { out << runtimeHeader; });
+    writeFile(output, headers[1], [&](auto& out) {
+        if (model.snapshot) {
+            constexpr auto pos = runtimeHeader.find("    void beginEval();");
+            static_assert(pos != std::string_view::npos);
+            out << runtimeHeader.substr(0, pos) << snapshotRuntimeMethod << runtimeHeader.substr(pos);
+        } else {
+            out << runtimeHeader;
+        }
+        if (model.waveform) out << waveformRuntimeHeader;
+    });
     writeFile(output, headers[2], [&](auto& out) { renderInternal(out, model, header, runtime, tables); });
     writeFile(output, headers[3], [&](auto& out) { renderTableHeader(out, model.tables); });
     if (model.usesLargeBits)

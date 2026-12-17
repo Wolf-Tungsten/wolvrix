@@ -292,6 +292,8 @@ struct Shape {
     std::vector<Statement> afterOutput;
     std::vector<OutputPort> outputPorts; // Populated for activity-driven output publication.
     std::vector<Statement> dumpState;
+    bool waveform = false;
+    std::vector<std::string> waveformPorts;
     std::vector<std::vector<Statement>> nodes; // Indexed by partition node ID.
     std::vector<NodeSegments> nodeSegments;
     std::unordered_map<partition::NodeId, PrivateWrites> privateWrites;

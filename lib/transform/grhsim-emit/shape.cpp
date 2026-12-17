@@ -19,6 +19,7 @@
 #include <bit>
 #include <charconv>
 #include <cctype>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <queue>
@@ -2155,6 +2156,8 @@ void nameModel(Shape& shape, const Graph& graph) {
     const auto root = identifier(graph.symbol());
     shape.className = "GrhSIM_" + root;
     shape.fileStem = "grhsim_" + root;
+    const auto* waveform = std::getenv("WOLVRIX_GRHSIM_WAVEFORM");
+    shape.waveform = waveform && std::string_view(waveform) == "1";
 }
 
 std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
@@ -2164,6 +2167,9 @@ std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
         throw std::invalid_argument("Event-staged port names collide after C++ sanitization: " + member);
     const auto type = graph.valueLogicalType(port.value);
     shape.publicMembers.push_back(publicType(type) + " " + member + "{};");
+    if (shape.waveform)
+        shape.waveformPorts.push_back("wave->add(model_." + member + ", " + quoteCpp(port.name) +
+            ", " + number(type.kind == ValueType::Logic ? type.leafWidth() : 0) + ");");
     shape.initialize.push_back({{}, "model_." + member + " = {};\n"});
     return "model_." + member;
 }
@@ -2457,7 +2463,15 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
 
 void finishStateDump(Shape& shape, std::string_view prefix, std::size_t poolCount) {
     if (!poolCount) return;
-    std::string code = "};\nconst grh_runtime::DumpPool pools[] = {\n";
+    std::string code = "};\n";
+    if (shape.waveform) {
+        // Resolve each state to a stable address once, reusing the dump descriptor table.
+        code += "if (wave) {\n    const grh_runtime::Waveform::Pool statePools[] = {\n";
+        for (std::size_t pool = 0; pool < poolCount; ++pool)
+            code += "        grh_runtime::Waveform::pool(" + std::string(prefix) + number(pool) + "),\n";
+        code += "    };\n    wave->addStates(statePools, fields);\n    return;\n}\n";
+    }
+    code += "const grh_runtime::DumpPool pools[] = {\n";
     for (std::size_t pool = 0; pool < poolCount; ++pool)
         code += "    grh_runtime::dumpPool(" + std::string(prefix) + number(pool) + "),\n";
     code += "};\ngrh_runtime::dumpFields(stream, pools, fields);\n";

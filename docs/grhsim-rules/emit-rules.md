@@ -54,13 +54,43 @@
   | 普通端口与双向端口 | 输入、输出端口成为公开成员。双向端口先拆成 `_in`、`_out`、`_oe`，清理后与其他端口共用同一名称集合，净化后冲突会报错。每个成员在声明时及 `initialize_storage()` 中值初始化 |
   | 公开复位输入 | 按该输入在图上的逻辑类型进行常规输入采样，复位生效由图上的事件门、写使能和写数据决定 |
   | 公开头与内部头 | 公开类写入 `publicMembers` 和标为 `isPublic` 的方法，并持有 `std::unique_ptr<Impl>`。内部头先在全局作用域写 `declarations`（例如 DPI 宿主原型、Compute 跨段帧声明），再定义含模型引用、`privateMembers` 及全部函数签名的嵌套聚合 `Impl`。在 `Impl` 的声明中，返回类型名以 `::PerfCounters` 结尾时缩为 `PerfCounters` |
-  | 构造、析构及兼容方法 | 声明构造和析构，删除复制构造与赋值。关闭动态计数时析构默认生成，开启时见 E-09。`configure_waveform(enabled)` 转发 `enabled, nullptr`，路径重载只查 `enabled`。`set_runtime_profile_enabled(true)` 与 `configure_waveform(true,path)` 分别抛 `std::logic_error`，传假直接返回；`dump_runtime_profile() const` 为空，`waveform_enabled() const` 返回假。 |
+  | 构造、析构及兼容方法 | 声明构造和析构，删除复制构造与赋值。关闭动态计数时析构默认生成，开启时见 E-09。`set_runtime_profile_enabled(true)` 抛 `std::logic_error`，传假直接返回。`dump_runtime_profile() const` 为空。 |
+  | 波形接口 | `configure_waveform(enabled)` 转发 `enabled, nullptr`。默认构建对启用请求抛 `std::logic_error`，`waveform_enabled() const` 返回假。生成时启用 FST 后，`configure_waveform(true, path)` 打开文件并绑定信号，空指针路径取 `wave.fst`。`waveform_enabled()` 表示当前是否打开。`configure_waveform(false)`、重新打开和析构均关闭旧文件。 |
+  | FST 采样 | 宿主在需要的求值边界调用 `dump_waveform(std::uint64_t time)`，时间单位为 1 ns，同一文件内时间戳单调不减。打开后的第一次采样写全量值，此后只写有变化的值。文件关闭时调用直接返回。 |
+  | 模型快照 | 生成时启用后提供 `save_snapshot(write) const` 和 `load_snapshot(read)`，两个参数类型均为 `const std::function<void(void*, std::size_t)>&`。宿主负责按回调顺序完整写出或读入指定字节数，写出时只读缓冲区，短读写须抛异常。状态范围和校验见 E-21。 |
   | 活动驱动输出 | 内部头增加 `<bit>` |
   | 动态计数 | 内部头增加 `<string>`，API 源增加 `<charconv>`、`<cstdlib>` |
-- **参数** 兼容方法由运行时 `enabled` 控制，无独立生成开关。头文件的类型能力、动态计数和活动输出开关分别见 E-02、E-09、E-22。
+- **参数** 在生成模型时分别设置环境变量 `WOLVRIX_GRHSIM_WAVEFORM=1`、`WOLVRIX_GRHSIM_SNAPSHOT=1`。两项默认关闭，可单独启用或同时启用。`eval()` 内不插入波形和快照调用。启用波形时，模型编译需包含 `external/libfst/src`，宿主链接 `wolvrix-libfst` 和 zlib。模型快照与状态采样模式互斥。头文件的类型能力、动态计数和活动输出开关分别见 E-02、E-09、E-22。
 - **例子** `LogPerfEndpoint` 的一位无符号复位输入 `reset` 和公开方法 `eval()` → `class GrhSIM_LogPerfEndpoint` 中声明 `bool reset{};`，API 源以 `impl_->eval();` 实现公开方法。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `nameModel`、`identifier`、`addPublicPort`、`inputCode`、`Lowering::write`；`lib/transform/grhsim-emit/skeleton.cpp` · `makeSkeleton`、`addPublicApi`；`lib/emit/grhsim-emit/writer.cpp` · `writeSignature`、`renderHeader`、`renderInternal`、`renderApi`、`renderFunctions`。
-- **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`
+- **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`；`lib/emit/grhsim-emit/waveform_runtime_text.hpp` · `Waveform`；`lib/emit/grhsim-emit/writer.cpp` · `renderSnapshot`、`snapshotIdentity`。
+
+同时启用两项时，宿主可以在时钟高电平求值后记录一个采样点，将模型写到二进制流中，再从起点读回复现。恢复后继续推进时钟，保留已恢复的边沿历史。
+
+```cpp
+GrhSIM_SnapshotTop model;
+model.init();
+model.configure_waveform(true, "edge.fst");
+model.eval();
+model.clock = true;
+model.eval();
+model.dump_waveform(10);
+model.configure_waveform(false);
+
+std::stringstream image(std::ios::in | std::ios::out | std::ios::binary);
+image.exceptions(std::ios::badbit | std::ios::failbit);
+model.save_snapshot([&](void* data, std::size_t n) {
+    image.write(static_cast<const char*>(data), n);
+});
+image.seekg(0);
+GrhSIM_SnapshotTop resumed;
+resumed.init();
+resumed.load_snapshot([&](void* data, std::size_t n) {
+    image.read(static_cast<char*>(data), n);
+});
+resumed.clock = false;
+resumed.eval();
+```
 
 ### E-02 宿主类型与模型存储
 
@@ -551,9 +581,12 @@
   | 文件初始化（Readmem） | 显式 `InitSpec` 的类型属性向量须齐全、等长，`-1` 表示缺省范围。要求有效数组、非空路径及 `hex/bin` 格式（16/2），首项为 readmem 时先补缺省填充。缺省 `first=0,count=rows-first`，范围合法且 `count>0` 才调用 `readmem(ptr,rows,path,radix,0,first,first+count-1)` 并逐叶清理整个状态数组的位宽 |
   | 文件 token 读取 | 按空白切词、跳过行/块注释，`@address` 设十六进制地址。起始地址 `max(origin,start)`，仅在 `address≥origin`、`address-origin<count`、`start≤address≤end` 时解析数据并写入。数据词忽略下划线，X/Z/? 当零。地址达到 `size_t` 最大值后停止推进，下一显式地址恢复访问 |
   | 状态导出 | `stream` 为 `nullptr` 时返回，否则按已定顺序输出。标量 `dump`、数组 `dumpArray` 输出 `名称=值` 后换行。标量 Logic 用十六进制，Real、String 用各自格式；数组从扁平最高位按十六进制输出，省前导零，全零为 `0`。初始化按 P-23 分批。导出表每行依次为显示名、类型池号、池内槽、逻辑叶宽及符号标志。Real 和 String 的叶宽字段填 0。每次导出只绑定当前实例的池首址与类型读取函数，通过常量引用访问标量、扁平数组、原生 `_BitInt` 和 `LargeBits`。无状态时省去表和循环。 |
+  | 波形信号 | FST 根作用域使用净化后的顶层名，直接包含公开端口。`visitStates` 复用状态导出表，在 `state` 下绑定持久状态，私有数组按扁平叶下标展开。例如 `SnapshotTop.state.bank[3]`。临时组合值不在记录范围内。首个时间戳前结束层次声明，采样时按逻辑叶宽屏蔽高位填充。 |
+  | 模型快照范围 | 在两次 `eval()` 之间保存或恢复端口、状态池、边界值、边沿历史、活动位、事件和输出脏位、已启用的计数器、求值次数、随机数状态和监视标记。模型引用、波形句柄等宿主资源留在当前实例。宿主另存 RAM、外设和 Difftest 等模型外状态。 |
+  | 模型快照格式 | 同一模型及宿主 ABI 下使用。文件头包含标识、版本、模型指纹与 `sizeof(Impl)`。指纹覆盖声明、字段、函数语句、运行时代码和表项。可平凡复制的字段保存原始字节，String 保存长度及内容，`LargeBits` 保存十进制字符串。读取先暂存各字段，核对头部和末尾 64 位校验和后才写入本实例。全程保持宿主波形的时间戳和缓存，回退仿真时间时应另开文件。 |
   | 两态 Logic 状态的 `Constant` 或非随机 `Fill` 字面量解析为全零，且此前没有该状态的非零、随机或 Readmem 初始化 | 范围和字面量照常完整校验，省去逐状态清零写入，因为状态池已先执行 `.fill({})`。遇到非零、随机或 Readmem 记录后，该状态后续的局部零填充继续发射。来源追踪启用时，把省去的声明来源附到对应池的 `.fill({})` 语句。 |
 
-- **参数** 范围默认 `start=0` 和 `count=叶数-start`，标量算一叶。随机标志只用于 Fill，种子只用于 Random 或随机 Fill。初始化和状态导出无独立开关，计数控制见 E-09。
+- **参数** 范围默认 `start=0` 和 `count=叶数-start`，标量算一叶。随机标志只用于 Fill，种子只用于 Random 或随机 Fill。初始化和文本状态导出无独立开关。波形和模型快照见 E-01，计数控制见 E-09。
 - **例子** `q:4×UInt<8>` 的首条记录为 `Fill(value=3,start=1,count=2)` 时，先将四叶填 0，再写 `q[1]`、`q[2]` 为 3。若 `q` 在池 0 的槽 2 中，导出表项为 `{"q",0,2,8,false}`，输出 `q=30300` 和换行。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `addState`、`finishStateDump`、`literal`、`clean`、`quoteCpp`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addPhase`；`lib/emit/grhsim-emit/runtime_text.hpp` · `nextRandom`、`Runtime::random`、`Runtime::reset`、`Runtime::closeFiles`、`readmem`、`ReadmemTokens::next`、`detail::visitReadmem`、`detail::parseReadmem`、`detail::readmemDigit`、`readAddress`、`dump`、`renderArgument`、`dumpArray`、`detail::dumpPacked`、`detail::dumpLittleEndianArray`、`detail::renderBits`、`detail::renderLittleEndianBits`、`dumpPool`、`dumpFields`。
 - **相关代码** `lib/dialect/grh/builders.cpp` · `stateInitSpec`、`explicitStateInitSpec`、`validateInitSpec`。
@@ -713,7 +746,9 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | DPI fire 及使能、过程类型、导入和调用签名 | `Invalid DPI fire/callCond`、`DPI process kind is empty`、`DPI import does not resolve`、`DPI metadata lengths differ`、`DPI call/import hasReturn differs`、`Unknown DPI argument direction`、返回类型或入出参数数量/类型不匹配诊断。发射拒绝 >64 位 Logic 返回值并报 `DPI packed vectors require output arguments` | `lib/dialect/grhsim/ops.cpp` · `dpiVerifier`、`dpiSignature`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::dpi` |
 | readmem 的数组形状、路径、格式、范围及运行时进制/文件内容 | `readmem requires an array, a file and hex/bin format`、`Initializer start is outside the state`、`Initializer count is outside the state`、`GRHSIM readmem radix`；地址非法、X/Z/?、空或溢出，界内数据词非法或空，块注释未结束及 I/O 失败分别报 `GRHSIM invalid readmem digit`、`GRHSIM readmem address contains unknown bits`、`GRHSIM readmem address is empty`、`GRHSIM readmem address overflow`、`GRHSIM readmem has an empty data token`、`GRHSIM unterminated readmem comment`、`GRHSIM cannot open readmem file: …`、`GRHSIM cannot read memory file: …` | `lib/dialect/grh/builders.cpp` · `validateInitSpec`；`lib/emit/grhsim-emit/runtime_text.hpp` · `readmem`、`ReadmemTokens::next`、`readAddress`、`detail::readmemDigit`、`detail::parseReadmem`、`detail::visitReadmem` |
 | 端口净化名冲突、图或固定点体出现四态 Logic、固定点体引用失效、生成头的原生位宽能力不足 | `Event-staged port names collide after C++ sanitization: …`、`Four-state Logic is unsupported by event-staged at …`、`Missing fixed-point body …`、`#error "event-staged model requires _BitInt support up to …"` | `lib/transform/grhsim-emit/shape.cpp` · `addPublicPort`、`requireTwoState`、`makeOperation`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`；`lib/emit/grhsim-emit/writer.cpp` · `renderHeader` |
-| 宿主兼容入口和文件任务参数及 I/O | 请求启用兼容功能时抛 `std::logic_error`，文本为 `GRH runtime profiling is unsupported` 或 `GRH waveform capture is unsupported`。文件任务报 `GRHSIM file task has no descriptor`、`GRHSIM system task requires a numeric file descriptor`、`GRHSIM invalid file descriptor`、`GRHSIM cannot write task file`、`GRHSIM cannot close task file`，保留的 fflush 路径可报 `GRHSIM cannot flush task file` | `lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`；`lib/emit/grhsim-emit/runtime_text.hpp` · `asDescriptor`、`Runtime::taskArguments`、`Runtime::write`、`Runtime::close` |
+| 宿主兼容入口和文件任务参数及 I/O | 启用运行时性能剖析或对未生成波形支持的模型请求波形时抛 `std::logic_error`，文本为 `GRH runtime profiling is unsupported` 或 `GRH waveform capture is unsupported`。文件任务报 `GRHSIM file task has no descriptor`、`GRHSIM system task requires a numeric file descriptor`、`GRHSIM invalid file descriptor`、`GRHSIM cannot write task file`、`GRHSIM cannot close task file`，保留的 fflush 路径可报 `GRHSIM cannot flush task file` | `lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`；`lib/emit/grhsim-emit/runtime_text.hpp` · `asDescriptor`、`Runtime::taskArguments`、`Runtime::write`、`Runtime::close` |
+| FST 打开、变量声明、字符串长度、时间顺序及写入 | `Cannot open GRHSIM FST waveform`、`Cannot declare GRHSIM FST signal`、`GRHSIM FST string too long`、`GRHSIM FST time moved backwards`、`GRHSIM FST write failed` | `lib/emit/grhsim-emit/waveform_runtime_text.hpp` · `Waveform`、`add`、`sample`、`dump` |
+| 快照与状态采样互斥，运行时无打开的任务文件、已注册的 monitor 或待执行 strobe，头部及校验和匹配 | `GRHSIM snapshot cannot be combined with state sampling`、`GRHSIM snapshot requires closed files and no pending task callbacks`、`GRHSIM incompatible snapshot header or model`、`GRHSIM snapshot string exceeds 1 GiB`、`GRHSIM snapshot checksum mismatch` | `lib/transform/grhsim-emit/skeleton.cpp` · `makeSkeleton`；`lib/emit/grhsim-emit/snapshot_runtime_text.hpp` · `snapshotRuntimeMethod`、`GrhSnapshotArchive` |
 | 求值轮及各固定点独立的运行期迭代上限 | 额度用尽且仍变化时报 `GRH event schedule did not converge` 或 `GRHSIM fixed-point unit did not converge: …` | `lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addFixedPoints`；`lib/emit/grhsim-emit/runtime_text.hpp` · `fixedPoint` |
 | 运行时快照的打开、写入、关闭、改名及路径准备；节点表和生成期统计的写入 | 快照输出 `Cannot write GRHSIM dynamic counts …` 或 `Cannot prepare GRHSIM dynamic count output` 到标准错误；节点表和生成期统计分别报 `Cannot write stage-three dynamic count metadata …`、`Cannot write stage-three statistics …` | `lib/emit/grhsim-emit/writer.cpp` · `renderDynamicCounts`；`lib/transform/grhsim-emit/passes.cpp` · `writeDynamicCountMetadata`、`writeStatsRecord` |
 | 来源所属图有效，虚拟行与来源 ID 在 E-24 的范围内 | `Missing C++ provenance source graph`、`F54 virtual source exceeds the C++ line number limit`、`F54 provenance ID exceeds 32 bits` | `lib/emit/grhsim-emit/writer.cpp` · `ProvenanceWriter::owningGraph`、`writeModel`、`provenanceId` |

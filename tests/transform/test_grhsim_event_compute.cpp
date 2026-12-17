@@ -60,6 +60,16 @@ constexpr bool checkUnsignedDivision()
 static_assert(checkUnsignedDivision<std::uint32_t>());
 static_assert(checkUnsignedDivision<std::uint64_t>());
 
+template<class T>
+void checkLimb(const T& bits)
+{
+    for (std::size_t offset = 0; offset <= sizeof(T) + 1; ++offset) {
+        const auto expected = offset >= sizeof(T) ? 0 : static_cast<std::uint64_t>(bits >> (offset * 8));
+        if (grh_runtime::loadBitIntLimb(bits, offset) != expected)
+            throw std::runtime_error("Incorrect full, partial or out-of-bounds limb read");
+    }
+}
+
 void checkMaskedOrBytes()
 {
     std::array<std::uint16_t, 19> enable{};
@@ -292,6 +302,8 @@ void checkGsimByte()
 
 void testGrhsimEventCompute()
 {
+    checkLimb(std::uint32_t{0x89abcdef});
+    checkLimb((static_cast<__uint128_t>(0xfedcba9876543210ULL) << 64) | 0x1234567887654321ULL);
     checkMaskedOrBytes();
     checkScan<LegacySwitch>("LegacySwitch");
     checkScan<LocalSwitch>("LocalSwitch");

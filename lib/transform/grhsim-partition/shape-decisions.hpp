@@ -23,6 +23,25 @@ bool coalescesPublication(const PublicationRows* rows, std::size_t row);
 
 namespace shape_detail {
 
+constexpr bool useDecoderSlots(std::uint64_t span, std::size_t rows) {
+    return span <= 4096 || span / 2 < rows;
+}
+
+std::uint64_t hashDecoderRows(std::span<const DecodeRow> rows, std::vector<std::uint32_t>& slots);
+
+// The verifier checks the same thresholds from the actual suppressed operands.
+struct StickyLimits {
+    static constexpr std::size_t maxCut = 4;
+    static constexpr std::size_t maxFanout = 32;
+    static constexpr std::size_t minSources = 4;
+    static constexpr std::size_t minDecodedSources = 2;
+    static constexpr std::size_t broadcast = 8;
+    static constexpr std::size_t largeBundle = 64;
+};
+
+emit::ActivityPlan::StickyEnables planStickyEnables(const core::Graph& graph, const Schedule& schedule,
+                                                   const Boundaries& boundaries, std::size_t segmentMaxOps);
+
 struct WriteSpan {
     std::size_t first;
     std::size_t last;
@@ -32,6 +51,9 @@ struct WriteSpan {
 using MergedWrites = std::unordered_map<core::OperationId, WriteSpan, core::OperationIdHash>;
 MergedWrites planMergedWrites(const core::Graph& graph, const Node& node, std::size_t segmentMaxOps);
 MergedWrites planMergedWrites(const core::Graph& graph, const Node& node, const emit::Shape& shape);
+
+bool verifyWriteControls(const core::Graph& graph, const Node& node, const Boundaries& boundaries,
+                         const emit::Shape& shape, const MergedWrites& merged, NodeId id);
 
 // One planner per Compute box. Number groups in signature order and count
 // each distinct tail publication once, including ungrouped sites.

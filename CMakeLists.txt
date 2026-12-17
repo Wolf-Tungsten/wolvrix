@@ -189,6 +189,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/structure.cpp
     lib/transform/grhsim-partition/shape.cpp
     lib/transform/grhsim-partition/skeleton.cpp
+    lib/transform/grhsim-partition/sticky-enable.cpp
     lib/transform/grhsim-partition/verify.cpp
     lib/transform/grhsim-partition/verify-plan.cpp
     lib/transform/grhsim-emit/passes.cpp

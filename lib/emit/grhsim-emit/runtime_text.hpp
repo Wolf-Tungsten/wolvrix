@@ -115,14 +115,16 @@ constexpr T umodFast(T lhs, T rhs) noexcept
 template<class T>
 [[gnu::always_inline]] inline std::uint64_t loadBitIntLimb(const T& src, std::size_t byteOffset) noexcept
 {
+    if (byteOffset >= sizeof(T)) return 0;
     if constexpr (std::endian::native != std::endian::little)
         return static_cast<std::uint64_t>(src >> (byteOffset * 8));
-    std::uint64_t word = 0;
-    if (byteOffset < sizeof(T)) {
-        const auto avail = std::min(sizeof(word), sizeof(T) - byteOffset);
-        std::memcpy(&word, reinterpret_cast<const unsigned char*>(&src) + byteOffset, avail);
-    }
-    return word;
+    // A shared row can supply a nonconstant offset. Keep the copy size
+    // constant even for the tail by reading the last full word and shifting.
+    std::uint64_t word{};
+    constexpr auto count = std::min(sizeof(word), sizeof(T));
+    const auto start = std::min(byteOffset, sizeof(T) - count);
+    std::memcpy(&word, reinterpret_cast<const unsigned char*>(&src) + start, count);
+    return word >> ((byteOffset - start) * 8);
 }
 
 // Load both ends before either store, including for overlapping source and

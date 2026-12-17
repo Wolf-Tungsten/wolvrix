@@ -21,7 +21,8 @@ struct SkeletonOptions {
 };
 
 emit::ActivityPlan buildActivityPlan(const core::Graph& graph, const Schedule& schedule,
-                                     std::size_t threads, bool preciseRoundContinuation = false);
+                                     std::size_t threads, bool preciseRoundContinuation = false,
+                                     emit::ActivityPlan::StickyEnables stickyEnable = {});
 
 emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
                            emit::Shape&& shape, const SkeletonOptions& options, std::size_t threads);

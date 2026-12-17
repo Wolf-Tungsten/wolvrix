@@ -590,7 +590,7 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
     model.privateMembers.push_back("void setActive(std::size_t node) { " + activateSlot + " }");
     // A byte dispatcher publishes the writer word at the call site. The shared
     // tables handle only other words, without taking the address of the snapshot.
-    const bool localWord = activity.gsimByteDispatch && !activity.dynamicCounts;
+    const bool localWord = activity.byteDispatch();
     const std::string byteParameters = localWord ? ", std::size_t publisherWord" : activity.gsimByteDispatch
         ? ", std::size_t publisherSlot, std::uint8_t* pendingByte, std::uint8_t eligibleByte" : "";
     const auto updateForward = [&](std::string_view word, std::string_view mask) {
@@ -608,13 +608,28 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
     const auto tables = plan::planValueActivityTables(activity, shardSize);
     if (tables.values) {
         addMaskRows(model, "value_readers", *tables.values);
-        addFunction(model.functions, "void", "activateValue", "std::size_t value, std::uint64_t changedMask" + byteParameters, {
-            "const auto end = value_readers_offset(value + 1);",
-            "for (auto i = value_readers_offset(value); i < end; i += 2) {",
-            "    const auto word = value_readers_entry(i);",
-            "    " + updateForward("word", "changedMask & static_cast<std::uint64_t>(value_readers_entry(i + 1))"),
-            "}"
-        });
+        if (localWord) {
+            // Forward rows contain (word, mask) pairs. The caller has already
+            // checked for a change and excluded the live snapshot's word.
+            addFunction(model.functions, "void", "activateValue",
+                        "std::size_t value, std::size_t first, std::size_t last", {
+                "const auto base = value_readers_offset(value);",
+                "const auto end = base + 2 * last;",
+                "for (auto i = base + 2 * first; i < end; i += 2) {",
+                "    const auto word = value_readers_entry(i);",
+                "    activateWord(word, static_cast<std::uint64_t>(value_readers_entry(i + 1)));",
+                "}"
+            });
+        } else {
+            addFunction(model.functions, "void", "activateValue",
+                        "std::size_t value, std::uint64_t changedMask" + byteParameters, {
+                "const auto end = value_readers_offset(value + 1);",
+                "for (auto i = value_readers_offset(value); i < end; i += 2) {",
+                "    const auto word = value_readers_entry(i);",
+                "    " + updateForward("word", "changedMask & static_cast<std::uint64_t>(value_readers_entry(i + 1))"),
+                "}"
+            });
+        }
         if (tables.backwardValues) {
             const auto flag = continuationFlag(activity);
             addMaskRows(model, "backward_value_readers", *tables.backwardValues);
@@ -1543,7 +1558,7 @@ struct SharedCall {
     std::size_t run = 1;
     unsigned sparseMask = 0, rowMap = 0;
 
-    std::string dispatch(std::size_t bit) const {
+    std::string dispatch(std::size_t bit, const std::string& filter = {}) const {
         const auto id = std::to_string(group);
         const auto params = "kSharedParams_" + id;
         std::string args;
@@ -1566,19 +1581,23 @@ struct SharedCall {
             return "        if ((pendingByte & " + bits + ") != 0)\n            " +
                    helper + offset + ", " + bits + ", " + rows + args;
         }
-        return "        if (const unsigned grh_m = (pendingByte >> " + offset + ") & " +
-               std::to_string(mask) + "U)\n            " + helper + "grh_m, " + rows + args;
+        const auto selected = "(pendingByte >> " + offset + ") & " + std::to_string(mask) + "U";
+        return "        if (const unsigned grh_m = " + selected +
+               (filter.empty() ? "" : " & static_cast<unsigned>(" + filter + ")") +
+               ")\n            " + helper + "grh_m, " + rows + args;
     }
 };
 
 struct SharedGroup {
     std::string code, table, declaration;
+    const Shape::PrivateWrites* controls = nullptr;
     bool single = false, masked = false, sparse = false, bytes = false;
     bool wideMask = false;
     bool pending = false, again = false;
 };
 
-std::vector<SharedCall> shareBodies(const Skeleton& model, const std::vector<SharedBody>& bodies,
+std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
+                                    std::span<const partition::NodeId> nodes, const std::vector<SharedBody>& bodies,
                                     std::vector<SharedGroup>& helpers)
 {
     std::vector<SharedCall> calls(bodies.size());
@@ -1620,6 +1639,10 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const std::vector<Sha
             std::size_t column;
             unsigned bytes;
             bool subscript;
+            std::uint64_t bias;
+        };
+        const auto width = [](std::uint64_t value) {
+            return value <= UINT8_MAX ? 1U : value <= UINT16_MAX ? 2U : value <= UINT32_MAX ? 4U : 8U;
         };
         std::vector<Field> fields;
         std::string code;
@@ -1631,15 +1654,15 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const std::vector<Sha
             }
             const auto c = column++;
             const auto& original = proto.integers[c];
-            bool varies = false, wide = false;
-            std::uint64_t maximum = 0;
+            bool wide = false;
+            std::uint64_t minimum = original.value, maximum = original.value;
             for (const auto site : slots) {
                 const auto& item = bodies[site].integers[c];
-                varies |= item.value != original.value;
+                minimum = std::min(minimum, item.value);
                 maximum = std::max(maximum, item.value);
                 wide |= item.spelling.ends_with("ULL") || item.value > UINT32_MAX;
             }
-            if (!varies) {
+            if (minimum == maximum) {
                 code += wide && !original.spelling.ends_with("ULL") ?
                     std::to_string(original.value) + "ULL" : original.spelling;
                 continue;
@@ -1658,14 +1681,21 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const std::vector<Sha
                                  value < source && source - value == offset;
                 });
             });
-            const auto field = match == fields.end() ? c : match->column;
-            if (field == c)
-                fields.push_back({c, maximum <= UINT8_MAX ? 1U : maximum <= UINT16_MAX ? 2U :
-                                     maximum <= UINT32_MAX ? 4U : 8U, subscript});
+            const auto bias = subscript && width(maximum - minimum) < width(maximum) ? minimum : 0;
+            const auto& field = match != fields.end() ? *match :
+                fields.emplace_back(Field{c, width(maximum - bias), subscript, bias});
             if (fields.size() > maxFields) break;
             const auto type = ch == SharedBody::index ? "size_t" : wide ? "uint64_t" : "uint32_t";
-            code += "static_cast<std::" + std::string(type) + ">(p.f" + std::to_string(field) + ")";
-            const auto base = proto.integers[field].value;
+            code += "static_cast<std::" + std::string(type) + ">(p.f" + std::to_string(field.column);
+            if (field.bias) {
+                // Fixed-offset aliases share the same deltas. Decode with this column's
+                // minimum inside the cast, including equal literal and activity columns.
+                if (minimum) code += " + " + std::to_string(minimum) + "ULL";
+                code += ")";
+                continue;
+            }
+            code += ")";
+            const auto base = proto.integers[field.column].value;
             if (original.value > base) code += " + " + std::to_string(original.value - base) + "U";
             if (original.value < base) code += " - " + std::to_string(base - original.value) + "U";
         }
@@ -1691,13 +1721,24 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const std::vector<Sha
             const auto site = slots[row];
             calls[site] = {group, row, proto.usesAgain, proto.usesPending};
             definition += "    {";
-            for (const auto& field : fields)
-                definition += bodies[site].integers[field.column].spelling + ",";
+            for (const auto& field : fields) {
+                const auto& item = bodies[site].integers[field.column];
+                definition += (field.bias ? std::to_string(item.value - field.bias) : item.spelling) + ",";
+            }
             definition += "},\n";
         }
         helpers.push_back({std::move(code), definition + "};\n", std::move(declaration)});
         helpers.back().pending = proto.usesPending;
         helpers.back().again = proto.usesAgain;
+        // Every row must have a private prefix, a state-only write tail
+        // and the same ordered boundary cells. No row can update them.
+        const auto guard = shape.privateWrites.find(nodes[slots.front()]);
+        if (!proto.usesPending && !proto.usesAgain && guard != shape.privateWrites.end() &&
+            !guard->second.controls.empty() && std::ranges::all_of(slots, [&](auto site) {
+                const auto found = shape.privateWrites.find(nodes[site]);
+                return found != shape.privateWrites.end() && found->second.controls == guard->second.controls;
+            }))
+            helpers.back().controls = &guard->second;
         for (std::size_t row = 0; row < slots.size();) {
             const auto site = slots[row];
             auto& run = calls[site].run;
@@ -1709,6 +1750,198 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const std::vector<Sha
         ++group;
     }
     return calls;
+}
+
+// Guard only consecutive byte ORs of the same change bit. A zero mask
+// otherwise still pays for table lookups and read-modify-write operations.
+void guardSharedPublications(std::string& code)
+{
+    constexpr std::string_view marker = "] |= static_cast<std::uint8_t>(-";
+    constexpr std::string_view compare = "const std::uint8_t change_bit = static_cast<std::uint8_t>(next ";
+    const std::string_view body = code;
+    const auto first = body.find("active_[");
+    if (first == body.npos || (first && body[first - 1] != '\n')) return;
+    auto start = first, end = first;
+    std::string_view flag;
+    unsigned count = 0;
+    while (body.substr(end).starts_with("active_[")) {
+        const auto newline = body.find('\n', end);
+        if (newline == body.npos) return;
+        const auto line = body.substr(end, newline - end);
+        const auto pos = line.find(marker);
+        if (pos == line.npos || line.find(';') != line.size() - 1) return;
+        const auto tail = line.substr(pos + marker.size());
+        const auto split = tail.find(") & ");
+        if (split == tail.npos || (count && tail.substr(0, split) != flag)) return;
+        ByteLine mask{tail.substr(split + 4)};
+        std::size_t value;
+        const bool parameter = mask.take("static_cast<std::uint32_t>(p.f");
+        if (!mask.number(value) || mask.rest != (parameter ? ");" : "U;")) return;
+        flag = tail.substr(0, split);
+        ++count;
+        end = newline + 1;
+    }
+    if (count < 2 || body.find("p.f", first) >= end) return;
+    if (flag == "change_bit") {
+        const auto pos = body.rfind(compare, first);
+        if (pos == body.npos) return;
+        auto rest = body.substr(pos + compare.size(), first - pos - compare.size());
+        if (!rest.starts_with("!= grh_state_") && !rest.starts_with("!= grh_storage_") &&
+            !rest.starts_with("^ grh_storage_")) return;
+        rest.remove_prefix(rest.starts_with("^ ") ? 2 : 3);
+        const auto split = rest.find(");\n");
+        if (split == rest.npos || rest.substr(0, split).find('\n') != rest.npos ||
+            rest.substr(split + 3) != std::string(rest.substr(0, split)) + " = next;\n") return;
+        start = first - rest.size() + split + 3;
+    } else {
+        // A grouped commit may already have updated several cells. Only
+        // predicate its notifications, never move the individual stores.
+        ByteLine local{flag};
+        std::size_t index;
+        if (!local.take("grh_v") || !local.number(index) || !local.rest.empty() ||
+            body.find("std::uint8_t " + std::string(flag) + " = 0;") >= first) return;
+    }
+    const auto guard = "if (" + std::string(flag) + ") {\n";
+    code.insert(end, "}\n");
+    code.insert(start, guard);
+}
+
+// Recognize a private OR reduction of (byte tag == query) & valid. At this
+// point the parameterizer has left only row-invariant indices as literals.
+std::string packSharedTags(const Skeleton& model, std::string& code)
+{
+    constexpr std::string_view equality = "]) == static_cast<std::uint32_t>(grh_v";
+    constexpr std::string_view cast = " = static_cast<std::uint8_t>((static_cast<std::uint32_t>(";
+    const std::string_view body = code;
+    const auto eq = body.find(equality);
+    if (eq == body.npos) return {};
+    const auto begin = body.rfind('\n', eq) + 1;
+    const auto local = [](std::size_t v) { return "grh_v" + std::to_string(v); };
+    const auto decl = [&](std::size_t v) { return "std::uint8_t " + local(v) + "{};"; };
+    ByteLine cursor{body.substr(begin)};
+    const auto takeLine = [](ByteLine& line) {
+        if (!line.take(")));\n")) return false;
+        while (line.take("\n")) {}
+        return true;
+    };
+    struct Lane {
+        std::size_t tag, valid, match, term;
+    };
+    std::vector<Lane> lanes;
+    std::size_t pool = 0, query = 0;
+    while (lanes.size() < 8) {
+        auto line = cursor;
+        Lane lane;
+        std::size_t field, key;
+        if (!line.take("grh_v") || !line.number(lane.match) || !line.take(cast) ||
+            !line.take("grh_storage_") || !line.number(field) || !line.take("[") || !line.number(lane.tag) ||
+            !line.take(equality) || !line.number(key) || !takeLine(line)) break;
+        if (!lanes.empty() && (field != pool || key != query)) return {};
+        pool = field;
+        query = key;
+        if (!line.take("grh_v") || !line.number(lane.term) || !line.take(cast) ||
+            !line.take("grh_storage_" + std::to_string(pool) + "[") || !line.number(lane.valid) ||
+            !line.take("]) & static_cast<std::uint32_t>(" + local(lane.match)) || !takeLine(line)) return {};
+        lanes.push_back(lane);
+        cursor = line;
+    }
+    if (lanes.size() < 4 || body.find(decl(query)) >= begin) return {};
+
+    // Check the whole helper for writes and escaped addresses before moving
+    // any read out of the loop. The only accepted pool uses are scalar loads.
+    const auto array = "grh_storage_" + std::to_string(pool);
+    if (!std::ranges::any_of(model.privateMembers, [&](std::string_view member) {
+            return member.starts_with("std::array<std::uint8_t, ") && member.ends_with("> " + array + "{};");
+        })) return {};
+    for (auto pos = body.find(array); pos != body.npos; pos = body.find(array, pos + array.size())) {
+        const auto suffix = body.substr(pos + array.size());
+        if (!suffix.empty() && std::isdigit(static_cast<unsigned char>(suffix.front()))) continue;
+        if (!suffix.starts_with('[')) return {};
+        const auto prefix = body.substr(0, pos);
+        if (prefix.ends_with("static_cast<std::uint32_t>(")) continue;
+        ByteLine load{prefix.substr(prefix.rfind('\n') + 1)};
+        std::size_t index;
+        if (!load.take("const auto grh_v") || !load.number(index) || load.rest != " = ") return {};
+    }
+
+    std::vector<std::size_t> removed;
+    for (const auto& lane : lanes) {
+        removed.push_back(lane.match);
+        removed.push_back(lane.term);
+    }
+    auto result = lanes.front().term;
+    for (std::size_t i = 1; i < lanes.size(); ++i) {
+        std::size_t dest;
+        if (!cursor.take("grh_v") || !cursor.number(dest) || !cursor.take(cast) ||
+            !cursor.take(local(result) + ") | static_cast<std::uint32_t>(" + local(lanes[i].term)) ||
+            !takeLine(cursor)) return {};
+        result = dest;
+        if (i + 1 < lanes.size()) removed.push_back(result);
+    }
+    std::unordered_map<std::size_t, unsigned> references;
+    for (auto pos = body.find("grh_v"); pos != body.npos; pos = body.find("grh_v", pos + 5)) {
+        std::size_t index;
+        if (ByteLine{body.substr(pos + 5)}.number(index)) ++references[index];
+    }
+    // Exactly one declaration, definition and use for every eliminated value.
+    for (auto v : removed)
+        if (references[v] != 3 || body.find(decl(v)) >= begin) return {};
+    if (body.find(decl(result)) >= begin) return {};
+
+    std::string tags, valid;
+    for (const auto& lane : lanes) {
+        tags += array + "[" + std::to_string(lane.tag) + "], ";
+        valid += array + "[" + std::to_string(lane.valid) + "], ";
+    }
+    const auto end = body.size() - cursor.rest.size();
+    code.replace(begin, end - begin, local(result) +
+        " = (std::bit_cast<std::uint64_t>((grh_tags == " + local(query) +
+        ") & grh_valid) & 0x0101010101010101ULL) != 0;\n");
+    for (auto v : removed) {
+        const auto declaration = decl(v);
+        code.erase(code.find(declaration), declaration.size());
+    }
+    // Comparison produces all ones or zero. Only the low bit of each
+    // validity byte may participate. Unused lanes have zero validity.
+    return "using GrhTagBytes = std::uint8_t __attribute__((vector_size(8)));\n"
+           "const GrhTagBytes grh_tags = {" + tags + "};\n"
+           "const GrhTagBytes grh_valid = {" + valid + "};";
+}
+
+// Bind invariant boundary loads at loop entry. The usual path supplies
+// constants only after checking their exact values. Both paths execute
+// the same row predicates, priority selects, commits and publications.
+void bindWriteControls(Code& loop, const Shape::PrivateWrites& guard)
+{
+    const auto& cells = guard.controls;
+    std::string params, values, constants, test;
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        const auto& [cell, high] = cells[i];
+        if (std::ranges::none_of(loop, [&](const auto& s) { return s.code.find(cell) != s.code.npos; }))
+            return;
+        if (i) {
+            params += ", ";
+            values += ", ";
+            constants += ", ";
+            test += " & ";
+        }
+        const auto value = high ? "1U" : "0U";
+        params += "std::uint8_t grh_ctrl_" + std::to_string(i);
+        values += cell;
+        constants += value;
+        test += "(" + cell + " == " + value + ")";
+    }
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        const auto& cell = cells[i].cell;
+        const auto name = "grh_ctrl_" + std::to_string(i);
+        for (auto& statement : loop) {
+            auto& text = statement.code;
+            for (auto pos = text.find(cell); pos != text.npos; pos = text.find(cell, pos + name.size()))
+                text.replace(pos, cell.size(), name);
+        }
+    }
+    loop.insert(loop.begin(), ModelStatement{"const auto grh_run = [&](" + params + ") __attribute__((always_inline)) {"});
+    loop.emplace_back("};\nif (" + test + ") [[likely]] grh_run(" + constants + ");\nelse grh_run(" + values + ");");
 }
 
 void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
@@ -1737,12 +1970,23 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
                         "    const auto grh_b = static_cast<unsigned>(__builtin_ctz(grh_m));",
                         "    grh_done |= 1U << grh_b;",
                         "    const auto& p = grh_rows[grh_b - grh_bit0];", code, "}"};
-            } else if (helper.wideMask) {
-                loop = {"do {", "    const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctzll(grh_m))];",
-                        code, "    grh_m &= grh_m - 1ULL;", "} while (grh_m);"};
             } else {
-                loop = {"do {", "    const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))];",
-                        code, "    grh_m &= grh_m - 1U;", "} while (grh_m);"};
+                auto row = code;
+                if (!helper.again) {
+                    guardSharedPublications(row);
+                    if (helper.wideMask) {
+                        auto preamble = packSharedTags(model, row);
+                        if (!preamble.empty()) loop.emplace_back(std::move(preamble));
+                    }
+                }
+                loop.emplace_back("do {");
+                loop.emplace_back(helper.wideMask
+                    ? "    const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctzll(grh_m))];"
+                    : "    const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))];");
+                loop.emplace_back(std::move(row));
+                loop.emplace_back(helper.wideMask ? "    grh_m &= grh_m - 1ULL;" : "    grh_m &= grh_m - 1U;");
+                loop.emplace_back("} while (grh_m);");
+                if (helper.wideMask && helper.controls) bindWriteControls(loop, *helper.controls);
             }
             const auto mask = helper.pending ? "unsigned grh_bit0, unsigned grh_run_mask, " :
                               helper.wideMask ? "std::uint64_t grh_m, " : "unsigned grh_m, ";
@@ -2115,15 +2359,16 @@ bool canTakeBytes(std::span<const std::size_t> forward, std::size_t begin, std::
 std::string writeRangeMask(const Shape& shape, std::span<const partition::NodeId> nodes)
 {
     if (nodes.empty() || nodes.size() > 64) return {};
-    std::string mask, other;
+    std::string mask, longRuns, other;
     std::size_t terms = 0;
+    std::uint64_t passthrough = 0;
     for (std::size_t begin = 0; begin < nodes.size();) {
         const auto first = shape.privateWrites.find(nodes[begin]);
         if (first == shape.privateWrites.end()) return {};
         const auto& guard = first->second;
         if (guard.index.empty() || guard.first >= guard.end) return {};
         if (!begin) other = guard.other;
-        if (guard.other != other || ++terms * 4 > nodes.size()) return {};
+        if (guard.other != other) return {};
         const auto stride = guard.end - guard.first;
         auto limit = guard.end;
         auto end = begin + 1;
@@ -2140,9 +2385,24 @@ std::string writeRangeMask(const Shape& shape, std::span<const partition::NodeId
                            std::to_string(guard.first) + "ULL)";
         const auto bit = end == begin + 1 ? wordMask(std::uint64_t{1} << begin) :
             "(1ULL << (" + std::to_string(begin) + "U + " + delta + " / " + std::to_string(stride) + "ULL))";
-        if (!mask.empty()) mask += " | ";
-        mask += "(" + delta + " < " + std::to_string(limit - guard.first) + "ULL ? " + bit + " : 0ULL)";
+        const auto term = "(" + delta + " < " + std::to_string(limit - guard.first) + "ULL ? " + bit + " : 0ULL)";
+        if (++terms * 4 <= nodes.size()) {
+            if (!mask.empty()) mask += " | ";
+            mask += term;
+        }
+        if (end - begin >= 4) {
+            if (!longRuns.empty()) longRuns += " | ";
+            longRuns += term;
+        } else {
+            passthrough |= ((std::uint64_t{1} << (end - begin)) - 1) << begin;
+        }
         begin = end;
+    }
+    // If irregular rows would exceed the term budget, keep their original
+    // activity and test only regular stretches of four or more rows.
+    if (terms * 4 > nodes.size()) {
+        if (longRuns.empty()) return {};
+        mask = wordMask(passthrough) + " | " + longRuns;
     }
     return other.empty() ? mask : "((" + other + ") ? ~0ULL : (" + mask + "))";
 }
@@ -2239,7 +2499,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             }
         }
     });
-    auto calls = shareBodies(model, candidates, sharedHelpers);
+    auto calls = shareBodies(model, shape, schedule.compute, candidates, sharedHelpers);
     for (std::size_t slot = 0; slot < candidates.size(); ++slot) {
         if (!candidates[slot].outlined || calls[slot].group != partition::noNode) continue;
         auto& local = bodies[slot];
@@ -2306,7 +2566,11 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                     const auto& call = calls[slot];
                     if (!call.run) continue;
                     if (call.run > 1 || call.sparseMask) {
-                        emit(call.dispatch(bit));
+                        // This helper consumes a snapshot of just these rows.
+                        // Never prefilter a helper that can update pendingByte.
+                        const auto filter = call.run >= 4 && !call.usesPending && shape.activity.eventTwoLayer ?
+                            writeRangeMask(shape, nodes.subspan(bit, call.run)) : std::string{};
+                        emit(call.dispatch(bit, filter));
                         bit += call.run - 1;
                         continue;
                     }
@@ -2722,11 +2986,13 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
                                    model.fileStem.substr(filePrefix.size()) + "\"};");
     addPhase(model.functions, "initialize_storage", shape.initialize, options.maxFunctionOps,
              model.provenanceGraph);
-    Code init{
-        "runtime_.reset();",
-        shape.activity.gsimByteDispatch ? "active_.fill(0xffU);" : "active_.fill(~std::uint64_t{0});",
-        "initialize_storage();"
-    };
+    Code init{"runtime_.reset();"};
+    if (shape.activity.gsimByteDispatch) {
+        for (auto& line : shape.initializeBytes) init.emplace_back(std::move(line));
+    } else {
+        init.emplace_back("active_.fill(~std::uint64_t{0});");
+    }
+    init.emplace_back("initialize_storage();");
     if (shape.activity.perfCounters) init.insert(init.begin() + 1, "perf_ = {};");
     if (shape.activity.eventTwoLayer) init.insert(init.end() - 1, "need_event_ = true;");
     if (shape.activity.eventBlockCount) init.insert(init.end() - 1, shape.activity.dirtyAllEvents());
@@ -2741,15 +3007,6 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         init.insert(init.end() - 1, "nonempty_.fill(~std::uint64_t{0});");
         if (const auto bits = shape.activity.slots.size() % activityWordBits)
             init.insert(init.end() - 1, "active_.back() = " + wordMask((uint64_t{1} << bits) - 1) + ";");
-    }
-    if (shape.activity.gsimByteDispatch && shape.activity.slots.size() % activityWordBits) {
-        const auto tail = shape.activity.slots.size() % activityWordBits;
-        const auto last = shape.activity.slots.size() / 8;
-        init.insert(init.end() - 1, "active_[" + std::to_string(last) + "] = " +
-            std::to_string((1U << (tail % 8)) - 1U) + "U;");
-        if (tail / 8 < 7)
-            init.insert(init.end() - 1, "std::fill(active_.begin() + " + std::to_string(last + 1) +
-                        ", active_.end(), std::uint8_t{0});");
     }
     if (options.dynamicCounts) {
         init.push_back("grh_count_exec_.fill(0);");
@@ -3312,15 +3569,30 @@ std::string ActivityPlan::valueChanged(std::size_t boundary) const
 
 std::string ActivityPlan::valueTableChanged(std::size_t row, std::size_t publisherSlot) const
 {
-    const auto arguments = bytePublicationArguments(publisherSlot);
     const auto& table = valueFallbacks.at(row);
     std::string result;
-    if (gsimByteDispatch && !dynamicCounts && publisherSlot != partition::noNode) {
+    auto local = table.words.size();
+    if (byteDispatch() && publisherSlot != partition::noNode) {
         const auto word = publisherSlot / activityWordBits;
         const auto it = std::ranges::lower_bound(table.words, word, {}, &WordMask::word);
-        if (it != table.words.end() && it->word == word)
+        if (it != table.words.end() && it->word == word) {
             result = publishBytes(*it, {}, publisherSlot, ByteSource::Constant) + "\n";
+            local = static_cast<std::size_t>(it - table.words.begin());
+        }
     }
+    if (byteDispatch() && !table.backward) {
+        // A shared row may have different publishers. Split at the one word
+        // handled above for this caller only, keeping the stored row intact.
+        const auto append = [&](std::size_t first, std::size_t last) {
+            if (first < last)
+                result += "activateValue(" + std::to_string(row) + ", " + std::to_string(first) +
+                          ", " + std::to_string(last) + ");\n";
+        };
+        append(0, local);
+        if (local < table.words.size()) append(local + 1, table.words.size());
+        return result;
+    }
+    const auto arguments = bytePublicationArguments(publisherSlot);
     if (table.backward)
         return result + continuationFlag(*this) + " |= activateBackwardValue(" + std::to_string(row) + arguments + ");\n";
     return result + "activateValue(" + std::to_string(row) + ", ~std::uint64_t{0}" + arguments + ");\n";

@@ -189,6 +189,7 @@ void appendStateWordMasks(ActivityPlan& activity, std::size_t index, const parti
 {
     std::map<std::size_t, ActivityPlan::StateWordMask> byWord;
     for (const auto node : state.readers) {
+        if (activity.stickyEnable.contains(node)) continue;
         const auto reader = activity.slots[node];
         auto& mask = byWord[reader / activityWordBits];
         mask.word = reader / activityWordBits;
@@ -267,6 +268,7 @@ void planLeafReaders(const core::Graph& graph, const Schedule& schedule, Activit
             auto& array = entry->second;
             const auto leaf = fixedLeaf(graph, op, array.type);
             if (isRead(kind)) {
+                if (activity.stickyEnable.contains(node)) continue;
                 auto& targets = leaf ? array.fixed[*leaf] : array.wildcard;
                 targets[slot / activityWordBits] |= uint64_t{1} << (slot % activityWordBits);
             } else if (leaf) {
@@ -504,9 +506,11 @@ void planStraightGroup(std::vector<StraightPart>& parts, std::uint64_t mask, std
 } // namespace skeleton_detail
 
 ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedule& schedule,
-                               std::size_t threads, bool preciseRoundContinuation)
+                               std::size_t threads, bool preciseRoundContinuation,
+                               ActivityPlan::StickyEnables stickyEnable)
 {
     ActivityPlan activity;
+    activity.stickyEnable = std::move(stickyEnable);
     activity.eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     activity.preciseRoundContinuation = preciseRoundContinuation || activity.eventTwoLayer;
     activity.slots.resize(schedule.nodes.size());
@@ -530,7 +534,12 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedu
     }
     std::vector<ValueSet> reads(schedule.nodes.size());
     simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t node) {
-        reads[node] = activityReads(graph, schedule.nodes[node]);
+        if (const auto it = activity.stickyEnable.find(node); it != activity.stickyEnable.end()) {
+            for (const auto index : it->second)
+                reads[node].insert(schedule.boundaries[index].value);
+        } else {
+            reads[node] = activityReads(graph, schedule.nodes[node]);
+        }
     });
     const OperationSet eventOperations(schedule.cones.event.begin(), schedule.cones.event.end());
     // A pulse flowing through unused data or only into a fire operand is not observable.

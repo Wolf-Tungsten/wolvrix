@@ -1668,8 +1668,14 @@ using DecodeLookup = transform::emit::DecodeShape::Lookup;
 
 struct MixedDecoderFixture : EventTwoLayerFixture {
     static constexpr DecodeKeys offset{3, 4, 5, 6, 7, 8, 9, 10};
-    static constexpr DecodeKeys table{3, 4, 6, 7, 9, 10, 11, 13};
-    static constexpr DecodeKeys tree{3, 4, 23, 31, 47, 80, 128, 203};
+    // The contraction and packing fixtures have eight-bit inputs. The
+    // 16-bit slot-table endpoint 4099 would alias their first key, 3.
+    static constexpr DecodeKeys byteTable{3, 4, 6, 7, 9, 10, 11, 13};
+    static_assert(std::ranges::all_of(byteTable, [](unsigned key) { return key <= 0xff; }));
+    static constexpr DecodeKeys table{3, 4, 6, 7, 9, 10, 11, 4099};
+    static constexpr DecodeKeys hashed{3, 4, 23, 31, 47, 80, 128, 4100};
+    // 3 and 5171 collide for all eight multipliers at this table size.
+    static constexpr DecodeKeys tree{3, 4, 23, 31, 47, 80, 128, 5171};
     staged::NodeId mixed = staged::noNode;
     staged::NodeId backward = staged::noNode;
     staged::NodeId forward = staged::noNode;
@@ -1684,9 +1690,11 @@ struct MixedDecoderFixture : EventTwoLayerFixture {
     std::array<ValueId, staged::minDecodeRows> family(std::string_view name, ValueId index,
                                                       const DecodeKeys& keys) {
         std::array<ValueId, staged::minDecodeRows> rows{};
+        const auto width = graph.valueLogicalType(index).width;
         for (std::size_t i = 0; i < keys.size(); ++i) {
             const auto symbol = std::string(name) + "_" + std::to_string(i);
-            const auto key = constant(graph, symbol + "_key", 8, "8'd" + std::to_string(keys[i]));
+            const auto key = constant(graph, symbol + "_key", width,
+                                      std::to_string(width) + "'d" + std::to_string(keys[i]));
             rows[i] = compute(grh::op::eq, symbol, 1, {index, key});
         }
         return rows;
@@ -1694,20 +1702,20 @@ struct MixedDecoderFixture : EventTwoLayerFixture {
 
     explicit MixedDecoderFixture(const DecodeKeys& second) {
         const auto key = input(graph, "key", 8);
-        const auto secondKey = input(graph, "second_key", 8);
+        const auto secondKey = input(graph, "second_key", 16);
         const auto enable = input(graph, "enable");
         const auto show = input(graph, "show");
         const auto mirrorEnable = input(graph, "mirror_enable");
         const auto directEnable = input(graph, "direct_enable");
         const auto fullMask = input(graph, "write_mask", 16);
         const auto one = constant(graph, "one", 1, "1'b1");
-        const auto zeros = constant(graph, "zeros", 7, "7'd0");
+        const auto zeros = constant(graph, "zeros", 15, "15'd0");
         state(graph, "seed", logic(8), "8'h01");
         const auto seed = read(graph, "seed", logic(8));
         const auto firstIndex = compute(grh::op::bitXor, "first_index", 8, {key, seed});
         const auto first = family("first", firstIndex, offset);
-        const auto adjustment = compute(grh::op::concat, "second_adjustment", 8, {zeros, first[0]});
-        const auto secondIndex = compute(grh::op::bitXor, "second_index", 8, {secondKey, adjustment});
+        const auto adjustment = compute(grh::op::concat, "second_adjustment", 16, {zeros, first[0]});
+        const auto secondIndex = compute(grh::op::bitXor, "second_index", 16, {secondKey, adjustment});
         const auto next = family("second", secondIndex, second);
         const auto rowMask = graph.createTemporaryValue(logic(16));
         const auto pack = op(graph, grh::op::concat, "pack_decoder_rows", {}, {rowMask});
@@ -2122,7 +2130,7 @@ void testEventContractionDecoders() {
     decoder("first_", key, MixedDecoderFixture::offset);
     const auto adjustment = fixture.compute(grh::op::concat, "adjustment", 8, {zero, rows.front()});
     const auto index = fixture.compute(grh::op::bitXor, "second_index", 8, {secondKey, adjustment});
-    decoder("second_", index, MixedDecoderFixture::table);
+    decoder("second_", index, MixedDecoderFixture::byteTable);
     const auto packed = graph.createTemporaryValue(logic(16));
     const auto pack = op(graph, grh::op::concat, "pack", {}, {packed});
     for (const auto row : rows)
@@ -2347,7 +2355,7 @@ void testEventPackingDecoders() {
     decoder("first_", key, MixedDecoderFixture::offset);
     const auto adjustment = fixture.compute(grh::op::concat, "adjustment", 8, {zero, rows.front()});
     const auto index = fixture.compute(grh::op::bitXor, "second_index", 8, {secondKey, adjustment});
-    decoder("second_", index, MixedDecoderFixture::table);
+    decoder("second_", index, MixedDecoderFixture::byteTable);
     // Eight candidates establish each family, while three demanded rows per
     // family keep its constants and the remaining semantic nodes within K=15.
     const auto packed = graph.createTemporaryValue(logic(6));
@@ -2523,6 +2531,28 @@ void checkMixedDecoderRun(MixedDecoderFixture& fixture, const staged::Schedule& 
         require(statement != shape.nodes[fixture.mixed].end() &&
                 statement->additionalOperations.size() + 1 == bank.rows.size(),
                 "A decoder statement must cover every row operation");
+        if (bank.lookup == DecodeLookup::SlotTable) {
+            require(bank.span == 4096 && bank.slots.size() == 4097 && bank.slots[2] == 0 &&
+                    bank.slots.back() == bank.rows.size() &&
+                    statement->code.find("std::uint8_t slots[]") != std::string::npos,
+                    "Expected a compact slot table including both endpoints and holes");
+            auto broken = shape;
+            broken.decodeFamilies[id].slots[2] = 1;
+            require(!staged::verifyShape(graph, schedule, broken, 1, &local).empty(),
+                    "A decoder hole cannot select a row");
+        } else if (bank.lookup == DecodeLookup::HashedSlots) {
+            require(bank.span == 4097 && bank.slots.size() == 64 && bank.multiplier &&
+                    statement->code.find("constants[candidate] == input") != std::string::npos,
+                    "Sparse slots require a full key comparison");
+            auto broken = shape;
+            broken.decodeFamilies[id].multiplier ^= 2;
+            require(!staged::verifyShape(graph, schedule, broken, 1, &local).empty(),
+                    "A stale decoder hash passed verification");
+            broken = shape;
+            broken.decodeFamilies[id].slots.front() ^= 1;
+            require(!staged::verifyShape(graph, schedule, broken, 1, &local).empty(),
+                    "A stale hashed slot passed verification");
+        }
     }
     require(shape.decodeFamilies[0].lookup == DecodeLookup::Offset &&
             shape.decodeFamilies[1].lookup == secondLookup, "Fixture did not exercise the requested lookup forms");
@@ -2539,7 +2569,9 @@ void checkMixedDecoderRun(MixedDecoderFixture& fixture, const staged::Schedule& 
     for (std::size_t step = 0; step < selected.size(); ++step) {
         const auto selection = selected[step];
         const auto index = selection ? MixedDecoderFixture::offset[selection - 1] : 0;
-        const auto second = selection == 1 ? 2u : selection == 2 ? 4u : 5u;
+        // Probe both an empty slot and an unknown key aliasing the first row.
+        const auto miss = step == 0 && secondLookup == DecodeLookup::HashedSlots ? 5171u : 5u;
+        const auto second = selection == 1 ? 2u : selection == 2 ? 4u : miss;
         const Inputs inputs{{"key", index ^ 1u}, {"second_key", second},
                             {"enable", step != 2}, {"show", step == 2}, {"mirror_enable", 1},
                             {"direct_enable", 1}, {"write_mask", 0xffff}};
@@ -2589,12 +2621,14 @@ void checkMixedDecoderRun(MixedDecoderFixture& fixture, const staged::Schedule& 
 }
 
 void testMixedDecoders() {
-    for (const auto lookup : {DecodeLookup::SlotTable, DecodeLookup::SparseTree}) {
+    for (const auto lookup : {DecodeLookup::SlotTable, DecodeLookup::HashedSlots, DecodeLookup::SparseTree}) {
         const bool table = lookup == DecodeLookup::SlotTable;
-        MixedDecoderFixture fixture(table ? MixedDecoderFixture::table : MixedDecoderFixture::tree);
+        const bool hashed = lookup == DecodeLookup::HashedSlots;
+        MixedDecoderFixture fixture(table ? MixedDecoderFixture::table :
+                                    hashed ? MixedDecoderFixture::hashed : MixedDecoderFixture::tree);
         const auto schedule = fixture.mixedSchedule();
         for (const bool local : {true, false}) {
-            auto name = std::string(table ? "offset-slot-table" : "offset-sparse-tree") +
+            auto name = std::string(table ? "offset-slot-table" : hashed ? "offset-hashed-slots" : "offset-sparse-tree") +
                         (local ? "-local-switch" : "-legacy-switch");
             const auto maxOps = local ? 4u : 64u;
             const auto segmentMaxOps = local ? std::optional<std::size_t>(4) : std::nullopt;

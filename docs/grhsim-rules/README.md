@@ -137,7 +137,7 @@
 | `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints` | pass 路径空，驱动按入口决定是否写 | 校验通过时保存检查点 | `grhsim-simplify-verify`、`grhsim-partition-verify`、`grhsim-partition-verify-events`、`grhsim-partition-verify-plan` |
 | `-output`、香山 `--emit-cpp-dir` | pass 必填，香山脚本可推导 | 模型发射和发布目录，E-23 | `grhsim-emit` |
 | `GRHSIM_TRACK_PROVENANCE`、`LOGPERF_PROVENANCE` | 默认关，LogPerf 包装默认开 | FIRRTL 来源、覆盖与旁表，E-24 | — |
-| `--from-partition`、`--resume-from-flat-grh`、`--[no-]roundtrip-verify` | 默认关 | 检查点重放、扁平 GRH 恢复及往返核对，见[计划校验](emit-rules.md#校验清单) | — |
+| `--from-simplify`、`--from-partition`、`--resume-from-flat-grh`、`--[no-]roundtrip-verify` | 默认关 | 简化或分图检查点重放、扁平 GRH 恢复及往返核对，见[计划校验](emit-rules.md#校验清单) | — |
 | `WOLVRIX_GRHSIM_COUNTS_PATH`、`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET`、`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` | 空、0、1 | 运行时快照目录前缀与周期对齐，E-09 | — |
 | `GRHSIM_MODEL_PCH`、`CXX`、`CXXFLAGS`、`CPPFLAGS`、`AR` | 见发射表 | 生成模型的构建入口，E-25 | — |
 

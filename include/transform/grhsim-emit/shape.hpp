@@ -92,6 +92,9 @@ struct ActivityPlan {
     };
 
     std::vector<std::size_t> slots; // Compute position by stage-two node.
+    // Only these boundary indices wake a sticky sink. State writer bits are retained.
+    using StickyEnables = std::unordered_map<partition::NodeId, std::vector<std::size_t>>;
+    StickyEnables stickyEnable;
     std::vector<std::uint64_t> topWordMask; // Event mode only, indexed by activity word.
     std::unordered_set<core::ValueId, core::ValueIdHash> eventInputs;
     using ValueBlocks = std::unordered_map<core::ValueId, Blocks, core::ValueIdHash>;
@@ -188,7 +191,7 @@ struct ReadShapeStats {
 };
 
 struct DecodeShape {
-    enum class Lookup { Offset, SlotTable, SparseTree };
+    enum class Lookup { Offset, SlotTable, HashedSlots, SparseTree };
     struct Branch {
         std::uint64_t bit;
         std::size_t zero;
@@ -209,6 +212,7 @@ struct DecodeShape {
     Lookup lookup = Lookup::Offset;
     std::uint64_t first = 0;
     std::uint64_t span = 0;
+    std::uint64_t multiplier = 0;
     std::vector<std::uint32_t> slots;
     std::vector<Branch> branches;
 };
@@ -234,8 +238,15 @@ struct SamplingShape {
 
 struct Shape {
     struct PrivateWrites {
+        struct Control {
+            std::string cell;
+            bool high;
+            bool operator==(const Control&) const = default;
+        };
         std::size_t flushBeforeClose = partition::noNode;
         std::string index, other;
+        // Checked inside a shared mask helper only. Never gate dispatch.
+        std::vector<Control> controls;
         std::uint64_t first = 0, end = 0;
     };
     struct NodeSegments {
@@ -271,6 +282,7 @@ struct Shape {
     std::vector<std::string> publicMembers;
     std::vector<std::string> members;
     std::vector<std::string> declarations;
+    std::vector<std::string> initializeBytes; // All real slots active, trailing padding clear.
     std::vector<Statement> initialize;
     std::vector<Statement> input;
     std::vector<Statement> event;

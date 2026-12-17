@@ -52,7 +52,7 @@
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 旧模式的基础调度校验，通过后可保存检查点 | [校验清单](#校验清单) |
 | `grhsim-partition-verify-events` | `lib/transform/grhsim-partition/verify-events.cpp`、`verify-events-order.cpp`、`events.cpp`、`passes.cpp` | `event-two-layer` 的基础调度校验，通过后可保存检查点 | [事件校验清单](#事件校验清单) |
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp`、`passes.cpp`、`include/transform/grhsim-partition/local.hpp` | 按模式准备阶段三的 `LocalPlan` | P-13，调用 S-11、S-13、S-14、S-16、S-23、S-24 |
-| `grhsim-partition-shape` | `lib/transform/grhsim-partition/shape.cpp`、`skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/shape.hpp` | 准备阶段三的调度，规划存储、守卫、活动与求值形态，生成 `Shape` | P-14～P-23，调用 S-16、S-25 和固定代码生成映射 |
+| `grhsim-partition-shape` | `lib/transform/grhsim-partition/shape.cpp`、`skeleton.cpp`、`sticky-enable.cpp`、`passes.cpp`、`include/transform/grhsim-partition/shape.hpp` | 准备阶段三的调度，规划存储、守卫、活动与求值形态，生成 `Shape` | P-14～P-23，调用 S-16、S-25 和固定代码生成映射 |
 | `grhsim-partition-verify-plan` | `lib/transform/grhsim-partition/verify-plan.cpp`、`passes.cpp` | 按模式复核调度、局部计划及形态。事件模式按实际成员和 `sn_event` 重放。通过后可保存检查点 | [计划校验清单](emit-rules.md#校验清单) |
 | `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/skeleton.cpp`、`passes.cpp`、`include/transform/grhsim-partition/skeleton.hpp` | 两种模式消费已验证的形态，规划骨架及翻译单元，生成各自求值入口 | P-23～P-25，消费 P-14 的回退行 |
 
@@ -419,10 +419,16 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 ### P-14 规划值和状态的活动行及续轮
 
+- **使能保持激活**　仅在 `event-two-layer` 的 `gsim-byte` 路径且关闭动态计数、性能计数、状态采样和溯源时规划。候选箱的 `sn_event` 只有一个规范边沿检测器。每个写口的操作数依次为该检测器的脉冲、使能、可选的数组下标、数据、可选的掩码。只接受寄存器的标量或数组写口，目标无 NBA，且唯一写箱为本箱。其余成员只能是可局部删除的纯计算或状态读，结果不得成为边界、输出或被箱外使用。排除系统调用、系统函数、固定点、解码族所在箱和分段箱。若实际生成的正文触发分段限制，则撤销该箱的优化并重建活动行与发布代码。
+- **使能集合**　从每个写使能沿箱内定义至多回溯 10 层，在非本箱产生的非常量持久边界停止。只接受 1～64 位二态逻辑标量。集合全零须能推出该写使能为零。赋值、归约或及与零不等比较可沿数据端继续。按位与、逻辑与和假臂为零的选择器可取一个充分因子，优先全部来自至少 8 行的解码族，其次依次比较最大扇出、边界数、扇出总和及边界编号序，取较小者。按位或和逻辑或要求两侧均成立并取并集。反相、状态读、常使能及无法证明的写口拒绝优化。各写口集合并为 `E`，要求 1～4 个不同边界。
+- **收益筛选**　每个 `E` 成员至多 32 个消费箱，限输入、与、选择器或至少 8 行的解码结果。去掉 `E` 与常量后，按不同边界及读状态计数。若 `E` 全来自上述解码行，至少省去 2 个来源。其余箱至少省去 4 个来源，且其中一个来源只有本箱读取或至少有 8 个读箱，省去 64 个以上来源时免查读箱数。扇出只用于估计收益。解码器的一热性限制同时选中的行数，地址保持时同一行仍可连续有效。
+- **活动行**　`ActivityPlan::stickyEnable` 按箱记录 `E` 的有序边界编号。该箱只出现在这些边界的读者掩码中，从状态读者及固定叶和动态地址读者中移除。保留写者、完整的调度依赖以及所有数据的持久存储。例 `write(posedge, bank_wen & sel, data)` 取 `E={sel}` 时，`data` 和 `bank_wen` 变化都不唤醒本箱。只要 `sel` 为真，箱在每个对应边沿执行并重新置位，仍检查完整写条件。初始化和置位见 E-19、E-21。
+- **相关代码**　`lib/transform/grhsim-partition/shape-decisions.hpp` · `StickyLimits`。 `lib/transform/grhsim-partition/sticky-enable.cpp` · `planStickyEnables`、`EnablePlanner::trace`、`EnablePlanner::profitable`、`EnablePlanner::plan`。 `lib/transform/grhsim-partition/skeleton.cpp` · `buildActivityPlan`、`appendStateWordMasks`、`planLeafReaders`。 `lib/transform/grhsim-partition/shape.cpp` · `planShape`、`planStorageAndScopes`。
+
 - **与缓存的关系** P-13 的装载缓存只替换箱内读取。65～128 位缓存要求当前节点不超过 1024 个成员，并排除 `planElements` 标记的元素值。成员数限制不能排除因源码预算而分段的节点。读写都在同一段时，缓存保留在段内。多个切片复用一个宽边界槽时，活动行仍按原边界规划。
 
 - **做什么** 将通知目标折成按槽排列的活动位行，选择内联掩码或共享表，并标出精确模式必须再求值一轮的情形。每个活动字覆盖 64 个 Compute 槽。
-- **何时适用** 值行按登记的消费者过滤，保留成员实际从运行时操作数读取的槽。`isEvent` 分类的事件操作跳过首槽的门，锁存写保留使能槽，延迟显示只检查去门后的调用使能。`event-two-layer` 排除值发布者自身的 Compute 槽。状态按其 Compute 读者和写者的并集计目标字数，正好只有写者身份的自身位从该写口的通知中扣除。NBA 写使用无槽哨兵，按整行读写者置位。
+- **何时适用** 值行按登记的消费者过滤，普通箱保留成员实际从运行时操作数读取的槽，使能保持箱只保留 `E` 对应的槽。`isEvent` 分类的事件操作跳过首槽的门，锁存写保留使能槽，延迟显示只检查去门后的调用使能。`event-two-layer` 排除值发布者自身的 Compute 槽。状态按过滤后的 Compute 读者和全部写者的并集计目标字数，正好只有写者身份的自身位从该写口的通知中扣除。NBA 写使用无槽哨兵，按整行读写者置位。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -431,14 +437,14 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
   | 值有 9 个或更多目标字 | 按边界顺序对相同 `(word, mask, backward)` 行复用索引，散列每步旋转 7 位再异或，碰撞时比整行。后向全零的行每字存 2 项，只按变化掩码置位。含后向位的行每字存 3 项，判变后置整行读者掩码并检查新增后向位。 |
   | 状态有至多 8 个目标字 | 内联读写并集，去掉只有写者身份的自身位，零字省略。 |
   | 状态有 9 个或更多目标字 | 连续表项存 `(word, readers OR writers)`，区间为 `[begin,begin+2*count)`。写者字以 `~writerBit OR readers` 屏蔽自身，其他字保留。NBA 用无槽哨兵，保留全部位。精确模式有更早字或写者字仍有后向位时用 `activateBackwardState`，前缀含所有更早字，有同字后向位则也含写者字。 |
-  | `event-two-layer` 活动与 `again` | 从 v2 的 `Boundary.consumers` 与 `State.readers/writers/nba` 恢复通知。值行仅含其他箱内的实际 Compute 读者。按 Compute 槽序与 `sn_event` 建立逐字 `topWordMask`。Compute 的续轮掩码取通知目标、`topWordMask` 与截至发布槽的位的交集，NBA 取通知目标与 `topWordMask` 的交集。两者均在交集中出现 `0 → 1` 时产生 `again`，其余目标仍保留活动位。 |
+  | `event-two-layer` 活动与 `again` | 从 v2 的 `Boundary.consumers` 与 `State.readers/writers/nba` 恢复通知。值行仅含其他箱内的实际 Compute 读者。使能保持箱只订阅 `E` 中的值，仍参与状态写者掩码。按 Compute 槽序与 `sn_event` 建立逐字 `topWordMask`。Compute 的续轮掩码取通知目标、`topWordMask` 与截至发布槽的位的交集，NBA 取通知目标与 `topWordMask` 的交集。两者均在交集中出现 `0 → 1` 时产生 `again`，其余目标仍保留活动位。 |
   | `event-two-layer` 的 `need_event` | 按 Event 锥操作数标记直接读取的输入和锥外 Compute 边界，按 Event 锥读口标记状态。改值即请求重新采样 Event。手工检查点的可观察边沿脉冲另外登记，在检测器命中后请求清零确认。 |
   | 旧精确续轮的值变化 | 有 Compute 生产者才计算后向位：更早字全字、同字至发布槽且含自身、更晚字为零，均与读者交集。只有新增有效后向位请求续轮，E-08 汇总各活动字的续轮请求。Event 使用了锥外 Compute 值且脉冲不可观察时，判变后要求 Event 重采样，即使没有 Compute 读者。 |
   | 旧精确续轮的状态变化或有门调用重新激活 | NBA 写、Event 读状态或脉冲可观察，任一使状态变化强制续轮，否则取新增有效后向位。求值入口的收敛条件见 E-05，通知与重新激活见 E-19。门控副作用调用仅在精确且脉冲不可观察时以自身后向位重新激活，其余重新激活只置活动位，可观察脉冲的确认轮由实际状态改动触发。传统状态通知直接置 `changed=true`。 |
 
   事件模式从检测器结果沿值用途追踪脉冲。若读入下游检测器、外部效果或状态写的数据路径，或供输出和 inout 的 `out`／`oe` 使用，则脉冲可观察。非锁存写及调用的槽 0 是门，且纯组合链只有到达上述用途才算可观察。旧精确模式仍沿 Event 内非检测器的使用传播，在其他数据用途出现时标记脉冲可观察。FixedPoint、Output 及写入独立于 Compute 存储的 Event 发布绕过边界传播，无掩码、无表且无需 Event 重采样时走普通存储。解码族使用自己的逐结果偏移及掩码表，仅发布变化的旧、新行。单个写口的多叶变化合为一次状态通知，节点内的重复通知可按 P-18 集中发布。
 - **参数** `inlineActivityWords=8`。`grhsim-partition-shape -round-continuation=legacy/precise` 默认 `legacy`，`emit.py --round-continuation` 和整机 `--event-staged-round-continuation` 缺省省略，`GRHSIM_EVENT_ROUND_CONTINUATION` 默认空。活动字寄存器选项见 P-25。
-- **例子** 槽 10 发布已变化的值，槽 3、4、20 实际读取。事件模式为三个槽都置位。若槽 3 为 `G`、槽 4 和 20 为 `⊤`，只有槽 4 从未活动变为活动会置 `again`。若 Event 锥也读取该锥外值，这次变化同时置 `need_event`。
+- **例子** 槽 10 发布已变化的值，普通槽 3、4、20 实际读取。事件模式为三个槽都置位。若槽 3 为 `G`、槽 4 和 20 为 `⊤`，只有槽 4 从未活动变为活动会置 `again`。若 Event 锥也读取该锥外值，这次变化同时置 `need_event`。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `activityReads`、`wordMasks`、`throughSlot`、`observesEventPulses`、`buildActivityPlan`、`appendStateWordMasks`、`ActivityPlan::stateMask`、`planStateTableChange`、`planStateActivityTable`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`。
 
 ### P-15 划分锥作用域并选择值存储和输出绑定
@@ -603,14 +609,15 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | `span < 2 × 行数` 且 `span+1 == 行数` | 在 `offset <= span` 时直接取 `offset+1`，越界为 0。 |
-  | `span < 2 × 行数` 且有孔 | 在 `offset <= span` 时查 `uint32_t` 槽表，空洞及越界为 0。 |
-  | `span >= 2 × 行数` | 用压缩二叉树，各区间按首尾常量异或的最高置位分叉，叶上的完整常量相等才返回序号。 |
+  | `span+1 == 行数` | 在 `offset <= span` 时直接取 `offset+1`，越界为 0。 |
+  | 有孔且满足 `span <= 4096` 或 `span < 2 × 行数` 之一 | 在 `offset <= span` 时查槽表，空洞及越界为 0。 |
+  | 其余族中行数不超过 512，且能找到无冲突乘数 | 槽数为行数向上取整到二次幂再乘 8。依次试 `0x9e3779b97f4a7c15 × (2i+1)`，`i=0..7`，取输入与乘数之积的低 64 位中最高的 `log2(槽数)` 位作槽号。所有常量都占不同槽才接受，空槽存 0。 |
+  | 其他情况 | 用压缩二叉树，各区间按首尾常量异或的最高置位分叉，叶上的完整常量相等才返回序号。 |
 
 - **作用域与存储** 每族全部结果按常量顺序占用连续的持久 `std::uint8_t` 槽，包含仅由同箱后续成员读取的行。局部规划保留这些结果及查找输入的定义。查找输入可取输入端口、持久边界或同箱前序成员的局部槽和跨段帧槽。在该族首个比较的成员位置生成一个语句，标明 `familyId`，主操作和 `additionalOperations` 按族内原成员序覆盖该族。该语句位于同箱输入生产之后及每个同箱消费者之前，普通成员的相对顺序、局部规划、守卫和通知继续适用。
-- **参数** 密度阈值为 `2 × 行数`，阶段三无独立参数。
-- **例子** 16 位输入与 `10,11,13,14,15,16,17,18` 的八条等值比较 → `offset=x−10`，槽表 `{1,2,0,3,4,5,6,7,8}`。`x=12` 时取 0。末值改成 100 则改用二叉树。若事件需求只保留比较 `x==13`，活跃族用 `Offset`，命中序号为 1。在 `[x=add(a,b), 比较族, y=xor(比较结果,c)]` 内先算 `x`，再查找并更新持久结果，最后由 `y` 读取该槽。族成员跨箱时校验拒绝。
-- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planDecoder`、`planDecoderLookup`。
+- **参数** 跨度阈值为 4096，密度阈值为 `2 × 行数`，阶段三无独立参数。
+- **例子** 16 位输入与 `10,11,13,14,15,16,17,18` 的八条等值比较 → `offset=x−10`，槽表 `{1,2,0,3,4,5,6,7,8}`。`x=12` 时取 0。末值改成 4106 时仍用槽表，最后一项为 8。若事件需求只保留比较 `x==13`，活跃族用 `Offset`，命中序号为 1。在 `[x=add(a,b), 比较族, y=xor(比较结果,c)]` 内先算 `x`，再查找并更新持久结果，最后由 `y` 读取该槽。族成员跨箱时校验拒绝。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planDecoder`、`planDecoderLookup`、`hashDecoderRows`。
 - **相关代码** `include/transform/grhsim-emit/shape.hpp` · `DecodeShape`；`lib/transform/grhsim-emit/shape.cpp` · `lowerDecoder`、`decoderLookup`。
 
 ### P-23 按规模切分连续语句、超节点和调用
@@ -654,6 +661,8 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `planValueActivityTables`、`planStateActivityTable`、`activityTableShardSize`、`planActivityTable`、`planMaskRows`、`skeletonAgenda`、`planTranslationUnits`、`planFunctionGroups`、`planTableGroups`；`lib/transform/grhsim-partition/passes.cpp` · `applySkeletonOption`。
 
 ### P-25 规划 Compute 活动字的扫描与调用
+
+- **保持激活的槽**　P-14 的使能保持箱只有一个门。资格命中时先读清相应活动位，重新置位只对以后的边沿生效。此类箱不生成写尾范围元数据，避免在取出活动位后被范围筛掉。
 
 - **做什么** 为每个 Compute 活动字选择扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。执行槽前清除其活动位，门关闭时保留该位，刚唤醒的靠后槽可在本轮执行，越过的槽等下轮。
 - **何时适用** 槽按 `ActivityPlan.slots` 的 Compute 顺序每 64 个分一字。旧模式以事件门文本为键将相同门槽的位按位或，按门文本升序合成资格掩码 `eligible`。空门用 `true`（包括解码族），真门项直接置位，其余以三目表达式选掩码或零；多检测器门按门列表顺序用逻辑或连接。

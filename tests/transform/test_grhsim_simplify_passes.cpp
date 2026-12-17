@@ -238,6 +238,57 @@ void checkDeadOperationBatch()
             "Default elimination did not apply a value-only batch");
 }
 
+void checkUnsignedZeroComparison()
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    const auto input = [&](std::string_view name, bool sign, LogicDomain domain) {
+        const auto v = graph.createValue(graph.internSymbol(name), {ValueType::Logic, 97, sign, domain, {}});
+        graph.bindInputPort(name, v);
+        return v;
+    };
+    const auto x = input("x", false, LogicDomain::TwoState);
+    const auto s = input("s", true, LogicDomain::TwoState);
+    const auto z = input("z", false, LogicDomain::FourState);
+    const auto zero = [&](bool sign) {
+        const auto v = graph.createTemporaryValue({ValueType::Logic, 8, sign, LogicDomain::TwoState, {}});
+        const auto op = graph.createTemporaryOperation(grh::op::constant);
+        graph.addResult(op, v);
+        graph.setAttr(op, "constValue", std::string("8'h0"));
+        return v;
+    };
+    const auto u0 = zero(false), s0 = zero(true);
+    const auto compare = [&](std::string_view name, OperationKind kind, ValueId a, ValueId b) {
+        const auto op = graph.createTemporaryOperation(kind);
+        const auto result = graph.createTemporaryValue({ValueType::Logic, 1, false, graph.valueDomain(a), {}});
+        graph.addOperand(op, a);
+        graph.addOperand(op, b);
+        graph.addResult(op, result);
+        graph.bindOutputPort(name, result);
+        return op;
+    };
+    const auto lt = compare("lt", grh::op::lt, x, u0);
+    const auto ge = compare("ge", grh::op::ge, x, u0);
+    const auto gt = compare("gt", grh::op::gt, s0, x);
+    const auto le = compare("le", grh::op::le, u0, s);
+    const auto signedLt = compare("signed_lt", grh::op::lt, s, s0);
+    const auto maybeZero = compare("nonpositive", grh::op::le, x, u0);
+    const auto fourState = compare("four_state", grh::op::ge, z, u0);
+    run(design, "grhsim-simplify-import");
+    const auto size = graph.operations().size();
+    require(run(design, "grhsim-simplify-fold", {"-require-dead-operation"}) && graph.operations().size() == size,
+            "An in-place range fold must count as a change with all producers live");
+    for (const auto op : {lt, ge, gt, le}) {
+        require(graph.opKind(op) == grh::op::constant && graph.opOperands(op).empty() &&
+                readAttribute<std::string>(graph, op, "constValue") == (op == ge || op == le ? "1'h1" : "1'h0"),
+                "Wrong unsigned comparison at the lower bound");
+    }
+    require(graph.opKind(signedLt) == grh::op::lt && graph.opKind(maybeZero) == grh::op::le &&
+            graph.opKind(fourState) == grh::op::ge && !run(design, "grhsim-simplify-fold"),
+            "Signed, four-state or data-dependent comparisons must survive");
+}
+
 void checkProjection()
 {
     Design design;
@@ -516,6 +567,154 @@ void checkBooleanMux()
     for (const auto operation : {ordinary, output, attributed, declared, four, signedData, wide})
         require(graph.opKind(operation) == grh::op::mux, "An ineligible mux must stay intact");
     require(!simplify::cheapenGraph(graph, 1), "Boolean mux simplification must converge");
+}
+
+void checkPackedMaskedWords()
+{
+    enum class Case { Full, ShareSlice, ShareTerm, Declared, Port, Order, Control, Data, Custom, Signed, Four };
+    for (const auto test : {Case::Full, Case::ShareSlice, Case::ShareTerm, Case::Declared, Case::Port,
+                            Case::Order, Case::Control, Case::Data, Case::Custom, Case::Signed, Case::Four}) {
+        Design design;
+        StateFixture f(design);
+        auto& g = f.graph;
+        auto bit = f.bit, word = f.byte;
+        if (test == Case::Signed) word.isSigned = true;
+        if (test == Case::Four) bit.domain = word.domain = LogicDomain::FourState;
+        const auto a = f.input("a", word), b = f.input("b", word);
+        const auto e = f.input("e", bit), h = f.input("h", bit);
+        unsigned next = 0;
+        const auto make = [&](OperationKind kind, std::initializer_list<ValueId> args) {
+            const auto op = g.createOperation(kind, g.internSymbol("node_" + std::to_string(next++)));
+            const auto value = g.createTemporaryValue(bit);
+            g.replaceOperands(op, {args.begin(), args.size()});
+            g.addResult(op, value);
+            return value;
+        };
+        std::vector<ValueId> lanes;
+        for (int64_t i = 7; i >= 0; --i) {
+            const auto slice = [&](ValueId data, int64_t offset) {
+                const auto v = make(grh::op::sliceStatic, {data});
+                g.setAttr(g.valueDef(v), "sliceStart", offset);
+                g.setAttr(g.valueDef(v), "sliceEnd", offset);
+                return v;
+            };
+            const auto s = slice(test == Case::Data && i == 3 ? b : a, test == Case::Order && i == 2 ? 1 : i);
+            const auto x = make(grh::op::bitAnd, {test == Case::Control && i == 1 ? h : e, s});
+            const auto y = make(grh::op::bitAnd, {slice(b, i), h});
+            if (i == 5) {
+                if (test == Case::ShareSlice) g.bindOutputPort("tap", s);
+                if (test == Case::ShareTerm) g.bindOutputPort("tap", make(grh::op::bitNot, {x}));
+                if (test == Case::Port) g.bindOutputPort("tap", x);
+                if (test == Case::Declared) g.addDeclaredSymbol(g.operationSymbol(g.valueDef(x)));
+                if (test == Case::Custom) g.setAttr(g.valueDef(x), "custom", true);
+            }
+            lanes.push_back(make(grh::op::bitOr, {x, y}));
+        }
+        const auto result = g.createTemporaryValue(word);
+        const auto concat = f.op(grh::op::concat, "join", {}, result);
+        g.replaceOperands(concat, lanes);
+        const auto out = g.createTemporaryValue(word);
+        f.op(grh::op::bitNot, "invert", {result}, out);
+        g.bindOutputPort("out", out);
+        const bool pack = test == Case::Full || test == Case::ShareSlice;
+        require(simplify::cheapenGraph(g, 2) == pack, "Wrong masked word selection");
+        if (!pack) {
+            require(g.opKind(concat) == grh::op::concat && std::ranges::equal(g.opOperands(concat), lanes),
+                    "A rejected masked word must be unchanged");
+            continue;
+        }
+        require(g.opKind(concat) == grh::op::bitOr, "A multi-hot selection needs both terms");
+        for (std::size_t j = 0; j != 2; ++j) {
+            const auto mask = g.valueDef(g.opOperands(concat)[j]);
+            const auto args = g.opOperands(mask);
+            require(g.opKind(mask) == grh::op::mux && args[0] == (j ? h : e) && args[1] == (j ? b : a) &&
+                    readAttribute<std::string>(g, g.valueDef(args[2]), "constValue") == "8'h0",
+                    "Packed mask must select the exact input or a full-width zero");
+        }
+        require(g.operations().size() == (test == Case::ShareSlice ? 6 : 5), "Unexpected scalar remnants");
+        require(!simplify::cheapenGraph(g, 1), "Masked word packing must converge");
+    }
+}
+
+void checkShiftNetworks()
+{
+    enum class Case { Left, RightFill, Tap, WrongLane, DifferentPad, SwapDirection, DuplicateBit,
+                      Intermediate, Public, ChangedDistance, ReversedBase, AttributedSelect,
+                      FourStateIndex, SignedIndex, ArrayOutput };
+    for (const auto test : {Case::Left, Case::RightFill, Case::Tap, Case::WrongLane, Case::DifferentPad,
+                            Case::SwapDirection, Case::DuplicateBit, Case::Intermediate, Case::Public,
+                            Case::ChangedDistance, Case::ReversedBase, Case::AttributedSelect,
+                            Case::FourStateIndex, Case::SignedIndex, Case::ArrayOutput}) {
+        Design design;
+        StateFixture f(design);
+        auto& g = f.graph;
+        const auto type = [](int32_t w) { return LogicalType{ValueType::Logic, w, false, LogicDomain::TwoState, {}}; };
+        const auto make = [&](OperationKind kind, std::initializer_list<ValueId> operands, int32_t width = 1) {
+            const auto operation = g.createTemporaryOperation(kind);
+            g.replaceOperands(operation, {operands.begin(), operands.size()});
+            const auto v = g.createTemporaryValue(type(width));
+            g.addResult(operation, v);
+            return v;
+        };
+        const auto bit = [&](ValueId value, int64_t i) {
+            const auto v = make(grh::op::sliceStatic, {value});
+            g.setAttr(g.valueDef(v), "sliceStart", i);
+            g.setAttr(g.valueDef(v), "sliceEnd", i);
+            return v;
+        };
+        constexpr int width = 9;
+        const auto data = f.input("data", type(width)), amount = f.input("amount", type(4));
+        const auto other = f.input("other", type(4)), fill = f.input("fill");
+        const auto zero = f.literal("zero", f.bit, "1'b0");
+        std::vector<ValueId> rows;
+        for (int i = 0; i < width; ++i)
+            rows.push_back(bit(data, test == Case::ReversedBase ? width - 1 - i : i));
+        for (int k : {3, 2, 1, 0}) {
+            const int count = 1 << k;
+            const bool left = test != Case::RightFill && !(test == Case::SwapDirection && k == 1);
+            const auto sel = bit((test == Case::ChangedDistance && k == 0) ? other : amount,
+                                 test == Case::DuplicateBit && k == 0 ? 1 : k);
+            if (test == Case::AttributedSelect && k == 1) g.setAttr(g.valueDef(sel), "custom", true);
+            const auto start = rows.size() - width;
+            ValueId mask;
+            if (test == Case::RightFill && count > 1) {
+                const auto ones = f.literal("ones" + std::to_string(k), type(count),
+                                            std::to_string(count) + "'b" + std::string(count, '1'));
+                const auto zeros = f.literal("zeros" + std::to_string(k), type(count),
+                                             std::to_string(count) + "'b0");
+                mask = make(grh::op::mux, {fill, ones, zeros}, count);
+            }
+            for (int j = 0; j < width; ++j) {
+                const int src = left ? j - count : j + count;
+                auto t = src >= 0 && src < width ? rows[start + src] : zero;
+                if (test == Case::RightFill && src >= width)
+                    t = count == 1 ? fill : bit(mask, src - width);
+                if (test == Case::DifferentPad && j == 0 && k == 0) t = fill;
+                if (test == Case::WrongLane && j == 6 && k == 1) t = rows[start + 3];
+                rows.push_back(make(grh::op::mux, {sel, t, rows[start + j]}));
+            }
+        }
+        if (test == Case::Tap) g.bindOutputPort("tap", rows[width]);
+        std::ranges::reverse(rows);
+        const auto packed = make(grh::op::concat, {}, width * 5);
+        g.setValueLogicalType(packed, {ValueType::Logic, width * 5, false, LogicDomain::TwoState, {5}});
+        g.replaceOperands(g.valueDef(packed), rows);
+        if (test == Case::ArrayOutput) g.bindOutputPort("array_tap", packed);
+        auto indexType = type(test == Case::SignedIndex ? 4 : 3);
+        if (test == Case::SignedIndex) indexType.isSigned = true;
+        if (test == Case::FourStateIndex) indexType.domain = LogicDomain::FourState;
+        const auto index = f.literal("index", indexType, test == Case::Intermediate ? "3'd3" :
+                                     test == Case::SignedIndex ? "4'sd4" : "3'd4");
+        const auto last = make(grh::op::sliceArray, {packed, index}, width);
+        g.bindOutputPort("result", test == Case::Public ? last : make(grh::op::bitNot, {last}, width));
+        simplify::cheapenGraph(g, 1);
+        const auto actual = g.opKind(g.valueDef(last));
+        const auto expected = test == Case::Left ? grh::op::shl :
+                              test == Case::RightFill ? grh::op::bitXor : grh::op::sliceArray;
+        require(actual == expected, "Wrong selection of a packed shift network");
+        if (test == Case::Left || test == Case::RightFill)
+            require(!simplify::cheapenGraph(g, 2), "Packed shifts must converge");
+    }
 }
 
 void checkDeclaredStateLiveness()
@@ -1610,9 +1809,12 @@ int main()
         checkArithmeticPrefixes();
         checkElimination();
         checkBooleanMux();
+        checkPackedMaskedWords();
+        checkShiftNetworks();
         checkDeclaredStateLiveness();
         checkBadGraph();
         checkDeadOperationBatch();
+        checkUnsignedZeroComparison();
         checkProjection();
         checkOptimizations();
         checkEventIdentities(false);

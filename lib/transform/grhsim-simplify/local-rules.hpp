@@ -23,6 +23,7 @@ inline bool nativeScalar(const core::Graph& graph, core::ValueId value)
 
 std::optional<slang::SVInt> logicConstant(const core::Graph& graph, core::ValueId value);
 bool constantZero(const core::Graph& graph, core::ValueId value);
+std::optional<bool> unsignedZeroComparison(const core::Graph& graph, core::OperationId operation);
 bool constantEnable(const core::Graph& graph, core::ValueId value);
 bool removableLocally(const core::Graph& graph, core::OperationId operation);
 

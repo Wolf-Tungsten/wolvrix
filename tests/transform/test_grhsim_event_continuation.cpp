@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -22,11 +24,244 @@ struct TaskRecorder {
     void task(std::string_view, std::initializer_list<int>) { ++calls; }
 };
 
+} // namespace
+
 #include "grhsim_event_continuation_generated.hpp"
+
+namespace {
 
 void expect(bool ok, std::string_view context)
 {
     if (!ok) throw std::runtime_error(std::string(context));
+}
+
+std::string dumpRegisters(auto& model)
+{
+    const std::filesystem::path directory(WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR);
+    std::filesystem::create_directories(directory);
+    const auto path = directory / "registers.txt";
+    std::FILE* stream = std::fopen(path.string().c_str(), "w+b");
+    expect(stream, "Cannot open state dump");
+    model.dumpState(stream);
+    const auto size = std::ftell(stream);
+    expect(size > 0, "Expected a nonempty state dump");
+    std::rewind(stream);
+    std::string text(static_cast<std::size_t>(size), '\0');
+    const auto read = std::fread(text.data(), 1, text.size(), stream);
+    expect(std::fclose(stream) == 0 && read == text.size(), "Incomplete state dump");
+    return text;
+}
+
+template<unsigned Width, class Reference, class Packed>
+void checkMaskedWord()
+{
+    Reference reference;
+    Packed packed;
+    reference.init();
+    packed.init();
+    constexpr uint64_t mask = (1ULL << Width) - 1;
+    uint64_t held = 0;
+    for (unsigned cycle = 0; cycle < 256; ++cycle) {
+        const auto drive = [&](auto& p) {
+            p.enable = (cycle & 4) != 0;
+            p.plain = cycle % 11 != 5;
+            p.other = (cycle & 2) != 0;
+            p.we = cycle % 9 != 1;
+            p.x = (cycle * 0x97c62f97ULL) & mask;
+            p.y = (1ULL << (cycle % Width));
+            p.z = (cycle * 0x5813ecb1ULL) & mask;
+            if constexpr (Width == 5) {
+                p.distance = (cycle >> 2) & 7;
+                p.fill = (cycle >> 5) & 1;
+            }
+        };
+        drive(reference.model_);
+        drive(packed.model_);
+        for (unsigned step = 0; step < 3; ++step) {
+            auto& p = packed.model_;
+            reference.model_.clock = p.clock = step != 0;
+            if (step == 1 && p.we) {
+                held = (p.enable && p.plain ? ~(p.x ^ p.y) & mask : 0) | (p.other ? p.z : 0);
+                if constexpr (Width == 5) {
+                    for (unsigned j = 0; j < p.distance; ++j)
+                        held = (held >> 1) | (uint64_t{p.fill} << 4);
+                }
+            }
+            if (step == 2) reference.model_.x = p.x ^= mask;
+            reference.eval();
+            packed.eval();
+            expect(reference.model_.observed == held && p.observed == held, "Masked word port mismatch");
+            expect(dumpRegisters(reference) == dumpRegisters(packed), "Masked word state mismatch");
+        }
+    }
+}
+
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 2048
+template<unsigned Width, bool Left, class Reference, class Packed>
+void checkWideShift()
+{
+    using Word = unsigned _BitInt(Width);
+    constexpr unsigned distances = std::bit_ceil(Width);
+    Reference reference;
+    Packed packed;
+    reference.init();
+    packed.init();
+    Word held = 0;
+    // First cover every distance with both fills. Then exercise write holds.
+    for (unsigned cycle = 0; cycle < 3 * distances; ++cycle) {
+        const auto drive = [&](auto& p) {
+            p.enable = cycle % 3 != 0;
+            p.plain = cycle % 11 != 5;
+            p.we = cycle < 2 * distances || cycle % 5 > 1;
+            p.distance = (cycle * 73U) % distances;
+            if constexpr (!Left) p.fill = (cycle / distances) & 1;
+            const Word bits = cycle * 0x9e3779b97f4a7c15ULL;
+            p.x = bits ^ (bits << (Width - 64));
+            p.y = Word{1} << (cycle % Width);
+            p.z = ~bits ^ (bits << (Width / 2));
+        };
+        drive(reference.model_);
+        drive(packed.model_);
+        for (unsigned step = 0; step < 3; ++step) {
+            auto& p = packed.model_;
+            reference.model_.clock = p.clock = step != 0;
+            if (step == 1 && p.we) {
+                held = p.enable && p.plain ? ~(p.x ^ p.y) : p.z;
+                for (unsigned j = 0; j < p.distance; ++j) {
+                    if constexpr (Left) held <<= 1;
+                    else held = (held >> 1) | (Word{p.fill} << (Width - 1));
+                }
+            }
+            if (step == 2) reference.model_.x = p.x = static_cast<Word>(~p.x);
+            reference.eval();
+            packed.eval();
+            expect(reference.model_.observed == held && p.observed == held, "Wide shift port mismatch");
+            expect(dumpRegisters(reference) == dumpRegisters(packed), "Wide shift state mismatch");
+            expect(packed.perf_.evalCount == cycle * 3 + step + 1 &&
+                   reference.perf_.evalCount == packed.perf_.evalCount &&
+                   reference.perf_.totalRoundCount == packed.perf_.totalRoundCount &&
+                   reference.perf_.touchedWriteCount == packed.perf_.touchedWriteCount,
+                   "Wide shift changed evaluation, round or write counters");
+        }
+    }
+}
+#endif
+
+void checkStickyEntries()
+{
+    StickyEntries model;
+    auto& ports = model.model_;
+    model.init();
+    expect(model.active_[0] == 255 && model.active_[1] == 255 && model.active_[2] == 127 &&
+           model.active_[3] == 0, "Sticky initialization must cover all real slots only");
+    model.prime(); // No input transition can wake entry zero.
+    ports.count = true;
+    ports.plain = true;
+    bool previous = false, selected = false, merged = false;
+    std::array<bool, 5> held{};
+    for (unsigned cycle = 0; cycle < 36; ++cycle) {
+        const bool enabled = (cycle >= 8 && cycle < 12) || (cycle >= 25 && cycle < 32);
+        ports.en1 = ports.en7 = ports.en15 = enabled;
+        ports.en20 = (cycle & 2) != 0;
+        ports.en22 = (cycle & 8) != 0;
+        ports.high_priority = (cycle & 4) != 0;
+        ports.low_priority = (cycle & 8) != 0;
+        ports.d0 = !(cycle & 1);
+        ports.d1 = !ports.d0;
+        ports.d2 = (cycle & 2) != 0;
+        ports.d3 = !ports.d2;
+        ports.d4 = cycle >= 4 && cycle < 20;
+        ports.clock = false;
+        model.eval();
+        if (cycle && enabled == previous) {
+            expect(model.active_[0] == (enabled ? 0x83 : 1) && model.active_[1] == (enabled ? 0x80 : 0),
+                   "Changing broadcast data woke dormant entries");
+        }
+        previous = enabled;
+        ports.clock = true;
+        model.eval();
+        expect(model.active_[0] == (enabled ? 0x83 : 1) && model.active_[1] == (enabled ? 0x80 : 0),
+               "Shared mask lost a sticky bit or retained a disabled entry");
+        expect((model.active_[2] & 0x70) == ((ports.en20 ? 0x10 : 0) | (ports.en22 ? 0x40 : 0)),
+               "Sparse rearming must preserve only the enabled rows in a mixed-clock byte");
+        expect(model.cell(0) == ports.d0 && model.cell(0, 1) == ports.d1 && model.cell(0, 2) == ports.d2 &&
+               model.cell(0, 3) == ports.d3 && model.cell(0, 4) == ports.d4,
+               "An initially high, constant enable must sample every edge");
+        if (enabled) held = {ports.d0, ports.d1, ports.d2, ports.d3, ports.d4};
+        for (unsigned row = 1; row < 16; ++row) {
+            const bool toggled = row == 1 || row == 7 || row == 15;
+            for (unsigned i = 0; i < held.size(); ++i)
+                expect(model.cell(row, i) == (toggled && held[i]), "Entry lost data or wrote while disabled");
+        }
+        if (ports.d4) selected = ports.d0;
+        expect(model.cell(16) == selected && (model.active_[2] & 1),
+               "A selected entry must stay armed while the other AND factor is low");
+        if (ports.low_priority) merged = ports.d0;
+        if (ports.high_priority) merged = ports.d1;
+        expect(ports.merged_out == merged && bool(model.active_[2] & 8) == (ports.high_priority || ports.low_priority),
+               "A merged tail must preserve write priority and rearm under either enable");
+        expect(model.primaryVisits == cycle + 1 && model.secondaryVisits == (cycle + 2) / 2 &&
+               ports.primary_out == bool((cycle + 1) & 1) && ports.secondary_out == bool(((cycle + 2) / 2) & 1),
+               "Derived clock resample repeated a primary edge or missed a secondary edge");
+        expect(!model.need_event_ && (model.active_[2] & 2), "Sticky rearm must wait for a fresh pulse");
+        const auto active = model.active_;
+        model.eval();
+        expect(active == model.active_ && model.primaryVisits == cycle + 1, "Stale pulse reran a sticky sink");
+    }
+    ports.plain = false;
+    ports.clock = false;
+    model.eval();
+    ports.clock = true;
+    model.eval();
+    expect(!(model.active_[2] & 1), "Falling selector did not put the factored sink to sleep");
+    ports.d4 = true;
+    ports.d0 = !selected;
+    model.eval();
+    expect(!(model.active_[2] & 1) && model.cell(16) == selected, "A dropped conjunct woke the sink");
+}
+
+void checkWriteRanges()
+{
+    WriteRanges model;
+    auto& ports = model.model_;
+    model.init();
+    std::array<std::uint8_t, 128> expected{};
+    for (unsigned n = 0; n < 8192; ++n) {
+        ports.hold = (n & 2048) != 0;
+        ports.index = n & 255;
+        ports.enable = (n & 256) != 0;
+        ports.clean = (n & 512) != 0;
+        ports.reset = (n & 1024) != 0;
+        ports.data = (n & 4) != 0;
+        ports.plain = !ports.data;
+        ports.clock = false;
+        model.eval();
+        // Overwrite the snapshot after p_input to test both full words
+        // and a changing subset. Never synthesize an inactive row.
+        ports.clock = true;
+        model.p_input();
+        model.p_event();
+        const auto bits = n < 4096 ? ~0ULL : (n + 1) * 0x9e3779b97f4a7c15ULL;
+        for (unsigned i = 0; i < 16; ++i)
+            model.active_[i] = static_cast<std::uint8_t>(bits >> (8 * (i % 8)));
+        for (unsigned i = 0; i < expected.size(); ++i) {
+            if (!(bits & (1ULL << (i % 64)))) continue;
+            if (ports.clean) expected[i] = 0;
+            if (ports.enable && !ports.hold) {
+                if (i < 64) {
+                    const unsigned delta = ports.index - (2U + 3U * i);
+                    if (delta < 3) expected[i] = delta == 1 ? ports.plain : ports.data;
+                } else {
+                    if (ports.index < i) expected[i] = ports.data;
+                    if (ports.index >= i + 1) expected[i] = ports.plain;
+                }
+            }
+            if (ports.reset) expected[i] = 0;
+        }
+        expect(!model.p_compute(true) && model.grh_state_0 == expected &&
+               std::ranges::all_of(model.active_, [](auto byte) { return byte == 0; }),
+               "Mask specialization dropped a live write, changed priority or left stale activity");
+    }
 }
 
 void checkDirtyCones()
@@ -134,6 +369,25 @@ void checkResult(const Model& model, bool again, const Words& active, bool expec
 {
     if (model.active_ != active || again != expectedAgain || model.need_event_ != needEvent)
         throw std::runtime_error(std::string(context) + " wrong (active, again, need_event)");
+}
+
+void checkWriteRunFlush()
+{
+    for (const bool enable : {false, true}) {
+        WriteRunContinuation model;
+        model.model_.enable = enable;
+        model.model_.private_0 = model.model_.private_4 = true;
+        model.model_.public_1 = model.model_.prefix = true;
+        model.p_input();
+        model.active_.fill(0);
+        model.runPublisher(slot(publisherWord, 24));
+        expect(model.flushes == unsigned(enable) && model.active_.back() == (enable ? 17 : 0),
+               "A disabled write run must skip the activity RMW, an enabled run must flush both changes");
+        model.active_.fill(0);
+        model.runPublisher(slot(publisherWord, 25));
+        expect(model.flushes == 1 + unsigned(enable) && model.active_.back() == (enable ? 34 : 32),
+               "A persistent prefix must publish even when all following writes are disabled");
+    }
 }
 
 template <class Model>
@@ -272,6 +526,15 @@ void checkModel(std::string_view name, bool observable = false)
 
 void testGrhsimEventContinuation()
 {
+    checkMaskedWord<35, ScalarWord, MaskedWord>();
+    checkMaskedWord<5, ScalarShift, PackedShift>();
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 2048
+    checkWideShift<164, true, ScalarWideLeft, PackedWideLeft>();
+    checkWideShift<110, false, ScalarWideRight, PackedWideRight>();
+#endif
+    checkStickyEntries();
+    checkWriteRanges();
+    checkWriteRunFlush();
     checkDirtyCones();
     checkModel<MemberWordContinuation>("member activity word");
     checkModel<LocalWordContinuation>("local activity word");

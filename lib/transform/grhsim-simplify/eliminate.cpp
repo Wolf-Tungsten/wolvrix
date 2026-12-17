@@ -11,6 +11,8 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 
+#include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -649,6 +651,13 @@ bool foldConstants(Graph& graph, std::size_t threads, bool keepDeclared)
                 return;
             const auto operands = graph.opOperands(operation);
             if (operands.empty()) return;
+            // A shared zero need not die. Dropping the other operand removes
+            // a runtime dependency even if the producer has other consumers.
+            if (const auto resultBit = unsignedZeroComparison(graph, operation)) {
+                constant(result) = Constant(1, *resultBit, graph.valueSigned(result));
+                folded[operation.index] = true;
+                return;
+            }
             bool removesOperand = false;
             for (const auto operand : operands) {
                 if (!constant(operand)) return;
@@ -1904,7 +1913,8 @@ bool eliminateGraph(Graph& graph, std::size_t threads, bool requireDeadOperation
 {
     bool changed = eliminateDeadCode(graph, threads, requireDeadOperation, keepDeclared);
     if (foldConstants(graph, threads, keepDeclared)) {
-        changed |= eliminateDeadCode(graph, threads, requireDeadOperation, keepDeclared);
+        eliminateDeadCode(graph, threads, requireDeadOperation, keepDeclared);
+        changed = true;
     }
     return changed;
 }
@@ -1959,9 +1969,300 @@ bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared)
     return canonicalizeEdgeDetectors(graph, keepDeclared) || shared;
 }
 
+namespace {
+
+bool plainBitSlice(const Graph& graph, OperationId slice)
+{
+    if (!slice || graph.opKind(slice) != op::sliceStatic || graph.opOperands(slice).size() != 1 ||
+        graph.opResults(slice).size() != 1) return false;
+    for (const auto attr : graph.opAttrRange(slice))
+        if (attr.key() != "sliceStart" && attr.key() != "sliceEnd" && semanticAttribute(attr.key())) return false;
+    return true;
+}
+
+// Return the source of a complete, increasing sequence of scalar projections.
+ValueId scalarWord(const Graph& graph, std::span<const ValueId> bits)
+{
+    ValueId word;
+    int64_t index = 0;
+    for (const auto bit : bits) {
+        const auto slice = graph.valueDef(bit);
+        if (!binaryBit(graph, bit) || graph.valueSigned(bit) || !plainBitSlice(graph, slice) ||
+            extractionOffset(graph, slice) != index) return {};
+        const auto source = graph.opOperands(slice).front();
+        if (word && word != source) return {};
+        word = source;
+        ++index;
+    }
+    if (!word || !scalarLogic(graph, word) || graph.valueSigned(word) || graph.valueWidth(word) != index)
+        return {};
+    return word;
+}
+
+// A fill is one repeated bit or a full-width selection of all ones and zero.
+ValueId shiftFill(const Graph& graph, std::span<const ValueId> pad)
+{
+    if (std::ranges::all_of(pad, [&](ValueId v) { return v == pad.front(); }))
+        return pad.front();
+    const auto packed = scalarWord(graph, pad);
+    if (!packed) return {};
+    const auto def = graph.valueDef(packed);
+    if (!def || graph.opKind(def) != op::mux) return {};
+    const auto args = graph.opOperands(def);
+    if (args.size() != 3 || !binaryBit(graph, args[0]) || graph.valueSigned(args[0]) ||
+        !graph.sameValueType(args[1], packed) || !graph.sameValueType(args[2], packed) ||
+        !allOnes(literal(graph, args[1])) || !zero(literal(graph, args[2]))) return {};
+    for (const auto attr : graph.opAttrRange(def))
+        if (semanticAttribute(attr.key())) return {};
+    return args[0];
+}
+
+struct ShiftNetwork {
+    ValueId input;
+    ValueId amount;
+    ValueId fill;
+    bool left = false;
+};
+
+// A private array of bit-sliced mux rows, of which only the last row is read.
+// Each row selects the previous row or the same row shifted by one power of two.
+std::optional<ShiftNetwork> shiftNetwork(const Graph& graph, OperationId read,
+                                         const std::vector<uint8_t>& protectedValue)
+{
+    const auto operands = graph.opOperands(read);
+    if (operands.size() != 2 || graph.opResults(read).size() != 1) return {};
+    const auto result = graph.opResults(read).front();
+    const auto width = graph.valueWidth(result);
+    const auto array = operands[0];
+    const auto shape = graph.valueShape(array);
+    if (!scalarLogic(graph, result) || graph.valueSigned(result) || width < 4 || width > maxFoldWidth ||
+        !scalarLogic(graph, operands[1]) || graph.valueSigned(operands[1]) ||
+        shape.size() != 1 || shape[0] < 3 || shape[0] > 13 ||
+        graph.valueType(array) != ValueType::Logic || graph.valueDomain(array) != LogicDomain::TwoState ||
+        graph.valueSigned(array) || graph.valueWidth(array) != width * shape[0] ||
+        !exclusivelyUsed(graph, protectedValue, array, read) || protectedValue[result.index] ||
+        extractionOffset(graph, read) != width * (shape[0] - 1)) return {};
+    const auto concat = graph.valueDef(array);
+    if (graph.opKind(concat) != op::concat || graph.opOperands(concat).size() != std::size_t(width * shape[0]))
+        return {};
+    for (const auto attr : graph.opAttrRange(read))
+        if (attr.key() != readConstantIndicesAttr && attr.key() != readInBoundsAttr && semanticAttribute(attr.key()))
+            return {};
+    for (const auto attr : graph.opAttrRange(concat))
+        if (semanticAttribute(attr.key())) return {};
+
+    const auto fields = graph.opOperands(concat);
+    const std::vector<ValueId> bits(fields.rbegin(), fields.rend());
+    ShiftNetwork plan;
+    plan.input = scalarWord(graph, std::span(bits).first(width));
+    if (!plan.input) return {};
+    const int32_t stages = static_cast<int32_t>(shape[0]) - 1;
+    std::unordered_set<OperationId, OperationIdHash> members{concat};
+    unsigned used = 0;
+    std::vector<ValueId> yes(width);
+    for (int32_t row = 1; row <= stages; ++row) {
+        const auto prev = std::span(bits).subspan((row - 1) * width, width);
+        ValueId select;
+        for (int32_t column = 0; column < width; ++column) {
+            const auto v = bits[row * width + column];
+            const auto def = graph.valueDef(v);
+            if (!def || graph.opKind(def) != op::mux || !binaryBit(graph, v) || graph.valueSigned(v) ||
+                protectedValue[v.index] || !members.insert(def).second) return {};
+            for (const auto attr : graph.opAttrRange(def))
+                if (semanticAttribute(attr.key())) return {};
+            const auto args = graph.opOperands(def);
+            if (args.size() != 3 || args[2] != prev[column] || !graph.sameValueType(v, args[1]) ||
+                !graph.sameValueType(v, args[0]) || (select && select != args[0])) return {};
+            select = args[0];
+            yes[column] = args[1];
+        }
+        const auto slice = graph.valueDef(select);
+        if (!plainBitSlice(graph, slice)) return {};
+        const auto amount = graph.opOperands(slice).front();
+        const auto bit = extractionOffset(graph, slice);
+        if (!scalarLogic(graph, amount) || graph.valueSigned(amount) || graph.valueWidth(amount) != stages ||
+            (plan.amount && plan.amount != amount) || !bit || *bit < 0 || *bit >= stages || (used & (1U << *bit)))
+            return {};
+        plan.amount = amount;
+        const int32_t count = 1 << *bit;
+        used |= count;
+        if (count >= width) return {};
+        const auto shifted = std::span(yes);
+        const bool left = std::ranges::equal(shifted.subspan(count), prev.first(width - count));
+        if ((!left && !std::ranges::equal(shifted.first(width - count), prev.subspan(count))) ||
+            (row > 1 && left != plan.left)) return {};
+        plan.left = left;
+        const auto fill = shiftFill(graph, left ? shifted.first(count) : shifted.last(count));
+        if (!fill || (plan.fill && fill != plan.fill)) return {};
+        plan.fill = fill;
+    }
+    for (const auto v : std::span(bits).subspan(width))
+        for (const auto& use : graph.valueUsers(v))
+            if (!members.contains(use.operation)) return {};
+    return plan;
+}
+
+bool packShiftNetworks(Graph& graph, const std::vector<uint8_t>& protectedValue, bool keepDeclared)
+{
+    std::vector<std::pair<OperationId, ShiftNetwork>> plans;
+    for (const auto read : graph.operations()) {
+        if (graph.opKind(read) != op::sliceArray) continue;
+        if (auto plan = shiftNetwork(graph, read, protectedValue)) plans.emplace_back(read, *plan);
+    }
+    std::vector<ValueId> dead;
+    for (const auto& [read, plan] : plans) {
+        const auto inputs = graph.opOperands(read);
+        dead.insert(dead.end(), inputs.begin(), inputs.end());
+        const auto concat = graph.valueDef(inputs.front());
+        const auto type = graph.valueLogicalType(graph.opResults(read).front());
+        core::detail::mergeFirrtlProvenance(graph, read, concat);
+        if (core::detail::firrtlProvenanceEnabled()) {
+            for (const auto v : graph.opOperands(concat))
+                core::detail::mergeFirrtlProvenance(graph, read, graph.valueDef(v));
+        }
+        graph.eraseAttr(read, readConstantIndicesAttr);
+        graph.eraseAttr(read, readInBoundsAttr);
+        const auto kind = plan.left ? op::shl : op::lShr;
+        if (zero(literal(graph, plan.fill))) {
+            graph.replaceOperands(read, std::array{plan.input, plan.amount});
+            graph.setOpKind(read, kind);
+            continue;
+        }
+        // XOR by the repeated fill bit converts a zero-filled shift to a
+        // constant-filled shift, including distances at least as large as W.
+        const auto make = [&](OperationKind opKind, std::initializer_list<ValueId> args) {
+            const auto op = graph.createTemporaryOperation(opKind);
+            const auto value = graph.createTemporaryValue(type);
+            graph.replaceOperands(op, {args.begin(), args.size()});
+            graph.addResult(op, value);
+            core::detail::mergeFirrtlProvenance(graph, op, read, true);
+            return value;
+        };
+        const auto ones = make(op::constant, {});
+        const auto zeros = make(op::constant, {});
+        graph.setAttr(graph.valueDef(ones), "constValue", std::to_string(type.width) + "'b" + std::string(type.width, '1'));
+        graph.setAttr(graph.valueDef(zeros), "constValue", std::to_string(type.width) + "'h0");
+        const auto mask = make(op::mux, {plan.fill, ones, zeros});
+        const auto shifted = make(kind, {make(op::bitXor, {plan.input, mask}), plan.amount});
+        graph.replaceOperands(read, std::array{shifted, mask});
+        graph.setOpKind(read, op::bitXor);
+    }
+    return reclaimStateOperands(graph, std::move(dead), keepDeclared);
+}
+
+// A postorder record represents the same point of every bit's reduction.
+// Leaves mask a complete word. Interior nodes preserve the original OR tree.
+struct MaskedWord {
+    std::vector<ValueId> lanes;
+    ValueId enable;
+    ValueId data;
+};
+
+bool collectMaskedWords(const Graph& graph, const std::vector<uint8_t>& protectedValue,
+                        ValueId result, std::span<const ValueId> lanes,
+                        std::vector<MaskedWord>& plan, unsigned depth)
+{
+    if (!depth) return false;
+    const auto first = graph.valueDef(lanes.front());
+    if (!first) return false;
+    const auto kind = graph.opKind(first);
+    if (kind != op::bitOr && kind != op::bitAnd) return false;
+    std::array<std::vector<ValueId>, 2> inputs;
+    for (const auto lane : lanes) {
+        const auto def = graph.valueDef(lane);
+        if (!def || graph.opKind(def) != kind || graph.opResults(def).size() != 1 ||
+            lane.index >= protectedValue.size() || protectedValue[lane.index] || graph.valueUsers(lane).size() != 1 ||
+            !binaryBit(graph, lane) || graph.valueSigned(lane)) return false;
+        for (const auto attr : graph.opAttrRange(def))
+            if (semanticAttribute(attr.key())) return false;
+        const auto args = graph.opOperands(def);
+        if (args.size() != 2 || !graph.sameValueType(lane, args[0]) ||
+            !graph.sameValueType(lane, args[1])) return false;
+        for (std::size_t j = 0; j < 2; ++j) inputs[j].push_back(args[j]);
+    }
+    MaskedWord step{{lanes.begin(), lanes.end()}, {}, {}};
+    if (kind == op::bitOr) {
+        for (const auto& child : inputs)
+            if (!collectMaskedWords(graph, protectedValue, result, child, plan, depth - 1)) return false;
+    } else {
+        const auto uniform = [](const auto& values) {
+            return std::ranges::all_of(values, [&](ValueId v) { return v == values.front(); });
+        };
+        const std::size_t control = uniform(inputs[0]) ? 0 : 1;
+        if (!uniform(inputs[control])) return false;
+        step.enable = inputs[control].front();
+        // GRH concat is MSB first, while scalarWord checks from bit zero.
+        auto& bits = inputs[1 - control];
+        std::ranges::reverse(bits);
+        step.data = scalarWord(graph, bits);
+        if (!step.data || !graph.sameValueType(step.data, result)) return false;
+    }
+    plan.push_back(std::move(step));
+    return true;
+}
+
+bool packMaskedWords(Graph& graph, const std::vector<uint8_t>& protectedValue, bool keepDeclared)
+{
+    std::vector<OperationId> concats;
+    for (const auto operation : graph.operations()) {
+        if (graph.opKind(operation) != op::concat || graph.opResults(operation).size() != 1) continue;
+        const auto result = graph.opResults(operation).front();
+        const auto args = graph.opOperands(operation);
+        if (args.size() < 4 || args.size() > 64 || graph.valueWidth(result) != int32_t(args.size()) ||
+            !nativeScalar(graph, result) || graph.valueSigned(result) || protectedValue[result.index]) continue;
+        const auto first = graph.valueDef(args.front());
+        if (first && graph.opKind(first) == op::bitOr) concats.push_back(operation);
+    }
+    std::vector<ValueId> dead;
+    std::map<int32_t, ValueId> zeros;
+    for (const auto operation : concats) {
+        bool attributed = false;
+        for (const auto attr : graph.opAttrRange(operation)) attributed |= semanticAttribute(attr.key());
+        if (attributed) continue;
+        const auto result = graph.opResults(operation).front();
+        const auto args = graph.opOperands(operation);
+        std::vector<MaskedWord> plan;
+        if (!collectMaskedWords(graph, protectedValue, result, args, plan, 64)) continue;
+        dead.insert(dead.end(), args.begin(), args.end());
+        const auto type = graph.valueLogicalType(result);
+        auto& zero = zeros[type.width];
+        if (!zero) {
+            const auto literal = graph.createTemporaryOperation(op::constant);
+            zero = graph.createTemporaryValue(type);
+            graph.addResult(literal, zero);
+            graph.setAttr(literal, "constValue", std::to_string(type.width) + "'h0");
+        }
+        std::vector<ValueId> stack;
+        for (const auto& step : plan) {
+            const auto kind = step.enable ? op::mux : op::bitOr;
+            const auto target = &step == &plan.back() ? operation : graph.createTemporaryOperation(kind);
+            if (target == operation) graph.setOpKind(target, kind);
+            else graph.addResult(target, graph.createTemporaryValue(type));
+            if (step.enable) {
+                graph.replaceOperands(target, std::array{step.enable, step.data, zero});
+            } else {
+                const auto rhs = stack.back();
+                stack.pop_back();
+                graph.replaceOperands(target, std::array{stack.back(), rhs});
+                stack.pop_back();
+            }
+            for (const auto lane : step.lanes)
+                core::detail::mergeFirrtlProvenance(graph, target, graph.valueDef(lane));
+            stack.push_back(graph.opResults(target).front());
+        }
+    }
+    return reclaimStateOperands(graph, std::move(dead), keepDeclared);
+}
+
+} // namespace
+
 bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 {
     auto protectedValue = protectedValues(graph, threads, keepDeclared);
+    const bool shifted = packShiftNetworks(graph, protectedValue, keepDeclared);
+    if (shifted) protectedValue = protectedValues(graph, threads, keepDeclared);
+    const bool packed = packMaskedWords(graph, protectedValue, keepDeclared);
+    if (packed) protectedValue = protectedValues(graph, threads, keepDeclared);
     auto levels = topologicalLevels(graph, threads);
     const bool narrowed = narrowPrefixes(graph, protectedValue, levels);
     if (narrowed) protectedValue = protectedValues(graph, threads, keepDeclared);
@@ -2009,7 +2310,7 @@ bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
     const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue);
     const bool reads = annotateReadAccesses(graph, threads, muxes);
     return canonicalizeEdgeDetectors(graph, keepDeclared) || reads || named || aliased || assembled || narrowed ||
-           extended || simplified;
+           extended || simplified || packed || shifted;
 }
 
 namespace {

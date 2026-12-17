@@ -385,6 +385,172 @@ void checkEventInputActivities(const Graph& graph, const Shape& shape, const Eve
         issues.emplace_back("Incorrect need_event publication in p_input: missing input statement");
 }
 
+bool validByteInitialization(const Shape& shape)
+{
+    const auto slots = shape.activity.slots.size();
+    std::vector<std::string> expected{"active_.fill(0xffU);"};
+    const auto padded = ((slots + activityWordBits - 1) / activityWordBits) * (activityWordBits / 8);
+    const auto byte = slots / 8;
+    if (byte < padded) {
+        const auto mask = 0xffU >> (8 - slots % 8);
+        expected.push_back("active_[" + std::to_string(byte) + "] = " + std::to_string(mask) + "U;");
+        if (byte + 1 < padded)
+            expected.push_back("std::fill(active_.begin() + " + std::to_string(byte + 1) +
+                               ", active_.end(), std::uint8_t{0});");
+    }
+    return shape.initializeBytes == expected && std::ranges::none_of(shape.initialize, [](const auto& s) {
+        return s.code.find("active_[") != std::string::npos || s.code.find("active_.") != std::string::npos;
+    });
+}
+
+// Independently propagate known zeros in execution order. The planner instead
+// walks backwards and chooses one of several possible controlling factors.
+bool validStickyEnables(const Graph& graph, const Schedule& schedule, const Shape& shape,
+                        std::span<const std::size_t> owner)
+{
+    using shape_detail::StickyLimits;
+    const auto& activity = shape.activity;
+    if (activity.stickyEnable.empty()) return true;
+    if (schedule.partitionMode != PartitionMode::EventTwoLayer || !activity.byteDispatch() ||
+        activity.perfCounters || shape.sampling || core::detail::firrtlProvenanceEnabled()) return false;
+    std::unordered_map<OperationId, const State*, OperationIdHash> states;
+    for (const auto& state : schedule.states) states.emplace(state.declaration, &state);
+    ValueSet outputs, decoded;
+    for (const auto& family : schedule.decodeFamilies)
+        if (family.rows.size() >= minDecodeRows)
+            for (const auto& row : family.rows) decoded.insert(row.result);
+    std::unordered_map<ValueId, std::size_t, ValueIdHash> fanout;
+    fanout.reserve(schedule.boundaries.size());
+    for (const auto& row : schedule.boundaries) {
+        if (activity.stickyEnable.contains(row.producer)) return false;
+        fanout.emplace(row.value, row.consumers.size());
+    }
+    for (const auto& port : graph.outputPorts()) outputs.insert(port.value);
+    for (const auto& port : graph.inoutPorts()) {
+        outputs.insert(port.out);
+        outputs.insert(port.oe);
+    }
+    std::vector<std::uint64_t> stickyWords((schedule.compute.size() + activityWordBits - 1) / activityWordBits);
+    for (const auto& [id, cut] : activity.stickyEnable) {
+        if (id >= schedule.nodes.size() || cut.empty() || cut.size() > StickyLimits::maxCut ||
+            std::ranges::adjacent_find(cut, std::greater_equal{}) != cut.end()) return false;
+        const auto& node = schedule.nodes[id];
+        if (!node.snEvent || node.snEvent->kind != EventKind::Gate || node.snEvent->detectors.size() != 1 ||
+            node.decodeFamily || !node.decodeFamilies.empty() || !shape.nodeSegments[id].ends.empty() ||
+            node.members.size() > shape.segmentMaxOps) return false;
+        const auto guard = shape.privateWrites.find(id);
+        if (guard != shape.privateWrites.end() &&
+            (!guard->second.index.empty() || !guard->second.controls.empty())) return false;
+        const auto detector = node.snEvent->detectors.front();
+        if (graph.opKind(detector) != sim::op::edgeDetect) return false;
+        const auto slot = activity.slots[id];
+        stickyWords[slot / activityWordBits] |= std::uint64_t{1} << (slot % activityWordBits);
+        ValueSet zero;
+        bool allDecoded = true;
+        for (const auto index : cut) {
+            if (index >= schedule.boundaries.size() || index >= shape.boundarySlots.size() ||
+                !storageCell(shape.boundarySlots[index])) return false;
+            const auto& row = schedule.boundaries[index];
+            const auto value = row.value;
+            const auto definition = graph.valueDef(value);
+            if (row.producer == id || row.consumers.size() > StickyLimits::maxFanout ||
+                !simplify::nativeScalar(graph, value) || graph.valueWidth(value) < 1 ||
+                simplify::logicConstant(graph, value) ||
+                (definition && isRead(graph.opKind(definition))) ||
+                std::ranges::find(row.consumers, id) == row.consumers.end() ||
+                std::ranges::none_of(graph.valueUsers(value), [&](const auto& use) {
+                    return owner[use.operation.index] == id &&
+                        (use.operandIndex != 0 || !isWrite(graph.opKind(use.operation)));
+                })) return false;
+            if (!decoded.contains(value)) {
+                allDecoded = false;
+                if (definition && graph.opKind(definition) != grh::op::bitAnd &&
+                    graph.opKind(definition) != grh::op::logicAnd && graph.opKind(definition) != grh::op::mux)
+                    return false;
+            }
+            zero.insert(value);
+        }
+        const auto off = [&](ValueId v) { return zero.contains(v) || simplify::constantZero(graph, v); };
+        ValueSet suppressed;
+        std::unordered_set<OperationId, OperationIdHash> reads;
+        bool writes = false;
+        for (const auto op : node.members) {
+            const auto kind = graph.opKind(op);
+            const auto args = graph.opOperands(op);
+            if (isWrite(kind) && args.empty()) return false;
+            for (const auto value : args.subspan(isWrite(kind) ? 1 : 0))
+                if (fanout.contains(value) && !zero.contains(value) && !simplify::logicConstant(graph, value))
+                    suppressed.insert(value);
+            if (isRead(kind)) {
+                const auto state = stateDeclaration(graph, op);
+                if (!states.contains(state)) return false;
+                reads.insert(state);
+            }
+            if (isWrite(kind)) {
+                if (kind != sim::op::registerWritePort && kind != sim::op::registerWriteMaskPort &&
+                    kind != sim::op::registerWriteArrayPort && kind != sim::op::registerWriteArrayMaskPort)
+                    return false;
+                const auto state = states.find(stateDeclaration(graph, op));
+                const auto minimum = kind == sim::op::registerWritePort ? 3u :
+                                     kind == sim::op::registerWriteArrayMaskPort ? 5u : 4u;
+                if (args.size() < minimum || graph.valueDef(args[0]) != detector || !zero.contains(args[1]) ||
+                    state == states.end() || !state->second->nba.empty() ||
+                    state->second->writers.size() != 1 || state->second->writers.front() != id)
+                    return false;
+                writes = true;
+                continue;
+            }
+            if (isCall(kind) || kind == sim::op::systemFunction || kind == grh::op::systemFunction ||
+                !simplify::removableLocally(graph, op))
+                return false;
+            const auto results = graph.opResults(op);
+            for (const auto result : results) {
+                if (fanout.contains(result) || outputs.contains(result)) return false;
+                for (const auto use : graph.valueUsers(result))
+                    if (owner[use.operation.index] != id) return false;
+            }
+            if (results.size() != 1 || !simplify::nativeScalar(graph, results.front())) continue;
+            bool known = false;
+            if (kind == grh::op::bitAnd || kind == grh::op::logicAnd)
+                known = off(args[0]) || off(args[1]);
+            else if (kind == grh::op::bitOr || kind == grh::op::logicOr || kind == grh::op::ne)
+                known = off(args[0]) && off(args[1]);
+            else if (kind == grh::op::mux)
+                known = off(args[2]) && (off(args[0]) || off(args[1]));
+            else if (kind == grh::op::assign || kind == grh::op::reduceOr)
+                known = off(args[0]);
+            if (known) zero.insert(results.front());
+        }
+        const auto sources = suppressed.size() + reads.size();
+        if (!writes || sources < (allDecoded ? StickyLimits::minDecodedSources : StickyLimits::minSources))
+            return false;
+        const auto small = [](std::size_t n) { return n != 1 && n < StickyLimits::broadcast; };
+        if (!allDecoded && sources < StickyLimits::largeBundle &&
+            std::ranges::all_of(suppressed, [&](ValueId value) { return small(fanout.at(value)); }) &&
+            std::ranges::all_of(reads, [&](OperationId state) { return small(states.at(state)->readers.size()); }))
+            return false;
+    }
+    // A fixed leaf may narrow ordinary readers, but must retain all writers.
+    for (const auto& [write, row] : activity.leafReaders) {
+        const auto state = states.find(stateDeclaration(graph, write));
+        if (state == states.end()) return false;
+        std::size_t writers = 0;
+        for (const auto& mask : row) {
+            if (mask.word >= stickyWords.size() || (mask.readers & stickyWords[mask.word])) return false;
+            writers += std::popcount(mask.writers);
+        }
+        if (writers != state->second->writers.size()) return false;
+        for (const auto writer : state->second->writers) {
+            const auto slot = activity.slots[writer];
+            if (std::ranges::none_of(row, [&](const auto& mask) {
+                    return mask.word == slot / activityWordBits &&
+                        (mask.writers & (std::uint64_t{1} << (slot % activityWordBits)));
+                })) return false;
+        }
+    }
+    return true;
+}
+
 void checkActivity(const Graph& graph, const partition::Schedule& schedule, const Shape& shape,
                    std::size_t threads, std::vector<std::string>& issues)
 {
@@ -411,6 +577,12 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
     for (const auto node : schedule.compute)
         for (const auto op : schedule.nodes[node].members)
             owner[op.index] = node;
+    if (activity.gsimByteDispatch && !validByteInitialization(shape))
+        issues.emplace_back("Incorrect initial byte activity for Compute slots");
+    if (!validStickyEnables(graph, schedule, shape, owner)) {
+        issues.emplace_back("Invalid sticky enable, sink, or leaf-reader activity");
+        return;
+    }
 
     std::unordered_set<OperationId, OperationIdHash> inEvent, eventStates;
     EventReads eventReads;
@@ -478,6 +650,8 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
                     invalid[i] = true;
                     return;
                 }
+                if (const auto it = activity.stickyEnable.find(node); it != activity.stickyEnable.end() &&
+                    !std::ranges::binary_search(it->second, i)) continue;
                 const auto slot = positions[node];
                 const auto word = slot / activityWordBits;
                 const auto bit = std::uint64_t{1} << (slot % activityWordBits);
@@ -513,6 +687,7 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
         }
         std::map<std::size_t, std::pair<std::uint64_t, std::uint64_t>> expected;
         for (const auto reader : state.readers) {
+            if (activity.stickyEnable.contains(reader)) continue;
             const auto slot = positions[reader];
             expected[slot / activityWordBits].first |= std::uint64_t{1} << (slot % activityWordBits);
         }
@@ -658,6 +833,24 @@ bool hasContinuationCode(std::span<const Statement> statements, std::string_view
     });
 }
 
+// A complete nested guard with the right predicate is insufficient. The
+// private epilogue is inserted immediately before the last closing brace.
+bool stickyTailGuard(std::span<const Statement> body, std::size_t flush, std::string_view opening)
+{
+    if (body.empty() || flush != body.size() - 1 || body.back().code != "}\n") return false;
+    std::size_t depth = 0;
+    for (const auto& statement : body.first(flush) | std::views::reverse) {
+        const auto& code = statement.code;
+        for (auto i = code.size(); i > 0; --i) {
+            if (code[i - 1] == '}') ++depth;
+            if (code[i - 1] != '{') continue;
+            if (!depth) return i + 1 == opening.size() && code.starts_with(opening);
+            --depth;
+        }
+    }
+    return false;
+}
+
 void checkEventActivityPublications(const Graph& graph, const Schedule& schedule, const Shape& shape,
                                     std::size_t threads, std::vector<std::string>& issues)
 {
@@ -723,6 +916,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
     };
     constexpr std::uint8_t wrongPublication = 1;
     constexpr std::uint8_t wrongNeedEvent = 2;
+    constexpr std::uint8_t wrongControls = 4;
     std::vector<std::uint8_t> invalid(nodeCount + schedule.states.size());
     simplify::parallelFor(invalid.size(), threads, [&](std::size_t node) {
         if (node >= nodeCount) {
@@ -749,6 +943,10 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         const auto& scheduled = schedule.nodes[node];
         const auto& planned = activity.nodePublications[node];
         const auto ordered = shape_detail::planMergedWrites(graph, scheduled, shape);
+        if (!shape_detail::verifyWriteControls(graph, scheduled, boundaries, shape, ordered, node)) {
+            invalid[node] |= wrongControls;
+            return;
+        }
         std::unordered_set<OperationId, OperationIdHash> commits;
         for (const auto& [_, span] : ordered) commits.insert(scheduled.members[span.last]);
         const auto slot = activity.slots[node];
@@ -844,6 +1042,48 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         };
         for (const auto row : valueRows) appendShared(valueFlag(row), activity.valueTableChanged(row, slot));
         for (const auto state : stateRows) appendShared(stateFlag(state), activity.stateChanged(state, slot));
+        if (const auto sticky = activity.stickyEnable.find(node); sticky != activity.stickyEnable.end()) {
+            const auto rearm = "active_[" + std::to_string(slot / 8) + "] |= " +
+                std::to_string(1U << (slot % 8)) + "U;\n";
+            const auto guard = shape.privateWrites.find(node);
+            std::vector<std::size_t> enables;
+            if (guard == shape.privateWrites.end()) {
+                enables = sticky->second;
+            } else {
+                // A private tail uses first-write order, not boundary order.
+                for (const auto op : scheduled.members) {
+                    if (!isWrite(graph.opKind(op))) continue;
+                    const auto it = boundaries.find(graph.opOperands(op)[1]);
+                    if (it == boundaries.end()) {
+                        invalid[node] |= wrongPublication;
+                        return;
+                    }
+                    if (std::ranges::find(enables, it->second) == enables.end()) enables.push_back(it->second);
+                }
+                if (!std::ranges::is_permutation(enables, sticky->second)) {
+                    invalid[node] |= wrongPublication;
+                    return;
+                }
+            }
+            std::string predicate;
+            for (const auto index : enables) {
+                if (!predicate.empty()) predicate += " | ";
+                predicate += "(" + shape.boundarySlots[index] + " != 0)";
+            }
+            const auto opening = "if (" + predicate + ") {\n";
+            const auto& body = shape.nodes[node];
+            if (guard != shape.privateWrites.end()) {
+                if (!stickyTailGuard(body, guard->second.flushBeforeClose, opening))
+                    invalid[node] |= wrongPublication;
+                epilogue += rearm;
+            } else {
+                prologue.insert(0, opening + rearm);
+                epilogue += "}\n";
+            }
+            if (std::ranges::any_of(body, [&](const auto& s) {
+                return s.code.find(rearm) != std::string::npos;
+            })) invalid[node] |= wrongPublication;
+        }
         if (hasContinuationCode(shape.nodeEpilogues[node], "need_event_ ") !=
             hasContinuationCode(epilogue, "need_event_ "))
             invalid[node] |= wrongNeedEvent;
@@ -1055,6 +1295,8 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
             issues.emplace_back("Incorrect activity publications for " + site);
         if (invalid[i] & wrongNeedEvent)
             issues.emplace_back("Incorrect need_event publication for " + site);
+        if (invalid[i] & wrongControls)
+            issues.emplace_back("Incorrect invariant write controls for " + site);
     }
 }
 
@@ -1066,8 +1308,8 @@ bool checkDecoderLookup(const DecodeFamily& family, const emit::DecodeShape& lay
         layout.span != rows.back().constant - layout.first ||
         std::ranges::adjacent_find(rows, std::greater_equal{}, &DecodeRow::constant) != rows.end())
         return false;
-    if (layout.span < rows.size() * 2) {
-        if (!layout.branches.empty()) return false;
+    if (shape_detail::useDecoderSlots(layout.span, rows.size())) {
+        if (!layout.branches.empty() || layout.multiplier) return false;
         if (layout.span + 1 == rows.size())
             return layout.lookup == Lookup::Offset && layout.slots.empty();
         if (layout.lookup != Lookup::SlotTable || layout.slots.size() != layout.span + 1) return false;
@@ -1078,6 +1320,10 @@ bool checkDecoderLookup(const DecodeFamily& family, const emit::DecodeShape& lay
         }
         return row == rows.size();
     }
+    std::vector<std::uint32_t> slots;
+    const auto factor = shape_detail::hashDecoderRows(rows, slots);
+    if (layout.multiplier != factor) return false;
+    if (factor) return layout.lookup == Lookup::HashedSlots && layout.branches.empty() && layout.slots == slots;
     const auto leafBase = rows.size() - 1;
     if (layout.lookup != Lookup::SparseTree || !layout.slots.empty() || layout.branches.size() != leafBase)
         return false;
@@ -1553,6 +1799,9 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
         issues.emplace_back("Shape lacks model class or file name");
     if (shape.boundaryValues.size() != schedule.boundaries.size())
         issues.emplace_back("Shape boundary count differs from the stage-two checkpoint");
+    for (const auto& [node, guard] : shape.privateWrites)
+        if (node >= schedule.nodes.size() || schedule.partitionMode != partition::PartitionMode::EventTwoLayer)
+            issues.emplace_back("Unexpected private write guard for node " + std::to_string(node));
     if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer &&
         shape.stringLiterals != emit::shape_detail::planStringLiterals(graph))
         issues.emplace_back("Event-two-layer string literals differ from graph constants and aliases");
@@ -1592,6 +1841,8 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
             checkEventActivityPublications(graph, schedule, shape, threads, issues);
     } else if (shape.activity.preciseRoundContinuation) {
         checkActivity(graph, schedule, shape, threads, issues);
+    } else if (!shape.activity.stickyEnable.empty()) {
+        issues.emplace_back("Sticky enable requires Event-two-layer byte dispatch");
     }
     checkDecoders(graph, schedule, shape, issues);
     const auto boundaryCount = std::min(shape.boundaryValues.size(), schedule.boundaries.size());

@@ -800,6 +800,11 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         const auto bType = operandType(1);
         if (aType.kind != ValueType::Logic)
             return publishResult("(" + operand(0) + " " + std::string(symbol) + " " + operand(1) + ")");
+        // Simplify checkpoints may predate the unsigned lower-bound fold.
+        if (compare) {
+            if (const auto bit = simplify::unsignedZeroComparison(graph_, op))
+                return publishResult(*bit ? "1U" : "0U");
+        }
         const auto sign = aType.isSigned && bType.isSigned;
         const auto width = std::max({aType.width, bType.width, compare ? 1 : type.width}) + (divide && sign);
         const auto read = [&](std::size_t i, const LogicalType& source) {
@@ -1644,16 +1649,24 @@ std::string decoderLookup(const partition::DecodeFamily& family, const DecodeSha
     const auto span = layout.span;
     // Zero is reserved for values that select no result. Dense families do
     // not need a table for the translation from the input to an ordinal.
-    if (layout.lookup != DecodeShape::Lookup::SparseTree) {
-        std::string code = "const auto offset = input - " + hexWord(first) + ";\n";
-        if (layout.lookup == DecodeShape::Lookup::Offset)
-            return code + "const auto selected = offset <= " + hexWord(span) + " ? offset + 1 : 0;\n";
-        code += "static constexpr std::uint32_t slots[] = {\n";
+    const auto offset = "const auto offset = input - " + hexWord(first) + ";\n";
+    if (layout.lookup == DecodeShape::Lookup::Offset)
+        return offset + "const auto selected = offset <= " + hexWord(span) + " ? offset + 1 : 0;\n";
+    if (layout.lookup == DecodeShape::Lookup::SlotTable || layout.lookup == DecodeShape::Lookup::HashedSlots) {
+        auto code = "static constexpr " + uintType(std::bit_width(rows.size())) + " slots[] = {\n";
         for (std::size_t offset = 0; offset < layout.slots.size(); ++offset) {
             code += number(layout.slots[offset]) + ", ";
             if (offset % 16 == 15) code += '\n';
         }
-        return code + "\n};\nconst auto selected = offset <= " + hexWord(span) + " ? slots[offset] : 0;\n";
+        code += "\n};\n";
+        if (layout.lookup == DecodeShape::Lookup::SlotTable)
+            return offset + code + "const auto selected = offset <= " + hexWord(span) + " ? slots[offset] : 0U;\n";
+        // Slot zero is the miss sentinel even when zero itself is a key.
+        code += "static constexpr std::uint64_t constants[] = {0,\n";
+        for (const auto& row : rows) code += hexWord(row.constant) + ",\n";
+        const auto shift = 64 - std::countr_zero(layout.slots.size());
+        return code + "};\nconst auto candidate = slots[(input * " + hexWord(layout.multiplier) +
+               ") >> " + number(shift) + "];\nconst auto selected = constants[candidate] == input ? candidate : 0U;\n";
     }
 
     // A compressed binary trie tests a strictly descending bit on each

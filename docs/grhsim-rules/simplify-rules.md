@@ -21,7 +21,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 | S-09 | 沿位依赖拆开组合伪环 | 由位依赖传播切点并拆解反馈片段。 |
 | S-10 | 将剩余组合环收缩为固定点 | 把剩余纯组合循环收缩到私有固定点子图。 |
 | S-11 | 删除不可达定义 | 按全图或局部的可见根删除死定义。 |
-| S-12 | 折叠全常量运算 | 把可静态求值的纯运算原地折叠为常量。 |
+| S-12 | 折叠常量和无符号零边界 | 把可静态求值的纯运算原地折叠为常量。 |
 | S-13 | 共享等价单结果运算 | 在各自作用域内复用等价表达式，保留独立寄存器索引读口。 |
 | S-14 | 将取值下推到字段或运算实参 | 在全图或局部直接取得需要的字段或位段。 |
 | S-15 | 按字段比较复合值 | 把复合值比较化为同型字段的比较。 |
@@ -242,10 +242,11 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph`、`eliminateDeadCode`、`externalPortValues`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`、`SimplifyPass::run`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::dropDead`、`published`、`removableLocally`；`lib/transform/grhsim-simplify/local-rules.hpp` · `localOperands`。
 - **相关代码**　`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`。
 
-### S-12 折叠全常量运算
+### S-12 折叠常量和无符号零边界
 
 - **做什么**　按拓扑层求值，原地改成 `constant`，保留结果 ID、逻辑类型、`grhsim.simplify.source` 和 FIRRTL 来源。按结果宽度和符号性写 `constValue`，二态先将 X/Z 投影为零，已知值用十六进制，含未知位用二进制。死代码消除随后回收多余的输入常量。
-- **何时适用**　初次删死代码后的无环外图。候选为符号未声明、至少一个操作数的单结果 Pure 运算，排除 `fixedPoint`、`sliceStatic/Dynamic` 和 `caseEq/Ne`、`wildcardEq/Ne`。所有输入及结果均为无形状 Logic，宽度至多 4096 位。每个输入须是可解析的直接常量或前序折叠结果。至少一个输入恰有一次使用，值不受 S-13 所列保护，且定义运算的符号未声明。受保护的结果可以原地折叠。
+- **何时适用**　初次删死代码后的无环外图。候选为符号未声明、至少一个操作数的单结果 Pure 运算，排除 `fixedPoint`、`sliceStatic/Dynamic` 和 `caseEq/Ne`、`wildcardEq/Ne`。所有输入及结果均为无形状 Logic，宽度至多 4096 位。通常每个输入须是可解析的直接常量或前序折叠结果。至少一个输入恰有一次使用，值不受 S-13 所列保护，且定义运算的符号未声明。受保护的结果可以原地折叠。
+- **无符号零边界**　此特例允许另一个输入为变量，且无需回收生产者。两个输入须为二态标量 Logic，至少一个无符号，结果为一位二态标量。零操作数由 `constantZero` 识别，可经过至多 16 层 `assign`，各层保留位宽和符号性。设 `x` 为比较时按无符号解释的输入，则 `lt(x,0)`、`gt(0,x)` 得零，`ge(x,0)`、`le(0,x)` 得一。例中 `x` 是 97 位无符号输入，`zero` 是其他运算仍在使用的八位常量零。折叠 `ge(x,zero)` 后结果为 `1'h1`，即使运算总数不变也报告修改。两侧均为有符号时保留关系比较。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -257,7 +258,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
   常量解析排除空串和以 `"` 或 `$` 开头的文本，数字解析异常会报错。求值器必须返回结果。共享求值器的系统函数分支只识别 `grh.systemFunction` 的 `clog2`，导入后为 `grhsim.systemFunction`。有形状的 `arrayCreate` 结果或 `sliceArray` 基值受无形状条件约束。
 - **例子**　各仅使用一次的临时常量 `a:u8 = 8'h03`、`b:u8 = 8'h04` 及 `out:u8 = add(a,b)` → `out:u8 = constant(8'h07)`，随后回收 `a,b`。
-- **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph`、`foldConstants`、`topologicalLevels`、`literal`、`protectedValues`。
+- **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph`、`foldConstants`、`topologicalLevels`、`literal`、`protectedValues`；`lib/transform/grhsim-simplify/local-rules.cpp` · `unsignedZeroComparison`、`constantZero`。
 - **相关代码**　`lib/transform/const_fold.cpp` · `detail::evaluateLogicOperation`、`foldOperation`、`isFoldable`；`lib/transform/scalar-logic.hpp` · `scalarLogicLiteral`。
 
 ### S-13 共享等价单结果运算
@@ -334,6 +335,14 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`rewriteAssemblies`、`assemblyLayouts`、`throughViews`、`exclusivelyUsed`、`protectedValues`、`canonical`。
 
 ### S-16 消除等价复制和恒等运算
+
+- **私有移位网络**　检查一个形状为 `[S+1]` 的二态无符号拼接，2 ≤ S ≤ 12，每行宽度为 W，4 ≤ W ≤ 4096。它只能供 `sliceArray(rows, S)` 读取最后一行，数组和读结果未保护。第 0 行从低位起逐一切取完整的 W 位标量 x。每个后续行由 W 个私有的一位 `mux(c, t, f)` 构成，三个操作数依次为条件、真臂和假臂。整行的条件均为同一无符号 S 位距离 d 的第 k 位，各行恰使用一次 0 至 S−1 的每个 k。假臂为上一行同位置的位，真臂为上一行沿同一方向逻辑移位 2^k 位后的对应位，要求 2^k < W。所有移入位都是同一位 b，允许直接重复或取自 `mux(b, 全一, 全零)` 的完整连续切片。所有操作数都须为二态，除数组外各值为无符号标量，行内结果不可保护、复用为另一行定义或在网络之外使用。
+
+  数组读下标必须是已知的二态无符号标量常量。每个数据、距离和移入位的静态切片只能有一个结果，首尾下标相同，且无其他语义属性。数组读取只允许读分析标注，拼接和选择器无语义属性。见 `plainBitSlice` 和 `scalarWord`。
+
+  同方向的定填充值移位可相加。令 M 为 b 重复 W 次，替换结果为 `((x ^ M) << d) ^ M`，右移时改用逻辑右移。d ≥ W 时结果为 M，已知 b 为 0 则仅需一次移位。例如 W=5，按 2、4、1 顺序右移，`x=5'b10110`、`d=3`、`b=1` 时得到 `5'b11110`。见 `lib/transform/grhsim-simplify/eliminate.cpp` 的 `shiftNetwork`、`shiftFill`、`packShiftNetworks`。
+
+- **并行一位掩码归约**　对 4～64 位未保护的二态无符号标量 `concat`，按高位在前的顺序检查全部一位输入。每位均须为同构的二元 `bitOr` 树，叶为 `bitAnd(e, x[i])` 或统一交换两操作数。每个叶列的 `e` 为同一一位值，`x` 与拼接结果同型，`x[i]` 为首尾下标均为 i 的静态切片，i 从最高位到 0，序列完整。每个与、或结果都仅有一次使用、未保护，输入输出都是同型二态无符号一位标量。树深含叶至多 64，除切片下标外，拼接、与、或和切片均无语义属性。保留树形，将每列的与改成 `mux(e, x, 0)`，三个操作数依次为使能、数据和同宽零。原拼接改为整字按位或。允许多个使能同时有效，其他用户仍可读取原切片，按存活性回收无用定义。例 `y = concat(t[3], t[2], t[1], t[0])`，其中 `t[i] = (a & x[i]) | (b & z[i])`，改为 `y = mux(a, x, 4'h0) | mux(b, z, 4'h0)`，a 和 b 同为 1 时得到 `x | z`。见 `lib/transform/grhsim-simplify/eliminate.cpp` 的 `collectMaskedWords`、`packMaskedWords`。
 
 - **一位选择器**　`mux(c, t, f)` 依次为条件、真臂、假臂。三者和结果均为同型二态无符号一位标量，结果未保护且运算无语义属性时，`f` 为已知零或 `c` 可改为 `bitAnd(c, t)`；`t` 为已知一或 `c` 可改为 `bitOr(c, f)`。例如 `mux(c, data, c)` 在假分支上 `c` 必为零，不要求 `data` 为常量。
 

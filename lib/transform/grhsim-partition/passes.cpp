@@ -17,6 +17,7 @@
 
 #include "slang/text/Json.h"
 
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -974,6 +975,17 @@ private:
             const auto allTopWords = std::ranges::count(topSlots, emit::activityWordBits);
             const auto allGateWords = std::ranges::count(topSlots, 0);
             const auto& continuation = shape.activity.publications;
+            std::size_t valueBits = 0, readerBits = 0, writerBits = 0, leafBits = 0;
+            for (std::size_t i = 0; i < shape.activity.values.size(); ++i)
+                for (const auto& mask : shape.activity.valueMasks(i)) valueBits += std::popcount(mask.mask);
+            for (const auto& mask : shape.activity.stateWords) {
+                readerBits += std::popcount(mask.readers);
+                writerBits += std::popcount(mask.writers);
+            }
+            for (const auto& [op, row] : shape.activity.leafReaders)
+                for (const auto& mask : row) leafBits += std::popcount(mask.readers);
+            const auto stickyPrivate = std::ranges::count_if(shape.activity.stickyEnable,
+                [&](const auto& entry) { return shape.privateWrites.contains(entry.first); });
             info(graph, "event shape plan: members=" + std::to_string(shape.members.size()) +
                         " boundary_slots=" + std::to_string(shape.boundaryValues.size()) +
                         " output_blocks=" + std::to_string(shape.outputBlockEnds.size()) +
@@ -981,6 +993,12 @@ private:
                         " shared_value_publication_rows=" + std::to_string(valuePublicationRows) +
                         " shared_state_publication_rows=" + std::to_string(statePublicationRows) +
                         " reactivate_sites=" + std::to_string(reactivateSites) +
+                        " sticky_enable_nodes=" + std::to_string(shape.activity.stickyEnable.size()) +
+                        " sticky_private_nodes=" + std::to_string(stickyPrivate) +
+                        " activity_value_bits=" + std::to_string(valueBits) +
+                        " state_reader_bits=" + std::to_string(readerBits) +
+                        " state_writer_bits=" + std::to_string(writerBits) +
+                        " leaf_reader_bits=" + std::to_string(leafBits) +
                         " event_detector_slots=" + std::to_string(shape.eventDetectorSlots.size()) +
                         " activity_words=" + std::to_string(fullWords + tailWords) +
                         " all_top_words=" + std::to_string(allTopWords) +

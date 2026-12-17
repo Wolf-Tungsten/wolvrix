@@ -115,6 +115,20 @@ bool constantZero(const Graph& graph, ValueId value)
     return bits && !bits->hasUnknown() && !bool(bits->reductionOr());
 }
 
+std::optional<bool> unsignedZeroComparison(const Graph& graph, OperationId operation)
+{
+    const auto kind = graph.opKind(operation);
+    const bool right = kind == op::lt || kind == op::ge;
+    if (!right && kind != op::gt && kind != op::le) return std::nullopt;
+    const auto args = graph.opOperands(operation);
+    const auto results = graph.opResults(operation);
+    if (args.size() != 2 || results.size() != 1 || !scalarLogic(graph, results[0]) ||
+        graph.valueWidth(results[0]) != 1 || !scalarLogic(graph, args[0]) || !scalarLogic(graph, args[1]) ||
+        (graph.valueSigned(args[0]) && graph.valueSigned(args[1])) ||
+        !constantZero(graph, args[right ? 1 : 0])) return std::nullopt;
+    return kind == op::ge || kind == op::le;
+}
+
 bool constantEnable(const Graph& graph, ValueId value)
 {
     const auto bits = logicConstant(graph, value);

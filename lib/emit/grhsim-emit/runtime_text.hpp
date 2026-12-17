@@ -5,64 +5,6 @@
 
 namespace wolvrix::lib::transform::emit {
 
-inline constexpr std::string_view largeBitsHeader = R"GRHSIM(
-#ifndef WOLVRIX_GRHSIM_GENERATED_LARGE_BITS_HPP
-#define WOLVRIX_GRHSIM_GENERATED_LARGE_BITS_HPP
-
-#include <boost/multiprecision/cpp_int.hpp>
-#include <cstddef>
-#include <cstdint>
-
-namespace grh_types {
-using LargeBits = boost::multiprecision::number<
-    boost::multiprecision::cpp_int_backend<>, boost::multiprecision::et_off>;
-
-inline LargeBits modulo(LargeBits bits, unsigned width)
-{
-    const bool negative = bits < 0;
-    if (negative) bits = -bits;
-    if (bits != 0 && boost::multiprecision::msb(bits) >= width)
-        bits &= (LargeBits(1) << width) - 1;
-    if (negative && bits != 0)
-        bits = (LargeBits(1) << width) - bits;
-    return bits;
-}
-
-inline LargeBits signedBits(const LargeBits& bits, unsigned width)
-{
-    if (boost::multiprecision::bit_test(bits, width - 1))
-        return bits - (LargeBits(1) << width);
-    return bits;
-}
-
-template<class Bits>
-LargeBits fromNative(const Bits& bits, unsigned width)
-{
-    LargeBits result = 0;
-    for (unsigned offset = 0; offset < width; offset += 64)
-        result |= LargeBits(static_cast<std::uint64_t>(bits >> offset)) << offset;
-    return result;
-}
-
-template<class Native>
-Native toNative(const LargeBits& bits, unsigned width)
-{
-    Native result = 0;
-    const auto value = modulo(bits, width);
-    for (unsigned offset = 0; offset < width; offset += 64) {
-        const auto word = static_cast<std::uint64_t>((value >> offset) & UINT64_MAX);
-        if constexpr (sizeof(Native) > sizeof(std::uint64_t))
-            result |= static_cast<Native>(word) << offset;
-        else
-            result = static_cast<Native>(word);
-    }
-    return result;
-}
-}
-
-#endif
-)GRHSIM";
-
 inline constexpr std::string_view runtimeHeader = R"GRHSIM(
 #ifndef WOLVRIX_GRHSIM_GENERATED_RUNTIME_HPP
 #define WOLVRIX_GRHSIM_GENERATED_RUNTIME_HPP
@@ -76,7 +18,6 @@ inline constexpr std::string_view runtimeHeader = R"GRHSIM(
 #include <cstring>
 #include <functional>
 #include <initializer_list>
-#include <ios>
 #include <limits>
 #include <map>
 #include <span>
@@ -220,7 +161,7 @@ struct Unsigned<T, true> {
 template<class T>
 inline constexpr bool nativeWideLittleEndian =
     std::endian::native == std::endian::little && sizeof(T) > sizeof(std::uint64_t) &&
-    !requires { typename Unsigned<T>::type::backend_type; };
+    std::is_trivially_copyable_v<T>;
 
 void renderLittleEndianBits(std::string* out, const void* data, std::size_t width,
                             bool isSigned, unsigned base);
@@ -245,28 +186,6 @@ void renderBits(std::string* out, const void* data, std::size_t width, bool isSi
     }
     const auto first = out->size();
     constexpr char digits[] = "0123456789abcdef";
-    if constexpr (requires { typename U::backend_type; }) {
-        if (base == 2 || base == 16) {
-            auto text = value.str(0, std::ios_base::hex);
-            if (base == 16) {
-                out->append(text);
-                return;
-            }
-            if (base == 2) {
-                bool started = false;
-                for (const auto digit : text) {
-                    const auto nibble = static_cast<unsigned>(std::find(digits, digits + 16, digit) - digits);
-                    for (auto bit = 4u; bit > 0; --bit) {
-                        const bool one = (nibble >> (bit - 1)) & 1u;
-                        if (started || one) out->push_back(one ? '1' : '0');
-                        started |= one;
-                    }
-                }
-                if (!started) out->push_back('0');
-                return;
-            }
-        }
-    }
     do {
         out->push_back(digits[static_cast<unsigned>(value % static_cast<U>(base))]);
         value /= static_cast<U>(base);
@@ -366,7 +285,7 @@ std::uint64_t getWord(const Scalar& bits, std::size_t width, std::size_t offset)
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     if constexpr (sizeof(Scalar) > sizeof(std::uint64_t) &&
                   sizeof(Scalar) % sizeof(std::uint64_t) == 0 &&
-                  !requires { bits.backend(); } && !requires { bits.data(); }) {
+                  std::is_trivially_copyable_v<Scalar> && !requires { bits.data(); }) {
         const auto limb = offset / 64;
         const auto shift = static_cast<unsigned>(offset % 64);
         std::uint64_t word = 0;
@@ -428,7 +347,7 @@ void putWord(Scalar& bits, std::uint64_t word, unsigned count, std::size_t offse
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     if constexpr (sizeof(Scalar) > sizeof(std::uint64_t) &&
                   sizeof(Scalar) % sizeof(std::uint64_t) == 0 &&
-                  !requires { bits.backend(); } && !requires { bits.data(); }) {
+                  std::is_trivially_copyable_v<Scalar> && !requires { bits.data(); }) {
         if (count == 64 && offset % 64 == 0) {
             auto* target = reinterpret_cast<char*>(&bits) + offset / 8;
             std::uint64_t old;
@@ -541,23 +460,7 @@ std::uint64_t stateWord(const Scalar& bits, std::size_t offset)
 {
     if (offset >= Width) return 0;
     const auto mask = wordMask(Width - offset);
-    if constexpr (requires { bits.backend().limbs(); }) {
-        const auto& backend = bits.backend();
-        using Limb = std::remove_cvref_t<decltype(*backend.limbs())>;
-        constexpr auto limbWidth = std::numeric_limits<Limb>::digits;
-        std::uint64_t result = 0;
-        for (unsigned shift = 0; shift < 64 && offset < Width; ) {
-            const auto index = offset / limbWidth;
-            if (index >= backend.size()) break;
-            const auto first = offset % limbWidth;
-            const auto count = std::min<std::size_t>(limbWidth - first, 64 - shift);
-            result |= (static_cast<std::uint64_t>(backend.limbs()[index] >> first) &
-                       wordMask(count)) << shift;
-            shift += count;
-            offset += count;
-        }
-        return result & mask;
-    } else if constexpr (Width <= 64 || std::endian::native != std::endian::little) {
+    if constexpr (Width <= 64 || std::endian::native != std::endian::little) {
         return static_cast<std::uint64_t>(bits >> offset) & mask;
     } else {
         // Clang stores native wide integers in little-endian order here.
@@ -654,7 +557,7 @@ template<class T, std::size_t Size>
 void dumpArray(std::FILE* stream, std::string_view name, const std::array<T, Size>& cells,
                std::size_t width)
 {
-    if constexpr (std::endian::native == std::endian::little && !requires { typename T::backend_type; }) {
+    if constexpr (std::endian::native == std::endian::little && std::is_trivially_copyable_v<T>) {
         detail::dumpLittleEndianArray(stream, name, cells.data(), sizeof(T), Size, width);
     } else {
         detail::dumpPacked(stream, name, width * Size, [&](std::size_t position) {

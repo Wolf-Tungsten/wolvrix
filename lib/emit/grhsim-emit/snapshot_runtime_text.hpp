@@ -85,13 +85,6 @@ public:
             } else {
                 text(item);
             }
-        } else if constexpr (requires { item.str(); }) {
-            // Heap-backed very wide values use their exact signed decimal form.
-            std::string str;
-            if (!loading_) str = item.str();
-            text(str);
-            if (loading_)
-                objects_.emplace_back([&item, next = T(str)]() mutable { item.swap(next); });
         } else {
             for (auto& part : item) field(part);
         }

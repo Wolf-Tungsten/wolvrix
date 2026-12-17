@@ -36,7 +36,9 @@ int main(int argc, char** argv)
     state("wide", {logic, 65, false, two}, "65'h10000000000000001");
     state("wide_pair", {logic, 130, true, two, {2}}, "130'h200000000000000000000000000000003");
 #endif
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 131073
     state("large", {logic, 131073, false, two}, "131073'habc");
+#endif
     partition::SkeletonOptions options;
     options.maxFunctionOps = 2;
     options.maxTuFunctions = 256;

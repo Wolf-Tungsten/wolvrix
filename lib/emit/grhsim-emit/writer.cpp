@@ -393,8 +393,6 @@ void renderHeader(std::ostream& out, const Skeleton& model)
             << model.maxNativeWidth << "\n"
             << "#error \"event-staged model requires _BitInt support up to "
             << model.maxNativeWidth << " bits\"\n#endif\n\n";
-    if (model.usesLargeBits)
-        out << "#include \"" << model.fileStem << "_large_bits.hpp\"\n\n";
     if (model.snapshot) out << "#include <cstddef>\n#include <functional>\n\n";
     out << "class " << model.className << " {\npublic:\n";
     for (const auto& declaration : model.publicMembers)
@@ -875,7 +873,6 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     const auto archive = "lib" + model.fileStem + ".a";
     std::vector<File> headers{{model.fileStem + ".hpp"}, {model.fileStem + "_runtime.hpp"},
                               {model.fileStem + "_internal.hpp"}, {model.fileStem + "_tables.hpp"}};
-    if (model.usesLargeBits) headers.push_back({model.fileStem + "_large_bits.hpp"});
     if (model.sampleState) headers.push_back({model.fileStem + "_sampling.hpp"});
     const auto& header = headers[0].path;
     const auto& runtime = headers[1].path;
@@ -898,8 +895,6 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     });
     writeFile(output, headers[2], [&](auto& out) { renderInternal(out, model, header, runtime, tables); });
     writeFile(output, headers[3], [&](auto& out) { renderTableHeader(out, model.tables); });
-    if (model.usesLargeBits)
-        writeFile(output, headers[4], [&](auto& out) { out << largeBitsHeader; });
     if (model.sampleState) {
         writeFile(output, headers.back(), [&](auto& out) { out << windowRuntimeText; });
         File objects{"sample-objects.tsv"};

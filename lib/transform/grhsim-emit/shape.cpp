@@ -34,9 +34,13 @@ using partition::storageType;
 using partition::coalescesPublication;
 using namespace partition::shape_detail;
 
-constexpr std::string_view largeBitsType = "grh_types::LargeBits";
-
 bool largeWidth(int32_t width) { return width > nativeWidthLimit; }
+
+int32_t publicLogicWidth(int32_t width) {
+    if (width > INT32_MAX - 63)
+        throw std::invalid_argument("GRHSIM public port width exceeds int32_t after alignment");
+    return (width + 63) / 64 * 64;
+}
 
 std::string number(std::uint64_t value) {
     return std::to_string(value);
@@ -107,7 +111,6 @@ ValueNames planStringLiterals(const Graph& graph) {
 }
 
 std::string uintType(int32_t width, bool arithmetic = false) {
-    if (largeWidth(width)) return std::string(largeBitsType);
     if (width > 64) return "unsigned _BitInt(" + number(width) + ")";
     if (width > 32) return "std::uint64_t";
     if (arithmetic || width > 16) return "std::uint32_t";
@@ -119,8 +122,7 @@ std::string portableScalarType(const LogicalType& type) {
     if (type.kind == ValueType::Real) return "double";
     if (type.kind == ValueType::String) return "std::string";
     const auto width = type.leafWidth();
-    if (largeWidth(width)) return std::string(largeBitsType);
-    if (width > 64) return uintType((width + 63) / 64 * 64);
+    if (width > 64) return uintType(publicLogicWidth(width));
     if (!type.isSigned) return width == 1 ? "bool" : uintType(width);
     return "std::int" + number(width <= 8 ? 8 : width <= 16 ? 16 : width <= 32 ? 32 : 64) + "_t";
 }
@@ -146,14 +148,11 @@ std::string cast(std::string_view type, std::string_view expr) {
 }
 
 std::string mask(int32_t width) {
-    if (largeWidth(width)) return "((" + std::string(largeBitsType) + "(1) << " + number(width) + ") - 1)";
     if (width > 64) return "(~" + cast(uintType(width), "0") + ")";
     return hexWord(width == 64 ? UINT64_MAX : (std::uint64_t{1} << width) - 1);
 }
 
 std::string clean(std::string_view expr, int32_t width) {
-    if (largeWidth(width))
-        return "grh_types::modulo(" + std::string(expr) + ", " + number(width) + ")";
     return cast(uintType(width), width < 64 ? "((" + std::string(expr) + ") & " + mask(width) + ")" : expr);
 }
 
@@ -181,28 +180,11 @@ std::string publishOutputs(const OutputPublication& publication, const std::stri
 }
 
 std::string signedValue(std::string_view expr, int32_t width) {
-    if (largeWidth(width))
-        return "grh_types::signedBits(" + std::string(expr) + ", " + number(width) + ")";
     if (width == 1) return "(-" + cast("int", expr) + ")";
     return cast("signed _BitInt(" + number(width) + ")", expr);
 }
 
-std::string asLarge(std::string_view expr, int32_t sourceWidth) {
-    if (largeWidth(sourceWidth)) return std::string(expr);
-    return "grh_types::fromNative(" + std::string(expr) + ", " + number(sourceWidth) + ")";
-}
-
-std::string narrowLarge(std::string_view expr, int32_t targetWidth) {
-    if (largeWidth(targetWidth)) return std::string(expr);
-    return "grh_types::toNative<" + uintType(targetWidth) + ">(" +
-        std::string(expr) + ", " + number(targetWidth) + ")";
-}
-
 std::string logicValue(std::string_view expr, const LogicalType& source, int32_t width, bool sign) {
-    if (largeWidth(width)) {
-        const auto bits = asLarge(expr, source.width);
-        return sign ? "grh_types::signedBits(" + bits + ", " + number(source.width) + ")" : bits;
-    }
     if (sign) return cast("signed _BitInt(" + number(std::max(2, width)) + ")",
                           signedValue(expr, source.width));
     return cast(uintType(width, true), expr);
@@ -241,13 +223,6 @@ slang::SVInt parseBits(std::string_view text, int32_t width, bool sign) {
 std::string literal(const slang::SVInt& bits) {
     const auto width = bits.getBitWidth();
     if (width <= 64) return hexWord(bits.getRawPtr()[0]);
-    if (largeWidth(width)) {
-        auto unsignedBits = bits;
-        unsignedBits.setSigned(false);
-        auto hex = unsignedBits.toString(slang::LiteralBase::Hex, false, width);
-        hex.erase(std::remove(hex.begin(), hex.end(), '_'), hex.end());
-        return std::string(largeBitsType) + "(\"0x" + hex + "\")";
-    }
     std::string expr;
     const auto type = uintType(width);
     for (uint32_t shift = 0; shift < width; shift += 64) {
@@ -421,7 +396,7 @@ Address writeAddress(const Graph& graph, std::span<const int64_t> shape, std::sp
 
 std::string readOrZero(const Address& access, std::string expression, const LogicalType& type) {
     if (access.valid.empty()) return expression;
-    const auto zero = type.shape.empty() && !largeWidth(type.width) ? "0" : privateType(type) + "{}";
+    const auto zero = type.shape.empty() ? "0" : privateType(type) + "{}";
     return "(" + access.valid + " ? " + expression + " : " + zero + ")";
 }
 
@@ -758,8 +733,6 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
             auto bits = value(part.value);
             if (part.low != 0)
                 bits = "(" + bits + " >> " + number(part.low) + ")";
-            if (largeWidth(graph_.valueWidth(part.value)))
-                bits = narrowLarge(bits, part.width);
             return cast(uintType(part.width, true), bits);
         };
         switch (expression->kind) {
@@ -815,14 +788,13 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         };
         const auto left = read(0, aType);
         const auto right = read(1, bType);
-        if (divide && !sign && !largeWidth(width) && width <= 64) {
+        if (divide && !sign && width <= 64) {
             const auto helper = kind == grh::op::div ? "grh_runtime::udivFast(" : "grh_runtime::umodFast(";
             return publishResult(helper + left + ", " + right + ")");
         }
         auto expression = "(" + left + " " + std::string(symbol) + " " + right + ")";
         if (divide) expression = "(" + right + " == 0 ? 0 : " + expression + ")";
         if (kind == grh::op::bitXnor) expression = "~" + expression;
-        if (largeWidth(width) && !compare) expression = narrowLarge(expression, type.width);
         return publishResult(std::move(expression));
     };
     const auto indexed = [&](std::size_t first, std::span<const int64_t> dims) {
@@ -857,10 +829,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                    publishResult("converted") + "}\n";
         }
         if (source.kind == ValueType::Logic && source.shape.empty() && source.isSigned && type.width > source.width) {
-            if (largeWidth(type.width))
-                expr = logicValue(expr, source, type.width, true);
-            else
-                expr = cast(uintType(type.width, true), signedValue(expr, source.width));
+            expr = cast(uintType(type.width, true), signedValue(expr, source.width));
         }
         return publishResult(std::move(expr));
     }
@@ -909,19 +878,14 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         const auto source = operandType(0);
         const auto shift = operand(1);
         const auto shiftWidth = operandType(1).width;
-        const auto amount = largeWidth(shiftWidth) ? narrowLarge(shift, 32) : cast("unsigned", shift);
+        const auto amount = cast("unsigned", shift);
         const bool arithmetic = kind == grh::op::aShr && source.isSigned;
         const auto sign = arithmetic ? "(" + signedValue(operand(0), source.width) + " < 0)" : "";
         const auto overflow = arithmetic ? "(" + sign + " ? " + mask(type.width) + " : 0)" : "0";
         const auto width = kind == grh::op::shl ? std::max(source.width, type.width) : source.width;
         auto bits = arithmetic ? signedValue(operand(0), source.width)
                                : logicValue(operand(0), source, width, false);
-        auto shifted = "(" + bits + (kind == grh::op::shl ? " << " : " >> ") + amount + ")";
-        if (largeWidth(width)) shifted = narrowLarge(shifted, type.width);
-        else if (largeWidth(type.width)) {
-            shifted = asLarge(clean(shifted, source.width), source.width);
-            if (arithmetic) shifted = "grh_types::signedBits(" + shifted + ", " + number(source.width) + ")";
-        }
+        const auto shifted = "(" + bits + (kind == grh::op::shl ? " << " : " >> ") + amount + ")";
         if (simplify::shiftAlwaysInRange(shiftWidth, width))
             return publishResult(shifted);
         return publishResult("(" + shift + " < " + number(width) + " ? " + clean(shifted, type) + " : " + overflow + ")");
@@ -1027,7 +991,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
             return publishResult("(" + cast(wide, clean(operand(0), width)) + " * " +
                                  scalarLiteral(multiplier, type.width) + ")");
         }
-        const auto item = largeWidth(type.width) ? asLarge(operand(0), width) : cast(wide, operand(0));
+        const auto item = cast(wide, operand(0));
         return "{\n" + wide + " bits = 0;\n"
                "for (unsigned i = 0; i < " + number(repeats) + "; ++i) bits |= " +
                item + " << (i * " + number(width) + ");\n" +
@@ -1072,16 +1036,11 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                 if (bits < 64) expr = "(" + expr + " & " + mask(bits) + ")";
                 return publishResult(cast(uintType(type.width, true), expr));
             }
-            auto shifted = "(" + src + " >> " + number(low) + ")";
-            if (largeWidth(source.width)) shifted = narrowLarge(shifted, type.width);
-            else if (largeWidth(type.width)) shifted = asLarge(shifted, source.width);
-            return publishResult(std::move(shifted));
+            return publishResult("(" + src + " >> " + number(low) + ")");
         }
         const auto width = std::max(source.width, type.width);
         const auto bits = logicValue(operand(0), source, width, false);
-        auto shifted = "(" + bits + " << " + number(-low) + ")";
-        if (largeWidth(width)) shifted = narrowLarge(shifted, type.width);
-        return publishResult(std::move(shifted));
+        return publishResult("(" + bits + " << " + number(-low) + ")");
     }
     case grh::op::sliceArray: {
         const auto source = operandType(0);
@@ -1245,7 +1204,7 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
                 const auto source = storageType(graph_, args[slot], elements_);
                 switch (planConcatLeaf(type, source, offset)) {
                 case ConcatLeaf::Shift: {
-                    const auto item = largeWidth(type.width) ? asLarge(arg, source.width) : cast(wide, arg);
+                    const auto item = cast(wide, arg);
                     assembly.steps.push_back(bits + " |= " + item + " << " + number(offset) + ";\n");
                     break;
                 }
@@ -1562,15 +1521,11 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         source += fill && dataStorage.width == leaf.width ? "[0]" : "[i]";
     else if (dataOffset != "0")
         source = "(" + data + " >> (" + dataOffset + "))";
-    if (dataStorage.shape.empty() && largeWidth(dataStorage.width) && !largeWidth(leaf.width))
-        source = narrowLarge(source, leaf.width);
     auto replacement = clean(source, leaf);
     if (masked) {
         auto bits = maskValue;
         if (!maskStorage.shape.empty()) bits += "[i]";
         else if (maskOffset != "0") bits = "(" + maskValue + " >> (" + maskOffset + "))";
-        if (maskStorage.shape.empty() && largeWidth(maskStorage.width) && !largeWidth(leaf.width))
-            bits = narrowLarge(bits, leaf.width);
         const auto& old = step && select ? std::string("grh_cur") : destination;
         replacement = clean("((" + old + " & ~(" + bits + ")) | (" + source + " & " + bits + "))", leaf);
     }
@@ -2486,8 +2441,6 @@ void planSamples(Shape& shape, const Graph& graph, const States& states,
                          std::string key, std::string name, std::string reason) {
         if (type.kind == ValueType::String)
             reason = "variable_width_string";
-        else if (type.kind == ValueType::Logic && largeWidth(storage.leafWidth()))
-            reason = "non_native_wide_value";
         const auto index = sampling.objects.size();
         if (index > UINT32_MAX)
             throw std::invalid_argument("GRHSIM sample object IDs exceed 32 bits");

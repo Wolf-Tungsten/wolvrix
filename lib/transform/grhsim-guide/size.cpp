@@ -103,8 +103,6 @@ std::optional<std::size_t> estimateEmissionSize(core::OperationKind kind, std::s
         return store + 1 + 1;
     case div:
     case mod:
-        // Both signed operands can add a bit and enter the LargeBits path.
-        if (width == static_cast<std::size_t>(emit::nativeWidthLimit)) return std::nullopt;
         return store + 1 + 1 + 1; // Quotient/remainder, zero test, select.
     case logicAnd:
     case logicOr:

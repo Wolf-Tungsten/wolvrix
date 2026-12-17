@@ -3823,6 +3823,62 @@ void testZeroInitializerElision()
     require(rejected, "Zero elision must preserve InitSpec range validation and diagnostics");
 }
 
+void testBitIntWidths()
+{
+    enum class Scope { Top, FixedPoint, Unrelated };
+    const auto required = [](OperationKind kind, int32_t width, bool sign, Scope scope = Scope::Top) {
+        Fixture f;
+        auto& graph = scope == Scope::Top ? f.graph : f.design.createGraph("body");
+        const LogicalType type{ValueType::Logic, width, sign, LogicDomain::TwoState, {}};
+        const auto input = [&](Graph& target, const char* name) {
+            const auto value = target.createValue(target.internSymbol(name), type);
+            target.bindInputPort(name, value);
+            return value;
+        };
+        const auto op = graph.createOperation(kind, graph.internSymbol("wide"));
+        const auto result = graph.createTemporaryValue(type);
+        graph.addResult(op, result);
+        if (scope == Scope::FixedPoint) {
+            graph.setMetadata(simplify::fixedPointBodyMetadata, true);
+            graph.addOperand(op, result);
+            graph.addOperand(op, input(graph, "in0"));
+            graph.bindOutputPort("out0", result);
+            const auto fixed = f.add(simplify::fixedPoint, "fixed", {input(f.graph, "rhs")}, false);
+            f.graph.setAttr(fixed, "bodyGraph", graph.symbol());
+            f.graph.addResult(fixed, f.graph.createTemporaryValue(type));
+            const auto error = simplify::verifyFixedPoint(f.graph, fixed);
+            require(error.empty(), error);
+        } else {
+            graph.addOperand(op, input(graph, "lhs"));
+            graph.addOperand(op, input(graph, "rhs"));
+            if (scope == Scope::Unrelated) f.input("bit");
+        }
+        partition::Schedule schedule;
+        schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+        return partition::planShape(f.design, f.graph, schedule, 1).maxNativeWidth;
+    };
+    constexpr auto limit = emit::nativeWidthLimit;
+    require(required(grh::op::bitXor, limit + 1, false) == limit + 64,
+            "The public width guard must cover the aligned port above the arithmetic limit");
+    require(required(grh::op::div, limit, true) == limit + 1 &&
+            required(grh::op::mod, 128, true, Scope::FixedPoint) == 129 &&
+            required(grh::op::div, 128, false) == 128,
+            "Signed division and remainder need an extra bit, including in fixed-point bodies");
+    for (const auto kind : {grh::op::mul, grh::op::div, grh::op::mod}) {
+        require(required(kind, limit + 1, false, Scope::Unrelated) == 0,
+                "Unrelated graphs must not constrain the selected top");
+        for (const auto scope : {Scope::Top, Scope::FixedPoint}) {
+            bool rejected = false;
+            try {
+                (void)required(kind, limit + 1, false, scope);
+            } catch (const std::invalid_argument& error) {
+                rejected = std::string_view(error.what()).find("exceeds the arithmetic limit") != std::string_view::npos;
+            }
+            require(rejected, "Oversized multiplication and division must fail before invoking Clang");
+        }
+    }
+}
+
 void testWideConcat()
 {
     EventFixture f;
@@ -6410,6 +6466,7 @@ int main()
         testEventMuxLowering();
         testWriteSegments();
         testBoundedWideLoadCaches();
+        testBitIntWidths();
         testWideConcat();
         testScalarExpressions();
         testEventArrayWriteAddress();

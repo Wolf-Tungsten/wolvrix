@@ -3831,7 +3831,6 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.privateMembers.insert(model.privateMembers.begin(), model.className + "& model_;");
     model.declarations = std::move(shape.declarations);
     model.maxNativeWidth = shape.maxNativeWidth;
-    model.usesLargeBits = shape.usesLargeBits;
     model.dynamicCounts = options.dynamicCounts;
     model.eventTwoLayer = shape.activity.eventTwoLayer;
     model.sampleState = shape.sampling.has_value();

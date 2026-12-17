@@ -1525,6 +1525,24 @@ void planOutputBlocks(const Graph& graph, const Schedule& schedule, std::span<co
             if (activity.hasOutputDirty(value)) activity.outputDefinitions.insert(value);
 }
 
+void accountArithmeticWidth(Shape& shape, const Graph& graph, OperationId op) {
+    const auto kind = graph.opKind(op);
+    if (kind != grh::op::mul && kind != grh::op::div && kind != grh::op::mod) return;
+    const auto args = graph.opOperands(op);
+    const auto a = graph.valueLogicalType(args[0]);
+    if (a.kind != ValueType::Logic) return;
+    const auto b = graph.valueLogicalType(args[1]);
+    const auto width = std::max({a.width, b.width, graph.valueWidth(graph.opResults(op).front())});
+    // Clang can represent wider values, but lowering these operators can exhaust memory.
+    if (largeWidth(width))
+        throw std::invalid_argument("GRHSIM _BitInt mul/div/mod width " + number(width) +
+            " exceeds the arithmetic limit of " + number(emit::nativeWidthLimit) +
+            " bits at " + graph.operationDisplayName(op));
+    // Signed division and remainder widen by one bit for min / -1.
+    if (kind != grh::op::mul && a.isSigned && b.isSigned)
+        shape.maxNativeWidth = std::max(shape.maxNativeWidth, width + 1);
+}
+
 // A retry removes at least one split sink and rebuilds its producers' notifications.
 std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& graph, const Schedule& schedule,
                                          std::size_t threads, std::size_t maxFunctionOps, std::size_t segmentMaxOps,
@@ -1594,21 +1612,16 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
             ++shape.rewrites.elementConversions;
     }
     nameModel(shape, graph);
-    for (const auto& name : design.graphOrder()) {
-        const auto& scope = *design.findGraph(name);
+    const auto accountValues = [&](const Graph& scope) {
         for (const auto id : scope.values()) {
             const auto detail = scope.valueLogicalType(id);
-            if (&scope == &graph && detail.domain == LogicDomain::FourState)
+            if (detail.domain == LogicDomain::FourState)
                 requireTwoState(detail, scope.valueDisplayName(id));
-            if (detail.kind == ValueType::Logic && detail.leafWidth() > 64) {
-                const auto width = detail.leafWidth();
-                if (largeWidth(width))
-                    shape.usesLargeBits = true;
-                else
-                    shape.maxNativeWidth = std::max(shape.maxNativeWidth, (width + 63) / 64 * 64);
-            }
+            if (detail.kind == ValueType::Logic && detail.leafWidth() > 64)
+                shape.maxNativeWidth = std::max(shape.maxNativeWidth, publicLogicWidth(detail.leafWidth()));
         }
-    }
+    };
+    accountValues(graph);
 
     States states;
     constexpr auto statePrefix = "grh_state_";
@@ -1618,13 +1631,8 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     for (std::size_t i = 0; i < schedule.states.size(); ++i) {
         const auto declaration = schedule.states[i].declaration;
         const auto type = grh::stateLogicalType(graph, declaration);
-        if (type.kind == ValueType::Logic && type.leafWidth() > 64) {
-            const auto width = type.leafWidth();
-            if (largeWidth(width))
-                shape.usesLargeBits = true;
-            else
-                shape.maxNativeWidth = std::max(shape.maxNativeWidth, width);
-        }
+        if (type.kind == ValueType::Logic && type.leafWidth() > 64)
+            shape.maxNativeWidth = std::max(shape.maxNativeWidth, type.leafWidth());
         const auto [pool, cell] = stateStorage.allocate(privateType(type));
         statePoolCount = std::max(statePoolCount, pool + 1);
         StateShape state{type, storageCellName(statePrefix, pool, cell), i};
@@ -1633,7 +1641,20 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     }
     finishStateDump(shape, statePrefix, statePoolCount);
     for (const auto op : graph.operations()) {
-        if (!partition::isWrite(graph.opKind(op))) continue;
+        const auto kind = graph.opKind(op);
+        if (kind == simplify::fixedPoint) {
+            // Only bodies owned by this top contribute to its public width guard.
+            const auto name = readAttribute<std::string>(graph, op, "bodyGraph").value_or("");
+            const auto* body = design.findGraph(name);
+            if (!body) throw std::invalid_argument("Missing fixed-point body " + name);
+            accountValues(*body);
+            for (const auto member : body->operations()) accountArithmeticWidth(shape, *body, member);
+            continue;
+        }
+        if (!partition::isWrite(kind)) {
+            accountArithmeticWidth(shape, graph, op);
+            continue;
+        }
         const auto& state = states.at(partition::stateDeclaration(graph, op));
         if (state.type.shape.empty())
             ++shape.rewrites.scalarChangeCheckedWrites;

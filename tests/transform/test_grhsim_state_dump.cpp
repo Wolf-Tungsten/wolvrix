@@ -11,6 +11,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <string_view>
 
 namespace {
 template<std::size_t Bytes>
@@ -233,12 +234,15 @@ int main()
     model.dumpState(nullptr);
     const auto bytes = dump(model);
     // Exact bytes of the per-declaration dump/dumpArray implementation.
-    constexpr auto expected =
+    constexpr std::string_view expected{
         "first=1f\nmatrix=a53\nprice=-3.125\nmessage=quoted \"value\"\nsecond=83\nempty=0\n"
 #if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 128
         "wide=10000000000000001\nwide_pair=200000000000000000000000000000003\n"
 #endif
-        "large=abc\n";
+#if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 131073
+        "large=abc\n"
+#endif
+    };
     if (bytes != expected) {
         std::cerr << "Unexpected state dump:\n" << bytes;
         return 1;

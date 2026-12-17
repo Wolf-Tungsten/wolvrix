@@ -1294,7 +1294,7 @@ void writeFixtures(const std::filesystem::path& dir) {
         graph.bindOutputPort("product", product);
         store(design, dir / "native-wide-concat.json");
     }
-    for (const auto width : {79263, 8388609}) {
+    for (const auto width : {79263, 131073, 8388609}) {
         Design design;
         auto& graph = design.createGraph("top");
         design.markAsTop("top");
@@ -1318,7 +1318,9 @@ void writeFixtures(const std::filesystem::path& dir) {
         graph.bindOutputPort("static_slice", staticSlice);
         graph.bindOutputPort("dynamic_slice", dynamicSlice);
         if (width == 79263) graph.bindOutputPort("shifted", shifted);
-        store(design, dir / (width == 79263 ? "very-wide.json" : "over-bitint-limit.json"));
+        const auto fixture = width == 79263 ? "very-wide.json" :
+                             width == 131073 ? "wide-shift.json" : "over-bitint-limit.json";
+        store(design, dir / fixture);
     }
 }
 
@@ -2177,7 +2179,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
                     sample = 0x81000000u + 0x00100000u * static_cast<unsigned>(port[1] - '0') +
                         0x00010000u * static_cast<unsigned>(port[2] - '0') + cycle * 3 + 1;
                 else throw std::invalid_argument("Unexpected memory input " + port);
-            } else if (name == "very-wide" || name == "over-bitint-limit") {
+            } else if (name == "very-wide" || name == "wide-shift" || name == "over-bitint-limit") {
                 if (port == "index") sample = step * 11;
                 else if (port == "offset") sample = step * 3;
                 else sample = step % 2 ? UINT64_MAX : next();

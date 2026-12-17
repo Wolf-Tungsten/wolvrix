@@ -563,7 +563,6 @@ set(GRHSIM_DUMP_DIR "${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-state-dump")
 set(GRHSIM_DUMP_FILES
     "${GRHSIM_DUMP_DIR}/grhsim_dump.hpp"
     "${GRHSIM_DUMP_DIR}/grhsim_dump_internal.hpp"
-    "${GRHSIM_DUMP_DIR}/grhsim_dump_large_bits.hpp"
     "${GRHSIM_DUMP_DIR}/grhsim_dump_runtime.hpp"
     "${GRHSIM_DUMP_DIR}/grhsim_dump_tables.hpp"
     "${GRHSIM_DUMP_DIR}/grhsim_dump_tu0.cpp"

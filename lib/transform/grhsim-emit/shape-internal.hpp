@@ -28,6 +28,7 @@ struct StateShape {
 };
 using States = std::unordered_map<OperationId, StateShape, OperationIdHash>;
 bool largeWidth(int32_t width);
+int32_t publicLogicWidth(int32_t width);
 std::string number(std::uint64_t value);
 std::string hexWord(std::uint64_t value);
 std::string identifier(std::string_view text);

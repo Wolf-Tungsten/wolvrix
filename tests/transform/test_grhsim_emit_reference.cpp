@@ -1292,6 +1292,30 @@ void writeFixtures(const std::filesystem::path& dir) {
         const auto product = compute(graph, grh::op::replicate, "product", logic(64), {nibble});
         graph.setAttr(graph.valueDef(product), "rep", int64_t{16});
         graph.bindOutputPort("product", product);
+        // SV array arms can have padding between leaves. Test both mux directions,
+        // including the wide copy path with nonzero data above the low word.
+        const auto mixedMux = [&](int width, int lanes, ValueId array, ValueId packed) {
+            const auto select = [&](std::string name, const LogicalType& type, ValueId yes, ValueId no) {
+                name += std::to_string(width);
+                graph.bindOutputPort(name, compute(graph, grh::op::mux, name, type, {bit, yes, no}));
+            };
+            select("packed_yes_", logic(width), array, packed);
+            select("packed_no_", logic(width), packed, array);
+            select("array_result_", logic(width, {lanes}), packed, array);
+        };
+        for (const int width : {40, 44, 64, 128}) {
+            const auto lanes = width == 64 ? 8 : width / 4;
+            const auto id = std::to_string(width);
+            const auto array = input(graph, "lanes_" + id, logic(width, {lanes}));
+            mixedMux(width, lanes, array, input(graph, "packed_" + id, width));
+        }
+        const auto a = input(graph, "word_a", 64);
+        const auto b = input(graph, "word_b", 64);
+        const auto c = input(graph, "word_c", 64);
+        const auto d = input(graph, "word_d", 64);
+        const auto array = compute(graph, grh::op::arrayCreate, "lanes_256", logic(256, {4}), {a, b, c, d});
+        const auto packed = compute(graph, grh::op::concat, "packed_256", logic(256), {b, c, d, a});
+        mixedMux(256, 4, array, packed);
         store(design, dir / "native-wide-concat.json");
     }
     for (const auto width : {79263, 131073, 8388609}) {

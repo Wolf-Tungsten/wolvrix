@@ -11,6 +11,14 @@ module stmt_lowerer_pattern_if(
     end
 endmodule
 
+module stmt_lowerer_deferred_assert(input logic clk, input logic valid);
+    always @(posedge clk) assert #0 (valid);
+endmodule
+
+module stmt_lowerer_dynamic_initial_assert(input logic valid);
+    initial assert (valid);
+endmodule
+
 module stmt_lowerer_pattern_case(
     input logic [1:0] sel,
     output logic y

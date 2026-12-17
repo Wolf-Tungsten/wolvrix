@@ -518,6 +518,23 @@ module stmt_lowerer_display_comb(
     end
 endmodule
 
+module stmt_lowerer_immediate_assert(
+    input logic clk,
+    input logic enable,
+    input logic [3:0] flags,
+    input logic [1:0] idx
+);
+    always @(posedge clk) begin
+        if (enable)
+            check_bit: assert (flags[idx]);
+        assert (flags) $display("pass"); else $warning("fail");
+        assert (enable) else ;
+    end
+    logic selected;
+    initial assert (1'b1) selected = 1'b1; else selected = 1'b0;
+    initial assert (1'b0);
+endmodule
+
 module stmt_lowerer_dpi(
     input logic clk,
     input logic [3:0] a,

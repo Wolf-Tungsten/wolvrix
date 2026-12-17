@@ -13,12 +13,17 @@ module child_inout(
     assign y = a;
 endmodule
 
+module probe(input wire a);
+    wire observed = a;
+endmodule
+
 module bb #(
     parameter int WIDTH = 4
 ) (
     input logic [WIDTH-1:0] din,
     output logic [WIDTH-1:0] dout
 );
+    wire unused;
 endmodule
 
 module graph_assembly_instance(
@@ -39,6 +44,8 @@ module graph_assembly_instance(
         .io(io),
         .y(y_inout)
     );
+
+    probe u_probe(.a(a));
 
     bb #(.WIDTH(4)) u_bb(
         .din(din),

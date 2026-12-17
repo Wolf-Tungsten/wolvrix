@@ -805,30 +805,33 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         simplify::appendReadIndexes(graph_, op, indexes, accesses);
         return readAddress(dims, accesses);
     };
+    const auto inlineLayout = [&](const LogicalType& source, std::string& expr) {
+        if (source.shape == type.shape || simplify::sameFlatArrayLayout(source, type)) return true;
+        const auto count = std::min(source.width, type.width);
+        if (!partition::inlineProjection(source, type, 0, count)) return false;
+        if (readStats_) {
+            if (type.shape.empty()) ++readStats_->nativePack;
+            else if (source.shape.empty()) ++readStats_->nativeUnpack;
+        }
+        expr = projectNative(source.leafWidth(), type, 0, 0, count,
+            [&](int64_t lane) { return source.shape.empty() ? expr : cellAt(expr, "0", lane); });
+        return true;
+    };
+    const auto copyLayout = [&](const LogicalType& source, const std::string& expr) {
+        return "grh_runtime::copyBits(converted, " + number(type.leafWidth()) + ", 0, " + expr +
+               ", " + number(source.leafWidth()) + ", 0, " + number(type.width) + ");\n";
+    };
     switch (kind) {
     case grh::op::constant:
         return publishResult(literal(readAttribute<std::string>(graph_, op, "constValue").value(), type));
     case grh::op::assign: {
         const auto source = operandType(0);
         auto expr = operand(0);
-        if (source.shape != type.shape) {
-            if (simplify::sameFlatArrayLayout(source, type))
-                return publishResult(std::move(expr));
-            const auto count = std::min(source.width, type.width);
-            if (partition::inlineProjection(source, type, 0, count)) {
-                if (readStats_) {
-                    if (type.shape.empty()) ++readStats_->nativePack;
-                    else if (source.shape.empty()) ++readStats_->nativeUnpack;
-                }
-                return publishResult(projectNative(source.leafWidth(), type, 0, 0, count,
-                    [&](int64_t lane) { return source.shape.empty() ? expr : cellAt(expr, "0", lane); }));
-            }
-            return "{\n" + privateType(type) + " converted{};\n"
-                   "grh_runtime::copyBits(converted, " + number(type.leafWidth()) + ", 0, " + expr +
-                   ", " + number(source.leafWidth()) + ", 0, " + number(type.width) + ");\n" +
+        if (!inlineLayout(source, expr))
+            return "{\n" + privateType(type) + " converted{};\n" + copyLayout(source, expr) +
                    publishResult("converted") + "}\n";
-        }
-        if (source.kind == ValueType::Logic && source.shape.empty() && source.isSigned && type.width > source.width) {
+        if (source.kind == ValueType::Logic && source.shape.empty() && type.shape.empty() &&
+            source.isSigned && type.width > source.width) {
             expr = cast(uintType(type.width, true), signedValue(expr, source.width));
         }
         return publishResult(std::move(expr));
@@ -947,6 +950,20 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                 // Projected bit slices use the separate lowering above.
                 if (narrowLogic(args[0]) && narrowLogic(trueValue) && narrowLogic(falseValue))
                     return publishResult("(__builtin_unpredictable(" + test + ") ? " + yes + " : " + no + ")");
+            }
+            if (type.kind == ValueType::Logic) {
+                // SV mux arms may carry the same bits as differently shaped arrays or packed scalars.
+                const auto yesType = storageType(graph_, trueValue, elements_);
+                const auto noType = storageType(graph_, falseValue, elements_);
+                const bool directYes = inlineLayout(yesType, yes);
+                const bool directNo = inlineLayout(noType, no);
+                if (!directYes || !directNo) {
+                    return "{\n" + privateType(type) + " converted{};\nif (" + test + ") {\n" +
+                           (directYes ? "converted = " + yes + ";\n" : copyLayout(yesType, yes)) +
+                           "} else {\n" +
+                           (directNo ? "converted = " + no + ";\n" : copyLayout(noType, no)) +
+                           "}\n" + publishResult("converted") + "}\n";
+                }
             }
             if (type.kind == ValueType::String && (stringLiteral(trueValue) || stringLiteral(falseValue))) {
                 yes = cast("std::string_view", yes);

@@ -3,6 +3,7 @@ module top (
     input bit write_file,
     input bit stop_ok,
     input bit stop_error,
+    input bit check_assert,
     input bit [1:0] addr,
     output bit [79:0] hex_value,
     output bit [7:0] binary_value
@@ -19,6 +20,11 @@ module top (
     wire [31:0] fd = $fopen("written.log", "a");
 
     always @(posedge clk) begin
+        if (check_assert) begin
+            address_ok: assert (addr);
+            assert (addr) $display("address passed"); else $warning("zero address");
+            assert (1'b0) else ;
+        end
         if (write_file) begin
             $fdisplay(fd, "stored=%0h", hex_value);
             $fwrite(fd, "end");

@@ -1244,6 +1244,53 @@ int testDisplayLowering(const std::filesystem::path& sourcePath) {
     return 0;
 }
 
+int testImmediateAssert(const std::filesystem::path& sourcePath) {
+    using namespace wolvrix::lib::ingest;
+    namespace op = wolvrix::lib::dialect::grh::op;
+    ConvertDiagnostics diagnostics;
+    ModulePlan plan;
+    LoweringPlan lowering;
+    if (!buildLoweringPlan(sourcePath, "stmt_lowerer_immediate_assert", diagnostics, plan, lowering) ||
+        diagnostics.hasError()) {
+        return fail("Failed to lower immediate assertions");
+    }
+    if (lowering.registerInits.size() != 1 || lowering.registerInits[0].initValue != "1'h1") {
+        return fail("Initial assertion must select only the passing assignment");
+    }
+    const auto& tasks = lowering.loweredStmts;
+    if (tasks.size() != 4 || tasks[0].systemTask.name != "error" ||
+        tasks[1].systemTask.name != "display" || tasks[2].systemTask.name != "warning" ||
+        tasks[3].systemTask.name != "error" || tasks[3].procKind != ProcKind::Initial) {
+        return fail("Expected one implicit error per bare assert and only the explicit actions otherwise");
+    }
+    const auto& check = tasks.front();
+    if (check.eventEdges != std::vector{EventEdge::Posedge} || check.eventOperands.size() != 1 ||
+        check.systemTask.args.size() != 1 ||
+        lowering.values.at(check.systemTask.args.front()).literal.find("stmt_lowerer.sv:") == std::string::npos) {
+        return fail("Immediate assertion lost its clock or failure location");
+    }
+    const auto& guard = lowering.values.at(check.updateCond);
+    if (guard.op != op::logicAnd || guard.operands.size() != 2 ||
+        lowering.values.at(guard.operands[1]).op != op::logicNot) {
+        return fail("Implicit error must be gated by the enclosing if and assertion failure");
+    }
+    for (auto symbol : {"enable", "flags", "idx"}) {
+        std::unordered_set<std::size_t> visited;
+        if (!exprTreeContainsSymbol(plan, lowering, check.updateCond, symbol, visited)) {
+            return fail(std::string("Assertion guard lost ") + symbol);
+        }
+    }
+    const auto& passed = lowering.values.at(tasks[1].updateCond);
+    const auto& failed = lowering.values.at(tasks[2].updateCond);
+    if (passed.op != op::caseEq || passed.operands.size() != 2 ||
+        lowering.values.at(passed.operands[0]).op != op::reduceOr ||
+        lowering.values.at(passed.operands[1]).literal != "1'b1" ||
+        failed.op != op::logicNot || failed.operands != std::vector{tasks[1].updateCond}) {
+        return fail("Immediate assertion actions must use opposite guards on (|flags) === 1'b1");
+    }
+    return 0;
+}
+
 int testDisplayTimeLowering(const std::filesystem::path& sourcePath) {
     wolvrix::lib::ingest::ConvertDiagnostics diagnostics;
     wolvrix::lib::ingest::ModulePlan plan;
@@ -1587,6 +1634,9 @@ int main() {
         return status;
     }
     if (int status = testDisplayLowering(sourcePath); status != 0) {
+        return status;
+    }
+    if (int status = testImmediateAssert(sourcePath); status != 0) {
         return status;
     }
     if (int status = testDisplayTimeLowering(sourcePath); status != 0) {

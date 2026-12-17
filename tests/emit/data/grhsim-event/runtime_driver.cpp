@@ -27,6 +27,24 @@ int main(int argc, char** argv)
 
     model.clk = true;
     const auto mode = argc > 1 ? std::string_view(argv[1]) : "";
+    if (mode == "assert") {
+        // A disabled check and repeated eval at the same level must be silent.
+        const auto edge = [&](bool enable, unsigned address) {
+            model.check_assert = enable;
+            model.addr = address;
+            model.clk = false;
+            model.eval();
+            model.clk = true;
+            model.eval();
+            model.eval();
+        };
+        edge(false, 0);
+        edge(true, 2);
+        edge(true, 0);
+        edge(true, 0);
+        edge(true, 1);
+        return 0;
+    }
     if (mode == "finish") model.stop_ok = true;
     if (mode == "fatal") model.stop_error = true;
     model.write_file = mode.empty();

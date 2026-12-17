@@ -641,6 +641,12 @@ bool hasBlackboxImplementation(const slang::ast::InstanceBodySymbol& body)
 {
     for (const slang::ast::Symbol& member : body.members())
     {
+        // A net declaration with an initializer is a continuous assignment.
+        if (const auto* net = member.as_if<slang::ast::NetSymbol>();
+            net && net->getDeclaredType()->getInitializerSyntax())
+        {
+            return true;
+        }
         if (member.as_if<slang::ast::ContinuousAssignSymbol>() ||
             member.as_if<slang::ast::ProceduralBlockSymbol>() ||
             member.as_if<slang::ast::InstanceSymbol>() ||
@@ -2758,6 +2764,11 @@ struct StmtLowererState {
             visitConditional(*conditional);
             return;
         }
+        if (const auto* assertion = stmt.as_if<slang::ast::ImmediateAssertionStatement>())
+        {
+            visitImmediateAssertion(*assertion);
+            return;
+        }
         if (const auto* caseStmt = stmt.as_if<slang::ast::CaseStatement>())
         {
             visitCase(*caseStmt);
@@ -2939,6 +2950,96 @@ struct StmtLowererState {
         reportUnsupported(stmt, "Unsupported statement kind");
     }
 
+    void visitImmediateAssertion(const slang::ast::ImmediateAssertionStatement& stmt)
+    {
+        if (stmt.isDeferred || stmt.assertionKind != slang::ast::AssertionKind::Assert)
+        {
+            reportUnsupported(stmt, "Only non-deferred immediate assert statements are supported");
+            return;
+        }
+        if (!stmt.cond.type->isIntegral())
+        {
+            reportUnsupported(stmt, "Immediate assertion requires an integral condition");
+            return;
+        }
+
+        const auto location = stmt.sourceRange.start();
+        // Initial assignments are recorded as unconditional state initializers.
+        // Select the action here so neither arm can be applied at a later event.
+        if (eventContext.procKind == ProcKind::Initial)
+        {
+            slang::ast::EvalContext ctx(*plan.body);
+            const auto value = stmt.cond.eval(ctx);
+            if (!value || currentPathGuard() != kInvalidPlanIndex || currentFlowGuard() != kInvalidPlanIndex)
+            {
+                reportUnsupported(stmt, "Initial assert requires an unguarded constant condition");
+                return;
+            }
+            const auto* action = value.isTrue() ? stmt.ifTrue : stmt.ifFalse;
+            if (action)
+            {
+                visitStatement(*action);
+            }
+            else if (!value.isTrue())
+            {
+                recordAssertionFailure(location, kInvalidPlanIndex);
+            }
+            return;
+        }
+
+        scanExpression(stmt.cond);
+        ExprNodeId passed = lowerExpression(stmt.cond);
+        if (passed == kInvalidPlanIndex)
+        {
+            reportError(stmt, "Failed to lower immediate assertion condition");
+            return;
+        }
+        // The whole expression is tested for truth. An X or Z truth value fails.
+        if (stmt.cond.type->getBitWidth() > 1)
+        {
+            passed = makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::reduceOr,
+                                            {passed}, 1, location);
+        }
+        if (stmt.cond.type->isFourState())
+        {
+            passed = makeCaseEq(passed, addConstantLiteral("1'b1", location), location);
+        }
+        if (stmt.ifFalse || (stmt.ifTrue && stmt.ifTrue->kind != slang::ast::StatementKind::Empty))
+        {
+            visitBranches(stmt, passed, stmt.ifTrue, stmt.ifFalse);
+        }
+        if (!stmt.ifFalse)
+        {
+            // An absent else has the semantics of $error. An explicit "else ;" is empty.
+            const auto failed = combineGuard(currentGuard(location), makeLogicNot(passed, location),
+                                             location);
+            recordAssertionFailure(location, failed);
+        }
+    }
+
+    void recordAssertionFailure(slang::SourceLocation location, ExprNodeId failed)
+    {
+        ExprNode message;
+        message.kind = ExprNodeKind::Constant;
+        message.valueType = wolvrix::lib::core::ValueType::String;
+        message.location = location;
+        message.literal = "Assertion failed";
+        if (const auto where = describeFileLocation(location); !where.empty())
+        {
+            message.literal += " at ";
+            for (char ch : where)
+            {
+                if (ch == '%')
+                {
+                    message.literal.push_back('%');
+                }
+                message.literal.push_back(ch);
+            }
+        }
+        message.widthHint = static_cast<int32_t>(message.literal.size() * 8);
+        recordMessage({"error", {addNode(nullptr, std::move(message))}}, failed, location);
+    }
+
     void visitConditional(const slang::ast::ConditionalStatement& stmt)
     {
         if (stmt.conditions.empty())
@@ -2989,20 +3090,29 @@ struct StmtLowererState {
             }
         }
 
+        visitBranches(stmt, combinedCond, &stmt.ifTrue, stmt.ifFalse);
+    }
+
+    void visitBranches(const slang::ast::Statement& stmt, ExprNodeId combinedCond,
+                       const slang::ast::Statement* ifTrue, const slang::ast::Statement* ifFalse)
+    {
         ExprNodeId baseGuard = currentPathGuard();
         ExprNodeId trueGuard = combineGuard(baseGuard, combinedCond, stmt.sourceRange.start());
         if (!hasProceduralValues())
         {
-            pushGuard(trueGuard);
-            visitStatement(stmt.ifTrue);
-            popGuard();
+            if (ifTrue)
+            {
+                pushGuard(trueGuard);
+                visitStatement(*ifTrue);
+                popGuard();
+            }
 
-            if (stmt.ifFalse)
+            if (ifFalse)
             {
                 ExprNodeId notCond = makeLogicNot(combinedCond, stmt.sourceRange.start());
                 ExprNodeId falseGuard = combineGuard(baseGuard, notCond, stmt.sourceRange.start());
                 pushGuard(falseGuard);
-                visitStatement(*stmt.ifFalse);
+                visitStatement(*ifFalse);
                 popGuard();
             }
             return;
@@ -3037,13 +3147,13 @@ struct StmtLowererState {
             return addNode(nullptr, std::move(node));
         };
 
-        std::unordered_map<PlanIndex, ExprNodeId> trueValues = runBranch(trueGuard, stmt.ifTrue);
+        auto trueValues = ifTrue ? runBranch(trueGuard, *ifTrue) : baseValues;
         std::unordered_map<PlanIndex, ExprNodeId> falseValues = baseValues;
-        if (stmt.ifFalse)
+        if (ifFalse)
         {
             ExprNodeId notCond = makeLogicNot(combinedCond, stmt.sourceRange.start());
             ExprNodeId falseGuard = combineGuard(baseGuard, notCond, stmt.sourceRange.start());
-            falseValues = runBranch(falseGuard, *stmt.ifFalse);
+            falseValues = runBranch(falseGuard, *ifFalse);
         }
 
         std::unordered_map<PlanIndex, ExprNodeId> merged = baseValues;
@@ -4529,19 +4639,24 @@ private:
             task.args.push_back(argId);
         }
 
+        const auto location = call.sourceRange.start();
+        recordMessage(std::move(task), currentGuard(location), location);
+        return true;
+    }
+
+    void recordMessage(SystemTaskStmt task, ExprNodeId guard, slang::SourceLocation location)
+    {
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
         stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
-        stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
-                                          call.sourceRange.start());
+        stmt.updateCond = ensureGuardExpr(guard, location);
         stmt.eventEdges = eventContext.edges;
         stmt.eventOperands = eventContext.operands;
-        stmt.location = call.sourceRange.start();
+        stmt.location = location;
         stmt.procKind = eventContext.procKind;
         stmt.hasTiming = eventContext.hasTiming;
         stmt.systemTask = std::move(task);
         lowering.loweredStmts.push_back(std::move(stmt));
-        return true;
     }
 
     bool emitFinishCall(const slang::ast::CallExpression& call, std::string_view taskName)
@@ -12701,6 +12816,12 @@ public:
             {
                 hasTaskCall |= expr.type->isVoid();
                 visitDefault(expr);
+            }
+
+            void handle(const slang::ast::ImmediateAssertionStatement&)
+            {
+                // Even without an explicit task an assertion has a runtime failure action.
+                hasTaskCall = true;
             }
         };
 

@@ -129,6 +129,7 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
     bool blackboxOk = false;
     int childCount = 0;
     int inoutCount = 0;
+    int probeCount = 0;
     int blackboxCount = 0;
     std::vector<std::string> seenOps;
 
@@ -179,6 +180,12 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
                     return fail("child_inout instanceName mismatch");
                 }
                 inoutOk = true;
+            } else if (*moduleName == "probe") {
+                ++probeCount;
+                if (!design.findGraph(*moduleName) || op.operands().size() != 1 ||
+                    !op.results().empty()) {
+                    return fail("Expected an input-only instance for a net initializer");
+                }
             } else {
                 return fail("Unexpected grh.instance moduleName: " + *moduleName);
             }
@@ -221,12 +228,14 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
         }
     }
 
-    if (childCount != 1 || inoutCount != 1 || blackboxCount != 1) {
+    if (childCount != 1 || inoutCount != 1 || probeCount != 1 || blackboxCount != 1) {
         std::string message = "Unexpected instance/blackbox counts in graph_assembly_instance";
         message.append(" (child=");
         message.append(std::to_string(childCount));
         message.append(", child_inout=");
         message.append(std::to_string(inoutCount));
+        message.append(", probe=");
+        message.append(std::to_string(probeCount));
         message.append(", blackbox=");
         message.append(std::to_string(blackboxCount));
         message.append(") ops=");

@@ -174,6 +174,12 @@ int main() {
     if (int status = expectErrorNoWrites(sourcePath, "stmt_lowerer_pattern_if"); status != 0) {
         return status;
     }
+    if (int status = expectErrorNoWrites(sourcePath, "stmt_lowerer_deferred_assert"); status != 0) {
+        return status;
+    }
+    if (int status = expectErrorNoWrites(sourcePath, "stmt_lowerer_dynamic_initial_assert"); status != 0) {
+        return status;
+    }
     if (int status = expectErrorNoWrites(sourcePath, "stmt_lowerer_pattern_case"); status != 0) {
         return status;
     }

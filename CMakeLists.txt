@@ -619,6 +619,9 @@ set_tests_properties(emit-grhsim-cpp-scalar-concat-reduction-masks
 add_test(NAME emit-grhsim-cpp-short-concat-reduction-masks COMMAND $<TARGET_FILE:emit-grhsim-cpp>)
 set_tests_properties(emit-grhsim-cpp-short-concat-reduction-masks
     PROPERTIES ENVIRONMENT "WOLVRIX_TEST_SHORT_CONCAT_REDUCTION_MASKS=1")
+add_test(NAME emit-grhsim-cpp-reduction-products COMMAND $<TARGET_FILE:emit-grhsim-cpp>)
+set_tests_properties(emit-grhsim-cpp-reduction-products
+    PROPERTIES ENVIRONMENT "WOLVRIX_TEST_REDUCTION_PRODUCTS=1")
 add_test(NAME emit-grhsim-cpp-wide-concat-reduction COMMAND $<TARGET_FILE:emit-grhsim-cpp>)
 set_tests_properties(emit-grhsim-cpp-wide-concat-reduction
     PROPERTIES ENVIRONMENT "WOLVRIX_TEST_WIDE_CONCAT_REDUCTION=1")

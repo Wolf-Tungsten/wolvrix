@@ -781,15 +781,19 @@ int main() {
             }
         } restore;
         for (const auto *key : {"WOLVRIX_GRHSIM_INPUT_DIRTY_TRACKING", "WOLVRIX_GRHSIM_INPUT_BIT_ACTIVATION",
-                                "WOLVRIX_GRHSIM_INPUT_FULLPASS_SPECIALIZATION"})
+                                "WOLVRIX_GRHSIM_INPUT_FULLPASS_SPECIALIZATION", "WOLVRIX_REPCUT_PROPAGATE_COPIES",
+                                "WOLVRIX_REPCUT_PRODUCER_ORDER"})
         {
             const auto *old = std::getenv(key);
             restore.saved.emplace_back(key, old ? std::optional<std::string>(old) : std::nullopt);
+            ::unsetenv(key);
         }
         constexpr int32_t width = 8200; // Includes both eight-word chunks and a partial tail.
         Design design;
-        auto assign = [&](Graph &graph, const std::string &name, ValueId source) {
-            const auto result = value(graph, name, graph.valueWidth(source));
+        auto assign = [&](Graph &graph, const std::string &name, ValueId source,
+                          int32_t resultWidth = 0, bool isSigned = false) {
+            const auto result = graph.createValue(graph.internSymbol(name),
+                                                  resultWidth ? resultWidth : graph.valueWidth(source), isSigned);
             const auto op = graph.createOperation(OperationKind::kAssign, graph.internSymbol(name + "_op"));
             graph.addOperand(op, source);
             graph.addResult(op, result);
@@ -811,16 +815,25 @@ int main() {
         producer.bindOutputPort("b_out", assign(producer, "b_copy", pb));
         auto &sink = design.createGraph("DirtySink");
         const auto a = input(sink, "zbus", width);
-        const auto b = input(sink, "abus", width);
+        const auto busInput = input(sink, "abus", width);
+        const auto b = assign(sink, "bus_copy", assign(sink, "bus_forward", busInput));
         const auto direct = input(sink, "direct", width);
         const auto alias = input(sink, "alias_one", width);
         sink.bindInputPort("alias_two", alias);
-        sink.bindOutputPort("whole", binary(sink, "whole_xor", width, OperationKind::kXor, a, direct));
+        const auto combined = binary(sink, "whole_xor", width, OperationKind::kXor, a, direct);
+        const auto forwarded = assign(sink, "internal_copy", combined);
+        const auto annotated = assign(sink, "annotated", forwarded);
+        sink.setAttr(sink.valueDef(annotated), "keep", true);
+        sink.bindOutputPort("whole", assign(sink, "whole_port", annotated));
         sink.bindOutputPort("low", binary(sink, "low_xor", 64, OperationKind::kXor,
                                            slice(sink, "low0", b, 0, 63),
                                            slice(sink, "low2", b, 128, 191)));
-        sink.bindOutputPort("tail", slice(sink, "tail_value", b, 8192, 8199));
+        const auto tailByte = slice(sink, "tail_value", b, 8192, 8199);
+        sink.bindOutputPort("tail", tailByte);
         sink.bindOutputPort("aliased", assign(sink, "alias_copy", alias));
+        const auto narrow = assign(sink, "narrow", tailByte, 5);
+        const auto signedNarrow = assign(sink, "as_signed", narrow, 5, true);
+        sink.bindOutputPort("extended", assign(sink, "extend", signedNarrow, 8));
         auto &top = design.createGraph("DirtyTop");
         const auto ta = input(top, "a", width);
         const auto tb = input(top, "b", width);
@@ -831,14 +844,16 @@ int main() {
         const auto low = value(top, "low", 64);
         const auto tail = value(top, "tail", 8);
         const auto aliased = value(top, "aliased", width);
+        const auto extended = value(top, "extended", 8);
         top.bindOutputPort("whole", whole);
         top.bindOutputPort("low", low);
         top.bindOutputPort("tail", tail);
         top.bindOutputPort("aliased", aliased);
+        top.bindOutputPort("extended", extended);
         instance(top, "source", "DirtyProducer", {ta, tb}, {wa, wb}, {"a", "b"}, {"a_out", "b_out"});
-        instance(top, "sink", "DirtySink", {wa, wb, td, wa, wa}, {whole, low, tail, aliased},
+        instance(top, "sink", "DirtySink", {wa, wb, td, wa, wa}, {whole, low, tail, aliased, extended},
                  {"zbus", "abus", "direct", "alias_one", "alias_two"},
-                 {"whole", "low", "tail", "aliased"});
+                 {"whole", "low", "tail", "aliased", "extended"});
         design.markAsTop(top.symbol());
         const auto caseRoot = artifactRoot / "input_dirty_tracking";
         std::filesystem::create_directories(caseRoot);
@@ -862,10 +877,13 @@ int main() {
             if (step % 3 != 0) sim.b[(word * 17) % 129] ^= random;
             if (step % 7 != 0) sim.direct[(word * 11) % 129] ^= random;
             sim.a.back() &= 255; sim.b.back() &= 255; sim.direct.back() &= 255;
+            if (step < 256) sim.b.back() = step;
             sim.eval(); sim.eval(); // Cross-partition publication takes one step.
             for (unsigned i = 0; i < 129; ++i)
                 if (sim.whole[i] != (sim.a[i] ^ sim.direct[i]) || sim.aliased[i] != sim.a[i]) return 1;
             if (sim.low != (sim.b[0] ^ sim.b[2]) || sim.tail != sim.b.back()) return 2;
+            const unsigned lowFive = sim.b.back() & 31u;
+            if (sim.extended != (lowFive & 16u ? lowFive | 224u : lowFive)) return 9;
             sim.eval(); // Unchanged publication must not leave a stale dirty flag.
             if (sim.low != (sim.b[0] ^ sim.b[2])) return 3;
         }
@@ -896,13 +914,24 @@ int main() {
 }
 )cpp";
         }
-        for (const std::string mode : {"default", "off", "on", "whole", "fullpass"})
+        wolvrix::lib::store::StoreJson store;
+        const auto original = store.storeToString(design);
+        if (!original) return fail("cannot serialize dirty-input fixture");
+        for (const std::string mode : {"default", "off", "on", "whole", "fullpass", "local", "probe", "probe_local"})
         {
             const bool tracked = mode != "off" && mode != "default";
             const auto package = caseRoot / mode;
             EmitOptions options;
             options.outputDir = package.string();
             options.topOverrides = {"DirtyTop"};
+            const bool local = mode == "local" || mode == "probe_local";
+            const bool probe = mode.starts_with("probe");
+            if (local || mode == "off")
+            {
+                options.attributes["repcut_propagate_copies"] = local ? "1" : "0";
+                options.attributes["repcut_producer_order"] = local ? "1" : "0";
+            }
+            if (probe) options.attributes["emit_pgo_probe_hooks"] = "1";
             ::setenv("WOLVRIX_GRHSIM_INPUT_BIT_ACTIVATION", mode == "whole" ? "0" : "1", 1);
             ::setenv("WOLVRIX_GRHSIM_INPUT_FULLPASS_SPECIALIZATION", mode == "fullpass" ? "1" : "0", 1);
             ::unsetenv("WOLVRIX_GRHSIM_INPUT_DIRTY_TRACKING");
@@ -915,6 +944,46 @@ int main() {
             EmitGrhSimRepCutPackage emitter(&diagnostics);
             if (!emitter.emit(design, options).success || diagnostics.hasError())
                 return fail("dirty-input " + mode + " emit failed: " + diagnosticsSummary(diagnostics));
+            if (store.storeToString(design) != original)
+                return fail("dirty-input " + mode + " modified the source graph");
+            if (probe)
+            {
+                const auto layout = package / "grhsim_Gsink_model_pgo_layout.bin";
+                if (readFile(layout).empty()) return fail("missing dirty-input probe layout");
+                if (local)
+                {
+                    for (const auto &entry : std::filesystem::directory_iterator(package))
+                    {
+                        const auto ext = entry.path().extension();
+                        if (ext != ".bin" && ext != ".hpp" && ext != ".cpp") continue;
+                        if (readFile(entry.path()) != readFile(caseRoot / "probe" / entry.path().filename()))
+                            return fail("local optimizations changed the probe: " + entry.path().string());
+                    }
+                }
+                continue;
+            }
+            if (mode == "local" || mode == "on")
+            {
+                std::string body;
+                for (const auto &entry : std::filesystem::directory_iterator(package))
+                {
+                    if (entry.path().filename().string().starts_with("grhsim_Gsink_model_sched_") &&
+                        entry.path().extension() == ".cpp")
+                        body += readFile(entry.path());
+                }
+                if (body.find("whole_port_op [kAssign]") == std::string::npos ||
+                    body.find("alias_copy_op [kAssign]") == std::string::npos)
+                    return fail("copy propagation lost an output binding");
+                // Internal assignments are emitted as unnamed local snapshots.
+                // One XOR and the annotated copy must survive in both modes.
+                std::size_t snapshots = 0;
+                for (std::size_t pos = 0; (pos = body.find("const auto grhsim_v", pos)) != std::string::npos; ++pos)
+                    ++snapshots;
+                if (snapshots != (local ? 2u : 5u))
+                    return fail("unexpected snapshot count in dirty-input " + mode);
+                if (local && body.find("grhsim_slice_words<1>((repcut_port_") == std::string::npos)
+                    return fail("slice did not read the propagated input");
+            }
             const auto sinkHeader = readFile(package / "Gsink.h");
             if (tracked && (sinkHeader.find("std::array<std::int8_t, 128>") == std::string::npos ||
                             readFile(package / "Gsource.h").find("eval_tracked") != std::string::npos))
@@ -2539,16 +2608,18 @@ int main() {
             bool receiverPull;
             bool bitmaskBoundary = false;
             bool singleEvalFused = false;
+            bool retainBroadcast = false;
         };
         const ModeSpec modes[] = {
             {"baseline", false, false, false},
             {"tsc_only", false, true, false},
             {"defer_only", true, false, false},
             {"defer_tsc", true, true, false},
-            {"pull_unfused", false, true, true},
+            {"pull_unfused", false, true, true, false, false, true},
             {"pull_defer_tsc", true, true, true},
             {"bitmask_pull_unfused", false, true, true, true, false},
             {"bitmask_pull_single_fused", true, true, true, true, true},
+            {"bitmask_pull_retain", true, true, true, true, true, true},
         };
 
         std::string referenceOut;
@@ -2572,6 +2643,7 @@ int main() {
             {
                 options.attributes["repcut_bitmask_boundary"] = "1";
             }
+            options.attributes["repcut_retain_broadcast"] = mode.retainBroadcast ? "1" : "0";
             if (mode.singleEvalFused)
             {
                 options.attributes["repcut_single_eval_fused"] = "1";
@@ -2585,6 +2657,17 @@ int main() {
             if (!emitOk)
             {
                 return fail(std::string("defer_negedge ") + mode.name + " emit failed: " + diagnosticsSummary(diagnostics));
+            }
+            const auto common = readFile(pkg / "wolvi_repcut_grhsim_sim_common.cpp");
+            const bool expectRetain = mode.retainBroadcast && mode.bitmaskBoundary;
+            const auto publish = common.find("broadcast_phase_.fns = &phaseFns;");
+            const auto reset = common.find("broadcast_phase_.fns = nullptr;", publish);
+            const auto propagate = common.find("if (hostError)", publish);
+            if (publish == std::string::npos || reset == std::string::npos || propagate == std::string::npos ||
+                (reset > propagate) != expectRetain ||
+                (common.find("phaseFns.size() == workerCount") != std::string::npos) != expectRetain)
+            {
+                return fail(std::string(mode.name) + " unexpected broadcast dispatch or reset");
             }
             const auto eval0Text = readFile(pkg / "grhsim_Gpart_0_model_eval.cpp");
             if (mode.bitmaskBoundary)
@@ -2705,6 +2788,7 @@ int main() {
                         "timeout 30s env -u WOLVI_REPCUT_PIN_THREADS -u WOLVI_REPCUT_HOST_LANE "
                         "-u WOLVI_REPCUT_HOST_SPIN_US -u WOLVI_REPCUT_WORKER_SPIN_US "
                         "WOLVI_REPCUT_TIMING_JSONL=" + shellQuote(jsonl.string()) + " " +
+                        (expectRetain && threads == 3 ? "WOLVI_REPCUT_HOST_LANE=1 " : "") +
                         std::string(useCv ? "WOLVI_REPCUT_HOST_SPIN_US=0 WOLVI_REPCUT_WORKER_SPIN_US=0 " : "") +
                         "XS_EMU_THREADS=" + std::to_string(threads) + " " +
                         shellQuote(exe.string()) + " > " + shellQuote(out.string()) +

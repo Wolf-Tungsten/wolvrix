@@ -8619,7 +8619,7 @@ int main() {
         return 0;
     }
 
-    int runCommitScalarSameReaderFocusedTests()
+    int runCommitScalarSameReaderFocusedTests(bool sparse)
     {
         constexpr const char *environmentKey = "WOLVRIX_GRHSIM_COMMIT_SCALAR_SAME_READER_GROUPS";
         const char *environmentValue = std::getenv(environmentKey);
@@ -8670,6 +8670,23 @@ int main() {
         cases.push_back({"wide_b", 130, {8u, 24u}});
         cases.push_back({"guard_a", 8, {63u}});
         cases.push_back({"guard_b", 8, {63u}, false, false, true});
+        std::array<ValueId, 16> packedReads{};
+        if (sparse)
+        {
+            // Reach the sparse helper threshold with one shared enable. Half
+            // the groups need one active byte, the rest two disjoint bytes.
+            cases.clear();
+            for (std::size_t index = 0; index < 128u; ++index)
+            {
+                const int32_t width = index < packedReads.size() ? 8 : widths[index % widths.size()];
+                Case test{"sparse_" + std::to_string(index), width, {8u}};
+                if (index >= 64u) test.readers.push_back(24u);
+                cases.push_back(std::move(test));
+            }
+            ActivityScheduleDag dag(nodes.size());
+            dag[0] = {commitNode};
+            setActivityScheduleFixtureSlot(fixture.session, "dag", std::move(dag));
+        }
         for (std::size_t index = 0; index < cases.size(); ++index)
         {
             const Case &test = cases[index];
@@ -8700,6 +8717,7 @@ int main() {
                 graph.setAttr(read, "regSymbol", test.name);
                 graph.addResult(read, value);
                 nodes[node].push_back(read);
+                if (sparse && index < packedReads.size()) packedReads[index] = value;
                 const ValueId output = makeLogicValue(graph, name, test.width);
                 const OperationId copy = graph.createOperation(OperationKind::kAssign, graph.internSymbol(name + "_copy"));
                 graph.addOperand(copy, value);
@@ -8721,6 +8739,19 @@ int main() {
             write("write_" + test.name, test.otherGuard ? enable2 : enable, stored, mask);
             if (test.multiple) write("write_" + test.name + "_second", enable2, data2, mask2);
         }
+        if (sparse)
+        {
+            // Interleave two groups across both words. The words share one
+            // dirty bank but need distinct change bits when just one byte flips.
+            const auto concat = graph.createOperation(OperationKind::kConcat, graph.internSymbol("pack"));
+            for (unsigned word = 2; word-- > 0;)
+                for (unsigned byte = 8; byte-- > 0;)
+                    graph.addOperand(concat, packedReads[2u * byte + word]);
+            const auto packed = makeLogicValue(graph, "packed", 128);
+            graph.addResult(concat, packed);
+            graph.bindOutputPort("packed", packed);
+            nodes[8].push_back(concat);
+        }
         for (uint32_t node = 0; node < commitNode; ++node)
         {
             if (!nodes[node].empty()) continue;
@@ -8736,9 +8767,11 @@ int main() {
         setActivityScheduleFixtureSlot(fixture.session, "state_read_supernodes", std::move(reads));
         const auto baseDir = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "grhsim_cpp_commit_same_readers";
         std::map<std::string, std::string> defaultFiles;
-        for (const std::string mode : {"default", "off", "on", "environment", "precedence", "split", "perf",
-                                      "fullpass", "bitmap", "activity-off", "activity-on", "trigger-off",
-                                      "trigger-on", "unhinted", "with-eager"})
+        std::vector<std::string> modes{"default", "off", "on", "environment", "precedence", "split", "perf",
+                                       "fullpass", "bitmap", "activity-off", "activity-on", "trigger-off",
+                                       "trigger-on", "unhinted", "with-eager"};
+        if (sparse) modes = {"sparse-zero", "sparse-one", "sparse-two", "sparse-fallback", "sparse-probe", "sparse-sites"};
+        for (const std::string &mode : modes)
         {
             const bool enabled = mode != "default" && mode != "off" && mode != "precedence" &&
                                  mode != "activity-off" && mode != "trigger-off";
@@ -8753,6 +8786,17 @@ int main() {
             options.sessionPathPrefix = "top";
             options.attributes["emit_parallelism"] = "2";
             options.attributes["commit_scalar_eager_max_activation_writes"] = mode == "with-eager" ? "2" : "0";
+            if (sparse)
+            {
+                options.attributes["sparse_commit_dirty"] = "1";
+                options.attributes["sparse_commit_eager_max_writes"] =
+                    mode == "sparse-zero" ? "0" : mode == "sparse-one" ? "1" : "2";
+                options.attributes["wordwise_wide_concat"] = "1";
+                options.attributes["producer_dirty_words"] = "1";
+                if (mode == "sparse-fallback") options.attributes["commit_exact_event_policy"] = "off";
+                if (mode == "sparse-probe") options.attributes["emit_pgo_probe_hooks"] = "1";
+                if (mode == "sparse-sites") options.attributes["change_site_pgo"] = "1";
+            }
             if (mode != "default" && mode != "environment")
                 options.attributes["commit_scalar_same_reader_groups"] = enabled ? "1" : "0";
             if (mode == "environment" || mode == "precedence") ::setenv(environmentKey, "1", 1);
@@ -8795,9 +8839,19 @@ int main() {
             if ((mode == "off" || mode == "precedence") && files != defaultFiles)
                 return fail("disabled same-reader commit changed generated code");
             const auto sched = readFiles(collectSchedFiles(outDir, "grhsim_top_sched_"));
-            if (countSubstring(sched, "// Same-reader scalar commit group:") != (enabled ? 3u : 0u) ||
-                (enabled && (countSubstring(sched, "group: 8 writes.") != 1u ||
-                             countSubstring(sched, "group: 2 writes.") != 2u)))
+            if (sparse)
+            {
+                const auto helpers = readFiles(collectSchedFiles(outDir, "grhsim_top_sched_commit_helper_"));
+                const std::size_t eager = mode == "sparse-two" ? 16u : mode == "sparse-one" ? 6u : 0u;
+                if (countSubstring(helpers, "// Same-reader scalar commit group: 8 writes.") != 16u ||
+                    countSubstring(helpers, "producer_dirty_words_[0u] |=") != 2u ||
+                    countSubstring(helpers, "if (unlikely(any_changed))") != 16u - eager)
+                    return fail("sparse same-reader activation budget mismatch: " + mode);
+                if (mode != "sparse-one" && mode != "sparse-two") continue;
+            }
+            else if (countSubstring(sched, "// Same-reader scalar commit group:") != (enabled ? 3u : 0u) ||
+                     (enabled && (countSubstring(sched, "group: 8 writes.") != 1u ||
+                                  countSubstring(sched, "group: 2 writes.") != 2u)))
                 return fail("same-reader commit grouping or eligibility mismatch: " + mode);
             const auto harness = outDir / "same_reader_harness.cpp";
             {
@@ -8841,6 +8895,10 @@ int main() {
                         for (uint32_t node : test.readers)
                             out << "if(sim." << test.name << "_out_" << node << "!=expected_" << test.name
                                 << ")return " << code << ";\n";
+                    if (sparse)
+                        for (unsigned i = 0; i < packedReads.size(); ++i)
+                            out << "if(((sim.packed[" << i % 2u << "]>>" << 8u * (i / 2u)
+                                << ")&255)!=expected_sparse_" << i << ")return " << code << ";\n";
                 };
                 out << "sim.eval();\n";
                 checkOutputs(1u);
@@ -12264,7 +12322,13 @@ int main() {
         for (auto v : {enable, data, mask, clk}) graph.addOperand(write, v);
         graph.setAttr(write, "regSymbol", std::string("q")); graph.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
         nodes[2].push_back(write);
-        struct Case { int32_t width; std::vector<int64_t> bits; int kind; };
+        enum class Index { Static, Constant, Runtime };
+        struct Case {
+            int32_t width;
+            std::vector<int64_t> bits;
+            int kind;
+            Index index = Index::Static;
+        };
         const std::vector<Case> cases = {
             {8, {0,1,2,3,4,5,6}, 0}, // Unpacked prefix also makes later groups unaligned.
             {8, {0,1,2,3,4,5,6,7}, 0},
@@ -12277,14 +12341,22 @@ int main() {
             {32, {0,1,2,3,4,5,6,7}, 4}, // Event output must retain event classification.
             {32, {0,1,2,3,4,5,6,7}, 6}, // Separate inlined roots with stable leaves.
             {32, {31,30,29,28,27,26,25,24}, 5}, // Visible register state across commit.
+            {128, {127,125,121,89,70,69,65,64}, 0}, // Descending sparse bits of word 1.
+            {72, {64,65,66,67,68,69,70,71}, 0, Index::Constant},
+            {32, {0,1,1,2,5,13,21,31}, 0, Index::Constant}, // Repeated bit, portable packing.
+            {128, {60,61,62,63,64,65,66,67}, 0}, // Straddles a word boundary.
+            {128, {0,1,2,3,4,5,6,7}, 0, Index::Runtime},
         };
         std::ostringstream setup, checks;
         for (std::size_t c = 0; c < cases.size(); ++c)
         {
             const auto &test = cases[c]; const auto prefix = "c" + std::to_string(c);
             const auto in = input(prefix + "_in", test.width), other = input(prefix + "_other", test.width);
-            setup << "sim." << prefix << "_in=static_cast<decltype(sim." << prefix << "_in)>(pattern(t));"
-                  << "sim." << prefix << "_other=static_cast<decltype(sim." << prefix << "_other)>(pattern(t+1));\n";
+            if (test.width > 64)
+                setup << "sim." << prefix << "_in={pattern(t),pattern(t+17)};\n";
+            else
+                setup << "sim." << prefix << "_in=static_cast<decltype(sim." << prefix << "_in)>(pattern(t));"
+                      << "sim." << prefix << "_other=static_cast<decltype(sim." << prefix << "_other)>(pattern(t+1));\n";
             ValueId source = test.kind == 5 ? q : in;
             if (test.kind == 1)
             {
@@ -12300,19 +12372,56 @@ int main() {
                     const auto op = graph.createOperation(OperationKind::kNot, graph.internSymbol(prefix + "_inline_op" + std::to_string(i)));
                     graph.addOperand(op, in); graph.addResult(op, value); nodes[0].push_back(op); inlineSources.push_back(value);
                 }
+            std::vector<ValueId> indices;
+            if (test.index != Index::Static)
+            {
+                for (std::size_t i = 0; i < test.bits.size(); ++i)
+                {
+                    const auto name = prefix + "_index" + std::to_string(i);
+                    if (test.index == Index::Runtime)
+                    {
+                        indices.push_back(input(name, 7));
+                        setup << "sim." << name << "=(t+" << i << ")&127u;\n";
+                    }
+                    else
+                    {
+                        indices.push_back(addConstant(graph, name + "_op", name, 8,
+                                                      "8'd" + std::to_string(test.bits[i])));
+                        nodes[0].push_back(graph.valueDef(indices.back()));
+                    }
+                }
+            }
             for (std::size_t i = 0; i < test.bits.size(); ++i)
             {
                 const auto name = prefix + "_bit" + std::to_string(i);
                 const auto v = makeLogicValue(graph, name, 1);
-                const auto op = graph.createOperation(OperationKind::kSliceStatic, graph.internSymbol(name + "_op"));
+                const auto op = graph.createOperation(indices.empty() ? OperationKind::kSliceStatic : OperationKind::kSliceDynamic,
+                                                      graph.internSymbol(name + "_op"));
                 graph.addOperand(op, test.kind == 6 ? inlineSources[i] : (test.kind == 2 && i % 2 ? other : source)); graph.addResult(op, v);
-                graph.setAttr(op, "sliceStart", test.bits[i]); graph.setAttr(op, "sliceEnd", test.bits[i]);
+                if (indices.empty())
+                {
+                    graph.setAttr(op, "sliceStart", test.bits[i]);
+                    graph.setAttr(op, "sliceEnd", test.bits[i]);
+                }
+                else
+                {
+                    graph.addOperand(op, indices[i]);
+                    graph.setAttr(op, "sliceWidth", int64_t{1});
+                }
                 if (test.kind == 3 && i == 3) graph.setAttr(op, "hasSideEffects", true);
                 nodes[0].push_back(op);
                 const auto out = makeLogicValue(graph, name + "_out", 1);
                 const auto assign = graph.createOperation(OperationKind::kAssign, graph.internSymbol(name + "_assign"));
                 graph.addOperand(assign, v); graph.addResult(assign, out); graph.bindOutputPort(name + "_out", out);
                 nodes[1].push_back(assign);
+                if (test.width > 64)
+                {
+                    const auto bit = test.index == Index::Runtime ? "sim." + prefix + "_index" + std::to_string(i)
+                                                                 : std::to_string(test.bits[i]);
+                    checks << "if(sim." << name << "_out!=bool((sim." << prefix << "_in[" << bit
+                           << "/64]>>(" << bit << "%64))&1u))return " << c + 1 << ";\n";
+                    continue;
+                }
                 checks << "if(sim." << name << "_out!=bool((";
                 if (test.kind == 1 || test.kind == 6) checks << "~";
                 if (test.kind == 5) checks << "std::uint64_t(expected_q)";
@@ -12353,7 +12462,8 @@ int main() {
         setActivityScheduleFixtureSlot(session, "state_read_supernodes", ActivityScheduleStateReadSupernodes{{"q",{0u}}});
         const auto base = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "grhsim_cpp_packed_scalar_slices";
         std::string defaults;
-        for (const std::string mode : {"default", "on", "off", "env-off", "precedence", "split", "profile", "shared"})
+        for (const std::string mode : {"default", "on", "off", "env-off", "precedence", "split", "profile", "shared",
+                                       "words", "probe"})
         {
             ::unsetenv(key);
             if (mode == "env-off" || mode == "precedence") ::setenv(key, "0", 1);
@@ -12362,6 +12472,8 @@ int main() {
             options.outputDir = dir.string(); options.session = &session; options.sessionPathPrefix = "top";
             if (mode == "on" || mode == "precedence") options.attributes["packed_scalar_slices"] = "1";
             if (mode == "off") options.attributes["packed_scalar_slices"] = "0";
+            if (mode == "words" || mode == "probe" || mode == "off") options.attributes["packed_word_slices"] = "1";
+            if (mode == "probe") options.attributes["emit_pgo_probe_hooks"] = "1";
             if (mode == "split") options.attributes["sched_word_helper_max_estimated_lines"] = "1";
             if (mode == "shared")
             {
@@ -12382,14 +12494,19 @@ int main() {
             const auto count = countSubstring(code, "// Packed scalar slices:");
             if (mode == "default") defaults = code;
             if ((mode == "on" || mode == "precedence") && code != defaults) return fail("packed slices option precedence changed output");
-            if (count != (enabled ? 8u : 0u)) return fail("packed slices coverage: " + mode + " count=" + std::to_string(count));
+            const auto expected = mode == "words" ? 11u : (enabled ? 8u : 0u);
+            if (count != expected) return fail("packed slices coverage: " + mode + " count=" + std::to_string(count));
+            const auto runtime = readFile(dir / "grhsim_top_runtime.hpp");
+            if ((runtime.find("__builtin_ia32_pdep_di") != std::string::npos) != (mode == "words"))
+                return fail("unexpected word slice helper: " + mode);
             wolvrix::lib::emit::GrhSimExecutionPlan plan;
             if (!emitter.analyzeExecutionPlan(design, options, plan).success) return fail("packed slices planner failed");
             std::uint64_t planned = 0;
             for (const auto &entry : plan.computeLowering)
                 if (const auto it = entry.features.find("packed_scalar_slice_groups"); it != entry.features.end()) planned += it->second;
             if (planned != count) return fail("packed slices planner/emitter disagreement: " + mode + " plan=" + std::to_string(planned) + " emit=" + std::to_string(count));
-            if (mode != "on" && mode != "off" && mode != "split" && mode != "profile" && mode != "shared") continue;
+            if (mode != "on" && mode != "off" && mode != "split" && mode != "profile" && mode != "shared" &&
+                mode != "words") continue;
             const auto harness = dir / "harness.cpp"; std::ofstream out(harness);
             out << "#include \"grhsim_top.hpp\"\n#include \"grhsim_top_runtime.hpp\"\n#include <array>\n#include <cstdint>\n"
                    "int main(){std::uint64_t rng=39;auto random=[&](){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;return rng;};\n";
@@ -12414,7 +12531,8 @@ int main() {
             for (const std::string opt : {"-O0", "-O3"})
             {
                 const auto exe = dir / (opt == "-O0" ? "harness_o0" : "harness_o3");
-                const auto command = "clang++ -std=c++20 " + opt + " -fsanitize=address,undefined -fno-sanitize-recover=all -I" +
+                const std::string isa = mode == "words" && opt == "-O3" ? " -march=native" : "";
+                const auto command = "clang++ -std=c++20 " + opt + isa + " -fsanitize=address,undefined -fno-sanitize-recover=all -I" +
                     dir.string() + sources + " " + harness.string() + " -o " + exe.string();
                 if (std::system(command.c_str()) || std::system(exe.c_str())) return fail("packed slices harness failed: " + mode + "/" + opt);
             }
@@ -12921,6 +13039,103 @@ int main() {
             }
         }
         if (saved) ::setenv(key, saved->c_str(), 1);
+        return 0;
+    }
+
+    int runFactoredReductionTests()
+    {
+        ActiveMaskGapPackFixture fixture;
+        Graph &graph = fixture.design.createGraph("top");
+        fixture.design.markAsTop(graph.symbol());
+        ActivityScheduleSupernodeToOps nodes(2);
+        const auto make = [&](unsigned node, OperationKind kind, const std::string &name,
+                              const std::vector<ValueId> &fields) {
+            const auto op = graph.createOperation(kind, graph.internSymbol(name + "_op"));
+            for (auto value : fields) graph.addOperand(op, value);
+            const auto width = kind == OperationKind::kConcat ? static_cast<int32_t>(fields.size()) : 1;
+            const auto result = makeLogicValue(graph, name, width);
+            graph.addResult(op, result);
+            nodes[node].push_back(op);
+            return result;
+        };
+
+        // Crossing the supernode boundary materializes the one-bit sources.
+        // The selection skips lanes, and the final word is incomplete.
+        std::vector<ValueId> bits;
+        std::ostringstream setup;
+        for (unsigned i = 0; i < 12; ++i)
+        {
+            const auto name = "in" + std::to_string(i);
+            const auto input = makeLogicValue(graph, name, 1);
+            graph.bindInputPort(name, input);
+            bits.push_back(make(0, OperationKind::kNot, "bit" + std::to_string(i), {input}));
+            setup << "sim." << name << " = !bit(" << i << ");\n";
+        }
+        const auto product = [&](const std::string &name, const std::vector<ValueId> &fields,
+                                 OperationKind kind = OperationKind::kReduceAnd) {
+            return make(1, kind, name, {make(1, OperationKind::kConcat, name + "_bits", fields)});
+        };
+        const auto first = product("first", {bits[8], bits[9], bits[10]});
+        const auto second = product("second", {bits[8], bits[9], bits[11]});
+        const auto third = product("third", {bits[8], bits[7], bits[7]});
+        const auto concat = make(1, OperationKind::kConcat, "terms",
+                                 {bits[0], bits[2], bits[3], bits[4], bits[6], bits[1], bits[5], first, second, third, bits[2]});
+        graph.bindOutputPort("any", make(1, OperationKind::kReduceOr, "any", {concat}));
+        graph.bindOutputPort("none", make(1, OperationKind::kReduceNor, "none", {concat}));
+        const auto inverted = product("negative", {bits[1], bits[7]}, OperationKind::kReduceNand);
+        const auto fallback = make(1, OperationKind::kConcat, "other",
+                                   {bits[0], bits[5], bits[6], bits[11], inverted});
+        graph.bindOutputPort("other_any", make(1, OperationKind::kReduceOr, "other_any", {fallback}));
+        ActivityScheduleValueFanout fanout(graph.values().size());
+        for (auto value : bits) fanout[value.index - 1u] = {1u};
+        setActivityScheduleFixtureSlot(fixture.session, "supernode_to_ops", std::move(nodes));
+        setActivityScheduleFixtureSlot(fixture.session, "value_fanout", std::move(fanout));
+        setActivityScheduleFixtureSlot(fixture.session, "topo_order", ActivityScheduleTopoOrder{0, 1});
+        setActivityScheduleFixtureSlot(fixture.session, "state_read_supernodes", ActivityScheduleStateReadSupernodes{});
+
+        const auto base = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "grhsim_cpp_reduction_products";
+        for (const std::string mode : {"on", "off", "probe", "parent-off"})
+        {
+            const auto dir = base / mode;
+            EmitOptions options;
+            options.outputDir = dir.string();
+            options.session = &fixture.session;
+            options.sessionPathPrefix = "top";
+            options.attributes["factor_reduction_products"] = mode == "off" ? "0" : "1";
+            options.attributes["scalar_concat_reduction"] = mode == "parent-off" ? "0" : "1";
+            options.attributes["emit_pgo_probe_hooks"] = mode == "probe" ? "1" : "0";
+            EmitDiagnostics diagnostics;
+            EmitGrhSimCpp emitter(&diagnostics);
+            if (!emitter.emit(fixture.design, options).success || diagnostics.hasError())
+                return fail("factored reduction emit failed in " + mode);
+            const auto sched = collectSchedFiles(dir, "grhsim_top_sched_");
+            const auto body = readFiles(sched);
+            if ((body.find("grhsim_any_bool8(") != std::string::npos) != (mode == "on"))
+                return fail("unexpected factored reduction path in " + mode);
+            if (mode != "on" && mode != "off") continue;
+            const auto harness = dir / "harness.cpp";
+            std::ofstream out(harness);
+            out << "#include \"grhsim_top.hpp\"\n"
+                   "int main(){ GrhSIM_top sim; sim.init();\n"
+                   "for(unsigned i=0;i<(1u<<12);++i){\n"
+                   "const auto bit=[&](unsigned n){return (i>>n)&1u;};\n"
+                << setup.str()
+                << "const bool any=bit(0)||bit(2)||bit(3)||bit(4)||bit(6)||bit(1)||bit(5)||"
+                   "(bit(8)&&bit(9)&&(bit(10)||bit(11)))||(bit(8)&&bit(7));\n"
+                   "const bool other=bit(0)||bit(5)||bit(6)||bit(11)||!(bit(1)&&bit(7));\n"
+                   "for(unsigned j=0;j<2;++j){sim.eval();"
+                   "if(sim.any!=any||sim.none==any||sim.other_any!=other)return 1;}}return 0;}\n";
+            out.close();
+            std::string files;
+            for (const auto &path : collectSchedFiles(dir, "grhsim_top_state")) files += " " + path.string();
+            for (const auto &path : sched) files += " " + path.string();
+            files += " " + (dir / "grhsim_top_eval.cpp").string() + " " + harness.string();
+            const auto binary = dir / "check";
+            const auto cmd = "clang++ -std=c++20 -O3 -fsanitize=address,undefined -fno-sanitize-recover=all -I" +
+                             dir.string() + files + " -o " + binary.string();
+            if (std::system(cmd.c_str()) || std::system(binary.c_str()))
+                return fail("factored reduction output mismatch in " + mode);
+        }
         return 0;
     }
 
@@ -13684,6 +13899,8 @@ int main()
         return runIndexedConcatSliceTests();
     if (std::getenv("WOLVRIX_TEST_SHORT_CONCAT_REDUCTION_MASKS") != nullptr)
         return runScalarConcatReductionMaskTests(true);
+    if (std::getenv("WOLVRIX_TEST_REDUCTION_PRODUCTS") != nullptr)
+        return runFactoredReductionTests();
     if (std::getenv("WOLVRIX_TEST_WIDE_CONCAT_REDUCTION") != nullptr)
         return runWideConcatReductionTests();
     if (std::getenv("WOLVRIX_TEST_SCALAR_CONCAT_REDUCTION_MASKS") != nullptr)
@@ -13748,7 +13965,8 @@ int main()
     if (std::getenv("WOLVRIX_TEST_COMMIT_COMPARE_BLOCKS")) return runCommitCompareBlockTests();
     if (std::getenv("WOLVRIX_TEST_COMMIT_SAME_READERS") != nullptr)
     {
-        return runCommitScalarSameReaderFocusedTests();
+        const int result = runCommitScalarSameReaderFocusedTests(true);
+        return result == 0 ? runCommitScalarSameReaderFocusedTests(false) : result;
     }
     if (std::getenv("WOLVRIX_TEST_COMMIT_SCALAR_EAGER") != nullptr)
     {

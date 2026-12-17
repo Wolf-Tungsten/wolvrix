@@ -31,8 +31,9 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
-#include <span>
+#include <ranges>
 #include <set>
+#include <span>
 #include <sstream>
 #include <streambuf>
 #include <string>
@@ -5678,6 +5679,7 @@ namespace wolvrix::lib::emit
             bool boolZeroGroupGuard = false;
             bool boolProducerReduce = false;
             bool packedScalarSlices = false;
+            bool packedWordSlices = false;
             bool sharedEqualityDecode = false;
             std::unordered_map<OperationId, SharedEqualityDecode, OperationIdHash> sharedEqualityDecodes;
             bool sharedEqualityFamilies = false;
@@ -5709,6 +5711,7 @@ namespace wolvrix::lib::emit
             bool indexedConcatSlice = false;
             bool indexedConcatSnapshotArray = false;
             bool indexedConcatWideConstants = false;
+            bool factorReductionProducts = false;
             bool scalarConcatReduction = false;
             bool scalarConcatReductionMasks = false;
             bool shortConcatReductionMasks = false;
@@ -7697,7 +7700,8 @@ namespace wolvrix::lib::emit
                                                           const ActivityScheduleCommitLocalityGroupByOp *
                                                               commitLocalityGroupByOp,
                                                           const ActivityScheduleCommitLocalityGroupOrder *
-                                                              commitLocalityGroupOrder)
+                                                              commitLocalityGroupOrder,
+                                                          bool producerOrder)
         {
             struct ValueReadOrder
             {
@@ -7974,23 +7978,35 @@ namespace wolvrix::lib::emit
                     ++info.totalReads;
                 }
             };
-            if (useCommitLocalityGroups)
+            // Assign compute results in producer order within each storage type.
+            // The remaining values retain their relative read-based order.
+            std::vector<ValueId> orderedValues;
+            orderedValues.reserve(matValues.size());
+            for (const ScheduleBatch &batch : scheduleBatches)
             {
-                for (const ScheduleBatch &batch : scheduleBatches)
+                for (const uint32_t supernodeId : batch.supernodeIds)
                 {
-                    for (const uint32_t supernodeId : batch.supernodeIds)
+                    if (supernodeId >= supernodeToOps.size() ||
+                        (useCommitLocalityGroups && isCommitSupernode(model, supernodeId)))
                     {
-                        if (supernodeId >= supernodeToOps.size() ||
-                            isCommitSupernode(model, supernodeId))
+                        continue;
+                    }
+                    for (const OperationId opId : supernodeToOps[supernodeId])
+                    {
+                        noteOperationReads(opId, stateAnchorBySupernode[supernodeId]);
+                        if (!producerOrder || batch.phase != ScheduleBatch::Phase::kCompute) continue;
+                        for (const ValueId result : graph.opResults(opId))
                         {
-                            continue;
-                        }
-                        for (const OperationId opId : supernodeToOps[supernodeId])
-                        {
-                            noteOperationReads(opId, stateAnchorBySupernode[supernodeId]);
+                            if (!result.valid() || result.index >= isMatValIdx.size() ||
+                                !isMatValIdx[result.index]) continue;
+                            orderedValues.push_back(result);
+                            isMatValIdx[result.index] = 0u;
                         }
                     }
                 }
+            }
+            if (useCommitLocalityGroups)
+            {
                 for (const uint32_t group : *commitLocalityGroupOrder)
                 {
                     for (const OperationId opId : commitOpsByLocalityGroup[group])
@@ -8000,33 +8016,16 @@ namespace wolvrix::lib::emit
                     }
                 }
             }
-            else
-            {
-                for (const ScheduleBatch &batch : scheduleBatches)
-                {
-                    for (const uint32_t supernodeId : batch.supernodeIds)
-                    {
-                        if (supernodeId >= supernodeToOps.size())
-                        {
-                            continue;
-                        }
-                        for (const OperationId opId : supernodeToOps[supernodeId])
-                        {
-                            noteOperationReads(opId, stateAnchorBySupernode[supernodeId]);
-                        }
-                    }
-                }
-            }
-
             struct SortEntry
             {
                 ValueId valueId;
                 ValueReadOrder order;
             };
             std::vector<SortEntry> entries;
-            entries.reserve(matValues.size());
+            entries.reserve(matValues.size() - orderedValues.size());
             for (const ValueId valueId : matValues)
             {
+                if (!isMatValIdx[valueId.index]) continue;
                 entries.push_back(SortEntry{.valueId = valueId, .order = orderByValIdx[valueId.index]});
             }
 
@@ -8058,8 +8057,6 @@ namespace wolvrix::lib::emit
                           }
                           return lhsInfo.graphOrder < rhsInfo.graphOrder;
                       });
-            std::vector<ValueId> orderedValues;
-            orderedValues.reserve(entries.size());
             for (const SortEntry &entry : entries)
             {
                 orderedValues.push_back(entry.valueId);
@@ -16950,27 +16947,48 @@ namespace wolvrix::lib::emit
         {
             if (!model.packedScalarSlices || begin > limit || limit - begin < 8u) return std::nullopt;
             PackedScalarSlices group;
+            bool extended = false;
             for (std::size_t i = 0; i < 8u; ++i)
             {
                 const OperationId sliceOpId = ops[begin + i];
-                if (graph.opKind(sliceOpId) != OperationKind::kSliceStatic) return std::nullopt;
+                const auto kind = graph.opKind(sliceOpId);
+                const bool indexed = kind == OperationKind::kSliceDynamic;
+                if (kind != OperationKind::kSliceStatic && !(indexed && model.packedWordSlices))
+                    return std::nullopt;
                 const auto operands = graph.opOperands(sliceOpId);
                 const auto results = graph.opResults(sliceOpId);
-                if (operands.size() != 1u || results.size() != 1u ||
+                if (operands.size() != (indexed ? 2u : 1u) || results.size() != 1u ||
                     opHasSideEffectsFast(graph, sliceOpId) ||
                     isRegToMemIntentBypassOp(model, sliceOpId)) return std::nullopt;
                 const ValueId source = operands[0], result = results[0];
-                const auto *bitPtr = getOpAttrPtr<int64_t>(graph, sliceOpId, "sliceStart");
-                const int64_t bit = bitPtr != nullptr ? *bitPtr : 0;
-                const auto *endPtr = getOpAttrPtr<int64_t>(graph, sliceOpId, "sliceEnd");
-                if (!isScalarLogicValue(graph, source) || graph.valueWidth(source) < 8 ||
+                const auto width = graph.valueWidth(source);
+                const bool wide = isWideLogicWidth(width);
+                if (graph.valueType(source) != ValueType::Logic || width < 8 ||
+                    (wide && (!model.packedWordSlices || model.packedArrayLaneViewByValue.contains(source))) ||
                     isEventValue(model, source) || graph.valueWidth(result) != 1 ||
                     graph.valueType(result) != ValueType::Logic || isEventValue(model, result) ||
-                    bit < 0 || bit >= graph.valueWidth(source) ||
-                    (endPtr != nullptr ? *endPtr : bit) != bit ||
                     !isMaterializedValue(model, result) || canonicalMaterializedStorageValue(model, result) != result ||
                     model.directStateReadSymbolByValue.contains(result) ||
                     model.directInvertedBoolStateValues.contains(result)) return std::nullopt;
+                std::size_t bit;
+                if (indexed)
+                {
+                    const auto *size = getOpAttrPtr<int64_t>(graph, sliceOpId, "sliceWidth");
+                    if (!size || *size != 1 || graph.opAttr(sliceOpId, "regToMem.intent.elementWidth") ||
+                        isEventValue(model, operands[1])) return std::nullopt;
+                    const auto index = constLogicIndexValue(graph, operands[1], width);
+                    if (!index || *index >= static_cast<std::size_t>(width)) return std::nullopt;
+                    bit = *index;
+                }
+                else
+                {
+                    const auto *low = getOpAttrPtr<int64_t>(graph, sliceOpId, "sliceStart");
+                    const auto *high = getOpAttrPtr<int64_t>(graph, sliceOpId, "sliceEnd");
+                    const int64_t start = low ? *low : 0;
+                    if (start < 0 || start >= width || (high && *high != start)) return std::nullopt;
+                    bit = static_cast<std::size_t>(start);
+                }
+                extended |= indexed || wide;
                 const auto slot = model.valueScalarSlotByValue.find(result);
                 if (slot == model.valueScalarSlotByValue.end() || slot->second.kind != ValueSlotScalarKind::kBool)
                     return std::nullopt;
@@ -17010,15 +17028,21 @@ namespace wolvrix::lib::emit
                     const auto prodOperands = graph.opOperands(def);
                     pending.insert(pending.end(), prodOperands.begin(), prodOperands.end());
                 }
-                const std::string expr = resolvedScheduleValueExpr(model, source, &context);
+                // Compare the selected word too. A group cannot span two words.
+                std::string expr = resolvedScheduleValueExpr(model, source, &context);
+                if (wide) expr = "(" + expr + ")[" + std::to_string(bit / 64u) + "u]";
                 if (i == 0) group.sourceExpr = expr;
                 else if (group.sourceExpr != expr) return std::nullopt;
                 group.results[i] = result;
-                group.bits[i] = static_cast<std::size_t>(bit);
+                group.bits[i] = bit % 64u;
             }
-            // Only adjacent pure slices are combined. Their scalar source
-            // cannot alias bool value storage, and no consumer or effect can
-            // observe the original intermediate stores inside this region.
+            // A packed store only runs notifications on a change. Retain the
+            // individual stores for new groups with auxiliary state to refresh.
+            if (extended && std::any_of(group.results.begin(), group.results.end(), [&](ValueId value) {
+                    return hasSparseCommitWatch(model, value) || hasColdEventSinkWatch(model, value) ||
+                           model.accumulateNonzeroWatchByValue.contains(value) ||
+                           model.conditionalMuxChangeByValue.contains(value);
+                })) return std::nullopt;
             return group;
         }
 
@@ -21032,6 +21056,130 @@ template<class Index>
             return family >= 0;
         }
 
+        // For an OR of inlined conjunctions, group the terms by their
+        // most frequently reused input. Equal prefixes are read once.
+        using BoolProduct = std::vector<std::size_t>;
+        std::string factoredProducts(std::span<const BoolProduct> terms, std::size_t depth,
+                                     std::size_t &reads)
+        {
+            std::vector<std::string> outputs;
+            while (!terms.empty())
+            {
+                // The shortest prefix sorts first. If it ends here, it
+                // subsumes all longer products with this prefix.
+                const auto &first = terms.front();
+                std::size_t n = 1;
+                while (n < terms.size() && terms[n][depth] == first[depth]) ++n;
+                const auto input = [&](std::size_t slot) {
+                    ++reads;
+                    return valueScalarSlotRefExpr(ValueSlotScalarKind::kBool, std::to_string(slot));
+                };
+                std::vector<std::string> inputs{input(first[depth])};
+                if (n == 1)
+                {
+                    for (std::size_t i = depth + 1; i < first.size(); ++i)
+                        inputs.push_back(input(first[i]));
+                }
+                else if (first.size() > depth + 1)
+                {
+                    inputs.push_back(factoredProducts(terms.first(n), depth + 1, reads));
+                }
+                outputs.push_back("(" + joinStrings(inputs, " & ") + ")");
+                terms = terms.subspan(n);
+            }
+            return "(" + joinStrings(outputs, " | ") + ")";
+        }
+
+        std::optional<std::string> factorReductionProducts(
+            const Graph &graph, const EmitModel &model, const Operation &op,
+            const SupernodeLocalExprContext &context)
+        {
+            const auto slotOf = [&](ValueId value) -> std::optional<std::size_t> {
+                if (!isMaterializedValue(model, value) || graph.valueWidth(value) != 1 ||
+                    graph.valueType(value) != ValueType::Logic || isEventValue(model, value))
+                    return std::nullopt;
+                const auto slot = model.valueScalarSlotByValue.find(canonicalMaterializedStorageValue(model, value));
+                if (slot == model.valueScalarSlotByValue.end() || slot->second.kind != ValueSlotScalarKind::kBool ||
+                    valueRef(model, value) != valueScalarSlotRefExpr(ValueSlotScalarKind::kBool,
+                                                                     std::to_string(slot->second.slotIndex)) ||
+                    resolvedScheduleValueExpr(model, value, &context) != resolvedStoredValueRefExpr(model, value, &context))
+                    return std::nullopt;
+                return slot->second.slotIndex;
+            };
+
+            // Only combine singletons in a complete eight-byte word.
+            // Conjunctions keep their individual masks and polarity.
+            std::vector<BoolProduct> products;
+            std::map<std::size_t, std::uint64_t> masks;
+            std::unordered_map<std::size_t, std::size_t> freq;
+            std::size_t original = 0;
+            for (ValueId value : op.operands())
+            {
+                if (auto slot = slotOf(value))
+                {
+                    masks[*slot / 8] |= UINT64_C(1) << (8 * (*slot % 8));
+                    ++original;
+                    continue;
+                }
+                // Expand only predicates already inlined at this snapshot.
+                const auto *expr = findSupernodeLocalExpr(&context, value);
+                const OperationId reduce = graph.valueDef(value);
+                if (!expr || expr->kind != SupernodeLocalExprKind::kScalarInline ||
+                    resolvedScheduleValueExpr(model, value, &context) != "(" + expr->expr + ")" ||
+                    !reduce.valid() || graph.opKind(reduce) != OperationKind::kReduceAnd ||
+                    graph.opOperands(reduce).size() != 1u) return std::nullopt;
+                const ValueId input = graph.opOperands(reduce).front();
+                const OperationId concat = graph.valueDef(input);
+                if (!context.inlineConcatPredicates.contains(input) ||
+                    context.packedConcatMaskInfoByValue.contains(input) ||
+                    !concat.valid() || graph.opKind(concat) != OperationKind::kConcat ||
+                    // Only scalar inlines are eligible, bounding the recursion by the scalar width.
+                    graph.opOperands(concat).empty() || graph.opOperands(concat).size() > 64u)
+                    return std::nullopt;
+                auto &term = products.emplace_back();
+                for (ValueId field : graph.opOperands(concat))
+                {
+                    const auto slot = slotOf(field);
+                    if (!slot) return std::nullopt;
+                    term.push_back(*slot);
+                    ++freq[*slot];
+                    ++original;
+                }
+            }
+            if (products.empty()) return std::nullopt;
+
+            std::size_t reads = 0;
+            std::vector<std::string> outputs;
+            const auto count = model.valueScalarSlotCounts[static_cast<std::size_t>(ValueSlotScalarKind::kBool)];
+            for (auto [bank, mask] : masks)
+            {
+                const std::size_t start = bank * 8;
+                // Amortize the mask and comparison over at least three loads.
+                if (std::popcount(mask) >= 3 && start + 8 <= count)
+                {
+                    ++reads;
+                    outputs.push_back("grhsim_any_bool8(value_bool_slots_.data() + " + std::to_string(start) +
+                                      "u, UINT64_C(" + std::to_string(mask) + "))");
+                    continue;
+                }
+                for (; mask; mask &= mask - 1)
+                    products.push_back({start + std::countr_zero(mask) / 8});
+            }
+            // Choose one total order for all products. Sorting by slot
+            // resolves ties independently of hash table iteration order.
+            for (auto &term : products)
+            {
+                if (term.size() == 1u) continue;
+                std::sort(term.begin(), term.end(), [&](std::size_t a, std::size_t b) {
+                    return freq.at(a) == freq.at(b) ? a < b : freq.at(a) > freq.at(b);
+                });
+            }
+            std::sort(products.begin(), products.end());
+            outputs.push_back(factoredProducts(products, 0, reads));
+            if (reads >= original) return std::nullopt;
+            return "static_cast<bool>(" + joinStrings(outputs, " | ") + ")";
+        }
+
         std::optional<std::string> scalarConcatReductionExpr(
             const Graph &graph,
             const EmitModel &model,
@@ -21213,10 +21361,18 @@ template<class Index>
                 }
             }
 
+            const bool bitFields = totalWidth == operands.size();
+            // Keep short joins on the ordinary scalar inlining path.
+            if (model.factorReductionProducts && family == 1 && bitFields &&
+                operands.size() >= 4u && !context.inlineConcatPredicates.empty())
+            {
+                if (auto expr = factorReductionProducts(graph, model, op, context))
+                    return expr;
+            }
+
             // With one-bit fields only bit zero of the aggregate matters.
             // One final mask handles dirty high bits and avoids a large SLP
             // search over per-field masks, inversions and shifts.
-            const bool bitFields = totalWidth == operands.size();
             std::vector<std::string> terms;
             terms.reserve(op.operands().size());
             for (std::size_t i = 0; i < op.operands().size(); ++i)
@@ -33128,6 +33284,27 @@ template<class Index>
             }
         }
 
+        // A sparse helper has already checked the outer enable. Count the
+        // remaining mask writes, merging producer banks across the whole group.
+        bool withinSparseCommitBudget(const EmitModel &model, std::size_t budget,
+                                      std::size_t activationWrites, const auto &symbols)
+        {
+            if (!budget || activationWrites > budget) return false;
+            std::set<std::size_t> banks;
+            for (const auto &symbol : symbols)
+            {
+                if (model.conditionalMuxChangeByState.contains(symbol)) return false;
+                const auto it = model.producerDirtyBitsByState.find(symbol);
+                if (it == model.producerDirtyBitsByState.end()) continue;
+                for (const auto &bit : it->second)
+                {
+                    banks.insert(bit.bank);
+                    if (banks.size() > budget - activationWrites) return false;
+                }
+            }
+            return true;
+        }
+
         std::optional<std::string> emitWritePortBody(std::ostream &stream,
                                                      const Graph &graph,
                                                      const EmitModel &model,
@@ -33447,19 +33624,9 @@ template<class Index>
                         ? estimateConditionalActivationEmitCost(headIt->second, activationContext)
                         : 0u;
                     const bool scalarRegister = write.kind == StateDecl::Kind::Register && !state.regToMemIntentStorage;
-                    // The enclosing sparse guard already limits the data store.
-                    // Budget all extra writes, including merged producer banks.
-                    const auto sparseBudget = activationContext ? activationContext->sparseCommitEagerMaxWrites : 0u;
-                    bool sparseEager = false;
-                    if (scalarRegister && sparseBudget && activationWrites <= sparseBudget &&
-                        !model.conditionalMuxChangeByState.contains(write.symbol))
-                    {
-                        std::set<std::size_t> banks;
-                        if (const auto it = model.producerDirtyBitsByState.find(write.symbol);
-                            it != model.producerDirtyBitsByState.end())
-                            for (const auto &bit : it->second) banks.insert(bit.bank);
-                        sparseEager = banks.size() <= sparseBudget - activationWrites;
-                    }
+                    const bool sparseEager = scalarRegister && activationContext &&
+                        withinSparseCommitBudget(model, activationContext->sparseCommitEagerMaxWrites,
+                                                 activationWrites, std::span{&write.symbol, 1u});
                     const bool eagerCommit = sparseEager ||
                         (scalarRegister && model.commitScalarEagerMaxActivationWrites != 0u &&
                          activationWrites <= model.commitScalarEagerMaxActivationWrites);
@@ -34032,10 +34199,14 @@ template<class Index>
             stream << indent << "// Same-reader scalar commit group: " << group.runIndices.size() << " writes.\n";
             stream << indent << "{\n";
             const std::string innerIndent = std::string(indent) + "    ";
+            std::vector<std::pair<std::string, std::string>> dirtyStates;
+            dirtyStates.reserve(group.runIndices.size());
             for (std::size_t index = 0; index < group.runIndices.size(); ++index)
             {
                 const Operation op = graph.getOperation(runOpIds[group.runIndices[index]]);
-                const StateDecl &state = model.stateBySymbol.at(model.writeByOp.at(op.id()).symbol);
+                const auto &symbol = model.writeByOp.at(op.id()).symbol;
+                dirtyStates.emplace_back(symbol, "changed_" + std::to_string(index));
+                const StateDecl &state = model.stateBySymbol.at(symbol);
                 emitOpComment(stream, op, innerIndent);
                 stream << innerIndent << "const auto next_value_" << index << " = static_cast<" << state.cppType
                        << ">(" << resolvedScheduleValueExpr(model, op.operands()[1], &context) << ");\n";
@@ -34049,35 +34220,47 @@ template<class Index>
                 stream << "changed_" << index;
             }
             stream << ");\n";
-            stream << innerIndent << "if (" << (model.commitStateChangeUnlikely ? "unlikely(any_changed)" : "any_changed")
-                   << ") {\n";
-            std::vector<std::pair<std::string, std::string>> dirtyStates;
-            for (std::size_t index = 0; index < group.runIndices.size(); ++index)
+            const bool eager = !trackCommitActivation && activationContext.sparseCommitEagerMaxWrites &&
+                withinSparseCommitBudget(model, activationContext.sparseCommitEagerMaxWrites,
+                    estimateConditionalActivationEmitCost(group.activeIds, &activationContext),
+                    std::views::keys(dirtyStates));
+            if (!eager)
             {
-                const Operation op = graph.getOperation(runOpIds[group.runIndices[index]]);
-                const StateDecl &state = model.stateBySymbol.at(model.writeByOp.at(op.id()).symbol);
-                stream << innerIndent << "    " << resolvedStateRefExpr(state, &context)
-                       << " = next_value_" << index << ";\n";
-                dirtyStates.emplace_back(model.writeByOp.at(op.id()).symbol,
-                                         "changed_" + std::to_string(index));
+                stream << innerIndent << "if (" << (model.commitStateChangeUnlikely ? "unlikely(any_changed)" : "any_changed")
+                       << ") {\n";
+            }
+            const std::string bodyIndent = eager ? innerIndent : innerIndent + "    ";
+            for (std::size_t index = 0; index < dirtyStates.size(); ++index)
+            {
+                const auto &[symbol, changed] = dirtyStates[index];
+                const StateDecl &state = model.stateBySymbol.at(symbol);
+                stream << bodyIndent << resolvedStateRefExpr(state, &context) << " = next_value_" << index << ";\n";
                 if (model.emitPerf)
                 {
-                    stream << innerIndent << "    perf_counters_.touchedWriteCount += changed_" << index << ";\n";
+                    stream << bodyIndent << "perf_counters_.touchedWriteCount += " << changed << ";\n";
                 }
-                emitBatchTriggerProfileStatements(stream, group.activeIds, innerIndent + "    ",
-                                                  &activationContext, "changed_" + std::to_string(index));
+                emitBatchTriggerProfileStatements(stream, group.activeIds, bodyIndent, &activationContext, changed);
             }
-            emitProducerDirtyGroupMarks(stream, model, dirtyStates, innerIndent + "    ");
+            emitProducerDirtyGroupMarks(stream, model, dirtyStates, bodyIndent);
             if (trackCommitActivation)
             {
-                stream << innerIndent << "    commit_activated_readers_ = true;\n";
+                stream << bodyIndent << "commit_activated_readers_ = true;\n";
             }
             ActivationEmitContext groupedContext = activationContext;
             groupedContext.batchTriggerProfileExpr = {};
-            emitActivationStatements(stream, "supernode_active_curr_", "active_count_", group.activeIds,
-                                     innerIndent + "    ", &groupedContext, nullptr, model.activeMaskGapPackProbe,
-                                     ActiveMaskGapPackSite::kGeneric);
-            stream << innerIndent << "}\n";
+            if (eager)
+            {
+                emitConditionalActivationStatements(stream, "supernode_active_curr_", "active_count_",
+                    group.activeIds, "any_changed", bodyIndent, &groupedContext, nullptr,
+                    model.activeMaskGapPackProbe, ActiveMaskGapPackSite::kGeneric);
+            }
+            else
+            {
+                emitActivationStatements(stream, "supernode_active_curr_", "active_count_", group.activeIds,
+                                         bodyIndent, &groupedContext, nullptr, model.activeMaskGapPackProbe,
+                                         ActiveMaskGapPackSite::kGeneric);
+                stream << innerIndent << "}\n";
+            }
             stream << indent << "}\n";
         }
 
@@ -40865,8 +41048,8 @@ template<class Index>
                     ++enCounts[kEnElidedZeroMaskMemoryBodies];
                     continue;
                 }
-                if (!memory && !wide && !lockstep && !sameReader &&
-                    (model.commitScalarEagerMaxActivationWrites != 0 ||
+                if (!memory && !wide && !lockstep &&
+                    ((!sameReader && model.commitScalarEagerMaxActivationWrites != 0) ||
                      (model.sparseCommitDirty && model.sparseCommitEagerMaxWrites != 0)))
                     body.unmodeledWork = "scalar eager activation requires the late activation context";
                 const bool fullMask = write.isMemoryFill || (memory
@@ -41453,7 +41636,8 @@ template<class Index>
                             continue;
                         }
                     }
-                    if (model.packedScalarSlices && opKind == OperationKind::kSliceStatic)
+                    if (model.packedScalarSlices && (opKind == OperationKind::kSliceStatic ||
+                        (model.packedWordSlices && opKind == OperationKind::kSliceDynamic)))
                     {
                         if (const auto slices = findPackedScalarSlices(graph, model, ops, i, sliceLimit, localContext))
                         {
@@ -43342,6 +43526,8 @@ template<class Index>
             configuredModel.boolZeroGroupGuard = boolZeroGroupGuard;
             configuredModel.boolProducerReduce = boolProducerReduce;
             configuredModel.packedScalarSlices = packedScalarSlices;
+            configuredModel.packedWordSlices = packedScalarSlices && !configuredModel.emitPgoProbeHooks &&
+                parseBooleanEmitOption(options, "packed_word_slices", "WOLVRIX_GRHSIM_PACKED_WORD_SLICES", false);
             configuredModel.directBoolStateViews = directBoolStateViews;
             configuredModel.coveredStateViewNotifications = coveredStateViewNotifications;
             configuredModel.coveredStateViewInline = coveredStateViewInline;
@@ -43372,6 +43558,9 @@ template<class Index>
             configuredModel.conditionalMuxChangeJoint = conditionalMuxChangeJoint;
             configuredModel.reductionCommonGuard = reductionCommonGuard;
             configuredModel.scalarConcatReduction = scalarConcatReduction;
+            configuredModel.factorReductionProducts = scalarConcatReduction && !configuredModel.emitPgoProbeHooks &&
+                parseBooleanEmitOption(options, "factor_reduction_products",
+                                       "WOLVRIX_GRHSIM_FACTOR_REDUCTION_PRODUCTS", false);
             configuredModel.scalarConcatReductionMasks = scalarConcatReductionMasks;
             configuredModel.shortConcatReductionMasks = shortConcatReductionMasks;
             configuredModel.reductionMaskLayout = static_cast<ReductionMaskLayout>(*maskLayout);
@@ -43725,7 +43914,9 @@ template<class Index>
                                          scheduleBatches,
                                          schedule.supernodeToOps,
                                          schedule.commitLocalityGroupByOp,
-                                         schedule.commitLocalityGroupOrder);
+                                         schedule.commitLocalityGroupOrder,
+                                         options.attributes.contains("producer_order") &&
+                                             options.attributes.at("producer_order") == "1");
         if (model.commitCompareBlocks)
             orderCommitEnableSlots(graph, schedule, model, batchReadLocalityValueOrder);
         if (model.sparseAccumulateBank && !model.accumulateBank.empty())
@@ -44809,6 +45000,26 @@ inline std::array<std::uint64_t, std::tuple_size_v<Words>> grhsim_gray_decode_wo
             *stream << "    const std::uint64_t trueMask = static_cast<std::uint64_t>(-static_cast<std::int64_t>(cond != 0));\n";
             *stream << "    return (trueValue & trueMask) | (falseValue & ~trueMask);\n";
             *stream << "}\n\n";
+            if (model.factorReductionProducts)
+            {
+                *stream << R"PRODUCTS(
+inline bool grhsim_any_bool8(const bool *slots, std::uint64_t mask) noexcept
+{
+    if constexpr (sizeof(bool) == 1 && std::endian::native == std::endian::little &&
+                  std::bit_cast<std::array<unsigned char, sizeof(bool)>>(true)[0] == 1 &&
+                  std::bit_cast<std::array<unsigned char, sizeof(bool)>>(false)[0] == 0)
+    {
+        std::uint64_t bytes;
+        std::memcpy(&bytes, slots, sizeof(bytes));
+        return (bytes & mask) != 0;
+    }
+    for (unsigned i = 0; i < 8; ++i)
+        if (((mask >> (8 * i)) & 1) && slots[i]) return true;
+    return false;
+}
+
+)PRODUCTS";
+            }
             *stream << R"PACK(static_assert(sizeof(bool) == 1, "Mux1H packing requires byte-sized bool");
 
 inline std::uint64_t grhsim_pack_bool4(const unsigned char *p) noexcept
@@ -45077,9 +45288,43 @@ GRHSIM_ALWAYS_INLINE std::uint64_t grhsim_store_scalar_slices(bool *dest, std::u
         // Exactly eight real adjacent bool objects. memcpy avoids aliasing
         // and alignment assumptions, and next contains canonical bool values.
         std::memcpy(&oldBytes, dest, sizeof(oldBytes));
-        std::memcpy(&newBytes, next.data(), sizeof(newBytes));
+)GRHSIM";
+                if (model.packedWordSlices)
+                {
+                    *stream << R"GRHSIM(#if defined(__BMI2__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        // PEXT gathers bits in increasing order. PDEP places one bit in
+        // each byte. A byte swap handles decreasing order without a loop.
+        constexpr int order = [] {
+            constexpr std::array<std::size_t, 8> offsets{Bits...};
+            bool ascending = true, descending = true;
+            for (std::size_t i = 1; i < offsets.size(); ++i) {
+                ascending &= offsets[i - 1] < offsets[i];
+                descending &= offsets[i - 1] > offsets[i];
+            }
+            return ascending ? 1 : (descending ? -1 : 0);
+        }();
+        if constexpr (order != 0) {
+            constexpr auto mask = ((UINT64_C(1) << Bits) | ...);
+            constexpr auto first = std::countr_zero(mask);
+            const auto bits = mask == (UINT64_C(0xff) << first)
+                ? source >> first : __builtin_ia32_pext_di(source, mask);
+            newBytes = __builtin_ia32_pdep_di(bits, UINT64_C(0x0101010101010101));
+            if constexpr (order < 0) newBytes = __builtin_bswap64(newBytes);
+        } else
+#endif
+        {
+            std::memcpy(&newBytes, next.data(), sizeof(newBytes));
+        }
+        std::memcpy(dest, &newBytes, sizeof(newBytes));
+)GRHSIM";
+                }
+                else
+                {
+                    *stream << R"GRHSIM(        std::memcpy(&newBytes, next.data(), sizeof(newBytes));
         std::memcpy(dest, next.data(), sizeof(newBytes));
-        return oldBytes ^ newBytes;
+)GRHSIM";
+                }
+                *stream << R"GRHSIM(        return oldBytes ^ newBytes;
     } else {
         std::uint64_t changes = 0;
         for (std::size_t i = 0; i < next.size(); ++i) {

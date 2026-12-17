@@ -2206,7 +2206,8 @@ namespace wolvrix::lib::emit
                                                    bool repcutReceiverPull = false,
                                                    bool *outReceiverPullActive = nullptr,
                                                    bool emitPgoProbeHooks = false,
-                                                   bool repcutBitmaskBoundary = false)
+                                                   bool repcutBitmaskBoundary = false,
+                                                   bool repcutRetainBroadcast = false)
         {
             const std::string simClass = grhSim ? "WolviRepCutGrhSimSim" : "WolviRepCutVerilatorSim";
             const std::string simStem = grhSim ? "wolvi_repcut_grhsim_sim" : "wolvi_repcut_verilator_sim";
@@ -2515,6 +2516,8 @@ namespace wolvrix::lib::emit
                 repcutSkipEmptyUpdate,
                 repcutInputSummary);
             const bool bitmaskBoundaryActive = receiverPullActive && repcutBitmaskBoundary;
+            const bool retainBroadcast = repcutRetainBroadcast && repcutFuseLoadEpoch &&
+                                         bitmaskBoundaryActive && !emitPgoProbeHooks;
 
             auto emitUnitUpdatesForUnit = [&](std::ostream &out,
                                               const std::string &instanceName,
@@ -5494,6 +5497,13 @@ namespace wolvrix::lib::emit
             commonSource << "  if (workerCount == 0 || phaseFns.empty()) {\n";
             commonSource << "    return;\n";
             commonSource << "  }\n";
+            if (retainBroadcast)
+            {
+                commonSource << "  if (phaseFns.size() == workerCount) {\n"
+                             << "    (this->*phaseFns[workerIndex])(workerIndex);\n"
+                             << "    return;\n"
+                             << "  }\n";
+            }
             commonSource << "  const std::size_t begin = phaseFns.size() * workerIndex / workerCount;\n";
             commonSource << "  const std::size_t end = phaseFns.size() * (workerIndex + 1) / workerCount;\n";
             commonSource << "  for (std::size_t index = begin; index < end; ++index) {\n";
@@ -5584,7 +5594,13 @@ namespace wolvrix::lib::emit
                 commonSource << "          worker.hasError.store(false, std::memory_order_relaxed);\n";
                 commonSource << "        }\n";
                 commonSource << "      }\n";
-                commonSource << "      broadcast_phase_.fns = nullptr;\n";
+                // The host overwrites fns before publishing the next epoch. Workers
+                // wait for that release before reading it again. Shutdown publishes
+                // a sentinel without reading fns, then clears it after joining.
+                if (!retainBroadcast)
+                {
+                    commonSource << "      broadcast_phase_.fns = nullptr;\n";
+                }
                 if (bitmaskBoundaryActive)
                 {
                     commonSource << "      last_phase_published_sender_mask_ = aggPubMask;\n";
@@ -7055,6 +7071,8 @@ namespace wolvrix::lib::emit
                      attribute != "repcut_single_eval_fused" && attribute != "repcut_tsc_timing" &&
                      attribute != "repcut_receiver_pull" && attribute != "repcut_bitmask_boundary" &&
                      attribute != "tzcnt_compute_dispatch" && attribute != "pgo_cold_split" &&
+                     attribute != "repcut_retain_broadcast" &&
+                     attribute != "repcut_propagate_copies" && attribute != "repcut_producer_order" &&
                      attribute != "compact_input_changes" && attribute != "emit_pgo_probe_hooks") ||
                     (value != "0" && value != "1"))
                 {
@@ -7062,7 +7080,8 @@ namespace wolvrix::lib::emit
                                 "accumulate_bank, repcut_fuse_load_epoch, repcut_skip_empty_update, sparse_batch_dispatch, "
                                 "repcut_input_summary, mux1h_table_read, repcut_defer_negedge, repcut_single_eval_fused, "
                                 "repcut_tsc_timing, repcut_receiver_pull, repcut_bitmask_boundary, tzcnt_compute_dispatch, "
-                                "pgo_cold_split, compact_input_changes and "
+                                "pgo_cold_split, repcut_propagate_copies, repcut_producer_order, repcut_retain_broadcast, "
+                                "compact_input_changes and "
                                 "emit_pgo_probe_hooks emitter attributes with values 0 or 1; "
                                 "waveform and per-model perf are disabled");
                     result.success = false;
@@ -8273,7 +8292,8 @@ namespace wolvrix::lib::emit
             repcutReceiverPull,
             &receiverPullActive,
             emitPgoProbeHooks,
-            repcutBitmaskBoundaryActive);
+            repcutBitmaskBoundaryActive,
+            grhSim && parseRepcutBoolAttr("repcut_retain_broadcast", "WOLVRIX_REPCUT_RETAIN_BROADCAST"));
         if (repcutReceiverPull && diagnostics() != nullptr)
         {
             std::ostringstream msg;

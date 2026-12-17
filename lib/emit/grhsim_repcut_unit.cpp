@@ -5,6 +5,7 @@
 #include "transform/activity_schedule.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
@@ -49,6 +50,36 @@ namespace wolvrix::lib::emit::detail
             if (width <= 32) return "std::uint32_t";
             if (width <= 64) return "std::uint64_t";
             return "std::array<std::uint64_t, " + std::to_string((width + 63) / 64) + ">";
+        }
+
+        // Only the private simulation clone has no observable internal names.
+        // Snapshot the IDs because removing an op invalidates graph.operations().
+        void propagateLogicCopies(wolvrix::lib::grh::Graph &graph)
+        {
+            using namespace wolvrix::lib::grh;
+            const auto ids = graph.operations();
+            const std::vector<OperationId> ops(ids.begin(), ids.end());
+            for (const OperationId id : ops)
+            {
+                if (graph.opKind(id) != OperationKind::kAssign || !graph.opAttrs(id).empty())
+                    continue;
+                const auto operands = graph.opOperands(id);
+                const auto results = graph.opResults(id);
+                if (operands.size() != 1u || results.size() != 1u) continue;
+                const ValueId source = operands.front();
+                const ValueId result = results.front();
+                if (source == result || graph.valueType(source) != ValueType::Logic ||
+                    graph.valueType(result) != ValueType::Logic || graph.valueIsInput(result) ||
+                    graph.valueIsOutput(result) || graph.valueIsInout(result) ||
+                    graph.valueWidth(source) != graph.valueWidth(result) ||
+                    graph.valueSigned(source) != graph.valueSigned(result))
+                    continue;
+                // Keep the consumer sets of storage-intent producers intact.
+                const OperationId def = graph.valueDef(source);
+                if (def.valid() && graph.opAttr(def, "regToMem.intent.group")) continue;
+                if (graph.eraseOp(id, std::array<ValueId, 1>{source}))
+                    graph.eraseValue(result);
+            }
         }
 
         struct UnitCloneGuard
@@ -175,6 +206,23 @@ namespace wolvrix::lib::emit::detail
                 modelMembers.push_back(std::move(member));
             }
 
+            const auto parseBoolFlag = [&](std::string_view attrKey, const char *envName)
+            {
+                if (const auto it = options.attributes.find(std::string(attrKey)); it != options.attributes.end())
+                {
+                    return it->second == "1" || it->second == "true" ||
+                           it->second == "yes" || it->second == "on";
+                }
+                const char *env = std::getenv(envName);
+                return env != nullptr &&
+                       (std::string_view(env) == "1" || std::string_view(env) == "true" ||
+                        std::string_view(env) == "yes" || std::string_view(env) == "on");
+            };
+            // Preserve the training graph and its operation-to-profile mapping.
+            const bool probe = parseBoolFlag("emit_pgo_probe_hooks", "WOLVRIX_GRHSIM_EMIT_PGO_HOOKS");
+            if (!probe && parseBoolFlag("repcut_propagate_copies", "WOLVRIX_REPCUT_PROPAGATE_COPIES"))
+                propagateLogicCopies(graph);
+
             const auto accumulateBankIt = options.attributes.find("accumulate_bank");
             const char *accumulateBankEnv = std::getenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
             const bool accumulateBank = accumulateBankIt != options.attributes.end()
@@ -212,6 +260,10 @@ namespace wolvrix::lib::emit::detail
             const auto modelDir = packageDir / "grhsim" / adapterName;
             EmitOptions modelOptions = options;
             modelOptions.attributes.erase("accumulate_bank");
+            modelOptions.attributes.erase("repcut_propagate_copies");
+            modelOptions.attributes.erase("repcut_producer_order");
+            if (!probe && parseBoolFlag("repcut_producer_order", "WOLVRIX_REPCUT_PRODUCER_ORDER"))
+                modelOptions.attributes["producer_order"] = "1";
             modelOptions.outputDir = modelDir.string();
             modelOptions.outputFilename.reset();
             modelOptions.topOverrides = {modelName};
@@ -293,18 +345,6 @@ namespace wolvrix::lib::emit::detail
                 artifact = flatPath.string();
             }
 
-            const auto parseBoolFlag = [&](std::string_view attrKey, const char *envName)
-            {
-                if (const auto it = options.attributes.find(std::string(attrKey)); it != options.attributes.end())
-                {
-                    return it->second == "1" || it->second == "true" ||
-                           it->second == "yes" || it->second == "on";
-                }
-                const char *env = std::getenv(envName);
-                return env != nullptr &&
-                       (std::string_view(env) == "1" || std::string_view(env) == "true" ||
-                        std::string_view(env) == "yes" || std::string_view(env) == "on");
-            };
             const bool skipEmptyUpdate =
                 parseBoolFlag("repcut_skip_empty_update", "WOLVRIX_REPCUT_SKIP_EMPTY_UPDATE");
             const bool repcutInputSummary =

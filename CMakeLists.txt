@@ -114,6 +114,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/emit/grhsim_cpp.cpp
     lib/emit/grhsim_activity_model.cpp
     lib/emit/grhsim_partition_work.cpp
+    lib/emit/grhsim_repcut_logic.cpp
     lib/emit/grhsim_repcut_unit.cpp
     lib/emit/system_verilog.cpp
     lib/emit/verilator_repcut_package.cpp
@@ -751,6 +752,10 @@ target_compile_definitions(emit-verilator-repcut-package
 )
 
 register_test_exe(emit-verilator-repcut-package)
+
+add_executable(emit-grhsim-repcut-logic tests/emit/test_emit_grhsim_repcut_logic.cpp)
+target_link_libraries(emit-grhsim-repcut-logic PRIVATE wolvrix-lib)
+register_test_exe(emit-grhsim-repcut-logic)
 
 add_executable(emit-grhsim-repcut-package
     tests/emit/test_emit_grhsim_repcut_package.cpp

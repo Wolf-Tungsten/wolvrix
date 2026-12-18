@@ -3,6 +3,7 @@
 
 #include "core/emit.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -11,6 +12,15 @@
 
 namespace wolvrix::lib::emit::detail
 {
+    struct RepCutLogicStats
+    {
+        std::size_t identities = 0;
+        std::size_t duplicates = 0;
+    };
+
+    // Only valid on the private GrhSIM clone before scheduling.
+    RepCutLogicStats deduplicateRepCutLogic(wolvrix::lib::grh::Graph &graph);
+
     struct GrhSimRepCutPort
     {
         std::string graphName;

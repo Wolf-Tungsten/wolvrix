@@ -222,6 +222,15 @@ namespace wolvrix::lib::emit::detail
             const bool probe = parseBoolFlag("emit_pgo_probe_hooks", "WOLVRIX_GRHSIM_EMIT_PGO_HOOKS");
             if (!probe && parseBoolFlag("repcut_propagate_copies", "WOLVRIX_REPCUT_PROPAGATE_COPIES"))
                 propagateLogicCopies(graph);
+            if (const auto it = options.attributes.find("repcut_dedup_logic");
+                !probe && it != options.attributes.end() && it->second == "1")
+            {
+                const auto counts = deduplicateRepCutLogic(graph);
+                if (diagnostics)
+                    diagnostics->info("GrhSIM RepCut logic dedup " + modelName +
+                                      " identities=" + std::to_string(counts.identities) +
+                                      " duplicates=" + std::to_string(counts.duplicates));
+            }
 
             const auto accumulateBankIt = options.attributes.find("accumulate_bank");
             const char *accumulateBankEnv = std::getenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
@@ -261,6 +270,7 @@ namespace wolvrix::lib::emit::detail
             EmitOptions modelOptions = options;
             modelOptions.attributes.erase("accumulate_bank");
             modelOptions.attributes.erase("repcut_propagate_copies");
+            modelOptions.attributes.erase("repcut_dedup_logic");
             modelOptions.attributes.erase("repcut_producer_order");
             if (!probe && parseBoolFlag("repcut_producer_order", "WOLVRIX_REPCUT_PRODUCER_ORDER"))
                 modelOptions.attributes["producer_order"] = "1";

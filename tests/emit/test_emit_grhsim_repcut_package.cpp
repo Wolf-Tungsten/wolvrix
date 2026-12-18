@@ -930,6 +930,7 @@ int main() {
             {
                 options.attributes["repcut_propagate_copies"] = local ? "1" : "0";
                 options.attributes["repcut_producer_order"] = local ? "1" : "0";
+                options.attributes["repcut_dedup_logic"] = local ? "1" : "0";
             }
             if (probe) options.attributes["emit_pgo_probe_hooks"] = "1";
             ::setenv("WOLVRIX_GRHSIM_INPUT_BIT_ACTIVATION", mode == "whole" ? "0" : "1", 1);
@@ -944,6 +945,8 @@ int main() {
             EmitGrhSimRepCutPackage emitter(&diagnostics);
             if (!emitter.emit(design, options).success || diagnostics.hasError())
                 return fail("dirty-input " + mode + " emit failed: " + diagnosticsSummary(diagnostics));
+            const bool dedup = diagnosticsSummary(diagnostics).find("GrhSIM RepCut logic dedup ") != std::string::npos;
+            if (dedup != (local && !probe)) return fail("unexpected logic dedup mode in " + mode);
             if (store.storeToString(design) != original)
                 return fail("dirty-input " + mode + " modified the source graph");
             if (probe)

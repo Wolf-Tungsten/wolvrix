@@ -181,7 +181,7 @@ void typesAndPolicies() {
     aggregate.eval({{"clk", 0}, {"arst", 0}});
     require(slang::SVInt::fromString(aggregate.eval({{"arst", 1}}).outputs.at("y")).as<uint64_t>() == 0x0b07,
         "aggregate constant wire reset did not fire asynchronously");
-    auto invalidReset = unannotatedText("state-invalid-wire-reset", R"FIR(    input clk : Clock
+    const std::string invalidResetBody = R"FIR(    input clk : Clock
     input arst : AsyncReset
     output y : {valid : UInt<1>, data : UInt<8>}[2]
     wire value : {valid : UInt<1>, data : UInt<8>}[2]
@@ -195,7 +195,8 @@ void typesAndPolicies() {
     connect r[1].valid, UInt<1>(1)
     connect r[1].data, UInt<8>(11)
     connect y, r
-)FIR", ingest::FirrtlInvalidPolicy::Unknown);
+)FIR";
+    auto invalidReset = unannotatedText("state-invalid-wire-reset", invalidResetBody, ingest::FirrtlInvalidPolicy::Unknown);
     require(invalidReset.success(), diagnostics(invalidReset));
     grhsim_test::Oracle invalidOracle(*invalidReset.design->findGraph("top"), {}, nullptr, true);
     invalidOracle.eval({{"clk", 0}, {"arst", 0}});
@@ -206,6 +207,14 @@ void typesAndPolicies() {
     require(slang::SVInt::fromString(invalidOutput.at("y__DOT__valid")).as<uint64_t>() == 0 &&
             slang::SVInt::fromString(invalidOutput.at("y__DOT__data")).hasUnknown(),
         "invalid constant async reset lost defined fields or unknown data");
+    auto partial = unannotatedText("partial-reset", invalidResetBody, ingest::FirrtlInvalidPolicy::Firtool);
+    require(partial.success(), diagnostics(partial));
+    grhsim_test::Oracle partialOracle(*partial.design->findGraph("top"));
+    partialOracle.eval({{"clk", 0}, {"arst", 1}});
+    const auto duringReset = partialOracle.eval({{"clk", 1}}).outputs;
+    require(slang::SVInt::fromString(duringReset.at("y__DOT__valid")).as<uint64_t>() == 0 &&
+            slang::SVInt::fromString(duringReset.at("y__DOT__data")).as<uint64_t>() == 0x0b07,
+            "partial reset inhibited writes to an unreset field");
     auto fieldReset = unannotatedText("state-constant-field-reset", R"FIR(    input clk : Clock
     input arst : AsyncReset
     input d : UInt<8>

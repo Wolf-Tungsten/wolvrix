@@ -67,7 +67,10 @@ namespace wolvrix::app::pybind
     }
     void options(ingest::IngestRequest& request, PyObject* firrtl, PyObject* bindings) {
         if (firrtl != Py_None) {
-            knownFields(firrtl, {"expected_version", "node_annotations", "lower_threads", "invalid_policy", "init_policy", "enabled_layers", "annotation_files", "resource_roots"});
+            knownFields(firrtl, {"expected_version", "node_annotations", "lower_threads", "invalid_policy", "init_policy",
+                                 "randomize_disabled_reads", "enabled_layers", "annotation_files", "resource_roots"});
+            if (const auto random = field(firrtl, "randomize_disabled_reads"))
+                request.firrtl.randomizeDisabledReads = boolean(random, "randomize_disabled_reads");
             if (const auto version = field(firrtl, "expected_version")) request.firrtl.expectedVersion = stringValue(version, "expected_version");
             if (const auto nodes = field(firrtl, "node_annotations")) request.firrtl.nodeAnnotations = boolean(nodes, "node_annotations");
             if (const auto threads = field(firrtl, "lower_threads")) {
@@ -81,9 +84,12 @@ namespace wolvrix::app::pybind
             if (const auto paths = field(firrtl, "resource_roots")) strings(paths, request.firrtl.resourceRoots);
             const auto invalid = stringField(firrtl, "invalid_policy", "unknown");
             const auto init = stringField(firrtl, "init_policy", "unknown");
-            if ((invalid != "unknown" && invalid != "zero") || (init != "unknown" && init != "zero"))
-                throw std::invalid_argument("FIRRTL policies must be 'unknown' or 'zero'");
-            request.firrtl.invalidPolicy = invalid == "zero" ? ingest::FirrtlInvalidPolicy::Zero : ingest::FirrtlInvalidPolicy::Unknown;
+            if (invalid != "unknown" && invalid != "zero" && invalid != "firtool")
+                throw std::invalid_argument("FIRRTL invalid_policy must be 'unknown', 'zero' or 'firtool'");
+            if (init != "unknown" && init != "zero")
+                throw std::invalid_argument("FIRRTL init_policy must be 'unknown' or 'zero'");
+            if (invalid == "zero") request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Zero;
+            if (invalid == "firtool") request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Firtool;
             request.firrtl.initPolicy = init == "zero" ? ingest::FirrtlInitPolicy::Zero : ingest::FirrtlInitPolicy::Unknown;
         }
         if (bindings == Py_None) return;

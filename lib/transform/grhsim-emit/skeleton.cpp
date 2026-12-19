@@ -19,6 +19,7 @@
 #include <unordered_map>
 
 #include "shape-internal.hpp"
+#include "shared-rows.hpp"
 
 namespace wolvrix::lib::transform::emit {
 namespace {
@@ -716,26 +717,7 @@ bool usesVariable(const auto& statements, std::string_view name)
     });
 }
 
-struct ByteLine {
-    std::string_view rest;
-
-    bool take(std::string_view prefix)
-    {
-        if (!rest.starts_with(prefix)) return false;
-        rest.remove_prefix(prefix.size());
-        return true;
-    }
-
-    bool number(std::size_t& value)
-    {
-        const auto parsed = std::from_chars(rest.data(), rest.data() + rest.size(), value);
-        if (parsed.ec != std::errc{}) return false;
-        rest.remove_prefix(parsed.ptr - rest.data());
-        return true;
-    }
-
-    bool local(std::size_t& value) { return take("grh_l_") && number(value); }
-};
+using skeleton_detail::ByteLine;
 
 void compactBytePublications(const core::Graph& graph, const partition::Node& node,
                              const ActivityPlan::NodePublications& plan, std::span<Statement> statements,
@@ -1602,6 +1584,7 @@ struct SharedCall {
 
 struct SharedGroup {
     std::string code, table, declaration;
+    std::vector<skeleton_detail::RowField> bounds;
     const Shape::PrivateWrites* controls = nullptr;
     bool single = false, masked = false, sparse = false, bytes = false;
     bool wideMask = false;
@@ -1652,6 +1635,7 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
             unsigned bytes;
             bool subscript;
             std::uint64_t bias;
+            std::uint64_t minimum, maximum;
         };
         const auto width = [](std::uint64_t value) {
             return value <= UINT8_MAX ? 1U : value <= UINT16_MAX ? 2U : value <= UINT32_MAX ? 4U : 8U;
@@ -1695,7 +1679,7 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
             });
             const auto bias = subscript && width(maximum - minimum) < width(maximum) ? minimum : 0;
             const auto& field = match != fields.end() ? *match :
-                fields.emplace_back(Field{c, width(maximum - bias), subscript, bias});
+                fields.emplace_back(Field{c, width(maximum - bias), subscript, bias, minimum - bias, maximum - bias});
             if (fields.size() > maxFields) break;
             const auto type = ch == SharedBody::index ? "size_t" : wide ? "uint64_t" : "uint32_t";
             code += "static_cast<std::" + std::string(type) + ">(p.f" + std::to_string(field.column);
@@ -1739,7 +1723,12 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
             }
             definition += "},\n";
         }
-        helpers.push_back({std::move(code), definition + "};\n", std::move(declaration)});
+        helpers.push_back({std::move(code), definition + "};\n", std::move(declaration), {}});
+        if (!proto.usesAgain) {
+            // A subscript can reuse a column first seen as a literal.
+            for (const auto& field : fields)
+                helpers.back().bounds.push_back({field.column, field.minimum, field.maximum});
+        }
         helpers.back().pending = proto.usesPending;
         helpers.back().again = proto.usesAgain;
         // Every row must have a private prefix, a state-only write tail
@@ -1862,18 +1851,20 @@ std::string packSharedTags(const Skeleton& model, std::string& code)
     // Check the whole helper for writes and escaped addresses before moving
     // any read out of the loop. The only accepted pool uses are scalar loads.
     const auto array = "grh_storage_" + std::to_string(pool);
-    if (!std::ranges::any_of(model.privateMembers, [&](std::string_view member) {
-            return member.starts_with("std::array<std::uint8_t, ") && member.ends_with("> " + array + "{};");
-        })) return {};
+    const auto capacity = skeleton_detail::bytePoolSize(model, array);
+    for (const auto& lane : lanes)
+        if (lane.tag >= capacity || lane.valid >= capacity) return {};
     for (auto pos = body.find(array); pos != body.npos; pos = body.find(array, pos + array.size())) {
         const auto suffix = body.substr(pos + array.size());
         if (!suffix.empty() && std::isdigit(static_cast<unsigned char>(suffix.front()))) continue;
         if (!suffix.starts_with('[')) return {};
         const auto prefix = body.substr(0, pos);
-        if (prefix.ends_with("static_cast<std::uint32_t>(")) continue;
+        if (prefix.ends_with("static_cast<std::uint32_t>(") && skeleton_detail::byteAccess(suffix, ")")) continue;
+        if (prefix.ends_with("__builtin_unpredictable((") && skeleton_detail::byteAccess(suffix, " != 0)) ? ")) continue;
         ByteLine load{prefix.substr(prefix.rfind('\n') + 1)};
         std::size_t index;
-        if (!load.take("const auto grh_v") || !load.number(index) || load.rest != " = ") return {};
+        if (!load.take("const auto grh_v") || !load.number(index) || load.rest != " = " ||
+            !skeleton_detail::byteAccess(suffix, ";")) return {};
     }
 
     std::vector<std::size_t> removed;
@@ -1959,6 +1950,7 @@ void bindWriteControls(Code& loop, const Shape::PrivateWrites& guard)
 void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
 {
     auto& functions = model.functions;
+    std::size_t memoBudget = 1U << 20;
     for (std::size_t group = 0; group < helpers.size(); ++group) {
         auto& helper = helpers[group];
         if (!(helper.single || helper.masked || helper.sparse || helper.bytes)) continue;
@@ -1975,15 +1967,19 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
                         "const " + type + "& __restrict__ p" + extra, {code});
         if (helper.masked) {
             Code loop;
+            auto row = code;
+            if (!helper.again && !helper.controls) {
+                if (!skeleton_detail::cacheByteRow(model, row, helper.bounds, group, memoBudget))
+                    skeleton_detail::packByteStores(model, row, helper.bounds);
+            }
             if (helper.pending) {
                 // A publication may wake a later eligible bit in this run.
                 loop = {"unsigned grh_done = 0;",
                         "while (const unsigned grh_m = (pendingByte & grh_run_mask) & ~grh_done) {",
                         "    const auto grh_b = static_cast<unsigned>(__builtin_ctz(grh_m));",
                         "    grh_done |= 1U << grh_b;",
-                        "    const auto& p = grh_rows[grh_b - grh_bit0];", code, "}"};
+                        "    const auto& p = grh_rows[grh_b - grh_bit0];", std::move(row), "}"};
             } else {
-                auto row = code;
                 if (!helper.again) {
                     guardSharedPublications(row);
                     if (helper.wideMask) {

@@ -23,6 +23,7 @@
 #include <map>
 #include <optional>
 #include <queue>
+#include <span>
 #include <stdexcept>
 
 namespace wolvrix::lib::transform::emit::shape_detail {
@@ -869,9 +870,16 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
     case grh::op::reduceXor:
     case grh::op::reduceXnor: {
         const auto width = operandType(0).width;
+        const auto invert = kind == grh::op::reduceXnor ? " ^ 1u" : "";
+        if (width >= 2 && width <= 256 && operandType(0).shape.empty()) {
+            // The shift tree includes exactly bit_ceil(width) low bits.
+            // Preserve its treatment of padding in a native storage word.
+            const auto range = std::bit_ceil(static_cast<unsigned>(width));
+            const auto bits = cast("unsigned _BitInt(" + number(range) + ")", operand(0));
+            return publishResult("(__builtin_popcountg(" + bits + ") & 1u)" + invert);
+        }
         auto code = "{\nauto bits = " + operand(0) + ";\n";
         code += "for (unsigned shift = 1; shift < " + number(width) + "; shift *= 2) bits ^= bits >> shift;\n";
-        const auto invert = kind == grh::op::reduceXnor ? " ^ 1u" : "";
         return code + publishResult(std::string("(bits & 1u)") + invert) + "}\n";
     }
     case grh::op::shl:
@@ -1659,21 +1667,55 @@ std::string decoderLookup(const partition::DecodeFamily& family, const DecodeSha
         "const auto selected = constants[row] == input ? row + 1 : 0;\n";
 }
 
+// A constant degree removes the per-row index. Different masks with the
+// same degree still need distinct entries.
+static std::size_t decoderStride(const DecodeShape& layout) {
+    if (layout.rows.empty() || layout.words.empty() || layout.words.size() % layout.rows.size()) return 0;
+    const auto stride = layout.words.size() / layout.rows.size();
+    for (std::size_t i = 0; i < layout.rows.size(); ++i)
+        if (layout.rows[i].wordEnd != (i + 1) * stride) return 0;
+    return stride;
+}
+
 Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t familyId,
                        std::span<const OperationId> members, const DecodeShape& layout,
                        const ActivityPlan& activity, std::size_t activitySlot,
                        const Graph& graph, const OutputPublications& publications) {
     const auto backward = std::ranges::any_of(layout.words, [](const auto& word) { return word.backward != 0; });
     const auto resample = std::ranges::any_of(layout.rows, &DecodeShape::Row::eventResample);
+    std::string outputCases;
+    if (!publications.empty() || activity.incrementalOutput()) {
+        for (std::size_t row = 0; row < family.rows.size(); ++row) {
+            const auto id = family.rows[row].result;
+            const auto port = publications.find(id);
+            std::string update;
+            if (port != publications.end())
+                update = publishOutputs(port->second, "value", graph.valueLogicalType(id));
+            if (!activity.outputDefinitions.contains(id))
+                update += activity.dirtyOutputValue(id);
+            if (!update.empty())
+                outputCases += "case " + number(row) + ":\n" + update + "break;\n";
+        }
+    }
+    const auto stride = decoderStride(layout);
+    const std::span<const ActivityPlan::WordMask> words = layout.words;
+    // A changed selection publishes at least once. With no intervening
+    // observers, identical forward ORs can follow both ordered stores.
+    const bool once = stride && activity.gsimByteDispatch && !activity.dynamicCounts &&
+        !backward && !resample && outputCases.empty() &&
+        std::ranges::equal(words.first(words.size() - stride), words.subspan(stride));
     std::string code = "{\nconst auto input = static_cast<std::uint64_t>(" + layout.input + ");\n";
     code += decoderLookup(family, layout);
     if (!layout.words.empty()) {
-        code += "static constexpr std::size_t wordOffsets[] = {0,\n";
-        for (const auto& row : layout.rows) code += number(row.wordEnd) + ",\n";
-        code += "};\nstruct ActivityWord { std::size_t index; std::uint64_t mask;";
+        if (!stride) {
+            code += "static constexpr std::size_t wordOffsets[] = {0,\n";
+            for (const auto& row : layout.rows) code += number(row.wordEnd) + ",\n";
+            code += "};\n";
+        }
+        code += "struct ActivityWord { std::size_t index; std::uint64_t mask;";
         if (backward) code += " std::uint64_t backward;";
         code += " };\nstatic constexpr ActivityWord readers[] = {\n";
-        for (const auto& word : layout.words) {
+        for (const auto& word : once ? words.first(stride) : words) {
             code += "{" + number(word.word) + ", " + hexWord(word.mask);
             if (backward) code += ", " + hexWord(word.backward);
             code += "},\n";
@@ -1689,24 +1731,22 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
         "if (previous != selected) {\n"
         "const auto publish = [&](std::size_t row, std::uint8_t value) {\n" +
         layout.resultPool + "[" + number(layout.resultBase) + " + row] = value;\n";
-    std::string outputCases;
-    if (!publications.empty() || activity.incrementalOutput()) {
-        for (std::size_t row = 0; row < family.rows.size(); ++row) {
-            const auto id = family.rows[row].result;
-            const auto port = publications.find(id);
-            std::string update;
-            if (port != publications.end())
-                update = publishOutputs(port->second, "value", graph.valueLogicalType(id));
-            if (!activity.outputDefinitions.contains(id))
-                update += activity.dirtyOutputValue(id);
-            if (!update.empty())
-                outputCases += "case " + number(row) + ":\n" + update + "break;\n";
-        }
-    }
     if (!outputCases.empty()) code += "switch (row) {\n" + outputCases + "}\n";
+    std::string afterStores;
     if (!layout.words.empty()) {
-        code += "for (auto i = wordOffsets[row]; i < wordOffsets[row + 1]; ++i) {\n"
-                "const auto& word = readers[i];\n";
+        auto& notify = once ? afterStores : code;
+        if (once) {
+            notify += "for (const auto& word : readers) {\n";
+        } else if (stride == 1) {
+            notify += "const auto& word = readers[row];\n";
+        } else if (stride) {
+            const auto count = number(stride) + "U";
+            notify += "for (auto i = row * " + count + "; i < (row + 1) * " + count +
+                      "; ++i) {\nconst auto& word = readers[i];\n";
+        } else {
+            notify += "for (auto i = wordOffsets[row]; i < wordOffsets[row + 1]; ++i) {\n"
+                      "const auto& word = readers[i];\n";
+        }
         const auto publishExternal = activity.gsimByteDispatch
             ? activity.markDecoderActive(layout.words, activitySlot)
             : backward ? std::string(activity.eventTwoLayer ? "again" : "changed") +
@@ -1720,19 +1760,19 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
             const std::string publishLocal = backward
                 ? "again |= activateBackwardInWord(activeWord, word.mask, word.backward);\n"
                 : "activeWord |= word.mask;\n";
-            if (std::ranges::all_of(layout.words, local)) code += publishLocal;
-            else code += "if (word.index == " + number(publisherWord) + ") {\n" + publishLocal +
-                         "} else {\n" + publishExternal + "}\n";
+            if (std::ranges::all_of(layout.words, local)) notify += publishLocal;
+            else notify += "if (word.index == " + number(publisherWord) + ") {\n" + publishLocal +
+                           "} else {\n" + publishExternal + "}\n";
         } else {
-            code += publishExternal;
+            notify += publishExternal;
         }
-        code += "}\n";
+        if (once || stride != 1) notify += "}\n";
     }
     if (resample) code += activity.eventTwoLayer ? "need_event_ |= resample[row];\n" : "changed |= resample[row];\n";
     if (resample && activity.eventBlockCount)
         code += guarded("resample[row]", activity.dirtyAllEvents());
     code += "};\nif (previous != 0) publish(previous - 1, 0);\n"
-            "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n";
+            "if (selected != 0) publish(selected - 1, 1);\n" + afterStores + "previous = selected;\n";
     if (activity.dynamicCounts) code += "grh_count_changed = true;\n";
     code += "}\n}\n";
     Statement statement{members.front(), std::move(code), {members.begin() + 1, members.end()}};
@@ -2083,6 +2123,12 @@ Statement Lowering::make(OperationId op, bool nba, const partition::LocalMember*
             auto pulse = history + " != current";
             if (mode == "posedge") pulse = "!" + history + " && current";
             else if (mode == "negedge") pulse = history + " && !current";
+            // Seed history from the first settled inputs. An initial high
+            // level is not a transition from a synthesized low level.
+            // firtool also emits an initial assignment when the asynchronous
+            // reset is asserted while the inputs first settle.
+            if (!readAttribute<bool>(graph_, op, "initialAsyncReset").value_or(false))
+                pulse = "runtime_.evaluationCount() > 1 && (" + pulse + ")";
             if (activity_.eventTwoLayer) {
                 return {op, "{\nconst bool current = " + condition(current) + ";\n" +
                     "const bool pulse = " + pulse + ";\n" +

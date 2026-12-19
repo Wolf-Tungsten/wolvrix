@@ -240,6 +240,11 @@ std::string readText(const std::filesystem::path& path) {
 class Transaction {
 public:
     explicit Transaction(const IngestRequest& request) : request_(request), sv_(request) { sv_.sources.clear(); sv_.tops.clear(); }
+    ~Transaction() {
+        if (directory_.empty()) return;
+        std::error_code error;
+        std::filesystem::remove_all(directory_, error);
+    }
     IngestResult run(const ModuleSpecialization* specialization = nullptr);
 private:
     const IngestRequest& request_;
@@ -286,14 +291,7 @@ void Transaction::error(std::string message, const ModuleSignature* signature) {
 std::filesystem::path Transaction::write(std::string_view contents, std::string_view extension) {
     if (directory_.empty()) {
         static std::atomic<uint64_t> sequence{0};
-        auto root = std::filesystem::current_path();
-        for (auto ancestor = root; !ancestor.empty(); ancestor = ancestor.parent_path()) {
-            if (std::filesystem::is_regular_file(ancestor / "AGENTS.md") && std::filesystem::is_directory(ancestor / "wolvrix")) {
-                root = ancestor; break;
-            }
-            if (ancestor == ancestor.root_path()) break;
-        }
-        directory_ = root / "ptmp/firrtl-ingest/transactions" /
+        directory_ = std::filesystem::temp_directory_path() / "wolvrix-ingest-transactions" /
             (std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(sequence++));
         if (const char* scratch = std::getenv("WOLVRIX_INGEST_TRANSACTION_DIR"); scratch && *scratch) {
             directory_ = std::filesystem::path(scratch) / directory_.filename();

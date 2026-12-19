@@ -99,6 +99,7 @@ void testImport()
                                     {enable, data, reset, clk, reset}, {"negedge", "posedge", "negedge"});
     const auto scalarMaskedWrite = writer(graph, grh::op::registerWriteMaskPort, "masked_write", "scalar_q", 3,
                                           {enable, data, mask, clk, reset}, {"posedge", "negedge"});
+    graph.setAttr(scalarMaskedWrite, "firrtl.asyncResetOperand", int64_t{4});
     const auto fill = writer(graph, grh::op::registerFillPort, "fill", "memory_q", 9, {enable, data, clk});
     const auto full = writer(graph, grh::op::registerWritePort, "memory_full", "memory_q", 11, {enable, array, clk});
     const auto indexed = writer(graph, grh::op::registerWriteArrayPort, "memory_elem", "memory_q", 4,
@@ -185,6 +186,9 @@ void testImport()
             graph.opKind(second) == sim::op::edgeDetect && graph.opOperands(second).front() == reset &&
             readAttribute<std::string>(graph, second, "edge") == "negedge",
             "Edge polarities or canonical detector order changed");
+    require(readAttribute<bool>(graph, second, "initialAsyncReset") == true &&
+            !readAttribute<bool>(graph, first, "initialAsyncReset").value_or(false),
+            "Only the asynchronous reset may fire on initial settlement");
     const auto edgePulse = graph.opResults(first).front();
     for (const auto op : {eventTask, eventDpi}) {
         require(graph.opOperands(op).front() == edgePulse && readAttribute<bool>(graph, op, "eventDriven") == true,

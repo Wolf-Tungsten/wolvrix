@@ -17,6 +17,7 @@
 #include <cctype>
 #include <ranges>
 #include <set>
+#include <span>
 #include <tuple>
 
 namespace wolvrix::lib::transform::partition {
@@ -1357,16 +1358,17 @@ std::size_t decoderPoolSize(const Shape& shape, std::string_view pool)
     return parsed.ec == std::errc{} && parsed.ptr == count.data() + count.size() ? size : 0;
 }
 
-bool checkDecoderBody(const Shape& shape, const emit::DecodeShape& layout, std::size_t id,
+bool checkDecoderBody(const Shape& shape, const DecodeFamily& family, const emit::DecodeShape& layout, std::size_t id,
                       const Statement& statement)
 {
     const std::string_view code = statement.code;
+    const auto store = layout.resultPool + "[" + std::to_string(layout.resultBase) + " + row] = value;\n";
+    const std::string pair = "if (previous != 0) publish(previous - 1, 0);\n"
+                             "if (selected != 0) publish(selected - 1, 1);\n";
     if (!hasContinuationCode(code, "const auto input = static_cast<std::uint64_t>(" + layout.input + ");\n") ||
         !hasContinuationCode(code, "auto& previous = grh_decode_selected_[" + std::to_string(id) + "];\n") ||
         !hasContinuationCode(code, "if (previous != selected) {\n") ||
-        !hasContinuationCode(code, layout.resultPool + "[" + std::to_string(layout.resultBase) + " + row] = value;\n") ||
-        !hasContinuationCode(code, "if (previous != 0) publish(previous - 1, 0);\n"
-                                   "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n"))
+        !hasContinuationCode(code, store))
         return false;
     const auto& activity = shape.activity;
     if (layout.node >= activity.slots.size()) return false;
@@ -1383,6 +1385,37 @@ bool checkDecoderBody(const Shape& shape, const emit::DecodeShape& layout, std::
         ? activity.markDecoderActive(layout.words, slot)
         : backward ? "again |= activateBackward(word.index, word.mask, word.backward);\n"
                    : activity.markActive("word.index", "word.mask") + "\n";
+    constexpr auto common = "for (const auto& word : readers) {\n";
+    if (hasContinuationCode(code, common)) {
+        // A single wake after the two stores is legal only for identical,
+        // forward-only rows without counters or public output effects.
+        if (code.find(common) != code.rfind(common) ||
+            !activity.gsimByteDispatch || activity.dynamicCounts || backward || resample ||
+            layout.rows.empty() || layout.rows.size() != family.rows.size())
+            return false;
+        const auto count = layout.rows.front().wordEnd;
+        const std::span<const ActivityPlan::WordMask> words = layout.words;
+        if (!count || count > words.size()) return false;
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < layout.rows.size(); ++i) {
+            const auto result = family.rows[i].result;
+            if (count > words.size() - offset || layout.rows[i].wordEnd != offset + count ||
+                !std::ranges::equal(words.first(count), words.subspan(offset, count)) ||
+                (!activity.outputDefinitions.contains(result) && activity.hasOutputDirty(result)) ||
+                std::ranges::find(shape.outputPorts, result, &Shape::OutputPort::value) != shape.outputPorts.end())
+                return false;
+            offset += count;
+        }
+        std::string table = "static constexpr ActivityWord readers[] = {\n";
+        for (const auto& entry : words.first(count))
+            table += "{" + std::to_string(entry.word) + ", " + emit::shape_detail::hexWord(entry.mask) + "},\n";
+        if (offset != words.size() || !hasContinuationCode(code, table + "};\n") ||
+            !hasContinuationCode(code, store + "};\n" + pair + common +
+                                      externalPublication + "}\nprevious = selected;\n"))
+            return false;
+    } else if (!hasContinuationCode(code, pair + "previous = selected;\n")) {
+        return false;
+    }
     if (activity.gsimByteDispatch)
         return hasContinuationCode(code, externalPublication) == !layout.words.empty() &&
             hasContinuationCode(code, "need_event_ ") == resample &&
@@ -1432,7 +1465,7 @@ void checkDecoderStatements(const Graph& graph, const Schedule& schedule, const 
             }
             seen[id] = true;
             const auto& family = schedule.decodeFamilies[id];
-            if (!checkDecoderBody(shape, shape.decodeFamilies[id], id, statement))
+            if (!checkDecoderBody(shape, family, shape.decodeFamilies[id], id, statement))
                 issues.emplace_back("Invalid selection, storage or activity code" + label);
 
             const auto source = graph.valueDef(family.input);

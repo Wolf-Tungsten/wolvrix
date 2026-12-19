@@ -558,8 +558,12 @@ bool importGraph(core::Graph& graph, std::size_t threads)
                 operands[slot] = helper.value;
             }
             ValueId fire;
+            const auto async = readAttribute<int64_t>(graph, operation, "firrtl.asyncResetOperand");
             for (const auto& event : conversion.events) {
                 auto& detector = detectors.at(event);
+                if (async && static_cast<std::size_t>(*async) < inputOperands.size() &&
+                    inputOperands[*async] == event.signal)
+                    graph.setAttr(detector.operation, "initialAsyncReset", true);
                 append(detector.sources, sources);
                 if (provenance) core::detail::mergeFirrtlProvenance(detector.provenance, origin);
                 if (!fire) {

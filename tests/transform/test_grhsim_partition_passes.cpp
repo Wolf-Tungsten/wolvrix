@@ -1925,6 +1925,43 @@ void testEventPackingPublication()
             "Saving a frequent publication to all readers must outweigh companion work");
 }
 
+void testEmitBudgets()
+{
+    const ScopedEnvironment limit("GRHSIM_EMIT_MAX_FUNCTION_OPS", "128");
+    const ScopedEnvironment node("GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET", "65536");
+    const ScopedEnvironment batch("GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET", "262144");
+    const auto check = [](std::string_view pass, std::initializer_list<std::string_view> args,
+                          std::string_view invalid = {}) {
+        std::string error;
+        const auto built = partition::makePartitionPass(pass, args, error);
+        require(invalid.empty() ? built && error.empty() : !built && error.find(invalid) != error.npos,
+                "Wrong emitter budget precedence in " + std::string(pass) + " " + error);
+    };
+    constexpr auto shape = "grhsim-partition-shape";
+    constexpr auto skeleton = "grhsim-partition-skeleton";
+    check(shape, {});
+    check(skeleton, {});
+    {
+        const ScopedEnvironment bad("GRHSIM_EMIT_MAX_FUNCTION_OPS", "0");
+        for (auto pass : {shape, skeleton}) {
+            check(pass, {}, "GRHSIM_EMIT_MAX_FUNCTION_OPS");
+            check(pass, {"-max-function-ops=32"});
+        }
+    }
+    {
+        const ScopedEnvironment bad("GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET", "1x");
+        check(shape, {});
+        check(skeleton, {}, "GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET");
+        check(skeleton, {"-gsim-byte-node-budget=128"});
+    }
+    {
+        const ScopedEnvironment bad("GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET", "-1");
+        check(shape, {});
+        check(skeleton, {}, "GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET");
+        check(skeleton, {"-gsim-byte-batch-budget=65536"});
+    }
+}
+
 void testInheritedPartitionCosts()
 {
     const auto check = [](partition::PartitionMode mode, std::size_t boundaryCost, std::size_t fixedCost) {
@@ -4906,13 +4943,22 @@ void testEventActivityPlanRoundTrip()
         sharedModel(false, false, GuardCase::None, true);
         sharedModel(false, false, GuardCase::None, false, true);
         if (!counts && !detail::firrtlProvenanceEnabled()) {
-            enum class TagCase { Private, Observed, Written, RowDependent, Wide, OneTarget, OtherStore };
+            enum class TagCase { Private, Observed, Written, RowDependent, Wide, OneTarget, OtherStore,
+                                 Mux, MuxWrite, Escaped, MutatingCast, MutatingLoad, Renumbered,
+                                 LastByte, TagOutOfBounds, ValidOutOfBounds };
             const auto tags = [&](TagCase mode) {
                 auto test = byteShape;
-                test.members.push_back(mode == TagCase::Wide ? "std::array<std::uint16_t, 32> grh_storage_777{};" :
-                                                             "std::array<std::uint8_t, 32> grh_storage_777{};");
+                const auto pool = std::string(mode == TagCase::Renumbered ? "grh_storage_9132" : "grh_storage_777");
+                test.members.push_back((mode == TagCase::Wide ? "std::array<std::uint16_t, 32> " :
+                                                                "std::array<std::uint8_t, 32> ") + pool + "{};");
                 const auto local = [](unsigned i) { return "grh_l_" + std::to_string(i); };
-                const auto cell = [](unsigned i) { return "grh_storage_777[" + std::to_string(i) + "]"; };
+                const auto cell = [&](unsigned i) {
+                    if (mode == TagCase::Renumbered) i += 12;
+                    if (mode == TagCase::LastByte && i == 7) i = 31;
+                    if (mode == TagCase::TagOutOfBounds && i == 2) i = 32;
+                    if (mode == TagCase::ValidOutOfBounds && i == 5) i = 32;
+                    return pool + "[" + std::to_string(i) + "]";
+                };
                 for (unsigned slot = 8; slot < 64; ++slot) {
                     const auto node = memoryPlan.compute[slot];
                     const auto state = "grh_state_2[" + std::to_string(slot) + "]";
@@ -4930,6 +4976,17 @@ void testEventActivityPlanRoundTrip()
                     binary(9, local(2), "|", 4);
                     binary(10, local(9), "|", 6);
                     binary(11, local(10), "|", 8);
+                    if (mode == TagCase::Mux || mode == TagCase::MuxWrite || mode == TagCase::Renumbered) {
+                        const auto selector = cell(8 + slot % 8);
+                        body += "grh_l_11 = static_cast<std::uint8_t>((__builtin_unpredictable((" +
+                                selector + " != 0)) ? grh_l_11 : grh_l_0));\n";
+                        if (mode == TagCase::MuxWrite) body += selector + " = grh_l_11;\n";
+                    }
+                    if (mode == TagCase::MutatingCast)
+                        body += "grh_l_11 |= static_cast<std::uint32_t>(" + cell(0) + "++);\n";
+                    if (mode == TagCase::MutatingLoad)
+                        body += "const auto grh_l_12 = " + cell(0) + "++;\n";
+                    if (mode == TagCase::Escaped) body += "auto* alias = &" + cell(0) + ";\n";
                     if (mode == TagCase::Observed) body += "grh_l_11 |= grh_l_5;\n";
                     if (mode == TagCase::Written) body += cell(1) + " = grh_l_11;\n";
                     body += "{\nconst auto next = grh_l_11;\n"
@@ -4948,7 +5005,9 @@ void testEventActivityPlanRoundTrip()
                 for (const auto& function : result.functions)
                     if (function.name == "compute_shared_mask_0")
                         for (const auto& statement : function.statements) code += statement.code;
-                const bool packed = mode == TagCase::Private || mode == TagCase::OneTarget || mode == TagCase::OtherStore;
+                const bool packed = mode == TagCase::Private || mode == TagCase::OneTarget ||
+                                    mode == TagCase::OtherStore || mode == TagCase::Mux ||
+                                    mode == TagCase::Renumbered || mode == TagCase::LastByte;
                 require(code.find("__builtin_ctzll") != code.npos &&
                         (code.find("grh_tags = {") < code.find("do {")) == packed &&
                         (code.find("0x0101010101010101ULL") != code.npos) == packed &&
@@ -4959,7 +5018,10 @@ void testEventActivityPlanRoundTrip()
                         "Only the compared destination and multiple matching notifications may be guarded");
             };
             for (auto mode : {TagCase::Private, TagCase::Observed, TagCase::Written, TagCase::RowDependent,
-                              TagCase::Wide, TagCase::OneTarget, TagCase::OtherStore}) tags(mode);
+                              TagCase::Wide, TagCase::OneTarget, TagCase::OtherStore,
+                              TagCase::Mux, TagCase::MuxWrite, TagCase::Escaped, TagCase::MutatingCast,
+                              TagCase::MutatingLoad, TagCase::Renumbered, TagCase::LastByte,
+                              TagCase::TagOutOfBounds, TagCase::ValidOutOfBounds}) tags(mode);
         }
         const auto bulk = [&](bool gap, bool feedback, bool guarded = false, bool address = false) {
             auto test = byteShape;
@@ -5884,6 +5946,39 @@ void testEventTwoLayerDecodeFamily()
         require(std::ranges::any_of(decodeIssues, [](const auto& issue) {
                     return issue.find("Incomplete decoder shape") != std::string::npos;
                 }), "verifyShape accepted a decoder shape mapped outside its scheduled node");
+        auto bytes = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &*plan.local,
+                                          true, false, true, true, false, std::nullopt, true);
+        const auto issues = partition::verifyShape(f.graph, schedule, bytes, 1, &*plan.local);
+        require(issues.empty(), issues.empty() ? "" : issues.front());
+        auto& body = bytes.nodes[decodeBox];
+        const auto statement = std::ranges::find_if(body, [](const auto& s) { return s.decodeFamily.has_value(); });
+        require(statement != body.end(), "No decoder statement in byte dispatch");
+        auto& code = statement->code;
+        const auto wake = code.find("for (const auto& word : readers) {\n");
+        const auto remember = code.find("previous = selected;\n");
+        require(wake != code.npos && remember != code.npos && wake < remember,
+                "Equal forward rows must publish once after updating the selection");
+        const auto valid = code;
+        const auto reject = [&] {
+            const auto errors = partition::verifyShape(f.graph, schedule, bytes, 1, &*plan.local);
+            require(std::ranges::any_of(errors, [](const auto& error) {
+                return error.find("Invalid selection, storage or activity code") != std::string::npos;
+            }), "Accepted corrupted decoder notification");
+            code = valid;
+        };
+        const auto table = code.find("static constexpr ActivityWord readers[] = {\n");
+        require(table != code.npos, "Missing shared decoder readers");
+        code.insert(code.find('\n', table) + 1, "{0, 0},\n");
+        reject();
+        code.erase(wake, remember - wake);
+        reject();
+        const auto publish = code.find("if (previous != 0) publish(");
+        require(publish != code.npos && publish < wake, "Wrong decoder publication order");
+        code.insert(publish, valid.substr(wake, remember - wake));
+        code.erase(remember, remember - wake);
+        reject();
+        code.insert(code.find("const auto publish = "), valid.substr(wake, remember - wake));
+        reject();
     }
 }
 
@@ -6460,6 +6555,7 @@ int main()
         testEventPackingMask();
         testEventPackingPublication();
         testInheritedPartitionCosts();
+        testEmitBudgets();
         testSchedulePlanRoundTrip();
         testScheduleCheckpointRefusals();
         testEventMixedPlanEmits();

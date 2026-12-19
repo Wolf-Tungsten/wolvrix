@@ -1399,6 +1399,24 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
         return nullptr;
     }
+    if (options.step == Step::Shape || options.step == Step::Skeleton) {
+        // The stand-alone launcher can use the same budgets as emit.mk.
+        // Explicit pass arguments take precedence, including in a child make.
+        const auto readBudget = [&](std::string_view key, const char* variable) {
+            if (seen.contains(key)) return true;
+            const auto* value = std::getenv(variable);
+            if (!value || !*value) return true;
+            if (options.step == Step::Shape && applyShapeOption(options.shape, key, value)) return true;
+            if (options.step == Step::Skeleton && applySkeletonOption(options.skeleton, key, value)) return true;
+            error = "Invalid " + std::string(variable) + ": " + value;
+            return false;
+        };
+        if (!readBudget("-max-function-ops", "GRHSIM_EMIT_MAX_FUNCTION_OPS")) return nullptr;
+        if (options.step == Step::Skeleton &&
+            (!readBudget("-gsim-byte-node-budget", "GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET") ||
+             !readBudget("-gsim-byte-batch-budget", "GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET")))
+            return nullptr;
+    }
     if ((step == Step::Shape || step == Step::Skeleton) && !seen.contains("-elide-perf-counters")) {
         const auto* elide = std::getenv("GRHSIM_EVENT_ELIDE_PERF_COUNTERS");
         const auto* perf = std::getenv("WOLVRIX_GRHSIM_PERF");

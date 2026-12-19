@@ -1,4 +1,6 @@
 #include "../../lib/emit/grhsim-emit/runtime_text.hpp"
+#include "../../lib/transform/grhsim-emit/shape-internal.hpp"
+#include "../../lib/transform/grhsim-emit/shared-rows.hpp"
 #include "../../lib/transform/grhsim-partition/skeleton-decisions.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -329,6 +331,295 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
         out << table;
     }
 }
+
+void generateReductions(std::ostream& out)
+{
+    namespace shape = emit::shape_detail;
+    Fixture fixture;
+    out << "void checkReductions() {\n";
+    for (const int width : {1, 2, 5, 9, 17, 31, 32, 64, 65, 127, 128, 193, 256, 257}) {
+        const auto name = std::to_string(width);
+        const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+        const auto input = fixture.graph.createTemporaryValue(type);
+        const auto lower = [&](OperationKind kind, std::string dst) {
+            const auto op = fixture.unary(kind, dst + name, input);
+            const auto result = fixture.graph.opResults(op).front();
+            const shape::ValueNames slots{{input, "source"}, {result, dst}};
+            const auto code = shape::Lowering(fixture.graph, shape::Phase::Compute,
+                                              slots, {}, {}, {}, {}).make(op).code;
+            require((code.find("__builtin_popcountg") != code.npos) == (width > 1 && width <= 256),
+                    "Unexpected reduction lowering for width " + name);
+            return code;
+        };
+        out << "{\nusing T = " << shape::privateType(type) << ";\n"
+            << "for (unsigned i = 0; i < " << width << "; ++i) {\n"
+               "const T bit = static_cast<T>(T{1} << i);\n"
+               "const T pair = static_cast<T>(bit | (bit >> 1));\n"
+               "for (const T source : {T{}, bit, pair, static_cast<T>(~bit), static_cast<T>(~pair)}) {\n"
+               "auto ref = source;\n"
+               "for (unsigned shift = 1; shift < " << width << "; shift *= 2) ref ^= ref >> shift;\n"
+               "std::uint8_t parity{}, inverse{};\n"
+            << lower(grh::op::reduceXor, "parity") << lower(grh::op::reduceXnor, "inverse")
+            << "if (parity != (ref & 1u) || inverse != (parity ^ 1u))\n"
+               "    throw std::runtime_error(\"Reduction differs from shift tree\");\n}\n}\n}\n";
+    }
+    out << "}\n";
+}
+
+void generateDecoderRows(std::ostream& out)
+{
+    Fixture fixture;
+    const LogicalType indexType{ValueType::Logic, 2, false, LogicDomain::TwoState, {}};
+    const auto index = fixture.graph.createTemporaryValue(indexType);
+    partition::DecodeFamily family{index, {}};
+    std::array<OperationId, 3> members;
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        const auto name = std::to_string(i);
+        const auto literal = fixture.graph.createOperation(grh::op::constant, fixture.graph.internSymbol("key" + name));
+        const auto value = fixture.graph.createTemporaryValue(indexType);
+        fixture.graph.addResult(literal, value);
+        fixture.graph.setAttr(literal, "constValue", "2'd" + name);
+        const auto eq = fixture.graph.createOperation(grh::op::eq, fixture.graph.internSymbol("eq" + name));
+        fixture.graph.addOperand(eq, index);
+        fixture.graph.addOperand(eq, value);
+        const auto result = fixture.graph.createTemporaryValue(fixture.bit);
+        fixture.graph.addResult(eq, result);
+        members[i] = eq;
+        family.rows.push_back({i, eq, result});
+    }
+    emit::DecodeShape layout;
+    layout.input = "address";
+    layout.resultPool = "values";
+    layout.span = 2;
+    layout.rows = {{0, 2}, {1, 4}, {2, 6}};
+    layout.words = {{0, 0x41}, {1, 8}, {0, 0x41}, {1, 8}, {0, 0x41}, {1, 8}};
+    emit::ActivityPlan activity;
+    activity.eventTwoLayer = activity.gsimByteDispatch = true;
+    emit::shape_detail::OutputPublications outputs;
+    const auto render = [&] {
+        return emit::shape_detail::lowerDecoder(family, 0, members, layout,
+                                                activity, 2, fixture.graph, outputs).code;
+    };
+    const auto common = render();
+    const auto after = common.find("for (const auto& word : readers)");
+    require(after != common.npos && after > common.find("publish(selected - 1, 1)") &&
+            common.find("wordOffsets") == common.npos, "Forward decoder rows should share a notification");
+    activity.dynamicCounts = true;
+    require(render().find("for (const auto& word : readers)") == common.npos,
+            "Counted notifications must preserve both publications");
+    activity.dynamicCounts = false;
+    outputs[family.rows.front().result].dirty = 1;
+    const auto observed = render();
+    require(observed.find("grh_output_dirty_") != observed.npos &&
+            observed.find("for (const auto& word : readers)") == observed.npos,
+            "Decoder outputs require ordered publication");
+    outputs.clear();
+    layout.words[1].backward = layout.words[3].backward = layout.words[5].backward = 8;
+    require(render().find("for (const auto& word : readers)") == common.npos,
+            "Backward decoder notifications must stay inside each publication");
+    layout.words[1].backward = layout.words[3].backward = layout.words[5].backward = 0;
+    layout.rows[2].eventResample = true;
+    require(render().find("for (const auto& word : readers)") == common.npos,
+            "A resampling decoder must retain per-row notifications");
+    layout.rows[2].eventResample = false;
+    layout.words[3].mask = 16;
+    const auto fixed = render();
+    require(fixed.find("row * 2U") != fixed.npos && fixed.find("wordOffsets") == fixed.npos,
+            "Different fixed-length rows must retain their masks");
+    layout.rows = {{0, 0}, {1, 1}, {2, 3}};
+    layout.words = {{1, 16}, {0, 0x41}, {1, 32}};
+    const auto irregular = render();
+    require(irregular.find("wordOffsets") != common.npos, "Unequal row lengths need offsets");
+    layout.rows = {{0, 1}, {1, 2}, {2, 3}};
+    layout.words = {{1, 8}, {1, 16}, {1, 32}};
+    const auto single = render();
+    require(single.find("readers[row]") != single.npos, "Single-reader rows need no loop");
+    layout.rows = {{0, 0}, {1, 0}, {2, 0}};
+    layout.words.clear();
+    const auto empty = render();
+    require(empty.find("readers") == empty.npos, "No notifications expected without readers");
+    out << R"(struct DecoderRows {
+    std::size_t grh_decode_selected_[1]{};
+    std::uint8_t values[3]{}, active_[8]{}, pendingByte{}, eligibleByte{};
+    unsigned calls{};
+    std::uint64_t external{};
+    void activateWord(std::size_t index, std::uint64_t mask) {
+        if (index != 1) throw std::runtime_error("unexpected decoder destination");
+        ++calls;
+        external |= mask;
+    }
+)"
+        << "void common(unsigned address) {\n" << common << "}\n"
+        << "void fixed(unsigned address) {\n" << fixed << "}\n"
+        << "void single(unsigned address) {\n" << single << "}\n"
+        << "void irregular(unsigned address) {\n" << irregular << "}\n"
+        << "void empty(unsigned address) {\n" << empty << "}\n};\n";
+}
+
+void generateSharedRows(std::ostream& out)
+{
+    namespace rows = emit::skeleton_detail;
+    emit::Skeleton model;
+    model.privateMembers = {"std::array<std::uint8_t, 1600> grh_storage_12{};",
+                            "std::array<std::uint16_t, 2> grh_storage_13{};",
+                            "std::array<std::uint8_t, 2> active_{};",
+                            "std::array<std::array<std::uint8_t, 17>, 2> grh_state_3{};"};
+    std::string body = "std::uint8_t grh_v0 = 0;\nstd::uint8_t grh_v1{};\n";
+    for (unsigned i = 0; i < 643; ++i) {
+        body += "grh_v1 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_v1) ^ "
+                "static_cast<std::uint32_t>(grh_storage_12[static_cast<std::size_t>(p.f0) + " +
+                std::to_string(i) + "U])));\n";
+    }
+    body += "grh_v1 = grh_v1 ^ grh_storage_12[static_cast<std::size_t>(p.f2)];\n";
+    const std::string dest = "grh_storage_12[static_cast<std::size_t>(p.f1)]";
+    const auto publish = "{\nauto next = static_cast<std::uint8_t>(grh_v1);\n"
+                         "grh_v0 |= static_cast<std::uint8_t>(next != " + dest + ");\n" +
+                         dest + " = next;\n}\n"
+                         "{\nauto next = static_cast<std::uint16_t>((grh_v1 | 0x100ULL));\n"
+                         "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != grh_storage_13[1]);\n"
+                         "grh_storage_13[1] = next;\n"
+                         "active_[1] |= static_cast<std::uint8_t>(change_bit << 4);\n}\n"
+                         "pendingByte |= static_cast<std::uint8_t>(grh_v0 << 3);\n";
+    const std::array fields{rows::RowField{0, 0, 700}, rows::RowField{1, 1500, 1501},
+                            rows::RowField{2, 657, 1357}};
+    auto budget = std::size_t{1} << 20;
+    const auto reject = [&](std::string text, auto columns, std::size_t limit) {
+        const auto original = text;
+        const auto members = model.privateMembers.size();
+        const auto available = limit;
+        require(!rows::cacheByteRow(model, text, columns, 1, limit) && limit == available &&
+                model.privateMembers.size() == members && original == text,
+                "Unproven cache input must leave the row unchanged");
+    };
+    reject(body + publish, fields, 0);
+    reject(body + publish, fields, 4096);
+    auto promoted = publish;
+    promoted.insert(promoted.find(';'), " | static_cast<std::uint32_t>(0x100ULL)");
+    reject(body + promoted, fields, budget);
+    reject(body + "grh_v1 = (grh_v1);\n" + publish + "pendingByte |= grh_v0);\n", fields, budget);
+    auto overlap = fields;
+    overlap[1].minimum = 1342;
+    reject(body + publish, overlap, budget);
+    auto outside = fields;
+    outside[0].maximum = 1600;
+    reject(body + publish, outside, budget);
+    reject(body + publish, std::span(fields).subspan(1), budget);
+    reject(body + publish + "active_[7] |= external();\n", fields, budget);
+    reject(body + publish + "pendingByte |= grh_v1;\n", fields, budget);
+    reject(body + publish + "active_[7] |= (grh_storage_12[1] = 0);\n", fields, budget);
+    for (auto invalid : {"p.f2", "grh_state_3[0][0]", "grh_storage_12[p.f2]", "grh_storage_12[0]++",
+                         "grh_storage_12[012]", "grh_storage_12[18446744073709551616]",
+                         "grh_storage_12[static_cast<std::size_t>(p.f02)]", "grh_v01",
+                         "&grh_storage_12[0] != 0", "grh_storage_12[0]--", "grh_storage_12[0] = 2",
+                         "pendingByte", "grh_v0", "grh_task_1()", "external()"})
+        reject(body + "grh_v1 = " + invalid + ";\n" + publish, fields, budget);
+
+    // Vary pool, bank, parameter and local numbers independently of the
+    // candidate group. Neither the decision nor the emitted operations change.
+    const auto renumber = [](std::string text) {
+        const auto replace = [&](std::string_view from, std::string_view to) {
+            for (auto pos = text.find(from); pos != text.npos; pos = text.find(from, pos + to.size()))
+                text.replace(pos, from.size(), to);
+        };
+        replace("grh_storage_12", "grh_storage_621");
+        replace("grh_storage_13", "grh_storage_4");
+        replace("grh_state_3", "grh_state_223");
+        replace("grh_v0", "grh_v315");
+        replace("grh_v1", "grh_v43");
+        replace("p.f0", "p.f70");
+        replace("p.f1", "p.f373");
+        replace("p.f2", "p.f12");
+        replace("grh_memo_1[", "grh_memo_95[");
+        return text;
+    };
+    emit::Skeleton other;
+    for (const auto& member : model.privateMembers) other.privateMembers.push_back(renumber(member));
+    const std::array otherFields{rows::RowField{373, 1500, 1501}, rows::RowField{12, 657, 1357},
+                                 rows::RowField{70, 0, 700}};
+    auto otherRow = renumber(body + publish);
+    auto otherBudget = budget;
+    auto row = body + publish;
+    require(rows::cacheByteRow(model, row, fields, 1, budget) && budget < (std::size_t{1} << 20),
+            "Expected a bounded cache for the pure byte row");
+    require(rows::cacheByteRow(other, otherRow, otherFields, 95, otherBudget) &&
+            otherRow == renumber(row) && budget == otherBudget, "Cache depends on internal numbering");
+
+    std::string compact = "std::uint8_t grh_v0 = 0;\nstd::uint8_t grh_v1{};\n";
+    for (unsigned i = 0; i < 511; ++i)
+        compact += "grh_v1 = grh_v1 ^ grh_storage_12[" + std::to_string(i) + "];\n";
+    reject(compact + "grh_v1 = grh_v1 ^ grh_storage_12[510];\n" + publish, fields, budget);
+    compact += "grh_v1 = grh_v1 ^ grh_storage_12[520];\n" + publish;
+    auto shortModel = model;
+    auto shortBudget = budget;
+    require(rows::cacheByteRow(shortModel, compact, fields, 2, shortBudget),
+            "Cache eligibility must depend on distinct reads, not source length");
+    const auto stores = [](bool gap, bool separate) {
+        std::string code;
+        for (unsigned i = 0; i < 17; ++i) {
+            code += "{\nconst bool grh_en = static_cast<bool>((grh_storage_12[" +
+                    std::to_string(20 + i + (gap && i >= 8)) + "] != 0));\n"
+                    "auto& cell = grh_state_3[static_cast<std::size_t>(p.f1)][" + std::to_string(i) + "];\n"
+                    "const auto grh_val = static_cast<std::uint8_t>(static_cast<std::uint8_t>(((grh_storage_12["
+                    "static_cast<std::size_t>(p.f0 + " + std::to_string(i + 40) +
+                    "ULL)]) & static_cast<std::uint64_t>(p.f2))));\n"
+                    "const auto next = static_cast<std::uint8_t>(__builtin_unpredictable(grh_en) ? grh_val : cell);\n"
+                    "grh_v" + std::to_string(separate && i == 8 ? 1 : 0) +
+                    " |= static_cast<std::uint8_t>(next != cell);\ncell = next;\n}\n\n";
+        }
+        return code;
+    };
+    const std::array storeFields{rows::RowField{0, 0, 60}, rows::RowField{1, 0, 1}};
+    for (const auto& original : {stores(true, false), stores(false, true)}) {
+        auto code = original;
+        rows::packByteStores(model, code, storeFields);
+        require(code == original, "A gap or a different publisher must stop the packed write");
+    }
+    for (const auto* wrong : {"std::array<std::array<std::uint16_t, 17>, 2> grh_state_3{};",
+                              "std::array<std::array<std::uint8_t, 15>, 2> grh_state_3{};"}) {
+        emit::Skeleton invalid;
+        invalid.privateMembers = {model.privateMembers.front(), wrong};
+        const auto original = stores(false, false);
+        auto code = original;
+        rows::packByteStores(invalid, code, storeFields);
+        require(code == original, "Only contiguous bytes inside one state bank may be packed");
+    }
+    const auto rejectStore = [&](std::span<const rows::RowField> columns) {
+        const auto original = stores(false, false);
+        auto code = original;
+        rows::packByteStores(model, code, columns);
+        require(code == original, "Every source byte and destination bank must be in range");
+    };
+    rejectStore(std::span(storeFields).first(1));
+    rejectStore(std::span(storeFields).last(1));
+    auto badStore = storeFields;
+    badStore[1].maximum = 2;
+    rejectStore(badStore);
+    badStore = storeFields;
+    badStore[0].maximum = 1545;
+    rejectStore(badStore);
+    auto packed = stores(false, false);
+    rows::packByteStores(model, packed, storeFields);
+    require(packed.find("vector_size(16)") != packed.npos && packed.find("][16];") != packed.npos,
+            "Expected one vector update and the original scalar tail");
+    auto otherPacked = renumber(stores(false, false));
+    const std::array otherStoreFields{rows::RowField{373, 0, 1}, rows::RowField{70, 0, 60}};
+    rows::packByteStores(other, otherPacked, otherStoreFields);
+    require(otherPacked == renumber(packed), "Packed stores depend on internal numbering");
+    for (const auto* pattern : {"p.f2", "p.f0", "grh_state_3[", "grh_storage_12["}) {
+        auto changed = stores(false, false);
+        const auto middle = changed.find(pattern, changed.size() / 2);
+        require(middle != changed.npos, "Expected a mask, input or destination in the middle of the run");
+        changed[middle + std::string_view(pattern).find_last_of("0123456789")] = '7';
+        auto code = changed;
+        rows::packByteStores(model, code, storeFields);
+        require(code == changed, "Packing must stop at a different mask, source or state");
+    }
+    out << "struct SharedRows {\nstruct Params { std::size_t f0, f1, f2; };\n";
+    for (const auto& member : model.privateMembers) out << member << '\n';
+    out << "void evaluate(Params p, std::uint8_t& pendingByte) {\n" << row << "}\n"
+        << "bool write(Params p) {\nstd::uint8_t grh_v0 = 0;\n" << packed << "return grh_v0;\n}\n};\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -339,6 +630,9 @@ int main(int argc, char** argv)
         std::ofstream out(argv[1]);
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out << emit::runtimeHeader;
+        generateReductions(out);
+        generateDecoderRows(out);
+        generateSharedRows(out);
         generate(out, fixture, Scan::LegacySwitch, "LegacySwitch");
         generate(out, fixture, Scan::LocalSwitch, "LocalSwitch");
         generate(out, fixture, Scan::Straight, "Straight");

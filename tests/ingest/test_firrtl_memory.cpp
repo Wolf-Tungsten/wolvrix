@@ -195,6 +195,39 @@ circuit top :
     cycle(0, 0, 0);
     require(cycle(0, 0, 0).as<uint64_t>() == 37, "undefined disabled read must remain ungated");
 }
+void heldReadAddress() {
+    auto held = unannotatedText("memory-held-read", R"FIR(    input clk : Clock
+    input en : UInt<1>
+    input wr : UInt<1>
+    input addr : UInt<2>
+    input data : UInt<8>
+    output y : UInt<8>
+    smem m : UInt<8>[4]
+    when en :
+      rdwr mport p = m[addr], clk
+      when wr : connect p, data
+    connect y, p
+)FIR", ingest::FirrtlInvalidPolicy::Firtool);
+    require(held.success(), diagnostics(held));
+    grhsim_test::Oracle memory(*held.design->findGraph("top"));
+    const auto read = [&](uint64_t en, uint64_t wr, uint64_t addr, uint64_t data) {
+        memory.eval({{"clk", 0}, {"en", en}, {"wr", wr}, {"addr", addr}, {"data", data}});
+        return slang::SVInt::fromString(memory.eval({{"clk", 1}}).outputs.at("y")).as<uint64_t>();
+    };
+    read(1, 1, 2, 42);
+    require(read(1, 0, 2, 0) == 42 && read(1, 1, 1, 73) == 42 &&
+            read(0, 0, 3, 0) == 42 && read(1, 0, 1, 0) == 73, "disabled read changed the address");
+    ingest::IngestRequest request;
+    request.sources.push_back({ingest::SourceLanguage::Firrtl,
+        artifact("firrtl-fixtures") / "memory-held-read.fir", "random-read"});
+    request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Firtool;
+    request.firrtl.randomizeDisabledReads = true;
+    auto randomized = ingest::readSources(request);
+    require(randomized.success(), diagnostics(randomized));
+    valid(*randomized.design);
+    require(count(*randomized.design->findGraph("top"), ::wolvrix::lib::dialect::grh::op::systemFunction) == 1,
+            "disabled read must sample one random word per port clock");
+}
 void depthOne() {
     auto result = unannotatedText("memory-depth-one", R"FIR(    input clk : Clock
     input mode : UInt<1>
@@ -405,7 +438,7 @@ void test() {
     partialArrayPort();
     synchronousLaneRdwr();
     bundleRdwr();
-    fourState(); depthOne(); chirrtlDepthOne();
+    fourState(); heldReadAddress(); depthOne(); chirrtlDepthOne();
     aggregateAndClocks("masked"); aggregateAndClocks("multi-clock"); aggregateAndClocks("chirrtl");
     error("memory-zero-depth", "    cmem m : UInt<8>[0]\n", "depth and write latency");
     error("memory-const-write", "    input clk : Clock\n    cmem m : const UInt<8>[2]\n    write mport w = m[UInt<1>(0)], clk\n    connect w, UInt<8>(1)\n", "constant memory");

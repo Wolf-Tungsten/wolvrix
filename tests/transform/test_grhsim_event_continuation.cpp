@@ -18,7 +18,9 @@ struct TaskRecorder {
     std::size_t outputCalls = 0;
 
     void reset() { *this = {}; }
-    void beginEval() {}
+    std::size_t evaluations = 0;
+    void beginEval() { ++evaluations; }
+    std::size_t evaluationCount() const { return evaluations; }
     void endEval() {}
 
     void task(std::string_view, std::initializer_list<int>) { ++calls; }
@@ -60,6 +62,23 @@ void checkMaskedWord()
     reference.init();
     packed.init();
     constexpr uint64_t mask = (1ULL << Width) - 1;
+    // Starting high establishes clock history. Only the next low-to-high
+    // transition may capture the enabled write.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        packed.init();
+        auto& p = packed.model_;
+        p.clock = p.we = p.enable = p.plain = true;
+        p.other = false;
+        p.x = p.y = 0;
+        packed.eval();
+        expect(p.observed == 0, "Initial high clock caused a write");
+        p.clock = false;
+        packed.eval();
+        p.clock = true;
+        packed.eval();
+        expect(p.observed == mask, "First rising edge did not capture a write");
+    }
+    packed.init();
     uint64_t held = 0;
     for (unsigned cycle = 0; cycle < 256; ++cycle) {
         const auto drive = [&](auto& p) {
@@ -239,6 +258,7 @@ void checkWriteRanges()
         // Overwrite the snapshot after p_input to test both full words
         // and a changing subset. Never synthesize an inactive row.
         ports.clock = true;
+        model.runtime_.beginEval();
         model.p_input();
         model.p_event();
         const auto bits = n < 4096 ? ~0ULL : (n + 1) * 0x9e3779b97f4a7c15ULL;
@@ -261,6 +281,7 @@ void checkWriteRanges()
         expect(!model.p_compute(true) && model.grh_state_0 == expected &&
                std::ranges::all_of(model.active_, [](auto byte) { return byte == 0; }),
                "Mask specialization dropped a live write, changed priority or left stale activity");
+        model.runtime_.endEval();
     }
 }
 
@@ -465,6 +486,7 @@ template <class Model>
 void checkSourcesAndCalls(bool observable)
 {
     Model model;
+    model.runtime_.beginEval();
     model.model_.plain = 1;
     model.p_input();
     checkResult(model, false, {topBack}, false, false, "p_input ordinary publication");
@@ -472,6 +494,10 @@ void checkSourcesAndCalls(bool observable)
     model.nonempty_.fill(0);
     model.p_input();
     checkResult(model, false, {}, false, false, "p_input unchanged ordinary input");
+    model.p_event();
+    expect(!model.pulse(), "Initial low clock must establish an inactive history");
+    model.runtime_.endEval();
+    model.runtime_.beginEval();
     model.model_.clock = 1;
     model.p_input();
     checkResult(model, false, {}, false, true, "p_input direct Event source");
@@ -482,7 +508,7 @@ void checkSourcesAndCalls(bool observable)
 
     model.need_event_ = false;
     model.p_event();
-    expect(model.pulse(), "The first Event sample must deliver the rising edge");
+    expect(model.pulse(), "The first rising edge must deliver a pulse");
     model.active_.fill(0);
     model.nonempty_.fill(0);
     const auto callMask = 1ULL << (callSlot % wordBits);
@@ -509,6 +535,7 @@ void checkSourcesAndCalls(bool observable)
         again = model.p_nba(false);
         checkResult(model, again, pending, false, false, "observable pulse confirmation converges");
     }
+    model.runtime_.endEval();
 }
 
 template <class Model>

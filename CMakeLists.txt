@@ -194,6 +194,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/verify-plan.cpp
     lib/transform/grhsim-emit/passes.cpp
     lib/transform/grhsim-emit/shape.cpp
+    lib/transform/grhsim-emit/shared-rows.cpp
     lib/transform/grhsim-emit/skeleton.cpp
     lib/emit/grhsim-emit/writer.cpp
     lib/transform/event_exemption.cpp

@@ -113,7 +113,7 @@ struct ExternalBinding {
     std::vector<PortBinding> ports;
 };
 
-enum class FirrtlInvalidPolicy { Unknown, Zero };
+enum class FirrtlInvalidPolicy { Unknown, Zero, Firtool };
 enum class FirrtlInitPolicy { Unknown, Zero };
 
 struct FirrtlOptions {
@@ -125,6 +125,8 @@ struct FirrtlOptions {
     std::size_t lowerThreads = 1;
     FirrtlInvalidPolicy invalidPolicy = FirrtlInvalidPolicy::Unknown;
     FirrtlInitPolicy initPolicy = FirrtlInitPolicy::Unknown;
+    // Match the optional RANDOMIZE_GARBAGE_ASSIGN synchronous SRAM wrapper.
+    bool randomizeDisabledReads = false;
     // Full layer paths. Selecting a child also enables its ancestors.
     std::vector<std::string> enabledLayers;
     // Sidecar JSON and explicit filesystem roots for blackbox resources.

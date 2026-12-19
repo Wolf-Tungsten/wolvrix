@@ -245,6 +245,37 @@ void accessSize() {
         previous=graph.operations().size(); run(*result.design,std::make_unique<tx::GrhVerifyPass>());
     }
 }
+void firtoolVectorSelection() {
+    const auto body = R"FIR(    input lanes : UInt<4>[3]
+    input addr : UInt<3>
+    input write : UInt<1>
+    input data : UInt<4>
+    output result : UInt<4>
+    output rows : UInt<4>[3][3]
+    connect result, lanes[addr]
+    invalidate rows
+    connect rows[2][1], UInt<4>(9)
+    when write :
+      connect rows[0][addr], data
+      connect rows[0][bits(addr, 1, 0)], data
+      connect rows[1][addr], data
+      connect rows[2][addr], data
+)FIR";
+    auto result = unannotatedText("firtool-vector", body, ingest::FirrtlInvalidPolicy::Firtool);
+    require(result.success(), diagnostics(result));
+    valid(*result.design);
+    const auto& graph = *result.design->findGraph("top");
+    require(std::get<std::string>(*graph.metadata("firrtl.invalidPolicy")) == "firtool", "lost invalid policy");
+    Oracle oracle(graph);
+    for (unsigned addr = 0; addr < 8; ++addr) for (unsigned write = 0; write < 2; ++write) {
+        const std::map<std::string, uint64_t> input{{"lanes", 0x321}, {"addr", addr}, {"write", write}, {"data", 7}};
+        const auto lane = addr & 3;
+        require(oracle.output("result", input) == (lane == 3 ? 1 : lane + 1), "wrong padded read");
+        const auto rows = oracle.output("rows", input);
+        require((rows & 0xffffff) == 0x777777, "invalid lanes retained a synthetic zero fallback");
+        require(((rows >> 28) & 15) == (write && addr == 1 ? 7 : 9), "dynamic write clobbered a defined lane");
+    }
+}
 void constantIndexBounds() {
     const std::string body = R"FIR(    input a : UInt<4>[2][2]
     input i : UInt<2>
@@ -715,6 +746,7 @@ int main() {
         stage("flowsAndCoverage", flowsAndCoverage);
         stage("accessSize", accessSize);
         stage("constantIndexBounds", constantIndexBounds);
+        stage("firtoolVectorSelection", firtoolVectorSelection);
         stage("inferredAlias", inferredAlias);
         stage("elementDependencies", elementDependencies);
         stage("conditionalElementDependencies", conditionalElementDependencies);

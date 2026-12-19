@@ -245,6 +245,15 @@ records `firrtl.invalidPolicy` along with the source unit and language version.
 The existing `grh-to-grhsim` pass performs the later TwoState projection. Compare
 SV and FIRRTL simulation with a fixed, recorded invalid-value policy.
 
+The GRHSIM launcher selects `FirrtlInvalidPolicy::Firtool` (Python
+`invalid_policy="firtool"`). This keeps the X fallback and implements
+the generated SV mux behavior for dynamic reads. For a vector of three
+elements `[a,b,c]`, a wide index is truncated to two bits and the padded
+mux selects `[a,b,c,a]`. Indices 3 and 5 therefore return a and b.
+For an entirely invalid row, a dynamic last-axis connect to d gives
+`mux(selected,d,invalid)` at each lane, which reduces to d. A previously
+defined lane or a pending update prevents this whole-row reduction.
+
 With `nodeAnnotations` enabled, lowering records `firrtl.nodeAnnotations=true`
 and publishes one SemanticTree. Internal entries are Paths;
 every named Node is a leaf containing actual GRH operation references and any

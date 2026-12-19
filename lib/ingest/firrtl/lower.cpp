@@ -86,6 +86,7 @@ struct Driver {
     // value merely as an operand of a historical grh.concat.
     std::unique_ptr<DriverPieces> pieces;
     bool trackPieceDefinedGuards = false;
+    bool omitInvalidReset = false;
     std::string regSymbol;
     core::SemanticId semantic = 0;
     core::SemanticId nextSemantic = 0;
@@ -211,6 +212,7 @@ private:
     ValueId slice(ValueId value, int64_t start, int64_t width, bool sign, Range range);
     bool access(ExprId expression, AccessPath& path) const;
     ValueId index(ExprId expression);
+    ValueId readIndex(ExprId expression, int64_t extent, Range range, ValueId& valid);
     ValueId inBounds(ValueId index, int64_t extent, Range range);
     ValueId read(ValueId base, std::span<const ExprId> indices, Range range);
     ValueId stateRead(const Driver& driver, std::span<const ExprId> indices, Range range);
@@ -231,7 +233,8 @@ private:
     void checkCycles() const;
     void memories();
     bool memorySource(const LeafKey& key) const;
-    ValueId pipeline(ValueId data, ValueId clock, int64_t stages, Range range, bool readAddress = false);
+    ValueId pipeline(ValueId data, ValueId clock, int64_t stages, Range range, bool readAddress = false,
+                     ValueId inputEnable = {});
     void effects();
     void instances();
 };
@@ -382,7 +385,7 @@ ValueId Lowerer::number(int64_t value, int32_t width, Range range) {
     return constant({core::ValueType::Logic, width, false}, std::move(bits), range);
 }
 ValueId Lowerer::invalid(const LogicalType& type, Range range) {
-    return constant(type, options_.invalidPolicy == FirrtlInvalidPolicy::Unknown ? "x" : "0", range);
+    return constant(type, options_.invalidPolicy == FirrtlInvalidPolicy::Zero ? "0" : "x", range);
 }
 ValueId Lowerer::view(ValueId value, const LogicalType& type, Range range) {
     if (graph_.valueLogicalType(value) == type) return value;
@@ -453,6 +456,23 @@ ValueId Lowerer::inBounds(ValueId value, int64_t extent, Range range) {
     const LogicalType type{core::ValueType::Logic, width, false};
     return op(::wolvrix::lib::dialect::grh::op::lt, {core::ValueType::Logic, 1, false}, {adapt(value, type, range), number(extent, width, range)}, range);
 }
+ValueId Lowerer::readIndex(ExprId expression, int64_t extent, Range range, ValueId& valid) {
+    auto value = index(expression);
+    if (semantics_.staticIndex(expression)) return value;
+    if (options_.invalidPolicy == FirrtlInvalidPolicy::Firtool) {
+        // FIRTool lowers a Vec read to a power-of-two mux padded with lane zero.
+        if (extent == 1) return number(0, 1, range);
+        const auto bits = static_cast<int32_t>(std::bit_width(static_cast<uint64_t>(extent - 1)));
+        if (graph_.valueWidth(value) > bits) value = slice(value, 0, bits, false, range);
+        if (std::has_single_bit(static_cast<uint64_t>(extent)) || graph_.valueWidth(value) < bits)
+            return value;
+        return op(dialect::grh::op::mux, graph_.valueLogicalType(value),
+                  {inBounds(value, extent, range), value, number(0, bits, range)}, range);
+    }
+    const auto inside = inBounds(value, extent, range);
+    valid = valid ? op(dialect::grh::op::bitAnd, {core::ValueType::Logic, 1, false}, {valid, inside}, range) : inside;
+    return value;
+}
 ValueId Lowerer::read(ValueId base, std::span<const ExprId> indices, Range range) {
     if (indices.empty() || !base) return base;
     const auto original = graph_.valueLogicalType(base);
@@ -466,12 +486,8 @@ ValueId Lowerer::read(ValueId base, std::span<const ExprId> indices, Range range
     operands.reserve(indices.size() + 1);
     operands.push_back(base);
     ValueId valid;
-    for (std::size_t i = 0; i < indices.size(); ++i) {
-        const auto value = index(indices[i]); operands.push_back(value);
-        if (semantics_.staticIndex(indices[i])) continue;
-        const auto inside = inBounds(value, original.shape[i], range);
-        valid = valid ? op(::wolvrix::lib::dialect::grh::op::bitAnd, {core::ValueType::Logic, 1, false}, {valid, inside}, range) : inside;
-    }
+    for (std::size_t i = 0; i < indices.size(); ++i)
+        operands.push_back(readIndex(indices[i], original.shape[i], range, valid));
     const auto result = op(::wolvrix::lib::dialect::grh::op::sliceArray, resultType, operands, range);
     return valid ? op(::wolvrix::lib::dialect::grh::op::mux, resultType, {valid, result, invalid(resultType, range)}, range) : result;
 }
@@ -608,12 +624,8 @@ ValueId Lowerer::stateRead(const Driver& driver, std::span<const ExprId> indices
     std::vector<ValueId> args;
     args.reserve(indices.size());
     ValueId valid;
-    for (std::size_t i = 0; i < indices.size(); ++i) {
-        const auto value = index(indices[i]); args.push_back(value);
-        if (semantics_.staticIndex(indices[i])) continue;
-        const auto inside = inBounds(value, shape[i], range);
-        valid = valid ? op(::wolvrix::lib::dialect::grh::op::bitAnd, {core::ValueType::Logic, 1, false}, {valid, inside}, range) : inside;
-    }
+    for (std::size_t i = 0; i < indices.size(); ++i)
+        args.push_back(readIndex(indices[i], shape[i], range, valid));
     const auto result = op(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, type, args, range);
     graph_.setAttr(graph_.valueDef(result), "regSymbol", driver.regSymbol);
     return valid ? op(::wolvrix::lib::dialect::grh::op::mux, type, {valid, result, invalid(type, range)}, range) : result;
@@ -631,7 +643,8 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     graph_.addOperand(writer, clock);
     graph_.setAttr(writer, "firrtl.clockOperand", static_cast<int64_t>(clockOperand));
     std::vector<std::string> edges{"posedge"};
-    const bool asynchronous = state.reset && semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset;
+    const bool asynchronous = state.reset && !driver.omitInvalidReset &&
+        semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset;
     if (asynchronous) {
         graph_.setAttr(writer, "firrtl.asyncResetOperand", int64_t(clockOperand + 1));
         graph_.addOperand(writer, expression(*state.reset)); edges.push_back("posedge");
@@ -840,7 +853,7 @@ void Lowerer::connect(const Connection& connection) {
         const auto& state = *semantics_.declaration(path.name).state;
         auto enable = guard(connection.guard, connection.range);
         const LogicalType bit{core::ValueType::Logic, 1, false};
-        if (state.reset) {
+        if (state.reset && !driver.omitInvalidReset) {
             const auto reset = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*state.reset)}, connection.range);
             if (currentSemantic_) graph_.setAttr(graph_.valueDef(reset), "firrtl.resetInhibit", true);
             enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, reset}, connection.range);
@@ -870,22 +883,6 @@ void Lowerer::connect(const Connection& connection) {
                 throw Error(connection.range, "probe has multiple definitions");
     }
     if (staticWrite) cover(driver, offset, offset + dataType.width, connection.guard);
-
-    if (driver.updates || !staticWrite) {
-        if (driver.updates && path.indices.empty() && connection.guard == 1) {
-            // An unconditional whole connect retires all earlier connection
-            // intents, including dynamic indices and their array boundary.
-            driver.updates->operands.assign(1, data);
-            driver.updates->indexCounts.clear();
-            return;
-        }
-        // Source expressions always refer to final declaration values. None
-        // can observe this unpublished intermediate accumulator, so all of
-        // this driver's later connections may remain one ordered batch.
-        appendUpdate(driver, guard(connection.guard, connection.range), path.indices.span(), data,
-                     fullType, connection.range);
-        return;
-    }
 
     auto flatType = fullType; flatType.shape.clear(); flatType.isSigned = false;
     auto materializePieces = [&]() {
@@ -926,6 +923,52 @@ void Lowerer::connect(const Connection& connection) {
         driver.pieces->emplace(offset, DriverPiece{offset + dataType.width, value, definedGuard});
         materializePieces();
     };
+    if (driver.updates || !staticWrite) {
+        if (driver.updates && path.indices.empty() && connection.guard == 1) {
+            // An unconditional whole connect retires all earlier connection
+            // intents, including dynamic indices and their array boundary.
+            driver.updates->operands.assign(1, data);
+            driver.updates->indexCounts.clear();
+            return;
+        }
+        // Expanding a last-axis write onto invalid lanes gives mux(sel, data,
+        // invalid) for each lane. FIRTool folds each such mux to data. Only
+        // replace a completely invalid row, never a defined or pending write.
+        if (options_.invalidPolicy == FirrtlInvalidPolicy::Firtool && !driver.updates &&
+            !connection.invalid && driver.pieces && driver.trackPieceDefinedGuards &&
+            !semantics_.staticIndex(path.indices[path.indices.size() - 1])) {
+            const auto lanes = fullType.shape[path.indices.size() - 1];
+            const auto end = offset + lanes * stride;
+            const auto prefix = path.indices.span().first(path.indices.size() - 1);
+            const auto first = std::prev(driver.pieces->upper_bound(offset));
+            const bool fixedRow = std::all_of(prefix.begin(), prefix.end(),
+                [&](ExprId id) { return semantics_.staticIndex(id).has_value(); });
+            // A second write of the broadcast element is a no-op. Keep the
+            // piece map intact so unrelated invalid rows retain provenance.
+            if (fixedRow && first->first == offset && first->second.end == end) {
+                const auto def = graph_.valueDef(first->second.value);
+                if (def && graph_.opKind(def) == dialect::grh::op::replicate &&
+                    graph_.opOperands(def).front() == data) return;
+            }
+            if (fixedRow && std::all_of(first, driver.pieces->lower_bound(end),
+                    [](const auto& part) { return !part.second.definedGuard; })) {
+                const LogicalType row{core::ValueType::Logic, static_cast<int32_t>(end - offset), false};
+                auto element = dataType;
+                element.shape.clear();
+                element.isSigned = false;
+                const auto incoming = view(data, element, connection.range);
+                const auto repeated = op(dialect::grh::op::replicate, row, {incoming}, connection.range);
+                graph_.setAttr(graph_.valueDef(repeated), "rep", int64_t(lanes));
+                dataType.width = row.width;
+                replacePieceRange(repeated);
+                return;
+            }
+        }
+        // Later connections remain an ordered batch on the unpublished accumulator.
+        appendUpdate(driver, guard(connection.guard, connection.range), path.indices.span(), data,
+                     fullType, connection.range);
+        return;
+    }
     if ((connection.invalid || driver.trackPieceDefinedGuards) && !fullType.shape.empty() &&
         !connection.define && tracksInvalidation(driver, path)) {
         driver.trackPieceDefinedGuards = true;
@@ -1049,7 +1092,8 @@ bool Lowerer::memorySource(const LeafKey& key) const {
         if (port.name == key.second[0] && port.read && key.second[1] == (port.write ? "rdata" : "data")) return true;
     return false;
 }
-ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range range, bool readAddress) {
+ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range range, bool readAddress,
+                          ValueId inputEnable) {
     const auto type = graph_.valueLogicalType(data);
     for (int64_t i = 0; i < stages; ++i) {
         core::SemanticId current = 0, next = 0;
@@ -1077,7 +1121,8 @@ ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range ran
         const auto write = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
         {
             SemanticScope scope(currentSemantic_, next);
-            for (const auto value : {number(1, 1, range), data, clock}) graph_.addOperand(write, value);
+            const auto enable = i == 0 && inputEnable ? inputEnable : number(1, 1, range);
+            for (const auto value : {enable, data, clock}) graph_.addOperand(write, value);
         }
         graph_.setAttr(write, "regSymbol", symbol); graph_.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
         graph_.setAttr(write, "firrtl.clockOperand", int64_t(2));
@@ -1149,7 +1194,9 @@ void Lowerer::memories() {
             std::vector<std::string> warnings;
             if (const auto existing = graph_.metadata("firrtl.readUnderWriteWarnings"))
                 warnings = std::get<std::vector<std::string>>(*existing);
-            warnings.push_back("memory '" + name + "' read-under-write=undefined uses new-value collision behavior and ungated disabled/OOB reads for two-state simulation");
+            warnings.push_back("memory '" + name + "' read-under-write=undefined uses new-value collision behavior" +
+                (options_.invalidPolicy == FirrtlInvalidPolicy::Firtool && memory.readLatency > 0 ?
+                 " and holds the read address when disabled" : " and ungated disabled/OOB reads for two-state simulation"));
             graph_.setMetadata("firrtl.readUnderWriteWarnings", warnings);
         }
         std::map<std::string, ValueId> writeModes;
@@ -1362,7 +1409,11 @@ void Lowerer::memories() {
                     const bool delayAddress = memory.readUnderWrite != "old";
                     const bool gateRead = memory.readUnderWrite != "undefined";
                     if (delayAddress) {
-                        address = pipeline(address, port.clock, memory.readLatency, port.source->range, true);
+                        // In a synchronous FIRTool memory the read address register
+                        // holds on disabled cycles, including writes on a shared port.
+                        const bool hold = !gateRead && options_.invalidPolicy == FirrtlInvalidPolicy::Firtool;
+                        address = pipeline(address, port.clock, memory.readLatency, port.source->range, true,
+                                           hold ? enable : ValueId{});
                         if (gateRead) enable = pipeline(enable, port.clock, memory.readLatency, port.source->range);
                     }
                     data = op(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, type, {address}, port.source->range);
@@ -1370,6 +1421,29 @@ void Lowerer::memories() {
                     if (storageSemantic && port.semantic) graph_.addSemanticBoundaryUse({storageSemantic, port.semantic,
                         {}, graph_.valueDef(data), std::numeric_limits<uint32_t>::max(), "storage_read"});
                     if (gateRead) data = op(::wolvrix::lib::dialect::grh::op::mux, type, {enable, data, invalid(type, port.source->range)}, port.source->range);
+                    if (options_.randomizeDisabledReads && !gateRead && memory.readLatency == 1) {
+                        // The wrapper samples complete random words on every port clock,
+                        // independently of the read enable and address register.
+                        const auto range = port.source->range;
+                        const auto ren = pipeline(enable, port.clock, 1, range);
+                        std::vector<ValueId> words;
+                        for (int64_t i = 0; i < type.width; i += 32) {
+                            const auto word = op(dialect::grh::op::systemFunction,
+                                {core::ValueType::Logic, 32, true}, {}, range);
+                            const auto fn = graph_.valueDef(word);
+                            graph_.setAttr(fn, "name", std::string("random"));
+                            graph_.setAttr(fn, "hasSideEffects", true);
+                            graph_.setAttr(fn, "procKind", std::string("always"));
+                            graph_.setAttr(fn, "hasTiming", true);
+                            words.push_back(word);
+                        }
+                        const LogicalType packed{core::ValueType::Logic, static_cast<int32_t>(words.size() * 32), false};
+                        const auto bits = words.size() == 1 ? view(words.front(), packed, range) :
+                            op(dialect::grh::op::concat, packed, words, range);
+                        const auto random = pipeline(bits, port.clock, 1, range);
+                        const auto fallback = view(slice(random, 0, type.width, false, range), type, range);
+                        data = op(dialect::grh::op::mux, type, {ren, data, fallback}, range);
+                    }
                     if (!delayAddress) data = pipeline(data, port.clock, memory.readLatency, port.source->range);
                 } else data = invalid(type, port.source->range);
                 std::vector<std::string> fields;
@@ -1557,7 +1631,8 @@ ModuleSignature Lowerer::run() {
     graph_.setMetadata("firrtl.sourceUnit", std::string(semantics_.source.unit()));
     if (options_.nodeAnnotations)
         graph_.setMetadata("firrtl.nodeAnnotations", true);
-    graph_.setMetadata("firrtl.invalidPolicy", std::string(options_.invalidPolicy == FirrtlInvalidPolicy::Unknown ? "unknown" : "zero"));
+    graph_.setMetadata("firrtl.invalidPolicy", std::string(options_.invalidPolicy == FirrtlInvalidPolicy::Firtool ?
+        "firtool" : options_.invalidPolicy == FirrtlInvalidPolicy::Unknown ? "unknown" : "zero"));
     graph_.setMetadata("firrtl.initPolicy", std::string(options_.initPolicy == FirrtlInitPolicy::Unknown ? "unknown" : "zero"));
     graph_.setMetadata("firrtl.enabledLayers", options_.enabledLayers);
     core::SemanticTree* semanticTree = nullptr;
@@ -1655,6 +1730,33 @@ ModuleSignature Lowerer::run() {
         }
     }
     instances();
+    // FIRTool removes reset on leaves whose entire initializer is invalid.
+    // The ordinary coverage check below still requires every lane to be
+    // driven. Any potentially valid connect disqualifies the whole leaf.
+    if (options_.invalidPolicy == FirrtlInvalidPolicy::Firtool) {
+        std::unordered_map<const Driver*, bool> invalidOnly;
+        for (const auto& connection : semantics_.connections) {
+            if (!connection.guard) continue;
+            AccessPath path;
+            if (!access(connection.sink.expression, path)) continue;
+            path.fields.append(connection.sink.fields);
+            auto& source = findDriver(path.name, path.fields.span());
+            invalidOnly.try_emplace(&source, true).first->second &= connection.invalid;
+        }
+        for (const auto& name : semantics_.declarationOrder) {
+            const auto& declaration = semantics_.declaration(name);
+            if (!declaration.state || !declaration.state->reset) continue;
+            for (const auto& leaf : semantics_.leavesCached(declaration.type)) {
+                AccessPath path;
+                if (!access(*declaration.state->initial, path) || !path.indices.empty()) continue;
+                path.fields.append(leaf.fields);
+                const auto& source = findDriver(path.name, path.fields.span());
+                const auto it = invalidOnly.find(&source);
+                if (it != invalidOnly.end() && it->second && tracksInvalidation(source, path))
+                    findDriver(name, leaf.fields).omitInvalidReset = true;
+            }
+        }
+    }
     // Start tracking defined paths before any connect to a destination with
     // a conditional invalidate. Coverage checks still count every statement.
     for (const auto& connection : semantics_.connections) {
@@ -1688,7 +1790,7 @@ ModuleSignature Lowerer::run() {
         if (!declaration.state || !declaration.state->reset) continue;
         for (const auto& leaf : semantics_.leavesCached(declaration.type)) {
             const auto& driver = findDriver(name, leaf.fields);
-            if (!driver.value) continue;
+            if (!driver.value || driver.omitInvalidReset) continue;
             SemanticScope scope(currentSemantic_, driver.semantic);
             const auto data = adapt(expression(*declaration.state->initial, leaf.fields), logical(leaf), declaration.range);
             stateWrite(driver, *declaration.state, expression(*declaration.state->reset), {}, data, declaration.range, true);

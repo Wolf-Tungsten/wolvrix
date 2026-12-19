@@ -38,6 +38,14 @@ Initial GRH values and state retain FourState regardless of either choice.
 The existing `grh-to-grhsim` pass performs its explicit TwoState projection,
 where X becomes zero. These FIRRTL options do not modify SV input behavior.
 
+In `FirrtlInvalidPolicy::Firtool` a fully invalid reset initializer on a
+leaf removes both its reset write and the reset inhibit on normal writes.
+For example, if a bundle resets to `{valid=0, payload=invalid}`, then
+valid resets to zero while payload can capture its ordinary input during
+reset. An asynchronous reset that is already active at startup must apply
+even when a host provides the initial clock level before the first edge.
+The importer marks the corresponding edge detector with `initialAsyncReset`.
+
 The XiangShan FIRRTL pipeline runs `remove-singleton-state-axis` after
 `hier-flatten`. It rewrites an internal ordinary register with shape `[1]`
 as a scalar of the same leaf type. A read of `r[0]` becomes a scalar register

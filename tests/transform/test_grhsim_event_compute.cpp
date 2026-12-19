@@ -1,8 +1,8 @@
 #include <array>
 #include <bit>
-#include <cstring>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -67,6 +67,105 @@ void checkLimb(const T& bits)
         const auto expected = offset >= sizeof(T) ? 0 : static_cast<std::uint64_t>(bits >> (offset * 8));
         if (grh_runtime::loadBitIntLimb(bits, offset) != expected)
             throw std::runtime_error("Incorrect full, partial or out-of-bounds limb read");
+    }
+}
+
+void checkDecoderRows()
+{
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        for (unsigned eligible = 0; eligible < 256; ++eligible) {
+            for (unsigned old = 0; old < 4; ++old) {
+                for (unsigned next = 0; next < 4; ++next) {
+                    DecoderRows model;
+                    model.eligibleByte = eligible;
+                    const auto pending = (eligible >> 1) & 0xa0U;
+                    const auto saved = (eligible << 1) & 0xbaU;
+                    model.pendingByte = pending;
+                    model.active_[0] = saved;
+                    model.external = 0x42;
+                    model.grh_decode_selected_[0] = old;
+                    if (old) model.values[old - 1] = 1;
+                    const unsigned input = next ? next - 1 : 9;
+                    if (mode == 0) model.common(input);
+                    else if (mode == 1) model.fixed(input);
+                    else if (mode == 2) model.single(input);
+                    else if (mode == 3) model.irregular(input);
+                    else model.empty(input);
+                    for (unsigned i = 0; i < 3; ++i)
+                        if (model.values[i] != (i + 1 == next))
+                            throw std::runtime_error("Incorrect one-hot publication");
+                    const auto external = [mode](unsigned selected) {
+                        if (!selected || mode == 4 || (mode == 3 && selected == 1)) return 0U;
+                        if (mode == 0) return 8U;
+                        if (mode == 1) return selected == 2 ? 16U : 8U;
+                        return 8U << (selected - 1);
+                    };
+                    const auto calls = mode == 0 ? 1U : unsigned(external(old) != 0) + unsigned(external(next) != 0);
+                    const bool notifyLocal = mode < 2 || (mode == 3 && (old == 3 || next == 3));
+                    const auto local = notifyLocal && next != old ? 0x41U : 0U;
+                    const auto live = local & eligible & 0xf8U;
+                    if (model.grh_decode_selected_[0] != next || model.calls != (old == next ? 0 : calls) ||
+                        model.external != (0x42U | (old == next ? 0 : external(old) | external(next))) ||
+                        model.pendingByte != (pending | live) || model.active_[0] != (saved | (local & ~live)))
+                        throw std::runtime_error("Incorrect decoder notification or same-byte activation");
+                }
+            }
+        }
+    }
+}
+
+void checkSharedRows()
+{
+    SharedRows model;
+    auto& pool = model.grh_storage_12;
+    const auto evaluate = [&](std::size_t base, std::size_t dest) {
+        std::uint8_t expected = pool[base + 657], pending = 2;
+        for (std::size_t i = 0; i < 643; ++i) expected ^= pool[base + i];
+        const auto wake = expected == pool[dest] ? 2U : 10U;
+        const auto wide = 0x100U | expected;
+        const auto active = wide == model.grh_storage_13[1] ? 1U : 17U;
+        model.active_[1] = 1;
+        model.evaluate({base, dest, base + 657}, pending);
+        if (pool[dest] != expected || pending != wake || model.grh_storage_13[1] != wide ||
+            model.active_[1] != active)
+            throw std::runtime_error("Cached byte expression changed the result or its pending bit");
+    };
+    // Warm, hit with a different destination, hit without change. The last
+    // three bytes are outside the hash, so mutating one forces a collision.
+    pool[0] = pool[700] = 7;
+    evaluate(0, 1500);
+    evaluate(700, 1501);
+    model.grh_storage_13[1] = 7;
+    evaluate(700, 1501);
+    evaluate(700, 1501);
+    pool[1342] = 31;
+    evaluate(700, 1501);
+    pool[1357] = 211;
+    evaluate(700, 1501);
+    evaluate(0, 1500);
+    pool[0] = 11;
+    evaluate(0, 1500);
+    for (unsigned i = 0; i < 643; ++i) {
+        pool[700 + i] ^= 0x80U;
+        evaluate(700, 1501);
+        evaluate(0, 1500);
+    }
+
+    for (std::size_t mask : {0U, 1U, 63U, 255U}) {
+        for (std::uint32_t pattern = 0; pattern < 65536; ++pattern) {
+            const std::size_t bank = (pattern + mask) % 2, base = (pattern % 4) * 20;
+            auto expected = model.grh_state_3;
+            for (unsigned i = 0; i < 17; ++i) {
+                const bool enabled = i == 16 ? (pattern % 3 == 0) : (pattern & (1U << i)) != 0;
+                pool[20 + i] = enabled ? static_cast<std::uint8_t>(1U << (i % 8)) : 0;
+                pool[base + i + 40] = static_cast<std::uint8_t>(33 * i + pattern * 17 + mask);
+                if (pool[20 + i]) expected[bank][i] = pool[base + i + 40] & mask;
+            }
+            const bool changed = expected != model.grh_state_3;
+            if (model.write({base, bank, mask}) != changed || model.grh_state_3 != expected ||
+                model.write({base, bank, mask}))
+                throw std::runtime_error("Packed write changed a disabled byte, mask, tail or change flag");
+        }
     }
 }
 
@@ -305,6 +404,9 @@ void testGrhsimEventCompute()
     checkLimb(std::uint32_t{0x89abcdef});
     checkLimb((static_cast<__uint128_t>(0xfedcba9876543210ULL) << 64) | 0x1234567887654321ULL);
     checkMaskedOrBytes();
+    checkReductions();
+    checkDecoderRows();
+    checkSharedRows();
     checkScan<LegacySwitch>("LegacySwitch");
     checkScan<LocalSwitch>("LocalSwitch");
     checkScan<Straight>("Straight");

@@ -80,6 +80,15 @@ address/data/mask/enable L-1 edges before committing. Read behavior is:
 | new | Delay address/enable by read latency, then read current storage. |
 | undefined | Delay only the address, then read current storage; emit a warning. This selects new-value collision behavior and leaves disabled/OOB results ungated for two-state simulation. |
 
+For `undefined` synchronous reads, the `Firtool` policy holds the first
+address stage when read enable is false. A shared readwriter in write
+mode also holds that stage. For instance, an enabled read of address 2
+followed by a disabled read of address 5 retains address 2. For latency
+one, `randomizeDisabledReads` (Python `randomize_disabled_reads`) selects
+a sampled random word on the disabled cycle instead. The wrapper samples
+the enable and enough 32-bit words for the data width on every port clock.
+The GRHSIM launcher enables this behavior for `RANDOMIZE_GARBAGE_ASSIGN`.
+
 Every writer has a nonnegative `writerOrder` that is unique within its target
 state. Concurrent effective writers apply in ascending numeric order, so the
 larger value wins overlapping bits. Graph/ops declaration order never selects

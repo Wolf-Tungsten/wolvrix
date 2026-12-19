@@ -8,6 +8,10 @@
 
 - Input samples public ports once and activates Compute readers when a value changes.
 - Event samples every detector and computes the active edge gates for this round.
+  The first `eval()` after initialization establishes the initial levels. A
+  clock driven high on that call produces no rising edge. Drive low then high
+  on separate calls for the first rising edge. A FIRRTL asynchronous reset
+  marked `initialAsyncReset` may take effect during the first evaluation.
 - Compute visits supernodes in dependency order. A combination supernode executes
   when active. A write or call supernode consumes its active bit when its gate
   opens. A closed event gate preserves the bit. Writers change state in place

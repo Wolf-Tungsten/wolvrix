@@ -5678,6 +5678,7 @@ namespace wolvrix::lib::emit
             std::size_t logicEagerOperandChars = 0;
             bool boolZeroGroupGuard = false;
             bool boolProducerReduce = false;
+            std::optional<std::string> sameReaderBoolTemp;
             bool packedScalarSlices = false;
             bool packedWordSlices = false;
             bool sharedEqualityDecode = false;
@@ -16933,6 +16934,46 @@ namespace wolvrix::lib::emit
             stream << "            }\n            " << cache << ".previous = " << address << ";\n        }\n";
         }
 
+        bool independentOfBoolSlots(const Graph &graph, const EmitModel &model,
+                                    const SupernodeLocalExprContext &context, std::span<const ValueId> inputs,
+                                    std::size_t firstSlot, std::size_t count)
+        {
+            // Follow only expressions actually inlined by the emitter.
+            // A named local remains its original snapshot. No leaf may
+            // read a destination slot, including through physical aliases.
+            std::vector<ValueId> pending(inputs.begin(), inputs.end());
+            std::unordered_set<ValueId, ValueIdHash> visited;
+            while (!pending.empty())
+            {
+                const ValueId value = pending.back(); pending.pop_back();
+                if (!visited.insert(value).second) continue;
+                if (isEventValue(model, value)) return false;
+                if (isMaterializedValue(model, value))
+                {
+                    const auto leaf = model.valueScalarSlotByValue.find(canonicalMaterializedStorageValue(model, value));
+                    if (leaf != model.valueScalarSlotByValue.end() && leaf->second.kind == ValueSlotScalarKind::kBool &&
+                        leaf->second.slotIndex >= firstSlot && leaf->second.slotIndex < firstSlot + count)
+                        return false;
+                    continue;
+                }
+                if (model.inputFieldByValue.contains(value) || model.directStateReadSymbolByValue.contains(value)) continue;
+                const auto *local = findSupernodeLocalExpr(&context, value);
+                if (local == nullptr || local->expr == valueRef(model, value) ||
+                    local->expr == resolvedStoredValueRefExpr(model, value, &context)) continue;
+                const auto def = graph.valueDef(value);
+                if (!def.valid()) return false;
+                const OperationKind prodKind = graph.opKind(def);
+                if (opHasSideEffectsFast(graph, def)) return false;
+                if (prodKind == OperationKind::kRegisterReadPort ||
+                    prodKind == OperationKind::kLatchReadPort) continue;
+                if (!isDeferredActivationForwardPureKind(prodKind) ||
+                    prodKind == OperationKind::kBehaviorComputeGroup) return false;
+                const auto prodOperands = graph.opOperands(def);
+                pending.insert(pending.end(), prodOperands.begin(), prodOperands.end());
+            }
+            return true;
+        }
+
         struct PackedScalarSlices
         {
             std::size_t firstSlot = 0;
@@ -16995,39 +17036,8 @@ namespace wolvrix::lib::emit
                 if (i == 0) group.firstSlot = slot->second.slotIndex;
                 else if (slot->second.slotIndex != group.firstSlot + i) return std::nullopt;
 
-                // Follow only expressions actually inlined by the emitter.
-                // A named local remains its original snapshot. No leaf may
-                // read a destination slot, including through physical aliases.
-                std::vector<ValueId> pending{source};
-                std::unordered_set<ValueId, ValueIdHash> visited;
-                while (!pending.empty())
-                {
-                    const ValueId value = pending.back(); pending.pop_back();
-                    if (!visited.insert(value).second) continue;
-                    if (isEventValue(model, value)) return std::nullopt;
-                    if (isMaterializedValue(model, value))
-                    {
-                        const auto leaf = model.valueScalarSlotByValue.find(canonicalMaterializedStorageValue(model, value));
-                        if (leaf != model.valueScalarSlotByValue.end() && leaf->second.kind == ValueSlotScalarKind::kBool &&
-                            leaf->second.slotIndex >= group.firstSlot && leaf->second.slotIndex < group.firstSlot + 8u)
-                            return std::nullopt;
-                        continue;
-                    }
-                    if (model.inputFieldByValue.contains(value) || model.directStateReadSymbolByValue.contains(value)) continue;
-                    const auto *local = findSupernodeLocalExpr(&context, value);
-                    if (local == nullptr || local->expr == valueRef(model, value) ||
-                        local->expr == resolvedStoredValueRefExpr(model, value, &context)) continue;
-                    const auto def = graph.valueDef(value);
-                    if (!def.valid()) return std::nullopt;
-                    const OperationKind prodKind = graph.opKind(def);
-                    if (opHasSideEffectsFast(graph, def)) return std::nullopt;
-                    if (prodKind == OperationKind::kRegisterReadPort ||
-                        prodKind == OperationKind::kLatchReadPort) continue;
-                    if (!isDeferredActivationForwardPureKind(prodKind) ||
-                        prodKind == OperationKind::kBehaviorComputeGroup) return std::nullopt;
-                    const auto prodOperands = graph.opOperands(def);
-                    pending.insert(pending.end(), prodOperands.begin(), prodOperands.end());
-                }
+                if (!independentOfBoolSlots(graph, model, context, std::span(&source, 1), group.firstSlot, 8u))
+                    return std::nullopt;
                 // Compare the selected word too. A group cannot span two words.
                 std::string expr = resolvedScheduleValueExpr(model, source, &context);
                 if (wide) expr = "(" + expr + ")[" + std::to_string(bit / 64u) + "u]";
@@ -20852,6 +20862,137 @@ template<class Index>
             }
             stream << "        }\n";
         }
+
+        // Delay only ordinary scalar stores. The scheduler has already chosen all
+        // specialized lowerings and rendered each RHS. Output positions are
+        // fences: an intervening statement or scope boundary ends the run.
+        // An inlined producer emits nothing here, so check its transitive
+        // inputs against all the stores that would move past that read.
+        class SameReaderBoolWrites
+        {
+            struct Write
+            {
+                ValueId result;
+                ScalarLogicExpr rhs;
+            };
+            // Keep register pressure bounded. Short tails need no padding:
+            // each comparison and each store names an actual bool object.
+            std::array<Write, 8> writes_;
+            std::size_t size_ = 0;
+            std::size_t firstSlot_ = 0;
+            std::size_t position_ = 0;
+            std::size_t copied_ = 0;
+            std::ostringstream completed_;
+
+        public:
+            static std::string tempName(const EmitModel &model)
+            {
+                // RHS expressions can name input ports without "this->". The
+                // array name is already in scope inside its own initializer.
+                std::string name = "grhsim_next_bools";
+                while (std::any_of(model.inputFieldByValue.begin(), model.inputFieldByValue.end(),
+                                   [&](const auto &field) {
+                                       const std::string_view ref = field.second;
+                                       return ref.substr(0, ref.find('.')) == name;
+                                   }))
+                    name += 'x';
+                return name;
+            }
+
+            bool append(const std::ostringstream &stream, std::size_t opBegin,
+                        const Graph &graph, const EmitModel &model, const Operation &op,
+                        const ScalarLogicExpr &rhs, SupernodeLocalExprContext &local,
+                        const ActivationEmitContext &activation, DeferredActivationEmitContext &deferred)
+            {
+                if (rhs.byteBitResult || op.results().size() != 1u) return false;
+                const ValueId value = op.results().front();
+                if (graph.valueWidth(value) != 1 || graph.valueType(value) != ValueType::Logic ||
+                    !isMaterializedValue(model, value) ||
+                    !isDeferredActivationForwardPureKind(op.kind()) || op.kind() == OperationKind::kBehaviorComputeGroup ||
+                    opHasSideEffectsFast(graph, op.id()) || isRegToMemIntentBypassOp(model, op.id()) ||
+                    model.inputFieldByValue.contains(value) || model.directStateReadSymbolByValue.contains(value) ||
+                    canonicalMaterializedStorageValue(model, value) != value || isEventValue(model, value) ||
+                    hasSparseCommitWatch(model, value) || hasColdEventSinkWatch(model, value) ||
+                    model.accumulateNonzeroWatchByValue.contains(value) ||
+                    model.conditionalMuxChangeByValue.contains(value) ||
+                    (activation.conditionalMuxNotifyPlan &&
+                     activation.conditionalMuxNotifyPlan->jointBucketBySource.contains(value)))
+                    return false;
+
+                const auto slot = model.valueScalarSlotByValue.find(value);
+                if (slot == model.valueScalarSlotByValue.end() || slot->second.kind != ValueSlotScalarKind::kBool)
+                    return false;
+                // Deferred groups are derived from the same fanout. The only
+                // remaining effect is to OR the exact same active IDs once.
+                const auto &fanout = activation.boundaryFanoutByValue
+                    ? *activation.boundaryFanoutByValue : model.boundaryFanoutByValue;
+                const auto readers = fanout.find(value);
+                if (readers == fanout.end() || readers->second.empty()) return false;
+                if (size_ != 0 && (opBegin != position_ ||
+                                   slot->second.slotIndex != firstSlot_ + size_ ||
+                                   readers->second != fanout.at(writes_.front().result) ||
+                                   !independentOfBoolSlots(graph, model, local, op.operands(), firstSlot_, size_)))
+                    flush(stream, graph, model, local, activation, deferred);
+                if (!size_) firstSlot_ = slot->second.slotIndex;
+                writes_[size_++] = {value, rhs};
+                position_ = stream.view().size();
+                if (size_ == writes_.size()) flush(stream, graph, model, local, activation, deferred);
+                return true;
+            }
+
+            void flush(const std::ostringstream &stream, const Graph &graph, const EmitModel &model,
+                       SupernodeLocalExprContext &local, const ActivationEmitContext &activation,
+                       DeferredActivationEmitContext &deferred)
+            {
+                if (!size_) return;
+                // Insert at the last queued operation, before anything the
+                // scheduler may already have emitted for a different lowering.
+                completed_ << stream.view().substr(copied_, position_ - copied_);
+                copied_ = position_;
+                const auto &first = writes_.front();
+                const auto count = std::exchange(size_, 0u);
+                if (count == 1u)
+                {
+                    emitLogicAssignFromScalarExpr(completed_, graph, model, first.result, first.rhs.expr,
+                        first.rhs.alreadyBoundedToResultWidth, &local, &activation, &deferred);
+                    return;
+                }
+                for (std::size_t j = 0; j < count; ++j)
+                    emitValueAssignmentComment(completed_, graph, model, writes_[j].result, "        ");
+                // Leave each lane visible to the compiler's SLP pass.
+                // Forcing a packed integer here can introduce shifts and
+                // horizontal reductions even for contiguous vector inputs.
+                const auto &next = *model.sameReaderBoolTemp;
+                completed_ << "        {\n"
+                           << "            const std::array<bool, " << count << "> " << next << "{";
+                for (std::size_t j = 0; j < count; ++j)
+                {
+                    const auto &[result, rhs] = writes_[j];
+                    const auto expr = renderScalarLogicExpr(graph, result, rhs);
+                    completed_ << (j == 0 ? "" : ", ") << "static_cast<bool>("
+                               << scalarTypedInitializerExpr(graph, result, expr) << ")";
+                }
+                completed_ << "};\n"
+                           << "            auto *grhsim_bool_dest = value_bool_slots_.data() + "
+                           << firstSlot_ << "u;\n"
+                           << "            bool grhsim_bools_changed = false;\n";
+                for (std::size_t lane = 0; lane < count; ++lane)
+                {
+                    completed_ << "            grhsim_bools_changed |= (grhsim_bool_dest[" << lane
+                               << "] != " << next << "[" << lane << "]);\n"
+                               << "            grhsim_bool_dest[" << lane << "] = " << next << "[" << lane << "];\n";
+                }
+                emitChangedValueEffectsForCondition(completed_, model, first.result, "", "", "grhsim_bools_changed",
+                                                    "            ", &activation, &deferred);
+                completed_ << "        }\n";
+            }
+
+            void finish(std::ostream &out, const std::ostringstream &stream) const
+            {
+                assert(size_ == 0);
+                out << completed_.view() << stream.view().substr(copied_);
+            }
+        };
 
         bool concatAllOperandsAreOneBit(const Graph &graph, const Operation &op)
         {
@@ -37079,6 +37220,9 @@ template<class Index>
             }
             PlaLutRegistry plaLutRegistry;
             std::ostringstream stream;
+            std::optional<SameReaderBoolWrites> sameReaderWrites;
+            if (model.sameReaderBoolTemp)
+                sameReaderWrites.emplace();
             PgoOpMeasureState pgoOpMeasure;
             pgoOpMeasure.stream = &stream;
 
@@ -39175,11 +39319,13 @@ template<class Index>
                         continue;
                     }
                     const auto operands = op.operands();
+                    const auto opBegin = stream.view().size();
                     const bool emitScheduleComment = shouldEmitScheduleOpComment(graph, model, op);
                     if (emitScheduleComment)
                     {
                         emitOpComment(stream, op, "            ");
                     }
+                    const auto afterComment = stream.view().size();
                     switch (op.kind())
                     {
                     case OperationKind::kConstant:
@@ -39854,6 +40000,11 @@ template<class Index>
                         {
                             return emitError("unsupported scalar expression emit", std::string(op.symbolText()));
                         }
+                        if (sameReaderWrites && batch.phase == ScheduleBatch::Phase::kCompute &&
+                            !fullpassVariant && stream.view().size() == afterComment &&
+                            sameReaderWrites->append(stream, opBegin, graph, model, op, rhs,
+                                                     localExprContext, activationContext, deferredActivationContext))
+                            break;
                         emitLogicAssignFromScalarExpr(stream,
                                                       graph,
                                                       model,
@@ -40178,6 +40329,11 @@ template<class Index>
                         return emitError("unsupported op kind in grhsim-cpp emit", std::string(op.symbolText()));
                     }
                     ++opIndex;
+                }
+                if (sameReaderWrites)
+                {
+                    sameReaderWrites->flush(stream, graph, model, localExprContext, activationContext,
+                                            deferredActivationContext);
                 }
                     if (boolZeroGroupEnd)
                     {
@@ -40940,7 +41096,10 @@ template<class Index>
                               << "#include \"" << model.pgoIdsHeaderFilename << "\"\n"
                               << "#endif\n\n";
             }
-            outFileStream << stream.str();
+            if (sameReaderWrites)
+                sameReaderWrites->finish(outFileStream, stream);
+            else
+                outFileStream << stream.str();
             if (auto error = finalizeOutputFile(outFileStream, schedPath))
             {
                 return *error + ": " + schedPath.string();
@@ -42027,6 +42186,15 @@ template<class Index>
                 {
                     entry.features.emplace_hint(entry.features.end(), std::string(name), count);
                 }
+                // These are logical per-result counts. The late scalar
+                // writer can share one change notification across results.
+                if (model.sameReaderBoolTemp && entry.unmodeledWork.empty() &&
+                    std::count_if(entry.genericOperations.begin(), entry.genericOperations.end(), [&](OperationId op) {
+                        const auto results = graph.opResults(op);
+                        return results.size() == 1u && graph.valueWidth(results.front()) == 1 &&
+                               isMaterializedValue(model, results.front()) && valueNeedsChangeDetect(model, results.front());
+                    }) > 1)
+                    entry.unmodeledWork = "same-reader bool writes require the final scalar emission order";
                 return entry;
             };
 
@@ -43525,6 +43693,11 @@ template<class Index>
             configuredModel.logicEagerOperandChars = *logicEagerOperandChars;
             configuredModel.boolZeroGroupGuard = boolZeroGroupGuard;
             configuredModel.boolProducerReduce = boolProducerReduce;
+            if (!configuredModel.emitPgoProbeHooks &&
+                !configuredModel.changeSitePgo && !configuredModel.emitRuntimeProfile &&
+                !configuredModel.emitWaveform && *activeMaskGapPackPolicy == ActiveMaskGapPackPolicy::kOff &&
+                parseBooleanEmitOption(options, "same_reader_bool_writes", "WOLVRIX_GRHSIM_SAME_READER_BOOL_WRITES"))
+                configuredModel.sameReaderBoolTemp = SameReaderBoolWrites::tempName(configuredModel);
             configuredModel.packedScalarSlices = packedScalarSlices;
             configuredModel.packedWordSlices = packedScalarSlices && !configuredModel.emitPgoProbeHooks &&
                 parseBooleanEmitOption(options, "packed_word_slices", "WOLVRIX_GRHSIM_PACKED_WORD_SLICES", false);

@@ -644,6 +644,9 @@ set_tests_properties(emit-grhsim-cpp-wide-activation
 add_test(NAME emit-grhsim-cpp-wide-assign-xor COMMAND emit-grhsim-cpp)
 set_tests_properties(emit-grhsim-cpp-wide-assign-xor
     PROPERTIES ENVIRONMENT "WOLVRIX_TEST_WIDE_ASSIGN_XOR=1")
+add_test(NAME emit-grhsim-cpp-same-reader-bool-writes COMMAND emit-grhsim-cpp)
+set_tests_properties(emit-grhsim-cpp-same-reader-bool-writes
+    PROPERTIES ENVIRONMENT "WOLVRIX_TEST_SAME_READER_BOOL_WRITES=1")
 add_test(NAME emit-grhsim-cpp-shared-deferred-activation COMMAND emit-grhsim-cpp)
 set_tests_properties(emit-grhsim-cpp-shared-deferred-activation
     PROPERTIES ENVIRONMENT "WOLVRIX_TEST_SHARED_DEFERRED_ACTIVATION=1")

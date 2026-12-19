@@ -7855,6 +7855,176 @@ int main(){
         return 0;
     }
 
+    int runSameReaderBoolWriteTests()
+    {
+        constexpr const char *key = "WOLVRIX_GRHSIM_SAME_READER_BOOL_WRITES";
+        const char *previous = std::getenv(key);
+        const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+        ::unsetenv(key);
+        ActiveMaskGapPackFixture fixture;
+        Graph &graph = fixture.design.createGraph("top");
+        fixture.design.markAsTop(graph.symbol());
+        ActivityScheduleSupernodeToOps nodes(8u);
+        const ValueId invert = makeLogicValue(graph, "invert", 1);
+        // A port in an initializer must not be shadowed by the new array.
+        graph.bindInputPort("grhsim_next_bools", invert);
+        std::vector<ValueId> values;
+        std::vector<std::vector<uint32_t>> readers;
+        std::ostringstream setup, checks;
+
+        // 15 shared outputs (8+7), two private outputs, a direct and
+        // an inlined RAW, one effectful producer, then independent 4 and 2 lane runs.
+        for (unsigned i = 0; i < 29; ++i)
+        {
+            const auto suffix = std::to_string(i);
+            const auto input = makeLogicValue(graph, "in_" + suffix, 1);
+            graph.bindInputPort("in_" + suffix, input);
+            auto rhs = invert;
+            std::string expected = "sim.in_" + suffix + " != sim.grhsim_next_bools";
+            if (i == 18 || i == 20)
+            {
+                rhs = values.back();
+                if (i == 20)
+                {
+                    const auto local = makeLogicValue(graph, "local", 1);
+                    const auto op = graph.createOperation(OperationKind::kNot, graph.internSymbol("local_not"));
+                    graph.addOperand(op, rhs);
+                    graph.addResult(op, local);
+                    nodes[0].push_back(op);
+                    rhs = local;
+                }
+                expected = "sim.in_" + suffix + (i == 18 ? " != " : " == ") + "want[" + std::to_string(i - 1) + "]";
+            }
+            const auto value = makeLogicValue(graph, "bit_" + suffix, 1);
+            const auto op = graph.createOperation(OperationKind::kXor, graph.internSymbol("xor_" + suffix));
+            graph.addOperand(op, input);
+            graph.addOperand(op, rhs);
+            graph.addResult(op, value);
+            if (i == 22) graph.setAttr(op, "hasSideEffects", true);
+            nodes[0].push_back(op);
+            values.push_back(value);
+            setup << "sim.in_" << suffix << "=(pattern >> " << i << ") & 1u; want[" << i << "]=" << expected << ";\n";
+            // Three overlapping readers keep the update density high enough
+            // to exercise the direct and packed paths, not just their fallback.
+            if (i < 15) readers.push_back({1, 2, 3});
+            else if (i < 17) readers.push_back({i - 14});
+            else if (i < 23) readers.push_back({3 + (i - 17) / 2});
+            else readers.push_back({i < 27 ? 6u : 7u});
+        }
+        for (std::size_t i = 0; i < values.size(); ++i)
+        {
+            for (auto reader : readers[i])
+            {
+                const auto name = "out_" + std::to_string(reader) + "_" + std::to_string(i);
+                const auto output = makeLogicValue(graph, name, 1);
+                const auto op = graph.createOperation(OperationKind::kNot, graph.internSymbol(name + "_not"));
+                graph.addOperand(op, values[i]);
+                graph.addResult(op, output);
+                graph.bindOutputPort(name, output);
+                nodes[reader].push_back(op);
+                checks << "if(sim." << name << " == want[" << i << "]) return " << i + 1 << ";\n";
+            }
+        }
+        ActivityScheduleValueFanout fanout(graph.values().size());
+        for (std::size_t i = 0; i < values.size(); ++i) fanout[values[i].index - 1u] = readers[i];
+        ActivityScheduleTopoOrder order(nodes.size());
+        std::iota(order.begin(), order.end(), 0u);
+        setActivityScheduleFixtureSlot(fixture.session, "supernode_to_ops", std::move(nodes));
+        setActivityScheduleFixtureSlot(fixture.session, "value_fanout", std::move(fanout));
+        setActivityScheduleFixtureSlot(fixture.session, "topo_order", std::move(order));
+        setActivityScheduleFixtureSlot(fixture.session, "state_read_supernodes", ActivityScheduleStateReadSupernodes{});
+
+        const auto base = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "grhsim_cpp_same_reader_bools";
+        std::map<std::string, std::string> defaults;
+        for (const std::string mode : {"default", "off", "env", "on", "probe", "sites", "profile",
+                                       "wave", "gap", "direct", "packed"})
+        {
+            EmitOptions options;
+            const auto dir = base / mode;
+            options.outputDir = dir.string();
+            options.session = &fixture.session;
+            options.sessionPathPrefix = "top";
+            options.attributes["shared_deferred_activation"] = mode == "env" ? "0" : "1";
+            if (mode == "env" || mode == "off") ::setenv(key, "1", 1);
+            if (mode != "default" && mode != "env")
+                options.attributes["same_reader_bool_writes"] = mode == "off" ? "0" : "1";
+            if (mode == "probe") options.attributes["emit_pgo_probe_hooks"] = "1";
+            if (mode == "sites") options.attributes["change_site_pgo"] = "1";
+            if (mode == "profile") options.attributes["emit_runtime_profile"] = "1";
+            if (mode == "wave") options.attributes["waveform"] = "declared-symbols";
+            if (mode == "gap") options.attributes["active_mask_gap_pack_policy"] = "probe";
+            if (mode == "direct") options.attributes["direct_deferred_activation"] = "1";
+            if (mode == "packed") options.attributes["packed_deferred_activation"] = "1";
+            EmitDiagnostics diag;
+            EmitGrhSimCpp emitter(&diag);
+            const auto result = emitter.emit(fixture.design, options);
+            ::unsetenv(key);
+            if (!result.success || diag.hasError()) return fail("same-reader bool emission failed: " + mode);
+            const auto files = collectGeneratedSourceFiles(dir, "grhsim_top");
+            if (mode == "default") defaults = files;
+            if (mode == "off" && files != defaults) return fail("disabling same-reader bool writes changed output");
+            const auto code = readFiles(collectSchedFiles(dir, "grhsim_top_sched_"));
+            const bool enabled = mode == "on" || mode == "env" || mode == "direct" || mode == "packed";
+            const auto count = countSubstring(code, "bool grhsim_bools_changed = false;");
+            if (count != (enabled ? 4u : 0u) ||
+                (enabled && (countSubstring(code, "const std::array<bool, 8> grhsim_next_bools") != 1 ||
+                             countSubstring(code, "const std::array<bool, 7> grhsim_next_bools") != 1 ||
+                             countSubstring(code, "const std::array<bool, 4> grhsim_next_bools") != 1 ||
+                             countSubstring(code, "const std::array<bool, 2> grhsim_next_bools") != 1)))
+                return fail("unexpected same-reader bool coverage: " + mode + " groups=" + std::to_string(count));
+            if ((mode == "direct" && code.find("// Direct deferred activation:") == std::string::npos) ||
+                (mode == "packed" && code.find("// Packed deferred activation:") == std::string::npos))
+                return fail("same-reader bool fixture missed requested activation mode: " + mode);
+            if (mode == "env" && countSubstring(code, " | grhsim_bools_changed);") != 8u)
+                return fail("expected one update per reader group without shared activation");
+            if (mode == "on")
+            {
+                if (countSubstring(code, " | grhsim_bools_changed);") != count ||
+                    countSubstring(code, "bool grhsim_shared_change_") != 1u)
+                    return fail("expected one notification per same-reader group");
+                wolvrix::lib::emit::GrhSimExecutionPlan plan;
+                if (!emitter.analyzeExecutionPlan(fixture.design, options, plan).success ||
+                    std::none_of(plan.computeLowering.begin(), plan.computeLowering.end(), [](const auto &item) {
+                        return item.unmodeledWork.find("same-reader bool writes") != std::string::npos;
+                    }))
+                    return fail("execution plan omitted late same-reader grouping");
+            }
+            if (!enabled) continue;
+            const auto harness = dir / "harness.cpp";
+            std::ofstream out(harness);
+            out << R"CPP(#include "grhsim_top.hpp"
+#include <cstdint>
+
+int main() {
+    GrhSIM_top sim;
+    std::uint32_t rng = 73;
+    for (unsigned init = 0; init < 2; ++init) {
+        sim.init();
+        // Exercise every old/new pair on the 8, 7, 4 and 2 lane groups, then
+        // individual transitions on the scalar tail and both RAW controls.
+        for (unsigned t = 0; t < 131072 + 1024; ++t) {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            const unsigned lane = ((t & 1) ? t >> 1 : t >> 9) & 255u;
+            const unsigned tick = t - 131072u;
+            const unsigned pattern = t < 131072 ? lane | (lane << 8) | ((lane & 63u) << 23)
+                                    : tick < 58 ? (tick & 1 ? 0u : (1u << (tick / 2))) : rng;
+            sim.grhsim_next_bools = t >= 131072 + 58 && (rng >> 31);
+            bool want[29];
+)CPP" << setup.str() << "for(int pass=0;pass<2;++pass){ sim.eval();\n" << checks.str() << "}}}}\n";
+            out.close();
+            const auto exe = dir / "check";
+            std::string command = "clang++ -std=c++20 -fsanitize=address,undefined -fno-sanitize-recover=all ";
+            command += (mode == "on" || mode == "packed" ? "-O3" : "-O0");
+            for (const auto &[name, source] : files)
+                if (name.ends_with(".cpp")) command += " " + (dir / name).string();
+            command += " " + harness.string() + " -o " + exe.string();
+            if (std::system(command.c_str()) || std::system(exe.c_str()))
+                return fail("same-reader bool harness failed: " + mode);
+        }
+        if (saved) ::setenv(key, saved->c_str(), 1);
+        return 0;
+    }
+
     int runSharedDeferredActivationFocusedTests()
     {
         constexpr const char *key = "WOLVRIX_GRHSIM_SHARED_DEFERRED_ACTIVATION";
@@ -13948,6 +14118,10 @@ int main()
     if (std::getenv("WOLVRIX_TEST_DIRECT_DEFERRED_ACTIVATION") != nullptr)
     {
         return runPackedDeferredActivationFocusedTests(true);
+    }
+    if (std::getenv("WOLVRIX_TEST_SAME_READER_BOOL_WRITES") != nullptr)
+    {
+        return runSameReaderBoolWriteTests();
     }
     if (std::getenv("WOLVRIX_TEST_SHARED_DEFERRED_ACTIVATION") != nullptr)
     {

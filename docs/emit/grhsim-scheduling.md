@@ -994,6 +994,29 @@ predicate materialization、profile/bitmap 观察和最终激活之前。
 保证 walltime 下降：编译器可能自行消除其中一部分，新的局部依赖链和代码
 布局也会影响结果。应使用同一完整优化配置的新跑 AB/BA 判断收益。
 
+### 相邻布尔结果共享一次变化通知
+
+Emitter attribute `same_reader_bool_writes` 对应 `WOLVRIX_GRHSIM_SAME_READER_BOOL_WRITES`，
+默认关闭，显式 attribute 优先。只处理普通 compute 路径已经决定物化到
+`value_bool_slots_` 的一位结果。它可以与 `shared_deferred_activation` 共用，
+不修改寄存器 commit 分组、存储布局、分区或调度顺序。
+
+例如，两个相邻槽位的新值分别为 `x` 和 `y`，读者均为集合 `R`。提前求出
+两个新值，逐槽比较并写回，将 `(old0 != x) | (old1 != y)` 送给 `R` 一次。
+这样只要有一个结果变化就通知整个 `R`，两者都不变时不通知。若第二个
+结果另有私有读者，则保留各自的变化条件，不能合并为读者并集。
+
+每组包含 2 到 8 个物理连续的布尔槽，短尾不补位。只合并纯表达式，
+沿内联操作数追踪到实际存储或已求值的局部量，检查物理别名，禁止后续
+表达式读取本组较早写入的槽。分支边界、其他已发射语句和 supernode
+边界截断分组。保留逐槽的比较和写入供编译器向量化，不要求 bool 具有
+特定的对象表示、对齐或端序。
+
+事件分类、稀疏提交使能、冷事件脏位、累积器非零位和条件 Mux 缓存等
+逐值副作用仍走原路径。PGO 探针、变化点计数、运行时 profile、波形和
+active-mask gap-pack 路径不启用该合并。执行计划中的结果数仍描述逻辑
+操作，可能合并的普通标量路径在 `unmodeledWork` 中标明这一限制。
+
 ### 实验性完整宽值赋值的 XOR 差异归约
 
 Emitter attribute `wide_assign_xor` 对应环境变量

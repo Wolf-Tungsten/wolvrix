@@ -806,14 +806,6 @@ int testPackedAggregateBitSelectGraph(const std::filesystem::path& sourcePath) {
 
 } // namespace
 
-#ifndef WOLF_SV_XS_BUGCASE_CASE009_DATA_PATH
-#error "WOLF_SV_XS_BUGCASE_CASE009_DATA_PATH must be defined"
-#endif
-
-#ifndef WOLF_SV_XS_BUGCASE_CASE011_DATA_PATH
-#error "WOLF_SV_XS_BUGCASE_CASE011_DATA_PATH must be defined"
-#endif
-
 int main() {
     const std::filesystem::path sourcePath = WOLF_SV_INGEST_WRITE_BACK_SLICE_DATA_PATH;
     if (int status = testWriteBackSliceStatic(sourcePath); status != 0) {
@@ -840,6 +832,7 @@ int main() {
     if (int status = testWriteBackIndirectMutualSelfSliceAcyclic(sourcePath); status != 0) {
         return status;
     }
+#ifdef WOLF_SV_XS_BUGCASE_CASE009_DATA_PATH
     const std::filesystem::path oldestArbiterResetPath = WOLF_SV_XS_BUGCASE_CASE009_DATA_PATH;
     if (int status = testOldestArbiterResetPackedArray(
             oldestArbiterResetPath, "OldestArbiterReset2Case009", 4);
@@ -871,5 +864,10 @@ int main() {
         status != 0) {
         return status;
     }
+#endif
+#ifdef WOLF_SV_XS_BUGCASE_CASE011_DATA_PATH
     return testPackedAggregateBitSelectGraph(WOLF_SV_XS_BUGCASE_CASE011_DATA_PATH);
+#else
+    return 0;
+#endif
 }

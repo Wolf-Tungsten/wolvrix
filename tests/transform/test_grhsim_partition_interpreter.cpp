@@ -824,7 +824,6 @@ namespace transform = wolvrix::lib::transform;
 namespace fs = std::filesystem;
 
 fs::path eventModelWork;
-fs::path eventModelRepository;
 
 void runEventPass(Design& design, SessionStore& session, std::string_view name,
                   std::span<const std::string_view> arguments) {
@@ -1011,7 +1010,7 @@ struct EventModelTrace {
                           " GRHSIM_TEST_MODEL_ARCHIVE=" + quote(model / "libgrhsim_top.a") +
                           " GRHSIM_TEST_DRIVER=" + quote(directory / "driver") +
                           " GRHSIM_TEST_CXX=clang++ GRHSIM_TEST_CXXFLAGS='-std=c++20 -O0 -Wno-psabi'";
-        const auto driverMake = make + quote(eventModelRepository) + args;
+        const auto driverMake = "make --no-print-directory -s " + args;
         require(std::system((driverMake + " _grhsim_reference_driver >>" + quote(directory / "build.log") +
                              " 2>&1").c_str()) == 0, "Driver build failed: " + directory.string());
         require(std::system((driverMake + " _grhsim_reference_eval >" + quote(directory / "actual.txt") +
@@ -3412,10 +3411,7 @@ void testCheckpoint(const std::filesystem::path& path, const std::filesystem::pa
 int main(int argc, char** argv) {
     try {
         if (const auto* work = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_WORK")) {
-            const auto* repository = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY");
-            if (!repository) throw std::invalid_argument("Missing event model repository path");
             eventModelWork = work;
-            eventModelRepository = repository;
         }
         if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_EVENT_PACKING_TEST")) {
             require(!eventModelWork.empty(), "Missing event packing work directory");

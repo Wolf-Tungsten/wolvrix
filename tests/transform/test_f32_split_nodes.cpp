@@ -1307,9 +1307,8 @@ void stateWriterDemandRetry()
 {
     using namespace wolvrix::lib;
     ingest::IngestRequest request;
-    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
     request.sources.push_back({ingest::SourceLanguage::Firrtl,
-        root / "reference/gsim/test/post-dce-semantic-nodes.fir", "f32-split-retry"});
+        WOLVRIX_F32_SPLIT_RETRY_INPUT, "f32-split-retry"});
     request.firrtl.nodeAnnotations = true;
     request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Zero;
     auto result = ingest::readSources(request);

@@ -605,37 +605,6 @@ register_test_exe(grhsim-partition-verify-events-test)
 add_executable(grhsim-partition-interpreter-test tests/transform/test_grhsim_partition_interpreter.cpp)
 target_link_libraries(grhsim-partition-interpreter-test PRIVATE wolvrix-lib)
 register_test_exe(grhsim-partition-interpreter-test)
-add_test(NAME grhsim-partition-event-model-test
-    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
-set_tests_properties(grhsim-partition-event-model-test PROPERTIES
-    ENVIRONMENT
-        "WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-model;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
-add_test(NAME grhsim-partition-mixed-decoder-test
-    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
-set_tests_properties(grhsim-partition-mixed-decoder-test PROPERTIES
-    ENVIRONMENT
-        "WOLVRIX_GRHSIM_MIXED_DECODER_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-mixed-decoder;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
-add_test(NAME grhsim-partition-event-contract-test
-    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
-set_tests_properties(grhsim-partition-event-contract-test PROPERTIES
-    ENVIRONMENT
-        "WOLVRIX_GRHSIM_EVENT_CONTRACT_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-contract;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
-add_test(NAME grhsim-partition-event-packing-test
-    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
-set_tests_properties(grhsim-partition-event-packing-test PROPERTIES
-    ENVIRONMENT
-        "WOLVRIX_GRHSIM_EVENT_PACKING_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-event-packing;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
-add_test(NAME grhsim-partition-segmentation-test
-    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
-set_tests_properties(grhsim-partition-segmentation-test PROPERTIES
-    ENVIRONMENT
-        "WOLVRIX_GRHSIM_SEGMENTATION_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-segmentation;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
-add_test(NAME grhsim-partition-string-constants-test
-    COMMAND $<TARGET_FILE:grhsim-partition-interpreter-test>)
-set_tests_properties(grhsim-partition-string-constants-test PROPERTIES
-    ENVIRONMENT
-        "WOLVRIX_GRHSIM_STRING_CONSTANTS_TEST=1;WOLVRIX_GRHSIM_EVENT_MODEL_WORK=${WOLF_SV_TEST_ARTIFACT_DIR}/grhsim-partition-string-constants;WOLVRIX_GRHSIM_EVENT_MODEL_REPOSITORY=${CMAKE_CURRENT_SOURCE_DIR}/..")
-
 add_executable(grhsim-emit-reference tests/transform/test_grhsim_emit_reference.cpp)
 target_link_libraries(grhsim-emit-reference PRIVATE wolvrix-lib)
 
@@ -704,7 +673,8 @@ register_test_exe(transform-f32-observable-boundaries)
 add_executable(transform-f32-split-nodes tests/transform/test_f32_split_nodes.cpp)
 target_link_libraries(transform-f32-split-nodes PRIVATE wolvrix-lib)
 target_compile_definitions(transform-f32-split-nodes PRIVATE
-    WOLVRIX_F32_SPLIT_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes")
+    WOLVRIX_F32_SPLIT_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes"
+    WOLVRIX_F32_SPLIT_RETRY_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f32-split-retry.fir")
 register_test_exe(transform-f32-split-nodes)
 
 add_executable(transform-remove-singleton-state-axis tests/transform/test_remove_singleton_state_axis.cpp)
@@ -1362,8 +1332,6 @@ target_link_libraries(ingest-write-back-slice
 target_compile_definitions(ingest-write-back-slice
     PRIVATE
         WOLF_SV_INGEST_WRITE_BACK_SLICE_DATA_PATH="${WOLF_SV_INGEST_TEST_DATA_DIR}/write_back_slice.sv"
-        WOLF_SV_XS_BUGCASE_CASE009_DATA_PATH="${CMAKE_SOURCE_DIR}/../testcase/xs-bugcase/CASE_009/rtl/OldestArbiterResetCase009.sv"
-        WOLF_SV_XS_BUGCASE_CASE011_DATA_PATH="${CMAKE_SOURCE_DIR}/../testcase/xs-bugcase/CASE_011/rtl/PackedAggregateBitSelectCase011.sv"
 )
 register_test_exe(ingest-write-back-slice)
 

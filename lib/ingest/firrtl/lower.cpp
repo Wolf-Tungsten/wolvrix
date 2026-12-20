@@ -1,4 +1,5 @@
 #include "semantic.hpp"
+#include "../coverage.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grh/comb_array_update.hpp"
@@ -1463,6 +1464,31 @@ void Lowerer::memories() {
 }
 void Lowerer::effects() {
     const LogicalType bit{core::ValueType::Logic, 1, false};
+    auto record = [&](Range range, ValueId hit, std::string_view arm, ValueId clock) {
+        const auto enabled = number(1, 1, range);
+        const auto task = graph_.createOperation(::wolvrix::lib::dialect::grh::op::systemTask);
+        nameCoverageSite(graph_, task);
+        graph_.addOperand(task, enabled);
+        graph_.addOperand(task, hit);
+        const std::string kind = arm == "-" ? "line" : "branch";
+        graph_.setAttr(task, "name", "__grh_cov_" + kind + "\t" + std::string(sourceFile_) + ":" +
+                       std::to_string(range.line) + ":" + std::to_string(range.column) + "\t" + std::string(arm));
+        if (clock) {
+            graph_.addOperand(task, clock);
+            graph_.setAttr(task, "eventEdge", std::vector<std::string>{"posedge"});
+            graph_.setAttr(task, "firrtl.clockOperand", int64_t{2});
+            bindClockReferences(clock, task, 2);
+        }
+        graph_.setAttr(task, "procKind", std::string(clock ? "always" : "always_comb"));
+        graph_.setAttr(task, "hasTiming", bool(clock));
+        graph_.setOpSrcLocView(task, location(range));
+        setOpSemantic(task);
+    };
+    for (const auto& site : semantics_.coverageSites) {
+        SemanticScope scope(currentSemantic_, generatedSemantic("coverage@" + std::to_string(site.range.line)));
+        record(site.range, guard(site.guard, site.range), site.arm, {});
+    }
+    const auto coverage = moduleCoverage(semantics_.body.interface.name);
     for (const auto& effect : semantics_.effects) {
         const auto& statement = semantics_.body.arena.statements[effect.statement];
         SemanticScope scope(currentSemantic_, generatedSemantic(
@@ -1482,6 +1508,8 @@ void Lowerer::effects() {
         const auto clock = expression(operands[0]);
         auto enable = expression(operands[verification ? 2 : 1]);
         enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, guard(effect.guard, statement.range)}, statement.range);
+        if (coverage.find("line") != std::string_view::npos)
+            record(statement.range, enable, "-", clock);
         if (verification) {
             auto predicate = expression(operands[1]);
             if (statement.kind != StmtKind::Cover) predicate = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {predicate}, statement.range);
@@ -1640,6 +1668,7 @@ ModuleSignature Lowerer::run() {
         semanticTree = &graph_.getOrCreateSemanticTree(std::string(semantics_.source.unit()),
             std::string(semantics_.source.circuit()), std::string(module.name));
     std::set<std::string> names; std::vector<std::string> elided;
+    const bool traceNets = std::getenv("WOLVRIX_GRHSIM_NETS") != nullptr;
     rootDrivers_.reserve(semantics_.declarationOrder.size());
     for (const auto& name : semantics_.declarationOrder) {
         const auto& declaration = semantics_.declaration(name);
@@ -1652,6 +1681,8 @@ ModuleSignature Lowerer::run() {
                 semantic = semanticLeaf(name, leaf.fields);
             if (type.width) {
                 value = declaration.state ? graph_.createTemporaryValue(type) : graph_.createValue(graph_.internSymbol(symbol), type);
+                if (traceNets && !declaration.state && !declaration.port)
+                    graph_.addDeclaredSymbol(graph_.valueSymbol(value));
                 graph_.setValueSrcLocView(value, location(declaration.range));
                 if (semantic) graph_.setValueSemanticIds(value, std::span<const core::SemanticId>(&semantic, 1));
                 if (declaration.port) {
@@ -1665,6 +1696,18 @@ ModuleSignature Lowerer::run() {
                 driver.regSymbol = symbol;
                 const auto state = graph_.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph_.internSymbol(symbol));
                 dialect::grh::setStateLogicalType(graph_, state, type);
+                if (type.shape.empty() && type.width <= 64 && leaf.fields.empty()) {
+                    auto it = semantics_.fsmCodes.find(name);
+                    if (it != semantics_.fsmCodes.end() && it->second.size() >= 2 &&
+                        (type.width == 64 || (*it->second.rbegin() >> type.width) == 0)) {
+                        std::string codes;
+                        for (auto code : it->second) {
+                            if (!codes.empty()) codes += ',';
+                            codes += std::to_string(code);
+                        }
+                        graph_.setAttr(state, "grhsimFsmStates", codes);
+                    }
+                }
                 dialect::grh::InitStep init; init.value = std::to_string(type.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
                 dialect::grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(declaration.range));
                 const auto read = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);

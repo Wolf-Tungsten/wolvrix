@@ -16,6 +16,9 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
 #include <stdexcept>
 
 namespace wolvrix::lib::transform::partition {
@@ -1640,6 +1643,17 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
         addState(shape, graph, declaration, states.at(declaration), pool, cell, zeroedInitializers);
     }
     finishStateDump(shape, statePrefix, statePoolCount);
+    if (const auto* path = std::getenv("WOLVRIX_GRHSIM_BINDINGS")) {
+        std::ofstream bindings;
+        bindings.exceptions(std::ios::badbit | std::ios::failbit);
+        bindings.open(path, std::ios::app);
+        for (const auto& entry : schedule.states) {
+            const auto& state = states.at(entry.declaration);
+            bindings << "cell " << std::quoted(graph.operationDisplayName(entry.declaration)) << ' '
+                     << std::quoted(state.member) << ' ' << std::quoted(debugStorageType(state.type)) << '\n';
+        }
+        bindings.close();
+    }
     for (const auto op : graph.operations()) {
         const auto kind = graph.opKind(op);
         if (kind == simplify::fixedPoint) {

@@ -16,6 +16,69 @@ namespace grh_runtime {
 
 // Bind ports and persistent state at open. Only an explicit dump reads the model.
 class Waveform {
+    // Scan only pointers and previous values in the common unchanged case.
+    // Keep FST metadata cold and avoid an indirect call per scalar per edge.
+    template<class T>
+    struct Scalars {
+        struct Field {
+            std::uint32_t width;
+            fstHandle handle;
+        };
+        std::vector<const T*> cells;
+        std::vector<T> previous;
+        std::vector<Field> fields;
+        struct Range {
+            std::size_t start, end;
+        };
+        std::vector<Range> ranges;
+        const void* lastPool = nullptr;
+        std::size_t start = 0;
+        static constexpr std::size_t block = 64 / sizeof(T);
+
+        // Only coalesce cells known to belong to the same generated array.
+        // Aliases, holes and arbitrary ports still use the individual pointers.
+        void add(const T& cell, std::uint32_t width, fstHandle handle, const void* pool)
+        {
+            if (!pool || pool != lastPool || cells.back() + 1 != &cell) start = cells.size();
+            lastPool = pool;
+            cells.push_back(&cell);
+            previous.push_back(0);
+            fields.push_back({width, handle});
+            if (cells.size() - start == block) ranges.push_back({start, cells.size()});
+            else if (cells.size() - start > block) ranges.back().end = cells.size();
+        }
+
+        void dump(fstWriterContext* writer, bool first)
+        {
+            const auto sampleCell = [&](std::size_t i, T value) {
+                const T prior = previous[i];
+                if (!first && prior == value) return;
+                previous[i] = value;
+                const auto [width, handle] = fields[i];
+                const auto mask = wordMask(width);
+                if (first || ((prior ^ value) & mask))
+                    fstWriterEmitValueChange64(writer, handle, width, value & mask);
+            };
+            std::size_t i = 0;
+            for (const auto& range : ranges) {
+                for (; i < range.start; ++i) sampleCell(i, *cells[i]);
+                for (; i + block <= range.end; i += block) {
+                    const auto* source = cells[i];
+                    if (!first && std::memcmp(source, previous.data() + i, 64) == 0) continue;
+                    constexpr auto lanes = 8 / sizeof(T);
+                    for (std::size_t j = 0; j < block; j += lanes) {
+                        if constexpr (lanes > 1)
+                            if (!first && std::memcmp(source + j, previous.data() + i + j, 8) == 0) continue;
+                        for (std::size_t k = j; k < j + lanes; ++k) sampleCell(i + k, source[k]);
+                    }
+                }
+            }
+            for (; i < cells.size(); ++i) sampleCell(i, *cells[i]);
+        }
+    };
+    std::tuple<Scalars<std::uint8_t>, Scalars<std::uint16_t>,
+               Scalars<std::uint32_t>, Scalars<std::uint64_t>> scalars_;
+
     struct Signal {
         const void* cell;
         void (*sample)(Waveform&, const Signal&);
@@ -61,6 +124,22 @@ class Waveform {
         }
     }
 
+    template<class T, std::size_t Size>
+    static void sampleMemory(Waveform& wave, const Signal& signal)
+    {
+        const auto* cells = static_cast<const T*>(signal.cell);
+        constexpr auto stride = sizeof(T) / sizeof(std::uint64_t);
+        constexpr auto block = std::max<std::size_t>(1, 256 / sizeof(T));
+        for (std::size_t i = 0; i < Size; i += block) {
+            const auto end = std::min(i + block, Size);
+            const auto* last = wave.words_.data() + signal.offset + i * stride;
+            if (!wave.first_ && std::memcmp(cells + i, last, (end - i) * sizeof(T)) == 0) continue;
+            for (auto j = i; j < end; ++j)
+                sample<T>(wave, {cells + j, nullptr, signal.offset + j * stride, signal.width,
+                                 static_cast<fstHandle>(signal.handle + j)});
+        }
+    }
+
 public:
     Waveform(const char* path, const char* top)
         : writer_(fstWriterCreate(path ? path : "wave.fst", 1))
@@ -81,12 +160,34 @@ public:
     }
 
     template<class T>
-    void add(const T& cell, const char* name, std::uint32_t width)
+    void add(const T& cell, const char* name, std::uint32_t width, const void* pool = nullptr)
     {
         if constexpr (requires { std::tuple_size<T>::value; }) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            using Element = typename T::value_type;
+            constexpr auto size = std::tuple_size_v<T>;
+            if constexpr (size >= 16 && sizeof(Element) > 8 && sizeof(Element) % 8 == 0 &&
+                          std::is_trivially_copyable_v<Element> && !requires (Element v) { v.data(); }) {
+                if (width > 64 && width <= sizeof(Element) * 8) {
+                    fstHandle first = 0;
+                    for (std::size_t i = 0; i < size; ++i) {
+                        auto element = std::string(name) + "[" + std::to_string(i) + "]";
+                        const auto handle = fstWriterCreateVar(writer_, FST_VT_SV_LOGIC, FST_VD_IMPLICIT,
+                                                               width, element.c_str(), 0);
+                        if (!i) first = handle;
+                        if (!handle || handle != first + i) throw std::runtime_error("Invalid FST memory handles");
+                    }
+                    const auto offset = words_.size();
+                    // libfst may read one extra word for an exact multiple of 64 bits.
+                    words_.resize(offset + size * (sizeof(Element) / 8) + 1);
+                    signals_.push_back({cell.data(), &sampleMemory<Element, size>, offset, width, first});
+                    return;
+                }
+            }
+#endif
             for (std::size_t i = 0; i < cell.size(); ++i) {
                 auto element = std::string(name) + "[" + std::to_string(i) + "]";
-                add(cell[i], element.c_str(), width);
+                add(cell[i], element.c_str(), width, cell.data());
             }
         } else {
             constexpr auto kind = std::is_same_v<T, double> ? FST_VT_VCD_REAL :
@@ -94,6 +195,13 @@ public:
             if constexpr (std::is_same_v<T, double>) width = 64;
             const auto handle = fstWriterCreateVar(writer_, kind, FST_VD_IMPLICIT, width, name, 0);
             if (!handle) throw std::runtime_error("Cannot declare GRHSIM FST signal");
+            if constexpr (std::is_same_v<T, std::uint8_t> || std::is_same_v<T, std::uint16_t> ||
+                          std::is_same_v<T, std::uint32_t> || std::is_same_v<T, std::uint64_t>) {
+                if (width <= 64) {
+                    std::get<Scalars<T>>(scalars_).add(cell, width, handle, pool);
+                    return;
+                }
+            }
             const auto index = std::is_same_v<T, std::string> ? strings_.size() : words_.size();
             if constexpr (std::is_same_v<T, std::string>) {
                 strings_.emplace_back();
@@ -114,7 +222,7 @@ public:
     static Pool pool(const std::array<T, Size>& cells)
     {
         return {cells.data(), [](Waveform& wave, const void* base, const DumpField& field) {
-            wave.add(static_cast<const T*>(base)[field.slot], field.name, field.width);
+            wave.add(static_cast<const T*>(base)[field.slot], field.name, field.width, base);
         }};
     }
 
@@ -135,6 +243,7 @@ public:
         // compresses it via mmap. Finish all scopes before that flush.
         if (first_) fstWriterSetUpscope(writer_);
         if (first_ || time != time_) fstWriterEmitTimeChange(writer_, time);
+        std::apply([&](auto&... batch) { (batch.dump(writer_, first_), ...); }, scalars_);
         for (const auto& signal : signals_) signal.sample(*this, signal);
         first_ = false;
         time_ = time;
@@ -144,6 +253,12 @@ public:
 
 } // namespace grh_runtime
 #endif
+)GRHSIM";
+
+inline constexpr std::string_view waveformNetMethods = R"GRHSIM(
+    void enterScope(const char* name) { fstWriterSetScope(writer_, FST_ST_VCD_MODULE, name, nullptr); }
+    void leaveScope() { fstWriterSetUpscope(writer_); }
+
 )GRHSIM";
 
 } // namespace wolvrix::lib::transform::emit

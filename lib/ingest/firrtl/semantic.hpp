@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -239,6 +240,13 @@ public:
     std::unordered_map<std::string, std::pair<std::string, std::size_t>,
                        SemanticNameHash, SemanticNameEqual> memoryPorts;
     std::vector<Effect> effects;
+    struct CoverageSite {
+        Range range;
+        int guard;
+        std::string_view arm;
+    };
+    std::vector<CoverageSite> coverageSites;
+    std::map<std::string, std::set<uint64_t>> fsmCodes;
     // Source occurrences remain distinct even when Boolean normalization
     // shares their predicates or eliminates the controlled statements.
     std::vector<WhenPredicate> whenPredicates;

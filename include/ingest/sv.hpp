@@ -519,6 +519,7 @@ struct RegisterInit {
 };
 
 struct LoweringPlan {
+    std::unordered_map<uint32_t, std::vector<uint64_t>> fsmStates;
     std::vector<ExprNode> values;
     std::vector<PlanSymbolId> tempSymbols;
     std::vector<WriteIntent> writes;

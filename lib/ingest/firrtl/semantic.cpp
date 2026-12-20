@@ -1,4 +1,5 @@
 #include "semantic.hpp"
+#include "../coverage.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -547,9 +548,51 @@ std::string Semantics::expressionKey(ExprId id) const {
     return result;
 }
 void Semantics::statements(std::span<const StmtId> statements, int guard) {
+    const auto coverage = summarizing_ ? std::string_view{} : moduleCoverage(body.interface.name);
+    const bool branches = coverage.find("branch") != std::string_view::npos;
+    const bool machines = coverage.find("fsm") != std::string_view::npos;
+    auto inspect = [&](auto&& self, ExprId id, int path) -> void {
+        const auto& expr = body.arena.expressions[id];
+        if (machines && expr.kind == ExprKind::Primitive && expr.operands.size() == 2 &&
+            (expr.name == "eq" || expr.name == "neq")) {
+            for (unsigned side : {0u, 1u}) {
+                const auto& operand = body.arena.expressions[expr.operands[side]];
+                if (operand.kind != ExprKind::Reference) continue;
+                const auto it = declarations.find(operand.name);
+                if (it == declarations.end() || !it->second.state) continue;
+                if (const auto code = staticIndex(expr.operands[1 - side]); code && *code >= 0)
+                    fsmCodes[it->second.name].insert(static_cast<uint64_t>(*code));
+            }
+        }
+        if (!branches || expr.kind != ExprKind::Mux || expr.operands.size() != 3) {
+            for (auto child : expr.operands) self(self, child, path);
+            return;
+        }
+        const auto test = expr.operands[0];
+        self(self, test, path);
+        const auto cond = guards.variable(expressionKey(test), test);
+        const auto yes = guards.conjunction(path, cond);
+        const auto no = guards.conjunction(path, guards.negate(cond));
+        coverageSites.push_back({expr.range, yes, "then"});
+        coverageSites.push_back({expr.range, no, "else"});
+        self(self, expr.operands[1], yes);
+        self(self, expr.operands[2], no);
+    };
     for (const auto id : statements) {
         const auto& statement = body.arena.statements[id];
         if (!activeStatements.contains(id)) continue;
+        if ((branches || machines) &&
+            (statement.kind == StmtKind::Node || statement.kind == StmtKind::Connect || statement.kind == StmtKind::When))
+            for (auto operand : statement.operands) inspect(inspect, operand, guard);
+        if (coverage.find("line") != std::string_view::npos) {
+            switch (statement.kind) {
+            case StmtKind::Node: case StmtKind::Connect: case StmtKind::Invalidate:
+            case StmtKind::When:
+                coverageSites.push_back({statement.range, guard, "-"});
+                break;
+            default: break;
+            }
+        }
         if (statement.kind == StmtKind::LayerBlock) {
             const auto path = layerPath(statement);
             if (layerEnabled(path)) { auto previous = activeLayer_; activeLayer_ = path; this->statements(statement.body, guard); activeLayer_ = std::move(previous); }
@@ -657,6 +700,10 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
             const auto fixed = staticIndex(statement.operands[0]);
             const int condition = fixed ? (*fixed != 0) : guards.variable(expressionKey(statement.operands[0]), statement.operands[0]);
             if (!summarizing_) whenPredicates.push_back({statement.operands[0], statement.range, condition});
+            if (coverage.find("branch") != std::string_view::npos) {
+                coverageSites.push_back({statement.range, guards.conjunction(guard, condition), "true"});
+                coverageSites.push_back({statement.range, guards.conjunction(guard, guards.negate(condition)), "false"});
+            }
             conditionGuards_.push_back(condition);
             this->statements(statement.body, guards.conjunction(guard, condition));
             conditionGuards_.back() = guards.negate(condition);
@@ -826,6 +873,7 @@ void Semantics::normalizeGuards() {
     };
     for (auto& connection : connections) connection.guard = convert(connection.guard);
     for (auto& effect : effects) effect.guard = convert(effect.guard);
+    for (auto& site : coverageSites) site.guard = convert(site.guard);
     for (auto& [name, declaration] : declarations) declaration.guard = convert(declaration.guard);
     for (auto& [name, memory] : memories) for (auto& port : memory.ports) port.guard = convert(port.guard);
     for (auto& when : whenPredicates) when.guard = predicate(when.expression);

@@ -1,6 +1,7 @@
 #include "transform/grhsim-emit/emit.hpp"
 
 #include "../grhsim-event-session.hpp"
+#include "reconstruct.hpp"
 #include "../grhsim-stats.hpp"
 #include "core/attributes.hpp"
 #include "emit/grhsim-emit/writer.hpp"
@@ -34,6 +35,7 @@ struct Options {
     std::filesystem::path output;
     bool dynamicCounts = false;
     bool sampleState = false;
+    std::filesystem::path reconstruct;
 };
 
 void makeParentDirectory(const std::filesystem::path& path)
@@ -356,6 +358,11 @@ public:
             if (graph.metadata(simplify::importMetadata) != AttributeValue(true) ||
                 graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")))
                 throw std::invalid_argument("Stage three requires an imported event-staged graph");
+            if (!options_.reconstruct.empty()) {
+                writeReconstruction(graph, options_.reconstruct, options_.output);
+                result.artifacts.push_back(options_.output.string());
+                return result;
+            }
             const auto key = event_staged::planSessionKey(graph);
             auto* plan = getSessionValue<event_staged::SessionPlan>(key);
             if (!plan || !plan->matches(graph))
@@ -441,6 +448,10 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
     if (key == "-output" && options.step == Step::Emit) {
         options.output = value;
         return true;
+    }
+    if (key == "-reconstruct" && options.step == Step::Emit) {
+        options.reconstruct = value;
+        return !value.empty();
     }
     if (key == "-dynamic-counts" && options.step == Step::Emit) {
         options.dynamicCounts = value == "1";

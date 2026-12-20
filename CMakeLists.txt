@@ -194,6 +194,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/verify-plan.cpp
     lib/transform/grhsim-emit/passes.cpp
     lib/transform/grhsim-emit/shape.cpp
+    lib/transform/grhsim-emit/reconstruct.cpp
     lib/transform/grhsim-emit/shared-rows.cpp
     lib/transform/grhsim-emit/skeleton.cpp
     lib/emit/grhsim-emit/writer.cpp
@@ -504,6 +505,12 @@ register_test_exe(op-definition-tests)
 add_executable(grhsim-dialect-tests tests/transform/test_grhsim_dialect.cpp)
 target_link_libraries(grhsim-dialect-tests PRIVATE wolvrix-lib)
 register_test_exe(grhsim-dialect-tests)
+
+add_executable(grhsim-reconstruction-test tests/transform/test_grhsim_reconstruction.cpp)
+target_link_libraries(grhsim-reconstruction-test PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-reconstruction-test PRIVATE
+    WOLVRIX_RECONSTRUCTION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-reconstruction")
+register_test_exe(grhsim-reconstruction-test)
 
 add_executable(grh-to-grhsim-tests tests/transform/test_grh_to_grhsim.cpp)
 target_link_libraries(grh-to-grhsim-tests PRIVATE wolvrix-lib)

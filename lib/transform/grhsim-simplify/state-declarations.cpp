@@ -11,6 +11,9 @@
 #include "dialect/grhsim/ops.hpp"
 #include "slang/numeric/SVInt.h"
 
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -130,6 +133,25 @@ bool preservesInitialValue(const Graph& graph, OperationId writer, const slang::
     // when comparing whole values.
     return data && !data->hasUnknown() && !initial.hasUnknown() &&
            exactlyEqual(*data & *mask, initial & *mask);
+}
+
+// An unread memory may still feed a requested waveform in the second graph.
+// Recover a uniform zero only when the initialization and every possible write
+// prove it, including disabled, masked and indexed writes.
+bool discardedZero(const Graph& graph, const State& state)
+{
+    const auto type = grh::stateLogicalType(graph, state.declaration);
+    if (type.kind != ValueType::Logic || type.domain != LogicDomain::TwoState ||
+        type.width <= 0 || type.width > 65536) return false;
+    const auto init = grh::explicitStateInitSpec(graph, state.declaration);
+    if (init.size() != 1 || init.front().kind != grh::InitKind::Constant || init.front().random) return false;
+    const auto bits = literalBits(init.front().value, type.width, type.isSigned, type.domain);
+    if (bool(bits.reductionOr())) return false;
+    return std::ranges::all_of(state.writers, [&](OperationId writer) {
+        const auto operands = graph.opOperands(writer);
+        const auto slot = sim::writerDataOperandIndex(graph.opKind(writer), operands.size());
+        return slot && constantZero(graph, operands[*slot]);
+    });
 }
 
 struct Candidate {
@@ -802,6 +824,11 @@ void rewriteState(Graph& graph, const State& state, const LogicalType& type, std
 bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& stats)
 {
     if (!options.splitArrays) return false;
+    std::ofstream bindings;
+    if (const auto* path = std::getenv("WOLVRIX_GRHSIM_BINDINGS")) {
+        bindings.exceptions(std::ios::badbit | std::ios::failbit);
+        bindings.open(path, std::ios::app);
+    }
     bool changed = removeDeadStateReadPorts(graph, options.keepDeclared);
     const auto states = collectStates(graph, 1);
     const auto external = externalPortValues(graph);
@@ -982,6 +1009,11 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
         if (!valid) continue;
 
         // All inputs and all consumers are validated before mutating the graph.
+        if (bindings.is_open()) {
+            for (const auto& name : names)
+                bindings << "lane " << std::quoted(graph.operationDisplayName(state.declaration))
+                         << ' ' << std::quoted(name) << " \"\"\n";
+        }
         rewriteState(graph, state, type, *leaves, leafWidth, *init, names, reads, writes, pending);
         replaced.push_back(state.declaration);
         ++stats.splitArrays;
@@ -1072,14 +1104,25 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
     // Compare signatures against earlier retained declarations and commit in
     // graph order. The hash is only an index for the exact transition check.
     std::unordered_multimap<std::size_t, std::size_t> representatives;
+    std::ofstream bindings;
+    if (const auto* path = std::getenv("WOLVRIX_GRHSIM_BINDINGS")) {
+        bindings.exceptions(std::ios::badbit | std::ios::failbit);
+        bindings.open(path, std::ios::app);
+    }
     bool changed = !pending.empty();
     for (std::size_t i = 0; i < states.size(); ++i) {
         const auto& state = states[i];
         const auto& candidate = candidates[i];
         if (candidate.unread) {
+            if (bindings.is_open() && discardedZero(graph, state))
+                bindings << "constant " << std::quoted(graph.operationDisplayName(state.declaration))
+                         << " \"1'b0\" \"\"\n";
             eraseState(graph, state, pending);
             ++stats.unread;
         } else if (candidate.invariant) {
+            if (bindings.is_open())
+                bindings << "constant " << std::quoted(graph.operationDisplayName(state.declaration))
+                         << ' ' << std::quoted(candidate.initial) << " \"\"\n";
             for (const auto reader : state.readers) {
                 graph.eraseAttr(reader, "regSymbol");
                 graph.setOpKind(reader, grh::op::constant);
@@ -1099,6 +1142,9 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
                 continue;
             }
             const auto name = graph.operationDisplayName(states[match->second].declaration);
+            if (bindings.is_open())
+                bindings << "alias " << std::quoted(graph.operationDisplayName(state.declaration))
+                         << ' ' << std::quoted(name) << " \"\"\n";
             for (const auto reader : state.readers) graph.setAttr(reader, "regSymbol", name);
             eraseState(graph, state, pending);
             ++stats.duplicate;

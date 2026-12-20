@@ -32,8 +32,15 @@ int32_t publicLogicWidth(int32_t width);
 std::string number(std::uint64_t value);
 std::string hexWord(std::uint64_t value);
 std::string identifier(std::string_view text);
+std::string quoteCpp(std::string_view text);
+std::string literal(std::string_view text, const LogicalType& type);
 std::string publicType(const LogicalType& type);
 std::string privateType(const LogicalType& type);
+inline std::string debugStorageType(const LogicalType& type) {
+    auto key = privateType(type) + ":" + number(type.width);
+    for (auto extent : type.shape) key += ":" + number(extent);
+    return key;
+}
 std::string stringView(std::string_view text);
 ValueNames planStringLiterals(const Graph& graph);
 std::string condition(std::string_view expr);

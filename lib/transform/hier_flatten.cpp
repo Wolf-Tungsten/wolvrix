@@ -15,12 +15,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
+#include <fnmatch.h>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -498,6 +500,8 @@ namespace wolvrix::lib::transform
                                std::string)> opError;
             HierFlattenOptions::SymProtectMode symProtect = HierFlattenOptions::SymProtectMode::All;
             std::vector<std::string> nodeInstancePath;
+            std::vector<std::string> debugPatterns;
+            std::vector<std::string> debugPorts;
             core::detail::FirrtlProvenance externalProvenance;
             ExternalInstanceBindings externalInstances;
             struct PendingSemanticAnchor
@@ -1361,6 +1365,28 @@ namespace wolvrix::lib::transform
                 return false;
             }
 
+            // Preserve all requested child port aliases without renaming a shared
+            // parent value or changing hierarchical state identifiers.
+            if (!state.debugPatterns.empty())
+            {
+                auto recordPort = [&](const auto& port) {
+                    auto path = makeHierName(childPrefix, port.name);
+                    std::ranges::replace(path, '$', '.');
+                    for (const auto& pattern : state.debugPatterns)
+                    {
+                        if (fnmatch(pattern.c_str(), path.c_str(), 0)) continue;
+                        const auto mapped = childPortMap.get(port.value);
+                        if (mapped)
+                        {
+                            state.debugPorts.push_back(std::move(path));
+                            state.debugPorts.push_back(std::to_string(mapped.index));
+                        }
+                        break;
+                    }
+                };
+                for (const auto& port : childInputs) recordPort(port);
+                for (const auto& port : childOutputs) recordPort(port);
+            }
             bool externalAdapter = false;
             if (const auto linkedKind = child->metadata("ingest.link.kind"))
                 if (const auto kind = std::get_if<std::string>(&*linkedKind)) externalAdapter = *kind == "adapter";
@@ -2831,6 +2857,12 @@ namespace wolvrix::lib::transform
         state.profile = profile;
         state.numThreads = numThreads;
         state.symProtect = options_.symProtect;
+        if (const auto* patterns = std::getenv("WOLVRIX_GRHSIM_NETS"))
+        {
+            std::istringstream stream(patterns);
+            for (std::string pattern; std::getline(stream, pattern);)
+                state.debugPatterns.push_back(pattern);
+        }
         state.graphError = [this](const wolvrix::lib::core::Graph &graph, std::string message) {
             error(graph, std::move(message));
         };
@@ -2955,6 +2987,8 @@ namespace wolvrix::lib::transform
                 throw std::logic_error("Flatten global event plan was not fully consumed");
             commitGlobalMetadata(state, *top);
             commitSemanticAnchors(state, *top);
+            if (!state.debugPorts.empty())
+                top->setMetadata("grhsim.debugPorts", std::move(state.debugPorts));
             // Moving source topology destroys its graph. The semantic path
             // retains sources until validation and the root transaction commit.
             if (!maintainsSemantics && !options_.preserveFlattenedModules)

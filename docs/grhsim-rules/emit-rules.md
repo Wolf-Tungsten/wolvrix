@@ -57,6 +57,7 @@
   | 构造、析构及兼容方法 | 声明构造和析构，删除复制构造与赋值。关闭动态计数时析构默认生成，开启时见 E-09。`set_runtime_profile_enabled(true)` 抛 `std::logic_error`，传假直接返回。`dump_runtime_profile() const` 为空。 |
   | 波形接口 | `configure_waveform(enabled)` 转发 `enabled, nullptr`。默认构建对启用请求抛 `std::logic_error`，`waveform_enabled() const` 返回假。生成时启用 FST 后，`configure_waveform(true, path)` 打开文件并绑定信号，空指针路径取 `wave.fst`。`waveform_enabled()` 表示当前是否打开。`configure_waveform(false)`、重新打开和析构均关闭旧文件。 |
   | FST 采样 | 宿主在需要的求值边界调用 `dump_waveform(std::uint64_t time)`，时间单位为 1 ns，同一文件内时间戳单调不减。打开后的第一次采样写全量值，此后只写有变化的值。文件关闭时调用直接返回。 |
+  | 内部波形重建 | 独立观察器按依赖顺序执行重建块。每次打开文件后的首帧全量重建。后续采样仅在块的全部外部操作数和读取的持久状态逐字节相同时复用结果。动态索引需比较整个源数组及外部索引依赖。端口刷新、拆分状态拷贝、依赖无法完整比较或比较成本过高的块继续执行。缓存仅属于观察器，不改变模型调度与覆盖率采样。 |
   | 模型快照 | 生成时启用后提供 `save_snapshot(write) const` 和 `load_snapshot(read)`，两个参数类型均为 `const std::function<void(void*, std::size_t)>&`。宿主负责按回调顺序完整写出或读入指定字节数，写出时只读缓冲区，短读写须抛异常。状态范围和校验见 E-21。 |
   | 活动驱动输出 | 内部头增加 `<bit>` |
   | 动态计数 | 内部头增加 `<string>`，API 源增加 `<charconv>`、`<cstdlib>` |

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -395,6 +396,7 @@ void renderHeader(std::ostream& out, const Skeleton& model)
             << model.maxNativeWidth << " bits\"\n#endif\n\n";
     if (model.snapshot) out << "#include <cstddef>\n#include <functional>\n\n";
     out << "class " << model.className << " {\npublic:\n";
+    if (std::getenv("WOLVRIX_GRHSIM_BINDINGS")) out << "    class Debug;\n";
     for (const auto& declaration : model.publicMembers)
         indent(out, declaration);
     for (const auto& function : model.functions) {
@@ -891,7 +893,11 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
         } else {
             out << runtimeHeader;
         }
-        if (model.waveform) out << waveformRuntimeHeader;
+        if (model.waveform && std::getenv("WOLVRIX_GRHSIM_DEEP_TRACE")) {
+            constexpr auto pos = waveformRuntimeHeader.find("    struct Pool {");
+            static_assert(pos != std::string_view::npos);
+            out << waveformRuntimeHeader.substr(0, pos) << waveformNetMethods << waveformRuntimeHeader.substr(pos);
+        } else if (model.waveform) out << waveformRuntimeHeader;
     });
     writeFile(output, headers[2], [&](auto& out) { renderInternal(out, model, header, runtime, tables); });
     writeFile(output, headers[3], [&](auto& out) { renderTableHeader(out, model.tables); });

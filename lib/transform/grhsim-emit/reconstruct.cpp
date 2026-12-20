@@ -1,0 +1,792 @@
+#include "reconstruct.hpp"
+#include "shape-internal.hpp"
+#include "../constant_index.hpp"
+#include "../../emit/grhsim-emit/coverage_runtime_text.hpp"
+
+#include "core/attributes.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <fnmatch.h>
+#include <fstream>
+#include <iomanip>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace wolvrix::lib::transform::emit {
+namespace {
+using namespace core;
+using namespace shape_detail;
+namespace grh = dialect::grh;
+namespace sim = dialect::grhsim;
+
+using Code = std::vector<std::string>;
+
+std::string dotted(std::string name) {
+    std::ranges::replace(name, '$', '.');
+    return name;
+}
+
+struct Binding {
+    std::string kind, value, type;
+};
+
+struct Cone {
+    ValueSet done;
+    std::unordered_map<OperationId, std::vector<bool>, OperationIdHash> arrays;
+    Code code;
+};
+
+// This graph belongs to a second frontend session. Its IDs and temporary names
+// are never used to index the live model. Bind only by stable RTL names and type.
+class Reconstruction {
+    const Graph& graph;
+    std::unordered_map<std::string, Binding> bindings;
+    std::unordered_map<std::string, Code> split;
+    ValueNames inputs, names;
+    States states;
+    Boundaries boundaries;
+    ActivityPlan activity;
+    ValueSet pending, stateDependent;
+    std::unordered_map<ValueId, std::string, ValueIdHash> failed;
+    std::map<std::string, std::string> machines;
+    Code fields, initialize, hits, samples, connect, unavailable;
+    Cone before, after, trace;
+    static constexpr std::size_t chunk = 256;
+    std::vector<ValueId> traceOrder;
+    std::vector<std::size_t> traceSlots;
+    std::size_t traceBytes = 0;
+    std::map<std::string, std::pair<std::string, std::size_t>> pools;
+    std::size_t slots = 0;
+    bool coverage = std::getenv("WOLVRIX_GRHSIM_COVERAGE");
+    bool nets = std::getenv("WOLVRIX_GRHSIM_NETS");
+
+    struct Missing : std::runtime_error { using std::runtime_error::runtime_error; };
+
+    std::string resolve(std::string key, const LogicalType& type) {
+        for (std::size_t depth = 0; depth <= bindings.size(); ++depth) {
+            const auto it = bindings.find(key);
+            if (it == bindings.end()) throw Missing("no retained state " + key);
+            const auto& binding = it->second;
+            if (binding.kind == "alias") {
+                key = binding.value;
+                continue;
+            }
+            if (binding.kind == "cell" && debugStorageType(type) != binding.type)
+                throw Missing("storage shape changed for " + key);
+            auto member = binding.kind == "constant" ? literal(binding.value, type) :
+                          "live." + binding.value;
+            return member;
+        }
+        throw std::logic_error("Cyclic state aliases");
+    }
+
+    using Operations = std::vector<OperationId>;
+    std::unordered_map<OperationId, Operations, OperationIdHash> writers;
+    Operations replay;
+    Cone history;
+    Code update, historyMembers, fillHistory;
+    bool keepHistory = std::getenv("WOLVRIX_GRHSIM_HISTORY");
+
+    // History is opt-in. Require a closed set of deterministic registers with
+    // input-derived clocks. Read all operands before committing any updates.
+    void planHistory(OperationId root) {
+        const auto key = graph.operationDisplayName(root);
+        std::unordered_set<OperationId, OperationIdHash> planned;
+        Operations order;
+        ValueSet seen, clocks;
+        auto visit = [&](auto&& self, ValueId value, bool clock) -> void {
+            if (inputs.contains(value) || !(clock ? clocks : seen).insert(value).second) return;
+            const auto op = graph.valueDef(value);
+            if (!op) throw Missing("unbound operand in history for " + key);
+            const auto kind = graph.opKind(op);
+            if (kind == sim::op::dpicCall || kind == sim::op::systemFunction ||
+                partition::isWrite(kind) || graph.opResults(op).size() != 1)
+                throw Missing("cannot replay " + std::string(toString(kind)) + " in history for " + key);
+            if (grh::isRegisterReadPortKind(kind) || kind == grh::op::latchReadPort) {
+                if (clock) throw Missing("state-dependent clock in history for " + key);
+                const auto state = partition::stateDeclaration(graph, op);
+                const auto name = graph.operationDisplayName(state);
+                if (const auto found = split.find(name); found != split.end()) {
+                    const auto type = grh::stateLogicalType(graph, state);
+                    const LogicalType scalar{ValueType::Logic, type.leafWidth(), type.isSigned, type.domain, {}};
+                    for (const auto& lane : found->second) resolve(lane, scalar);
+                } else if (bindings.contains(name)) {
+                    resolve(name, grh::stateLogicalType(graph, state));
+                } else if (!states.contains(state) && planned.insert(state).second) {
+                    order.push_back(state);
+                }
+            }
+            for (auto arg : graph.opOperands(op)) self(self, arg, clock);
+        };
+        order.push_back(root);
+        planned.insert(root);
+        for (std::size_t n = 0; n < order.size(); ++n) {
+            const auto state = order[n];
+            const auto type = grh::stateLogicalType(graph, state);
+            const auto init = grh::stateInitSpec(graph, state);
+            if (graph.opKind(state) != grh::op::registerDecl || type.kind != ValueType::Logic ||
+                type.domain != LogicDomain::TwoState || init.size() != 1 ||
+                init.front().random || init.front().seed || init.front().start.value_or(0) != 0 ||
+                (init.front().kind != grh::InitKind::Constant &&
+                 (init.front().kind != grh::InitKind::Fill || type.shape.empty() ||
+                  init.front().count.value_or(type.width / type.leafWidth()) != type.width / type.leafWidth())))
+                throw Missing("no deterministic initial value for history of " + graph.operationDisplayName(state));
+            for (const auto writer : writers[state]) {
+                const auto args = graph.opOperands(writer);
+                for (std::size_t i = 0; i < args.size(); ++i) visit(visit, args[i], i == 0);
+            }
+        }
+        for (const auto state : order) {
+            const auto type = grh::stateLogicalType(graph, state);
+            const auto init = grh::stateInitSpec(graph, state);
+            const auto member = "history_" + number(state.index);
+            if (init.front().kind == grh::InitKind::Fill) {
+                const LogicalType leaf{ValueType::Logic, type.leafWidth(), type.isSigned, type.domain, {}};
+                fields.push_back(privateType(type) + " " + member + "{};");
+                fillHistory.push_back(member + ".fill(" + literal(init.front().value, leaf) + ");");
+            } else {
+                fields.push_back(privateType(type) + " " + member + " = " + literal(init.front().value, type) + ";");
+            }
+            states.emplace(state, StateShape{type, member, 0});
+            replay.push_back(state);
+            historyMembers.push_back(member);
+        }
+    }
+
+    void historyUpdates() {
+        for (const auto state : replay) {
+            auto& ports = writers[state];
+            std::ranges::stable_sort(ports, {}, [&](OperationId op) {
+                return readAttribute<int64_t>(graph, op, "writerOrder").value_or(0);
+            });
+            for (const auto op : ports) {
+                for (auto arg : graph.opOperands(op)) require(history, arg);
+                const Lowering lower(graph, Phase::Output, names, names, states, boundaries, activity);
+                update.push_back(lower.write(op, true, {}, {}, false, false, states.at(state).member));
+            }
+        }
+    }
+
+    std::string stateCell(OperationId op, Cone& cone, OperationId read = {}) {
+        const auto type = grh::stateLogicalType(graph, op);
+        const auto key = graph.operationDisplayName(op);
+        if (const auto it = split.find(key); it != split.end()) {
+            const auto& lanes = it->second;
+            const auto width = type.leafWidth();
+            if (type.shape.empty() || width <= 0 || type.width / width != static_cast<int64_t>(lanes.size()))
+                throw Missing("invalid split layout " + key);
+            const LogicalType scalar{ValueType::Logic, width, type.isSigned, type.domain, {}};
+            const auto member = "array_" + number(op.index);
+            // A static projection can survive after other lanes were deleted.
+            // Restrict the copy only while every index is provably in bounds.
+            std::size_t first = 0, length = lanes.size();
+            if (read) {
+                const auto indices = graph.opOperands(read);
+                for (std::size_t i = 0; i < indices.size() && i < type.shape.size(); ++i) {
+                    const auto index = detail::boundedSimulationConstantIndex(graph, indices[i]);
+                    const auto extent = static_cast<std::size_t>(type.shape[i]);
+                    if (!index || *index >= extent) break;
+                    length /= extent;
+                    first += length * *index;
+                }
+            }
+            auto& copied = cone.arrays[op];
+            if (copied.empty()) copied.resize(lanes.size());
+            if (states.emplace(op, StateShape{type, member, 0}).second)
+                fields.push_back(privateType(type) + " " + member + "{};");
+            for (std::size_t i = first; i < first + length; ++i) {
+                if (copied[i]) continue;
+                cone.code.push_back(member + "[" + number(i) + "] = " + resolve(lanes[i], scalar) + ";");
+                copied[i] = true;
+            }
+            return member;
+        }
+        if (auto found = states.find(op); found != states.end()) return found->second.member;
+        if (keepHistory && !bindings.contains(key)) {
+            planHistory(op);
+            return states.at(op).member;
+        }
+        auto member = resolve(key, type);
+        states.emplace(op, StateShape{type, member, 0});
+        return member;
+    }
+
+    std::string traceCell(ValueId id, const LogicalType& type) {
+        auto& [pool, count] = pools[privateType(type)];
+        if (pool.empty()) pool = "net" + number(pools.size());
+        if (id.index >= traceSlots.size()) traceSlots.resize(std::size_t(id.index) + 1);
+        traceSlots[id.index] = count;
+        return pool + "[" + number(count++) + "]";
+    }
+
+    struct TraceRange {
+        std::string_view cell, pool;
+        std::size_t slot, bytes, count = 1;
+    };
+
+    // Coalesce adjacent elements of the same generated array. Compare in
+    // place so the common hit path does not build or copy a temporary key.
+    std::string traceGuard(std::vector<TraceRange>& sources) {
+        if (sources.empty()) return "if (reuseTrace) break;\n";
+        std::ranges::sort(sources, [](const auto& a, const auto& b) {
+            if (a.pool != b.pool) return a.pool < b.pool;
+            return a.pool.empty() ? a.cell < b.cell : a.slot < b.slot;
+        });
+        std::string fits, same, save;
+        const auto base = traceBytes;
+        for (std::size_t i = 0; i < sources.size();) {
+            auto& range = sources[i++];
+            while (i < sources.size() && !range.pool.empty() && sources[i].pool == range.pool &&
+                   sources[i].slot == range.slot + range.count) {
+                range.bytes += sources[i++].bytes;
+                ++range.count;
+            }
+            const auto cell = std::string(range.cell);
+            const auto bytes = number(range.bytes);
+            const auto args = "prior + " + number(traceBytes - base) + ", &" + cell + ", " + bytes;
+            if (!fits.empty()) fits += " && ";
+            fits += "sizeof(" + cell + ") * " + number(range.count) + " == " + bytes;
+            same += " && !std::memcmp(" + args + ")";
+            save += "std::memcpy(" + args + ");\n";
+            traceBytes += range.bytes;
+        }
+        // _BitInt storage sizes are ABI dependent. On mismatch, always run.
+        return "if constexpr (" + fits + ") {\nauto* prior = traceCache + " + number(base) +
+               ";\nif (reuseTrace" + same + ") break;\n" + save + "}\n";
+    }
+
+    // Every net has one definition in postorder. A block can reuse all of its
+    // outputs when its incoming values and the live states it reads are equal.
+    // Bound both the gather cost and the per-observer working set.
+    void cacheTraceBlocks(std::vector<std::size_t>& defined) {
+        for (std::size_t i = 0; i < traceOrder.size(); ++i)
+            if (traceOrder[i]) defined[traceOrder[i].index] = i;
+        for (std::size_t start = 0; start < trace.code.size(); start += chunk) {
+            const auto end = std::min(start + chunk, trace.code.size());
+            std::vector<TraceRange> sources;
+            std::size_t bytes = 0, work = 0;
+            const auto include = [&](const std::string& name, const LogicalType& type, ValueId net = {}) {
+                if (type.kind != ValueType::Logic || type.width <= 0 || type.width > 2048) return false;
+                if (std::ranges::find(sources, name, &TraceRange::cell) != sources.end()) return true;
+                const auto width = type.leafWidth();
+                const auto stride = width <= 8 ? 1 : width <= 16 ? 2 : width <= 32 ? 4 :
+                                    8 * ((width + 63) / 64);
+                // Include the entire private array, even for dynamic indexing.
+                const auto size = std::size_t(type.width / width) * stride;
+                TraceRange range{name, {}, 0, size};
+                if (net) {
+                    range.pool = pools.at(privateType(type)).first;
+                    range.slot = traceSlots.at(net.index);
+                }
+                sources.push_back(range);
+                bytes += size;
+                return bytes <= 256 && sources.size() <= 32;
+            };
+            bool safe = true;
+            for (auto i = start; i < end && safe; ++i) {
+                const auto id = i < traceOrder.size() ? traceOrder[i] : ValueId{};
+                if (!id) {
+                    // Port refreshes and split-state lane copies must always run.
+                    safe = trace.code[i].empty();
+                    continue;
+                }
+                ++work;
+                const auto op = graph.valueDef(id);
+                const auto kind = graph.opKind(op);
+                if (grh::isRegisterReadPortKind(kind) || kind == grh::op::latchReadPort) {
+                    const auto& state = states.at(partition::stateDeclaration(graph, op));
+                    safe = state.member.starts_with("live.") && include(state.member, state.type);
+                }
+                for (const auto arg : graph.opOperands(op)) {
+                    if (!inputs.contains(arg) && defined[arg.index] >= start) continue;
+                    if (!include(names.at(arg), graph.valueLogicalType(arg), arg)) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if (!safe || work < 32 || sources.size() * 8 > work) continue;
+            trace.code[start].insert(0, traceGuard(sources));
+        }
+    }
+
+    // Postorder is also the sampling order. Only exported values and values
+    // crossing a method boundary need persistent storage. In particular, don't
+    // publish millions of single-use arithmetic temporaries into Data.
+    void lowerTrace() {
+        if (traceOrder.empty()) return;
+        std::vector<std::size_t> lastUse;
+        for (const auto id : traceOrder)
+            if (id && id.index >= lastUse.size()) lastUse.resize(std::size_t(id.index) + 1);
+        for (std::size_t i = traceOrder.size(); i-- > 0;) {
+            const auto id = traceOrder[i];
+            if (!id) continue; // Already emitted input or split-state copy.
+            if (names.at(id).empty() && !lastUse[id.index]) {
+                // A later missing operand made this entire branch unavailable.
+                traceOrder[i] = {};
+                continue;
+            }
+            for (const auto arg : graph.opOperands(graph.valueDef(id))) {
+                if (!inputs.contains(arg) && !lastUse[arg.index]) lastUse[arg.index] = i + 1;
+            }
+        }
+        const Lowering lower(graph, Phase::Output, names, names, states, boundaries, activity);
+        for (std::size_t i = 0; i < traceOrder.size(); ++i) {
+            const auto id = traceOrder[i];
+            if (!id) continue;
+            auto& var = names.at(id);
+            auto& code = trace.code[i];
+            const auto op = graph.valueDef(id);
+            if (var.empty()) {
+                const auto type = graph.valueLogicalType(id);
+                if (type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64 &&
+                    (lastUse[id.index] - 1) / chunk == i / chunk) {
+                    var = "tmp" + number(i % chunk);
+                    code = privateType(type) + " " + var + "{};\n";
+                } else {
+                    var = traceCell(id, type);
+                }
+            }
+            if (auto build = lower.assembly(op, "assembly"))
+                code += "{\n" + declareAssembly(*build, "assembly") + lower.publish(id, "assembly") + "}\n";
+            else
+                code += lower.make(op).code;
+        }
+        cacheTraceBlocks(lastUse);
+    }
+
+    std::string require(Cone& cone, ValueId value) {
+        if (cone.done.contains(value)) return names.at(value);
+        if (auto it = failed.find(value); it != failed.end()) throw Missing(it->second);
+        if (!pending.insert(value).second) throw Missing("combinational loop");
+        try {
+            const auto type = graph.valueLogicalType(value);
+            auto var = "v" + number(value.index);
+            // Keep the shared declaration small even for millions of intermediates.
+            if (names.contains(value)) var = names.at(value);
+            else if (&cone == &trace) var = inputs.contains(value) ? traceCell(value, type) : "";
+            std::string code;
+            if (auto input = inputs.find(value); input != inputs.end()) {
+                code = inputCode(input->second, var, type, "", nullptr, false);
+            } else {
+                const auto op = graph.valueDef(value);
+                if (!op) throw Missing("unbound " + graph.valueDisplayName(value));
+                const auto kind = graph.opKind(op);
+                if (kind == sim::op::dpicCall || kind == sim::op::systemFunction ||
+                    partition::isWrite(kind) || graph.opResults(op).size() != 1)
+                    throw Missing("cannot replay " + std::string(toString(kind)));
+                if (grh::isRegisterReadPortKind(kind) || kind == grh::op::latchReadPort) {
+                    stateCell(partition::stateDeclaration(graph, op), cone, op);
+                    stateDependent.insert(value);
+                }
+                for (auto arg : graph.opOperands(op)) {
+                    require(cone, arg);
+                    if (stateDependent.contains(arg)) stateDependent.insert(value);
+                }
+                if (kind == sim::op::edgeDetect) {
+                    if (&cone == &trace) throw Missing("edge event has no stable waveform value");
+                    const auto signal = names.at(graph.opOperands(op).front());
+                    const auto mode = readAttribute<std::string>(graph, op, "edge").value();
+                    const bool replayEdge = &cone == &history;
+                    const auto previous = (replayEdge ? "history_prev_" : "prev_") + var;
+                    const auto now = condition(signal);
+                    if (replayEdge) {
+                        fields.push_back("std::uint8_t " + previous + "{};");
+                        historyMembers.push_back(previous);
+                    } else if (!declared.contains(value)) fields.push_back("bool " + previous + "{};");
+                    const auto test = mode == "posedge" ? "!" + previous + " && " + now :
+                                      mode == "negedge" ? previous + " && !(" + now + ")" :
+                                      previous + " != (" + now + ")";
+                    const bool async = readAttribute<bool>(graph, op, "initialAsyncReset").value_or(false);
+                    const auto prefix = async ? "(" : replayEdge ? "steps && (" : "seeded && (";
+                    code = var + " = " + prefix + test + ");\n" +
+                           previous + " = " + now + ";\n";
+                } else if (&cone == &trace) {
+                    traceOrder.resize(cone.code.size());
+                    traceOrder.push_back(value);
+                } else {
+                    names.emplace(value, var);
+                    const Lowering lower(graph, Phase::Output, names, names, states, boundaries, activity);
+                    if (auto build = lower.assembly(op, "assembly"))
+                        code = "{\n" + declareAssembly(*build, "assembly") + lower.publish(value, "assembly") + "}\n";
+                    else
+                        code = lower.make(op).code;
+                }
+            }
+            names.emplace(value, var);
+            if (&cone != &trace && declared.insert(value).second)
+                fields.push_back(privateType(type) + " " + var + "{};");
+            cone.code.push_back(std::move(code));
+            pending.erase(value);
+            cone.done.insert(value);
+            return var;
+        } catch (const Missing& error) {
+            pending.erase(value);
+            failed.emplace(value, error.what());
+            throw;
+        }
+    }
+    ValueSet declared;
+
+    void site(OperationId op, std::string label) {
+        const auto args = graph.opOperands(op);
+        if (args.size() != 3) throw std::invalid_argument("Malformed coverage site");
+        auto path = graph.operationDisplayName(op);
+        const auto leaf = path.rfind("$__grh_cov_site_");
+        label += "\t" + (leaf == path.npos ? "-" : dotted(path.substr(0, leaf)));
+        const auto edge = readAttribute<bool>(graph, op, "eventDriven").value_or(false);
+        const auto initial = readAttribute<std::string>(graph, op, "procKind") == "initial";
+        try {
+            auto predicate = condition(require(edge || initial ? before : after, args[2]));
+            if (edge) predicate = condition(require(before, args[0])) + " && " + predicate;
+            if (initial) predicate = "live.runtime_.evaluationCount() == 0 && " + predicate;
+            // An internal reset or divided clock can change as the DUT settles.
+            // Advance that detector again at the output boundary, so a transition
+            // is attributed to the current inputs and never to the next step.
+            std::string settled;
+            if (edge && stateDependent.contains(args[0])) {
+                const auto fire = require(after, args[0]);
+                settled = condition(fire) + " && " + condition(require(after, args[2]));
+            }
+            const auto id = number(slots++);
+            initialize.push_back("counts.define(" + id + ", " + quoteCpp(label) + ");");
+            (edge || initial ? hits : samples).push_back("counts.count(" + id + ", " + predicate + ");");
+            if (!settled.empty()) samples.push_back("counts.count(" + id + ", " + settled + ");");
+        } catch (const Missing& error) {
+            unavailable.push_back(label + "\t" + error.what());
+        }
+    }
+
+    void machine(OperationId op, const std::string& path, const std::string& spec) {
+        const auto type = grh::stateLogicalType(graph, op);
+        if (!type.shape.empty() || type.kind != ValueType::Logic || type.width < 1 || type.width > 64)
+            throw std::invalid_argument("FSM register must have 1..64 bits: " + path);
+        std::istringstream values(spec);
+        std::string codes;
+        for (std::string item; std::getline(values, item, ',');) {
+            std::uint64_t code = 0;
+            const auto [end, error] = std::from_chars(item.data(), item.data() + item.size(), code);
+            if (error != std::errc{} || end != item.data() + item.size() || (type.width < 64 && (code >> type.width)))
+                throw std::invalid_argument("Invalid FSM state for " + path);
+            codes += number(code) + "ULL,";
+        }
+        const auto cell = stateCell(op, after);
+        const auto id = number(slots++);
+        initialize.push_back("counts.define(" + id + ", " + quoteCpp("fsm\t-\t-\t" + path) + ", {" + codes + "});");
+        samples.push_back("counts.visit(" + id + ", static_cast<std::uint64_t>(" + cell + "));");
+    }
+
+    void findSites() {
+        if (const auto* specs = std::getenv("WOLVRIX_GRHSIM_FSMS")) {
+            std::istringstream list(specs);
+            for (std::string spec; std::getline(list, spec);) {
+                const auto cut = spec.find('=');
+                machines.emplace(spec.substr(0, cut), spec.substr(cut + 1));
+            }
+        }
+        constexpr std::string_view prefix = "__grh_cov_";
+        for (const auto op : graph.operations()) {
+            const auto kind = graph.opKind(op);
+            if (kind == sim::op::systemTask) {
+                const auto task = readAttribute<std::string>(graph, op, "name");
+                if (task && task->starts_with(prefix)) site(op, task->substr(prefix.size()));
+            } else if (kind == grh::op::registerDecl) {
+                const auto path = dotted(graph.operationDisplayName(op));
+                if (auto spec = machines.find(path); spec != machines.end()) {
+                    machine(op, path, spec->second);
+                    machines.erase(spec);
+                } else if (auto codes = readAttribute<std::string>(graph, op, "grhsimFsmStates")) {
+                    try { machine(op, path, *codes); }
+                    catch (const Missing& error) { unavailable.push_back("fsm\t-\t-\t" + path + "\t" + error.what()); }
+                }
+            }
+        }
+        if (!machines.empty()) throw std::invalid_argument("No FSM register named " + machines.begin()->first);
+        if (!slots) throw std::invalid_argument("No reconstructible coverage sites. Check module filters or supply --fsm");
+        for (const auto& gap : unavailable) {
+            const auto id = number(slots++);
+            initialize.push_back("counts.define(" + id + ", " + quoteCpp("unavailable-" + gap) + ");");
+        }
+    }
+
+    void findNets() {
+        std::istringstream options(std::getenv("WOLVRIX_GRHSIM_NETS"));
+        const bool hidePrivate = std::getenv("WOLVRIX_GRHSIM_HIDE_UNDERSCORE") != nullptr;
+        Code patterns;
+        for (std::string pattern; std::getline(options, pattern);) patterns.push_back(pattern);
+        std::vector<bool> matched(patterns.size());
+        std::map<std::string, ValueId> selected;
+        auto select = [&](const std::string& path, ValueId value) {
+            if (hidePrivate && (path.starts_with("_") || path.find("._") != std::string::npos)) return;
+            const auto type = graph.valueLogicalType(value);
+            if (type.kind != ValueType::Logic || type.width <= 0) return;
+            for (std::size_t i = 0; i < patterns.size(); ++i) {
+                if (fnmatch(patterns[i].c_str(), path.c_str(), 0)) continue;
+                matched[i] = true;
+                if (auto [it, fresh] = selected.emplace(path, value); !fresh && it->second != value)
+                    throw std::invalid_argument("Ambiguous trace path " + path);
+            }
+        };
+        if (auto aliases = graph.metadata("grhsim.debugPorts")) {
+            const auto& ports = std::get<Code>(*aliases);
+            for (std::size_t i = 0; i < ports.size(); i += 2) {
+                const ValueId value{static_cast<uint32_t>(std::stoul(ports.at(i + 1))), 0, graph.id()};
+                select(ports[i], value);
+            }
+        }
+        // Register reads need not carry the source symbol themselves. A whole
+        // register read also recovers the original array above split fields.
+        for (const auto op : graph.operations()) {
+            const auto kind = graph.opKind(op);
+            if ((!grh::isRegisterReadPortKind(kind) && kind != grh::op::latchReadPort) ||
+                !graph.opOperands(op).empty() || graph.opResults(op).size() != 1) continue;
+            const auto state = partition::stateDeclaration(graph, op);
+            if (!graph.operationSymbol(state).valid()) continue;
+            const auto path = dotted(graph.operationDisplayName(state));
+            if (!selected.contains(path)) select(path, graph.opResults(op).front());
+        }
+        for (const auto value : graph.values()) {
+            if (!graph.valueSymbol(value).valid() || graph.valueIsInput(value) ||
+                graph.valueIsOutput(value) || graph.valueIsInout(value) || !graph.valueDef(value)) continue;
+            if (!graph.isDeclaredSymbol(graph.valueSymbol(value))) continue;
+            select(dotted(graph.valueDisplayName(value)), value);
+        }
+        for (std::size_t i = 0; i < patterns.size(); ++i)
+            if (!matched[i] && patterns[i] != "*") throw std::invalid_argument("No internal net matches " + patterns[i]);
+        // Keep trace locals out of coverage and history, which run at other phases.
+        ValueNames saved;
+        saved.swap(names);
+        Code scopes;
+        for (const auto& [path, value] : selected) {
+            try {
+                require(trace, value);
+                auto& cell = names.at(value);
+                if (cell.empty()) cell = traceCell(value, graph.valueLogicalType(value));
+                Code next{"nets"};
+                std::string_view leaf(path);
+                for (auto dot = leaf.find('.'); dot != leaf.npos; dot = leaf.find('.')) {
+                    if (dot) next.emplace_back(leaf.substr(0, dot));
+                    leaf.remove_prefix(dot + 1);
+                }
+                std::size_t shared = 0;
+                while (shared < scopes.size() && shared < next.size() && scopes[shared] == next[shared]) ++shared;
+                for (auto i = shared; i < scopes.size(); ++i) connect.push_back("wave.leaveScope();");
+                for (auto i = shared; i < next.size(); ++i)
+                    connect.push_back("wave.enterScope(" + quoteCpp(next[i]) + ");");
+                scopes = std::move(next);
+                const auto type = graph.valueLogicalType(value);
+                const auto& pool = pools.at(privateType(type)).first;
+                connect.push_back("wave.add(" + cell + ", " + quoteCpp(leaf) + ", " +
+                                  number(type.leafWidth()) + ", " + pool + ");");
+            } catch (const Missing& error) {
+                unavailable.push_back("net\t-\t-\t" + path + "\t" + error.what());
+            }
+        }
+        if (!selected.empty() && connect.empty()) throw std::invalid_argument("No selected net can be reconstructed");
+        for (std::size_t i = 0; i < scopes.size(); ++i) connect.push_back("wave.leaveScope();");
+        lowerTrace();
+        names.swap(saved);
+    }
+
+    // Keep the observer's scratch space and all work outside the model's Impl.
+    std::filesystem::path parts;
+    std::string dataType;
+    std::size_t part = 0;
+
+    void method(std::ostream& out, std::string name, const Code& code, bool wave = false) {
+        const std::string arg = wave ? "grh_runtime::Waveform& wave" : "";
+        constexpr std::size_t perFile = 16384;
+        // Amortize dispatch while keeping each trace block independently
+        // skippable and its temporary names local to that block.
+        constexpr std::size_t traceBatch = 8 * chunk;
+        static_assert(perFile % traceBatch == 0);
+        const bool tracing = &code == &trace.code;
+        const auto step = tracing ? traceBatch : chunk;
+        std::ofstream file;
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        for (std::size_t i = 0; i < code.size(); i += step) {
+            if (!parts.empty() && code.size() >= perFile) {
+                if (i % perFile == 0) {
+                    if (file.is_open()) file.close();
+                    file.open(parts.string() + number(part++) + ".cpp");
+                    file << "#include \"" << parts.filename().string() << ".hpp\"\n";
+                }
+                out << "    void " << name << i << "(" << arg << ");\n";
+                file << "void " << dataType << "::" << name << i << "(" << arg << ") {\n";
+            } else {
+                out << "    void " << name << i << "(" << arg << ") {\n";
+            }
+            std::ostream& body = file.is_open() ? file : out;
+            for (auto start = i; start < std::min(i + step, code.size()); start += chunk) {
+                if (tracing) body << "        do {\n";
+                for (auto j = start; j < std::min(start + chunk, code.size()); ++j)
+                    body << "        " << code[j] << '\n';
+                if (tracing) body << "        } while (false);\n";
+            }
+            body << "    }\n";
+        }
+        if (file.is_open()) file.close();
+        out << "    void " << name << "(" << arg << ") {\n";
+        for (std::size_t i = 0; i < code.size(); i += step)
+            out << "        " << name << i << "(" << (wave ? "wave" : "") << ");\n";
+        out << "    }\n";
+    }
+
+public:
+    Reconstruction(const Graph& graph, const std::filesystem::path& path) : graph(graph) {
+        std::ifstream file(path);
+        if (!file) throw std::runtime_error("Missing GRHSIM storage bindings");
+        Binding record;
+        std::string key;
+        while (file >> record.kind >> std::quoted(key) >> std::quoted(record.value) >> std::quoted(record.type)) {
+            if (record.kind == "lane") split[key].push_back(record.value);
+            else bindings.insert_or_assign(key, record);
+        }
+        if (!file.eof()) throw std::runtime_error("Invalid GRHSIM storage bindings");
+        for (const auto& port : graph.inputPorts()) inputs.emplace(port.value, "dut." + identifier(port.name));
+        activity.perfCounters = false;
+        if (keepHistory) {
+            for (const auto op : graph.operations()) {
+                if (!partition::isWrite(graph.opKind(op))) continue;
+                const auto state = partition::stateDeclaration(graph, op);
+                if (!bindings.contains(graph.operationDisplayName(state))) writers[state].push_back(op);
+            }
+        }
+        if (coverage) findSites();
+        if (nets) findNets();
+        if (!replay.empty()) historyUpdates();
+    }
+
+    void write(const std::filesystem::path& dir) {
+        const auto top = identifier(graph.symbol());
+        const auto model = "GrhSIM_" + top;
+        const auto stem = "grhsim_" + top;
+        const auto debug = model + "::Debug";
+        std::ofstream header, out, report;
+        for (auto* file : {&header, &out, &report}) file->exceptions(std::ios::failbit | std::ios::badbit);
+        header.open(dir / (stem + ".hpp"), std::ios::app);
+        if (!replay.empty()) header << "\n#include <functional>\n#define WOLVRIX_GRHSIM_DEBUG_HISTORY 1\n";
+        header << "\nclass " << debug << " {\n    struct Data;\n    std::unique_ptr<Data> data_;\npublic:\n"
+               << "    explicit Debug(" << model << "& dut);\n    ~Debug();\n    void eval();\n";
+        if (!replay.empty()) header << "    void transfer_history(const std::function<void(void*, std::size_t)>& transfer, bool loading);\n";
+        if (coverage) header << "    void configure_coverage(bool enabled);\n    void reset_coverage();\n"
+                                "    void write_coverage(const char* path) const;\n    void resync();\n";
+        if (nets) header << "    void configure_waveform(bool enabled, const char* path = nullptr);\n"
+                            "    void dump_waveform(std::uint64_t time);\n";
+        header << "};\n";
+        header.close();
+        report.open(dir / "debug-unavailable.tsv");
+        report << "kind\tsource\tarm\tinstance\treason\n";
+        for (const auto& line : unavailable) report << line << '\n';
+        report.close();
+
+        if (trace.code.size() >= 16384 || connect.size() >= 16384) {
+            parts = dir / (stem + "_debug");
+            dataType = debug + "::Data";
+        }
+        out.open(dir / (stem + (parts.empty() ? "_debug.cpp" : "_debug.hpp")));
+        out << "#include \"" << stem << "_internal.hpp\"\n";
+        if (!replay.empty()) out << "#include <cstring>\n";
+        if (coverage) out << coverageRuntimeHeader;
+        out << "\nstruct " << debug << "::Data {\n    " << model << "& dut;\n"
+            << "    " << model << "::Impl& live;\n";
+        for (const auto& field : fields) out << "    " << field << '\n';
+        for (const auto& [type, pool] : pools)
+            out << "    " << type << " " << pool.first << "[" << pool.second << "]{};\n";
+        if (!replay.empty()) {
+            out << "    std::uint64_t steps{};\n"
+                << "    void checkHistory() const {\n"
+                << "        if (steps != live.runtime_.evaluationCount())\n"
+                << "            throw std::logic_error(\"GRHSIM history requires Debug::eval() from initialization or a matching checkpoint\");\n"
+                << "    }\n";
+            method(out, "fillHistory", fillHistory);
+            method(out, "capture", history.code);
+            method(out, "advance", update);
+        }
+        if (coverage) {
+            out << "    grh_runtime::Coverage counts;\n    bool enabled = true, seeded = false;\n";
+            method(out, "initialize", initialize);
+            method(out, "before", before.code);
+            method(out, "hit", hits);
+            method(out, "after", after.code);
+            method(out, "sample", samples);
+        }
+        if (nets) {
+            out << "    bool reuseTrace = false, traceReady = false;\n";
+            if (traceBytes) out << "    unsigned char traceCache[" << traceBytes << "];\n";
+            method(out, "connect", connect, true);
+            method(out, "trace", trace.code);
+            out << "    bool attached = false;\n";
+        }
+        out << "    explicit Data(" << model << "& d) : dut(d), live(*d.impl_) {"
+            << (replay.empty() ? "" : " fillHistory(); ")
+            << (coverage ? " initialize(); " : "") << "}\n};\n";
+        if (!parts.empty()) {
+            out.close();
+            out.open(dir / (stem + "_debug.cpp"));
+            out << "#include \"" << stem << "_debug.hpp\"\n";
+        }
+        out << debug << "::Debug(" << model << "& d) : data_(std::make_unique<Data>(d)) {}\n"
+            << debug << "::~Debug() {" << (nets ? " if (data_->attached) data_->dut.configure_waveform(false); " : "") << "}\n"
+            << "void " << debug << "::eval() {\n    auto& d = *data_;\n";
+        if (coverage) out << "    if (d.enabled) { d.before(); d.hit(); }\n";
+        if (!replay.empty()) out << "    d.checkHistory(); d.capture();\n";
+        out << "    d.dut.eval();\n";
+        if (!replay.empty()) out << "    d.advance(); ++d.steps;\n";
+        if (coverage) out << "    if (d.enabled) { d.after(); d.sample(); d.seeded = true; }\n";
+        out << "}\n";
+        if (!replay.empty()) {
+            out << "void " << debug << "::transfer_history(const std::function<void(void*, std::size_t)>& transfer, bool loading) {\n"
+                << "    auto& d = *data_;\n    if (!loading) d.checkHistory();\n";
+            // Store the ordered layout so a different observer fails before reading its payload.
+            for (const auto& name : historyMembers) {
+                out << "    { char expected[] = \"" << name << "\"; char actual[sizeof(expected)];\n"
+                    << "      std::memcpy(actual, expected, sizeof(actual)); transfer(actual, sizeof(actual));\n"
+                    << "      if (std::memcmp(actual, expected, sizeof(actual))) throw std::runtime_error(\"GRHSIM history layout mismatch\"); }\n";
+            }
+            out << "    transfer(&d.steps, sizeof(d.steps));\n    d.checkHistory();\n";
+            for (const auto& name : historyMembers)
+                out << "    transfer(&d." << name << ", sizeof(d." << name << "));\n";
+            if (coverage) out << "    if (loading) resync();\n";
+            out << "}\n";
+        }
+        if (coverage) {
+            out << "void " << debug << "::resync() {\n"
+                << "    data_->counts.discontinue();\n    data_->before();\n"
+                << "    data_->seeded = data_->live.runtime_.evaluationCount() != 0;\n}\n"
+                << "void " << debug << "::configure_coverage(bool enabled) {\n"
+                << "    if (enabled && !data_->enabled) resync();\n    data_->enabled = enabled;\n}\n"
+                << "void " << debug << "::reset_coverage() { data_->counts.clear(); }\n"
+                << "void " << debug << "::write_coverage(const char* path) const { data_->counts.write(path); }\n";
+        }
+        if (nets) {
+            out << "void " << debug << "::configure_waveform(bool enabled, const char* path) {\n"
+                << "    auto& d = *data_;\n    d.dut.configure_waveform(enabled, path);\n"
+                << "    d.traceReady = false;\n    d.attached = d.dut.waveform_enabled();\n"
+                << "    if (d.attached) d.connect(*d.live.grh_waveform_);\n}\n"
+                << "void " << debug << "::dump_waveform(std::uint64_t time) {\n"
+                << (replay.empty() ? "" : "    if (data_->attached) data_->checkHistory();\n")
+                << "    if (data_->attached) {\n"
+                << "        data_->reuseTrace = std::exchange(data_->traceReady, false);\n"
+                << "        data_->trace();\n        data_->traceReady = true;\n"
+                << "        data_->dut.dump_waveform(time);\n    }\n}\n";
+        }
+        out.close();
+    }
+};
+} // namespace
+
+void writeReconstruction(const core::Graph& graph, const std::filesystem::path& bindings,
+                         const std::filesystem::path& output) {
+    Reconstruction(graph, bindings).write(output);
+}
+
+} // namespace wolvrix::lib::transform::emit

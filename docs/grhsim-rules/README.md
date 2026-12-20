@@ -140,6 +140,10 @@
 | `--from-simplify`、`--from-partition`、`--resume-from-flat-grh`、`--[no-]roundtrip-verify` | 默认关 | 简化或分图检查点重放、扁平 GRH 恢复及往返核对，见[计划校验](emit-rules.md#校验清单) | — |
 | `WOLVRIX_GRHSIM_COUNTS_PATH`、`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET`、`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` | 空、0、1 | 运行时快照目录前缀与周期对齐，E-09 | — |
 | `WOLVRIX_GRHSIM_WAVEFORM` | 生成时默认关，设为 `1` 启用 | 生成独立的 FST 波形接口，运行时显式打开并按需采样，E-01 | — |
+| `-reconstruct` | 关 | 从另一份前端图和主模型的状态映射生成独立调试代码，E-01 | `grhsim-emit` |
+| `WOLVRIX_GRHSIM_BINDINGS`、`WOLVRIX_GRHSIM_DEEP_TRACE` | 关 | 发布脚本内部使用，记录主模型状态映射并生成 FST 层级方法，E-01 | — |
+| `WOLVRIX_GRHSIM_HIDE_UNDERSCORE` | 关 | 发布脚本在 `default` 波形等级设置，跳过路径中有下划线开头字段的内部重建信号，E-01 | — |
+| `WOLVRIX_GRHSIM_COVERAGE`、`WOLVRIX_GRHSIM_COVERAGE_MODULES`、`WOLVRIX_GRHSIM_FSMS`、`WOLVRIX_GRHSIM_HISTORY`、`WOLVRIX_GRHSIM_NETS` | 关 | 重建时选择覆盖类型、模块、寄存器状态域、内部波形路径，E-01 | — |
 | `WOLVRIX_GRHSIM_SNAPSHOT` | 生成时默认关，设为 `1` 启用 | 生成模型状态的保存和恢复接口，E-01 | — |
 | `GRHSIM_MODEL_PCH`、`CXX`、`CXXFLAGS`、`CPPFLAGS`、`AR` | 见发射表 | 生成模型的构建入口，E-25 | — |
 

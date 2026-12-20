@@ -2,6 +2,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "mixed.hpp"
+#include "coverage.hpp"
 
 #include "slang/analysis/AnalysisManager.h"
 #include "slang/ast/ASTVisitor.h"
@@ -2273,6 +2274,34 @@ struct StmtLowererState {
     std::vector<LoopFlowContext> loopFlowStack;
     std::optional<std::string> loopControlFailure;
     EventContext eventContext;
+    std::string_view coverageOptions;
+
+    bool covers(std::string_view kind) const
+    {
+        return coverageOptions.find(kind) != std::string_view::npos &&
+               eventContext.procKind != ProcKind::Final;
+    }
+
+    // Keep the path predicate as data so an unreachable arm remains in the denominator.
+    void probe(std::string_view kind, slang::SourceLocation where, ExprNodeId path,
+               std::string_view arm = "-")
+    {
+        const auto loc = describeFileLocation(where, true);
+        if (loc.empty()) return;
+        SystemTaskStmt task;
+        task.name = "__grh_cov_" + std::string(kind) + "\t" + loc + "\t" + std::string(arm);
+        task.args.push_back(ensureGuardExpr(path, where));
+        recordMessage(std::move(task), kInvalidPlanIndex, where);
+    }
+
+    void addStateCode(PlanSymbolId symbol, uint32_t width, const slang::ConstantValue& constant)
+    {
+        if (!symbol.valid() || !width || width > 64 || !constant.isInteger() || constant.integer().hasUnknown())
+            return;
+        auto bits = constant.integer().resize(width);
+        bits.setSigned(false);
+        if (auto value = bits.as<uint64_t>()) lowering.fsmStates[symbol.index].push_back(*value);
+    }
 
     StmtLowererState(ModulePlan& plan, ConvertDiagnostics* diagnostics, LoweringPlan& lowering,
                      uint32_t maxLoopIterations)
@@ -2281,6 +2310,18 @@ struct StmtLowererState {
           lowering(lowering),
           maxLoopIterations(maxLoopIterations)
     {
+        if (plan.body) coverageOptions = ::wolvrix::lib::ingest::moduleCoverage(plan.body->getDefinition().name);
+        if (covers("fsm"))
+        {
+            for (const auto& [symbol, id] : plan.signalBySlangSymbol)
+            {
+                const auto* variable = symbol->as_if<slang::ast::VariableSymbol>();
+                if (!variable) continue;
+                if (auto* type = variable->getType().getCanonicalType().as_if<slang::ast::EnumType>())
+                    for (const auto& member : type->values())
+                        addStateCode(id, type->getBitWidth(), member.getValue());
+            }
+        }
     }
 
     const PortInfo* findPortBySymbol(PlanSymbolId symbol) const
@@ -2759,6 +2800,8 @@ struct StmtLowererState {
             warnDisableForkStatement(*disableFork);
             return;
         }
+        if (covers("line") && !stmt.as_if<slang::ast::EmptyStatement>())
+            probe("line", stmt.sourceRange.start(), currentGuard(stmt.sourceRange.start()));
         if (const auto* conditional = stmt.as_if<slang::ast::ConditionalStatement>())
         {
             visitConditional(*conditional);
@@ -3090,6 +3133,13 @@ struct StmtLowererState {
             }
         }
 
+        if (covers("branch"))
+        {
+            const auto loc = stmt.sourceRange.start();
+            const auto parent = currentGuard(loc);
+            probe("branch", loc, combineGuard(parent, combinedCond, loc), "true");
+            probe("branch", loc, combineGuard(parent, makeLogicNot(combinedCond, loc), loc), "false");
+        }
         visitBranches(stmt, combinedCond, &stmt.ifTrue, stmt.ifFalse);
     }
 
@@ -3238,6 +3288,24 @@ struct StmtLowererState {
 
         const bool baseUnconditional = isUnconditionalGuard(baseGuard);
         pushCaseCoverage(baseUnconditional && caseCoversAll);
+        const auto site = stmt.sourceRange.start();
+        if (covers("fsm") && plan.body)
+        {
+            const auto* selector = peelImplicit(stmt.expr);
+            const auto* named = selector ? selector->as_if<slang::ast::NamedValueExpression>() : nullptr;
+            if (named && named->type->isIntegral() && named->type->getBitstreamWidth() <= 64)
+            {
+                const auto symbol = lookupPlanSignal(plan, named->symbol);
+                if (!named->type->isEnum() && stmt.condition == slang::ast::CaseStatementCondition::Normal)
+                {
+                    slang::ast::EvalContext context(*plan.body);
+                    for (const auto& item : stmt.items)
+                        for (const auto* label : item.expressions)
+                            addStateCode(symbol, named->type->getBitWidth(), label->eval(context));
+                }
+            }
+        }
+        unsigned arm = 0;
 
         for (const auto& item : stmt.items)
         {
@@ -3261,6 +3329,9 @@ struct StmtLowererState {
                 itemGuard = makeLogicAnd(itemGuard, notPrior, stmt.sourceRange.start());
             }
 
+            if (covers("branch"))
+                probe("branch", site, combineGuard(itemGuard, currentFlowGuard(), site),
+                      "case" + std::to_string(arm++));
             pushGuard(itemGuard);
             if (item.stmt)
             {
@@ -3287,9 +3358,16 @@ struct StmtLowererState {
                 ExprNodeId notPrior = makeLogicNot(priorMatch, stmt.sourceRange.start());
                 defaultGuard = combineGuard(baseGuard, notPrior, stmt.sourceRange.start());
             }
+            if (covers("branch"))
+                probe("branch", site, combineGuard(defaultGuard, currentFlowGuard(), site), "default");
             pushGuard(defaultGuard);
             visitStatement(*stmt.defaultCase);
             popGuard();
+        }
+        else if (covers("branch") && !caseCoversAll && priorMatch != kInvalidPlanIndex)
+        {
+            const auto unmatched = combineGuard(baseGuard, makeLogicNot(priorMatch, site), site);
+            probe("branch", site, combineGuard(unmatched, currentFlowGuard(), site), "no-match");
         }
         popCaseCoverage();
     }
@@ -3303,6 +3381,7 @@ struct StmtLowererState {
         }
         const ControlDomain saved = domain;
         domain = ControlDomain::Combinational;
+        if (covers("line")) probe("line", net.location, kInvalidPlanIndex);
         if (isStructTyped(net.getType()))
         {
             handleStructRootInitializer(lookupPlanSignal(plan, net), net.getType(), *init,
@@ -7936,7 +8015,7 @@ private:
         return !expr.type->isFourState();
     }
 
-    std::string describeFileLocation(slang::SourceLocation location) const
+    std::string describeFileLocation(slang::SourceLocation location, bool absolute = false) const
     {
         if (!location.valid() || !plan.body)
         {
@@ -7956,6 +8035,8 @@ private:
         const auto line = sourceManager->getLineNumber(loc);
         const auto column = sourceManager->getColumnNumber(loc);
         std::string text(fileName);
+        if (absolute && !text.empty() && text.front() != '<')
+            text = std::filesystem::absolute(text).lexically_normal().string();
         text.push_back(':');
         text.append(std::to_string(line));
         text.push_back(':');
@@ -10862,6 +10943,17 @@ private:
                     return addNodeForExpr(std::move(node));
                 }
             }
+            if (const auto* member = named->symbol.as_if<slang::ast::EnumValueSymbol>())
+            {
+                const auto& constant = member->getValue();
+                if (constant.isInteger())
+                {
+                    node.kind = ExprNodeKind::Constant;
+                    node.literal = constant.integer().toString(slang::LiteralBase::Binary, true);
+                    applyExprWidthHint(node);
+                    return addNodeForExpr(std::move(node));
+                }
+            }
             node.kind = ExprNodeKind::Symbol;
             if (auto local = lookupProceduralLocal(named->symbol))
             {
@@ -11582,8 +11674,26 @@ private:
             ExprNodeId rhs = kInvalidPlanIndex;
             {
                 WidthContextScope widthScope(*this, 0);
-                lhs = lowerExpression(cond->left());
-                rhs = lowerExpression(cond->right());
+                const auto loc = expr.sourceRange.start();
+                if (covers("branch") && condId != kInvalidPlanIndex)
+                {
+                    const auto path = currentGuard(loc);
+                    const auto yes = combineGuard(path, condId, loc);
+                    const auto no = combineGuard(path, makeLogicNot(condId, loc), loc);
+                    probe("branch", loc, yes, "then");
+                    probe("branch", loc, no, "else");
+                    pushGuard(yes);
+                    lhs = lowerExpression(cond->left());
+                    popGuard();
+                    pushGuard(no);
+                    rhs = lowerExpression(cond->right());
+                    popGuard();
+                }
+                else
+                {
+                    lhs = lowerExpression(cond->left());
+                    rhs = lowerExpression(cond->right());
+                }
                 if (condId == kInvalidPlanIndex || lhs == kInvalidPlanIndex ||
                     rhs == kInvalidPlanIndex)
                 {
@@ -13100,6 +13210,8 @@ void lowerStmtContinuousAssign(const slang::ast::ContinuousAssignSymbol& assign,
 {
     const ControlDomain saved = state.domain;
     state.domain = ControlDomain::Combinational;
+    if (state.covers("line"))
+        state.probe("line", assign.getAssignment().sourceRange.start(), kInvalidPlanIndex);
     state.scanExpression(assign.getAssignment());
     state.domain = saved;
 }
@@ -14390,11 +14502,17 @@ void StmtLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
     lowering.memoryWrites.clear();
     lowering.memoryFills.clear();
 
+    lowering.fsmStates.clear();
     StmtLowererState state(plan, context_.diagnostics, lowering,
                            context_.options.maxLoopIterations);
     for (const slang::ast::Symbol& member : plan.body->members())
     {
         lowerStmtMemberSymbol(member, state);
+    }
+    for (auto& [symbol, domain] : lowering.fsmStates)
+    {
+        std::ranges::sort(domain);
+        domain.erase(std::unique(domain.begin(), domain.end()), domain.end());
     }
 }
 
@@ -20399,6 +20517,16 @@ private:
             if (isRegister)
             {
                 applyRegisterInit(op, symbol);
+                if (auto it = lowering_.fsmStates.find(symbol.index); it != lowering_.fsmStates.end())
+                {
+                    std::string codes;
+                    for (auto code : it->second)
+                    {
+                        if (!codes.empty()) codes += ',';
+                        codes += std::to_string(code);
+                    }
+                    graph_.setAttr(op, "grhsimFsmStates", codes);
+                }
             }
             storageOpBySymbol_[index] = op;
             ensureStorageReadValue(symbol, storageBySymbol_[index], location);
@@ -21588,6 +21716,8 @@ private:
             return;
         }
         graph_.setAttr(op, "name", stmt.systemTask.name);
+        if (stmt.systemTask.name.starts_with("__grh_cov_"))
+            ::wolvrix::lib::ingest::nameCoverageSite(graph_, op);
         std::vector<std::string> edges;
         edges.reserve(stmt.eventEdges.size());
         for (EventEdge edge : stmt.eventEdges)

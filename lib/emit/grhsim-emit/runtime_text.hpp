@@ -109,9 +109,19 @@ template<std::size_t Count, bool Bitwise = false, class Enable, class Data>
     return result;
 }
 
-template<class Word, std::size_t Count, class Bits>
+template<std::size_t Width, class Word, std::size_t Count, class Bits>
 void dpiPack(std::array<Word, Count>& words, const Bits& bits)
 {
+    static_assert(Count == (Width + 31) / 32 && sizeof(Bits) * 8 >= Width);
+    // DPI bit vectors are least-significant word first. Avoid a full-width
+    // variable shift per word, and never expose _BitInt padding to the host.
+    if constexpr (Width > 64 && std::endian::native == std::endian::little &&
+                  std::is_same_v<Word, std::uint32_t>) {
+        words.back() = 0;
+        std::memcpy(words.data(), &bits, (Width + 7) / 8);
+        if constexpr (Width % 32) words.back() &= (1u << (Width % 32)) - 1;
+        return;
+    }
     for (std::size_t i = 0; i < Count; ++i) {
         const auto word = static_cast<std::uint32_t>(bits >> (i * 32));
         if constexpr (std::is_same_v<Word, t_vpi_vecval>) words[i] = {word, 0};
@@ -119,10 +129,16 @@ void dpiPack(std::array<Word, Count>& words, const Bits& bits)
     }
 }
 
-template<class Bits, class Word, std::size_t Count>
-Bits dpiUnpack(const std::array<Word, Count>& words)
+template<std::size_t Width, class Bits, class Word, std::size_t Count>
+void dpiUnpack(Bits& bits, const std::array<Word, Count>& words)
 {
-    Bits bits{};
+    static_assert(Count == (Width + 31) / 32 && sizeof(Bits) * 8 >= Width);
+    bits = 0;
+    if constexpr (Width > 64 && std::endian::native == std::endian::little &&
+                  std::is_same_v<Word, std::uint32_t>) {
+        std::memcpy(&bits, words.data(), (Width + 7) / 8);
+        return;
+    }
     for (std::size_t i = 0; i < Count; ++i) {
         const auto word = [&] {
             if constexpr (std::is_same_v<Word, t_vpi_vecval>)
@@ -131,7 +147,6 @@ Bits dpiUnpack(const std::array<Word, Count>& words)
         }();
         bits |= static_cast<Bits>(word) << (i * 32);
     }
-    return bits;
 }
 
 // Descriptors borrow values only until the task returns. Deferred effects

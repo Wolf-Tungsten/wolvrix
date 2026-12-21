@@ -2072,9 +2072,15 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
             declaration += std::string(word) + "*";
             body += "std::array<" + std::string(word) + ", " +
                 number((static_cast<std::uint64_t>(type.width) + 31) / 32) + "> " + local + "{};\n";
-            if (source) body += "grh_runtime::dpiPack(" + local + ", " + value(source) + ");\n";
-            if (result) publishResults += publish(result, "grh_runtime::dpiUnpack<" +
-                privateType(type) + ">(" + local + ")");
+            const auto width = number(type.width);
+            if (source) body += "grh_runtime::dpiPack<" + width + ">(" + local + ", " +
+                clean(value(source), type) + ");\n";
+            if (result) {
+                const auto unpacked = local + "_bits";
+                publishResults += privateType(type) + " " + unpacked + ";\n" +
+                    "grh_runtime::dpiUnpack<" + width + ">(" + unpacked + ", " + local + ");\n";
+                publishResults += publish(result, unpacked);
+            }
             call += local + ".data()";
         } else {
             const auto base = typeName(type, kind);

@@ -459,6 +459,7 @@ resumed.eval();
   | 使能有效时调用 | 事件模式下，带边沿调用仅在事件门及使能都成立时调用。返回值和 output/inout 结果发布到独立保持槽，其他轮次保留上次调用结果。依赖返回值的纯组合边界由 E-19 发布，私有派生值留在混箱局部。调用及结果发布之后按 E-19 追加重新激活。`initial` 将上述整个正文包入一次性守卫，并在正文前置标记。 |
 
 - **参数** 空类型向量与缺省 `returnType` 按 `logic`，`hasReturn` 默认 false，显式调用返回标记须与导入一致。Logic 返回值不得超过 64 位。`VPI_VECVAL` 缺省未定义，此时运行时头提供 `t_vpi_vecval` 及该宏，已有宿主声明时复用。
+- **宽 bit 向量** 小端宿主按有效字节数直接复制超过 64 位的二态 `bit` 参数，输入末字未用位清零。输出写入调用方指定的定宽缓冲，忽略填充位。例如 65 位参数使用三个 32 位字，末字仅 bit 0 有效。其他字节序及四态 `logic` 仍逐字转换。
 - **例子** `dpiCall(target=r05_packed_logic, fire, enable, x:UInt<96>)`，签名有 96 位 `logic` 输入和输出 → 用两个三字 `t_vpi_vecval` 数组，打包 `x` 后传两数组的 `.data()`，返回后解包输出并发布。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::dpi`、`identifier`、`portableScalarType`、`signedValue`、`condition`、`initialSite`、`Lowering::publish`、`makeOperation`、`finishBatch`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::reactivate`；`lib/emit/grhsim-emit/runtime_text.hpp` · `dpiPack`、`dpiUnpack`。
 - **关联规则** 数组位段在 DPI 调用前后的布局转换见 E-11 的 `getWord`、`putWord`、`detail::copyBitsSpan`。

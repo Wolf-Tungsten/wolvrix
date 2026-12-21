@@ -569,6 +569,88 @@ void checkBooleanMux()
     require(!simplify::cheapenGraph(graph, 1), "Boolean mux simplification must converge");
 }
 
+void checkDecoderReductions()
+{
+    for (const auto kind : {grh::op::reduceAnd, grh::op::reduceNand, grh::op::reduceOr, grh::op::reduceNor}) {
+        Design design;
+        StateFixture f(design);
+        auto& g = f.graph;
+        const auto input = f.input("instruction", f.byte);
+        const auto inverted = g.createTemporaryValue(f.byte);
+        f.op(grh::op::bitNot, "invert", {input}, inverted);
+        std::vector<ValueId> bits;
+        for (const int64_t bit : {7, 4, 2, 0}) {
+            const auto lane = g.createTemporaryValue(f.bit);
+            const auto slice = f.op(grh::op::sliceStatic, "s" + std::to_string(bit),
+                                    {bit == 4 ? inverted : input}, lane);
+            g.setAttr(slice, "sliceStart", bit);
+            g.setAttr(slice, "sliceEnd", bit);
+            bits.push_back(lane);
+        }
+        auto nibble = f.byte;
+        nibble.width = 4;
+        const auto packed = g.createTemporaryValue(nibble);
+        g.replaceOperands(f.op(grh::op::concat, "bits", {}, packed), bits);
+        const auto result = g.createTemporaryValue(f.bit);
+        const auto reduction = f.op(kind, "match", {packed}, result);
+        g.bindOutputPort("match", result);
+        require(simplify::cheapenGraph(g, 2), "Expected a masked instruction comparison");
+        const bool equal = kind == grh::op::reduceAnd || kind == grh::op::reduceNor;
+        const bool ones = kind == grh::op::reduceAnd || kind == grh::op::reduceNand;
+        const auto args = g.opOperands(reduction);
+        const auto mask = g.valueDef(args.front());
+        require(g.opKind(reduction) == (equal ? grh::op::eq : grh::op::ne) && args.size() == 2 &&
+                g.opKind(mask) == grh::op::bitAnd && g.opOperands(mask)[0] == input &&
+                readAttribute<std::string>(g, g.valueDef(g.opOperands(mask)[1]), "constValue") == "8'd149" &&
+                readAttribute<std::string>(g, g.valueDef(args[1]), "constValue") == (ones ? "8'd133" : "8'd16"),
+                "Masked instruction comparison lost bit positions or polarity");
+        require(!simplify::cheapenGraph(g, 1), "Repacking reductions must converge");
+    }
+    enum class Case { TwoSources, FourState, Custom, Conflict };
+    for (const auto test : {Case::TwoSources, Case::FourState, Case::Custom, Case::Conflict}) {
+        Design design;
+        StateFixture f(design);
+        auto& g = f.graph;
+        auto bit = f.bit, byte = f.byte, word = f.byte;
+        word.width = 64;
+        word.isSigned = true;
+        if (test == Case::FourState) bit.domain = byte.domain = word.domain = LogicDomain::FourState;
+        const auto a = f.input("a", word), b = f.input("b", word);
+        std::vector<ValueId> bits;
+        for (int64_t i = 0; i < 8; ++i) {
+            auto lane = g.createTemporaryValue(bit);
+            const auto slice = f.op(grh::op::sliceStatic, "bit" + std::to_string(i), {i < 4 ? a : b}, lane);
+            const int64_t offset = (test == Case::Conflict && i == 1) ? 63 : 63 - i;
+            g.setAttr(slice, "sliceStart", offset);
+            g.setAttr(slice, "sliceEnd", offset);
+            if (i == 1 && test == Case::Conflict) {
+                const auto inverted = g.createTemporaryValue(bit);
+                f.op(grh::op::bitNot, "invert", {lane}, inverted);
+                lane = inverted;
+            }
+            bits.push_back(lane);
+        }
+        const auto packed = g.createTemporaryValue(byte);
+        g.replaceOperands(f.op(grh::op::concat, "bits", {}, packed), bits);
+        const auto result = g.createTemporaryValue(bit);
+        const auto reduction = f.op(grh::op::reduceNand, "match", {packed}, result);
+        if (test == Case::Custom) g.setAttr(reduction, "custom", true);
+        g.bindOutputPort("match", result);
+        g.bindOutputPort("tap", packed);
+        simplify::cheapenGraph(g, 2);
+        if (test != Case::TwoSources) {
+            require(g.opKind(reduction) == grh::op::reduceNand, "Unsafe decoder rewrite");
+            continue;
+        }
+        require(g.opKind(reduction) == grh::op::bitOr && g.valueDef(packed), "Lost shared decoder lanes");
+        for (const auto arg : g.opOperands(reduction))
+            require(g.opKind(g.valueDef(arg)) == grh::op::ne, "Expected two independent mismatch tests");
+        const auto first = g.valueDef(g.opOperands(reduction).front());
+        require(readAttribute<std::string>(g, g.valueDef(g.opOperands(first)[1]), "constValue") ==
+                    "64'd17293822569102704640", "Lost the top bit of a signed decoder input");
+    }
+}
+
 void checkPackedMaskedWords()
 {
     enum class Case { Full, ShareSlice, ShareTerm, Declared, Port, Order, Control, Data, Custom, Signed, Four };
@@ -1809,6 +1891,7 @@ int main()
         checkArithmeticPrefixes();
         checkElimination();
         checkBooleanMux();
+        checkDecoderReductions();
         checkPackedMaskedWords();
         checkShiftNetworks();
         checkDeclaredStateLiveness();

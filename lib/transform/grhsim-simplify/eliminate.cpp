@@ -2201,6 +2201,139 @@ bool collectMaskedWords(const Graph& graph, const std::vector<uint8_t>& protecte
     return true;
 }
 
+struct BitPattern {
+    ValueId source;
+    uint64_t mask = 0;
+    uint64_t expected = 0;
+};
+
+bool hasSemanticAttributes(const Graph& graph, OperationId operation)
+{
+    for (const auto attr : graph.opAttrRange(operation))
+        if (semanticAttribute(attr.key())) return true;
+    return false;
+}
+
+// A decoder often selects both positive and inverted bits of the same instruction.
+// Follow the bit position through packed views without materializing each lane.
+bool matchPatternBit(const Graph& graph, ValueId value, bool expected, std::vector<BitPattern>& terms)
+{
+    int64_t offset = 0;
+    for (unsigned depth = 0; depth < 32; ++depth) {
+        if (!detail::scalarIndex(graph, value) || offset >= graph.valueWidth(value)) return false;
+        const auto def = graph.valueDef(value);
+        if (def) {
+            const auto kind = graph.opKind(def);
+            const auto args = graph.opOperands(def);
+            if (kind == op::sliceStatic) {
+                if (!plainBitSlice(graph, def)) return false;
+                const auto low = extractionOffset(graph, def);
+                if (!low) return false;
+                offset += *low;
+                value = args.front();
+                continue;
+            }
+            if (kind == op::concat && args.size() <= 64) {
+                if (hasSemanticAttributes(graph, def)) return false;
+                auto it = args.rbegin();
+                for (; it != args.rend() && offset >= graph.valueWidth(*it); ++it)
+                    offset -= graph.valueWidth(*it);
+                if (it == args.rend()) return false;
+                value = *it;
+                continue;
+            }
+            if ((kind == op::bitNot || bitsView(graph, def)) &&
+                graph.valueWidth(args.front()) == graph.valueWidth(value)) {
+                if (hasSemanticAttributes(graph, def)) return false;
+                expected ^= kind == op::bitNot;
+                value = args.front();
+                continue;
+            }
+        }
+        if (graph.valueWidth(value) > 64) return false;
+        auto term = std::ranges::find(terms, value, &BitPattern::source);
+        if (term == terms.end()) {
+            if (terms.size() == 4) return false;
+            terms.push_back({value});
+            term = std::prev(terms.end());
+        }
+        const auto bit = uint64_t{1} << offset;
+        if ((term->mask & bit) && bool(term->expected & bit) != expected) return false;
+        term->mask |= bit;
+        if (expected) term->expected |= bit;
+        return true;
+    }
+    return false;
+}
+
+bool packReductions(Graph& graph, bool keepDeclared)
+{
+    std::vector<OperationId> reductions;
+    for (const auto operation : graph.operations()) {
+        const auto kind = graph.opKind(operation);
+        if (kind == op::reduceAnd || kind == op::reduceNand || kind == op::reduceOr || kind == op::reduceNor)
+            reductions.push_back(operation);
+    }
+    std::vector<ValueId> dead;
+    std::map<std::pair<int32_t, uint64_t>, ValueId> constants;
+    std::vector<BitPattern> terms;
+    for (const auto operation : reductions) {
+        const auto packed = graph.opOperands(operation).front();
+        const auto concat = graph.valueDef(packed);
+        if (!concat || graph.opKind(concat) != op::concat || !detail::scalarIndex(graph, packed) ||
+            graph.valueWidth(packed) < 4 || graph.valueWidth(packed) > 64 ||
+            !binaryBit(graph, graph.opResults(operation).front()) ||
+            hasSemanticAttributes(graph, operation) || hasSemanticAttributes(graph, concat) ||
+            (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation)))) continue;
+        const auto lanes = graph.opOperands(concat);
+        if (lanes.size() != static_cast<std::size_t>(graph.valueWidth(packed))) continue;
+        const auto kind = graph.opKind(operation);
+        const bool ones = kind == op::reduceAnd || kind == op::reduceNand;
+        const bool equal = kind == op::reduceAnd || kind == op::reduceNor;
+        terms.clear();
+        if (!std::ranges::all_of(lanes, [&](ValueId lane) {
+                return binaryBit(graph, lane) && matchPatternBit(graph, lane, ones, terms);
+            }) || terms.size() * 2 > lanes.size()) continue;
+        const auto resultType = graph.valueLogicalType(graph.opResults(operation).front());
+        const auto make = [&](OperationKind k, LogicalType type, ValueId a, ValueId b, bool last) {
+            const auto target = last ? operation : graph.createTemporaryOperation(k);
+            if (last) graph.setOpKind(target, k);
+            else {
+                graph.addResult(target, graph.createTemporaryValue(type));
+                core::detail::mergeFirrtlProvenance(graph, target, operation);
+            }
+            graph.replaceOperands(target, std::array{a, b});
+            return graph.opResults(target).front();
+        };
+        core::detail::mergeFirrtlProvenance(graph, operation, concat);
+        dead.push_back(packed);
+        ValueId combined{};
+        for (const auto& term : terms) {
+            auto type = graph.valueLogicalType(term.source);
+            type.isSigned = false;
+            const auto literal = [&](uint64_t bits) {
+                auto& value = constants[{type.width, bits}];
+                if (!value) {
+                    const auto opId = graph.createTemporaryOperation(op::constant);
+                    value = graph.createTemporaryValue(type);
+                    graph.addResult(opId, value);
+                    graph.setAttr(opId, "constValue", std::to_string(type.width) + "'d" + std::to_string(bits));
+                }
+                return value;
+            };
+            const auto masked = term.mask == indexMask(type.width) ? term.source :
+                make(op::bitAnd, type, term.source, literal(term.mask), false);
+            const auto test = make(equal ? op::eq : op::ne, resultType, masked, literal(term.expected),
+                                   terms.size() == 1);
+            combined = !combined ? test : make(equal ? op::bitAnd : op::bitOr, resultType, combined, test,
+                                                &term == &terms.back());
+        }
+    }
+    if (dead.empty()) return false;
+    reclaimStateOperands(graph, std::move(dead), keepDeclared);
+    return true;
+}
+
 bool packMaskedWords(Graph& graph, const std::vector<uint8_t>& protectedValue, bool keepDeclared)
 {
     std::vector<OperationId> concats;
@@ -2216,9 +2349,7 @@ bool packMaskedWords(Graph& graph, const std::vector<uint8_t>& protectedValue, b
     std::vector<ValueId> dead;
     std::map<int32_t, ValueId> zeros;
     for (const auto operation : concats) {
-        bool attributed = false;
-        for (const auto attr : graph.opAttrRange(operation)) attributed |= semanticAttribute(attr.key());
-        if (attributed) continue;
+        if (hasSemanticAttributes(graph, operation)) continue;
         const auto result = graph.opResults(operation).front();
         const auto args = graph.opOperands(operation);
         std::vector<MaskedWord> plan;
@@ -2258,6 +2389,7 @@ bool packMaskedWords(Graph& graph, const std::vector<uint8_t>& protectedValue, b
 
 bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 {
+    const bool reductions = packReductions(graph, keepDeclared);
     auto protectedValue = protectedValues(graph, threads, keepDeclared);
     const bool shifted = packShiftNetworks(graph, protectedValue, keepDeclared);
     if (shifted) protectedValue = protectedValues(graph, threads, keepDeclared);
@@ -2310,7 +2442,7 @@ bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
     const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue);
     const bool reads = annotateReadAccesses(graph, threads, muxes);
     return canonicalizeEdgeDetectors(graph, keepDeclared) || reads || named || aliased || assembled || narrowed ||
-           extended || simplified || packed || shifted;
+           extended || simplified || packed || shifted || reductions;
 }
 
 namespace {

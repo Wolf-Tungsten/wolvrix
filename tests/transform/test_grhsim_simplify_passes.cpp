@@ -1664,6 +1664,35 @@ void checkWriteSideEffect()
     }
 }
 
+void checkStatelessDpiRounds()
+{
+    for (const bool stateless : {false, true}) {
+        Design design;
+        StateFixture f(design);
+        auto& g = f.graph;
+        const auto clk = f.input("clk");
+        const auto en = f.literal("enabled", f.bit, "1'h1");
+        const auto data = f.input("data", f.byte);
+        f.reg("unused");
+        f.write("write", "unused", 0, {en, data, clk});
+        const auto decl = f.op(grh::op::dpicImport, "transform", {});
+        g.setAttr(decl, "argsName", std::vector<std::string>{"in", "out"});
+        g.setAttr(decl, "argsDirection", std::vector<std::string>{"input", "output"});
+        g.setAttr(decl, "argsWidth", std::vector<int64_t>{8, 8});
+        g.setAttr(decl, "argsSigned", std::vector<bool>{false, false});
+        g.setAttr(decl, "hasReturn", false);
+        const auto result = g.createTemporaryValue(f.byte);
+        const auto call = f.op(grh::op::dpicCall, "invoke", {en, data}, result);
+        g.setAttr(call, "targetImportSymbol", std::string("transform"));
+        if (stateless) g.setAttr(call, "grhsim.stateless", true);
+        g.bindOutputPort("result", result);
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-simplify-state"})
+            run(design, pass);
+        require(g.findOperation("invoke") && bool(g.findOperation("unused")) == !stateless,
+                "Stateless DPI must retain the call but allow unrelated state elimination");
+    }
+}
+
 void checkWriteEventReplay(bool unread)
 {
     Design before;
@@ -1693,6 +1722,7 @@ void checkWriteEventReplay(bool unread)
         const auto returned = graph.createTemporaryValue(fixture.bit);
         const auto call = fixture.op(grh::op::dpicCall, "return_clock", {enabled, enabled, clock}, returned);
         graph.setAttr(call, "targetImportSymbol", std::string("drive_clock"));
+        graph.setAttr(call, "grhsim.stateless", true);
         graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
         const auto generated = graph.createTemporaryValue(fixture.bit);
         fixture.op(grh::op::bitAnd, "gated_return", {returned, gate}, generated);
@@ -1914,6 +1944,7 @@ int main()
         checkSingletonUpdatePriority();
         checkArrayFeedback();
         checkWriteSideEffect();
+        checkStatelessDpiRounds();
         checkWriteEventReplay(false);
         checkWriteEventReplay(true);
         checkUnreadWithInitialTask();

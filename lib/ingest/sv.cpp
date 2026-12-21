@@ -5127,6 +5127,19 @@ private:
         std::vector<WriteIntent> outputs;
         DpiCallStmt dpi;
         dpi.targetImportSymbol = std::string(subroutine.name);
+        if (!subroutine.flags.has(slang::ast::MethodFlags::DPIContext))
+        {
+            // SV pure imports cannot have output arguments. A host may supply
+            // the same deterministic, side-effect-free contract for a packed output.
+            dpi.stateless = subroutine.flags.has(slang::ast::MethodFlags::Pure);
+            for (const auto* attr : subroutine.getCompilation().getAttributes(subroutine))
+            {
+                if (attr && attr->name == "grhsim_stateless" && attr->getValue().isTrue())
+                {
+                    dpi.stateless = true;
+                }
+            }
+        }
 
         for (std::size_t i = 0; i < formals.size(); ++i)
         {
@@ -21809,6 +21822,10 @@ private:
         graph_.setAttr(op, "procKind", procKindText(stmt.procKind));
         graph_.setAttr(op, "hasTiming", stmt.hasTiming);
         graph_.setAttr(op, "targetImportSymbol", dpi.targetImportSymbol);
+        if (dpi.stateless)
+        {
+            graph_.setAttr(op, "grhsim.stateless", true);
+        }
         graph_.setAttr(op, "inArgName", dpi.inArgNames);
         graph_.setAttr(op, "outArgName", dpi.outArgNames);
         graph_.setAttr(op, "hasReturn", dpi.hasReturn);

@@ -173,6 +173,16 @@ result feeds `y` immediately. The edge list is empty. For a function used in
 an expression, its return value precedes any output arguments in the results.
 An edge-triggered call still carries its event operands after the inputs.
 
+The SV `pure` qualifier promises deterministic results without observable
+side effects. For a DPI function with output arguments, SV forbids that
+qualifier. The host can give the equivalent promise explicitly, for example
+`(* grhsim_stateless *) import "DPI-C" function void map(input int x, output int y);`.
+Both forms set `grhsim.stateless=true` on the call. The attribute has no
+effect on context imports. Never use it for logging, counters, sampling
+time or functions that depend on mutable host state. It lets the state
+optimizer ignore the number of calls in otherwise redundant settling
+rounds. The call still runs and its outputs can trigger other events.
+
 ## Sources and dependencies
 
 Inline annotations and sidecar JSON accept `BlackBoxInlineAnno` (`name,text`),

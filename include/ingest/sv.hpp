@@ -428,6 +428,7 @@ struct DpiCallStmt {
     std::vector<ExprNodeId> inArgs;
     std::vector<PlanSymbolId> results;
     bool hasReturn = false;
+    bool stateless = false;
 };
 
 struct DpiImportInfo {

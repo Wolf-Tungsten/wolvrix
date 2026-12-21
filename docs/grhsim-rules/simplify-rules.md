@@ -458,7 +458,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
   保持初值证明仅接受标量普通或带掩码寄存器写。写使能为已知零，或数据与初值精确相等时通过，精确比较区分 X/Z。掩码写也可用已知全零掩码通过，或在数据、初值及掩码均已知时证明覆盖位相等。操作数常量须由无形状 Logic 的直接 `constant` 定义并带 `constValue`。按声明类型解析初值和操作数，二态投影 X/Z。未明示的标量初值默认二态零、四态 X，含 X/Z 的初值格式化为二进制，其余用十六进制。
 
-  启用 `-coalesce` 或 `-unread` 时检查轮数保护。任一非事件驱动 DPI 调用、非事件驱动且未证明为无条件 `initial` 的系统任务，或非 Pure 系统函数均触发保护。存在带结果的 DPI 调用且边沿检测输入的定义链可追到 DPI 调用时也触发。轮数保护约束删除无人读状态及 S-19 的写口归并。非事件驱动且 `procKind=initial` 的系统任务，条件用 S-18 的字面量解析获证已知非零时，仅保护 S-19。
+  启用 `-coalesce` 或 `-unread` 时检查轮数保护。任一未标记 `grhsim.stateless=true` 的非事件驱动 DPI 调用、非事件驱动且未证明为无条件 `initial` 的系统任务，或非 Pure 系统函数均触发保护。存在带结果的 DPI 调用（包括无状态调用）且边沿检测输入的定义链可追到 DPI 调用时也触发。轮数保护约束删除无人读状态及 S-19 的写口归并。非事件驱动且 `procKind=initial` 的系统任务，条件用 S-18 的字面量解析获证已知非零时，仅保护 S-19。
 - **参数**　`-unread=1`、`-invariant=1`，先试删除无人读状态。
 - **例子**　`q` 初值 `8'hA5`，仅有 `registerWriteMaskPort(f,en,8'h15,8'h0f; q,0)`，其中 `f` 为事件门、`en` 为写使能，低四位经掩码写后仍为 `4'h5`。`registerReadPort(; regSymbol=q)` → `constant(8'hA5)`，删除声明及写。
 - **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`constantBits`、`preservesInitialValue`、`optimizeStateDeclarations`、`eraseState`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`roundProtection`、`isUnconditionalInitialTask`；`lib/transform/grhsim-simplify/eliminate.cpp` · `isAlwaysEnabled`。

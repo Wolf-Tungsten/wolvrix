@@ -486,7 +486,7 @@ module stmt_lowerer_for_break_case_dynamic(
     end
 endmodule
 
-import "DPI-C" function void dpi_capture(input logic [3:0] in_val,
+(* grhsim_stateless *) import "DPI-C" function void dpi_capture(input logic [3:0] in_val,
                                          output logic [3:0] out_val);
 import "DPI-C" function int dpi_sum(input int a, input int b);
 

@@ -164,7 +164,11 @@ RoundProtection roundProtection(const Graph& graph)
     bool hasDpiResult = false;
     for (const auto operation : graph.operations()) {
         const auto kind = graph.opKind(operation);
-        if ((kind == sim::op::dpicCall || kind == sim::op::systemTask) &&
+        // Stateless functions cannot observe an extra settling round. Their
+        // held results can still feed a clock, so retain the event check below.
+        const bool observableDpi = kind == sim::op::dpicCall &&
+            !readAttribute<bool>(graph, operation, "grhsim.stateless").value_or(false);
+        if ((kind == sim::op::systemTask || observableDpi) &&
             !readAttribute<bool>(graph, operation, "eventDriven").value_or(false)) {
             if (!isUnconditionalInitialTask(graph, operation)) return {true, true};
             // This task runs in the first round, so deleting unread state cannot delay it.

@@ -1396,7 +1396,8 @@ int testCombDpi(const std::filesystem::path& sourcePath) {
     }
     if (!capture || capture->procKind != ProcKind::Always || !capture->hasTiming ||
         !sum || sum->procKind != ProcKind::AlwaysComb || sum->hasTiming ||
-        !sum->dpiCall.hasReturn || capture->dpiCall.results.size() != 1) {
+        !sum->dpiCall.hasReturn || capture->dpiCall.results.size() != 1 ||
+        !capture->dpiCall.stateless || sum->dpiCall.stateless) {
         return fail("Incorrect combinational DPI binding");
     }
     for (const auto& write : lowering.writes) {

@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace wolvrix::lib::core::detail {
@@ -32,7 +33,13 @@ public:
             const std::size_t previous = blocks_.empty() ? 2048 : blocks_.back().capacity;
             const std::size_t capacity = std::max(required,
                 std::min(std::size_t{65536}, std::min(std::size_t{65536}, previous) * 2));
-            blocks_.push_back(Block{std::make_shared<char[]>(capacity), capacity, 0});
+#if __cpp_lib_shared_ptr_arrays >= 201707L
+            auto bytes = std::make_shared<char[]>(capacity);
+#else
+            // libstdc++ 11 supports shared_ptr arrays but not make_shared arrays.
+            auto bytes = std::shared_ptr<char[]>(new char[capacity]());
+#endif
+            blocks_.push_back(Block{std::move(bytes), capacity, 0});
         }
         Block& block = blocks_.back();
         char* destination = block.bytes.get() + block.used;

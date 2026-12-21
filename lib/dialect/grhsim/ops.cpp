@@ -7,15 +7,27 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 
 namespace wolvrix::lib::dialect::grhsim {
 namespace {
     namespace ir = ::wolvrix::lib::core;
     using namespace ir;
     constexpr std::size_t any = std::numeric_limits<std::size_t>::max();
-    template <typename T> constexpr std::size_t index = AttributeValue(T{}).index();
+    // Older standard libraries cannot construct the string alternative at compile time.
+    template <typename T, std::size_t I = 0>
+    constexpr std::size_t attributeIndex() {
+        if constexpr (std::is_same_v<T, std::variant_alternative_t<I, AttributeValue>>) {
+            return I;
+        } else {
+            return attributeIndex<T, I + 1>();
+        }
+    }
+    template <typename T> constexpr std::size_t index = attributeIndex<T>();
+
     bool bit(const Graph& graph, ValueId value, bool pulse = false)
     {
         const LogicalType type = graph.valueLogicalType(value);

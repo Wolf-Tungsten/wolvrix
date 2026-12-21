@@ -671,7 +671,8 @@ bool isBlackboxBody(const slang::ast::InstanceBodySymbol& body, ConvertDiagnosti
                            "Module marked as blackbox but contains implementation; treating as "
                            "normal module body");
     }
-    return !hasImplementation;
+    // A portless placeholder only needs external linkage when explicitly marked.
+    return !hasImplementation && (explicitAttribute || !body.getPortList().empty());
 }
 
 struct ParameterSnapshot {

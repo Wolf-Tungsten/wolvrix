@@ -17,6 +17,12 @@ module probe(input wire a);
     wire observed = a;
 endmodule
 
+module placeholder();
+endmodule
+
+(* blackbox *) module external_monitor();
+endmodule
+
 module bb #(
     parameter int WIDTH = 4
 ) (
@@ -46,6 +52,8 @@ module graph_assembly_instance(
     );
 
     probe u_probe(.a(a));
+    placeholder u_placeholder();
+    external_monitor u_monitor();
 
     bb #(.WIDTH(4)) u_bb(
         .din(din),

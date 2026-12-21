@@ -127,6 +127,8 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
     bool childOk = false;
     bool inoutOk = false;
     bool blackboxOk = false;
+    bool placeholderOk = false;
+    bool monitorOk = false;
     int childCount = 0;
     int inoutCount = 0;
     int probeCount = 0;
@@ -180,6 +182,8 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
                     return fail("child_inout instanceName mismatch");
                 }
                 inoutOk = true;
+            } else if (*moduleName == "placeholder") {
+                placeholderOk = design.findGraph(*moduleName) && op.operands().empty() && op.results().empty();
             } else if (*moduleName == "probe") {
                 ++probeCount;
                 if (!design.findGraph(*moduleName) || op.operands().size() != 1 ||
@@ -197,6 +201,10 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
                 return fail("Blackbox op missing moduleName attribute");
             }
             seenOps.push_back("grh.blackbox:" + *moduleName);
+            if (*moduleName == "external_monitor") {
+                monitorOk = op.operands().empty() && op.results().empty();
+                break;
+            }
             ++blackboxCount;
             if (*moduleName != "bb") {
                 return fail("blackbox moduleName mismatch");
@@ -245,6 +253,9 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
         }
         message.append(diagSummary);
         return fail(message);
+    }
+    if (!placeholderOk || !monitorOk) {
+        return fail("Portless modules need an explicit blackbox attribute for external linkage");
     }
     if (!childOk || !inoutOk || !blackboxOk) {
         return fail("Missing expected instance/blackbox operations");

@@ -1376,6 +1376,38 @@ int testDisplayRequiresEdge(const std::filesystem::path& sourcePath) {
     return 0;
 }
 
+int testCombDpi(const std::filesystem::path& sourcePath) {
+    using namespace wolvrix::lib::ingest;
+    ConvertDiagnostics diagnostics;
+    ModulePlan plan;
+    LoweringPlan lowering;
+    if (!buildLoweringPlan(sourcePath, "stmt_lowerer_dpi_comb", diagnostics, plan, lowering)) {
+        return fail("Failed to lower combinational DPI");
+    }
+    const LoweredStmt* capture = nullptr;
+    const LoweredStmt* sum = nullptr;
+    for (const auto& stmt : lowering.loweredStmts) {
+        if (stmt.kind != LoweredStmtKind::DpiCall) continue;
+        if (!stmt.eventEdges.empty() || !stmt.eventOperands.empty()) {
+            return fail("Combinational DPI acquired an event edge");
+        }
+        if (stmt.dpiCall.targetImportSymbol == "dpi_capture") capture = &stmt;
+        if (stmt.dpiCall.targetImportSymbol == "dpi_sum") sum = &stmt;
+    }
+    if (!capture || capture->procKind != ProcKind::Always || !capture->hasTiming ||
+        !sum || sum->procKind != ProcKind::AlwaysComb || sum->hasTiming ||
+        !sum->dpiCall.hasReturn || capture->dpiCall.results.size() != 1) {
+        return fail("Incorrect combinational DPI binding");
+    }
+    for (const auto& write : lowering.writes) {
+        if (plan.symbolTable.text(write.target) == "data" &&
+            lowering.values.at(write.value).symbol.index == capture->dpiCall.results.front().index) {
+            return 0;
+        }
+    }
+    return fail("DPI output must be available to the following blocking assignment");
+}
+
 int testDpiCallLowering(const std::filesystem::path& sourcePath) {
     wolvrix::lib::ingest::ConvertDiagnostics diagnostics;
     wolvrix::lib::ingest::ModulePlan plan;
@@ -1643,6 +1675,9 @@ int main() {
         return status;
     }
     if (int status = testDisplayRequiresEdge(sourcePath); status != 0) {
+        return status;
+    }
+    if (int status = testCombDpi(sourcePath); status != 0) {
         return status;
     }
     if (int status = testDpiCallLowering(sourcePath); status != 0) {

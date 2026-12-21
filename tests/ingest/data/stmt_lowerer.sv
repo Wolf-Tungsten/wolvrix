@@ -545,6 +545,20 @@ module stmt_lowerer_dpi(
     end
 endmodule
 
+module stmt_lowerer_dpi_comb(
+    input logic [3:0] a,
+    output int y
+);
+    logic [3:0] captured;
+    logic [3:0] data;
+    always @(*) begin
+        captured = '0;
+        dpi_capture(a, captured);
+        data = captured;
+    end
+    always_comb y = dpi_sum(data, 2);
+endmodule
+
 module stmt_lowerer_dpi_return(
     input logic clk,
     input int a,

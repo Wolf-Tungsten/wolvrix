@@ -2212,6 +2212,7 @@ struct StmtLowererState {
     struct EventContext {
         bool hasTiming = false;
         bool edgeSensitive = false;
+        bool implicitEvent = false;
         ProcKind procKind = ProcKind::Unknown;
         std::vector<EventEdge> edges;
         std::vector<ExprNodeId> operands;
@@ -4514,6 +4515,7 @@ struct StmtLowererState {
             return context;
         }
         context.hasTiming = true;
+        context.implicitEvent = timing->kind == slang::ast::TimingControlKind::ImplicitEvent;
         std::vector<EventEdge> edges;
         std::vector<ExprNodeId> operands;
         if (collectEdgeSensitiveEvents(*timing, edges, operands))
@@ -5090,111 +5092,16 @@ private:
     bool handleDpiCall(const slang::ast::CallExpression& call,
                        const slang::ast::SubroutineSymbol& subroutine)
     {
-        if (!ensureEdgeSensitive(call.sourceRange.start(), "dpi"))
-        {
-            return true;
-        }
-        if (subroutine.subroutineKind != slang::ast::SubroutineKind::Function)
-        {
-            reportUnsupported(call, "DPI call supports only functions");
-            return true;
-        }
-
-        const auto args = call.arguments();
-        const auto formals = subroutine.getArguments();
-        if (args.size() != formals.size())
-        {
-            reportUnsupported(call, "DPI call argument count mismatch");
-            return true;
-        }
-
-        DpiCallStmt dpi;
-        dpi.targetImportSymbol = std::string(subroutine.name);
-
-        for (std::size_t i = 0; i < formals.size(); ++i)
-        {
-            const auto* formal = formals[i];
-            const auto* actual = args[i];
-            if (!formal || !actual)
-            {
-                reportUnsupported(call, "DPI call missing argument");
-                return true;
-            }
-
-            switch (formal->direction)
-            {
-            case slang::ast::ArgumentDirection::In: {
-                const slang::ast::Expression& actualExpr = unwrapDpiArgument(*actual, false);
-                ExprNodeId argId = lowerExpression(actualExpr);
-                if (argId == kInvalidPlanIndex)
-                {
-                    reportUnsupported(call, "Failed to lower DPI input argument");
-                    return true;
-                }
-                dpi.inArgNames.emplace_back(formal->name);
-                dpi.inArgs.push_back(argId);
-                break;
-            }
-            case slang::ast::ArgumentDirection::Out: {
-                const slang::ast::Expression& actualExpr = unwrapDpiArgument(*actual, true);
-                PlanSymbolId targetSymbol = resolveSimpleSymbol(actualExpr);
-                if (!targetSymbol.valid())
-                {
-                    std::string message("Unsupported DPI output argument kind: ");
-                    message.append(std::string(slang::ast::toString(actualExpr.kind)));
-                    reportUnsupported(call, std::move(message));
-                    return true;
-                }
-                PlanSymbolId resultSymbol = makeDpiResultSymbol();
-                dpi.outArgNames.emplace_back(formal->name);
-                dpi.results.push_back(resultSymbol);
-                WriteIntent intent;
-                intent.target = targetSymbol;
-                intent.value = makeSymbolExpr(resultSymbol, call.sourceRange.start());
-                intent.guard = currentGuard(call.sourceRange.start());
-                intent.domain = domain;
-                intent.isNonBlocking = false;
-                intent.location = call.sourceRange.start();
-                recordWriteIntent(std::move(intent));
-                break;
-            }
-            default:
-                reportUnsupported(call, "DPI call supports only input/output arguments");
-                return true;
-            }
-        }
-
-        const bool hasReturn = subroutine.getReturnType().isVoid() == false;
-        dpi.hasReturn = hasReturn;
-        if (hasReturn)
-        {
-            PlanSymbolId retSymbol = makeDpiResultSymbol();
-            dpi.results.insert(dpi.results.begin(), retSymbol);
-        }
-
-        if (!recordDpiImport(subroutine, call.sourceRange.start()))
-        {
-            return true;
-        }
-
-        LoweredStmt stmt;
-        stmt.kind = LoweredStmtKind::DpiCall;
-        stmt.op = ::wolvrix::lib::dialect::grh::op::dpicCall;
-        stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
-                                          call.sourceRange.start());
-        stmt.eventEdges = eventContext.edges;
-        stmt.eventOperands = eventContext.operands;
-        stmt.location = call.sourceRange.start();
-        stmt.dpiCall = std::move(dpi);
-        lowering.loweredStmts.push_back(std::move(stmt));
+        lowerDpiCall(call, subroutine, false, nullptr);
         return true;
     }
 
-    ExprNodeId handleDpiCallExpr(const slang::ast::CallExpression& call,
-                                 const slang::ast::SubroutineSymbol& subroutine,
-                                 const slang::ast::Expression* cacheKey)
+    ExprNodeId lowerDpiCall(const slang::ast::CallExpression& call,
+                            const slang::ast::SubroutineSymbol& subroutine,
+                            bool useReturn,
+                            const slang::ast::Expression* cacheKey)
     {
-        if (!ensureEdgeSensitive(call.sourceRange.start(), "dpi"))
+        if (!ensureDpiContext(call.sourceRange.start()))
         {
             return kInvalidPlanIndex;
         }
@@ -5203,7 +5110,7 @@ private:
             reportUnsupported(call, "DPI call supports only functions");
             return kInvalidPlanIndex;
         }
-        if (subroutine.getReturnType().isVoid())
+        if (useReturn && subroutine.getReturnType().isVoid())
         {
             reportUnsupported(call, "DPI call without return cannot be used in expressions");
             return kInvalidPlanIndex;
@@ -5217,6 +5124,7 @@ private:
             return kInvalidPlanIndex;
         }
 
+        std::vector<WriteIntent> outputs;
         DpiCallStmt dpi;
         dpi.targetImportSymbol = std::string(subroutine.name);
 
@@ -5259,12 +5167,19 @@ private:
                 dpi.results.push_back(resultSymbol);
                 WriteIntent intent;
                 intent.target = targetSymbol;
-                intent.value = makeSymbolExpr(resultSymbol, call.sourceRange.start());
-                intent.guard = currentGuard(call.sourceRange.start());
-                intent.domain = domain;
-                intent.isNonBlocking = false;
-                intent.location = call.sourceRange.start();
-                recordWriteIntent(std::move(intent));
+                ExprNode result;
+                result.kind = ExprNodeKind::Symbol;
+                result.symbol = resultSymbol;
+                result.location = call.sourceRange.start();
+                const auto& type = formal->getType();
+                if (type.isIntegral())
+                {
+                    result.isSigned = type.isSigned();
+                    result.widthHint = clampWidth(computeFixedWidth(type, *formal, diagnostics),
+                                                  *formal, diagnostics, "DPI argument");
+                }
+                intent.value = addNode(nullptr, std::move(result));
+                outputs.push_back(std::move(intent));
                 break;
             }
             default:
@@ -5273,13 +5188,32 @@ private:
             }
         }
 
-        dpi.hasReturn = true;
-        PlanSymbolId retSymbol = makeDpiResultSymbol();
-        dpi.results.insert(dpi.results.begin(), retSymbol);
+        dpi.hasReturn = !subroutine.getReturnType().isVoid();
+        PlanSymbolId retSymbol;
+        if (dpi.hasReturn)
+        {
+            retSymbol = makeDpiResultSymbol();
+            dpi.results.insert(dpi.results.begin(), retSymbol);
+        }
 
         if (!recordDpiImport(subroutine, call.sourceRange.start()))
         {
             return kInvalidPlanIndex;
+        }
+
+        // Copy out only after evaluating every input, including aliases of outputs.
+        for (auto& intent : outputs)
+        {
+            updateProceduralValue(intent.target, intent.value);
+            if (isProceduralLocalSymbol(intent.target))
+            {
+                continue;
+            }
+            intent.guard = currentGuard(call.sourceRange.start());
+            intent.domain = domain;
+            intent.isNonBlocking = false;
+            intent.location = call.sourceRange.start();
+            recordWriteIntent(std::move(intent));
         }
 
         LoweredStmt stmt;
@@ -5290,9 +5224,15 @@ private:
         stmt.eventEdges = eventContext.edges;
         stmt.eventOperands = eventContext.operands;
         stmt.location = call.sourceRange.start();
+        stmt.procKind = eventContext.procKind;
+        stmt.hasTiming = eventContext.hasTiming;
         stmt.dpiCall = std::move(dpi);
         lowering.loweredStmts.push_back(std::move(stmt));
 
+        if (!useReturn)
+        {
+            return kInvalidPlanIndex;
+        }
         ExprNode node;
         node.kind = ExprNodeKind::Symbol;
         node.symbol = retSymbol;
@@ -5584,18 +5524,20 @@ private:
         return false;
     }
 
-    bool ensureEdgeSensitive(slang::SourceLocation location, std::string_view label)
+    bool ensureDpiContext(slang::SourceLocation location)
     {
+        if (eventContext.procKind == ProcKind::AlwaysComb ||
+            (eventContext.procKind == ProcKind::Always && eventContext.implicitEvent))
+        {
+            return true;
+        }
         if (eventContext.edgeSensitive && !eventContext.operands.empty())
         {
             return true;
         }
         if (diagnostics)
         {
-            std::string message("Ignoring ");
-            message.append(label);
-            message.append(" call without edge-sensitive timing control");
-            diagnostics->warn(location, std::move(message));
+            diagnostics->warn(location, "Ignoring dpi call outside an edge or implicit combinational process");
         }
         return false;
     }
@@ -11324,8 +11266,8 @@ private:
             {
                 if (*subroutine && (*subroutine)->flags.has(slang::ast::MethodFlags::DPIImport))
                 {
-                    ExprNodeId dpiResult = handleDpiCallExpr(*call, **subroutine,
-                                                             cacheable ? &expr : nullptr);
+                    ExprNodeId dpiResult = lowerDpiCall(*call, **subroutine, true,
+                                                        cacheable ? &expr : nullptr);
                     if (dpiResult != kInvalidPlanIndex)
                     {
                         return dpiResult;
@@ -21819,15 +21761,6 @@ private:
             }
             return;
         }
-        if (stmt.eventEdges.empty())
-        {
-            if (context_.diagnostics)
-            {
-                context_.diagnostics->warn(stmt.location,
-                                           "Skipping DPI call without edge-sensitive timing");
-            }
-            return;
-        }
 
         const DpiCallStmt& dpi = stmt.dpiCall;
         const DpiImportInfo* importInfo = findDpiImport(dpi.targetImportSymbol);
@@ -21873,6 +21806,8 @@ private:
             graph_.addOperand(op, evt);
         }
 
+        graph_.setAttr(op, "procKind", procKindText(stmt.procKind));
+        graph_.setAttr(op, "hasTiming", stmt.hasTiming);
         graph_.setAttr(op, "targetImportSymbol", dpi.targetImportSymbol);
         graph_.setAttr(op, "inArgName", dpi.inArgNames);
         graph_.setAttr(op, "outArgName", dpi.outArgNames);

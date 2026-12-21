@@ -165,6 +165,14 @@ constrains the selected source; it does not allow duplicate real definitions.
 FIRRTL implementation modules do not accept specialization parameters. Host
 effects use real SV DPI calls and the existing GRH effect mechanism.
 
+SV DPI functions in `always @(*)` and `always_comb` participate in combinational
+scheduling. For `always @(*) begin tmp = '0; f(x, tmp); y = tmp; end`, a void
+import with one input and one output emits `tmp_result = dpicCall(1, x)`.
+The first operand enables the call, the second supplies the input, and the
+result feeds `y` immediately. The edge list is empty. For a function used in
+an expression, its return value precedes any output arguments in the results.
+An edge-triggered call still carries its event operands after the inputs.
+
 ## Sources and dependencies
 
 Inline annotations and sidecar JSON accept `BlackBoxInlineAnno` (`name,text`),

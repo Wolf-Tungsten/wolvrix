@@ -725,6 +725,7 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 ### P-30 构建事件语义依赖
 
+- **多环调度**　拓扑排序失败时，标记所有成环的强连通分量。每个涉及这些分量的状态只选一次，取其仍在 Compute 的最后一个写口，保持 NBA 写口为 `writerOrder` 的连续后缀。有多个成环分量时优先尝试将这些写口一起移入 NBA，保留逐个移动的候选以便回退。只有一个成环分量时沿用逐个移动的广度优先搜索。每次尝试重新构建依赖图并检查拓扑序。采用首个可行方案，不保证移入 NBA 的写口数最少。无环时不搜索候选。
 - **做什么**　建立数据、读先于写、写序及外部效果顺序四类边。环涉及活动写口时按状态的 `writerOrder` 自末段剥离到 NBA。缺省 `K=1` 且 B1 关闭时，按拓扑序每个语义节点独占一个超节点。其余配置将完整语义节点交给第二层。有效果的节点记录成员自身事件，其余节点逆拓扑合并各读者事件。Event 的外部读取以及 P-02 判定为实际发布的 Output 边提供 `⊤` 需求，Output 本地求值无需 Compute 发布。v2 把 `sn_event` 与该箱成员执行序一起保存，状态读写者、NBA、边界和语义归属沿用原记录。
 - **例子**　Compute 中读取旧 `q` 的节点先于写 `q` 的节点。Output 在收敛后读取 `q`，即使使用同一个 `ValueId`，仍独立求值并得到写后状态。两个节点各自有独立的效果边界时，即便同事件且相邻也分别成箱。
 - **代码位置**　`lib/transform/grhsim-partition/effect-census-dag.cpp` · `partitionEventNodes`、`collectNodeEvents`、`orderEventNodes`、`orderEventMembers`、`publishEventBoxes`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。

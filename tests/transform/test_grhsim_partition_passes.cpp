@@ -6003,6 +6003,32 @@ void testEventTwoLayerNbaSuffix()
     requireBoxEvent(schedule, update, EventKind::Gate, {f.rst});
 }
 
+void testEventTwoLayerIndependentCycles()
+{
+    EventFixture f;
+    f.declareRegister("independent");
+    const auto independent = f.write("unrelated", "independent", f.clk, f.enable, f.data);
+    std::vector<OperationId> lateWrites;
+    for (int i = 0; i < 8; ++i) {
+        const auto suffix = std::to_string(i);
+        const auto state = "state_" + suffix;
+        f.declareRegister(state);
+        const auto enable = f.input("enable_" + suffix);
+        f.write("early_" + suffix, state, f.clk, enable, f.data, 0);
+        const auto old = f.read("old_" + suffix, state);
+        const auto update = f.invert("update_" + suffix, f.value(old));
+        lateWrites.push_back(f.write("late_" + suffix, state, f.rst, enable, f.value(update), 1));
+    }
+
+    const auto schedule = runEventTwoLayerPartition(f);
+    for (const auto late : lateWrites) {
+        require(std::ranges::any_of(schedule.states, [&](const auto& state) {
+            return state.nba == std::vector{late} && state.writers.size() == 1;
+        }), "Each feedback cycle must move only its last writer to NBA");
+    }
+    requireBoxEvent(schedule, independent, EventKind::Gate, {f.clk});
+}
+
 void testEventTwoLayerInheritedDetectorShape()
 {
     EventFixture f;
@@ -6597,6 +6623,7 @@ int main()
         testEventTwoLayerCalls();
         testEventTwoLayerDecodeFamily();
         testEventTwoLayerNbaSuffix();
+        testEventTwoLayerIndependentCycles();
         testEventTwoLayerInheritedDetectorShape();
         testSemanticPartition();
         testSemanticReconvergence();

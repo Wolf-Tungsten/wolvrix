@@ -714,27 +714,39 @@ std::vector<std::vector<OperationId>> extendNba(const Graph& graph, const Dag& d
                                                const WriterGroups& writers,
                                                const std::vector<OperationId>& nba)
 {
-    std::vector<std::vector<OperationId>> candidates;
-    visitCyclicComponents(dag, ordered, [&](auto root, const auto&, const auto& components) {
-        for (const auto& [state, ports] : writers) {
-            OperationId last;
-            bool touchesCycle = false;
-            for (const auto op : ports) {
-                const auto node = owners[op.index];
-                if (node == kNoCensusNode)
-                    break;
-                last = op;
-                touchesCycle |= components[node] == root;
-            }
-            if (touchesCycle) {
-                auto next = nba;
-                next.insert(std::ranges::lower_bound(next, last.index, {}, &OperationId::index), last);
-                candidates.push_back(std::move(next));
-            }
-        }
-        // A surviving cycle must be changed before the schedule can succeed.
-        return false;
+    // Mark all cyclic nodes before scanning the writer groups once. A state
+    // can touch several components but must extend its suffix only once.
+    std::vector<uint8_t> cyclic(dag.outgoing.size());
+    std::size_t cycleCount = 0;
+    visitCyclicComponents(dag, ordered, [&](auto, const auto& members, const auto&) {
+        ++cycleCount;
+        for (const auto node : members)
+            cyclic[node] = 1;
+        return true;
     });
+    std::vector<std::vector<OperationId>> candidates;
+    std::vector<OperationId> batch;
+    for (const auto& [state, ports] : writers) {
+        OperationId last;
+        bool touchesCycle = false;
+        for (const auto op : ports) {
+            const auto node = owners[op.index];
+            if (node == kNoCensusNode)
+                break;
+            last = op;
+            touchesCycle |= cyclic[node] != 0;
+        }
+        if (touchesCycle) {
+            auto& next = candidates.emplace_back(nba);
+            next.insert(std::ranges::lower_bound(next, last.index, {}, &OperationId::index), last);
+            batch.push_back(last);
+        }
+    }
+    if (cycleCount > 1 && batch.size() > 1) {
+        batch.insert(batch.end(), nba.begin(), nba.end());
+        std::ranges::sort(batch, {}, &OperationId::index);
+        candidates.push_back(std::move(batch));
+    }
     if (candidates.empty() && nba.empty())
         throw std::invalid_argument("Event partition dependency cycle has no writer in " + graph.symbol());
     return candidates;
@@ -2370,8 +2382,8 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
         return std::ranges::lexicographical_compare(left, right, {}, &OperationId::index, &OperationId::index);
     };
     std::set<std::vector<OperationId>, decltype(byIndices)> tried;
-    // Search writer suffixes in increasing size. The acyclic case only builds
-    // one graph. With a cycle, one more writer is moved per candidate.
+    // Try the combined suffix extension first, retaining single-writer
+    // alternatives for backtracking. Every candidate must pass the DAG check.
     while (!pending.empty()) {
         auto nba = std::move(pending.front());
         pending.pop_front();
@@ -2385,9 +2397,14 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
         if (order.size() != dag.outgoing.size()) {
             if (!writers)
                 writers = collectWriterGroups(graph, schedule);
-            for (auto& extended : extendNba(graph, dag, order, ownership.ownerByOp, *writers, nba))
-                if (tried.insert(extended).second)
+            for (auto& extended : extendNba(graph, dag, order, ownership.ownerByOp, *writers, nba)) {
+                if (!tried.insert(extended).second)
+                    continue;
+                if (extended.size() > nba.size() + 1)
+                    pending.push_front(std::move(extended));
+                else
                     pending.push_back(std::move(extended));
+            }
             continue;
         }
         if (semanticOwnership)

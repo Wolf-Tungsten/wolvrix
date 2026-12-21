@@ -51,6 +51,16 @@ void validFixture() {
             mismatch.diagnostics.front().message.find("expectedVersion") != std::string::npos,
             "accepted input version bypassed the requested version");
 
+    const std::string chisel7 = "FIRRTL version 7.0.0\ncircuit T:\n  module T:\n    skip\n";
+    const auto newer = fi::indexText(chisel7, "v3.fir", "v3", options);
+    require(!newer.success() && !newer.diagnostics.empty() &&
+            newer.diagnostics.front().message.find("expectedVersion") != std::string::npos,
+            "FIRRTL 7 bypassed the requested version");
+    options.expectedVersion = "7.0.0";
+    const auto v3 = fi::indexText(chisel7, "v3.fir", "v3", options);
+    require(v3.success() && v3.source->version() == "7.0.0" && fi::validate(v3.source).success(),
+            "Chisel 7 FIRRTL failed versioned body validation");
+
     auto index = fi::indexFile(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "parser.fir", "fixture");
     if (!index.success()) print(index.diagnostics);
     require(index.success(), "fixture indexing failed");

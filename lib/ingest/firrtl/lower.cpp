@@ -62,6 +62,7 @@ struct DriverPiece {
     int64_t end = 0;
     ValueId value;
     int definedGuard = 1;
+    int64_t sourceOffset = 0;
 };
 using DriverPieces = std::map<int64_t, DriverPiece>;
 struct DriverUpdates {
@@ -86,6 +87,7 @@ struct Driver {
     // this map, so a later field overwrite does not retain the old aggregate
     // value merely as an operand of a historical grh.concat.
     std::unique_ptr<DriverPieces> pieces;
+    const Range* pendingPieces = nullptr;
     bool trackPieceDefinedGuards = false;
     bool omitInvalidReset = false;
     std::string regSymbol;
@@ -227,6 +229,8 @@ private:
     void connect(const Connection& connection);
     void appendUpdate(Driver& driver, ValueId enable, std::span<const ExprId> indices,
                       ValueId data, const LogicalType& fullType, Range range);
+    void materializePieces(Driver& driver);
+    ValueId readPiece(const DriverPieces::value_type& entry, Range range);
     void finishUpdates();
     void cover(Driver& driver, int64_t begin, int64_t end, int guard);
     void drive(ValueId target, ValueId source, Range range, bool root = false,
@@ -762,6 +766,59 @@ void Lowerer::appendUpdate(Driver& driver, ValueId enable, std::span<const ExprI
     }
     updates.operands.push_back(data);
 }
+ValueId Lowerer::readPiece(const DriverPieces::value_type& entry, Range range) {
+    const auto& [begin, piece] = entry;
+    return slice(piece.value, piece.sourceOffset, piece.end - begin, false, range);
+}
+// Static writes update disjoint pieces. Packing the whole array after every
+// element would retain a quadratic number of dead concat operands.
+void Lowerer::materializePieces(Driver& driver) {
+    if (!driver.pendingPieces) return;
+    const auto& range = *std::exchange(driver.pendingPieces, nullptr);
+    const auto fullType = graph_.valueLogicalType(driver.value);
+    auto flatType = fullType;
+    flatType.shape.clear();
+    flatType.isSigned = false;
+    std::vector<ValueId> parts;
+    parts.reserve(driver.pieces->size());
+    // Preserve element layout for large dense vectors. A scalar concat followed
+    // by an unpack would generate an enormous integer in the waveform replay.
+    if (fullType.shape.size() == 1 && fullType.shape.front() >= 1024 &&
+        2 * std::ssize(*driver.pieces) >= fullType.shape.front()) {
+        auto element = fullType;
+        element.width = fullType.leafWidth();
+        element.shape.clear();
+        parts.reserve(fullType.shape.front());
+        for (const auto& entry : *driver.pieces) {
+            const auto& [begin, piece] = entry;
+            if (piece.end - begin == element.width) {
+                parts.push_back(view(readPiece(entry, range), element, range));
+                continue;
+            }
+            // A surviving run from a whole-vector assignment is still an
+            // array. Index its original source without packing it first.
+            auto source = piece.value;
+            const auto def = graph_.valueDef(source);
+            if (def && graph_.opKind(def) == dialect::grh::op::assign &&
+                graph_.valueLogicalType(graph_.opOperands(def).front()) == fullType)
+                source = graph_.opOperands(def).front();
+            const bool array = graph_.valueLogicalType(source) == fullType;
+            for (auto pos = begin; pos < piece.end; pos += element.width) {
+                const auto bit = piece.sourceOffset + pos - begin;
+                parts.push_back(array ? op(dialect::grh::op::sliceArray, element,
+                    {source, number(bit / element.width, 32, range)}, range) :
+                    slice(source, bit, element.width, element.isSigned, range));
+            }
+        }
+        driver.current = op(dialect::grh::op::arrayCreate, fullType, parts, range);
+        return;
+    }
+    for (auto it = driver.pieces->rbegin(); it != driver.pieces->rend(); ++it)
+        parts.push_back(readPiece(*it, range));
+    const auto packed = parts.size() == 1 ? parts.front() :
+        op(::wolvrix::lib::dialect::grh::op::concat, flatType, parts, range);
+    driver.current = view(packed, fullType, range);
+}
 void Lowerer::finishUpdates() {
     for (auto* driver : pendingUpdates_) {
         auto& updates = *driver->updates;
@@ -886,15 +943,6 @@ void Lowerer::connect(const Connection& connection) {
     if (staticWrite) cover(driver, offset, offset + dataType.width, connection.guard);
 
     auto flatType = fullType; flatType.shape.clear(); flatType.isSigned = false;
-    auto materializePieces = [&]() {
-        if (!driver.pieces) return;
-        std::vector<ValueId> parts;
-        parts.reserve(driver.pieces->size());
-        for (auto it = driver.pieces->rbegin(); it != driver.pieces->rend(); ++it)
-            parts.push_back(it->second.value);
-        const auto packed = parts.size() == 1 ? parts.front() : op(::wolvrix::lib::dialect::grh::op::concat, flatType, parts, connection.range);
-        driver.current = view(packed, fullType, connection.range);
-    };
     auto splitPiece = [&](int64_t position) {
         if (position <= 0 || position >= fullType.width || !driver.pieces) return;
         auto next = driver.pieces->upper_bound(position);
@@ -903,8 +951,9 @@ void Lowerer::connect(const Connection& connection) {
         if (position == piece->first || position >= piece->second.end) return;
         const auto begin = piece->first;
         auto upper = piece->second;
-        upper.value = slice(upper.value, position - begin, upper.end - position, false, connection.range);
-        piece->second.value = slice(piece->second.value, 0, position - begin, false, connection.range);
+        // Keep both ranges relative to their original source. Repeated splits
+        // must not build a chain of progressively narrower shift temporaries.
+        upper.sourceOffset += position - begin;
         piece->second.end = position;
         driver.pieces->emplace(position, upper);
     };
@@ -922,7 +971,7 @@ void Lowerer::connect(const Connection& connection) {
         auto last = driver.pieces->lower_bound(offset + dataType.width);
         driver.pieces->erase(first, last);
         driver.pieces->emplace(offset, DriverPiece{offset + dataType.width, value, definedGuard});
-        materializePieces();
+        driver.pendingPieces = &connection.range;
     };
     if (driver.updates || !staticWrite) {
         if (driver.updates && path.indices.empty() && connection.guard == 1) {
@@ -946,7 +995,8 @@ void Lowerer::connect(const Connection& connection) {
                 [&](ExprId id) { return semantics_.staticIndex(id).has_value(); });
             // A second write of the broadcast element is a no-op. Keep the
             // piece map intact so unrelated invalid rows retain provenance.
-            if (fixedRow && first->first == offset && first->second.end == end) {
+            if (fixedRow && first->first == offset && first->second.end == end &&
+                graph_.valueWidth(first->second.value) == end - offset) {
                 const auto def = graph_.valueDef(first->second.value);
                 if (def && graph_.opKind(def) == dialect::grh::op::replicate &&
                     graph_.opOperands(def).front() == data) return;
@@ -966,6 +1016,7 @@ void Lowerer::connect(const Connection& connection) {
             }
         }
         // Later connections remain an ordered batch on the unpublished accumulator.
+        materializePieces(driver);
         appendUpdate(driver, guard(connection.guard, connection.range), path.indices.span(), data,
                      fullType, connection.range);
         return;
@@ -974,6 +1025,7 @@ void Lowerer::connect(const Connection& connection) {
         !connection.define && tracksInvalidation(driver, path)) {
         driver.trackPieceDefinedGuards = true;
         if (path.indices.empty() && connection.guard == 1) {
+            driver.pendingPieces = nullptr;
             driver.current = data;
             driver.pieces.reset();
             driver.trackPieceDefinedGuards = connection.invalid;
@@ -999,6 +1051,7 @@ void Lowerer::connect(const Connection& connection) {
         if (std::none_of(first, last, hasPriorDefinedPath)) {
             replacePieceRange(part, connection.invalid ? 0 : connection.guard);
             if (path.indices.empty() && data == referenced) {
+                driver.pendingPieces = nullptr;
                 driver.current = data;
                 driver.directSource = directSource;
             }
@@ -1019,18 +1072,17 @@ void Lowerer::connect(const Connection& connection) {
             const auto incoming = slice(part, at->first - offset, partType.width, false, connection.range);
             if (previous) {
                 piece.value = op(::wolvrix::lib::dialect::grh::op::mux, partType,
-                    {enable, incoming, piece.value}, connection.range);
+                    {enable, incoming, readPiece(*at, connection.range)}, connection.range);
                 graph_.setAttr(graph_.valueDef(piece.value), "firrtl.when", true);
             } else {
                 piece.value = incoming;
             }
+            piece.sourceOffset = 0;
             piece.definedGuard = connection.invalid ? 0 : semantics_.guards.disjunction(previous, connection.guard);
         }
-        materializePieces();
+        driver.pendingPieces = &connection.range;
         return;
     }
-    auto current = driver.current;
-    if (!current) current = invalid(fullType, connection.range);
     const auto enable = wholeConnect && connection.guard != 1
         ? ValueId{} : guard(connection.guard, connection.range);
     if (!path.indices.empty() && staticWrite) {
@@ -1045,7 +1097,7 @@ void Lowerer::connect(const Connection& connection) {
             const auto first = driver.pieces->lower_bound(offset);
             auto last = driver.pieces->lower_bound(offset + dataType.width);
             std::vector<ValueId> priorParts;
-            while (last != first) priorParts.push_back((--last)->second.value);
+            while (last != first) priorParts.push_back(readPiece(*--last, connection.range));
             const auto prior = priorParts.size() == 1 ? view(priorParts.front(), partType, connection.range) :
                 op(::wolvrix::lib::dialect::grh::op::concat, partType, priorParts, connection.range);
             part = op(::wolvrix::lib::dialect::grh::op::mux, partType,
@@ -1053,12 +1105,17 @@ void Lowerer::connect(const Connection& connection) {
             graph_.setAttr(graph_.valueDef(part), "firrtl.when", true);
         }
         replacePieceRange(part);
-        data = driver.current;
-    }
-    if (!(staticWrite && !path.indices.empty())) {
-        driver.current = wholeConnect ? data :
-            op(::wolvrix::lib::dialect::grh::op::mux, fullType, {enable, data, view(current, fullType, connection.range)}, connection.range);
-        if (!wholeConnect) graph_.setAttr(graph_.valueDef(driver.current), "firrtl.when", true);
+    } else {
+        if (wholeConnect) {
+            driver.pendingPieces = nullptr;
+            driver.current = data;
+        } else {
+            materializePieces(driver);
+            const auto current = driver.current ? driver.current : invalid(fullType, connection.range);
+            driver.current = op(::wolvrix::lib::dialect::grh::op::mux, fullType,
+                                {enable, data, view(current, fullType, connection.range)}, connection.range);
+            graph_.setAttr(graph_.valueDef(driver.current), "firrtl.when", true);
+        }
         driver.pieces = std::make_unique<DriverPieces>();
         driver.pieces->emplace(0, DriverPiece{fullType.width, view(driver.current, flatType, connection.range)});
     }
@@ -1825,6 +1882,11 @@ ModuleSignature Lowerer::run() {
         driver.trackPieceDefinedGuards |= staticInBounds;
     }
     for (const auto& connection : semantics_.connections) connect(connection);
+    for (auto& [key, driver] : drivers_) {
+        if (!driver.pendingPieces) continue;
+        SemanticScope scope(currentSemantic_, driver.regSymbol.empty() ? driver.semantic : driver.nextSemantic);
+        materializePieces(driver);
+    }
     finishUpdates();
     // Reset is a final whole-state writer barrier, independent of declaration
     // placement and ordinary connect priority. Every operand still reads old state.

@@ -540,8 +540,8 @@ void Parser::index(Source::Impl& output, const FirrtlOptions& options, bool byte
     const auto begin = peek().range.begin;
     integer64(number(), true); expect("."); integer64(number(), true); expect("."); const auto patch = number(); integer64(patch, true);
     output.version = source_.text().substr(begin, patch.range.end - begin);
-    if (output.version != "6.0.0" && output.version != "3.3.0") {
-        throw Error(start.range, "unsupported FIRRTL version '" + std::string(output.version) + "' (supported: 3.3.0, 6.0.0)");
+    if (output.version != "7.0.0" && output.version != "6.0.0" && output.version != "3.3.0") {
+        throw Error(start.range, "unsupported FIRRTL version '" + std::string(output.version) + "' (supported: 3.3.0, 6.0.0, 7.0.0)");
     }
     if (options.expectedVersion && *options.expectedVersion != output.version)
         throw Error(start.range, "FIRRTL version does not match expectedVersion='" + *options.expectedVersion + "'");

@@ -2406,10 +2406,12 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         std::string code;
         switch (init.kind) {
         case grh::InitKind::Constant: {
-            const auto value = clean(literal(init.value, state.type), state.type);
             if (state.type.kind == ValueType::Logic) {
-                const auto bits = parseBits(init.value, state.type.width, state.type.isSigned);
-                const bool zero = !bits.hasUnknown() && static_cast<bool>(bits == 0);
+                // FIRRTL memory initializers can exceed SVInt::MAX_BITS. In
+                // two-state storage both canonical fills are exactly zero.
+                const auto width = number(state.type.width);
+                const bool zero = init.value == width + "'bx" || init.value == width + "'b0" ||
+                    static_cast<bool>(parseBits(init.value, state.type.width, state.type.isSigned) == 0);
                 if (poolZeroed && !init.random && zero) {
                     if (core::detail::firrtlProvenanceEnabled()) {
                         if (zeroedInitializers.size() <= pool) zeroedInitializers.resize(pool + 1);
@@ -2418,9 +2420,14 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
                     continue;
                 }
                 if (!zero || init.random) poolZeroed = false;
+                if (zero && !scalar && !init.random) {
+                    code = state.member + ".fill(0);\n";
+                    break;
+                }
             } else {
                 poolZeroed = false;
             }
+            const auto value = clean(literal(init.value, state.type), state.type);
             code = state.member + " = " + value + ";\n";
             break;
         }

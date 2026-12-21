@@ -321,6 +321,39 @@ class Reconstruction {
     // Postorder is also the sampling order. Only exported values and values
     // crossing a method boundary need persistent storage. In particular, don't
     // publish millions of single-use arithmetic temporaries into Data.
+    // A dense array can read tens of thousands of consecutive cells from
+    // one trace pool. Keep these copies bounded in the generated function.
+    bool copyTraceArray(OperationId op, ValueId id, std::string& code) const {
+        if (graph.opKind(op) != grh::op::arrayCreate) return false;
+        const auto args = graph.opOperands(op);
+        if (args.size() < 1024) return false;
+        const auto type = graph.valueLogicalType(id);
+        if (type.shape.size() != 1 || type.kind != ValueType::Logic ||
+            type.domain != LogicDomain::TwoState) return false;
+        const auto& target = names.at(id);
+        for (std::size_t i = 0; i < args.size();) {
+            const auto& source = names.at(args[i]);
+            auto end = i + 1;
+            if (source.starts_with("net")) {
+                const auto pool = std::string_view(source).substr(0, source.find('['));
+                const auto slot = traceSlots.at(args[i].index);
+                while (end < args.size()) {
+                    const auto& next = names.at(args[end]);
+                    if (!next.starts_with(pool) || next[pool.size()] != '[' ||
+                        traceSlots.at(args[end].index) != slot + end - i) break;
+                    ++end;
+                }
+            }
+            if (end - i > 1)
+                code += "std::copy_n(&" + source + ", " + number(end - i) + ", " +
+                        target + ".data() + " + number(i) + ");\n";
+            else
+                code += target + "[" + number(i) + "] = " + source + ";\n";
+            i = end;
+        }
+        return true;
+    }
+
     void lowerTrace() {
         if (traceOrder.empty()) return;
         std::vector<std::size_t> lastUse;
@@ -355,6 +388,7 @@ class Reconstruction {
                     var = traceCell(id, type);
                 }
             }
+            if (copyTraceArray(op, id, code)) continue;
             if (auto build = lower.assembly(op, "assembly"))
                 code += "{\n" + declareAssembly(*build, "assembly") + lower.publish(id, "assembly") + "}\n";
             else

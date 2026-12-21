@@ -3812,6 +3812,10 @@ void testZeroInitializerElision()
     readmem.format = "hex";
     const auto readmemOverlay = state("readmem_overlay", logicType(16, {2}),
         {readmem, zeroAfterRandom});
+    const auto cache = state("cache", logicType(67108864, {131072}),
+        {{grh::InitKind::Constant, "67108864'bx"}});
+    const auto cleared = state("cleared", logicType(67108864, {131072}),
+        {random, {grh::InitKind::Constant, "67108864'b0"}});
 
     const auto shape = partition::planShape(f.design, graph, schedule, 1, 64, false);
     require(std::ranges::none_of(shape.initialize, [&](const auto& statement) {
@@ -3820,6 +3824,8 @@ void testZeroInitializerElision()
     const auto statementsFor = [&](OperationId operation) {
         return std::ranges::count(shape.initialize, operation, &emit::Statement::operation);
     };
+    require(statementsFor(cache) == 0 && statementsFor(cleared) == 2,
+            "Oversized two-state arrays must honor initializer order without packing the whole memory");
     require(statementsFor(overlay) == 2 && statementsFor(randomOverlay) == 2 &&
             statementsFor(readmemOverlay) == 2,
             "A nonzero, Random, or Readmem record must preserve following partial zero writes");

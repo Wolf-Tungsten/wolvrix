@@ -2,8 +2,8 @@
 
 The FIRRTL frontend uses its own C++ lexer and recursive descent parser. It does
 not link CIRCT/MLIR, invoke firtool, or translate FIRRTL into SV. It accepts
-`FIRRTL version 6.0.0` and the `FIRRTL version 3.3.0` dialect emitted by Chisel
-6.7 for XiangShan. Both use the syntax subset described here. Other versions
+`FIRRTL version 6.0.0` and the XiangShan inputs with versions `3.3.0` (Chisel
+6.7) and `7.0.0` (Chisel 7.13). All use the syntax subset described here. Other versions
 and missing preambles are diagnosed. `FirrtlOptions.expectedVersion` checks
 the original version exactly.
 The reference is [FIRRTL v6.0.0, revision

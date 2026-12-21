@@ -629,6 +629,73 @@ void conditionalArrayInvalidate() {
         }
     }
 }
+void denseStaticWrites() {
+    constexpr int lanes = 256;
+    std::string body = "    input a : UInt<1>\n    output y : UInt<1>[256]\n";
+    for (int i = 0; i < lanes; ++i)
+        body += "    connect y[" + std::to_string(i) + "], a\n";
+    auto result = unannotatedText("dense-static-writes", body);
+    require(result.success(), diagnostics(result));
+    valid(*result.design);
+    const auto* graph = result.design->findGraph("top");
+    std::size_t operands = 0;
+    for (const auto op : graph->operations())
+        if (graph->opKind(op) == ::wolvrix::lib::dialect::grh::op::concat)
+            operands += graph->opOperands(op).size();
+    require(operands <= 2 * lanes, "dense writes retained intermediate whole-array concatenations");
+
+    // Like ToAXI4, replace successive elements but keep the last original lane.
+    body = "    input base : UInt<7>[1024]\n    input a : UInt<7>\n"
+           "    output y : UInt<7>[1024]\n    connect y, base\n";
+    for (int i = 0; i < 1023; ++i)
+        body += "    connect y[" + std::to_string(i) + "], a\n";
+    auto dense = unannotatedText("dense-static-tail", body);
+    require(dense.success(), diagnostics(dense));
+    valid(*dense.design);
+    const auto& tail = *dense.design->findGraph("top");
+    namespace grh = ::wolvrix::lib::dialect::grh;
+    require(count(tail, grh::op::sliceStatic) == 1 && count(tail, grh::op::arrayCreate) == 1 &&
+            count(tail, grh::op::concat) == 0, "dense vector retained a shift chain or pack/unpack");
+    for (const auto op : tail.operations()) {
+        if (tail.opKind(op) != grh::op::arrayCreate) continue;
+        const auto args = tail.opOperands(op);
+        require(args.size() == 1024 && args.front() == args[1022] &&
+                tail.opKind(tail.valueDef(args.back())) == grh::op::sliceStatic,
+                "dense vector changed lane order");
+    }
+    body = "    input base : UInt<7>[1024]\n    input a : UInt<7>\n"
+           "    output y : UInt<7>[1024]\n    connect y, base\n"
+           "    connect y[1023], a\n";
+    for (int i = 0; i < 768; ++i)
+        body += "    connect y[" + std::to_string(i) + "], a\n";
+    auto gap = unannotatedText("dense-static-gap", body);
+    require(gap.success(), diagnostics(gap));
+    valid(*gap.design);
+    const auto& middle = *gap.design->findGraph("top");
+    require(count(middle, grh::op::sliceArray) == 255 && count(middle, grh::op::arrayCreate) == 1 &&
+            count(middle, grh::op::concat) == 0 && count(middle, grh::op::sliceStatic) == 0,
+            "dense vector repacked the surviving range");
+}
+void pendingStaticWrites() {
+    auto result = unannotatedText("pending-static-writes", R"FIR(    input i : UInt<1>
+    input en : UInt<1>
+    input replacement : UInt<4>[2]
+    output y : UInt<4>[2]
+    connect y[0], UInt<4>(1)
+    connect y[1], UInt<4>(2)
+    when en : connect y, replacement
+    connect y[0], UInt<4>(3)
+    connect y[i], UInt<4>(4)
+)FIR");
+    require(result.success(), diagnostics(result));
+    valid(*result.design);
+    Oracle oracle(*result.design->findGraph("top"));
+    for (unsigned en : {0u, 1u})
+        for (unsigned index : {0u, 1u})
+            require(oracle.output("y", {{"en", en}, {"i", index}, {"replacement", 0x65}}) ==
+                    (index ? 0x43 : en ? 0x64 : 0x24),
+                    "conditional or dynamic update lost earlier static writes");
+}
 void guardedPieceRanges() {
     auto result = unannotatedText("guarded-piece-ranges", R"FIR(    input initial : SInt<4>[2][3]
     input row : SInt<4>[2]
@@ -743,6 +810,8 @@ int main() {
     };
     try {
         stage("geometry", geometry);
+        stage("denseStaticWrites", denseStaticWrites);
+        stage("pendingStaticWrites", pendingStaticWrites);
         stage("flowsAndCoverage", flowsAndCoverage);
         stage("accessSize", accessSize);
         stage("constantIndexBounds", constantIndexBounds);

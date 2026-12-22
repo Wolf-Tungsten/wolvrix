@@ -299,8 +299,9 @@ int main()
 {
     // Exercise the parallel inversion and the phase-B consistency checks.
     // All sinks share the whole chain and each has one private data op.
+    for (const uint32_t parts : {1u, 4u})
     {
-        constexpr uint32_t sinkCount = 512, depth = 512, parts = 4;
+        constexpr uint32_t sinkCount = 512, depth = 512;
         wolvrix::lib::grh::Design design;
         populateBasicRepcutDesign(design, "fanout", 8, sinkCount, depth);
         RepcutReplayAssignment replay;

@@ -5729,9 +5729,10 @@ namespace wolvrix::lib::transform
             result.failed = true;
             return result;
         }
-        if (options_.partitionCount < 2)
+        if (options_.partitionCount < 2 &&
+            !(options_.partitionCount == 1 && options_.partitioner == "assignment-replay"))
         {
-            error("repcut partition_count must be >= 2");
+            error("repcut partition_count must be >= 2 (>= 1 for assignment replay)");
             result.failed = true;
             return result;
         }

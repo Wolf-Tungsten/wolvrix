@@ -152,6 +152,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/ingest/firrtl/semantic.cpp
     lib/ingest/firrtl/memory.cpp
     lib/ingest/firrtl/annotations.cpp
+    lib/ingest/firrtl/wiring.cpp
     lib/ingest/firrtl/lower.cpp
     lib/transform/pass_factory.cpp
     lib/transform/activity_schedule.cpp
@@ -1197,7 +1198,7 @@ target_compile_definitions(transform-repcut-partition-count
 register_test_exe(transform-repcut-partition-count)
 
 # ingest: FIRRTL syntax, combinational lowering, and semantic-tree boundaries
-foreach(test_name firrtl-node-attributes firrtl-parser firrtl-comb firrtl-aggregate firrtl-array-update firrtl-widths firrtl-state firrtl-memory firrtl-effects firrtl-semantic-tree ingest-mixed ingest-indexes)
+foreach(test_name firrtl-wiring firrtl-node-attributes firrtl-parser firrtl-comb firrtl-aggregate firrtl-array-update firrtl-widths firrtl-state firrtl-memory firrtl-effects firrtl-semantic-tree ingest-mixed ingest-indexes)
     string(REPLACE "-" "_" test_file ${test_name})
     add_executable(${test_name} tests/ingest/test_${test_file}.cpp)
     target_link_libraries(${test_name} PRIVATE wolvrix-lib)

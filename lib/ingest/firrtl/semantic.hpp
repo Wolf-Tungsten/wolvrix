@@ -307,6 +307,7 @@ private:
     void statements(std::span<const StmtId> statements, int guard);
     void connect(Projection left, TypePtr leftType, Projection right, TypePtr rightType,
                  int guard, Range range, bool invalid = false);
+    void requireEqualWidth(TypePtr left, TypePtr right, Range range, std::string_view message);
     void equivalent(TypePtr left, TypePtr right, Range range);
     TypePtr merge(TypePtr left, TypePtr right, Range range);
     bool passive(TypePtr type) const;

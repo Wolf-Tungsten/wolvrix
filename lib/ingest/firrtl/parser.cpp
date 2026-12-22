@@ -872,6 +872,10 @@ IndexResult index(std::unique_ptr<Source::Impl> impl, const FirrtlOptions& optio
         result.diagnostics.clear();
         run(false);
     }
+    if (result.diagnostics.empty()) {
+        try { planWiring(source); }
+        catch (const Error& error) { result.diagnostics.push_back(diagnostic(*source, error)); }
+    }
     if (result.diagnostics.empty()) result.source = std::move(source);
     return result;
 }
@@ -905,6 +909,7 @@ detail::SharedModuleResult detail::parseSharedModule(std::shared_ptr<const Sourc
             declaration.range.line, declaration.indentation);
         auto parsed = parser.module();
         body.interface = std::move(parsed.interface); body.statements = std::move(parsed.statements);
+        applyWiring(*result.source, module, body);
         result.sharedBody = std::make_shared<const ModuleBody>(std::move(body));
     } catch (const detail::Error& error) {
         if (result.diagnostics.size() < detail::kMaxErrors)

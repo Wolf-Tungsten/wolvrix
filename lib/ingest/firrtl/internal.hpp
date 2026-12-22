@@ -33,6 +33,19 @@ struct SharedModuleResult {
 SharedModuleResult parseSharedModule(std::shared_ptr<const Source> source, std::size_t module);
 // Called after a module has been lowered; outstanding shared readers stay valid.
 void releaseParsedModule(const Source& source, std::size_t module);
+
+// Owned strings back the port names and expression views of all lazy parses.
+struct WiringConnect {
+    std::string sink;
+    std::string source;
+    Range range;
+};
+struct ModuleWiring {
+    std::deque<std::string> ports;
+    std::vector<WiringConnect> connects;
+};
+void planWiring(const std::shared_ptr<Source>& source);
+void applyWiring(const Source& source, std::size_t module, ModuleBody& body);
 }
 
 struct Source::Impl {
@@ -47,6 +60,7 @@ struct Source::Impl {
     std::string_view annotations;
     Arena arena;
     std::vector<Module> modules;
+    std::unordered_map<std::size_t, detail::ModuleWiring> wiring;
     std::vector<Layer> layers;
     std::vector<TypeAlias> aliases;
     std::vector<Formal> formals;

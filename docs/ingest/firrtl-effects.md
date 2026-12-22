@@ -81,6 +81,8 @@ fields, and wrong field types fail.
 | --- | --- | --- |
 | firrtl.transforms.DedupGroupAnnotation | group | Preserve optimization provenance; functional logic remains authoritative. |
 | firrtl.transforms.DontTouchAnnotation | none | Anchor resolved declarations/fields; array selection anchors its containing array. |
+| firrtl.passes.wiring.SourceAnnotation | pin | Supply one local source per embedded wiring group. |
+| firrtl.passes.wiring.SinkAnnotation | pin | Route the named source to each matching local sink. |
 | firrtl.passes.InlineAnnotation | none | Preserve optimization provenance; flattening uses the ordinary pass. |
 | chisel3.util.experimental.decode.DecodeTableAnnotation | truthTable,minimizedTable | Preserve decoder provenance; do not resynthesize the existing logic. |
 | firrtl.transforms.BlackBoxInlineAnno | name,text | Require extmodule; feed reachable inline SV implementations to slang. |
@@ -115,6 +117,46 @@ also carry `firrtl.line`, the line of the FIRRTL `inst` statement, for matching
 external-module boundary nodes. A missing external
 implementation fails without publishing a design. Pending payload metadata does
 not constitute completed SV binding.
+
+## Embedded BoringUtils wiring
+
+A nonempty `pin` groups one source and one or more sinks in the same circuit.
+The order of the annotations is immaterial. A local `target` names the circuit
+(optional before `|`), the module and a component, optionally followed by
+bundle fields and constant vector indices. For example, these records select
+the second element of `payload.data` and drive the first element of `bus`.
+
+```json
+[
+  {"class":"firrtl.passes.wiring.SourceAnnotation","target":"~top|Producer>payload.data[1]","pin":"request"},
+  {"class":"firrtl.passes.wiring.SinkAnnotation","target":"~top|Consumer>bus[0]","pin":"request"}
+]
+```
+
+Suppose `top` contains instances `p` of `Producer` and `c` of `Consumer`,
+and each selected element is a four-bit UInt. The equivalent additions to
+the three modules are shown below. Generated names are internal.
+
+```firrtl
+; Producer
+output _wiring_0 : UInt<4>
+connect _wiring_0, payload.data[1]
+; top
+connect c._wiring_0, p._wiring_0
+; Consumer
+input _wiring_0 : UInt<4>
+connect bus[0], _wiring_0
+```
+
+The indexer plans routes through the lowest common ancestor before interface
+inference. It shares a port across sinks on the same route. Generated connects
+follow the original statements, so the selected sink overrides its default
+and other vector elements keep their drivers. A sink must be a writable wire,
+register or port. Both endpoints must have compatible passive types and equal
+leaf widths. The reader rejects missing or duplicate sources, missing sinks,
+overlapping destinations and ambiguous instance paths. Targets with explicit
+instance paths and wiring records in external annotation files are unsupported.
+The source bytes and annotation locations are preserved.
 
 ## Validation
 

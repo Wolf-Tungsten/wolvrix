@@ -223,6 +223,16 @@ bool Semantics::passive(TypePtr type) const {
     for (const auto& field : type->fields) if (field.flip || !passive(field.type)) return false;
     return true;
 }
+void Semantics::requireEqualWidth(TypePtr left, TypePtr right, Range range, std::string_view message) {
+    if (summarizing_) {
+        summaryChecks_.push_back({InterfaceCheck::Kind::Equal, left->width, right->width, range, message});
+    } else {
+        defer([this, left, right, range, message] {
+            if (width(left) != width(right)) throw Error(range, std::string(message));
+        });
+    }
+}
+
 void Semantics::equivalent(TypePtr left, TypePtr right, Range range) {
     const auto resetCompatible = [](TypeKind kind) { return kind == TypeKind::UInt || kind == TypeKind::Reset || kind == TypeKind::AsyncReset; };
     if ((left->kind == TypeKind::Reset || right->kind == TypeKind::Reset) && resetCompatible(left->kind) && resetCompatible(right->kind)) {
@@ -670,10 +680,8 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
             const auto& left = leavesCached(a->element), right = leavesCached(b->element);
             for (std::size_t i = 0; i < left.size(); ++i) {
                 constrain(left[i].type->width, {right[i].type->width}, [](const auto& args) { return args[0]; }, statement.range);
-                defer([this, a = left[i].type, b = right[i].type, range = statement.range] {
-                    if (width(a) != width(b)) throw Error(range, "probe definition requires matching element widths");
-                });
-                if (summarizing_) summaryChecks_.push_back({InterfaceCheck::Kind::Equal, left[i].type->width, right[i].type->width, statement.range, "probe definition requires matching element widths"});
+                requireEqualWidth(left[i].type, right[i].type, statement.range,
+                                  "probe definition requires matching element widths");
                 if (!summarizing_ || captureSummaryConnections_)
                     connections.push_back({{statement.operands[0], left[i].fields}, {statement.operands[1], right[i].fields}, 1, false, statement.range, true});
             }
@@ -682,6 +690,14 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
             if (a->kind == TypeKind::Probe || a->kind == TypeKind::RWProbe || b->kind == TypeKind::Probe || b->kind == TypeKind::RWProbe)
                 throw Error(statement.range, "probes require define, not connect");
             connect({statement.operands[0], {}}, a, {statement.operands[1], {}}, b, guard, statement.range);
+            if (statement.target == "wiring") {
+                if (!passive(a)) throw Error(statement.range, "wiring requires passive types");
+                const auto& left = leavesCached(a);
+                const auto& right = leavesCached(b);
+                for (std::size_t i = 0; i < left.size(); ++i)
+                    requireEqualWidth(left[i].type, right[i].type, statement.range,
+                                      "wiring requires matching element widths");
+            }
         } else if (statement.kind == StmtKind::Invalidate) {
             auto type = expression(statement.operands[0]);
             connect({statement.operands[0], {}}, type, {}, nullptr, guard, statement.range, true);

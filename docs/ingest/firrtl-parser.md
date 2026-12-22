@@ -26,6 +26,11 @@ are rejected instead of being silently rewritten.
 | `firrtl::parseModule` | One module's statement/expression syntax and declaration references | A module arena with typed types/expressions/statements and the source owner |
 | `firrtl::validate` | All module bodies using `parseModule` | Diagnostics and counters; each body arena is released before parsing the next module |
 
+Embedded [BoringUtils wiring](firrtl-effects.md#embedded-boringutils-wiring)
+can add module ports. For these circuits indexing also inspects declarations
+and instance relationships. The source owns the added names and connection
+plans. Lazy body parsing reuses the same plans after cache eviction.
+
 An index success is explicitly an interface result. An unknown statement in a
 body can pass indexing and must fail body validation. `scanFirrtlInterfaces`
 and the shared `scanInterfaces` entry point perform both operations before

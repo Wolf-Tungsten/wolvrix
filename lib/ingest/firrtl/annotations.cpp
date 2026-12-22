@@ -192,6 +192,10 @@ void validateAnnotations(const Source& source, const AnnotationIndex& result, bo
         {"firrtl.transforms.BlackBoxPathAnno", {"class", "target", "path"}},
         {"firrtl.transforms.BlackBoxResourceAnno", {"class", "target", "resourceId"}}
     };
+    if (embedded) {
+        schemas["firrtl.passes.wiring.SourceAnnotation"] = {"class", "target", "pin"};
+        schemas["firrtl.passes.wiring.SinkAnnotation"] = {"class", "target", "pin"};
+    }
     if (embedded && source.version() == "3.3.0") {
         schemas["chisel3.experimental.EnumAnnotations$EnumDefAnnotation"] = {"class", "typeName", "definition"};
         schemas["chisel3.experimental.EnumAnnotations$EnumComponentAnnotation"] = {"class", "target", "enumTypeName"};

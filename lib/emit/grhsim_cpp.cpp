@@ -5,6 +5,7 @@
 #include "emit/grhsim_cpp.hpp"
 #include "grhsim_compiler_compat.hpp"
 #include "grhsim_bool_lane_pack.hpp"
+#include "grhsim_repcut_unit.hpp"
 
 #include "transform/activity_schedule.hpp"
 
@@ -2076,13 +2077,13 @@ namespace wolvrix::lib::emit
             static std::mutex cacheMu;
             static std::vector<CacheEntry> cache;
             const std::string key = effPath.string();
+            // The partition emitters start together. Keep the cache miss
+            // and publication under one lock so they share one decoded table.
+            std::lock_guard<std::mutex> lk(cacheMu);
+            for (const auto &ce : cache)
             {
-                std::lock_guard<std::mutex> lk(cacheMu);
-                for (const auto &ce : cache)
-                {
-                    if (ce.pathKey == key && ce.fileSize == fsize && ce.modTime == mtime)
-                        return ce.table;
-                }
+                if (ce.pathKey == key && ce.fileSize == fsize && ce.modTime == mtime)
+                    return ce.table;
             }
 
             std::ifstream is(effPath, std::ios::binary);
@@ -2252,9 +2253,22 @@ namespace wolvrix::lib::emit
                     });
             }
 
-            std::lock_guard<std::mutex> lk(cacheMu);
             cache.push_back(CacheEntry{key, fsize, mtime, table});
             return table;
+        }
+
+        std::shared_ptr<const PgoSupernodeProfileTable> profileForOptions(const EmitOptions &options)
+        {
+            if (const auto it = options.attributes.find("pgo_profile_path");
+                it != options.attributes.end() && !it->second.empty())
+            {
+                return loadCachedPgoSupernodeProfile(it->second);
+            }
+            if (const auto *path = std::getenv("WOLVRIX_GRHSIM_PGO_PROFILE_PATH"); path && *path)
+            {
+                return loadCachedPgoSupernodeProfile(path);
+            }
+            return nullptr;
         }
 
         inline std::optional<std::string> writePgoIdsHeader(
@@ -42730,6 +42744,31 @@ template<class Index>
 
     } // namespace
 
+    void detail::configureActivityPacking(const EmitOptions &options, transform::ActivityScheduleOptions &schedule)
+    {
+        auto profile = profileForOptions(options);
+        if (!profile) throw std::runtime_error("RepCut activity packing requires a readable GrhSIM PGO profile");
+        schedule.computeActivity = [profile = std::move(profile)](const grh::Graph &graph,
+                                                                 grh::OperationId id) -> std::optional<double> {
+            const auto op = graph.getOperation(id);
+            const auto name = op.symbolText();
+            // Generated input slices are identified by their source value.
+            // Other generated operations have no stable cross-layout key.
+            if (name.starts_with("repcut_in_slice_") && !op.results().empty())
+            {
+                const auto hash = pgoFnv1a64(graph.symbolText(graph.valueSymbol(op.results().front())));
+                const auto it = profile->valSliceRateByHash.find(hash);
+                if (it != profile->valSliceRateByHash.end()) return it->second.meanRate;
+            }
+            else if (!name.empty() && !name.starts_with("repcut_"))
+            {
+                const auto it = profile->computeOpRateByHash.find(pgoFnv1a64(name));
+                if (it != profile->computeOpRateByHash.end()) return it->second.meanRate;
+            }
+            return std::nullopt;
+        };
+    }
+
     EmitResult EmitGrhSimCpp::analyzeExecutionPlan(const wolvrix::lib::grh::Design &design,
                                                   const EmitOptions &options,
                                                   GrhSimExecutionPlan &plan)
@@ -43014,21 +43053,7 @@ template<class Index>
         std::shared_ptr<const PgoSupernodeProfileTable> pgoProfileTable;
         if (tzcntComputeDispatch || pgoColdSplit)
         {
-            std::string rawPgoPath;
-            if (const auto attrIt = options.attributes.find("pgo_profile_path");
-                attrIt != options.attributes.end() && !attrIt->second.empty())
-            {
-                rawPgoPath = attrIt->second;
-            }
-            else if (const char *envPgoPath = std::getenv("WOLVRIX_GRHSIM_PGO_PROFILE_PATH");
-                     envPgoPath != nullptr && *envPgoPath != '\0')
-            {
-                rawPgoPath = envPgoPath;
-            }
-            if (!rawPgoPath.empty())
-            {
-                pgoProfileTable = loadCachedPgoSupernodeProfile(rawPgoPath);
-            }
+            pgoProfileTable = profileForOptions(options);
         }
         const bool decoupleColdEventSinks =
             plan == nullptr &&

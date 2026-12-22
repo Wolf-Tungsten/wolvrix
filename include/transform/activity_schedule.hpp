@@ -5,8 +5,10 @@
 #include "core/transform.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -109,6 +111,9 @@ namespace wolvrix::lib::transform
         std::string exportComputeDagPath;
         // Seed coarsening and DP below the hard cap to leave room for later refinement.
         std::size_t initialComputeSupernodeTarget = 0;
+        // Optional execution frequency per cycle. Missing observations are
+        // distinct from observed cold operations. Used only by initial packing.
+        std::function<std::optional<double>(const grh::Graph &, grh::OperationId)> computeActivity = {};
     };
 
     struct ActivityScheduleSymbolIdHash

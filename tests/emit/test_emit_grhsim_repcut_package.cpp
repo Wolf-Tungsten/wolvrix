@@ -917,6 +917,18 @@ int main() {
         wolvrix::lib::store::StoreJson store;
         const auto original = store.storeToString(design);
         if (!original) return fail("cannot serialize dirty-input fixture");
+        {
+            EmitOptions options;
+            options.outputDir = (caseRoot / "missing_profile").string();
+            options.topOverrides = {"DirtyTop"};
+            options.attributes["repcut_activity_pack"] = "1";
+            options.attributes["pgo_profile_path"] = (caseRoot / "missing.bin").string();
+            EmitDiagnostics diagnostics;
+            EmitGrhSimRepCutPackage emitter(&diagnostics);
+            if (emitter.emit(design, options).success || !diagnostics.hasError() ||
+                diagnosticsSummary(diagnostics).find("activity packing requires") == std::string::npos)
+                return fail("Unexpected missing-profile result: " + diagnosticsSummary(diagnostics));
+        }
         for (const std::string mode : {"default", "off", "on", "whole", "fullpass", "local", "probe", "probe_local"})
         {
             const bool tracked = mode != "off" && mode != "default";
@@ -933,6 +945,7 @@ int main() {
                 options.attributes["repcut_dedup_logic"] = local ? "1" : "0";
             }
             if (probe) options.attributes["emit_pgo_probe_hooks"] = "1";
+            if (probe && local) options.attributes["repcut_activity_pack"] = "1";
             ::setenv("WOLVRIX_GRHSIM_INPUT_BIT_ACTIVATION", mode == "whole" ? "0" : "1", 1);
             ::setenv("WOLVRIX_GRHSIM_INPUT_FULLPASS_SPECIALIZATION", mode == "fullpass" ? "1" : "0", 1);
             ::unsetenv("WOLVRIX_GRHSIM_INPUT_DIRTY_TRACKING");

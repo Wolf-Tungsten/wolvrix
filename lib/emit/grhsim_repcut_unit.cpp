@@ -256,6 +256,14 @@ namespace wolvrix::lib::emit::detail
             }
             wolvrix::lib::transform::ActivityScheduleOptions scheduleOptions;
             scheduleOptions.path = modelName;
+            if (const auto it = options.attributes.find("repcut_activity_pack");
+                !probe && it != options.attributes.end() && it->second == "1")
+            {
+                configureActivityPacking(options, scheduleOptions);
+                // Leave room to coalesce peers that fire together. The DP
+                // charges the extra work of mixing hot and cold clusters.
+                scheduleOptions.maxOpInComputeSupernode *= 2;
+            }
             manager.addPass(std::make_unique<wolvrix::lib::transform::ActivitySchedulePass>(scheduleOptions));
             wolvrix::lib::transform::PassDiagnostics scheduleDiagnostics;
             const auto scheduled = manager.run(clonedDesign, scheduleDiagnostics);
@@ -271,6 +279,7 @@ namespace wolvrix::lib::emit::detail
             modelOptions.attributes.erase("accumulate_bank");
             modelOptions.attributes.erase("repcut_propagate_copies");
             modelOptions.attributes.erase("repcut_dedup_logic");
+            modelOptions.attributes.erase("repcut_activity_pack");
             modelOptions.attributes.erase("repcut_producer_order");
             if (!probe && parseBoolFlag("repcut_producer_order", "WOLVRIX_REPCUT_PRODUCER_ORDER"))
                 modelOptions.attributes["producer_order"] = "1";

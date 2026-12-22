@@ -7072,6 +7072,7 @@ namespace wolvrix::lib::emit
                      attribute != "repcut_receiver_pull" && attribute != "repcut_bitmask_boundary" &&
                      attribute != "tzcnt_compute_dispatch" && attribute != "pgo_cold_split" &&
                      attribute != "repcut_retain_broadcast" && attribute != "repcut_dedup_logic" &&
+                     attribute != "repcut_activity_pack" &&
                      attribute != "repcut_propagate_copies" && attribute != "repcut_producer_order" &&
                      attribute != "compact_input_changes" && attribute != "emit_pgo_probe_hooks") ||
                     (value != "0" && value != "1"))
@@ -7081,7 +7082,7 @@ namespace wolvrix::lib::emit
                                 "repcut_input_summary, mux1h_table_read, repcut_defer_negedge, repcut_single_eval_fused, "
                                 "repcut_tsc_timing, repcut_receiver_pull, repcut_bitmask_boundary, tzcnt_compute_dispatch, "
                                 "pgo_cold_split, repcut_propagate_copies, repcut_producer_order, repcut_retain_broadcast, "
-                                "repcut_dedup_logic, compact_input_changes and "
+                                "repcut_dedup_logic, repcut_activity_pack, compact_input_changes and "
                                 "emit_pgo_probe_hooks emitter attributes with values 0 or 1; "
                                 "waveform and per-model perf are disabled");
                     result.success = false;

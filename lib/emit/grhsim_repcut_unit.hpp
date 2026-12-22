@@ -10,6 +10,11 @@
 #include <string>
 #include <string_view>
 
+namespace wolvrix::lib::transform
+{
+    struct ActivityScheduleOptions;
+}
+
 namespace wolvrix::lib::emit::detail
 {
     struct RepCutLogicStats
@@ -20,6 +25,9 @@ namespace wolvrix::lib::emit::detail
 
     // Only valid on the private GrhSIM clone before scheduling.
     RepCutLogicStats deduplicateRepCutLogic(wolvrix::lib::grh::Graph &graph);
+
+    // Reuse the emitter's cached Stage 1 profile for the private unit schedule.
+    void configureActivityPacking(const EmitOptions &options, transform::ActivityScheduleOptions &schedule);
 
     struct GrhSimRepCutPort
     {

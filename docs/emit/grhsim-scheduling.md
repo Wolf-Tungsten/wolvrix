@@ -496,6 +496,28 @@ DP 输出的 segment 会 flatten 成 compute node 列表，再展开成 compute 
 最终 DAG 的边来自跨 supernode operand def-use。Commit supernode 不作为 value
 producer 产生出边。
 
+### 按活动率打包计算超节点
+
+GrhSIM RepCut 的 `repcut_activity_pack=1` 在最终发射时读取
+`pgo_profile_path` 或 `WOLVRIX_GRHSIM_PGO_PROFILE_PATH`。默认关闭。
+开启后需要可读的 profile。采集探针时始终跳过，保持训练图和计数位置一致。
+分区克隆仍先做已有的逻辑化简和聚合。计算超节点的打包目标从 128 操作
+放宽到 256，原有不可分节点的处理规则不变。
+
+初始动态规划在已有输入激活代价和分段代价上，增加下式估算的额外工作。
+给定拓扑顺序中的一段相邻簇，令 `n_i` 为簇内操作数，`r_i` 为簇内有记录的
+最大平均触发率（每拍最多按 1 计）。普通操作按符号查表，切分产生的输入切片
+按结果值查表。全簇无记录则不参与估算，观测到 0 的簇照常参与。
+
+```text
+extra = max(0, max(r_i) * sum(n_i) - sum(n_i * r_i))
+```
+
+例如两个各 8 个操作的独立簇，触发率分别为 1 和 0.25，合并的额外代价为 6。
+若二者频率相同，该项为 0。相同频率的簇仍可能错峰，因此这个估计不能精确
+预测实际执行次数。反向枚举分段起点时只需维护峰值、操作数和加权和。
+超节点运行时仍由原有的变化传播激活，无需额外的动态判断或计数器。
+
 ## Runtime model
 
 Emitter 读取静态 schedule 后，会构造运行时模型。下面名字来自

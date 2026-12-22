@@ -511,6 +511,50 @@ int main()
     std::string currentCase;
     try
     {
+    for (const std::optional<double> secondRate : {std::optional<double>{}, std::optional{1.0}, std::optional{0.0}})
+    {
+        currentCase = "initial packing distinguishes cold and unobserved clusters";
+        using namespace wolvrix::lib::grh;
+        Design design;
+        auto &graph = design.createGraph("packing");
+        design.markAsTop("packing");
+        std::vector<OperationId> ends;
+        for (const std::string prefix : {"left", "right"})
+        {
+            auto input = makeValue(graph, prefix, 8);
+            graph.bindInputPort(prefix, input);
+            for (int i = 0; i < 4; ++i)
+            {
+                const auto name = prefix + std::to_string(i);
+                const auto op = graph.createOperation(OperationKind::kNot, graph.internSymbol(name));
+                graph.addOperand(op, input);
+                input = makeValue(graph, name + "_value", 8);
+                graph.addResult(op, input);
+                if (i == 3) ends.push_back(op);
+            }
+            graph.bindOutputPort(prefix + "_out", input);
+        }
+        SessionStore session;
+        PassManager manager;
+        manager.options().session = &session;
+        ActivityScheduleOptions options;
+        options.path = "packing";
+        options.enableCoarsen = false;
+        options.computeActivity = [secondRate](const Graph &g, OperationId id) -> std::optional<double> {
+            if (g.getOperation(id).symbolText().starts_with("left")) return 1.0;
+            return secondRate;
+        };
+        manager.addPass(std::make_unique<ActivitySchedulePass>(options));
+        PassDiagnostics diagnostics;
+        if (!manager.run(design, diagnostics).success || diagnostics.hasError())
+            return fail("Profile-based packing failed");
+        const auto schedule = loadSchedule(session, "packing");
+        if (const int rc = validateCommonScheduleShape(graph, schedule); rc != 0) return rc;
+        const bool split = schedule.opToSupernode->at(ends[0].index - 1) !=
+                           schedule.opToSupernode->at(ends[1].index - 1);
+        if (split != (secondRate == 0.0))
+            return fail("Only observed hot/cold clusters should pay the excess work penalty");
+    }
     {
         currentCase = "reg-to-mem intent group";
         wolvrix::lib::grh::Design design;

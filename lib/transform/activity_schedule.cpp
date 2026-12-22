@@ -5558,12 +5558,38 @@ namespace wolvrix::lib::transform
             return true;
         }
 
+        // Use the hottest observed member as a proxy for the cluster's
+        // firing rate. The new partition may differ from the training graph.
+        std::vector<double> clusterActivityRates(const NodeClusterView &view,
+                                                 const ComputeRewriteBuild &rewrite,
+                                                 const grh::Graph &graph,
+                                                 const ActivityScheduleOptions &options)
+        {
+            if (!options.computeActivity) return {};
+            std::vector<double> rates(view.members.size(), -1.0);
+            for (std::size_t i = 0; i < view.members.size(); ++i)
+            {
+                for (const auto node : view.members[i])
+                {
+                    for (const auto op : rewrite.computeNodes[node].ops)
+                    {
+                        if (const auto rate = options.computeActivity(graph, op))
+                        {
+                            rates[i] = std::max(rates[i], std::min(*rate, 1.0));
+                        }
+                    }
+                }
+            }
+            return rates;
+        }
+
         std::vector<std::vector<uint32_t>> buildComputeSupernodeSegments(const NodeClusterView &view,
                                                                          const ClusterValueEdges &valueEdges,
                                                                          const std::vector<uint32_t> &nodeOpSizes,
                                                                          std::size_t maxNodes,
                                                                          const std::vector<double> *valueWeights,
-                                                                         double segmentPenalty)
+                                                                         double segmentPenalty,
+                                                                         const std::vector<double> &rates = {})
         {
             const std::size_t count = view.members.size();
             if (count == 0)
@@ -5598,6 +5624,9 @@ namespace wolvrix::lib::transform
             {
                 const uint32_t stamp = static_cast<uint32_t>(end);
                 double incomingActivationCost = 0.0;
+                double peakRate = 0.0;
+                double separateWork = 0.0;
+                std::size_t observedOps = 0;
                 for (std::size_t begin = end; begin > 0; --begin)
                 {
                     const std::size_t start = begin - 1;
@@ -5609,6 +5638,16 @@ namespace wolvrix::lib::transform
                     if (size > maxNodes && start + 1 == end)
                     {
                         continue;
+                    }
+                    // Track the additional work of waking colder clusters at
+                    // the hottest rate in this segment. Update even when the
+                    // preceding prefix is infeasible. Unknowns cost nothing.
+                    if (!rates.empty() && rates[start] >= 0.0)
+                    {
+                        const auto ops = segmentSize(start, start + 1);
+                        peakRate = std::max(peakRate, rates[start]);
+                        observedOps += ops;
+                        separateWork += rates[start] * ops;
                     }
                     if (start < valueEdges.targetValuesByCluster.size())
                     {
@@ -5641,7 +5680,8 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    const double candidate = dp[start] + incomingActivationCost + segmentPenalty;
+                    const double excessWork = std::max(0.0, peakRate * observedOps - separateWork);
+                    const double candidate = dp[start] + incomingActivationCost + segmentPenalty + excessWork;
                     if (candidate + 1e-12 < dp[end] ||
                         (std::fabs(candidate - dp[end]) <= 1e-12 && (end - start) > (end - prev[end])))
                     {
@@ -10865,7 +10905,8 @@ namespace wolvrix::lib::transform
                                               initialTarget,
                                               nullptr,
                                               static_cast<double>(options.dpSegmentPenaltyPpm) /
-                                                  1000000.0);
+                                                  1000000.0,
+                                              clusterActivityRates(clusterView, rewrite, graph, options));
             if (perf)
             {
                 perf->dpSegmentMs = elapsedMs(dpSegmentStart);

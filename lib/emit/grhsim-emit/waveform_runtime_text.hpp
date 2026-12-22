@@ -31,9 +31,12 @@ class Waveform {
             std::size_t start, end;
         };
         std::vector<Range> ranges;
-        const void* lastPool = nullptr;
-        std::size_t start = 0;
+        const void* lastPool;
+        std::size_t start;
         static constexpr std::size_t block = 64 / sizeof(T);
+
+        // Keep tuple default construction valid while Waveform is incomplete.
+        Scalars() : lastPool(nullptr), start(0) {}
 
         // Only coalesce cells known to belong to the same generated array.
         // Aliases, holes and arbitrary ports still use the individual pointers.

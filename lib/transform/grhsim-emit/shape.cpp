@@ -1959,6 +1959,9 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
     if (process == "final" || (std::ranges::find(supported, name) == std::end(supported) &&
                                name != "fflush"))
         throw std::invalid_argument("Unsupported stage-three system task $" + name);
+    // Keep FIRRTL literal formats on the same fast path as ordinary writes.
+    if (name == "write" && readAttribute<std::string>(graph_, op, "firrtl.effectKind") == "printf")
+        name = "firrtl_printf";
     const bool monitor = name == "monitor" || name == "fmonitor";
     const bool strobe = name == "strobe" || name == "fstrobe";
     const auto& scope = (monitor || strobe) ? output : *this;

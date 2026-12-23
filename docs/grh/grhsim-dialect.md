@@ -84,6 +84,8 @@ present, it supplies the logical first formatting argument; all operands after
 `fire, callCond` are payload arguments. Attribute presence distinguishes an
 empty format from a task with no formatting argument. The ordinary String
 operand form remains valid, including dynamic and aliased formats.
+GRHSIM sends both forms of FIRRTL `printf` to stderr without appending a
+newline. A `write` without `firrtl.effectKind=printf` keeps its stdout destination.
 
 `grh-to-grhsim` extracts only a direct scalar String `constant` in that first
 argument position. Base GRH and SV emission retain the original representation:

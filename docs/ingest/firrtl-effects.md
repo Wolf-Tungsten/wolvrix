@@ -14,9 +14,10 @@ sample old state. Source ordering is retained through the existing scheduler.
 The condition includes enclosing when guards.
 
 The base GRH printf format remains an ordinary String constant operand.
-KMHv3 `LogPerfEndpoint` and `PerfEndpoint` counter batches with a
-`[PERF ][time=%d]` prefix lower to `fwrite` with descriptor `0x80000002`
-before the format operand, matching the SystemVerilog stderr stream.
+GRHSIM routes `write` with `firrtl.effectKind="printf"` to stderr, matching
+firtool's `$fwrite(32'h80000002, ...)`. For example, `printf(clk,en,"x=%d",x)`
+writes `x=7` to stderr without a newline when `en` is true and `x` is 7
+at the rising edge. Cover hits and native SystemVerilog `$write` use stdout.
 Simulation conversion can move a direct constant into the task's
 [`grhsim.literalFormat`](../grh/grhsim-dialect.md#tasks-functions-and-dpi)
 attribute before partitioning, preserving the frontend/SV operand contract.

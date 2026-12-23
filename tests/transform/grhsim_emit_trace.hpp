@@ -83,7 +83,9 @@ inline void writeHarness(const Graph& graph, const std::filesystem::path& direct
         if (returned) out << "    return static_cast<std::uint8_t>(17u * 131u + arg);\n";
         out << "}\n";
     }
-    out << "int main() {\n    GrhSIM_" << model << " sim;\n    sim.init();\n"
+    // Compare model effects in interpreter order while leaving C stderr diagnostics separate.
+    out << "int main() {\n    std::cerr.rdbuf(std::cout.rdbuf());\n"
+        << "    GrhSIM_" << model << " sim;\n    sim.init();\n"
         << "    std::ifstream input(\"inputs.txt\");\n"
         << "    for (std::size_t step = 0; input >> step;) {\n"
         << "        std::printf(\"@eval %zu\\n\", step);\n";

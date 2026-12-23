@@ -1392,6 +1392,10 @@ void Runtime::submit(std::uint32_t rank, std::string_view name, std::span<const 
     if (name == "monitoron") return emit(Kind::MonitorOn);
     auto values = arguments;
     auto descriptor = standardOutput;
+    if (name == "firrtl_printf") {
+        descriptor = singleFile | standardError;
+        name = "write";
+    }
     if (isFileOutput(name) || name == "fclose" || name == "fflush") {
         if (values.empty())
             throw std::runtime_error("GRHSIM file task has no descriptor");

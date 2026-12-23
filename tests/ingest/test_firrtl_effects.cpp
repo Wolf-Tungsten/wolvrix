@@ -223,7 +223,7 @@ circuit top :
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
-int main(){std::ostringstream s;auto* old=std::cout.rdbuf(s.rdbuf());GrhSIM_top m;m.init();m.clk=0;m.en=1;m.data=42;m.eval();m.clk=1;m.eval();m.eval();std::cout.rdbuf(old);if(s.str()!="layer:42\n"||m.p!=42)throw std::runtime_error("layer compiled mismatch");}
+int main(){std::ostringstream s;auto* old=std::cerr.rdbuf(s.rdbuf());GrhSIM_top m;m.init();m.clk=0;m.en=1;m.data=42;m.eval();m.clk=1;m.eval();m.eval();std::cerr.rdbuf(old);if(s.str()!="layer:42\n"||m.p!=42)throw std::runtime_error("layer compiled mismatch");}
 )CPP");
     }
     const auto check = [&](std::string_view name, std::string_view body, std::vector<std::string> enabled, std::string_view message) {
@@ -275,7 +275,9 @@ void ordered(const std::filesystem::path& output) {
 #include <stdexcept>
 int main() {
     for (int epoch = 0; epoch < 3; ++epoch) {
-        std::ostringstream trace; auto* previous = std::cout.rdbuf(trace.rdbuf());
+        std::ostringstream trace, hits;
+        auto* previous = std::cerr.rdbuf(trace.rdbuf());
+        auto* previousOut = std::cout.rdbuf(hits.rdbuf());
         GrhSIM_top m; m.init(); m.clk=0; m.en=0; m.gate=0; m.data=65; m.eval();
         m.clk=1; m.eval(); m.eval();
         m.en=1; m.data=66; m.eval();
@@ -283,8 +285,10 @@ int main() {
         m.clk=0; m.eval(); m.clk=1; m.eval(); m.eval();
         m.clk=0; m.gate=1; m.data=67; m.eval(); m.clk=1; m.eval();
         m.clk=0; m.en=0; m.eval(); m.clk=1; m.eval();
-        std::cout.rdbuf(previous);
-        const std::string expected = "A:65/41/101/A/%\nA:66/42/101/B/%\nB:66\nC%literal{{comment}}\n";
+        std::cerr.rdbuf(previous);
+        std::cout.rdbuf(previousOut);
+        if (hits.str() != "C%literal{{comment}}\n") throw std::runtime_error("unexpected stdout: " + hits.str());
+        const std::string expected = "A:65/41/101/A/%\nA:66/42/101/B/%\nB:66\n";
         if (trace.str() != expected) throw std::runtime_error("effect sampling/order/count: " + trace.str());
     }
 }
@@ -326,10 +330,9 @@ void terminal(const std::filesystem::path& output, std::string_view name, std::s
     generate(*result.design, path, R"CPP(#include "model/grhsim_top.hpp"
 int main(){GrhSIM_top m;m.init();m.clk=0;m.en=0;m.data=9;m.eval();m.clk=1;m.eval();m.en=1;m.eval();m.clk=0;m.eval();m.clk=1;m.eval();return 99;}
 )CPP");
-    std::ofstream(path / "expected.out") << "before\n";
-    std::ofstream(path / "expected.err") << stderrText;
+    std::ofstream(path / "expected.err") << "before\n" << stderrText;
     std::ofstream(path / "check.mk") << ".PHONY: check\ncheck:\n\t@set -eu; status=0; ./driver > actual.out 2> actual.err || status=$$?; test $$status -eq " << code
-        << "; cmp expected.out actual.out; cmp expected.err actual.err\n";
+        << "; test ! -s actual.out; cmp expected.err actual.err\n";
 }
 void test() {
     const auto output = artifact("firrtl-effects");

@@ -863,6 +863,50 @@ bool usesVariable(const auto& statements, std::string_view name)
 
 using skeleton_detail::ByteLine;
 
+// LLVM 22 SLP can build cyclic shuffles for long OR chains of i16 comparisons.
+// Keep stores in place and reduce the differing bits before forming the wakeup bit.
+void reduceConstantChanges(Shape& shape, partition::NodeId node, std::size_t slot)
+{
+    const auto& groups = shape.activity.nodePublications[node].groups;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto& group = groups[i];
+        if (group.target.state || group.operations.size() < 16) continue;
+        const auto flag = ActivityPlan::changeName(slot, i);
+        const auto marker = flag + " |= static_cast<std::uint8_t>(next != ";
+        const auto diff = "grh_diff_" + std::to_string(slot) + "_" + std::to_string(i);
+        struct Update {
+            std::string* code;
+            std::size_t begin;
+            std::size_t end;
+        };
+        std::vector<Update> updates;
+        for (auto& statement : shape.nodes[node]) {
+            ByteLine line{statement.code};
+            if (!line.take("{\nauto next = static_cast<std::uint16_t>(0x")) continue;
+            std::uint16_t value;
+            const auto digits = line.rest.data();
+            const auto parsed = std::from_chars(digits, digits + line.rest.size(), value, 16);
+            if (parsed.ec != std::errc{}) continue;
+            line.rest.remove_prefix(parsed.ptr - digits);
+            if (!line.take("ULL);\n")) continue;
+            const auto begin = statement.code.size() - line.rest.size();
+            std::size_t pool, cell;
+            if (!line.take(marker) || !line.take("grh_storage_") || !line.number(pool) || !line.take("[") ||
+                !line.number(cell) || !line.take("]")) continue;
+            if (line.rest != ");\ngrh_storage_" + std::to_string(pool) + "[" + std::to_string(cell) +
+                             "] = next;\n}\n") continue;
+            updates.push_back({&statement.code, begin, statement.code.size() - line.rest.size()});
+        }
+        if (updates.size() != group.operations.size()) continue;
+        shape.nodePrologues[node] += "std::uint16_t " + diff + " = 0;\n";
+        for (const auto& [code, begin, end] : updates) {
+            code->erase(end, 1); // Closing parenthesis of the comparison cast.
+            code->replace(begin, marker.size(), diff + " |= next ^ ");
+        }
+        shape.nodeEpilogues[node].insert(0, flag + " = " + diff + " != 0;\n");
+    }
+}
+
 void compactBytePublications(const core::Graph& graph, const partition::Node& node,
                              const ActivityPlan::NodePublications& plan, std::span<Statement> statements,
                              std::size_t slot)
@@ -1562,7 +1606,7 @@ struct SharedBody {
 bool localIdentifier(std::string_view token)
 {
     for (std::string_view prefix : {"grh_l_", "grh_load_", "grh_condition_", "grh_c_assembly_",
-                                    "grh_active_mask_", "grh_chg_", "grh_next_", "grh_write_enabled_"}) {
+                                    "grh_active_mask_", "grh_chg_", "grh_diff_", "grh_next_", "grh_write_enabled_"}) {
         if (!token.starts_with(prefix)) continue;
         const auto suffix = token.substr(prefix.size());
         return !suffix.empty() && suffix.find_first_not_of("0123456789_") == suffix.npos;
@@ -2986,9 +3030,11 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             auto& local = bodies[slot];
             auto& functions = outlinedHelpers[slot / 8];
             if (share && shape.activity.eventTwoLayer && node < shape.activity.nodePublications.size() &&
-                shape.nodeSegments[node].ends.empty())
+                shape.nodeSegments[node].ends.empty()) {
+                reduceConstantChanges(shape, node, slot);
                 compactBytePublications(graph, schedule.nodes[node], shape.activity.nodePublications[node],
                                         shape.nodes[node], slot);
+            }
             local = takeComputeBody(functions, shape, node, options.dynamicCounts,
                                     options.maxFunctionOps, provenance, origin);
             std::size_t size = 0;

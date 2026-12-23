@@ -5071,6 +5071,54 @@ void testEventActivityPlanRoundTrip()
         bulk(false, true);
         bulk(false, false, true);
         bulk(false, false, false, true);
+        const auto halfwordChanges = [&](std::size_t count, bool mixed, bool shared = false) {
+            auto test = byteShape;
+            auto order = memoryPlan;
+            for (std::size_t slot = 16; slot < (shared ? 32U : 17U); ++slot) {
+                const auto node = order.compute[slot];
+                const auto flag = emit::ActivityPlan::changeName(slot, 0);
+                auto& plan = test.activity.nodePublications[node];
+                plan = {};
+                plan.groups.push_back({{}, std::vector<OperationId>(count, pairA), false});
+                test.nodeSegments[node] = {};
+                test.nodePrologues[node] = "std::uint8_t " + flag + " = 0;\n";
+                test.nodeEpilogues[node] = "if (" + flag + ") notify();\n";
+                test.nodes[node].clear();
+                for (std::size_t index = 0; index < count; ++index) {
+                    const auto cell = (slot - 16) * count + index;
+                    const auto destination = "grh_storage_2[" + std::to_string(cell) + "]";
+                    const auto source = mixed && index == 4 ? "input" : "0x8001ULL";
+                    test.nodes[node].push_back({pairA, std::string("{\nauto next = static_cast<std::uint16_t>(") +
+                        source + ");\n" + flag + " |= static_cast<std::uint8_t>(next != " + destination +
+                        ");\n" + destination + " = next;\n}\n"});
+                }
+            }
+            const auto model = partition::planSkeleton(g, order, std::move(test), options, 1);
+            std::string code;
+            for (const auto& function : model.functions)
+                for (const auto& statement : function.statements) code += statement.code;
+            const bool reduce = !counts && count >= 16 && !mixed && !detail::firrtlProvenanceEnabled();
+            if (shared && reduce) {
+                require(code.find("grh_diff_") == code.npos && code.find(" |= next ^ grh_storage_2[") != code.npos,
+                        "Halfword reduction locals must not prevent sharing across slots");
+                return;
+            }
+            require((code.find("grh_diff_16_0") != code.npos) == reduce,
+                    "Only complete long constant halfword groups use XOR reduction");
+            if (reduce) {
+                const auto flag = emit::ActivityPlan::changeName(16, 0);
+                const auto last = code.find("grh_diff_16_0 |= next ^ grh_storage_2[15];\ngrh_storage_2[15] = next;");
+                const auto normalize = code.find(flag + " = grh_diff_16_0 != 0;");
+                const auto notify = code.find("if (" + flag + ") notify();");
+                require(last < normalize && normalize < notify && notify != code.npos &&
+                        code.find(flag + " |=") == code.npos && code.find("std::uint16_t grh_diff_16_0 = 0;") < last,
+                        "Accumulate before storing and normalize the wakeup bit before publication");
+            }
+        };
+        halfwordChanges(15, false);
+        halfwordChanges(16, false);
+        halfwordChanges(16, true);
+        halfwordChanges(16, false, true);
         const auto maskedChain = [&](bool gap, std::size_t extraUse, std::size_t bitCount = 0,
                                      std::size_t bitwiseCount = 0) {
             auto test = byteShape;

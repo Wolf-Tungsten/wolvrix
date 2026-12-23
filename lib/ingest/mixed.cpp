@@ -274,7 +274,7 @@ private:
     std::string ensureImplementation(const ModuleSpecialization& specialization);
     std::string ensureFirrtl(const std::string& name);
     std::string ensureSv(const ModuleSpecialization& specialization);
-    std::string importSv(IngestResult parsed, const std::string& top);
+    std::string importSv(IngestRequest request, const std::string& top);
     std::string adapter(const ModuleSignature& source, const std::string& target,
                         const std::vector<PortBinding>& bindings);
     void bindDeclarations(core::Graph& graph);
@@ -989,7 +989,15 @@ void Transaction::bindDeclarations(core::Graph& graph) {
         graph.eraseAttr(op, "ingest.link.kind");
     }
 }
-std::string Transaction::importSv(IngestResult parsed, const std::string& top) {
+std::string Transaction::importSv(IngestRequest request, const std::string& top) {
+    request.tops = {top};
+    auto parsed = readSystemVerilog(request, declarations_, [&](const auto& required) {
+        for (const auto& name : required)
+            if (std::any_of(interfaces_.at(name).ports.begin(), interfaces_.at(name).ports.end(),
+                            [](const auto& port) { return port.requiresTypeResolution; })) ensureFirrtl(name);
+        const auto declarationText = prototypes(required);
+        return declarationText.empty() ? std::filesystem::path{} : write(declarationText, ".sv");
+    });
     result_.sourceOwners.insert(result_.sourceOwners.end(), parsed.sourceOwners.begin(), parsed.sourceOwners.end());
     result_.diagnostics.insert(result_.diagnostics.end(), parsed.diagnostics.begin(), parsed.diagnostics.end());
     result_.dependencies.insert(result_.dependencies.end(), parsed.dependencies.begin(), parsed.dependencies.end());
@@ -1056,14 +1064,7 @@ std::string Transaction::ensureSv(const ModuleSpecialization& specialization) {
     }
     wrapperText += " implementation();\nendmodule\n";
     request.sources.push_back({SourceLanguage::SystemVerilog, write(wrapperText, ".sv"), "internal.specialization"});
-    request.tops = {wrapper};
-    const auto wrapperGraph = importSv(readSystemVerilog(request, declarations_, [&](const auto& required) {
-        for (const auto& name : required)
-            if (std::any_of(interfaces_.at(name).ports.begin(), interfaces_.at(name).ports.end(),
-                            [](const auto& port) { return port.requiresTypeResolution; })) ensureFirrtl(name);
-        const auto declarationText = prototypes(required);
-        return declarationText.empty() ? std::filesystem::path{} : write(declarationText, ".sv");
-    }), wrapper);
+    const auto wrapperGraph = importSv(std::move(request), wrapper);
     std::string target;
     const auto& graph = *design_.findGraph(wrapperGraph);
     for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::instance) {
@@ -1198,7 +1199,13 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
         std::set<std::string> selected;
         for (const auto& top : tops) {
             if (!selected.insert(top).second) throw std::invalid_argument("duplicate top module: " + top);
-            const auto graph = firrtl_.contains(top) ? ensureFirrtl(top) : ensureSv({SourceLanguage::SystemVerilog, {}, top, {}});
+            const auto graph = firrtl_.contains(top) ? ensureFirrtl(top) : importSv(sv_, top);
+            if (graph != top) {
+                auto* target = design_.findGraph(graph);
+                if (const auto* existing = design_.findGraph(top); existing && existing != target)
+                    throw std::invalid_argument("ambiguous top module: " + top);
+                design_.registerGraphAlias(top, *target);
+            }
             design_.markAsTop(graph);
         }
         checkHierarchy();

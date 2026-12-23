@@ -2180,8 +2180,8 @@ std::string declareAssembly(const Assembly& assembly, std::string_view name) {
     return code;
 }
 
-void nameModel(Shape& shape, const Graph& graph) {
-    const auto root = identifier(graph.symbol());
+void nameModel(Shape& shape, std::string_view publicTop) {
+    const auto root = identifier(publicTop);
     shape.className = "GrhSIM_" + root;
     shape.fileStem = "grhsim_" + root;
     const auto* waveform = std::getenv("WOLVRIX_GRHSIM_WAVEFORM");

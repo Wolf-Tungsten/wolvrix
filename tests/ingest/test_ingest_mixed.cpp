@@ -984,6 +984,8 @@ circuit actual :
         auto mixed = ingest::readSources(request); require(mixed.success(), diagnostics(mixed));
         require(mixed.sourceOwners.size()>=2, "mixed request lost source owners");
         ::wolvrix::lib::core::SessionStore mixedSession; pass(*mixed.design, mixedSession, "hier-flatten");
+        require(mixed.design->findGraph(top) == mixed.design->findGraph(mixed.design->topGraphs().front()),
+                "flattened mixed top must remain accessible by its source name");
         if (mixed.design->topGraphs().front() != "top") {
             const auto name = mixed.design->topGraphs().front();
             // The fixture generator has a fixed model basename.

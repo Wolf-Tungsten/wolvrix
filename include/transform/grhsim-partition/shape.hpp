@@ -4,6 +4,7 @@
 #include "transform/grhsim-emit/shape.hpp"
 
 #include <optional>
+#include <string_view>
 
 namespace wolvrix::lib::transform::partition {
 
@@ -32,7 +33,7 @@ emit::Shape planShape(const core::Design& design, const core::Graph& graph, cons
                      bool elidePerfCounters = emit::defaultElidePerfCounters,
                      bool segmentLargeSupernodes = false, bool sampleState = false,
                      std::optional<std::size_t> segmentMaxOps = std::nullopt,
-                     bool gsimByteDispatch = false, bool backdoor = false);
+                     bool gsimByteDispatch = false, bool backdoor = false, std::string_view publicTop = {});
 
 std::vector<std::string> verifyLocalPlan(const core::Graph& graph, const Schedule& schedule,
                                         const LocalPlan& plan, std::size_t threads);

@@ -699,8 +699,8 @@ public:
         if (!replay.empty()) historyUpdates();
     }
 
-    void write(const std::filesystem::path& dir) {
-        const auto top = identifier(graph.symbol());
+    void write(const std::filesystem::path& dir, std::string_view publicTop) {
+        const auto top = identifier(publicTop.empty() ? graph.symbol() : publicTop);
         const auto model = "GrhSIM_" + top;
         const auto stem = "grhsim_" + top;
         const auto debug = model + "::Debug";
@@ -819,8 +819,8 @@ public:
 } // namespace
 
 void writeReconstruction(const core::Graph& graph, const std::filesystem::path& bindings,
-                         const std::filesystem::path& output) {
-    Reconstruction(graph, bindings).write(output);
+                         const std::filesystem::path& output, std::string_view publicTop) {
+    Reconstruction(graph, bindings).write(output, publicTop);
 }
 
 } // namespace wolvrix::lib::transform::emit

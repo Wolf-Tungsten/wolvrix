@@ -360,7 +360,7 @@ public:
                 graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")))
                 throw std::invalid_argument("Stage three requires an imported event-staged graph");
             if (!options_.reconstruct.empty()) {
-                writeReconstruction(graph, options_.reconstruct, options_.output);
+                writeReconstruction(graph, options_.reconstruct, options_.output, options_.top);
                 result.artifacts.push_back(options_.output.string());
                 return result;
             }

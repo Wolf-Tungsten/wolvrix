@@ -979,7 +979,8 @@ private:
                                 options.dynamicCounts, plan->local ? &*plan->local : nullptr,
                                 options.preciseRoundContinuation, options.activityWordRegisters,
                                 options.elidePerfCounters, segmentLargeSupernodes, options.sampleState,
-                                segmentMaxOps, options.dispatch == emit::ComputeDispatch::GsimByte, options.backdoor);
+                                segmentMaxOps, options.dispatch == emit::ComputeDispatch::GsimByte, options.backdoor,
+                                options_.top);
         if (plan->schedule.partitionMode == PartitionMode::EventTwoLayer) {
             const auto& shape = *plan->shape;
             std::size_t accumulatorNodes = 0;

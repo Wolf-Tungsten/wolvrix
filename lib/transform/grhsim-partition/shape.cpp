@@ -1719,7 +1719,8 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
                                          bool dynamicCounts, const LocalPlan* localPlan, bool preciseRoundContinuation,
                                          bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
                                          bool sampleState, bool gsimByteDispatch, const Boundaries& boundaries,
-                                         ActivityPlan::StickyEnables& stickyEnable, bool backdoor) {
+                                         ActivityPlan::StickyEnables& stickyEnable, bool backdoor,
+                                         std::string_view publicTop) {
     if (maxFunctionOps == 0 || segmentMaxOps == 0)
         throw std::invalid_argument("F54 function operation limits must be positive");
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
@@ -1820,7 +1821,7 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
         else
             ++shape.rewrites.elementConversions;
     }
-    nameModel(shape, graph);
+    nameModel(shape, publicTop.empty() ? graph.symbol() : publicTop);
     const auto accountValues = [&](const Graph& scope) {
         for (const auto id : scope.values()) {
             const auto detail = scope.valueLogicalType(id);
@@ -3072,7 +3073,7 @@ Shape planShape(const Design& design, const Graph& graph, const Schedule& schedu
                 const LocalPlan* localPlan, bool preciseRoundContinuation,
                 bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
                 bool sampleState, std::optional<std::size_t> requestedSegmentMaxOps,
-                bool gsimByteDispatch, bool backdoor) {
+                bool gsimByteDispatch, bool backdoor, std::string_view publicTop) {
     const auto eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     const auto segmentMaxOps = requestedSegmentMaxOps.value_or(eventTwoLayer ? 4096 : maxFunctionOps);
     if (segmentMaxOps == 0)
@@ -3093,7 +3094,8 @@ Shape planShape(const Design& design, const Graph& graph, const Schedule& schedu
                 auto result = planStorageAndScopes(design, graph, schedule, threads, maxFunctionOps, segmentMaxOps,
                                                    dynamicCounts, localPlan, preciseRoundContinuation,
                                                    activityWordRegisters, elidePerfCounters, segmentLargeSupernodes,
-                                                   sampleState, gsimByteDispatch, boundaries, stickyEnable, backdoor);
+                                                   sampleState, gsimByteDispatch, boundaries, stickyEnable, backdoor,
+                                                   publicTop);
                 if (!result) continue;
                 shape = std::move(*result);
                 break;

@@ -55,7 +55,7 @@ std::string storageCellName(std::string_view prefix, std::size_t pool, std::size
 void declareStoragePool(Shape& shape, std::string_view prefix, std::size_t id,
                         const std::string& type, std::size_t cells);
 std::string declareLocal(std::string_view type, std::string_view name);
-void nameModel(Shape& shape, const Graph& graph);
+void nameModel(Shape& shape, std::string_view publicTop);
 std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
                           std::unordered_set<std::string>& names);
 void addDecoderSelection(Shape& shape, std::size_t count);

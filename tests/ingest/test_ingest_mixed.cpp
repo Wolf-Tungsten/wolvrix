@@ -992,7 +992,7 @@ circuit actual :
         }
         auto smallPartitions = mixed.design->clone();
         generate(*mixed.design, output / top, driver);
-        generate(smallPartitions, output / (top + "-capacity4"), driver, {"-max-supernode-nodes=4"});
+        generate(smallPartitions, output / (top + "-capacity4"), driver, 4);
     }
     const auto parameterPath = output / "parameters.fir";
     std::ofstream(parameterPath) << R"FIR(FIRRTL version 6.0.0

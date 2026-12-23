@@ -24,7 +24,11 @@ template<class Check> void sramTrace(Check check) {
     // 64 bits and the high five bits, preserving the original 138-bit ABI.
     std::array<std::array<uint64_t, 4>, 128> memory{};
     uint32_t random = 881991;
-    std::array<uint64_t, 4> expected{};
+    const auto expected = [&](std::size_t address) {
+        const auto& row = memory[address];
+        return Values{{"lo0",row[0]},{"hi0",row[1]},{"lo1",row[2]},{"hi1",row[3]}};
+    };
+    std::size_t readAddress = 0;
     for (unsigned cycle = 0; cycle < 220; ++cycle) {
         random = random * 1664525u + 1013904223u;
         const uint64_t addr = (random >> 7) & 127, mask = (random >> 15) & 3;
@@ -32,13 +36,15 @@ template<class Check> void sramTrace(Check check) {
         std::array<uint64_t, 4> data{uint64_t(random) * 3232381, (random >> 10) & 31, uint64_t(random) * 9137317, (random >> 20) & 31};
         Values inputs{{"RW0__DOT__clk",0},{"RW0__DOT__addr",addr},{"RW0__DOT__en",enable},{"RW0__DOT__wmode",write},{"RW0__DOT__wmask",mask},
             {"lo0",data[0]},{"hi0",data[1]},{"lo1",data[2]},{"hi1",data[3]}};
-        check(inputs, Values{});
-        expected = enable && (!write || !mask) ? memory[addr] : std::array<uint64_t, 4>{};
+        check(inputs, expected(readAddress));
         if (enable && write) {
             if (mask & 1) { memory[addr][0]=data[0]; memory[addr][1]=data[1]; }
             if (mask & 2) { memory[addr][2]=data[2]; memory[addr][3]=data[3]; }
         }
-        check(Values{{"RW0__DOT__clk",1}}, Values{{"lo0",expected[0]},{"hi0",expected[1]},{"lo1",expected[2]},{"hi1",expected[3]}});
+        // Undefined read-under-write with Zero policy samples the address on
+        // every rising edge, even when disabled, and exposes the post-write row.
+        readAddress = addr;
+        check(Values{{"RW0__DOT__clk",1}}, expected(readAddress));
     }
 }
 template<class Check> void queueTrace(Check check) {

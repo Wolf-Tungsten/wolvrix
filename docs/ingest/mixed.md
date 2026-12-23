@@ -216,53 +216,24 @@ node attributes and the generated simulator's operations are unchanged.
 
 FIRRTL array element connections can form apparent cycles at whole-value
 granularity. Publication preserves `firrtl.pendingCombLoopCheck` and the graph
-for the post-flatten analysis instead of rejecting them during ingest. The
-simulation flow runs `hier-flatten` followed by `comb-loop-elim` with
-`fail_on_true_loop=True`, so range analysis resolves false loops and rejects
-real cycles after all cross-module dependencies are visible.
+for the post-flatten analysis instead of rejecting them during ingest. To
+check an ordinary GRH graph explicitly, run `hier-flatten` followed by
+`comb-loop-elim` with `fail_on_true_loop=True`. The range analysis can then
+distinguish false loops from real cycles across module boundaries.
 
-## Node annotations and bounded bringup
+## Node annotations and simulation
 
 The XiangShan Make entry defaults `XS_FIRRTL_NODE_ANNOTATIONS=on` and records
-`node_annotations=true` in the sources manifest. Explicit `off` omits optional
-source node associations and their policy, inventory and retention metadata.
-External implementation annotations such as BlackBox records, source locations,
-and type, linking and semantic checks continue to apply.
+`node_annotations=true` in the sources manifest. Set it to `off` or pass
+`firrtl_options={"node_annotations": False}` to the Python reader to omit
+optional source node associations. External implementation annotations
+such as BlackBox records, source locations and type checks still apply.
 
-The default pipeline profile remains `full`; downstream defaults remain
-functional bringup can disable source annotations together with both consumers:
-
-```sh
-XS_GRHSIM_PIPELINE_PROFILE=bringup make xs_firrtl_grhsim \
-  XS_FIRRTL_INPUT=ptmp/xs/rtl/rtl/SimTop.fir \
-  XS_FIRRTL_BUILD=ptmp/firrtl-ingest/functional-bringup \
-  XS_FIRRTL_NODE_ANNOTATIONS=off \
-  XS_GRHSIM_FIRRTL_NODES=off
-```
-
-Use the SV resources, include paths and harness configuration belonging to the
-frozen input. The separate output directory distinguishes this attempt from
-the full profile. The two downstream settings disable source node CSE and
-nonsink source hints respectively; the upstream annotation switch alone does
-not select both downstream policies.
-
-The bringup ordinary GRH pipeline contains exactly nine stages, in order:
-`xmr-resolve`, `multidriven-guard`, `blackbox-guard`, `latch-transparent-read`,
-`hier-flatten`, `comb-loop-elim`, `split-static-array`, `dead-code-elim`, and
-`memory-init-check`. The static array split and independent DCE use
-`keep_declared_symbols=False`; other production passes retain their explicit declaration policy.
-The profile omits ordinary GRH `simplify` and its two surrounding explicit `grh.verify` calls. Conversion still
-runs complete structural verification before and after `grh-to-grhsim`; later
-GrhSIM optimization, partitioning and emit follow the shared pipeline.
-
-The Make target bounds the complete FIRRTL-to-C++ producer with
-`timeout --signal=KILL 20m`. Starting at producer launch, FIRRTL input, ingest,
-all GRH passes, checkpoints, conversion, partitioning and C++ emit share that
-single deadline. Expiry sends SIGKILL immediately; checkpoints and profiles do
-not reset the budget. This documents a bringup configuration, without claiming
-completed full-chip generation, simulation or equivalence. The original
-annotated full-profile/prefer validation and performance comparisons remain
-separate work.
+For C++ generation, supply the FIRRTL file and its external SystemVerilog
+implementations in one request. The [release pipeline](../grhsim.md) resolves
+and flattens the design before importing it for event simulation. When node
+annotations are present, `grhsim-simplify-import` preserves source names on
+the translated operations.
 
 ## Generated source identity
 
@@ -319,7 +290,7 @@ publication and diagnostic order.
 ## Validation
 
 Use playground Make targets `test_ingest_mixed`, `test_ingest_python`,
-`test_firrtl_target`, `test_wolvrix` and `test_grhsim_flow`. Compiled fixtures
+`test_firrtl_target`, `test_wolvrix` and `test_grhsim_emit_entry`. Compiled fixtures
 cover both alternating directions, typed parameters, aggregate/flip/array ABI,
 macros/includes, all three blackbox transports and edge-sensitive DPI effects.
 Negative cases require no design publication. The frozen target executes original

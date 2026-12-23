@@ -76,6 +76,7 @@ template<class Check> void multiClockTrace(Check check) {
     std::array<uint64_t, 3> memory{};
     uint64_t c0 = 0, c1 = 0;
     uint32_t random = 5359;
+    check(Values{{"c0", c0}, {"c1", c1}}, Values{});
     for (unsigned cycle = 0; cycle < 240; ++cycle) {
         random = random * 1664525u + 1013904223u;
         const uint64_t n0 = (random >> 9) & 1, n1 = (random >> 11) & 1;

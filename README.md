@@ -149,14 +149,17 @@ Currently implemented:
 sess.store_json(*, design: str, output: str, mode="pretty-compact", top=None)
 sess.emit_sv(*, design: str, output: str, top=None, split_modules=False)
 sess.emit_verilator_repcut_package(*, design: str, output: str, top=None)
-sess.emit_grhsim_cpu_st_cpp(*, design: str, output: str, top=None, **options)
 ```
 
-The simulation emitter requires the SinkSchedule published by
-`partition-sink` for the current design in the same session. Simulation
-uses ordinary `run_pass` and Wolvrix IR JSON.
-See the [simulation workflow](docs/grhsim.md) for conversion, checkpoints and
-execution boundaries. Unsupported session arguments raise an error.
+GRHSIM uses the ordinary pass API. After `grhsim-partition-skeleton` has
+prepared the model in the same session, write the C++ files with
+
+```python
+sess.run_pass("grhsim-emit", design="design.main", args=["-top=top", "-output=ptmp/model"])
+```
+
+See the [simulation workflow](docs/grhsim.md) for the release pipeline,
+checkpoint replay and optional state access.
 
 ## Important Documents
 
@@ -173,5 +176,5 @@ If you are new to Wolvrix, read these in order:
 
 ```bash
 make test_wolvrix
-make test_grhsim_cpu_st_cpp test_grhsim_flow
+make test_grhsim_emit_entry test_grhsim_emit_runtime
 ```

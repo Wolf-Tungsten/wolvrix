@@ -8,11 +8,7 @@ namespace {
 std::uint32_t sdAddress = 0;
 }
 
-#ifdef GRHSIM_TEST_LEGACY_EVENT
-using SdArg = std::int32_t;
-#else
 using SdArg = std::uint32_t;
-#endif
 
 extern "C" void sd_setaddr(SdArg address) {
     sdAddress = static_cast<std::uint32_t>(address);

@@ -55,7 +55,10 @@ with wolvrix.Session() as sess:
 | [`common-expr`](grhsim-transforms.md#common-expr) | share repeated pure scalar expression trees | before the final explicit DCE and conversion |
 | [`split-event-output`](grhsim-transforms.md#phase-extraction-and-partitioning) | extract Event and Output cones | phase owners |
 | [`activity-partition`](grhsim-transforms.md#phase-extraction-and-partitioning) | group SemanticTree nodes and state writer nodes into SuperNodes | activation and execution order |
-| [`split-compute-nba`](grhsim-transforms.md#phase-extraction-and-partitioning) | schedule in-place state updates and group deferred writers by priority and event gate | Compute and NBA owners and NbaSchedule for CPU emission |
+| [`split-compute-nba`](grhsim-transforms.md#phase-extraction-and-partitioning) | schedule in-place state updates and group deferred writers by priority and event gate | analysis of Compute and NBA owners |
+| [`grhsim-simplify-*`](../grhsim-rules/simplify-rules.md) | import, normalize and simplify the simulation graph | release model preparation |
+| [`grhsim-partition-*`](../grhsim-rules/partition-rules.md) | schedule events and plan model layout | release model planning |
+| [`grhsim-emit`](../grhsim-rules/emit-rules.md) | write the planned C++ model and build files | release model generation |
 | [`stats`](stats.md) | collect design statistics | analysis and debugging |
 
 ## Internal Passes Used By `simplify`
@@ -104,9 +107,8 @@ wolvrix \
 
 This is not a hard rule, but it is a reasonable starting point for a typical pipeline.
 
-For production simulation, follow the [unified GRH simulation flow](../grhsim.md)
-after the ordinary frontend pipeline. It defines its own split/partition order
-and does not consume `activity-schedule` results.
+The [release simulation flow](../grhsim.md) defines its own frontend,
+simplification, event partitioning and emission order.
 
 ## Notes
 

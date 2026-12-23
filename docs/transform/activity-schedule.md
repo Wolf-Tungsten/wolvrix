@@ -18,8 +18,8 @@
 - 将 schedule 写入 session，供普通 GRH 调度分析使用
 
 历史运行时映射见 [旧 GrhSIM Scheduling](../emit/grhsim-scheduling.md)。
-当前生产仿真使用 [GrhSIM transforms](grhsim-transforms.md) 与独立的 typed
-NbaSchedule，由 `split-compute-nba` 写入仿真 session。
+[发布版仿真](../grhsim.md) 由 `grhsim-partition-*` 系列 pass 构造事件调度和
+发射计划，再由 `grhsim-emit` 写出 C++ 模型。
 
 ## 路径语义
 

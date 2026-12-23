@@ -45,7 +45,7 @@ void test(const std::filesystem::path& input) {
     const auto queueSource = queue.clone();
     generate(queue, output / "queue", driver);
     auto smallPartitions = queueSource.clone();
-    generate(smallPartitions, output / "queue-capacity1", driver, {"-max-supernode-nodes=1"});
+    generate(smallPartitions, output / "queue-capacity1", driver, 1);
     auto sram = restored.clone();
     sram.cloneGraph(request.tops[1], "top");
     for (const auto& name : request.tops) sram.deleteGraph(name);
@@ -59,10 +59,8 @@ if(const auto v=inputs.find("RW0__DOT__wmode");v!=inputs.end())m.RW0__DOT__wmode
 if(const auto v=inputs.find("RW0__DOT__wmask");v!=inputs.end())m.RW0__DOT__wmask=v->second;
 if(inputs.contains("lo0"))m.RW0__DOT__wdata=static_cast<unsigned _BitInt(138)>(inputs.at("lo0"))|(static_cast<unsigned _BitInt(138)>(inputs.at("hi0"))<<64)|(static_cast<unsigned _BitInt(138)>(inputs.at("lo1"))<<69)|(static_cast<unsigned _BitInt(138)>(inputs.at("hi1"))<<133);
 m.eval();
-if(!expected.empty()){
 const auto result=static_cast<unsigned _BitInt(138)>(expected.at("lo0"))|(static_cast<unsigned _BitInt(138)>(expected.at("hi0"))<<64)|(static_cast<unsigned _BitInt(138)>(expected.at("lo1"))<<69)|(static_cast<unsigned _BitInt(138)>(expected.at("hi1"))<<133);
 if(m.RW0__DOT__rdata!=result)throw std::runtime_error("frozen masked 138-bit SRAM mismatch");
-}
 });}}
 )CPP");
     auto jtag = restored.clone();
@@ -91,11 +89,21 @@ if(m.RW0__DOT__rdata!=result)throw std::runtime_error("frozen masked 138-bit SRA
     clockgate.markAsTop("top");
     ::wolvrix::lib::core::SessionStore clockgateSession;
     pass(clockgate, clockgateSession, "hier-flatten");
-    pass(clockgate, clockgateSession, "latch-transparent-read");
     const auto& clockgraph = *clockgate.findGraph("top");
     require(count(clockgraph, ::wolvrix::lib::dialect::grh::op::instance) == 0 && count(clockgraph, ::wolvrix::lib::dialect::grh::op::blackbox) == 0,
         "frozen ClockGate did not bind a real SV implementation");
-    require(!node::inspect(clockgraph).nodes.empty(), "frozen clockgate lost FIRRTL node provenance");
+    // The release grhsim-simplify-normalize pass handles transparent latch reads.
+    require(count(clockgraph, ::wolvrix::lib::dialect::grh::op::latchReadPort) == 1,
+        "frozen ClockGate lost its latch read before GRHSIM normalization");
+    const auto* tree = clockgraph.semanticTree();
+    require(tree && clockgraph.validateSemanticTree().empty(), "frozen clockgate lost its SemanticTree");
+    require(std::any_of(clockgraph.operations().begin(), clockgraph.operations().end(), [&](const auto operation) {
+        if (clockgraph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::mux) return false;
+        const auto nodes = clockgraph.opSemanticIds(operation);
+        return std::any_of(nodes.begin(), nodes.end(), [&](const auto id) {
+            return tree->path(id).back() == "_CG_io_E_T_1";
+        });
+    }), "frozen clockgate lost FIRRTL enable mux provenance");
     require(std::count_if(result.dependencies.begin(), result.dependencies.end(), [](const auto& entry) { return entry.starts_with("inline:"); }) == 1,
         "frozen mixed read collected unreachable blackboxes");
     generate(clockgate, output / "clockgate", R"CPP(#include "model/grhsim_top.hpp"

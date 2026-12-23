@@ -104,15 +104,12 @@ In this example, `stats.dut` is produced by one native stage and then consumed b
 
 ## Core Workflow
 
-Simulation follows this same workflow on an ordinary `design` key. Use
-`run_pass("grh-to-grhsim", ...)`, the simulation transforms and
-`emit_grhsim_cpu_st_cpp(...)` in the same session. `split-compute-nba`
-publishes a typed NbaSchedule bound to the current graph instance and revision.
-Run `split-compute-nba` again after loading a completed event checkpoint. The schedule
-is a session artifact. The independent `lower_grhsim`,
-`run_grhsim_pass`, `run_grhsim_pipeline`, `load_grhsim`, `store_grhsim` and
-`list_grhsim_passes` APIs have been removed from both Python and native exports.
-See the [simulation workflow](../grhsim.md) for stages, checkpoints and options.
+Simulation uses the same `design` key and `run_pass` API for simplification,
+partitioning and C++ generation. After loading a partition checkpoint,
+run `grhsim-partition-local`, `grhsim-partition-shape`,
+`grhsim-partition-verify-plan`, `grhsim-partition-skeleton` and `grhsim-emit`
+in the same session. The [checkpoint example](../grhsim.md#python-and-checkpoints)
+shows how to pass matching generation options to these stages.
 
 The normal workflow looks like this:
 

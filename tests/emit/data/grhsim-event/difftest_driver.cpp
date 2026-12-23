@@ -10,9 +10,9 @@
 #include <cassert>
 #include <type_traits>
 
-using Model = GrhSIMModel;
+using Model = GRHSIM_MODEL;
 
-static_assert(!GrhSIMDiffTestSim::cycle_model);
+static_assert(std::is_base_of_v<Simulator, SIMULATOR>);
 static_assert(std::is_same_v<decltype(Model::clock), bool>);
 static_assert(std::is_same_v<decltype(Model::reset), bool>);
 static_assert(std::is_same_v<decltype(Model::difftest__DOT__exit), std::uint64_t>);
@@ -93,40 +93,35 @@ int main() {
     init_sd();
     assert(fp);
 
-    GrhSIMDiffTestSim driver;
-    driver.set_reset(1);
+    SIMULATOR driver;
     driver.set_log_end(0x8123456789abcdef);
-    driver.set_clock(0);
-    driver.step();
+    driver.reset_cycle(false);
     assert(driver.get_difftest_step() == 0);
-    driver.set_reset(0);
     driver.set_perf_clean(1);
     driver.set_log_begin(4);
-    driver.set_clock(1);
-    driver.step();
-    assert(driver.get_difftest_step() == 0x8123456789abcdef);
-    assert(driver.get_difftest_exit() == 0);
-    driver.step_uart();
+    const auto noWave = [] { return false; };
+    driver.single_cycle([&] {
+        // DiffTest ticks memory after the rising edge and before UART and the falling edge.
+        assert(driver.get_difftest_step() == 0x8123456789abcdef);
+        assert(driver.get_difftest_exit() == 0);
+        assert(uartReads == 0);
+        assert(difftest_ram_read(0) == 0xfef1beeff423f667);
+        assert(ftell(fp) == 4);
+        driver.set_perf_clean(0);
+        driver.set_perf_dump(1);
+    }, noWave, noWave);
     assert(uartReads == 1);
-    assert(difftest_ram_read(0) == 0xfef1beeff423f667);
-    assert(ftell(fp) == 4);
-    driver.set_perf_clean(0);
-    driver.set_perf_dump(1);
-    driver.set_clock(0);
-    driver.step();
     assert(ftell(fp) == 8);
-    driver.step_uart();
-    driver.set_clock(1);
-    driver.step();
+    driver.single_cycle([] {}, noWave, noWave);
+    assert(uartReads == 1 && ftell(fp) == 12);
     assert(state.trap.hasTrap && state.trap.code == 0x8000000000000035);
     assert(state.commit[0].valid && state.commit[0].instr == 0x80000035);
     assert(state.commit_data[0].data == 0x8000000000000035);
-    const auto perf = driver.runtime_stats();
-    assert(perf.modelStepCount == 4 && perf.evalCount == 4 && perf.round1Count == 4);
-    assert(perf.totalRoundCount >= 4 && perf.computeBatchExecCount > 0);
 
     Model model;
     model.init();
+    model.clock = false;
+    model.eval();
     model.difftest__DOT__perfCtrl__DOT__dump = true;
     model.difftest__DOT__perfCtrl__DOT__clean = true;
     model.difftest__DOT__logCtrl__DOT__begin = 4;
@@ -152,6 +147,9 @@ int main() {
     model.clock = false;
     model.eval();
     assert(model.sd_data == 0xbaadf00d && ftell(fp) == 12);
+    const auto perf = model.perf_counters();
+    assert(perf.evalCount == 6 && perf.round1Count == 6);
+    assert(perf.totalRoundCount >= 6 && perf.computeBatchExecCount > 0);
 
     finish_sd();
     diffstate_buffer_free();

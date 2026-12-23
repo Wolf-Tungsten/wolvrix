@@ -135,9 +135,6 @@ set(WOLVRIX_LIB_SOURCES
     lib/dialect/grh/builders.cpp
     lib/dialect/grh/ops.cpp
     lib/dialect/grhsim/ops.cpp
-    lib/emit/grhsim_runtime.cpp
-    lib/emit/grhsim/cpu-st-cpp.cpp
-    lib/emit/grhsim/function-writer.cpp
     lib/emit/grhsim/readable-store.cpp
     lib/emit/system_verilog.cpp
     lib/emit/verilator_repcut_package.cpp
@@ -641,14 +638,6 @@ target_link_libraries(grhsim-nba-schedule-tests PRIVATE wolvrix-lib)
 target_compile_definitions(grhsim-nba-schedule-tests PRIVATE
     WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/nba")
 register_test_exe(grhsim-nba-schedule-tests)
-
-add_executable(grhsim-cpu-st-cpp-tests tests/emit/test_grhsim_cpu_st_cpp.cpp)
-target_link_libraries(grhsim-cpu-st-cpp-tests PRIVATE wolvrix-lib)
-target_include_directories(grhsim-cpu-st-cpp-tests PRIVATE tests/transform lib/emit/grhsim)
-target_compile_definitions(grhsim-cpu-st-cpp-tests PRIVATE
-    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-cpu-st-cpp"
-    WOLVRIX_CPU_ST_TEST_FST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src")
-register_test_exe(grhsim-cpu-st-cpp-tests)
 
 # GRH array construction
 add_executable(array-create-tests tests/grh/test_array_create.cpp)
@@ -1205,7 +1194,6 @@ foreach(test_name firrtl-wiring firrtl-node-attributes firrtl-parser firrtl-comb
     target_compile_definitions(${test_name} PRIVATE
         WOLVRIX_FIRRTL_TEST_DATA_DIR="${WOLF_SV_INGEST_TEST_DATA_DIR}/firrtl"
         WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts"
-        WOLVRIX_FIRRTL_FST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src"
     )
     register_test_exe(${test_name})
 endforeach()

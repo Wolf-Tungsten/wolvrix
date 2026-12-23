@@ -1,11 +1,10 @@
 # GRH-based GrhSIM transforms
 
-These passes run through the ordinary PassManager on one flattened top Graph.
-They use the [GrhSIM dialect](../grh/grhsim-dialect.md) on the same GRH design.
-Conversion, unpartitioned optimization, all four split/partition passes and
-the [C++ emitter](../emit/grhsim-cpu-st-cpp.md) form the production route.
-The independent model, pass registry and CPU mapping have been removed.
-See the [simulation workflow](../grhsim.md) for standard entries and evidence.
+These standalone transforms run through the ordinary PassManager on one
+flattened top Graph. They use the [GrhSIM dialect](../grh/grhsim-dialect.md)
+for conversion and analysis of the earlier phase-based schedule. For C++
+generation, follow the [release workflow](../grhsim.md) using
+`grhsim-simplify-*`, `grhsim-partition-*` and `grhsim-emit`.
 
 ## Pipeline and options
 
@@ -24,7 +23,6 @@ dead-code-elim (keep_declared_symbols=false)
   → split-event-output
   → activity-partition
   → split-compute-nba
-  → emit/grhsim/cpu-st-cpp.cpp
 ```
 
 | Pass | Options | Defaults |
@@ -85,8 +83,8 @@ deep shared expression DAGs without recursive expansion.
 
 `-semantics=2state` compares constant payloads after X/Z-to-zero interpretation.
 The default `4state` mode compares the retained four-state payloads; true
-TwoState values already have that type's two-state interpretation. F32 capture,
-`grhsim_flow.py` and the FIRRTL canonical pipeline explicitly select `2state`
+TwoState values already have that type's two-state interpretation. F32 capture
+and the FIRRTL canonical pipeline explicitly select `2state`
 for ExprOpt, UsedBits and SplitNodes without changing frontend type labels or
 source provenance. Current F32 behavior acceptance uses that binary mode;
 historical four-state evidence retains its original scope. F32 closed on

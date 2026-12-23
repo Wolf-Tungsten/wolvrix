@@ -244,6 +244,8 @@ void typesAndPolicies() {
 
 std::string driver(bool rename, bool reference = false) {
     std::string text = "#include \"model/grhsim_top.hpp\"\n#include \"" + (fixtures / "workload.hpp").string() + "\"\nint main() { GrhSIM_top model; for(unsigned epoch=0;epoch<3;++epoch) { model.init();\n";
+    // Establish a low sample before the SV reference's first posedge of arst.
+    if (reference && !rename) text += "model.clk=0; model.arst=0; model.eval();\n";
     text += rename ? "firrtl_state_test::renameTrace" : "firrtl_state_test::priorityTrace";
     text += R"CPP(([&](const auto& in, const auto& expected) {
         model.clk=in.at("clk");

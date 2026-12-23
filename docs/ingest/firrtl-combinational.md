@@ -322,7 +322,7 @@ make test_firrtl_widths
 make test_f28_semantic_tree
 make test_array_create
 make test_transform_shape_mapping
-make test_grhsim_cpu_st_cpp
+make test_grhsim_emit_runtime
 make test_wolvrix
 ```
 

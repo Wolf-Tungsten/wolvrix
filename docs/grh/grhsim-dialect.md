@@ -5,11 +5,12 @@ LogicalType, use-def and JSON infrastructure with the GRH dialect.
 `include/dialect/grhsim/ops.hpp` declares its operation kinds, and
 `lib/dialect/grhsim/ops.cpp` provides one `OpDefination` subclass for each.
 
-The production route converts an expanded GRH graph, extracts Event and Output,
-and partitions Compute and Commit for C++ emission. Resolve cross-module
-references and flatten the hierarchy before translation. For each GRH operation
-that consumes events at this boundary, GRHSIM uses the same name suffix and
-expresses its event condition as a `fire` operand. See the [F38 scheduling plan](../../../pdocs/firrtl-ingest/F38-grhsim-scheduling-plan.md).
+The [release pipeline](../grhsim.md) resolves cross-module references,
+flattens the hierarchy and projects Logic values to two states before
+`grhsim-simplify-import`. This pass translates each event-driven GRH write
+or call to the GRHSIM operation with the same name suffix and an explicit
+`fire` operand. See the [import rules](../grhsim-rules/simplify-rules.md)
+for the conversion of edge lists to pulses.
 
 ## Events and independent write ports
 
@@ -125,6 +126,13 @@ the actual call. Pure bitwise selection, prioritized selection and masked OR
 use GRH bitwise operations, muxes and slices.
 
 ## Graph stages and validity
+
+The release records `grhsim.simplify.imported=true` and
+`grhsim.model="event-staged"` at import. Its [event schedule](../grhsim-rules/scheduling-model.md)
+can be saved in a v2 partition checkpoint.
+
+The following stages describe the [standalone transforms](../transform/grhsim-transforms.md)
+used to analyze earlier graphs.
 
 `grh-to-grhsim` records the selected `grhsim.logicDomain`. The converted graph
 has explicit state types/InitSpec, no raw write/call ops, no hierarchy and

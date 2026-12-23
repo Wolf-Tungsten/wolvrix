@@ -488,6 +488,32 @@ void writeCrossValueStructure(const std::filesystem::path& directory, const Grap
 
 } // namespace
 
+std::string statePath(const core::Graph& graph, core::OperationId declaration)
+{
+    // Import records qualified semantic names in sourceAttr before dropping the tree.
+    auto name = operationName(graph, declaration);
+    const auto root = core::SemanticTree::escapeName(graph.symbol()) + ".";
+    // scalarStateNames() appends $<flat leaf> when splitting a static array,
+    // while sourceAttr still names the whole array. Require a matching stem
+    // so an unrelated generated symbol cannot override a semantic path.
+    const auto symbol = graph.symbolText(graph.operationSymbol(declaration));
+    if (const auto split = symbol.rfind('$'); split != std::string_view::npos) {
+        const auto index = symbol.substr(split + 1);
+        if (!index.empty() && index.find_first_not_of("0123456789") == std::string_view::npos) {
+            const auto stem = normalizePath(symbol.substr(0, split));
+            if (name == stem || name == root + stem || name == normalizePath(symbol))
+                return root + stem + "[" + std::string(index) + "]";
+        }
+    }
+    if (name.starts_with(root)) return name;
+    if (name.find('.') == std::string::npos) {
+        const auto instance = operationInstance(graph, declaration);
+        if (instance != topInstance && instance != unattributed)
+            name = instance + "." + name;
+    }
+    return root + name;
+}
+
 bool crossValueStructureEnabled()
 {
     const char* enabled = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_CROSS_VALUES");

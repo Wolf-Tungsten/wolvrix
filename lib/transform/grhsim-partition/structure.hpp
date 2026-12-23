@@ -38,6 +38,8 @@ struct StructureCrossValuePacking {
 
 bool crossValueStructureEnabled();
 
+std::string statePath(const core::Graph& graph, core::OperationId declaration);
+
 void writeStructureStats(const std::filesystem::path& directory, const core::Graph& graph,
                          const Schedule& schedule, const Stats& stats,
                          std::size_t prefixDepth, std::string_view retainedInstance);

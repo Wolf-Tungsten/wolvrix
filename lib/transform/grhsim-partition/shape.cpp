@@ -12,6 +12,7 @@
 #include "../grhsim-simplify/local-rules.hpp"
 #include "../grhsim-emit/shape-internal.hpp"
 #include "shape-decisions.hpp"
+#include "structure.hpp"
 
 #include <array>
 #include <bit>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <iomanip>
 #include <stdexcept>
+#include <tuple>
 
 namespace wolvrix::lib::transform::partition {
 using namespace core;
@@ -1552,7 +1554,7 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
                                          bool dynamicCounts, const LocalPlan* localPlan, bool preciseRoundContinuation,
                                          bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
                                          bool sampleState, bool gsimByteDispatch, const Boundaries& boundaries,
-                                         ActivityPlan::StickyEnables& stickyEnable) {
+                                         ActivityPlan::StickyEnables& stickyEnable, bool backdoor) {
     if (maxFunctionOps == 0 || segmentMaxOps == 0)
         throw std::invalid_argument("F54 function operation limits must be positive");
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
@@ -1631,18 +1633,33 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     Storage stateStorage(statePrefix);
     std::vector<std::vector<OperationId>> zeroedInitializers;
     std::size_t statePoolCount = 0;
+    if (backdoor) {
+        if (schedule.states.size() > UINT32_MAX)
+            throw std::invalid_argument("GRHSIM backdoor state IDs exceed 32 bits");
+        auto& plan = shape.backdoor.emplace();
+        plan.graph = graph.symbol();
+        plan.states.reserve(schedule.states.size());
+    }
     for (std::size_t i = 0; i < schedule.states.size(); ++i) {
         const auto declaration = schedule.states[i].declaration;
         const auto type = grh::stateLogicalType(graph, declaration);
         if (type.kind == ValueType::Logic && type.leafWidth() > 64)
             shape.maxNativeWidth = std::max(shape.maxNativeWidth, type.leafWidth());
         const auto [pool, cell] = stateStorage.allocate(privateType(type));
+        if (shape.backdoor)
+            shape.backdoor->states.push_back({statePath(graph, declaration), declaration, type, pool, cell});
         statePoolCount = std::max(statePoolCount, pool + 1);
         StateShape state{type, storageCellName(statePrefix, pool, cell), i};
         states.emplace(declaration, std::move(state));
         addState(shape, graph, declaration, states.at(declaration), pool, cell, zeroedInitializers);
     }
     finishStateDump(shape, statePrefix, statePoolCount);
+    if (shape.backdoor) {
+        shape.backdoor->poolCount = statePoolCount;
+        std::ranges::sort(shape.backdoor->states, {}, [](const auto& state) {
+            return std::tie(state.path, state.declaration.index, state.declaration.generation);
+        });
+    }
     if (const auto* path = std::getenv("WOLVRIX_GRHSIM_BINDINGS")) {
         std::ofstream bindings;
         bindings.exceptions(std::ios::badbit | std::ios::failbit);
@@ -1704,6 +1721,9 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     }
     planOutputBlocks(graph, schedule, outputs, maxFunctionOps, shape);
     std::unordered_set<std::string> ports;
+    if (shape.backdoor)
+        ports.insert({"BackdoorStatus", "backdoor_read_logic", "backdoor_write_logic",
+                      "backdoor_read_real", "backdoor_write_real", "backdoor_read_string", "backdoor_write_string"});
     ValueNames computeNames, eventNames, outputNames;
     Storage persistent("grh_storage_");
     std::vector<std::string> inputMembers;
@@ -1886,6 +1906,7 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
                                  partition::noNode, false, nullptr, &elements)
                             .withOutputPublications(publications).withStringLiterals(stringLiterals);
     lowerDeferredOutputs(shape, graph, output, publications, dirtyOutputs);
+    if (shape.backdoor) shape.backdoor->deferredOutputs = dirtyOutputs;
     const auto nba = Lowering(graph, Phase::Compute, computeNames, computeNames, states, boundaries,
                              shape.activity, partition::noNode, false, nullptr, &elements)
                          .withSamples(shape.sampling).withStringLiterals(stringLiterals);
@@ -2835,7 +2856,7 @@ Shape planShape(const Design& design, const Graph& graph, const Schedule& schedu
                 const LocalPlan* localPlan, bool preciseRoundContinuation,
                 bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes,
                 bool sampleState, std::optional<std::size_t> requestedSegmentMaxOps,
-                bool gsimByteDispatch) {
+                bool gsimByteDispatch, bool backdoor) {
     const auto eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     const auto segmentMaxOps = requestedSegmentMaxOps.value_or(eventTwoLayer ? 4096 : maxFunctionOps);
     if (segmentMaxOps == 0)
@@ -2856,7 +2877,7 @@ Shape planShape(const Design& design, const Graph& graph, const Schedule& schedu
                 auto result = planStorageAndScopes(design, graph, schedule, threads, maxFunctionOps, segmentMaxOps,
                                                    dynamicCounts, localPlan, preciseRoundContinuation,
                                                    activityWordRegisters, elidePerfCounters, segmentLargeSupernodes,
-                                                   sampleState, gsimByteDispatch, boundaries, stickyEnable);
+                                                   sampleState, gsimByteDispatch, boundaries, stickyEnable, backdoor);
                 if (!result) continue;
                 shape = std::move(*result);
                 break;

@@ -35,6 +35,7 @@ struct Options {
     std::filesystem::path output;
     bool dynamicCounts = false;
     bool sampleState = false;
+    bool backdoor = false;
     std::filesystem::path reconstruct;
 };
 
@@ -389,12 +390,16 @@ public:
                     throw std::invalid_argument("F54 skeleton and emit dynamic counting options must agree");
                 if (plan->skeleton->sampleState != options_.sampleState)
                     throw std::invalid_argument("GRHSIM shape and emit sampling options must agree");
+                if (plan->skeleton->backdoor.has_value() != options_.backdoor)
+                    throw std::invalid_argument("GRHSIM shape and emit backdoor options must agree");
                 if (options_.dynamicCounts) {
                     const auto path = options_.output / "dynamic-count-nodes.tsv";
                     writeDynamicCountMetadata(path, graph, plan->schedule);
                     result.artifacts.push_back(path.string());
                 }
                 writeModel(*plan->skeleton, options_.output, options_.threads);
+                if (options_.backdoor)
+                    result.artifacts.push_back((options_.output / "backdoor-index.tsv").string());
                 if (options_.sampleState)
                     result.artifacts.push_back((options_.output / "sample-objects.tsv").string());
                 result.artifacts.push_back(options_.output.string());
@@ -459,6 +464,10 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
     }
     if (key == "-sample-state" && options.step == Step::Emit) {
         options.sampleState = value == "1";
+        return value == "0" || value == "1";
+    }
+    if (key == "-backdoor" && options.step == Step::Emit) {
+        options.backdoor = value == "1";
         return value == "0" || value == "1";
     }
     return false;

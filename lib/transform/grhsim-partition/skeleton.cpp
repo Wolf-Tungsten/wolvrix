@@ -37,6 +37,7 @@ void planTableGroups(emit::Skeleton& model, std::size_t maxTuFunctions, std::siz
         std::size_t count = 0;
         std::size_t entries = 0;
         while (first + count < model.tables.size() && count < maxTuFunctions) {
+            if (count && (model.tables[first].backdoorShard || model.tables[first + count].backdoorShard)) break;
             const auto next = model.tables[first + count].entries.size();
             if (next > maxTuTableEntries - entries) break;
             entries += next;

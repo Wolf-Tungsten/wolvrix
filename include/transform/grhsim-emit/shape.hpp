@@ -236,6 +236,22 @@ struct SamplingShape {
     std::vector<Statement> finalStates;
 };
 
+struct BackdoorPlan {
+    static constexpr std::size_t statesPerShard = 16384;
+    struct State {
+        std::string path;
+        core::OperationId declaration;
+        core::LogicalType type;
+        std::size_t pool;
+        std::size_t slot;
+    };
+
+    std::string graph;
+    std::vector<State> states; // Sorted by path and declaration. The index is the public ID.
+    std::size_t poolCount = 0;
+    std::size_t deferredOutputs = 0;
+};
+
 struct Shape {
     struct PrivateWrites {
         struct Control {
@@ -312,6 +328,7 @@ struct Shape {
     std::vector<FixedPointShape> fixedPoints;
     std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
     std::optional<SamplingShape> sampling;
+    std::optional<BackdoorPlan> backdoor;
     ActivityPlan activity;
     int32_t maxNativeWidth = 0;
     bool deferredOutputs = false;

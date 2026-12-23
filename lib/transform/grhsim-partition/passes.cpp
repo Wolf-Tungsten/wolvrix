@@ -57,6 +57,7 @@ struct ShapeOptions {
     bool elidePerfCounters = emit::defaultElidePerfCounters;
     std::optional<bool> segmentLargeSupernodes;
     bool sampleState = false;
+    bool backdoor = false;
 };
 
 struct Options {
@@ -951,7 +952,7 @@ private:
                                 options.dynamicCounts, plan->local ? &*plan->local : nullptr,
                                 options.preciseRoundContinuation, options.activityWordRegisters,
                                 options.elidePerfCounters, segmentLargeSupernodes, options.sampleState,
-                                segmentMaxOps, options.dispatch == emit::ComputeDispatch::GsimByte);
+                                segmentMaxOps, options.dispatch == emit::ComputeDispatch::GsimByte, options.backdoor);
         if (plan->schedule.partitionMode == PartitionMode::EventTwoLayer) {
             const auto& shape = *plan->shape;
             std::size_t accumulatorNodes = 0;
@@ -1165,6 +1166,7 @@ bool applyShapeOption(ShapeOptions& options, std::string_view key, std::string_v
     if (key == "-activity-word-registers") setting = &options.activityWordRegisters;
     if (key == "-elide-perf-counters") setting = &options.elidePerfCounters;
     if (key == "-sample-state") setting = &options.sampleState;
+    if (key == "-backdoor") setting = &options.backdoor;
     if (!setting) return false;
     *setting = value == "1";
     return true;

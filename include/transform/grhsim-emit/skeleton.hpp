@@ -53,6 +53,7 @@ struct ModelFunction {
 struct ModelTable {
     std::string name;
     std::vector<std::size_t> entries;
+    bool backdoorShard = false; // One independently compiled shard of 32-bit entries.
 };
 
 struct Skeleton {
@@ -81,6 +82,7 @@ struct Skeleton {
     bool sampleState = false;
     bool waveform = false;
     std::vector<SampleObject> sampleObjects;
+    std::optional<BackdoorPlan> backdoor;
     const core::Graph* provenanceGraph = nullptr;
     std::vector<core::detail::FirrtlProvenance> nodeProvenance;
     std::vector<partition::NodeId> computeProvenanceSlots;

@@ -2994,28 +2994,41 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
                                    model.fileStem.substr(filePrefix.size()) + "\"};");
     addPhase(model.functions, "initialize_storage", shape.initialize, options.maxFunctionOps,
              model.provenanceGraph);
-    Code init{"runtime_.reset();"};
+    Code wake;
     if (shape.activity.gsimByteDispatch) {
-        for (auto& line : shape.initializeBytes) init.emplace_back(std::move(line));
+        for (auto& line : shape.initializeBytes) wake.emplace_back(std::move(line));
     } else {
-        init.emplace_back("active_.fill(~std::uint64_t{0});");
+        wake.emplace_back("active_.fill(~std::uint64_t{0});");
     }
-    init.emplace_back("initialize_storage();");
-    if (shape.activity.perfCounters) init.insert(init.begin() + 1, "perf_ = {};");
-    if (shape.activity.eventTwoLayer) init.insert(init.end() - 1, "need_event_ = true;");
-    if (shape.activity.eventBlockCount) init.insert(init.end() - 1, shape.activity.dirtyAllEvents());
+    if (shape.activity.eventTwoLayer) wake.emplace_back("need_event_ = true;");
+    if (shape.activity.eventBlockCount) wake.emplace_back(shape.activity.dirtyAllEvents());
     if (shape.activity.incrementalOutput()) {
-        init.insert(init.end() - 1, "need_output_ = true;");
+        wake.emplace_back("need_output_ = true;");
         if (shape.activity.outputBlockCount)
-            init.insert(init.end() - 1, dirtyAll("output_dirty_", shape.activity.outputBlockCount));
+            wake.emplace_back(dirtyAll("output_dirty_", shape.activity.outputBlockCount));
         if (shape.activity.afterOutputBatchCount)
-            init.insert(init.end() - 1, dirtyAll("output_port_dirty_", shape.activity.afterOutputBatchCount));
+            wake.emplace_back(dirtyAll("output_port_dirty_", shape.activity.afterOutputBatchCount));
     }
     if (shape.activity.indexedWords()) {
-        init.insert(init.end() - 1, "nonempty_.fill(~std::uint64_t{0});");
+        wake.emplace_back("nonempty_.fill(~std::uint64_t{0});");
         if (const auto bits = shape.activity.slots.size() % activityWordBits)
-            init.insert(init.end() - 1, "active_.back() = " + wordMask((uint64_t{1} << bits) - 1) + ";");
+            wake.emplace_back("active_.back() = " + wordMask((uint64_t{1} << bits) - 1) + ";");
     }
+    Code init;
+    if (model.backdoor) {
+        // Only schedule work. Resetting storage or detector history would lose the write.
+        model.privateMembers.push_back("bool grh_backdoor_ready_ = false;");
+        if (model.snapshot) model.snapshotFields.push_back("grh_backdoor_ready_");
+        init.emplace_back("grh_backdoor_ready_ = false;");
+        auto dirty = wake;
+        if (model.backdoor->deferredOutputs)
+            dirty.emplace_back(dirtyAll("grh_output_dirty_", model.backdoor->deferredOutputs));
+        addFunction(model.functions, "void", "backdoor_mark_all_dirty", "", std::move(dirty));
+    }
+    init.emplace_back("runtime_.reset();");
+    if (shape.activity.perfCounters) init.emplace_back("perf_ = {};");
+    std::move(wake.begin(), wake.end(), std::back_inserter(init));
+    init.emplace_back("initialize_storage();");
     if (options.dynamicCounts) {
         init.push_back("grh_count_exec_.fill(0);");
         init.push_back("grh_count_changed_.fill(0);");
@@ -3037,9 +3050,18 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         std::ranges::all_of(shape.nba, [](const auto& list) {
             return std::ranges::all_of(list, [](const auto& s) { return s.code.find("has_event") != std::string::npos; });
         });
-    Code eval{"runtime_.beginEval();", "p_input();"};
+    Code eval;
+    if (model.backdoor) eval.emplace_back("grh_backdoor_ready_ = false;");
+    eval.emplace_back("runtime_.beginEval();");
+    if (shape.activity.perfCounters) eval.emplace_back("++perf_.evalCount;");
+    eval.emplace_back("p_input();");
     if (skipIdleResample) eval.emplace_back("bool prev_again = true;");
     eval.emplace_back("for (std::size_t round = 0; round < " + std::to_string(options.maxEvalRounds) + "; ++round) {");
+    if (shape.activity.perfCounters) {
+        eval.emplace_back("    perf_.round1Count += round == 0;");
+        eval.emplace_back("    perf_.round2Count += round == 1;");
+        eval.emplace_back("    ++perf_.totalRoundCount;");
+    }
     if (shape.activity.eventTwoLayer) {
         eval.insert(eval.end(), {
             "    bool has_event = false;",
@@ -3086,8 +3108,11 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     }
     if (shape.activity.eventTwoLayer && options.dynamicCounts)
         eval.push_back("        observeDynamicCounts();");
+    eval.emplace_back("        runtime_.endEval();");
+    if (!shape.activity.eventTwoLayer && options.dynamicCounts)
+        eval.emplace_back("        observeDynamicCounts();");
+    if (model.backdoor) eval.emplace_back("        grh_backdoor_ready_ = true;");
     eval.insert(eval.end(), {
-        "        runtime_.endEval();",
         "        return;",
         "    }"
     });
@@ -3096,15 +3121,6 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "}",
         "throw std::runtime_error(\"GRH event schedule did not converge\");"
     });
-    if (shape.activity.perfCounters) {
-        eval.insert(eval.begin() + 1, "++perf_.evalCount;");
-        eval.insert(eval.begin() + 4, {"    perf_.round1Count += round == 0;",
-                                      "    perf_.round2Count += round == 1;",
-                                      "    ++perf_.totalRoundCount;"});
-    }
-    if (!shape.activity.eventTwoLayer && options.dynamicCounts)
-        eval.insert(std::ranges::find(eval, "        return;", &ModelStatement::code),
-                    "        observeDynamicCounts();");
     addFunction(model.functions, "void", "eval", "", std::move(eval), true);
 
     // Descriptor rows retain per-state provenance and share one initializer.
@@ -3830,6 +3846,21 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.dynamicCounts = options.dynamicCounts;
     model.eventTwoLayer = shape.activity.eventTwoLayer;
     model.sampleState = shape.sampling.has_value();
+    model.backdoor = std::move(shape.backdoor);
+    if (model.backdoor) {
+        const auto& states = model.backdoor->states;
+        for (std::size_t i = 0; i < states.size(); ++i) {
+            if (i % BackdoorPlan::statesPerShard == 0) {
+                const auto name = model.fileStem + "_backdoor_" + std::to_string(i / BackdoorPlan::statesPerShard);
+                model.tables.push_back({name, {}, true});
+                model.tables.back().entries.reserve(3 * std::min(BackdoorPlan::statesPerShard, states.size() - i));
+            }
+            const auto& state = states[i];
+            // Pool type supplies the kind and extent. Narrow pools can mix declared widths.
+            model.tables.back().entries.insert(model.tables.back().entries.end(),
+                {state.pool, state.slot, static_cast<std::size_t>(state.type.leafWidth())});
+        }
+    }
     model.waveform = shape.waveform;
     if (model.sampleState) model.sampleObjects = std::move(shape.sampling->objects);
     model.activityDrivenOutputs = schedule.cones.activityDrivenOutputs;

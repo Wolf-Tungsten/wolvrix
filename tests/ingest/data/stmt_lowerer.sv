@@ -583,3 +583,18 @@ module stmt_lowerer_procedural_local(
         y <= next;
     end
 endmodule
+
+module stmt_lowerer_concurrent_assert(input logic clk, valid, ready);
+    check_valid: assert property (@(posedge clk) valid);
+    assert property (@(negedge clk) valid |-> ready)
+        $info("pass"); else $warning("fail");
+    assert property (@(posedge clk) valid) else ;
+    xcheck: assert property (@(posedge clk) valid !== 1'bx);
+    delayed: assert property (@(posedge clk) valid ##1 ready);
+    history: assert property (@(posedge clk) $past(valid));
+    partial: assert property (@(posedge clk) valid) $info("skip"); else $error("%b", ready);
+    generate if (1) begin : masked
+        default disable iff (!ready);
+        masked_check: assert property (@(posedge clk) valid);
+    end endgenerate
+endmodule

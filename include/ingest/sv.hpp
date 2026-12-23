@@ -85,6 +85,7 @@ public:
                std::string originSymbol = {});
     void warn(const slang::SourceLocation& location, std::string message,
               std::string originSymbol = {});
+    void skippedAssertion(slang::SourceLocation location, std::string message);
 };
 
 class ConvertAbort final : public std::exception {

@@ -5,6 +5,7 @@
 
 namespace wolvrix::lib::ingest {
 namespace detail {
+inline constexpr std::string_view skippedAssertionTag = "ingest-sv-skipped-assertion";
 IngestResult completePipeline(IngestResult result, const IngestRequest& request);
 }
 IngestResult readMixedSources(const IngestRequest& request);

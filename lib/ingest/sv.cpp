@@ -13,6 +13,7 @@
 #include "slang/ast/Statement.h"
 #include "slang/ast/Symbol.h"
 #include "slang/ast/TimingControl.h"
+#include "slang/ast/expressions/AssertionExpr.h"
 #include "slang/ast/expressions/AssignmentExpressions.h"
 #include "slang/ast/expressions/CallExpression.h"
 #include "slang/ast/expressions/ConversionExpression.h"
@@ -2149,6 +2150,141 @@ PlanSymbolId lookupPlanSignal(const ModulePlan& plan, const slang::ast::Symbol& 
     return plan.symbolTable.lookup(symbol.name);
 }
 
+// Slang has already substituted formal arguments in the instance body.
+// Only unwrap stateless instances without sequence repetition.
+const slang::ast::AssertionExpr& expandProperty(const slang::ast::AssertionExpr& property)
+{
+    using namespace slang::ast;
+    const auto* current = &property;
+    while (const auto* simple = current->as_if<SimpleAssertionExpr>()) {
+        const auto* instance = simple->expr.as_if<AssertionInstanceExpression>();
+        if (simple->repetition || !instance || instance->isRecursiveProperty || !instance->localVars.empty())
+            break;
+        current = &instance->body;
+    }
+    return *current;
+}
+
+// Validate the whole property before creating any event, task or write intent.
+// In particular, dropping just the temporal part can turn a check into an
+// unconditional failure, and two-state conversion would erase X/Z tests.
+struct PropertyCheck : slang::ast::ASTVisitor<PropertyCheck, true, true> {
+    std::string reason;
+    const slang::ast::Symbol* clockSignal = nullptr;
+
+    template<typename T>
+    void handle(const T& node)
+    {
+        using namespace slang::ast;
+        if (!reason.empty()) return;
+        if constexpr (std::is_same_v<T, SimpleAssertionExpr>) {
+            if (node.repetition) reason = "sequence repetition requires history";
+            const auto& body = expandProperty(node);
+            if (&body != &node) {
+                body.visit(*this);
+                return;
+            }
+        }
+        else if constexpr (std::is_same_v<T, UnaryAssertionExpr>) {
+            if (node.op != UnaryAssertionOperator::Not) reason = "temporal unary property";
+        }
+        else if constexpr (std::is_same_v<T, SequenceConcatExpr>) {
+            for (const auto& element : node.elements) {
+                if (element.delay.min != 0 || element.delay.max != 0)
+                    reason = "sequence delay requires multiple cycles";
+            }
+        }
+        else if constexpr (std::is_same_v<T, BinaryAssertionExpr>) {
+            switch (node.op) {
+            case BinaryAssertionOperator::And:
+            case BinaryAssertionOperator::Intersect:
+            case BinaryAssertionOperator::Within:
+            case BinaryAssertionOperator::Throughout:
+            case BinaryAssertionOperator::Or:
+            case BinaryAssertionOperator::Iff:
+            case BinaryAssertionOperator::Implies:
+            case BinaryAssertionOperator::OverlappedImplication:
+                break;
+            default:
+                reason = "unsupported temporal property operator";
+            }
+        }
+        else if constexpr (std::is_base_of_v<AssertionExpr, T> && !std::is_same_v<T, ConditionalAssertionExpr>) {
+            reason = "expected a single-cycle Boolean property";
+        }
+        else if constexpr (std::is_base_of_v<Expression, T>) {
+            if (const auto* value = node.getConstant(); value && value->hasUnknown()) {
+                reason = "X/Z values require four-state simulation";
+                return;
+            }
+            if constexpr (std::is_same_v<T, IntegerLiteral> ||
+                          std::is_same_v<T, UnbasedUnsizedIntegerLiteral>) {
+                if (node.getValue().hasUnknown()) reason = "X/Z values require four-state simulation";
+            }
+            else if constexpr (std::is_same_v<T, NamedValueExpression>) {
+                if (&node.symbol == clockSignal)
+                    reason = "sampling the clock itself requires its pre-edge value";
+                if (const auto* param = node.symbol.template as_if<ParameterSymbol>();
+                    param && param->getValue().hasUnknown())
+                    reason = "X/Z parameter requires four-state simulation";
+                if (const auto* member = node.symbol.template as_if<EnumValueSymbol>();
+                    member && member->getValue().hasUnknown())
+                    reason = "X/Z enum value requires four-state simulation";
+            }
+            else if constexpr (std::is_same_v<T, CallExpression>) {
+                const auto name = node.getSubroutineName();
+                if (!node.isSystemCall() || (name != "$signed" && name != "$unsigned" && name != "$bits"))
+                    reason = "unsupported property call " + std::string(name);
+            }
+            else if constexpr (std::is_same_v<T, UnaryExpression>) {
+                if (!mapUnaryOp(node.op) && node.op != UnaryOperator::Plus && node.op != UnaryOperator::Minus)
+                    reason = "unsupported unary operator";
+            }
+            else if constexpr (std::is_same_v<T, BinaryExpression>) {
+                if (!mapBinaryOp(node.op)) reason = "unsupported binary operator";
+            }
+            else {
+                switch (node.kind) {
+                case ExpressionKind::Conversion:
+                case ExpressionKind::Concatenation:
+                case ExpressionKind::Replication:
+                case ExpressionKind::ConditionalOp:
+                case ExpressionKind::ElementSelect:
+                case ExpressionKind::RangeSelect:
+                case ExpressionKind::MemberAccess:
+                    break;
+                default:
+                    reason = "unsupported property expression";
+                }
+            }
+            if (reason.empty() && !node.type->isIntegral()) reason = "non-integral property expression";
+        }
+        if (reason.empty()) visitDefault(node);
+    }
+
+    bool action(const slang::ast::Statement* stmt) const
+    {
+        using namespace slang::ast;
+        if (!stmt || stmt->kind == StatementKind::Empty) return true;
+        if (const auto* block = stmt->as_if<BlockStatement>())
+            return block->blockKind == StatementBlockKind::Sequential && action(&block->body);
+        if (const auto* list = stmt->as_if<StatementList>())
+            return std::ranges::all_of(list->list, [&](auto* item) { return action(item); });
+        const auto* expr = stmt->as_if<ExpressionStatement>();
+        const auto* call = expr ? expr->expr.as_if<CallExpression>() : nullptr;
+        if (!call || !call->isSystemCall()) return false;
+        const auto name = normalizeSystemTaskName(call->getSubroutineName());
+        if (name != "fatal" && name != "error" && name != "warning" && name != "info" &&
+            name != "display" && name != "write") return false;
+        // A reactive action could observe post-NBA values. Only constant
+        // arguments can be emitted safely at the existing event-task site.
+        for (const auto* arg : call->arguments()) {
+            if (!arg || (!arg->as_if<StringLiteral>() && !arg->as_if<IntegerLiteral>())) return false;
+        }
+        return true;
+    }
+};
+
 struct StmtLowererState {
     class AssignmentExprVisitor;
 
@@ -2210,6 +2346,8 @@ struct StmtLowererState {
         }
     };
     struct EventContext {
+        const slang::ast::Scope* assertionScope = nullptr;
+        const slang::ast::ConcurrentAssertionStatement* property = nullptr;
         bool hasTiming = false;
         bool edgeSensitive = false;
         bool implicitEvent = false;
@@ -2802,6 +2940,11 @@ struct StmtLowererState {
             warnDisableForkStatement(*disableFork);
             return;
         }
+        if (const auto* assertion = stmt.as_if<slang::ast::ConcurrentAssertionStatement>())
+        {
+            visitConcurrentAssertion(*assertion);
+            return;
+        }
         if (covers("line") && !stmt.as_if<slang::ast::EmptyStatement>())
             probe("line", stmt.sourceRange.start(), currentGuard(stmt.sourceRange.start()));
         if (const auto* conditional = stmt.as_if<slang::ast::ConditionalStatement>())
@@ -2995,6 +3138,89 @@ struct StmtLowererState {
         reportUnsupported(stmt, "Unsupported statement kind");
     }
 
+    void visitConcurrentAssertion(const slang::ast::ConcurrentAssertionStatement& stmt)
+    {
+        using namespace slang::ast;
+        const auto location = stmt.sourceRange.start();
+        const auto skip = [&](std::string reason) {
+            if (!diagnostics) return;
+            std::string message = "Skipping unsupported concurrent assertion";
+            if (stmt.syntax && stmt.syntax->label)
+                message += " " + std::string(stmt.syntax->label->name.valueText());
+            diagnostics->skippedAssertion(location, message + ": " + reason);
+        };
+        if (!eventContext.assertionScope || stmt.assertionKind != AssertionKind::Assert)
+            return skip("only module-level assert property is supported");
+        const auto* clock = expandProperty(stmt.propertySpec).as_if<ClockingAssertionExpr>();
+        const auto* event = clock ? clock->clocking.as_if<SignalEventControl>() : nullptr;
+        if (!event || event->iffCondition ||
+            (event->edge != EdgeKind::PosEdge && event->edge != EdgeKind::NegEdge) ||
+            !event->expr.type->isIntegral() || event->expr.type->getBitWidth() != 1)
+            return skip("expected one explicit posedge or negedge on a single bit");
+        if (clock->expr.as_if<DisableIffAssertionExpr>() ||
+            eventContext.assertionScope->getCompilation().getDefaultDisable(*eventContext.assertionScope))
+            return skip("disable iff requires asynchronous cancellation");
+
+        PropertyCheck check;
+        event->expr.visit(check);
+        if (const auto* signal = event->expr.as_if<NamedValueExpression>())
+            check.clockSignal = &signal->symbol;
+        clock->expr.visit(check);
+        if (!check.reason.empty()) return skip(check.reason);
+        if (!check.action(stmt.ifTrue) || !check.action(stmt.ifFalse))
+            return skip("only constant diagnostic actions are supported");
+
+        auto context = eventContext;
+        if (!collectEdgeSensitiveEvents(clock->clocking, context.edges, context.operands))
+            return skip("could not resolve the clock");
+        context.edgeSensitive = context.hasTiming = true;
+        context.property = &stmt;
+        std::swap(eventContext, context);
+        // GRHSIM evaluates the edge guard before committing clocked writes.
+        const auto passed = lowerProperty(clock->expr, location);
+        lowerAssertionActions(stmt, passed, stmt.ifTrue, stmt.ifFalse);
+        std::swap(eventContext, context);
+    }
+
+    ExprNodeId lowerProperty(const slang::ast::AssertionExpr& property, slang::SourceLocation location)
+    {
+        using namespace slang::ast;
+        const auto& body = expandProperty(property);
+        if (const auto* simple = body.as_if<SimpleAssertionExpr>())
+            return lowerAssertionCondition(simple->expr, location);
+        if (const auto* unary = body.as_if<UnaryAssertionExpr>())
+            return makeLogicNot(lowerProperty(unary->expr, location), location);
+        // Every accepted sequence has exactly one sample, with no empty matches.
+        if (const auto* concat = body.as_if<SequenceConcatExpr>()) {
+            auto passed = addConstantLiteral("1'b1", location);
+            for (const auto& element : concat->elements)
+                passed = makeLogicAnd(passed, lowerProperty(*element.sequence, location), location);
+            return passed;
+        }
+        if (const auto* branch = body.as_if<ConditionalAssertionExpr>()) {
+            const auto cond = lowerAssertionCondition(branch->condition, location);
+            const auto yes = lowerProperty(branch->ifExpr, location);
+            const auto no = branch->elseExpr ? lowerProperty(*branch->elseExpr, location)
+                                             : addConstantLiteral("1'b1", location);
+            return makeMux(cond, yes, no, location);
+        }
+        const auto& binary = body.as<BinaryAssertionExpr>();
+        const auto left = lowerProperty(binary.left, location);
+        const auto right = lowerProperty(binary.right, location);
+        switch (binary.op) {
+        case BinaryAssertionOperator::Intersect:
+        case BinaryAssertionOperator::Within:
+        case BinaryAssertionOperator::Throughout:
+        case BinaryAssertionOperator::And: return makeLogicAnd(left, right, location);
+        case BinaryAssertionOperator::Or: return makeLogicOr(left, right, location);
+        case BinaryAssertionOperator::Iff: return makeEq(left, right, location);
+        case BinaryAssertionOperator::Implies:
+        case BinaryAssertionOperator::OverlappedImplication:
+            return makeLogicOr(makeLogicNot(left, location), right, location);
+        default: throw std::logic_error("Unvalidated concurrent assertion operator");
+        }
+    }
+
     void visitImmediateAssertion(const slang::ast::ImmediateAssertionStatement& stmt)
     {
         if (stmt.isDeferred || stmt.assertionKind != slang::ast::AssertionKind::Assert)
@@ -3033,27 +3259,40 @@ struct StmtLowererState {
         }
 
         scanExpression(stmt.cond);
-        ExprNodeId passed = lowerExpression(stmt.cond);
+        lowerAssertionActions(stmt, lowerAssertionCondition(stmt.cond, location), stmt.ifTrue, stmt.ifFalse);
+    }
+
+    ExprNodeId lowerAssertionCondition(const slang::ast::Expression& cond, slang::SourceLocation location)
+    {
+        ExprNodeId passed = lowerExpression(cond);
         if (passed == kInvalidPlanIndex)
         {
-            reportError(stmt, "Failed to lower immediate assertion condition");
-            return;
+            reportError(cond, "Failed to lower assertion condition");
+            return passed;
         }
         // The whole expression is tested for truth. An X or Z truth value fails.
-        if (stmt.cond.type->getBitWidth() > 1)
+        if (cond.type->getBitWidth() > 1)
         {
             passed = makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::reduceOr,
                                             {passed}, 1, location);
         }
-        if (stmt.cond.type->isFourState())
+        if (cond.type->isFourState())
         {
             passed = makeCaseEq(passed, addConstantLiteral("1'b1", location), location);
         }
-        if (stmt.ifFalse || (stmt.ifTrue && stmt.ifTrue->kind != slang::ast::StatementKind::Empty))
+        return passed;
+    }
+
+    void lowerAssertionActions(const slang::ast::Statement& stmt, ExprNodeId passed,
+                               const slang::ast::Statement* ifTrue, const slang::ast::Statement* ifFalse)
+    {
+        if (passed == kInvalidPlanIndex) return;
+        const auto location = stmt.sourceRange.start();
+        if (ifFalse || (ifTrue && ifTrue->kind != slang::ast::StatementKind::Empty))
         {
-            visitBranches(stmt, passed, stmt.ifTrue, stmt.ifFalse);
+            visitBranches(stmt, passed, ifTrue, ifFalse);
         }
-        if (!stmt.ifFalse)
+        if (!ifFalse)
         {
             // An absent else has the semantics of $error. An explicit "else ;" is empty.
             const auto failed = combineGuard(currentGuard(location), makeLogicNot(passed, location),
@@ -3062,13 +3301,22 @@ struct StmtLowererState {
         }
     }
 
-    void recordAssertionFailure(slang::SourceLocation location, ExprNodeId failed)
+    ExprNodeId assertionMessage(slang::SourceLocation location, std::string_view suffix = {},
+                                std::string_view prefix = "Assertion failed")
     {
         ExprNode message;
         message.kind = ExprNodeKind::Constant;
         message.valueType = wolvrix::lib::core::ValueType::String;
         message.location = location;
-        message.literal = "Assertion failed";
+        message.literal = prefix;
+        const auto* property = eventContext.property;
+        if (property && property->syntax && property->syntax->label) {
+            message.literal += " ";
+            for (char ch : property->syntax->label->name.valueText()) {
+                if (ch == '%') message.literal.push_back(ch);
+                message.literal.push_back(ch);
+            }
+        }
         if (const auto where = describeFileLocation(location); !where.empty())
         {
             message.literal += " at ";
@@ -3081,8 +3329,17 @@ struct StmtLowererState {
                 message.literal.push_back(ch);
             }
         }
+        if (!suffix.empty()) {
+            message.literal += ": ";
+            message.literal += suffix;
+        }
         message.widthHint = static_cast<int32_t>(message.literal.size() * 8);
-        recordMessage({"error", {addNode(nullptr, std::move(message))}}, failed, location);
+        return addNode(nullptr, std::move(message));
+    }
+
+    void recordAssertionFailure(slang::SourceLocation location, ExprNodeId failed)
+    {
+        recordMessage({"error", {assertionMessage(location)}}, failed, location);
     }
 
     void visitConditional(const slang::ast::ConditionalStatement& stmt)
@@ -4509,6 +4766,7 @@ struct StmtLowererState {
     {
         EventContext context;
         context.procKind = mapProcKind(block.procedureKind);
+        if (block.isFromAssertion) context.assertionScope = block.getParentScope();
         const slang::ast::TimingControl* timing = findTimingControl(block.getBody());
         if (!timing)
         {
@@ -4704,7 +4962,24 @@ private:
         SystemTaskStmt task;
         task.name = std::string(messageKind);
 
-        const auto args = call.arguments();
+        auto args = call.arguments();
+        if (const auto* property = eventContext.property) {
+            // The runtime treats the leading integer as an exit code. SV's
+            // optional $fatal argument specifies verbosity, even when zero.
+            if (messageKind == "fatal") {
+                task.args.push_back(addConstantLiteral("32'd1", property->sourceRange.start()));
+                if (!args.empty() && args.front()->as_if<slang::ast::IntegerLiteral>())
+                    args = args.subspan(1);
+            }
+            std::string_view format;
+            if (!args.empty()) {
+                if (const auto* text = args.front()->as_if<slang::ast::StringLiteral>()) {
+                    format = text->getValue();
+                    args = args.subspan(1);
+                }
+            }
+            task.args.push_back(assertionMessage(property->sourceRange.start(), format, "Assertion"));
+        }
         for (const auto* arg : args)
         {
             if (!arg)
@@ -14140,6 +14415,12 @@ void ConvertDiagnostics::error(const slang::SourceLocation& location, std::strin
 {
     add(ConvertDiagnosticKind::Error, std::move(message), {}, {}, std::move(originSymbol),
         location.valid() ? std::optional(location) : std::nullopt);
+}
+
+void ConvertDiagnostics::skippedAssertion(slang::SourceLocation location, std::string message)
+{
+    add(ConvertDiagnosticKind::Warning, std::move(message), {}, std::string(detail::skippedAssertionTag),
+        {}, location);
 }
 
 void ConvertDiagnostics::warn(const slang::SourceLocation& location, std::string message,

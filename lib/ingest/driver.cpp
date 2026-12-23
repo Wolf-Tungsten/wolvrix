@@ -51,6 +51,10 @@ const bool attributeKeysRegistered = [] {
 
 namespace detail {
 IngestResult completePipeline(IngestResult result, const IngestRequest& request) {
+    const auto skipped = std::ranges::count(result.diagnostics, skippedAssertionTag, &IngestDiagnostic::passName);
+    if (skipped)
+        result.diagnostics.push_back({IngestSeverity::Warning,
+            "Skipped concurrent assertions: " + std::to_string(skipped), {}, "ingest-sv"});
     if (request.pipeline == IngestPipeline::Ingest || !result.success()) return result;
     namespace transform = wolvrix::lib::transform;
     result.ingestDiagnosticCount = result.diagnostics.size();

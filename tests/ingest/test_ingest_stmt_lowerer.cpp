@@ -1244,6 +1244,43 @@ int testDisplayLowering(const std::filesystem::path& sourcePath) {
     return 0;
 }
 
+int testConcurrentAssert(const std::filesystem::path& sourcePath) {
+    using namespace wolvrix::lib::ingest;
+    ConvertDiagnostics diagnostics;
+    ModulePlan plan;
+    LoweringPlan lowering;
+    if (!buildLoweringPlan(sourcePath, "stmt_lowerer_concurrent_assert", diagnostics, plan, lowering) ||
+        diagnostics.hasError()) {
+        return fail("Failed to lower concurrent assertions");
+    }
+    const auto& tasks = lowering.loweredStmts;
+    if (tasks.size() != 3 || tasks[0].systemTask.name != "error" ||
+        tasks[0].eventEdges != std::vector{EventEdge::Posedge} ||
+        tasks[0].systemTask.args.size() != 1 ||
+        lowering.values.at(tasks[0].systemTask.args.front()).literal.find("Assertion failed check_valid at ") ==
+            std::string::npos) {
+        return fail("Expected one implicit concurrent error and no tasks for skipped properties");
+    }
+    if (tasks[1].systemTask.name != "info" || tasks[2].systemTask.name != "warning" ||
+        tasks[1].eventEdges != std::vector{EventEdge::Negedge} ||
+        tasks[2].eventEdges != tasks[1].eventEdges ||
+        lowering.values.at(tasks[2].updateCond).operands != std::vector{tasks[1].updateCond}) {
+        return fail("Concurrent assertion actions lost their edge or opposite guards");
+    }
+    for (auto symbol : {"valid", "ready"}) {
+        std::unordered_set<std::size_t> visited;
+        if (!exprTreeContainsSymbol(plan, lowering, tasks[1].updateCond, symbol, visited)) {
+            return fail(std::string("Overlapped implication lost ") + symbol);
+        }
+    }
+    for (auto label : {"xcheck", "delayed", "history", "partial", "masked_check"}) {
+        if (!hasWarningMessage(diagnostics, std::string("Skipping unsupported concurrent assertion ") + label)) {
+            return fail(std::string("Missing skip warning for ") + label);
+        }
+    }
+    return 0;
+}
+
 int testImmediateAssert(const std::filesystem::path& sourcePath) {
     using namespace wolvrix::lib::ingest;
     namespace op = wolvrix::lib::dialect::grh::op;
@@ -1667,6 +1704,9 @@ int main() {
         return status;
     }
     if (int status = testDisplayLowering(sourcePath); status != 0) {
+        return status;
+    }
+    if (int status = testConcurrentAssert(sourcePath); status != 0) {
         return status;
     }
     if (int status = testImmediateAssert(sourcePath); status != 0) {

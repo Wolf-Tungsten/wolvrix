@@ -151,6 +151,7 @@ void probes(const std::filesystem::path& output) {
     output exposed : Probe<{x : UInt<8>, y : UInt<4>[2]}>
     output indexed : Probe<UInt<8>>[2]
     output y : UInt<16>
+    output selected : UInt<4>
     wire local : Probe<{x : UInt<8>, y : UInt<4>[2]}>
     when en :
       define exposed = probe(a)
@@ -163,6 +164,7 @@ void probes(const std::filesystem::path& output) {
     node observed = read(local)
     node first = read(indexed[0])
     connect y, cat(observed.x, cat(observed.y[1], observed.y[0]))
+    connect selected, read(local).y[en]
 )FIR");
     require(result.success(), diagnostics(result));
     const auto& signature = result.modules.front();
@@ -172,8 +174,11 @@ void probes(const std::filesystem::path& output) {
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
     firrtl_test::Oracle oracle(*restored.findGraph("top"));
-    for (const auto en : {0, 1})
+    for (const auto en : {0, 1}) {
         require(oracle.output("y", {{"en", en}, {"a__DOT__x", 65}, {"a__DOT__y", 0xba}}) == 0x41ba, "aggregate probe or unconditional define mismatch");
+        require(oracle.output("selected", {{"en", en}, {"a__DOT__x", 65}, {"a__DOT__y", 0xba}}) == 10 + en,
+                "dynamic index after probe read mismatch");
+    }
     generate(restored, output / "probes", R"CPP(#include "model/grhsim_top.hpp"
 #include <stdexcept>
 int main(){for(int i=0;i<3;++i){GrhSIM_top m;m.init();m.en=0;m.a__DOT__x=65;m.a__DOT__y[0]=10;m.a__DOT__y[1]=11;m.eval();if(m.y!=0x41ba||m.indexed[0]!=65||m.indexed[1]!=65)throw std::runtime_error("compiled probe mismatch");}}
@@ -238,6 +243,8 @@ int main(){std::ostringstream s;auto* old=std::cout.rdbuf(s.rdbuf());GrhSIM_top 
         }
     };
     check("unknown", "    skip\n", {"missing"}, "unknown enabled");
+    check("unknown-subtree", "    skip\n", {"A.C.*"}, "unknown enabled");
+    check("empty-block", "    output y : UInt<1>\n    layerblock A :\n      layerblock B :\n    connect y, UInt<1>(1)\n", {"A.*"}, "");
     check("outside-write", "    output y : UInt<1>\n    connect y, UInt<1>(0)\n    layerblock A :\n      connect y, UInt<1>(1)\n", {"A"}, "outside its layer");
     check("outside-read", "    input p : Probe<UInt<1>, A>\n    output y : UInt<1>\n    connect y, read(p)\n", {"A"}, "outside its layer color");
     check("wrong-color", "    input a : UInt<1>\n    output p : Probe<UInt<1>, A>\n    layerblock A :\n      layerblock B :\n        define p = probe(a)\n", {"A.B"}, "same layer color");

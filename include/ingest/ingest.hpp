@@ -127,7 +127,7 @@ struct FirrtlOptions {
     FirrtlInitPolicy initPolicy = FirrtlInitPolicy::Unknown;
     // Match the optional RANDOMIZE_GARBAGE_ASSIGN synchronous SRAM wrapper.
     bool randomizeDisabledReads = false;
-    // Full layer paths. Selecting a child also enables its ancestors.
+    // Full paths enable their ancestors. A trailing .* also enables descendants.
     std::vector<std::string> enabledLayers;
     // Sidecar JSON and explicit filesystem roots for blackbox resources.
     std::vector<std::string> annotationFiles;

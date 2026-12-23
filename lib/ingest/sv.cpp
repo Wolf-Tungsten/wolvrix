@@ -17387,7 +17387,10 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                       baseWidth, std::numeric_limits<int32_t>::max()))
                 : 0;
         auto normalizeWriteBackValue = [&](ExprNodeId value, slang::SourceLocation location) {
-            if (value == kInvalidPlanIndex || baseWidthHint <= 0)
+            // A real has a 64-bit SV width hint but a scalar GRH width of one.
+            // Slicing it to that width would turn the write into a Logic value.
+            if (value == kInvalidPlanIndex || baseWidthHint <= 0 ||
+                (baseType && classifyValueType(*baseType) != wolvrix::lib::core::ValueType::Logic))
             {
                 return value;
             }
@@ -20470,6 +20473,9 @@ private:
             wolvrix::lib::core::OperationId op = createOp(kind, sym, location);
             graph_.setAttr(op, "width", static_cast<int64_t>(info->width));
             graph_.setAttr(op, "isSigned", info->isSigned);
+            // Two-state projection runs before GRHSIM can infer kinds from read ports.
+            if (info->valueType != wolvrix::lib::core::ValueType::Logic)
+                graph_.setAttr(op, "valueType", std::string(wolvrix::lib::core::toString(info->valueType)));
             if (isRegister)
             {
                 applyRegisterInit(op, symbol);

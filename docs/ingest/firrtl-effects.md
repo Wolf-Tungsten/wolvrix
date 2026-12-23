@@ -14,6 +14,9 @@ sample old state. Source ordering is retained through the existing scheduler.
 The condition includes enclosing when guards.
 
 The base GRH printf format remains an ordinary String constant operand.
+KMHv3 `LogPerfEndpoint` and `PerfEndpoint` counter batches with a
+`[PERF ][time=%d]` prefix lower to `fwrite` with descriptor `0x80000002`
+before the format operand, matching the SystemVerilog stderr stream.
 Simulation conversion can move a direct constant into the task's
 [`grhsim.literalFormat`](../grh/grhsim-dialect.md#tasks-functions-and-dpi)
 attribute before partitioning, preserving the frontend/SV operand contract.
@@ -51,15 +54,20 @@ unspecified by FIRRTL.
 request.firrtl.enabledLayers = {"Verification.Assert"};
 ```
 
-Paths refer to declared layers. A selected child enables its ancestors, not
-siblings; defaults select none. Unknown paths, incorrectly nested blocks and
+By default no layers are selected. Exact paths select the named layer and
+its ancestors. A trailing `.*` also selects all descendants of that layer.
+For example, `Verification.*` selects both `Verification.Assert` and
+`Verification.DiffTest` when declared, leaving `VerificationExtra` disabled.
+An empty layerblock has no effects. Unknown paths, incorrectly nested blocks and
 unselected module enablelayer requirements fail. The exact list persists as
 `firrtl.enabledLayers`. Only selected blocks are lowered; inactive colored Probe
 leaves are elided. Active blocks cannot drive hardware outside the declaration
 layer, except Probe definitions with matching color. Nodes, memories, mports,
 wires and registers retain declaration layers.
 
-Probe/RWProbe represent passive hardware views; `read` obtains the value. Bundle
+Probe/RWProbe represent passive hardware views. A `read` can select fields and
+indices, as in `read(gateway.control).rst` and `read(gateway.steps)[1]`.
+Abstract Reset payloads participate in hierarchical reset inference. Bundle
 fields flatten and Vectors retain shape. This standalone simulation view does
 not settle the cross-language Probe ABI; lowered interface signatures retain
 Probe/RWProbe and require ABI resolution. Definitions use `define`, never

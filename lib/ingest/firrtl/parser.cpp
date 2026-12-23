@@ -122,6 +122,7 @@ private:
     TypeId type();
     ExprId expression(bool property = false);
     ExprId reference(bool dynamic = true);
+    ExprId accessors(ExprId id, bool dynamic);
     ExprId intrinsic();
     ExprId add(Expression expression) {
         if (arena_.expressions.size() >= std::numeric_limits<ExprId>::max()) fail("too many module expressions");
@@ -289,7 +290,9 @@ ExprId Parser::stringExpression() {
 ExprId Parser::reference(bool dynamic) {
     Expression result; result.range = peek().range; result.name = name(); result.kind = ExprKind::Reference;
     requireReference(result.name, result.range);
-    auto id = add(std::move(result));
+    return accessors(add(std::move(result)), dynamic);
+}
+ExprId Parser::accessors(ExprId id, bool dynamic) {
     while (at(".") || at("[")) {
         Expression access; access.range = arena_.expressions[id].range; access.operands.push_back(id);
         if (accept(".")) { access.kind = ExprKind::Field; access.name = name(); }
@@ -349,17 +352,7 @@ ExprId Parser::expression(bool property) {
     }
     if (!at("(") && !(property && word == "List" && at("<"))) {
         result.kind = ExprKind::Reference; requireReference(word, token.range);
-        auto id = add(std::move(result));
-        while (at(".") || at("[")) {
-            Expression access; access.range = token.range; access.operands.push_back(id);
-            if (accept(".")) { access.kind = ExprKind::Field; access.name = name(); }
-            else {
-                expect("["); access.kind = ExprKind::Index;
-                access.operands.push_back(at(TokenKind::Number) ? integerExpression() : expression()); expect("]");
-            }
-            access.range.end = peek().range.begin; id = add(std::move(access));
-        }
-        return id;
+        return accessors(add(std::move(result)), true);
     }
     if (property && word == "List") { expect("<"); result.type = type(); expect(">"); }
     expect("(");
@@ -425,7 +418,8 @@ ExprId Parser::expression(bool property) {
         }
     }
     result.range.end = expect(")").range.end;
-    return add(std::move(result));
+    const auto id = add(std::move(result));
+    return word == "read" ? accessors(id, true) : id;
 }
 
 Module Parser::header(bool& indented) {
@@ -746,7 +740,7 @@ StmtId Parser::statement() {
         }
         return add(std::move(result));
     } else if (word.text == "layerblock") {
-        result.kind = StmtKind::LayerBlock; result.target = path(); expect(":"); result.body = suite(result.range);
+        result.kind = StmtKind::LayerBlock; result.target = path(); expect(":"); result.body = suite(result.range, true);
         return add(std::move(result));
     } else if (word.text == "match") {
         result.kind = StmtKind::Match; result.operands.push_back(expression()); expect(":"); line(result.range);

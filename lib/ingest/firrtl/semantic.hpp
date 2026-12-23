@@ -12,6 +12,17 @@
 
 namespace wolvrix::lib::ingest::firrtl::detail {
 
+bool layerSelected(std::string_view path, std::span<const std::string> selections);
+
+// Probe wrappers are part of the port ABI, but reset inference uses the payload.
+inline std::string_view portPayload(std::string_view type) {
+    if (type.ends_with('>') && (type.starts_with("Probe<") || type.starts_with("RWProbe<"))) {
+        type.remove_prefix(type.find('<') + 1);
+        type.remove_suffix(1);
+    }
+    return type;
+}
+
 struct Literal {
     std::string bits; // MSB first, minimal two's-complement representation.
     int64_t minimum = 1;
@@ -299,6 +310,7 @@ private:
     uint32_t resetRoot(uint32_t id);
     unsigned resetFlags(uint32_t id) const;
     void unifyReset(TypePtr left, TypePtr right, Range range);
+    void resolvePortReset(TypePtr type, const PortLeafSignature& port, Range range);
     void constrain(uint32_t result, std::vector<uint32_t> args,
                    std::function<int64_t(const std::vector<int64_t>&)> calculate, Range range);
     TypePtr ground(TypeKind kind, int64_t width, Range range, bool constant = false);

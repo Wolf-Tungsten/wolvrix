@@ -1599,7 +1599,15 @@ void Lowerer::effects() {
             setOpSemantic(constant);
             arguments.insert(arguments.begin(), value);
             name = verification && statement.kind != StmtKind::Cover ? "fatal" : "write";
-            if (name == "fatal") arguments.insert(arguments.begin(), number(1, 32, statement.range));
+            if (name == "fatal") {
+                arguments.insert(arguments.begin(), number(1, 32, statement.range));
+            } else if (statement.kind == StmtKind::Printf &&
+                       (semantics_.body.interface.name == "LogPerfEndpoint" || semantics_.body.interface.name == "PerfEndpoint") &&
+                       text.starts_with("[PERF ][time=%d]")) {
+                // Match KMHv3's SV $fwrite(32'h80000002, ...) for batched counter dumps.
+                name = "fwrite";
+                arguments.insert(arguments.begin(), number(0x80000002u, 32, statement.range));
+            }
         }
         const auto task = graph_.createOperation(::wolvrix::lib::dialect::grh::op::systemTask);
         graph_.addOperand(task, enable); for (const auto value : arguments) graph_.addOperand(task, value); graph_.addOperand(task, clock);

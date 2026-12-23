@@ -147,8 +147,7 @@ void summarizeBody(const firrtl::Source& source, const firrtl::ModuleBody& body,
             if (statement.kind == firrtl::StmtKind::LayerBlock) {
                 const auto path = layer.empty() ? std::string(statement.target) :
                     layer + "." + std::string(statement.target);
-                if (std::any_of(options.enabledLayers.begin(), options.enabledLayers.end(),
-                    [&](const auto& selected) { return selected == path || selected.starts_with(path + "."); }))
+                if (firrtl::detail::layerSelected(path, options.enabledLayers))
                     self(self, statement.body, path);
                 continue;
             }
@@ -552,9 +551,12 @@ void Transaction::resolveFirrtlInterfaces(const std::vector<std::string>& tops) 
         const auto found = portIndices.find(key);
         if (found == portIndices.end()) continue;
         auto& port = interfaces_.at(key.first).ports[found->second];
-        if (port.sourceType == "Reset") {
-            port.sourceType = resets[root(id)].flags == 2 ? "AsyncReset" : "UInt";
-            port.requiresTypeResolution = !port.elementWidth || std::find(port.shape.begin(), port.shape.end(), 0) != port.shape.end();
+        const auto payload = firrtl::detail::portPayload(port.sourceType);
+        if (payload == "Reset") {
+            const auto offset = port.sourceType.find(payload);
+            port.sourceType.replace(offset, payload.size(), resets[root(id)].flags == 2 ? "AsyncReset" : "UInt");
+            port.requiresTypeResolution = offset != 0 || !port.elementWidth ||
+                std::find(port.shape.begin(), port.shape.end(), 0) != port.shape.end();
         }
     }
 }

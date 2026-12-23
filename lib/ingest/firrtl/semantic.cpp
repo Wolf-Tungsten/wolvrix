@@ -129,8 +129,11 @@ Semantics::Semantics(const Source& source, const ModuleBody& body, const FirrtlO
         }
     };
     visit(visit, source.layers(), {});
-    for (const auto& path : enabledLayers_) if (!knownLayers_.contains(path))
-        throw Error(body.interface.range, "unknown enabled FIRRTL layer '" + path + "'");
+    for (const auto& selection : enabledLayers_) {
+        const auto path = selection.ends_with(".*") ? selection.substr(0, selection.size() - 2) : selection;
+        if (!knownLayers_.contains(path))
+            throw Error(body.interface.range, "unknown enabled FIRRTL layer '" + selection + "'");
+    }
     for (const auto path : body.interface.enabledLayers) {
         if (!knownLayers_.contains(std::string(path))) throw Error(body.interface.range, "unknown module enabled layer");
         if (!layerEnabled(path)) throw Error(body.interface.range, "module requires explicitly enabled layer '" + std::string(path) + "'");
@@ -151,9 +154,20 @@ const PortLeafSignature* Semantics::resolvedPort(std::string_view module,
     const auto port = cached->second.find(fields);
     return port == cached->second.end() ? nullptr : port->second;
 }
-bool Semantics::layerEnabled(std::string_view path) const {
+bool layerSelected(std::string_view path, std::span<const std::string> selections) {
     if (path.empty()) return true;
-    return std::any_of(enabledLayers_.begin(), enabledLayers_.end(), [&](const auto& enabled) { return enabled == path || enabled.starts_with(std::string(path) + "."); });
+    const auto within = [](std::string_view child, std::string_view parent) {
+        return child.starts_with(parent) && (child.size() == parent.size() || child[parent.size()] == '.');
+    };
+    for (std::string_view selection : selections) {
+        const bool subtree = selection.ends_with(".*");
+        if (subtree) selection.remove_suffix(2);
+        if (within(selection, path) || (subtree && within(path, selection))) return true;
+    }
+    return false;
+}
+bool Semantics::layerEnabled(std::string_view path) const {
+    return layerSelected(path, enabledLayers_);
 }
 std::string Semantics::layerPath(const Statement& statement) const {
     const auto path = activeLayer_.empty() ? std::string(statement.target) : activeLayer_ + "." + std::string(statement.target);
@@ -183,6 +197,13 @@ void Semantics::unifyReset(TypePtr left, TypePtr right, Range range) {
         defer([this, type, range] { if (width(type) != 1) throw Error(range, "Reset requires a one-bit UInt"); });
         if (summarizing_) summaryChecks_.push_back({InterfaceCheck::Kind::ExactlyOne, type->width, 0, range, "Reset requires a one-bit UInt"});
     }
+}
+void Semantics::resolvePortReset(TypePtr type, const PortLeafSignature& port, Range range) {
+    if (type->kind != TypeKind::Reset) return;
+    const auto payload = portPayload(port.sourceType);
+    if (payload == "Reset") return;
+    const auto kind = payload == "AsyncReset" ? TypeKind::AsyncReset : TypeKind::UInt;
+    unifyReset(type, ground(kind, 1, range), range);
 }
 void Semantics::constrain(uint32_t result, std::vector<uint32_t> args,
                           std::function<int64_t(const std::vector<int64_t>&)> calculate, Range range) {
@@ -306,8 +327,7 @@ void Semantics::collect(std::span<const StmtId> statements) {
                     if (port->shape != leaf.shape) throw Error(statement.range, "instance array geometry differs from resolved interface");
                     if (port->elementWidth >= 0)
                         constrain(leaf.type->width, {}, [bits = port->elementWidth](const auto&) { return bits; }, statement.range);
-                    if (leaf.type->kind == TypeKind::Reset && port->sourceType != "Reset")
-                        unifyReset(leaf.type, ground(port->sourceType == "AsyncReset" ? TypeKind::AsyncReset : TypeKind::UInt, 1, statement.range), statement.range);
+                    resolvePortReset(leaf.type, *port, statement.range);
                 }
             }
             Declaration declaration{std::string(statement.name), type, statement.range, 1};
@@ -906,8 +926,7 @@ void Semantics::prepare() {
                 if (!resolved) continue;
                 if (resolved->elementWidth >= 0)
                     constrain(leaf.type->width, {}, [bits = resolved->elementWidth](const auto&) { return bits; }, port.range);
-                if (leaf.type->kind == TypeKind::Reset && resolved->sourceType != "Reset")
-                    unifyReset(leaf.type, ground(resolved->sourceType == "AsyncReset" ? TypeKind::AsyncReset : TypeKind::UInt, 1, port.range), port.range);
+                resolvePortReset(leaf.type, *resolved, port.range);
             }
         }
         declarations.emplace(std::string(port.name), Declaration{std::string(port.name), type, port.range, port.direction == LeafDirection::Input ? 1 : 2, {}, true});
@@ -1013,8 +1032,7 @@ InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body
             const auto& statement = body.arena.statements[id];
             if (statement.kind == StmtKind::LayerBlock) {
                 const auto path = layer.empty() ? std::string(statement.target) : layer + "." + std::string(statement.target);
-                if (std::any_of(options.enabledLayers.begin(), options.enabledLayers.end(),
-                    [&](const auto& enabled) { return enabled == path || enabled.starts_with(path + "."); }))
+                if (layerSelected(path, options.enabledLayers))
                     self(self, statement.body, path);
                 continue;
             }
@@ -1098,9 +1116,11 @@ InterfaceEvaluation InterfaceSummary::evaluate(const std::map<std::string, Modul
             throw Error(endpoint.range, "instance array geometry differs from resolved interface");
         if (!widths_[endpoint.width].fixed && port.elementWidth >= 0)
             result.widths[endpoint.width] = std::max(result.widths[endpoint.width], static_cast<int64_t>(port.elementWidth));
-        if (endpoint.kind == TypeKind::Reset && port.sourceType != "Reset") {
+        if (endpoint.kind == TypeKind::Reset) {
+            const auto payload = portPayload(port.sourceType);
+            if (payload == "Reset") continue;
             auto& flags = result.resets[endpoint.resetGroup];
-            flags |= port.sourceType == "AsyncReset" ? 2 : 1;
+            flags |= payload == "AsyncReset" ? 2 : 1;
             if (flags == 3) throw Error(endpoint.range, "Reset is connected to both synchronous and asynchronous resets");
         }
     }

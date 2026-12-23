@@ -13,12 +13,14 @@
 #include "../grhsim-emit/shape-internal.hpp"
 #include "shape-decisions.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <numeric>
 #include <stdexcept>
 
 namespace wolvrix::lib::transform::partition {
@@ -33,6 +35,32 @@ using emit::Statement;
 using emit::activityWordBits;
 using emit::inlineActivityWords;
 using emit::inlineReadLanes;
+
+// Keep the logical declaration and dump order independent of physical addresses.
+StorageOrder storageOrder(const Schedule& schedule) {
+    StorageOrder order;
+    order.nodes.resize(schedule.nodes.size());
+    order.states.resize(schedule.states.size());
+    std::iota(order.nodes.begin(), order.nodes.end(), 0);
+    std::iota(order.states.begin(), order.states.end(), 0);
+    if (!schedule.mtasks) return order;
+
+    std::vector<std::size_t> rank(schedule.nodes.size());
+    std::vector<std::size_t> offsets(schedule.simThreads + 1);
+    for (const auto& task : schedule.mtasks->tasks) offsets[task.thread + 1] += task.slotCount;
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    for (const auto& task : schedule.mtasks->tasks) {
+        for (auto node : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount)) {
+            rank[node] = offsets[task.thread]++;
+            order.nodes[rank[node]] = node;
+        }
+    }
+    std::ranges::stable_sort(order.states, {}, [&](auto i) {
+        const auto& writers = schedule.states[i].writers;
+        return writers.empty() ? schedule.nodes.size() : rank[writers.back()];
+    });
+    return order;
+}
 
 namespace shape_detail {
 
@@ -412,6 +440,114 @@ bool inlineProjection(const LogicalType& source, const LogicalType& dest,
                source.leafWidth() <= limit;
 }
 
+// Propagate sink ownership backwards. A shared definition and all its
+// ancestors belong to the prefix. No edge can connect two private sequences.
+EventLayout eventLayout(const Graph& graph, const Schedule& schedule) {
+    const auto& ops = schedule.cones.event;
+    const auto threads = schedule.simThreads;
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> indexOf;
+    indexOf.reserve(ops.size());
+    for (std::size_t i = 0; i < ops.size(); ++i) indexOf.emplace(ops[i], i);
+
+    std::vector<std::vector<std::size_t>> users(ops.size());
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        for (auto input : graph.opOperands(ops[i])) {
+            const auto def = graph.valueDef(input);
+            if (!def) continue;
+            if (const auto it = indexOf.find(def); it != indexOf.end())
+                users[it->second].push_back(i);
+        }
+    }
+
+    for (auto& list : users) {
+        std::ranges::sort(list);
+        list.erase(std::unique(list.begin(), list.end()), list.end());
+    }
+
+    // Keep sibling detectors sharing a bounded Event cone on the same private
+    // lane instead of splitting them round-robin into the serial prefix.
+    std::vector<std::size_t> parent(ops.size()), compSize(ops.size(), 1);
+    std::iota(parent.begin(), parent.end(), std::size_t{0});
+    const auto find = [&](std::size_t x) {
+        while (parent[x] != x) x = parent[x] = parent[parent[x]];
+        return x;
+    };
+    const auto cap = std::max<std::size_t>(1, (ops.size() + 2 * threads - 1) / (2 * threads));
+    std::vector<std::size_t> defs(ops.size());
+    std::iota(defs.begin(), defs.end(), std::size_t{0});
+    std::ranges::stable_sort(defs, {}, [&](std::size_t i) { return users[i].size(); });
+    for (auto d : defs) {
+        if (users[d].empty() || users[d].size() > 32) continue;
+        const auto rd = find(d);
+        std::size_t combined = compSize[rd];
+        std::vector<std::size_t> roots{rd};
+        for (auto u : users[d]) {
+            const auto ru = find(u);
+            if (std::ranges::find(roots, ru) == roots.end()) {
+                roots.push_back(ru);
+                combined += compSize[ru];
+            }
+        }
+        if (combined > cap) continue;
+        for (std::size_t k = 1; k < roots.size(); ++k) {
+            parent[roots[k]] = rd;
+            compSize[rd] += compSize[roots[k]];
+        }
+    }
+
+    std::vector<std::size_t> roots;
+    roots.reserve(ops.size());
+    for (std::size_t i = 0; i < ops.size(); ++i)
+        if (parent[i] == i) roots.push_back(i);
+    std::ranges::stable_sort(roots, [&](std::size_t a, std::size_t b) {
+        return compSize[a] != compSize[b] ? compSize[a] > compSize[b] : a > b;
+    });
+    std::vector<std::size_t> load(threads), compOwner(ops.size());
+    if (ops.size() >= 64 * threads) load[0] = ops.size() / (2 * threads);
+    for (auto r : roots) {
+        const auto t = static_cast<std::size_t>(std::ranges::min_element(load) - load.begin());
+        compOwner[r] = t + 1;
+        load[t] += compSize[r];
+    }
+
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> lane;
+    lane.reserve(ops.size() * 2);
+    for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+        const auto op = *it;
+        auto& owner = lane.try_emplace(op, 0).first->second;
+        if (owner == 0)
+            owner = compOwner[find(indexOf.at(op))];
+        for (auto input : graph.opOperands(op)) {
+            const auto def = graph.valueDef(input);
+            if (!def) continue;
+            auto [pos, fresh] = lane.emplace(def, owner);
+            if (!fresh && pos->second != owner) pos->second = threads + 1;
+        }
+    }
+    EventLayout result;
+    std::vector<std::vector<OperationId>> groups(threads + 1);
+    // Keep clock and input paths together so their resampling need not
+    // revisit unrelated state reads. Both subsequences remain topological.
+    std::unordered_set<OperationId, OperationIdHash> late;
+    ValueSet hot;
+    for (const auto& port : graph.inputPorts()) hot.insert(port.value);
+    for (auto op : ops) {
+        const auto owner = lane.at(op);
+        groups[owner > threads ? 0 : owner].push_back(op);
+        if (graph.opKind(op) == sim::op::edgeDetect ||
+            std::ranges::any_of(graph.opOperands(op), [&](auto value) { return hot.contains(value); })) {
+            late.insert(op);
+            for (auto value : graph.opResults(op)) hot.insert(value);
+        }
+    }
+    for (auto& group : groups) {
+        std::stable_partition(group.begin(), group.end(), [&](auto op) { return !late.contains(op); });
+        result.order.insert(result.order.end(), group.begin(), group.end());
+        result.ends.push_back(result.order.size());
+    }
+    return result;
+}
+
 namespace {
 
 enum class ShapeStep { PlanStorageAndScopes };
@@ -620,14 +756,15 @@ DecodeShape planDecoder(const DecodeFamily& family, partition::NodeId node,
 void addConeFields(Storage& storage, const Graph& graph, std::span<const OperationId> operations,
                    const ValueSet& externallyRead, const Boundaries& boundaries,
                    std::size_t blockSize, ValueNames& names, const ElementWidths& elements,
-                   const ValueNames& stringLiterals)
+                   const ValueNames& stringLiterals, std::span<const std::size_t> blockIds = {})
 {
+    const auto blockOf = [&](std::size_t i) { return blockIds.empty() ? i / blockSize : blockIds[i]; };
     OperationPositions positions;
     positions.reserve(operations.size());
     for (std::size_t i = 0; i < operations.size(); ++i)
-        positions.emplace(operations[i], i / blockSize);
+        positions.emplace(operations[i], blockOf(i));
     for (std::size_t i = 0; i < operations.size(); ++i) {
-        const auto block = i / blockSize;
+        const auto block = blockOf(i);
         for (const auto value : graph.opResults(operations[i])) {
             if (stringLiterals.contains(value)) continue;
             bool persist = externallyRead.contains(value) || boundaries.contains(value);
@@ -1462,7 +1599,8 @@ bool immutable(const Graph& graph, ValueId value, const ValueNames& strings)
 // another block. The initial full scan also populates all constant slots.
 void planBlockReaders(const Graph& graph, const Schedule& schedule, std::span<const OperationId> operations,
                       std::size_t blockSize, const ValueNames& strings,
-                      ActivityPlan::ValueBlocks& values, ActivityPlan::StateBlocks& reads)
+                      ActivityPlan::ValueBlocks& values, ActivityPlan::StateBlocks& reads,
+                      std::span<const std::size_t> blockIds = {})
 {
     if (operations.empty()) return;
     OperationPositions blocks, states;
@@ -1470,7 +1608,7 @@ void planBlockReaders(const Graph& graph, const Schedule& schedule, std::span<co
         states.emplace(schedule.states[i].declaration, i);
     for (std::size_t i = 0; i < operations.size(); ++i) {
         const auto op = operations[i];
-        const auto block = i / blockSize;
+        const auto block = blockIds.empty() ? i / blockSize : blockIds[i];
         blocks.emplace(op, block);
         if (isRead(graph.opKind(op))) {
             const auto state = states.at(stateDeclaration(graph, op));
@@ -1485,7 +1623,13 @@ void planBlockReaders(const Graph& graph, const Schedule& schedule, std::span<co
     }
 }
 
-void planEventBlocks(const Graph& graph, const Schedule& schedule, std::size_t blockSize, Shape& shape)
+struct EventScopes {
+    EventLayout layout;
+    std::vector<std::size_t> ids, starts;
+};
+
+void planEventBlocks(const Graph& graph, const Schedule& schedule, std::size_t blockSize, Shape& shape,
+                     EventScopes& scopes, bool instrumented)
 {
     const auto& operations = schedule.cones.event;
     auto& activity = shape.activity;
@@ -1496,8 +1640,29 @@ void planEventBlocks(const Graph& graph, const Schedule& schedule, std::size_t b
             return;
     }
     activity.eventBlockCount = 1 + (operations.size() - 1) / blockSize;
-    planBlockReaders(graph, schedule, operations, blockSize, shape.stringLiterals,
-                     activity.eventValueBlocks, activity.eventStateBlocks);
+    auto order = std::span<const OperationId>(operations);
+    if (schedule.simThreads > 1 && !instrumented) {
+        scopes.layout = eventLayout(graph, schedule);
+        order = scopes.layout.order;
+        std::size_t begin = 0, id = 0;
+        for (auto end : scopes.layout.ends) {
+            // Private ranges never share a dirty word, including partial tails.
+            constexpr auto line = 8 * activityWordBits;
+            id = (id + line - 1) / line * line;
+            const auto first = id;
+            while (begin < end) {
+                scopes.starts.push_back(begin);
+                const auto count = std::min(blockSize, end - begin);
+                scopes.ids.insert(scopes.ids.end(), count, id++);
+                begin += count;
+            }
+            activity.eventLanes.push_back({first / activityWordBits, id - first});
+        }
+        scopes.starts.push_back(begin);
+        activity.eventBlockCount = id;
+    }
+    planBlockReaders(graph, schedule, order, blockSize, shape.stringLiterals,
+                     activity.eventValueBlocks, activity.eventStateBlocks, scopes.ids);
 }
 
 void planOutputBlocks(const Graph& graph, const Schedule& schedule, std::span<const Port> ports,
@@ -1558,6 +1723,8 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
     if (eventTwoLayer && schedule.cones.activityDrivenOutputs)
         throw std::invalid_argument("event-two-layer requires activityDrivenOutputs=0");
+    if (schedule.simThreads > 1 && (!gsimByteDispatch || !eventTwoLayer || !schedule.mtasks))
+        throw std::invalid_argument("Multiple simulation threads require event-two-layer MTasks and -dispatch=gsim-byte");
     if (gsimByteDispatch && !eventTwoLayer)
         throw std::invalid_argument("gsim-byte dispatch requires event-two-layer");
     std::unordered_set<OperationId, OperationIdHash> eventDetectors;
@@ -1589,9 +1756,47 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     if (eventTwoLayer) shape.stringLiterals = planStringLiterals(graph);
     const auto& stringLiterals = shape.stringLiterals;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation, stickyEnable);
-    planEventBlocks(graph, schedule, maxFunctionOps, shape);
+    EventScopes scopes;
+    planEventBlocks(graph, schedule, maxFunctionOps, shape, scopes, dynamicCounts || sampleState);
+    const auto& eventOps = scopes.ids.empty() ? schedule.cones.event : scopes.layout.order;
     shape.activity.dynamicCounts = dynamicCounts;
     shape.activity.gsimByteDispatch = gsimByteDispatch;
+    if (schedule.mtasks) {
+        shape.activity.parallel = true;
+        shape.activity.taskEnd.reserve(schedule.compute.size());
+        for (const auto& task : schedule.mtasks->tasks)
+            shape.activity.taskEnd.insert(shape.activity.taskEnd.end(), task.slotCount, task.slotBegin + task.slotCount);
+        // A whole byte in one MTask is ordered with each of its publishers.
+        // Non-atomic external ORs additionally require one publishing task.
+        const auto& end = shape.activity.taskEnd;
+        auto& ordered = shape.activity.orderedByte;
+        ordered.resize((end.size() + 7) / 8);
+        std::vector<std::size_t> publisher(ordered.size(), noNode);
+        for (std::size_t b = 0; b < ordered.size(); ++b)
+            ordered[b] = end[b * 8] >= (b + 1) * 8;
+        const auto publish = [&](NodeId u, NodeId v) {
+            const auto slot = shape.activity.slots[v];
+            const auto byte = slot / 8;
+            const auto source = end[shape.activity.slots[u]];
+            if (!ordered[byte] || end[slot] == source) return;
+            if (publisher[byte] == noNode) publisher[byte] = source;
+            else if (publisher[byte] != source) ordered[byte] = false;
+        };
+        for (const auto& row : schedule.boundaries)
+            if (row.producer != noNode)
+                for (auto v : row.consumers) publish(row.producer, v);
+        for (const auto& state : schedule.states) {
+            for (auto writer : state.writers) {
+                for (auto v : state.readers) publish(writer, v);
+                for (auto v : state.writers) publish(writer, v);
+            }
+        }
+        std::uint32_t rank = 0;
+        for (auto op : orderedEffects(graph)) {
+            if (graph.opKind(op) == sim::op::systemTask) shape.activity.effectRank.emplace(op, rank);
+            ++rank;
+        }
+    }
     if (gsimByteDispatch) {
         // An enable can already be high before the first edge. No transition is required.
         shape.initializeBytes.emplace_back("active_.fill(0xffU);");
@@ -1599,9 +1804,8 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
             const auto last = schedule.compute.size() / 8;
             shape.initializeBytes.push_back("active_[" + number(last) + "] = " +
                 number((1U << (tail % 8)) - 1U) + "U;");
-            if (tail / 8 < 7)
-                shape.initializeBytes.push_back("std::fill(active_.begin() + " + number(last + 1) +
-                                                ", active_.end(), std::uint8_t{0});");
+            for (auto b = last + 1; b % (activityWordBits / 8); ++b)
+                shape.initializeBytes.push_back("active_[" + number(b) + "] = 0U;");
         }
     }
     shape.activity.activityWordRegisters = activityWordRegisters && !dynamicCounts &&
@@ -1626,17 +1830,23 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     };
     accountValues(graph);
 
+    const auto order = storageOrder(schedule);
     States states;
     constexpr auto statePrefix = "grh_state_";
     Storage stateStorage(statePrefix);
     std::vector<std::vector<OperationId>> zeroedInitializers;
     std::size_t statePoolCount = 0;
+    std::vector<std::pair<std::size_t, std::size_t>> cells(schedule.states.size());
+    for (auto i : order.states) {
+        const auto type = grh::stateLogicalType(graph, schedule.states[i].declaration);
+        cells[i] = stateStorage.allocate(privateType(type));
+    }
     for (std::size_t i = 0; i < schedule.states.size(); ++i) {
         const auto declaration = schedule.states[i].declaration;
         const auto type = grh::stateLogicalType(graph, declaration);
         if (type.kind == ValueType::Logic && type.leafWidth() > 64)
             shape.maxNativeWidth = std::max(shape.maxNativeWidth, type.leafWidth());
-        const auto [pool, cell] = stateStorage.allocate(privateType(type));
+        const auto [pool, cell] = cells[i];
         statePoolCount = std::max(statePoolCount, pool + 1);
         StateShape state{type, storageCellName(statePrefix, pool, cell), i};
         states.emplace(declaration, std::move(state));
@@ -1772,7 +1982,8 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
         ++shape.rewrites.decodeFamilies;
         shape.rewrites.decodeComparisons += family.rows.size();
     };
-    for (const auto& node : schedule.nodes) {
+    for (auto id : order.nodes) {
+        const auto& node = schedule.nodes[id];
         if (node.decodeFamily) {
             storeDecodeFamily(*node.decodeFamily);
             continue;
@@ -1833,8 +2044,8 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
                 import(operand);
         gateResults.insert(outputImports.begin(), outputImports.end());
     }
-    addConeFields(persistent, graph, schedule.cones.event, gateResults, boundaries,
-                  maxFunctionOps, eventNames, elements, stringLiterals);
+    addConeFields(persistent, graph, eventOps, gateResults, boundaries,
+                  maxFunctionOps, eventNames, elements, stringLiterals, scopes.ids);
     if (eventTwoLayer) {
         shape.eventDetectorSlots.reserve(eventDetectors.size());
         for (const auto detector : schedule.cones.event) {
@@ -2477,7 +2688,7 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     const auto blocks = [maxFunctionOps](std::size_t operations) {
         return operations / maxFunctionOps + (operations % maxFunctionOps != 0);
     };
-    const auto eventCount = blocks(schedule.cones.event.size());
+    const auto eventCount = scopes.ids.empty() ? blocks(eventOps.size()) : scopes.starts.size() - 1;
     const auto outputCount = blocks(schedule.cones.output.size());
     const auto nodeCount = schedule.nodes.size();
     const auto stateCount = schedule.states.size();
@@ -2486,8 +2697,10 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     std::vector<ShapeBatch> nodeShapes(nodeCount), nbaShapes(stateCount);
     const auto lowerCone = [&](std::size_t block, std::span<const OperationId> operations,
                                Phase phase, const ValueNames& persistent, ShapeBatch& batch) {
-        const auto begin = block * maxFunctionOps;
-        const auto members = operations.subspan(begin, std::min(maxFunctionOps, operations.size() - begin));
+        const bool planned = phase == Phase::Event && !scopes.ids.empty();
+        const auto begin = planned ? scopes.starts[block] : block * maxFunctionOps;
+        const auto count = planned ? scopes.starts[block + 1] - begin : std::min(maxFunctionOps, operations.size() - begin);
+        const auto members = operations.subspan(begin, count);
         const auto prefix = phase == Phase::Event ? "grh_el_" : eventTwoLayer ? "grh_o_" : "grh_ol_";
         const auto local = localValues(graph, members, persistent, prefix, batch.statements, elements, stringLiterals);
         const auto& imports = phase == Phase::Output ? outputFallback : computeNames;
@@ -2509,7 +2722,7 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     shape.decodeFamilies.resize(schedule.decodeFamilies.size());
     const auto lowerBatch = [&](std::size_t slot) {
         if (slot < eventCount) {
-            lowerCone(slot, schedule.cones.event, Phase::Event, eventNames, eventShapes[slot]);
+            lowerCone(slot, eventOps, Phase::Event, eventNames, eventShapes[slot]);
             return;
         }
         slot -= eventCount;
@@ -2686,14 +2899,15 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
                     shape.nodeUsesActivityTables[slot] |= !layout.words.empty();
                 }
                 const auto sticky = stickyEnable.find(slot);
+                const bool callSticky = sticky != stickyEnable.end() &&
+                    std::ranges::any_of(node.members, [&](OperationId op) { return immediateTask(graph, op); });
                 const auto extraStatements = lowerWrites(scope, node.members, batch, false, guards, rewrite,
                     &loads, &conditions, &omitted, splitNode ? &segmentLocals : nullptr, splitNode ? &ends : nullptr,
                     decoders.statements.empty() ? nullptr : &decoders, merged, sticky != stickyEnable.end());
                 shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - extraStatements;
-                if (!splitNode && sticky != stickyEnable.end()) {
+                if (!splitNode && sticky != stickyEnable.end() && !callSticky) {
                     const auto& cut = sticky->second;
-                    const auto rearm = "active_[" + number(activitySlot / 8) + "] |= " +
-                        number(1U << (activitySlot % 8)) + "U;\n";
+                    const auto rearm = shape.activity.rearm(activitySlot);
                     // Reuse a private run/tail only when its guard is exactly OR(cut).
                     const bool same = batch.privateWrites.flushBeforeClose != noNode &&
                         std::ranges::all_of(node.members, [&](OperationId op) {
@@ -2779,7 +2993,9 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
         for (const auto& [node, cut] : stickyEnable) sinks.push_back(node);
         simplify::parallelFor(sinks.size(), threads, [&](std::size_t i) { lowerBatch(firstNode + sinks[i]); });
         if (std::erase_if(stickyEnable, [&](const auto& entry) {
-            return !shape.nodeSegments[entry.first].ends.empty();
+            if (shape.nodeSegments[entry.first].ends.empty()) return false;
+            return std::ranges::none_of(schedule.nodes[entry.first].members,
+                                        [&](OperationId op) { return immediateTask(graph, op); });
         })) return std::nullopt;
         simplify::parallelFor(total, threads, [&](std::size_t slot) {
             if (slot >= firstNode && slot < firstNode + nodeCount && stickyEnable.contains(slot - firstNode)) return;

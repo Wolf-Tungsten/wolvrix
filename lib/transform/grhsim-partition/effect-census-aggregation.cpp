@@ -540,9 +540,26 @@ void absorbPrivateCones(slang::JsonWriter* writer, const Graph& graph, const Con
 }
 } // namespace
 
+bool relaxEffectOrder(const Graph& graph, OperationId op, ThreadsDpi threadsDpi) {
+    const auto kind = graph.opKind(op);
+    if (kind == sim::op::systemTask)
+        return graph.opResults(op).empty() && !isDelayedDisplay(graph, op);
+    if (kind != sim::op::dpicCall)
+        return false;
+    if (threadsDpi == ThreadsDpi::All || readAttribute<bool>(graph, op, "grhsim.stateless").value_or(false))
+        return true;
+    const auto symbol = readAttribute<std::string>(graph, op, "targetImportSymbol");
+    if (!symbol)
+        return false;
+    const auto target = graph.findOperation(*symbol);
+    return target && graph.opKind(target) == dialect::grh::op::dpicImport &&
+           readAttribute<bool>(graph, target, "grhsim.stateless").value_or(false);
+}
+
 EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cones,
                                            const EventAnalysis& analysis, slang::JsonWriter* writer,
-                                           std::span<const OperationId> nba, bool recordMergeRules)
+                                           std::span<const OperationId> nba, bool recordMergeRules,
+                                           std::size_t simThreads, ThreadsDpi threadsDpi)
 {
     const auto operations = graph.operations();
     const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
@@ -611,22 +628,33 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     Groups callGroups;
     std::size_t returningCalls = 0;
     std::size_t calls = 0;
+    auto serial = kNoCensusNode;
+    bool previousRelaxed = false;
     for (const auto operation : orderedEffects(graph)) {
         const auto at = result.ownerByOp[operation.index];
         if (at == kNoCensusNode)
             continue;
         const auto prev = externalOrder.empty() ? kNoCensusNode : externalOrder.back();
-        if (prev != kNoCensusNode) {
-            grouping.addEdge({prev, at, true});
-            result.callOrder.emplace_back(effects[prev].operation, operation);
+        const bool relaxed = simThreads > 1 && relaxEffectOrder(graph, operation, threadsDpi);
+        if (!relaxed) {
+            if (serial != kNoCensusNode) {
+                grouping.addEdge({serial, at, true});
+                result.callOrder.emplace_back(effects[serial].operation, operation);
+            }
+            serial = at;
         }
+        // Only adjacent immediate tasks can share a relaxed group.
+        const bool separate = prev != kNoCensusNode && (previousRelaxed != relaxed ||
+            (relaxed && (graph.opKind(operation) != sim::op::systemTask ||
+                         graph.opKind(effects[prev].operation) != sim::op::systemTask)));
+        previousRelaxed = relaxed;
         externalOrder.push_back(at);
         if (!isCall(graph.opKind(operation)))
             continue;
         ++calls;
         const bool returns = !graph.opResults(operation).empty();
         returningCalls += returns;
-        if (prev == kNoCensusNode || callGroups.empty() || callGroups.back().back() != prev || returns ||
+        if (separate || prev == kNoCensusNode || callGroups.empty() || callGroups.back().back() != prev || returns ||
             !graph.opResults(effects[prev].operation).empty() || effects[at].event != effects[prev].event ||
             effects[at].guard != effects[prev].guard)
             callGroups.emplace_back();

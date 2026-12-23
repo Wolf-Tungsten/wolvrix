@@ -363,10 +363,10 @@ void generate(std::ostream& out, bool local, bool observable, std::string_view n
         require(output.find("grh_local_output_port_dirty_0 |= (change_mask & ") != output.npos &&
                 output.find("if (next !=") == output.npos && output.find("__builtin_unpredictable") == output.npos,
                 "Branched Output publication or constant select");
-        require(compute.find("need_output_ |= (change_mask != 0);") != compute.npos &&
-                compute.find("event_dirty_[0] |= (change_mask & ") != compute.npos &&
-                compute.find("output_dirty_[0] |= (change_mask & ") != compute.npos, "Missing Compute dirty masks");
-        require(compute.find("need_event_ |= (change_mask != 0);") != compute.npos &&
+        require(compute.find("Sync::orFlag(need_output_, (change_mask != 0));") != compute.npos &&
+                compute.find("Sync::orDirty(event_dirty_[0], (change_mask & ") != compute.npos &&
+                compute.find("Sync::orDirty(output_dirty_[0], (change_mask & ") != compute.npos, "Missing Compute dirty masks");
+        require(compute.find("Sync::orFlag(need_event_, (change_mask != 0));") != compute.npos &&
                 compute.find("const auto change_mask = -static_cast<std::uint64_t>(next != grh_state_") != compute.npos,
                 "Missing masked state resample");
         emit::Skeleton api;
@@ -733,7 +733,7 @@ void generateStickyEntries(std::ostream& out)
     require(shape.activity.stickyEnable.size() == 21 && shape.activity.eventBlockCount == 2 &&
             shape.privateWrites.contains(0) && !shape.privateWrites.contains(16) &&
             shape.privateWrites.contains(19) && shape.activity.stickyEnable.at(19).size() == 2 &&
-            shape.nodeEpilogues[19].ends_with("active_[2] |= 8U;\n") &&
+            shape.nodeEpilogues[19].ends_with("Sync::orByte(active_[2], 8U);\n") &&
             schedule.boundaries[shape.activity.stickyEnable.at(16).front()].value == f.plain,
             "Incorrect private, factored or derived-clock sticky fixture");
     const auto& initial = shape.boundarySlots.at(shape.activity.stickyEnable.at(0).front());

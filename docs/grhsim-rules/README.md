@@ -84,6 +84,7 @@
 | `GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE` | 默认关，取 `1` 开启 | 在 P-26 的合并容量中为后续 P-04 的私有生产者预留 | — |
 | `-split-activity`、`-split-activity-min-members` | 关、4，GRHSIM 驱动读取 `GRHSIM_PARTITION_SPLIT_ACTIVITY` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 启用指导日程第 5 步并设置拆分分组下限，P-27 | `grhsim-partition-merge` |
 | `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
+| `-sim-threads`、`-threads-dpi` | 1、`none` | `grhsim` 通过 --threads 和 --threads-dpi 配置仿真线程，线程数 1～256，DPI 策略 `none` 或 `all`。多线程仅支持事件两层模式和 gsim-byte 派发。1T 直接执行批次。多线程按宏任务依赖生成初始日程，运行时分模式采样并在轮间重排，见 P-30、P-34、E-05 | `grhsim-partition-cones`、`grhsim-partition-merge` |
 | `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
 | `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups`、`-split-arrays` | 均开 | 写口、状态声明、寄存器数组拆分及写组，S-18～S-22、S-26 | `grhsim-simplify-state` |
 | `-in-memory` | 直接 pass 关，完整驱动开 | 阶段二从会话存取调度，校验要求同一会话有当前图修订的调度 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify,verify-events}`、`grhsim-stats -part=partition` |
@@ -138,6 +139,7 @@
 | `-output`、香山 `--emit-cpp-dir` | pass 必填，香山脚本可推导 | 模型发射和发布目录，E-23 | `grhsim-emit` |
 | `GRHSIM_TRACK_PROVENANCE`、`LOGPERF_PROVENANCE` | 默认关，LogPerf 包装默认开 | FIRRTL 来源、覆盖与旁表，E-24 | — |
 | `--from-simplify`、`--from-partition`、`--resume-from-flat-grh`、`--[no-]roundtrip-verify` | 默认关 | 简化或分图检查点重放、扁平 GRH 恢复及往返核对，见[计划校验](emit-rules.md#校验清单) | — |
+| `GRHSIM_NO_PIN` | 未设置 | 设置后不绑定仿真线程。Linux 默认按进程允许的 CPU 顺序绑定，CPU 不足时自动关闭，E-05 | — |
 | `WOLVRIX_GRHSIM_COUNTS_PATH`、`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET`、`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` | 空、0、1 | 运行时快照目录前缀与周期对齐，E-09 | — |
 | `WOLVRIX_GRHSIM_WAVEFORM` | 生成时默认关，设为 `1` 启用 | 生成独立的 FST 波形接口，运行时显式打开并按需采样，E-01 | — |
 | `-reconstruct` | 关 | 从另一份前端图和主模型的状态映射生成独立调试代码，E-01 | `grhsim-emit` |

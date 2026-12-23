@@ -572,7 +572,7 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         }
         if (valueRow.eventResample) {
             if (activity_.eventTwoLayer) {
-                updates += scalar ? "need_event_ |= change_mask != 0;\n" : "need_event_ = true;\n";
+                updates += activity_.requestFlag("need_event_", scalar ? "change_mask != 0" : "");
                 updates += activity_.dirtyEventValue(id, scalar ? "change_mask" : "");
             } else
                 updates += scalar ? "changed |= change_mask != 0;\n" : "changed = true;\n";
@@ -1335,7 +1335,7 @@ std::string Lowering::writeNotification(OperationId op, const StateShape& state,
     return std::string(activity_.dynamicCounts && changedWriter != partition::noNode
         ? "grh_count_changed = true;\n" : "") +
         (activity_.preciseRoundContinuation ? "" : "changed = true;\n") +
-        (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
+        (activity_.perfCounters ? activity_.countPerf("touchedWriteCount") + "\n" : "") +
         (repeated ? deferPublication("grh_state_changed_" + number(state.index), {}, repeatedAttempts)
                   : activity_.stateChanged(state.index, changedWriter,
                         activity_.eventTwoLayer ? aggregatedWords_ : std::span<const ActivityPlan::WordMask>{}, frame_, op));
@@ -1473,7 +1473,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     };
     if (state.type.shape.empty()) {
         const auto& current = candidate.empty() ? state.member : candidate;
-        const auto scalarNotify = activity_.perfCounters ? "++perf_.touchedScalarStateCount;\n" + notify : notify;
+        const auto scalarNotify = activity_.perfCounters ?
+            activity_.countPerf("touchedScalarStateCount") + "\n" + notify : notify;
         const auto replacement = masked
             ? "((" + current + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
             : data;
@@ -1768,7 +1769,7 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
         }
         if (once || stride != 1) notify += "}\n";
     }
-    if (resample) code += activity.eventTwoLayer ? "need_event_ |= resample[row];\n" : "changed |= resample[row];\n";
+    if (resample) code += activity.eventTwoLayer ? activity.requestFlag("need_event_", "resample[row]") : "changed |= resample[row];\n";
     if (resample && activity.eventBlockCount)
         code += guarded("resample[row]", activity.dirtyAllEvents());
     code += "};\nif (previous != 0) publish(previous - 1, 0);\n"
@@ -1835,7 +1836,7 @@ std::string Lowering::systemFunction(OperationId op, ValueId result) const {
 
 std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
                                         const std::optional<std::string>& format,
-                                        std::string_view name, bool monitor) const {
+                                        std::string_view name, bool monitor, const std::string& rank) const {
     // The pool bases are the only addresses collected at the call site.
     // Scalar local values can also be represented as a one-element pool.
     std::vector<std::string> bases;
@@ -1894,7 +1895,7 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
     code += "grh_runtime::Argument task_values[" + count + "];\n"
         "grh_runtime::collectArguments(task_values, task_bases, task_sources, " + count + ");\n"
         "runtime_." + std::string(monitor ? "showMonitorArguments" : "taskArguments") +
-        "(" + quoteCpp(name) + ", task_values);\n}\n";
+        (rank.empty() ? "(" : "Ordered(" + rank + ", ") + quoteCpp(name) + ", task_values);\n}\n";
     return code;
 }
 
@@ -1955,16 +1956,19 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
         "display", "write", "strobe", "monitor", "fdisplay", "fwrite", "fstrobe", "fmonitor",
         "info", "warning", "error", "fatal", "finish", "stop", "fclose", "monitoroff", "monitoron"
     };
-    if (process == "final" || std::ranges::find(supported, name) == std::end(supported))
+    if (process == "final" || (std::ranges::find(supported, name) == std::end(supported) &&
+                               name != "fflush"))
         throw std::invalid_argument("Unsupported stage-three system task $" + name);
     const bool monitor = name == "monitor" || name == "fmonitor";
     const bool strobe = name == "strobe" || name == "fstrobe";
     const auto& scope = (monitor || strobe) ? output : *this;
     const auto format = readAttribute<std::string>(graph_, op, sim::kLiteralFormat);
     const auto taskArgs = args.subspan(2);
+    const auto rank = activity_.parallel && phase_ == Phase::Compute && !strobe && !monitor ?
+        number(activity_.effectRank.at(op)) : std::string{};
     std::string call;
     if (useTaskArgumentTable(taskArgs.size(), format.has_value())) {
-        call = scope.taskArgumentTable(taskArgs, format, name, monitor);
+        call = scope.taskArgumentTable(taskArgs, format, name, monitor, rank);
     } else {
         std::string arguments;
         if (format) arguments = "grh_runtime::arg(" + stringView(*format) + ")";
@@ -1973,7 +1977,7 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
             arguments += scope.argument(arg);
         }
         call = "runtime_." + std::string(monitor ? "showMonitor" : "task") +
-            "(" + quoteCpp(name) + ", {" + arguments + "});\n";
+            (rank.empty() ? "(" : "Ordered(" + rank + ", ") + quoteCpp(name) + ", {" + arguments + "});\n";
     }
     if (callOnly) return call;
     std::string body = call;

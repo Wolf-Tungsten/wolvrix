@@ -178,9 +178,10 @@ struct Calculation {
 
     bool notification(ByteLine in)
     {
-        if (in.take("active_[")) {
+        if (in.take("Sync::orByte(active_[")) {
             Index index;
-            if (!index.parse(in)) return false;
+            return index.parse(in) && in.take(", ") && in.rest.ends_with(");") &&
+                   expression(in.rest.substr(0, in.rest.size() - 2), true);
         } else if (in.take("grh_v")) {
             std::size_t id;
             if (!in.number(id) || !flags.contains(id)) return false;

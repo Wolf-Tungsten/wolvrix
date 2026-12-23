@@ -443,6 +443,8 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
 ### S-20 删除无需保存的状态
 
+- **与活动通知的关系**　S-20 只根据逻辑读写和可观察性判断状态是否保留。P-25 和 E-19 在分区完成后决定通知字节的归属及合并方式。即使多个发布者分组写入不同字节，原状态的读者、写者和初值均不变。
+
 - 启用不变状态优化时，先删除未保护声明上使能恒为二态零的写口。寄存器写的第 0 项为事件、第 1 项为使能，锁存器写的第 0 项为使能，其余索引、数据和掩码不影响判定。仍有读者时保留初值语义，符合下述不变状态条件时可继续折叠读口。
 
 - **做什么**　无观察者的状态直接删除。能证明恒定的状态以初值替代各读口后删除。两种形式均删除声明及全部剩余写口。
@@ -454,6 +456,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
   | 适用条件 | 结果 |
   | --- | --- |
   | 寄存器或锁存器无读口，显式 InitSpec 无 `random` 标记、`Random` 或 `Readmem`。轮数保护生效时还须无剩余写口 | 删除状态 |
+  | 无形状二态一位锁存器未开启 `WOLVRIX_GRHSIM_BINDINGS`，唯一 `latchWritePort` 全掩码、使能为一位图输入 `ck` 的反相，数据 `D` 的回溯锥仅含常量、Pure 运算与只由 `posedge` 写入的寄存器读口且不触及图输入、锁存器或固定点；各读口仅经透明读 `mux(!ck,D,L)`（`D` 恒 1 时允许 `or(!ck,L)`、`D` 恒 0 时允许直连）与 `ck` 相与后送入未保护的 `posedge` `edgeDetect`，且检测器脉冲仅构成事件消费者的 `fire`（多沿门的非本钟叶须全为 `posedge` 且复位为真时消费者失能或单写口寄存器写常量） | 消费者写／调用使能合取 `D`（复位写常量时合取 `D \| rst`），检测器改接到规范 `edgeDetect(ck){edge=posedge}` 并重建有序事件门，删除该锁存器、写口及死门控锥 |
   | 无形状 Logic 寄存器，宽度至多 4096，读口全为结果无形状的 `registerReadPort`，有效 InitSpec 恰一个 `Constant`，每个写口都能证明保持初值 | 读口原地改成 `constant`，保留结果 ID，移除 `regSymbol`，删除状态。读口、写口均可为空 |
 
   保持初值证明仅接受标量普通或带掩码寄存器写。写使能为已知零，或数据与初值精确相等时通过，精确比较区分 X/Z。掩码写也可用已知全零掩码通过，或在数据、初值及掩码均已知时证明覆盖位相等。操作数常量须由无形状 Logic 的直接 `constant` 定义并带 `constValue`。按声明类型解析初值和操作数，二态投影 X/Z。未明示的标量初值默认二态零、四态 X，含 X/Z 的初值格式化为二进制，其余用十六进制。
@@ -461,7 +464,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
   启用 `-coalesce` 或 `-unread` 时检查轮数保护。任一未标记 `grhsim.stateless=true` 的非事件驱动 DPI 调用、非事件驱动且未证明为无条件 `initial` 的系统任务，或非 Pure 系统函数均触发保护。存在带结果的 DPI 调用（包括无状态调用）且边沿检测输入的定义链可追到 DPI 调用时也触发。轮数保护约束删除无人读状态及 S-19 的写口归并。非事件驱动且 `procKind=initial` 的系统任务，条件用 S-18 的字面量解析获证已知非零时，仅保护 S-19。
 - **参数**　`-unread=1`、`-invariant=1`，先试删除无人读状态。
 - **例子**　`q` 初值 `8'hA5`，仅有 `registerWriteMaskPort(f,en,8'h15,8'h0f; q,0)`，其中 `f` 为事件门、`en` 为写使能，低四位经掩码写后仍为 `4'h5`。`registerReadPort(; regSymbol=q)` → `constant(8'hA5)`，删除声明及写。
-- **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`constantBits`、`preservesInitialValue`、`optimizeStateDeclarations`、`eraseState`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`roundProtection`、`isUnconditionalInitialTask`；`lib/transform/grhsim-simplify/eliminate.cpp` · `isAlwaysEnabled`。
+- **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`constantBits`、`preservesInitialValue`、`optimizeStateDeclarations`、`eraseState`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`roundProtection`、`isUnconditionalInitialTask`；`lib/transform/grhsim-simplify/eliminate.cpp` · `isAlwaysEnabled`、`foldClockGates`。
 - **相关代码**　`lib/dialect/grh/builders.cpp` · `explicitStateInitSpec`、`stateInitSpec`。
 
 ### S-26 拆分纯定址寄存器数组并清理死读口

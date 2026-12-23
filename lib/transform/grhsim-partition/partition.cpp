@@ -1294,6 +1294,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     schedule.nodes.clear();
     schedule.semanticOwners.clear();
     schedule.compute.clear();
+    schedule.mtasks.reset();
     schedule.states.clear();
     schedule.boundaries.clear();
     // A1 rewrites the graph before grouping. Repacking that graph retains its copy provenance.
@@ -1311,6 +1312,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         if (units.size() >= noUnit)
             throw std::invalid_argument("Too many stage-two partition units");
         partitionEventNodes(graph, schedule, threads, model, semanticOwnership);
+        planMTasks(graph, schedule);
         if (!schedule.copies.empty()) {
             std::unordered_map<OperationId, Copy*, OperationIdHash> pending;
             for (auto& copy : schedule.copies)

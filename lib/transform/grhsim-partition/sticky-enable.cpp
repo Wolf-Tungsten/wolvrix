@@ -57,6 +57,8 @@ struct EnablePlanner {
             return {};
         if (const auto it = boundaries.find(value); it != boundaries.end()) {
             if (schedule.boundaries[it->second].producer == node) return {};
+            const auto def = graph.valueDef(value);
+            if (def && isRead(graph.opKind(def))) return {};
             return {it->second};
         }
         const auto op = graph.valueDef(value);
@@ -86,7 +88,7 @@ struct EnablePlanner {
         return {};
     }
 
-    bool profitable(const Cut& cut, const ValueSet& data, const Operations& reads) const
+    bool profitable(const Cut& cut, const ValueSet& data, const Operations& reads, bool hasCalls) const
     {
         // Low fanout alone also selects almost-always-on reductions and inverted stalls.
         bool allDecoded = true;
@@ -96,7 +98,10 @@ struct EnablePlanner {
             if (decoded.contains(row.value)) continue;
             allDecoded = false;
             const auto op = graph.valueDef(row.value);
-            if (!op) continue;
+            if (!op) {
+                if (hasCalls) return false;
+                continue;
+            }
             const auto kind = graph.opKind(op);
             if (kind != grh::op::bitAnd && kind != grh::op::logicAnd && kind != grh::op::mux)
                 return false;
@@ -118,19 +123,33 @@ struct EnablePlanner {
     {
         const auto& node = schedule.nodes[id];
         if (!node.snEvent || node.snEvent->kind != EventKind::Gate || node.snEvent->detectors.size() != 1 ||
-            node.decodeFamily || !node.decodeFamilies.empty() || node.members.size() > segmentMaxOps)
+            node.decodeFamily || !node.decodeFamilies.empty())
             return {};
         const auto detector = node.snEvent->detectors.front();
         if (graph.opKind(detector) != sim::op::edgeDetect) return {};
         ValueSet enables;
+        bool hasWrites = false, hasCalls = false;
         for (const auto op : node.members) {
             const auto kind = graph.opKind(op);
             if (!isWrite(kind)) {
+                if (kind == sim::op::systemTask && !isDelayedDisplay(graph, op) && graph.opResults(op).empty()) {
+                    const auto process = readAttribute<std::string>(graph, op, "procKind");
+                    const auto args = graph.opOperands(op);
+                    if (hasWrites || process == "initial" || process == "final" ||
+                        args.size() < 2 || graph.valueDef(args[0]) != detector)
+                        return {};
+                    const auto enable = args[1];
+                    if (simplify::logicConstant(graph, enable)) return {};
+                    hasCalls = true;
+                    enables.insert(enable);
+                    continue;
+                }
                 if (isCall(kind) || kind == sim::op::systemFunction || kind == grh::op::systemFunction ||
                     !simplify::removableLocally(graph, op))
                     return {};
                 continue;
             }
+            if (hasCalls || node.members.size() > segmentMaxOps) return {};
             const bool array = kind == sim::op::registerWriteArrayPort || kind == sim::op::registerWriteArrayMaskPort;
             const bool mask = kind == sim::op::registerWriteMaskPort || kind == sim::op::registerWriteArrayMaskPort;
             if (kind != sim::op::registerWritePort && !array && !mask) return {};
@@ -142,14 +161,16 @@ struct EnablePlanner {
                 return {};
             const auto enable = writeEnable(graph, op);
             if (simplify::logicConstant(graph, enable)) return {};
+            hasWrites = true;
             enables.insert(enable);
         }
-        if (enables.empty()) return {};
+        if ((hasWrites == hasCalls) || enables.empty()) return {};
 
         const Operations local(node.members.begin(), node.members.end());
         Cut cut;
+        const unsigned depth = hasCalls ? 0u : 10u;
         for (const auto enable : enables)
-            if (!include(cut, trace(enable, id, local, 10))) return {};
+            if (!include(cut, trace(enable, id, local, depth))) return {};
         ValueSet data;
         Operations reads;
         for (const auto op : node.members) {
@@ -168,7 +189,7 @@ struct EnablePlanner {
         }
         for (const auto index : cut)
             if (!data.erase(schedule.boundaries[index].value)) return {};
-        if (!profitable(cut, data, reads)) return {};
+        if (!profitable(cut, data, reads, hasCalls)) return {};
         return cut;
     }
 };

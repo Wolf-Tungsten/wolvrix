@@ -243,23 +243,10 @@ void rebuildEventGates(Graph& graph, const Replacements& replacements, std::vect
     }
 }
 
-bool canonicalizeEdgeDetectors(Graph& graph, bool keepDeclared)
+bool applyDetectorReplacements(Graph& graph, const Replacements& replacements,
+                               std::vector<ValueId>& obsolete, EventSources& sources,
+                               bool keepDeclared)
 {
-    Replacements replacements;
-    EventSources sources;
-    std::vector<ValueId> obsolete;
-    for (const auto& [key, group] : detectorGroups(graph, keepDeclared)) {
-        if (group.frozen) continue;
-        const auto representative = std::ranges::min(group.members, {}, &OperationId::index);
-        for (const auto detector : group.members) {
-            const auto signal = graph.opOperands(detector).front();
-            if (signal != group.root) obsolete.push_back(signal);
-            if (detector != representative) {
-                collectEventSources(graph, sources, representative, detector);
-                replacements.emplace(detector, representative);
-            } else if (signal != group.root) graph.replaceOperand(detector, 0, group.root);
-        }
-    }
     rebuildEventGates(graph, replacements, obsolete, sources);
     if (obsolete.empty() && replacements.empty()) return false;
     for (auto& [target, names] : sources) {
@@ -302,6 +289,26 @@ bool canonicalizeEdgeDetectors(Graph& graph, bool keepDeclared)
     }
     if (annotated) pruneValueMetadata(graph, removed);
     return true;
+}
+
+bool canonicalizeEdgeDetectors(Graph& graph, bool keepDeclared)
+{
+    Replacements replacements;
+    EventSources sources;
+    std::vector<ValueId> obsolete;
+    for (const auto& [key, group] : detectorGroups(graph, keepDeclared)) {
+        if (group.frozen) continue;
+        const auto representative = std::ranges::min(group.members, {}, &OperationId::index);
+        for (const auto detector : group.members) {
+            const auto signal = graph.opOperands(detector).front();
+            if (signal != group.root) obsolete.push_back(signal);
+            if (detector != representative) {
+                collectEventSources(graph, sources, representative, detector);
+                replacements.emplace(detector, representative);
+            } else if (signal != group.root) graph.replaceOperand(detector, 0, group.root);
+        }
+    }
+    return applyDetectorReplacements(graph, replacements, obsolete, sources, keepDeclared);
 }
 
 std::vector<uint8_t> protectedValues(const Graph& graph, std::size_t threads, bool keepDeclared)
@@ -2752,6 +2759,535 @@ bool isAlwaysEnabled(const Graph& graph, ValueId enable)
 {
     const auto bits = literal(graph, enable);
     return bits && !bits->hasUnknown() && !zero(bits);
+}
+
+namespace {
+
+ValueId unwrapBitCopy(const Graph& graph, ValueId value)
+{
+    const auto limit = graph.operations().size();
+    for (std::size_t hops = 0; value && binaryBit(graph, value) && hops < limit; ++hops) {
+        const auto def = graph.valueDef(value);
+        if (!def || graph.opKind(def) != op::assign) break;
+        const auto args = graph.opOperands(def);
+        if (args.size() != 1 || !binaryBit(graph, args.front())) break;
+        value = args.front();
+    }
+    return value;
+}
+
+std::optional<bool> constantBit1(const Graph& graph, ValueId value)
+{
+    value = unwrapBitCopy(graph, value);
+    if (!value || !binaryBit(graph, value)) return std::nullopt;
+    const auto bits = literal(graph, value);
+    if (!bits || bits->hasUnknown()) return std::nullopt;
+    return !zero(bits);
+}
+
+ValueId matchNegatedBit(const Graph& graph, ValueId value)
+{
+    value = unwrapBitCopy(graph, value);
+    if (!value || !binaryBit(graph, value)) return {};
+    const auto def = graph.valueDef(value);
+    if (!def) return {};
+    const auto kind = graph.opKind(def);
+    const auto args = graph.opOperands(def);
+    if ((kind == op::bitNot || kind == op::logicNot) && args.size() == 1 && binaryBit(graph, args.front()))
+        return canonicalDetectorSignal(graph, args.front(), nullptr);
+    if ((kind == op::eq || kind == op::caseEq) && args.size() == 2) {
+        if (constantBit1(graph, args[0]) == false && binaryBit(graph, args[1]))
+            return canonicalDetectorSignal(graph, args[1], nullptr);
+        if (constantBit1(graph, args[1]) == false && binaryBit(graph, args[0]))
+            return canonicalDetectorSignal(graph, args[0], nullptr);
+    }
+    return {};
+}
+
+std::optional<Constant> evalUnderBitOne(
+    const Graph& graph, ValueId value, ValueId oneVar,
+    std::unordered_map<ValueId, std::optional<Constant>, ValueIdHash>& memo,
+    std::unordered_set<ValueId, ValueIdHash>& visiting, unsigned depth = 0)
+{
+    if (!value || depth > 48 || graph.valueType(value) != ValueType::Logic || !graph.valueShape(value).empty())
+        return std::nullopt;
+    const auto width = graph.valueWidth(value);
+    if (width <= 0 || width > maxFoldWidth) return std::nullopt;
+    if (value == oneVar || (width == 1 && canonicalDetectorSignal(graph, value, nullptr) == oneVar))
+        return Constant(1, 1u, graph.valueSigned(value));
+    if (const auto found = memo.find(value); found != memo.end()) return found->second;
+    if (auto c = literal(graph, value); c && !c->hasUnknown())
+        return memo.emplace(value, c->resize(width)).first->second;
+    if (!visiting.insert(value).second) return std::nullopt;
+
+    std::optional<Constant> out;
+    if (const auto def = graph.valueDef(value)) {
+        const auto kind = graph.opKind(def);
+        const auto args = graph.opOperands(def);
+        const auto bw = static_cast<slang::bitwidth_t>(width);
+        const auto rec = [&](ValueId child) {
+            return evalUnderBitOne(graph, child, oneVar, memo, visiting, depth + 1);
+        };
+        if (kind == op::assign && args.size() == 1) {
+            if (auto a = rec(args[0])) out = a->resize(bw);
+        } else if (kind == op::bitNot && args.size() == 1) {
+            if (auto a = rec(args[0])) out = (~(*a)).resize(bw);
+        } else if (kind == op::logicNot && args.size() == 1 && width == 1) {
+            if (auto a = rec(args[0])) out = Constant(1, (a->countOnes() == 0) ? 1u : 0u, false);
+        } else if ((kind == op::bitAnd || kind == op::logicAnd) && args.size() == 2) {
+            const auto lhs = rec(args[0]);
+            if (lhs && lhs->countOnes() == 0) out = Constant(bw, 0u, false);
+            else {
+                const auto rhs = rec(args[1]);
+                if (rhs && rhs->countOnes() == 0) out = Constant(bw, 0u, false);
+                else if (lhs && rhs)
+                    out = kind == op::logicAnd
+                        ? Constant(bw, (lhs->countOnes() != 0 && rhs->countOnes() != 0) ? 1u : 0u, false)
+                        : (lhs->resize(bw) & rhs->resize(bw)).resize(bw);
+            }
+        } else if ((kind == op::bitOr || kind == op::logicOr) && args.size() == 2) {
+            const auto lhs = rec(args[0]);
+            if (lhs && ((kind == op::logicOr && lhs->countOnes() != 0) ||
+                        (kind == op::bitOr && lhs->resize(bw).countOnes() == bw))) {
+                out = kind == op::logicOr ? Constant(bw, 1u, false) : lhs->resize(bw);
+            } else {
+                const auto rhs = rec(args[1]);
+                if (rhs && ((kind == op::logicOr && rhs->countOnes() != 0) ||
+                            (kind == op::bitOr && rhs->resize(bw).countOnes() == bw))) {
+                    out = kind == op::logicOr ? Constant(bw, 1u, false) : rhs->resize(bw);
+                } else if (lhs && rhs) {
+                    out = kind == op::logicOr
+                        ? Constant(bw, (lhs->countOnes() != 0 || rhs->countOnes() != 0) ? 1u : 0u, false)
+                        : (lhs->resize(bw) | rhs->resize(bw)).resize(bw);
+                }
+            }
+        } else if (kind == op::mux && args.size() == 3) {
+            if (const auto sel = rec(args[0])) {
+                if (auto branch = rec((sel->countOnes() != 0) ? args[1] : args[2])) out = branch->resize(bw);
+            } else {
+                const auto t = rec(args[1]), f = rec(args[2]);
+                if (t && f) {
+                    const auto tr = t->resize(bw);
+                    if ((tr ^ f->resize(bw)).countOnes() == 0) out = tr;
+                }
+            }
+        } else if (kind == op::reduceOr && args.size() == 1 && width == 1) {
+            if (auto a = rec(args[0])) out = Constant(1, (a->countOnes() != 0) ? 1u : 0u, false);
+        }
+    }
+    visiting.erase(value);
+    memo.emplace(value, out);
+    return out;
+}
+
+bool extractFireDetectors(const Graph& graph, ValueId fire, std::vector<OperationId>& leaves)
+{
+    std::vector<ValueId> pending{fire};
+    std::unordered_set<ValueId, ValueIdHash> seen;
+    while (!pending.empty()) {
+        const auto cur = pending.back();
+        pending.pop_back();
+        if (!cur || !seen.insert(cur).second) return false;
+        const auto prod = graph.valueDef(cur);
+        if (!prod) return false;
+        if (graph.opKind(prod) == sim::op::edgeDetect) {
+            leaves.push_back(prod);
+        } else if (graph.opKind(prod) == op::bitOr && graph.opOperands(prod).size() == 2) {
+            const auto args = graph.opOperands(prod);
+            pending.push_back(args[1]);
+            pending.push_back(args[0]);
+        } else {
+            return false;
+        }
+    }
+    return !leaves.empty();
+}
+
+} // namespace
+
+bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats)
+{
+    if (!options.unread || std::getenv("WOLVRIX_GRHSIM_BINDINGS") != nullptr) return false;
+
+    struct LatchEntry {
+        OperationId decl;
+        std::vector<OperationId> readers;
+        std::vector<OperationId> writers;
+    };
+    std::unordered_map<std::string, LatchEntry> latches;
+    std::vector<std::string> latchOrder;
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> regWriteCount;
+    std::unordered_set<OperationId, OperationIdHash> nonPosRegs;
+    std::unordered_map<ValueId, OperationId, ValueIdHash> posedgeByRoot;
+
+    for (const auto operation : graph.operations()) {
+        const auto kind = graph.opKind(operation);
+        if (kind == op::latch) {
+            std::string sym(graph.symbolText(graph.operationSymbol(operation)));
+            auto [it, added] = latches.try_emplace(sym);
+            it->second.decl = operation;
+            if (added) latchOrder.push_back(std::move(sym));
+        } else if (kind == op::latchReadPort || kind == sim::op::latchWritePort) {
+            if (const auto sym = readAttribute<std::string>(graph, operation, "latchSymbol")) {
+                auto [it, added] = latches.try_emplace(*sym);
+                if (added) latchOrder.push_back(*sym);
+                (kind == op::latchReadPort ? it->second.readers : it->second.writers).push_back(operation);
+            }
+        } else if (sim::isWriter(kind)) {
+            const auto target = sim::writerTarget(graph, operation);
+            if (!target) continue;
+            ++regWriteCount[target];
+            std::vector<OperationId> leaves;
+            if (!extractFireDetectors(graph, graph.opOperands(operation).front(), leaves) ||
+                std::ranges::any_of(leaves, [&](OperationId det) {
+                    return readAttribute<std::string>(graph, det, "edge") != "posedge";
+                })) {
+                nonPosRegs.insert(target);
+            }
+        } else if (kind == sim::op::edgeDetect &&
+                   readAttribute<std::string>(graph, operation, "edge") == "posedge") {
+            const auto root = canonicalDetectorSignal(graph, graph.opOperands(operation).front(), nullptr);
+            auto [it, added] = posedgeByRoot.try_emplace(root, operation);
+            if (!added && operation.index < it->second.index) it->second = operation;
+        }
+    }
+    if (latches.empty()) return false;
+
+    const auto external = externalPortValues(graph);
+    const auto protectedOp = [&](OperationId id) {
+        return options.keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(id));
+    };
+    const auto protectedVal = [&](ValueId id) {
+        return !id || graph.valueIsInput(id) || graph.valueIsOutput(id) || graph.valueIsInout(id) ||
+               external.contains(id) || (options.keepDeclared && graph.isDeclaredSymbol(graph.valueSymbol(id)));
+    };
+    const auto isEventConsumer = [&](OperationId id) {
+        const auto k = graph.opKind(id);
+        return (sim::isWriter(k) && k != sim::op::latchWritePort) ||
+               ((k == sim::op::systemTask || k == sim::op::dpicCall) &&
+                readAttribute<bool>(graph, id, "eventDriven").value_or(false));
+    };
+
+    Replacements replacements;
+    EventSources sources;
+    std::vector<ValueId> pending;
+    std::unordered_set<OperationId, OperationIdHash> touchedConsumers;
+    int64_t folded = 0;
+
+    for (const auto& sym : latchOrder) {
+        const auto& entry = latches.at(sym);
+        if (!entry.decl || entry.writers.size() != 1 || entry.readers.empty()) continue;
+        if (protectedOp(entry.decl) || protectedOp(entry.writers.front()) ||
+            std::ranges::any_of(entry.readers, protectedOp)) continue;
+        const auto ltype = dialect::grh::stateLogicalType(graph, entry.decl);
+        if (ltype.kind != ValueType::Logic || ltype.domain != LogicDomain::TwoState ||
+            !ltype.shape.empty() || ltype.width != 1) continue;
+
+        const auto wOp = entry.writers.front();
+        const auto wArgs = graph.opOperands(wOp);
+        if (wArgs.size() != 3 || constantBit1(graph, wArgs[2]) != true) continue;
+        const ValueId wEn = wArgs[0], wData = wArgs[1], wMask = wArgs[2];
+        const auto ckVal = matchNegatedBit(graph, wEn);
+        const auto dVal = unwrapBitCopy(graph, wData);
+        if (!ckVal || !dVal || !graph.valueIsInput(ckVal) || !binaryBit(graph, ckVal) || !binaryBit(graph, dVal))
+            continue;
+        const auto dConst = constantBit1(graph, dVal);
+
+        // Match read ports -> transparent read / direct AND -> gated clock -> posedge detectors.
+        std::unordered_set<OperationId, OperationIdHash> icgOps{entry.decl, wOp};
+        std::vector<ValueId> latOutQueue, qQueue, deadReaderUses;
+        bool patternOk = true;
+        for (const auto rOp : entry.readers) {
+            icgOps.insert(rOp);
+            const auto rv = graph.opResults(rOp).front();
+            if (protectedVal(rv)) { patternOk = false; break; }
+            for (const auto& use : graph.valueUsers(rv)) {
+                const auto uOp = use.operation;
+                const auto uk = graph.opKind(uOp);
+                const auto uArgs = graph.opOperands(uOp);
+                if ((uk == op::bitAnd || uk == op::logicAnd) && uArgs.size() == 2) {
+                    const auto other = unwrapBitCopy(graph, uArgs[1 - use.operandIndex]);
+                    if (constantBit1(graph, other) == false) {
+                        icgOps.insert(uOp);
+                        deadReaderUses.push_back(graph.opResults(uOp).front());
+                        continue;
+                    }
+                    if (dConst == false && canonicalDetectorSignal(graph, other, nullptr) == ckVal) {
+                        icgOps.insert(uOp);
+                        qQueue.push_back(graph.opResults(uOp).front());
+                        continue;
+                    }
+                } else if (uk == op::mux && uArgs.size() == 3 && use.operandIndex == 2 &&
+                           matchNegatedBit(graph, uArgs[0]) == ckVal &&
+                           (unwrapBitCopy(graph, uArgs[1]) == dVal ||
+                            (dConst && constantBit1(graph, uArgs[1]) == dConst))) {
+                    icgOps.insert(uOp);
+                    latOutQueue.push_back(graph.opResults(uOp).front());
+                    continue;
+                } else if ((uk == op::bitOr || uk == op::logicOr) && uArgs.size() == 2 &&
+                           dConst == true && matchNegatedBit(graph, uArgs[1 - use.operandIndex]) == ckVal) {
+                    icgOps.insert(uOp);
+                    latOutQueue.push_back(graph.opResults(uOp).front());
+                    continue;
+                }
+                patternOk = false;
+                break;
+            }
+            if (!patternOk) break;
+        }
+        std::unordered_set<ValueId, ValueIdHash> seenLat;
+        while (patternOk && !latOutQueue.empty()) {
+            const auto lv = latOutQueue.back();
+            latOutQueue.pop_back();
+            if (!seenLat.insert(lv).second) continue;
+            if (protectedVal(lv)) { patternOk = false; break; }
+            for (const auto& use : graph.valueUsers(lv)) {
+                const auto uOp = use.operation;
+                if (icgOps.contains(uOp)) continue;
+                const auto uk = graph.opKind(uOp);
+                const auto uArgs = graph.opOperands(uOp);
+                if (uk == op::assign && uArgs.size() == 1 && binaryBit(graph, graph.opResults(uOp).front())) {
+                    icgOps.insert(uOp);
+                    latOutQueue.push_back(graph.opResults(uOp).front());
+                } else if ((uk == op::bitAnd || uk == op::logicAnd) && uArgs.size() == 2 &&
+                           canonicalDetectorSignal(graph, uArgs[1 - use.operandIndex], nullptr) == ckVal &&
+                           binaryBit(graph, graph.opResults(uOp).front())) {
+                    icgOps.insert(uOp);
+                    qQueue.push_back(graph.opResults(uOp).front());
+                } else {
+                    patternOk = false;
+                    break;
+                }
+            }
+        }
+        if (!patternOk || qQueue.empty()) continue;
+
+        std::unordered_set<ValueId, ValueIdHash> seenQ;
+        std::unordered_set<OperationId, OperationIdHash> myDetectors;
+        while (patternOk && !qQueue.empty()) {
+            const auto qv = qQueue.back();
+            qQueue.pop_back();
+            if (!seenQ.insert(qv).second) continue;
+            if (protectedVal(qv)) { patternOk = false; break; }
+            for (const auto& use : graph.valueUsers(qv)) {
+                const auto uOp = use.operation;
+                if (icgOps.contains(uOp)) continue;
+                const auto uk = graph.opKind(uOp);
+                const auto uArgs = graph.opOperands(uOp);
+                if (uk == op::assign && uArgs.size() == 1 && binaryBit(graph, graph.opResults(uOp).front())) {
+                    icgOps.insert(uOp);
+                    qQueue.push_back(graph.opResults(uOp).front());
+                } else if (uk == sim::op::edgeDetect &&
+                           readAttribute<std::string>(graph, uOp, "edge") == "posedge" &&
+                           !protectedOp(uOp) && !protectedVal(graph.opResults(uOp).front())) {
+                    myDetectors.insert(uOp);
+                } else {
+                    patternOk = false;
+                    break;
+                }
+            }
+        }
+        if (!patternOk || myDetectors.empty()) continue;
+        if (const auto dDef = graph.valueDef(dVal); dDef && icgOps.contains(dDef)) continue;
+
+        // Verify dVal's backward cone contains only pure operations, constants, and posedge registers.
+        {
+            std::vector<ValueId> stack{dVal};
+            std::unordered_set<ValueId, ValueIdHash> seen;
+            while (!stack.empty()) {
+                const auto cur = stack.back();
+                stack.pop_back();
+                if (!cur || !seen.insert(cur).second) continue;
+                if (cur == ckVal || graph.valueIsInput(cur) || graph.valueIsInout(cur) || external.contains(cur)) {
+                    patternOk = false;
+                    break;
+                }
+                const auto def = graph.valueDef(cur);
+                if (!def) continue;
+                if (icgOps.contains(def)) { patternOk = false; break; }
+                const auto dk = graph.opKind(def);
+                if (dk == op::constant) continue;
+                if (dk == op::latchReadPort || dk == fixedPoint) { patternOk = false; break; }
+                if (dk == op::registerReadPort || dk == op::registerReadArrayPort) {
+                    const auto rSym = readAttribute<std::string>(graph, def, "regSymbol");
+                    const auto rDecl = rSym ? graph.findOperation(*rSym) : OperationId{};
+                    if (!rDecl || nonPosRegs.contains(rDecl)) { patternOk = false; break; }
+                    if (dk == op::registerReadArrayPort) {
+                        const auto ops = graph.opOperands(def);
+                        stack.insert(stack.end(), ops.begin(), ops.end());
+                    }
+                    continue;
+                }
+                if (operationEffect(graph, def) != OpEffect::Pure) { patternOk = false; break; }
+                const auto ops = graph.opOperands(def);
+                stack.insert(stack.end(), ops.begin(), ops.end());
+            }
+        }
+        if (!patternOk) continue;
+
+        // Trace detector pulses through fire OR trees to leaf event consumers.
+        std::vector<OperationId> consumers;
+        std::unordered_set<OperationId, OperationIdHash> seenConsumers;
+        {
+            std::vector<ValueId> fq;
+            std::unordered_set<ValueId, ValueIdHash> seenF;
+            for (const auto det : myDetectors) {
+                const auto pulse = graph.opResults(det).front();
+                if (seenF.insert(pulse).second) fq.push_back(pulse);
+            }
+            while (patternOk && !fq.empty()) {
+                const auto fv = fq.back();
+                fq.pop_back();
+                for (const auto& use : graph.valueUsers(fv)) {
+                    const auto uOp = use.operation;
+                    const auto uk = graph.opKind(uOp);
+                    if (uk == op::bitOr && graph.opOperands(uOp).size() == 2 &&
+                        binaryBit(graph, graph.opResults(uOp).front())) {
+                        const auto res = graph.opResults(uOp).front();
+                        if (protectedVal(res)) { patternOk = false; break; }
+                        if (seenF.insert(res).second) fq.push_back(res);
+                    } else if (use.operandIndex == 0 && isEventConsumer(uOp)) {
+                        if (touchedConsumers.contains(uOp)) { patternOk = false; break; }
+                        if (seenConsumers.insert(uOp).second) consumers.push_back(uOp);
+                    } else {
+                        patternOk = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!patternOk || consumers.empty()) continue;
+
+        // Plan per-consumer enable factor (handling async-reset multi-detector gates soundly).
+        struct ConsumerRewrite {
+            OperationId consumer;
+            std::vector<ValueId> orResetSignals;
+            bool skipEnableFactor = false;
+        };
+        std::vector<ConsumerRewrite> consumerRewrites;
+        consumerRewrites.reserve(consumers.size());
+        const auto existingCkDet = posedgeByRoot.contains(ckVal) ? posedgeByRoot.at(ckVal) : OperationId{};
+        for (const auto consumer : consumers) {
+            const auto cArgs = graph.opOperands(consumer);
+            if (cArgs.size() < 2 || !binaryBit(graph, cArgs[1])) { patternOk = false; break; }
+            std::vector<OperationId> leaves;
+            if (!extractFireDetectors(graph, cArgs[0], leaves)) { patternOk = false; break; }
+            std::vector<ValueId> resets;
+            for (const auto leaf : leaves) {
+                if (myDetectors.contains(leaf) || leaf == existingCkDet) continue;
+                if (readAttribute<std::string>(graph, leaf, "edge") != "posedge") { patternOk = false; break; }
+                const auto rstRoot = canonicalDetectorSignal(graph, graph.opOperands(leaf).front(), nullptr);
+                if (!rstRoot || !binaryBit(graph, rstRoot)) { patternOk = false; break; }
+                resets.push_back(rstRoot);
+            }
+            if (!patternOk) break;
+            ConsumerRewrite plan{consumer, {}, dConst == true};
+            if (!resets.empty() && dConst != true) {
+                bool allDisabledOnReset = true;
+                for (const auto rst : resets) {
+                    std::unordered_map<ValueId, std::optional<Constant>, ValueIdHash> memo;
+                    std::unordered_set<ValueId, ValueIdHash> visiting;
+                    const auto enAtRst = evalUnderBitOne(graph, cArgs[1], rst, memo, visiting);
+                    if (!enAtRst || enAtRst->countOnes() != 0) { allDisabledOnReset = false; break; }
+                }
+                if (!allDisabledOnReset) {
+                    if (graph.opKind(consumer) != sim::op::registerWritePort || cArgs.size() < 3) {
+                        patternOk = false;
+                        break;
+                    }
+                    const auto target = sim::writerTarget(graph, consumer);
+                    if (!target || regWriteCount[target] != 1) { patternOk = false; break; }
+                    for (const auto rst : resets) {
+                        std::unordered_map<ValueId, std::optional<Constant>, ValueIdHash> memo;
+                        std::unordered_set<ValueId, ValueIdHash> visiting;
+                        const auto enAtRst = evalUnderBitOne(graph, cArgs[1], rst, memo, visiting);
+                        const auto dataAtRst = evalUnderBitOne(graph, cArgs[2], rst, memo, visiting);
+                        if (!enAtRst || enAtRst->countOnes() == 0 || !dataAtRst) { patternOk = false; break; }
+                    }
+                    if (!patternOk) break;
+                    plan.orResetSignals = std::move(resets);
+                }
+            }
+            consumerRewrites.push_back(std::move(plan));
+        }
+        if (!patternOk) continue;
+
+        auto u1Type = graph.valueLogicalType(ckVal);
+        u1Type.isSigned = false;
+
+        // Obtain or materialize the unique canonical posedge(ckVal) detector.
+        OperationId ckDetector = existingCkDet;
+        if (!ckDetector) {
+            ckDetector = graph.createTemporaryOperation(sim::op::edgeDetect);
+            const auto pulse = graph.createTemporaryValue(u1Type);
+            graph.replaceOperands(ckDetector, std::span(&ckVal, 1));
+            graph.addResult(ckDetector, pulse);
+            graph.setAttr(ckDetector, "edge", std::string("posedge"));
+            graph.setAttr(ckDetector, "prevInit", std::string("1'h0"));
+            graph.setAttr(ckDetector, "sampleScope", std::string("event-round"));
+            graph.setAttr(ckDetector, "historyUpdate", std::string("unconditional"));
+            core::detail::mergeFirrtlProvenance(graph, ckDetector, wOp, true);
+            posedgeByRoot.emplace(ckVal, ckDetector);
+        }
+
+        const auto asUnsignedBit = [&](ValueId v, OperationId origin) {
+            if (!graph.valueSigned(v)) return v;
+            return addWriteExpression(graph, op::assign, u1Type, {v}, origin, wOp);
+        };
+        const ValueId dUnsigned = asUnsignedBit(dVal, wOp);
+
+        for (const auto& plan : consumerRewrites) {
+            touchedConsumers.insert(plan.consumer);
+            if (plan.skipEnableFactor) continue;
+            ValueId factor = dUnsigned;
+            for (const auto rst : plan.orResetSignals)
+                factor = addWriteExpression(graph, op::bitOr, u1Type, {factor, asUnsignedBit(rst, plan.consumer)},
+                                            plan.consumer, wOp);
+            const auto oldEn = graph.opOperands(plan.consumer)[1];
+            const LogicalType enType = graph.valueLogicalType(oldEn);
+            ValueId newEn;
+            if (constantBit1(graph, oldEn) == true) {
+                newEn = enType.isSigned ? addWriteExpression(graph, op::assign, enType, {factor}, plan.consumer, wOp)
+                                        : factor;
+            } else {
+                const auto uEn = asUnsignedBit(oldEn, plan.consumer);
+                const auto conj = addWriteExpression(graph, op::bitAnd, u1Type, {uEn, factor}, plan.consumer, wOp);
+                newEn = enType.isSigned ? addWriteExpression(graph, op::assign, enType, {conj}, plan.consumer, wOp)
+                                        : conj;
+            }
+            graph.replaceOperand(plan.consumer, 1, newEn);
+        }
+
+        for (const auto det : myDetectors) {
+            if (det != ckDetector) {
+                pending.push_back(graph.opOperands(det).front());
+                collectEventSources(graph, sources, ckDetector, det);
+                replacements.emplace(det, ckDetector);
+            }
+        }
+        pending.insert(pending.end(), deadReaderUses.begin(), deadReaderUses.end());
+        pending.push_back(wEn);
+        pending.push_back(wData);
+        pending.push_back(wMask);
+        if (!graph.eraseOpUnchecked(wOp))
+            throw std::runtime_error("Cannot erase folded clock-gate latch writer");
+        for (const auto rOp : entry.readers) {
+            graph.eraseAttr(rOp, "latchSymbol");
+            graph.setOpKind(rOp, op::constant);
+            graph.setAttr(rOp, "constValue", std::string("1'h0"));
+            pending.push_back(graph.opResults(rOp).front());
+        }
+        if (!graph.eraseOpUnchecked(entry.decl))
+            throw std::runtime_error("Cannot erase folded clock-gate latch declaration");
+        ++folded;
+    }
+
+    if (!folded) return false;
+    std::vector<ValueId> obsolete;
+    applyDetectorReplacements(graph, replacements, obsolete, sources, options.keepDeclared);
+    reclaimStateOperands(graph, std::move(pending), options.keepDeclared);
+    stats.unread += folded;
+    return true;
 }
 
 bool optimizeStateWrites(Graph& graph, std::size_t threads, const StateOptions& options,

@@ -64,6 +64,8 @@ struct Options {
     Step step;
     std::size_t threads = 1;
     std::optional<PartitionMode> partitionMode;
+    std::optional<std::size_t> simThreads;
+    std::optional<ThreadsDpi> threadsDpi;
     std::optional<std::size_t> capacity;
     bool unboundedSameSource = false;
     bool exactWakeSources = false;
@@ -226,6 +228,21 @@ void writeStats(const std::filesystem::path& path, const Graph& graph, const Sch
            << ",\n  \"mixed_group_writes\": " << stats.mixedGroupWrites
            << ",\n  \"singleton_group_writes\": " << stats.singletonGroupWrites
            << ",\n  \"nba_group_writes\": " << stats.nbaGroupWrites;
+    if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
+        uint64_t cost = 0;
+        for (auto node : schedule.compute) cost += computeNodeCost(graph, schedule.nodes[node]);
+        output << ",\n  \"compute_cost\": " << cost;
+    }
+    if (const auto& plan = schedule.mtasks) {
+        output << ",\n  \"mtask_schedule\": {\"sim_threads\": " << plan->simThreads
+               << ", \"tasks\": " << plan->tasks.size() << ", \"total_cost\": " << plan->totalCost
+               << ", \"critical_path_cost\": " << plan->criticalPathCost
+               << ", \"parallelism\": " << (plan->criticalPathCost ?
+                      static_cast<double>(plan->totalCost) / plan->criticalPathCost : 0.0)
+               << ", \"max_thread_cost\": " << plan->maxThreadCost
+               << ", \"dag_edges\": " << plan->dagEdges
+               << ", \"cross_thread_waits\": " << plan->crossThreadWaits << "}";
+    }
     if (!schedule.decodeFamilies.empty()) {
         std::size_t comparisons = 0;
         for (const auto& family : schedule.decodeFamilies)
@@ -377,6 +394,7 @@ public:
             if (options_.step == Step::Cones) {
                 Schedule schedule;
                 schedule.partitionMode = options_.partitionMode.value_or(PartitionMode::Legacy);
+                configureThreads(schedule, schedule.partitionMode);
                 schedule.capacity = options_.capacity.value_or(
                     schedule.partitionMode == PartitionMode::EventTwoLayer ? 1 : defaultCapacity);
                 schedule.eventContract = options_.eventContract.value_or(
@@ -419,6 +437,7 @@ public:
                         mode == previousMode && capacity == schedule.capacity
                             ? schedule.eventContract : mode == PartitionMode::EventTwoLayer && capacity > 1);
                     checkEventConfiguration(mode, capacity, eventContract, schedule.cones.activityDrivenOutputs);
+                    configureThreads(schedule, mode);
                     if (options_.duplication.epsilon > 0 &&
                         (mode != PartitionMode::EventTwoLayer || guideModel.sampleCount()))
                         throw std::invalid_argument("Stage-two merge -epsilon requires zero-sample event-two-layer");
@@ -643,7 +662,7 @@ public:
                          options_.structureOutput.empty() && !options_.crossNodeValues);
                     if (!options_.effectCensusOutput.empty() && censusOnly) {
                         const auto capture = [&](const Cones& cones) {
-                            return writeEffectCensus(options_.effectCensusOutput, graph, cones, cached != nullptr);
+                            return writeEffectCensus(options_.effectCensusOutput, graph, cones, schedule, cached != nullptr);
                         };
                         auto snapshot = schedule.cones.activityDrivenOutputs
                             ? capture(classifyConesForAnalysis(graph, options_.threads, false,
@@ -736,6 +755,14 @@ private:
     static ScheduleCheck scheduleCheck(const Schedule& schedule)
     {
         return schedule.partitionMode == PartitionMode::EventTwoLayer ? ScheduleCheck::Events : ScheduleCheck::Legacy;
+    }
+
+    void configureThreads(Schedule& schedule, PartitionMode mode) const {
+        const auto count = options_.simThreads.value_or(schedule.simThreads);
+        if (count > 1 && mode != PartitionMode::EventTwoLayer)
+            throw std::invalid_argument("-sim-threads > 1 requires -partition-mode=event-two-layer");
+        schedule.simThreads = count;
+        schedule.threadsDpi = options_.threadsDpi.value_or(schedule.threadsDpi);
     }
 
     static void checkEventConfiguration(PartitionMode mode, std::size_t capacity, bool eventContract,
@@ -1293,6 +1320,17 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 (value == "0" || value == "1")) {
                 options.activityDrivenOutputs = (value == "1");
                 continue;
+            }
+            if (options.step == Step::Cones || options.step == Step::Partition) {
+                std::size_t count = 0;
+                if (key == "-sim-threads" && parsePositive(value, count, 256)) {
+                    options.simThreads = count;
+                    continue;
+                }
+                if (key == "-threads-dpi" && (value == "none" || value == "all")) {
+                    options.threadsDpi = value == "all" ? ThreadsDpi::All : ThreadsDpi::None;
+                    continue;
+                }
             }
             if (key == "-capacity" && (options.step == Step::Cones || options.step == Step::Partition)) {
                 std::size_t capacity = 0;

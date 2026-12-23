@@ -439,6 +439,7 @@ void generateDecoderRows(std::ostream& out)
     const auto empty = render();
     require(empty.find("readers") == empty.npos, "No notifications expected without readers");
     out << R"(struct DecoderRows {
+    using Sync = grh_runtime::Sync<false>;
     std::size_t grh_decode_selected_[1]{};
     std::uint8_t values[3]{}, active_[8]{}, pendingByte{}, eligibleByte{};
     unsigned calls{};
@@ -478,7 +479,7 @@ void generateSharedRows(std::ostream& out)
                          "{\nauto next = static_cast<std::uint16_t>((grh_v1 | 0x100ULL));\n"
                          "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != grh_storage_13[1]);\n"
                          "grh_storage_13[1] = next;\n"
-                         "active_[1] |= static_cast<std::uint8_t>(change_bit << 4);\n}\n"
+                         "Sync::orByte(active_[1], static_cast<std::uint8_t>(change_bit << 4));\n}\n"
                          "pendingByte |= static_cast<std::uint8_t>(grh_v0 << 3);\n";
     const std::array fields{rows::RowField{0, 0, 700}, rows::RowField{1, 1500, 1501},
                             rows::RowField{2, 657, 1357}};
@@ -504,9 +505,9 @@ void generateSharedRows(std::ostream& out)
     outside[0].maximum = 1600;
     reject(body + publish, outside, budget);
     reject(body + publish, std::span(fields).subspan(1), budget);
-    reject(body + publish + "active_[7] |= external();\n", fields, budget);
+    reject(body + publish + "Sync::orByte(active_[7], external());\n", fields, budget);
     reject(body + publish + "pendingByte |= grh_v1;\n", fields, budget);
-    reject(body + publish + "active_[7] |= (grh_storage_12[1] = 0);\n", fields, budget);
+    reject(body + publish + "Sync::orByte(active_[7], (grh_storage_12[1] = 0));\n", fields, budget);
     for (auto invalid : {"p.f2", "grh_state_3[0][0]", "grh_storage_12[p.f2]", "grh_storage_12[0]++",
                          "grh_storage_12[012]", "grh_storage_12[18446744073709551616]",
                          "grh_storage_12[static_cast<std::size_t>(p.f02)]", "grh_v01",
@@ -614,7 +615,7 @@ void generateSharedRows(std::ostream& out)
         rows::packByteStores(model, code, storeFields);
         require(code == changed, "Packing must stop at a different mask, source or state");
     }
-    out << "struct SharedRows {\nstruct Params { std::size_t f0, f1, f2; };\n";
+    out << "struct SharedRows {\nusing Sync = grh_runtime::Sync<false>;\nstruct Params { std::size_t f0, f1, f2; };\n";
     for (const auto& member : model.privateMembers) out << member << '\n';
     out << "void evaluate(Params p, std::uint8_t& pendingByte) {\n" << row << "}\n"
         << "bool write(Params p) {\nstd::uint8_t grh_v0 = 0;\n" << packed << "return grh_v0;\n}\n};\n";

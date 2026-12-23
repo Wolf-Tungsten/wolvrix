@@ -66,6 +66,7 @@ struct Skeleton {
     std::string fileStem;
     std::vector<std::string> publicMembers;
     std::vector<std::string> privateMembers;
+    std::size_t simThreads = 1;
     bool snapshot = false;
     std::vector<std::string> snapshotFields;
     std::vector<std::string> declarations;

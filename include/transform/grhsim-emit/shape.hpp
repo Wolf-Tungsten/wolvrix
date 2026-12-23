@@ -102,6 +102,10 @@ struct ActivityPlan {
     ValueBlocks eventValueBlocks;
     StateBlocks eventStateBlocks;
     std::size_t eventBlockCount = 0;
+    struct EventLane {
+        std::size_t firstWord, count;
+    };
+    std::vector<EventLane> eventLanes; // Shared prefix, then private sequences.
     ValueBlocks outputValueBlocks, outputPortBlocks;
     StateBlocks outputStateBlocks;
     std::unordered_set<core::ValueId, core::ValueIdHash> outputDefinitions;
@@ -117,6 +121,13 @@ struct ActivityPlan {
     PublicationStats publications;
     bool eventTwoLayer = false;
     bool gsimByteDispatch = false;
+    bool parallel = false;
+    std::vector<bool> orderedByte;
+    std::vector<std::size_t> taskEnd; // Exclusive MTask end for each dense slot.
+    std::unordered_map<core::OperationId, std::uint32_t, core::OperationIdHash> effectRank;
+    std::string countPerf(std::string_view field) const;
+    std::string rearm(std::size_t slot) const;
+    std::string requestFlag(std::string field, std::string condition = {}) const;
     bool preciseRoundContinuation = false;
     bool observableEventPulses = false;
     bool dynamicCounts = false;

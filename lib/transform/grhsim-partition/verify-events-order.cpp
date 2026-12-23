@@ -1,4 +1,5 @@
 #include "verify-events.hpp"
+#include "effect-census.hpp"
 
 #include "core/attributes.hpp"
 #include "dialect/grh/ops.hpp"
@@ -61,7 +62,8 @@ public:
         checkStateOrderAndActivation();
         OperationId previous;
         for (const auto operation : orderedEffects(graph_)) {
-            if (computePosition(operation) == noNode)
+            if (computePosition(operation) == noNode ||
+                (schedule_.simThreads > 1 && relaxEffectOrder(graph_, operation, schedule_.threadsDpi)))
                 continue;
             if (previous && computePosition(previous) >= computePosition(operation))
                 reportEdge("external-effect-order", previous, operation);

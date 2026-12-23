@@ -13,6 +13,7 @@ using namespace core;
 using Rows = std::vector<int64_t>;
 constexpr int64_t version = 2;
 constexpr int64_t nodeRowMarker = -1;
+constexpr int64_t threadsMarker = -2;
 constexpr int64_t eventKindBase = static_cast<int64_t>(NodeKind::Call) + 1;
 constexpr std::string_view epsilonKey = "grhsim.partition.epsilon";
 constexpr std::string_view duplicateCountsKey = "grhsim.partition.duplicate-counts";
@@ -138,6 +139,9 @@ private:
 void publishSchedule(Graph& graph, const Schedule& schedule)
 {
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
+    if (!schedule.simThreads || schedule.simThreads > 256 || (schedule.simThreads > 1 && !eventTwoLayer) ||
+        (schedule.mtasks && (schedule.simThreads == 1 || schedule.mtasks->simThreads != schedule.simThreads)))
+        throw std::invalid_argument("Invalid stage-two simulation thread configuration");
     if (schedule.eventContract && !eventTwoLayer)
         throw std::invalid_argument("Stage-two event contraction requires event-two-layer mode");
     if (eventTwoLayer && !schedule.capacity)
@@ -225,6 +229,28 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         rows.push_back(operation(copy.original));
         rows.push_back(operation(copy.copy));
         rows.push_back(encodeNode(copy.destination));
+    }
+    if (schedule.simThreads > 1 || schedule.threadsDpi != ThreadsDpi::None) {
+        rows.push_back(threadsMarker);
+        rows.push_back(static_cast<int64_t>(schedule.simThreads));
+        rows.push_back(static_cast<int64_t>(schedule.threadsDpi));
+        rows.push_back(schedule.mtasks.has_value());
+        if (const auto& plan = schedule.mtasks) {
+            rows.push_back(plan->criticalPathCost);
+            rows.push_back(plan->dagEdges);
+            rows.push_back(plan->tasks.size());
+            for (const auto& task : plan->tasks) {
+                rows.push_back(task.thread);
+                rows.push_back(task.slotCount);
+                rows.push_back(task.cost);
+                rows.push_back(task.hasTop);
+                rows.push_back(task.waits.size());
+                for (const auto& wait : task.waits) {
+                    rows.push_back(wait.thread);
+                    rows.push_back(wait.step);
+                }
+            }
+        }
     }
     if (schedule.decodeFamilies.empty()) {
         graph.eraseMetadata(decodeKey);
@@ -492,6 +518,55 @@ Schedule readSchedule(const Graph& graph)
         return boundary;
     });
     result.copies = reader.list<Copy>([&] { return Copy{readOperation(), readOperation(), readNode()}; });
+    if (reader.nextIs(threadsMarker)) {
+        reader.next();
+        result.simThreads = reader.size();
+        const auto dpi = reader.size();
+        const auto planned = reader.size();
+        if (!result.simThreads || result.simThreads > 256 || dpi > 1 || planned > 1 ||
+            (result.simThreads > 1 && !eventTwoLayer) || (planned && result.simThreads == 1))
+            throw std::invalid_argument("Invalid stage-two simulation thread configuration");
+        result.threadsDpi = static_cast<ThreadsDpi>(dpi);
+        if (planned) {
+            auto& plan = result.mtasks.emplace();
+            plan.simThreads = result.simThreads;
+            plan.criticalPathCost = reader.size();
+            plan.dagEdges = reader.size();
+            std::vector<uint32_t> steps(plan.simThreads);
+            std::vector<uint64_t> work(plan.simThreads);
+            std::size_t slot = 0;
+            const auto count = reader.listSize();
+            for (std::size_t i = 0; i < count; ++i) {
+                auto& task = plan.tasks.emplace_back();
+                const auto thread = reader.size();
+                task.slotCount = reader.size();
+                task.cost = reader.size();
+                const auto top = reader.size();
+                if (thread >= plan.simThreads || top > 1 || !task.cost || !task.slotCount ||
+                    task.slotCount > result.compute.size() - slot)
+                    throw std::invalid_argument("Invalid stage-two MTask");
+                task.id = i;
+                task.thread = thread;
+                task.hasTop = top;
+                task.slotBegin = slot;
+                slot += task.slotCount;
+                task.waits = reader.list<MTaskWait>([&] {
+                    const auto producer = reader.size();
+                    const auto step = reader.size();
+                    if (producer >= steps.size() || producer == thread || !step || step > steps[producer])
+                        throw std::invalid_argument("Invalid stage-two MTask wait");
+                    return MTaskWait{static_cast<uint32_t>(producer), static_cast<uint32_t>(step)};
+                });
+                task.step = ++steps[thread];
+                plan.crossThreadWaits += task.waits.size();
+                plan.totalCost += task.cost;
+                work[thread] += task.cost;
+            }
+            if (slot != result.compute.size())
+                throw std::invalid_argument("Incomplete stage-two MTask schedule");
+            plan.maxThreadCost = std::ranges::max(work);
+        }
+    }
     reader.finish();
     const auto decodeEntry = std::ranges::find(metadata, decodeKey, &AttrKV::key);
     if (decodeEntry != metadata.end()) {

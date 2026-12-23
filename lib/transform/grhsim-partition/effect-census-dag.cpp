@@ -2388,7 +2388,8 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
         auto nba = std::move(pending.front());
         pending.pop_front();
         const auto aggregation = collectEffectAggregation(graph, schedule.cones, analysis, nullptr, nba,
-                                                          semanticOwnership != nullptr);
+                                                          semanticOwnership != nullptr, schedule.simThreads,
+                                                          schedule.threadsDpi);
         const auto ownership = formEventNodes(graph, schedule, analysis, aggregation, nba);
         auto dag = buildDag(graph, analysis, aggregation, ownership.ownerByOp,
                             ownership.representatives.size(), nullptr, schedule.eventContract || schedule.exactWakeSources);

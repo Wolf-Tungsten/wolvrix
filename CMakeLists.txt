@@ -182,6 +182,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/duplicate.cpp
     lib/transform/grhsim-partition/order.cpp
     lib/transform/grhsim-partition/local.cpp
+    lib/transform/grhsim-partition/mtask.cpp
     lib/transform/grhsim-partition/partition.cpp
     lib/transform/grhsim-partition/passes.cpp
     lib/transform/grhsim-partition/structure.cpp
@@ -607,6 +608,23 @@ register_test_exe(grhsim-partition-verify-test)
 add_executable(grhsim-partition-verify-events-test tests/transform/test_grhsim_partition_verify_events.cpp)
 target_link_libraries(grhsim-partition-verify-events-test PRIVATE wolvrix-lib)
 register_test_exe(grhsim-partition-verify-events-test)
+
+add_executable(grhsim-mtask-schedule-test tests/transform/test_grhsim_mtask_schedule.cpp)
+target_link_libraries(grhsim-mtask-schedule-test PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-mtask-schedule-test PRIVATE
+    WOLVRIX_GRHSIM_MTASK_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-mtask")
+register_test_exe(grhsim-mtask-schedule-test)
+
+if(TARGET wolvrix-libfst)
+    add_executable(grhsim-multithread-exec tests/emit/test_grhsim_multithread_exec.cpp)
+    target_link_libraries(grhsim-multithread-exec PRIVATE wolvrix-lib)
+    target_compile_definitions(grhsim-multithread-exec PRIVATE
+        WOLVRIX_MT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/emit/data/mt"
+        WOLVRIX_MT_FST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src"
+        WOLVRIX_MT_FST_LIBRARY="$<TARGET_FILE:wolvrix-libfst>"
+        WOLVRIX_MT_ARTIFACTS="${CMAKE_BINARY_DIR}/artifacts")
+    register_test_exe(grhsim-multithread-exec)
+endif()
 
 add_executable(grhsim-partition-interpreter-test tests/transform/test_grhsim_partition_interpreter.cpp)
 target_link_libraries(grhsim-partition-interpreter-test PRIVATE wolvrix-lib)

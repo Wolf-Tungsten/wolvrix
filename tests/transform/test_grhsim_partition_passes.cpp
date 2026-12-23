@@ -2978,7 +2978,7 @@ void testEventConstantWrites()
             remote.find("active_[") == remote.npos &&
             activity.publishWord({1, 257}, 0, {}, {}).starts_with("activateWord(1, "),
             "Cross-word masks spanning two bytes require one word update");
-    require(activity.publishWord({1, 1ULL << 63}, 0, {}, {}) == "active_[15] |= 128U;\n",
+    require(activity.publishWord({1, 1ULL << 63}, 0, {}, {}) == "Sync::orByte(active_[15], 128U);\n",
             "Constant publication did not use a byte immediate");
 }
 
@@ -3063,7 +3063,7 @@ void testEventSingleLeafCommit()
                         code.find("cell = ") != code.npos && code.find("if (next !=") == code.npos &&
                         code.find("auto& next") == code.npos &&
                         (code.find("next != cell") != code.npos) == observed &&
-                        (code.find("need_output_ |= (change_mask != 0)") != code.npos) == observed,
+                        (code.find("Sync::orFlag(need_output_, (change_mask != 0))") != code.npos) == observed,
                         "Single-leaf store must mask only observable changes: " + code);
             }
             continue;
@@ -3077,7 +3077,7 @@ void testEventSingleLeafCommit()
                 "Invalid ordered cell notifications");
         require(groups.size() == 1 && groups.front().operations.size() == writes && !groups.front().allCommits &&
                 !groups.front().target.outputBlocks.empty() &&
-                shape.nodeEpilogues[node].find("need_output_ |= (grh_chg_") != std::string::npos &&
+                shape.nodeEpilogues[node].find("Sync::orFlag(need_output_, (grh_chg_") != std::string::npos &&
                 shape.nodeEpilogues[node].find("if (grh_chg_") == std::string::npos,
                 "Repeated guarded cells should share one masked output notification");
         auto& code = std::ranges::find(body, write, &emit::Statement::operation)->code;
@@ -3356,11 +3356,11 @@ void testStickyEnablePlan()
         if (test != Case::Direct) {
             if (test != Case::Mask)
                 require(shape.nodePrologues[0].starts_with("if (") &&
-                        shape.nodePrologues[0].find("active_[0] |= 2U;") != std::string::npos,
+                        shape.nodePrologues[0].find("Sync::orByte(active_[0], 2U);") != std::string::npos,
                         label + " requires reactivation outside the original write guards");
             continue;
         }
-        require(shape.privateWrites.contains(0) && shape.nodeEpilogues[0].ends_with("active_[0] |= 2U;\n") &&
+        require(shape.privateWrites.contains(0) && shape.nodeEpilogues[0].ends_with("Sync::orByte(active_[0], 2U);\n") &&
                 shape.nodePrologues[0].find("if (") == std::string::npos, "Reuse the single guard");
         for (const auto& fallback : {build(false, false, false, false, 64), build(true, true, false, false, 64),
                                      build(true, false, true, false, 64), build(true, false, false, true, 64),
@@ -3533,7 +3533,7 @@ void testStickyWriteRanges()
     require(!ordinary.privateWrites.at(0).index.empty(), "The control case must support a write range filter");
     const auto sticky = build(true);
     require(sticky.activity.stickyEnable.contains(0) && !sticky.privateWrites.contains(0) &&
-            sticky.nodePrologues[0].find("active_[0] |= 1U;") != std::string::npos &&
+            sticky.nodePrologues[0].find("Sync::orByte(active_[0], 1U);") != std::string::npos &&
             partition::verifyShape(g, schedule, sticky, 1, &local).empty(),
             "An out-of-range index must not consume a sticky bit before it rearms");
 }
@@ -4032,11 +4032,11 @@ void testForwardByteTableRanges()
     require(first.ends_with("activateValue(0, 1, 9);\n") && countText(first, "activateValue(") == 1 &&
             last.ends_with("activateValue(0, 0, 8);\n") && countText(last, "activateValue(") == 1 &&
             middle.ends_with("activateValue(0, 0, 4);\nactivateValue(0, 5, 9);\n") &&
-            countText(middle, "pendingByte |=") == 1 && countText(middle, "active_[72] |=") == 1 &&
+            countText(middle, "pendingByte |=") == 1 && countText(middle, "Sync::orByte(active_[72],") == 1 &&
             middle.find("eligibleByte") != std::string::npos && plan.valueTableChanged(0) == full,
             "Each publisher must handle its own byte once and skip only its word in the shared row");
     const auto backward = plan.valueTableChanged(1, 9 * emit::activityWordBits + 1);
-    require(backward.find("again |= (") != std::string::npos &&
+    require(backward.find("again |= Sync::orBackwardByte(") != std::string::npos &&
             backward.ends_with("again |= activateBackwardValue(1, 9);\n"),
             "Backward rows must retain local continuation and the checked table loop");
     emit::Skeleton model;
@@ -4925,7 +4925,7 @@ void testEventActivityPlanRoundTrip()
                 require(code.find("__builtin_expect(hasByteActivity<7>(1U), 0)") != code.npos &&
                         code.find("compute_shared_bytes_0(1U, 7U, kSharedParams_0 + 7") != code.npos &&
                         code.find("!(grh_byte & 7U) && !hasActivity(grh_byte >> 3)") != code.npos &&
-                        code.find("active_[grh_byte] = 0;") != code.npos &&
+                        code.find("Sync::clearByte(active_[grh_byte], 255);") != code.npos &&
                         code.find("grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))]") != code.npos &&
                         code.find("grh_m &= grh_m - 1U;") != code.npos,
                         "A wake into a later byte must retain live reads");
@@ -4998,8 +4998,8 @@ void testEventActivityPlanRoundTrip()
                     body += "{\nconst auto next = grh_l_11;\n"
                         "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != " + state + ");\n" +
                         (mode == TagCase::OtherStore ? "grh_state_2[0]" : state) + " = next;\n" +
-                        "active_[" + std::to_string(slot + 100) + "] |= change_bit;\n";
-                    if (mode != TagCase::OneTarget) body += "active_[99] |= static_cast<std::uint8_t>(change_bit << 1);\n";
+                        "Sync::orByte(active_[" + std::to_string(slot + 100) + "], change_bit);\n";
+                    if (mode != TagCase::OneTarget) body += "Sync::orByte(active_[99], static_cast<std::uint8_t>(change_bit << 1));\n";
                     body += "}\n";
                     test.nodes[node] = {{{}, std::move(body)}};
                     test.nodeSegments[node] = {};
@@ -5159,9 +5159,9 @@ void testEventActivityPlanRoundTrip()
                         flag + " |= static_cast<std::uint8_t>(" + next + " != " + state + ");\n" +
                         state + " = " + next + ";\n";
                 }
-                body += "active_[99] |= " + (slot % 8 ? "static_cast<std::uint8_t>(" + flag +
-                    " << " + std::to_string(slot % 8) + ")" : flag) + ";\n";
-                if (multiple) body += "active_[100] |= static_cast<std::uint8_t>(-" + flag + ") & 3U;\n";
+                body += "Sync::orByte(active_[99], " + (slot % 8 ? "static_cast<std::uint8_t>(" + flag +
+                    " << " + std::to_string(slot % 8) + ")" : flag) + ");\n";
+                if (multiple) body += "Sync::orByte(active_[100], static_cast<std::uint8_t>(-" + flag + ") & 3U);\n";
                 test.nodes[node] = {{{}, body}};
                 test.nodeSegments[node] = {};
                 test.nodePrologues[node].clear();
@@ -5173,9 +5173,9 @@ void testEventActivityPlanRoundTrip()
                 for (const auto& statement : function.statements) code += statement.code;
             require(code.find("takeByteActivity<3>(1)") != code.npos &&
                     countText(code, "compute_shared_mask_0(grh_bits, kSharedParams_0 + 0)") == 1 &&
-                    code.find("active_[99] |= static_cast<std::uint8_t>(-grh_v") != code.npos,
+                    code.find("Sync::orByte(active_[99], static_cast<std::uint8_t>(-grh_v") != code.npos,
                     "Grouped commits for bits 0..7 must use one contiguous parameter table");
-            require((code.find("if (grh_v0) {\nactive_[99]") != code.npos) == multiple,
+            require((code.find("if (grh_v0) {\nSync::orByte(active_[99]") != code.npos) == multiple,
                     "Only multiple grouped notifications should use a shared change guard");
         };
         if (!counts && !detail::firrtlProvenanceEnabled()) {

@@ -79,7 +79,7 @@ bool isLocalOperand(const EffectCensusSnapshot& snapshot, OperationId user, Valu
 } // namespace
 
 EffectCensusSnapshot writeEffectCensus(const std::filesystem::path& path, const core::Graph& graph,
-                                       const Cones& cones, bool captureForBaseline)
+                                       const Cones& cones, const Schedule& schedule, bool captureForBaseline)
 {
     const auto identities = collectDetectorIdentities(graph);
     const auto analysis = analyzeEvents(graph, cones, &identities);
@@ -89,7 +89,8 @@ EffectCensusSnapshot writeEffectCensus(const std::filesystem::path& path, const 
     field(writer, "schema_version", 1);
     writer.writeProperty("top");
     writer.writeValue(graph.symbol());
-    auto aggregation = collectEffectAggregation(graph, cones, analysis, &writer);
+    auto aggregation = collectEffectAggregation(graph, cones, analysis, &writer, {}, false,
+                                                schedule.simThreads, schedule.threadsDpi);
     const auto semanticOwners = collectSemanticOwnersForCensus(graph, cones);
     const auto owners = writeEffectDag(writer, graph, cones, analysis, aggregation, semanticOwners);
     writer.endObject();

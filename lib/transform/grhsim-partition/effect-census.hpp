@@ -69,9 +69,11 @@ struct EffectCensusSnapshot {
 void writeCensusOperation(slang::JsonWriter& writer, const core::Graph& graph,
                           core::OperationId operation);
 std::vector<std::uint32_t> collectSemanticOwnersForCensus(const core::Graph& graph, const Cones& cones);
+bool relaxEffectOrder(const core::Graph& graph, core::OperationId op, ThreadsDpi threadsDpi);
 EffectAggregation collectEffectAggregation(const core::Graph& graph, const Cones& cones,
                                            const EventAnalysis& analysis, slang::JsonWriter* writer = nullptr,
-                                           std::span<const core::OperationId> nba = {}, bool recordMergeRules = false);
+                                           std::span<const core::OperationId> nba = {}, bool recordMergeRules = false,
+                                           std::size_t simThreads = 1, ThreadsDpi threadsDpi = ThreadsDpi::None);
 void partitionEventNodes(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                          const guide::Model& model, std::ostream* semanticOwnership);
 EventGuideMetrics collectEventGuideMetrics(const core::Graph& graph, const Schedule& schedule,
@@ -81,7 +83,7 @@ std::vector<std::uint32_t> writeEffectDag(slang::JsonWriter& writer, const core:
                                          const EffectAggregation& aggregation,
                                          std::span<const std::uint32_t> semanticOwnerByOp);
 EffectCensusSnapshot writeEffectCensus(const std::filesystem::path& path, const core::Graph& graph,
-                                       const Cones& cones, bool captureForBaseline);
+                                       const Cones& cones, const Schedule& schedule, bool captureForBaseline);
 std::filesystem::path writeEffectCensusBaseline(const std::filesystem::path& path, const core::Graph& graph,
                                                 const Schedule& schedule, const EffectCensusSnapshot& snapshot);
 

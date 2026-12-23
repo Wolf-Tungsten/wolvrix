@@ -101,6 +101,7 @@ inline constexpr std::string_view writeGroupAttr = "grhsim.simplify.state.write-
 bool isAlwaysEnabled(const core::Graph& graph, core::ValueId enable);
 bool optimizeStateWrites(core::Graph& graph, std::size_t threads,
                          const StateOptions& options, bool preserveRounds, StateStats& stats);
+bool foldClockGates(core::Graph& graph, const StateOptions& options, StateStats& stats);
 bool splitStateArrays(core::Graph& graph, const StateOptions& options, StateStats& stats);
 bool optimizeStateDeclarations(core::Graph& graph, std::size_t threads,
                                const StateOptions& options, bool preserveRounds, StateStats& stats);

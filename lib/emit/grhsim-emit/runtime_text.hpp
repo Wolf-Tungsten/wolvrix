@@ -1,6 +1,7 @@
 #ifndef WOLVRIX_EMIT_GRHSIM_EMIT_RUNTIME_TEXT_HPP
 #define WOLVRIX_EMIT_GRHSIM_EMIT_RUNTIME_TEXT_HPP
 
+#include <string>
 #include <string_view>
 
 namespace wolvrix::lib::transform::emit {
@@ -27,6 +28,243 @@ inline constexpr std::string_view runtimeHeader = R"GRHSIM(
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <atomic>
+#if GRHSIM_SIM_THREADS > 1
+#include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+
+#endif
+
+namespace grh_runtime {
+
+template <bool Parallel>
+struct Sync {
+    static std::uint8_t loadByte(const std::uint8_t& b) {
+        if constexpr (!Parallel) return b;
+        else return std::atomic_ref<const std::uint8_t>(b).load(std::memory_order_relaxed);
+    }
+    static void clearByte(std::uint8_t& b, std::uint8_t mask) {
+        if constexpr (!Parallel) b &= ~mask;
+        // A full-byte owner cannot overlap a producer for any bit.
+        else if (mask == 0xff) std::atomic_ref(b).store(0, std::memory_order_relaxed);
+        else std::atomic_ref(b).fetch_and(static_cast<std::uint8_t>(~mask), std::memory_order_relaxed);
+    }
+    // Producers cannot overlap the consumer's clear of these bits.
+    static std::uint8_t orByte(std::uint8_t& b, std::uint8_t v) {
+        if constexpr (!Parallel) {
+            const auto old = b;
+            b |= v;
+            return old;
+        } else {
+            if (!v) return 0;
+            return std::atomic_ref(b).fetch_or(v, std::memory_order_relaxed);
+        }
+    }
+    static bool orBackwardByte(std::uint8_t& b, std::uint8_t v, std::uint8_t back) {
+        if constexpr (!Parallel) {
+            const bool hit = (v & ~b & back) != 0;
+            b |= v;
+            return hit;
+        } else {
+            if (!v) return false;
+            const auto old = std::atomic_ref(b).fetch_or(v, std::memory_order_relaxed);
+            return (v & ~old & back) != 0;
+        }
+    }
+    static void setFlag(bool& f) {
+        if constexpr (!Parallel) f = true;
+        else {
+            auto ref = std::atomic_ref(f);
+            if (!ref.load(std::memory_order_relaxed)) ref.store(true, std::memory_order_relaxed);
+        }
+    }
+    static void orFlag(bool& f, bool cond) {
+        if constexpr (!Parallel) f |= cond;
+        else if (cond) setFlag(f);
+    }
+    static void orDirty(std::uint64_t& w, std::uint64_t mask) {
+        if constexpr (!Parallel) w |= mask;
+        else if (mask) {
+            auto ref = std::atomic_ref(w);
+            if ((ref.load(std::memory_order_relaxed) & mask) != mask)
+                ref.fetch_or(mask, std::memory_order_relaxed);
+        }
+    }
+};
+
+#if GRHSIM_SIM_THREADS > 1
+class ThreadPool {
+    static constexpr std::uint32_t DONE = UINT32_MAX;
+    struct alignas(64) ProgressLine {
+        std::atomic<std::uint64_t> step{0};
+        bool again = false;
+        std::exception_ptr error;
+    };
+    using FnPtr = bool (*)(void*, std::uint32_t);
+    std::vector<ProgressLine> progress_;
+    std::vector<std::thread> workers_;
+    unsigned spins_ = 200000;
+    FnPtr fn_ = nullptr;
+    void* self_ = nullptr;
+    std::uint64_t epoch_ = 0;
+    alignas(64) std::atomic<std::uint64_t> command_{0};
+    alignas(64) std::atomic<std::uint32_t> parked_{0};
+    std::atomic<bool> holdWorkers_{false};
+    bool inSession_ = false;
+    bool sessionWoken_ = false;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+#if defined(__linux__)
+    cpu_set_t original_{};
+    bool pinned_ = false;
+    pthread_t caller_ = pthread_self();
+#endif
+
+    static void pause() {
+#if defined(__x86_64__) || defined(__i386__)
+        _mm_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    void worker(std::uint32_t t);
+    void dispatch(std::uint32_t mode);
+    void stop();
+    void invoke(std::uint32_t t) {
+        progress_[t].again = false;
+        progress_[t].error = {};
+        try {
+            finishThread(t, fn_(self_, t));
+        } catch (...) {
+            progress_[t].error = std::current_exception();
+            finishThread(t, false);
+        }
+    }
+
+public:
+    class Session {
+        ThreadPool& pool_;
+    public:
+        explicit Session(ThreadPool& pool) noexcept : pool_(pool) {
+            pool_.inSession_ = true;
+            pool_.sessionWoken_ = false;
+            pool_.holdWorkers_.store(true, std::memory_order_relaxed);
+        }
+        ~Session() {
+            pool_.holdWorkers_.store(false, std::memory_order_relaxed);
+            pool_.inSession_ = false;
+            pool_.sessionWoken_ = false;
+        }
+        Session(const Session&) = delete;
+        Session& operator=(const Session&) = delete;
+    };
+
+    explicit ThreadPool(std::uint32_t n);
+    ~ThreadPool();
+    bool run(std::uint32_t mode, FnPtr fn, void* self);
+    void publish(std::uint32_t t, std::uint32_t step) {
+        progress_[t].step.store((epoch_ << 32) | step, std::memory_order_release);
+    }
+    void finishThread(std::uint32_t t, bool again) {
+        progress_[t].again = again;
+        publish(t, DONE);
+    }
+    bool reached(std::uint32_t t, std::uint32_t step) const {
+        const auto& line = progress_[t];
+        const auto goal = (epoch_ << 32) | step;
+        const auto seen = line.step.load(std::memory_order_acquire);
+        // At most one epoch apart, including wrap of the low 32 epoch bits.
+        if (seen - goal >= (UINT64_C(1) << 63)) return false;
+        if (static_cast<std::uint32_t>(seen) == DONE && step != DONE && line.error) std::rethrow_exception(line.error);
+        return true;
+    }
+    bool reached(std::uint32_t t, std::uint32_t step, std::uint32_t& cached) const {
+        if (cached >= step) return true;
+        const auto& line = progress_[t];
+        const auto currentEpoch = static_cast<std::uint32_t>(epoch_);
+        const auto goal = (epoch_ << 32) | step;
+        const auto seen = line.step.load(std::memory_order_acquire);
+        const auto seenStep = static_cast<std::uint32_t>(seen);
+        if (seen - goal >= (UINT64_C(1) << 63)) {
+            if (static_cast<std::uint32_t>(seen >> 32) == currentEpoch) cached = seenStep;
+            return false;
+        }
+        if (seenStep == DONE && step != DONE && line.error) std::rethrow_exception(line.error);
+        cached = static_cast<std::uint32_t>(seen >> 32) == currentEpoch ? seenStep : DONE;
+        return true;
+    }
+    void waitFor(std::uint32_t t, std::uint32_t step) const {
+        unsigned left = spins_;
+        while (!reached(t, step)) {
+            if (left) { --left; pause(); }
+            else std::this_thread::yield();
+        }
+    }
+};
+
+class ComputePlan {
+public:
+    struct Task {
+        bool (*call)(void*);
+        std::uint32_t home;
+        std::uint32_t end; // Cumulative number of predecessor indices.
+    };
+
+    static constexpr std::uint64_t updatedCost(std::uint64_t previous, std::uint64_t sample) {
+        // Each mean divides a tick sum by at least 64, leaving room for the blend.
+        const auto cost = previous ? (3 * previous + sample) / 4 : sample;
+        return cost ? cost : 1;
+    }
+
+    bool run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
+             std::span<const std::uint32_t> predecessors);
+
+private:
+    struct Wait {
+        std::uint32_t lane, step;
+    };
+    struct Step {
+        bool (*call)(void*);
+        std::uint32_t end, publish, id, inputEnd;
+        std::uint64_t ticks = 0;
+    };
+    struct alignas(64) Lane {
+        std::vector<Step> steps;
+        std::vector<Wait> waits, inputs;
+    };
+
+    struct Context {
+        ThreadPool& pool;
+        void* self;
+        Lane* lanes;
+    };
+    template<bool Sample>
+    static bool execute(void* ptr, std::uint32_t t);
+
+    std::vector<Lane> lanes_;
+    std::vector<std::uint64_t> estimates_;
+    static constexpr std::uint64_t sampleInterval = 65536;
+    std::uint64_t nextSample_ = sampleInterval / 2;
+    std::uint32_t samples_ = 0;
+    std::uint32_t window_ = 256;
+
+    void schedule(std::span<const Task> tasks, std::span<const std::uint32_t> predecessors);
+};
+
+#endif
+
+} // namespace grh_runtime
 
 // The DPI packed Logic word has the same tag and layout as svdpi.h.
 #ifndef VPI_VECVAL
@@ -642,7 +880,44 @@ public:
     void beginEval();
     void endEval();
     std::uint64_t evaluationCount() const { return evaluationCount_; }
-    std::uint64_t random() { return nextRandom(rng_); }
+    std::uint64_t random() {
+#if GRHSIM_SIM_THREADS > 1
+        std::lock_guard lock(mutex_);
+#endif
+        return nextRandom(rng_);
+    }
+#if GRHSIM_SIM_THREADS > 1
+    void setParallelCompute() { parallelCompute_ = true; }
+    void cancelParallelCompute() {
+        parallelCompute_ = false;
+        deferredTasks_.clear();
+        hasDeferredTasks_.store(false, std::memory_order_relaxed);
+    }
+    void endParallelCompute();
+    void taskOrdered(std::uint32_t rank, std::string_view name, std::initializer_list<Argument> arguments) {
+        taskArgumentsOrdered(rank, name, {arguments.begin(), arguments.size()});
+    }
+    void taskArgumentsOrdered(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments);
+
+#endif
+private:
+    enum class Kind { Write, Close, Flush, Exit, MonitorOn, MonitorOff };
+    struct DeferredTask {
+        std::uint32_t rank;
+        Kind kind;
+        std::uint32_t descriptor;
+        std::string text;
+        int exitCode;
+    };
+    void submit(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments, bool defer);
+    void execute(const DeferredTask& task);
+#if GRHSIM_SIM_THREADS > 1
+    std::mutex mutex_;
+    bool parallelCompute_ = false;
+    std::atomic<bool> hasDeferredTasks_{false};
+    std::vector<DeferredTask> deferredTasks_;
+#endif
+public:
 
     void strobe(std::function<void()> effect);
     void monitor(std::function<void()> effect);
@@ -1087,17 +1362,34 @@ void collectArguments(Argument* out, const void* const* bases,
 
 void Runtime::taskArguments(std::string_view name, std::span<const Argument> arguments)
 {
-    name = canonicalName(name);
-    if (name == "monitoroff") {
-        monitorEnabled_ = false;
-        return;
-    }
-    if (name == "monitoron") {
-        monitorEnabled_ = true;
-        monitorPending_ = true;
-        return;
-    }
+    submit(0, name, arguments, false);
+}
 
+#if GRHSIM_SIM_THREADS > 1
+void Runtime::taskArgumentsOrdered(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments)
+{
+    if (!parallelCompute_) return taskArguments(name, arguments);
+    submit(rank, name, arguments, true);
+}
+
+#endif
+void Runtime::submit(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments, bool defer)
+{
+    name = canonicalName(name);
+    auto emit = [&](Kind kind, std::uint32_t descriptor = 0, std::string text = {}, int exitCode = 0) {
+        DeferredTask task{rank, kind, descriptor, std::move(text), exitCode};
+#if GRHSIM_SIM_THREADS > 1
+        if (!defer) return execute(task);
+        std::lock_guard lock(mutex_);
+        deferredTasks_.push_back(std::move(task));
+        hasDeferredTasks_.store(true, std::memory_order_relaxed);
+#else
+        (void)defer;
+        execute(task);
+#endif
+    };
+    if (name == "monitoroff") return emit(Kind::MonitorOff);
+    if (name == "monitoron") return emit(Kind::MonitorOn);
     auto values = arguments;
     auto descriptor = standardOutput;
     if (isFileOutput(name) || name == "fclose" || name == "fflush") {
@@ -1106,16 +1398,8 @@ void Runtime::taskArguments(std::string_view name, std::span<const Argument> arg
         descriptor = asDescriptor(values.front());
         values = values.subspan(1);
     }
-    if (name == "fclose") {
-        close(descriptor);
-        return;
-    }
-    if (name == "fflush") {
-        for (const auto& [fd, file] : files_)
-            if ((descriptor & singleFile) ? descriptor == fd : (descriptor & fd) != 0)
-                if (std::fflush(file) != 0) throw std::runtime_error("GRHSIM cannot flush task file");
-        return;
-    }
+    if (name == "fclose") return emit(Kind::Close, descriptor);
+    if (name == "fflush") return emit(Kind::Flush, descriptor);
     const bool terminal = name == "finish" || name == "stop" || name == "fatal";
     int exitCode = name == "fatal" ? EXIT_FAILURE : EXIT_SUCCESS;
     if (terminal && !values.empty() && values.front().kind == Argument::Kind::Bits) {
@@ -1135,18 +1419,60 @@ void Runtime::taskArguments(std::string_view name, std::span<const Argument> arg
     }
     if (displayed) {
         if (name != "write" && name != "fwrite") text.push_back('\n');
-        write(descriptor, text);
     }
-    if (terminal) {
+    emit(terminal ? Kind::Exit : Kind::Write, descriptor, std::move(text), exitCode);
+}
+
+#if GRHSIM_SIM_THREADS > 1
+void Runtime::endParallelCompute()
+{
+    parallelCompute_ = false;
+    if (!hasDeferredTasks_.load(std::memory_order_relaxed)) return;
+    hasDeferredTasks_.store(false, std::memory_order_relaxed);
+    std::stable_sort(deferredTasks_.begin(), deferredTasks_.end(),
+                     [](const auto& a, const auto& b) { return a.rank < b.rank; });
+    try {
+        for (const auto& task : deferredTasks_) execute(task);
+    } catch (...) {
+        deferredTasks_.clear();
+        throw;
+    }
+    deferredTasks_.clear();
+}
+
+#endif
+void Runtime::execute(const DeferredTask& task)
+{
+    if (task.kind == Kind::MonitorOff || task.kind == Kind::MonitorOn) {
+        monitorEnabled_ = task.kind == Kind::MonitorOn;
+        if (monitorEnabled_) monitorPending_ = true;
+        return;
+    }
+    const auto descriptor = task.descriptor;
+    if (task.kind == Kind::Close) {
+        close(descriptor);
+        return;
+    }
+    if (task.kind == Kind::Flush) {
+        for (const auto& [fd, file] : files_)
+            if ((descriptor & singleFile) ? descriptor == fd : (descriptor & fd) != 0)
+                if (std::fflush(file) != 0) throw std::runtime_error("GRHSIM cannot flush task file");
+        return;
+    }
+    if (!task.text.empty()) write(descriptor, task.text);
+    if (task.kind == Kind::Exit) {
         closeFiles();
         std::cout.flush();
         std::cerr.flush();
-        std::exit(exitCode);
+        std::exit(task.exitCode);
     }
 }
 
 std::uint32_t Runtime::open(std::string_view path)
 {
+#if GRHSIM_SIM_THREADS > 1
+    std::lock_guard lock(mutex_);
+#endif
     for (std::uint32_t descriptor = 4; descriptor < singleFile; descriptor <<= 1) {
         if (files_.contains(descriptor)) continue;
         auto* file = std::fopen(std::string(path).c_str(), "w");
@@ -1158,6 +1484,9 @@ std::uint32_t Runtime::open(std::string_view path)
 
 std::uint32_t Runtime::open(std::string_view path, std::string_view mode)
 {
+#if GRHSIM_SIM_THREADS > 1
+    std::lock_guard lock(mutex_);
+#endif
     std::uint32_t descriptor = singleFile | 3;
     while (files_.contains(descriptor)) {
         if (descriptor == UINT32_MAX) return 0;
@@ -1209,6 +1538,309 @@ void Runtime::write(std::uint32_t descriptor, std::string_view text)
 }
 
 } // namespace grh_runtime
+
+#if GRHSIM_SIM_THREADS > 1
+namespace grh_runtime {
+
+ThreadPool::ThreadPool(std::uint32_t n) : progress_(n)
+{
+    std::vector<int> cpus;
+#if defined(__linux__)
+    if (sched_getaffinity(0, sizeof(original_), &original_) == 0) {
+        if (static_cast<unsigned>(CPU_COUNT(&original_)) < n) spins_ = 64;
+        else if (!std::getenv("GRHSIM_NO_PIN"))
+            for (int cpu = 0; cpu < CPU_SETSIZE && cpus.size() < n; ++cpu)
+                if (CPU_ISSET(cpu, &original_)) cpus.push_back(cpu);
+    }
+#endif
+    try {
+        for (std::uint32_t t = 1; t < n; ++t)
+            workers_.emplace_back([this, t] { worker(t); });
+    } catch (...) {
+        stop();
+        throw;
+    }
+#if defined(__linux__)
+    for (std::uint32_t t = 0; t < cpus.size(); ++t) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(cpus[t], &mask);
+        const auto thread = t ? workers_[t - 1].native_handle() : caller_;
+        const int status = pthread_setaffinity_np(thread, sizeof(mask), &mask);
+        if (!t) pinned_ = status == 0;
+    }
+#endif
+}
+
+ThreadPool::~ThreadPool()
+{
+    stop();
+#if defined(__linux__)
+    if (pinned_ && pthread_equal(caller_, pthread_self()))
+        pthread_setaffinity_np(caller_, sizeof(original_), &original_);
+#endif
+}
+
+void ThreadPool::stop()
+{
+    dispatch(0);
+    for (auto& thread : workers_) thread.join();
+}
+
+void ThreadPool::dispatch(std::uint32_t mode)
+{
+    if (mode && inSession_ && sessionWoken_) {
+        command_.store((++epoch_ << 8) | mode, std::memory_order_release);
+        return;
+    }
+    // The two store/load pairs must not both miss each other during parking.
+    command_.store((++epoch_ << 8) | mode, std::memory_order_seq_cst);
+    if (parked_.load(std::memory_order_seq_cst)) {
+        std::lock_guard lock(mutex_);
+        wake_.notify_all();
+    }
+}
+
+void ThreadPool::worker(std::uint32_t t)
+{
+    std::uint64_t seen = 0;
+    for (;;) {
+        auto cmd = command_.load(std::memory_order_acquire);
+        for (;;) {
+            for (unsigned spin = 0; cmd == seen && spin < spins_; ++spin) {
+                pause();
+                cmd = command_.load(std::memory_order_acquire);
+            }
+            if (cmd != seen || !holdWorkers_.load(std::memory_order_relaxed)) break;
+            if (spins_ <= 64) std::this_thread::yield();
+        }
+        if (cmd == seen) {
+            std::unique_lock lock(mutex_);
+            ++parked_;
+            wake_.wait(lock, [&] {
+                cmd = command_.load(std::memory_order_seq_cst);
+                return cmd != seen;
+            });
+            --parked_;
+        }
+        if (!(cmd & 255)) return;
+        seen = cmd;
+        invoke(t);
+    }
+}
+
+bool ThreadPool::run(std::uint32_t mode, FnPtr fn, void* self)
+{
+    fn_ = fn;
+    self_ = self;
+    dispatch(mode);
+    invoke(0);
+    for (std::uint32_t t = 1; t < progress_.size(); ++t) waitFor(t, DONE);
+    if (inSession_) sessionWoken_ = true;
+    bool again = false;
+    for (const auto& line : progress_) {
+        if (line.error) std::rethrow_exception(line.error);
+        again |= line.again;
+    }
+    return again;
+}
+
+namespace {
+std::uint64_t sampleTicks()
+{
+#if defined(__x86_64__) || defined(__i386__)
+    return __rdtsc();
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+} // namespace
+
+void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uint32_t> predecessors)
+{
+    using Id = std::uint32_t;
+    const auto n = tasks.size();
+    constexpr auto threads = GRHSIM_SIM_THREADS;
+    const auto inputs = [&](Id id) {
+        const auto begin = id ? tasks[id - 1].end : 0;
+        return predecessors.subspan(begin, tasks[id].end - begin);
+    };
+    struct Node {
+        std::uint64_t cost = 0, bottom = 0, top = 0, finish = 0;
+        Id thread, step, rank;
+    };
+    std::vector<Node> nodes(n);
+    std::vector<Id> order(n);
+    for (Id i = 0; i < n; ++i) {
+        order[i] = i;
+        nodes[i].thread = tasks[i].home;
+    }
+    lanes_.resize(threads);
+    if (samples_) estimates_.resize(n);
+    for (auto& lane : lanes_) {
+        for (const auto& step : lane.steps) {
+            // Short windows can overrepresent an infrequent path. Keep the
+            // estimate with the task when the next schedule changes lanes.
+            const auto sample = step.ticks / samples_;
+            auto& estimate = estimates_[step.id];
+            estimate = updatedCost(estimate, sample);
+            nodes[step.id].cost = estimate;
+        }
+        lane.steps.clear();
+        lane.waits.clear();
+        lane.inputs.clear();
+    }
+    if (samples_) {
+        // Prefer long tails, discounting work that cannot start early.
+        // Along every edge bottom decreases strictly and top increases.
+        for (Id i = 0; i < n; ++i) {
+            for (auto p : inputs(i))
+                nodes[i].top = std::max(nodes[i].top, nodes[p].top + nodes[p].cost);
+        }
+        for (auto i = n; i-- > 0;) {
+            nodes[i].bottom += nodes[i].cost;
+            for (auto p : inputs(i))
+                nodes[p].bottom = std::max(nodes[p].bottom, nodes[i].bottom);
+        }
+        std::sort(order.begin(), order.end(), [&](Id a, Id b) {
+            // Compare 4 * bottom - top without unsigned subtraction.
+            const auto left = 4 * nodes[a].bottom + nodes[b].top;
+            const auto right = 4 * nodes[b].bottom + nodes[a].top;
+            return left == right ? a < b : left > right;
+        });
+    }
+
+    using Progress = std::array<Id, threads>;
+    std::vector<Progress> published(n);
+    std::array<Progress, threads> known{};
+    std::array<std::uint64_t, threads> available{};
+    std::vector<Id> pred;
+    Id rank = 0;
+    for (auto i : order) {
+        auto& node = nodes[i];
+        node.rank = rank++;
+        const auto row = inputs(i);
+        pred.assign(row.begin(), row.end());
+        std::sort(pred.begin(), pred.end(), [&](Id a, Id b) { return nodes[a].rank > nodes[b].rank; });
+        if (samples_) {
+            constexpr unsigned transfer = 150;
+            std::uint64_t best = UINT64_MAX;
+            for (Id t = 0; t < threads; ++t) {
+                auto start = available[t];
+                auto progress = known[t];
+                unsigned waits = 0;
+                for (auto p : pred) {
+                    const auto& source = nodes[p];
+                    start = std::max(start, source.finish + (source.thread == t ? 0 : transfer));
+                    if (progress[source.thread] < source.step) {
+                        ++waits;
+                        for (Id k = 0; k < threads; ++k)
+                            progress[k] = std::max(progress[k], published[p][k]);
+                    }
+                }
+                const auto score = start + (tasks[i].home == t ? 0 : transfer / 3) + 50 * waits;
+                if (score < best) {
+                    best = score;
+                    node.thread = t;
+                    node.finish = start + node.cost;
+                }
+            }
+            available[node.thread] = node.finish;
+        }
+
+        // Each wait inherits just the producer's progress at publication.
+        auto& lane = lanes_[node.thread];
+        auto& progress = known[node.thread];
+        for (auto p : pred) {
+            const auto& src = nodes[p];
+            lane.inputs.push_back({src.thread, src.step});
+            if (progress[src.thread] >= src.step) continue;
+            lane.waits.push_back({src.thread, src.step});
+            lanes_[src.thread].steps[src.step - 1].publish = src.step;
+            for (Id t = 0; t < threads; ++t)
+                progress[t] = std::max(progress[t], published[p][t]);
+        }
+        node.step = ++progress[node.thread];
+        published[i] = progress;
+        lane.steps.push_back({tasks[i].call, static_cast<Id>(lane.waits.size()), 0, i,
+                              static_cast<Id>(lane.inputs.size())});
+    }
+}
+
+template<bool Sample>
+bool ComputePlan::execute(void* ptr, std::uint32_t t)
+{
+    auto& ctx = *static_cast<Context*>(ptr);
+    auto& lane = ctx.lanes[t];
+    std::array<std::uint32_t, GRHSIM_SIM_THREADS> known{};
+    std::uint32_t cursor = 0;
+    bool again = false;
+    // A later step can use idle time, but only the contiguous prefix may
+    // publish progress. Its normal waits still run when it reaches the front.
+    std::uint32_t completed = 0;
+    for (std::size_t i = 0; i < lane.steps.size(); ++i, completed >>= 1) {
+        auto& step = lane.steps[i];
+        while (cursor < step.end) {
+            const auto wait = lane.waits[cursor++];
+            if (ctx.pool.reached(wait.lane, wait.step, known[wait.lane])) continue;
+            if constexpr (!Sample) {
+                const auto stop = std::min(i + 13, lane.steps.size());
+                for (auto j = i + 1; j < stop; ++j) {
+                    const auto bit = 1U << (j - i);
+                    if (completed & bit) continue;
+                    // The reduced waits can depend on earlier steps in this
+                    // lane. Check all graph predecessors before bypassing them.
+                    const auto& candidate = lane.steps[j];
+                    auto k = lane.steps[j - 1].inputEnd;
+                    while (k < candidate.inputEnd) {
+                        const auto input = lane.inputs[k];
+                        const bool ready = input.lane == t
+                            ? (input.step <= i ||
+                               (input.step > i + 1 && ((completed >> (input.step - 1 - i)) & 1U) != 0))
+                            : ctx.pool.reached(input.lane, input.step, known[input.lane]);
+                        if (!ready) break;
+                        ++k;
+                    }
+                    if (k != candidate.inputEnd) continue;
+                    again |= candidate.call(ctx.self);
+                    completed |= bit;
+                    if (ctx.pool.reached(wait.lane, wait.step, known[wait.lane])) break;
+                }
+            }
+            if (!ctx.pool.reached(wait.lane, wait.step, known[wait.lane])) {
+                ctx.pool.waitFor(wait.lane, wait.step);
+                known[wait.lane] = std::max(known[wait.lane], wait.step);
+            }
+        }
+        if (!(completed & 1)) {
+            const auto start = Sample ? sampleTicks() : 0;
+            again |= step.call(ctx.self);
+            if constexpr (Sample) step.ticks += sampleTicks() - start;
+        }
+        if (step.publish) ctx.pool.publish(t, step.publish);
+    }
+    return again;
+}
+
+bool ComputePlan::run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
+                      std::span<const std::uint32_t> predecessors)
+{
+    if (lanes_.empty()) schedule(tasks, predecessors);
+    Context context{pool, self, lanes_.data()};
+    if (eval < nextSample_) return pool.run(1, execute<false>, &context);
+    const bool again = pool.run(1, execute<true>, &context);
+    if (++samples_ == window_) {
+        schedule(tasks, predecessors);
+        samples_ = 0;
+        window_ = 64;
+        nextSample_ = eval + sampleInterval;
+    }
+    return again;
+}
+
+} // namespace grh_runtime
+#endif
 )GRHSIM";
 
 } // namespace wolvrix::lib::transform::emit

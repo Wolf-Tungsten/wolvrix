@@ -3,6 +3,7 @@
 
 #include "transform/grhsim-guide/model.hpp"
 #include "transform/grhsim-partition/decode.hpp"
+#include "transform/grhsim-partition/mtask.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <array>
@@ -33,6 +34,7 @@ enum class Cone { Declaration, Event, Output, Compute };
 enum class NodeKind { Combinational, Write, Call };
 enum class PartitionMode { Legacy, Equal, Adjacent, Graph, Pack, Semantic, EventTwoLayer };
 
+enum class ThreadsDpi : uint8_t { None, All };
 enum class EventKind { Empty, Gate, Top };
 
 struct Event {
@@ -274,6 +276,9 @@ struct Schedule {
     std::optional<DuplicateMetrics> duplicateMetrics;
     bool unboundedWrites = false;
     std::shared_ptr<const StructureCrossValuePacking> structureCrossValuePacking;
+    std::size_t simThreads = 1;
+    ThreadsDpi threadsDpi = ThreadsDpi::None;
+    std::optional<MTaskSchedule> mtasks;
 
     std::size_t capacityLimit() const
     {

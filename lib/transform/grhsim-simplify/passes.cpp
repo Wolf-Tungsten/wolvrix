@@ -203,10 +203,11 @@ bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& option
     for (unsigned round = 0; round < 16; ++round) {
         const bool split = splitStateArrays(graph, options, stats);
         const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
+        const bool gates = foldClockGates(graph, options, stats);
         const bool writes = optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
         const bool declarations = optimizeStateDeclarations(graph, threads, options, protect.unread, stats);
-        changed |= split || writes || declarations;
-        if (!split && !declarations) break;
+        changed |= split || gates || writes || declarations;
+        if (!split && !gates && !declarations) break;
     }
     const auto after = changed ? countState(graph, threads) : before;
     changed |= annotateWriteGroups(graph, threads, options.groups, stats);

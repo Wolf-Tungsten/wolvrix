@@ -15,6 +15,17 @@ using ElementWidths = std::unordered_map<core::ValueId, int32_t, core::ValueIdHa
 using Boundaries = std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash>;
 using PublicationRows = std::map<std::size_t, bool>; // Row index to whether it occurs more than once.
 
+struct EventLayout {
+    std::vector<core::OperationId> order;
+    std::vector<std::size_t> ends;
+};
+EventLayout eventLayout(const core::Graph& graph, const Schedule& schedule);
+
+struct StorageOrder {
+    std::vector<std::size_t> nodes, states;
+};
+StorageOrder storageOrder(const Schedule& schedule);
+
 ElementWidths planElements(const core::Graph& graph);
 core::LogicalType storageType(const core::Graph& graph, core::ValueId value, const ElementWidths* elements);
 bool inlineProjection(const core::LogicalType& source, const core::LogicalType& dest,

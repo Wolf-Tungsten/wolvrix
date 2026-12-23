@@ -474,8 +474,9 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         const auto events = analyzeEvents(graph, schedule.cones, &identities);
         // Preview the actual A2/A3 owners. Readers sharing one destination
         // need only one copy, even when the value occurs at many operands.
-        const auto ownership = formEventNodes(graph, schedule, events,
-                                             collectEffectAggregation(graph, schedule.cones, events), {});
+        const auto aggregation = collectEffectAggregation(graph, schedule.cones, events, nullptr, {}, false,
+                                                          schedule.simThreads, schedule.threadsDpi);
+        const auto ownership = formEventNodes(graph, schedule, events, aggregation, {});
         const auto owner = [&](OperationId op) {
             return op ? ownership.ownerByOp[op.index] : kNoCensusNode;
         };

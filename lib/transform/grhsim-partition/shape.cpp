@@ -637,9 +637,9 @@ class Storage {
 public:
     explicit Storage(std::string prefix) : prefix_(std::move(prefix)) {}
 
-    std::pair<std::size_t, std::size_t> allocate(const std::string& type) {
+    std::pair<std::size_t, std::size_t> allocate(const std::string& type, bool fillElements = false) {
         const auto [entry, inserted] = byType_.try_emplace(type, pools_.size());
-        if (inserted) pools_.push_back({type, 0});
+        if (inserted) pools_.push_back({type, 0, fillElements});
         return {entry->second, pools_[entry->second].cells++};
     }
 
@@ -651,7 +651,7 @@ public:
     void declare(Shape& shape) const {
         for (std::size_t i = 0; i < pools_.size(); ++i) {
             const auto& pool = pools_[i];
-            declareStoragePool(shape, prefix_, i, pool.type, pool.cells);
+            declareStoragePool(shape, prefix_, i, pool.type, pool.cells, pool.fillElements);
         }
     }
 
@@ -660,6 +660,7 @@ private:
     struct Pool {
         std::string type;
         std::size_t cells;
+        bool fillElements;
     };
     std::unordered_map<std::string, std::size_t> byType_;
     std::vector<Pool> pools_;
@@ -1702,7 +1703,7 @@ void accountArithmeticWidth(Shape& shape, const Graph& graph, OperationId op) {
     const auto a = graph.valueLogicalType(args[0]);
     if (a.kind != ValueType::Logic) return;
     const auto b = graph.valueLogicalType(args[1]);
-    const auto width = std::max({a.width, b.width, graph.valueWidth(graph.opResults(op).front())});
+    const auto width = std::max({a.valueWidth(), b.valueWidth(), graph.valueWidth(graph.opResults(op).front())});
     // Clang can represent wider values, but lowering these operators can exhaust memory.
     if (largeWidth(width))
         throw std::invalid_argument("GRHSIM _BitInt mul/div/mod width " + number(width) +
@@ -1849,7 +1850,7 @@ std::optional<Shape> planStorageAndScopes(const Design& design, const Graph& gra
     std::vector<std::pair<std::size_t, std::size_t>> cells(schedule.states.size());
     for (auto i : order.states) {
         const auto type = grh::stateLogicalType(graph, schedule.states[i].declaration);
-        cells[i] = stateStorage.allocate(privateType(type));
+        cells[i] = stateStorage.allocate(privateType(type), !type.shape.empty() && !smallLeafArray(type));
     }
     for (std::size_t i = 0; i < schedule.states.size(); ++i) {
         const auto declaration = schedule.states[i].declaration;

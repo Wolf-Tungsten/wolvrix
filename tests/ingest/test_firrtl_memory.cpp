@@ -434,7 +434,55 @@ void synchronousLaneRdwr() {
     cycle(2, 0, 0, 0, 0x00, 0x00);
     cycle(1, 0, 1, 0, 0xc3, 0xc3);
 }
+void largeMemory() {
+    namespace grh = ::wolvrix::lib::dialect::grh;
+    auto result = unannotatedText("memory-large", R"FIR(    input clk : Clock
+    input addr : UInt<28>
+    input data : UInt<64>
+    output y : UInt<64>
+    cmem m : UInt<64>[268435456]
+    read mport r = m[addr], clk
+    write mport w = m[addr], clk
+    connect w, data
+    connect y, r
+)FIR");
+    require(result.success(), diagnostics(result));
+    auto restored = roundTrip(*result.design);
+    valid(restored);
+    const auto& graph = *restored.findGraph("top");
+    bool found = false;
+    for (const auto op : graph.operations()) {
+        if (graph.opKind(op) != grh::op::registerDecl) continue;
+        const auto type = grh::stateLogicalType(graph, op);
+        if (type.shape.empty()) continue;
+        require(type.width == (int64_t{1} << 34) && type.leafWidth() == 64 &&
+                type.shape == std::vector<int64_t>{268435456}, "large memory lost its geometry");
+        const auto init = grh::stateInitSpec(graph, op);
+        require(init.size() == 1 && init.front().kind == grh::InitKind::Fill,
+                "large memory must not materialize a packed initializer");
+        found = true;
+    }
+    require(found, "missing large memory");
+    generate(restored, artifact("firrtl-memory") / "large", R"CPP(#include "model/grhsim_top.hpp"
+int main() {
+    GrhSIM_top ram;
+    ram.init();
+    ram.addr = 268435455;
+    ram.data = 123;
+    ram.clk = 0;
+    ram.eval();
+    ram.clk = 1;
+    ram.eval();
+    return ram.y != 123;
+}
+)CPP");
+    error("memory-overflow", "    cmem m : UInt<64>[144115188075855872]\n",
+          "memory total width exceeds int64 range");
+    error("packed-overflow", "    input data : UInt<64>[33554432]\n", "Vector total width exceeds GRH range");
+}
+
 void test() {
+    largeMemory();
     partialArrayPort();
     synchronousLaneRdwr();
     bundleRdwr();

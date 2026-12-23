@@ -229,6 +229,17 @@ void changingState(bool nodes, bool conflictingWriter)
         "changing register read was replaced");
 }
 
+void largeMemory()
+{
+    Fixture fixture(false);
+    const LogicalType type{ValueType::Logic, int64_t{1} << 34, false, LogicDomain::FourState, {268435456}};
+    fixture.state("mem", type, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "64'b0"}}, false, true);
+    const auto address = fixture.input("addr", 28);
+    const auto data = fixture.read("data", "mem", std::array{address});
+    fixture.graph.bindOutputPort("out", data);
+    require(fixture.facts().empty(), "oversized memory truncated during constant-state analysis");
+}
+
 void memoryUniform(bool nodes, bool masked)
 {
     Fixture fixture(nodes);
@@ -765,6 +776,7 @@ int main()
     try {
         memoryReadAlias();
         narrowedFeedbackTail();
+        largeMemory();
         for (const bool nodes : {false, true}) {
             scalarHoldReset(nodes);
             changingState(nodes, false);

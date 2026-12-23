@@ -172,6 +172,17 @@ void testStateTypesAndInitialization()
     auto& graph = design.createGraph("state_types");
     design.markAsTop("state_types");
     const ::wolvrix::lib::core::LogicalType type{::wolvrix::lib::core::ValueType::Logic, 16, false, ::wolvrix::lib::core::LogicDomain::TwoState, {2}};
+    namespace grh = ::wolvrix::lib::dialect::grh;
+    auto large = type;
+    large.width = int64_t{1} << 34;
+    large.shape = {int64_t{1} << 28};
+    require(large.leafWidth() == 64, "large memory leaf width truncated");
+    rejects([&] { graph.createValue(large); }, "large memory accepted as one SSA value");
+    rejects([&] { graph.createTemporaryValue(large); }, "large temporary value accepted");
+    rejects([&] { grh::validateInitSpec(large, {{grh::InitKind::Constant, "0"}}); },
+            "oversized packed initializer accepted");
+    large.shape = {2};
+    rejects([&] { large.validate(); }, "oversized memory leaf accepted");
     const auto state = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("q"));
     ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, state, type);
     ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "8'h0"}});

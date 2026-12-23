@@ -799,7 +799,7 @@ static bool simplifyUsedBits(UsedBitsScope& scope)
         if (source == target) return input;
         const auto leaf = target.leafWidth();
         const auto cells = target.width / leaf;
-        const auto stride = packedStride ? packedStride : source.shape.empty() ? source.width : source.leafWidth();
+        const auto stride = packedStride ? packedStride : source.leafWidth();
         // A type-only view keeps the packed bitmap. In particular a large
         // unchanged array must not gain one slice per cell just because a
         // signedness or scalar/array view differs.

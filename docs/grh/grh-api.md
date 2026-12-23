@@ -222,6 +222,8 @@ if (auto attr = op.attr("width")) {
 完整类型使用 `LogicalType {kind, width, isSigned, domain, shape}`。`LogicDomain` 为
 `TwoState` / `FourState`，旧重载默认 FourState。`shape` 的乘积必须整除总位宽；
 Real/String 规范化为 width=1、unsigned、FourState、无 shape。
+`LogicalType::width` 是 `int64_t` 总位宽。`leafWidth()` 返回单个元素位宽，
+`valueWidth()` 检查总位宽能否表示为 `int32_t`，超限时抛出 `std::invalid_argument`。
 `createValue(sym, type)`、`valueLogicalType(id)` 和 `setValueLogicalType(id, type)`
 分别创建、读取和显式改变完整类型；改变类型的调用者必须同步生产者与消费者。
 `sameValueType(a,b)` 比较完整类型，不能仅以位宽相等判定 SSA alias 合法。

@@ -94,7 +94,7 @@ namespace {
             return "Writer references the wrong declaration kind";
         const bool masked = hasWriteMask(kind);
         const bool indexed = kind == op::registerWriteArrayPort || kind == op::registerWriteArrayMaskPort;
-        int32_t width = type.width;
+        int64_t width = type.width;
         if (indexed)
         {
             const std::size_t count = operands.size() - (masked ? 4 : 3);
@@ -104,7 +104,7 @@ namespace {
                 const auto indexType = graph.valueLogicalType(operands[2 + i]);
                 if (indexType.kind != ValueType::Logic || !indexType.shape.empty())
                     return "Array indices must be scalar Logic values";
-                width /= static_cast<int32_t>(type.shape[i]);
+                width /= type.shape[i];
             }
         }
         const auto data = operands[operands.size() - (masked ? 2 : 1)];

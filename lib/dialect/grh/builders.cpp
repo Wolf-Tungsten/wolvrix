@@ -319,12 +319,12 @@ LogicalType stateLogicalType(const Graph& graph, OperationId declaration)
     requireDeclaration(op);
     const auto width = attr<int64_t>(op, "width");
     const auto signedness = attr<bool>(op, "isSigned");
-    if (!width || *width <= 0 || *width > std::numeric_limits<int32_t>::max() || !signedness)
+    if (!width || *width <= 0 || !signedness)
         throw std::invalid_argument("State requires valid width and isSigned attributes");
     const auto kind = parseValueType(attr<std::string>(op, "valueType").value_or("logic"));
     const auto domain = parseLogicDomain(attr<std::string>(op, "domain").value_or("4state"));
     if (!kind || !domain) throw std::invalid_argument("Unknown state kind/domain");
-    LogicalType result{*kind, static_cast<int32_t>(*width), *signedness, *domain,
+    LogicalType result{*kind, *width, *signedness, *domain,
                        attr<std::vector<int64_t>>(op, "shape").value_or(std::vector<int64_t>{})};
     if (op.kind() == op::latch && !result.shape.empty())
         throw std::invalid_argument("Array latches are not supported");
@@ -337,7 +337,7 @@ void setStateLogicalType(Graph& graph, OperationId declaration, const LogicalTyp
     const LogicalType normalized = type.normalized();
     if (graph.opKind(declaration) == op::latch && !normalized.shape.empty())
         throw std::invalid_argument("Array latches are not supported");
-    graph.setAttr(declaration, "width", static_cast<int64_t>(normalized.width));
+    graph.setAttr(declaration, "width", normalized.width);
     graph.setAttr(declaration, "isSigned", normalized.isSigned);
     graph.setAttr(declaration, "valueType", std::string(toString(normalized.kind)));
     graph.setAttr(declaration, "domain", std::string(toString(normalized.domain)));
@@ -353,6 +353,8 @@ void validateInitSpec(const LogicalType& type, const InitSpec& steps)
     for (const InitStep& step : steps)
     {
         kindName(step.kind);
+        if (step.kind == InitKind::Constant && type.width > std::numeric_limits<int32_t>::max())
+            throw std::invalid_argument("Large array states require element-wise initialization");
         if (step.start && (*step.start < 0 || *step.start > rows))
             throw std::invalid_argument("Initializer start is outside the state");
         if (step.count && (*step.count < 0 || *step.count > rows - step.start.value_or(0)))

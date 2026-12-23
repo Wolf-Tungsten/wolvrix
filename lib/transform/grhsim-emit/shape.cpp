@@ -1258,7 +1258,7 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
                     for (int32_t bit = 0; bit < source.width;) {
                         const auto from = bit % src;
                         const auto into = (offset + bit) % dst;
-                        const auto take = std::min({source.width - bit, src - from, dst - into});
+                        const auto take = std::min({source.valueWidth() - bit, src - from, dst - into});
                         auto item = source.shape.empty() ? arg : cellAt(arg, "0", bit / src);
                         if (from) item = "(" + item + " >> " + number(from) + ")";
                         item = cast(uintType(dst, true), clean(item, take));
@@ -2164,10 +2164,15 @@ std::string storageCellName(std::string_view prefix, std::size_t pool, std::size
 }
 
 void declareStoragePool(Shape& shape, std::string_view prefix, std::size_t id,
-                        const std::string& type, std::size_t cells) {
+                        const std::string& type, std::size_t cells, bool fillElements) {
     const auto name = std::string(prefix) + number(id);
     shape.members.push_back("std::array<" + type + ", " + number(cells) + "> " + name + "{};");
-    shape.initialize.push_back({{}, name + ".fill({});\n"});
+    // Private arrays are flat. Filling the outer pool with {} would create
+    // an entire RAM temporary on the host stack in unoptimized builds.
+    if (fillElements)
+        shape.initialize.push_back({{}, "for (auto& array : " + name + ") array.fill({});\n"});
+    else
+        shape.initialize.push_back({{}, name + ".fill({});\n"});
 }
 
 std::string declareLocal(std::string_view type, std::string_view name) {
@@ -2525,7 +2530,7 @@ void planSamples(Shape& shape, const Graph& graph, const States& states,
         if (index > UINT32_MAX)
             throw std::invalid_argument("GRHSIM sample object IDs exceed 32 bits");
         const auto bits = type.kind == ValueType::String ? 0 :
-                          type.kind == ValueType::Real ? 64 : type.width;
+                          type.kind == ValueType::Real ? 64 : type.valueWidth();
         const auto leafBits = type.kind == ValueType::Logic ? storage.leafWidth() : bits;
         sampling.objects.push_back({std::move(category), bits, leafBits, std::move(key),
                                     std::move(name), std::move(reason)});

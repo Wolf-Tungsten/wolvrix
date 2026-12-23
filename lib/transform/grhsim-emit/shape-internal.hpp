@@ -53,7 +53,7 @@ std::string cacheAssignment(std::string_view name, std::string_view expression, 
 void addField(Shape& shape, const std::string& type, const std::string& name);
 std::string storageCellName(std::string_view prefix, std::size_t pool, std::size_t cell);
 void declareStoragePool(Shape& shape, std::string_view prefix, std::size_t id,
-                        const std::string& type, std::size_t cells);
+                        const std::string& type, std::size_t cells, bool fillElements);
 std::string declareLocal(std::string_view type, std::string_view name);
 void nameModel(Shape& shape, std::string_view publicTop);
 std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,

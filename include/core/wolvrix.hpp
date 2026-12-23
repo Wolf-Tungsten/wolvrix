@@ -59,12 +59,13 @@ std::optional<LogicDomain> parseLogicDomain(std::string_view text) noexcept;
 
 struct LogicalType {
     ValueType kind = ValueType::Logic;
-    int32_t width = 1;
+    int64_t width = 1; // Total bits across all elements. SSA values and individual leaves remain int32_t.
     bool isSigned = false;
     LogicDomain domain = LogicDomain::FourState;
     std::vector<int64_t> shape;
 
     void validate() const;
+    int32_t valueWidth() const;
     int32_t leafWidth() const;
     LogicalType normalized() const;
     friend bool operator==(const LogicalType&, const LogicalType&) = default;

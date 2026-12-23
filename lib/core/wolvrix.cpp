@@ -792,12 +792,12 @@ namespace wolvrix::lib::core
         // `width` is the total bit width, every shape dimension is positive,
         // the dimension product must not overflow int64 and must divide the
         // total width, and only Logic values may carry a shape.
-        void validateValueShape(int32_t width, ValueType type, std::span<const int64_t> shape,
-                                std::string_view context)
+        int64_t validateValueShape(int64_t width, ValueType type, std::span<const int64_t> shape,
+                                   std::string_view context)
         {
             if (shape.empty())
             {
-                return;
+                return 1;
             }
             if (type != ValueType::Logic)
             {
@@ -821,6 +821,7 @@ namespace wolvrix::lib::core
                 throw std::runtime_error(std::string(context) +
                                          " shape dimension product must divide the total width");
             }
+            return elementCount;
         }
 
         std::string formatSrcLocForDebug(const std::optional<SrcLoc> &srcLoc)
@@ -3339,13 +3340,22 @@ namespace wolvrix::lib::core
 
     void LogicalType::validate() const
     {
+        (void)leafWidth();
+    }
+
+    int32_t LogicalType::leafWidth() const
+    {
         if (kind != ValueType::Logic && kind != ValueType::Real && kind != ValueType::String)
             throw std::invalid_argument("Unknown logical value kind");
         if (domain != LogicDomain::TwoState && domain != LogicDomain::FourState)
             throw std::invalid_argument("Unknown logical domain");
         if (kind == ValueType::Logic && width <= 0)
             throw std::invalid_argument("Logic width must be positive");
-        validateValueShape(width, kind, shape, "LogicalType");
+        const auto count = validateValueShape(width, kind, shape, "LogicalType");
+        const auto bits = kind == ValueType::Logic ? width / count : 1;
+        if (bits > std::numeric_limits<int32_t>::max())
+            throw std::invalid_argument("LogicalType leaf width exceeds int32 range");
+        return static_cast<int32_t>(bits);
     }
 
     LogicalType LogicalType::normalized() const
@@ -3361,12 +3371,11 @@ namespace wolvrix::lib::core
         return result;
     }
 
-    int32_t LogicalType::leafWidth() const
+    int32_t LogicalType::valueWidth() const
     {
-        validate();
-        int64_t count = 1;
-        for (const int64_t dim : shape) count *= dim;
-        return kind == ValueType::Logic ? static_cast<int32_t>(width / count) : 1;
+        if (!std::in_range<int32_t>(width))
+            throw std::invalid_argument("SSA value width exceeds int32 range");
+        return static_cast<int32_t>(width);
     }
 
     LogicDomain Graph::valueDomain(ValueId id) const
@@ -3394,7 +3403,7 @@ namespace wolvrix::lib::core
         GraphStore& builder = mutableStore();
         const auto index = builder.valueIndex(value);
         if (!builder.values_.alive_[index]) throw std::runtime_error("Cannot type an erased value");
-        builder.values_.width_.writableAt(index) = logical.width;
+        builder.values_.width_.writableAt(index) = logical.valueWidth();
         builder.values_.isSigned_.writableAt(index) = logical.isSigned;
         builder.values_.type_.writableAt(index) = logical.kind;
         builder.values_.domain_.writableAt(index) = logical.domain;
@@ -5593,7 +5602,7 @@ namespace wolvrix::lib::core
 
     ValueId Graph::createValue(SymbolId symbol, const LogicalType& type)
     {
-        return createValue(symbol, type.width, type.isSigned, type.kind, type.shape, type.domain);
+        return createValue(symbol, type.valueWidth(), type.isSigned, type.kind, type.shape, type.domain);
     }
 
     ValueId Graph::createValue(const LogicalType& type)
@@ -5632,7 +5641,7 @@ namespace wolvrix::lib::core
 
     ValueId Graph::createTemporaryValue(SymbolId symbol, const LogicalType& type)
     {
-        return createTemporaryValue(symbol, type.width, type.isSigned, type.kind, type.shape, type.domain);
+        return createTemporaryValue(symbol, type.valueWidth(), type.isSigned, type.kind, type.shape, type.domain);
     }
 
     ValueId Graph::createTemporaryValue(const LogicalType& type)

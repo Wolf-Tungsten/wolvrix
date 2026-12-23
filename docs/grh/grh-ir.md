@@ -246,11 +246,16 @@ GRH 的 Value 原生支持**单一元素类型、一维到多维、每维长度�
 
 **类型模型**：
 
-- `width` 恒为**总位宽**（含全部维度），与标量语义一致；所有按总位宽消费 `width` 的
-  现存代码对数组 Value 自动正确。
+- `LogicalType::width` 用 `int64_t` 表示含全部维度的**总位宽**。单个元素和
+  普通 SSA Value 的总位宽仍须在正 `int32_t` 范围内。
 - `shape` 是 packed 优先的纯结构视图：`std::vector<int64_t>`，空 = 标量，各维 > 0。
 - 元素位宽 `elementWidth = width / ∏shape`，必须整除（构造期与 verifier 双重强制）。
 - `shape` 只配 `ValueType::Logic`；`Real`/`String` 不数组化。
+
+例如，FIRRTL `cmem m : UInt<64>[268435456]` 生成总位宽为 17179869184 的
+状态声明，`shape = [268435456]`，`leafWidth() = 64`。读端口用行地址选取
+一个 64 位结果，写端口用行地址定位 64 位写入数据。超过 `INT32_MAX` 位的状态
+不能整体转换为 SSA Value，初始化可用 `Fill` 重复单个元素值。
 
 **行主序布局**：元素 `(i0, i1, ..., in-1)` 的线性位偏移为
 `(i0*d1*...*dn-1 + i1*d2*...*dn-1 + ... + in-1) * elementWidth`。

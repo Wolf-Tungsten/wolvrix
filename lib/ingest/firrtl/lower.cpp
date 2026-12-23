@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <limits>
 #include <memory>
 #include <set>
 #include <utility>
@@ -1311,14 +1312,18 @@ void Lowerer::memories() {
             auto storage = type;
             if (!scalar) {
                 storage.shape.insert(storage.shape.begin(), memory.depth);
-                auto storedLeaf = leaf;
-                storedLeaf.shape.insert(storedLeaf.shape.begin(), memory.depth);
-                storage.width = static_cast<int32_t>(semantics_.total(storedLeaf));
+                if (memory.depth > std::numeric_limits<int64_t>::max() / type.width)
+                    throw Error(memory.range, "FIRRTL memory total width exceeds int64 range");
+                storage.width = type.width * memory.depth;
             }
             const auto state = graph_.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl);
             const std::string symbol(graph_.getOperation(state).symbolText());
             dialect::grh::setStateLogicalType(graph_, state, storage);
-            dialect::grh::InitStep init; init.value = std::to_string(storage.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
+            dialect::grh::InitStep init;
+            // A large memory has no corresponding packed SSA value.
+            if (storage.width > std::numeric_limits<int32_t>::max()) init.kind = dialect::grh::InitKind::Fill;
+            const auto initWidth = init.kind == dialect::grh::InitKind::Fill ? storage.leafWidth() : storage.width;
+            init.value = std::to_string(initWidth) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
             dialect::grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(memory.range));
             graph_.setAttr(state, "firrtl.memory", name); graph_.setAttr(state, "firrtl.readUnderWrite", memory.readUnderWrite);
             graph_.setAttr(state, "firrtl.memoryDepth", static_cast<int64_t>(memory.depth));

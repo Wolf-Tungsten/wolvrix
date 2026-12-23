@@ -132,7 +132,7 @@ struct Address {
 
 Address address(const LogicalType& type, std::span<const uint32_t> indices,
                 std::span<const Value> values) {
-    Address result{true, 0, type.width};
+    Address result{true, 0, type.valueWidth()};
     for (std::size_t axis = 0; axis < indices.size(); ++axis) {
         const auto limit = static_cast<uint64_t>(type.shape.at(axis));
         const auto& bits = *values[indices[axis]];
@@ -202,7 +202,7 @@ ReplayPlan::Implementation::Implementation(const Graph& graph, std::vector<Objec
             throw std::invalid_argument("Sample object does not match the checkpoint: " + object.key);
         };
         auto validateWidth = [&](const LogicalType& type) {
-            const uint32_t bits = type.kind == ValueType::Logic ? type.width :
+            const int64_t bits = type.kind == ValueType::Logic ? type.width :
                                   type.kind == ValueType::Real ? 64 : 0;
             if (object.bits != bits || (bits && (!object.leafBits || bits % object.leafBits)))
                 invalid();

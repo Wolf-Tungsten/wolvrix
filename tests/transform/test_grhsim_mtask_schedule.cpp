@@ -654,6 +654,32 @@ void synthetic() {
     checkPlan(dual, ordered, 128);
     require(dual.compute == reversed.compute && dual.mtasks == reversed.mtasks, "cache cut depends on pin order");
     require(dual.mtasks->maxThreadCost * 8 < dual.mtasks->totalCost, "cache cut overloaded a lane");
+
+    Schedule bridge;
+    bridge.partitionMode = PartitionMode::EventTwoLayer;
+    bridge.simThreads = 4;
+    bridge.cacheGroups = 2;
+    Edges bridgeEdges;
+    constexpr NodeId layer = 96;
+    for (NodeId source = 0; source < 3 * layer; ++source) {
+        bridge.compute.push_back(source);
+        bridge.nodes.push_back(Node{.snEvent = Event{EventKind::Top, {}}});
+        if (source >= 2 * layer) continue;
+        auto& row = bridge.boundaries.emplace_back();
+        row.producer = source;
+        const auto first = (source / layer + 1) * layer;
+        for (NodeId dest = first; dest < first + layer; ++dest) {
+            row.consumers.push_back(dest);
+            bridgeEdges.emplace(source, dest);
+        }
+    }
+    planMTasks(graph, bridge);
+    checkPlan(bridge, bridgeEdges, 64);
+    for (const auto& task : bridge.mtasks->tasks) {
+        const auto first = bridge.compute[task.slotBegin];
+        if (first >= layer && first < 2 * layer)
+            require(task.slotCount <= 2, "wide intermediate task not split");
+    }
 }
 
 } // namespace

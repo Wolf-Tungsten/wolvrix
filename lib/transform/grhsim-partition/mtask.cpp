@@ -251,6 +251,40 @@ void place(Dag& dag, std::size_t threads, uint64_t total) {
 
 void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total);
 
+void splitWideTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
+                    const std::vector<uint64_t>& costs, uint64_t total) {
+    const auto threads = schedule.simThreads;
+    const auto wide = [&](NodeId task) {
+        const auto& item = dag.nodes[task];
+        return item.cost >= total / (48 * threads) && item.pred.size() >= threads && item.succ.size() >= threads;
+    };
+    if (std::ranges::none_of(dag.order, wide)) return;
+
+    Ids owner(costs.size());
+    std::vector<Cluster> next(costs.size());
+    for (auto task : dag.order) {
+        const auto& item = dag.nodes[task];
+        bool split = wide(task);
+        auto target = split ? item.members.front() : task;
+        for (auto member : item.members) {
+            if (split && next[target].cost >= (item.cost + 1) / 2) {
+                split = false;
+                target = member;
+            }
+            owner[member] = target;
+            auto& group = next[target];
+            group.part = item.part;
+            group.cost += costs[member];
+            group.members.push_back(member);
+        }
+    }
+    visitEdges(graph, schedule, [](NodeId) { return true; }, [&](NodeId source, NodeId dest, std::size_t) {
+        if (owner[source] != owner[dest]) next[owner[source]].succ.push_back(owner[dest]);
+    });
+    dag.nodes.swap(next);
+    dag.rebuild();
+}
+
 void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered) {
     const auto target = 32 * schedule.simThreads;
     const bool large = dag.order.size() > 16 * target;
@@ -584,11 +618,17 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
     const auto n = nodes.size();
     const bool clustered = schedule.cacheGroups > 1;
     if (dag.order.size() > 32 * threads) {
+        std::vector<uint64_t> costs;
+        if (clustered) {
+            costs.reserve(n);
+            for (const auto& node : nodes) costs.push_back(node.cost);
+        }
         coarsen(dag, schedule, plan.totalCost, clustered);
         // P-34 numbers boxes in topological order. Restrict that order to
         // each cluster, preserving its activity and event locality.
         for (auto u : dag.order)
             std::ranges::sort(dag.nodes[u].members);
+        if (clustered) splitWideTasks(graph, schedule, dag, costs, plan.totalCost);
     }
 
     std::vector<uint64_t> bottom(n), finish(n), available(threads), work(threads);

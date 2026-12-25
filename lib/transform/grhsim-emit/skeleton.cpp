@@ -462,6 +462,42 @@ void addMaskRows(Skeleton& model, const std::string& name, const plan::ActivityT
     addTable(model, name + "_entry", rows.entries);
 }
 
+bool addPhysicalMasks(Skeleton& model, const ActivityPlan& activity, const std::string& name,
+                      const plan::ActivityTable& table, bool state)
+{
+    using Lookup = plan::ActivityTable::Lookup;
+    if (model.cacheGroups <= 1 || !activity.byteDispatch() || activity.taskBytes.empty() ||
+        table.lookup != Lookup::Direct || sizeof(std::size_t) < 8)
+        return false;
+    std::vector<std::size_t> offsets{0}, targets;
+    for (std::size_t index = 0; index < table.entries.size(); index += 2) {
+        const auto word = table.entries[index];
+        auto mask = table.entries[index + 1];
+        while (mask) {
+            const auto shift = std::countr_zero(mask) & ~7;
+            const auto bits = static_cast<std::uint8_t>(mask >> shift);
+            const auto logical = word * 8 + shift / 8;
+            if (logical > UINT32_MAX) return false;
+            auto byte = logical;
+            do {
+                const auto& part = activity.taskBytes.at(byte);
+                if (const auto selected = bits & part.mask) {
+                    if (part.offset > (UINT32_MAX >> 8) || targets.size() >= table.shardSize) return false;
+                    const auto target = (part.offset << 8) | selected;
+                    targets.push_back(state ? (std::uint64_t{logical} << 32) | target : target);
+                }
+                byte = part.next;
+            } while (byte);
+            mask &= ~(std::uint64_t{255} << shift);
+        }
+        offsets.push_back(targets.size());
+    }
+    if (targets.empty()) return false;
+    addTable(model, name + "_start", {std::move(offsets), table.shardSize, Lookup::Direct});
+    addTable(model, name + "_target", {std::move(targets), table.shardSize, Lookup::Direct});
+    return true;
+}
+
 std::string activityStorage(const ActivityPlan& activity, std::size_t bytes)
 {
     if (activity.taskBytes.empty())
@@ -771,8 +807,20 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
     };
     const auto tables = plan::planValueActivityTables(activity, shardSize);
     if (tables.values) {
-        addMaskRows(model, "value_readers", *tables.values);
-        if (localWord) {
+        addTable(model, "value_readers_offset", tables.values->offsets);
+        const bool physical = addPhysicalMasks(model, activity, "value_readers", tables.values->entries, false);
+        if (!physical) addTable(model, "value_readers_entry", tables.values->entries);
+        if (physical) {
+            addFunction(model.functions, "void", "activateValue",
+                        "std::size_t value, std::size_t first, std::size_t last", {
+                "const auto base = value_readers_offset(value) / 2;",
+                "const auto end = value_readers_start(base + last);",
+                "for (auto index = value_readers_start(base + first); index < end; ++index) {",
+                "    const auto target = value_readers_target(index);",
+                "    Sync::orByte(active_.bytes[target >> 8], static_cast<std::uint8_t>(target));",
+                "}"
+            });
+        } else if (localWord) {
             // Forward rows contain (word, mask) pairs. The caller has already
             // checked for a change and excluded the live snapshot's word.
             addFunction(model.functions, "void", "activateValue",
@@ -817,8 +865,21 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
             addTable(model, "top_activity_mask",
                      {{activity.topWordMask.begin(), activity.topWordMask.end()}, shardSize, lookup});
         }
-        addTable(model, "state_activity_entry", *table);
-        addFunction(model.functions, "void", "activateState",
+        const bool physical = addPhysicalMasks(model, activity, "state_activity", *table, true);
+        if (!physical || activity.preciseRoundContinuation) addTable(model, "state_activity_entry", *table);
+        if (physical) addFunction(model.functions, "void", "activateState",
+                    "std::size_t begin, std::size_t end, std::size_t writerWord, std::uint64_t keepMask" + byteParameters, {
+            "const auto limit = state_activity_start(end / 2);",
+            "for (auto index = state_activity_start(begin / 2); index < limit; ++index) {",
+            "    const auto target = state_activity_target(index);",
+            "    const auto logical = target >> 32;",
+            "    if (logical / 8 == publisherWord) continue;",
+            "    auto bits = static_cast<std::uint8_t>(target);",
+            "    if (logical / 8 == writerWord) bits &= keepMask >> (8 * (logical % 8));",
+            "    Sync::orByte(active_.bytes[static_cast<std::uint32_t>(target) >> 8], bits);",
+            "}"
+        });
+        else addFunction(model.functions, "void", "activateState",
                     "std::size_t begin, std::size_t end, std::size_t writerWord, std::uint64_t keepMask" + byteParameters, {
             "for (auto i = begin; i < end; i += 2) {",
             "    const auto word = state_activity_entry(i);",

@@ -4473,6 +4473,42 @@ void testActivityTableShards()
             std::ranges::find(model.functions, "value_readers_entry", &emit::ModelFunction::name) == model.functions.end() &&
             std::ranges::find(model.functions, "value_readers_offset", &emit::ModelFunction::name) != model.functions.end(),
             "Single-shard lookups must be inline while multi-shard indexing stays out of line");
+
+    plan.parallel = plan.gsimByteDispatch = plan.eventTwoLayer = true;
+    plan.slots.resize(64);
+    plan.topWordMask.resize(1);
+    plan.taskBytes.resize(9);
+    for (std::size_t index = 0; index < 8; ++index) plan.taskBytes[index] = {63 + index, 0, 255};
+    plan.taskBytes[0] = {0, 0, 255};
+    plan.taskBytes[1] = {1, 8, 7};
+    plan.taskBytes[8] = {64, 0, 248};
+    plan.valueFallbacks.front().words.front().mask = 0x8a00;
+    plan.states.push_back({0, 1, 0});
+    plan.stateWords.push_back({0, 0x8200, 0x0800});
+    plan.stateTableEntries = 2;
+    const auto clustered = [&](std::size_t budget) {
+        emit::Skeleton result;
+        result.fileStem = "cluster";
+        result.simThreads = 4;
+        result.cacheGroups = 2;
+        emit::skeleton_detail::addActivity(result, plan, {}, budget);
+        return result;
+    };
+    const auto packed = clustered(limit);
+    const auto entries = [&](const std::string& name) {
+        const auto found = std::ranges::find(packed.tables, "cluster_" + name + "_data_0", &emit::ModelTable::name);
+        require(found != packed.tables.end(), "Missing physical mask table");
+        return found->entries;
+    };
+    require(entries("value_readers_start") == std::vector<std::size_t>{0, 2} &&
+            entries("value_readers_target") == std::vector<std::size_t>{0x102, 0x4088} &&
+            entries("state_activity_target") == std::vector<std::size_t>{0x100000102ULL, 0x100004088ULL},
+            "Physical masks must keep the logical state byte and split each target by task");
+    plan.valueFallbacks.front().words.front().mask |= 1;
+    const auto expanded = clustered(2);
+    require(std::ranges::find(expanded.tables, "cluster_value_readers_entry_data_0",
+                              &emit::ModelTable::name) != expanded.tables.end(),
+            "Physical expansion beyond a shard must retain the original table");
 }
 
 void testBytePulseDispatch()

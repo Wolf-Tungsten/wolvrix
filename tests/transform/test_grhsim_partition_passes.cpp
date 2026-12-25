@@ -4511,6 +4511,82 @@ void testActivityTableShards()
             "Physical expansion beyond a shard must retain the original table");
 }
 
+void testReaderSignals()
+{
+    EventFixture fixture;
+    constexpr std::size_t words = 34, slots = words * 64;
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    schedule.simThreads = 4;
+    schedule.cacheGroups = 2;
+    schedule.nodes.resize(slots);
+    auto& plan = schedule.mtasks.emplace();
+    plan.simThreads = 4;
+    plan.tasks = {{.id = 0, .slotCount = 64},
+                  {.id = 1, .thread = 1, .slotBegin = 64, .slotCount = 128},
+                  {.id = 2, .thread = 2, .slotBegin = 192, .slotCount = slots - 192}};
+
+    emit::Shape shape;
+    shape.className = "GrhSIM_Signals";
+    shape.fileStem = "grhsim_Signals";
+    shape.nodes.resize(slots);
+    shape.nodeSegments.resize(slots);
+    shape.nodePrologues.resize(slots);
+    shape.nodeEpilogues.resize(slots);
+    shape.nodeDispatchStatements.resize(slots, 1);
+    auto& activity = shape.activity;
+    activity.eventTwoLayer = activity.gsimByteDispatch = activity.parallel = true;
+    activity.perfCounters = activity.activityWordRegisters = false;
+    activity.topWordMask.resize(words);
+    activity.nodePublications.resize(slots);
+    activity.orderedByte.resize(slots / 8);
+    for (const auto& task : plan.tasks) {
+        for (std::size_t slot = task.slotBegin; slot < task.slotBegin + task.slotCount; ++slot) {
+            schedule.compute.push_back(slot);
+            activity.slots.push_back(slot);
+            activity.taskEnd.push_back(task.slotBegin + task.slotCount);
+            if (slot % 8 == 0) activity.taskBytes.push_back({slot / 8, 0, 255});
+            shape.nodeGates.emplace_back("(pulse != 0)");
+            shape.nodes[slot].push_back({{}, "again |= true;\n"});
+        }
+    }
+    for (std::size_t row = 0; row < 3; ++row) {
+        auto& table = activity.valueFallbacks.emplace_back();
+        for (std::size_t word = 2; word < words; ++word)
+            table.words.push_back({word, word + 1 == words ? 1ULL << row : 1ULL, 0});
+        for (unsigned copy = 0; copy < 2; ++copy) {
+            const auto producer = (row == 2 ? copy : row) * 64;
+            auto& boundary = schedule.boundaries.emplace_back();
+            boundary.producer = producer;
+            for (const auto& word : table.words)
+                boundary.consumers.push_back(word.word * 64 + std::countr_zero(word.mask));
+            activity.values.emplace_back().fallback = row;
+        }
+    }
+    partition::SkeletonOptions options;
+    options.maxFunctionOps = 8;
+    options.gsimByteBatchBudget = 1;
+    options.dispatch = emit::ComputeDispatch::GsimByte;
+    options.elidePerfCounters = true;
+    const auto model = partition::planSkeleton(fixture.graph, schedule, std::move(shape), options, 1);
+    const auto code = [&](std::string_view name) {
+        const auto function = std::ranges::find(model.functions, name, &emit::ModelFunction::name);
+        require(function != model.functions.end(), "Missing multi-task notification path");
+        std::string result;
+        for (const auto& line : function->statements) result += line.code;
+        return result;
+    };
+    const auto publish = code("activateValue");
+    require(publish.find("if (grh_pull_ && first == 0)") != publish.npos &&
+            publish.find("Sync::orByte(active_[16], 1);") != publish.npos &&
+            publish.find("grh_signal_2") == publish.npos,
+            "Only complete rows with one publisher task can replace remote notifications");
+    const auto consumer = code("p_compute_event_fast_task_2");
+    require(consumer.find("if (grh_signal_0 | grh_signal_1) active_[24] |= 1;") != consumer.npos &&
+            code("p_compute_event_fast_task_0").find("grh_signal_0 = false;") != consumer.npos,
+            "Reset each signal before publication and merge matching targets at the reader");
+}
+
 void testBytePulseDispatch()
 {
     EventFixture f;
@@ -7103,6 +7179,7 @@ int main()
         testEventArrayWriteAddress();
         testSingleCellGuards();
         testBytePulseDispatch();
+        testReaderSignals();
         testForwardByteTableRanges();
         testActivityTableShards();
         testUnsignedWriteBounds();

@@ -2741,6 +2741,88 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
     return result;
 }
 
+struct ReaderSignals {
+    std::vector<Code> entry;
+
+    void plan(Skeleton& model, const partition::Schedule& schedule, const ActivityPlan& activity)
+    {
+        if (model.cacheGroups <= 1 || activity.taskBytes.empty() || activity.dynamicCounts ||
+            activity.perfCounters || model.sampleState || model.stateCut) return;
+        const auto publish = std::ranges::find(model.functions, "activateValue", &ModelFunction::name);
+        if (publish == model.functions.end() ||
+            publish->parameters != "std::size_t value, std::size_t first, std::size_t last") return;
+        const auto& tasks = schedule.mtasks->tasks;
+        std::vector<std::size_t> owner(schedule.compute.size());
+        for (const auto& task : tasks)
+            std::fill_n(owner.begin() + task.slotBegin, task.slotCount, task.id);
+
+        std::map<std::size_t, std::size_t> sources;
+        std::vector<std::size_t> uses(activity.valueFallbacks.size());
+        for (std::size_t index = 0; index < activity.values.size(); ++index) {
+            const auto row = activity.values[index].fallback;
+            if (row == partition::noNode) continue;
+            const auto& table = activity.valueFallbacks[row];
+            if (table.backward || table.words.size() < 32 || table.words.size() > 128) continue;
+            const auto producer = schedule.boundaries[index].producer;
+            const auto slot = producer == partition::noNode ? partition::noNode : activity.slots[producer];
+            const auto task = slot == partition::noNode || std::ranges::binary_search(
+                table.words, slot / activityWordBits, {}, &ActivityPlan::WordMask::word) ? partition::noNode : owner[slot];
+            ++uses[row];
+            const auto [it, inserted] = sources.try_emplace(row, task);
+            if (!inserted && it->second != task) it->second = partition::noNode;
+        }
+        std::erase_if(sources, [&](const auto& item) { return item.second == partition::noNode || uses[item.first] < 2; });
+        std::map<ActivityPlan::WordMask, std::size_t> frequency;
+        for (const auto& source : sources)
+            for (const auto& word : activity.valueFallbacks[source.first].words) ++frequency[word];
+        using Target = std::tuple<std::size_t, std::size_t, unsigned>;
+        std::map<Target, std::string> readers;
+        std::string dispatch;
+        for (const auto& [row, producer] : sources) {
+            const auto& words = activity.valueFallbacks[row].words;
+            const std::size_t common = std::ranges::count_if(words, [&](const auto& word) {
+                return frequency.at(word) > 1;
+            });
+            if (common * 8 < words.size() * 7) continue;
+            const auto flag = "grh_signal_" + std::to_string(row);
+            std::map<std::pair<std::size_t, std::size_t>, unsigned> targets;
+            for (const auto& word : words) {
+                for (auto bits = word.mask; bits; bits &= bits - 1) {
+                    const auto slot = word.word * activityWordBits + std::countr_zero(bits);
+                    targets[{owner.at(slot), activity.byteIndex(slot)}] |= 1U << (slot % 8);
+                }
+            }
+            if (targets.empty() || targets.begin()->first.first < producer) continue;
+            if (entry.empty()) entry.resize(tasks.size());
+            model.privateMembers.emplace_back("alignas(64) bool " + flag + " = false;");
+            entry[producer].emplace_back(flag + " = false;");
+            dispatch += "case " + std::to_string(row) + ":\n";
+            dispatch += "    if (last != " + std::to_string(words.size()) + ") break;\n";
+            dispatch += "    " + flag + " = true;\n";
+            for (auto [target, mask] : targets) {
+                const auto [task, byte] = target;
+                if (task == producer) {
+                    dispatch += "    Sync::orByte(active_[" + std::to_string(byte) + "], " + std::to_string(mask) + ");\n";
+                    continue;
+                }
+                auto& condition = readers[{task, byte, mask}];
+                if (!condition.empty()) condition += " | ";
+                condition += flag;
+            }
+            dispatch += "    return;\n";
+        }
+        if (entry.empty()) return;
+        model.privateMembers.emplace_back("bool grh_pull_ = false;");
+        publish->statements.insert(publish->statements.begin(),
+            "if (grh_pull_ && first == 0) switch (value) {\n" + dispatch + "}");
+        for (const auto& [target, condition] : readers) {
+            const auto [task, byte, mask] = target;
+            entry[task].emplace_back("if (" + condition + ") active_[" + std::to_string(byte) +
+                                     "] |= " + std::to_string(mask) + ";");
+        }
+    }
+};
+
 // Only detector pulses are invariant across the opaque calls. Keep every
 // activity load in the original order, including within a grouped span.
 void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<ThreadSequence>& sequences,
@@ -2908,6 +2990,9 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
         }
         const auto pred = partition::projectMTaskPredecessors(graph, schedule, keep);
         const auto count = std::ranges::count(keep, true);
+        ReaderSignals signals;
+        if (mode == Mode::Fast && static_cast<std::size_t>(count) == tasks.size())
+            signals.plan(model, schedule, shape.activity);
         if (!count) {
             addFunction(model.functions, "bool", name, "", {"return false;"});
             return;
@@ -2930,6 +3015,10 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 for (auto i = first; i < model.functions.size(); ++i)
                     model.functions[i].cacheGroup = 1 + task.thread / (model.simThreads / model.cacheGroups);
             planes.prependDrain(model.functions.back().statements, id, model.cacheGroups > 1);
+            if (!signals.entry.empty()) {
+                auto& code = model.functions.back().statements;
+                code.insert(code.begin(), signals.entry[id].begin(), signals.entry[id].end());
+            }
             std::string row;
             for (auto p : pred[id]) row += std::to_string(index[p]) + ", ";
             if (!row.empty()) {
@@ -2944,6 +3033,10 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
         body.emplace_back("static constexpr std::array<std::uint32_t, " + std::to_string(edges) + "> pred{");
         for (auto& row : rows) body.push_back(std::move(row));
         body.emplace_back("};");
+        if (!signals.entry.empty()) {
+            body.emplace_back("struct ResetPull { bool& active; ~ResetPull() { active = false; } } reset{grh_pull_};");
+            body.emplace_back("grh_pull_ = true;");
+        }
         if ((mode == Mode::Top || mode == Mode::Sparse) && count <= 128) {
             body.emplace_back("(void)tasks;");
             body.emplace_back("(void)pred;");

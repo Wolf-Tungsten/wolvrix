@@ -197,16 +197,15 @@ void checkPlan() {
         };
         constexpr std::uint32_t predecessors[] = {0, 0, 1, 2};
         ComputePlan branched;
-        for (unsigned i = 1; i <= 260; ++i) {
-            Fork v{i};
-            require(!branched.run(pool, &v, 32767 + i, fork, predecessors));
-            require(v.joined == 3 * i + 1);
-        }
         ComputePlan paired;
-        for (unsigned i = 0; i < 258; ++i) {
-            Chain c{0, 32, false};
-            require(paired.run(pool, &c, 32768 + i, across, edges, commit));
-            for (auto count : c.committed) require(count == 1);
+        for (unsigned round = 1; round <= 390; ++round) {
+            const auto eval = round < 257 ? 32767 + round : 65535 + round;
+            Chain chainState{0, 32, false};
+            require(paired.run(pool, &chainState, eval, across, edges, commit));
+            for (auto count : chainState.committed) require(count == 1);
+            Fork forkState{round};
+            require(!branched.run(pool, &forkState, eval, fork, predecessors));
+            require(forkState.joined == 3 * round + 1);
         }
     }
     for (auto fail : {16U, 29U, 32U}) {

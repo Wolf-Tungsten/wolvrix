@@ -409,11 +409,22 @@ private:
         std::vector<Wait> waits, inputs;
     };
 
+#if GRHSIM_SIM_GROUPS > 1
+    static constexpr unsigned frames = 8;
+    using Timings = std::array<std::uint64_t, frames>;
+    std::vector<Timings> timings_;
+#else
+    using Timings = std::uint64_t;
+#endif
     struct Context {
         ThreadPool& pool;
         void* self;
         Lane* lanes;
         Commit commit;
+#if GRHSIM_SIM_GROUPS > 1
+        Timings* timings = nullptr;
+        unsigned frame = 0;
+#endif
         alignas(64) std::atomic<unsigned> arrived{0};
     };
     template<bool Sample>
@@ -2211,7 +2222,8 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         } while (best);
     }
     struct Node {
-        std::uint64_t cost = 0, bottom = 0, top = 0, finish = 0;
+        std::uint64_t cost = 0, bottom = 0, top = 0;
+        Timings finish{};
         Id thread, step, rank;
     };
     std::vector<Node> nodes(n);
@@ -2307,7 +2319,7 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
     using Progress = std::array<Id, threads>;
     std::vector<Progress> published(n);
     std::array<Progress, threads> known{};
-    std::array<std::uint64_t, threads> available{};
+    std::array<Timings, threads> available{};
     std::vector<Id> pred;
     Id rank = 0;
     for (auto i : order) {
@@ -2319,6 +2331,16 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         if (samples_) {
             std::uint64_t best = UINT64_MAX;
             const auto home = node.thread;
+#if GRHSIM_SIM_GROUPS > 1
+            Timings duration;
+            duration.fill(node.cost);
+            if (groupSize) {
+                for (unsigned frame = 0; frame < frames; ++frame) {
+                    const auto ticks = std::min(timings_[i][frame], 3 * node.cost);
+                    duration[frame] = std::max<std::uint64_t>(1, (ticks + node.cost) / 2);
+                }
+            }
+#endif
             for (Id t = 0; t < threads; ++t) {
                 // Use the measured group after rebalancing.
                 // With unknown topology all lanes remain candidates.
@@ -2328,7 +2350,13 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
                 unsigned waits = 0;
                 for (auto p : pred) {
                     const auto& source = nodes[p];
+#if GRHSIM_SIM_GROUPS > 1
+                    const auto delay = source.thread == t ? 0 : remote(source.thread, t) ? remoteTransfer : transfer;
+                    for (unsigned frame = 0; frame < frames; ++frame)
+                        start[frame] = std::max(start[frame], source.finish[frame] + delay);
+#else
                     start = std::max(start, source.finish + (source.thread == t ? 0 : remote(source.thread, t) ? remoteTransfer : transfer));
+#endif
                     if (progress[source.thread] < source.step) {
                         waits += remote(source.thread, t) ? 5 : 1;
                         for (Id k = 0; k < threads; ++k)
@@ -2336,11 +2364,21 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
                     }
                 }
                 const auto refill = home == t ? 0 : transfer / 3;
+#if GRHSIM_SIM_GROUPS > 1
+                std::uint64_t score = frames * (refill + 50 * waits);
+                for (auto tick : start) score += tick;
+#else
                 const auto score = start + refill + 50 * waits;
+#endif
                 if (score < best) {
                     best = score;
                     node.thread = t;
+#if GRHSIM_SIM_GROUPS > 1
+                    for (unsigned frame = 0; frame < frames; ++frame)
+                        node.finish[frame] = start[frame] + duration[frame];
+#else
                     node.finish = start + node.cost;
+#endif
                 }
             }
             available[node.thread] = node.finish;
@@ -2429,6 +2467,9 @@ bool ComputePlan::execute(void* ptr, std::uint32_t t)
             if constexpr (Sample) {
                 const auto elapsed = sampleTicks() - start;
                 step.ticks += elapsed;
+#if GRHSIM_SIM_GROUPS > 1
+                if (ctx.timings) ctx.timings[step.id][ctx.frame] = elapsed;
+#endif
                 step.peak = std::max(step.peak, elapsed);
             }
         }
@@ -2467,6 +2508,13 @@ bool ComputePlan::run(ThreadPool& pool, void* self, std::uint64_t eval, std::spa
     pool.prepareProgress(longest_);
     Context context{pool, self, lanes_.data(), commit};
     if (eval < nextSample_) return pool.run(1, commit ? executeAndCommit<false> : execute<false>, &context);
+#if GRHSIM_SIM_GROUPS > 1
+    if (pool.cacheGroupSize() && samples_ + frames >= window_) {
+        timings_.resize(tasks.size());
+        context.timings = timings_.data();
+        context.frame = samples_ + frames - window_;
+    }
+#endif
     const bool again = pool.run(1, commit ? executeAndCommit<true> : execute<true>, &context);
     if (++samples_ == window_) {
         schedule(tasks, predecessors, pool.cacheGroupSize());

@@ -98,6 +98,9 @@ struct Sync {
     // Producers cannot overlap the consumer's clear of these bits.
     static std::uint8_t orByte(std::uint8_t& b, std::uint8_t v) {
         if constexpr (!Parallel) {
+#if GRHSIM_SIM_GROUPS > 1
+            if (!v) return b;
+#endif
             const auto old = b;
             b |= v;
             return old;

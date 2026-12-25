@@ -34,6 +34,9 @@ void checkPlan() {
     static_assert(ComputePlan::updatedCost(20, 7) == 16);
     static_assert(ComputePlan::updatedCost(16, 32) == 20);
     static_assert(ComputePlan::updatedCost(1, 0) == 1);
+    std::uint8_t active = 0x24;
+    require(Sync<false>::orByte(active, 0) == 0x24 && active == 0x24);
+    require(Sync<false>::orByte(active, 0x03) == 0x24 && active == 0x27);
     struct Values {
         unsigned producer = 0, left = 0, right = 0, chained = 0, tail = 0, joined = 0;
         bool fail = false;

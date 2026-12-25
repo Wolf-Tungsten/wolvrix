@@ -283,8 +283,13 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered)
                 group.assign(1, u);
                 seen[u] = true;
                 uint64_t weight = 0, gTop = 0, gTail = 0;
+                std::size_t towardBand = 0, awayFromBand = 0;
                 for (std::size_t i = 0; i < group.size(); ++i) {
                     const auto v = group[i];
+                    if (clustered) {
+                        towardBand += neighbors(v).size();
+                        awayFromBand += nodes[v].pred.size() + nodes[v].succ.size() - neighbors(v).size();
+                    }
                     weight += nodes[v].cost;
                     gTop = std::max(gTop, nodes[v].distTop);
                     gTail = std::max(gTail, nodes[v].distTail);
@@ -296,7 +301,7 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered)
                         group.push_back(w);
                     }
                 }
-                if (group.size() <= 1 || weight > cap || gTop + weight + gTail > cpCap ||
+                if (awayFromBand > towardBand || group.size() <= 1 || weight > cap || gTop + weight + gTail > cpCap ||
                     group.size() - 1 > remaining)
                     continue;
                 remaining -= group.size() - 1;

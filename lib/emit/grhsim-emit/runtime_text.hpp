@@ -57,17 +57,21 @@ struct Sync {
     // A drained strip and its destination bytes have one exclusive owner.
     // The destination can be unaligned, and adjacent bytes may belong to another task.
     template<std::size_t Bytes>
-    static void drain(std::uint8_t* dst, std::uint8_t* src) {
+    static void drain(std::uint8_t* dst, std::uint8_t* src, std::uint8_t* second = nullptr) {
 #if GRHSIM_SIM_THREADS > 1 && defined(__AVX512BW__)
         // Suppress writes to clean bytes, including the partial last line.
         for (std::size_t i = 0; i < Bytes; i += 64) {
             const auto valid = UINT64_MAX >> (64 - std::min<std::size_t>(64, Bytes - i));
-            const auto bits = _mm512_maskz_loadu_epi8(valid, src + i);
+            const auto left = _mm512_maskz_loadu_epi8(valid, src + i);
+            const auto right = second ? _mm512_maskz_loadu_epi8(valid, second + i) : _mm512_setzero_si512();
+            const auto bits = _mm512_or_si512(left, right);
             const auto dirty = _mm512_cmpneq_epi8_mask(bits, _mm512_setzero_si512());
             if (dirty) {
                 const auto active = _mm512_maskz_loadu_epi8(valid, dst + i);
                 _mm512_mask_storeu_epi8(dst + i, dirty, _mm512_or_si512(active, bits));
-                _mm512_mask_storeu_epi8(src + i, dirty, _mm512_setzero_si512());
+                _mm512_mask_storeu_epi8(src + i, _mm512_test_epi8_mask(left, left), _mm512_setzero_si512());
+                if (second)
+                    _mm512_mask_storeu_epi8(second + i, _mm512_test_epi8_mask(right, right), _mm512_setzero_si512());
             }
         }
 #else
@@ -87,6 +91,7 @@ struct Sync {
         if constexpr (Bytes & 4) merge.template operator()<std::uint32_t>(Bytes & ~std::size_t{7});
         if constexpr (Bytes & 2) merge.template operator()<std::uint16_t>(Bytes & ~std::size_t{3});
         if constexpr (Bytes & 1) merge.template operator()<std::uint8_t>(Bytes - 1);
+        if (second) drain<Bytes>(dst, second);
 #endif
     }
     static void clearByte(std::uint8_t& b, std::uint8_t mask) {

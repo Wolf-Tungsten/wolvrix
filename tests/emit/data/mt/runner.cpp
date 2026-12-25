@@ -94,6 +94,19 @@ void checkPlan() {
         require(dst[i] == (inside && i != 9 ? 3 : 1));
         require(src[i] == (inside ? 0 : 2));
     }
+    std::array<std::uint8_t, 71> first{}, second{}, combined{};
+    combined.fill(1);
+    for (unsigned index = 0; index < first.size(); ++index) {
+        first[index] = index & 2;
+        second[index] = index & 4;
+    }
+    Sync<true>::drain<67>(combined.data() + 1, first.data() + 1, second.data() + 1);
+    for (unsigned index = 0; index < first.size(); ++index) {
+        const bool inside = index && index < 68;
+        require(combined[index] == (inside ? 1 | (index & 6) : 1));
+        require(first[index] == (inside ? 0 : index & 2));
+        require(second[index] == (inside ? 0 : index & 4));
+    }
     ComputePlan plan;
     Values blocked;
     blocked.forceBypass = true;

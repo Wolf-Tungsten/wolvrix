@@ -815,7 +815,14 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
                         "std::size_t value, std::size_t first, std::size_t last", {
                 "const auto base = value_readers_offset(value) / 2;",
                 "const auto end = value_readers_start(base + last);",
-                "for (auto index = value_readers_start(base + first); index < end; ++index) {",
+                "const auto start = value_readers_start(base + first);",
+                "#if defined(__GNUC__) || defined(__clang__)",
+                "if (end - start >= 16) {",
+                "    for (auto index = start; index < end; ++index)",
+                "        __builtin_prefetch(&active_.bytes[value_readers_target(index) >> 8], 1, 3);",
+                "}",
+                "#endif",
+                "for (auto index = start; index < end; ++index) {",
                 "    const auto target = value_readers_target(index);",
                 "    Sync::orByte(active_.bytes[target >> 8], static_cast<std::uint8_t>(target));",
                 "}"
@@ -870,7 +877,14 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         if (physical) addFunction(model.functions, "void", "activateState",
                     "std::size_t begin, std::size_t end, std::size_t writerWord, std::uint64_t keepMask" + byteParameters, {
             "const auto limit = state_activity_start(end / 2);",
-            "for (auto index = state_activity_start(begin / 2); index < limit; ++index) {",
+            "const auto start = state_activity_start(begin / 2);",
+            "#if defined(__GNUC__) || defined(__clang__)",
+            "if (limit - start >= 16) {",
+            "    for (auto index = start; index < limit; ++index)",
+            "        __builtin_prefetch(&active_.bytes[static_cast<std::uint32_t>(state_activity_target(index)) >> 8], 1, 3);",
+            "}",
+            "#endif",
+            "for (auto index = start; index < limit; ++index) {",
             "    const auto target = state_activity_target(index);",
             "    const auto logical = target >> 32;",
             "    if (logical / 8 == publisherWord) continue;",
@@ -2593,7 +2607,7 @@ struct PublicationPlanes {
         return "(" + result + ")";
     }
 
-    void prependDrain(Code& body, std::size_t task) const {
+    void prependDrain(Code& body, std::size_t task, bool paired) const {
         if (spans.empty()) return;
         const auto [begin, end, width] = spans[task];
         if (!width) return;
@@ -2605,8 +2619,9 @@ struct PublicationPlanes {
         for (std::size_t i = 0; i < width; ++i) {
             const auto src = "src" + std::to_string(i);
             code += "    auto* " + src + " = &" + address(begin, i) + ";\n";
-            code += "    Sync::drain<" + size + ">(dst, " + src + ");\n";
+            if (!paired || width != 2) code += "    Sync::drain<" + size + ">(dst, " + src + ");\n";
         }
+        if (paired && width == 2) code += "    Sync::drain<" + size + ">(dst, src0, src1);\n";
         body.insert(body.begin(), code + "}");
     }
 };
@@ -2914,7 +2929,7 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             if (model.cacheGroups > 1)
                 for (auto i = first; i < model.functions.size(); ++i)
                     model.functions[i].cacheGroup = 1 + task.thread / (model.simThreads / model.cacheGroups);
-            planes.prependDrain(model.functions.back().statements, id);
+            planes.prependDrain(model.functions.back().statements, id, model.cacheGroups > 1);
             std::string row;
             for (auto p : pred[id]) row += std::to_string(index[p]) + ", ";
             if (!row.empty()) {

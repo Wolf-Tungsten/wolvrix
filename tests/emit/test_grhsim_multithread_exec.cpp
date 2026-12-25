@@ -339,8 +339,9 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             for (int i = 0; i <= int(second); ++i) {
                 const auto index = std::to_string(i);
                 const auto addr = "src" + index + " = &grh_incoming_[" + std::to_string(offset + i * size) + "]";
+                const auto arguments = second && schedule.cacheGroups > 1 ? "src0, src1" : "src" + index;
                 require(body.find(addr) != body.npos &&
-                        body.find("Sync::drain<" + std::to_string(size) + ">(dst, src" + index + ");") != body.npos,
+                        body.find("Sync::drain<" + std::to_string(size) + ">(dst, " + arguments + ");") != body.npos,
                         "notification merge and clear ranges differ");
             }
         }

@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -35,6 +36,12 @@ namespace wolvrix::lib::core
     {
 
         using TimingClock = std::chrono::steady_clock;
+
+        bool jsonSpace(unsigned char c)
+        {
+            // Avoid a locale lookup for ordinary structural and token bytes.
+            return c == ' ' || (c >= '\t' && c <= '\r') || (c >= 0x80 && std::isspace(c));
+        }
 
         bool jsonTimingEnabled()
         {
@@ -118,7 +125,19 @@ namespace wolvrix::lib::core
         struct JsonValue
         {
             using Array = JsonArray;
-            using Object = std::map<std::string, JsonValue, std::less<>>;
+            // Fields such as "id" and "op" repeat millions of times. Most
+            // unsuccessful probes differ in the first byte. Preserve bytewise
+            // lexicographic order, including empty keys and embedded NULs.
+            struct FieldLess {
+                using is_transparent = void;
+                bool operator()(std::string_view a, std::string_view b) const noexcept {
+                    if (a.empty() || b.empty()) return a.size() < b.size();
+                    if (a.front() != b.front())
+                        return static_cast<unsigned char>(a.front()) < static_cast<unsigned char>(b.front());
+                    return a.substr(1) < b.substr(1);
+                }
+            };
+            using Object = std::map<std::string, JsonValue, FieldLess>;
 
             std::variant<std::nullptr_t, bool, int64_t, double, std::string, Array, Object> value;
 
@@ -541,7 +560,7 @@ namespace wolvrix::lib::core
 
             void skipWhitespace()
             {
-                while (current_ != end_ && std::isspace(static_cast<unsigned char>(*current_)))
+                while (current_ != end_ && jsonSpace(static_cast<unsigned char>(*current_)))
                 {
                     ++current_;
                 }
@@ -589,47 +608,133 @@ namespace wolvrix::lib::core
                 size_ = static_cast<uint64_t>(end);
             }
 
+            // The cursor and end pointer refer to this object's own buffer.
+            JsonFileInput(JsonFileInput&&) = delete;
+            JsonFileInput& operator=(JsonFileInput&&) = delete;
+
             uint64_t size() const { return size_; }
-            uint64_t position() const { return position_; }
+            uint64_t position() const { return bufferOffset_ + (cursor_ - buffer_.data()); }
+
+            // The outer array scan already validated nested arrays. Keep the
+            // large intervals so loading a graph does not rescan all its ops.
+            struct Interval {
+                uint64_t end;
+                std::size_t count;
+            };
+            std::unordered_map<uint64_t, Interval> arrays;
 
             void seek(uint64_t offset)
             {
                 if (offset > size_) throw std::runtime_error("JSON file offset exceeds file size");
-                position_ = offset;
+                if (offset - bufferOffset_ <= static_cast<uint64_t>(end_ - buffer_.data())) {
+                    cursor_ = buffer_.data() + (offset - bufferOffset_);
+                } else {
+                    bufferOffset_ = offset;
+                    cursor_ = end_ = buffer_.data();
+                }
             }
 
             int peek()
             {
-                if (position_ == size_) return -1;
-                if (position_ < bufferOffset_ || position_ - bufferOffset_ >= buffered_)
-                {
-                    stream_.clear();
-                    stream_.seekg(static_cast<std::streamoff>(position_));
-                    const auto length = static_cast<std::streamsize>(
-                        std::min<uint64_t>(buffer_.size(), size_ - position_));
-                    stream_.read(buffer_.data(), length);
-                    if (stream_.gcount() != length)
-                        throw std::runtime_error("Failed to read JSON file");
-                    bufferOffset_ = position_;
-                    buffered_ = static_cast<std::size_t>(length);
-                }
-                return static_cast<unsigned char>(buffer_[position_ - bufferOffset_]);
+                if (cursor_ == end_ && !refill()) return -1;
+                return static_cast<unsigned char>(*cursor_);
+            }
+
+            bool consume(char ch)
+            {
+                if (peek() != ch) return false;
+                ++cursor_;
+                return true;
+            }
+
+            // Consume an ordinary string fragment without copying it during
+            // lazy array scans. The view lives only until the next refill.
+            std::string_view stringFragment()
+            {
+                if (cursor_ == end_ && !refill()) return {};
+                const auto* begin = cursor_;
+                const auto* end = end_;
+                auto* p = begin;
+                while (p != end && *p != '"' && *p != '\\' && static_cast<unsigned char>(*p) >= 0x20) ++p;
+                const auto size = static_cast<std::size_t>(p - begin);
+                cursor_ = p;
+                return {begin, size};
             }
 
             int take()
             {
                 const int value = peek();
-                if (value != -1) ++position_;
+                if (value != -1) ++cursor_;
                 return value;
             }
 
+            // Borrow unescaped field names until the next read. Fall back to
+            // the full decoder on an escape, control byte or split token.
+            std::optional<std::string_view> plainKey() {
+                if (peek() != '"') return std::nullopt;
+                const auto* first = cursor_ + 1;
+                const auto* end = end_;
+                for (const auto* p = first; p != end; ++p) {
+                    if (*p == '"') {
+                        cursor_ = p + 1;
+                        return std::string_view(first, p);
+                    }
+                    if (*p == '\\' || static_cast<unsigned char>(*p) < 0x20) break;
+                }
+                return std::nullopt;
+            }
+
+            // Leave split, long and non-integral tokens for the full parser.
+            // parseValue has already checked the first character with peek().
+            bool shortInteger(int64_t& value) {
+                const auto* first = cursor_;
+                const auto* end = end_;
+                const bool negative = *first == '-';
+                const auto* start = first + negative;
+                const auto* p = start;
+                value = 0;
+                while (p != end && *p >= '0' && *p <= '9') {
+                    if (p - start == 18) return false;
+                    value = value * 10 + (*p++ - '0');
+                }
+                if (p == start || p == end || (p - start > 1 && *start == '0') ||
+                    *p == '.' || *p == 'E' || *p == 'e') return false;
+                cursor_ = p;
+                if (negative) value = -value;
+                return true;
+            }
+
+            void skipWhitespace() {
+                for (;;) {
+                    while (cursor_ != end_ && jsonSpace(static_cast<unsigned char>(*cursor_))) ++cursor_;
+                    if (cursor_ != end_ || !refill()) return;
+                }
+            }
+
         private:
+            bool refill()
+            {
+                const auto offset = position();
+                if (offset == size_) return false;
+                stream_.clear();
+                stream_.seekg(static_cast<std::streamoff>(offset));
+                const auto length = static_cast<std::streamsize>(
+                    std::min<uint64_t>(buffer_.size(), size_ - offset));
+                stream_.read(buffer_.data(), length);
+                if (stream_.gcount() != length)
+                    throw std::runtime_error("Failed to read JSON file");
+                bufferOffset_ = offset;
+                cursor_ = buffer_.data();
+                end_ = cursor_ + length;
+                return true;
+            }
+
             std::ifstream stream_;
             std::array<char, 64 * 1024> buffer_{};
             uint64_t size_ = 0;
-            uint64_t position_ = 0;
+            const char* cursor_ = buffer_.data();
             uint64_t bufferOffset_ = 0;
-            std::size_t buffered_ = 0;
+            const char* end_ = buffer_.data();
         };
 
         // Arrays retain only a file interval and element count. Their iterators
@@ -637,13 +742,13 @@ namespace wolvrix::lib::core
         class JsonFileParser
         {
         public:
-            explicit JsonFileParser(std::shared_ptr<JsonFileInput> file) : file_(std::move(file)) {}
+            explicit JsonFileParser(const std::shared_ptr<JsonFileInput>& file) : file_(file) {}
 
             JsonValue parse()
             {
                 file_->seek(0);
                 skipWhitespace();
-                auto result = parseValue(true);
+                auto result = parseValue<true>();
                 skipWhitespace();
                 if (file_->peek() != -1)
                     throw std::runtime_error("Trailing characters after JSON document");
@@ -654,7 +759,15 @@ namespace wolvrix::lib::core
             {
                 file_->seek(offset);
                 skipWhitespace();
-                return parseValue(true);
+                return parseValue<true>();
+            }
+
+            template<typename Field>
+            void parseRecord(uint64_t offset, std::string_view context, Field field) {
+                file_->seek(offset);
+                skipWhitespace();
+                if (file_->peek() != '{') throw std::runtime_error(std::string(context) + ": expected object");
+                parseFields<true>(field);
             }
 
             uint64_t nextElement(uint64_t offset)
@@ -667,57 +780,89 @@ namespace wolvrix::lib::core
             }
 
         private:
-            JsonValue parseValue(bool materialize)
+            // The validation pass only needs the token boundaries. In
+            // particular, don't construct a variant for every skipped field.
+            template<bool materialize>
+            using Parsed = std::conditional_t<materialize, JsonValue, std::nullptr_t>;
+
+            template<bool materialize>
+            Parsed<materialize> parseValue()
             {
                 switch (file_->peek())
                 {
-                case '{': return parseObject(materialize);
-                case '[': return parseArray(materialize);
-                case '"': return parseString(materialize);
-                case 't': return parseLiteral("true", JsonValue{true}, materialize);
-                case 'f': return parseLiteral("false", JsonValue{false}, materialize);
-                case 'n': return parseLiteral("null", JsonValue{nullptr}, materialize);
+                case '{': return parseObject<materialize>();
+                case '[': return parseArray<materialize>();
+                case '"': return parseString<materialize>();
+                case 't': return parseLiteral<materialize>("true", true);
+                case 'f': return parseLiteral<materialize>("false", false);
+                case 'n': return parseLiteral<materialize>("null", nullptr);
                 case -1: throw std::runtime_error("Unexpected end of JSON input");
                 default:
-                    if (file_->peek() == '-' || digit(file_->peek())) return parseNumber(materialize);
+                    if (file_->peek() == '-' || digit(file_->peek())) return parseNumber<materialize>();
                     throw std::runtime_error("Invalid JSON value");
                 }
             }
 
-            JsonValue parseObject(bool materialize)
+            template<bool materialize>
+            Parsed<materialize> parseObject()
             {
                 JsonValue::Object object;
+                parseFields<materialize>([&](std::string_view key) {
+                    const auto [it, first] = object.try_emplace(std::string(key));
+                    return first ? &it->second : nullptr;
+                });
+                if constexpr (materialize) return JsonValue{std::move(object)};
+                else return nullptr;
+            }
+
+            template<bool materialize, typename Field>
+            void parseFields(Field field) {
                 expect('{');
                 skipWhitespace();
-                if (consume('}')) return JsonValue{std::move(object)};
+                if (consume('}')) return;
                 while (true)
                 {
                     skipWhitespace();
-                    auto key = parseString(materialize);
+                    JsonValue* destination = nullptr;
+                    if (const auto key = file_->plainKey()) {
+                        if constexpr (materialize) destination = field(*key);
+                    } else if constexpr (materialize) {
+                        destination = field(std::get<std::string>(parseString<true>().value));
+                    } else {
+                        parseString<false>();
+                    }
                     skipWhitespace();
                     expect(':');
                     skipWhitespace();
-                    auto value = parseValue(materialize);
-                    if (materialize)
-                        object.emplace(std::move(std::get<std::string>(key.value)), std::move(value));
+                    auto value = parseValue<materialize>();
+                    if constexpr (materialize)
+                        if (destination) *destination = std::move(value);
                     skipWhitespace();
                     if (consume('}')) break;
                     expect(',');
                 }
-                return JsonValue{std::move(object)};
             }
 
-            JsonValue parseArray(bool materialize)
+            template<bool materialize>
+            Parsed<materialize> parseArray()
             {
                 expect('[');
                 skipWhitespace();
                 JsonArray array;
                 array.offset = file_->position();
+                if constexpr (materialize) {
+                    array.file = file_;
+                    if (const auto it = file_->arrays.find(array.offset); it != file_->arrays.end()) {
+                        file_->seek(it->second.end);
+                        array.count = it->second.count;
+                        return JsonValue{std::move(array)};
+                    }
+                }
                 if (!consume(']'))
                 {
                     while (true)
                     {
-                        parseValue(false);
+                        parseValue<false>();
                         ++array.count;
                         skipWhitespace();
                         if (consume(']')) break;
@@ -725,27 +870,33 @@ namespace wolvrix::lib::core
                         skipWhitespace();
                     }
                 }
-                if (materialize) array.file = file_;
-                return JsonValue{std::move(array)};
+                if (!materialize && file_->position() - array.offset >= 4096)
+                    file_->arrays.emplace(array.offset, JsonFileInput::Interval{file_->position(), array.count});
+                if constexpr (materialize) return JsonValue{std::move(array)};
+                else return nullptr;
             }
 
-            JsonValue parseString(bool materialize)
+            template<bool materialize>
+            Parsed<materialize> parseString()
             {
                 expect('"');
                 std::string token;
-                if (materialize) token.push_back('"');
+                bool needsDecoding = false;
                 while (true)
                 {
+                    const auto fragment = file_->stringFragment();
+                    if constexpr (materialize) token.append(fragment);
                     const int value = file_->take();
                     if (value == -1) throw std::runtime_error("Unterminated JSON string");
                     const char ch = static_cast<char>(value);
-                    if (materialize) token.push_back(ch);
                     if (ch == '"') break;
                     if (value < 0x20) throw std::runtime_error("Invalid control character in string");
+                    if constexpr (materialize) token.push_back(ch);
                     if (ch != '\\') continue;
+                    needsDecoding = true;
                     const int escaped = file_->take();
                     if (escaped == -1) throw std::runtime_error("Invalid escape sequence");
-                    if (materialize) token.push_back(static_cast<char>(escaped));
+                    if constexpr (materialize) token.push_back(static_cast<char>(escaped));
                     switch (escaped)
                     {
                     case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't': break;
@@ -755,19 +906,29 @@ namespace wolvrix::lib::core
                             const int hex = file_->take();
                             if (!digit(hex) && !(hex >= 'a' && hex <= 'f') && !(hex >= 'A' && hex <= 'F'))
                                 throw std::runtime_error("Invalid unicode escape");
-                            if (materialize) token.push_back(static_cast<char>(hex));
+                            if constexpr (materialize) token.push_back(static_cast<char>(hex));
                         }
                         break;
                     default: throw std::runtime_error("Invalid escape sequence");
                     }
                 }
                 // Reuse the text parser's Unicode and escape representation.
-                return materialize ? parseJson(token) : JsonValue{nullptr};
+                if constexpr (materialize) {
+                    if (!needsDecoding) return JsonValue{std::move(token)};
+                    return parseJson('"' + token + '"');
+                } else return nullptr;
             }
 
-            JsonValue parseNumber(bool materialize)
+            template<bool materialize>
+            Parsed<materialize> parseNumber()
             {
+                int64_t small;
+                if (file_->shortInteger(small)) {
+                    if constexpr (materialize) return JsonValue{small};
+                    else return nullptr;
+                }
                 std::string token;
+                bool integral = true;
                 const auto append = [&] { token.push_back(static_cast<char>(file_->take())); };
                 if (file_->peek() == '-') append();
                 if (file_->peek() == '0') append();
@@ -778,41 +939,51 @@ namespace wolvrix::lib::core
                 }
                 if (file_->peek() == '.')
                 {
+                    integral = false;
                     append();
                     if (!digit(file_->peek())) throw std::runtime_error("Invalid JSON number");
                     while (digit(file_->peek())) append();
                 }
                 if (file_->peek() == 'e' || file_->peek() == 'E')
                 {
+                    integral = false;
                     append();
                     if (file_->peek() == '+' || file_->peek() == '-') append();
                     if (!digit(file_->peek())) throw std::runtime_error("Invalid JSON number");
                     while (digit(file_->peek())) append();
                 }
-                auto result = parseJson(token);
-                return materialize ? std::move(result) : JsonValue{nullptr};
+                // Small integral tokens cannot overflow int64_t. The lexical
+                // checks above are sufficient during a nonmaterializing scan.
+                if (integral && token.size() <= 18) {
+                    if constexpr (materialize) {
+                        int64_t value = 0;
+                        std::from_chars(token.data(), token.data() + token.size(), value);
+                        return JsonValue{value};
+                    } else return nullptr;
+                }
+                if constexpr (materialize) return parseJson(token);
+                else {
+                    parseJson(token);
+                    return nullptr;
+                }
             }
 
-            JsonValue parseLiteral(std::string_view literal, JsonValue value, bool materialize)
+            template<bool materialize, typename T>
+            Parsed<materialize> parseLiteral(std::string_view literal, T value)
             {
                 for (const char expected : literal)
                     if (file_->take() != expected) throw std::runtime_error("Invalid JSON literal");
-                return materialize ? std::move(value) : JsonValue{nullptr};
+                if constexpr (materialize) return JsonValue{value};
+                else return nullptr;
             }
 
             static bool digit(int ch) { return ch >= '0' && ch <= '9'; }
 
-            void skipWhitespace()
-            {
-                while (file_->peek() != -1 && std::isspace(static_cast<unsigned char>(file_->peek())))
-                    file_->take();
-            }
+            void skipWhitespace() { file_->skipWhitespace(); }
 
             bool consume(char ch)
             {
-                if (file_->peek() != ch) return false;
-                file_->take();
-                return true;
+                return file_->consume(ch);
             }
 
             void expect(char ch)
@@ -820,7 +991,7 @@ namespace wolvrix::lib::core
                 if (!consume(ch)) throw std::runtime_error("Unexpected character in JSON stream");
             }
 
-            std::shared_ptr<JsonFileInput> file_;
+            const std::shared_ptr<JsonFileInput>& file_;
         };
 
         class JsonArray::Iterator
@@ -833,7 +1004,7 @@ namespace wolvrix::lib::core
                 if (!array_->file) return array_->entries[index_];
                 if (!value_)
                 {
-                    value_ = std::make_unique<JsonValue>(JsonFileParser(array_->file).parseElement(offset_));
+                    value_.emplace(JsonFileParser(array_->file).parseElement(offset_));
                     next_ = array_->file->position();
                 }
                 return *value_;
@@ -843,9 +1014,10 @@ namespace wolvrix::lib::core
             {
                 if (array_->file)
                 {
-                    operator*();
+                    if (!next_) operator*();
                     if (index_ + 1 < array_->count)
                         offset_ = JsonFileParser(array_->file).nextElement(next_);
+                    next_ = 0;
                     value_.reset();
                 }
                 ++index_;
@@ -854,12 +1026,46 @@ namespace wolvrix::lib::core
 
             bool operator!=(const Iterator &other) const { return index_ != other.index_; }
 
+            // Stream the two high-volume record types into caller-owned
+            // fields. Keep the first duplicate and report unknown fields in
+            // the same lexical order as the in-memory object parser.
+            template<std::size_t N>
+            auto recordFields(std::string_view context, const std::string_view (&names)[N],
+                              std::array<std::optional<JsonValue>, N>& storage) {
+                std::array<const JsonValue*, N> result{};
+                if (!array_->file) {
+                    std::size_t i = 0;
+                    for (const auto& [key, value] : array_->entries[index_].asObject(context)) {
+                        while (i < N && names[i] != key) ++i;
+                        if (i == N) throw std::runtime_error(std::string(context) + ": unknown field " + key);
+                        result[i++] = &value;
+                    }
+                    return result;
+                }
+                std::optional<std::string> unknown;
+                JsonFileParser(array_->file).parseRecord(offset_, context, [&](std::string_view key) -> JsonValue* {
+                    for (std::size_t i = 0; i < N; ++i) {
+                        if (names[i].size() != key.size() || names[i].front() != key.front() || names[i] != key)
+                            continue;
+                        if (result[i]) return nullptr;
+                        auto& value = storage[i].emplace();
+                        result[i] = &value;
+                        return &value;
+                    }
+                    if (!unknown || key < *unknown) unknown = key;
+                    return nullptr;
+                });
+                next_ = array_->file->position();
+                if (unknown) throw std::runtime_error(std::string(context) + ": unknown field " + *unknown);
+                return result;
+            }
+
         private:
             const JsonArray *array_;
             std::size_t index_;
             uint64_t offset_;
             uint64_t next_ = 0;
-            std::unique_ptr<JsonValue> value_;
+            std::optional<JsonValue> value_;
         };
 
         JsonArray::Iterator JsonArray::begin() const { return Iterator(*this, 0); }
@@ -1210,6 +1416,35 @@ namespace wolvrix::lib::core
             tree.setNamesFlattened(object.at("namesFlattened").asBool("semanticTree.namesFlattened"));
         }
 
+        // StoreJson numbers records from one. Bound the direct index by the
+        // record count and keep arbitrary external IDs in a sparse overflow.
+        template<typename Id>
+        class LocalIds
+        {
+        public:
+            explicit LocalIds(std::size_t count) : dense_(count) {}
+
+            bool insert(uint32_t key, Id id)
+            {
+                if (key > dense_.size()) return sparse_.emplace(key, id).second;
+                auto &slot = dense_[key - 1];
+                if (slot) return false;
+                slot = id;
+                return true;
+            }
+
+            Id lookup(uint32_t key) const
+            {
+                if (key <= dense_.size()) return dense_[key - 1];
+                const auto it = sparse_.find(key);
+                return it == sparse_.end() ? Id{} : it->second;
+            }
+
+        private:
+            std::vector<Id> dense_;
+            std::unordered_map<uint32_t, Id> sparse_;
+        };
+
     } // namespace
 
     template<typename Parse>
@@ -1419,12 +1654,9 @@ namespace wolvrix::lib::core
             std::unordered_set<uint32_t> declaredInputs;
             std::unordered_set<uint32_t> declaredOutputs;
             std::unordered_set<uint32_t> declaredInouts;
-            std::unordered_map<uint32_t, ValueId> valueIds;
-            std::unordered_map<uint32_t, OperationId> operationIds;
-            std::unordered_map<OperationId, uint32_t, OperationIdHash> operationLocalIds;
-            valueIds.reserve(valuesArray.size() * 2 + 1);
-            operationIds.reserve(opReserve * 2 + 1);
-            operationLocalIds.reserve(opReserve * 2 + 1);
+            LocalIds<ValueId> valueIds(valuesArray.size());
+            LocalIds<OperationId> operationIds(opReserve);
+            bool hasDefUsers = false;
             const auto parseLocalId = [&](const JsonValue &entry, std::string_view context) -> uint32_t {
                 const int64_t id = entry.asInt(context);
                 if (id <= 0 || static_cast<uint64_t>(id) > std::numeric_limits<uint32_t>::max())
@@ -1433,17 +1665,17 @@ namespace wolvrix::lib::core
             };
             const auto parseValueRef = [&](const JsonValue &entry, std::string_view context) -> ValueId {
                 const uint32_t id = parseLocalId(entry, context);
-                const auto it = valueIds.find(id);
-                if (it == valueIds.end())
+                const auto value = valueIds.lookup(id);
+                if (!value)
                     throw std::runtime_error(std::string(context) + ": unknown value ID " + std::to_string(id));
-                return it->second;
+                return value;
             };
             const auto parseOperationRef = [&](const JsonValue &entry, std::string_view context) -> OperationId {
                 const uint32_t id = parseLocalId(entry, context);
-                const auto it = operationIds.find(id);
-                if (it == operationIds.end())
+                const auto operation = operationIds.lookup(id);
+                if (!operation)
                     throw std::runtime_error(std::string(context) + ": unknown operation ID " + std::to_string(id));
-                return it->second;
+                return operation;
             };
 
             const std::size_t ioReserve = std::max<std::size_t>(32, valuesArray.size() / 32);
@@ -1461,45 +1693,42 @@ namespace wolvrix::lib::core
             {
                 valuesStart = TimingClock::now();
             }
-            for (const auto &valueEntry : valuesArray)
+            for (auto record = valuesArray.begin(), end = valuesArray.end(); record != end; ++record)
             {
-                const auto &valueObj = valueEntry.asObject("value");
-                checkFields(valueObj, "value", {"id", "sym", "w", "sgn", "domain", "type", "shape", "in",
-                                                "out", "inout", "def", "users", "loc"});
-                const auto symIt = valueObj.find("sym");
-                const auto idIt = valueObj.find("id");
-                const auto widthIt = valueObj.find("w");
-                const auto signIt = valueObj.find("sgn");
-                const auto inIt = valueObj.find("in");
-                const auto outIt = valueObj.find("out");
-                if (idIt == valueObj.end() || widthIt == valueObj.end() || signIt == valueObj.end() ||
-                    inIt == valueObj.end() || outIt == valueObj.end())
+                static constexpr std::string_view fields[] = {
+                    "def", "domain", "id", "in", "inout", "loc", "out", "sgn", "shape", "sym", "type", "users", "w"};
+                static_assert(std::ranges::is_sorted(fields));
+                std::array<std::optional<JsonValue>, std::size(fields)> storage;
+                const auto [defField, domainField, idField, inField, inoutField, dbgField, outField, signField,
+                            shapeField, symField, typeField, usersField, widthField] =
+                    record.recordFields("value", fields, storage);
+                if (!idField || !widthField || !signField || !inField || !outField)
                 {
                     throw std::runtime_error("Value entry missing required fields");
                 }
                 std::string symbol;
-                if (symIt != valueObj.end())
+                if (symField)
                 {
-                    symbol = symIt->second.asString("value.sym");
+                    symbol = symField->asString("value.sym");
                     if (symbol.empty())
                         throw std::runtime_error("Value symbol is empty");
                 }
-                int64_t width = widthIt->second.asInt("value.w");
+                int64_t width = widthField->asInt("value.w");
                 if (width < std::numeric_limits<int32_t>::min() || width > std::numeric_limits<int32_t>::max())
                     throw std::runtime_error("Value width exceeds int32 capacity");
-                bool isSigned = signIt->second.asBool("value.sgn");
+                bool isSigned = signField->asBool("value.sgn");
                 auto domain = LogicDomain::FourState;
-                if (const auto entry = valueObj.find("domain"); entry != valueObj.end())
+                if (domainField)
                 {
-                    const auto parsed = parseLogicDomain(entry->second.asString("value.domain"));
+                    const auto parsed = parseLogicDomain(domainField->asString("value.domain"));
                     if (!parsed) throw std::runtime_error("Unknown value domain");
                     domain = *parsed;
                 }
                 else throw std::runtime_error("Value is missing domain");
                 ValueType valueType = ValueType::Logic;
-                if (auto typeIt = valueObj.find("type"); typeIt != valueObj.end())
+                if (typeField)
                 {
-                    const std::string &typeName = typeIt->second.asString("value.type");
+                    const std::string &typeName = typeField->asString("value.type");
                     if (auto parsed = parseValueType(typeName))
                     {
                         valueType = *parsed;
@@ -1514,7 +1743,7 @@ namespace wolvrix::lib::core
                 {
                     valueSymbolStart = TimingClock::now();
                 }
-                const bool temporary = symIt == valueObj.end();
+                const bool temporary = !symField;
                 SymbolId valueSym = temporary ? SymbolId::invalid() : graph.internSymbol(symbol);
                 if (timingEnabled)
                 {
@@ -1531,30 +1760,31 @@ namespace wolvrix::lib::core
                     valueCreateStart = TimingClock::now();
                 }
                 std::vector<int64_t> valueShape;
-                if (auto shapeIt = valueObj.find("shape"); shapeIt != valueObj.end())
+                if (shapeField)
                 {
-                    for (const auto &dimEntry : shapeIt->second.asArray("value.shape"))
+                    for (const auto &dimEntry : shapeField->asArray("value.shape"))
                     {
                         valueShape.push_back(dimEntry.asInt("value.shape[]"));
                     }
                 }
                 ValueId valueId = graph.createTemporaryValue(valueSym, static_cast<int32_t>(width), isSigned,
                                                               valueType, valueShape, domain);
-                const uint32_t localId = parseLocalId(idIt->second, "value.id");
-                if (!valueIds.emplace(localId, valueId).second)
+                const uint32_t localId = parseLocalId(*idField, "value.id");
+                if (!valueIds.insert(localId, valueId))
                     throw std::runtime_error("Duplicate value ID: " + std::to_string(localId));
+                hasDefUsers = hasDefUsers || defField || usersField;
                 if (timingEnabled)
                 {
                     const auto now = TimingClock::now();
                     valuesCreateMs += toMillis(now - valueCreateStart);
                 }
 
-                bool isInput = inIt->second.asBool("value.in");
-                bool isOutput = outIt->second.asBool("value.out");
+                bool isInput = inField->asBool("value.in");
+                bool isOutput = outField->asBool("value.out");
                 bool isInout = false;
-                if (auto inoutIt = valueObj.find("inout"); inoutIt != valueObj.end())
+                if (inoutField)
                 {
-                    isInout = inoutIt->second.asBool("value.inout");
+                    isInout = inoutField->asBool("value.inout");
                 }
                 if (isInout && (isInput || isOutput))
                 {
@@ -1578,14 +1808,14 @@ namespace wolvrix::lib::core
                     declaredInouts.insert(valueSym.value);
                 }
 
-                if (auto dbgIt = valueObj.find("loc"); dbgIt != valueObj.end())
+                if (dbgField)
                 {
                     TimingClock::time_point valueLocStart;
                     if (timingEnabled)
                     {
                         valueLocStart = TimingClock::now();
                     }
-                    if (auto loc = parseSrcLoc(dbgIt->second, "value.loc"))
+                    if (auto loc = parseSrcLoc(*dbgField, "value.loc"))
                     {
                         graph.setValueSrcLoc(valueId, std::move(*loc));
                     }
@@ -1891,30 +2121,30 @@ namespace wolvrix::lib::core
             }
             if (opsArray)
             {
-                for (const auto &opEntry : *opsArray)
+                for (auto record = opsArray->begin(), end = opsArray->end(); record != end; ++record)
                 {
-                    const auto &opObj = opEntry.asObject("operation");
-                    checkFields(opObj, "operation", {"id", "kind", "sym", "in", "out", "attrs", "loc"});
-                    auto kindIt = opObj.find("kind");
-                    if (kindIt == opObj.end())
+                    static constexpr std::string_view fields[] = {"attrs", "id", "in", "kind", "loc", "out", "sym"};
+                    static_assert(std::ranges::is_sorted(fields));
+                    std::array<std::optional<JsonValue>, std::size(fields)> storage;
+                    const auto [attrsField, idField, inField, kindField, dbgField, outField, symField] =
+                        record.recordFields("operation", fields, storage);
+                    if (!kindField)
                     {
                         throw std::runtime_error("Operation missing kind");
                     }
-                    const auto& kindName = kindIt->second.asString("operation.kind");
+                    const auto& kindName = kindField->asString("operation.kind");
                     const auto kind = parseOperationKind(kindName);
                     if (!kind)
                     {
                         throw std::runtime_error("Unknown operation kind: " + kindName);
                     }
 
-                    auto symIt = opObj.find("sym");
-                    const auto idIt = opObj.find("id");
-                    if (idIt == opObj.end()) throw std::runtime_error("Operation entry missing id");
+                    if (!idField) throw std::runtime_error("Operation entry missing id");
 
                     std::string opSymbol;
-                    if (symIt != opObj.end())
+                    if (symField)
                     {
-                        opSymbol = symIt->second.asString("operation.sym");
+                        opSymbol = symField->asString("operation.sym");
                         if (opSymbol.empty())
                             throw std::runtime_error("Operation symbol is empty");
                     }
@@ -1923,7 +2153,7 @@ namespace wolvrix::lib::core
                     {
                         opSymbolStart = TimingClock::now();
                     }
-                    const bool temporary = symIt == opObj.end();
+                    const bool temporary = !symField;
                     SymbolId opSym = temporary ? SymbolId::invalid() : graph.internSymbol(opSymbol);
                     if (timingEnabled)
                     {
@@ -1941,10 +2171,9 @@ namespace wolvrix::lib::core
                     }
                     OperationId opId = temporary ? graph.createTemporaryOperation(*kind) :
                         graph.createOperation(*kind, opSym);
-                    const uint32_t localId = parseLocalId(idIt->second, "operation.id");
-                    if (!operationIds.emplace(localId, opId).second)
+                    const uint32_t localId = parseLocalId(*idField, "operation.id");
+                    if (!operationIds.insert(localId, opId))
                         throw std::runtime_error("Duplicate operation ID: " + std::to_string(localId));
-                    operationLocalIds.emplace(opId, localId);
                     if (timingEnabled)
                     {
                         const auto now = TimingClock::now();
@@ -1952,9 +2181,9 @@ namespace wolvrix::lib::core
                     }
 
                     const JsonValue::Array *inputsArray = nullptr;
-                    if (auto inIt = opObj.find("in"); inIt != opObj.end())
+                    if (inField)
                     {
-                        inputsArray = &inIt->second.asArray("operation.in");
+                        inputsArray = &inField->asArray("operation.in");
                         graph.reserveOpOperandCapacity(opId, inputsArray->size());
                     }
 
@@ -1979,9 +2208,9 @@ namespace wolvrix::lib::core
                     }
 
                     const JsonValue::Array *outputsArray = nullptr;
-                    if (auto outIt = opObj.find("out"); outIt != opObj.end())
+                    if (outField)
                     {
-                        outputsArray = &outIt->second.asArray("operation.out");
+                        outputsArray = &outField->asArray("operation.out");
                         graph.reserveOpResultCapacity(opId, outputsArray->size());
                     }
 
@@ -2005,14 +2234,14 @@ namespace wolvrix::lib::core
                         opsOutputsMs += toMillis(now - opOutputsStart);
                     }
 
-                    if (auto attrsIt = opObj.find("attrs"); attrsIt != opObj.end())
+                    if (attrsField)
                     {
                         TimingClock::time_point opAttrsStart;
                         if (timingEnabled)
                         {
                             opAttrsStart = TimingClock::now();
                         }
-                        const auto &attrsObj = attrsIt->second.asObject("operation.attrs");
+                        const auto &attrsObj = attrsField->asObject("operation.attrs");
                         graph.reserveOpAttrCapacity(opId, attrsObj.size());
                         for (const auto &[attrName, attrValue] : attrsObj)
                         {
@@ -2043,14 +2272,14 @@ namespace wolvrix::lib::core
                         }
                     }
 
-                    if (auto dbgIt = opObj.find("loc"); dbgIt != opObj.end())
+                    if (dbgField)
                     {
                         TimingClock::time_point opLocStart;
                         if (timingEnabled)
                         {
                             opLocStart = TimingClock::now();
                         }
-                        if (auto loc = parseSrcLoc(dbgIt->second, "operation.loc"))
+                        if (auto loc = parseSrcLoc(*dbgField, "operation.loc"))
                         {
                             if (loc->origin == "transform" && loc->pass == "grhsim-stage1-import")
                             {
@@ -2153,15 +2382,15 @@ namespace wolvrix::lib::core
 
             // Def/use lists are redundant, checkable topology facts.
             // Operation edges are authoritative for rebuilding the graph.
+            if (hasDefUsers)
             {
                 for (const auto &valueEntry : valuesArray)
                 {
                     const auto &valueObj = valueEntry.asObject("value");
                     const uint32_t valueLocalId = parseLocalId(valueObj.at("id"), "value.id");
-                    const auto valueIt = valueIds.find(valueLocalId);
-                    if (valueIt == valueIds.end())
+                    const auto valueId = valueIds.lookup(valueLocalId);
+                    if (!valueId)
                         throw std::runtime_error("Value ID table is incomplete");
-                    const ValueId valueId = valueIt->second;
                     const auto defIt = valueObj.find("def");
                     const OperationId actualDef = graph.valueDef(valueId);
                     if (defIt != valueObj.end())
@@ -2173,42 +2402,27 @@ namespace wolvrix::lib::core
 
                     const auto usersIt = valueObj.find("users");
                     if (usersIt == valueObj.end()) continue;
+                    // All references have been resolved in this graph. Operation
+                    // indices are unique throughout the load, even for sparse IDs.
                     std::vector<std::pair<uint32_t, std::size_t>> encodedUsers;
-                    if (usersIt != valueObj.end())
+                    for (const auto &userEntry : usersIt->second.asArray("value.users"))
                     {
-                        for (const auto &userEntry : usersIt->second.asArray("value.users"))
-                        {
-                            const auto &userObj = userEntry.asObject("value.users[]");
-                            const auto opIt = userObj.find("op");
-                            const auto idxIt = userObj.find("idx");
-                            if (opIt == userObj.end() || idxIt == userObj.end())
-                                throw std::runtime_error("Value user entry missing op or idx");
-                            const int64_t idx = idxIt->second.asInt("value.users[].idx");
-                            if (idx < 0 || static_cast<uint64_t>(idx) > std::numeric_limits<std::size_t>::max())
-                                throw std::runtime_error("Value user operand index is invalid");
-                            const OperationId operation = parseOperationRef(opIt->second, "value.users[].op");
-                            const auto operationLocalIt = operationLocalIds.find(operation);
-                            if (operationLocalIt == operationLocalIds.end())
-                                throw std::runtime_error("Value user operation is missing from the local ID table");
-                            encodedUsers.emplace_back(operationLocalIt->second, static_cast<std::size_t>(idx));
-                        }
+                        const auto &userObj = userEntry.asObject("value.users[]");
+                        const auto opIt = userObj.find("op");
+                        const auto idxIt = userObj.find("idx");
+                        if (opIt == userObj.end() || idxIt == userObj.end())
+                            throw std::runtime_error("Value user entry missing op or idx");
+                        const int64_t idx = idxIt->second.asInt("value.users[].idx");
+                        if (idx < 0 || static_cast<uint64_t>(idx) > std::numeric_limits<std::size_t>::max())
+                            throw std::runtime_error("Value user operand index is invalid");
+                        const OperationId operation = parseOperationRef(opIt->second, "value.users[].op");
+                        encodedUsers.emplace_back(operation.index, static_cast<std::size_t>(idx));
                     }
                     std::vector<std::pair<uint32_t, std::size_t>> actualUsers;
                     for (const auto &user : graph.valueUsers(valueId))
-                    {
-                        const auto operationLocalIt = operationLocalIds.find(user.operation);
-                        if (operationLocalIt == operationLocalIds.end())
-                            throw std::runtime_error("Graph user operation is missing from the local ID table");
-                        actualUsers.emplace_back(operationLocalIt->second, user.operandIndex);
-                    }
-                    auto sortUsers = [](auto &users) {
-                        std::sort(users.begin(), users.end(), [](const auto &lhs, const auto &rhs) {
-                            if (lhs.first != rhs.first) return lhs.first < rhs.first;
-                            return lhs.second < rhs.second;
-                        });
-                    };
-                    sortUsers(encodedUsers);
-                    sortUsers(actualUsers);
+                        actualUsers.emplace_back(user.operation.index, user.operandIndex);
+                    std::sort(encodedUsers.begin(), encodedUsers.end());
+                    std::sort(actualUsers.begin(), actualUsers.end());
                     if (encodedUsers != actualUsers)
                         throw std::runtime_error("Value user list does not match operation edges");
                 }

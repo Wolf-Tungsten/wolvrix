@@ -19,7 +19,19 @@ inline constexpr auto latchWritePort = static_cast<core::OperationKind>(0x10006)
 inline constexpr auto systemTask = static_cast<core::OperationKind>(0x10007);
 inline constexpr auto systemFunction = static_cast<core::OperationKind>(0x10008);
 inline constexpr auto dpicCall = static_cast<core::OperationKind>(0x10009);
+inline constexpr auto ctz = static_cast<core::OperationKind>(0x1000a);
+inline constexpr auto clz = static_cast<core::OperationKind>(0x1000b);
+inline constexpr auto popcount = static_cast<core::OperationKind>(0x1000c);
+inline constexpr auto oneHotMux = static_cast<core::OperationKind>(0x1000d);
+inline constexpr auto bitpack = static_cast<core::OperationKind>(0x1000e);
 } // namespace op
+
+inline constexpr bool isWordOperation(core::OperationKind kind) noexcept
+{
+    return kind >= op::ctz && kind <= op::bitpack;
+}
+
+inline constexpr std::string_view packedFields = "grhsim.packedFields";
 
 inline constexpr std::string_view kLiteralFormat = "grhsim.literalFormat";
 

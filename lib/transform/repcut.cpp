@@ -1,4 +1,5 @@
 #include "transform/repcut.hpp"
+#include "repcut-placement.hpp"
 #include "dialect/grh/ops.hpp"
 #include "input_validation.hpp"
 #include "transform/repcut_boundary_bundle.hpp"
@@ -15,7 +16,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
-#include <mutex>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <set>
@@ -28,9 +29,6 @@
 #include <utility>
 #include <vector>
 
-#if WOLVRIX_HAVE_MT_KAHYPAR
-#include <mtkahypar.h>
-#endif
 
 namespace wolvrix::lib::transform
 {
@@ -458,17 +456,8 @@ namespace wolvrix::lib::transform
 
         using ProgressLogger = std::function<void(const std::string &)>;
 
-        struct HyperGraph
-        {
-            struct HyperEdge
-            {
-                std::vector<AscId> nodes;
-                uint32_t weight = 1;
-            };
-
-            std::vector<uint32_t> nodeWeights;
-            std::vector<HyperEdge> edges;
-        };
+        using detail::HyperGraph;
+        using detail::balancedPartition;
 
         struct StorageInfo
         {
@@ -3357,381 +3346,6 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        std::string normalizeBackendToken(std::string_view value)
-        {
-            std::string out(value);
-            for (char &ch : out)
-            {
-                if (ch >= 'A' && ch <= 'Z')
-                {
-                    ch = static_cast<char>(ch - 'A' + 'a');
-                }
-                else if (ch == '_')
-                {
-                    ch = '-';
-                }
-            }
-            return out;
-        }
-
-#if WOLVRIX_HAVE_MT_KAHYPAR
-        struct ResolvedMtKaHyParPreset
-        {
-            mt_kahypar_preset_type_t preset = DETERMINISTIC_QUALITY;
-            std::string requestedToken;
-            std::string effectiveToken;
-            bool overridden = false;
-        };
-
-        std::optional<ResolvedMtKaHyParPreset> resolveMtKaHyParPreset(std::string_view presetText)
-        {
-            const std::string normalized = normalizeBackendToken(presetText);
-
-            if (normalized.empty() || normalized == "quality" || normalized == "highest-quality")
-            {
-                return ResolvedMtKaHyParPreset{
-                    DETERMINISTIC_QUALITY,
-                    normalized,
-                    "deterministic-quality",
-                    normalized != "deterministic-quality"};
-            }
-            if (normalized == "default" || normalized == "deterministic")
-            {
-                return ResolvedMtKaHyParPreset{
-                    DETERMINISTIC,
-                    normalized,
-                    "deterministic",
-                    normalized != "deterministic"};
-            }
-            if (normalized == "deterministic-quality")
-            {
-                return ResolvedMtKaHyParPreset{
-                    DETERMINISTIC_QUALITY,
-                    normalized,
-                    "deterministic-quality",
-                    false};
-            }
-
-            return std::nullopt;
-        }
-
-        std::string takeMtKaHyParError(mt_kahypar_error_t &error)
-        {
-            std::string message;
-            if (error.msg != nullptr && error.msg_len > 0)
-            {
-                message.assign(error.msg, error.msg_len);
-            }
-            if (error.msg != nullptr)
-            {
-                mt_kahypar_free_error_content(&error);
-            }
-            return message;
-        }
-#endif
-
-        enum class PartitionBackendErrorKind
-        {
-            kNone,
-            kUnavailable,
-            kInvalidConfig,
-            kExecutionFailed,
-        };
-
-        struct PartitionBackendRequest
-        {
-            std::filesystem::path hmetisPath;
-            std::filesystem::path partitionPath;
-            std::size_t partitionCount = 0;
-            double imbalanceFactor = 0.0;
-            std::size_t ascCount = 0;
-            std::string preset;
-            std::size_t threadCount = 0;
-        };
-
-        struct PartitionBackendResponse
-        {
-            PartitionBackendErrorKind errorKind = PartitionBackendErrorKind::kNone;
-            std::string errorMessage;
-            std::vector<std::string> backendLogs;
-            uint64_t solverRunMs = 0;
-            uint64_t parsePartitionMs = 0;
-            std::filesystem::path partitionPath;
-            bool partitionComplete = true;
-            std::string partitionWarning;
-            std::vector<uint32_t> partition;
-        };
-
-        class PartitionBackend
-        {
-        public:
-            virtual ~PartitionBackend() = default;
-            virtual std::string_view name() const = 0;
-            virtual bool run(const PartitionBackendRequest &request,
-                             PartitionBackendResponse &response) const = 0;
-        };
-
-        class MtKaHyParBackend final : public PartitionBackend
-        {
-        public:
-            std::string_view name() const override
-            {
-                return "mt-kahypar";
-            }
-
-            bool run(const PartitionBackendRequest &request,
-                     PartitionBackendResponse &response) const override
-            {
-                response = {};
-                auto addBackendLog = [&](std::string message) {
-                    response.backendLogs.push_back(std::move(message));
-                };
-#if !WOLVRIX_HAVE_MT_KAHYPAR
-                (void)request;
-                response.errorKind = PartitionBackendErrorKind::kUnavailable;
-                response.errorMessage = "repcut was built without mt-kahypar support";
-                return false;
-#else
-                {
-                    std::ostringstream oss;
-                    oss << "invoke hgr_path=" << request.hmetisPath.string()
-                        << " partition_path=" << request.partitionPath.string()
-                        << " k=" << request.partitionCount
-                        << " imbalance_factor=" << toFixedString(request.imbalanceFactor, 6)
-                        << " asc_count=" << request.ascCount
-                        << " requested_preset_token=" << request.preset
-                        << " requested_threads=" << request.threadCount;
-                    addBackendLog(oss.str());
-                }
-                const std::optional<ResolvedMtKaHyParPreset> resolvedPreset = resolveMtKaHyParPreset(request.preset);
-                if (!resolvedPreset)
-                {
-                    response.errorKind = PartitionBackendErrorKind::kInvalidConfig;
-                    response.errorMessage =
-                        "unsupported mt-kahypar preset for deterministic repcut: " + std::string(request.preset);
-                    return false;
-                }
-                {
-                    std::ostringstream oss;
-                    oss << "resolved_preset requested_token="
-                        << (resolvedPreset->requestedToken.empty() ? std::string("<empty>") : resolvedPreset->requestedToken)
-                        << " effective_preset_token=" << resolvedPreset->effectiveToken
-                        << " overridden=" << (resolvedPreset->overridden ? "true" : "false");
-                    addBackendLog(oss.str());
-                }
-                addBackendLog("context_from_preset preset_enum=" +
-                              std::to_string(static_cast<int>(resolvedPreset->preset)));
-
-                static std::once_flag initOnce;
-                static std::size_t initializedThreadCount = 0;
-                std::size_t threadCount = request.threadCount;
-                if (threadCount == 0)
-                {
-                    threadCount = std::thread::hardware_concurrency();
-                    if (threadCount == 0)
-                    {
-                        threadCount = 1;
-                    }
-                }
-                bool initializedThisRun = false;
-                std::call_once(initOnce, [&]() {
-                    mt_kahypar_initialize(threadCount, false);
-                    initializedThreadCount = threadCount;
-                    initializedThisRun = true;
-                });
-                const std::size_t activeThreadCount = initializedThreadCount == 0 ? threadCount : initializedThreadCount;
-                {
-                    std::ostringstream oss;
-                    oss << "initialize requested_threads=" << threadCount
-                        << " active_threads=" << activeThreadCount
-                        << " interleaved_numa=false"
-                        << " initialized_this_run=" << (initializedThisRun ? "true" : "false");
-                    addBackendLog(oss.str());
-                }
-                if (!initializedThisRun && threadCount != activeThreadCount)
-                {
-                    addBackendLog("thread_pool_reuse requested_threads=" + std::to_string(threadCount) +
-                                  " active_threads=" + std::to_string(activeThreadCount));
-                }
-
-                mt_kahypar_context_t *context = nullptr;
-                mt_kahypar_hypergraph_t hypergraph{nullptr, NULLPTR_HYPERGRAPH};
-                mt_kahypar_partitioned_hypergraph_t partitionedHg{nullptr, NULLPTR_PARTITION};
-                auto cleanup = [&]() {
-                    if (partitionedHg.partitioned_hg != nullptr)
-                    {
-                        mt_kahypar_free_partitioned_hypergraph(partitionedHg);
-                        partitionedHg = {nullptr, NULLPTR_PARTITION};
-                    }
-                    if (hypergraph.hypergraph != nullptr)
-                    {
-                        mt_kahypar_free_hypergraph(hypergraph);
-                        hypergraph = {nullptr, NULLPTR_HYPERGRAPH};
-                    }
-                    if (context != nullptr)
-                    {
-                        mt_kahypar_free_context(context);
-                        context = nullptr;
-                    }
-                };
-
-                mt_kahypar_error_t mtError{};
-                context = mt_kahypar_context_from_preset(resolvedPreset->preset);
-                if (context == nullptr)
-                {
-                    response.errorKind = PartitionBackendErrorKind::kExecutionFailed;
-                    response.errorMessage = "mt-kahypar failed to create partition context";
-                    cleanup();
-                    return false;
-                }
-
-                constexpr int kMtKaHyParSeed = 0;
-                mt_kahypar_set_seed(kMtKaHyParSeed);
-                addBackendLog("set_seed seed=" + std::to_string(kMtKaHyParSeed));
-                mt_kahypar_set_partitioning_parameters(
-                    context,
-                    static_cast<mt_kahypar_partition_id_t>(request.partitionCount),
-                    request.imbalanceFactor,
-                    KM1);
-                {
-                    std::ostringstream oss;
-                    oss << "set_partitioning_parameters k=" << request.partitionCount
-                        << " imbalance_factor=" << toFixedString(request.imbalanceFactor, 6)
-                        << " objective=KM1";
-                    addBackendLog(oss.str());
-                }
-
-                const std::string hgrPath = request.hmetisPath.string();
-                addBackendLog("read_hypergraph_from_file path=" + hgrPath + " format=HMETIS");
-                hypergraph = mt_kahypar_read_hypergraph_from_file(
-                    hgrPath.c_str(), context, HMETIS, &mtError);
-                if (hypergraph.hypergraph == nullptr)
-                {
-                    response.errorKind = PartitionBackendErrorKind::kExecutionFailed;
-                    response.errorMessage = "mt-kahypar failed to load hMETIS file: " + takeMtKaHyParError(mtError);
-                    cleanup();
-                    return false;
-                }
-                addBackendLog("read_hypergraph_done node_count=" +
-                              std::to_string(static_cast<std::size_t>(mt_kahypar_num_hypernodes(hypergraph))));
-
-                addBackendLog("partition begin");
-                const auto solverStart = std::chrono::steady_clock::now();
-                partitionedHg = mt_kahypar_partition(hypergraph, context, &mtError);
-                response.solverRunMs = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - solverStart)
-                        .count());
-                if (partitionedHg.partitioned_hg == nullptr)
-                {
-                    response.errorKind = PartitionBackendErrorKind::kExecutionFailed;
-                    response.errorMessage = "mt-kahypar partition failed: " + takeMtKaHyParError(mtError);
-                    cleanup();
-                    return false;
-                }
-                addBackendLog("partition done run_ms=" + std::to_string(response.solverRunMs));
-
-                response.partitionPath = request.partitionPath;
-                if (!request.partitionPath.empty())
-                {
-                    const std::string partPath = request.partitionPath.string();
-                    addBackendLog("write_partition_to_file path=" + partPath);
-                    const mt_kahypar_status_t writeStatus =
-                        mt_kahypar_write_partition_to_file(partitionedHg, partPath.c_str(), &mtError);
-                    if (writeStatus != SUCCESS)
-                    {
-                        response.errorKind = PartitionBackendErrorKind::kExecutionFailed;
-                        response.errorMessage = "mt-kahypar failed to write partition file: " +
-                                                takeMtKaHyParError(mtError);
-                        cleanup();
-                        return false;
-                    }
-                }
-
-                const auto parseStart = std::chrono::steady_clock::now();
-                const std::size_t nodeCount = static_cast<std::size_t>(mt_kahypar_num_hypernodes(hypergraph));
-                std::vector<mt_kahypar_partition_id_t> rawPartition(nodeCount, 0);
-                if (!rawPartition.empty())
-                {
-                    mt_kahypar_get_partition(partitionedHg, rawPartition.data());
-                }
-                addBackendLog("get_partition entries=" + std::to_string(rawPartition.size()));
-
-                response.partition.assign(request.ascCount, 0);
-                std::size_t negativeCount = 0;
-                std::size_t outOfRangeCount = 0;
-                const std::size_t limit = std::min(request.ascCount, rawPartition.size());
-                for (std::size_t i = 0; i < limit; ++i)
-                {
-                    int64_t part = static_cast<int64_t>(rawPartition[i]);
-                    if (part < 0)
-                    {
-                        ++negativeCount;
-                        part = 0;
-                    }
-                    if (part >= static_cast<int64_t>(request.partitionCount))
-                    {
-                        ++outOfRangeCount;
-                        part = static_cast<int64_t>(request.partitionCount - 1);
-                    }
-                    response.partition[i] = static_cast<uint32_t>(part);
-                }
-
-                std::ostringstream warning;
-                if (rawPartition.size() < request.ascCount)
-                {
-                    response.partitionComplete = false;
-                    warning << "fewer entries than ASC count (" << rawPartition.size()
-                            << " < " << request.ascCount
-                            << "), missing entries default to 0";
-                }
-                else if (rawPartition.size() > request.ascCount)
-                {
-                    response.partitionComplete = false;
-                    warning << "extra entries in partition result (" << rawPartition.size()
-                            << " > " << request.ascCount
-                            << "), extras ignored";
-                }
-                if (negativeCount > 0)
-                {
-                    if (warning.tellp() > 0)
-                    {
-                        warning << "; ";
-                    }
-                    response.partitionComplete = false;
-                    warning << "negative ids clamped=" << negativeCount;
-                }
-                if (outOfRangeCount > 0)
-                {
-                    if (warning.tellp() > 0)
-                    {
-                        warning << "; ";
-                    }
-                    response.partitionComplete = false;
-                    warning << "ids >= max-part-count clamped=" << outOfRangeCount;
-                }
-                response.partitionWarning = warning.str();
-                response.parsePartitionMs = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - parseStart)
-                        .count());
-
-                cleanup();
-                return true;
-#endif
-            }
-        };
-
-        std::unique_ptr<PartitionBackend> createPartitionBackend(const RepcutOptions &options)
-        {
-            const std::string normalized = normalizeBackendToken(options.partitioner);
-            if (normalized == "mt-kahypar" || normalized == "mtkahypar")
-            {
-                return std::make_unique<MtKaHyParBackend>();
-            }
-            return nullptr;
-        }
-
         void collectStorageInfos(const wolvrix::lib::core::Graph &graph,
                                  std::unordered_map<std::string, StorageInfo> &regInfos,
                                  std::unordered_map<std::string, StorageInfo> &latchInfos)
@@ -3976,8 +3590,6 @@ namespace wolvrix::lib::transform
                  << " imbalance_factor=" << toFixedString(options_.imbalanceFactor, 6)
                  << " work_dir=" << (options_.workDir.empty() ? std::string(".") : options_.workDir)
                  << " partitioner=" << options_.partitioner
-                 << " mtkahypar_preset=" << options_.mtKaHyParPreset
-                 << " mtkahypar_threads=" << options_.mtKaHyParThreads
                  << " mem_cone_union=true"
                  << " keep_intermediate=" << (options_.keepIntermediateFiles ? "true" : "false");
             logInfo(boot.str());
@@ -4289,73 +3901,24 @@ namespace wolvrix::lib::transform
             logInfo(dprep.str());
         }
 
-        const std::unique_ptr<PartitionBackend> partitionBackend = createPartitionBackend(options_);
-        if (!partitionBackend)
-        {
+        if (options_.partitioner != "native") {
             error("repcut phase-d: unsupported partitioner: " + options_.partitioner);
             result.failed = true;
             return result;
         }
-
-        PartitionBackendRequest backendRequest;
-        backendRequest.hmetisPath = hmetisPath;
-        backendRequest.partitionPath = partitionPath;
-        backendRequest.partitionCount = options_.partitionCount;
-        backendRequest.imbalanceFactor = options_.imbalanceFactor;
-        backendRequest.ascCount = phaseB.ascs.size();
-        backendRequest.preset = options_.mtKaHyParPreset;
-        backendRequest.threadCount = options_.mtKaHyParThreads;
-
-        PartitionBackendResponse backendResponse;
-        const bool backendOk = partitionBackend->run(backendRequest, backendResponse);
-        for (const auto &backendLog : backendResponse.backendLogs)
-        {
-            logInfo("repcut phase-d " + std::string(partitionBackend->name()) + " call: " + backendLog);
-        }
-        if (!backendOk)
-        {
-            std::ostringstream diag;
-            diag << "repcut phase-d: " << partitionBackend->name() << " backend failed";
-            if (!backendResponse.errorMessage.empty())
-            {
-                diag << ": " << backendResponse.errorMessage;
-            }
-            diag << "; graph=" << graph->symbol()
-                 << "; hyper_nodes=" << hg.nodeWeights.size()
-                 << "; hyper_edges=" << hg.edges.size()
-                 << "; hmetis=" << hmetisPath.string();
-            if (!backendResponse.partitionPath.empty())
-            {
-                diag << "; partition_file=" << backendResponse.partitionPath.string();
-            }
-            if (hg.edges.empty())
-            {
-                diag << "; hint=hypergraph has zero hyper-edges (degenerate partitioning input)";
-            }
-            error(diag.str());
+        const auto partitionStart = std::chrono::steady_clock::now();
+        const auto ascPartition = balancedPartition(hg, options_);
+        const uint64_t partitionRunMs = msSince(partitionStart);
+        const auto &partitionOutPath = partitionPath;
+        std::ofstream parts(partitionOutPath);
+        for (uint32_t part : ascPartition) parts << part << '\n';
+        parts.close();
+        if (!parts) {
+            error("repcut phase-d: failed writing " + partitionOutPath.string());
             result.failed = true;
             return result;
         }
-
-        const uint64_t partitionRunMs = backendResponse.solverRunMs;
-        const uint64_t parsePartMs = backendResponse.parsePartitionMs;
-        const std::filesystem::path &partitionOutPath = backendResponse.partitionPath;
-        const std::vector<uint32_t> &ascPartition = backendResponse.partition;
-        const bool partitionComplete = backendResponse.partitionComplete;
-        const std::string &partitionWarning = backendResponse.partitionWarning;
-
-        logInfo("repcut phase-d " + std::string(partitionBackend->name()) + ": run_ms=" +
-                std::to_string(partitionRunMs));
-
-        if (!partitionOutPath.empty())
-        {
-            result.artifacts.push_back(partitionOutPath.string());
-        }
-
-        if (!partitionComplete && !partitionWarning.empty())
-        {
-            warning("repcut phase-d: " + partitionWarning);
-        }
+        result.artifacts.push_back(partitionOutPath.string());
 
         uint32_t maxPartId = 0;
         std::unordered_map<uint32_t, size_t> partSizes;
@@ -4367,15 +3930,14 @@ namespace wolvrix::lib::transform
 
         std::ostringstream phaseDSummary;
         phaseDSummary << "repcut phase-d: graph=" << graph->symbol()
-                      << " backend=" << partitionBackend->name()
+                      << " backend=" << options_.partitioner
                       << " hmetis=" << hmetisPath.string()
                       << " partition_file=" << (partitionOutPath.empty() ? "<none>" : partitionOutPath.string())
                       << " asc_count=" << ascPartition.size()
                       << " part_count_observed=" << (partSizes.empty() ? 0 : (maxPartId + 1))
-                      << " partition_complete=" << (partitionComplete ? "true" : "false");
+                      << " partition_complete=true";
         const uint64_t phaseDMs = msSince(phaseDStart);
-        phaseDSummary << " parse_partition_ms=" << parsePartMs
-                      << " partition_run_ms=" << partitionRunMs
+        phaseDSummary << " partition_run_ms=" << partitionRunMs
                       << " elapsed_ms=" << phaseDMs;
         logInfo(phaseDSummary.str());
 
@@ -6557,7 +6119,7 @@ namespace wolvrix::lib::transform
             debug("repcut phase-a: M1 sink/source/comb classification ready");
             debug("repcut phase-b: ASC and piece initialization ready");
             debug("repcut phase-c: node/piece weights and hypergraph ready");
-            debug("repcut phase-d: hmetis generation and mt-kahypar partitioning ready");
+            debug("repcut phase-d: hmetis generation and native partitioning ready");
             debug("repcut phase-e: op partition mapping and cross-partition checks ready");
         }
 

@@ -11,6 +11,7 @@
 #include "transform/demo_stats.hpp"
 #include "transform/event_exemption.hpp"
 #include "transform/hier_flatten.hpp"
+#include "transform/grhsim-reconstruct/reconstruct.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-guide/model.hpp"
 #include "transform/grhsim-partition/partition.hpp"
@@ -75,6 +76,8 @@ namespace wolvrix::lib::transform
             "pattern-detect",
             "common-expr",
             "grh-to-grhsim",
+            "grhsim-reconstruct-idioms",
+            "grhsim-reconstruct-verify",
             "grhsim-simplify-two-state",
             "grhsim-simplify-import",
             "grhsim-simplify-normalize",
@@ -156,6 +159,8 @@ namespace wolvrix::lib::transform
             error = "grhsim-stats requires -part=simplify|partition|emit";
             return nullptr;
         }
+        if (normalized.starts_with("grhsim-reconstruct-"))
+            return reconstruct::makePass(normalized, args, error);
         if (normalized.starts_with("grhsim-simplify-"))
             return simplify::makeSimplifyPass(normalized, args, error);
         if (normalized == "grhsim-guide")
@@ -1503,42 +1508,6 @@ namespace wolvrix::lib::transform
                 else if (arg.starts_with("-partitioner="))
                 {
                     options.partitioner = std::string(arg.substr(std::string_view("-partitioner=").size()));
-                }
-                else if (arg == "-mtkahypar-preset")
-                {
-                    if (!parseStringArg("-mtkahypar-preset", options.mtKaHyParPreset))
-                    {
-                        return nullptr;
-                    }
-                }
-                else if (arg.starts_with("-mtkahypar-preset="))
-                {
-                    options.mtKaHyParPreset = std::string(arg.substr(std::string_view("-mtkahypar-preset=").size()));
-                }
-                else if (arg == "-mtkahypar-threads")
-                {
-                    if (!parseSizeArg("-mtkahypar-threads", options.mtKaHyParThreads))
-                    {
-                        return nullptr;
-                    }
-                }
-                else if (arg.starts_with("-mtkahypar-threads="))
-                {
-                    try
-                    {
-                        options.mtKaHyParThreads = static_cast<std::size_t>(
-                            std::stoull(std::string(arg.substr(std::string_view("-mtkahypar-threads=").size()))));
-                    }
-                    catch (const std::exception &)
-                    {
-                        error = "invalid -mtkahypar-threads value";
-                        return nullptr;
-                    }
-                }
-                else if (arg == "-kahypar-path" || arg.starts_with("-kahypar-path="))
-                {
-                    error = "-kahypar-path has been removed; use -partitioner=mt-kahypar instead";
-                    return nullptr;
                 }
                 else if (arg == "-keep-intermediate-files")
                 {

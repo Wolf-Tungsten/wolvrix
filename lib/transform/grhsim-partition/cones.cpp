@@ -10,7 +10,7 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <array>
-#include <queue>
+#include <bit>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -22,6 +22,47 @@ namespace sim = dialect::grhsim;
 using OperationSet = std::unordered_set<OperationId, OperationIdHash>;
 
 using OperationFlags = std::vector<uint8_t>;
+
+// Kahn's ready set is indexed by the original operation position. One
+// summary bit per nonempty word preserves the exact minimum-index order.
+class ReadyOperations {
+public:
+    explicit ReadyOperations(std::size_t count) {
+        do {
+            count = std::max<std::size_t>(1, (count + 63) / 64);
+            levels_.emplace_back(count);
+        } while (count > 1);
+    }
+
+    bool empty() const { return !levels_.back().front(); }
+
+    void push(uint32_t index) {
+        for (auto& level : levels_) {
+            auto& word = level[index / 64];
+            const bool populated = word != 0;
+            word |= uint64_t{1} << (index % 64);
+            if (populated) break;
+            index /= 64;
+        }
+    }
+
+    uint32_t pop() {
+        uint32_t index = 0;
+        for (auto it = levels_.rbegin(); it != levels_.rend(); ++it)
+            index = index * 64 + std::countr_zero((*it)[index]);
+        auto cursor = index;
+        for (auto& level : levels_) {
+            auto& word = level[cursor / 64];
+            word &= word - 1;
+            if (word) break;
+            cursor /= 64;
+        }
+        return index;
+    }
+
+private:
+    std::vector<std::vector<uint64_t>> levels_;
+};
 
 OperationFlags walk(const Graph& graph, std::vector<OperationId> pending,
                     const OperationFlags& gateOperations, Cone phase,
@@ -182,8 +223,7 @@ OperationId stateDeclaration(const Graph& graph, OperationId operation)
     if (!isRead(kind))
         return {};
     const auto key = kind == grh::op::latchReadPort ? "latchSymbol" : "regSymbol";
-    const auto name = readAttribute<std::string>(graph, operation, key);
-    return name ? graph.findOperation(*name) : OperationId{};
+    return graph.referencedOperation(operation, key);
 }
 
 std::vector<OperationId> topologicalOperations(const Graph& graph)
@@ -195,16 +235,19 @@ std::vector<OperationId> topologicalOperations(const Graph& graph)
         position[operations[i].index] = i;
     std::vector<std::size_t> count(operations.size());
     std::vector<std::size_t> offsets(operations.size() + 1);
-    std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<>> ready;
+    ReadyOperations ready(operations.size());
+    bool ordered = true;
     for (uint32_t i = 0; i < operations.size(); ++i) {
         for (const auto value : graph.opOperands(operations[i]))
             if (const auto producer = graph.valueDef(value)) {
                 ++offsets[position[producer.index]];
+                ordered &= position[producer.index] < i;
                 ++count[i];
             }
         if (count[i] == 0)
             ready.push(i);
     }
+    if (ordered) return {operations.begin(), operations.end()};
     std::size_t total = 0;
     for (auto& offset : offsets) {
         total += offset;
@@ -219,8 +262,7 @@ std::vector<OperationId> topologicalOperations(const Graph& graph)
     std::vector<OperationId> result;
     result.reserve(operations.size());
     while (!ready.empty()) {
-        const auto op = ready.top();
-        ready.pop();
+        const auto op = ready.pop();
         result.push_back(operations[op]);
         for (std::size_t edge = offsets[op]; edge < offsets[op + 1]; ++edge) {
             const auto consumer = successors[edge];

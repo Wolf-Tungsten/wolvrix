@@ -428,7 +428,7 @@ void absorbPrivateCones(slang::JsonWriter* writer, const Graph& graph, const Con
         for (const auto& row : family.rows)
             decodeMember[row.operation.index] = true;
 
-    const auto topo = topologicalOperations(graph);
+    const auto topo = analysis.operationOrder();
     const auto live = [&](OperationId operation) {
         const auto* events = analysis.find(operation);
         return events && analysis.event(events->userEvent).kind != EventKind::Empty;
@@ -559,7 +559,7 @@ bool relaxEffectOrder(const Graph& graph, OperationId op, ThreadsDpi threadsDpi)
 EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cones,
                                            const EventAnalysis& analysis, slang::JsonWriter* writer,
                                            std::span<const OperationId> nba, bool recordMergeRules,
-                                           std::size_t simThreads, ThreadsDpi threadsDpi)
+                                           std::size_t simThreads, ThreadsDpi threadsDpi, const StateCut* cut)
 {
     const auto operations = graph.operations();
     const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
@@ -654,7 +654,8 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
         ++calls;
         const bool returns = !graph.opResults(operation).empty();
         returningCalls += returns;
-        if (separate || prev == kNoCensusNode || callGroups.empty() || callGroups.back().back() != prev || returns ||
+        if (separate || (cut && prev != kNoCensusNode && cut->operation[operation.index] !=
+            cut->operation[effects[prev].operation.index]) || prev == kNoCensusNode || callGroups.empty() || callGroups.back().back() != prev || returns ||
             !graph.opResults(effects[prev].operation).empty() || effects[at].event != effects[prev].event ||
             effects[at].guard != effects[prev].guard)
             callGroups.emplace_back();
@@ -698,6 +699,7 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
             ++guardAttempts.excludedRoots;
             continue;
         }
+        if (cut) signature.push_back(cut->operation[effects[root].operation.index]);
         buckets[{effects[root].event, std::move(signature)}].push_back(root);
     }
     for (const auto& [signature, roots] : buckets) {

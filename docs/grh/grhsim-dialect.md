@@ -3,14 +3,39 @@
 The GRHSIM dialect shares Wolvrix IR's Design, Graph, Operation, Value,
 LogicalType, use-def and JSON infrastructure with the GRH dialect.
 `include/dialect/grhsim/ops.hpp` declares its operation kinds, and
-`lib/dialect/grhsim/ops.cpp` provides one `OpDefination` subclass for each.
+`lib/dialect/grhsim/ops.cpp` registers their `OpDefination` contracts.
 
 The [release pipeline](../grhsim.md) resolves cross-module references,
-flattens the hierarchy and projects Logic values to two states before
+projects module logic to two states for reconstruction, flattens the
+hierarchy and projects remaining Logic values to two states before
 `grhsim-simplify-import`. This pass translates each event-driven GRH write
 or call to the GRHSIM operation with the same name suffix and an explicit
 `fire` operand. See the [import rules](../grhsim-rules/simplify-rules.md)
 for the conversion of edge lists to pulses.
+
+## Pure word operations
+
+Each operation returns one two-state scalar logic value. Every operand is
+also a two-state scalar. Widths count logical bits, including leading zeros.
+The operations can be shared, cloned, folded and serialized before flattening.
+The [reconstruction rules](../grhsim-rules/reconstruct-rules.md) bound pattern
+matching to unsigned words of at most 64 bits.
+
+| Kind | Ordered operands | Result | Example |
+| --- | --- | --- | --- |
+| `0x1000a grhsim.ctz` | unsigned word, empty result | zeros before the first one from the LSB, or operand 1 for zero | `ctz(6'b001100,7) = 2` |
+| `0x1000b grhsim.clz` | unsigned word, empty result | zeros before the first one from the MSB, or operand 1 for zero | `clz(6'b000100,7) = 3` |
+| `0x1000c grhsim.popcount` | unsigned word | number of set bits | `popcount(5'b10101) = 3` |
+| `0x1000d grhsim.oneHotMux` | unsigned N-bit selector, then N data words in ascending bit order, N ≥ 2 | data word i for selector bit i, zero for no selection | `oneHotMux(3'b010,5,8,9) = 8` |
+| `0x1000e grhsim.bitpack` | one or more fields, low field first | juxtaposed field bits, width equal to the sum of the field widths | `bitpack(2'b01,3'b110) = 5'b11001` |
+
+Count results are unsigned and must represent every possible nonzero-input
+count. For an N-bit operand the maximum is N for population count and N−1
+for leading or trailing zeros. The empty result must match the result type,
+so `ctz(4'b0000,3'b111)` returns 7. Packing preserves raw field bits.
+Every selection data operand matches the result type. The producer must prove
+mutual exclusion and set `atMostOneHot=true`. A missing or false assertion is
+invalid. The OR of overlapping masks must retain its original semantics.
 
 ## Events and independent write ports
 

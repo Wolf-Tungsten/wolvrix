@@ -79,6 +79,7 @@ public:
     const Event& event(EventId id) const { return events_.at(id); }
     std::size_t eventCount() const noexcept { return events_.size(); }
     std::span<const Event> domains() const noexcept { return events_; }
+    std::span<const core::OperationId> operationOrder() const noexcept { return order_; }
 
     bool isComputeUse(core::OperationId consumer, std::size_t operandIndex) const noexcept;
     TopReasons outsideUserReasons(core::OperationId consumer, std::size_t operandIndex) const noexcept;
@@ -109,6 +110,7 @@ private:
 
     core::GraphId graph_;
     std::vector<Event> events_;
+    std::vector<core::OperationId> order_;
     std::vector<Slot> operations_;
     std::vector<uint8_t> outputRecomputableUses_;
 

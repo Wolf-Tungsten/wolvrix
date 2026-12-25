@@ -3,6 +3,7 @@
 #include "core/attributes.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
+#include "dialect/grhsim/ops.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -49,6 +50,7 @@ bool booleanResult(OperationKind kind)
 
 bool commonExpression(OperationKind kind)
 {
+    if (dialect::grhsim::isWordOperation(kind)) return true;
     if (booleanResult(kind))
         return true;
     switch (kind) {
@@ -487,6 +489,30 @@ std::optional<KnownBits> LocalRules::knownResult(OperationId operation, ValueId 
     }
     if (kind == op::sliceStatic)
         return bits(first).slice(readAttribute<int64_t>(graph_, operation, "sliceStart").value(), size);
+    if (kind == dialect::grhsim::op::popcount)
+        return KnownBits(std::bit_width(unsigned(graph_.valueWidth(first)))).resize(size);
+    if (kind == dialect::grhsim::op::ctz || kind == dialect::grhsim::op::clz) {
+        auto bound = KnownBits(std::max<int>(1, std::bit_width(unsigned(graph_.valueWidth(first) - 1)))).resize(size);
+        bound.zero &= bits(args[1]).zero;
+        return bound;
+    }
+    if (kind == dialect::grhsim::op::oneHotMux) {
+        auto known = zero();
+        for (auto arg : args.subspan(1)) known.zero &= bits(arg).zero;
+        return known;
+    }
+    if (kind == dialect::grhsim::op::bitpack) {
+        auto packed = zero();
+        int offset = 0;
+        for (auto arg : args) {
+            auto part = bits(arg);
+            const auto end = offset + graph_.valueWidth(arg);
+            packed.zero.set(end - 1, offset, part.zero);
+            packed.one.set(end - 1, offset, part.one);
+            offset = end;
+        }
+        return packed;
+    }
     if (kind == op::concat) {
         auto resultBits = zero();
         int offset = 0;

@@ -121,6 +121,10 @@ std::optional<std::size_t> estimateEmissionSize(core::OperationKind kind, std::s
         return store + 1 + 1 + 1; // Shift, range test, and select.
     case aShr:
         return store + 1 + 1 + 1 + 2; // Also select the signed overflow fill.
+    case sim::op::ctz: case sim::op::clz: return store + 3;
+    case sim::op::popcount: return store + 1;
+    case sim::op::bitpack: return store + 2 * width - 2;
+    case sim::op::oneHotMux: return store + 4 * width;
     case concat:
         // Accumulator init, then two shift/ORs (flat) or one shift/OR,
         // one pair declaration and one assignment (pair tree).

@@ -73,7 +73,8 @@ bool relaxEffectOrder(const core::Graph& graph, core::OperationId op, ThreadsDpi
 EffectAggregation collectEffectAggregation(const core::Graph& graph, const Cones& cones,
                                            const EventAnalysis& analysis, slang::JsonWriter* writer = nullptr,
                                            std::span<const core::OperationId> nba = {}, bool recordMergeRules = false,
-                                           std::size_t simThreads = 1, ThreadsDpi threadsDpi = ThreadsDpi::None);
+                                           std::size_t simThreads = 1, ThreadsDpi threadsDpi = ThreadsDpi::None,
+                                           const StateCut* cut = nullptr);
 void partitionEventNodes(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                          const guide::Model& model, std::ostream* semanticOwnership);
 EventGuideMetrics collectEventGuideMetrics(const core::Graph& graph, const Schedule& schedule,

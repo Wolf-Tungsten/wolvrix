@@ -223,11 +223,27 @@ void checkDeadOperationBatch()
     constant(graph, "drive_orphan", orphan);
     value(graph, "unwritten");
 
+    const auto input = value(graph, "source");
+    graph.bindInputPort("source", input);
+    const auto first = value(graph, "first");
+    const auto second = value(graph, "second");
+    const auto third = value(graph, "third");
+    const auto invert = [&](ValueId arg, ValueId result) {
+        const auto op = graph.createTemporaryOperation(grh::op::bitNot);
+        graph.addOperand(op, arg);
+        graph.addResult(op, result);
+    };
+    invert(second, third);
+    invert(input, first);
+    invert(first, second);
+    graph.bindOutputPort("forward", third);
     run(design, "grhsim-simplify-import");
     require(run(design, "grhsim-simplify-fold", {"-require-dead-operation"}),
             "A dead operation batch was skipped");
     require(!graph.findOperation("drive_orphan") && !graph.findValue("orphan") && !graph.findValue("unwritten"),
             "A dead operation batch did not remove all dead entities");
+    require(graph.findValue("first") == first && graph.findValue("second") == second &&
+            graph.valueDef(first) && graph.valueDef(second), "Elimination lost a forward reference");
 
     const auto spare = value(graph, "spare");
     const auto revision = design.revision();
@@ -520,6 +536,33 @@ struct StateFixture {
 
     Graph& graph;
 };
+
+void checkPackedRegisters()
+{
+    Design design;
+    StateFixture f(design);
+    const auto clock = f.input("clock");
+    const auto enable = f.input("enable");
+    const auto other = f.input("other");
+    for (int i = 0; i < 5; ++i) {
+        const auto name = "r" + std::to_string(i);
+        f.reg(name, "8'd" + std::to_string(i + 1));
+        f.read(name);
+        f.write("w" + name, name, 0, {i == 4 ? other : enable, f.input("d" + name, f.byte), clock});
+    }
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    run(design, "grhsim-simplify-state", {"-pack-narrow=1"}, 2, false);
+    run(design, "grhsim-simplify-verify");
+    int declarations = 0;
+    for (auto op : f.graph.operations()) {
+        if (f.graph.opKind(op) != grh::op::registerDecl) continue;
+        ++declarations;
+        if (grh::stateLogicalType(f.graph, op).width == 32)
+            require(grh::stateInitSpec(f.graph, op).front().value == "32'd67305985", "packed reset order");
+    }
+    require(declarations == 2 && f.graph.findOperation("r4"), "distinct predicate packed");
+}
 
 void checkBooleanMux()
 {
@@ -1030,6 +1073,72 @@ void compareStateSchedules(Design& baseline, Design& candidate)
         } else if (step == 7) {
             require(number(actual, "priority") == b && number(actual, "exclusive") == b,
                     "Overlapping enables did not exercise last-writer priority");
+        }
+    }
+}
+
+void makeNestedHolds(Design& design, bool optimize)
+{
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const auto clock = f.input("clock"), write = f.input("write"), stall = f.input("stall");
+    const auto reset = f.input("reset"), clean = f.input("clean"), enable = f.input("enable");
+    const auto next = f.input("next", f.byte), zero = f.literal("zero", f.byte, "8'h00");
+    const auto mask = f.literal("mask", f.byte, "8'h3c");
+    const auto mux = [&](ValueId sel, ValueId yes, ValueId no) {
+        const auto result = graph.createTemporaryValue(f.byte);
+        f.op(grh::op::mux, "choose" + std::to_string(result.index), {sel, yes, no}, result);
+        return result;
+    };
+    for (const auto name : {"normal", "inverse", "both", "hold", "competing", "masked", "other"})
+        f.reg(name, "8'h59");
+    const auto normal = f.read("normal"), both = f.read("both"), hold = f.read("hold");
+    const auto chain = [&](ValueId q) {
+        return mux(reset, zero, mux(clean, zero, mux(enable, next, q)));
+    };
+    const auto shared = chain(normal);
+    graph.bindOutputPort("observed", shared);
+    f.write("update", "normal", 0, {write, shared, clock});
+    f.write("inverted", "inverse", 0, {write, mux(stall, f.read("inverse"), next), clock});
+    f.write("branches", "both", 0, {write, mux(reset, mux(stall, both, zero), mux(enable, next, both)), clock});
+    f.write("inactive", "hold", 0, {write, mux(stall, mux(enable, hold, hold), hold), clock});
+    f.write("first", "competing", 0, {enable, next, clock});
+    f.write("second", "competing", 1, {write, chain(f.read("competing")), clock});
+    f.write("partial", "masked", 0, {write, chain(f.read("masked")), mask, clock}, grh::op::registerWriteMaskPort);
+    f.read("other");
+    f.write("foreign", "other", 0, {write, shared, clock});
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    if (!optimize) return;
+    run(design, "grhsim-simplify-state", {"-coalesce=0", "-duplicate=0", "-invariant=0", "-identity=0"});
+    const auto args = [&](std::string_view name) { return graph.opOperands(graph.findOperation(name)); };
+    require(args("update")[1] != write && args("update")[2] != shared && args("inverted")[2] == next &&
+            args("branches")[1] != write && args("foreign")[2] == shared && args("second")[1] == write &&
+            args("partial")[1] == write && graph.outputPortValue("observed") == shared &&
+            graph.opKind(graph.valueDef(args("inactive")[2])) == grh::op::constant,
+            "Nested self-hold extraction missed a guard or changed a shared, masked or ordered write");
+    run(design, "grhsim-simplify-fold");
+    run(design, "grhsim-simplify-verify");
+}
+
+void checkNestedHolds()
+{
+    Design reference, design;
+    makeNestedHolds(reference, false);
+    makeNestedHolds(design, true);
+    auto& graph = *design.findGraph("dut");
+    auto& original = *reference.findGraph("dut");
+    auto before = makeSchedule(original), after = makeSchedule(graph);
+    grhsim_test::ScheduleInterpreter a(reference, original, before, {}), b(design, graph, after, {});
+    for (unsigned bits = 0; bits < 32; ++bits) {
+        for (auto data : {0, 255, 93}) {
+            for (unsigned clk : {0, 1}) {
+                const std::map<std::string, uint64_t> values{
+                    {"clock", clk}, {"write", bits & 1}, {"stall", (bits >> 1) & 1},
+                    {"reset", (bits >> 2) & 1}, {"clean", (bits >> 3) & 1},
+                    {"enable", bits >> 4}, {"next", static_cast<uint64_t>(data)}};
+                require(a.eval(values).outputs == b.eval(values).outputs, "Nested hold changed a clocked output");
+            }
         }
     }
 }
@@ -1920,6 +2029,7 @@ int main()
     try {
         checkArithmeticPrefixes();
         checkElimination();
+        checkPackedRegisters();
         checkBooleanMux();
         checkDecoderReductions();
         checkPackedMaskedWords();
@@ -1936,6 +2046,7 @@ int main()
         checkSharedReadPorts(8, true);
         checkSharedReadPorts(129, true);
         checkStateOptimizations();
+        checkNestedHolds();
         checkStatePipelines();
         checkArrayStateSplit();
         checkArrayViewFolding();

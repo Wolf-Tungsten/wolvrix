@@ -54,6 +54,41 @@ struct Sync {
         if constexpr (!Parallel) return b;
         else return std::atomic_ref<const std::uint8_t>(b).load(std::memory_order_relaxed);
     }
+    // A drained strip and its destination bytes have one exclusive owner.
+    // The destination can be unaligned, and adjacent bytes may belong to another task.
+    template<std::size_t Bytes>
+    static void drain(std::uint8_t* dst, std::uint8_t* src) {
+#if GRHSIM_SIM_THREADS > 1 && defined(__AVX512BW__)
+        // Suppress writes to clean bytes, including the partial last line.
+        for (std::size_t i = 0; i < Bytes; i += 64) {
+            const auto valid = UINT64_MAX >> (64 - std::min<std::size_t>(64, Bytes - i));
+            const auto bits = _mm512_maskz_loadu_epi8(valid, src + i);
+            const auto dirty = _mm512_cmpneq_epi8_mask(bits, _mm512_setzero_si512());
+            if (dirty) {
+                const auto active = _mm512_maskz_loadu_epi8(valid, dst + i);
+                _mm512_mask_storeu_epi8(dst + i, dirty, _mm512_or_si512(active, bits));
+                _mm512_mask_storeu_epi8(src + i, dirty, _mm512_setzero_si512());
+            }
+        }
+#else
+        const auto merge = [=]<typename Word>(std::size_t offset) {
+            Word bits;
+            std::memcpy(&bits, src + offset, sizeof(bits));
+            if (bits) {
+                Word active;
+                std::memcpy(&active, dst + offset, sizeof(active));
+                active |= bits;
+                std::memcpy(dst + offset, &active, sizeof(active));
+                std::memset(src + offset, 0, sizeof(bits));
+            }
+        };
+        for (std::size_t i = 0; i < Bytes / 8; ++i)
+            merge.template operator()<std::uint64_t>(8 * i);
+        if constexpr (Bytes & 4) merge.template operator()<std::uint32_t>(Bytes & ~std::size_t{7});
+        if constexpr (Bytes & 2) merge.template operator()<std::uint16_t>(Bytes & ~std::size_t{3});
+        if constexpr (Bytes & 1) merge.template operator()<std::uint8_t>(Bytes - 1);
+#endif
+    }
     static void clearByte(std::uint8_t& b, std::uint8_t mask) {
         if constexpr (!Parallel) b &= ~mask;
         // A full-byte owner cannot overlap a producer for any bit.
@@ -108,21 +143,36 @@ class ThreadPool {
     static constexpr std::uint32_t DONE = UINT32_MAX;
     struct alignas(64) ProgressLine {
         std::atomic<std::uint64_t> step{0};
+        std::uint64_t mask = 0;
         bool again = false;
         std::exception_ptr error;
     };
     using FnPtr = bool (*)(void*, std::uint32_t);
     std::vector<ProgressLine> progress_;
+    // Keep independent prefixes on separate lines across cache groups.
+    // The original line remains the join and exception channel.
+    struct alignas(64) Prefix {
+        std::atomic<std::uint64_t> stamp{0};
+    };
+    static constexpr std::size_t stepsPerLine = 1;
+    std::vector<Prefix> prefixes_;
+    std::size_t stride_ = 0;
+    std::size_t prefix(std::uint32_t t, std::uint32_t step) const {
+        return t * stride_ + (step - 1) / stepsPerLine;
+    }
+    std::uint32_t observed(std::uint32_t t, std::uint32_t step) const {
+        const auto stamp = prefixes_[prefix(t, step)].stamp.load(std::memory_order_acquire);
+        return static_cast<std::uint32_t>(stamp >> 32) == static_cast<std::uint32_t>(epoch_)
+            ? static_cast<std::uint32_t>(stamp) : 0;
+    }
     std::vector<std::thread> workers_;
     unsigned spins_ = 200000;
+    unsigned groupSize_ = 0;
     FnPtr fn_ = nullptr;
     void* self_ = nullptr;
     std::uint64_t epoch_ = 0;
     alignas(64) std::atomic<std::uint64_t> command_{0};
     alignas(64) std::atomic<std::uint32_t> parked_{0};
-    std::atomic<bool> holdWorkers_{false};
-    bool inSession_ = false;
-    bool sessionWoken_ = false;
     std::mutex mutex_;
     std::condition_variable wake_;
 #if defined(__linux__)
@@ -133,6 +183,11 @@ class ThreadPool {
 
     static void pause() {
 #if defined(__x86_64__) || defined(__i386__)
+#if defined(__clang__)
+#if __has_feature(thread_sanitizer)
+        for (unsigned i = 0; i < 64; ++i) _mm_pause();
+#endif
+#endif
         _mm_pause();
 #elif defined(__aarch64__)
         __asm__ volatile("yield");
@@ -153,34 +208,27 @@ class ThreadPool {
     }
 
 public:
-    class Session {
-        ThreadPool& pool_;
-    public:
-        explicit Session(ThreadPool& pool) noexcept : pool_(pool) {
-            pool_.inSession_ = true;
-            pool_.sessionWoken_ = false;
-            pool_.holdWorkers_.store(true, std::memory_order_relaxed);
-        }
-        ~Session() {
-            pool_.holdWorkers_.store(false, std::memory_order_relaxed);
-            pool_.inSession_ = false;
-            pool_.sessionWoken_ = false;
-        }
-        Session(const Session&) = delete;
-        Session& operator=(const Session&) = delete;
-    };
-
     explicit ThreadPool(std::uint32_t n);
     ~ThreadPool();
+    unsigned cacheGroupSize() const { return groupSize_; }
+    void prepareProgress(std::size_t longest) {
+        if (!groupSize_) return;
+        const auto count = (longest + stepsPerLine - 1) / stepsPerLine;
+        if (count <= stride_) return;
+        prefixes_ = std::vector<Prefix>(count * progress_.size());
+        stride_ = count;
+    }
     bool run(std::uint32_t mode, FnPtr fn, void* self);
     void publish(std::uint32_t t, std::uint32_t step) {
-        progress_[t].step.store((epoch_ << 32) | step, std::memory_order_release);
+        auto& stamp = stride_ && step != DONE ? prefixes_[prefix(t, step)].stamp : progress_[t].step;
+        stamp.store((epoch_ << 32) | step, std::memory_order_release);
     }
     void finishThread(std::uint32_t t, bool again) {
         progress_[t].again = again;
         publish(t, DONE);
     }
     bool reached(std::uint32_t t, std::uint32_t step) const {
+        if (step != DONE && stride_ && observed(t, step) >= step) return true;
         const auto& line = progress_[t];
         const auto goal = (epoch_ << 32) | step;
         const auto seen = line.step.load(std::memory_order_acquire);
@@ -191,6 +239,12 @@ public:
     }
     bool reached(std::uint32_t t, std::uint32_t step, std::uint32_t& cached) const {
         if (cached >= step) return true;
+        if (stride_ && step != DONE) {
+            // A bypass probe may conservatively miss a completed lane. The
+            // blocking path always checks DONE as well, including failures.
+            cached = std::max(cached, observed(t, step));
+            return cached >= step;
+        }
         const auto& line = progress_[t];
         const auto currentEpoch = static_cast<std::uint32_t>(epoch_);
         const auto goal = (epoch_ << 32) | step;
@@ -204,14 +258,114 @@ public:
         cached = static_cast<std::uint32_t>(seen >> 32) == currentEpoch ? seenStep : DONE;
         return true;
     }
-    void waitFor(std::uint32_t t, std::uint32_t step) const {
-        unsigned left = spins_;
-        while (!reached(t, step)) {
+    template<class Ready>
+    void waitUntil(Ready ready) {
+        for (unsigned left = std::min(spins_, 4096U); left; --left) {
+            if (ready()) return;
+            pause();
+        }
+        // A concurrent parker can miss the release store while dispatch
+        // misses parked_. Under the mutex it is either already waiting,
+        // or must acquire the mutex after us and see the new command.
+        {
+            std::lock_guard lock(mutex_);
+            if (parked_.load(std::memory_order_relaxed)) wake_.notify_all();
+        }
+        for (unsigned left = spins_; !ready(); ) {
             if (left) { --left; pause(); }
             else std::this_thread::yield();
         }
     }
+    // Only the caller may have to resolve a concurrent park on entry.
+    // On the second barrier all workers have already seen the command.
+    void rendezvous(std::uint32_t t, std::uint32_t step) {
+        publish(t, step);
+        for (std::uint32_t i = 0; i < progress_.size(); ++i) {
+            if (i == t) continue;
+            while (!reached(i, step)) {
+                if (!t && step == 1 && parked_.load(std::memory_order_acquire)) {
+                    waitFor(i, step);
+                    break;
+                }
+                pause();
+            }
+        }
+    }
+    std::uint64_t rendezvousMask(std::uint32_t t, std::uint32_t step, std::uint64_t mask) {
+        progress_[t].mask = mask;
+        publish(t, step);
+        for (std::uint32_t i = 0; i < progress_.size(); ++i) {
+            if (i == t) continue;
+            while (!reached(i, step)) pause();
+            mask |= progress_[i].mask;
+        }
+        return mask;
+    }
+    void waitFor(std::uint32_t t, std::uint32_t step) {
+        waitUntil([&] { return reached(t, step); });
+    }
 };
+
+struct InterestPage {
+    std::uint64_t mask;
+    std::uint32_t sender, page, first;
+};
+
+struct InterestWord {
+    std::uint64_t mask;
+    std::uint32_t first;
+};
+
+template<class Bank>
+inline bool pullState(const Bank* banks, std::uint8_t* active, std::span<const InterestPage> pages,
+                      const InterestWord* words, const std::uint32_t* rows, const std::uint32_t* targets) {
+    bool changed = false;
+    for (auto page : pages) {
+        const auto& bank = banks[page.sender];
+        auto wm = bank.summary[page.page] & page.mask;
+        while (wm) {
+            const auto w = std::countr_zero(wm);
+            const auto row = words[page.first + w];
+            auto bm = bank.changed[page.page * 64 + w] & row.mask;
+            while (bm) {
+                const auto low = bm & -bm;
+                auto index = rows[row.first + std::popcount(row.mask & (low - 1))];
+                std::uint32_t target;
+                do {
+                    changed = true;
+                    target = targets[index++];
+                    active[(target & 0x7fffffffU) >> 8] |= static_cast<std::uint8_t>(target);
+                } while (target >> 31);
+                bm &= bm - 1;
+            }
+            wm &= wm - 1;
+        }
+    }
+    return changed;
+}
+
+template<class T, class Publish>
+inline void commitScalarRun(T* q, const T* d, std::uint64_t* dirty, std::size_t begin,
+                            std::size_t count, const Publish& publish) {
+    const auto end = begin + count;
+    for (auto w = begin / 64; w < (end + 63) / 64; ++w) {
+        auto bits = dirty[w];
+        if (!bits) continue;
+        if (w * 64 < begin) bits &= UINT64_MAX << (begin % 64);
+        if (w * 64 + 64 > end) bits &= UINT64_MAX >> (64 - end % 64);
+        dirty[w] &= ~bits;
+        std::uint64_t changed = 0;
+        for (; bits; bits &= bits - 1) {
+            const auto bit = std::countr_zero(bits);
+            const auto index = 64 * w + bit - begin;
+            if (d[index] != q[index]) {
+                q[index] = d[index];
+                changed |= UINT64_C(1) << bit;
+            }
+        }
+        if (changed) publish(w, changed);
+    }
+}
 
 class ComputePlan {
 public:
@@ -222,13 +376,14 @@ public:
     };
 
     static constexpr std::uint64_t updatedCost(std::uint64_t previous, std::uint64_t sample) {
-        // Each mean divides a tick sum by at least 64, leaving room for the blend.
+        // Compute windows leave at least 127 timings after trimming.
         const auto cost = previous ? (3 * previous + sample) / 4 : sample;
         return cost ? cost : 1;
     }
 
+    using Commit = bool (*)(void*, std::uint32_t);
     bool run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
-             std::span<const std::uint32_t> predecessors);
+             std::span<const std::uint32_t> predecessors, Commit commit = nullptr);
 
 private:
     struct Wait {
@@ -236,8 +391,10 @@ private:
     };
     struct Step {
         bool (*call)(void*);
-        std::uint32_t end, publish, id, inputEnd;
-        std::uint64_t ticks = 0;
+        std::uint32_t end, id, inputEnd;
+        std::uint16_t localDeps;
+        bool publish = false;
+        std::uint64_t ticks = 0, peak = 0;
     };
     struct alignas(64) Lane {
         std::vector<Step> steps;
@@ -248,18 +405,63 @@ private:
         ThreadPool& pool;
         void* self;
         Lane* lanes;
+        Commit commit;
+        alignas(64) std::atomic<unsigned> arrived{0};
     };
     template<bool Sample>
     static bool execute(void* ptr, std::uint32_t t);
+    template<bool Sample>
+    static bool executeAndCommit(void* ptr, std::uint32_t t);
 
     std::vector<Lane> lanes_;
+    std::size_t longest_ = 0;
     std::vector<std::uint64_t> estimates_;
-    static constexpr std::uint64_t sampleInterval = 65536;
-    std::uint64_t nextSample_ = sampleInterval / 2;
+    static constexpr std::uint64_t sampleInterval = 16384;
+    std::uint64_t nextSample_ = 512;
     std::uint32_t samples_ = 0;
     std::uint32_t window_ = 256;
 
-    void schedule(std::span<const Task> tasks, std::span<const std::uint32_t> predecessors);
+    void schedule(std::span<const Task> tasks, std::span<const std::uint32_t> predecessors, unsigned groupSize);
+};
+
+class Runtime;
+
+class StateCutPlan {
+public:
+    struct Slice {
+        bool (*boxes)(void*);
+        bool (*commit)(void*, std::uint64_t&);
+        bool (*pull)(void*, std::uint64_t);
+    };
+    bool run(ThreadPool& pool, Runtime& runtime, void* self, std::span<const Slice> slices,
+             const std::uint64_t* traffic);
+
+private:
+    static constexpr unsigned threads = GRHSIM_SIM_THREADS;
+    static constexpr unsigned groups = GRHSIM_SIM_GROUPS;
+    static constexpr unsigned cores = GRHSIM_SIM_GROUP_CORES;
+    static constexpr unsigned limit = 64;
+    struct alignas(64) Queue {
+        alignas(64) std::atomic<std::uint32_t> cursor{0};
+        alignas(64) std::uint8_t ids[limit]{};
+        unsigned count = 0;
+    };
+    struct alignas(64) Cost { std::uint64_t ticks = 0; };
+    struct Context {
+        ThreadPool& pool;
+        Runtime& runtime;
+        void* self;
+        StateCutPlan& plan;
+        std::span<const Slice> slices;
+    };
+    std::array<Queue, groups> queues_;
+    std::array<Cost, limit> costs_{};
+    std::array<std::uint8_t, threads> primary_{};
+    std::array<std::uint8_t, limit> group_{};
+    std::uint64_t sampleTick_ = 0;
+    void schedule(unsigned n, const std::uint64_t* traffic);
+    template<bool Sample>
+    static bool execute(void* ptr, std::uint32_t t);
 };
 
 #endif
@@ -500,6 +702,14 @@ struct ArgumentSource {
     bool isSigned;
     void (*load)(Argument*, const void*, std::size_t, std::size_t, bool);
 };
+// Task arguments are sampled only on the taken path. The caller owns the
+// word frame until the runtime has rendered or queued the entire task.
+struct TaskWord {
+    enum Op : std::uint8_t { Input, State, Local, Copy, Add, Select, Nonzero, Divide, And, Or };
+    Op op;
+    std::uint8_t width;
+    std::uint32_t a, b, c;
+};
 
 template<class T>
 void loadBitArgument(Argument* out, const void* base, std::size_t index,
@@ -530,6 +740,35 @@ inline std::uint64_t wordMask(unsigned width)
 {
     return width >= 64 ? UINT64_MAX : (UINT64_C(1) << width) - 1;
 }
+
+[[gnu::noinline, gnu::cold]] inline void evaluateTaskWords(std::uint64_t* frame, Argument* arguments,
+                       const std::uint64_t* state, const std::uint64_t* storage,
+                       const TaskWord* program, std::size_t size,
+                       const std::uint32_t* outputs, std::size_t count)
+{
+    for (std::size_t i = 0; i < size; ++i) {
+        auto [op, width, a, b, c] = program[i];
+        std::uint64_t word = 0;
+        switch (op) {
+        case TaskWord::Local: word = frame[i]; break;
+        case TaskWord::Input: word = storage[a]; break;
+        case TaskWord::State: word = state[a]; break;
+        case TaskWord::Copy: word = frame[a]; break;
+        case TaskWord::Add: word = frame[a] + frame[b]; break;
+        case TaskWord::Select: word = frame[a] ? frame[b] : frame[c]; break;
+        case TaskWord::Nonzero: word = frame[a] != 0; break;
+        case TaskWord::Divide: word = frame[b] ? frame[a] / frame[b] : 0; break;
+        case TaskWord::And: word = frame[a] & frame[b]; break;
+        case TaskWord::Or: word = frame[a] | frame[b]; break;
+        }
+        frame[i] = word & wordMask(width);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto slot = outputs[i];
+        arguments[i] = arg(frame[slot], program[slot].width, false);
+    }
+}
+
 
 template<class Scalar>
 std::uint64_t getWord(const Scalar& bits, std::size_t width, std::size_t offset)
@@ -827,6 +1066,15 @@ struct DumpField {
     bool isSigned;
 };
 
+// Generated, prefix-compressed descriptors. The current name remains valid
+// until the next iteration. Each visitor owns its own cursor.
+struct DumpCursor {
+    const char* pos;
+    const char* end;
+    std::string name{};
+    bool next(DumpField& field);
+};
+
 struct DumpPool {
     const void* base;
     void (*write)(std::FILE*, const void*, const DumpField&);
@@ -846,7 +1094,7 @@ DumpPool dumpPool(const std::array<T, Size>& pool)
     }};
 }
 
-void dumpFields(std::FILE* stream, const DumpPool* pools, std::span<const DumpField> fields);
+void dumpFields(std::FILE* stream, const DumpPool* pools, DumpCursor& fields);
 
 std::uint64_t nextRandom(std::uint64_t& state) noexcept;
 
@@ -887,11 +1135,14 @@ public:
         return nextRandom(rng_);
     }
 #if GRHSIM_SIM_THREADS > 1
+    bool hasDeferredTasks() const { return hasDeferredTasks_.load(std::memory_order_relaxed); }
+    bool hasDeferredExit() const { return hasDeferredExit_.load(std::memory_order_relaxed); }
     void setParallelCompute() { parallelCompute_ = true; }
     void cancelParallelCompute() {
         parallelCompute_ = false;
         deferredTasks_.clear();
         hasDeferredTasks_.store(false, std::memory_order_relaxed);
+        hasDeferredExit_.store(false, std::memory_order_relaxed);
     }
     void endParallelCompute();
     void taskOrdered(std::uint32_t rank, std::string_view name, std::initializer_list<Argument> arguments) {
@@ -915,6 +1166,7 @@ private:
     std::mutex mutex_;
     bool parallelCompute_ = false;
     std::atomic<bool> hasDeferredTasks_{false};
+    std::atomic<bool> hasDeferredExit_{false};
     std::vector<DeferredTask> deferredTasks_;
 #endif
 public:
@@ -1237,9 +1489,34 @@ void dump(std::FILE* stream, std::string_view name, const Argument& value)
     std::fwrite(text.data(), 1, text.size(), stream);
 }
 
-void dumpFields(std::FILE* stream, const DumpPool* pools, std::span<const DumpField> fields)
+bool DumpCursor::next(DumpField& field)
 {
-    for (const auto& field : fields) {
+    if (pos == end) return false;
+    const auto decode = [&]() {
+        std::size_t value = 0;
+        for (unsigned shift = 0; ; shift += 7) {
+            const auto byte = static_cast<unsigned char>(*pos++);
+            value |= static_cast<std::size_t>(byte & 127U) << shift;
+            if (!(byte & 128U)) return value;
+        }
+    };
+    name.resize(decode());
+    const auto length = decode();
+    name.append(pos, length);
+    pos += length;
+    field.name = name.c_str();
+    field.pool = static_cast<std::uint32_t>(decode());
+    field.slot = static_cast<std::uint32_t>(decode());
+    const auto bits = decode();
+    field.width = static_cast<std::uint32_t>(bits >> 1);
+    field.isSigned = (bits & 1U) != 0;
+    return true;
+}
+
+void dumpFields(std::FILE* stream, const DumpPool* pools, DumpCursor& fields)
+{
+    DumpField field;
+    while (fields.next(field)) {
         const auto& pool = pools[field.pool];
         pool.write(stream, pool.base, field);
     }
@@ -1383,6 +1660,7 @@ void Runtime::submit(std::uint32_t rank, std::string_view name, std::span<const 
         std::lock_guard lock(mutex_);
         deferredTasks_.push_back(std::move(task));
         hasDeferredTasks_.store(true, std::memory_order_relaxed);
+        if (kind == Kind::Exit) hasDeferredExit_.store(true, std::memory_order_relaxed);
 #else
         (void)defer;
         execute(task);
@@ -1433,6 +1711,7 @@ void Runtime::endParallelCompute()
     parallelCompute_ = false;
     if (!hasDeferredTasks_.load(std::memory_order_relaxed)) return;
     hasDeferredTasks_.store(false, std::memory_order_relaxed);
+    hasDeferredExit_.store(false, std::memory_order_relaxed);
     std::stable_sort(deferredTasks_.begin(), deferredTasks_.end(),
                      [](const auto& a, const auto& b) { return a.rank < b.rank; });
     try {
@@ -1546,6 +1825,50 @@ void Runtime::write(std::uint32_t descriptor, std::string_view text)
 #if GRHSIM_SIM_THREADS > 1
 namespace grh_runtime {
 
+namespace {
+#if defined(__linux__)
+void selectCores(std::vector<int>& cpus, unsigned n)
+{
+    const auto key = [](int cpu, const char* suffix) {
+        auto path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + suffix;
+        char line[4096];
+        auto* file = std::fopen(path.c_str(), "r");
+        if (!file) return std::string{};
+        const bool ok = std::fgets(line, sizeof(line), file) && std::strchr(line, '\n');
+        std::fclose(file);
+        return ok ? std::string(line) : std::string{};
+    };
+    std::vector<std::string> caches, cores;
+    std::vector<std::vector<int>> buckets;
+    for (int cpu : cpus) {
+        const auto core = key(cpu, "/topology/thread_siblings_list");
+        if (!core.empty() && std::find(cores.begin(), cores.end(), core) != cores.end()) continue;
+        cores.push_back(core);
+        const auto cache = key(cpu, "/cache/index3/shared_cpu_list");
+        const auto index = std::find(caches.begin(), caches.end(), cache) - caches.begin();
+        if (static_cast<std::size_t>(index) == caches.size()) {
+            caches.push_back(cache);
+            buckets.emplace_back();
+        }
+        buckets[index].push_back(cpu);
+    }
+    std::vector<int> selected;
+    constexpr unsigned width = GRHSIM_SIM_GROUP_CORES;
+    for (const auto& bucket : buckets)
+        if (bucket.size() >= width && selected.size() + width <= n)
+            selected.insert(selected.end(), bucket.begin(), bucket.begin() + width);
+    const auto append = [&](const auto& list) {
+        for (int cpu : list)
+            if (selected.size() < n && std::find(selected.begin(), selected.end(), cpu) == selected.end())
+                selected.push_back(cpu);
+    };
+    for (const auto& bucket : buckets) append(bucket);
+    append(cpus);
+    cpus.swap(selected);
+}
+#endif
+} // namespace
+
 ThreadPool::ThreadPool(std::uint32_t n) : progress_(n)
 {
     std::vector<int> cpus;
@@ -1553,8 +1876,17 @@ ThreadPool::ThreadPool(std::uint32_t n) : progress_(n)
     if (sched_getaffinity(0, sizeof(original_), &original_) == 0) {
         if (static_cast<unsigned>(CPU_COUNT(&original_)) < n) spins_ = 64;
         else if (!std::getenv("GRHSIM_NO_PIN"))
-            for (int cpu = 0; cpu < CPU_SETSIZE && cpus.size() < n; ++cpu)
+            for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
                 if (CPU_ISSET(cpu, &original_)) cpus.push_back(cpu);
+        if (!cpus.empty()) {
+            selectCores(cpus, n);
+            if (GRHSIM_SIM_GROUPS > 1) groupSize_ = GRHSIM_SIM_GROUP_CORES;
+            if (const auto* text = std::getenv("GRHSIM_LLC_GROUP_SIZE")) {
+                char* end = nullptr;
+                const auto size = std::strtoul(text, &end, 10);
+                groupSize_ = *end || size < 2 || size >= n || n % size ? 0u : static_cast<unsigned>(size);
+            }
+        }
     }
 #endif
     try {
@@ -1571,6 +1903,7 @@ ThreadPool::ThreadPool(std::uint32_t n) : progress_(n)
         CPU_SET(cpus[t], &mask);
         const auto thread = t ? workers_[t - 1].native_handle() : caller_;
         const int status = pthread_setaffinity_np(thread, sizeof(mask), &mask);
+        if (status) groupSize_ = 0;
         if (!t) pinned_ = status == 0;
     }
 #endif
@@ -1593,13 +1926,12 @@ void ThreadPool::stop()
 
 void ThreadPool::dispatch(std::uint32_t mode)
 {
-    if (mode && inSession_ && sessionWoken_) {
-        command_.store((++epoch_ << 8) | mode, std::memory_order_release);
-        return;
-    }
-    // The two store/load pairs must not both miss each other during parking.
-    command_.store((++epoch_ << 8) | mode, std::memory_order_seq_cst);
-    if (parked_.load(std::memory_order_seq_cst)) {
+    // A prefix can be unused across several schedules, even over wrap.
+    if (static_cast<std::uint32_t>(epoch_) == UINT32_MAX)
+        for (auto& line : prefixes_) line.stamp.store(0, std::memory_order_relaxed);
+    command_.store((++epoch_ << 8) | mode, std::memory_order_release);
+    // Stop has no subsequent join loop to resolve a parking race.
+    if (!mode || parked_.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex_);
         wake_.notify_all();
     }
@@ -1607,16 +1939,20 @@ void ThreadPool::dispatch(std::uint32_t mode)
 
 void ThreadPool::worker(std::uint32_t t)
 {
+    auto idleSpins = spins_;
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    // Instrumented loads of the same command word serialize in the
+    // sanitizer. Park idle workers early, keeping every acquire visible.
+    idleSpins = 64;
+#endif
+#endif
     std::uint64_t seen = 0;
     for (;;) {
         auto cmd = command_.load(std::memory_order_acquire);
-        for (;;) {
-            for (unsigned spin = 0; cmd == seen && spin < spins_; ++spin) {
-                pause();
-                cmd = command_.load(std::memory_order_acquire);
-            }
-            if (cmd != seen || !holdWorkers_.load(std::memory_order_relaxed)) break;
-            if (spins_ <= 64) std::this_thread::yield();
+        for (unsigned spin = 0; cmd == seen && spin < idleSpins; ++spin) {
+            pause();
+            cmd = command_.load(std::memory_order_acquire);
         }
         if (cmd == seen) {
             std::unique_lock lock(mutex_);
@@ -1640,7 +1976,6 @@ bool ThreadPool::run(std::uint32_t mode, FnPtr fn, void* self)
     dispatch(mode);
     invoke(0);
     for (std::uint32_t t = 1; t < progress_.size(); ++t) waitFor(t, DONE);
-    if (inSession_) sessionWoken_ = true;
     bool again = false;
     for (const auto& line : progress_) {
         if (line.error) std::rethrow_exception(line.error);
@@ -1661,7 +1996,161 @@ std::uint64_t sampleTicks()
 }
 } // namespace
 
-void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uint32_t> predecessors)
+template<bool Sample>
+bool StateCutPlan::execute(void* ptr, std::uint32_t t)
+{
+    auto& ctx = *static_cast<Context*>(ptr);
+    auto& plan = ctx.plan;
+    std::uint8_t ran[limit];
+    unsigned count = 0;
+    bool again = false;
+    const auto eval = [&](unsigned s) {
+        const auto boxes = ctx.slices[s].boxes;
+        if (!boxes) return;
+        ran[count++] = s;
+        const auto start = Sample ? sampleTicks() : 0;
+        again |= boxes(ctx.self);
+        if constexpr (Sample) {
+            auto& cost = plan.costs_[s].ticks;
+            cost = ComputePlan::updatedCost(cost, sampleTicks() - start);
+        }
+    };
+    eval(plan.primary_[t]);
+    for (unsigned i = 0; i < groups; ++i) {
+        auto& q = plan.queues_[(t / cores + i) % groups];
+        while (q.cursor.load(std::memory_order_relaxed) < q.count) {
+            const auto next = q.cursor.fetch_add(1, std::memory_order_relaxed);
+            if (next >= q.count) break;
+            eval(q.ids[next]);
+        }
+    }
+    ctx.pool.rendezvous(t, 1);
+    if (ctx.runtime.hasDeferredExit()) return false;
+    std::uint64_t changed = 0;
+    for (unsigned i = 0; i < count; ++i)
+        again |= ctx.slices[ran[i]].commit(ctx.self, changed);
+    const auto active = ctx.pool.rendezvousMask(t, 2, changed);
+    if (active) {
+        const auto n = ctx.slices.size();
+        for (auto r = t * n / threads; r < (t + 1) * n / threads; ++r)
+            ctx.slices[r].pull(ctx.self, active);
+    }
+    return again;
+}
+
+void StateCutPlan::schedule(unsigned n, const std::uint64_t* traffic)
+{
+    const auto cost = [&](unsigned s) { return costs_[s].ticks; };
+    std::uint8_t order[limit];
+    for (unsigned s = 0; s < n; ++s) order[s] = s;
+    std::sort(order, order + n, [&](unsigned a, unsigned b) {
+        return cost(a) == cost(b) ? a < b : cost(a) > cost(b);
+    });
+    if constexpr (groups > 1) {
+        std::array<std::uint64_t, groups> load{};
+        std::array<unsigned, groups> size{};
+        std::uint64_t total = 0;
+        for (unsigned s = 0; s < n; ++s) total += cost(s);
+        const auto tolerance = total / (100 * groups);
+        // Reserve one primary per core. Among similarly loaded groups,
+        // prefer traffic already placed there, then the previous home.
+        for (unsigned i = 0; i < n; ++i) {
+            const auto s = order[i];
+            unsigned best = groups;
+            const auto affinity = [&](unsigned g) {
+                std::uint64_t weight = 0;
+                for (unsigned j = 0; j < i; ++j)
+                    if (group_[order[j]] == g) weight += traffic[s * n + order[j]];
+                return 2 * weight + (group_[s] == g);
+            };
+            for (unsigned g = 0; g < groups; ++g) {
+                if (i < threads && size[g] == cores) continue;
+                if (best == groups || load[g] + tolerance < load[best] ||
+                    (load[g] <= load[best] + tolerance && affinity(g) > affinity(best))) best = g;
+            }
+            group_[s] = best;
+            load[best] += cost(s);
+            ++size[best];
+        }
+        // Refine the largest gap without taking a group's last primary.
+        for (unsigned pass = 0; pass < groups; ++pass) {
+            const auto hi = std::max_element(load.begin(), load.end()) - load.begin();
+            const auto lo = std::min_element(load.begin(), load.end()) - load.begin();
+            const auto gap = load[hi] - load[lo];
+            if (gap <= 2 * tolerance) break;
+            auto best = gap;
+            unsigned a = n, b = n;
+            for (unsigned s = 0; s < n; ++s) {
+                if (group_[s] != hi) continue;
+                for (unsigned r = 0; r < n + (size[hi] > cores); ++r) {
+                    if (r < n && group_[r] != lo) continue;
+                    const auto other = r < n ? cost(r) : 0;
+                    if (cost(s) <= other) continue;
+                    const auto d = 2 * (cost(s) - other);
+                    const auto left = gap > d ? gap - d : d - gap;
+                    if (left < best) { best = left; a = s; b = r; }
+                }
+            }
+            if (a == n) break;
+            const auto delta = cost(a) - (b < n ? cost(b) : 0);
+            group_[a] = lo;
+            if (b < n) group_[b] = hi;
+            else { --size[hi]; ++size[lo]; }
+            load[hi] -= delta;
+            load[lo] += delta;
+        }
+    }
+    // Keep the previous core when a heavy slice is still a primary.
+    std::array<unsigned, groups> count{};
+    std::array<bool, threads> keep{};
+    std::array<bool, limit> pinned{};
+    for (auto& q : queues_) q.count = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const auto s = order[i];
+        const auto g = group_[s];
+        auto& q = queues_[g];
+        if (count[g]++ >= cores) {
+            q.ids[q.count++] = s;
+            continue;
+        }
+        for (auto t = g * cores; t < (g + 1) * cores; ++t)
+            if (primary_[t] == s) keep[t] = pinned[s] = true;
+    }
+    count.fill(0);
+    for (unsigned i = 0; i < n; ++i) {
+        const auto s = order[i];
+        const auto g = group_[s];
+        if (count[g]++ >= cores || pinned[s]) continue;
+        auto t = g * cores;
+        while (keep[t]) ++t;
+        primary_[t] = s;
+        keep[t] = true;
+    }
+}
+
+bool StateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::span<const Slice> slices,
+                       const std::uint64_t* traffic)
+{
+    const auto n = slices.size();
+    if (!sampleTick_) {
+        for (unsigned s = 0; s < n; ++s) {
+            const auto g = group_[s] = s * groups / n;
+            auto& q = queues_[g];
+            const auto rank = s - (g * n + groups - 1) / groups;
+            if (rank < cores) primary_[g * cores + rank] = s;
+            else q.ids[q.count++] = s;
+        }
+    }
+    for (auto& q : queues_) q.cursor.store(0, std::memory_order_relaxed);
+    Context ctx{pool, runtime, self, *this, slices};
+    if (sampleTick_++ & 63) return pool.run(1, execute<false>, &ctx);
+    const bool again = pool.run(1, execute<true>, &ctx);
+    schedule(n, traffic);
+    return again;
+}
+
+void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uint32_t> predecessors,
+                           unsigned groupSize)
 {
     using Id = std::uint32_t;
     const auto n = tasks.size();
@@ -1670,6 +2159,49 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         const auto begin = id ? tasks[id - 1].end : 0;
         return predecessors.subspan(begin, tasks[id].end - begin);
     };
+    // Consecutive pinned lanes may share a last-level cache. A zero group size
+    // keeps the uniform model for unpinned or unknown placements.
+    const auto remote = [groupSize](Id a, Id b) { return groupSize && a / groupSize != b / groupSize; };
+    constexpr unsigned transfer = 150;
+    constexpr unsigned remoteTransfer = 5 * transfer;
+    std::array<Id, threads> placement{};
+    for (Id i = 0; i < threads; ++i) placement[i] = i;
+    if (groupSize) {
+        // Permute entire lanes so that balancing and per-lane ordering survive.
+        std::vector<std::array<Id, threads>> edges(threads);
+        for (Id i = 0; i < n; ++i) {
+            const auto a = tasks[i].home;
+            for (auto p : inputs(i)) {
+                const auto b = tasks[p].home;
+                if (a == b) continue;
+                ++edges[a][b];
+                ++edges[b][a];
+            }
+        }
+        auto best = 0LL;
+        do {
+            best = 0;
+            Id left = 0, right = 0;
+            for (Id a = 0; a < threads; ++a) {
+                for (Id b = a + 1; b < threads; ++b) {
+                    if (!remote(placement[a], placement[b])) continue;
+                    long long gain = 0;
+                    for (Id c = 0; c < threads; ++c) {
+                        if (c == a || c == b) continue;
+                        const int delta = int(remote(placement[a], placement[c])) -
+                                          int(remote(placement[b], placement[c]));
+                        gain += delta * (static_cast<long long>(edges[a][c]) - edges[b][c]);
+                    }
+                    if (gain > best) {
+                        best = gain;
+                        left = a;
+                        right = b;
+                    }
+                }
+            }
+            if (best) std::swap(placement[left], placement[right]);
+        } while (best);
+    }
     struct Node {
         std::uint64_t cost = 0, bottom = 0, top = 0, finish = 0;
         Id thread, step, rank;
@@ -1678,15 +2210,15 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
     std::vector<Id> order(n);
     for (Id i = 0; i < n; ++i) {
         order[i] = i;
-        nodes[i].thread = tasks[i].home;
+        nodes[i].thread = placement[tasks[i].home];
     }
     lanes_.resize(threads);
     if (samples_) estimates_.resize(n);
     for (auto& lane : lanes_) {
         for (const auto& step : lane.steps) {
-            // Short windows can overrepresent an infrequent path. Keep the
-            // estimate with the task when the next schedule changes lanes.
-            const auto sample = step.ticks / samples_;
+            // Drop a single spike per task before blending with its previous
+            // estimate. Both windows have at least two observations.
+            const auto sample = (step.ticks - step.peak) / (samples_ - 1);
             auto& estimate = estimates_[step.id];
             estimate = updatedCost(estimate, sample);
             nodes[step.id].cost = estimate;
@@ -1696,7 +2228,55 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         lane.inputs.clear();
     }
     if (samples_) {
-        // Prefer long tails, discounting work that cannot start early.
+        if (groupSize) {
+            // Avoid moving hot code for small differences in measured load.
+            // Score new cut edges per tick of load moved toward balance.
+            const auto groups = threads / groupSize;
+            std::vector<std::uint64_t> load(groups);
+            std::uint64_t total = 0;
+            for (Id i = 0; i < n; ++i) {
+                load[nodes[i].thread / groupSize] += nodes[i].cost;
+                total += nodes[i].cost;
+            }
+            const auto target = (total + groups - 1) / groups;
+            std::vector<int> delta;
+            for (;;) {
+                const Id from = std::max_element(load.begin(), load.end()) - load.begin();
+                const Id to = std::min_element(load.begin(), load.end()) - load.begin();
+                const auto gap = load[from] - load[to];
+                if (gap <= target / 4) break;
+                delta.assign(n, 0);
+                const auto contribution = [&](Id i) {
+                    const auto group = nodes[i].thread / groupSize;
+                    return (group == from) - (group == to);
+                };
+                for (Id i = 0; i < n; ++i) {
+                    for (auto p : inputs(i)) {
+                        delta[i] += contribution(p);
+                        delta[p] += contribution(i);
+                    }
+                }
+                Id best = n;
+                double price = 0;
+                for (Id i = 0; i < n; ++i) {
+                    const auto cost = nodes[i].cost;
+                    if (nodes[i].thread / groupSize != from || cost > gap * 3 / 4) continue;
+                    const auto gain = std::min(gap - cost, cost);
+                    const auto score = (std::max(0, delta[i]) + 1.0) / gain;
+                    if (best == n || score < price) {
+                        best = i;
+                        price = score;
+                    }
+                }
+                if (best == n) break;
+                auto& node = nodes[best];
+                node.thread = to * groupSize + node.thread % groupSize;
+                load[from] -= node.cost;
+                load[to] += node.cost;
+            }
+        }
+        // Charge remote publication after balancing the groups. Lane assignment
+        // below preserves that adjusted group for each task.
         // Along every edge bottom decreases strictly and top increases.
         for (Id i = 0; i < n; ++i) {
             for (auto p : inputs(i))
@@ -1705,7 +2285,8 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         for (auto i = n; i-- > 0;) {
             nodes[i].bottom += nodes[i].cost;
             for (auto p : inputs(i))
-                nodes[p].bottom = std::max(nodes[p].bottom, nodes[i].bottom);
+                nodes[p].bottom = std::max(nodes[p].bottom, nodes[i].bottom +
+                    (remote(nodes[p].thread, nodes[i].thread) ? remoteTransfer : 0));
         }
         std::sort(order.begin(), order.end(), [&](Id a, Id b) {
             // Compare 4 * bottom - top without unsigned subtraction.
@@ -1728,22 +2309,26 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         pred.assign(row.begin(), row.end());
         std::sort(pred.begin(), pred.end(), [&](Id a, Id b) { return nodes[a].rank > nodes[b].rank; });
         if (samples_) {
-            constexpr unsigned transfer = 150;
             std::uint64_t best = UINT64_MAX;
+            const auto home = node.thread;
             for (Id t = 0; t < threads; ++t) {
+                // Use the measured group after rebalancing.
+                // With unknown topology all lanes remain candidates.
+                if (remote(home, t)) continue;
                 auto start = available[t];
                 auto progress = known[t];
                 unsigned waits = 0;
                 for (auto p : pred) {
                     const auto& source = nodes[p];
-                    start = std::max(start, source.finish + (source.thread == t ? 0 : transfer));
+                    start = std::max(start, source.finish + (source.thread == t ? 0 : remote(source.thread, t) ? remoteTransfer : transfer));
                     if (progress[source.thread] < source.step) {
-                        ++waits;
+                        waits += remote(source.thread, t) ? 5 : 1;
                         for (Id k = 0; k < threads; ++k)
                             progress[k] = std::max(progress[k], published[p][k]);
                     }
                 }
-                const auto score = start + (tasks[i].home == t ? 0 : transfer / 3) + 50 * waits;
+                const auto refill = home == t ? 0 : transfer / 3;
+                const auto score = start + refill + 50 * waits;
                 if (score < best) {
                     best = score;
                     node.thread = t;
@@ -1756,20 +2341,36 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         // Each wait inherits just the producer's progress at publication.
         auto& lane = lanes_[node.thread];
         auto& progress = known[node.thread];
+        // Even the earliest bypass of this step has completed that prefix.
+        // Test only the furthest required step on each remote lane.
+        Progress prefix{};
+        if (lane.steps.size() > 12) prefix = published[lane.steps[lane.steps.size() - 13].id];
+        std::uint16_t localDeps = 0;
         for (auto p : pred) {
             const auto& src = nodes[p];
-            lane.inputs.push_back({src.thread, src.step});
+            if (src.thread == node.thread) {
+                // Bit 11 denotes the immediately preceding step.
+                const auto distance = lane.steps.size() + 1 - src.step;
+                if (distance <= 12) localDeps |= 1U << (12 - distance);
+                continue;
+            }
+            if (prefix[src.thread] < src.step) {
+                lane.inputs.push_back({src.thread, src.step});
+                prefix[src.thread] = src.step;
+            }
             if (progress[src.thread] >= src.step) continue;
             lane.waits.push_back({src.thread, src.step});
-            lanes_[src.thread].steps[src.step - 1].publish = src.step;
+            lanes_[src.thread].steps[src.step - 1].publish = true;
             for (Id t = 0; t < threads; ++t)
                 progress[t] = std::max(progress[t], published[p][t]);
         }
         node.step = ++progress[node.thread];
         published[i] = progress;
-        lane.steps.push_back({tasks[i].call, static_cast<Id>(lane.waits.size()), 0, i,
-                              static_cast<Id>(lane.inputs.size())});
+        lane.steps.push_back({tasks[i].call, static_cast<Id>(lane.waits.size()), i,
+                              static_cast<Id>(lane.inputs.size()), localDeps});
     }
+    longest_ = 0;
+    for (const auto& lane : lanes_) longest_ = std::max(longest_, lane.steps.size());
 }
 
 template<bool Sample>
@@ -1796,14 +2397,11 @@ bool ComputePlan::execute(void* ptr, std::uint32_t t)
                     // The reduced waits can depend on earlier steps in this
                     // lane. Check all graph predecessors before bypassing them.
                     const auto& candidate = lane.steps[j];
+                    if ((candidate.localDeps >> (12 - (j - i))) & ~completed) continue;
                     auto k = lane.steps[j - 1].inputEnd;
                     while (k < candidate.inputEnd) {
                         const auto input = lane.inputs[k];
-                        const bool ready = input.lane == t
-                            ? (input.step <= i ||
-                               (input.step > i + 1 && ((completed >> (input.step - 1 - i)) & 1U) != 0))
-                            : ctx.pool.reached(input.lane, input.step, known[input.lane]);
-                        if (!ready) break;
+                        if (!ctx.pool.reached(input.lane, input.step, known[input.lane])) break;
                         ++k;
                     }
                     if (k != candidate.inputEnd) continue;
@@ -1820,24 +2418,52 @@ bool ComputePlan::execute(void* ptr, std::uint32_t t)
         if (!(completed & 1)) {
             const auto start = Sample ? sampleTicks() : 0;
             again |= step.call(ctx.self);
-            if constexpr (Sample) step.ticks += sampleTicks() - start;
+            if constexpr (Sample) {
+                const auto elapsed = sampleTicks() - start;
+                step.ticks += elapsed;
+                step.peak = std::max(step.peak, elapsed);
+            }
         }
-        if (step.publish) ctx.pool.publish(t, step.publish);
+        if (step.publish) ctx.pool.publish(t, static_cast<std::uint32_t>(i + 1));
     }
     return again;
 }
 
-bool ComputePlan::run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
-                      std::span<const std::uint32_t> predecessors)
+template<bool Sample>
+bool ComputePlan::executeAndCommit(void* ptr, std::uint32_t t)
 {
-    if (lanes_.empty()) schedule(tasks, predecessors);
-    Context context{pool, self, lanes_.data()};
-    if (eval < nextSample_) return pool.run(1, execute<false>, &context);
-    const bool again = pool.run(1, execute<true>, &context);
+    auto& ctx = *static_cast<Context*>(ptr);
+    // On failure unblock the phase before invoke() publishes the exception
+    // to any lanes still waiting for this lane's Compute prefix.
+    constexpr unsigned cancel = 1U << 31;
+    bool again;
+    try {
+        again = execute<Sample>(ptr, t);
+    } catch (...) {
+        ctx.arrived.fetch_or(cancel, std::memory_order_release);
+        throw;
+    }
+    // A continuation requests another round after this round's NBA.
+    // Publish every Compute store even if a lane requested a continuation.
+    ctx.arrived.fetch_add(1, std::memory_order_acq_rel);
+    ctx.pool.waitUntil([&] { return ctx.arrived.load(std::memory_order_acquire) >= GRHSIM_SIM_THREADS; });
+    if (ctx.arrived.load(std::memory_order_relaxed) & cancel) return false;
+    again |= ctx.commit(ctx.self, t);
+    return again;
+}
+
+bool ComputePlan::run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
+                      std::span<const std::uint32_t> predecessors, Commit commit)
+{
+    if (lanes_.empty()) schedule(tasks, predecessors, pool.cacheGroupSize());
+    pool.prepareProgress(longest_);
+    Context context{pool, self, lanes_.data(), commit};
+    if (eval < nextSample_) return pool.run(1, commit ? executeAndCommit<false> : execute<false>, &context);
+    const bool again = pool.run(1, commit ? executeAndCommit<true> : execute<true>, &context);
     if (++samples_ == window_) {
-        schedule(tasks, predecessors);
+        schedule(tasks, predecessors, pool.cacheGroupSize());
         samples_ = 0;
-        window_ = 64;
+        window_ = 128;
         nextSample_ = eval + sampleInterval;
     }
     return again;

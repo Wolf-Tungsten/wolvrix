@@ -35,6 +35,8 @@ std::string identifier(std::string_view text);
 std::string quoteCpp(std::string_view text);
 std::string literal(std::string_view text, const LogicalType& type);
 std::string publicType(const LogicalType& type);
+std::string clean(std::string_view expr, const LogicalType& type);
+std::string edgeHistory(OperationId op);
 std::string privateType(const LogicalType& type);
 inline std::string debugStorageType(const LogicalType& type) {
     auto key = privateType(type) + ":" + number(type.width);
@@ -65,7 +67,7 @@ void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, A
 void activateSampleNode(Shape& shape, std::size_t slot);
 void requireTwoState(const LogicalType& type, std::string_view where);
 void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
-              std::size_t pool, std::size_t cell,
+              std::size_t pool, std::size_t cell, std::string& previousName,
               std::vector<std::vector<OperationId>>& zeroedInitializers);
 void finishStateDump(Shape& shape, std::string_view prefix, std::size_t poolCount);
 void planSamples(Shape& shape, const Graph& graph, const States& states,
@@ -175,7 +177,7 @@ public:
                       std::span<const std::string> operands = {}, std::string_view preparation = {},
                       bool sharedEnable = false, bool direct = false, const std::string& candidate = {},
                       bool branchlessGuard = true, CellStep* step = nullptr,
-                      std::string_view sampledEnable = {}) const;
+                      std::string_view sampledEnable = {}, bool replay = false) const;
     Statement commitWrite(OperationId operation, const std::string& candidate) const;
     std::optional<Assembly> assembly(OperationId operation, std::string_view accumulator) const;
     std::string systemTask(OperationId operation, const Lowering& output, bool callOnly = false) const;
@@ -212,6 +214,11 @@ public:
     Lowering withSegmentFrame(bool split) const {
         auto scope = *this;
         if (split) scope.frame_ = "frame.";
+        return scope;
+    }
+    Lowering withStickyEnable(bool sticky) const {
+        auto scope = *this;
+        scope.sticky_ = sticky;
         return scope;
     }
     Lowering withSamples(const std::optional<SamplingShape>& samples) const {
@@ -266,6 +273,7 @@ private:
     const ActivityPlan& activity_;
     std::size_t node_;
     bool eventGated_;
+    bool sticky_ = false;
     const ValueNames* locals_;
     const ElementWidths* elements_;
     std::span<const ActivityPlan::WordMask> aggregatedWords_;

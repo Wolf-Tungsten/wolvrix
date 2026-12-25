@@ -98,7 +98,7 @@ bool canCseOperation(const Graph& graph, OperationId operation)
 {
     const auto* definition = findOpDefinition(graph.opKind(operation));
     if (!definition || !definition->canCse) return false;
-    const auto effect = operationEffect(graph, operation);
+    const auto effect = definition->effectFor(graph, operation);
     return effect == OpEffect::Pure || effect == OpEffect::ReadState;
 }
 
@@ -106,7 +106,7 @@ bool canCloneOperation(const Graph& graph, OperationId operation)
 {
     const auto* definition = findOpDefinition(graph.opKind(operation));
     if (!definition || !definition->canClone) return false;
-    const auto effect = operationEffect(graph, operation);
+    const auto effect = definition->effectFor(graph, operation);
     return effect == OpEffect::Pure || effect == OpEffect::ReadState;
 }
 

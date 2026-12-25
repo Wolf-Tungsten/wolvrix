@@ -1,3 +1,4 @@
+#include "state-cut.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 
 #include "effect-census.hpp"
@@ -1312,7 +1313,8 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         if (units.size() >= noUnit)
             throw std::invalid_argument("Too many stage-two partition units");
         partitionEventNodes(graph, schedule, threads, model, semanticOwnership);
-        planMTasks(graph, schedule);
+        if (schedule.stateCut) planStateWorkers(graph, schedule);
+        else planMTasks(graph, schedule);
         if (!schedule.copies.empty()) {
             std::unordered_map<OperationId, Copy*, OperationIdHash> pending;
             for (auto& copy : schedule.copies)

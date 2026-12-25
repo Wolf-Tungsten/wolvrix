@@ -67,7 +67,7 @@ auto decodeOrder(const DecodeCandidate& candidate)
 
 } // namespace
 
-bool annotateDecodeFamilies(Graph& graph)
+bool annotateDecodeFamilies(Graph& graph, std::span<const uint32_t> lanes)
 {
     if (graph.metadata(simplify::fixedPointBodyMetadata) == AttributeValue(true))
         return false;
@@ -94,7 +94,10 @@ bool annotateDecodeFamilies(Graph& graph)
         const auto end = std::find_if(first, candidates.end(), [&](const auto& candidate) {
             return candidate.input != first->input;
         });
-        if (end - first >= static_cast<std::ptrdiff_t>(minDecodeRows)) {
+        if (end - first >= static_cast<std::ptrdiff_t>(minDecodeRows) &&
+            (lanes.empty() || std::all_of(first, end, [&](const auto& candidate) {
+                return lanes[candidate.row.operation.index] == lanes[first->row.operation.index];
+            }))) {
             for (auto row = first; row != end; ++row) {
                 const auto operation = row->row.operation;
                 if (readAttribute<int64_t>(graph, operation, decodeFamilyAttr) != count) {

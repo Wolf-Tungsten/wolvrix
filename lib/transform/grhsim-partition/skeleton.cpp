@@ -1,6 +1,7 @@
 #include "transform/grhsim-partition/skeleton.hpp"
 
 #include "../constant_index.hpp"
+#include "core/attributes.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -51,15 +52,16 @@ void planTableGroups(emit::Skeleton& model, std::size_t maxTuFunctions, std::siz
 
 void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, std::size_t coldBegin)
 {
-    constexpr std::size_t sourceBudget = 512 * 1024;
-    const auto& functions = model.functions;
+    const auto sourceBudget = options.maxTuBytes;
+    auto& functions = model.functions;
     for (std::size_t first = 0; first < functions.size();) {
         std::size_t count = 0;
         std::size_t bytes = 0;
         while (first + count < functions.size() && count < options.maxTuFunctions) {
             const auto& function = functions[first + count];
             if (count && options.dispatch == emit::ComputeDispatch::GsimByte &&
-                (first + count == coldBegin || function.name == "p_input" || function.name == "p_nba"))
+                (first + count == coldBegin || function.name == "p_input" || function.name == "p_nba" ||
+                 function.cacheGroup != functions[first].cacheGroup || function.cold != functions[first].cold))
                 break;
             std::size_t next = 128 + function.name.size() + function.parameters.size();
             for (const auto& statement : function.statements) {
@@ -73,6 +75,8 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, s
             bytes += next;
             ++count;
         }
+        if (first && functions[first - 1].cacheGroup != functions[first].cacheGroup)
+            functions[first].pageAligned = true;
         model.functionGroups.push_back({first, count});
         first += count;
     }
@@ -296,12 +300,155 @@ void planLeafReaders(const core::Graph& graph, const Schedule& schedule, Activit
                 // leaf, in which case stateMask must retain its reader bit.
                 if (word.readers || word.writers)
                     filtered.push_back(word);
-                if (filtered.size() > inlineActivityWords)
-                    break;
             }
-            if (filtered.size() <= inlineActivityWords && !std::ranges::equal(filtered, all))
-                activity.leafReaders.emplace(op, std::move(filtered));
+            if (std::ranges::equal(filtered, all)) continue;
+            if (filtered.size() > inlineActivityWords) {
+                const auto targets = [](const auto& words) {
+                    std::size_t n = 0;
+                    for (const auto& word : words) n += std::popcount(word.readers | word.writers);
+                    return n;
+                };
+                const auto before = targets(all);
+                const auto after = targets(filtered);
+                if (before - after < 4 && 4 * after > 3 * before) continue;
+            }
+            activity.leafReaders.emplace(op, std::move(filtered));
         }
+    }
+    // Only the target union goes in the table. Self reads and continuation
+    // still use the individual write's reader and writer masks.
+    std::map<std::vector<std::pair<std::size_t, uint64_t>>, std::size_t> offsets;
+    for (const auto node : schedule.compute) {
+        for (const auto op : schedule.nodes[node].members) {
+            if (!isWrite(graph.opKind(op))) continue;
+            const auto it = activity.leafReaders.find(op);
+            if (it == activity.leafReaders.end() || it->second.size() <= inlineActivityWords) continue;
+            std::vector<std::pair<std::size_t, uint64_t>> key;
+            for (const auto& word : it->second) key.emplace_back(word.word, word.readers | word.writers);
+            const auto [row, first] = offsets.try_emplace(std::move(key), activity.stateTableEntries);
+            if (first) {
+                activity.leafTables.push_back(op);
+                activity.stateTableEntries += 2 * it->second.size();
+            }
+            activity.leafTableOffsets.emplace(op, row->second);
+        }
+    }
+}
+
+std::uint64_t lowMask(int width)
+{
+    return UINT64_MAX >> (64 - width);
+}
+
+std::uint64_t readerBits(const core::Graph& graph, core::OperationId op, core::ValueId value)
+{
+    namespace grh = dialect::grh;
+    const auto width = graph.valueWidth(value);
+    const auto args = graph.opOperands(op);
+    if (graph.opKind(op) == grh::op::sliceStatic) {
+        auto lo = core::readAttribute<int64_t>(graph, op, "sliceStart").value();
+        const auto size = graph.valueWidth(graph.opResults(op).front());
+        if (lo < 0 || size < 1 || lo > width - size) return UINT64_MAX;
+        auto hi = lo + size - 1;
+        if (width > 64) {
+            lo /= 64;
+            hi /= 64;
+        }
+        return lowMask(hi - lo + 1) << lo;
+    }
+    if (graph.opKind(op) == grh::op::bitAnd && args.size() == 2) {
+        const auto other = args[args[0] == value ? 1 : 0];
+        if (graph.valueWidth(other) == width)
+            if (const auto mask = detail::constantIndex(graph, other))
+                return width <= 64 ? *mask : std::uint64_t(*mask != 0);
+    }
+    return UINT64_MAX;
+}
+
+void planReaderBits(const core::Graph& graph, const Schedule& schedule, ActivityPlan& activity)
+{
+    using Uses = std::unordered_map<std::size_t, std::uint64_t>;
+    std::unordered_map<core::ValueId, Uses, core::ValueIdHash> values;
+    std::unordered_map<core::OperationId, Uses, core::OperationIdHash> states;
+    ValueSet exposed;
+    for (const auto& boundary : schedule.boundaries) exposed.insert(boundary.value);
+    exposed.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
+    exposed.insert(schedule.cones.outputPublications.begin(), schedule.cones.outputPublications.end());
+    for (const auto node : schedule.compute) {
+        if (activity.stickyEnable.contains(node)) continue;
+        const auto slot = activity.slots[node];
+        const auto& members = schedule.nodes[node].members;
+        std::unordered_map<core::ValueId, std::uint64_t, core::ValueIdHash> used;
+        for (const auto op : members) {
+            for (const auto arg : activityOperands(graph, op)) {
+                const auto width = graph.valueWidth(arg);
+                if (width <= 1 || width > 4096) continue;
+                used[arg] |= readerBits(graph, op, arg);
+            }
+        }
+        for (const auto& [arg, mask] : used)
+            if (mask != UINT64_MAX && exposed.contains(arg)) values[arg][slot] = mask;
+        for (const auto op : members) {
+            if (graph.opKind(op) != dialect::grh::op::registerReadPort) continue;
+            const auto result = graph.opResults(op).front();
+            if (graph.valueWidth(result) <= 1) continue;
+            const auto it = used.find(result);
+            // A published read must update the complete boundary even if
+            // its local consumers only inspect a slice.
+            states[stateDeclaration(graph, op)][slot] |= it == used.end() || exposed.contains(result)
+                ? UINT64_MAX : it->second;
+        }
+    }
+    const auto plan = [&](ActivityPlan::BitFilters& filters, std::size_t index, const auto& type,
+                          const Uses& uses, const auto& words) {
+        if (!type.shape.empty() || type.kind != core::ValueType::Logic || type.width <= 1 ||
+            type.width > 4096 || type.domain != core::LogicDomain::TwoState || words.size() > inlineActivityWords)
+            return;
+        const auto full = lowMask(type.width > 64 ? (type.width + 63) / 64 : type.width);
+        ActivityPlan::BitFilter filter{type.width > 64, {}};
+        std::vector<std::uint64_t> masks;
+        for (const auto& word : words) {
+            std::map<std::uint64_t, std::uint64_t> groups;
+            for (auto bits = word.mask; bits; bits &= bits - 1) {
+                const auto bit = std::countr_zero(bits);
+                const auto it = uses.find(word.word * activityWordBits + bit);
+                if (it == uses.end() || (it->second & full) == full) continue;
+                groups[it->second] |= std::uint64_t{1} << bit;
+            }
+            for (const auto& [mask, bits] : groups) {
+                if (std::ranges::find(masks, mask) == masks.end()) masks.push_back(mask);
+                if (masks.size() > 8) return;
+                filter.groups.push_back({mask, word.word, bits});
+            }
+        }
+        if (filter.groups.empty()) return;
+        // Avoid an extra predicate for a lone partial reader mixed with
+        // full-width consumers. A uniform slice replaces the old predicate.
+        if (!filter.limbs) {
+            unsigned partial = 0, targets = 0;
+            for (const auto& group : filter.groups) partial += std::popcount(group.readers);
+            for (const auto& word : words) targets += std::popcount(word.mask);
+            if (partial != targets) return;
+            if (masks.size() > 1 && partial < 4 && type.width > 8) return;
+        }
+        filters.emplace(index, std::move(filter));
+    };
+    for (std::size_t i = 0; i < schedule.boundaries.size(); ++i) {
+        const auto& boundary = schedule.boundaries[i];
+        if (boundary.producer == noNode) continue;
+        const auto it = values.find(boundary.value);
+        if (it != values.end())
+            plan(activity.valueFilters, i, graph.valueLogicalType(boundary.value), it->second, activity.valueMasks(i));
+    }
+    for (std::size_t i = 0; i < schedule.states.size(); ++i) {
+        const auto& state = schedule.states[i];
+        if (state.writers.empty() || activity.states[i].tableBegin != noNode) continue;
+        const auto it = states.find(state.declaration);
+        if (it == states.end()) continue;
+        std::vector<ActivityPlan::WordMask> words;
+        for (const auto& raw : activity.stateMasks(i))
+            words.push_back({raw.word, raw.readers & ~raw.writers});
+        plan(activity.stateFilters, i, dialect::grh::stateLogicalType(graph, state.declaration), it->second, words);
     }
 }
 
@@ -396,16 +543,22 @@ std::optional<ActivityTable> planStateActivityTable(const ActivityPlan& activity
             stateEntries.push_back(static_cast<std::size_t>(mask.readers | mask.writers));
         }
     }
+    for (const auto op : activity.leafTables) {
+        for (const auto& mask : activity.leafReaders.at(op)) {
+            stateEntries.push_back(mask.word);
+            stateEntries.push_back(static_cast<std::size_t>(mask.readers | mask.writers));
+        }
+    }
     if (stateEntries.empty()) return std::nullopt;
     return planActivityTable(std::move(stateEntries), shardSize);
 }
 
 StateTableChange planStateTableChange(const ActivityPlan& activity, std::size_t state,
-                                     std::size_t writerSlot)
+                                     std::size_t writerSlot, core::OperationId write)
 {
-    const auto& row = activity.states.at(state);
+    const auto begin = write ? activity.leafTableOffsets.at(write) : activity.states.at(state).tableBegin;
     const auto writerWord = writerSlot == noNode ? noNode : writerSlot / activityWordBits;
-    const auto masks = activity.stateMasks(state);
+    const auto masks = activity.stateMasks(state, write);
     StateTableChange result{UINT64_MAX, 0, std::nullopt};
     const auto writer = std::ranges::lower_bound(masks, writerWord, {}, &ActivityPlan::StateWordMask::word);
     const auto inWriterWord = writer != masks.end() && writer->word == writerWord;
@@ -419,10 +572,10 @@ StateTableChange planStateTableChange(const ActivityPlan& activity, std::size_t 
         while (end != masks.begin() && !activity.stateMask(*std::prev(end), writerSlot).backward)
             --end;
         if (end != masks.begin())
-            result.backwardEnd = row.tableBegin + 2 * (end - masks.begin());
+            result.backwardEnd = begin + 2 * (end - masks.begin());
     } else if (activity.preciseRoundContinuation && writerSlot != noNode &&
         (writer != masks.begin() || result.backwardMask != 0))
-        result.backwardEnd = row.tableBegin + 2 * ((writer - masks.begin()) + (result.backwardMask != 0));
+        result.backwardEnd = begin + 2 * ((writer - masks.begin()) + (result.backwardMask != 0));
     return result;
 }
 
@@ -609,8 +762,10 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedu
     activity.states.resize(schedule.states.size());
     for (std::size_t i = 0; i < schedule.states.size(); ++i)
         appendStateWordMasks(activity, i, schedule.states[i]);
-    if (activity.eventTwoLayer)
+    if (activity.eventTwoLayer) {
         planLeafReaders(graph, schedule, activity);
+        planReaderBits(graph, schedule, activity);
+    }
     if (!activity.preciseRoundContinuation) return activity;
     std::unordered_set<core::OperationId, core::OperationIdHash> eventStates;
     for (const auto operation : schedule.cones.event)
@@ -626,7 +781,7 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedu
 emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
                             emit::Shape&& shape, const SkeletonOptions& options, std::size_t threads)
 {
-    if (options.maxFunctionOps == 0 || options.maxTuFunctions == 0 ||
+    if (options.maxFunctionOps == 0 || options.maxTuFunctions == 0 || options.maxTuBytes == 0 ||
         options.maxEvalRounds == 0 || options.maxFixedPointRounds == 0 ||
         options.gsimByteNodeBudget == 0 || options.gsimByteBatchBudget == 0)
         throw std::invalid_argument("F54 skeleton options must be positive");
@@ -646,6 +801,14 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
         case SkeletonStep::PlanSkeleton: {
             namespace render = emit::skeleton_detail;
             skeleton = render::makeSkeleton(graph, schedule, shape, options, threads);
+            skeleton.parallelNba = !schedule.stateCut && skeleton.simThreads > 1 && shape.activity.eventTwoLayer &&
+                shape.activity.parallel && !options.dynamicCounts && !shape.activity.perfCounters &&
+                !skeleton.sampleState &&
+                std::ranges::count_if(shape.nba, [](const auto& row) { return !row.empty(); }) >=
+                    static_cast<std::ptrdiff_t>(16 * skeleton.simThreads) &&
+                std::ranges::all_of(schedule.states, [&](const auto& state) {
+                    return state.nba.empty() || graph.opKind(state.declaration) == dialect::grh::op::registerDecl;
+                });
             render::addPublicApi(skeleton, shape, options);
             tableShardSize = skeleton_detail::activityTableShardSize(options);
             render::addActivity(skeleton, shape.activity, options, tableShardSize);

@@ -30,6 +30,7 @@ constexpr std::string_view eventStatsVersion = "grhsim-emit-stats-v2";
 struct Options {
     Step step;
     std::size_t threads = 1;
+    std::size_t cacheGroups = 0, groupCores = 0;
     std::string top;
     std::filesystem::path statsOutput;
     std::filesystem::path output;
@@ -355,7 +356,9 @@ public:
     {
         PassResult result;
         try {
-            auto& graph = selectGraph();
+            auto& source = selectGraph();
+            auto* workspace = getSessionValue<event_staged::DemandWorkspace>(event_staged::demandKey(source));
+            auto& graph = workspace && options_.reconstruct.empty() ? workspace->graph(source) : source;
             if (graph.metadata(simplify::importMetadata) != AttributeValue(true) ||
                 graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")))
                 throw std::invalid_argument("Stage three requires an imported event-staged graph");
@@ -397,6 +400,10 @@ public:
                     writeDynamicCountMetadata(path, graph, plan->schedule);
                     result.artifacts.push_back(path.string());
                 }
+                const auto& model = *plan->skeleton;
+                if ((options_.cacheGroups && options_.cacheGroups != model.cacheGroups) ||
+                    (options_.groupCores && options_.groupCores != model.simThreads / model.cacheGroups))
+                    throw std::invalid_argument("Emit topology differs from partition topology");
                 writeModel(*plan->skeleton, options_.output, options_.threads);
                 if (options_.backdoor)
                     result.artifacts.push_back((options_.output / "backdoor-index.tsv").string());
@@ -444,6 +451,10 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
         options.top = value;
         return true;
     }
+    if (key == "-cache-groups" && options.step == Step::Emit)
+        return positive(value, options.cacheGroups);
+    if (key == "-group-cores" && options.step == Step::Emit)
+        return positive(value, options.groupCores);
     if (key == "-threads")
         return positive(value, options.threads);
     if (key == "-model-output" && options.step == Step::Stats) {

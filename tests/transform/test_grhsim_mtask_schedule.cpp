@@ -2,9 +2,11 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-partition/events.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/pass_factory.hpp"
 #include "../../lib/transform/grhsim-partition/effect-census.hpp"
+#include "../../lib/transform/grhsim-partition/shape-decisions.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -12,6 +14,7 @@
 #include <iostream>
 #include <numeric>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -134,11 +137,42 @@ struct Fixture {
     }
 };
 
+void checkStatelessDemand() {
+    Fixture f;
+    auto& graph = f.graph;
+    const auto call = graph.findOperation("pure0");
+    const auto args = graph.opOperands(call);
+    const auto one = args.front();
+    graph.setAttr(call, "procKind", std::string("always"));
+    const auto demand = [&](bool local = true) {
+        const auto cones = classifyConesForAnalysis(graph, 1, false, local);
+        const auto analysis = analyzeEvents(graph, cones);
+        return analysis.event(analysis.find(call)->selfEvent);
+    };
+    require(demand().kind == EventKind::Top, "conditionally held DPI result was deferred");
+    graph.replaceOperand(call, 1, one);
+    const auto gate = demand();
+    require(gate.kind == EventKind::Gate && gate.detectors == Gate{graph.findOperation("clk_edge")},
+            "unconditional stateless DPI lost its finite consumer event");
+    require(demand(false).kind == EventKind::Top, "changed the nonlocal analysis");
+    graph.setAttr(call, "grhsim.stateless", false);
+    require(demand().kind == EventKind::Top, "deferred an observable DPI effect");
+    graph.setAttr(call, "grhsim.stateless", true);
+    graph.setAttr(call, "procKind", std::string("initial"));
+    require(demand().kind == EventKind::Top, "deferred an initial call");
+    graph.setAttr(call, "procKind", std::string("always"));
+    const auto value = graph.opResults(call).front();
+    graph.replaceOperand(graph.findOperation("clear0"), 2, value);
+    require(demand().detectors.size() == 2, "did not join both consumer clocks");
+    graph.bindOutputPort("visible", value);
+    require(demand().kind == EventKind::Top, "deferred an observed DPI result");
+}
+
 using Edges = std::set<std::pair<NodeId, NodeId>>;
 
-void checkPlan(const Schedule& schedule, const Edges& edges) {
+void checkPlan(const Schedule& schedule, const Edges& edges, std::size_t maxPerLane = 32) {
     const auto& plan = schedule.mtasks.value();
-    require(plan.simThreads == schedule.simThreads && plan.tasks.size() <= 32 * plan.simThreads,
+    require(plan.simThreads == schedule.simThreads && plan.tasks.size() <= maxPerLane * plan.simThreads,
             "task count " + std::to_string(plan.tasks.size()) + " for " + std::to_string(schedule.nodes.size()) +
             " nodes, " + std::to_string(edges.size()) + " edges");
     std::vector<NodeId> taskOf(schedule.nodes.size(), noNode), position(schedule.nodes.size());
@@ -213,6 +247,45 @@ std::string readFile(const fs::path& path) {
 
 const fs::path root = WOLVRIX_GRHSIM_MTASK_ARTIFACT_DIR;
 
+void checkStorageOrder() {
+    Schedule schedule;
+    schedule.nodes.resize(4);
+    schedule.compute = {2, 0, 3, 1};
+    schedule.states.resize(5);
+    schedule.states[0].writers = {2, 1};
+    schedule.states[1].readers = {1, 2};
+    schedule.states[2].writers = {0};
+    schedule.states[4].readers = {0};
+    const auto order = storageOrder(schedule);
+    require(order.nodes == schedule.compute, "single-thread storage ignored Compute order");
+    require(order.states == std::vector<std::size_t>{1, 2, 4, 0, 3}, "unstable state storage order");
+    require(schedule.states.front().writers.back() == 1, "logical state order changed");
+
+    Schedule repeated;
+    repeated.partitionMode = PartitionMode::EventTwoLayer;
+    repeated.nodes.resize(12);
+    repeated.states.resize(24);
+    repeated.simThreads = 2;
+    auto& tasks = repeated.mtasks.emplace().tasks;
+    tasks.resize(2);
+    for (unsigned t = 0; t < 2; ++t) {
+        tasks[t].thread = t;
+        tasks[t].slotBegin = 6 * t;
+        tasks[t].slotCount = 6;
+        for (unsigned j = 0; j < 6; ++j) {
+            const auto n = 6 * t + (j % 3) * 2 + j / 3;
+            repeated.compute.push_back(n);
+            for (unsigned k = 0; k < 2; ++k) repeated.states[n + 12 * k].writers = {n};
+        }
+    }
+    const auto rows = storageOrder(repeated);
+    require(rows.nodes == std::vector<std::size_t>{0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11},
+            "Producer cohorts crossed task boundaries");
+    for (unsigned i = 0; i < rows.nodes.size(); ++i)
+        require(rows.states[2 * i] == rows.nodes[i] && rows.states[2 * i + 1] == rows.nodes[i] + 12,
+                "Owned state fields lost their common stride");
+}
+
 auto exercise(std::size_t threads, bool all, std::string name) {
     Fixture f;
     auto& graph = f.graph;
@@ -224,18 +297,22 @@ auto exercise(std::size_t threads, bool all, std::string name) {
     if (threads == 8) {
         f.run("grhsim-partition-cones", {mode, "-in-memory"});
         f.run("grhsim-partition-coarsen", {"-in-memory"});
-        f.run("grhsim-partition-merge", {count, dpi, "-in-memory"});
+        // Request the original semantic ownership for the checkpoint DAG.
+        // Replicated state cuts have no inter-task predecessor waits.
+        f.run("grhsim-partition-merge", {count, dpi, "-in-memory",
+                                        "-semantic-ownership-output=" + (path / "owners.tsv").string()});
         f.run("grhsim-partition-verify-events", {"-in-memory", "-checkpoint=" + (path / "schedule.json").string()});
     } else {
         if (name == "default")
             f.run("grhsim-partition-cones", {mode});
         else
-            f.run("grhsim-partition-cones", {mode, count, dpi});
+            f.run("grhsim-partition-cones", {mode, count, dpi, threads == 4 ? "-cache-groups=2" : "-cache-groups=1"});
         f.run("grhsim-partition-coarsen");
         f.run("grhsim-partition-merge");
         f.run("grhsim-partition-verify-events");
     }
     const auto schedule = readSchedule(graph);
+    require(schedule.cacheGroups == (threads == 4 ? 2 : 1), "lost cache topology");
     require(schedule.simThreads == threads && (schedule.threadsDpi == ThreadsDpi::All) == all, "settings lost");
     require(verifyScheduleEvents(graph, schedule).diagnostics.empty(), "invalid event order");
     if (threads == 1) {
@@ -282,14 +359,21 @@ auto exercise(std::size_t threads, bool all, std::string name) {
     }
     const auto stats = path / "stats.json";
     f.run("grhsim-stats", {"-part=partition", "-model-output=" + stats.string()});
-    require((readFile(stats).find("\"mtask_schedule\"") != std::string::npos) == (threads > 1), "stats");
+    const auto report = readFile(stats);
+    require((report.find("\"mtask_schedule\"") != std::string::npos) == (threads > 1), "stats");
+    require((report.find("\"cross_group_raw_blockers\"") != std::string::npos) == (threads == 4),
+            "incorrect remote producer diagnostics");
     f.run("grhsim-partition-local");
     if (threads > 1)
         f.run("grhsim-partition-shape", {"-dispatch=straight"}, false);
     f.run("grhsim-partition-shape", {"-dispatch=gsim-byte"});
     f.run("grhsim-partition-verify-plan");
     f.run("grhsim-partition-skeleton", {"-dispatch=gsim-byte"});
-    f.run("grhsim-emit", {"-output=" + (path / "model").string()});
+    if (threads == 4)
+        f.run("grhsim-emit", {"-output=" + (path / "model").string(), "-cache-groups=1"}, false);
+    f.run("grhsim-emit", {"-output=" + (path / "model").string(),
+                           "-cache-groups=" + std::to_string(schedule.cacheGroups),
+                           "-group-cores=" + std::to_string(threads / schedule.cacheGroups)});
     require(fs::exists(path / "model/manifest.json"), "missing model");
     return graph.metadata(checkpointMetadata);
 }
@@ -324,6 +408,66 @@ void sharedCone(std::size_t threads, bool keepDeclared) {
     require(std::ranges::any_of(schedule.nodes, [&](const auto& node) {
         return node.snEvent->kind == EventKind::Top && std::ranges::find(node.members, root) != node.members.end();
     }), "lost shared output event");
+}
+
+void checkClusterPlacement() {
+    Fixture f(false);
+    auto& graph = f.graph;
+    const auto edge = f.edge("clk");
+    const auto x = f.input("x");
+    const auto shared = f.result(f.add(grh::op::bitNot, "invert", {x}));
+    std::vector<ValueId> reads;
+    for (int i = 0; i < 96; ++i) {
+        const auto id = std::to_string(i);
+        grh::setStateLogicalType(graph, f.add(grh::op::registerDecl, "q" + id), f.bit);
+        const auto port = f.add(grh::op::registerReadPort, "read" + id);
+        graph.setAttr(port, "regSymbol", "q" + id);
+        reads.push_back(f.result(port));
+    }
+    for (int i = 0; i < 96; ++i) {
+        const auto id = std::to_string(i);
+        const auto mix = f.result(f.add(grh::op::mux, "select" + id, {x, reads[i], reads[(i + 13) % 96]}));
+        const auto data = f.result(f.add(grh::op::bitXor, "xor" + id, {mix, shared}));
+        const auto write = f.add(sim::op::registerWritePort, "write" + id, {edge, f.input("enable" + id), data});
+        graph.setAttr(write, "regSymbol", "q" + id);
+        graph.setAttr(write, "writerOrder", int64_t{0});
+    }
+    Schedule schedule;
+    schedule.partitionMode = PartitionMode::EventTwoLayer;
+    schedule.capacity = 1;
+    schedule.simThreads = 8;
+    schedule.cacheGroups = 4;
+    schedule.exactWakeSources = true;
+    schedule.sameActivity = true;
+    schedule.cones = classifyCones(graph, 1);
+    coarsenGraph(graph, schedule, 1);
+    partitionGraph(graph, schedule, 1);
+    require(verifyScheduleEvents(graph, schedule).diagnostics.empty(), "invalid clustered schedule");
+    require(schedule.states.size() == reads.size(), "missing clustered register");
+    std::vector<std::size_t> groups(schedule.nodes.size());
+    const auto cores = schedule.simThreads / schedule.cacheGroups;
+    for (const auto& task : schedule.mtasks->tasks)
+        for (auto node : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
+            groups[node] = task.thread / cores;
+    bool remoteReader = false;
+    Edges edges;
+    for (const auto& row : schedule.boundaries)
+        if (row.producer != noNode)
+            for (auto reader : row.consumers)
+                edges.emplace(row.producer, reader);
+    for (const auto& state : schedule.states) {
+        require(state.nba.empty() && state.writers.size() == 1, "acyclic writer left Compute");
+        const auto writer = state.writers.front();
+        for (auto reader : state.readers) {
+            remoteReader |= groups[reader] != groups[writer];
+            edges.emplace(reader, writer);
+        }
+    }
+    require(remoteReader, "fixture lacks a cross-group read-before-write dependency");
+    checkPlan(schedule, edges);
+    require(replicateClusterInputs(graph, schedule, 1, 1, false) == 1, "cluster copy budget");
+    partitionGraph(graph, schedule, 1);
+    require(verifyScheduleEvents(graph, schedule).diagnostics.empty(), "invalid cluster copy");
 }
 
 void checkProjectedOrder() {
@@ -479,6 +623,37 @@ void synthetic() {
         pos.at(largeWide.compute[i]) = static_cast<NodeId>(i);
     for (auto [u, v] : largeEdges)
         require(pos[u] < pos[v], "large backward dependency");
+
+    // Two cache groups with repeated nets and independent read-before-write
+    // constraints. Reordering pins must preserve the entire schedule.
+    Schedule dual;
+    dual.partitionMode = PartitionMode::EventTwoLayer;
+    dual.simThreads = 16;
+    dual.cacheGroups = 2;
+    Edges ordered;
+    constexpr NodeId stride = 1024, count = 10 * stride;
+    for (NodeId u = 0; u < count; ++u) {
+        dual.compute.push_back(u);
+        dual.nodes.push_back(Node{.snEvent = Event{EventKind::Top, {}}});
+        if (u + stride >= count) continue;
+        const auto next = u + stride;
+        const auto near = next - u % 8 + (u + 1) % 8;
+        const auto far = next - u % stride + (u + 19) % stride;
+        dual.boundaries.push_back(Boundary{.producer = u, .consumers = {next, near, near}});
+        dual.states.push_back(State{.readers = {u}, .writers = {far}});
+        ordered.emplace(u, next);
+        ordered.emplace(u, near);
+        ordered.emplace(u, far);
+    }
+    auto reversed = dual;
+    std::ranges::reverse(reversed.states);
+    std::ranges::reverse(reversed.boundaries);
+    for (auto& row : reversed.boundaries) std::ranges::reverse(row.consumers);
+    planMTasks(graph, dual);
+    planMTasks(graph, reversed);
+    checkPlan(dual, ordered, 128);
+    require(dual.compute == reversed.compute && dual.mtasks == reversed.mtasks, "cache cut depends on pin order");
+    require(dual.mtasks->maxThreadCost * 8 < dual.mtasks->totalCost, "cache cut overloaded a lane");
 }
 
 } // namespace
@@ -487,11 +662,16 @@ int main() {
     try {
         Fixture f;
         f.run("grhsim-partition-cones", {"-sim-threads=2"}, false);
-        for (auto arg : {"-sim-threads=0", "-sim-threads=257", "-threads-dpi=some"}) {
+        f.run("grhsim-partition-cones", {"-partition-mode=event-two-layer", "-sim-threads=8",
+                                         "-cache-groups=2", "-group-cores=2"}, false);
+        for (auto arg : {"-cache-groups=0", "-group-cores=257", "-sim-threads=0", "-sim-threads=257", "-threads-dpi=some"}) {
             std::string message;
             const std::string_view args[] = {arg};
             require(!transform::makePass("grhsim-partition-merge", args, message), "accepted invalid option");
         }
+        checkStatelessDemand();
+        checkClusterPlacement();
+        checkStorageOrder();
         checkProjectedOrder();
         synthetic();
         for (auto threads : {1, 2, 4}) {

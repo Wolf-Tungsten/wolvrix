@@ -4,6 +4,7 @@
 
 #include "slang/numeric/SVInt.h"
 
+#include <bit>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -241,6 +242,47 @@ namespace {
     constexpr AttrSchema dpiAttrs[]{{"targetImportSymbol", index<std::string>, true}, {"procKind", index<std::string>, true},
         {"hasTiming", index<bool>, true}, {"eventDriven", index<bool>, true}};
 
+    constexpr AttrSchema oneHotAttrs[]{{"atMostOneHot", index<bool>, true}};
+
+    class WordDefinition final : public OpDefination {
+    public:
+        WordDefinition(OperationKind kind, std::string_view name, size_t min, size_t max,
+                       std::span<const AttrSchema> attrs = {})
+            : OpDefination(kind, name, "grhsim", OpEffect::Pure, true, true, min, max, 1, 1, attrs) {}
+
+        std::string verify(const Graph& graph, OperationId id) const override
+        {
+            const auto args = graph.opOperands(id);
+            const auto out = graph.opResults(id).front();
+            const auto scalar = [&](ValueId v) {
+                return graph.valueType(v) == ValueType::Logic && graph.valueWidth(v) > 0 &&
+                       graph.valueShape(v).empty() && graph.valueDomain(v) == LogicDomain::TwoState;
+            };
+            if (!scalar(out)) return "Expected a two-state scalar result";
+            int64_t total = 0;
+            for (auto arg : args) {
+                if (!scalar(arg)) return "Expected two-state scalar operands";
+                total += graph.valueWidth(arg);
+            }
+            if (kind == op::bitpack) {
+                if (total != graph.valueWidth(out)) return "Packed width differs from sum of field widths";
+            } else if (kind == op::oneHotMux) {
+                if (graph.valueSigned(args.front()) || !readAttribute<bool>(graph, id, "atMostOneHot").value_or(false) ||
+                    size_t(graph.valueWidth(args.front())) != args.size() - 1)
+                    return "Expected one proven exclusive selector bit per data operand";
+                for (auto arg : args.subspan(1))
+                    if (!graph.sameValueType(out, arg)) return "Inconsistent oneHotMux data type";
+            } else {
+                if (graph.valueSigned(out) || graph.valueSigned(args.front())) return "Counts require unsigned values";
+                const unsigned maxCount = graph.valueWidth(args.front()) - (kind != op::popcount);
+                if (unsigned(graph.valueWidth(out)) < std::bit_width(maxCount)) return "Count result too narrow";
+                if (kind != op::popcount && !graph.sameValueType(out, args[1]))
+                    return "Empty count must have the result type";
+            }
+            return {};
+        }
+    };
+
     class EdgeDetectDefinition final : public OpDefination {
     public:
         // History op from one event input to one fire pulse. CSE and cloning are disabled.
@@ -417,6 +459,11 @@ namespace {
     };
 
     const bool registered = [] {
+        static const WordDefinition ctz(op::ctz, "grhsim.ctz", 2, 2);
+        static const WordDefinition clz(op::clz, "grhsim.clz", 2, 2);
+        static const WordDefinition popcount(op::popcount, "grhsim.popcount", 1, 1);
+        static const WordDefinition oneHotMux(op::oneHotMux, "grhsim.oneHotMux", 3, any, oneHotAttrs);
+        static const WordDefinition bitpack(op::bitpack, "grhsim.bitpack", 1, any);
         static const EdgeDetectDefinition edgeDetect;
         static const RegisterWritePortDefinition registerWritePort;
         static const RegisterWriteMaskPortDefinition registerWriteMaskPort;
@@ -428,6 +475,7 @@ namespace {
         static const SystemFunctionDefinition systemFunction;
         static const DpicCallDefinition dpicCall;
         const OpDefination* definitions[]{
+            &ctz, &clz, &popcount, &oneHotMux, &bitpack,
             &edgeDetect, &registerWritePort, &registerWriteMaskPort, &registerWriteArrayPort, &registerWriteArrayMaskPort, &registerFillPort, &latchWritePort,
             &systemTask, &systemFunction, &dpicCall
         };
@@ -499,11 +547,10 @@ bool isFire(const ir::Graph& graph, ir::ValueId value, bool allowAlways)
 ir::OperationId writerTarget(const ir::Graph& graph, ir::OperationId writer)
 {
     const auto key = graph.opKind(writer) == op::latchWritePort ? "latchSymbol" : "regSymbol";
+    if (const auto target = graph.referencedOperation(writer, key)) return target;
     const auto name = ir::readAttribute<std::string>(graph, writer, key);
     if (!name) throw std::invalid_argument("Writer has no target symbol");
-    const auto target = graph.findOperation(*name);
-    if (!target) throw std::invalid_argument("Writer target does not resolve: " + *name);
-    return target;
+    throw std::invalid_argument("Writer target does not resolve: " + *name);
 }
 
 std::optional<ir::ValueType> parseDpiValueType(std::string_view name) noexcept

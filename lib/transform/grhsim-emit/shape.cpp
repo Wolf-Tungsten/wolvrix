@@ -383,13 +383,13 @@ bool provenUnsignedInBounds(const Graph& graph, ValueId index, int64_t extent) {
 }
 
 Address writeAddress(const Graph& graph, std::span<const int64_t> shape, std::span<const ValueId> indices,
-                     std::span<const std::string> expressions, bool bitwise) {
+                     std::span<const std::string> expressions, bool bitwise, bool fold = true) {
     std::vector<simplify::ReadIndex> axes;
     axes.reserve(indices.size());
     for (std::size_t i = 0; i < indices.size(); ++i) {
         const auto constant = detail::boundedConstantIndex(graph, indices[i]);
         const bool known = constant && *constant < static_cast<uint64_t>(shape[i]);
-        axes.push_back({expressions[i], known ? static_cast<int64_t>(*constant) : -1,
+        axes.push_back({expressions[i], known && fold ? static_cast<int64_t>(*constant) : -1,
                         known || provenUnsignedInBounds(graph, indices[i], shape[i]), 0});
     }
     return readAddress(shape, axes, bitwise);
@@ -509,8 +509,10 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
             return "{\nconst auto* next = " + normalized + ";\n" + store() + "}\n";
         return destination + " = " + normalized + ";\n";
     };
-    const auto maskedStore = [&](const std::string& updates) {
-        return "{\nauto next = " + normalized + ";\n" + changeCode(activity_.byteDispatch() &&
+    const auto maskedStore = [&](const std::string& updates, bool filtered = false) {
+        const auto diff = !filtered ? std::string{} :
+            "const auto grh_diff = next ^ " + destination + ";\n";
+        return "{\nauto next = " + normalized + ";\n" + diff + changeCode(activity_.byteDispatch() &&
             phase_ == Phase::Compute && node_ != partition::noNode, destination, updates,
             type.kind == ValueType::Logic && type.width == 1 && type.shape.empty() && !type.isSigned &&
             type.domain == LogicDomain::TwoState &&
@@ -566,9 +568,14 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
             }
         } else {
             const auto aggregates = valueRow.readsProducer ? std::span<const ActivityPlan::WordMask>{} : aggregatedWords_;
-            for (const auto& row : valueRow.words)
-                updates += activity_.publishWord(row, node_, aggregates, frame_, scalar ? "change_mask" : "",
-                                                  scalar && activity_.byteDispatch() ? "change_bit" : "");
+            const auto filter = activity_.valueFilters.find(boundary->second);
+            for (const auto& row : valueRow.words) {
+                if (filter != activity_.valueFilters.end())
+                    updates += activity_.publishFiltered(filter->second, row, node_, aggregates, frame_);
+                else
+                    updates += activity_.publishWord(row, node_, aggregates, frame_, scalar ? "change_mask" : "",
+                                                      scalar && activity_.byteDispatch() ? "change_bit" : "");
+            }
         }
         if (valueRow.eventResample) {
             if (activity_.eventTwoLayer) {
@@ -578,8 +585,9 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                 updates += scalar ? "changed |= change_mask != 0;\n" : "changed = true;\n";
         }
         if (notifyOutput) updates += activity_.dirtyOutputValue(id, false, scalar ? "change_mask" : "");
-        if (scalar) return maskedStore(updates);
+        if (scalar) return maskedStore(updates, activity_.valueFilters.contains(boundary->second));
         return "{\nconst auto& next = " + normalized + ";\nif (" + difference() + ") {\n" +
+               (activity_.valueFilters.contains(boundary->second) ? "const auto grh_diff = next ^ " + destination + ";\n" : "") +
                (countChange ? std::string("grh_count_changed = true;\n") : std::string{}) +
                store() + updates + "}\n}\n";
     }
@@ -943,7 +951,12 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
             const auto bit = cast(wide, test);
             const bool positive = select == LocalSelect::MaskTrue || select == LocalSelect::OnesTrue;
             const bool maskData = select == LocalSelect::MaskTrue || select == LocalSelect::MaskFalse;
-            const auto bits = positive ? "(0 - " + bit + ")" : "(" + bit + " - 1)";
+            auto bits = positive ? "(0 - " + bit + ")" : "(" + bit + " - 1)";
+            // Clang 22 SLP can mix lanes in replicated i16 one-hot
+            // reductions. Isolate just their masks, leaving data vectorizable.
+            if (activity_.byteDispatch() && maskData &&
+                type.width > 8 && type.width <= 16)
+                bits = "scalarActivityMask(" + bits + ")";
             return publishResult("(" + bits + (maskData ? " & " : " | ") + cast(wide, onTrue()) + ")");
         }
         case partition::LocalSelect::None: {
@@ -981,6 +994,61 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         }
         }
         throw std::invalid_argument("Invalid stage-three local selection");
+    }
+    case sim::op::ctz:
+    case sim::op::clz:
+    case sim::op::popcount: {
+        // The generic builtins retain the exact precision, including partial words.
+        const auto input = cast("unsigned _BitInt(" + number(operandType(0).width) + ")", operand(0));
+        if (kind == sim::op::popcount) return publishResult("__builtin_popcountg(" + input + ")");
+        const std::string builtin = kind == sim::op::ctz ? "__builtin_ctzg" : "__builtin_clzg";
+        return publishResult("(" + input + " ? " + builtin + "(" + input + ") : " + operand(1) + ")");
+    }
+    case sim::op::bitpack: {
+        std::string packed;
+        int32_t offset = 0;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i) packed += " | ";
+            packed += "(" + cast(uintType(type.width, true), clean(operand(i), operandType(i))) +
+                      " << " + number(offset) + ")";
+            offset += operandType(i).width;
+        }
+        return publishResult("(" + packed + ")");
+    }
+    case sim::op::oneHotMux: {
+        const auto select = clean(operand(0), operandType(0));
+        const auto index = "__builtin_ctzg(" + select + ")";
+        const auto word = uintType(type.width);
+        const auto zero = cast(word, "0");
+        const auto lookup = [&](const std::string& table, const std::string& base) {
+            return publishResult("(" + select + " ? " + table + "[" + base + index + "] : " + zero + ")");
+        };
+        if (std::ranges::all_of(args.subspan(1), [&](ValueId v) {
+                const auto def = graph_.valueDef(v);
+                return def && graph_.opKind(def) == grh::op::constant;
+            })) {
+            std::string table = "{\nstatic constexpr " + word + " choices[] = {";
+            for (size_t i = 1; i < args.size(); ++i) table += cast(word, operand(i)) + ",";
+            return table + "};\n" + lookup("choices", "") + "}\n";
+        }
+        const auto first = operand(1);
+        const auto bracket = first.rfind('[');
+        if (simpleLvalue(first) && bracket != first.npos && first.back() == ']') {
+            const auto base = first.substr(0, bracket);
+            const auto end = first.data() + first.size() - 1;
+            size_t start = 0;
+            const auto parsed = std::from_chars(first.data() + bracket + 1, end, start);
+            bool contiguous = parsed.ec == std::errc{} && parsed.ptr == end;
+            for (size_t i = 2; contiguous && i < args.size(); ++i)
+                contiguous = operand(i) == base + "[" + number(start + i - 1) + "]";
+            if (contiguous) return lookup(base, number(start) + " + ");
+        }
+        std::string terms;
+        for (size_t i = 1; i < args.size(); ++i) {
+            if (i > 1) terms += " | ";
+            terms += "(((" + select + " >> " + number(i - 1) + ") & 1u) ? " + operand(i) + " : " + zero + ")";
+        }
+        return publishResult("(" + terms + ")");
     }
     case grh::op::concat: {
         const auto wide = uintType(type.width, true);
@@ -1194,7 +1262,11 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
             const auto word = bits + "_word";
             assembly.steps.push_back(wordType + " " + word + " = 0;\n");
             const auto appendWord = [&](int32_t offset) {
-                assembly.steps.push_back(bits + " |= " + cast(wide, word) + " << " + number(offset) + ";\n");
+                // Keep long narrow OR reductions separate. SLP can otherwise
+                // reconstruct a single very wide reduction across the words.
+                const auto chunk = activity_.byteDispatch() && !bitGroups && args.size() >= 256
+                    ? "scalarActivityMask(" + word + ")" : word;
+                assembly.steps.push_back(bits + " |= " + cast(wide, chunk) + " << " + number(offset) + ";\n");
             };
             int32_t offset = 0;
             for (auto arg = args.rbegin(); arg != args.rend(); ++arg) {
@@ -1216,15 +1288,23 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
         int32_t offset = 0;
         for (std::size_t i = 0; i < args.size(); ++i) {
             const auto slot = kind == grh::op::concat ? args.size() - i - 1 : i;
+            const auto repeat = repeatedLeaves(graph_, args, i, kind == grh::op::concat, offset, type, elements_);
+            i += repeat - 1;
             // The flat accumulator starts at zero, including every array leaf.
             if (graph_.valueDomain(args[slot]) == LogicDomain::TwoState) {
                 const auto bits = simplify::logicConstant(graph_, args[slot]);
                 if (bits && !bits->hasUnknown() && bits->countOnes() == 0) {
-                    offset += graph_.valueWidth(args[slot]);
+                    offset += static_cast<int32_t>(repeat) * graph_.valueWidth(args[slot]);
                     continue;
                 }
             }
             const auto arg = value(args[slot]);
+            if (repeat > 1) {
+                assembly.steps.push_back("std::fill_n(" + bits + ".data() + " + number(offset / type.leafWidth()) +
+                                         ", " + number(repeat) + ", " + arg + ");\n");
+                offset += static_cast<int32_t>(repeat) * type.leafWidth();
+                continue;
+            }
             if (kind == grh::op::concat) {
                 const auto source = storageType(graph_, args[slot], elements_);
                 switch (planConcatLeaf(type, source, offset)) {
@@ -1343,14 +1423,20 @@ std::string Lowering::writeNotification(OperationId op, const StateShape& state,
 
 Statement Lowering::commitWrite(OperationId op, const std::string& candidate) const {
     const auto& state = states_.at(partition::stateDeclaration(graph_, op));
+    const auto diff = activity_.stateFilters.contains(state.index)
+        ? "const auto grh_diff = " + candidate + " ^ " + state.member + ";\n" : "";
     const auto flag = publications_ ? publications_->change(op, frame_) : std::string{};
     const bool deferred = coalescesPublication(statePublications_, state.index);
     const bool branchless = !sampling_ && partition::useBranchlessCommitWrite(
         graph_, op, state.type, activity_, state.index, node_, deferred);
     Statement statement{};
-    if (!branchless) {
+    if (const auto* entry = activity_.transfer(state.index)) {
+        statement.code = guarded(candidate + " != " + state.member,
+            assignment(entry->pending, candidate) + entry->dirty + " |= " + entry->bit + ";\n");
+    } else if (!branchless) {
         const auto notify = flag.empty() ? writeNotification(op, state, false) : flag + " |= 1U;\n";
-        statement.code = guarded(candidate + " != " + state.member, assignment(state.member, candidate) + notify);
+        statement.code = notify.empty() ? assignment(state.member, candidate) :
+            guarded(candidate + " != " + state.member, diff + assignment(state.member, candidate) + notify);
     } else if (!flag.empty()) {
         statement.code = flag + " |= static_cast<std::uint8_t>(" + candidate + " != " + state.member +
                          ");\n" + assignment(state.member, candidate);
@@ -1358,7 +1444,7 @@ Statement Lowering::commitWrite(OperationId op, const std::string& candidate) co
         const auto notify = activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask",
                                                    activity_.byteDispatch() ? "change_bit" : "");
         statement.code = notify.empty() ? assignment(state.member, candidate) :
-            scoped({}, "const auto next = " + candidate + ";\n" +
+            scoped({}, "const auto next = " + candidate + ";\n" + diff +
                    changeCode(activity_.byteDispatch(), state.member, notify) +
                    assignment(state.member, "next") + notify);
     }
@@ -1382,7 +1468,7 @@ bool Lowering::canSelectWrite(OperationId op, bool candidate) const {
 std::string Lowering::write(OperationId op, bool nba, std::span<const std::string> operands,
                             std::string_view preparation, bool sharedEnable, bool direct,
                             const std::string& candidate, bool branchlessGuard, CellStep* step,
-                            std::string_view sampledEnable) const {
+                            std::string_view sampledEnable, bool replay) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
     const auto declaration = partition::stateDeclaration(graph_, op);
@@ -1390,15 +1476,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const bool latch = kind == sim::op::latchWritePort;
     const bool indexed = kind == sim::op::registerWriteArrayPort || kind == sim::op::registerWriteArrayMaskPort;
     const bool inPlace = activity_.eventTwoLayer && !nba;
-    bool masked = latch || kind == sim::op::registerWriteMaskPort || kind == sim::op::registerWriteArrayMaskPort;
-    if (inPlace && masked) {
-        // A packed write can span several leaves. Prove coverage of the entire target.
-        auto width = state.type.width;
-        if (indexed)
-            for (std::size_t i = 0; i < args.size() - 4; ++i) width /= state.type.shape[i];
-        if (const auto bits = simplify::logicConstant(graph_, args.back()))
-            masked = width > bits->getBitWidth() || !bool(bits->resize(width).reductionAnd());
-    }
+    const bool masked = partition::shape_detail::needsWriteMask(graph_, op, state.type, inPlace);
     const bool fill = kind == sim::op::registerFillPort;
     const std::size_t dataSlot = partition::shape_detail::dataOperand(graph_, op);
     const auto operand = [&](std::size_t slot) {
@@ -1428,6 +1506,25 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto dataStorage = storageType(graph_, args[dataSlot], elements_);
     const auto maskStorage = masked ? storageType(graph_, args.back(), elements_) : LogicalType{};
     const auto preparationWithSample = std::string(preparation) + sampleWrite(declaration);
+    if (const auto* entry = activity_.transfer(state.index); entry && !nba && !replay && candidate.empty()) {
+        const auto mark = entry->dirty + " |= " + entry->bit + ";\n";
+        auto code = preparationWithSample;
+        if (!entry->pending.empty()) {
+            const auto current = entry->single ? state.member :
+                "((" + entry->dirty + " & " + entry->bit + ") ? " + entry->pending + " : " + state.member + ")";
+            const auto replacement = masked ?
+                "((" + current + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))" : data;
+            code += "const auto next = " + clean(replacement, leaf) + ";\n";
+            code += guarded("next != " + state.member, assignment(entry->pending, "next") + mark);
+            if (!entry->single) code += "else " + entry->dirty + " &= ~" + entry->bit + ";\n";
+        } else {
+            const auto& names = activity_.transfers->logs.at(op);
+            for (std::size_t k = enable + 1; k < args.size(); ++k)
+                code += assignment(names[k], operand(k));
+            code += names[enable] + " = true;\n" + mark;
+        }
+        return scoped(guard, code);
+    }
     const auto difference = [&](const std::string& destination, const std::string& dataOffset,
                                 const std::string& maskOffset) {
         auto call = "grh_runtime::stateDiffers<" + number(leaf.width) + ", " + number(dataStorage.leafWidth());
@@ -1439,7 +1536,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const bool branchless = candidate.empty() && (branchlessGuard || (!nba &&
         partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_, deferred)));
     const auto flag = branchless && publications_ ? publications_->change(op, frame_) : std::string{};
-    const auto notify = !flag.empty() ? std::string{} : branchless
+    const auto notify = replay ? std::string("grh_changed = true;\n") : !flag.empty() ? std::string{} : branchless
         ? activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask",
                                  activity_.byteDispatch() ? "change_bit" : "")
         : candidate.empty() ? writeNotification(op, state, nba) : std::string{};
@@ -1450,6 +1547,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
                 assignment(destination, "next");
         if (notify.empty()) return assignment(destination, replacement);
         return "const auto next = " + replacement + ";\n" +
+               (activity_.stateFilters.contains(state.index) ? "const auto grh_diff = next ^ " + destination + ";\n" : "") +
                changeCode(activity_.byteDispatch(), destination, notify) +
                assignment(destination, "next") + notify;
     };
@@ -1478,18 +1576,23 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         const auto replacement = masked
             ? "((" + current + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
             : data;
+        if (candidate.empty() && scalarNotify.empty() && flag.empty() && !branchlessGuard &&
+            leaf.kind == ValueType::Logic && leaf.width <= 64)
+            return scoped(guard, preparationWithSample + assignment(current, clean(replacement, leaf)));
         if (branchlessGuard && !guard.empty()) return selectLeaf(current, clean(replacement, leaf));
         if (!candidate.empty())
             return scoped(guard, preparationWithSample + assignment(candidate, clean(replacement, leaf)));
         if (branchless)
             return scoped(guard, preparationWithSample + storeLeaf(state.member, clean(replacement, leaf)));
-        if (useBitRangeWrite(leaf, false)) {
+        const bool filter = activity_.stateFilters.contains(state.index) && !nba && !replay;
+        if (useBitRangeWrite(leaf, false) && !filter) {
             const auto next = masked ? clean(replacement, leaf) : data;
             return scoped(guard, preparationWithSample +
                 guarded(difference(state.member, "0", "0"), state.member + " = " + next + ";\n" + scalarNotify));
         }
         return scoped(guard, preparationWithSample + "const auto next = " + clean(replacement, leaf) + ";\n" +
-            guarded("next != " + state.member, state.member + " = next;\n" + scalarNotify));
+            guarded("next != " + state.member, (filter ? "const auto grh_diff = next ^ " + state.member + ";\n" : "") +
+                    state.member + " = next;\n" + scalarNotify));
     }
 
     std::vector<std::string> indices;
@@ -1501,8 +1604,9 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         cells /= state.type.shape[axis];
     const auto access = [&] {
         // A table write substitutes operands for many rows from one representative op.
-        if (activity_.eventTwoLayer && operands.empty() && indexed)
-            return writeAddress(graph_, state.type.shape, args.subspan(2, indices.size()), indices, branchlessGuard);
+        if (activity_.eventTwoLayer && (operands.empty() || replay) && indexed)
+            return writeAddress(graph_, state.type.shape, args.subspan(2, indices.size()), indices, branchlessGuard,
+                                !replay);
         if (branchlessGuard && indices.empty()) return Address{"", "0"};
         auto result = address(state.type.shape, indices);
         if (cells > 1) result.offset += " * " + number(cells);
@@ -1530,6 +1634,16 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
             "auto* destination = " + state.member + ".data() + (" + access.offset + ");\n" +
             "const auto* source = " + data + ".data();\n";
         const auto total = cells * (leaf.width <= 8 ? 1 : leaf.width <= 16 ? 2 : leaf.width <= 32 ? 4 : 8);
+        if (inPlace && !replay && !sampling_ && candidate.empty() && partition::shape_detail::branchlessRowBytes(
+                graph_, op, state.type, dataStorage, activity_, state.index, node_, aggregatedWords_)) {
+            const auto updates = deferred && !activity_.leafReaders.contains(op)
+                ? deferPublication("grh_state_changed_" + number(state.index), "(change_mask != 0)", 0)
+                : activity_.stateChanged(state.index, node_, aggregatedWords_, frame_, op, "change_mask");
+            const auto args = "(destination, source, " + number(total) + ")";
+            const auto compare = updates.empty() ? std::string{} :
+                "const auto change_mask = -static_cast<std::uint64_t>(std::memcmp" + args + " != 0);\n";
+            return scoped(guard, pointers + compare + "std::memmove" + args + ";\n" + updates);
+        }
         if (total <= 16)
             return scoped(guard, pointers +
                 guarded("grh_runtime::updateBytes<" + number(total) + ">(destination, source)", notify));
@@ -1600,7 +1714,7 @@ std::string arrayWriteOperand(std::string_view pool, std::size_t column) {
 
 Statement arrayWriteBatch(std::span<const OperationId> batch, std::string body) {
     // Captures reference existing storage, including automatic variables.
-    return {batch.front(), "([&]() __attribute__((noinline)) {\n" + body + "})();\n",
+    return {batch.front(), "([&]() __attribute__((noinline)) GRHSIM_LAMBDA_TEXT {\n" + body + "})();\n",
             {batch.begin() + 1, batch.end()}};
 }
 
@@ -1908,6 +2022,7 @@ std::string Lowering::callGuard(OperationId op) const {
 }
 
 std::string Lowering::reactivate(OperationId op) const {
+    if (sticky_) return {}; // The caller rearms under the entire wake cut.
     if (activity_.eventTwoLayer ? !partition::isEdgeDrivenCall(graph_, op) : !eventGated_) return {};
     if (!activity_.activityWordRegisters &&
         (activity_.eventTwoLayer || !activity_.preciseRoundContinuation || activity_.observableEventPulses))
@@ -1923,9 +2038,9 @@ std::string Lowering::reactivate(OperationId op) const {
 static std::string coldTask(const std::string& body) {
     // C++20 needs the attribute on the call operator.
     return "#if __cplusplus > 202002L\n"
-           "([&] [[gnu::noinline, gnu::cold]] () {\n"
+           "([&] [[gnu::noinline, gnu::cold]] GRHSIM_LAMBDA_FRONT () {\n"
            "#else\n"
-           "([&]() __attribute__((noinline, cold)) {\n"
+           "([&]() __attribute__((noinline, cold)) GRHSIM_LAMBDA_TEXT {\n"
            "#endif\n" + body + "})();\n";
 }
 
@@ -1970,6 +2085,112 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
     const auto rank = activity_.parallel && phase_ == Phase::Compute && !strobe && !monitor ?
         number(activity_.effectRank.at(op)) : std::string{};
     std::string call;
+    if (activity_.demand && activity_.demand->tasks.contains(op)) {
+        const auto& program = activity_.demand->tasks.at(op);
+        auto table = [&]() -> std::string {
+            if (program.arguments.size() < 8) return {};
+            std::string fmt;
+            auto outputIds = std::span(program.arguments);
+            if (format) fmt = stringView(*format);
+            else {
+                const auto& first = program.terms.front();
+                if (first.type.kind != ValueType::String || outputIds.front() != 0) return {};
+                fmt = scope.value(args[first.inputs.at(0)]);
+                outputIds = outputIds.subspan(1);
+                if (std::ranges::find(outputIds, 0) != outputIds.end()) return {};
+            }
+            std::string state, storage, rows, outputs, locals;
+            size_t n = 0;
+            for (const auto& t : program.terms) {
+                if (!format && n == 0) {
+                    rows += "{grh_runtime::TaskWord::Local,1,0,0,0},\n";
+                    locals += "words[0] = 0;\n";
+                    ++n;
+                    continue;
+                }
+                if (t.type.kind != ValueType::Logic || t.type.width > 64 || t.type.isSigned ||
+                    !t.type.shape.empty()) return {};
+                std::string opcode;
+                auto fields = t.inputs;
+                fields.resize(3);
+                if (t.state || t.kind == OperationKind{}) {
+                    const auto source = t.state ? states_.at(t.state).member : scope.value(args[t.inputs[0]]);
+                    auto& base = t.state ? state : storage;
+                    auto at = source.find('[');
+                    if (t.type.width > 32 && source.starts_with(t.state ? "grh_state_" : "grh_storage_") &&
+                        at != source.npos && source.ends_with(']') &&
+                        (base.empty() || base == source.substr(0,at))) {
+                        base = source.substr(0,at);
+                        opcode = t.state ? "State" : "Input";
+                        fields[0] = std::stoul(source.substr(at+1));
+                    } else {
+                        opcode = "Local";
+                        locals += "words[" + number(n) + "] = " + source + ";\n";
+                    }
+                } else if (t.kind == grh::op::add) opcode = "Add";
+                else if (t.kind == grh::op::bitAnd) opcode = "And";
+                else if (t.kind == grh::op::bitOr) opcode = "Or";
+                else if (t.kind == grh::op::assign) opcode = "Copy";
+                else if (t.kind == grh::op::mux) opcode = "Select";
+                else if (t.kind == grh::op::reduceOr) opcode = "Nonzero";
+                else if (t.kind == grh::op::div) opcode = "Divide";
+                else return {};
+                rows += "{grh_runtime::TaskWord::" + opcode + "," + number(t.type.width);
+                for (auto field : fields) rows += "," + number(field);
+                rows += "},\n";
+                ++n;
+            }
+            for (auto i : outputIds) outputs += number(i) + ",";
+            auto data = [](const std::string& s){return s.empty() ? "nullptr" : s + ".data()";};
+            auto count = number(outputIds.size());
+            return "{\nstatic constexpr grh_runtime::TaskWord ops[] = {\n" + rows + "};\n"
+                "static constexpr std::uint32_t outputs[] = {" + outputs + "};\n"
+                "std::uint64_t words[" + number(n) + "];\n" + locals +
+                "grh_runtime::Argument values[" + number(outputIds.size()+1) + "];\n"
+                "values[0] = grh_runtime::arg(" + fmt + ");\n"
+                "grh_runtime::evaluateTaskWords(words, values + 1, " + data(state) + ", " + data(storage) +
+                ", ops, " + number(n) + ", outputs, " + count + ");\n"
+                "runtime_.taskArguments" + (rank.empty() ? "(" : "Ordered(" + rank + ", ") +
+                quoteCpp(name) + ", values);\n}\n";
+        };
+        call = table();
+        if (call.empty()) {
+        std::vector<std::string> terms;
+        std::string init = "{\n";
+        for (const auto& term : program.terms) {
+            const auto& in = term.inputs;
+            if (term.kind == OperationKind{}) {
+                terms.push_back(scope.value(args[in.at(0)]));
+                continue;
+            }
+            if (term.state) {
+                terms.push_back(states_.at(term.state).member);
+                continue;
+            }
+            auto input = [&](size_t i) { return cast("std::uint64_t", terms.at(in.at(i))); };
+            std::string expr;
+            if (term.kind == grh::op::add) expr = input(0) + " + " + input(1);
+            else if (term.kind == grh::op::bitAnd) expr = input(0) + " & " + input(1);
+            else if (term.kind == grh::op::bitOr) expr = input(0) + " | " + input(1);
+            else if (term.kind == grh::op::assign) expr = input(0);
+            else if (term.kind == grh::op::mux) expr = input(0) + " ? " + input(1) + " : " + input(2);
+            else if (term.kind == grh::op::reduceOr) expr = condition(input(0));
+            else if (term.kind == grh::op::div) expr = "grh_runtime::udivFast(" + input(0) + ", " + input(1) + ")";
+            else throw std::logic_error("Invalid demand operation");
+            auto label = "arg_" + number(terms.size());
+            init += "const auto " + label + " = " + clean("(" + expr + ")",term.type) + ";\n";
+            terms.push_back(label);
+        }
+        std::string arguments;
+        if (format) arguments = "grh_runtime::arg(" + stringView(*format) + ")";
+        for (auto i : program.arguments) {
+            if (!arguments.empty()) arguments += ", ";
+            arguments += displayArgument(terms.at(i), program.terms.at(i).type);
+        }
+        call = init + "runtime_." + (rank.empty() ? "task(" : "taskOrdered(" + rank + ", ") +
+               quoteCpp(name) + ", {" + arguments + "});\n}\n";
+        }
+    } else
     if (useTaskArgumentTable(taskArgs.size(), format.has_value())) {
         call = scope.taskArgumentTable(taskArgs, format, name, monitor, rank);
     } else {
@@ -2402,7 +2623,7 @@ void requireTwoState(const LogicalType& type, std::string_view where) {
 }
 
 void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
-              std::size_t pool, std::size_t slot,
+              std::size_t pool, std::size_t slot, std::string& previousName,
               std::vector<std::vector<OperationId>>& zeroedInitializers) {
     const auto name = graph.operationDisplayName(op);
     requireTwoState(state.type, name);
@@ -2497,16 +2718,35 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         }
         if (!code.empty()) shape.initialize.push_back({op, std::move(code)});
     }
+    // One escaped literal per declaration keeps provenance and eliminates
+    // the pointer relocation and repeated path prefix of each descriptor.
+    if (pool > UINT32_MAX || slot > UINT32_MAX)
+        throw std::invalid_argument("GRHSIM state descriptor index exceeds uint32_t");
     if (shape.dumpState.empty())
-        shape.dumpState.push_back({{}, "static constexpr grh_runtime::DumpField fields[] = {\n"});
-    shape.dumpState.push_back({op, "    {" + quoteCpp(name) + ", " + number(pool) + ", " +
-        number(slot) + ", " + number(leaf.kind == ValueType::Logic ? leaf.width : 0) + ", " +
-        (leaf.isSigned ? "true" : "false") + "},\n"});
+        shape.dumpState.push_back({{}, "static constexpr char descriptors[] =\n"});
+    std::string row;
+    const auto encode = [&](std::size_t value) {
+        while (value >= 128) {
+            row += static_cast<char>((value & 127) | 128);
+            value >>= 7;
+        }
+        row += static_cast<char>(value);
+    };
+    const auto prefix = std::ranges::mismatch(previousName, name).in1 - previousName.begin();
+    encode(prefix);
+    encode(name.size() - prefix);
+    row.append(name, prefix);
+    encode(pool);
+    encode(slot);
+    const auto width = leaf.kind == ValueType::Logic ? leaf.width : 0;
+    encode(2ULL * width + leaf.isSigned);
+    shape.dumpState.push_back({op, "    " + quoteCpp(row) + "\n"});
+    previousName = name;
 }
 
 void finishStateDump(Shape& shape, std::string_view prefix, std::size_t poolCount) {
     if (!poolCount) return;
-    std::string code = "};\n";
+    std::string code = ";\ngrh_runtime::DumpCursor fields{descriptors, descriptors + sizeof(descriptors) - 1};\n";
     if (shape.waveform) {
         // Resolve each state to a stable address once, reusing the dump descriptor table.
         code += "if (wave) {\n    const grh_runtime::Waveform::Pool statePools[] = {\n";

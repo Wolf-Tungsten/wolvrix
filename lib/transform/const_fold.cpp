@@ -4,6 +4,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "input_validation.hpp"
 #include "dirty_worklist.hpp"
 #include "ingest/node_attributes.hpp"
@@ -93,6 +94,7 @@ namespace wolvrix::lib::transform
 
         bool isFoldable(wolvrix::lib::core::OperationKind kind)
         {
+            if (dialect::grhsim::isWordOperation(kind)) return true;
             switch (kind)
             {
             case ::wolvrix::lib::dialect::grh::op::systemFunction:
@@ -456,6 +458,30 @@ namespace wolvrix::lib::transform
             case ::wolvrix::lib::dialect::grh::op::concat:
                 folded = slang::SVInt::concat(operands);
                 break;
+            case dialect::grhsim::op::ctz:
+            case dialect::grhsim::op::clz:
+            case dialect::grhsim::op::popcount: {
+                const auto& input = operands.front();
+                if (input.hasUnknown()) return {};
+                if (kind != dialect::grhsim::op::popcount && !input.countOnes()) {
+                    folded = operands[1];
+                    break;
+                }
+                auto count = input.countOnes();
+                if (kind == dialect::grhsim::op::ctz)
+                    count = ((input - slang::SVInt(input.getBitWidth(), 1, false)) ^ input).countOnes() - 1;
+                if (kind == dialect::grhsim::op::clz) count = input.countLeadingZeros();
+                folded = slang::SVInt(32, count, false);
+                break;
+            }
+            case dialect::grhsim::op::oneHotMux: {
+                if (operands[0].hasUnknown()) return {};
+                folded = slang::SVInt(operands[1].getBitWidth(), 0, false);
+                for (size_t i = 1; i < operands.size(); ++i)
+                    if (bool(operands[0][int32_t(i - 1)])) { folded = operands[i]; break; }
+                break;
+            }
+            case dialect::grhsim::op::bitpack:
             case ::wolvrix::lib::dialect::grh::op::arrayCreate:
             {
                 std::vector<slang::SVInt> reversed(operands.rbegin(), operands.rend());

@@ -129,7 +129,7 @@ void writeEmpty(slang::JsonWriter& writer, const Graph& graph, const Cones& cone
                 const EventAnalysis& analysis, const EventCensus& census)
 {
     std::array<EmptySummary, emptyNames.size()> summaries;
-    const auto topological = topologicalOperations(graph);
+    const auto topological = analysis.operationOrder();
     const auto highest = topological.empty() ? 0 : std::ranges::max(topological, {}, &OperationId::index).index;
     std::vector<EmptyOperation> classification(static_cast<std::size_t>(highest) + 1);
     std::unordered_set<ValueId, ValueIdHash> outputPorts;

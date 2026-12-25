@@ -8,6 +8,7 @@ namespace wolvrix::lib::transform::partition {
 struct SkeletonOptions {
     std::size_t maxFunctionOps = 64;
     std::size_t maxTuFunctions = 32;
+    std::size_t maxTuBytes = 512 * 1024;
     std::size_t maxEvalRounds = 256;
     std::size_t maxFixedPointRounds = 256;
     std::size_t gsimByteNodeBudget = 32 * 1024;

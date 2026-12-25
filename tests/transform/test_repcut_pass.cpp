@@ -4,6 +4,7 @@
 #include "core/transform.hpp"
 #include "transform/repcut.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -265,10 +266,6 @@ namespace
 
 int main()
 {
-#if !WOLVRIX_HAVE_MT_KAHYPAR
-    std::cout << "[repcut-tests] mt-kahypar backend unavailable, skip test.\n";
-    return 0;
-#else
     wolvrix::lib::core::Design design;
     populateBasicRepcutDesign(design, "top");
 
@@ -287,9 +284,7 @@ int main()
     options.partitionCount = 2;
     options.imbalanceFactor = 1.0;
     options.workDir = outDir.string();
-    options.partitioner = "mt-kahypar";
-    options.mtKaHyParPreset = "quality";
-    options.mtKaHyParThreads = 0;
+    options.partitioner = "native";
     options.keepIntermediateFiles = true;
     manager.addPass(std::make_unique<RepcutPass>(options));
 
@@ -311,9 +306,6 @@ int main()
     deterministicOptions.path = "top_repeat";
     deterministicOptions.partitionCount = 2;
     deterministicOptions.imbalanceFactor = 1.0;
-    deterministicOptions.partitioner = "mt-kahypar";
-    deterministicOptions.mtKaHyParPreset = "quality";
-    deterministicOptions.mtKaHyParThreads = 0;
     deterministicOptions.keepIntermediateFiles = true;
 
     auto runDeterministicCapture = [&](wolvrix::lib::core::Design &currentDesign,
@@ -358,19 +350,10 @@ int main()
         return rc;
     }
 
-    bool sawDeterministicOverride = false;
-    for (const auto &message : deterministicLogs1)
-    {
-        if (message.find("effective_preset_token=deterministic-quality") != std::string::npos &&
-            message.find("overridden=true") != std::string::npos)
-        {
-            sawDeterministicOverride = true;
-            break;
-        }
-    }
-    if (!sawDeterministicOverride)
-    {
-        return fail("expected quality preset to be resolved to deterministic-quality");
+    for (const auto* logs : {&deterministicLogs1, &deterministicLogs2}) {
+        if (std::none_of(logs->begin(), logs->end(), [](const auto& message) {
+                return message.find("backend=native") != std::string::npos;
+            })) return fail("expected the native partitioner to run");
     }
 
     const std::filesystem::path deterministicPart1 =
@@ -383,7 +366,7 @@ int main()
     }
     if (readFile(deterministicPart1) != readFile(deterministicPart2))
     {
-        return fail("expected repeated repcut runs to emit identical mt-kahypar partition files");
+        return fail("expected repeated repcut runs to emit identical native partition files");
     }
 
     PassDiagnostics diags;
@@ -400,7 +383,7 @@ int main()
     const std::filesystem::path nativePartFile = findNativePartitionFile(outDir, "top_repcut_k2.hgr.part");
     if (nativePartFile.empty())
     {
-        return fail("expected native mt-kahypar partition output file");
+        return fail("expected native partition output file");
     }
     if (!result.success || diags.hasError())
     {
@@ -517,9 +500,7 @@ int main()
     roOptions.partitionCount = 2;
     roOptions.imbalanceFactor = 1.0;
     roOptions.workDir = roOutDir.string();
-    roOptions.partitioner = "mt-kahypar";
-    roOptions.mtKaHyParPreset = "quality";
-    roOptions.mtKaHyParThreads = 0;
+    roOptions.partitioner = "native";
     roOptions.keepIntermediateFiles = true;
     roManager.addPass(std::make_unique<RepcutPass>(roOptions));
 
@@ -756,9 +737,7 @@ int main()
     effectOptions.partitionCount = 2;
     effectOptions.imbalanceFactor = 1.0;
     effectOptions.workDir = effectOutDir.string();
-    effectOptions.partitioner = "mt-kahypar";
-    effectOptions.mtKaHyParPreset = "quality";
-    effectOptions.mtKaHyParThreads = 0;
+    effectOptions.partitioner = "native";
     effectOptions.keepIntermediateFiles = true;
     effectManager.addPass(std::make_unique<RepcutPass>(effectOptions));
 
@@ -880,9 +859,7 @@ int main()
     hierGuardOptions.partitionCount = 2;
     hierGuardOptions.imbalanceFactor = 1.0;
     hierGuardOptions.workDir = hierGuardOutDir.string();
-    hierGuardOptions.partitioner = "mt-kahypar";
-    hierGuardOptions.mtKaHyParPreset = "quality";
-    hierGuardOptions.mtKaHyParThreads = 0;
+    hierGuardOptions.partitioner = "native";
     hierGuardOptions.keepIntermediateFiles = true;
     hierGuardManager.addPass(std::make_unique<RepcutPass>(hierGuardOptions));
 
@@ -982,9 +959,7 @@ int main()
     pathOptions.partitionCount = 2;
     pathOptions.imbalanceFactor = 1.0;
     pathOptions.workDir = pathOutDir.string();
-    pathOptions.partitioner = "mt-kahypar";
-    pathOptions.mtKaHyParPreset = "quality";
-    pathOptions.mtKaHyParThreads = 0;
+    pathOptions.partitioner = "native";
     pathOptions.keepIntermediateFiles = true;
     pathManager.addPass(std::make_unique<RepcutPass>(pathOptions));
 
@@ -1038,5 +1013,4 @@ int main()
     }
 
     return 0;
-#endif
 }

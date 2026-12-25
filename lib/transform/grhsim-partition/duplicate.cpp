@@ -1,6 +1,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 
 #include "../constant_index.hpp"
+#include "../grhsim-simplify/local-rules.hpp"
 #include "event-semantic-nodes.hpp"
 #include "structure-phases.hpp"
 
@@ -11,6 +12,7 @@
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
+#include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-partition/events.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
@@ -447,6 +449,66 @@ SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::opti
     return metrics;
 }
 
+// Replicate at most one cheap expression per remote cache group. Never
+// introduce a new cross-group operand just to remove a result transfer.
+std::size_t replicateClusterInputs(Graph& graph, Schedule& schedule, std::size_t threads,
+                                   std::size_t budget, bool keepDeclared)
+{
+    if (!budget || !schedule.mtasks || schedule.cacheGroups == 1) return 0;
+    const auto external = simplify::externalPortValues(graph);
+    const auto cores = schedule.simThreads / schedule.cacheGroups;
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> owner;
+    std::vector<std::unordered_set<ValueId, ValueIdHash>> inputs(schedule.cacheGroups);
+    for (const auto& task : schedule.mtasks->tasks) {
+        const auto home = task.thread / cores;
+        for (auto node : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
+            for (auto member : schedule.nodes[node].members) {
+                owner.emplace(member, home);
+                for (auto v : graph.opOperands(member)) inputs[home].insert(v);
+            }
+    }
+    std::unordered_set<OperationId, OperationIdHash> reserved;
+    for (const auto& copy : schedule.copies) {
+        reserved.insert(copy.original);
+        reserved.insert(copy.copy);
+    }
+    for (const auto& family : schedule.decodeFamilies) {
+        reserved.insert(graph.valueDef(family.input));
+        for (const auto& row : family.rows) reserved.insert(graph.valueDef(row.result));
+    }
+    const auto before = schedule.copies.size();
+    for (const auto& row : schedule.boundaries) {
+        if (row.event || row.output || row.nba || row.producer == noNode || external.contains(row.value)) continue;
+        const auto op = graph.valueDef(row.value);
+        if (!owner.contains(op) || reserved.contains(op) || !cheapOperation(graph, op) ||
+            graph.opAttrRange(op).find(decodeFamilyAttr) ||
+            !canCloneOperation(graph, op) || (keepDeclared && (graph.isDeclaredSymbol(graph.operationSymbol(op)) ||
+            graph.isDeclaredSymbol(graph.valueSymbol(row.value))))) continue;
+        std::map<std::size_t, std::vector<ValueUser>> destinations;
+        for (const auto& use : graph.valueUsers(row.value))
+            if (auto it = owner.find(use.operation); it != owner.end() &&
+                !graph.opAttrRange(use.operation).find(decodeFamilyAttr))
+                destinations[it->second].push_back(use);
+        if (!destinations.erase(owner.at(op))) continue;
+        for (const auto& [home, readers] : destinations) {
+            if (!std::ranges::all_of(graph.opOperands(op), [&](auto v) {
+                    const auto def = graph.valueDef(v);
+                    return inputs[home].contains(v) || (def && graph.opKind(def) == dialect::grh::op::constant);
+                })) continue;
+            const auto [copy, result] = cloneProducer(graph, op, [](ValueId v) { return v; });
+            for (const auto& use : readers) graph.replaceOperand(use.operation, use.operandIndex, result);
+            schedule.copies.push_back({op, copy, noNode});
+            if (!--budget) break;
+        }
+        if (!budget) break;
+    }
+    if (schedule.copies.size() != before) {
+        schedule.cones = classifyCones(graph, threads, false, {}, true);
+        coarsenGraph(graph, schedule, threads);
+    }
+    return schedule.copies.size() - before;
+}
+
 void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::size_t threads, bool keepDeclared)
 {
     if (schedule.partitionMode != PartitionMode::EventTwoLayer ||
@@ -529,31 +591,68 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         std::unordered_set<uint32_t> pinned;
         std::vector<uint32_t> sameGateWrites;
         // Visit two-use loads first to localize them before larger cones.
-        std::vector<OperationId> candidates;
+        std::vector<OperationId> candidates, smallReads, others;
         for (const auto producer : schedule.units | std::views::reverse) {
             const auto results = graph.opResults(producer);
-            if (results.size() == 1 && graph.valueUsers(results.front()).size() >= 2 && cloneable(producer))
+            if (results.size() != 1) continue;
+            const auto users = graph.valueUsers(results.front()).size();
+            if (users < 2 || !cloneable(producer)) continue;
+            // Stable buckets avoid recomputing read eligibility at each comparison.
+            const bool read = localizeScalarStateReads ?
+                cheapScalarStateRead(graph, producer) || cheapIndexedStateRead(graph, producer) :
+                graph.opKind(producer) == op::registerReadArrayPort;
+            if (read && users == 2)
                 candidates.push_back(producer);
+            else if (read && localizeScalarStateReads && users <= 8)
+                smallReads.push_back(producer);
+            else
+                others.push_back(producer);
         }
-        if (localizeScalarStateReads) {
-            std::stable_sort(candidates.begin(), candidates.end(), [&](OperationId left, OperationId right) {
-                const auto priority = [&](OperationId op) {
-                    const auto users = graph.valueUsers(graph.opResults(op).front()).size();
-                    if ((cheapScalarStateRead(graph, op) || cheapIndexedStateRead(graph, op)) && users == 2) return 0;
-                    if ((cheapScalarStateRead(graph, op) || cheapIndexedStateRead(graph, op)) && users <= 8) return 1;
-                    return 2;
-                };
-                return priority(left) < priority(right);
+        candidates.insert(candidates.end(), smallReads.begin(), smallReads.end());
+        candidates.insert(candidates.end(), others.begin(), others.end());
+        // R-06b. A shared expression such as old + increment can have a hot
+        // writer and a cold formatting use. Give the task a private copy of
+        // the expression and its exclusive loads. The original then has one
+        // consumer and can merge into the writer without publishing the sum.
+        // Event analysis below rebuilds both sets of read-before-write edges.
+        const auto isolateArgument = [&](OperationId producer) {
+            if (!localizeScalarStateReads || !remaining) return false;
+            const auto uses = graph.valueUsers(graph.opResults(producer).front());
+            if (uses.size() != 2) return false;
+            const auto task = std::ranges::find_if(uses, [&](const auto& use) {
+                return use.operandIndex >= 2 && graph.opKind(use.operation) == dialect::grhsim::op::systemTask;
             });
-        } else {
-            std::stable_partition(candidates.begin(), candidates.end(), [&](OperationId op) {
-                return graph.opKind(op) == op::registerReadArrayPort &&
-                       graph.valueUsers(graph.opResults(op).front()).size() == 2;
-            });
-        }
+            if (task == uses.end() || !cheapOperation(graph, producer)) return false;
+            const auto sink = task->operation;
+            const auto* effect = events.find(sink);
+            if (!effect || effect->selfEvent == emptyEvent || !isEdgeDrivenCall(graph, sink) || isDelayedDisplay(graph, sink) ||
+                !graph.opResults(sink).empty() || sharedPhase[sink.index] ||
+                events.outsideUserReasons(sink, task->operandIndex) ||
+                !events.isComputeUse(sink, task->operandIndex) ||
+                events.event(effect->selfEvent).kind != EventKind::Gate ||
+                simplify::logicConstant(graph, graph.opOperands(sink)[1])) return false;
+            const auto other = (task == uses.begin() ? uses.back() : uses.front()).operation;
+            if (!isWrite(graph.opKind(other)) && !cheapOperation(graph, other)) return false;
+            cone.clear();
+            auto cost = size(producer).value_or(remaining + 1);
+            for (const auto arg : graph.opOperands(producer)) {
+                const auto def = graph.valueDef(arg);
+                if (!def || !cheapScalarStateRead(graph, def)) continue;
+                if (reserved[def.index] || graph.valueUsers(arg).size() != 1 || !cloneable(def)) return false;
+                cone.push_back(def);
+                ++cost;
+            }
+            if (cone.empty() || cost > remaining) return false;
+            cone.push_back(producer);
+            splits.push_back({cone, {{sink, task->operandIndex}}});
+            remaining -= cost;
+            for (const auto member : cone) reserved[member.index] = true;
+            return true;
+        };
         for (const auto producer : candidates) {
             if (reserved[producer.index])
                 continue;
+            if (isolateArgument(producer)) continue;
             const bool localRead = localizeScalarStateReads &&
                 (cheapScalarStateRead(graph, producer) || cheapIndexedStateRead(graph, producer));
             if (!remaining && !localRead) continue;

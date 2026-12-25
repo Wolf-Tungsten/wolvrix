@@ -41,6 +41,8 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
 ### S-01 将 Logic 值和状态投影到二态
 
+展平前可用 `-all-graphs` 投影整个设计。字级重构后保留二态域，导入允许通过定义校验的纯字级算子。常量折叠和局部已知位分析须保留计数的无命中值、打包位序及选择器的全零结果。
+
 - **做什么**　将四态 Logic 值及寄存器、锁存器声明的逻辑域改为二态。保留位宽、符号性、形状和字面量文本，声明写回 `width`、`isSigned`、`valueType`、`domain` 及非空 `shape`。投影后的仿真域不再区分 X/Z。
 - **何时适用**　导入前遍历所选图的所有值，包括端口、操作结果和成形数组。先解析状态类型，宽度须在 `[1, INT32_MAX]`，`isSigned` 须为布尔值，种类和域须可解析，缺省为 Logic 和四态。非空形状限 Logic 寄存器，约束见 S-06。没有四态 Logic 值或声明时报告无改动。
 - **参数**　直接调用须显式运行本 pass。独立化简入口的 `run_simplify(project_two_state=False)` 和 `run_grhsim_simplify` 默认关闭，`generate_staged`、其专用 Make 生成目标和 medium 驱动显式开启。从分图检查点重放时跳过化简。根 Make 的 `XS_FIRRTL_SIMULATION_MODEL` 默认为 `event`，香山设为 `event-staged` 时经 staged 入口投影。
@@ -410,12 +412,14 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
   | 适用条件 | 结果 |
   | --- | --- |
+  | R-06a，单个无掩码标量寄存器写，数据与使能为二态。数据树展开至多 64 个同型二态 mux，选择端均为一位二态，至少一个叶子为本声明的直接整读 | 自读叶返回“保持”，其他叶返回“写入”。逐层选择两臂的有效条件，两臂均有效时按原选择保留数据优先级，只有一臂含更新时直接取该臂的数据。最终使能为旧使能与有效条件之交。全保持时置使能和数据为零。只改写端口，保留共享原值 |
   | 标量写回轮首值且通过前序写检查，或标量掩码获证全零 | 删除写口。全零掩码可独立判定 |
   | 六种规范写口中，写数据直接来自 `mux`，选择端为同一个一位二态无形状使能，真臂与 mux 结果完整类型相同 | 保留原使能并直接写真臂 |
   | 标量写数据直接来自 `mux`，选择端和写使能均为一位二态无形状 Logic，更新臂与 mux 结果同型。保持臂为轮首值且通过前序写检查 | 假臂保持时先匹配，须旧使能获证全一或 mux 仅供本写且可删。真臂保持时两项都须成立。假臂保持直接取选择端，真臂保持取 `logicNot`。新条件与旧使能不同且后者并非恒一时用 `bitAnd` 相与，数据改为更新臂 |
 
   变体按表中次序尝试。全零、全一证明用直接定义的至多 4096 位无形状 Logic 数字常量，按二态规则投影 X/Z，再要求无未知位并检查位模式。写改接后，mux 结果无使用、其定义和结果符号未声明、结果未接图端口或可解析的外部实例端口时回收该定义和值，清理有符号名的值来源。
-- **参数**　`-identity=1` 启用第一种变体，`-self-hold=1` 启用其余变体。`GRHSIM_TRACK_PROVENANCE` 启用时，新运算和改写后的写口合并写口与 mux 的详细来源。
+- **参数**　`-identity=1` 启用恒等写删除，`-self-hold=1` 启用其余变体。`GRHSIM_TRACK_PROVENANCE` 启用时，新运算和改写后的写口合并写口与 mux 的详细来源。
+- **嵌套示例**　`(f,e,rst?0:clear?0:en?d:q)` 改为 `(f,e & (rst | clear | en),rst?0:clear?0:d)`，`(f,1,stall?q:d)` 改为 `(f,!stall,d)`。三项依次是事件、使能和写数据，`q` 是目标寄存器的轮首读。实现见 `nestedHold` 和 `extractHold`。
 - **例子**　对共同事件门 `f`、选择端 `c:u1`、同型更新值 `u`、目标 `q` 的轮首读 `r`，首写 `registerWritePort(f,1'b1,mux(c,u,r); q,0)` → `registerWritePort(f,c,u; q,0)`，操作数依次为事件门、写使能、数据。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `optimizeStateWrites`、`rewriteHolds`、`planHold`、`currentState`、`throughViews`、`bitsView`、`binaryBit`、`complementary`、`literal`、`zero`、`allOnes`、`addWriteExpression`、`externalPortValues`、`removableMux`、`pruneValueMetadata`。
 - **相关代码**　`lib/dialect/grhsim/ops.cpp` · `isWriter`、`writerDataOperandIndex`。
@@ -456,7 +460,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
   | 适用条件 | 结果 |
   | --- | --- |
   | 寄存器或锁存器无读口，显式 InitSpec 无 `random` 标记、`Random` 或 `Readmem`。轮数保护生效时还须无剩余写口 | 删除状态 |
-  | 无形状二态一位锁存器未开启 `WOLVRIX_GRHSIM_BINDINGS`，唯一 `latchWritePort` 全掩码、使能为一位图输入 `ck` 的反相，数据 `D` 的回溯锥仅含常量、Pure 运算与只由 `posedge` 写入的寄存器读口且不触及图输入、锁存器或固定点；各读口仅经透明读 `mux(!ck,D,L)`（`D` 恒 1 时允许 `or(!ck,L)`、`D` 恒 0 时允许直连）与 `ck` 相与后送入未保护的 `posedge` `edgeDetect`，且检测器脉冲仅构成事件消费者的 `fire`（多沿门的非本钟叶须全为 `posedge` 且复位为真时消费者失能或单写口寄存器写常量） | 消费者写／调用使能合取 `D`（复位写常量时合取 `D \| rst`），检测器改接到规范 `edgeDetect(ck){edge=posedge}` 并重建有序事件门，删除该锁存器、写口及死门控锥 |
+  | 未开启 `WOLVRIX_GRHSIM_BINDINGS` 的无形状二态一位锁存器，唯一写口 `latchWritePort(!ck,D,1)` 依次给出使能、数据和全掩码。读口 `L` 仅经 `ck & mux(!ck,D,L)` 或 `ck & L` 供普通上升沿检测器使用。允许 `ck` 为另一层同构门，逐层回溯至图输入。各层使能限纯运算、常量和同根上升沿寄存器。使能源寄存器的每个写口须包含同根上升沿，附加上升沿只允许导入时标注的异步复位或已证明的常量复位，不接受异域、锁存反馈或外部输入 | 从叶向根折叠。两层使能 `a,b` 下的写口 `write(posedge(g2),en,x)` 变为 `write(posedge(ck),en & a & b,x)`，三个操作数依次为触发、使能、写数据。信号公开、读者不匹配或检测器兼作初始复位时保留原电路。多沿写口要求其余上升沿对应的复位有效时原使能为零，或同一触发下最高优先级的整状态写口必定覆盖为常量。后者保持复位优先级，数据使能合取门控条件，复位写保留复位通路 |
   | 无形状 Logic 寄存器，宽度至多 4096，读口全为结果无形状的 `registerReadPort`，有效 InitSpec 恰一个 `Constant`，每个写口都能证明保持初值 | 读口原地改成 `constant`，保留结果 ID，移除 `regSymbol`，删除状态。读口、写口均可为空 |
 
   保持初值证明仅接受标量普通或带掩码寄存器写。写使能为已知零，或数据与初值精确相等时通过，精确比较区分 X/Z。掩码写也可用已知全零掩码通过，或在数据、初值及掩码均已知时证明覆盖位相等。操作数常量须由无形状 Logic 的直接 `constant` 定义并带 `constValue`。按声明类型解析初值和操作数，二态投影 X/Z。未明示的标量初值默认二态零、四态 X，含 X/Z 的初值格式化为二进制，其余用十六进制。
@@ -490,6 +494,8 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 - **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`transitionHash`、`sameTransition`、`optimizeStateDeclarations`、`eraseState`。
 
 ### S-22 标注同门同使能的候选写组
+
+- **物理打包**　可选 `-pack-narrow=1` 在标组前按相同事件和使能分组。仅处理无符号、二态、常量初值、宽度至多 8 位的单写标量，沿用符号及固定点保护，有调试绑定时跳过。每组至少四项、总宽至多 64 位。例中四个 8 位数据按高至低拼成 `{d3,d2,d1,d0}`，新写口的三个操作数为触发脉冲、使能及拼接结果，读口 0 改读低 8 位。
 
 - **做什么**　为同一事件门和使能的剩余写打候选组标签，供分图定序、复制限制和共享守卫规划使用。
 - **何时适用**　写口及声明化简后，六种规范写口可按 `(fire ValueId, enable ValueId)` 跨状态和写种类分组，锁存器的 fire 键为空。至少两成员时，按首成员图序从 1 编号，写 `grhsim.simplify.state.write-group`。开关关或成员落单时移除已有整数注记。实际合组还受容量、`writerOrder`、轮首读、依赖、终止调用边界和 F54 的同组事件门约束。定序据此选候选组，含已标注写口的节点不能接收复制，同组同使能的相邻写可共享守卫。

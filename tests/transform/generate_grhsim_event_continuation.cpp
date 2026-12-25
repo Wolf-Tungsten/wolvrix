@@ -450,8 +450,11 @@ void emitByteFixture(std::ostream& out, Fixture& f, emit::Shape& shape,
     emit::Skeleton api;
     api.fileStem = "grhsim_" + name;
     render::addPublicApi(api, shape, options);
+    for (const auto& member : api.privateMembers)
+        if (member.starts_with("bool deferred_negedge_")) skeleton.privateMembers.push_back(member);
     for (auto& fn : api.functions)
-        if (fn.name == "init" || fn.name == "eval" || fn.name.starts_with("initialize_storage") ||
+        if (fn.name == "init" || fn.name == "eval" || fn.name == "eval_step" ||
+            fn.name == "flush_negedge" || fn.name.starts_with("initialize_storage") ||
             (compareState && fn.name == "dumpState"))
             skeleton.functions.push_back(std::move(fn));
     if (compareState) {
@@ -459,7 +462,7 @@ void emitByteFixture(std::ostream& out, Fixture& f, emit::Shape& shape,
     } else if (name == "StickyEntries") {
         require(hasFunction(skeleton, "compute_shared_mask_0"), "Sinks lost shared mask dispatch");
         require(hasFunction(skeleton, "compute_shared_sparse_0"), "Sticky sinks lost sparse dispatch");
-    } else {
+    } else if (name != "DemandChain") {
         require(hasFunction(skeleton, "compute_shared_mask_0"), "Sinks lost shared mask dispatch");
         std::string code;
         for (const auto& fn : skeleton.functions)
@@ -636,6 +639,56 @@ void generateWordModel(std::ostream& out, bool packed, int width, WordShift dire
     emitByteFixture(out, f, shape, options, name, "", true);
 }
 
+void generateDemandChain(std::ostream& out)
+{
+    Fixture f;
+    auto& g = f.graph;
+    auto& schedule = f.schedule;
+    schedule.capacity = 16;
+    schedule.nodes.resize(4);
+    schedule.compute = {2, 0, 3, 1};
+    for (auto& node : schedule.nodes)
+        node.snEvent = partition::Event{partition::EventKind::Gate, {f.clockEdge}};
+    const auto gate = f.operation(grh::op::bitAnd, "gate", {f.enable, f.plain});
+    const auto first = f.operation(grh::op::bitNot, "first", {f.input("data")});
+    const auto second = f.operation(grh::op::bitNot, "second", {f.value(first)});
+    const auto state = f.operation(grh::op::registerDecl, "held", {}, false);
+    grh::setStateLogicalType(g, state, f.bit);
+    schedule.cones.operations.emplace(state, partition::Cone::Declaration);
+    const auto x = f.operation(grh::op::bitXor, "x", {f.value(second), f.input("bias")});
+    const auto y = f.operation(grh::op::bitXor, "y", {f.input("left"), f.input("right")});
+    const auto data = f.operation(grh::op::bitXor, "combined", {f.value(x), f.value(y)});
+    const auto write = f.operation(sim::op::registerWritePort, "write",
+                                   {f.value(f.clockEdge), f.value(gate), f.value(data)}, false);
+    g.setAttr(write, "regSymbol", std::string("held"));
+    g.setAttr(write, "writerOrder", std::int64_t{0});
+    f.addMember(2, gate);
+    f.addMember(0, first);
+    f.addMember(3, second);
+    for (auto op : {x, y, data}) f.addMember(1, op);
+    f.addMember(1, write);
+    schedule.nodes[1].kind = partition::NodeKind::Write;
+    schedule.states.push_back({state, {}, {1}, {}});
+    partition::buildBoundaries(g, schedule, 1);
+    partition::SkeletonOptions options;
+    options.dispatch = emit::ComputeDispatch::GsimByte;
+    const auto local = partition::buildLocalPlan(g, schedule, {}, 1);
+    auto shape = partition::planShape(f.design, g, schedule, 1, 64, false, &local,
+                                      true, false, true, true, false, 64, true);
+    const auto issues = partition::verifyShape(g, schedule, shape, 1, &local);
+    if (!issues.empty()) throw std::runtime_error(issues.front());
+    const auto& guards = shape.activity.stickyEnable;
+    require(guards.contains(1) && guards.at(1).size() == 1 &&
+            schedule.boundaries.at(guards.at(1).front()).value == f.value(gate), "Missing guarded write");
+    auto bad = shape;
+    bad.activity.stickyEnable[0] = {static_cast<std::size_t>(
+        std::ranges::find(shape.boundaryValues, f.value(second)) - shape.boundaryValues.begin())};
+    require(!partition::verifyShape(g, schedule, bad, 1, &local).empty(), "Accepted a backward demand guard");
+    shape.nodePrologues[1] += "++visits;\n";
+    emitByteFixture(out, f, shape, options, "DemandChain",
+                    "unsigned visits{}; bool held() const { return grh_state_0[0]; }\n");
+}
+
 // Two complete, aligned bytes of identical sinks followed by a factored
 // enable, primary and derived clocks, a merged tail and two sparse rows.
 void generateStickyEntries(std::ostream& out)
@@ -727,7 +780,7 @@ void generateStickyEntries(std::ostream& out)
     options.maxFunctionOps = 2;
     const auto local = partition::buildLocalPlan(g, schedule, {}, 1);
     auto shape = partition::planShape(f.design, g, schedule, 1, options.maxFunctionOps, false, &local,
-                                      true, false, true, true, false, 64, true);
+                                      true, false, true, true, false, 64, true, true);
     const auto issues = partition::verifyShape(g, schedule, shape, 1, &local);
     if (!issues.empty()) throw std::runtime_error(issues.front());
     require(shape.activity.stickyEnable.size() == 21 && shape.activity.eventBlockCount == 2 &&
@@ -737,12 +790,21 @@ void generateStickyEntries(std::ostream& out)
             schedule.boundaries[shape.activity.stickyEnable.at(16).front()].value == f.plain,
             "Incorrect private, factored or derived-clock sticky fixture");
     const auto& initial = shape.boundarySlots.at(shape.activity.stickyEnable.at(0).front());
+    std::string slots;
+    for (const auto& state : schedule.states) {
+        const auto& cells = shape.backdoor->states;
+        const auto cell = std::ranges::find(cells, state.declaration, &emit::BackdoorPlan::State::declaration);
+        require(cell != cells.end() && !cell->pool, "Missing sticky state binding");
+        slots += std::to_string(cell->slot) + ",";
+    }
     shape.nodePrologues[17].insert(0, "++primaryVisits;\n");
     shape.nodePrologues[18].insert(0, "++secondaryVisits;\n");
     emitByteFixture(out, f, shape, options, "StickyEntries",
         "unsigned primaryVisits{}, secondaryVisits{};\n"
         "void prime() { model_.enable = " + initial + " = 1; }\n"
-        "bool cell(unsigned row, unsigned column = 0) const { return grh_state_0[5 * row + column]; }\n");
+        "bool cell(unsigned row, unsigned column = 0) const {\n"
+        "    constexpr unsigned slots[] = {" + slots + "};\n"
+        "    return grh_state_0[slots[5 * row + column]];\n}\n");
 }
 
 // A full word of three-bucket rows, followed by a word of edge pairs
@@ -806,7 +868,7 @@ void generateWriteRanges(std::ostream& out)
                                       true, false, true, true, false, 64, true);
     const auto issues = partition::verifyShape(g, schedule, shape, 1, &local);
     if (!issues.empty()) throw std::runtime_error(issues.front());
-    require(shape.privateWrites.size() == 128 && shape.privateWrites.at(0).controls.empty() &&
+    require(shape.privateWrites.size() == 128 && shape.privateWrites.at(0).controls.size() == 4 &&
             shape.privateWrites.at(64).index.empty() && shape.privateWrites.at(64).controls.size() == 4,
             "Wrong edge control selection");
     const auto reject = [&](auto mutate) {
@@ -830,6 +892,8 @@ int main(int argc, char** argv)
         unsetenv("GRHSIM_TRACK_PROVENANCE");
         std::ofstream out(argv[1]);
         out.exceptions(std::ios::failbit | std::ios::badbit);
+        // This single-TU fixture bypasses the model writer and has no cluster-specific section.
+        out << "#define GRHSIM_LAMBDA_TEXT\n#define GRHSIM_LAMBDA_FRONT\n";
         out << emit::runtimeHeader << emit::runtimeSource;
         generate(out, false, false, "MemberWordContinuation");
         generate(out, true, false, "LocalWordContinuation");
@@ -837,6 +901,7 @@ int main(int argc, char** argv)
         generate(out, true, false, "DirtyCones", Extra::DirtyCones);
         generate(out, false, false, "WriteRunContinuation", Extra::WriteRuns);
         generateStickyEntries(out);
+        generateDemandChain(out);
         const auto pair = [&](int width, WordShift direction, const char* reference, const char* packed) {
             generateWordModel(out, false, width, direction, reference);
             generateWordModel(out, true, width, direction, packed);

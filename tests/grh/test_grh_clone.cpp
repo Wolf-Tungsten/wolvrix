@@ -2,6 +2,7 @@
 #include "dialect/grh/ops.hpp"
 
 #include <iostream>
+#include <stdexcept>
 #include <string>
 
 using namespace wolvrix::lib::core;
@@ -95,6 +96,9 @@ int main()
         OperationId assign = src.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssign);
         src.addOperand(assign, sum);
         src.addResult(assign, out);
+        src.setAttr(assign, "source", std::string("add0"));
+        src.setAttr(assign, "wire", std::string("sum"));
+        src.setAttr(assign, "unbound", std::string("not_a_symbol"));
 
         OperationId packedConcat = src.createOperation(::wolvrix::lib::dialect::grh::op::concat, src.internSymbol("packed_concat"));
         src.addOperand(packedConcat, lane1);
@@ -133,6 +137,21 @@ int main()
         src.addGenerateGroupSymbol(genGroup, symGen1);
 
         Graph &clone = design.cloneGraph("src", "clone");
+        const auto checkReference = [](const Graph& graph) {
+            const auto user = graph.findOperation("assign0");
+            const auto target = graph.findOperation("add0");
+            if (!target || graph.referencedOperation(user, "source") != target ||
+                graph.referencedOperation(user, "wire") || graph.referencedOperation(user, "unbound") ||
+                graph.referencedOperation(user, "missing")) return false;
+            try {
+                (void)graph.referencedOperation(target, "delay");
+                return false;
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+        };
+        if (!checkReference(src) || !checkReference(clone))
+            return fail("Attribute references did not resolve in the owning graph");
         if (clone.symbol() != "clone")
         {
             return fail("Clone graph name mismatch");
@@ -344,6 +363,8 @@ int main()
                 }
             }
         }
+        clone.compact();
+        if (!checkReference(clone)) return fail("Compaction invalidated an attribute reference");
     }
     catch (const std::exception &ex)
     {

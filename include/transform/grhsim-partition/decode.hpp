@@ -28,7 +28,7 @@ struct DecodeFamily {
     bool operator==(const DecodeFamily&) const = default;
 };
 
-bool annotateDecodeFamilies(core::Graph& graph);
+bool annotateDecodeFamilies(core::Graph& graph, std::span<const uint32_t> lanes = {});
 std::vector<DecodeFamily> readDecodeFamilies(const core::Graph& graph);
 
 } // namespace wolvrix::lib::transform::partition

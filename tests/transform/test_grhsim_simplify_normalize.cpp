@@ -6,6 +6,7 @@
 
 #include "grhsim_oracle.hpp"
 
+#include <array>
 #include <iostream>
 #include <stdexcept>
 #include <tuple>
@@ -43,6 +44,53 @@ void acyclic(const Graph& graph) {
         }
     }
     dag.toposort();
+}
+
+void testComponentBoundaries() {
+    // A mux has three inputs. Enumerate every directed graph on three
+    // vertices, including self-loops and edges between closed components.
+    for (unsigned edges = 0; edges < 512; ++edges) {
+        Design design;
+        auto& graph = design.createGraph("Top");
+        design.markAsTop("Top");
+        const auto input = graph.createValue(graph.internSymbol("in"), 1, false);
+        graph.bindInputPort("in", input);
+        std::array<ValueId, 3> values;
+        std::array<unsigned, 3> reach;
+        for (unsigned i = 0; i < values.size(); ++i) {
+            const auto name = "out" + std::to_string(i);
+            values[i] = graph.createValue(graph.internSymbol(name), 1, false);
+            graph.bindOutputPort(name, values[i]);
+            reach[i] = (edges >> (i * 3)) & 7;
+        }
+        for (unsigned i = 0; i < values.size(); ++i) {
+            const auto arg = [&](unsigned j) { return (reach[i] >> j) & 1 ? values[j] : input; };
+            make(graph, op::mux, values[i], {arg(0), arg(1), arg(2)});
+        }
+        for (unsigned j = 0; j < values.size(); ++j)
+            for (auto& row : reach)
+                if ((row >> j) & 1) row |= reach[j];
+        graph.setMetadata(simplify::valueSourcesMetadata,
+                          std::vector<std::string>{"out2", "q", "out1", "z", "out0", "k", "out1", "a"});
+        const auto changed = simplify::normalizeGraph(graph, 1);
+        bool cyclic = false;
+        for (unsigned i = 0; i < values.size(); ++i) {
+            const auto owner = graph.valueDef(values[i]);
+            const bool loop = (reach[i] >> i) & 1;
+            cyclic |= loop;
+            require((graph.opKind(owner) == simplify::fixedPoint) == loop, "incorrect cyclic component");
+            for (unsigned j = 0; j < i; ++j) {
+                const bool together = (reach[i] >> j) & (reach[j] >> i) & 1;
+                require((owner == graph.valueDef(values[j])) == together, "incorrect fixed-point boundary");
+            }
+        }
+        require(changed == cyclic, "unexpected normalization status");
+        if (changed) {
+            const std::vector<std::string> sorted{"out0", "k", "out1", "z", "out1", "a", "out2", "q"};
+            require(graph.metadata(simplify::valueSourcesMetadata) == AttributeValue(sorted),
+                    "source order changed while contracting components");
+        }
+    }
 }
 
 void testFalseLatchLoop() {
@@ -332,6 +380,7 @@ void testTrueLoop() {
 
 int main() {
     try {
+        testComponentBoundaries();
         testFalseLatchLoop();
         testFalseBitLoop();
         testFalseArrayLoop();

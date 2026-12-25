@@ -168,6 +168,15 @@ void SemanticTree::eraseNode(SemanticId id) {
     nodes_[id].nameSize = 0;
     --nodeCount_;
 }
+void SemanticTree::retireAllNodes() {
+    // Preserve paths, sparse holes, and the identity tombstones used by importNode.
+    clearMembers();
+    for (auto& item : nodes_) item.nameSize = 0;
+    nodeCount_ = 0;
+    nodeNameIndex_.clear();
+    nodeNameNext_.clear();
+    nodeNameIndexValid_ = false;
+}
 SemanticPathId SemanticTree::addFieldPath(SemanticPathId parent, std::span<const std::string> fields) {
     for (const auto& field : fields) parent = addPath(parent, field);
     return parent;

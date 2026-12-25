@@ -26,6 +26,8 @@ inline constexpr std::size_t defaultSplitActivityMinMembers = 4;
 inline constexpr double defaultSplitSharedBudget = 0.01;
 inline constexpr std::size_t costPartitionBoundaryCost = 8;
 inline constexpr std::size_t costPartitionFixedCost = 40;
+inline constexpr std::size_t serialEventFixedCost = 160;
+inline constexpr std::size_t parallelEventFixedCost = 96;
 inline constexpr double defaultDuplicateEpsilon = 0.0;
 inline constexpr std::string_view checkpointMetadata = "grhsim.partition.schedule";
 inline constexpr std::string_view statsVersion = "grhsim-partition-stats-v1";
@@ -242,8 +244,36 @@ struct DuplicateMetrics {
 };
 
 struct StructureCrossValuePacking;
+struct DemandProgram {
+    struct Term {
+        core::OperationKind kind;
+        core::OperationId state;
+        core::LogicalType type;
+        std::vector<std::size_t> inputs;
+    };
+    std::vector<Term> terms;
+    std::vector<std::size_t> arguments;
+};
+struct DemandPlan {
+    std::unordered_map<core::OperationId, DemandProgram, core::OperationIdHash> tasks;
+    std::vector<core::OperationId> writers;
+    std::unordered_map<core::OperationId, uint64_t, core::OperationIdHash> resetValues;
+};
+
+
+// Ownership is indexed by operation, then by box and declaration after packing.
+// A slice has exclusive write access to its state even when it migrates.
+struct StateCut {
+    std::vector<uint32_t> operation, lane, owner;
+    std::vector<uint64_t> closure, traffic;
+    std::size_t sliceCount() const { return closure.size(); }
+    std::vector<bool> exported;
+    std::size_t exports = 0, copies = 0, remoteBits = 0, crossGroupBits = 0;
+};
 
 struct Schedule {
+    std::shared_ptr<StateCut> stateCut;
+    std::shared_ptr<DemandPlan> demand;
     Cones cones;
     std::vector<core::OperationId> units;
     // Roots index units. EventTwoLayer uses noSemanticOwner for empty-demand units.
@@ -277,6 +307,7 @@ struct Schedule {
     bool unboundedWrites = false;
     std::shared_ptr<const StructureCrossValuePacking> structureCrossValuePacking;
     std::size_t simThreads = 1;
+    std::size_t cacheGroups = 1;
     ThreadsDpi threadsDpi = ThreadsDpi::None;
     std::optional<MTaskSchedule> mtasks;
 
@@ -368,6 +399,8 @@ void packOrderedSemanticNodes(const core::Graph& graph, Schedule& schedule, cons
                               std::span<const std::size_t> rootWeights = {});
 SplitSharedMetrics splitSharedValues(core::Graph& graph, Schedule& schedule,
                                      std::optional<double> budget, guide::Model* model = nullptr, bool keepDeclared = true);
+std::size_t replicateClusterInputs(core::Graph& graph, Schedule& schedule, std::size_t threads,
+                                   std::size_t budget, bool keepDeclared);
 void splitEventWriteData(core::Graph& graph, Schedule& schedule, double epsilon, std::size_t threads, bool keepDeclared = true);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
                     std::size_t threads, std::ostream* decisions = nullptr,

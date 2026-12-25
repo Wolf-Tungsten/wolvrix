@@ -743,12 +743,6 @@ def _compile_repcut_kwargs(named: dict[str, Any]) -> list[str]:
     partitioner = _pop_named(local, "partitioner", None)
     if partitioner is not None:
         out.extend(["-partitioner", str(partitioner)])
-    preset = _pop_named(local, "mtkahypar_preset", None)
-    if preset is not None:
-        out.extend(["-mtkahypar-preset", str(preset)])
-    threads = _pop_named(local, "mtkahypar_threads", None)
-    if threads is not None:
-        out.extend(["-mtkahypar-threads", str(threads)])
     keep_intermediate_files = _pop_named(local, "keep_intermediate_files", None)
     if keep_intermediate_files:
         out.append("-keep-intermediate-files")

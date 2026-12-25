@@ -202,6 +202,66 @@ int main() {
           }]
         })json";
         checkBoth(directory / "reordered.json", reordered);
+        // End a read buffer on a sign, within the digits, or after the token.
+        for (const std::size_t prefix : {1, 7, 19}) {
+            auto split = reordered;
+            const auto pos = split.find("1,2,3");
+            split.replace(pos, 5, "-999999999999999999,0,-9223372036854775808,9223372036854775807");
+            split.insert(pos, 64 * 1024 - prefix - pos, ' ');
+            checkBoth(directory / ("split-" + std::to_string(prefix) + ".json"), split);
+        }
+        for (const std::string token : {"-01", "-", "1e-", "-0.", "999999999999999999999999999999"}) {
+            auto invalid = reordered;
+            invalid.replace(invalid.find("1,2,3"), 5, token);
+            checkRejected(directory / "invalid-token.json", invalid);
+        }
+        // Mix dense and sparse IDs without a reverse use list.
+        const std::string sparse = R"json({"graphs":[{
+            "symbol":"g","declaredSymbols":[],
+            "vals":[{"id":1,"w":8,"sgn":false,"domain":"2state","in":false,"out":false},
+                    {"id":4294967295,"w":8,"sgn":false,"domain":"2state","in":false,"out":false}],
+            "ports":{"in":[],"out":[],"inout":[]},
+            "ops":[{"id":4294967295,"kind":"grh.assign","in":[1],"out":[4294967295]}]
+          }],"declaredSymbols":[],"tops":["g"]})json";
+        checkBoth(directory / "sparse.json", sparse);
+        auto duplicateFields = sparse;
+        duplicateFields.insert(duplicateFields.find("\"w\":8"), "\"w\":8,\"w\":false,");
+        duplicateFields.insert(duplicateFields.find("\"kind\""), "\"k\\u0069nd\":\"grh.assign\",\"kind\":null,");
+        checkBoth(directory / "first-field.json", duplicateFields);
+        for (std::size_t prefix = 1; prefix <= 6; ++prefix) {
+            auto split = duplicateFields;
+            const auto pos = split.find("\"kind\"");
+            split.insert(pos, 64 * 1024 - prefix - pos, ' ');
+            checkBoth(directory / ("split-key-" + std::to_string(prefix) + ".json"), split);
+        }
+        auto unknownFields = sparse;
+        unknownFields.insert(unknownFields.find("\"kind\""), "\"z\":false,\"aa\":[],\"a\":0,");
+        checkRejected(directory / "field-order.json", unknownFields, "unknown field a");
+        auto nonObject = sparse;
+        nonObject.insert(nonObject.find("\"vals\":[") + 8, "null,");
+        checkRejected(directory / "record-type.json", nonObject, "value: expected object");
+        auto invalidId = sparse;
+        invalidId.replace(invalidId.find("\"id\":1") + 5, 1, "0");
+        checkRejected(directory / "zero-id.json", invalidId, "expected positive 32-bit ID");
+        auto unknownField = sparse;
+        unknownField.insert(unknownField.find("\"id\":1"), "\"w2\":8,");
+        checkRejected(directory / "unknown-value-field.json", unknownField, "unknown field w2");
+        unknownField = sparse;
+        unknownField.insert(unknownField.find("\"kind\""), "\"dbg\":0,");
+        checkRejected(directory / "unknown-operation-field.json", unknownField, "unknown field dbg");
+        const auto key = sparse.find("4294967295");
+        auto duplicate = sparse;
+        duplicate.replace(key, 10, "1");
+        checkRejected(directory / "duplicate.json", duplicate, "Duplicate value ID");
+        auto missing = sparse;
+        missing.replace(key, 10, "2");
+        checkRejected(directory / "missing-ref.json", missing, "unknown value ID");
+        auto incorrect = sparse;
+        incorrect.insert(incorrect.find("\"id\":1"), "\"def\":4294967295,");
+        checkRejected(directory / "wrong-def.json", incorrect, "defining operation ID");
+        auto wrongUsers = sparse;
+        wrongUsers.insert(wrongUsers.find("\"id\":1"), "\"users\":[],");
+        checkRejected(directory / "wrong-users.json", wrongUsers, "user list");
         checkRejected(directory / "trailing.json", reordered + "garbage");
         checkRejected(directory / "truncated.json", reordered.substr(0, reordered.size() - 4));
         checkRejected(directory / "invalid-escape.json", "{\"graphs\":[],\"declaredSymbols\":[],\"unknown\":[\"\\q\"]}");

@@ -229,10 +229,11 @@ public:
         }};
     }
 
-    void addStates(const Pool* pools, std::span<const DumpField> fields)
+    void addStates(const Pool* pools, DumpCursor& fields)
     {
         fstWriterSetScope(writer_, FST_ST_VCD_MODULE, "state", nullptr);
-        for (const auto& field : fields) {
+        DumpField field;
+        while (fields.next(field)) {
             const auto& source = pools[field.pool];
             source.bind(*this, source.base, field);
         }

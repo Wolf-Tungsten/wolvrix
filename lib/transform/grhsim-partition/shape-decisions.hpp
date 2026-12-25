@@ -41,7 +41,10 @@ constexpr bool useDecoderSlots(std::uint64_t span, std::size_t rows) {
 std::uint64_t hashDecoderRows(std::span<const DecodeRow> rows, std::vector<std::uint32_t>& slots);
 
 // The verifier checks the same thresholds from the actual suppressed operands.
+bool hasAccumulator(const core::Graph& graph, const Node& node);
+
 struct StickyLimits {
+    static constexpr std::size_t maxAccumulatorCut = 8;
     static constexpr std::size_t maxCut = 4;
     static constexpr std::size_t maxFanout = 32;
     static constexpr std::size_t minSources = 4;
@@ -51,7 +54,7 @@ struct StickyLimits {
 };
 
 emit::ActivityPlan::StickyEnables planStickyEnables(const core::Graph& graph, const Schedule& schedule,
-                                                   const Boundaries& boundaries, std::size_t segmentMaxOps);
+                                                   const Boundaries& boundaries);
 
 struct WriteSpan {
     std::size_t first;
@@ -131,6 +134,8 @@ Concat planConcat(const core::Graph& graph, std::span<const core::ValueId> args,
                   const core::LogicalType& type, const ElementWidths* elements);
 bool useRepeatFill(const core::Graph& graph, std::span<const core::ValueId> args,
                    const core::LogicalType& type, const ElementWidths* elements);
+std::size_t repeatedLeaves(const core::Graph& graph, std::span<const core::ValueId> args, std::size_t i,
+                           bool reverse, int32_t offset, const core::LogicalType& type, const ElementWidths* elements);
 ConcatLeaf planConcatLeaf(const core::LogicalType& type, const core::LogicalType& source,
                           int32_t offset);
 bool useTaskArgumentTable(std::size_t args, bool hasFormat);
@@ -139,6 +144,12 @@ bool useScalarPublication(const core::LogicalType& type, bool observed);
 bool useBitRangeWrite(const core::LogicalType& leaf, bool array);
 
 std::size_t dataOperand(const core::Graph& graph, core::OperationId op);
+bool needsWriteMask(const core::Graph& graph, core::OperationId write,
+                    const core::LogicalType& type, bool inPlace);
+std::size_t branchlessRowBytes(const core::Graph& graph, core::OperationId write,
+                              const core::LogicalType& type, const core::LogicalType& data,
+                              const emit::ActivityPlan& activity, std::size_t state, std::size_t slot,
+                              std::span<const emit::ActivityPlan::WordMask> merged);
 
 } // namespace shape_detail
 } // namespace wolvrix::lib::transform::partition

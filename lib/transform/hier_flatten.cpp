@@ -2,6 +2,7 @@
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "input_validation.hpp"
 
 #include "core/detail/block_executor.hpp"
@@ -2603,6 +2604,7 @@ namespace wolvrix::lib::transform
                 if (!members.empty()) target.setOpSemanticIds(operation, members);
             }
             state.semanticBridges.clear();
+            target.reserveSemanticBoundaryUses(target.semanticBoundaryUses().size() + state.semanticBoundaries.size());
             for (auto& pending : state.semanticBoundaries)
             {
                 if (pending.valueNode != GlobalPortUnionFind::invalid)
@@ -2735,14 +2737,25 @@ namespace wolvrix::lib::transform
 
     } // namespace
 
+    static std::string validateFlattenInput(const core::Graph& graph)
+    {
+        if (auto problem = detail::rtlGraphProblem(graph); !problem.empty()) return problem;
+        for (auto id : graph.operations()) {
+            if (dialect::grhsim::isWordOperation(graph.opKind(id))) {
+                if (auto problem = core::verifyOpDefinition(graph, id); !problem.empty()) return problem;
+            } else if (auto problem = detail::rtlOperationProblem(graph, id); !problem.empty()) return problem;
+        }
+        return std::string{};
+    }
+
     HierFlattenPass::HierFlattenPass()
-        : core::Pass("hier-flatten", "hier-flatten", "Flatten module hierarchy into a single graph", detail::validateRtlInput),
+        : core::Pass("hier-flatten", "hier-flatten", "Flatten module hierarchy into a single graph", validateFlattenInput),
           options_({})
     {
     }
 
     HierFlattenPass::HierFlattenPass(HierFlattenOptions options)
-        : core::Pass("hier-flatten", "hier-flatten", "Flatten module hierarchy into a single graph", detail::validateRtlInput),
+        : core::Pass("hier-flatten", "hier-flatten", "Flatten module hierarchy into a single graph", validateFlattenInput),
           options_(options)
     {
     }

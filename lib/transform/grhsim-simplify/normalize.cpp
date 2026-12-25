@@ -37,7 +37,7 @@ bool aTrueMetadata(const Graph& graph, std::string_view key) {
     return value && std::get_if<bool>(&*value) && std::get<bool>(*value);
 }
 
-// Iterative Kosaraju keeps deep generated datapaths off the host call stack.
+// An iterative search keeps deep generated datapaths off the host call stack.
 std::vector<Component> cyclicComponents(const Graph& graph, std::size_t threads) {
     const auto ops = graph.operations();
     if (ops.empty()) return {};
@@ -62,53 +62,56 @@ std::vector<Component> cyclicComponents(const Graph& graph, std::size_t threads)
         }
     });
 
-    std::vector<std::size_t> finish;
-    std::vector<std::pair<std::size_t, std::size_t>> stack;
-    std::vector<uint8_t> seen(ops.size(), false);
-    finish.reserve(ops.size());
+    // Path-based SCC search. A back edge joins every open root after its
+    // destination. Completed components leave the path before siblings run.
+    struct Frame {
+        uint32_t node;
+        std::size_t cursor;
+    };
+    std::vector<Component> components;
+    std::vector<Frame> stack;
+    std::vector<uint32_t> path;
+    std::vector<std::size_t> roots;
+    const auto closed = ops.size();
+    constexpr auto unseen = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> position(ops.size(), unseen);
+    const auto enter = [&](uint32_t node) {
+        stack.push_back({node, offsets[node]});
+        position[node] = path.size();
+        roots.push_back(path.size());
+        path.push_back(node);
+    };
     for (std::size_t i = 0; i < ops.size(); ++i) {
-        if (seen[i]) continue;
-        seen[i] = true;
-        stack.emplace_back(i, offsets[i]);
+        if (position[i] != unseen) continue;
+        enter(static_cast<uint32_t>(i));
         while (!stack.empty()) {
             auto& [node, cursor] = stack.back();
-            if (cursor == offsets[node + 1]) {
-                finish.push_back(node);
-                stack.pop_back();
+            if (cursor < offsets[node + 1]) {
+                const auto next = dependencies[cursor++];
+                if (next == noProducer || position[next] == closed) continue;
+                if (position[next] == unseen) {
+                    enter(next);
+                } else {
+                    while (roots.back() > position[next]) roots.pop_back();
+                }
                 continue;
             }
-            const auto next = dependencies[cursor++];
-            if (next == noProducer || seen[next]) continue;
-            seen[next] = true;
-            stack.emplace_back(next, offsets[next]);
-        }
-    }
-
-    std::vector<Component> components;
-    std::fill(seen.begin(), seen.end(), false);
-    std::vector<std::size_t> work;
-    for (auto i = finish.rbegin(); i != finish.rend(); ++i) {
-        if (seen[*i]) continue;
-        work.clear();
-        work.push_back(*i);
-        seen[*i] = true;
-        for (std::size_t j = 0; j < work.size(); ++j) {
-            for (const auto result : graph.opResults(ops[work[j]]))
-                for (const auto& use : graph.valueUsers(result)) {
-                    const auto next = nodes[use.operation.index];
-                    if (seen[next]) continue;
-                    seen[next] = true;
-                    work.push_back(next);
+            if (roots.back() == position[node]) {
+                roots.pop_back();
+                const auto begin = position[node];
+                const auto members = std::span(path).subspan(begin);
+                const auto edges = std::span(dependencies).subspan(offsets[node], cursor - offsets[node]);
+                if (members.size() > 1 || std::ranges::find(edges, node) != edges.end()) {
+                    std::ranges::sort(members);
+                    auto& component = components.emplace_back();
+                    component.reserve(members.size());
+                    for (const auto member : members) component.push_back(ops[member]);
                 }
+                for (const auto member : members) position[member] = closed;
+                path.resize(begin);
+            }
+            stack.pop_back();
         }
-        if (work.size() == 1) {
-            const auto edges = std::span(dependencies).subspan(offsets[*i], offsets[*i + 1] - offsets[*i]);
-            if (std::ranges::find(edges, *i) == edges.end()) continue;
-        }
-        std::ranges::sort(work);
-        auto& component = components.emplace_back();
-        component.reserve(work.size());
-        for (const auto node : work) component.push_back(ops[node]);
     }
     std::ranges::sort(components, [](const auto& left, const auto& right) {
         return left.front().index < right.front().index;
@@ -560,11 +563,13 @@ public:
     ValueSources() = default;
 
     explicit ValueSources(const Graph& graph) {
-        const auto annotation = graph.metadata(valueSourcesMetadata);
-        if (!annotation) return;
-        const auto* rows = std::get_if<std::vector<std::string>>(&*annotation);
+        const auto metadata = graph.metadata();
+        const auto annotation = std::ranges::find(metadata, valueSourcesMetadata, &AttrKV::key);
+        if (annotation == metadata.end()) return;
+        const auto* rows = std::get_if<std::vector<std::string>>(&annotation->value);
         if (!rows || rows->size() % 2 != 0)
             throw std::runtime_error("Invalid stage-one value source annotations");
+        paths_.reserve(rows->size() / 2);
         for (std::size_t i = 0; i < rows->size(); i += 2)
             paths_[(*rows)[i]].push_back((*rows)[i + 1]);
     }
@@ -584,23 +589,34 @@ public:
         if (!paths_.empty()) paths_.erase(graph.valueDisplayName(value));
     }
 
-    void publish(Graph& graph) const {
+    void publish(Graph& graph) {
         if (paths_.empty()) {
             graph.eraseMetadata(valueSourcesMetadata);
             return;
         }
+        // Sort once at publication, preserving source order within each name.
+        std::vector<Paths::value_type*> sorted;
+        sorted.reserve(paths_.size());
+        std::size_t count = 0;
+        for (auto& entry : paths_) {
+            sorted.push_back(&entry);
+            count += entry.second.size();
+        }
+        std::ranges::sort(sorted, {}, &Paths::value_type::first);
         std::vector<std::string> rows;
-        for (const auto& [name, paths] : paths_) {
-            for (const auto& path : paths) {
-                rows.push_back(name);
-                rows.push_back(path);
+        rows.reserve(count * 2);
+        for (auto* entry : sorted) {
+            for (auto& path : entry->second) {
+                rows.push_back(entry->first);
+                rows.push_back(std::move(path));
             }
         }
         graph.setMetadata(valueSourcesMetadata, std::move(rows));
     }
 
 private:
-    std::map<std::string, std::vector<std::string>> paths_;
+    using Paths = std::unordered_map<std::string, std::vector<std::string>>;
+    Paths paths_;
 };
 
 class FeedbackEdits {

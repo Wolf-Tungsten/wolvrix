@@ -1,5 +1,6 @@
 #include "transform/grhsim-partition/events.hpp"
 
+#include "../grhsim-simplify/local-rules.hpp"
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
@@ -224,7 +225,7 @@ bool EventAnalysis::Slot::isComputeUse(std::size_t operandIndex) const noexcept
 TopReasons EventAnalysis::Slot::outsideUserReasons(std::size_t operandIndex, bool outputLocal) const noexcept
 {
     TopReasons reasons = outputLocal ? 0 : outputReasons;
-    if (event)
+    if (event && !outputLocal)
         reasons |= reasonBit(TopReason::EventCone);
     if (isDelayedUse(operandIndex) && !outputLocal)
         reasons |= reasonBit(TopReason::DelayedDisplay);
@@ -344,7 +345,8 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
     });
 
     EventSets sets(result.events_);
-    const auto topological = topologicalOperations(graph);
+    result.order_ = topologicalOperations(graph);
+    const auto& topological = result.order_;
     for (auto position = topological.rbegin(); position != topological.rend(); ++position) {
         const auto operation = *position;
         auto& consumer = result.operations_[operation.index];
@@ -352,7 +354,7 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
             continue;
         consumer.delayedDisplay = isDelayedDisplay(graph, operation);
         const auto operands = graph.opOperands(operation);
-        if (cones.outputPhaseLocal && !operands.empty() && (consumer.output || consumer.delayedDisplay)) {
+        if (cones.outputPhaseLocal && !operands.empty() && (consumer.event || consumer.output || consumer.delayedDisplay)) {
             consumer.outputUseOffset = result.outputRecomputableUses_.size();
             for (const auto operand : operands)
                 result.outputRecomputableUses_.push_back(isOutputPhaseRecomputable(cones, graph.valueDef(operand)));
@@ -360,7 +362,20 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
         if (consumer.output && !consumer.outputReasons)
             consumer.outputReasons = reasonBit(TopReason::OutputConeOrPort);
         if (consumer.compute) {
-            const auto [ownEvent, ownReason] = selfEvent(graph, operation, sets, detectorIdentities);
+            auto [ownEvent, ownReason] = selfEvent(graph, operation, sets, detectorIdentities);
+            // Only an unconditional, stateless result can be recomputed on
+            // demand. A conditional call may have to retain a previous value.
+            if (cones.outputPhaseLocal && ownEvent == topEvent && graph.opKind(operation) == sim::op::dpicCall &&
+                consumer.events.userEvent > topEvent && !consumer.event && !consumer.output &&
+                !graph.opResults(operation).empty() && simplify::constantEnable(graph, operands[1]) &&
+                !readAttribute<bool>(graph, operation, "eventDriven").value_or(true) &&
+                readAttribute<bool>(graph, operation, "grhsim.stateless").value_or(false)) {
+                const auto process = readAttribute<std::string>(graph, operation, "procKind");
+                if (process == "always" || process == "always_comb") {
+                    ownEvent = consumer.events.userEvent;
+                    ownReason = 0;
+                }
+            }
             consumer.events.selfEvent = ownEvent;
             consumer.effectReason = ownReason;
             if (ownEvent != emptyEvent) {

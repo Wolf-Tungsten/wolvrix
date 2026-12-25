@@ -337,6 +337,8 @@ private:
             if (first) {
                 // The writer chain needs only one incoming edge from each reader node.
                 for (const auto& reader : state.readers) {
+                    if (schedule_.stateCut && schedule_.stateCut->operation[reader.operation.index] !=
+                        schedule_.stateCut->operation[first.index]) continue;
                     const auto position = computePosition(reader.operation);
                     if (reader.node != owner(first) && position != noNode && position >= computePosition(first))
                         reportEdge("read-before-write", reader.operation, first,

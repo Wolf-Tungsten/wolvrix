@@ -48,6 +48,9 @@ struct ModelFunction {
     std::string arguments;
     std::shared_ptr<const CppOrigin> entryOrigin;
     std::string tableDefinition{};
+    bool cold = false;
+    bool pageAligned = false;
+    std::size_t cacheGroup = 0; // 0 for shared code, otherwise one-based.
 };
 
 struct ModelTable {
@@ -67,6 +70,7 @@ struct Skeleton {
     std::vector<std::string> publicMembers;
     std::vector<std::string> privateMembers;
     std::size_t simThreads = 1;
+    std::size_t cacheGroups = 1;
     bool snapshot = false;
     std::vector<std::string> snapshotFields;
     std::vector<std::string> declarations;
@@ -79,6 +83,9 @@ struct Skeleton {
     int32_t maxNativeWidth = 0;
     bool dynamicCounts = false;
     bool eventTwoLayer = false;
+    bool stateCut = false;
+    bool parallelNba = false;
+    bool deferNegedge = false;
     bool activityDrivenOutputs = false;
     bool sampleState = false;
     bool waveform = false;

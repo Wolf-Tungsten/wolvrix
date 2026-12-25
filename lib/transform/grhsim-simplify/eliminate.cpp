@@ -18,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -38,8 +39,51 @@ bool hasValueMetadata(const Graph& graph)
     });
 }
 
-void pruneValueMetadata(Graph& graph, std::string_view key,
-                        const std::unordered_set<std::string>& removed)
+// Interned names survive value erasure. Keep a bit per symbol instead of
+// allocating a string and a hash-table node for every eliminated value.
+class RemovedValues {
+public:
+    void insert(const Graph& graph, ValueId value) {
+        const auto symbol = graph.valueSymbol(value);
+        if (symbol.valid()) {
+            const auto word = symbol.value / 64;
+            if (word >= symbols_.size()) symbols_.resize(word + 1);
+            symbols_[word] |= uint64_t{1} << (symbol.value % 64);
+        } else {
+            // Imported source rows are interned, but hand-authored rows may
+            // refer to an anonymous display name (including collision suffixes).
+            if (!hasAnonymous_) hasAnonymous_ = hasUninternedRows(graph);
+            if (*hasAnonymous_) anonymous_.insert(graph.valueDisplayName(value));
+        }
+    }
+
+    bool empty() const { return symbols_.empty() && anonymous_.empty(); }
+
+    bool contains(const Graph& graph, const std::string& name) const {
+        const auto id = graph.lookupSymbol(name).value;
+        return (id / 64 < symbols_.size() && (symbols_[id / 64] & (uint64_t{1} << (id % 64)))) ||
+               (!anonymous_.empty() && anonymous_.contains(name));
+    }
+
+private:
+    static bool hasUninternedRows(const Graph& graph) {
+        for (const auto& entry : graph.metadata()) {
+            if (entry.key != valueSourcesMetadata && entry.key != activityMetadata) continue;
+            const auto& rows = std::get<std::vector<std::string>>(entry.value);
+            if (rows.size() % 2 != 0)
+                throw std::runtime_error("Invalid stage-one value metadata: " + entry.key);
+            for (std::size_t i = 0; i < rows.size(); i += 2)
+                if (!graph.lookupSymbol(rows[i]).valid()) return true;
+        }
+        return false;
+    }
+
+    std::vector<uint64_t> symbols_;
+    std::optional<bool> hasAnonymous_;
+    std::unordered_set<std::string> anonymous_;
+};
+
+void pruneValueMetadata(Graph& graph, std::string_view key, const RemovedValues& removed)
 {
     const auto metadata = graph.metadata();
     const auto found = std::ranges::find(metadata, key, &AttrKV::key);
@@ -48,17 +92,19 @@ void pruneValueMetadata(Graph& graph, std::string_view key,
     if (oldRows.size() % 2 != 0)
         throw std::runtime_error("Invalid stage-one value metadata: " + std::string(key));
     std::vector<std::string> rows;
+    std::size_t start = 0;
     for (std::size_t i = 0; i < oldRows.size(); i += 2) {
-        if (!removed.contains(oldRows[i])) {
-            rows.push_back(oldRows[i]);
-            rows.push_back(oldRows[i + 1]);
-        }
+        if (!removed.contains(graph, oldRows[i])) continue;
+        rows.insert(rows.end(), oldRows.begin() + start, oldRows.begin() + i);
+        start = i + 2;
     }
-    if (rows.size() != oldRows.size())
+    if (start) {
+        rows.insert(rows.end(), oldRows.begin() + start, oldRows.end());
         graph.setMetadata(key, std::move(rows));
+    }
 }
 
-void pruneValueMetadata(Graph& graph, const std::unordered_set<std::string>& removed)
+void pruneValueMetadata(Graph& graph, const RemovedValues& removed)
 {
     if (removed.empty()) return;
     pruneValueMetadata(graph, valueSourcesMetadata, removed);
@@ -256,9 +302,9 @@ bool applyDetectorReplacements(Graph& graph, const Replacements& replacements,
     }
 
     const bool annotated = hasValueMetadata(graph);
-    std::unordered_set<std::string> removed;
+    RemovedValues removed;
     const auto erase = [&](OperationId operation, ValueId value) {
-        if (annotated) removed.insert(graph.valueDisplayName(value));
+        if (annotated) removed.insert(graph, value);
         if (!graph.eraseOpUnchecked(operation) || !graph.eraseValue(value))
             throw std::runtime_error("Cannot erase redundant event operation");
     };
@@ -420,10 +466,10 @@ bool commitAliases(Graph& graph, Aliases& aliases, bool keepDeclared)
         (void)operation;
         graph.replaceAllUses(result, aliases[result.index]);
     }
-    std::unordered_set<std::string> removed;
+    RemovedValues removed;
     const bool hasMetadata = hasValueMetadata(graph);
     for (const auto& [operation, result] : deleted) {
-        if (hasMetadata) removed.insert(graph.valueDisplayName(result));
+        if (hasMetadata) removed.insert(graph, result);
         if (!graph.eraseOpUnchecked(operation) || !graph.eraseValue(result))
             throw std::runtime_error("Cannot erase a redundant operation and its result");
     }
@@ -449,7 +495,7 @@ bool removeNamedCopies(Graph& graph, const std::vector<uint8_t>& protectedValue,
         sources[i] = source;
     });
 
-    std::unordered_set<std::string> removed;
+    RemovedValues removed;
     std::vector<uint8_t> relocated(protectedValue.size());
     bool changed = false;
     for (std::size_t i = 0; i < operations.size(); ++i) {
@@ -461,7 +507,7 @@ bool removeNamedCopies(Graph& graph, const std::vector<uint8_t>& protectedValue,
         const auto producer = graph.valueDef(source);
         // Retain the named value's identity and move its defining operation.
         // Only the first declared destination can take a producer's result.
-        if (graph.valueSymbol(source).valid()) removed.insert(graph.valueDisplayName(source));
+        if (graph.valueSymbol(source).valid()) removed.insert(graph, source);
         core::detail::mergeFirrtlProvenance(graph, producer, copy);
         if (!graph.eraseOpUnchecked(copy)) throw std::runtime_error("Cannot remove a named copy");
         graph.replaceResult(producer, 0, result);
@@ -612,8 +658,7 @@ ReadAxes readAxes(const Graph& graph, OperationId operation)
         return {args.subspan(1), graph.valueShape(args.front()), {}};
     }
     if (kind == op::registerReadArrayPort) {
-        const auto name = readAttribute<std::string>(graph, operation, "regSymbol").value();
-        const auto state = dialect::grh::stateLogicalType(graph, graph.findOperation(name));
+        const auto state = dialect::grh::stateLogicalType(graph, graph.referencedOperation(operation, "regSymbol"));
         return {graph.opOperands(operation), {}, state.shape};
     }
     return {};
@@ -1060,7 +1105,7 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
     const auto operations = graph.operations();
     std::vector<uint8_t> alive(idCapacity(operations));
     for (const auto operation : operations) alive[operation.index] = true;
-    std::unordered_set<std::string> removedValues;
+    RemovedValues removedValues;
     const bool hasMetadata = hasValueMetadata(graph);
     int64_t matches = 0;
     for (auto it = levels.operations.rbegin(); it != levels.operations.rend(); ++it) {
@@ -1107,7 +1152,7 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
             core::detail::mergeFirrtlProvenance(graph, operation, member->operation);
             const auto value = graph.opResults(member->operation).front();
             alive[member->operation.index] = false;
-            if (hasMetadata) removedValues.insert(graph.valueDisplayName(value));
+            if (hasMetadata) removedValues.insert(graph, value);
             if (!graph.eraseOpUnchecked(member->operation) || !graph.eraseValue(value))
                 throw std::runtime_error("Cannot erase a replaced array selection");
         }
@@ -1467,10 +1512,10 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
         if (const auto operation = graph.valueDef(value)) dead.emplace_back(operation, value);
     };
     const bool hasMetadata = hasValueMetadata(graph);
-    std::unordered_set<std::string> removedValues;
+    RemovedValues removedValues;
     std::unordered_set<ValueId, ValueIdHash> erasedValues;
     auto erase = [&](OperationId operation, ValueId value) {
-        if (hasMetadata) removedValues.insert(graph.valueDisplayName(value));
+        if (hasMetadata) removedValues.insert(graph, value);
         erasedValues.insert(value);
         if (!graph.eraseOpUnchecked(operation) || !graph.eraseValue(value))
             throw std::runtime_error("Cannot erase a redundant assembly operation");
@@ -1770,6 +1815,10 @@ ValueId cheaperOperand(const Graph& graph, OperationId operation, const Aliases&
 }
 } // namespace
 
+void refreshReadAccesses(Graph& graph) {
+    annotateReadAccesses(graph, 1, 0);
+}
+
 std::string verifyReadAccess(const Graph& graph, OperationId operation)
 {
     const auto constants = graph.opAttrRange(operation).find(readConstantIndicesAttr);
@@ -1815,7 +1864,7 @@ bool reclaimStateOperands(Graph& graph, std::vector<ValueId> pending, bool keepD
     if (pending.empty()) return false;
     const auto external = externalPortValues(graph);
     const bool annotated = hasValueMetadata(graph);
-    std::unordered_set<std::string> removed;
+    RemovedValues removed;
     std::unordered_set<ValueId, ValueIdHash> erased;
     std::vector<ValueId> results;
     while (!pending.empty()) {
@@ -1839,7 +1888,7 @@ bool reclaimStateOperands(Graph& graph, std::vector<ValueId> pending, bool keepD
         pending.insert(pending.end(), inputs.begin(), inputs.end());
         if (!graph.eraseOpUnchecked(producer)) throw std::runtime_error("Cannot erase dead state operand producer");
         for (const auto result : results) {
-            if (annotated) removed.insert(graph.valueDisplayName(result));
+            if (annotated) removed.insert(graph, result);
             erased.insert(result);
             if (!graph.eraseValue(result)) throw std::runtime_error("Cannot erase dead state operand");
         }
@@ -1868,28 +1917,31 @@ bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireDeadOperat
     });
     for (const auto value : externalPortValues(graph)) liveValues[value.index] = true;
 
-    std::vector<OperationId> pending;
-    const auto markOp = [&](OperationId operation) {
-        if (operation && !liveOps[operation.index]) {
-            liveOps[operation.index] = true;
-            pending.push_back(operation);
-        }
-    };
-    const auto markValue = [&](ValueId value) {
-        if (!liveValues[value.index]) {
-            liveValues[value.index] = true;
-            markOp(graph.valueDef(value));
-        }
-    };
-    for (const auto operation : operations)
-        if (liveOps[operation.index]) pending.push_back(operation);
+    // Usually definitions precede their users. Propagate liveness down the
+    // dense columns in reverse order, queuing only newly live rows behind
+    // the cursor. Forward references and cycles use the same worklist.
     for (const auto value : values)
-        if (liveValues[value.index]) markOp(graph.valueDef(value));
+        if (liveValues[value.index])
+            if (const auto def = graph.valueDef(value)) liveOps[def.index] = true;
+    std::vector<OperationId> pending;
+    const auto visit = [&](OperationId operation, uint32_t cursor) {
+        for (const auto operand : graph.opOperands(operation)) {
+            if (liveValues[operand.index]) continue;
+            liveValues[operand.index] = true;
+            const auto def = graph.valueDef(operand);
+            if (def && !liveOps[def.index]) {
+                liveOps[def.index] = true;
+                if (def.index > cursor) pending.push_back(def);
+            }
+        }
+        for (const auto result : graph.opResults(operation)) liveValues[result.index] = true;
+    };
+    for (auto it = operations.rbegin(); it != operations.rend(); ++it)
+        if (liveOps[it->index]) visit(*it, it->index);
     while (!pending.empty()) {
         const auto operation = pending.back();
         pending.pop_back();
-        for (const auto operand : graph.opOperands(operation)) markValue(operand);
-        for (const auto result : graph.opResults(operation)) liveValues[result.index] = true;
+        visit(operation, 0);
     }
 
     std::vector<OperationId> deadOps;
@@ -1905,10 +1957,10 @@ bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireDeadOperat
     }
     for (const auto operation : deadOps)
         if (!graph.eraseOpUnchecked(operation)) throw std::runtime_error("Cannot erase dead operation");
-    std::unordered_set<std::string> removed;
+    RemovedValues removed;
     const bool hasMetadata = hasValueMetadata(graph);
     for (const auto value : deadValues) {
-        if (hasMetadata) removed.insert(graph.valueDisplayName(value));
+        if (hasMetadata) removed.insert(graph, value);
         if (!graph.eraseValue(value)) throw std::runtime_error("Cannot erase dead value");
     }
     if (hasMetadata)
@@ -2512,7 +2564,76 @@ struct HoldRewrite {
     ValueId data;
     bool invert = false;
     bool remove = false;
+    bool nested = false;
 };
+
+// R-06a. Only a single, unmasked writer can unconditionally drop a
+// round-start read on either arm. Bound the expanded tree even on shared DAGs.
+bool nestedHold(const Graph& graph, const Writer& writer)
+{
+    if (writer.declared || !writer.scalar || writer.mask || !binaryBit(graph, writer.enable) ||
+        graph.valueDomain(writer.data) != LogicDomain::TwoState)
+        return false;
+    const auto root = graph.valueDef(writer.data);
+    if (!root || graph.opKind(root) != op::mux) return false;
+    unsigned visited = 0;
+    bool found = false;
+    const auto inspect = [&](auto&& self, ValueId value) -> bool {
+        const auto d = graph.valueDef(value);
+        if (!d) return true;
+        if (graph.opKind(d) == op::registerReadPort) found |= currentState(graph, writer, value);
+        if (graph.opKind(d) != op::mux) return true;
+        const auto a = graph.opOperands(d);
+        return ++visited <= 64 && binaryBit(graph, a[0]) && graph.sameValueType(value, a[1]) &&
+               graph.sameValueType(value, a[2]) && self(self, a[1]) && self(self, a[2]);
+    };
+    return inspect(inspect, writer.data) && found;
+}
+
+HoldRewrite extractHold(Graph& graph, const Writer& writer)
+{
+    // No data means hold. Data without a condition means always active.
+    const auto gate = graph.valueLogicalType(writer.enable);
+    const auto data = graph.valueLogicalType(writer.data);
+    const auto split = [&](auto&& self, ValueId value) -> HoldRewrite {
+        const auto d = graph.valueDef(value);
+        if (!d || graph.opKind(d) != op::mux) {
+            if (d && graph.opKind(d) == op::registerReadPort && currentState(graph, writer, value)) return {};
+            return {{}, value};
+        }
+        const auto a = graph.opOperands(d);
+        const auto select = a[0], left = a[1], right = a[2];
+        const auto yes = self(self, left);
+        const auto no = self(self, right);
+        if (!yes.data && !no.data) return {};
+        const auto control = [&](OperationKind k, std::initializer_list<ValueId> args) {
+            return addWriteExpression(graph, k, gate, args, writer.operation, d);
+        };
+        if (!yes.data || !no.data) {
+            const auto& update = yes.data ? yes : no;
+            auto test = yes.data ? select : control(op::logicNot, {select});
+            if (update.condition) test = control(op::bitAnd, {test, update.condition});
+            return {test, update.data};
+        }
+        if (!yes.condition && !no.condition) return {{}, value};
+        ValueId active;
+        if (!yes.condition) active = control(op::bitOr, {select, no.condition});
+        else if (!no.condition) active = control(op::bitOr, {control(op::logicNot, {select}), yes.condition});
+        else active = control(op::mux, {select, yes.condition, no.condition});
+        const auto payload = yes.data == no.data ? yes.data :
+            addWriteExpression(graph, op::mux, data, {select, yes.data, no.data}, writer.operation, d);
+        return {active, payload};
+    };
+    const auto result = split(split, writer.data);
+    if (result.data) return result;
+    const auto zeroValue = [&](const LogicalType& type) {
+        const auto zero = addWriteExpression(graph, op::constant, type, {}, writer.operation,
+                                             graph.valueDef(writer.data));
+        graph.setAttr(graph.valueDef(zero), "constValue", std::to_string(type.width) + "'h0");
+        return zero;
+    };
+    return {zeroValue(gate), zeroValue(data)};
+}
 
 bool removableMux(const Graph& graph, ValueId result, OperationId mux,
                   const std::unordered_set<ValueId, ValueIdHash>& external, bool keepDeclared)
@@ -2568,7 +2689,10 @@ bool rewriteHolds(Graph& graph, std::size_t threads, std::span<Writer> writers,
             // Only peel it when the earlier writer cannot have fired.
             const bool keepOldValue = preceding == 0 ||
                 (preceding == 1 && complementary(graph, precedingEnable, writer.enable));
-            rewrites[index] = planHold(graph, writer, keepOldValue, options, external);
+            if (options.selfHold && end - begin == 1 && nestedHold(graph, writer))
+                rewrites[index].nested = true;
+            else
+                rewrites[index] = planHold(graph, writer, keepOldValue, options, external);
             if (!rewrites[index].remove && (end - begin == 1 || !zero(literal(graph, writer.enable)))) {
                 precedingEnable = writer.enable;
                 ++preceding;
@@ -2580,7 +2704,7 @@ bool rewriteHolds(Graph& graph, std::size_t threads, std::span<Writer> writers,
     bool changed = false;
     for (std::size_t i = 0; i < writers.size(); ++i) {
         auto& writer = writers[i];
-        const auto& rewrite = rewrites[i];
+        const auto rewrite = rewrites[i].nested ? extractHold(graph, writer) : rewrites[i];
         if (rewrite.remove) {
             if (!graph.eraseOpUnchecked(writer.operation))
                 throw std::runtime_error("Cannot erase an identity write");
@@ -2611,12 +2735,12 @@ bool rewriteHolds(Graph& graph, std::size_t threads, std::span<Writer> writers,
     std::ranges::sort(muxResults, {}, &ValueId::index);
     const auto duplicates = std::ranges::unique(muxResults);
     muxResults.erase(duplicates.begin(), duplicates.end());
-    std::unordered_set<std::string> removed;
+    RemovedValues removed;
     for (const auto result : muxResults) {
         const auto mux = graph.valueDef(result);
         if (!graph.valueUsers(result).empty() || !removableMux(graph, result, mux, external, options.keepDeclared))
             continue;
-        if (graph.valueSymbol(result).valid()) removed.insert(graph.valueDisplayName(result));
+        if (graph.valueSymbol(result).valid()) removed.insert(graph, result);
         if (!graph.eraseOpUnchecked(mux) || !graph.eraseValue(result))
             throw std::runtime_error("Cannot erase a guarded write's unused mux");
     }
@@ -2916,8 +3040,7 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
     };
     std::unordered_map<std::string, LatchEntry> latches;
     std::vector<std::string> latchOrder;
-    std::unordered_map<OperationId, std::size_t, OperationIdHash> regWriteCount;
-    std::unordered_set<OperationId, OperationIdHash> nonPosRegs;
+    std::unordered_map<OperationId, std::vector<OperationId>, OperationIdHash> regWrites;
     std::unordered_map<ValueId, OperationId, ValueIdHash> posedgeByRoot;
 
     for (const auto operation : graph.operations()) {
@@ -2936,14 +3059,7 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
         } else if (sim::isWriter(kind)) {
             const auto target = sim::writerTarget(graph, operation);
             if (!target) continue;
-            ++regWriteCount[target];
-            std::vector<OperationId> leaves;
-            if (!extractFireDetectors(graph, graph.opOperands(operation).front(), leaves) ||
-                std::ranges::any_of(leaves, [&](OperationId det) {
-                    return readAttribute<std::string>(graph, det, "edge") != "posedge";
-                })) {
-                nonPosRegs.insert(target);
-            }
+            regWrites[target].push_back(operation);
         } else if (kind == sim::op::edgeDetect &&
                    readAttribute<std::string>(graph, operation, "edge") == "posedge") {
             const auto root = canonicalDetectorSignal(graph, graph.opOperands(operation).front(), nullptr);
@@ -2952,6 +3068,72 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
         }
     }
     if (latches.empty()) return false;
+
+    // Multiple writes on one fire are equivalent to a priority mux. Only
+    // the last enabled write matters. A final full constant reset dominates
+    // all earlier data writes, even if their enables cannot be simplified.
+    const auto resetDominates = [&](OperationId target, ValueId fire, ValueId reset) {
+        OperationId last;
+        int64_t priority = -1;
+        for (const auto write : regWrites.at(target)) {
+            if (graph.opOperands(write)[0] != fire) return false;
+            const auto order = readAttribute<int64_t>(graph, write, "writerOrder");
+            if (!order || *order < 0 || *order == priority) return false;
+            if (*order > priority) {
+                last = write;
+                priority = *order;
+            }
+        }
+        if (!last || graph.opKind(last) != sim::op::registerWritePort) return false;
+        const auto args = graph.opOperands(last);
+        std::unordered_map<ValueId, std::optional<Constant>, ValueIdHash> memo;
+        std::unordered_set<ValueId, ValueIdHash> visiting;
+        const auto enabled = evalUnderBitOne(graph, args[1], reset, memo, visiting);
+        if (!enabled || !enabled->countOnes()) return false;
+        // A full reset can also reinterpret a packed constant as an array.
+        auto data = args[2];
+        for (unsigned i = 0; i < 32; ++i) {
+            const auto def = graph.valueDef(data);
+            if (!def || graph.opKind(def) != op::assign) break;
+            data = graph.opOperands(def).front();
+        }
+        return evalUnderBitOne(graph, data, reset, memo, visiting).has_value();
+    };
+
+    // Follow the clock input of an AND only when its other operand is
+    // the matching low-transparent latch. Never infer a clock from data.
+    const auto parentGate = [&](ValueId clock) -> std::pair<ValueId, ValueId> {
+        const auto gate = graph.valueDef(clock);
+        if (!gate || (graph.opKind(gate) != op::bitAnd && graph.opKind(gate) != op::logicAnd)) return {};
+        const auto args = graph.opOperands(gate);
+        for (unsigned side = 0; side < 2; ++side) {
+            const auto pin = canonicalDetectorSignal(graph, args[side], nullptr);
+            if (!binaryBit(graph, pin) || !binaryBit(graph, args[1 - side])) continue;
+            auto read = graph.valueDef(unwrapBitCopy(graph, args[1 - side]));
+            if (!read) continue;
+            ValueId transparent;
+            if (graph.opKind(read) == op::mux) {
+                const auto mux = graph.opOperands(read);
+                if (matchNegatedBit(graph, mux[0]) != pin) continue;
+                transparent = unwrapBitCopy(graph, mux[1]);
+                read = graph.valueDef(unwrapBitCopy(graph, mux[2]));
+            }
+            if (!read || graph.opKind(read) != op::latchReadPort) continue;
+            const auto symbol = readAttribute<std::string>(graph, read, "latchSymbol");
+            if (!symbol || !latches.contains(*symbol)) continue;
+            const auto& parent = latches.at(*symbol);
+            if (!parent.decl || parent.writers.size() != 1) continue;
+            const auto type = dialect::grh::stateLogicalType(graph, parent.decl);
+            if (type.kind != ValueType::Logic || type.domain != LogicDomain::TwoState ||
+                !type.shape.empty() || type.width != 1) continue;
+            const auto w = graph.opOperands(parent.writers.front());
+            if (w.size() != 3 || matchNegatedBit(graph, w[0]) != pin || constantBit1(graph, w[2]) != true)
+                continue;
+            const auto data = unwrapBitCopy(graph, w[1]);
+            if (data && binaryBit(graph, data) && (!transparent || transparent == data)) return {pin, data};
+        }
+        return {};
+    };
 
     const auto external = externalPortValues(graph);
     const auto protectedOp = [&](OperationId id) {
@@ -2989,8 +3171,17 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
         const ValueId wEn = wArgs[0], wData = wArgs[1], wMask = wArgs[2];
         const auto ckVal = matchNegatedBit(graph, wEn);
         const auto dVal = unwrapBitCopy(graph, wData);
-        if (!ckVal || !dVal || !graph.valueIsInput(ckVal) || !binaryBit(graph, ckVal) || !binaryBit(graph, dVal))
-            continue;
+        if (!ckVal || !dVal || !binaryBit(graph, ckVal) || !binaryBit(graph, dVal)) continue;
+        // Peel leaves first. After dead gate reclamation the parent becomes
+        // eligible on the next state iteration, composing the two enables.
+        std::vector<ValueId> enables{dVal};
+        auto root = ckVal;
+        while (root && !graph.valueIsInput(root) && enables.size() <= latches.size()) {
+            const auto [parent, enable] = parentGate(root);
+            root = parent;
+            enables.push_back(enable);
+        }
+        if (!root || !graph.valueIsInput(root)) continue;
         const auto dConst = constantBit1(graph, dVal);
 
         // Match read ports -> transparent read / direct AND -> gated clock -> posedge detectors.
@@ -3012,7 +3203,7 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
                         deadReaderUses.push_back(graph.opResults(uOp).front());
                         continue;
                     }
-                    if (dConst == false && canonicalDetectorSignal(graph, other, nullptr) == ckVal) {
+                    if (canonicalDetectorSignal(graph, other, nullptr) == ckVal) {
                         icgOps.insert(uOp);
                         qQueue.push_back(graph.opResults(uOp).front());
                         continue;
@@ -3092,7 +3283,7 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
 
         // Verify dVal's backward cone contains only pure operations, constants, and posedge registers.
         {
-            std::vector<ValueId> stack{dVal};
+            auto stack = std::move(enables);
             std::unordered_set<ValueId, ValueIdHash> seen;
             while (!stack.empty()) {
                 const auto cur = stack.back();
@@ -3103,7 +3294,7 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
                     break;
                 }
                 const auto def = graph.valueDef(cur);
-                if (!def) continue;
+                if (!def) { patternOk = false; break; }
                 if (icgOps.contains(def)) { patternOk = false; break; }
                 const auto dk = graph.opKind(def);
                 if (dk == op::constant) continue;
@@ -3111,7 +3302,38 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
                 if (dk == op::registerReadPort || dk == op::registerReadArrayPort) {
                     const auto rSym = readAttribute<std::string>(graph, def, "regSymbol");
                     const auto rDecl = rSym ? graph.findOperation(*rSym) : OperationId{};
-                    if (!rDecl || nonPosRegs.contains(rDecl)) { patternOk = false; break; }
+                    if (!rDecl) { patternOk = false; break; }
+                    if (auto writers = regWrites.find(rDecl); writers != regWrites.end()) {
+                        for (auto write : writers->second) {
+                            const auto fire = graph.opOperands(write)[0];
+                            std::vector<OperationId> leaves;
+                            if (!extractFireDetectors(graph, fire, leaves)) { patternOk = false; break; }
+                            bool synchronous = false;
+                            for (const auto det : leaves) {
+                                if (readAttribute<std::string>(graph, det, "edge") != "posedge") {
+                                    patternOk = false;
+                                    break;
+                                }
+                                const auto signal = canonicalDetectorSignal(graph, graph.opOperands(det)[0], nullptr);
+                                auto pin = signal;
+                                for (std::size_t i = 0; pin && pin != root && i < latches.size(); ++i) {
+                                    const auto [parent, gateEnable] = parentGate(pin);
+                                    if (gateEnable) stack.push_back(gateEnable);
+                                    pin = parent;
+                                }
+                                if (pin == root) synchronous = true;
+                                // Imported asynchronous reset is also valid on indexed state.
+                                // Every writer still needs a synchronous edge in this clock tree.
+                                else if (!readAttribute<bool>(graph, det, "initialAsyncReset").value_or(false) &&
+                                         !resetDominates(rDecl, fire, signal)) {
+                                    patternOk = false;
+                                    break;
+                                }
+                            }
+                            if (!synchronous || !patternOk) { patternOk = false; break; }
+                        }
+                    }
+                    if (!patternOk) break;
                     if (dk == op::registerReadArrayPort) {
                         const auto ops = graph.opOperands(def);
                         stack.insert(stack.end(), ops.begin(), ops.end());
@@ -3167,22 +3389,30 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
         std::vector<ConsumerRewrite> consumerRewrites;
         consumerRewrites.reserve(consumers.size());
         const auto existingCkDet = posedgeByRoot.contains(ckVal) ? posedgeByRoot.at(ckVal) : OperationId{};
+        // A reset detector may fire on the first evaluation. A normal
+        // gated clock has no such initialization event.
+        const auto initialReset = [&](OperationId detector) {
+            return readAttribute<bool>(graph, detector, "initialAsyncReset").value_or(false);
+        };
+        if ((existingCkDet && initialReset(existingCkDet)) || std::ranges::any_of(myDetectors, initialReset))
+            continue;
         for (const auto consumer : consumers) {
             const auto cArgs = graph.opOperands(consumer);
             if (cArgs.size() < 2 || !binaryBit(graph, cArgs[1])) { patternOk = false; break; }
             std::vector<OperationId> leaves;
             if (!extractFireDetectors(graph, cArgs[0], leaves)) { patternOk = false; break; }
+            ConsumerRewrite plan{consumer, {}, dConst == true};
             std::vector<ValueId> resets;
             for (const auto leaf : leaves) {
-                if (myDetectors.contains(leaf) || leaf == existingCkDet) continue;
+                if (myDetectors.contains(leaf)) continue;
+                if (leaf == existingCkDet) { plan.skipEnableFactor = true; break; }
                 if (readAttribute<std::string>(graph, leaf, "edge") != "posedge") { patternOk = false; break; }
                 const auto rstRoot = canonicalDetectorSignal(graph, graph.opOperands(leaf).front(), nullptr);
                 if (!rstRoot || !binaryBit(graph, rstRoot)) { patternOk = false; break; }
                 resets.push_back(rstRoot);
             }
             if (!patternOk) break;
-            ConsumerRewrite plan{consumer, {}, dConst == true};
-            if (!resets.empty() && dConst != true) {
+            if (!resets.empty() && !plan.skipEnableFactor) {
                 bool allDisabledOnReset = true;
                 for (const auto rst : resets) {
                     std::unordered_map<ValueId, std::optional<Constant>, ValueIdHash> memo;
@@ -3191,21 +3421,25 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
                     if (!enAtRst || enAtRst->countOnes() != 0) { allDisabledOnReset = false; break; }
                 }
                 if (!allDisabledOnReset) {
-                    if (graph.opKind(consumer) != sim::op::registerWritePort || cArgs.size() < 3) {
+                    if (!sim::isWriter(graph.opKind(consumer)) || cArgs.size() < 3) {
                         patternOk = false;
                         break;
                     }
                     const auto target = sim::writerTarget(graph, consumer);
-                    if (!target || regWriteCount[target] != 1) { patternOk = false; break; }
-                    for (const auto rst : resets) {
-                        std::unordered_map<ValueId, std::optional<Constant>, ValueIdHash> memo;
-                        std::unordered_set<ValueId, ValueIdHash> visiting;
-                        const auto enAtRst = evalUnderBitOne(graph, cArgs[1], rst, memo, visiting);
-                        const auto dataAtRst = evalUnderBitOne(graph, cArgs[2], rst, memo, visiting);
-                        if (!enAtRst || enAtRst->countOnes() == 0 || !dataAtRst) { patternOk = false; break; }
+                    if (!target || !std::ranges::all_of(resets, [&](ValueId reset) {
+                            return resetDominates(target, cArgs[0], reset);
+                        })) { patternOk = false; break; }
+                    // A reset-only enable already implies the factor. Earlier
+                    // writes do not need an override when the final write wins.
+                    if (std::ranges::find(resets, canonicalDetectorSignal(graph, cArgs[1], nullptr)) != resets.end()) {
+                        plan.skipEnableFactor = true;
+                    } else {
+                        const auto order = readAttribute<int64_t>(graph, consumer, "writerOrder");
+                        if (std::ranges::none_of(regWrites.at(target), [&](OperationId write) {
+                                return readAttribute<int64_t>(graph, write, "writerOrder") > order;
+                            }))
+                            plan.orResetSignals = std::move(resets);
                     }
-                    if (!patternOk) break;
-                    plan.orResetSignals = std::move(resets);
                 }
             }
             consumerRewrites.push_back(std::move(plan));
@@ -3236,6 +3470,7 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
         };
         const ValueId dUnsigned = asUnsignedBit(dVal, wOp);
 
+        std::map<std::pair<uint32_t, uint32_t>, ValueId> products;
         for (const auto& plan : consumerRewrites) {
             touchedConsumers.insert(plan.consumer);
             if (plan.skipEnableFactor) continue;
@@ -3251,7 +3486,8 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
                                         : factor;
             } else {
                 const auto uEn = asUnsignedBit(oldEn, plan.consumer);
-                const auto conj = addWriteExpression(graph, op::bitAnd, u1Type, {uEn, factor}, plan.consumer, wOp);
+                auto& conj = products[{uEn.index, factor.index}];
+                if (!conj) conj = addWriteExpression(graph, op::bitAnd, u1Type, {uEn, factor}, plan.consumer, wOp);
                 newEn = enType.isSigned ? addWriteExpression(graph, op::assign, enType, {conj}, plan.consumer, wOp)
                                         : conj;
             }

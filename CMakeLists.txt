@@ -51,35 +51,6 @@ set(WOLVRIX_MIMALLOC_GENERIC_COLLECT "1000000" CACHE STRING
 option(WOLVRIX_MIMALLOC_STATS "Count bundled mimalloc allocations for diagnostic runs" OFF)
 add_subdirectory(external/slang)
 
-option(WOLVRIX_MTKAHYPAR_BUILD_SHARED "Build vendored mt-kahypar as a shared library" OFF)
-option(WOLVRIX_ENABLE_MT_KAHYPAR "Enable vendored mt-kahypar integration" ON)
-set(WOLVRIX_HAVE_MT_KAHYPAR 0)
-if (WOLVRIX_ENABLE_MT_KAHYPAR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/mt-kahypar/CMakeLists.txt")
-    block(SCOPE_FOR VARIABLES)
-        set(BUILD_SHARED_LIBS ${WOLVRIX_MTKAHYPAR_BUILD_SHARED})
-        set(KAHYPAR_PYTHON OFF)
-        set(KAHYPAR_ENABLE_TESTING OFF)
-        set(KAHYPAR_INSTALL_CLI OFF)
-        set(KAHYPAR_BUILD_DEBIAN_PACKAGE OFF)
-        if (NOT DEFINED KAHYPAR_DOWNLOAD_TBB)
-            set(KAHYPAR_DOWNLOAD_TBB ON)
-        endif()
-        if (NOT DEFINED KAHYPAR_DISABLE_HWLOC)
-            set(KAHYPAR_DISABLE_HWLOC OFF)
-        endif()
-        add_subdirectory(external/mt-kahypar EXCLUDE_FROM_ALL)
-    endblock()
-endif()
-
-if (TARGET MtKaHyPar::mtkahypar)
-    set(WOLVRIX_HAVE_MT_KAHYPAR 1)
-    message(STATUS "MtKaHyPar enabled from vendored source")
-elseif (NOT WOLVRIX_ENABLE_MT_KAHYPAR)
-    message(STATUS "MtKaHyPar disabled by WOLVRIX_ENABLE_MT_KAHYPAR=OFF")
-else()
-    message(WARNING "Vendored MtKaHyPar not available; repcut mt-kahypar backend will be unavailable")
-endif()
-
 option(WOLVRIX_ENABLE_LIBFST "Enable vendored libfst integration" ON)
 set(WOLVRIX_HAVE_LIBFST 0)
 if (WOLVRIX_ENABLE_LIBFST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src/fstapi.c")
@@ -159,6 +130,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/import.cpp
     lib/transform/grhsim-simplify/local-rules.cpp
     lib/transform/grhsim-simplify/normalize.cpp
+    lib/transform/grhsim-reconstruct/idioms.cpp
     lib/transform/grhsim-simplify/passes.cpp
     lib/transform/grhsim-simplify/shape-rules.cpp
     lib/transform/grhsim-simplify/state-declarations.cpp
@@ -168,6 +140,8 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-guide/size.cpp
     lib/transform/grhsim-partition/checkpoint.cpp
     lib/transform/grhsim-partition/cones.cpp
+    lib/transform/grhsim-partition/demand.cpp
+    lib/transform/grhsim-partition/state-cut.cpp
     lib/transform/grhsim-partition/events.cpp
     lib/transform/grhsim-partition/verify-events.cpp
     lib/transform/grhsim-partition/verify-events-order.cpp
@@ -196,6 +170,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-emit/reconstruct.cpp
     lib/transform/grhsim-emit/shared-rows.cpp
     lib/transform/grhsim-emit/skeleton.cpp
+    lib/transform/grhsim-emit/state-transfer.cpp
     lib/emit/grhsim-emit/writer.cpp
     lib/transform/event_exemption.cpp
     lib/transform/expr_opt.cpp
@@ -273,12 +248,6 @@ if (WOLVRIX_MIMALLOC_STATS AND NOT WOLVRIX_HAVE_MIMALLOC_STATS)
     message(FATAL_ERROR "WOLVRIX_MIMALLOC_STATS requires the bundled static mimalloc allocator")
 endif()
 
-if (WOLVRIX_HAVE_MT_KAHYPAR)
-    target_link_libraries(wolvrix-lib
-        PRIVATE
-            MtKaHyPar::mtkahypar
-    )
-endif()
 
 if (WOLVRIX_HAVE_LIBFST)
     target_link_libraries(wolvrix-lib
@@ -289,7 +258,6 @@ endif()
 
 target_compile_definitions(wolvrix-lib
     PUBLIC
-        WOLVRIX_HAVE_MT_KAHYPAR=${WOLVRIX_HAVE_MT_KAHYPAR}
         WOLVRIX_HAVE_LIBFST=${WOLVRIX_HAVE_LIBFST}
     PRIVATE
         WOLVRIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -370,18 +338,6 @@ if (WOLVRIX_BUILD_PYTHON_PACKAGE)
         LIBRARY DESTINATION "${WOLVRIX_PYTHON_PLATLIB_DIR}/wolvrix"
         RUNTIME DESTINATION "${WOLVRIX_PYTHON_PLATLIB_DIR}/wolvrix"
     )
-    if (WOLVRIX_HAVE_MT_KAHYPAR AND WOLVRIX_MTKAHYPAR_BUILD_SHARED)
-        install(TARGETS mtkahypar
-            LIBRARY DESTINATION "${WOLVRIX_PYTHON_PLATLIB_DIR}/wolvrix"
-            RUNTIME DESTINATION "${WOLVRIX_PYTHON_PLATLIB_DIR}/wolvrix"
-        )
-    endif()
-    if (WOLVRIX_HAVE_MT_KAHYPAR AND TARGET tbb AND TARGET tbbmalloc)
-        install(TARGETS tbb tbbmalloc
-            LIBRARY DESTINATION "${WOLVRIX_PYTHON_PLATLIB_DIR}/wolvrix"
-            RUNTIME DESTINATION "${WOLVRIX_PYTHON_PLATLIB_DIR}/wolvrix"
-        )
-    endif()
 endif()
 
 enable_testing()
@@ -523,6 +479,11 @@ add_executable(grhsim-simplify-normalize-test tests/transform/test_grhsim_simpli
 target_link_libraries(grhsim-simplify-normalize-test PRIVATE wolvrix-lib)
 register_test_exe(grhsim-simplify-normalize-test)
 
+add_executable(grhsim-reconstruct tests/transform/test_grhsim_reconstruct.cpp)
+target_link_libraries(grhsim-reconstruct PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-reconstruct PRIVATE RECONSTRUCT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-reconstruct")
+register_test_exe(grhsim-reconstruct)
+
 add_executable(grhsim-simplify-pass-tests tests/transform/test_grhsim_simplify_passes.cpp)
 target_link_libraries(grhsim-simplify-pass-tests PRIVATE wolvrix-lib)
 register_test_exe(grhsim-simplify-pass-tests)
@@ -615,7 +576,22 @@ target_compile_definitions(grhsim-mtask-schedule-test PRIVATE
     WOLVRIX_GRHSIM_MTASK_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-mtask")
 register_test_exe(grhsim-mtask-schedule-test)
 
+add_executable(grhsim-guard-exec tests/emit/test_grhsim_guard_exec.cpp)
+target_link_libraries(grhsim-guard-exec PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-guard-exec PRIVATE
+    WOLVRIX_GUARD_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/emit/data/guard"
+    WOLVRIX_GUARD_ARTIFACTS="${CMAKE_BINARY_DIR}/artifacts")
+register_test_exe(grhsim-guard-exec)
+
 if(TARGET wolvrix-libfst)
+    add_executable(grhsim-clock-exec tests/emit/test_grhsim_clock_exec.cpp)
+    target_link_libraries(grhsim-clock-exec PRIVATE wolvrix-lib)
+    target_compile_definitions(grhsim-clock-exec PRIVATE
+        WOLVRIX_CLOCK_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/emit/data/clock"
+        WOLVRIX_CLOCK_ARTIFACTS="${CMAKE_BINARY_DIR}/artifacts"
+        WOLVRIX_CLOCK_FST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src"
+        WOLVRIX_CLOCK_FST_LIBRARY="$<TARGET_FILE:wolvrix-libfst>")
+    register_test_exe(grhsim-clock-exec)
     add_executable(grhsim-multithread-exec tests/emit/test_grhsim_multithread_exec.cpp)
     target_link_libraries(grhsim-multithread-exec PRIVATE wolvrix-lib)
     target_compile_definitions(grhsim-multithread-exec PRIVATE
@@ -624,6 +600,23 @@ if(TARGET wolvrix-libfst)
         WOLVRIX_MT_FST_LIBRARY="$<TARGET_FILE:wolvrix-libfst>"
         WOLVRIX_MT_ARTIFACTS="${CMAKE_BINARY_DIR}/artifacts")
     register_test_exe(grhsim-multithread-exec)
+    add_test(NAME grhsim-filter-exec COMMAND grhsim-multithread-exec --filters)
+    add_executable(grhsim-accumulate-exec tests/emit/test_grhsim_accumulate_exec.cpp)
+    target_link_libraries(grhsim-accumulate-exec PRIVATE wolvrix-lib)
+    target_compile_definitions(grhsim-accumulate-exec PRIVATE
+        WOLVRIX_MT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/emit/data/mt"
+        WOLVRIX_MT_FST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src"
+        WOLVRIX_MT_FST_LIBRARY="$<TARGET_FILE:wolvrix-libfst>"
+        WOLVRIX_MT_ARTIFACTS="${CMAKE_BINARY_DIR}/artifacts")
+    register_test_exe(grhsim-accumulate-exec)
+    add_executable(grhsim-state-cut-exec tests/emit/test_grhsim_state_cut_exec.cpp)
+    target_link_libraries(grhsim-state-cut-exec PRIVATE wolvrix-lib)
+    target_compile_definitions(grhsim-state-cut-exec PRIVATE
+        WOLVRIX_MT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/emit/data/mt"
+        WOLVRIX_MT_FST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src"
+        WOLVRIX_MT_FST_LIBRARY="$<TARGET_FILE:wolvrix-libfst>"
+        WOLVRIX_MT_ARTIFACTS="${CMAKE_BINARY_DIR}/artifacts")
+    register_test_exe(grhsim-state-cut-exec)
 endif()
 
 add_executable(grhsim-partition-interpreter-test tests/transform/test_grhsim_partition_interpreter.cpp)

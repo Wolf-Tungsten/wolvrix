@@ -1,7 +1,9 @@
+#include "state-cut.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 
 #include "../grhsim-event-session.hpp"
 #include "../grhsim-stats.hpp"
+#include "demand.hpp"
 #include "effect-census.hpp"
 #include "event-census.hpp"
 #include "structure-phases.hpp"
@@ -17,6 +19,7 @@
 
 #include "slang/text/Json.h"
 
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -64,7 +67,9 @@ struct Options {
     Step step;
     std::size_t threads = 1;
     std::optional<PartitionMode> partitionMode;
-    std::optional<std::size_t> simThreads;
+    std::optional<std::size_t> simThreads, cacheGroups, groupCores;
+    std::size_t clusterCopies = 0;
+    bool stateCut = false;
     std::optional<ThreadsDpi> threadsDpi;
     std::optional<std::size_t> capacity;
     bool unboundedSameSource = false;
@@ -207,6 +212,59 @@ void writeEventContractionStats(std::ostream& output, const EventContractionMetr
            << "\n  }";
 }
 
+// Estimate the exposed part of each remote wait in the initial schedule.
+// One task edge may carry several values. Credit each producer at most once
+// per wait and report candidates individually, never a sum of their costs.
+void writeRemoteProducers(std::ostream& output, const Schedule& schedule, const MTaskSchedule& plan) {
+    const auto cores = schedule.simThreads / schedule.cacheGroups;
+    std::vector<std::vector<std::size_t>> lanes(plan.simThreads);
+    std::vector<std::size_t> owner(schedule.nodes.size());
+    std::vector<uint64_t> finish(plan.tasks.size()), available(plan.simThreads);
+    std::vector<std::vector<std::size_t>> blockers(plan.tasks.size());
+    for (const auto& task : plan.tasks) {
+        auto& start = available[task.thread];
+        auto ready = start;
+        for (const auto& wait : task.waits) {
+            const auto id = lanes[wait.thread].at(wait.step - 1);
+            if (wait.thread / cores != task.thread / cores && finish[id] > start)
+                blockers[task.id].push_back(id);
+            ready = std::max(ready, finish[id]);
+        }
+        start = finish[task.id] = ready + task.cost;
+        lanes[task.thread].push_back(task.id);
+        for (auto u : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
+            owner[u] = task.id;
+    }
+    std::vector<std::pair<NodeId, std::size_t>> hits;
+    for (const auto& row : schedule.boundaries) {
+        if (row.producer == noNode) continue;
+        const auto source = owner[row.producer];
+        for (auto reader : row.consumers) {
+            const auto dest = owner[reader];
+            if (std::ranges::find(blockers[dest], source) != blockers[dest].end())
+                hits.emplace_back(row.producer, dest);
+        }
+    }
+    std::ranges::sort(hits);
+    hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
+    std::vector<std::size_t> counts(owner.size());
+    std::vector<NodeId> ranked;
+    for (const auto& hit : hits)
+        if (!counts[hit.first]++) ranked.push_back(hit.first);
+    const auto n = std::min<std::size_t>(8, ranked.size());
+    std::ranges::partial_sort(ranked, ranked.begin() + n, [&](auto a, auto b) {
+        return counts[a] == counts[b] ? a < b : counts[a] > counts[b];
+    });
+    output << ",\n  \"cross_group_raw_blockers\": [";
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto u = ranked[i];
+        output << (i ? ", " : "") << "{\"producer\": " << u << ", \"task\": " << owner[u]
+               << ", \"members\": " << schedule.nodes[u].members.size()
+               << ", \"exposed_waits\": " << counts[u] << "}";
+    }
+    output << "]";
+}
+
 void writeStats(const std::filesystem::path& path, const Graph& graph, const Schedule& schedule, const Stats& stats,
                 bool crossNodeValues)
 {
@@ -233,7 +291,37 @@ void writeStats(const std::filesystem::path& path, const Graph& graph, const Sch
         for (auto node : schedule.compute) cost += computeNodeCost(graph, schedule.nodes[node]);
         output << ",\n  \"compute_cost\": " << cost;
     }
+    if (const auto& cut = schedule.stateCut) {
+        output << ",\n  \"state_cut\": {\"slices\": " << cut->sliceCount()
+               << ", \"copies\": " << cut->copies << ", \"exports\": " << cut->exports
+               << ", \"remote_bits\": " << cut->remoteBits << ", \"cross_group_bits\": " << cut->crossGroupBits
+               << ", \"fixed_cost\": " << schedule.fixedCost << ", \"closure\": [";
+        for (std::size_t a = 0; a < cut->closure.size(); ++a) output << (a ? ", " : "") << cut->closure[a];
+        output << "]}";
+    }
     if (const auto& plan = schedule.mtasks) {
+        const auto cores = schedule.simThreads / schedule.cacheGroups;
+        std::size_t remote = 0;
+        std::vector<std::size_t> home(schedule.nodes.size());
+        for (const auto& task : plan->tasks) {
+            for (const auto& wait : task.waits)
+                remote += task.thread / cores != wait.thread / cores;
+            for (auto i = task.slotBegin; i < task.slotBegin + task.slotCount; ++i)
+                home[schedule.compute[i]] = task.thread / cores;
+        }
+        std::size_t war = 0, raw = 0;
+        for (const auto& state : schedule.states)
+            for (auto reader : state.readers)
+                for (auto writer : state.writers)
+                    war += home[reader] != home[writer];
+        for (const auto& row : schedule.boundaries)
+            if (row.producer != noNode)
+                for (auto reader : row.consumers)
+                    raw += home[row.producer] != home[reader];
+        output << ",\n  \"cross_group_war_pairs\": " << war << ", \"cross_group_raw_pairs\": " << raw;
+        output << ",\n  \"cache_groups\": " << schedule.cacheGroups
+               << ", \"group_cores\": " << cores << ", \"cross_group_waits\": " << remote;
+        if (schedule.cacheGroups > 1) writeRemoteProducers(output, schedule, *plan);
         output << ",\n  \"mtask_schedule\": {\"sim_threads\": " << plan->simThreads
                << ", \"tasks\": " << plan->tasks.size() << ", \"total_cost\": " << plan->totalCost
                << ", \"critical_path_cost\": " << plan->criticalPathCost
@@ -353,7 +441,18 @@ public:
                 annotateDecoders(result);
                 return result;
             }
-            auto& graph = selectGraph();
+            auto& source = selectGraph();
+            const auto workspaceKey = event_staged::demandKey(source);
+            if (options_.step == Step::Cones) {
+                eraseSessionValue(workspaceKey);
+                eraseSessionValue(event_staged::planSessionKey(source));
+                if (options_.inMemory && options_.partitionMode == PartitionMode::EventTwoLayer && demandEnabled()) {
+                    setSessionValue(workspaceKey, event_staged::DemandWorkspace{
+                        design().instanceId(), design().revision(), std::shared_ptr<Design>(new Design(design().clone()))}, "grhsim.partition.demand");
+                }
+            }
+            auto* workspace = getSessionValue<event_staged::DemandWorkspace>(workspaceKey);
+            auto& graph = workspace ? workspace->graph(source) : source;
             if (graph.metadata(simplify::importMetadata) != AttributeValue(true) ||
                 graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged"))) {
                 if (options_.step == Step::VerifyPlan)
@@ -401,14 +500,16 @@ public:
                     schedule.partitionMode == PartitionMode::EventTwoLayer && schedule.capacity > 1);
                 checkEventConfiguration(schedule.partitionMode, schedule.capacity, schedule.eventContract,
                                         options_.activityDrivenOutputs);
+                if (options_.inMemory && schedule.partitionMode == PartitionMode::EventTwoLayer)
+                    schedule.demand = planDemand(graph);
                 schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel,
                                                schedule.partitionMode == PartitionMode::EventTwoLayer);
                 eraseSessionValue(key);
                 if (options_.inMemory) {
                     eraseSessionValue(key + "/effect-census");
                     graph.eraseMetadata(checkpointMetadata);
-                    setSessionValue(key, SessionSchedule{design().instanceId(), graph.id(),
-                                    design().revision(), std::move(schedule)}, "grhsim.partition.schedule");
+                    setSessionValue(key, SessionSchedule{graph.owner().instanceId(), graph.id(),
+                                    graph.owner().revision(), std::move(schedule)}, "grhsim.partition.schedule");
                 } else {
                     publishSchedule(graph, schedule);
                 }
@@ -451,7 +552,12 @@ public:
                         mode != PartitionMode::Adjacent && mode != PartitionMode::Graph)
                         throw std::invalid_argument("Stage-two partition profiles require adjacent or graph mode");
                     const bool legacy = mode == PartitionMode::Legacy;
-                    auto fixedCost = options_.fixedCost.value_or(legacy ? defaultFixedCost : costPartitionFixedCost);
+                    auto defaultCost = legacy ? defaultFixedCost : costPartitionFixedCost;
+                    // Amortize dispatch over larger boxes when the exact wake
+                    // sets are available. Keep more independent work for MT.
+                    if (eventContract && options_.exactWakeSources && options_.sameActivity && !guideModel.sampleCount())
+                        defaultCost = schedule.simThreads == 1 ? serialEventFixedCost : parallelEventFixedCost;
+                    auto fixedCost = options_.fixedCost.value_or(defaultCost);
                     if (legacy && options_.legacyFixedCost &&
                         !parseNonnegative(*options_.legacyFixedCost, fixedCost))
                         throw std::invalid_argument("Invalid GRHSIM_PARTITION_FIXED_COST: " + *options_.legacyFixedCost);
@@ -526,9 +632,24 @@ public:
                     }
                     if (options_.duplication.epsilon > 0)
                         splitEventWriteData(graph, schedule, options_.duplication.epsilon, options_.threads, keepDeclaredSymbols());
+                    if (options_.stateCut && cached && mode == PartitionMode::EventTwoLayer && !guideModel.sampleCount() &&
+                        !options_.clusterCopies && !semanticOwnership.is_open() && !schedule.stateCut) {
+                        cutStateCones(graph, schedule, options_.threads);
+                        if (schedule.stateCut && !options_.fixedCost && schedule.exactWakeSources && schedule.sameActivity)
+                            schedule.fixedCost = serialEventFixedCost;
+                    }
                     partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr,
                                    guideModel, semanticOwnership.is_open() ? &semanticOwnership : nullptr,
                                    keepDeclaredSymbols());
+                    if (options_.clusterCopies && !semanticOwnership.is_open() && !guideModel.sampleCount()) {
+                        const auto added = replicateClusterInputs(graph, schedule, options_.threads,
+                                                                  options_.clusterCopies, keepDeclaredSymbols());
+                        if (added) {
+                            partitionGraph(graph, schedule, options_.threads, nullptr, guideModel, nullptr,
+                                           keepDeclaredSymbols());
+                            info(graph, "replicated cluster inputs=" + std::to_string(added));
+                        }
+                    }
                     if (semanticOwnership.is_open()) {
                         semanticOwnership.close();
                         if (!semanticOwnership)
@@ -734,7 +855,7 @@ public:
                     break;
             }
             if (cached) {
-                cached->revision = design().revision();
+                cached->revision = graph.owner().revision();
                 result.changed = options_.step != Step::Duplicate ||
                                  static_cast<bool>(schedule.duplicateMetrics);
             } else {
@@ -758,7 +879,12 @@ private:
     }
 
     void configureThreads(Schedule& schedule, PartitionMode mode) const {
-        const auto count = options_.simThreads.value_or(schedule.simThreads);
+        const auto groups = options_.cacheGroups.value_or(schedule.cacheGroups);
+        const auto count = options_.simThreads.value_or(options_.groupCores ?
+            groups * *options_.groupCores : schedule.simThreads);
+        if (count > 256 || count % groups || (options_.groupCores && count / groups != *options_.groupCores))
+            throw std::invalid_argument("Expected sim-threads = cache-groups * group-cores <= 256");
+        schedule.cacheGroups = groups;
         if (count > 1 && mode != PartitionMode::EventTwoLayer)
             throw std::invalid_argument("-sim-threads > 1 requires -partition-mode=event-two-layer");
         schedule.simThreads = count;
@@ -803,6 +929,7 @@ private:
         if (result.failed)
             return;
         if (!options_.checkpoint.empty()) {
+            if (&graph.owner() != &design()) throw std::invalid_argument("Task demand requires in-memory scheduling");
             if (!authoritative)
                 throw std::invalid_argument("Stage-two checkpoint requires the verifier for its partition mode");
             if (cached)
@@ -811,7 +938,7 @@ private:
             result.artifacts.push_back(options_.checkpoint.string());
         }
         if (cached && authoritative) {
-            cached->revision = design().revision();
+            cached->revision = graph.owner().revision();
             cached->verified = true;
         }
     }
@@ -895,7 +1022,7 @@ private:
                 if (result.failed)
                     return nullptr;
             }
-            setSessionValue(key, event_staged::SessionPlan{&design(), graph.id(), design().revision(),
+            setSessionValue(key, event_staged::SessionPlan{&graph.owner(), graph.id(), graph.owner().revision(),
                                                           std::move(schedule)},
                             "grhsim.partition.plan");
             plan = getSessionValue<event_staged::SessionPlan>(key);
@@ -971,15 +1098,20 @@ private:
         if (!plan)
             return;
         const auto& options = options_.shape;
+        if (plan->schedule.stateCut && (options.dynamicCounts || options.sampleState || !options.elidePerfCounters)) {
+            // Instrumentation can be requested after merge. Rebuild the full
+            // dependency DAG, including WAR, before choosing adaptive tasks.
+            plan->schedule.stateCut.reset();
+            partitionGraph(graph, plan->schedule, options_.threads);
+            if (plan->local) plan->local = buildLocalPlan(graph, plan->schedule, options_.local, options_.threads);
+        }
         const bool segmentLargeSupernodes = options.segmentLargeSupernodes.value_or(
             plan->schedule.partitionMode == PartitionMode::EventTwoLayer);
-        const auto segmentMaxOps = options.segmentMaxOps.value_or(
-            plan->schedule.partitionMode == PartitionMode::EventTwoLayer ? 4096 : options.maxFunctionOps);
-        plan->shape = planShape(design(), graph, plan->schedule, options_.threads, options.maxFunctionOps,
+        plan->shape = planShape(graph.owner(), graph, plan->schedule, options_.threads, options.maxFunctionOps,
                                 options.dynamicCounts, plan->local ? &*plan->local : nullptr,
                                 options.preciseRoundContinuation, options.activityWordRegisters,
                                 options.elidePerfCounters, segmentLargeSupernodes, options.sampleState,
-                                segmentMaxOps, options.dispatch == emit::ComputeDispatch::GsimByte, options.backdoor,
+                                options.segmentMaxOps, options.dispatch == emit::ComputeDispatch::GsimByte, options.backdoor,
                                 options_.top);
         if (plan->schedule.partitionMode == PartitionMode::EventTwoLayer) {
             const auto& shape = *plan->shape;
@@ -1081,12 +1213,13 @@ private:
         if (result.failed)
             return;
         if (!options_.checkpoint.empty()) {
+            if (&graph.owner() != &design()) throw std::invalid_argument("Task demand requires in-memory scheduling");
             if (std::ranges::find(graph.metadata(), checkpointMetadata, &AttrKV::key) ==
                 graph.metadata().end())
                 publishSchedule(graph, plan.schedule);
             simplify::writeCheckpoint(design(), {graph.symbol()}, options_.checkpoint);
             result.artifacts.push_back(options_.checkpoint.string());
-            plan.revision = design().revision();
+            plan.revision = graph.owner().revision();
         }
         plan.verified = true;
     }
@@ -1205,6 +1338,8 @@ bool applySkeletonOption(SkeletonOptions& options, std::string_view key, std::st
     const auto maximum = std::numeric_limits<std::size_t>::max();
     if (key == "-max-function-ops")
         return parsePositive(value, options.maxFunctionOps, maximum);
+    if (key == "-max-tu-bytes")
+        return parsePositive(value, options.maxTuBytes, maximum);
     if (key == "-max-tu-functions")
         return parsePositive(value, options.maxTuFunctions, maximum);
     if (key == "-max-eval-rounds")
@@ -1272,6 +1407,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             else options.unboundedWrites = true;
             continue;
         }
+        if (argument == "-state-cut" && options.step == Step::Partition && seen.insert(key).second) {
+            options.stateCut = true;
+            continue;
+        }
         if (argument == "-exact-wake-sources" && options.step == Step::Partition && seen.insert(key).second) {
             options.exactWakeSources = true;
             continue;
@@ -1324,6 +1463,14 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             }
             if (options.step == Step::Cones || options.step == Step::Partition) {
                 std::size_t count = 0;
+                if (key == "-cache-groups" && parsePositive(value, count, 256)) {
+                    options.cacheGroups = count;
+                    continue;
+                }
+                if (key == "-group-cores" && parsePositive(value, count, 256)) {
+                    options.groupCores = count;
+                    continue;
+                }
                 if (key == "-sim-threads" && parsePositive(value, count, 256)) {
                     options.simThreads = count;
                     continue;
@@ -1385,6 +1532,9 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                     continue;
                 }
             }
+            if (key == "-cluster-copies" && options.step == Step::Partition &&
+                parseNonnegative(value, options.clusterCopies, INT64_MAX))
+                continue;
             if (key == "-epsilon" && (options.step == Step::Duplicate || options.step == Step::Partition)) {
                 const auto end = value.data() + value.size();
                 auto& epsilon = options.duplication.epsilon;
@@ -1494,6 +1644,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             throw std::invalid_argument(std::string("Invalid ") + name + ": " + value);
         };
         try {
+            options.stateCut = options.stateCut || enabled("WOLVRIX_GRHSIM_STATE_CUT");
             options.requirePublicationSaving = enabled("GRHSIM_PARTITION_REQUIRE_PUBLICATION_SAVING");
             options.activityReservePrivate = enabled("GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE");
             options.expressionCapacity = enabled("GRHSIM_PARTITION_EXPRESSION_CAPACITY");

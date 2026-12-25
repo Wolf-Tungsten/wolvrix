@@ -156,6 +156,7 @@ public:
 
 private:
     friend class Graph;
+    void retireAllNodes();
     void pruneErasedOperations(SemanticId id, std::span<const uint8_t> liveOperations,
                                std::size_t expected);
     uint32_t storeName(std::string_view name);

@@ -207,8 +207,13 @@ namespace wolvrix::lib::core
         void appendQuotedString(JsonOutput &out, std::string_view text)
         {
             out.push_back('"');
-            for (char c : text)
+            std::size_t begin = 0;
+            for (std::size_t i = 0; i < text.size(); ++i)
             {
+                const auto c = static_cast<unsigned char>(text[i]);
+                if (c >= 0x20 && c != '"' && c != '\\') continue;
+                if (begin < i) out.append(text.substr(begin, i - begin));
+                begin = i + 1;
                 switch (c)
                 {
                 case '"':
@@ -232,20 +237,15 @@ namespace wolvrix::lib::core
                 case '\t':
                     out.append("\\t");
                     break;
-                default:
-                    if (static_cast<unsigned char>(c) <= 0x1f)
-                    {
-                        char buf[7];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
-                        out.append(buf);
-                    }
-                    else
-                    {
-                        out.push_back(c);
-                    }
+                default: {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out.append(buf);
                     break;
                 }
+                }
             }
+            if (begin < text.size()) out.append(text.substr(begin));
             out.push_back('"');
         }
 

@@ -349,6 +349,18 @@ void testNodeEdits() {
     graph.setOpSemanticIds(op, std::array{shared, next});
     graph.setValueSemanticIds(input, std::array{shared, next});
     graph.addSemanticBoundaryUse({shared, next, input, op, 0, "data"});
+    // Exercise the larger target row before any source-index query.
+    for (unsigned i = 0; i < 300; ++i) {
+        auto src = graph.addSemanticNode({0, tree.root(), "source_" + std::to_string(i), {}, {}});
+        graph.addSemanticBoundaryUse({src, next, {}, {}, 0, "data"});
+        graph.addSemanticBoundaryUse({src, next, {}, {}, 0, "data"});
+    }
+    graph.addSemanticBoundaryUse({shared, next, input, op, 0, "data"});
+    graph.addSemanticBoundaryUse({shared, next, result, {}, 0, "data"});
+    graph.addSemanticBoundaryUse({shared, next, result, {}, 0, "data"});
+    require(graph.semanticBoundaryUsesForNode(next).size() == 302 &&
+            graph.semanticBoundaryUsesForValue(result).size() == 1,
+            "large boundary target lost a source or accepted a duplicate");
     SemanticBinding binding;
     binding.semantic = shared;
     binding.value = input;
@@ -356,9 +368,15 @@ void testNodeEdits() {
     graph.addSemanticBinding(binding);
     require(graph.semanticBoundaryUsesForOperation(op).size() == 1 &&
             graph.semanticBoundaryUsesForValue(input).size() == 1 &&
-            graph.semanticBoundaryUseIndicesForSource(shared).size() == 1, "missing boundary indexes");
+            graph.semanticBoundaryUseIndicesForSource(shared).size() == 2, "missing boundary indexes");
     const auto all = tree.nodeIds();
+    const auto rows = graph.semanticBoundaryUses().size();
+    require(tree.findNode(tree.root(), "next") == next, "missing indexed name before bulk removal");
     require(graph.replaceSemanticNodes(all, {}).empty() && !tree.size(), "bulk deletion retained Nodes");
+    require(graph.semanticBoundaryUses().size() == rows && !tree.findNode(tree.root(), "next"),
+            "bulk deletion lost row identities or retained a name");
+    for (const auto& use : graph.semanticBoundaryUses())
+        require(!use.source && !use.target, "bulk deletion left a live boundary");
     require(graph.opSemanticIds(op).empty() && graph.valueSemanticIds(input).empty() &&
             graph.semanticBindings().empty() && graph.semanticBoundaryUsesForOperation(op).empty() &&
             graph.semanticBoundaryUsesForValue(input).empty() && graph.semanticBoundaryUsesForNode(next).empty() &&
@@ -366,6 +384,18 @@ void testNodeEdits() {
     const auto fresh = graph.addSemanticNode({0, tree.root(), "next", {op}, {result}});
     require(fresh > next && tree.operations(fresh).size() == 1 && tree.anchors(fresh).size() == 1,
             "bulk deletion reused a retired identity or lost new memberships");
+    const auto sink = graph.addSemanticNode({0, tree.root(), "new_sink", {}, {}});
+    graph.addSemanticBoundaryUse({fresh, sink, input, op, 0, "data"});
+    require(graph.semanticBoundaryUsesForOperation(op).size() == 1 &&
+            graph.semanticBoundaryUsesForValue(input).size() == 1 &&
+            graph.semanticBoundaryUsesForNode(sink).size() == 1 &&
+            graph.semanticBoundaryUseIndicesForSource(fresh).size() == 1 &&
+            graph.semanticBoundaryUseIndicesForSource(fresh).front() == rows &&
+            tree.findNode(tree.root(), "next") == fresh, "stale indexes after rebuilding semantic boundaries");
+    rejected = false;
+    try { tree.importNode(next, tree.root(), "old_id"); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "bulk deletion allowed reuse of an old identity");
     valid(graph);
 }
 

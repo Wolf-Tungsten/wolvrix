@@ -15,9 +15,7 @@ namespace wolvrix::lib::transform
         std::size_t partitionCount = 2;
         double imbalanceFactor = 0.015;
         std::string workDir = ".";
-        std::string partitioner = "mt-kahypar";
-        std::string mtKaHyParPreset = "deterministic-quality";
-        std::size_t mtKaHyParThreads = 0;
+        std::string partitioner = "native";
         bool keepIntermediateFiles = false;
     };
 

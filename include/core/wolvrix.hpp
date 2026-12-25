@@ -709,6 +709,8 @@ public:
 private:
     friend class GraphStore;
     friend class Graph;
+    friend class AttrRange;
+    std::string_view attributeKey(RecordId id) const;
     RecordId internIntListAttribute(std::string_view key, std::span<const int64_t> values);
     void replaceAttribute(RecordId target, RecordId replacement);
     struct SrcLocHash {
@@ -1511,6 +1513,9 @@ public:
     OperationId findOperation(SymbolId symbol) const noexcept;
     ValueId findValue(std::string_view symbol) const;
     OperationId findOperation(std::string_view symbol) const;
+    // Resolve an operation name stored as a string attribute. A missing
+    // attribute or an unbound name has no target.
+    OperationId referencedOperation(OperationId user, std::string_view key) const;
     SymbolId valueSymbol(ValueId value) const noexcept;
     SymbolId operationSymbol(OperationId op) const noexcept;
     int32_t valueWidth(ValueId value) const;
@@ -1708,6 +1713,7 @@ private:
         BoundaryOperationIndex = 1u << 3,
     };
     void indexSemanticBoundaryUses(uint8_t mask) const;
+    void clearSemanticBoundaryIndexes() noexcept;
     void eraseSemanticBoundaryUse(std::size_t index);
     void eraseSemanticBoundaryUses(SemanticId node);
     void eraseSemanticBoundaryUses(ValueId value);

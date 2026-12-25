@@ -9,6 +9,7 @@
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -80,11 +81,139 @@ void checkPlan() {
     };
     static constexpr std::uint32_t inputs[] = {0, 2, 1, 4, 3};
     ThreadPool pool(GRHSIM_SIM_THREADS);
+    std::array<std::uint8_t, 18> dst{}, src{};
+    dst.fill(1);
+    src.fill(2);
+    src[9] = 0;
+    Sync<true>::drain<15>(dst.data() + 1, src.data() + 1);
+    for (unsigned i = 0; i < src.size(); ++i) {
+        const bool inside = i && i < 16;
+        require(dst[i] == (inside && i != 9 ? 3 : 1));
+        require(src[i] == (inside ? 0 : 2));
+    }
     ComputePlan plan;
     Values blocked;
     blocked.forceBypass = true;
     require(plan.run(pool, &blocked, 0, tasks, inputs));
     require(blocked.joined == 2 && blocked.right == 1 && blocked.chained == 1 && blocked.tail == 1);
+    // Alternate lanes across several progress lines. Exercise an exception
+    // before the last publication, then reuse the pool for a shorter plan.
+    struct Chain {
+        unsigned current, fail;
+        bool again = true;
+        std::array<unsigned, GRHSIM_SIM_THREADS> committed{};
+    };
+    constexpr auto commit = [](void* p, std::uint32_t lane) {
+        auto& c = *static_cast<Chain*>(p);
+        require(c.current == 32);
+        ++c.committed[lane];
+        return !c.again && lane == 1;
+    };
+    std::array<ComputePlan::Task, 32> chain{};
+    std::array<std::uint32_t, 31> edges{};
+    for (unsigned i = 0; i < chain.size(); ++i) {
+        chain[i] = {[](void* p) {
+            auto& c = *static_cast<Chain*>(p);
+            if (c.current == c.fail) throw std::logic_error("chain");
+            return ++c.current == 32 && c.again;
+        }, i % 2, i};
+        if (i) edges[i - 1] = i - 1;
+    }
+    ComputePlan longer;
+    // Exercise both sides of a two-group cut before and after resampling.
+    if (pool.cacheGroupSize() && 2 * pool.cacheGroupSize() == GRHSIM_SIM_THREADS) {
+        // All tasks start on one lane. After calibration the measured load
+        // must spill across groups, even though no static edge crosses them.
+        static thread_local unsigned currentLane;
+        pool.run(1, [](void*, std::uint32_t lane) {
+            currentLane = lane;
+            return false;
+        }, nullptr);
+        struct Distribution {
+            std::array<unsigned, GRHSIM_SIM_THREADS> count{};
+        };
+        std::array<ComputePlan::Task, 64> independent;
+        independent.fill({[](void* ptr) {
+            ++static_cast<Distribution*>(ptr)->count[currentLane];
+            return false;
+        }, 0, 0});
+        ComputePlan migrating;
+        for (unsigned i = 0; i <= 256; ++i) {
+            Distribution dist;
+            require(!migrating.run(pool, &dist, 512 + i, independent, {}));
+            unsigned first = 0, second = 0;
+            for (unsigned t = 0; t < dist.count.size(); ++t)
+                (t < pool.cacheGroupSize() ? first : second) += dist.count[t];
+            require(first + second == independent.size());
+            if (i < 256) require(!second);
+            else require(first && second);
+        }
+
+        auto across = chain;
+        for (auto& task : across) task.home *= pool.cacheGroupSize();
+        // A remote consumer and a local sibling both need the producer.
+        // The join must observe both paths after measured reordering.
+        struct Fork {
+            unsigned input, shared = 0, local = 0, remote = 0, joined = 0;
+        };
+        const auto other = static_cast<std::uint32_t>(pool.cacheGroupSize());
+        const ComputePlan::Task fork[] = {
+            {[](void* p) {
+                 auto& v = *static_cast<Fork*>(p);
+                 v.shared = v.input;
+                 return false;
+             }, 0, 0},
+            {[](void* p) {
+                 auto& v = *static_cast<Fork*>(p);
+                 v.local = v.shared + 1;
+                 return false;
+             }, 0, 1},
+            {[](void* p) {
+                 auto& v = *static_cast<Fork*>(p);
+                 v.remote = 2 * v.shared;
+                 return false;
+             }, other, 2},
+            {[](void* p) {
+                 auto& v = *static_cast<Fork*>(p);
+                 v.joined = v.local + v.remote;
+                 return false;
+             }, other, 4},
+        };
+        constexpr std::uint32_t predecessors[] = {0, 0, 1, 2};
+        ComputePlan branched;
+        for (unsigned i = 1; i <= 260; ++i) {
+            Fork v{i};
+            require(!branched.run(pool, &v, 32767 + i, fork, predecessors));
+            require(v.joined == 3 * i + 1);
+        }
+        ComputePlan paired;
+        for (unsigned i = 0; i < 258; ++i) {
+            Chain c{0, 32, false};
+            require(paired.run(pool, &c, 32768 + i, across, edges, commit));
+            for (auto count : c.committed) require(count == 1);
+        }
+    }
+    for (auto fail : {16U, 29U, 32U}) {
+        Chain c{0, fail};
+        try {
+            require(longer.run(pool, &c, 0, chain, edges, commit));
+            require(c.current == 32 && c.fail == 32);
+        } catch (const std::logic_error& error) {
+            require(c.current == fail && c.fail < 32 && std::string_view(error.what()) == "chain");
+        }
+        // Only an exception cancels a commit. The last Compute step can
+        // request another round even when no commit requests one.
+        for (auto count : c.committed) require(count == (fail == 32 ? 1U : 0U));
+    }
+    // Exercise a parked pool, the sampling path, and the commit reduction.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    for (auto eval : {1U, 32768U}) {
+        for (bool again : {false, true}) {
+            Chain c{0, 32, again};
+            require(longer.run(pool, &c, eval, chain, edges, commit));
+            for (auto count : c.committed) require(count == 1);
+        }
+    }
     for (unsigned i = 0; i < 410; ++i) {
         Values values;
         values.fail = i == 0 || i == 259 || i == 350;
@@ -214,12 +343,33 @@ int main(int argc, char**) {
         }
         if (i == 1343) {
             model->configure_waveform(false);
+            using Status = GrhSIM_top::BackdoorStatus;
+            std::array<std::uint32_t, 12> ids;
+            ids.fill(UINT32_MAX);
+            std::ifstream index("backdoor-index.tsv");
+            std::string row;
+            while (std::getline(index, row))
+                for (unsigned j = 0; j < lanes.size(); ++j)
+                    if (row.find("\ttop.q" + std::to_string(j) + "\t") != row.npos)
+                        ids[j] = static_cast<std::uint32_t>(std::stoul(row));
+            const auto checkLanes = [&] {
+                for (unsigned j = 0; j < lanes.size(); ++j) {
+                    std::uint64_t value[1]{};
+                    require(model->backdoor_read_logic(ids[j], value) == Status::ok && value[0] == lanes[j]);
+                }
+            };
+            checkLanes();
             std::vector<unsigned char> image;
             model->save_snapshot([&](void* p, std::size_t size) {
                 auto* first = static_cast<unsigned char*>(p);
                 image.insert(image.end(), first, first + size);
             });
             if (argc > 1) {
+                std::uint64_t sentinel[]{~lanes.front()};
+                require(model->backdoor_write_logic(ids.front(), sentinel) == Status::ok);
+                std::uint64_t observed[1]{};
+                require(model->backdoor_read_logic(ids.front(), observed) == Status::ok &&
+                        observed[0] == sentinel[0]);
                 model.reset();
                 model = std::make_unique<GrhSIM_top>();
                 model->init();
@@ -230,6 +380,7 @@ int main(int argc, char**) {
                     pos += size;
                 });
                 require(pos == image.size());
+                checkLanes();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }

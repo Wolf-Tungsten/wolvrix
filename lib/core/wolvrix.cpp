@@ -503,16 +503,31 @@ namespace wolvrix::lib::core
         return false;
     }
 
+    std::string_view GraphPayload::attributeKey(RecordId id) const
+    {
+        if (id == 0 || id >= attrKeys_.size()) throw std::out_of_range("GraphStore attribute id");
+        return string(attrKeys_[id]);
+    }
+
     AttrRef AttrRange::const_iterator::operator*() const
     {
         if (!payload_) return AttrRef(attrs_[index_].key, &attrs_[index_].value);
         const uint32_t id = records_[index_];
-        return AttrRef(payload_->string(payload_->attribute(id).key), AttrValueView(payload_, id));
+        return AttrRef(payload_->attributeKey(id), AttrValueView(payload_, id));
     }
 
     std::optional<AttrRef> AttrRange::find(std::string_view key) const noexcept
     {
-        for (const auto attr : *this) if (attr.key() == key) return attr;
+        // Search the key column without touching tags or variable-length payloads.
+        if (payload_) {
+            for (const auto id : records_) {
+                const auto name = payload_->attributeKey(id);
+                if (name == key) return AttrRef(name, AttrValueView(payload_, id));
+            }
+        } else {
+            for (const auto& attr : attrs_)
+                if (attr.key == key) return AttrRef(attr.key, &attr.value);
+        }
         return std::nullopt;
     }
 
@@ -1589,17 +1604,19 @@ namespace wolvrix::lib::core
 
     void GraphStore::reserveOpOperands(OperationId op, std::size_t count)
     {
-        operations_[opIndex(op)].operands.reserve(count);
+        const auto row = opIndex(op);
+        operations_.operands_[row].reserve(count);
+        operations_.operandUseIndices_[row].reserve(count);
     }
 
     void GraphStore::reserveOpResults(OperationId op, std::size_t count)
     {
-        operations_[opIndex(op)].results.reserve(count);
+        operations_.results_[opIndex(op)].reserve(count);
     }
 
     void GraphStore::reserveOpAttrs(OperationId op, std::size_t count)
     {
-        operations_[opIndex(op)].attrs.reserve(count);
+        operations_.attrs_[opIndex(op)].reserve(count);
     }
 
     ValueId GraphStore::addValue(SymbolId sym, int32_t width, bool isSigned, ValueType type,
@@ -1653,15 +1670,15 @@ namespace wolvrix::lib::core
     {
         const std::size_t opIdx = opIndex(op);
         const std::size_t valIdx = valueIndex(value);
-        if (!operations_[opIdx].alive)
+        if (!operations_.alive_[opIdx])
         {
             throw std::runtime_error("OperationId refers to erased operation");
         }
-        if (!values_[valIdx].alive)
+        if (!values_.alive_[valIdx])
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
-        auto &operands = operations_[opIdx].operands;
+        auto &operands = operations_.operands_[opIdx];
         operands.push_back(value);
         addValueUser(value, op, operands.size() - 1);
     }
@@ -1693,16 +1710,16 @@ namespace wolvrix::lib::core
     {
         const std::size_t opIdx = opIndex(op);
         const std::size_t valIdx = valueIndex(value);
-        if (!operations_[opIdx].alive)
+        if (!operations_.alive_[opIdx])
         {
             throw std::runtime_error("OperationId refers to erased operation");
         }
-        if (!values_[valIdx].alive)
+        if (!values_.alive_[valIdx])
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
-        auto data = values_[valIdx];
-        if (data.definingOp.valid())
+        auto& definingOp = values_.definingOp_[valIdx];
+        if (definingOp.valid())
         {
             auto describeValue = [&](ValueId id) -> std::string {
                 if (!id.valid())
@@ -1782,15 +1799,12 @@ namespace wolvrix::lib::core
             message += "; new_def=";
             message += describeOp(op);
             message += "; existing_def=";
-            message += describeOp(data.definingOp);
+            message += describeOp(definingOp);
             throw std::runtime_error(message);
         }
-        data.definingOp = op;
-        if (!data.srcLoc && operations_[opIdx].srcLoc)
-        {
-            data.srcLoc = operations_[opIdx].srcLoc;
-        }
-        operations_[opIdx].results.push_back(value);
+        definingOp = op;
+        if (!values_.srcLoc_[valIdx]) values_.srcLoc_[valIdx] = operations_.srcLoc_[opIdx];
+        operations_.results_[opIdx].push_back(value);
     }
 
     void GraphStore::insertResult(OperationId op, std::size_t index, ValueId value)
@@ -2783,38 +2797,40 @@ namespace wolvrix::lib::core
         throw std::runtime_error("Clearing value symbol is not allowed");
     }
 
+    namespace {
+        template <typename Id>
+        [[noreturn]] void invalidIndex(Id id, GraphId graph, const char* message) {
+            id.assertGraph(graph);
+            throw std::runtime_error(message);
+        }
+    }
+
+    // Unsigned subtraction puts invalid zero IDs past the end. Keep the
+    // detailed graph diagnostics on the exceptional path of every lookup.
     std::size_t GraphStore::valueIndex(ValueId value) const
     {
-        if (!value.valid() || !graphId_.valid() || value.graph != graphId_) [[unlikely]]
-            value.assertGraph(graphId_);
-        const std::size_t index = static_cast<std::size_t>(value.index);
-        if (index > values_.size())
-        {
-            throw std::runtime_error("ValueId out of range");
-        }
-        return index - 1;
+        const auto row = std::size_t(value.index) - 1;
+        if (row < values_.size() && graphId_.valid() && value.graph == graphId_) [[likely]]
+            return row;
+        invalidIndex(value, graphId_, "ValueId out of range");
     }
 
     std::size_t GraphStore::opIndex(OperationId op) const
     {
-        if (!op.valid() || !graphId_.valid() || op.graph != graphId_) [[unlikely]]
-            op.assertGraph(graphId_);
-        const std::size_t index = static_cast<std::size_t>(op.index);
-        if (index > operations_.size())
-        {
-            throw std::runtime_error("OperationId out of range");
-        }
-        return index - 1;
+        const auto row = std::size_t(op.index) - 1;
+        if (row < operations_.size() && graphId_.valid() && op.graph == graphId_) [[likely]]
+            return row;
+        invalidIndex(op, graphId_, "OperationId out of range");
     }
 
     bool GraphStore::valueAlive(ValueId value) const
     {
-        return values_[valueIndex(value)].alive;
+        return values_.alive_[valueIndex(value)];
     }
 
     bool GraphStore::opAlive(OperationId op) const
     {
-        return operations_[opIndex(op)].alive;
+        return operations_.alive_[opIndex(op)];
     }
 
     std::size_t GraphStore::countValueUses(ValueId value, std::optional<OperationId> skipOp) const
@@ -2839,7 +2855,6 @@ namespace wolvrix::lib::core
     void GraphStore::addValueUser(ValueId value, OperationId op, std::size_t operandIndex)
     {
         const std::size_t valIdx = valueIndex(value);
-        op.assertGraph(graphId_);
         if (!values_.alive_[valIdx])
         {
             throw std::runtime_error("ValueId refers to erased value");
@@ -2853,7 +2868,6 @@ namespace wolvrix::lib::core
     void GraphStore::removeValueUser(ValueId value, OperationId op, std::size_t operandIndex)
     {
         const std::size_t valIdx = valueIndex(value);
-        op.assertGraph(graphId_);
         auto &users = valueUsers_[valIdx];
         const auto& indices = operations_.operandUseIndices_[opIndex(op)];
         if (operandIndex < indices.size())
@@ -3645,6 +3659,19 @@ namespace wolvrix::lib::core
         clone.nextInternalValSym_ = nextInternalValSym_;
     }
 
+    void Graph::clearSemanticBoundaryIndexes() noexcept
+    {
+        semanticBoundaryTargets_.clear();
+        semanticBoundarySources_.clear();
+        semanticBoundaryValues_.clear();
+        semanticBoundaryOperations_.clear();
+        semanticBoundaryTargetSlots_.clear();
+        semanticBoundarySourceSlots_.clear();
+        semanticBoundaryValueSlots_.clear();
+        semanticBoundaryOperationSlots_.clear();
+        semanticBoundaryIndexMask_ = 0;
+    }
+
     void Graph::swapMutableContents(Graph& other) noexcept
     {
         static_assert(std::is_nothrow_swappable_v<std::optional<SemanticTree>>);
@@ -3656,15 +3683,7 @@ namespace wolvrix::lib::core
         semanticBindings_.swap(other.semanticBindings_);
         semanticNodeBitSlices_.swap(other.semanticNodeBitSlices_);
         semanticBoundaryUses_.swap(other.semanticBoundaryUses_);
-        semanticBoundaryTargets_.clear();
-        semanticBoundarySources_.clear();
-        semanticBoundaryValues_.clear();
-        semanticBoundaryOperations_.clear();
-        semanticBoundaryTargetSlots_.clear();
-        semanticBoundarySourceSlots_.clear();
-        semanticBoundaryValueSlots_.clear();
-        semanticBoundaryOperationSlots_.clear();
-        semanticBoundaryIndexMask_ = 0;
+        clearSemanticBoundaryIndexes();
         other.semanticBoundaryIndexMask_ = 0;
         semanticBindingValues_.swap(other.semanticBindingValues_);
         semanticBindingOps_.swap(other.semanticBindingOps_);
@@ -3775,7 +3794,7 @@ namespace wolvrix::lib::core
     void Graph::reserveSemanticBoundaryUses(std::size_t count)
     {
         semanticBoundaryUses_.reserve(count);
-        if (semanticBoundaryIndexMask_ & BoundaryTargetIndex) semanticBoundaryTargetSlots_.reserve(count);
+        semanticBoundaryTargetSlots_.reserve(count);
         if (semanticBoundaryIndexMask_ & BoundarySourceIndex) semanticBoundarySourceSlots_.reserve(count);
         if (semanticBoundaryIndexMask_ & BoundaryValueIndex) semanticBoundaryValueSlots_.reserve(count);
         if (semanticBoundaryIndexMask_ & BoundaryOperationIndex) semanticBoundaryOperationSlots_.reserve(count);
@@ -3790,9 +3809,31 @@ namespace wolvrix::lib::core
         if (use.user) { use.user.assertGraph(id()); if (!store_->opAlive(use.user))
             throw std::invalid_argument("Semantic boundary user is not live"); }
         indexSemanticBoundaryUses(BoundaryTargetIndex);
-        if (use.target < semanticBoundaryTargets_.size())
-            for (const auto row : semanticBoundaryTargets_[use.target])
+        if (use.target < semanticBoundaryTargets_.size()) {
+            // Many independent sources can feed a single large sink. Select
+            // the shorter posting list without changing insertion order.
+            std::span<const std::size_t> candidates = semanticBoundaryTargets_[use.target];
+            if (candidates.size() >= 64 && use.user &&
+                (candidates.size() >= 256 || (semanticBoundaryIndexMask_ & BoundaryOperationIndex))) {
+                // The same source/target pair can carry thousands of different
+                // operands. Use the referencing operation to distinguish them.
+                indexSemanticBoundaryUses(BoundaryOperationIndex);
+                const auto it = semanticBoundaryOperations_.find(use.user.index);
+                if (it == semanticBoundaryOperations_.end()) candidates = {};
+                else if (it->second.size() < candidates.size()) candidates = it->second;
+            }
+            if (candidates.size() >= 64 && use.value &&
+                (candidates.size() >= 256 || (semanticBoundaryIndexMask_ & BoundaryValueIndex))) {
+                const auto values = semanticBoundaryUseIndicesForValue(use.value);
+                if (values.size() < candidates.size()) candidates = values;
+            }
+            if (candidates.size() >= 64) {
+                const auto sources = semanticBoundaryUseIndicesForSource(use.source);
+                if (sources.size() < candidates.size()) candidates = sources;
+            }
+            for (const auto row : candidates)
                 if (semanticBoundaryUses_[row] == use) return;
+        }
         if (semanticExchangeObserver_) semanticExchangeObserver_->touch(use.target, false);
         const auto index = semanticBoundaryUses_.size();
         appendIndexedRow(semanticBoundaryTargets_, semanticBoundaryTargetSlots_, use.target, index);
@@ -3840,7 +3881,17 @@ namespace wolvrix::lib::core
         if (target >= semanticBoundaryTargets_.size()) return {};
 
         slang::SmallVector<std::size_t, 4> matches;
-        for (const auto row : semanticBoundaryTargets_[target]) {
+        const auto candidates = semanticBoundaryUseIndicesForValue(value);
+        const auto& targets = semanticBoundaryTargets_[target];
+        if (candidates.size() <= targets.size()) {
+            std::vector<SemanticBoundaryUse> result;
+            for (const auto row : candidates) {
+                const auto& use = semanticBoundaryUses_[row];
+                if (use.source && use.target == target && !use.user) result.push_back(use);
+            }
+            return result;
+        }
+        for (const auto row : targets) {
             const auto& use = semanticBoundaryUses_[row];
             if (use.source && use.value == value && !use.user) matches.push_back(row);
         }
@@ -4465,15 +4516,17 @@ namespace wolvrix::lib::core
             if (hasMembers) {
                 std::ranges::fill(builder.operations_.semantics_, Range{});
                 std::ranges::fill(builder.values_.semantics_, Range{});
-                semanticTree_->clearMembers();
             }
-            for (std::size_t index = 0; index < semanticBoundaryUses_.size(); ++index)
-                eraseSemanticBoundaryUse(index);
+            // No observers or surviving endpoints. Keep row numbers and
+            // inactive rows intact, and discard all reverse indexes at once.
+            for (auto& use : semanticBoundaryUses_)
+                if (use.source && use.target) use.source = use.target = 0;
+            clearSemanticBoundaryIndexes();
             semanticBindings_.clear();
             semanticBindingValues_.clear();
             semanticBindingOps_.clear();
             semanticBindingNodes_.clear();
-            for (const auto id : before) semanticTree_->eraseNode(id);
+            semanticTree_->retireAllNodes();
             return {};
         }
         std::unordered_set<SemanticId> removed, retained;
@@ -6534,6 +6587,25 @@ namespace wolvrix::lib::core
         return findOperation(lookupSymbol(symbol));
     }
 
+    OperationId Graph::referencedOperation(OperationId user, std::string_view key) const
+    {
+        const auto& payload = *store_;
+        const auto row = payload.opIndex(user);
+        if (!payload.operations_.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
+        for (const auto record : payload.operations_.attrs_[row]) {
+            if (payload.string(payload.attrKeys_[record]) != key) continue;
+            if (payload.attrTags_[record] != AttrValueKind::String)
+                throw std::invalid_argument("Wrong attribute type: " + std::string(key));
+            // Payload strings and symbol reservations normally share an
+            // intern pool. A string ID is not itself a symbol ID.
+            const auto id = static_cast<uint32_t>(payload.attrPayloads_[record]);
+            if (payload.stringPool_ != symbols_.stringPool_) return findOperation(payload.string(id));
+            if (id >= symbols_.symbolsByStringId_.size()) return {};
+            return findOperation(symbols_.symbolsByStringId_[id]);
+        }
+        return {};
+    }
+
     SymbolId Graph::valueSymbol(ValueId id) const noexcept
     {
         if (id.graph != graphId_ || !id.index || id.index > store_->values_.size()) return SymbolId::invalid();
@@ -6590,11 +6662,14 @@ namespace wolvrix::lib::core
 
     bool Graph::sameValueType(ValueId lhs, ValueId rhs) const
     {
-        return valueWidth(lhs) == valueWidth(rhs) &&
-               valueSigned(lhs) == valueSigned(rhs) &&
-               valueType(lhs) == valueType(rhs) &&
-               valueDomain(lhs) == valueDomain(rhs) &&
-               std::ranges::equal(valueShape(lhs), valueShape(rhs));
+        const auto a = store_->valueIndex(lhs);
+        const auto b = store_->valueIndex(rhs);
+        const auto& values = store_->values_;
+        if (!values.alive_[a] || !values.alive_[b]) throw std::runtime_error("ValueId refers to erased value");
+        // Both shapes are interned in this graph's topology pool.
+        return values.width_[a] == values.width_[b] && values.isSigned_[a] == values.isSigned_[b] &&
+               values.type_[a] == values.type_[b] && values.domain_[a] == values.domain_[b] &&
+               values.shape_[a] == values.shape_[b];
     }
 
     bool Graph::valueIsInput(ValueId id) const
@@ -6693,8 +6768,9 @@ namespace wolvrix::lib::core
 
     std::span<const ValueUser> Graph::valueUsers(ValueId value) const
     {
-        (void)valueDef(value);
-        return valueUsersSpan(value);
+        const auto row = store_->valueIndex(value);
+        if (!store_->values_.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return store_->valueUsers_[row];
     }
 
 

@@ -13,6 +13,7 @@ using namespace core;
 using Rows = std::vector<int64_t>;
 constexpr int64_t version = 2;
 constexpr int64_t nodeRowMarker = -1;
+constexpr int64_t topologyMarker = -17;
 constexpr int64_t threadsMarker = -2;
 constexpr int64_t eventKindBase = static_cast<int64_t>(NodeKind::Call) + 1;
 constexpr std::string_view epsilonKey = "grhsim.partition.epsilon";
@@ -139,7 +140,8 @@ private:
 void publishSchedule(Graph& graph, const Schedule& schedule)
 {
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
-    if (!schedule.simThreads || schedule.simThreads > 256 || (schedule.simThreads > 1 && !eventTwoLayer) ||
+    if (!schedule.cacheGroups || schedule.simThreads % schedule.cacheGroups || !schedule.simThreads ||
+        schedule.simThreads > 256 || (schedule.simThreads > 1 && !eventTwoLayer) ||
         (schedule.mtasks && (schedule.simThreads == 1 || schedule.mtasks->simThreads != schedule.simThreads)))
         throw std::invalid_argument("Invalid stage-two simulation thread configuration");
     if (schedule.eventContract && !eventTwoLayer)
@@ -231,6 +233,10 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         rows.push_back(encodeNode(copy.destination));
     }
     if (schedule.simThreads > 1 || schedule.threadsDpi != ThreadsDpi::None) {
+        if (schedule.cacheGroups > 1) {
+            rows.push_back(topologyMarker);
+            rows.push_back(schedule.cacheGroups);
+        }
         rows.push_back(threadsMarker);
         rows.push_back(static_cast<int64_t>(schedule.simThreads));
         rows.push_back(static_cast<int64_t>(schedule.threadsDpi));
@@ -518,12 +524,18 @@ Schedule readSchedule(const Graph& graph)
         return boundary;
     });
     result.copies = reader.list<Copy>([&] { return Copy{readOperation(), readOperation(), readNode()}; });
+    if (reader.nextIs(topologyMarker)) {
+        reader.next();
+        result.cacheGroups = reader.size();
+        if (!result.cacheGroups || !reader.nextIs(threadsMarker))
+            throw std::invalid_argument("Invalid cache topology");
+    }
     if (reader.nextIs(threadsMarker)) {
         reader.next();
         result.simThreads = reader.size();
         const auto dpi = reader.size();
         const auto planned = reader.size();
-        if (!result.simThreads || result.simThreads > 256 || dpi > 1 || planned > 1 ||
+        if (result.simThreads % result.cacheGroups || !result.simThreads || result.simThreads > 256 || dpi > 1 || planned > 1 ||
             (result.simThreads > 1 && !eventTwoLayer) || (planned && result.simThreads == 1))
             throw std::invalid_argument("Invalid stage-two simulation thread configuration");
         result.threadsDpi = static_cast<ThreadsDpi>(dpi);

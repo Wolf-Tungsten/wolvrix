@@ -258,15 +258,15 @@ namespace {
     struct StateView {
         const Graph& graph;
         OperationId id;
+        AttrRange attributes = graph.opAttrRange(id);
         OperationKind kind() const { return graph.opKind(id); }
     };
 
     template <typename T>
     std::optional<AttrValueView::Borrowed<T>> attrRef(const StateView& op, std::string_view name)
     {
-        for (const auto& entry : op.graph.opAttrRange(op.id)) {
-            if (entry.key() != name) continue;
-            const auto typed = entry.value().get<T>();
+        if (const auto entry = op.attributes.find(name)) {
+            const auto typed = entry->value().get<T>();
             if (!typed) throw std::runtime_error("Wrong state attribute type: " + std::string(name));
             return typed;
         }
@@ -321,8 +321,8 @@ LogicalType stateLogicalType(const Graph& graph, OperationId declaration)
     const auto signedness = attr<bool>(op, "isSigned");
     if (!width || *width <= 0 || !signedness)
         throw std::invalid_argument("State requires valid width and isSigned attributes");
-    const auto kind = parseValueType(attr<std::string>(op, "valueType").value_or("logic"));
-    const auto domain = parseLogicDomain(attr<std::string>(op, "domain").value_or("4state"));
+    const auto kind = parseValueType(attrRef<std::string>(op, "valueType").value_or("logic"));
+    const auto domain = parseLogicDomain(attrRef<std::string>(op, "domain").value_or("4state"));
     if (!kind || !domain) throw std::invalid_argument("Unknown state kind/domain");
     LogicalType result{*kind, *width, *signedness, *domain,
                        attr<std::vector<int64_t>>(op, "shape").value_or(std::vector<int64_t>{})};
@@ -406,7 +406,7 @@ InitSpec explicitStateInitSpec(const Graph& graph, OperationId declaration)
         validateInitSpec(stateLogicalType(graph, declaration), result);
         return result;
     }
-    for (const auto attr : graph.opAttrRange(declaration))
+    for (const auto attr : op.attributes)
         if (attr.key().starts_with("initSpec"))
             throw std::invalid_argument("Incomplete typed InitSpec attributes");
     return {};

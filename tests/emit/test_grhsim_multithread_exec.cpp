@@ -4,6 +4,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/pass_factory.hpp"
 #include "../../lib/transform/grhsim-partition/effect-census.hpp"
+#include "../../lib/transform/grhsim-event-session.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -58,6 +59,21 @@ void checkBytePublications() {
     const auto change = plan.publishWord(target, 0, {}, {}, "mask", "changed");
     require(change.find("changed << 7") != change.npos && change.find("active_[9]") != change.npos,
             "missing remote change publication");
+    plan.taskBytes.resize(17);
+    plan.byteBySlot.resize(128);
+    for (unsigned i = 0; i < 128; ++i) {
+        const auto part = i >= 76 && i < 80 ? 16 : i / 8;
+        plan.byteBySlot[i] = part;
+        plan.taskBytes[part].mask |= 1u << (i % 8);
+    }
+    plan.taskBytes[9].next = 16;
+    const auto split = plan.markComputeActive(target, {}, 0);
+    require(split.find("Sync<false>::orByte(active_[9], 2U)") != split.npos &&
+            split.find("again |= Sync::orBackwardByte(active_[16], 16U, 16U)") != split.npos &&
+            plan.rearm(76).find("active_[16], 16U") != std::string::npos,
+            "a logical byte must publish and rearm in distinct consumer slots");
+    plan.byteBySlot.clear();
+    plan.taskBytes.clear();
     plan.dynamicCounts = true;
     require(plan.markComputeActive({1, 0x101}, "bits", 0) == "countActive(1, bits);",
             "missing dynamic attempt accounting");
@@ -67,9 +83,9 @@ void checkBytePublications() {
             "unexpected scalar dispatch expansion");
 }
 
-void emitModel(const fs::path& dir, int threads, bool all, bool counts) {
+void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool filters = false) {
     ingest::IngestRequest request;
-    request.sources.push_back({ingest::SourceLanguage::SystemVerilog, fixtures / "design.sv", "test"});
+    request.sources.push_back({ingest::SourceLanguage::SystemVerilog, fixtures / (filters ? "filters.sv" : "design.sv"), "test"});
     request.tops = {"top"};
     auto result = ingest::readSources(request);
     for (const auto& diagnostic : result.diagnostics) std::cerr << diagnostic.message << '\n';
@@ -88,17 +104,44 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts) {
         require(status.success, std::string(name) + " " + message);
     };
     run("hier-flatten", {"-sym-protect=stateful"});
+    if (filters) run("slice-index-const");
     for (auto step : {"two-state", "import", "normalize", "fold", "share", "cheapen", "state"})
         run(std::string("grhsim-simplify-") + step);
     run("grhsim-partition-decode");
     run("grhsim-simplify-verify");
     const auto count = "-sim-threads=" + std::to_string(threads);
-    run("grhsim-partition-cones", {"-partition-mode=event-two-layer", "-capacity=4", count,
+    if (filters) {
+        run("grhsim-partition-cones", {"-partition-mode=event-two-layer", "-capacity=1", "-in-memory", count,
+                                       threads == 16 ? "-cache-groups=2" : "-cache-groups=1"});
+        run("grhsim-partition-coarsen", {"-in-memory"});
+        run("grhsim-partition-merge", {"-in-memory"});
+        run("grhsim-partition-verify-events", {"-in-memory"});
+        run("grhsim-partition-local");
+        run("grhsim-partition-shape", {"-dispatch=gsim-byte", "-elide-perf-counters=1", "-backdoor=1"});
+        run("grhsim-partition-verify-plan");
+        namespace staged = transform::event_staged;
+        const auto& plan = requireSessionValue<staged::SessionPlan>(
+            &session, staged::planSessionKey(*design.findGraph("top")));
+        const auto& a = plan.shape->activity;
+        const auto bothWidths = [](const auto& filters) {
+            return std::ranges::any_of(filters, [](const auto& row) { return row.second.limbs; }) &&
+                   std::ranges::any_of(filters, [](const auto& row) { return !row.second.limbs; });
+        };
+        require(a.leafTables.size() == 16, "missing per-leaf table ranges");
+        require(bothWidths(a.stateFilters) && bothWidths(a.valueFilters), "missing bit or limb filters");
+        run("grhsim-partition-skeleton", {"-dispatch=gsim-byte", "-elide-perf-counters=1"});
+        run("grhsim-emit", {"-output=" + dir.string(), "-backdoor=1"});
+        return;
+    }
+    // Keep enough independent boxes to exercise byte publication on all 16 lanes.
+    run("grhsim-partition-cones", {"-partition-mode=event-two-layer", threads == 16 ? "-capacity=1" : "-capacity=4", count,
+                                   threads == 4 || threads == 16 ? "-cache-groups=2" : "-cache-groups=1",
                                    all ? "-threads-dpi=all" : "-threads-dpi=none"});
     run("grhsim-partition-coarsen");
     run("grhsim-partition-merge");
     run("grhsim-partition-verify-events");
     const auto schedule = partition::readSchedule(*design.findGraph("top"));
+    require(schedule.cacheGroups == (threads == 4 || threads == 16 ? 2 : 1), "lost topology");
     std::cerr << threads << "T slots " << schedule.compute.size() << " NBA "
               << std::ranges::count_if(schedule.states, [](auto& s) { return !s.nba.empty(); }) << '\n';
     require(std::ranges::any_of(schedule.states, [](auto& s) { return !s.nba.empty() && !s.writers.empty(); }),
@@ -125,33 +168,57 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts) {
     require(required.empty(), "missing test register");
     const auto dynamic = counts ? "-dynamic-counts=1" : "-dynamic-counts=0";
     run("grhsim-partition-local");
-    run("grhsim-partition-shape", {"-dispatch=gsim-byte", "-max-function-ops=2", dynamic});
+    run("grhsim-partition-shape", {"-dispatch=gsim-byte", "-max-function-ops=2", "-backdoor=1", dynamic});
     run("grhsim-partition-verify-plan");
     run("grhsim-partition-skeleton", {"-dispatch=gsim-byte", "-max-function-ops=2", dynamic});
-    run("grhsim-emit", {"-output=" + dir.string(), dynamic});
+    run("grhsim-emit", {"-output=" + dir.string(), "-backdoor=1", dynamic});
+    const auto runtime = read(dir / "grhsim_top_runtime.hpp");
+    require(runtime.find("#define GRHSIM_SIM_GROUPS " + std::to_string(schedule.cacheGroups) + "\n") != runtime.npos &&
+            runtime.find("#define GRHSIM_SIM_GROUP_CORES " + std::to_string(threads / schedule.cacheGroups) + "\n")
+                != runtime.npos, "incorrect cache topology macros");
     const auto header = read(dir / "grhsim_top_internal.hpp");
     require(header.find("using Sync = grh_runtime::Sync<(SimThreads > 1)>;") != header.npos,
             "missing unified synchronization policy");
     require((header.find("grh_runtime::ComputePlan ") != header.npos) == (threads > 1), "adaptive plans");
     require((header.find("ThreadPool mt_pool_") != header.npos) == (threads > 1), "pool membership");
-    constexpr std::string_view marker = "static constexpr std::size_t offsets[] = {";
+    constexpr std::string_view marker = " offsets[] = {";
     const auto begin = header.find(marker);
-    require((begin != header.npos) == (threads > 2), "unexpected activity layout");
-    if (threads > 2 && schedule.mtasks) {
+    require((begin != header.npos) == (threads > 1), "unexpected activity layout");
+    if (schedule.mtasks) {
         std::istringstream entries(header.substr(begin + marker.size()));
-        std::set<std::size_t> seen;
-        std::vector<std::size_t> offsets((schedule.compute.size() + 63) / 64 * 8);
+        constexpr std::string_view link = " parts[] = {";
+        const auto pos = header.find(link, begin);
+        require(pos != header.npos, "missing dynamic publication chains");
+        std::istringstream parts(header.substr(pos + link.size()));
+        std::set<std::size_t> seen, lines;
+        const auto padded = (schedule.compute.size() + 63) / 64 * 8;
+        const auto partial = std::ranges::count_if(schedule.mtasks->tasks, [](const auto& t) { return t.slotBegin % 8; });
+        std::vector<std::size_t> offsets(padded + partial), links(offsets.size());
         for (auto& offset : offsets) {
             char comma;
             require((entries >> offset >> comma) && comma == ',' && seen.insert(offset).second,
                     "missing or aliased activity byte");
         }
+        for (auto& part : links) {
+            char comma;
+            require((parts >> part >> comma) && comma == ',', "missing byte part");
+        }
         for (const auto& task : schedule.mtasks->tasks) {
-            const auto first = (task.slotBegin + 7) / 8;
-            const auto end = (task.slotBegin + task.slotCount) / 8;
-            for (auto b = first; b < end; ++b) {
-                require(offsets[first] % 64 == 0 && offsets[b] == offsets[first] + (b - first),
-                        "unaligned or fragmented whole-byte activity span");
+            std::size_t head = 0;
+            for (auto slot = task.slotBegin; slot < task.slotBegin + task.slotCount; ++slot) {
+                auto b = slot / 8;
+                unsigned hops = 0;
+                while (!(links.at(b) & (1u << (slot % 8)))) {
+                    b = links[b] >> 8;
+                    require(b && ++hops < 8, "missing or cyclic activity mask");
+                }
+                if (slot == task.slotBegin) {
+                    head = offsets[b];
+                    require(head % 64 == 0, "task must start on a private cache line");
+                }
+                require(offsets[b] == head + (slot / 8 - task.slotBegin / 8), "fragmented task bytes");
+                if ((slot == task.slotBegin || slot % 8 == 0) && offsets[b] % 64 == 0)
+                    require(lines.insert(offsets[b] / 64).second, "tasks share a physical cache line");
             }
         }
     }
@@ -253,16 +320,15 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts) {
             const auto& owner = schedule.mtasks->tasks.at(std::stoul(code.substr(task + 6)));
             const auto first = std::stoul(code.substr(pos + drain.size()));
             const auto body = code.substr(pos, code.find("\n    }", pos) - pos);
-            const auto loop = body.find("i < ");
+            constexpr std::string_view call = "Sync::drain<";
+            const auto loop = body.find(call);
             require(loop != body.npos, "missing notification loop");
-            const auto size = std::stoul(body.substr(loop + 4));
+            const auto size = std::stoul(body.substr(loop + call.size()));
             require(size && first * 8 >= owner.slotBegin &&
                     (first + size) * 8 <= owner.slotBegin + owner.slotCount,
                     "notification loop includes a shared endpoint or another task");
             const bool second = body.find("auto* src1") != body.npos;
             combined |= second;
-            require(body.find(second ? "dst[i] |= src0[i] | src1[i];" : "dst[i] |= src0[i];") != body.npos,
-                    "missing incoming byte contribution");
             constexpr std::string_view source = "auto* src0 = &grh_incoming_[";
             const auto start = body.find(source);
             require(start != body.npos, "missing first notification source");
@@ -274,7 +340,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts) {
                 const auto index = std::to_string(i);
                 const auto addr = "src" + index + " = &grh_incoming_[" + std::to_string(offset + i * size) + "]";
                 require(body.find(addr) != body.npos &&
-                        body.find("std::memset(src" + index + ", 0, " + std::to_string(size) + ");") != body.npos,
+                        body.find("Sync::drain<" + std::to_string(size) + ">(dst, src" + index + ");") != body.npos,
                         "notification merge and clear ranges differ");
             }
         }
@@ -333,43 +399,60 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts) {
     require((read(dir / "Makefile").find("-pthread") != std::string::npos) == (threads > 1), "thread flags");
 }
 
-void execute(const fs::path& dir, int threads, bool sanitize) {
+void execute(const fs::path& dir, int threads, bool sanitize, bool filters = false) {
+    const auto runner = (fixtures / (filters ? "filters.cpp" : "runner.cpp")).string();
     std::ofstream makefile(dir / "runner.mk");
     makefile << "include Makefile\n"
              << "CPPFLAGS += -I" WOLVRIX_MT_FST_INCLUDE " -I.\n"
              << (threads > 1 ? "CPPFLAGS += -DPARALLEL_MODEL\n" : "")
              << "CXXFLAGS += " << (sanitize ? "-fsanitize=thread -O1 -g" : "") << "\n"
-             << "runner: $(ARCHIVE) " << (fixtures / "runner.cpp").string() << "\n"
-             << "\t$(CXX) $(CPPFLAGS) $(CXXFLAGS) " << (fixtures / "runner.cpp").string()
+             << "runner: $(ARCHIVE) " << runner << "\n"
+             << "\t$(CXX) $(CPPFLAGS) $(CXXFLAGS) " << runner
              << " $(ARCHIVE) " WOLVRIX_MT_FST_LIBRARY " -lz -o $@\n"
              << "check: runner\n"
-             << "\tTSAN_OPTIONS=halt_on_error=1 ./runner > output.txt\n"
+             << "\t"
+             << "TSAN_OPTIONS=halt_on_error=1 ./runner > output.txt\n"
              << "\tmv state.txt original.txt\n"
              << "\tGRHSIM_NO_PIN=1 TSAN_OPTIONS=halt_on_error=1 ./runner resume > replay.txt\n"
              << "\tcmp output.txt replay.txt && cmp original.txt state.txt\n";
     if (threads == 4 && !sanitize)
         makefile << "\t./runner resume one-cpu > single-cpu.txt\n"
                  << "\tcmp output.txt single-cpu.txt && cmp original.txt state.txt\n";
+    if (threads == 16)
+        makefile << "\tGRHSIM_LLC_GROUP_SIZE=8 TSAN_OPTIONS=halt_on_error=1 ./runner resume > grouped.txt\n"
+                 << "\tcmp output.txt grouped.txt && cmp original.txt state.txt\n";
     makefile.close();
     const auto command = "make -C \"" + dir.string() + "\" -f runner.mk -j6 CXX=clang++ check > \"" +
                          (dir / "run.log").string() + "\" 2>&1";
     if (std::system(command.c_str()) != 0) throw std::runtime_error(read(dir / "run.log"));
     const auto output = read(dir / "output.txt");
-    for (auto token : {"lane ", "step ", "replica ", "table ", "gate "})
-        require(output.find(token) != std::string::npos, std::string("missing task ") + token);
+    if (!filters) {
+        for (auto token : {"lane ", "step ", "replica ", "table ", "gate "})
+            require(output.find(token) != std::string::npos, std::string("missing task ") + token);
+    }
     require(fs::file_size(dir / "trace.fst") && fs::file_size(dir / "state.txt"), "empty trace");
     for (auto file : {"output.txt", "state.txt"})
         require(read(dir / file) == read(dir.parent_path() / "1" / file), "mismatch " + (dir / file).string());
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         checkBytePublications();
         setenv("WOLVRIX_GRHSIM_SNAPSHOT", "1", 1);
         setenv("WOLVRIX_GRHSIM_WAVEFORM", "1", 1);
+        const bool filters = argc == 2 && std::string_view(argv[1]) == "--filters";
         const auto root = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : WOLVRIX_MT_ARTIFACTS) /
-                          "grhsim-multithread-exec";
+                          (filters ? "grhsim-filter-exec" : "grhsim-multithread-exec");
+        if (filters) {
+            for (int threads : {1, 2, 4, 8, 16}) {
+                const auto dir = root / std::to_string(threads);
+                fs::create_directories(dir);
+                emitModel(dir, threads, false, false, true);
+                execute(dir, threads, threads > 1, true);
+            }
+            return 0;
+        }
         const auto check = [&](int threads, bool all, bool sanitize, bool counts = false) {
             const auto name = counts ? "tsan-counts" : "tsan-" + std::to_string(threads);
             const auto dir = root / (sanitize ? name : std::to_string(threads));
@@ -377,11 +460,12 @@ int main() {
             emitModel(dir, threads, all, counts);
             execute(dir, threads, sanitize);
         };
-        for (int threads : {1, 2, 4, 8}) check(threads, threads == 8, false);
+        for (int threads : {1, 2, 4, 8, 16}) check(threads, threads >= 8, false);
         // At 2T the fixture also packs a full byte with local notifications.
         check(2, false, true);
         check(4, true, true);
         check(8, true, true);
+        check(16, true, true);
         check(4, false, true, true);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

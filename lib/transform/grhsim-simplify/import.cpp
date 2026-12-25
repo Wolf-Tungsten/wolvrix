@@ -220,7 +220,7 @@ Conversion planConversion(const Graph& graph, OperationId operation)
 {
     const auto kind = graph.opKind(operation);
     const auto* definition = findOpDefinition(kind);
-    if (!definition || definition->dialect != "grh" || graph.opAttrRange(operation).find("grhsim.partition"))
+    if (!definition || (definition->dialect != "grh" && !sim::isWordOperation(kind)) || graph.opAttrRange(operation).find("grhsim.partition"))
         throw std::invalid_argument("Import requires an unpartitioned GRH operation");
     if (kind == grh::op::blackbox) {
         const auto module = readAttribute<std::string>(graph, operation, "moduleName").value_or("<unnamed>");

@@ -20,6 +20,7 @@
 
 #include "shape-internal.hpp"
 #include "shared-rows.hpp"
+#include "state-transfer.hpp"
 
 namespace wolvrix::lib::transform::emit {
 namespace {
@@ -461,42 +462,63 @@ void addMaskRows(Skeleton& model, const std::string& name, const plan::ActivityT
     addTable(model, name + "_entry", rows.entries);
 }
 
-bool separateTaskBytes(const Skeleton& model, const ActivityPlan& activity)
+std::string activityStorage(const ActivityPlan& activity, std::size_t bytes)
 {
-    return model.simThreads > 2 && activity.gsimByteDispatch && !activity.taskEnd.empty();
-}
-
-std::string activityStorage(const Skeleton& model, const ActivityPlan& activity, std::size_t bytes)
-{
-    if (!separateTaskBytes(model, activity))
+    if (activity.taskBytes.empty())
         return "alignas(64) std::array<std::uint8_t, " + std::to_string(bytes) + "> active_{};";
 
-    // Keep a shared endpoint byte intact. Align the first byte starting
-    // in each new task, so all full-byte spans in that task stay contiguous.
-    std::string offsets;
-    std::size_t size = 0, end = 0;
-    for (std::size_t b = 0; b < bytes; ++b) {
-        if (b * 8 >= end && b * 8 < activity.taskEnd.size()) {
-            end = activity.taskEnd[b * 8];
-            size = (size + 63) / 64 * 64;
-        }
+    // Direct publications and task scans already name the owning part.
+    // Only table-driven masks need to follow the chain of physical bytes.
+    std::string offsets, links;
+    std::size_t size = 0;
+    for (std::size_t b = 0; b < activity.taskBytes.size(); ++b) {
+        const auto& part = activity.taskBytes[b];
+        size = std::max(size, part.offset + 1);
         if (b % 16 == 0) offsets += "\n        ";
-        offsets += std::to_string(size++) + ",";
+        if (b % 16 == 0) links += "\n        ";
+        offsets += std::to_string(part.offset) + ",";
+        links += std::to_string((std::uint64_t(part.next) << 8) | part.mask) + ",";
     }
+    const std::string indexType = size <= UINT16_MAX ? "std::uint16_t" : size <= UINT32_MAX ? "std::uint32_t" : "std::size_t";
+    const std::string linkType = activity.taskBytes.size() <= (UINT32_MAX >> 8) ? "std::uint32_t" : "std::uint64_t";
     return "struct alignas(64) ActivityBytes {\n"
-           "    static constexpr std::size_t offsets[] = {" + offsets + "\n    };\n"
+           "    static constexpr " + indexType + " offsets[] = {" + offsets + "\n    };\n"
+           "    static constexpr " + linkType + " parts[] = {" + links + "\n    };\n"
            "    std::array<std::uint8_t, " + std::to_string(size) + "> bytes{};\n"
            "    std::uint8_t& operator[](std::size_t b) { return bytes[offsets[b]]; }\n"
            "    const std::uint8_t& operator[](std::size_t b) const { return bytes[offsets[b]]; }\n"
-           "    void fill(std::uint8_t value) { bytes.fill(value); }\n"
-           "} active_{};";
+           R"CPP(    void fill(std::uint8_t value) {
+        for (std::size_t b = 0; b < std::size(parts); ++b)
+            bytes[offsets[b]] = static_cast<std::uint8_t>(value & parts[b]);
+    }
+    template<bool Track>
+    std::uint8_t merge(std::size_t b, std::uint8_t bits) {
+        std::uint8_t added = 0;
+        do {
+            const auto part = parts[b];
+            const auto selected = static_cast<std::uint8_t>(bits & part);
+            if (selected) {
+                const auto old = Sync::orByte(bytes[offsets[b]], selected);
+                if constexpr (Track) added |= selected & ~old;
+            }
+            b = part >> 8;
+        } while (b);
+        return added;
+    }
+} active_{};)CPP";
 }
 
 void addByteActivity(Skeleton& model, const ActivityPlan& activity)
 {
     // Pad the final group for wide notification writes, as in the GSIM path.
     const auto bytes = ((activity.slots.size() + activityWordBits - 1) / activityWordBits) * 8;
-    model.privateMembers.insert(model.privateMembers.begin(), activityStorage(model, activity, bytes));
+    model.privateMembers.insert(model.privateMembers.begin(), activityStorage(activity, bytes));
+    model.privateMembers.emplace_back(activity.taskBytes.empty() ?
+        "template<bool Track> std::uint8_t mergeByte(std::size_t b, std::uint8_t bits) {\n"
+        "    const auto old = Sync::orByte(active_[b], bits);\n"
+        "    return Track ? bits & ~old : 0;\n}" :
+        "template<bool Track> std::uint8_t mergeByte(std::size_t b, std::uint8_t bits) {\n"
+        "    return active_.merge<Track>(b, bits);\n}");
     model.privateMembers.emplace_back(R"CPP(template <std::size_t Words = 1>
 bool hasActivity(std::size_t word) const {
     std::uint64_t acc = 0;
@@ -524,25 +546,24 @@ static std::uint64_t scalarActivityMask(std::uint64_t bits) {
 }
 template <class Word>
 static Word loadActivity(const std::uint8_t* p) {
-    // Only whole bytes inside one task reach this span. taskActive
-    // tests shared endpoint bytes separately with Sync::loadByte.
+    // Every byte of the span, including either partial end, has one owner.
     Word word;
     std::memcpy(&word, p, sizeof(word));
     return word;
 }
 template <std::size_t Bytes>
-std::uint64_t takeByteActivity(std::size_t first) {
+std::uint64_t takeByteActivity(std::size_t first, bool rearm = false) {
     static_assert(Bytes >= 1 && Bytes <= 8);
     auto* const bytes = &active_[first];
     std::uint64_t bits = 0;
     if constexpr (std::endian::native == std::endian::little) {
         std::memcpy(&bits, bytes, Bytes);
-        if (bits) std::memset(bytes, 0, Bytes);
+        if (bits && !rearm) std::memset(bytes, 0, Bytes);
     } else {
 #pragma unroll
         for (std::size_t i = 0; i < Bytes; ++i) {
             const auto value = Sync::loadByte(bytes[i]);
-            if (value) Sync::clearByte(bytes[i], 255);
+            if (value && !rearm) Sync::clearByte(bytes[i], 255);
             bits |= static_cast<std::uint64_t>(value) << (8 * i);
         }
     }
@@ -578,19 +599,6 @@ bool hasByteActivitySpan(std::size_t first, std::size_t count) const {
         if (Sync::loadByte(*p)) return true;
     return false;
 }
-template <std::size_t Begin, std::size_t End>
-bool taskActive() const {
-    constexpr auto first = Begin / 8, last = (End - 1) / 8;
-    constexpr auto lo = static_cast<std::uint8_t>(255U << (Begin % 8));
-    constexpr auto hi = static_cast<std::uint8_t>(255U >> (7 - (End - 1) % 8));
-    if constexpr (first == last) {
-        return (Sync::loadByte(active_[first]) & lo & hi) != 0;
-    } else {
-        if (Sync::loadByte(active_[first]) & lo) return true;
-        if (Sync::loadByte(active_[last]) & hi) return true;
-        return hasByteActivitySpan(first + 1, last - first - 1);
-    }
-}
 template<bool Track = true>
 std::uint64_t mergeActivityWord(std::size_t word, std::uint64_t mask) {
     const auto first = word * 8;
@@ -606,9 +614,7 @@ std::uint64_t mergeActivityWord(std::size_t word, std::uint64_t mask) {
         while (mask) {
             const auto shift = std::countr_zero(mask) & ~7;
             const auto bits = static_cast<std::uint8_t>(mask >> shift);
-            auto& dst = active_[first + shift / 8];
-            if constexpr (!Track) Sync::orByte(dst, bits);
-            else added |= static_cast<std::uint64_t>(bits & ~Sync::orByte(dst, bits)) << shift;
+            added |= static_cast<std::uint64_t>(mergeByte<Track>(first + shift / 8, bits)) << shift;
             mask &= ~(std::uint64_t{255} << shift);
         }
         return added;
@@ -642,7 +648,7 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
     const bool trackTopActive = activity.parallel && activity.eventTwoLayer && activity.gsimByteDispatch &&
         !options.dynamicCounts && !activity.perfCounters && !model.sampleState;
     if (model.snapshot) {
-        model.snapshotFields.push_back(separateTaskBytes(model, activity) ? "active_.bytes" : "active_");
+        model.snapshotFields.push_back(activity.taskBytes.empty() ? "active_" : "active_.bytes");
         if (activity.indexedWords()) model.snapshotFields.push_back("nonempty_");
         if (activity.eventTwoLayer) model.snapshotFields.push_back("need_event_");
         if (trackTopActive) model.snapshotFields.push_back("may_have_top_active_");
@@ -657,7 +663,8 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         (activity.slots.size() % activityWordBits != 0);
     model.privateMembers.emplace_back("static constexpr std::size_t SimThreads = " +
                                       std::to_string(model.simThreads) + ";");
-    model.privateMembers.emplace_back("using Sync = grh_runtime::Sync<(SimThreads > 1)>;");
+    model.privateMembers.emplace_back(model.stateCut ? "using Sync = grh_runtime::Sync<false>;" :
+        "using Sync = grh_runtime::Sync<(SimThreads > 1)>;");
     if (activity.gsimByteDispatch)
         addByteActivity(model, activity);
     else
@@ -742,7 +749,7 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         "    return (mask & backward & ~previous) != 0;\n"
         "}");
     const auto activateSlot = activity.gsimByteDispatch && !activity.dynamicCounts
-        ? "Sync::orByte(active_[node / 8], static_cast<std::uint8_t>(1U << (node % 8)));"
+        ? "mergeByte<false>(node / 8, static_cast<std::uint8_t>(1U << (node % 8)));"
         : activity.markActive("node / 64", "std::uint64_t{1} << (node % 64)");
     model.privateMembers.push_back("void setActive(std::size_t node) { " + activateSlot + " }");
     // A byte dispatcher publishes the writer word at the call site. The shared
@@ -1600,13 +1607,16 @@ struct SharedBody {
     bool usesAgain = false;
     bool usesPending = false;
     bool outlined = false;
-    static constexpr char index = '\x1d', literal = '\x1e';
+    bool segmented = false;
+    static constexpr char part = '\x1c', index = '\x1d', literal = '\x1e', group = '\x1f';
 };
 
 bool localIdentifier(std::string_view token)
 {
     for (std::string_view prefix : {"grh_l_", "grh_load_", "grh_condition_", "grh_c_assembly_",
-                                    "grh_active_mask_", "grh_chg_", "grh_diff_", "grh_next_", "grh_write_enabled_"}) {
+                                    "grh_active_mask_", "grh_chg_", "grh_diff_", "grh_next_", "grh_write_enabled_",
+                                    "grh_value_changed_", "grh_state_changed_", "grh_write_",
+                                    "grh_seg_chg_", "grh_seg_active_mask_"}) {
         if (!token.starts_with(prefix)) continue;
         const auto suffix = token.substr(prefix.size());
         return !suffix.empty() && suffix.find_first_not_of("0123456789_") == suffix.npos;
@@ -1664,26 +1674,51 @@ void normalizeByteBits(std::string& text)
     }
 }
 
-SharedBody parseSharedBody(const Code& local)
+SharedBody parseSharedBody(const Code& local, std::span<const ModelFunction> segments = {},
+                           const Shape::NodeSegments* layout = nullptr, partition::NodeId node = partition::noNode)
 {
     std::string text;
+    // Include the frame layout, ABI and all segment bodies in one key.
+    // A single renaming map spans field declarations, uses and the caller.
+    std::size_t layoutEnd = 0;
+    std::string frame, prefix;
+    if (layout) {
+        if (segments.size() != layout->ends.size() || segments.empty()) return {};
+        frame = computeFrame(node);
+        prefix = "compute_node_" + std::to_string(node) + "_segment_";
+        for (const auto& field : layout->fields) text += "    " + field + "\n";
+        layoutEnd = text.size();
+        text += SharedBody::part;
+        text += segments.front().parameters;
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            if (segments[i].name != prefix + std::to_string(i) ||
+                segments[i].parameters != segments.front().parameters) return {};
+            text += SharedBody::part;
+            for (const auto& line : segments[i].statements) text += line.code + "\n";
+        }
+        text += SharedBody::part;
+    }
     for (const auto& statement : local) {
         text += statement.code;
         text += '\n';
     }
-    for (const auto excluded : {"compute_node_", "frame.",
-            "grh_decode", "grh_value_changed_", "grh_state_changed_", "grh_task",
-            "model_.", "std::string", "constexpr", "consteval", "grh_seg_",
-            "grh_local_", "\"", "'", "has_event", "activeByte", "//", "/*", "\x1d", "\x1e"})
+    for (const auto excluded : {"grh_task", "model_.", "std::string", "consteval",
+            "grh_local_", "\"", "'", "has_event", "activeByte", "//", "/*", "\x1d", "\x1e", "\x1f"})
         if (text.find(excluded) != text.npos) return {};
+    if (!layout && (text.find("compute_node_") != text.npos || text.find("frame.") != text.npos ||
+                    text.find("grh_seg_") != text.npos || text.find(SharedBody::part) != text.npos)) return {};
 
-    normalizeByteBits(text);
+    const bool decoder = text.find("grh_decode_selected_[") != text.npos;
+    if (!decoder && text.find("constexpr") != text.npos) return {};
+    if (!layout && !decoder) normalizeByteBits(text);
     std::unordered_map<std::string_view, std::size_t> locals;
     SharedBody body;
+    body.segmented = layout != nullptr;
     body.key.reserve(text.size());
     const std::string_view src = text;
     const auto digit = [](char c) { return c >= '0' && c <= '9'; };
     const auto letter = [](char c) { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    std::size_t publicationEnd = 0;
     for (std::size_t i = 0; i < src.size();) {
         if (!letter(src[i]) && !digit(src[i])) {
             body.key += src[i++];
@@ -1694,6 +1729,37 @@ SharedBody parseSharedBody(const Code& local)
         auto token = src.substr(start, i - start);
         const auto before = src.substr(0, start);
         if (letter(token.front())) {
+            if (layout && token == frame) {
+                body.key += "GRHSharedFrame_";
+                body.key += SharedBody::group;
+                continue;
+            }
+            if (layout && token.starts_with("compute_node_")) {
+                if (!token.starts_with(prefix) || token.size() == prefix.size() ||
+                    token.substr(prefix.size()).find_first_not_of("0123456789") != token.npos ||
+                    i + 1 >= src.size() || src[i] != '(') return {};
+                body.key += "compute_shared_";
+                body.key += SharedBody::group;
+                body.key += "_seg_";
+                body.key += token.substr(prefix.size());
+                body.key += "(p";
+                ++i;
+                if (src[i] != ')') body.key += ", ";
+                continue;
+            }
+            // Decoder lookup tables must still be constant expressions.
+            if (token == "constexpr") {
+                const auto end = src.find(';', i);
+                if (end == src.npos) return {};
+                body.key += src.substr(start, end + 1 - start);
+                i = end + 1;
+                continue;
+            }
+            if (token == "activateValue" || token == "activateState" ||
+                token == "activateBackwardValue" || token == "activateBackwardState") {
+                publicationEnd = src.find(')', i);
+                if (publicationEnd == src.npos) return {};
+            }
             if (!localIdentifier(token)) {
                 if (token.starts_with("grh_condition_") || token.starts_with("grh_write_")) return {};
                 if (token == "pendingByte" || token == "eligibleByte") body.usesPending = true;
@@ -1702,12 +1768,19 @@ SharedBody parseSharedBody(const Code& local)
                 continue;
             }
             const auto [it, inserted] = locals.try_emplace(token, locals.size());
-            if (inserted && token.starts_with("grh_condition_") && !before.ends_with("const bool ")) return {};
+            if (inserted && (token.starts_with("grh_condition_") || token.starts_with("grh_write_") ||
+                             token.starts_with("grh_value_changed_") || token.starts_with("grh_state_changed_")) &&
+                !before.ends_with("bool ")) return {};
             body.key += "grh_v" + std::to_string(it->second);
             continue;
         }
         if (i == src.size() || before.ends_with(".") || src[i] == '.') return {};
-        const bool subscript = start >= 2 && before.ends_with("[") && src[i] == ']' &&
+        if (start < layoutEnd || (layout && src.substr(i).starts_with("]{};"))) {
+            body.key += token;
+            continue;
+        }
+        const bool subscript = start >= 2 && before.ends_with("[") &&
+            (src[i] == ']' || (decoder && src.substr(i).starts_with(" + row]"))) &&
             !before.ends_with("grh_bulk_values[") &&
             (letter(src[start - 2]) || digit(src[start - 2]) || src[start - 2] == ']');
         const bool word = (before.ends_with("activateWord(") || before.ends_with("activateBackward(")) &&
@@ -1716,7 +1789,10 @@ SharedBody parseSharedBody(const Code& local)
         const bool fixed = (before.ends_with('<') && src[i] == '>') || src.substr(i).starts_with(" * sizeof(");
         const bool literal = !fixed && token != "0x0ULL" && token != "0x1ULL" &&
                              (token.ends_with('U') || token.ends_with("ULL"));
-        if (!literal && !subscript && !word) {
+        const bool argument = start < publicationEnd && std::ranges::all_of(token, digit) &&
+                              (src[i] == ',' || src[i] == ')') &&
+                              (before.ends_with('(') || before.ends_with(", "));
+        if (!literal && !subscript && !word && !argument) {
             body.key += token;
             continue;
         }
@@ -1780,24 +1856,30 @@ struct SharedGroup {
     bool single = false, masked = false, sparse = false, bytes = false;
     bool wideMask = false;
     bool pending = false, again = false;
+    std::size_t cacheGroup = 0;
 };
 
 std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
                                     std::span<const partition::NodeId> nodes, const std::vector<SharedBody>& bodies,
-                                    std::vector<SharedGroup>& helpers, const std::vector<bool>& chainOrdered)
+                                    std::vector<SharedGroup>& helpers, const std::vector<bool>& chainOrdered,
+                                    std::span<const std::size_t> slotGroup)
 {
     std::vector<SharedCall> calls(bodies.size());
     // Never use an outlined pair to lower the threshold for inline sites.
-    std::array<std::unordered_map<std::string_view, std::vector<std::size_t>>, 2> cohorts;
+    std::vector<std::unordered_map<std::string_view, std::vector<std::size_t>>> cohorts(
+        model.stateCut ? 2 * (shape.activity.transfers->workers.size() + 1) : 2);
+    const auto key = [&](std::size_t slot) {
+        return (model.stateCut ? slotGroup[slot] * 2 : 0) + bodies[slot].outlined;
+    };
     for (std::size_t slot = 0; slot < bodies.size(); ++slot) {
         const auto& body = bodies[slot];
         if (!body.integers.empty() && body.key.size() >= (body.outlined ? 120 : 220))
-            cohorts[body.outlined][body.key].push_back(slot);
+            cohorts[key(slot)][body.key].push_back(slot);
     }
     std::size_t group = 0;
     for (std::size_t slot = 0; slot < bodies.size(); ++slot) {
         const auto& first = bodies[slot];
-        const auto& pool = cohorts[first.outlined];
+        const auto& pool = cohorts[key(slot)];
         const auto it = pool.find(first.key);
         if (it == pool.end() || it->second.front() != slot) continue;
         const auto length = first.key.size();
@@ -1819,7 +1901,7 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
             slots = retained;
         }
         const auto& proto = bodies[slots.front()];
-        const std::size_t maxFields = proto.outlined ? (slots.size() >= 6 ? 384 : 96) :
+        const std::size_t maxFields = proto.segmented ? 1024 : proto.outlined ? (slots.size() >= 6 ? 384 : 96) :
             length >= 1200 ? (length >= 2400 ? 192 : 96) : compact ? 24 : (slots.size() >= 12 ? 64 : 48);
         struct Field {
             std::size_t column;
@@ -1835,6 +1917,10 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
         std::string code;
         std::size_t column = 0;
         for (const auto ch : proto.key) {
+            if (ch == SharedBody::group) {
+                code += std::to_string(group);
+                continue;
+            }
             if (ch != SharedBody::index && ch != SharedBody::literal) {
                 code += ch;
                 continue;
@@ -1887,6 +1973,30 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
                                  value < source && source - value == offset;
                 });
             });
+            // A producer's consecutive rows can occupy different numbers of
+            // cells in each typed pool. Prove the stride for every row before
+            // replacing a second subscript by a scaled index.
+            if (subscript && match == fields.end() && maximum <= UINT32_MAX) {
+                const auto scaled = std::ranges::find_if(fields, [&](const Field& field) {
+                    if (!field.subscript || field.maximum > UINT32_MAX) return false;
+                    const auto span = field.maximum - field.minimum;
+                    const auto scale = (maximum - minimum) / span;
+                    if ((scale != 2 && scale != 4 && scale != 8) || span * scale != maximum - minimum)
+                        return false;
+                    return std::ranges::all_of(slots, [&](auto site) {
+                        const auto& row = bodies[site].integers;
+                        return row[c].value - minimum ==
+                               (row[field.column].value - field.bias - field.minimum) * scale;
+                    });
+                });
+                if (scaled != fields.end()) {
+                    const auto scale = (maximum - minimum) / (scaled->maximum - scaled->minimum);
+                    code += "(static_cast<std::size_t>(p.f" + std::to_string(scaled->column) + ")";
+                    if (scaled->minimum) code += " - " + std::to_string(scaled->minimum) + "U";
+                    code += ") * " + std::to_string(scale) + "U + " + std::to_string(minimum) + "U";
+                    continue;
+                }
+            }
             const auto bias = subscript && width(maximum - minimum) < width(maximum) ? minimum : 0;
             const auto& field = match != fields.end() ? *match :
                 fields.emplace_back(Field{c, width(maximum - bias), subscript, bias, minimum - bias, maximum - bias});
@@ -1934,6 +2044,7 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
             definition += "},\n";
         }
         helpers.push_back({std::move(code), definition + "};\n", std::move(declaration), {}});
+        if (model.stateCut) helpers.back().cacheGroup = slotGroup[slot];
         if (!proto.usesAgain) {
             // A subscript can reuse a column first seen as a literal.
             for (const auto& field : fields)
@@ -1943,11 +2054,13 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
         helpers.back().again = proto.usesAgain;
         // Every row must have a private prefix, a state-only write tail
         // and the same ordered boundary cells. No row can update them.
-        const auto guard = shape.privateWrites.find(nodes[slots.front()]);
-        if (!proto.usesPending && !proto.usesAgain && guard != shape.privateWrites.end() &&
+        const auto& guards = shape.stickyWrites.contains(nodes[slots.front()]) ?
+            shape.stickyWrites : shape.privateWrites;
+        const auto guard = guards.find(nodes[slots.front()]);
+        if (!proto.usesPending && !proto.usesAgain && guard != guards.end() &&
             !guard->second.controls.empty() && std::ranges::all_of(slots, [&](auto site) {
-                const auto found = shape.privateWrites.find(nodes[site]);
-                return found != shape.privateWrites.end() && found->second.controls == guard->second.controls;
+                const auto found = guards.find(nodes[site]);
+                return found != guards.end() && found->second.controls == guard->second.controls;
             }))
             helpers.back().controls = &guard->second;
         for (std::size_t row = 0; row < slots.size();) {
@@ -2170,6 +2283,7 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
     for (std::size_t group = 0; group < helpers.size(); ++group) {
         auto& helper = helpers[group];
         if (!(helper.single || helper.masked || helper.sparse || helper.bytes)) continue;
+        const auto firstHelper = functions.size();
         model.privateMembers.push_back(std::move(helper.declaration));
         const auto id = std::to_string(group);
         const auto type = "SharedParams_" + id;
@@ -2177,6 +2291,24 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
         if (helper.pending) extra += ", std::uint8_t& pendingByte, std::uint8_t eligibleByte";
         if (helper.again) extra += ", bool& again";
         const auto rows = "const " + type + "* __restrict__ grh_rows" + extra;
+        if (helper.code.find(SharedBody::part) != std::string::npos) {
+            std::string_view remaining = helper.code;
+            const auto take = [&]() {
+                const auto end = remaining.find(SharedBody::part);
+                auto part = std::string(remaining.substr(0, end));
+                remaining.remove_prefix(end + 1);
+                return part;
+            };
+            auto fields = take();
+            if (!fields.empty())
+                model.declarations.push_back("struct GRHSharedFrame_" + id + " {\n" + fields + "};");
+            const auto params = take();
+            const auto signature = "const " + type + "& __restrict__ p" + (params.empty() ? "" : ", " + params);
+            for (std::size_t i = 0; remaining.find(SharedBody::part) != remaining.npos; ++i)
+                addFunction(functions, "[[gnu::noinline]] void", "compute_shared_" + id + "_seg_" +
+                            std::to_string(i), signature, {take()});
+            helper.code = std::string(remaining);
+        }
         const auto& code = helper.code;
         if (helper.single)
             addFunction(functions, "[[gnu::noinline]] void", "compute_shared_" + id,
@@ -2240,6 +2372,7 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
                 "        do {",
                 "            const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))];",
                 code, "            grh_m &= grh_m - 1U;", "        } while (grh_m);", "    }", "}"});
+        for (auto i = firstHelper; i < functions.size(); ++i) functions[i].cacheGroup = helper.cacheGroup;
         functions.back().tableDefinition = std::move(helper.table);
     }
 }
@@ -2318,8 +2451,8 @@ const auto grh_clause = [](bool pulse) {
     void finishGroup() {
         if (group && body.size() - group->firstCall >= 4) {
             const auto words = group->endWord - group->firstWord;
-            body[group->firstCall].code.insert(group->prefix, "if (__builtin_expect(hasActivity<" +
-                std::to_string(words) + ">(" + std::to_string(group->firstWord) + "), 0)) {\n");
+            body[group->firstCall].code.insert(group->prefix, "if (hasActivity<" +
+                std::to_string(words) + ">(" + std::to_string(group->firstWord) + ")) {\n");
             body.back().code += "\n}";
         }
         group.reset();
@@ -2348,10 +2481,10 @@ const auto grh_clause = [](bool pulse) {
             group->endWord = endWord;
         }
         if (singleWord)
-            call += "if (__builtin_expect(hasActivity(" + std::to_string(firstWord) + "), 0)) ";
+            call += "if (hasActivity(" + std::to_string(firstWord) + ")) ";
         else if (aligned)
-            call += "if (__builtin_expect(hasActivity<" + std::to_string(endWord - firstWord) + ">(" +
-                    std::to_string(firstWord) + "), 0)) ";
+            call += "if (hasActivity<" + std::to_string(endWord - firstWord) + ">(" +
+                    std::to_string(firstWord) + ")) ";
         body.emplace_back(call + invocation, origin);
     }
 
@@ -2393,7 +2526,7 @@ struct PublicationPlanes {
 
     std::string load(std::size_t byte) const {
         auto result = "Sync::loadByte(active_[" + std::to_string(byte) + "])";
-        if (offsets.empty() || offsets[byte][0] == partition::noNode) return result;
+        if (byte >= offsets.size() || offsets[byte][0] == partition::noNode) return result;
         for (std::size_t i = 0; i < limit && offsets[byte][i] != partition::noNode; ++i)
             result += " | " + address(byte, i);
         return "(" + result + ")";
@@ -2404,20 +2537,16 @@ struct PublicationPlanes {
         const auto [begin, end, width] = spans[task];
         if (!width) return;
         // Every byte of the span is private to the same consumer, even
-        // where a particular plane has no publishers. Merge in one pass.
+        // where a particular plane has no publishers.
         const auto first = std::to_string(begin);
         const auto size = std::to_string(end - begin);
         std::string code = "{\n    auto* dst = &active_[" + first + "];\n";
-        std::string mask, clear;
         for (std::size_t i = 0; i < width; ++i) {
             const auto src = "src" + std::to_string(i);
             code += "    auto* " + src + " = &" + address(begin, i) + ";\n";
-            if (i) mask += " | ";
-            mask += src + "[i]";
-            clear += "    std::memset(" + src + ", 0, " + size + ");\n";
+            code += "    Sync::drain<" + size + ">(dst, " + src + ");\n";
         }
-        code += "    for (std::size_t i = 0; i < " + size + "; ++i) dst[i] |= " + mask + ";\n";
-        body.insert(body.begin(), code + clear + "}");
+        body.insert(body.begin(), code + "}");
     }
 };
 
@@ -2555,7 +2684,7 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
         for (std::size_t slot = 0; slot < schedule.compute.size(); ++slot) {
             auto gates = batchPulseUnion(shape, std::span(&schedule.compute[slot], 1), true);
             if (!gates) continue;
-            const auto b = slot / 8;
+            const auto b = shape.activity.byteIndex(slot);
             const unsigned bit = 1U << (slot % 8);
             for (const auto g : *gates) {
                 if (g == dominant || !uses.contains(g) || uses.at(g) > sparseFanout) continue;
@@ -2640,6 +2769,57 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
     const auto emit = [&](const std::string& name, Mode mode) {
         if (sequences.size() == 1) return emitSequence(name, mode, sequences.front());
 
+        if (model.stateCut) {
+            std::size_t retained = 0;
+            std::uint64_t mask = 0;
+            const auto boxes = [&](auto s) { return name + "_" + std::to_string(s) + "_boxes"; };
+            for (std::size_t s = 0; s < sequences.size(); ++s) {
+                const auto count = std::ranges::count_if(sequences[s], [&](const auto& batch) {
+                    return mode == Mode::Top ? !batch.topInvocation.empty() : mode != Mode::Sparse || batch.sparse;
+                });
+                if (!count) continue;
+                retained += count;
+                mask |= UINT64_C(1) << s;
+                const auto first = model.functions.size();
+                emitSequence(boxes(s), mode, sequences[s]);
+                for (auto i = first; i < model.functions.size(); ++i) model.functions[i].cacheGroup = s + 1;
+            }
+            if (!retained) {
+                addFunction(model.functions, "bool", name, "", {"return false;"});
+                return;
+            }
+            Code body;
+            if ((mode == Mode::Top || mode == Mode::Sparse) && retained <= 128) {
+                body.emplace_back("bool again = false;");
+                for (auto bits = mask; bits; bits &= bits - 1)
+                    body.emplace_back("again |= " + boxes(std::countr_zero(bits)) + "();");
+                body.emplace_back("if (runtime_.hasDeferredExit()) return false;");
+                body.emplace_back("std::uint64_t active_senders = 0;");
+                for (auto bits = mask; bits; bits &= bits - 1)
+                    body.emplace_back("again |= p_commit_" + std::to_string(std::countr_zero(bits)) +
+                                      "(active_senders);");
+                body.emplace_back("if (active_senders) p_pull_inline(active_senders);");
+            } else {
+                const auto plan = name + "_plan_";
+                model.privateMembers.emplace_back("grh_runtime::StateCutPlan " + plan + ";");
+                body.emplace_back("static constexpr grh_runtime::StateCutPlan::Slice slices[] = {");
+                for (std::size_t s = 0; s < sequences.size(); ++s) {
+                    const auto id = std::to_string(s);
+                    const auto call = (mask >> s) & 1 ?
+                        "[](void* p) { return static_cast<Impl*>(p)->" + boxes(s) + "(); }" : "nullptr";
+                    body.emplace_back("    {" + call + ",\n"
+                        "     [](void* p, std::uint64_t& m) { return static_cast<Impl*>(p)->p_commit_" + id + "(m); },\n"
+                        "     [](void* p, std::uint64_t m) { return static_cast<Impl*>(p)->p_pull_" + id + "(m); }},");
+                }
+                body.emplace_back("};");
+                body.emplace_back("bool again = " + plan + ".run(mt_pool_, runtime_, this, slices, " +
+                                  (model.cacheGroups > 1 ? "slice_traffic_" : "nullptr") + ");");
+            }
+            body.emplace_back("join_round_flags(" + std::to_string(mask) + "ULL);");
+            body.emplace_back("return again;");
+            addFunction(model.functions, "bool", name, "", std::move(body));
+            return;
+        }
         const auto& tasks = schedule.mtasks->tasks;
         std::vector<ThreadSequence> batches(tasks.size());
         std::vector<bool> keep(tasks.size());
@@ -2668,7 +2848,11 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             if (!keep[id]) continue;
             index[id] = next++;
             const auto child = name + "_task_" + std::to_string(id);
+            const auto first = model.functions.size();
             emitSequence(child, mode, std::move(batches[id]));
+            if (model.cacheGroups > 1)
+                for (auto i = first; i < model.functions.size(); ++i)
+                    model.functions[i].cacheGroup = 1 + task.thread / (model.simThreads / model.cacheGroups);
             planes.prependDrain(model.functions.back().statements, id);
             std::string row;
             for (auto p : pred[id]) row += std::to_string(index[p]) + ", ";
@@ -2695,7 +2879,19 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
         } else {
             const auto plan = name + "_plan_";
             model.privateMembers.emplace_back("grh_runtime::ComputePlan " + plan + ";");
-            body.emplace_back("return " + plan + ".run(mt_pool_, this, runtime_.evaluationCount(), tasks, pred);");
+            if (model.deferNegedge) {
+                // The task table is already in schedule order. The caller
+                // drains the falling prefix before publishing a rising edge.
+                body.emplace_back("if (deferred_negedge_) {\n"
+                                  "    bool again = false;\n"
+                                  "    for (const auto& task : tasks) again |= task.call(this);\n"
+                                  "    return again;\n}");
+            }
+            std::string commit;
+            if (model.parallelNba && mode != Mode::Top && mode != Mode::Sparse)
+                commit = ", [](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_lane(t); }";
+            body.emplace_back("return " + plan + ".run(mt_pool_, this, runtime_.evaluationCount(), tasks, pred" +
+                              commit + ");");
         }
         addFunction(model.functions, "bool", name, "", std::move(body));
     };
@@ -2710,10 +2906,7 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
         }
         if (mode == Mode::Sparse) {
             if (sparseGateMasks.empty()) {
-                fn.statements.insert(fn.statements.begin(), {
-                    "if (!may_have_top_active_) return false;",
-                    "may_have_top_active_ = true;"
-                });
+                fn.statements.insert(fn.statements.begin(), "if (!may_have_top_active_) return false;");
             } else if (sparseGateMasks.size() <= 32) {
                 Code guard{"if (!may_have_top_active_) {", "    bool grh_sparse_ready = false;"};
                 for (const auto& [gate, bytes] : sparseGateMasks) {
@@ -2727,12 +2920,12 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 }
                 guard.emplace_back("    if (!grh_sparse_ready) return false;");
                 guard.emplace_back("}");
-                guard.emplace_back("may_have_top_active_ = true;");
+                if (!model.stateCut) guard.emplace_back("may_have_top_active_ = true;");
                 fn.statements.insert(fn.statements.begin(), guard.begin(), guard.end());
-            } else {
+            } else if (!model.stateCut) {
                 fn.statements.insert(fn.statements.begin(), "may_have_top_active_ = true;");
             }
-        } else {
+        } else if (!model.stateCut) {
             fn.statements.insert(fn.statements.begin(), "may_have_top_active_ = true;");
         }
     };
@@ -2823,7 +3016,8 @@ void planSparseByte(const core::Graph& graph, const partition::Schedule& schedul
     };
     const auto independent = [&](std::size_t a, std::size_t b) {
         const auto safe = [&](std::size_t i, bool& writes) {
-            if (bodies[i].key.empty() || bodies[i].usesPending) return false;
+            if (bodies[i].key.empty() || bodies[i].usesPending || bodies[i].segmented ||
+                bodies[i].key.find("grh_decode_selected_") != std::string::npos) return false;
             for (const auto op : schedule.nodes[schedule.compute[begin + i]].members) {
                 const auto kind = graph.opKind(op);
                 if (partition::isWrite(kind)) writes = true;
@@ -2904,15 +3098,15 @@ bool canTakeBytes(std::span<const std::size_t> forward, std::size_t begin, std::
     return true;
 }
 
-std::string writeRangeMask(const Shape& shape, std::span<const partition::NodeId> nodes)
+std::string writeRangeMask(const auto& guards, std::span<const partition::NodeId> nodes)
 {
     if (nodes.empty() || nodes.size() > 64) return {};
     std::string mask, longRuns, other;
     std::size_t terms = 0;
     std::uint64_t passthrough = 0;
     for (std::size_t begin = 0; begin < nodes.size();) {
-        const auto first = shape.privateWrites.find(nodes[begin]);
-        if (first == shape.privateWrites.end()) return {};
+        const auto first = guards.find(nodes[begin]);
+        if (first == guards.end()) return {};
         const auto& guard = first->second;
         if (guard.index.empty() || guard.first >= guard.end) return {};
         if (!begin) other = guard.other;
@@ -2921,8 +3115,8 @@ std::string writeRangeMask(const Shape& shape, std::span<const partition::NodeId
         auto limit = guard.end;
         auto end = begin + 1;
         while (end < nodes.size()) {
-            const auto next = shape.privateWrites.find(nodes[end]);
-            if (next == shape.privateWrites.end()) return {};
+            const auto next = guards.find(nodes[end]);
+            if (next == guards.end()) return {};
             const auto& row = next->second;
             if (row.index != guard.index || row.first != limit || row.end <= row.first ||
                 row.end - row.first != stride || row.other != other) break;
@@ -2955,6 +3149,19 @@ std::string writeRangeMask(const Shape& shape, std::span<const partition::NodeId
     return other.empty() ? mask : "((" + other + ") ? ~0ULL : (" + mask + "))";
 }
 
+std::string sharedStickyCut(const Shape& shape, std::span<const partition::NodeId> run)
+{
+    const auto& enables = shape.activity.stickyEnable;
+    const auto& cut = enables.at(run.front());
+    if (!std::ranges::all_of(run, [&](auto n) { return enables.at(n) == cut; })) return {};
+    std::string keep;
+    for (auto boundary : cut) {
+        if (!keep.empty()) keep += " | ";
+        keep += shape_detail::condition(shape.boundarySlots.at(boundary));
+    }
+    return keep;
+}
+
 std::string sharedByteMasks(const SharedCall& call, std::size_t begin, std::size_t count, const Shape& shape,
                             std::span<const partition::NodeId> nodes)
 {
@@ -2966,21 +3173,37 @@ std::string sharedByteMasks(const SharedCall& call, std::size_t begin, std::size
     };
     const auto full = count / 8 * 8;
     std::string result;
-    if (const auto first = shape.privateWrites.find(nodes.front());
-        first != shape.privateWrites.end() && !first->second.index.empty()) {
+    const bool sticky = shape.stickyWrites.contains(nodes.front());
+    const auto& guards = sticky ? shape.stickyWrites : shape.privateWrites;
+    if (const auto first = guards.find(nodes.front());
+        first != guards.end() && !first->second.index.empty()) {
         for (std::size_t offset = 0; offset < count; offset += 8) {
             const auto bytes = std::min<std::size_t>(8, count - offset);
             const auto index = std::to_string(begin + offset);
             const auto row = std::to_string(call.row + offset * 8);
-            const auto mask = writeRangeMask(shape, nodes.subspan(offset * 8, bytes * 8));
+            const auto run = nodes.subspan(offset * 8, bytes * 8);
+            const auto mask = writeRangeMask(guards, run);
             if (mask.empty()) {
                 result += chunk(bytes, index, row);
                 continue;
             }
+            // Preserve every live bit while the common cut is true, even if
+            // no write range hits. A shared cut cannot change inside the run.
+            std::string keep;
+            if (sticky) {
+                keep = sharedStickyCut(shape, run);
+                if (keep.empty()) {
+                    result += chunk(bytes, index, row);
+                    continue;
+                }
+                result += "{\nconst bool grh_rearm = " + keep + ";\n";
+            }
             result += "if (const auto grh_live = takeByteActivity<" + std::to_string(bytes) + ">(" + index +
-                      ")) {\n    if (const auto grh_bits = grh_live & (" + mask + "))\n"
+                      (sticky ? ", grh_rearm); grh_live && grh_rearm" : ")") +
+                      ") {\n    if (const auto grh_bits = grh_live & (" + mask + "))\n"
                       "        compute_shared_mask_" + id + "(grh_bits, kSharedParams_" + id + " + " + row +
                       (call.usesAgain ? ", again);\n}\n" : ");\n}\n");
+            if (sticky) result += "}\n";
         }
         return result;
     }
@@ -3019,6 +3242,14 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     const bool share = !provenance && !options.dynamicCounts && !shape.activity.perfCounters && !model.sampleState;
     std::vector<Code> bodies(schedule.compute.size());
     std::vector<SharedBody> candidates(share ? bodies.size() : 0);
+    std::vector<std::size_t> slotGroup;
+    if (model.stateCut || model.cacheGroups > 1) {
+        slotGroup.resize(schedule.compute.size());
+        for (const auto& task : schedule.mtasks->tasks)
+            std::fill_n(slotGroup.begin() + task.slotBegin, task.slotCount,
+                        model.stateCut ? 1 + schedule.stateCut->lane[schedule.compute[task.slotBegin]] :
+                                         1 + task.thread / (model.simThreads / model.cacheGroups));
+    }
     simplify::parallelFor(words, threads, [&](std::size_t word) {
         plan::InlineBudget inlineBudget(options.inlineLimits && !options.dynamicCounts);
         const auto end = std::min((word + 1) * activityWordBits, bodies.size());
@@ -3029,6 +3260,10 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             auto origin = nodeOrigin(schedule, node, provenance);
             auto& local = bodies[slot];
             auto& functions = outlinedHelpers[slot / 8];
+            const auto firstHelper = functions.size();
+            const auto& members = schedule.nodes[node].members;
+            const bool coldTask = share && members.size() >= 64 && shape.activity.stickyEnable.contains(node) &&
+                std::ranges::any_of(members, [&](auto op) { return graph.opKind(op) == dialect::grhsim::op::systemTask; });
             if (share && shape.activity.eventTwoLayer && node < shape.activity.nodePublications.size() &&
                 shape.nodeSegments[node].ends.empty()) {
                 reduceConstantChanges(shape, node, slot);
@@ -3037,16 +3272,30 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             }
             local = takeComputeBody(functions, shape, node, options.dynamicCounts,
                                     options.maxFunctionOps, provenance, origin);
+            if (coldTask) {
+                // The whole private argument frame is under the cut. Keep
+                // the call site small even when it fits the inline budget.
+                const auto call = addByteNode(functions, node, std::move(local), origin);
+                local = {ModelStatement{"            " + call, origin}};
+                for (auto i = firstHelper; i < functions.size(); ++i) {
+                    functions[i].cold = true;
+                    if (!slotGroup.empty()) functions[i].cacheGroup = slotGroup[slot];
+                }
+                continue;
+            }
             std::size_t size = 0;
             for (const auto& statement : local) size += statement.code.size() + 1;
             const bool inlineBody = small && (options.dynamicCounts || size <= nodeBudget) && inlineBudget.fits(local);
-            if (share && shape.nodeSegments[node].ends.empty()) {
-                if (!schedule.mtasks) candidates[slot] = parseSharedBody(local);
+            if (share) {
+                if ((model.stateCut || !schedule.mtasks) && shape.nodeSegments[node].ends.empty())
+                    candidates[slot] = parseSharedBody(local);
                 candidates[slot].outlined = !inlineBody;
             } else if (!inlineBody) {
                 const auto call = addByteNode(functions, node, std::move(local), origin);
                 local = {ModelStatement{"            " + call, origin}};
             }
+            if (!slotGroup.empty())
+                for (auto i = firstHelper; i < functions.size(); ++i) functions[i].cacheGroup = slotGroup[slot];
         }
     });
     const bool parallel = schedule.mtasks.has_value();
@@ -3068,7 +3317,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             rare[node] = !gates || std::ranges::any_of(*gates, [&](auto g) { return uses.at(g) <= sparseFanout; });
         }
     }
-    if (parallel && !options.dynamicCounts) {
+    if (parallel && !model.stateCut && !options.dynamicCounts) {
         const auto& tasks = schedule.mtasks->tasks;
         const auto taskCount = tasks.size();
         std::vector<bool> keepAll(taskCount, true), keepTop(taskCount), keepSparse(taskCount);
@@ -3155,7 +3404,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 relaxChainOrderedSync(fn.statements);
     }
     PublicationPlanes planes;
-    if (share && parallel) {
+    if (share && parallel && !model.stateCut) {
         planes = separatePublishers(model, schedule, shape.activity, order, bodies, outlinedHelpers);
         simplify::parallelFor(bodies.size(), threads, [&](std::size_t slot) {
             if (!shape.nodeSegments[schedule.compute[slot]].ends.empty()) return;
@@ -3164,11 +3413,48 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             candidates[slot].outlined = outlined;
         });
     }
-    auto calls = shareBodies(model, shape, schedule.compute, candidates, sharedHelpers, chainOrdered);
+    // Match only after the publisher planes and synchronization choices
+    // are final. A singleton frame shape cannot save a segment definition.
+    std::vector<std::size_t> framed;
+    std::map<std::pair<std::size_t, std::size_t>, unsigned> layouts;
+    const auto layoutKey = [&](std::size_t slot) {
+        const auto& layout = shape.nodeSegments[schedule.compute[slot]];
+        return std::pair{layout.fields.size(), layout.ends.size()};
+    };
+    for (std::size_t slot = 0; slot < candidates.size(); ++slot) {
+        if (!candidates[slot].outlined || shape.nodeSegments[schedule.compute[slot]].ends.empty()) continue;
+        framed.push_back(slot);
+        ++layouts[layoutKey(slot)];
+    }
+    simplify::parallelFor(framed.size(), threads, [&](std::size_t i) {
+        const auto slot = framed[i];
+        if (layouts.at(layoutKey(slot)) < 2) return;
+        const auto node = schedule.compute[slot];
+        const auto& layout = shape.nodeSegments[node];
+        // A second level of dispatch would also need its own shared ABI.
+        if (layout.ends.size() > options.maxFunctionOps ||
+            (shape.activity.eventTwoLayer && layout.ends.size() > 64)) return;
+        const auto& group = outlinedHelpers[slot / 8];
+        const auto name = "compute_node_" + std::to_string(node) + "_segment_0";
+        const auto first = std::ranges::find(group, name, &ModelFunction::name);
+        if (first == group.end() || static_cast<std::size_t>(group.end() - first) < layout.ends.size()) return;
+        auto& candidate = candidates[slot];
+        candidate = parseSharedBody(bodies[slot], {first, layout.ends.size()}, &layout, node);
+        candidate.outlined = true;
+    });
+    auto calls = shareBodies(model, shape, schedule.compute, candidates, sharedHelpers, chainOrdered, slotGroup);
+    for (const auto slot : framed) {
+        if (calls[slot].group == partition::noNode) continue;
+        const auto node = schedule.compute[slot];
+        const auto prefix = "compute_node_" + std::to_string(node) + "_segment_";
+        std::erase_if(outlinedHelpers[slot / 8], [&](const auto& fn) { return fn.name.starts_with(prefix); });
+        shape.nodeSegments[node].fields.clear();
+    }
     for (std::size_t slot = 0; slot < candidates.size(); ++slot) {
         if (!candidates[slot].outlined || calls[slot].group != partition::noNode) continue;
         auto& local = bodies[slot];
         const auto call = addByteNode(outlinedHelpers[slot / 8], schedule.compute[slot], std::move(local), {});
+        if (!slotGroup.empty()) outlinedHelpers[slot / 8].back().cacheGroup = slotGroup[slot];
         local = {"            " + call};
     }
     const auto append = [provenance](ModelStatement& out, const ModelStatement& statement, std::size_t& line) {
@@ -3209,12 +3495,12 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         header.normal = makeHeader(false);
         if (!options.dynamicCounts && !uniform && !header.hasTop) header.onEvent = makeHeader(true);
 
-        const auto active = "active_[" + std::to_string(byte) + "]";
+        const auto active = "active_[" + std::to_string(shape.activity.byteIndex(begin)) + "]";
         auto& group = groups[byte];
         group.origin = nodeOrigin(schedule, nodes.front(), provenance);
         std::size_t line = 2; // The two header lines are inserted after choosing the batch.
         const auto emit = [&](ModelStatement statement) { append(group, statement, line); };
-        const std::string access = parallel && count == 8
+        const std::string access = parallel && (count == 8 || !shape.activity.taskBytes.empty())
             ? "grh_runtime::Sync<false>" : "Sync";
         emit("    const auto activeByte = " + access + "::loadByte(" + active + ");");
         if (options.dynamicCounts) {
@@ -3223,9 +3509,11 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         }
         const std::string selected = uniform && bitBegin == 0 && count == 8 ? "activeByte" :
             "static_cast<std::uint8_t>(activeByte & eligibleByte)";
-        emit("    if (__builtin_expect(" + selected + " != 0, 0)) {");
+        if (parallel && selected == "activeByte") emit("    if (activeByte != 0) {");
+        else emit("    if (__builtin_expect(" + selected + " != 0, 0)) {");
         emit("        auto pendingByte = " + selected + ";");
-        emit("        " + access + "::clearByte(" + active + ", eligibleByte);");
+        const bool exclusive = uniform && !shape.activity.taskBytes.empty();
+        emit("        " + access + "::clearByte(" + active + (exclusive ? ", 255U);" : ", eligibleByte);"));
         if (options.dynamicCounts) emit("        ++grh_count_eligible_words_;");
         for (std::size_t bit = 0; bit < count; ++bit) {
             const auto node = nodes[bit];
@@ -3236,9 +3524,25 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 if (call.run > 1 || call.sparseMask) {
                     // This helper consumes a snapshot of just these rows.
                     // Never prefilter a helper that can update pendingByte.
-                    const auto filter = call.run >= 4 && !call.usesPending && shape.activity.eventTwoLayer ?
-                        writeRangeMask(shape, nodes.subspan(bit, call.run)) : std::string{};
+                    const auto run = nodes.subspan(bit, call.run);
+                    const bool sticky = shape.stickyWrites.contains(node);
+                    auto filter = call.run >= 4 && !call.usesPending && shape.activity.eventTwoLayer ?
+                        writeRangeMask(sticky ? shape.stickyWrites : shape.privateWrites, run) : std::string{};
+                    std::string guard;
+                    if (sticky && !filter.empty()) {
+                        guard = sharedStickyCut(shape, run);
+                        if (guard.empty()) filter.clear();
+                    }
+                    if (!guard.empty()) {
+                        // This range shares a byte with unrelated work. Restore
+                        // only its eligible live bits before narrowing the mask.
+                        const auto mask = ((1U << call.run) - 1U) << (bitBegin + bit);
+                        emit("        if (" + guard + ") {");
+                        emit("            " + access + "::orByte(" + active + ", pendingByte & " +
+                             std::to_string(mask) + "U);");
+                    }
                     emit(call.dispatch(bitBegin + bit, filter));
+                    if (!guard.empty()) emit("        }");
                     bit += call.run - 1;
                     continue;
                 }
@@ -3269,9 +3573,10 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     const auto batchSize = std::min<std::size_t>(options.maxFunctionOps, 256);
     const auto forward = share && shape.activity.eventTwoLayer ? firstForwardByte(schedule, shape) :
                                                                 std::vector<std::size_t>{};
-    std::vector<ThreadSequence> sequences(model.simThreads);
+    const auto lanes = model.stateCut ? schedule.stateCut->sliceCount() : model.simThreads;
+    std::vector<ThreadSequence> sequences(lanes);
     // Keep each worker's instruction stream contiguous in archive order.
-    std::vector<std::vector<ModelFunction>> batches(model.simThreads);
+    std::vector<std::vector<ModelFunction>> batches(lanes);
     std::size_t taskIndex = 0;
     for (std::size_t begin = 0; begin < bytes;) {
         const auto* task = parallel ? &schedule.mtasks->tasks.at(taskIndex) : nullptr;
@@ -3357,7 +3662,8 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         if (!singleWord) addByteGuards(groups, gates, begin, end, options.dynamicCounts, allGated, uniformGate, start, stop);
         Code batch(std::make_move_iterator(groups.begin() + begin), std::make_move_iterator(groups.begin() + end));
         auto origin = scaffold(firstOrigin(batch));
-        const auto thread = task ? task->thread : 0;
+        const auto thread = model.stateCut ? schedule.stateCut->lane[schedule.compute[start]] :
+                                             task ? task->thread : 0;
         auto& sequence = sequences[thread];
         const auto name = "p_compute_batch_" + std::to_string(thread) + "_" + std::to_string(sequence.size());
         const bool again = usesVariable(batch, "again");
@@ -3368,12 +3674,22 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         }
         addFunction(batches[thread], again ? "bool" : "void", name, event ? "bool has_event" : "", std::move(batch),
                     false, {}, {}, origin);
+        if (model.stateCut) batches[thread].back().cacheGroup = 1 + thread;
+        else if (model.cacheGroups > 1)
+            batches[thread].back().cacheGroup = 1 + thread / (model.simThreads / model.cacheGroups);
         const auto firstWord = begin / bytesPerWord;
         const auto endWord = (end + bytesPerWord - 1) / bytesPerWord;
         std::string call;
         const bool wideGuard = aligned;
-        if (!wideGuard && !options.dynamicCounts && end - begin >= bytesPerWord)
-            call = "if (taskActive<" + std::to_string(start) + ", " + std::to_string(stop) + ">()) ";
+        if (!wideGuard && !options.dynamicCounts && !shape.activity.taskBytes.empty() && end - begin >= 2) {
+            // A split logical byte has its own physical part at either end.
+            // Follow the first mapping once and scan the contiguous task span.
+            const auto head = std::to_string(shape.activity.byteIndex(start));
+            const auto span = std::to_string(end - begin);
+            const auto test = end - begin <= 32 ? "hasByteActivity<" + span + ">(" + head + ")" :
+                "hasByteActivitySpan(" + head + ", " + span + "U)";
+            call = "if (__builtin_expect(" + test + ", 0)) ";
+        }
         if (again) call += "again |= ";
         call += name;
         std::optional<Pulses> pulses;
@@ -3395,11 +3711,13 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         }
     }
     for (auto& batch : batches) appendFunctions(model.functions, std::move(batch));
+    if (model.stateCut) skeleton_detail::addStateTransfers(model, schedule, shape);
     emitEventDispatch(graph, model, sequences, schedule, uses, shape, trackTopActive, planes);
     addFunction(model.functions, "bool", "p_compute", "bool has_event",
                 {"return has_event ? p_compute_event() : p_compute_top();"});
     emitSharedHelpers(model, sharedHelpers);
     for (auto& group : outlinedHelpers) appendFunctions(model.functions, std::move(group));
+    if (model.stateCut) skeleton_detail::localizeRoundFlags(model, shape);
 }
 
 } // namespace
@@ -3508,6 +3826,8 @@ void indexStraightRun(Code& dispatch, std::size_t begin, std::size_t end, bool c
 void addCompute(Skeleton& model, const core::Graph& graph, const partition::Schedule& schedule, Shape& shape,
                 const SkeletonOptions& options, std::size_t threads)
 {
+    if (shape.activity.gsimByteDispatch)
+        addGsimByteCompute(model, graph, schedule, shape, options, threads);
     for (partition::NodeId node = 0; node < shape.nodeSegments.size(); ++node) {
         const auto& segments = shape.nodeSegments[node];
         if (segments.fields.empty()) continue;
@@ -3515,10 +3835,7 @@ void addCompute(Skeleton& model, const core::Graph& graph, const partition::Sche
         for (const auto& field : segments.fields) declaration += "    " + field + "\n";
         model.declarations.push_back(declaration + "};");
     }
-    if (shape.activity.gsimByteDispatch) {
-        addGsimByteCompute(model, graph, schedule, shape, options, threads);
-        return;
-    }
+    if (shape.activity.gsimByteDispatch) return;
     const auto words = schedule.compute.size() / activityWordBits +
         (schedule.compute.size() % activityWordBits != 0);
     const bool eventTwoLayer = shape.activity.eventTwoLayer;
@@ -3616,9 +3933,91 @@ void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
             std::size_t threads)
 {
     const auto flag = continuationFlag(shape.activity);
+    const auto& bank = shape.bank;
+    for (auto& row : bank) shape.nba.at(row.state).clear();
+    auto emitBank = [&](Code& code, size_t lane, size_t count) {
+        auto split = [&](size_t t) { return std::min(bank.size(), ((bank.size()+7)/8*t/count)*8); };
+        for (size_t i=split(lane); i<split(lane+1);) {
+            auto end=i+1;
+            while(end<split(lane+1) && bank[end].fire==bank[i].fire) ++end;
+            auto pool = [&](const std::string& cell) { return cell.substr(0,cell.find('[')); };
+            auto state=pool(bank[i].cell), delta=pool(bank[i].delta);
+            const auto sub = [](size_t n){return "["+std::to_string(n)+"]";};
+            for(auto j=i;j<end;++j)
+                if(bank[j].cell!=state+sub(j) || bank[j].delta!=delta+sub(j))
+                    throw std::logic_error("Noncontiguous bank layout");
+            std::string block = "if (has_event && " + bank[i].fire + ") {\n";
+            block += "for (std::size_t r = "+std::to_string(i)+"; r < "+std::to_string(end)+
+                              "; ++r) "+state+"[r] += "+delta+"[r];\n";
+            while(i<end) {
+                auto j=i+1;
+                while(j<end && bank[j].clear==bank[i].clear && bank[j].resetValue==bank[i].resetValue) ++j;
+                block += "if (__builtin_expect("+bank[i].clear+" != 0, 0)) std::fill_n(&"+
+                                  bank[i].cell+", "+std::to_string(j-i)+", UINT64_C("+std::to_string(bank[i].resetValue)+"));\n";
+                i=j;
+            }
+            code.emplace_back(block + "}");
+        }
+    };
     const bool eventTwoLayer = shape.activity.eventTwoLayer;
     const auto parameters = std::string(eventTwoLayer ? "[[maybe_unused]] bool has_event, bool& " : "bool& ") + flag;
     const auto arguments = eventTwoLayer ? "has_event, " + flag : flag;
+    // Each state has exactly one owner. Shared dirty masks use Sync and
+    // continuation is reduced by the pool after the last state commits.
+    if (model.parallelNba) {
+        model.privateMembers.emplace_back("bool nba_committed_ = false;");
+        std::vector<std::size_t> states;
+        for (std::size_t i = 0; i < shape.nba.size(); ++i)
+            if (!shape.nba[i].empty()) states.push_back(i);
+        auto pool = poolDispatch("p_nba_lane", model.simThreads, 4, [&](const auto& child, auto lane) {
+            const auto start = states.size() * lane / model.simThreads;
+            const auto end = states.size() * (lane + 1) / model.simThreads;
+            const auto first = model.functions.size();
+            Code body;
+            emitBank(body, lane, model.simThreads);
+            for (auto i = start; i < end; ++i) {
+                auto statements = takeCode(shape.nba[states[i]], model.provenanceGraph);
+                for (auto& statement : statements) body.push_back(std::move(statement));
+            }
+            body = splitBody(model.functions, child, parameters, arguments, "", std::move(body),
+                             options.maxFunctionOps);
+            body.insert(body.begin(), "bool " + flag + " = false;");
+            body.insert(body.begin(), "constexpr bool has_event = true;");
+            body.emplace_back("return " + flag + ";");
+            addFunction(model.functions, "bool", child, "", std::move(body));
+            if (model.cacheGroups > 1)
+                for (auto i = first; i < model.functions.size(); ++i)
+                    model.functions[i].cacheGroup = 1 + lane / (model.simThreads / model.cacheGroups);
+        });
+        Code commit{"if (runtime_.hasDeferredTasks()) return false;",
+                    "if (!thread) nba_committed_ = true;", "switch (thread) {"};
+        for (std::size_t lane = 0; lane < model.simThreads; ++lane) {
+            const auto id = std::to_string(lane);
+            commit.emplace_back("case " + id + ": return p_nba_lane_" + id + "();");
+        }
+        commit.emplace_back("default: return false;");
+        commit.emplace_back("}");
+        addFunction(model.functions, "bool", "commit_lane", "std::uint32_t thread", std::move(commit));
+        if (model.deferNegedge) {
+            std::string prefix = "if (deferred_negedge_) {\n    bool again = false;\n";
+            for (std::size_t lane = 0; lane < model.simThreads; ++lane)
+                prefix += "    again |= p_nba_lane_" + std::to_string(lane) + "();\n";
+            pool.insert(pool.begin(), prefix + "    return again;\n}");
+        }
+        if (!shape.nbaTriggers.empty() && shape.nbaTriggers.size() <= 32) {
+            std::string any;
+            for (const auto& trigger : shape.nbaTriggers) {
+                if (!any.empty()) any += " || ";
+                any += "(" + trigger + " != 0)";
+            }
+            pool.insert(pool.begin(), "if (!(" + any + ")) return false;");
+        }
+        pool.insert(pool.begin(), "if (!has_event || nba_committed_) return false;");
+        if (shape.activity.observableEventPulses)
+            pool.insert(pool.begin(), "need_event_ |= has_event;");
+        addFunction(model.functions, "bool", "p_nba", "bool has_event", std::move(pool));
+        return;
+    }
     std::vector<std::vector<ModelFunction>> code(shape.nba.size());
     simplify::parallelFor(shape.nba.size(), threads, [&](std::size_t i) {
         if (shape.nba[i].empty()) return;
@@ -3633,6 +4032,7 @@ void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
         }
     });
     Code dispatch;
+    emitBank(dispatch, 0, 1);
     for (std::size_t i = 0; i < code.size(); ++i) {
         if (code[i].empty()) continue;
         dispatch.emplace_back("nba_state_" + std::to_string(i) + "(" + arguments + ");",
@@ -3725,6 +4125,17 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
             dirty.emplace_back(dirtyAll("grh_output_dirty_", model.backdoor->deferredOutputs));
         addFunction(model.functions, "void", "backdoor_mark_all_dirty", "", std::move(dirty));
     }
+    const auto& primary = shape.primaryClock;
+    model.deferNegedge = primary && primary->defer;
+    if (model.deferNegedge) {
+        model.privateMembers.emplace_back("bool deferred_negedge_ = false;");
+        init.emplace_back("deferred_negedge_ = false;");
+        addFunction(model.functions, "void", "flush_negedge", "", {
+            "if (!deferred_negedge_) return;",
+            "eval_step(true);",
+            "deferred_negedge_ = false;"
+        });
+    }
     init.emplace_back("runtime_.reset();");
     if (shape.activity.perfCounters) init.emplace_back("perf_ = {};");
     std::move(wake.begin(), wake.end(), std::back_inserter(init));
@@ -3757,8 +4168,31 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     if (model.backdoor) eval.emplace_back("grh_backdoor_ready_ = false;");
     eval.emplace_back("runtime_.beginEval();");
     if (shape.activity.perfCounters) eval.emplace_back("++perf_.evalCount;");
-    eval.emplace_back("p_input();");
-    if (model.simThreads > 1) eval.emplace_back("grh_runtime::ThreadPool::Session grh_session(mt_pool_);");
+    if (primary) {
+        Code entry;
+        // The stored non-clock ports still hold the previous evaluation's
+        // inputs, even if the host has already written the next input image.
+        if (model.deferNegedge) entry.emplace_back("flush_negedge();");
+        entry.emplace_back("const bool clock_only = !need_event_ && (" + primary->port +
+                           " != " + primary->cell + ") && (" + primary->unchanged + ");");
+        entry.emplace_back("if (clock_only) {");
+        entry.emplace_back("    " + primary->cell + " = " + primary->port + ";");
+        if (model.deferNegedge) {
+            std::string idle = "!" + primary->port;
+            if (model.waveform) idle += " && !grh_waveform_";
+            entry.emplace_back("    if (" + idle + ") { deferred_negedge_ = true; return; }");
+        }
+        entry.emplace_back("}");
+        entry.emplace_back("eval_step(clock_only);");
+        addFunction(model.functions, "void", "eval", "", std::move(entry), true);
+        eval.emplace_back("if (!clock_only) p_input();");
+        eval.emplace_back("const bool level = " + primary->cell + " != 0;");
+        std::string fire = "if (clock_only) {\n" + primary->history + primary->rising + " = level;\n";
+        if (!primary->falling.empty()) fire += primary->falling + " = !level;\n";
+        eval.emplace_back(fire + "}");
+    } else {
+        eval.emplace_back("p_input();");
+    }
     if (skipIdleResample) eval.emplace_back("bool prev_again = true;");
     eval.emplace_back("for (std::size_t round = 0; round < " + std::to_string(options.maxEvalRounds) + "; ++round) {");
     if (shape.activity.perfCounters) {
@@ -3767,13 +4201,18 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         eval.emplace_back("    ++perf_.totalRoundCount;");
     }
     if (shape.activity.eventTwoLayer) {
+        if (primary)
+            eval.emplace_back(primary->falling.empty() ?
+                "    bool has_event = clock_only && round == 0 && level;" :
+                "    bool has_event = clock_only && round == 0;");
+        else eval.emplace_back("    bool has_event = false;");
         eval.insert(eval.end(), {
-            "    bool has_event = false;",
             "    if (need_event_) {",
             "        need_event_ = false;",
             "        has_event = p_event();",
             "    }",
         });
+        if (model.parallelNba) eval.emplace_back("    nba_committed_ = false;");
         if (skipIdleResample) {
             eval.insert(eval.end(), {
                 "    bool again = false;",
@@ -3785,6 +4224,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         } else {
             eval.insert(eval.end(), {"    bool again = p_compute(has_event);", "    again |= p_nba(has_event);"});
         }
+        if (model.stateCut && trackTopActive) eval.emplace_back("    may_have_top_active_ = again;");
         eval.emplace_back("    if (!again && !need_event_) {");
     } else {
         eval.insert(eval.end(), {
@@ -3827,7 +4267,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "}",
         "throw std::runtime_error(\"GRH event schedule did not converge\");"
     });
-    addFunction(model.functions, "void", "eval", "", std::move(eval), true);
+    if (primary)
+        addFunction(model.functions, "void", "eval_step", "bool clock_only", std::move(eval));
+    else
+        addFunction(model.functions, "void", "eval", "", std::move(eval), true);
 
     // Descriptor rows retain per-state provenance and share one initializer.
     auto dump = takeCode(shape.dumpState, model.provenanceGraph);
@@ -3946,13 +4389,25 @@ std::size_t orderByteFunctions(Skeleton& model)
     phase("p_event");
     for (const auto name : {"p_compute", "p_compute_top"}) tree(tree, name, {});
     tree(tree, "p_compute_event", "p_compute_event_");
-    for (const auto& function : functions)
-        if (function.name.starts_with("p_compute_batch_"))
-            tree(tree, function.name, "compute_shared_");
+    for (const auto& function : functions) {
+        if (!function.name.starts_with("p_compute_batch_")) continue;
+        tree(tree, function.name, "compute_shared_");
+        // Batches are ordered by home lane. Keep their outlined hot callees
+        // on the same instruction stream, leaving cold frames for the suffix.
+        for (const auto& statement : function.statements) {
+            if (statement.code.find("compute_node_") == std::string::npos) continue;
+            visitModelCalls(statement.code, [&](std::size_t, std::string_view child) {
+                if (!child.starts_with("compute_node_")) return;
+                const auto it = names.find(child);
+                if (it != names.end() && !functions[it->second].cold) tree(tree, child, "compute_node_");
+            });
+        }
+    }
     std::unordered_map<std::string_view, std::size_t> lastHelper;
     for (auto i = order.size(); i-- > 0;) {
         auto& function = functions[order[i]];
-        if (!function.name.starts_with("compute_shared_")) continue;
+        if (!function.name.starts_with("compute_shared_") || function.name.find("_seg_") != std::string::npos)
+            continue;
         const auto group = std::string_view(function.name).substr(function.name.rfind('_') + 1);
         const auto [it, inserted] = lastHelper.emplace(group, order[i]);
         if (!inserted && !function.tableDefinition.empty())
@@ -3990,6 +4445,12 @@ std::size_t orderByteFunctions(Skeleton& model)
     }
     for (const auto name : {"init", "initialize_storage", "dumpState"}) phase(name);
     for (std::size_t i = 0; i < functions.size(); ++i) add(i);
+    std::stable_partition(order.begin() + coldBegin, order.end(), [&](auto i) { return !functions[i].cold; });
+    if (model.stateCut || model.cacheGroups > 1) {
+        const auto group = [&](auto i) { return functions[i].cacheGroup; };
+        std::ranges::stable_sort(std::span(order).first(coldBegin), {}, group);
+        std::ranges::stable_sort(std::span(order).subspan(coldBegin), {}, group);
+    }
     std::vector<ModelFunction> ordered;
     ordered.reserve(order.size());
     for (auto i : order) ordered.push_back(std::move(functions[i]));
@@ -4077,7 +4538,7 @@ std::string ActivityPlan::countPerf(std::string_view field) const
 
 std::string ActivityPlan::rearm(std::size_t slot) const
 {
-    const auto dst = "active_[" + std::to_string(slot / 8) + "]";
+    const auto dst = "active_[" + std::to_string(byteIndex(slot)) + "]";
     const auto bit = std::to_string(1U << (slot % 8)) + "U";
     return "Sync::orByte(" + dst + ", " + bit + ");\n";
 }
@@ -4173,16 +4634,20 @@ std::string publishBytes(const ActivityPlan& activity, ActivityPlan::WordMask ta
 {
     std::string code;
     for (auto remaining = target.mask; remaining;) {
-        const auto shift = std::countr_zero(remaining) & ~7;
-        remaining &= ~(std::uint64_t{255} << shift);
+        const auto first = std::countr_zero(remaining);
+        const auto shift = first & ~7;
         const auto byte = target.word * 8 + shift / 8;
-        const auto bits = static_cast<std::uint8_t>(target.mask >> shift);
-        const auto backward = static_cast<std::uint8_t>(target.backward >> shift);
+        const auto destination = target.word * activityWordBits + first;
+        const auto part = activity.byteIndex(destination);
+        const auto owned = activity.taskBytes.empty() ? 255U : activity.taskBytes.at(part).mask;
+        remaining &= ~(std::uint64_t{owned} << shift);
+        const auto bits = static_cast<std::uint8_t>((target.mask >> shift) & owned);
+        const auto backward = static_cast<std::uint8_t>((target.backward >> shift) & owned);
         auto later = byte == publisherSlot / 8 ?
             static_cast<std::uint8_t>(0xffU << (publisherSlot % 8 + 1)) : 0;
         if (later && activity.parallel && publisherSlot != partition::noNode)
             later &= (1U << std::min<std::size_t>(8, activity.taskEnd[publisherSlot] - byte * 8)) - 1U;
-        const auto active = "active_[" + std::to_string(byte) + "]";
+        const auto active = "active_[" + std::to_string(part) + "]";
         if (!code.empty()) code += "\n";
         std::string value;
         if (source == ByteSource::Word)
@@ -4191,6 +4656,8 @@ std::string publishBytes(const ActivityPlan& activity, ActivityPlan::WordMask ta
             value = mask;
         else
             value = byteBits(bits, source == ByteSource::Change ? mask : std::string_view{});
+        if (owned != 255 && (source == ByteSource::Word || source == ByteSource::Accumulator))
+            value += " & " + std::to_string(owned) + "U";
         if (bits & later) {
             const auto local = "eligibleByte & " + std::to_string(later) + "U";
             code += "pendingByte |= " + value + " & " + local + ";\n";
@@ -4198,8 +4665,8 @@ std::string publishBytes(const ActivityPlan& activity, ActivityPlan::WordMask ta
         }
         const bool local = activity.parallel && publisherSlot != partition::noNode &&
                            (activity.orderedByte.at(byte) ||
-                            (activity.taskEnd[byte * 8] == activity.taskEnd[publisherSlot] &&
-                             (byte + 1) * 8 <= activity.taskEnd[publisherSlot]));
+                            (activity.taskEnd[destination] == activity.taskEnd[publisherSlot] &&
+                             (!activity.taskBytes.empty() || (byte + 1) * 8 <= activity.taskEnd[publisherSlot])));
         const std::string sync = local ? "grh_runtime::Sync<false>" : "Sync";
         if (backward)
             code += "again |= " + sync + "::orBackwardByte(" + active + ", " + value + ", " +
@@ -4272,6 +4739,56 @@ std::string ActivityPlan::publishWord(WordMask target, std::size_t slot, std::sp
         return accumulate(slot, target.word, bits.empty() ? wordMask(target.mask) : bits, frame);
     }
     return markComputeActive(target, bits, slot) + "\n";
+}
+
+std::string ActivityPlan::publishFiltered(const BitFilter& filter, WordMask target, std::size_t slot,
+                                          std::span<const WordMask> aggregates, std::string_view frame) const
+{
+    auto full = target.mask;
+    std::string bits;
+    std::map<int, std::uint64_t> shifts;
+    for (const auto& group : filter.groups) {
+        if (group.word != target.word) continue;
+        const auto readers = group.readers & target.mask;
+        full &= ~readers;
+        if (!readers || !group.used) continue;
+        if (!filter.limbs && std::has_single_bit(readers) && std::has_single_bit(group.used)) {
+            shifts[std::countr_zero(readers) - std::countr_zero(group.used)] |= readers;
+            continue;
+        }
+        std::string test;
+        if (filter.limbs) {
+            for (auto limbs = group.used; limbs; limbs &= limbs - 1) {
+                if (!test.empty()) test += " | ";
+                test += "static_cast<std::uint64_t>(grh_diff >> " +
+                    std::to_string(64 * std::countr_zero(limbs)) + ")";
+            }
+        } else {
+            test = "grh_diff & " + wordMask(group.used);
+        }
+        if (!bits.empty()) bits += " | ";
+        bits += "((" + test + ") ? " + wordMask(readers) + " : 0ULL)";
+    }
+    for (const auto& [shift, readers] : shifts) {
+        if (!bits.empty()) bits += " | ";
+        bits += "((static_cast<std::uint64_t>(grh_diff)";
+        if (shift > 0) bits += " << " + std::to_string(shift);
+        if (shift < 0) bits += " >> " + std::to_string(-shift);
+        bits += ") & " + wordMask(readers) + ")";
+    }
+    if (full) {
+        if (!bits.empty()) bits += " | ";
+        bits += "(grh_diff ? " + wordMask(full) + " : 0ULL)";
+    }
+    if (bits.empty()) return {};
+    const auto merged = std::ranges::find(aggregates, target.word, &WordMask::word);
+    if (merged != aggregates.end()) {
+        if (byteAccumulator(*merged))
+            bits = "static_cast<std::uint8_t>((" + bits + ") >> " +
+                   std::to_string(std::countr_zero(merged->mask) & ~7) + ")";
+        return accumulate(slot, target.word, bits, frame);
+    }
+    return markComputeActive(target, "(" + bits + ")", slot) + "\n";
 }
 
 std::string ActivityPlan::markDecoderActive(std::span<const WordMask> words, std::size_t publisherSlot) const
@@ -4426,7 +4943,7 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
             result += requestFlag("need_output_", request) + dirtyBlocks("output_dirty_", it->second, maskExpr);
     } else if (preciseRoundContinuation && (writerSlot == partition::noNode || row.eventResample || observableEventPulses))
         result = "changed = true;\n";
-    if (row.tableBegin != partition::noNode && !leafReaders.contains(write)) {
+    if (row.tableBegin != partition::noNode && (!leafReaders.contains(write) || leafTableOffsets.contains(write))) {
         if (gsimByteDispatch && !dynamicCounts && writerSlot != partition::noNode) {
             const auto it = std::ranges::lower_bound(masks, writerWord, {}, &StateWordMask::word);
             if (it != masks.end() && it->word == writerWord) {
@@ -4434,9 +4951,11 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
                 result += publishBytes(*this, local, {}, writerSlot, ByteSource::Constant) + "\n";
             }
         }
-        const auto change = plan::planStateTableChange(*this, state, writerSlot);
-        const auto begin = std::to_string(row.tableBegin);
-        const auto end = std::to_string(row.tableBegin + row.count * 2);
+        const bool leaf = leafTableOffsets.contains(write);
+        const auto change = plan::planStateTableChange(*this, state, writerSlot, leaf ? write : core::OperationId{});
+        const auto offset = leaf ? leafTableOffsets.at(write) : row.tableBegin;
+        const auto begin = std::to_string(offset);
+        const auto end = std::to_string(offset + masks.size() * 2);
         const auto slot = writerWord == partition::noNode ? "~std::size_t{0}" : std::to_string(writerWord);
         const auto arguments = bytePublicationArguments(writerSlot);
         if (change.backwardEnd) {
@@ -4450,6 +4969,10 @@ std::string ActivityPlan::stateChanged(std::size_t state, std::size_t writerSlot
     for (const auto& stateWord : masks) {
         const auto word = stateMask(stateWord, writerSlot);
         if (!word.mask) continue;
+        if (write && writerSlot != partition::noNode && stateFilters.contains(state)) {
+            result += publishFiltered(stateFilters.at(state), word, writerSlot, aggregatedWords, frame);
+            continue;
+        }
         result += publishWord({word.word, word.mask, preciseRoundContinuation ? word.backward : 0},
                               writerSlot, aggregatedWords, frame, maskExpr, changeBit);
     }
@@ -4561,6 +5084,11 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.fileStem = std::move(shape.fileStem);
     model.publicMembers = std::move(shape.publicMembers);
     model.privateMembers = std::move(shape.members);
+    if (!shape.bank.empty()) {
+        for (auto& field : model.privateMembers)
+            if (field.ends_with("> grh_state_0{};") || field.ends_with("> grh_storage_0{};"))
+                field.insert(0, "alignas(64) ");
+    }
     const auto* snapshot = std::getenv("WOLVRIX_GRHSIM_SNAPSHOT");
     model.snapshot = snapshot && std::string_view(snapshot) == "1";
     if (model.snapshot) {
@@ -4591,6 +5119,11 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.dynamicCounts = options.dynamicCounts;
     model.eventTwoLayer = shape.activity.eventTwoLayer;
     model.simThreads = schedule.simThreads;
+    model.cacheGroups = schedule.cacheGroups;
+    model.stateCut = schedule.stateCut != nullptr;
+    if (model.stateCut)
+        for (auto& member : model.privateMembers)
+            if (member.starts_with("std::array<")) member.insert(0, "alignas(64) ");
     model.sampleState = shape.sampling.has_value();
     model.backdoor = std::move(shape.backdoor);
     if (model.backdoor) {

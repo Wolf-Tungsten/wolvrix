@@ -249,21 +249,23 @@ void place(Dag& dag, std::size_t threads, uint64_t total) {
     for (auto u : dag.order) dag.nodes[u].part = part[u];
 }
 
+void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total);
 
-void coarsen(Dag& dag, const Schedule& schedule, uint64_t total) {
+void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered) {
     const auto target = 32 * schedule.simThreads;
     const bool large = dag.order.size() > 16 * target;
-    // Limit refinement on graphs with few boxes.
-    const auto buckets = std::clamp(dag.order.size() / 16, target / 2, target * 3 / 2);
+    // On a multi-cluster graph keep each cache group together through
+    // contraction. A coarser cap trades a few local choices for fewer waits.
+    const auto buckets = std::clamp(dag.order.size() / 16, target / 2, clustered ? target * 3 / 4 : target * 3 / 2);
     const auto cap = std::max<uint64_t>(1, total / buckets);
     uint64_t rawCP = 0;
     for (auto u : dag.order)
         rawCP = std::max(rawCP, dag.nodes[u].distTop + dag.nodes[u].cost + dag.nodes[u].distTail);
     const auto cpCap = large
-        ? std::max(rawCP * 2, total / std::max<uint64_t>(1, 7 * (schedule.simThreads - 1) / 2))
+        ? std::max(clustered ? rawCP * 3 / 2 : rawCP * 2, total / std::max<uint64_t>(1, 7 * (schedule.simThreads - 1) / 2))
         : UINT64_MAX / 4;
     const auto& nodes = dag.nodes;
-    place(dag, schedule.simThreads, total);
+    place(dag, clustered ? schedule.cacheGroups : schedule.simThreads, total);
     // A whole connected component in a two-level band is convex. Excluded
     // hubs can only be sources or sinks within that band, so cannot relay
     // between two components. Never contract a partial component.
@@ -302,7 +304,7 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total) {
             }
         });
     };
-    const auto stitch = [&](std::size_t parity = 0) {
+    const auto stitch = [&](std::size_t parity = 0, bool keepSides = false) {
         contract(dag, target, cap, cpCap, [&](auto join) {
             // Within each disjoint level pair, contract into the last parent
             // in descending (fanout, id) order. Every other edge between
@@ -326,7 +328,7 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total) {
                     if (std::pair{nodes[u].succ.size(), u} < std::pair{nodes[parent].succ.size(), parent})
                         parent = u;
                 }
-                if (parent != noNode)
+                if (parent != noNode && (!keepSides || nodes[parent].part == nodes[v].part))
                     join(v, parent);
             }
         });
@@ -359,6 +361,9 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total) {
         }
     });
     stitch(1);
+    // Cut before packing independent nodes into level buckets. A bucket
+    // spanning both sides would force a permanent remote reader or writer.
+    if (clustered && schedule.cacheGroups == 2) cacheBisection(schedule, dag, total);
     // Equal-level buckets preserve strict level increase along every edge.
     contract(dag, target, cap, UINT64_MAX / 4, [&](auto join) {
         Ids sorted = dag.order;
@@ -399,7 +404,80 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total) {
             ++count;
         }
     });
-    stitch();
+    stitch(0, clustered);
+}
+
+// A net is a published value or a state, counted once per neighboring
+// task. Bisect the contracted graph before assigning lanes. Both fanout
+// and reader/writer multiplicity would bias an ordinary edge cut.
+void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total) {
+    Ids owner(dag.nodes.size());
+    for (auto u : dag.order)
+        for (auto member : dag.nodes[u].members)
+            owner[member] = u;
+    Ids order = dag.order;
+    std::ranges::stable_sort(order, {}, [&](auto id) { return dag.nodes[id].part; });
+    std::vector<uint8_t> side(owner.size());
+    uint64_t load[2]{};
+    for (auto id : order) {
+        side[id] = load[0] >= total / 2;
+        load[side[id]] += dag.nodes[id].cost;
+    }
+    struct Net { unsigned pins[2]{}; };
+    std::vector<Net> nets;
+    std::vector<Ids> incident(owner.size());
+    Ids pins;
+    const auto add = [&] {
+        std::ranges::sort(pins);
+        pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
+        if (pins.size() > 1) {
+            auto& net = nets.emplace_back();
+            for (auto id : pins) {
+                ++net.pins[side[id]];
+                incident[id].push_back(nets.size() - 1);
+            }
+        }
+        pins.clear();
+    };
+    for (const auto& row : schedule.boundaries) {
+        if (row.producer != noNode) pins.push_back(owner[row.producer]);
+        for (auto v : row.consumers) pins.push_back(owner[v]);
+        add();
+    }
+    for (const auto& state : schedule.states) {
+        for (auto u : state.readers) pins.push_back(owner[u]);
+        for (auto v : state.writers) pins.push_back(owner[v]);
+        add();
+    }
+    const auto limit = total / 2 + total / 32;
+    for (unsigned sweep = 0; sweep < 12; ++sweep) {
+        bool changed = false;
+        std::ranges::reverse(order);
+        for (auto id : order) {
+            const auto old = side[id], next = static_cast<uint8_t>(1 - old);
+            const auto cost = dag.nodes[id].cost;
+            if (load[next] + cost > limit) continue;
+            int64_t gain = 0;
+            for (auto index : incident[id]) {
+                const auto& net = nets[index];
+                // Net elimination plus a normalized pairwise gain for
+                // moving one more pin of an already split high-fanout net.
+                const int64_t from = net.pins[old], to = net.pins[next];
+                gain += 128 * (int(from == 1) - int(to == 0)) + 128 * (to - from + 1) / (from + to);
+            }
+            if (gain <= 0) continue;
+            for (auto index : incident[id]) {
+                --nets[index].pins[old];
+                ++nets[index].pins[next];
+            }
+            load[old] -= cost;
+            load[next] += cost;
+            side[id] = next;
+            changed = true;
+        }
+        if (!changed) break;
+    }
+    for (auto id : order) dag.nodes[id].part = side[id];
 }
 
 } // namespace
@@ -485,9 +563,12 @@ bool MTaskOrder::ordered(std::size_t a, std::size_t b) const {
 }
 
 void planMTasks(const Graph& graph, Schedule& schedule) {
+    if (!schedule.cacheGroups || schedule.simThreads % schedule.cacheGroups)
+        throw std::invalid_argument("Cache groups must divide simulation threads");
     if (schedule.simThreads == 1)
         return;
     const auto threads = schedule.simThreads;
+    const auto cores = threads / schedule.cacheGroups;
     if (!threads || threads > 256 || schedule.partitionMode != PartitionMode::EventTwoLayer)
         throw std::invalid_argument("MTasks require event-two-layer and 2..256 simulation threads");
     if (schedule.compute.size() != schedule.nodes.size())
@@ -496,8 +577,9 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
     auto dag = supernodes(graph, schedule, plan);
     const auto& nodes = dag.nodes;
     const auto n = nodes.size();
+    const bool clustered = schedule.cacheGroups > 1;
     if (dag.order.size() > 32 * threads) {
-        coarsen(dag, schedule, plan.totalCost);
+        coarsen(dag, schedule, plan.totalCost, clustered);
         // P-34 numbers boxes in topological order. Restrict that order to
         // each cluster, preserving its activity and event locality.
         for (auto u : dag.order)
@@ -528,6 +610,9 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
     for (auto u : dag.order)
         for (auto member : nodes[u].members)
             owner[member] = u;
+    const auto remote = [&](std::size_t a, std::size_t b) {
+        return clustered && a / cores != b / cores;
+    };
     std::vector<uint64_t> local(threads);
     while (!ready.empty()) {
         const auto u = ready.top().second;
@@ -559,10 +644,12 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
         uint64_t best = UINT64_MAX;
         for (uint32_t t = 0; t < threads; ++t) {
             auto start = available[t];
-            for (auto p : group.pred)
-                start = std::max(start, finish[p] + (plan.tasks[assigned[p]].thread == t ? 0 : comm));
+            for (auto p : group.pred) {
+                const auto from = plan.tasks[assigned[p]].thread;
+                start = std::max(start, finish[p] + (from == t ? 0 : remote(from, t) ? 3 * comm : comm));
+            }
             const auto refill = std::min((weight - local[t]) * std::min<std::size_t>(8, threads), group.cost / 2);
-            const auto home = n <= 32 * threads || group.part == t ? 0 : std::min(group.cost, comm);
+            const auto home = n <= 32 * threads || clustered || group.part == t ? 0 : std::min(group.cost, comm);
             progress = known[t];
             waits.clear();
             for (auto id : predecessors) {
@@ -573,7 +660,12 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
                 for (std::size_t i = 0; i < threads; ++i)
                     progress[i] = std::max(progress[i], published[id][i]);
             }
-            const auto score = start + refill + home + comm * waits.size();
+            const auto migrate = clustered && n > 32 * threads && group.part != t / cores
+                ? 256 * comm + group.cost : 0;
+            const auto remoteWaits = clustered ? std::ranges::count_if(waits, [&](const auto& wait) {
+                return remote(wait.thread, t);
+            }) : 0;
+            const auto score = start + refill + home + comm * (waits.size() + 4 * remoteWaits) + migrate;
             if (score < best) {
                 selected = progress;
                 task.waits = waits;

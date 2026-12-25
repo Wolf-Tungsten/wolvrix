@@ -140,7 +140,7 @@ void accept(const Fixture& fixture, const Schedule& schedule, std::string_view n
 void expect(const EventVerification& report, std::string_view prefix, NodeId node,
             std::initializer_list<std::string_view> details)
 {
-    const auto location = "sn=" + std::to_string(node);
+    const auto location = node == noNode ? "sn=NBA" : "sn=" + std::to_string(node);
     if (std::ranges::any_of(report.diagnostics, [&](const auto& issue) {
             return issue.starts_with(prefix) && issue.find(location) != std::string::npos &&
                    std::ranges::all_of(details, [&](const auto detail) {
@@ -151,6 +151,56 @@ void expect(const EventVerification& report, std::string_view prefix, NodeId nod
     for (const auto& issue : report.diagnostics)
         std::cerr << issue << '\n';
     throw std::runtime_error("Expected " + std::string(prefix) + " at " + location);
+}
+
+void testFiniteFanout()
+{
+    Fixture fixture;
+    const auto clock = fixture.edge("clock_edge", fixture.input("clk"));
+    const auto reset = fixture.edge("reset_edge", fixture.input("reset"));
+    const auto both = fixture.produce(grh::op::bitOr, "either", {clock.value, reset.value});
+    const auto data = fixture.produce(grh::op::bitNot, "shared", {fixture.data});
+    const auto a = fixture.state("a");
+    const auto b = fixture.state("b");
+    const auto left = fixture.write("clock_only", "a", clock.value, data.value);
+    const auto right = fixture.write("with_reset", "b", both.value, data.value);
+    const Gate gates{clock.operation, reset.operation};
+    auto schedule = fixture.schedule({{NodeKind::Combinational, {}, {data.operation}},
+                                      writer({left}, {clock.operation}), writer({right}, gates)},
+                                     {{a, {}, {1}, {}}, {b, {}, {2}, {}}});
+    schedule.partitionMode = PartitionMode::EventTwoLayer;
+    schedule.capacity = 3;
+    schedule.units = {data.operation, left, right};
+    schedule.semanticOwners = {0, 1, 2};
+    schedule.nodes[0].snEvent = Event{EventKind::Gate, gates};
+    schedule.nodes[1].snEvent = Event{EventKind::Gate, {clock.operation}};
+    schedule.nodes[2].snEvent = Event{EventKind::Gate, gates};
+    accept(fixture, schedule, "pure fanout must cover both finite reader events");
+    schedule.nodes[0].snEvent = schedule.nodes[1].snEvent;
+    expect(verifyScheduleEvents(fixture.graph, schedule), "rule 1:", 0, {"stored_sn_event"});
+
+    const auto mixed = fixture.schedule({writer({data.operation, left, right}, gates)},
+                                        {{a, {}, {0}, {}}, {b, {}, {0}, {}}});
+    expect(verifyScheduleEvents(fixture.graph, mixed), "rule 1:", 0, {"clock_only", "with_reset"});
+}
+
+void testOrderedSuffixCone()
+{
+    Fixture fixture;
+    const auto clock = fixture.edge("clock_edge", fixture.input("clk"));
+    const auto state = fixture.state("q");
+    const auto read = fixture.produce(grh::op::registerReadPort, "read_q");
+    fixture.graph.setAttr(read.operation, "regSymbol", std::string("q"));
+    const auto next = fixture.produce(grh::op::bitNot, "next_q", {read.value});
+    const auto first = fixture.write("first_write", "q", clock.value, next.value);
+    const auto second = fixture.write("second_write", "q", clock.value, fixture.data, 1);
+    auto schedule = fixture.schedule({{NodeKind::Combinational, {}, {read.operation, next.operation}}},
+                                     {{state, {0}, {}, {first, second}}});
+    schedule.simThreads = 4;
+    schedule.cacheGroups = 2;
+    accept(fixture, schedule, "two ordered writes share a state after its old-value cone");
+    std::swap(schedule.states[0].nba[0], schedule.states[0].nba[1]);
+    expect(verifyScheduleEvents(fixture.graph, schedule), "rule 3:", noNode, {"nba-suffix", "second_write"});
 }
 
 void testSameEvent()
@@ -456,6 +506,8 @@ int main()
 {
     try {
         testSameEvent();
+        testFiniteFanout();
+        testOrderedSuffixCone();
         testRule2Subset();
         testRule2Top();
         testRule2ExternalSink(ExternalSink::Port);

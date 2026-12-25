@@ -71,6 +71,7 @@ bool reclaimStateOperands(core::Graph& graph, std::vector<core::ValueId> pending
 bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOperation, bool keepDeclared = true);
 bool shareGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
 bool cheapenGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
+void refreshReadAccesses(core::Graph& graph);
 std::string verifyReadAccess(const core::Graph& graph, core::OperationId operation);
 
 struct StateOptions {
@@ -82,6 +83,7 @@ struct StateOptions {
     bool duplicate = true;
     bool groups = true;
     bool splitArrays = true;
+    bool packNarrow = false;
     bool keepDeclared = true;
 };
 struct StateStats {
@@ -102,7 +104,8 @@ bool isAlwaysEnabled(const core::Graph& graph, core::ValueId enable);
 bool optimizeStateWrites(core::Graph& graph, std::size_t threads,
                          const StateOptions& options, bool preserveRounds, StateStats& stats);
 bool foldClockGates(core::Graph& graph, const StateOptions& options, StateStats& stats);
-bool splitStateArrays(core::Graph& graph, const StateOptions& options, StateStats& stats);
+bool packNarrowStates(core::Graph& graph, std::size_t threads, bool keepDeclared);
+bool splitStateArrays(core::Graph& graph, const StateOptions& options, StateStats& stats, std::size_t threads = 1);
 bool optimizeStateDeclarations(core::Graph& graph, std::size_t threads,
                                const StateOptions& options, bool preserveRounds, StateStats& stats);
 std::unordered_set<core::ValueId, core::ValueIdHash> externalPortValues(const core::Graph& graph);

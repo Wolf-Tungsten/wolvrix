@@ -30,7 +30,7 @@ constexpr std::pair<std::string_view, bool StateOptions::*> stateFlags[] = {
     {"-identity", &StateOptions::identity},
     {"-invariant", &StateOptions::invariant}, {"-unread", &StateOptions::unread},
     {"-duplicate", &StateOptions::duplicate}, {"-groups", &StateOptions::groups},
-    {"-split-arrays", &StateOptions::splitArrays},
+    {"-split-arrays", &StateOptions::splitArrays}, {"-pack-narrow", &StateOptions::packNarrow},
 };
 
 constexpr std::pair<std::string_view, int64_t StateStats::*> stateCounters[] = {
@@ -45,6 +45,7 @@ constexpr std::pair<std::string_view, int64_t StateStats::*> stateCounters[] = {
 struct StateCounts {
     int64_t states = 0;
     int64_t writes = 0;
+    bool hasLatch = false;
 };
 
 struct StateReport {
@@ -66,11 +67,13 @@ StateCounts countState(const Graph& graph, std::size_t threads)
             const auto kind = graph.opKind(operation);
             shards[i].states += kind == grh::op::registerDecl || kind == grh::op::latch;
             shards[i].writes += sim::isWriter(kind);
+            shards[i].hasLatch |= kind == grh::op::latch;
         }
     });
     for (const auto& shard : shards) {
         counts.states += shard.states;
         counts.writes += shard.writes;
+        counts.hasLatch |= shard.hasLatch;
     }
     return counts;
 }
@@ -201,14 +204,22 @@ bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& option
     StateStats stats;
     bool changed = false;
     for (unsigned round = 0; round < 16; ++round) {
-        const bool split = splitStateArrays(graph, options, stats);
+        const bool split = splitStateArrays(graph, options, stats, threads);
         const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
-        const bool gates = foldClockGates(graph, options, stats);
+        // None of the state rewrites can introduce a latch declaration.
+        const bool gates = before.hasLatch && foldClockGates(graph, options, stats);
         const bool writes = optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
         const bool declarations = optimizeStateDeclarations(graph, threads, options, protect.unread, stats);
         changed |= split || gates || writes || declarations;
         if (!split && !gates && !declarations) break;
+        // A deep gate tree can outlive the general state iteration budget.
+        // Each extra step removes at least one latch and creates none.
+        if (round == 15 && gates) {
+            while (foldClockGates(graph, options, stats)) {}
+        }
     }
+    if (options.packNarrow && !std::getenv("WOLVRIX_GRHSIM_BINDINGS"))
+        changed |= packNarrowStates(graph, threads, options.keepDeclared);
     const auto after = changed ? countState(graph, threads) : before;
     changed |= annotateWriteGroups(graph, threads, options.groups, stats);
     publishStateCounts(graph, "before", before);
@@ -263,6 +274,7 @@ struct Options {
     Step step;
     std::size_t threads = 1;
     bool requireDeadOperation = false;
+    bool allGraphs = false;
     StateOptions state;
     std::string top;
     std::filesystem::path checkpoint;
@@ -283,11 +295,11 @@ bool projectTwoState(Graph& graph, std::size_t threads)
     const auto operations = graph.operations();
     std::vector<uint8_t> projectValue(values.size());
     std::vector<uint8_t> projectState(operations.size());
-    parallelFor(values.size(), threads, [&](std::size_t i) {
+    parallelFor(values.size(), values.size() < 65536 ? 1 : threads, [&](std::size_t i) {
         projectValue[i] = graph.valueType(values[i]) == ValueType::Logic &&
                           graph.valueDomain(values[i]) == LogicDomain::FourState;
     });
-    parallelFor(operations.size(), threads, [&](std::size_t i) {
+    parallelFor(operations.size(), operations.size() < 65536 ? 1 : threads, [&](std::size_t i) {
         const auto kind = graph.opKind(operations[i]);
         if (kind == grh::op::registerDecl || kind == grh::op::latch) {
             const auto type = grh::stateLogicalType(graph, operations[i]);
@@ -471,6 +483,7 @@ public:
 private:
     std::vector<Graph*> selectGraphs()
     {
+        if (options_.allGraphs) return graphs();
         if (!options_.top.empty()) {
             auto* graph = design().findGraph(options_.top);
             if (!graph)
@@ -506,6 +519,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         const auto separator = argument.find('=');
         const auto key = argument.substr(0, separator);
         const auto value = separator == std::string_view::npos ? std::string_view{} : argument.substr(separator + 1);
+        if (argument == "-all-graphs" && options.step == Step::Projection && seen.insert(key).second) {
+            options.allGraphs = true;
+            continue;
+        }
         if (argument == "-require-dead-operation" && options.step == Step::Eliminate && seen.insert(key).second) {
             options.requireDeadOperation = true;
             continue;
@@ -540,6 +557,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             }
         }
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
+        return nullptr;
+    }
+    if (options.allGraphs && !options.top.empty()) {
+        error = "Cannot combine -all-graphs with -top";
         return nullptr;
     }
     return std::make_unique<SimplifyPass>(name, std::move(options));

@@ -166,6 +166,40 @@ void checkWideShift()
 }
 #endif
 
+void checkDemandChain()
+{
+    DemandChain model;
+    model.init();
+    auto& ports = model.model_;
+    ports.plain = true;
+    ports.bias = ports.left = ports.right = false;
+    unsigned visits = 0;
+    bool held = false;
+    const auto step = [&](bool enable, bool data) {
+        ports.clock = false;
+        ports.enable = enable;
+        ports.data = data;
+        model.eval();
+        ports.clock = true;
+        model.eval();
+        if (enable) {
+            held = data;
+            ++visits;
+        }
+        expect(model.held() == held, "Demand chain published stale data");
+        expect(model.visits == visits, "Incorrect demand chain rearm");
+    };
+    step(false, false);
+    step(false, true);
+    step(true, true);
+    step(true, false);
+    step(false, true);
+    step(false, false);
+    step(true, false); // Same data as on the last enabled edge.
+    step(false, true);
+    step(true, true);  // Changed while the writer slept.
+}
+
 void checkStickyEntries()
 {
     StickyEntries model;
@@ -560,6 +594,7 @@ void testGrhsimEventContinuation()
     checkWideShift<110, false, ScalarWideRight, PackedWideRight>();
 #endif
     checkStickyEntries();
+    checkDemandChain();
     checkWriteRanges();
     checkWriteRunFlush();
     checkDirtyCones();

@@ -1396,7 +1396,9 @@ void testEventGuideWindows()
     auto folded = profile;
     guide::foldEventNeeds(folded, graph, events, schedule.units);
     checkGuidePhases(graph, folded, mixed, {2, 5, 9, 12, 65, 67, 70, 77});
-    checkGuidePhases(graph, folded, top, {0, 7, 63, 71, 78});
+    // Event recomputes the inverter. Its Compute copy is used only by
+    // the reset writer. Needs at 71 and 78 expire at their window ends.
+    checkGuidePhases(graph, folded, top, {2, 12, 67});
     checkGuidePhases(graph, folded, dead, {});
     checkGuidePhases(graph, folded, call, {5, 65});
     checkGuidePhases(graph, folded, write, {5, 65, 77});
@@ -1420,7 +1422,7 @@ void testEventGuideWindows()
         }
     }
     const auto& metrics = schedule.partitionMetrics.eventGuide;
-    require(metrics && metrics->samples == 80 && metrics->rawNeedHits == 23 && metrics->foldedNeedHits == 23 &&
+    require(metrics && metrics->samples == 80 && metrics->rawNeedHits == 23 && metrics->foldedNeedHits == 21 &&
             metrics->boxExecutedOps == executedOps && metrics->crossBoxNotifications == 3 * boundary->consumers.size(),
             "The partition pass must consume the folded profile and measured boundary changes");
 
@@ -1691,6 +1693,37 @@ void testEventContractionSharedSources()
             "Project a data notification through its producer without inheriting unrelated guards");
 }
 
+void testFiniteSiblings()
+{
+    for (unsigned detectors : {1U, 2U, 3U, 4U}) {
+        EventPackingProfile f;
+        auto fire = f.rst;
+        for (unsigned i = 1; i < detectors; ++i) {
+            const auto id = std::to_string(i);
+            const auto edge = i == 1 ? f.clk : f.edge("edge" + id, f.input("src" + id));
+            fire = f.add(grh::op::bitOr, "or" + id, {f.value(edge), f.value(fire)});
+        }
+        const auto a = f.invert("a", f.data);
+        const auto b = f.invert("b", f.data);
+        std::vector<ValueId> guards;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto id = std::to_string(i);
+            guards.push_back(f.value(f.invert("guard" + id, f.input("en" + id))));
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto id = std::to_string(i);
+            f.declareRegister("q" + id);
+            const auto gate = i < 4 ? f.clk : fire;
+            f.write("w" + id, "q" + id, gate, guards[i % 4], f.value(i < 4 ? a : b));
+        }
+        const auto result = f.pack({}, 2, true, 0, 8, false, true);
+        const auto& pass = result.partitionMetrics.eventContraction->mergeSiblings;
+        const bool shared = detectors == 2 || detectors == 3;
+        require((pass.finiteWidening != 0) == shared, "finite siblings require overlap and at most three edges");
+        if (shared) require(ownerOf(result, a) == ownerOf(result, b), "unexpected pure sibling ownership");
+    }
+}
+
 void testEventSiblings()
 {
     EventPackingProfile f;
@@ -1814,6 +1847,30 @@ void testEventPackingWakeAndGuard()
         require(k2.nodes.size() == boxes, "B3 must price common entries, exclusive wakes and guarded bodies");
         require(ownerOf(k2, first) <= ownerOf(k2, second), "B3 cuts must preserve B2 cluster order");
     }
+}
+
+void testCoEnabledRegisterWakes()
+{
+    const auto packed = [](bool alias, bool differentClock, bool differentEnable, bool multiple) {
+        EventPackingProfile f;
+        f.declareRegister("out_a");
+        f.declareRegister("out_b");
+        const auto a = f.read("read_a", "reg");
+        const auto b = f.read("read_b", "second");
+        auto enable = differentEnable ? f.secondEnable : f.enable;
+        if (alias) enable = f.value(f.add(grh::op::assign, "forward_enable", {enable}));
+        f.write("load_a", "reg", f.clk, f.enable, f.data);
+        f.write("load_b", "second", differentClock ? f.rst : f.clk, enable, f.input("other"));
+        if (multiple) f.write("override_b", "second", f.clk, f.secondEnable, f.data, 1);
+        const auto x = f.write("save_a", "out_a", f.clk, f.value(a), f.data);
+        const auto y = f.write("save_b", "out_b", f.clk, f.value(b), f.data);
+        const auto plan = f.pack({}, 4, true, 8, 1, false, true);
+        return ownerOf(plan, x) == ownerOf(plan, y);
+    };
+    require(packed(false, false, false, false) && packed(true, false, false, false),
+            "Co-enabled readers must share the structural wake across identity copies");
+    require(!packed(false, true, false, false) && !packed(false, false, true, false) &&
+            !packed(false, false, false, true), "Unrelated register wakes must remain independent");
 }
 
 void testEventPackingStructuralOverlap()
@@ -1992,6 +2049,23 @@ void testInheritedPartitionCosts()
         check(partition::PartitionMode::Semantic, partition::costPartitionBoundaryCost,
               partition::costPartitionFixedCost);
     }
+    const auto event = [](std::initializer_list<std::string_view> options, std::size_t expected) {
+        Fixture fixture;
+        fixture.add(grh::op::bitNot, "compute", {fixture.input("input")});
+        SessionStore session;
+        runSchedulePass(fixture.design, session, "grhsim-partition-cones",
+                        {"-in-memory", "-partition-mode=event-two-layer", "-capacity=64"});
+        runSchedulePass(fixture.design, session, "grhsim-partition-coarsen", {"-in-memory"});
+        runSchedulePass(fixture.design, session, "grhsim-partition-merge", options);
+        const auto& schedule = requireSessionValue<partition::SessionSchedule>(
+            &session, partition::scheduleSessionKey(fixture.graph)).schedule;
+        require(schedule.fixedCost == expected, "Incorrect event dispatch entry cost");
+    };
+    event({"-in-memory", "-exact-wake-sources", "-same-activity"}, partition::serialEventFixedCost);
+    event({"-in-memory", "-exact-wake-sources", "-same-activity", "-sim-threads=4"},
+          partition::parallelEventFixedCost);
+    event({"-in-memory", "-exact-wake-sources"}, partition::costPartitionFixedCost);
+    event({"-in-memory", "-exact-wake-sources", "-same-activity", "-fixed-cost=0"}, 0);
 }
 
 void buildScheduleForPlan(Design& design, SessionStore& session, partition::PartitionMode mode,
@@ -2219,6 +2293,11 @@ void testSchedulePlanRoundTrip()
     f.write("write_a", "reg", f.clk, f.enable, f.data);
     const auto read = f.read("read_a", "reg");
     f.edge("observe_a", f.value(read));
+    // The event sampler has its own copy of read_a. Supply a real Top
+    // effect as well as the two-edge writer for the checkpoint round trip.
+    const auto one = f.add(grh::op::constant, "always", {});
+    f.graph.setAttr(one, "constValue", std::string("1'h1"));
+    f.task("report", "$display", one, f.invert("argument", f.data), false);
     const auto update = f.invert("update_b", f.value(read));
     const auto privateData = f.add(grh::op::bitXor, "private_data_b", {f.value(update), f.data});
     const auto fire = f.add(grh::op::bitOr, "clk_or_rst", {f.value(f.clk), f.value(f.rst)});
@@ -2868,7 +2947,7 @@ void testSharedWriteCones()
             box.members.push_back(g.write("port_" + std::to_string(i), "reg", g.clk, inputs[i % enables], data, i));
         return partition::planGuardedWrites(g.graph, box, {}, true).sharedValues.size();
     };
-    require(bounded(8, 4, 257) == 256 && bounded(9, 2, 1) == 0 && bounded(5, 5, 1) == 0,
+    require(bounded(8, 4, 513) == 512 && bounded(9, 2, 1) == 0 && bounded(5, 5, 1) == 0,
             "Enforce the per-block producer, owner and distinct enable limits");
 }
 
@@ -3235,9 +3314,9 @@ void testWriteRunEpilogue()
 
 void testStickyEnablePlan()
 {
-    enum class Case { Direct, And, Or, Mux, Ne, MultiRun, Mask, Not, TrueArmZero, Always, Five, HighFanout, MultiClock,
+    enum class Case { Direct, And, Or, Mux, Ne, MultiRun, Accumulator, Silent, TrueArmZero, Mask, Not, Always, Five, HighFanout, MultiClock,
                       Top, MultiWriter, Nba, Escapes, Task };
-    for (const auto test : {Case::Direct, Case::And, Case::Or, Case::Mux, Case::Ne, Case::MultiRun, Case::Mask,
+    for (const auto test : {Case::Direct, Case::And, Case::Or, Case::Mux, Case::Ne, Case::MultiRun, Case::Accumulator, Case::Silent, Case::Mask,
                             Case::Not, Case::TrueArmZero, Case::Always, Case::Five, Case::HighFanout, Case::MultiClock,
                             Case::Top, Case::MultiWriter, Case::Nba, Case::Escapes, Case::Task}) {
         EventFixture f;
@@ -3253,7 +3332,9 @@ void testStickyEnablePlan()
         peer.snEvent = partition::Event{EventKind::Gate, {f.rst}};
         if (test == Case::MultiClock) sink.snEvent->detectors.push_back(f.rst);
         if (test == Case::Top) sink.snEvent = partition::Event{EventKind::Top, {}};
-        peer.members = {f.invert("also_data", f.data), f.read("also_reg", "reg")};
+        const bool accumulator = test == Case::Accumulator || test == Case::Silent;
+        peer.members = {f.invert("also_data", f.data)};
+        if (test != Case::Silent) peer.members.push_back(f.read("also_reg", "reg"));
         const auto append = [&](OperationId op) {
             sink.members.push_back(op);
             return f.value(op);
@@ -3272,7 +3353,7 @@ void testStickyEnablePlan()
             const auto zero = append(literal);
             if (test == Case::Always) en = zero;
             if (test == Case::Mux) en = append(f.add(grh::op::mux, "mux", {en, f.data, zero}));
-            if (test == Case::TrueArmZero) en = append(f.add(grh::op::mux, "inv_mux", {en, zero, f.data}));
+            if (test == Case::TrueArmZero) en = append(f.add(grh::op::mux, "inv_mux", {f.data, zero, en}));
             if (test == Case::Ne) {
                 const LogicalType type{ValueType::Logic, 3, false, LogicDomain::TwoState, {}};
                 g.setValueLogicalType(en, type);
@@ -3285,7 +3366,8 @@ void testStickyEnablePlan()
             const std::string name = i ? "r" + suffix : "reg";
             if (i) f.declareRegister(name);
             schedule.states.push_back({g.findOperation(name), {}, {0}, {}});
-            const auto data = !i ? old : i == 1 ? f.data : f.input("payload" + suffix);
+            const auto data = !i && accumulator ? append(f.add(grh::op::add, "sum", {old, f.data})) :
+                              !i ? old : i == 1 ? f.data : f.input("payload" + suffix);
             const auto enable = test == Case::MultiRun && i >= 3 ? other :
                                 test == Case::Five && i && i < 5 ? f.input("en" + suffix) : en;
             if (test == Case::Mask && !i) {
@@ -3299,7 +3381,8 @@ void testStickyEnablePlan()
             }
         }
         auto& state = schedule.states.front();
-        state.readers = {0, 1};
+        state.readers = {0};
+        if (test != Case::Silent) state.readers.push_back(1);
         if (test == Case::MultiWriter || test == Case::Nba) {
             const auto op = f.write("compete", "reg", f.rst, other, f.data, 1);
             if (test == Case::Nba) state.nba.push_back(op);
@@ -3308,7 +3391,7 @@ void testStickyEnablePlan()
                 peer.members.push_back(op);
             }
         }
-        if (test == Case::HighFanout) {
+        if (test == Case::HighFanout || accumulator) {
             for (unsigned i = 0; i < 32; ++i) {
                 schedule.compute.push_back(schedule.nodes.size());
                 auto& consumer = schedule.nodes.emplace_back();
@@ -3339,8 +3422,9 @@ void testStickyEnablePlan()
         require(cut.size() == (test == Case::Or || test == Case::MultiRun ? 2 : 1) &&
                 std::ranges::binary_search(cut, index(f.enable)) &&
                 (cut.size() == 1 || std::ranges::binary_search(cut, index(other))) &&
-                a.valueMasks(index(f.enable)).front().mask == 2 && a.valueMasks(index(f.data)).front().mask == 1 &&
-                a.stateMasks(0).front().readers == 1 && a.stateMasks(0).front().writers == 2,
+                a.valueMasks(index(f.enable)).front().mask == (accumulator ? (UINT64_C(1) << 34) - 2 : 2) &&
+                a.valueMasks(index(f.data)).front().mask == 1 &&
+                a.stateMasks(0).front().readers == (test == Case::Silent ? 0 : 1) && a.stateMasks(0).front().writers == 2,
                 label + " did not isolate the sparse cut and preserve the peer");
         const auto reject = [&](auto corrupt) {
             auto bad = shape;
@@ -3353,6 +3437,11 @@ void testStickyEnablePlan()
                 guard.insert(guard.find(") {"), " && (" + shape.boundarySlots[index(f.data)] + " != 0)");
             });
         }
+        if (accumulator) {
+            require(a.stateChanged(0, 1).empty() == (test == Case::Silent),
+                    "Only feedback without an external reader may omit publication");
+            continue;
+        }
         if (test != Case::Direct) {
             if (test != Case::Mask)
                 require(shape.nodePrologues[0].starts_with("if (") &&
@@ -3363,8 +3452,7 @@ void testStickyEnablePlan()
         require(shape.privateWrites.contains(0) && shape.nodeEpilogues[0].ends_with("Sync::orByte(active_[0], 2U);\n") &&
                 shape.nodePrologues[0].find("if (") == std::string::npos, "Reuse the single guard");
         for (const auto& fallback : {build(false, false, false, false, 64), build(true, true, false, false, 64),
-                                     build(true, false, true, false, 64), build(true, false, false, true, 64),
-                                     build(true, false, false, false, 2)})
+                                     build(true, false, true, false, 64), build(true, false, false, true, 64)})
             require(fallback.activity.stickyEnable.empty() && fallback.activity.stateMasks(0).front().readers == 3 &&
                     fallback.activity.valueMasks(index(f.data)).front().mask == 3, "Restore all normal wake sources");
         reject([&](auto& bad) { bad.activity.stickyEnable.at(0) = {index(f.data)}; });
@@ -3386,7 +3474,7 @@ void testStickyEnablePlan()
     }
 }
 
-void testStickySplitFallback()
+void testStickySplit()
 {
     if (detail::firrtlProvenanceEnabled()) return;
     EventFixture f;
@@ -3419,11 +3507,178 @@ void testStickySplitFallback()
     require(flat.activity.stickyEnable.contains(0) && flat.activity.valueMasks(index).empty() &&
             !flat.activity.stateMasks(0).front().readers, "Unsplit sink should omit both wake sources");
     const auto shape = build(true);
-    const auto restored = shape.activity.valueMasks(index);
-    require(shape.nodeSegments[0].ends.size() > 1 && shape.activity.stickyEnable.empty() &&
-            restored.size() == 1 && restored.front().mask == 1 && shape.activity.stateMasks(0).front().readers == 1 &&
+    require(shape.nodeSegments[0].ends.size() > 1 && shape.activity.stickyEnable.contains(0) &&
+            shape.activity.valueMasks(index).empty() && !shape.activity.stateMasks(0).front().readers &&
+            shape.nodePrologues[0].starts_with("if (") && shape.nodeEpilogues[0].ends_with("}\n") &&
             partition::verifyShape(g, schedule, shape, 1, &local).empty(),
-            "A post-lowering split must restore boundary and state reader subscriptions");
+            "The wake guard must enclose all segments and their publications");
+}
+
+void testStickyImmediateTask()
+{
+    if (detail::firrtlProvenanceEnabled()) return;
+    EventFixture f;
+    auto& g = f.graph;
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    schedule.compute = {0};
+    schedule.states.push_back({g.findOperation("reg"), {0}, {}, {}});
+    auto& sink = schedule.nodes.emplace_back();
+    sink.snEvent = partition::Event{EventKind::Gate, {f.clk}};
+    auto reset = f.invert("ready", f.input("reset"));
+    auto enable = f.add(grh::op::bitAnd, "enabled", {f.enable, f.value(reset)});
+    auto payload = f.read("payload", "reg");
+    sink.members = {reset, enable, payload};
+    for (unsigned i = 0; i < 12; ++i) {
+        payload = f.add(grh::op::bitXor, "arg" + std::to_string(i), {f.value(payload), f.data});
+        sink.members.push_back(payload);
+    }
+    const auto task = f.task("check", "error", f.clk, payload, true);
+    g.replaceOperand(task, 1, f.value(enable));
+    sink.members.push_back(task);
+    schedule.cones = partition::classifyConesForAnalysis(g, 1, false, true);
+    partition::setEventNodeLegacyFields(g, sink);
+    partition::buildBoundaries(g, schedule, 1);
+    for (std::size_t limit : {64, 3}) {
+        auto shape = partition::planShape(f.design, g, schedule, 1, 64, false, nullptr, true,
+                                          false, true, true, false, limit, true);
+        const auto& a = shape.activity;
+        const auto index = std::size_t(std::ranges::find(shape.boundaryValues, f.enable) - shape.boundaryValues.begin());
+        require(a.stickyEnable.contains(0) && a.stickyEnable.at(0) == std::vector<std::size_t>{index} &&
+                !a.stateMasks(0).size() && a.nodePublications[0].reactivateSites.empty() &&
+                shape.nodePrologues[0] == "if ((" + shape.boundarySlots[index] + " != 0)) {\n" + a.rearm(0) &&
+                shape.nodeSegments[0].ends.empty() == (limit == 64), "Task must rearm even when reset suppresses the call");
+        const auto issues = partition::verifyShape(g, schedule, shape, 1);
+        if (!issues.empty()) throw std::runtime_error("Task guard " + issues.front());
+        shape.nodePrologues[0].clear();
+        require(!partition::verifyShape(g, schedule, shape, 1).empty(), "Missing task rearm was accepted");
+    }
+}
+
+void testLargePrivateTask()
+{
+    if (detail::firrtlProvenanceEnabled()) return;
+    EventFixture f;
+    auto& g = f.graph;
+    const auto first = f.read("first", "reg");
+    const auto task = f.task("show", "write", f.clk, first, true);
+    // A shared input and a distinct port at every leaf exercise both reader
+    // count changes during incremental contraction of a large task.
+    for (unsigned i = 0; i < 640; ++i) {
+        const auto suffix = std::to_string(i);
+        const auto arg = f.add(grh::op::bitXor, "arg" + suffix, {f.data, f.input("in" + suffix)});
+        g.addOperand(task, f.value(arg));
+    }
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    schedule.exactWakeSources = true;
+    schedule.capacity = 64;
+    schedule.eventContract = true;
+    schedule.cones = partition::classifyCones(g, 1, false, {}, true);
+    partition::coarsenGraph(g, schedule, 1);
+    partition::partitionGraph(g, schedule, 1);
+    const auto issues = partition::verifyScheduleEvents(g, schedule);
+    require(issues.diagnostics.empty(), "Private task contraction changed the event order");
+    require(schedule.compute.size() == 1 && schedule.nodes.front().members.size() == 642,
+            "Private call arguments escaped the sink");
+    auto shape = partition::planShape(f.design, g, schedule, 1, 64, false, nullptr, true,
+                                       false, true, true, false, 128, true);
+    require(shape.activity.stickyEnable.contains(0) && shape.nodeSegments[0].ends.size() > 1 &&
+            partition::verifyShape(g, schedule, shape, 1).empty(), "Missing segmented task guard");
+    partition::SkeletonOptions options;
+    options.dispatch = emit::ComputeDispatch::GsimByte;
+    options.elidePerfCounters = true;
+    const auto model = partition::planSkeleton(g, schedule, std::move(shape), options, 1);
+    std::size_t cold = 0;
+    for (const auto& [firstIndex, count] : model.functionGroups) {
+        const auto group = std::span(model.functions).subspan(firstIndex, count);
+        const auto isCold = group.front().cold;
+        for (const auto& fn : group) {
+            require(fn.cold == isCold, "Cold and hot functions share a translation unit");
+            cold += fn.cold;
+        }
+    }
+    require(cold > 1, "Cold task segments were not isolated");
+}
+
+void testFeedbackGuard()
+{
+    if (detail::firrtlProvenanceEnabled()) return;
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        EventFixture f;
+        auto& g = f.graph;
+        f.declareRegister("other");
+        const auto target = mode == 2 ? "other" : "reg";
+        const auto one = f.add(grh::op::constant, "one", {});
+        g.setAttr(one, "constValue", std::string("1'b1"));
+        const auto reset = f.input("reset");
+        const auto old = f.read("old", target);
+        const auto sum = mode == 1 ? f.add(grh::op::add, "sum", {f.data, f.value(old)}) :
+            f.add(mode == 3 ? grh::op::bitAnd : grh::op::add, "sum", {f.value(old), f.data});
+        const auto inner = f.add(grh::op::mux, "inner", {f.enable, f.value(one), f.value(sum)});
+        const auto outer = f.add(grh::op::mux, "outer", {reset, f.value(one), f.value(inner)});
+        const auto write = f.write("write", "reg", f.clk, f.value(one), f.value(outer));
+        partition::Schedule s;
+        s.partitionMode = partition::PartitionMode::EventTwoLayer;
+        s.compute = {0};
+        auto& box = s.nodes.emplace_back();
+        box.members = {one, old, sum, inner, outer, write};
+        if (mode == 4)
+            box.members.push_back(f.write("second", "reg", f.clk, f.enable, f.data, 1));
+        box.snEvent = partition::Event{EventKind::Gate, {f.clk}};
+        s.states.push_back({g.findOperation("reg"), {0}, {0}, {}});
+        s.states.push_back({g.findOperation("other"), {}, {}, {}});
+        if (mode == 2) std::swap(s.states[0].readers, s.states[1].readers);
+        s.cones = partition::classifyConesForAnalysis(g, 1, false, true);
+        partition::setEventNodeLegacyFields(g, box);
+        partition::buildBoundaries(g, s, 1);
+        auto shape = partition::planShape(f.design, g, s, 1, 64, false, nullptr, true,
+                                           false, true, true, false, 3, true);
+        require(shape.activity.stickyEnable.contains(0) == (mode < 2), "Incorrect accumulator hold proof");
+        auto issues = partition::verifyShape(g, s, shape, 1);
+        if (!issues.empty()) throw std::runtime_error("Feedback guard " + issues.front());
+        if (mode > 1) continue;
+        const auto cut = shape.activity.stickyEnable.at(0);
+        require(cut.size() == 3 && shape.activity.stateMasks(0).front().readers == 0,
+                "Missing select or delta in feedback guard");
+        for (const auto control : cut) {
+            auto corrupt = shape;
+            std::erase(corrupt.activity.stickyEnable.at(0), control);
+            require(!partition::verifyShape(g, s, corrupt, 1).empty(), "Incomplete accumulator cut verified");
+        }
+    }
+}
+
+void testTaskArgumentIsolation()
+{
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        EventFixture f;
+        auto& g = f.graph;
+        const auto old = f.read("old", "reg");
+        const auto sum = f.add(grh::op::add, "sum", {f.value(old), f.data});
+        const auto write = f.write("write", f.clk, sum);
+        const auto call = f.task("observe", mode == 1 ? "strobe" : "write", f.clk, sum, true);
+        if (mode == 2) g.bindOutputPort("visible", f.value(sum));
+        partition::Schedule s;
+        s.partitionMode = partition::PartitionMode::EventTwoLayer;
+        s.boundaryCost = 16;
+        s.cones = partition::classifyCones(g, 1, false, {}, true);
+        partition::coarsenGraph(g, s, 1);
+        partition::splitEventWriteData(g, s, mode == 3 ? 0.0 : 1.0, 1, false);
+        require(g.opOperands(write)[2] == f.value(sum), "Hot writer must retain its original value");
+        const auto argument = g.opOperands(call)[2];
+        require((argument != f.value(sum)) == (mode == 0), "Task isolation eligibility");
+        if (mode) continue;
+        const auto copy = g.valueDef(argument);
+        const auto load = g.valueDef(g.opOperands(copy)[0]);
+        require(s.copies.size() == 2 && g.opKind(copy) == grh::op::add && load != old &&
+                g.opKind(load) == grh::op::registerReadPort &&
+                partition::stateDeclaration(g, load) == partition::stateDeclaration(g, old),
+                "Task must read the same pre-commit state privately");
+        partition::partitionGraph(g, s, 1);
+        const auto issues = partition::verifyScheduleEvents(g, s);
+        require(issues.diagnostics.empty(), "Task copy must retain its event and reader ordering");
+    }
 }
 
 void testStickyDecoderCut()
@@ -3460,7 +3715,7 @@ void testStickyDecoderCut()
     partition::Boundaries boundaries;
     for (std::size_t i = 0; i < schedule.boundaries.size(); ++i)
         boundaries.emplace(schedule.boundaries[i].value, i);
-    const auto plan = [&] { return partition::shape_detail::planStickyEnables(g, schedule, boundaries, 64); };
+    const auto plan = [&] { return partition::shape_detail::planStickyEnables(g, schedule, boundaries); };
     const auto row = boundaries.at(select);
     require(schedule.boundaries[row].consumers.size() == 2 &&
             schedule.boundaries[boundaries.at(f.enable)].consumers.size() == 1 &&
@@ -3483,7 +3738,7 @@ void testStickyDecoderCut()
     require(plan().empty(), "Reject a write without an enable operand");
 }
 
-void testStickyWriteRanges()
+void testStickyWriteRanges(bool openEnd)
 {
     if (detail::firrtlProvenanceEnabled()) return;
     EventFixture f;
@@ -3513,10 +3768,11 @@ void testStickyWriteRanges()
     for (unsigned i = 0; i < 3; ++i) {
         const auto suffix = std::to_string(i);
         const auto lo = add(grh::op::ge, "lo_" + suffix, {address, bounds[i]});
-        const auto hi = add(grh::op::lt, "hi_" + suffix, {address, bounds[i + 1]});
-        const auto match = add(grh::op::bitAnd, "match_" + suffix, {lo, hi});
+        const auto match = openEnd && i == 2 ? lo :
+            add(grh::op::bitAnd, "match_" + suffix, {lo, add(grh::op::lt, "hi_" + suffix, {address, bounds[i + 1]})});
         enables.push_back(add(grh::op::bitAnd, "wen_" + suffix, {match, f.enable}));
     }
+    enables.push_back(f.input("clear"));
     for (unsigned i = 0; i < enables.size(); ++i) {
         const auto suffix = std::to_string(i);
         sink.members.push_back(f.write("write_" + suffix, "reg", f.clk, enables[i], f.input("d" + suffix), i));
@@ -3529,13 +3785,28 @@ void testStickyWriteRanges()
         return partition::planShape(f.design, g, schedule, 1, 64, false, &local, true, false, true,
                                     true, false, 64, bytes);
     };
+    const auto sticky = build(true);
+    if (openEnd) {
+        require(sticky.activity.stickyEnable.contains(0) && sticky.stickyWrites.contains(0) &&
+                sticky.stickyWrites.at(0).controls.size() == 2 && sticky.stickyWrites.at(0).index.empty() &&
+                partition::verifyShape(g, schedule, sticky, 1, &local).empty(),
+                "Open intervals need checked controls, without a dispatch filter");
+        auto corrupt = sticky;
+        corrupt.stickyWrites.at(0).controls.front().high ^= true;
+        require(!partition::verifyShape(g, schedule, corrupt, 1, &local).empty(), "Accepted reversed control");
+        return;
+    }
     const auto ordinary = build(false);
     require(!ordinary.privateWrites.at(0).index.empty(), "The control case must support a write range filter");
-    const auto sticky = build(true);
     require(sticky.activity.stickyEnable.contains(0) && !sticky.privateWrites.contains(0) &&
+            sticky.stickyWrites.contains(0) && sticky.stickyWrites.at(0).first == 1 &&
+            sticky.stickyWrites.at(0).end == 4 && sticky.stickyWrites.at(0).controls.size() == 2 &&
             sticky.nodePrologues[0].find("Sync::orByte(active_[0], 1U);") != std::string::npos &&
             partition::verifyShape(g, schedule, sticky, 1, &local).empty(),
             "An out-of-range index must not consume a sticky bit before it rearms");
+    auto corrupt = sticky;
+    ++corrupt.stickyWrites.at(0).first;
+    require(!partition::verifyShape(g, schedule, corrupt, 1, &local).empty(), "Accepted a narrowed write interval");
 }
 
 void testStickyArrayReaders()
@@ -3602,6 +3873,104 @@ void testStickyArrayReaders()
     a.leafReaders.at(left).front().writers = 1;
     a.leafReaders.at(left).front().readers |= 2;
     require(!partition::verifyShape(g, schedule, shape, 1).empty(), "A sticky leaf reader escaped verification");
+}
+
+void testLeafTable()
+{
+    EventFixture f;
+    auto& graph = f.graph;
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    schedule.nodes.resize(577);
+    for (std::size_t i = 0; i < schedule.nodes.size(); ++i) {
+        schedule.compute.push_back(i);
+        schedule.nodes[i].snEvent = partition::Event{EventKind::Gate, {f.clk}};
+    }
+    const auto bank = f.add(grh::op::registerDecl, "bank", {}, false);
+    grh::setStateLogicalType(graph, bank, {ValueType::Logic, 2, false, LogicDomain::TwoState, {2}});
+    schedule.states.push_back({bank, {}, {0}, {}});
+    const auto zero = f.add(grh::op::constant, "zero", {});
+    const auto one = f.add(grh::op::constant, "one", {});
+    graph.setAttr(zero, "constValue", std::string("1'h0"));
+    graph.setAttr(one, "constValue", std::string("1'h1"));
+    const auto address = f.input("address");
+    const auto reader = [&](std::size_t node, ValueId index) {
+        const auto op = f.add(grh::op::registerReadArrayPort, "read_" + std::to_string(node), {index});
+        graph.setAttr(op, "regSymbol", std::string("bank"));
+        schedule.nodes[node].members.push_back(op);
+        schedule.states.front().readers.push_back(node);
+    };
+    for (unsigned i = 1; i <= 9; ++i) {
+        reader(i * 64, address);
+        reader(i, f.value(one));
+    }
+    reader(0, f.value(zero));
+    for (unsigned i = 10; i < 17; ++i) reader(i, f.value(zero));
+    const auto write = [&](unsigned order, ValueId index) {
+        const auto op = f.add(sim::op::registerWriteArrayPort, "store_" + std::to_string(order),
+                              {f.value(f.clk), f.enable, index, f.data}, false);
+        graph.setAttr(op, "regSymbol", std::string("bank"));
+        graph.setAttr(op, "writerOrder", int64_t{order});
+        schedule.nodes[0].members.push_back(op);
+        return op;
+    };
+    const auto left = write(0, f.value(zero));
+    const auto right = write(1, f.value(one));
+    const auto repeated = write(2, f.value(zero));
+    const auto unknown = write(3, address);
+    const auto plan = partition::buildActivityPlan(graph, schedule, 1);
+    const auto table = partition::skeleton_detail::planStateActivityTable(plan, 16);
+    require(table && table->entries.size() == 60 && plan.leafTables.size() == 2 &&
+            plan.leafTableOffsets.at(left) == plan.leafTableOffsets.at(repeated) &&
+            plan.leafTableOffsets.at(right) != plan.leafTableOffsets.at(left) &&
+            !plan.leafReaders.contains(unknown), "Missing shared, distinct or wildcard leaf row");
+    const auto l = plan.leafTableOffsets.at(left);
+    const auto r = plan.leafTableOffsets.at(right);
+    require(table->entries[l + 1] == 0x1fc01 && table->entries[r + 1] == 0x3ff &&
+            table->entries[l + 19] == 1 && table->entries[r + 19] == 1,
+            "Table must keep wildcard readers and competing writers");
+    require(plan.stateChanged(0, 0, {}, {}, left).find("activateState(20, 40,") != std::string::npos &&
+            plan.stateChanged(0, 0, {}, {}, right).find("activateState(40, 60,") != std::string::npos &&
+            partition::skeleton_detail::planStateTableChange(plan, 0, 0, left).keepMask == UINT64_MAX &&
+            partition::skeleton_detail::planStateTableChange(plan, 0, 0, right).keepMask == UINT64_MAX - 1,
+            "Per-write self-read exclusion was lost");
+}
+
+void testShortRowPublications()
+{
+    EventFixture f;
+    auto& g = f.graph;
+    const LogicalType row{ValueType::Logic, 48, false, LogicDomain::TwoState, {6}};
+    partition::Schedule schedule;
+    schedule.partitionMode = partition::PartitionMode::EventTwoLayer;
+    schedule.nodes.resize(2);
+    schedule.compute = {0, 1};
+    schedule.nodes[0].snEvent = partition::Event{EventKind::Gate, {f.clk}};
+    schedule.nodes[1].snEvent = partition::Event{EventKind::Top, {}};
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto name = "row_" + std::to_string(i);
+        const auto reg = f.add(grh::op::registerDecl, name, {}, false);
+        grh::setStateLogicalType(g, reg, row);
+        const auto data = f.input("in_" + name);
+        g.setValueLogicalType(data, row);
+        schedule.nodes[0].members.push_back(f.write("write_" + name, name, f.clk, f.enable, data));
+        const auto read = f.read("read_" + name, name);
+        g.setValueLogicalType(f.value(read), row);
+        schedule.nodes[1].members.push_back(read);
+        schedule.states.push_back({reg, {1}, {0}, {}});
+    }
+    schedule.cones = partition::classifyConesForAnalysis(g, 1, false, true);
+    for (auto& node : schedule.nodes) partition::setEventNodeLegacyFields(g, node);
+    partition::buildBoundaries(g, schedule, 1);
+    auto shape = partition::planShape(f.design, g, schedule, 1, 64, false, nullptr,
+                                      true, false, true, true, false, 64, true);
+    require(partition::verifyShape(g, schedule, shape, 1).empty(), "Invalid row publication");
+    auto& code = shape.nodes[0].front().code;
+    const auto copy = code.find("std::memmove(destination, source, 6)");
+    require(copy != code.npos && code.find("std::memcmp(destination, source, 6)") < copy &&
+            code.find("change_mask", copy) != code.npos, "Expected compare, copy and aggregate: " + code);
+    code[code.find('6', copy)] = '5';
+    require(!partition::verifyShape(g, schedule, shape, 1).empty(), "Accepted truncated row publication");
 }
 
 void testShortWriteRuns()
@@ -3940,6 +4309,28 @@ void testWideConcat()
     require(code.find("std::array<unsigned _BitInt(76), 8>") != std::string::npos &&
             code.find("copyBits") == std::string::npos && countText(code, "] |= static_cast<unsigned _BitInt(76)>") == 3 &&
             code.find(" >> 75") != std::string::npos, "Expected three nonzero native pieces: " + code);
+}
+
+void testRepeatedLeaves()
+{
+    for (auto kind : {grh::op::concat, grh::op::arrayCreate}) {
+        EventFixture f;
+        const auto a = f.input("first"), b = f.input("middle"), c = f.input("last");
+        const auto op = f.add(kind, "packed", {a, a, a, a, a, a, a, a, b, c, c, c, c, c, c, c, c, c});
+        const LogicalType type{ValueType::Logic, 18, false, LogicDomain::TwoState, {18}};
+        f.graph.setValueLogicalType(f.value(op), type);
+        f.task("observe", "$display", f.clk, op, true);
+        const auto schedule = runEventTwoLayerPartition(f);
+        const auto local = partition::buildLocalPlan(f.graph, schedule, {}, 1);
+        const auto shape = partition::planShape(f.design, f.graph, schedule, 1, 64, false, &local);
+        const auto code = activityStatement(shape.nodes.at(ownerOf(schedule, op)), op);
+        const bool reverse = kind == grh::op::concat;
+        require(countText(code, "std::fill_n(") == 2 &&
+                code.find(reverse ? ".data() + 0, 9, " : ".data() + 0, 8, ") != code.npos &&
+                code.find(reverse ? "[9] = " : "[8] = ") != code.npos &&
+                code.find(reverse ? ".data() + 10, 8, " : ".data() + 9, 9, ") != code.npos,
+                "Mixed array runs must follow the operand order and retain the singleton: " + code);
+    }
 }
 
 void testScalarExpressions()
@@ -5260,8 +5651,10 @@ void testEventActivityPlanRoundTrip()
                                    ">(destination, source);\n";
                 body += "std::memmove(destination, source, " + std::to_string(slot < 20 ? 20 : 21) +
                         "U * sizeof(std::uint8_t));\n";
+                // Distinct odd strides keep all 100 columns independent of
+                // both fixed displacements and power-of-two index scaling.
                 for (std::size_t column = 1; column <= 100; ++column)
-                    body += "grh_storage_0[" + std::to_string(slot * column) + "] = 1U;\n";
+                    body += "grh_storage_0[" + std::to_string(slot * (2 * column - 1)) + "] = 1U;\n";
                 setBody(slot, std::move(body));
             }
             const std::array<std::string, 3> notifications{
@@ -6083,6 +6476,29 @@ void testEventTwoLayerIndependentCycles()
     requireBoxEvent(schedule, independent, EventKind::Gate, {f.clk});
 }
 
+void testEventConstantBoundary()
+{
+    EventFixture f;
+    f.declareRegister("peer");
+    const auto one = f.add(grh::op::constant, "fixed_bit", {});
+    f.graph.setAttr(one, "constValue", std::string("1'h1"));
+    f.write("first", "reg", f.clk, f.enable, f.value(one));
+    f.write("second", "peer", f.rst, f.enable, f.value(one));
+    SessionStore session;
+    buildScheduleForPlan(f.design, session, partition::PartitionMode::EventTwoLayer);
+    const auto& schedule = prepareVerifiedSchedule(f.design, session);
+    const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
+        &session, transform::event_staged::planSessionKey(f.graph));
+    auto shape = *plan.shape;
+    const auto init = std::ranges::find(shape.initialize, f.value(one), &emit::Statement::servedValue);
+    require(init != shape.initialize.end() && init->code.ends_with(" = 0x1ULL;\n"),
+            "A constant shared by two clock domains needs one initialized cell");
+    init->code.replace(init->code.find("0x1ULL"), 6, "0x0ULL");
+    const auto issues = partition::verifyShape(f.graph, schedule, shape, 1, &*plan.local);
+    require(std::ranges::find(issues, "Incorrect constant boundary initialization") != issues.end(),
+            "Plan verification missed a corrupted constant initializer");
+}
+
 void testEventTwoLayerInheritedDetectorShape()
 {
     EventFixture f;
@@ -6629,8 +7045,10 @@ int main()
         testEventContractionSharedSources();
         testEventGuardedDataCost();
         testEventPackingWakeAndGuard();
+        testFiniteSiblings();
         testEventSiblings();
         testEventPackingStructuralOverlap();
+        testCoEnabledRegisterWakes();
         testEventPackingCrossDomain();
         testEventPackingMask();
         testEventPackingPublication();
@@ -6644,6 +7062,7 @@ int main()
         testBoundedWideLoadCaches();
         testBitIntWidths();
         testWideConcat();
+        testRepeatedLeaves();
         testScalarExpressions();
         testEventArrayWriteAddress();
         testSingleCellGuards();
@@ -6661,10 +7080,17 @@ int main()
         testEventScalarCommit();
         testWriteRunEpilogue();
         testStickyEnablePlan();
-        testStickySplitFallback();
+        testStickySplit();
+        testStickyImmediateTask();
+        testLargePrivateTask();
+        testFeedbackGuard();
+        testTaskArgumentIsolation();
         testStickyDecoderCut();
-        testStickyWriteRanges();
+        testStickyWriteRanges(false);
+        testStickyWriteRanges(true);
         testStickyArrayReaders();
+        testLeafTable();
+        testShortRowPublications();
         testShortWriteRuns();
         testHandBuiltEventMixedPlanRoundTrip();
         testEventActivityPlanRoundTrip();
@@ -6678,6 +7104,7 @@ int main()
         testEventTwoLayerDecodeFamily();
         testEventTwoLayerNbaSuffix();
         testEventTwoLayerIndependentCycles();
+        testEventConstantBoundary();
         testEventTwoLayerInheritedDetectorShape();
         testSemanticPartition();
         testSemanticReconvergence();

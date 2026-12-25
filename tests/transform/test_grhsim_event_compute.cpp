@@ -19,6 +19,7 @@ struct ComputeFixture {
     bool wakeHead_ = false;
     bool wakeGate_ = false;
     std::array<std::uint64_t, slotCount> wakes_{};
+    std::array<unsigned, 3> grh_decode_selected_{};
     std::vector<std::size_t> executed_;
 
     void executeByte(std::size_t slot, std::uint8_t pendingByte)
@@ -297,6 +298,46 @@ void checkByteSnapshot()
 void checkGsimByte()
 {
     checkByteSnapshot<1>();
+    for (const bool value : {false, true}) {
+        for (unsigned mask = 1; mask < 4; ++mask) {
+            GsimByte table;
+            table.wakeGate_ = value;
+            table.setFired(true, true);
+            table.active_[9] = mask;
+            if (!table.p_compute(true) || table.active_[1] != (mask << (value ? 4 : 6)))
+                throw std::runtime_error("Shared backward table lost an earlier reader");
+            table.executed_.clear();
+            std::vector<std::size_t> expected;
+            for (unsigned i = 0; i < 2; ++i)
+                if (mask & (1U << i)) expected.push_back((value ? 12 : 14) + i);
+            if (table.p_compute(false) || table.executed_ != expected)
+                throw std::runtime_error("Shared backward table requested a wrong continuation");
+        }
+    }
+    for (const std::size_t first : {52, 56}) {
+        for (const bool value : {false, true}) {
+            for (unsigned mask = 1; mask < 4; ++mask) {
+                GsimByte table;
+                table.wakeGate_ = value;
+                table.setFired(true, true);
+                table.activateWord(0, std::uint64_t{mask} << first);
+                std::vector<std::size_t> expected;
+                for (const auto base : {first, std::size_t{value ? 130U : 192U}})
+                    for (unsigned i = 0; i < 2; ++i)
+                        if (mask & (1U << i)) expected.push_back(base + i);
+                if (table.p_compute(true) || table.executed_ != expected)
+                    throw std::runtime_error("Shared publication used another row or frame");
+                if (first == 52) {
+                    for (unsigned i = 0; i < 2; ++i) {
+                        const bool selected = mask & (1U << i);
+                        if (table.grh_decode_selected_[1 + i] != (selected && value) ||
+                            table.wakes_[14 + 2 * i] != (selected ? first + i : 0))
+                            throw std::runtime_error("Wrong decoder or strided output cell");
+                    }
+                }
+            }
+        }
+    }
     for (bool changed : {false, true}) {
         for (unsigned mask = 0; mask < 8; ++mask) {
             GsimByte shared, direct;

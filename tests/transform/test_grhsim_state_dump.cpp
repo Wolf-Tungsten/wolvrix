@@ -14,6 +14,24 @@
 #include <string_view>
 
 namespace {
+bool checkDumpCursor()
+{
+    using namespace std::string_literals;
+    const std::string prefix(129, 'x');
+    // Two 130-byte names share 129 bytes. The second record changes
+    // pool, slot, width and signedness across varint boundaries.
+    const auto bytes = "\0\x82\x01"s + prefix + "a\0\0\x02"s +
+                       "\x81\x01\x01" "b\x80\x01\x81\x80\x01\x83\x01"s;
+    grh_runtime::DumpCursor first{bytes.data(), bytes.data() + bytes.size()};
+    auto independent = first;
+    grh_runtime::DumpField field{}, saved{};
+    if (!first.next(field) || !independent.next(saved) || field.name != prefix + "a" ||
+        field.pool || field.slot || field.width != 1 || field.isSigned) return false;
+    return first.next(field) && field.name == prefix + "b" && saved.name == prefix + "a" &&
+           field.pool == 128 && field.slot == 16385 && field.width == 65 && field.isSigned &&
+           !first.next(field);
+}
+
 template<std::size_t Bytes>
 bool checkUpdates()
 {
@@ -215,7 +233,7 @@ std::string dump(const GrhSIM_dump& model)
 
 int main()
 {
-    if (!checkUpdates<1>()) return 1;
+    if (!checkDumpCursor() || !checkUpdates<1>()) return 1;
 #if defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 4096
     if (!checkRenderLimits() || !checkWide<65>() || !checkWide<95>() || !checkWide<128>() ||
         !checkWide<345>() || !checkWide<512>() || !checkWide<4096>() || !checkPacked()) {

@@ -34,7 +34,35 @@ struct PublicationStats {
     std::size_t againBoundarySites = 0;
 };
 
+struct StateTransfers {
+    struct Entry {
+        std::size_t index = partition::noNode;
+        std::string dirty, bit, current, pending;
+        std::vector<std::string> commit;
+        bool single = false;
+    };
+    struct Run {
+        std::size_t begin, count;
+        std::string state, pending;
+    };
+    struct Worker {
+        std::vector<std::size_t> states;
+        std::vector<Run> scalars;
+    };
+    std::vector<Worker> workers;
+    std::vector<Entry> entries;
+    std::unordered_map<core::OperationId, std::vector<std::string>, core::OperationIdHash> logs;
+    const Entry* find(std::size_t state) const {
+        return entries[state].index == partition::noNode ? nullptr : &entries[state];
+    }
+};
+
 struct ActivityPlan {
+    std::shared_ptr<StateTransfers> transfers;
+    const StateTransfers::Entry* transfer(std::size_t state) const {
+        return transfers ? transfers->find(state) : nullptr;
+    }
+    std::shared_ptr<const partition::DemandPlan> demand;
     struct WordMask {
         std::size_t word = 0;
         std::uint64_t mask = 0;
@@ -115,6 +143,23 @@ struct ActivityPlan {
     std::vector<StateRow> states; // Indexed by stage-two state.
     std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
     std::unordered_map<core::OperationId, std::vector<StateWordMask>, core::OperationIdHash> leafReaders;
+    // Large leaf rows follow the declaration rows, in first-write order.
+    std::vector<core::OperationId> leafTables;
+    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> leafTableOffsets;
+    struct ReaderBits {
+        // One bit per source bit up to 64 bits, then one bit per 64-bit limb.
+        std::uint64_t used;
+        std::size_t word;
+        std::uint64_t readers;
+    };
+    struct BitFilter {
+        bool limbs = false;
+        std::vector<ReaderBits> groups;
+    };
+    using BitFilters = std::unordered_map<std::size_t, BitFilter>;
+    BitFilters valueFilters, stateFilters;
+    std::string publishFiltered(const BitFilter& filter, WordMask target, std::size_t slot,
+                                std::span<const WordMask> aggregates, std::string_view frame) const;
     std::size_t stateTableEntries = 0;
     std::vector<ValueTableRow> valueFallbacks;
     std::vector<NodePublications> nodePublications; // Event-mode box tails, indexed by node ID.
@@ -124,6 +169,19 @@ struct ActivityPlan {
     bool parallel = false;
     std::vector<bool> orderedByte;
     std::vector<std::size_t> taskEnd; // Exclusive MTask end for each dense slot.
+    // Notifications use topological words. A byte straddling an MTask
+    // boundary has one disjoint physical part per consuming task.
+    struct TaskByte {
+        std::size_t offset = 0;
+        std::size_t next = 0;
+        unsigned mask = 0;
+        bool operator==(const TaskByte&) const = default;
+    };
+    std::vector<TaskByte> taskBytes;
+    std::vector<std::size_t> byteBySlot;
+    std::size_t byteIndex(std::size_t slot) const {
+        return byteBySlot.empty() ? slot / 8 : byteBySlot.at(slot);
+    }
     std::unordered_map<core::OperationId, std::uint32_t, core::OperationIdHash> effectRank;
     std::string countPerf(std::string_view field) const;
     std::string rearm(std::size_t slot) const;
@@ -264,6 +322,15 @@ struct BackdoorPlan {
 };
 
 struct Shape {
+    struct PrimaryClock {
+        std::string port, cell, unchanged;
+        std::string rising, falling, history;
+        bool defer = false;
+    };
+    std::optional<PrimaryClock> primaryClock;
+    std::vector<std::string> nbaTriggers;
+    struct BankRow { std::size_t state; std::string fire, clear, cell, delta; std::uint64_t resetValue; };
+    std::vector<BankRow> bank;
     struct PrivateWrites {
         struct Control {
             std::string cell;
@@ -324,6 +391,9 @@ struct Shape {
     std::vector<std::vector<Statement>> nodes; // Indexed by partition node ID.
     std::vector<NodeSegments> nodeSegments;
     std::unordered_map<partition::NodeId, PrivateWrites> privateWrites;
+    // A sticky writer may filter a snapshot only after the whole live mask
+    // has been rearmed. It cannot be used as a private tail prefilter.
+    std::unordered_map<partition::NodeId, PrivateWrites> stickyWrites;
     std::size_t segmentMaxOps = 0; // Also bounds ordered scalar write spans.
     std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
     std::vector<std::uint8_t> nodeUsesActivityTables;

@@ -382,6 +382,11 @@ void writeSignature(std::ostream& out, const ModelFunction& function, std::strin
     auto result = std::string_view(function.result);
     if (!qualifiedResult && result.ends_with("::PerfCounters"))
         result = "PerfCounters";
+    // Keep cold splitting from moving fragments across cluster boundaries.
+    if (function.cacheGroup && !prefix.empty())
+        out << "GRHSIM_GROUP_TEXT(" << function.cacheGroup << ") ";
+    if (function.pageAligned && !function.isPublic) out << "[[gnu::aligned(4096)]] ";
+    if (function.cold) out << "[[gnu::cold]] ";
     out << result << ' ' << prefix << function.name << '('
         << function.parameters << ')' << function.qualifiers;
 }
@@ -485,6 +490,7 @@ std::uint64_t snapshotIdentity(const Skeleton& model)
     };
     add(model.className);
     add(std::to_string(model.simThreads));
+    add(std::to_string(model.cacheGroups));
     add(runtimeHeader);
     add(runtimeSource);
     for (const auto& field : model.publicMembers) add(field);
@@ -508,7 +514,9 @@ void renderSnapshot(std::ostream& out, const Skeleton& model)
     const auto prefix = model.className + "::";
     out << snapshotArchiveSource
         << "\nvoid " << prefix << "Impl::snapshot(const std::function<void(void*, std::size_t)>& transfer, bool loading)\n"
-        << "{\n    GrhSnapshotArchive archive(transfer, loading, UINT64_C(" << snapshotIdentity(model) << "), sizeof(Impl));\n"
+        << "{\n";
+    if (model.deferNegedge) out << "    flush_negedge();\n";
+    out << "    GrhSnapshotArchive archive(transfer, loading, UINT64_C(" << snapshotIdentity(model) << "), sizeof(Impl));\n"
         << "    runtime_.snapshot(archive);\n";
     for (const auto& field : model.snapshotFields) out << "    archive.field(" << field << ");\n";
     out << "    archive.finish();\n}\n"
@@ -607,7 +615,9 @@ void renderBackdoor(std::ostream& out, const Skeleton& model)
     for (const auto& method : backdoorMethods) {
         out << '\n';
         backdoorSignature(out, method, prefix);
-        out << "\n{\n    const auto status = backdoorAccess(*impl_, state_id, " << method.argument << ");\n";
+        out << "\n{\n";
+        if (model.deferNegedge) out << "    impl_->flush_negedge();\n";
+        out << "    const auto status = backdoorAccess(*impl_, state_id, " << method.argument << ");\n";
         if (method.write)
             out << "    if (status == BackdoorStatus::ok) impl_->backdoor_mark_all_dirty();\n";
         out << "    return status;\n}\n";
@@ -668,6 +678,8 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         out << '\n';
         writeSignature(out, function, prefix);
         out << "\n{\n    ";
+        if (model.deferNegedge && function.name != "eval")
+            out << "impl_->flush_negedge();\n    ";
         if (function.result != "void") out << "return ";
         out << "impl_->" << function.name << '(' << function.arguments << ");\n}\n";
     }
@@ -681,6 +693,18 @@ void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const M
     out << "#include \"" << internal << "\"\n";
     const auto prefix = model.className + "::Impl::";
     std::size_t physicalLine = 2;
+    // Local call operators do not inherit their enclosing function's section.
+    if (!functions.empty() && functions.front().cacheGroup) {
+        const auto group = functions.front().cacheGroup;
+        out << "#if defined(__ELF__) && defined(__GNUC__)\n"
+               "#define GRHSIM_LAMBDA_TEXT __attribute__((section(\".text.grhsim." << group << "\")))\n"
+               "#define GRHSIM_LAMBDA_FRONT GRHSIM_GROUP_TEXT(" << group << ")\n"
+               "#endif\n";
+        physicalLine += 4;
+    }
+    out << "#ifndef GRHSIM_LAMBDA_TEXT\n#define GRHSIM_LAMBDA_TEXT\n"
+           "#define GRHSIM_LAMBDA_FRONT\n#endif\n";
+    physicalLine += 4;
     for (const auto& function : functions) {
         out << '\n';
         if (!provenance) {
@@ -864,7 +888,10 @@ void renderManifest(std::ostream& out, const Skeleton& model, std::string_view a
         << "  \"table_header\": \"" << headers[3].path << "\",\n"
         << "  \"archive\": \"" << archive << "\",\n"
         << "  \"class\": \"" << model.className << "\",\n";
-    if (model.simThreads > 1) out << "  \"sim_threads\": " << model.simThreads << ",\n";
+    if (model.simThreads > 1)
+        out << "  \"sim_threads\": " << model.simThreads << ",\n"
+            << "  \"cache_groups\": " << model.cacheGroups << ",\n"
+            << "  \"group_cores\": " << model.simThreads / model.cacheGroups << ",\n";
     if (model.eventTwoLayer)
         out << "  \"partition_mode\": \"event-two-layer\",\n";
     out << "  \"sources\": [";
@@ -1002,7 +1029,13 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     writeFile(output, headers[0], [&](auto& out) { renderHeader(out, model); });
     writeFile(output, headers[1], [&](auto& out) {
         std::string headerText(runtimeHeader);
+        out << "#define GRHSIM_SIM_GROUPS " << model.cacheGroups << "\n";
+        out << "#define GRHSIM_SIM_GROUP_CORES " << model.simThreads / model.cacheGroups << "\n";
         out << "#define GRHSIM_SIM_THREADS " << model.simThreads << "\n";
+        if (model.cacheGroups > 1 || model.stateCut)
+            out << "#if defined(__ELF__) && defined(__GNUC__)\n"
+                   "#define GRHSIM_GROUP_TEXT(g) [[gnu::section(\".text.grhsim.\" #g)]]\n"
+                   "#else\n#define GRHSIM_GROUP_TEXT(g)\n#endif\n";
         if (model.snapshot) headerText.insert(headerText.find("    void beginEval();"), snapshotRuntimeMethod);
         out << headerText;
         if (model.waveform && std::getenv("WOLVRIX_GRHSIM_DEEP_TRACE")) {

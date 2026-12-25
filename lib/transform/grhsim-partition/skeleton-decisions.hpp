@@ -42,7 +42,7 @@ struct StateTableChange {
 };
 
 StateTableChange planStateTableChange(const emit::ActivityPlan& activity,
-                                     std::size_t state, std::size_t writerSlot);
+                                     std::size_t state, std::size_t writerSlot, core::OperationId write = {});
 
 struct ComputeWord {
     enum class Scan { LegacySwitch, LocalSwitch, Straight };

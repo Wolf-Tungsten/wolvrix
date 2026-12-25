@@ -175,6 +175,19 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
         shape.activity.states.push_back({0, 2, 0});
         shape.activity.stateWords = {{0, 0x2000001, 0x1000000}, {2, 1, 0}};
         shape.activity.stateTableEntries = 4;
+        for (unsigned row = 0; row < 2; ++row) {
+            shape.activity.valueFallbacks.push_back({{{2, 4U << row, 0}}, false});
+            shape.activity.states.push_back({2U + row, 1, 4U + 2U * row});
+            shape.activity.stateWords.push_back({3, 1U << row, 0});
+            shape.activity.stateTableEntries += 2;
+        }
+        for (unsigned row = 0; row < 2; ++row) {
+            const auto bit = 1U << (12 + row);
+            shape.activity.valueFallbacks.push_back({{{0, bit, bit}}, true});
+            shape.activity.states.push_back({4U + row, 1, 8U + 2U * row});
+            shape.activity.stateWords.push_back({0, bit << 2, 0});
+            shape.activity.stateTableEntries += 2;
+        }
     }
     for (const auto node : fixture.schedule.compute) {
         const auto slot = shape.activity.slots[node];
@@ -214,6 +227,43 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
                        "const std::uint8_t change_bit = wakeGate_;\nactive_[1] |= " + bits[slot % 8] + ";\n";
                 if (slot < 48) code.append(options.gsimByteNodeBudget + 1, ' ');
             }
+            if (!allGated && (slot == 52 || slot == 53 || (slot >= 56 && slot <= 58))) {
+                const auto index = std::to_string(slot);
+                const auto row = 1 + slot % 2;
+                const auto condition = "grh_condition_" + index;
+                const auto write = "grh_write_" + index;
+                const auto value = "grh_value_changed_" + index;
+                const auto state = "grh_state_changed_" + index;
+                code = "executeByte(" + index + "U, pendingByte);\n"
+                       "static constexpr unsigned slots[] = {0, 1};\n"
+                       "auto& previous = grh_decode_selected_[" + std::to_string(row) + "];\n"
+                       "previous = slots[wakeGate_];\n"
+                       "wakes_[" + std::to_string(12 + 2 * row) + "] = " + index + "U;\n"
+                       "bool " + write + " = previous;\nbool " + condition + "{};\n" +
+                    condition + " = " + write + ";\n";
+                const auto publish = "bool " + value + " = " + condition + ";\nbool " + state + " = !" +
+                    condition + ";\nif (" + value + ") {\n" + activity.valueTableChanged(row, slot) +
+                    "}\nif (" + state + ") {\n" + activity.stateChanged(row, slot) + "}\n";
+                if (slot >= 56) {
+                    auto& layout = shape.nodeSegments[node];
+                    layout.ends = {1, 2};
+                    layout.fields = {"bool " + condition + "{};"};
+                    if (slot == 58) layout.fields.push_back("unsigned extra{};");
+                    code = "executeByte(" + index + "U, pendingByte);\nframe." + condition + " = wakeGate_;";
+                    shape.nodes[node] = {{{}, code}, {{}, "const bool " + condition + " = frame." +
+                                                           condition + ";\n" + publish}};
+                    shape.nodeDispatchStatements[node] = 2;
+                    continue;
+                }
+                code += publish;
+                code.append(options.gsimByteNodeBudget + 1, ' ');
+            }
+            if (!allGated && (slot == 72 || slot == 73)) {
+                const auto row = 3 + slot % 2;
+                code = "executeByte(" + std::to_string(slot) + "U, pendingByte);\nif (wakeGate_) {\n" +
+                    activity.valueTableChanged(row, slot) + "} else {\n" + activity.stateChanged(row, slot) + "}\n";
+                code.append(options.gsimByteNodeBudget + 1, ' ');
+            }
             shape.nodes[node] = {{{}, std::move(code)}};
             shape.nodeDispatchStatements[node] = 1;
             continue;
@@ -231,18 +281,33 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     emit::skeleton_detail::addActivity(skeleton, shape.activity, options, 65536);
     emit::skeleton_detail::addCompute(skeleton, fixture.graph, fixture.schedule, shape, options, 1);
     if (gsimByteDispatch) {
-        std::size_t shared = 0;
+        std::size_t shared = 0, segments = 0, privateSegments = 0;
         for (const auto& function : skeleton.functions) {
-            if (function.name.starts_with("compute_shared_")) {
+            if (function.name.find("_seg_") != std::string::npos) {
+                require(function.name == "compute_shared_3_seg_" + std::to_string(segments++) &&
+                        function.parameters.find("GRHSharedFrame_3&") != std::string::npos,
+                        "Segment must use its cohort's caller-owned frame");
+            } else if (function.name.find("_segment_") != std::string::npos) {
+                const auto id = std::to_string(fixture.schedule.compute[58]);
+                require(function.name == "compute_node_" + id + "_segment_" + std::to_string(privateSegments++) &&
+                        function.parameters.find("GRHFrame_" + id + "&") != std::string::npos,
+                        "Different frame layout must keep both private segments");
+            } else if (function.name.starts_with("compute_shared_")) {
                 ++shared;
                 require(function.name == "compute_shared_mask_" + std::to_string(shared - 1) &&
                         function.parameters.find("std::uint8_t& pendingByte") != std::string::npos,
                         "Each outlined group needs just one pending-mask helper");
+                if (shared == 3)
+                    require(std::ranges::any_of(function.statements, [](const auto& statement) {
+                        return statement.code.find(") * 2U + 14U]") != std::string::npos;
+                    }), "Stride-two output must reuse the selector index");
             } else {
                 require(function.parameters.find('&') == std::string::npos, "Escaping byte dispatch state");
             }
         }
-        require(shared == (allGated ? 0 : 2), "Unexpected number of shared helpers");
+        require(shared == (allGated ? 0 : 5) && segments == (allGated ? 0 : 2) &&
+                privateSegments == segments && skeleton.declarations.size() == (allGated ? 0 : 2),
+                "Unexpected number of shared helpers or frames");
         const auto checkReturn = [&](std::size_t slot, std::string type, bool pending) {
             const auto helper = "compute_node_" + std::to_string(fixture.schedule.compute[slot]);
             const auto function = std::ranges::find(skeleton.functions, helper, &emit::ModelFunction::name);
@@ -306,6 +371,7 @@ void generate(std::ostream& out, const Fixture& fixture, Scan scan, std::string_
     }
 
     out << "struct " << name << " : ComputeFixture {\n";
+    for (const auto& declaration : skeleton.declarations) out << declaration << '\n';
     for (const auto& table : skeleton.tables) {
         out << "    static constexpr std::size_t " << table.name << "[] = {";
         for (const auto value : table.entries) out << value << "ULL, ";
@@ -630,6 +696,8 @@ int main(int argc, char** argv)
         Fixture fixture;
         std::ofstream out(argv[1]);
         out.exceptions(std::ios::failbit | std::ios::badbit);
+        // This single-TU fixture bypasses the model writer and has no cluster-specific section.
+        out << "#define GRHSIM_LAMBDA_TEXT\n#define GRHSIM_LAMBDA_FRONT\n";
         out << emit::runtimeHeader;
         generateReductions(out);
         generateDecoderRows(out);

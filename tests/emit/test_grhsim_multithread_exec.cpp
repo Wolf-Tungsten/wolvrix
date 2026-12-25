@@ -184,6 +184,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     constexpr std::string_view marker = " offsets[] = {";
     const auto begin = header.find(marker);
     require((begin != header.npos) == (threads > 1), "unexpected activity layout");
+    std::vector<std::size_t> offsets, heads;
     if (schedule.mtasks) {
         std::istringstream entries(header.substr(begin + marker.size()));
         constexpr std::string_view link = " parts[] = {";
@@ -193,7 +194,8 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
         std::set<std::size_t> seen, lines;
         const auto padded = (schedule.compute.size() + 63) / 64 * 8;
         const auto partial = std::ranges::count_if(schedule.mtasks->tasks, [](const auto& t) { return t.slotBegin % 8; });
-        std::vector<std::size_t> offsets(padded + partial), links(offsets.size());
+        offsets.resize(padded + partial);
+        std::vector<std::size_t> links(offsets.size());
         for (auto& offset : offsets) {
             char comma;
             require((entries >> offset >> comma) && comma == ',' && seen.insert(offset).second,
@@ -214,6 +216,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
                 }
                 if (slot == task.slotBegin) {
                     head = offsets[b];
+                    heads.push_back(head);
                     require(head % 64 == 0, "task must start on a private cache line");
                 }
                 require(offsets[b] == head + (slot / 8 - task.slotBegin / 8), "fragmented task bytes");
@@ -324,9 +327,13 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             const auto loop = body.find(call);
             require(loop != body.npos, "missing notification loop");
             const auto size = std::stoul(body.substr(loop + call.size()));
-            require(size && first * 8 >= owner.slotBegin &&
-                    (first + size) * 8 <= owner.slotBegin + owner.slotCount,
-                    "notification loop includes a shared endpoint or another task");
+            const auto head = heads.at(owner.id);
+            const auto stop = head + (owner.slotBegin + owner.slotCount + 7) / 8 - owner.slotBegin / 8;
+            require(size && offsets.at(first) >= head && offsets.at(first) + size <= stop,
+                    "notification loop exceeds the consumer's physical bytes");
+            if (schedule.cacheGroups == 1)
+                require(first * 8 >= owner.slotBegin && (first + size) * 8 <= owner.slotBegin + owner.slotCount,
+                        "single-group notification loop includes a shared endpoint");
             const bool second = body.find("auto* src1") != body.npos;
             combined |= second;
             constexpr std::string_view source = "auto* src0 = &grh_incoming_[";

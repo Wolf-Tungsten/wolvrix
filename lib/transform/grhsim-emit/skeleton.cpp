@@ -2011,10 +2011,12 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
                         break;
                     if (std::ranges::all_of(slots, [&](auto site) {
                             const auto b = bodies[site].integers[c].value;
-                            return b < chainOrdered.size() &&
-                                   (chainOrdered[b] ||
-                                    (shape.activity.taskEnd[b * 8] == shape.activity.taskEnd[site] &&
-                                     (b + 1) * 8 <= shape.activity.taskEnd[site]));
+                            if (b >= chainOrdered.size()) return false;
+                            if (chainOrdered[b]) return true;
+                            if (model.cacheGroups > 1 && shape.activity.byteIndex(site) == b) return true;
+                            return b < shape.activity.taskEnd.size() / 8 &&
+                                   shape.activity.taskEnd[b * 8] == shape.activity.taskEnd[site] &&
+                                   (b + 1) * 8 <= shape.activity.taskEnd[site];
                         }))
                         code.replace(start, 4, "grh_runtime::Sync<false>");
                     break;
@@ -2589,7 +2591,7 @@ std::string_view dominantPulse(const std::map<std::string_view, std::size_t>& fr
 // publishers. The consumer drains its spans before testing any batch.
 struct PublicationPlanes {
     struct Span {
-        std::size_t begin = partition::noNode, end = 0, width = 0;
+        std::size_t begin = partition::noNode, length = 0, width = 0;
     };
     std::vector<Span> spans;
     static constexpr std::size_t limit = 2;
@@ -2609,12 +2611,12 @@ struct PublicationPlanes {
 
     void prependDrain(Code& body, std::size_t task, bool paired) const {
         if (spans.empty()) return;
-        const auto [begin, end, width] = spans[task];
+        const auto [begin, length, width] = spans[task];
         if (!width) return;
         // Every byte of the span is private to the same consumer, even
         // where a particular plane has no publishers.
         const auto first = std::to_string(begin);
-        const auto size = std::to_string(end - begin);
+        const auto size = std::to_string(length);
         std::string code = "{\n    auto* dst = &active_[" + first + "];\n";
         for (std::size_t i = 0; i < width; ++i) {
             const auto src = "src" + std::to_string(i);
@@ -2650,6 +2652,12 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
         }
     }
 
+    const bool byPart = model.cacheGroups > 1 && !activity.taskBytes.empty();
+    std::vector<std::size_t> consumer(byPart ? activity.taskBytes.size() : owner.size() / 8, partition::noNode);
+    for (std::size_t slot = 0; slot < owner.size(); ++slot) {
+        if (byPart) consumer[activity.byteIndex(slot)] = owner[slot];
+        else if (slot % 8 == 7 && owner[slot] == owner[slot - 7]) consumer[slot / 8] = owner[slot];
+    }
     constexpr std::string_view prefix = "Sync::orByte(active_[";
     const auto visit = [&](auto handle) {
         for (auto [task, code] : bodies) {
@@ -2665,15 +2673,14 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
                     if (last != before.npos && before[last] != '\n') continue;
                     ByteLine cursor{std::string_view(text).substr(pos)};
                     std::size_t byte;
-                    if (!cursor.number(byte) || !cursor.take("],") || byte >= owner.size() / 8) continue;
-                    const auto dst = owner[byte * 8];
-                    if (dst == task || dst != owner[byte * 8 + 7]) continue;
+                    if (!cursor.number(byte) || !cursor.take("],") || byte >= consumer.size()) continue;
+                    if (consumer[byte] == task || consumer[byte] == partition::noNode) continue;
                     pos = start + handle(byte, task, text, start);
                 }
             }
         }
     };
-    std::vector<std::map<std::size_t, std::size_t>> counts(owner.size() / 8);
+    std::vector<std::map<std::size_t, std::size_t>> counts(consumer.size());
     visit([&](auto byte, auto task, auto&, auto) {
         ++counts[byte][task];
         return prefix.size();
@@ -2706,23 +2713,33 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
         const auto width = std::min(PublicationPlanes::limit, chains.size());
         for (std::size_t i = 0; i < width; ++i)
             for (auto task : chains[i].tasks) counts[b].emplace(task, i);
-        auto& span = result.spans[owner[b * 8]];
-        span.begin = std::min(span.begin, b);
-        span.end = b + 1;
+        auto& span = result.spans[consumer[b]];
         span.width = std::max(span.width, width);
     }
 
     // Pack the planes of each consumer side by side, keeping successive
     // consumers on separate cache lines. All indices are folded at emission.
-    result.offsets.resize((owner.size() + 7) / 8);
+    result.offsets.resize(consumer.size());
     for (auto& row : result.offsets) row.fill(partition::noNode);
     std::size_t size = 0;
-    for (const auto& span : result.spans) {
+    std::vector<std::size_t> parts;
+    for (const auto& task : tasks) {
+        auto& span = result.spans[task.id];
         if (!span.width) continue;
+        parts.clear();
+        const auto stop = task.slotBegin + task.slotCount;
+        for (auto slot = task.slotBegin; slot < stop; slot = (slot / 8 + 1) * 8) {
+            const auto byte = byPart ? activity.byteIndex(slot) : slot / 8;
+            if (byte >= consumer.size() || consumer[byte] != task.id) continue;
+            if (parts.empty() && counts[byte].empty()) continue;
+            parts.push_back(byte);
+            if (!counts[byte].empty()) span.length = parts.size();
+        }
+        span.begin = parts.front();
         size = (size + 63) / 64 * 64;
         for (std::size_t i = 0; i < span.width; ++i)
-            for (auto b = span.begin; b < span.end; ++b)
-                result.offsets[b][i] = size++;
+            for (std::size_t index = 0; index < span.length; ++index)
+                result.offsets[parts[index]][i] = size++;
     }
     if (!size) return {};
     visit([&](auto byte, auto task, auto& text, auto pos) {
@@ -3502,14 +3519,15 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         for (const auto& task : tasks)
             std::fill_n(taskOfSlot.begin() + task.slotBegin, task.slotCount, task.id);
         const auto& end = shape.activity.taskEnd;
-        chainOrdered.assign(bytes, false);
-        std::vector<std::vector<std::uint32_t>> extPubs(bytes);
+        const bool byPart = model.cacheGroups > 1 && !shape.activity.taskBytes.empty();
+        chainOrdered.assign(byPart ? shape.activity.taskBytes.size() : bytes, false);
+        std::vector<std::vector<std::uint32_t>> extPubs(chainOrdered.size());
         const auto addPub = [&](partition::NodeId u, partition::NodeId v) {
             if (u == partition::noNode) return;
             const auto slot = shape.activity.slots[v];
-            const auto byte = slot / 8;
+            const auto byte = byPart ? shape.activity.byteIndex(slot) : slot / 8;
             const auto source = end[shape.activity.slots[u]];
-            if (end[byte * 8] < (byte + 1) * 8 || end[slot] == source) return;
+            if ((!byPart && end[byte * 8] < (byte + 1) * 8) || end[slot] == source) return;
             extPubs[byte].push_back(taskOfSlot[shape.activity.slots[u]]);
         };
         for (const auto& row : schedule.boundaries)
@@ -3521,8 +3539,8 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 for (const auto v : state.writers) addPub(writer, v);
             }
         }
-        for (std::size_t b = 0; b < bytes; ++b) {
-            if (end[b * 8] < (b + 1) * 8) continue;
+        for (std::size_t b = 0; b < extPubs.size(); ++b) {
+            if (!byPart && end[b * 8] < (b + 1) * 8) continue;
             auto& pubs = extPubs[b];
             std::ranges::sort(pubs);
             pubs.erase(std::unique(pubs.begin(), pubs.end()), pubs.end());

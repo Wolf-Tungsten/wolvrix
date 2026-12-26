@@ -2587,8 +2587,6 @@ std::string_view dominantPulse(const std::map<std::string_view, std::size_t>& fr
     return dominant;
 }
 
-// Each auxiliary byte has one consumer and a set of mutually ordered
-// publishers. The consumer drains its spans before testing any batch.
 struct PublicationPlanes {
     struct Span {
         std::size_t begin = partition::noNode, length = 0, width = 0;
@@ -2659,13 +2657,23 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
         else if (slot % 8 == 7 && owner[slot] == owner[slot - 7]) consumer[slot / 8] = owner[slot];
     }
     constexpr std::string_view prefix = "Sync::orByte(active_[";
+    constexpr std::string_view relaxed = "grh_runtime::Sync<false>::orByte(active_[";
+    const bool split = byPart && model.cacheGroups == 2;
+    const auto remote = [&](std::size_t byte, std::size_t task) {
+        const auto cores = model.simThreads / model.cacheGroups;
+        return tasks[task].thread / cores != tasks[consumer[byte]].thread / cores;
+    };
     const auto visit = [&](auto handle) {
         for (auto [task, code] : bodies) {
             for (auto& statement : *code) {
                 auto& text = statement.code;
-                for (std::size_t pos = 0; (pos = text.find(prefix, pos)) != text.npos;) {
+                for (std::size_t pos = 0; pos < text.size();) {
+                    const auto atomic = text.find(prefix, pos);
+                    pos = split ? std::min(atomic, text.find(relaxed, pos)) : atomic;
+                    if (pos == text.npos) break;
+                    const auto length = pos == atomic ? prefix.size() : relaxed.size();
                     const auto start = pos;
-                    pos += prefix.size();
+                    pos += length;
                     // Only rewrite complete generated call statements. In
                     // particular, a quoted diagnostic can contain this text.
                     const auto before = std::string_view(text).substr(0, start);
@@ -2675,16 +2683,20 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
                     std::size_t byte;
                     if (!cursor.number(byte) || !cursor.take("],") || byte >= consumer.size()) continue;
                     if (consumer[byte] == task || consumer[byte] == partition::noNode) continue;
-                    pos = start + handle(byte, task, text, start);
+                    if (start != atomic && !remote(byte, task)) continue;
+                    pos = start + handle(byte, task, text, start, length);
                 }
             }
         }
     };
     std::vector<std::map<std::size_t, std::size_t>> counts(consumer.size());
-    visit([&](auto byte, auto task, auto&, auto) {
+    std::vector<bool> receives(tasks.size());
+    visit([&](auto byte, auto task, auto&, auto, auto length) {
         ++counts[byte][task];
-        return prefix.size();
+        if (split && remote(byte, task)) receives[consumer[byte]] = true;
+        return length;
     });
+    std::vector<bool> atomicRemote(consumer.size());
     PublicationPlanes result;
     result.spans.resize(tasks.size());
 
@@ -2697,10 +2709,12 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
         std::vector<std::pair<std::size_t, std::size_t>> row(counts[b].begin(), counts[b].end());
         std::ranges::stable_sort(row, std::greater{}, [](const auto& item) { return item.second; });
         std::vector<Chain> chains;
+        const bool clustered = receives[consumer[b]];
         for (auto [task, sites] : row) {
             // A projected mode can omit an intermediate task. Checking
             // adjacent pairs alone would then leave a hole in the proof.
             auto it = std::ranges::find_if(chains, [&](const auto& chain) {
+                if (clustered && remote(b, task) != remote(b, chain.tasks.front())) return false;
                 return std::ranges::all_of(chain.tasks, [&](auto other) { return order.ordered(other, task); });
             });
             if (it == chains.end()) it = chains.emplace(it);
@@ -2710,10 +2724,26 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
         std::ranges::stable_sort(chains, std::greater{}, &Chain::weight);
         // Reuse the site counters as a task-to-plane map for the second pass.
         counts[b].clear();
+        auto& span = result.spans[consumer[b]];
+        if (clustered) {
+            const auto local = std::ranges::find_if(chains, [&](const auto& chain) {
+                return !remote(b, chain.tasks.front());
+            });
+            std::size_t remoteChains = 0;
+            for (auto chain = chains.begin(); chain != chains.end(); ++chain) {
+                const bool distant = remote(b, chain->tasks.front());
+                if (!distant && chain != local) continue;
+                if (distant) ++remoteChains;
+                const std::size_t plane = distant ? 0 : 1;
+                for (auto task : chain->tasks) counts[b].emplace(task, plane);
+                span.width = std::max(span.width, plane + 1);
+            }
+            atomicRemote[b] = remoteChains > 1;
+            continue;
+        }
         const auto width = std::min(PublicationPlanes::limit, chains.size());
         for (std::size_t i = 0; i < width; ++i)
             for (auto task : chains[i].tasks) counts[b].emplace(task, i);
-        auto& span = result.spans[consumer[b]];
         span.width = std::max(span.width, width);
     }
 
@@ -2737,16 +2767,19 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
         }
         span.begin = parts.front();
         size = (size + 63) / 64 * 64;
-        for (std::size_t i = 0; i < span.width; ++i)
+        for (std::size_t i = 0; i < span.width; ++i) {
+            if (receives[task.id] && i) size = (size + 63) / 64 * 64;
             for (std::size_t index = 0; index < span.length; ++index)
                 result.offsets[parts[index]][i] = size++;
+        }
     }
     if (!size) return {};
-    visit([&](auto byte, auto task, auto& text, auto pos) {
+    visit([&](auto byte, auto task, auto& text, auto pos, auto length) {
         const auto it = counts[byte].find(task);
-        if (it == counts[byte].end()) return prefix.size();
-        const auto replacement = "grh_runtime::Sync<false>::orByte(" + result.address(byte, it->second);
-        text.replace(pos, prefix.size() + std::to_string(byte).size() + 1, replacement);
+        if (it == counts[byte].end()) return length;
+        const auto sync = it->second == 0 && atomicRemote[byte] ? "Sync::orByte(" : "grh_runtime::Sync<false>::orByte(";
+        const auto replacement = sync + result.address(byte, it->second);
+        text.replace(pos, length + std::to_string(byte).size() + 1, replacement);
         return replacement.size();
     });
     const auto init = std::ranges::find(model.functions, "init", &ModelFunction::name);

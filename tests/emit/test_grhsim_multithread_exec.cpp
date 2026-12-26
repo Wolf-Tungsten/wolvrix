@@ -300,6 +300,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     std::map<std::size_t, std::pair<std::size_t, std::size_t>> spans;
     bool published = false, drained = false, initialized = false, combined = false;
     bool archived = false, sparseRead = false, sharedWrite = false;
+    bool atomicIncoming = false, splitLines = false;
     require(!incoming || (threads > 1 && !counts), "unexpected split notification storage");
     if (threads > 1 && !counts) require(incoming, "missing full-byte publication coverage");
     const auto manifest = read(dir / "manifest.json");
@@ -310,6 +311,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             continue;
         const auto code = read(file.path());
         published |= code.find("Sync<false>::orByte(grh_incoming_[") != code.npos;
+        atomicIncoming |= code.find("Sync::orByte(grh_incoming_[") != code.npos;
         drained |= code.find("auto* src0 = &grh_incoming_[") != code.npos;
         initialized |= code.find("grh_incoming_.fill(0)") != code.npos;
         archived |= code.find("archive.field(grh_incoming_)") != code.npos;
@@ -340,12 +342,19 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             const auto start = body.find(source);
             require(start != body.npos, "missing first notification source");
             const auto offset = std::stoul(body.substr(start + source.size()));
-            const auto range = std::pair{owner.slotBegin, offset + size * (1 + second)};
+            constexpr std::string_view other = "auto* src1 = &grh_incoming_[";
+            const auto position = body.find(other);
+            require(!second || position != body.npos, "missing second notification source");
+            const auto stride = second ? std::stoul(body.substr(position + other.size())) - offset : size;
+            require(stride == size || (schedule.cacheGroups == 2 && stride == (size + 63) / 64 * 64),
+                    "invalid notification plane spacing");
+            splitLines |= stride > size;
+            const auto range = std::pair{owner.slotBegin, offset + size + second * stride};
             require(offset % 64 == 0 && spans.emplace(offset, range).first->second == range,
                     "inconsistent per-task notification range");
             for (int i = 0; i <= int(second); ++i) {
                 const auto index = std::to_string(i);
-                const auto addr = "src" + index + " = &grh_incoming_[" + std::to_string(offset + i * size) + "]";
+                const auto addr = "src" + index + " = &grh_incoming_[" + std::to_string(offset + i * stride) + "]";
                 const auto arguments = second && schedule.cacheGroups > 1 ? "src0, src1" : "src" + index;
                 require(body.find(addr) != body.npos &&
                         body.find("Sync::drain<" + std::to_string(size) + ">(dst, " + arguments + ");") != body.npos,
@@ -385,6 +394,8 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             "incomplete split notification lifecycle");
     if (incoming && threads == 2)
         require(sparseRead && sharedWrite, "missing sparse guard or shared publication coverage");
+    const bool dual = incoming && schedule.cacheGroups == 2;
+    require(atomicIncoming == dual && splitLines == dual, "incorrect dual-group publication coverage");
     std::size_t end = 0;
     for (const auto& [offset, range] : spans) {
         require(end <= offset, "overlapping notification buffers");

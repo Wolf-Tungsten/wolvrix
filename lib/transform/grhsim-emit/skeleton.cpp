@@ -4625,9 +4625,28 @@ std::size_t orderByteFunctions(Skeleton& model)
     phase("p_input");
     phase("p_event");
     for (const auto name : {"p_compute", "p_compute_top"}) tree(tree, name, {});
+    std::unordered_map<std::string_view, std::size_t> entries;
+    if (model.cacheGroups == 2 && !model.stateCut && !model.dynamicCounts && !model.sampleState) {
+        for (std::size_t index = 0; index < functions.size(); ++index) {
+            const auto& task = functions[index];
+            if (!task.name.starts_with("p_compute_event_fast_task_") || !task.cacheGroup) continue;
+            for (const auto& statement : task.statements) {
+                if (statement.code.find("p_compute_batch_") == std::string::npos) continue;
+                visitModelCalls(statement.code, [&](std::size_t, std::string_view child) {
+                    if (seen[index] || !child.starts_with("p_compute_batch_")) return;
+                    const auto found = names.find(child);
+                    if (found != names.end() && functions[found->second].cacheGroup == task.cacheGroup)
+                        seen[index] = entries.emplace(found->first, index).second;
+                });
+                if (seen[index]) break;
+            }
+        }
+    }
     tree(tree, "p_compute_event", "p_compute_event_");
     for (const auto& function : functions) {
         if (!function.name.starts_with("p_compute_batch_")) continue;
+        if (const auto entry = entries.find(function.name); entry != entries.end())
+            order.push_back(entry->second);
         tree(tree, function.name, "compute_shared_");
         // Batches are ordered by home lane. Keep their outlined hot callees
         // on the same instruction stream, leaving cold frames for the suffix.

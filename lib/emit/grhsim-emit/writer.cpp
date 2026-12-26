@@ -44,6 +44,20 @@ void indent(std::ostream& out, std::string_view text)
     }
 }
 
+std::string_view runtimeHeaderFor(const Skeleton& model)
+{
+    if (model.cacheGroups != 2 || model.stateCut) return runtimeHeader;
+    static const auto parallel = [] {
+        constexpr auto drain = runtimeHeader.find("    static void drain(");
+        constexpr auto newline = runtimeHeader.find('\n', drain);
+        static_assert(newline != std::string_view::npos);
+        std::string header(runtimeHeader);
+        header.insert(newline + 1, parallelShortDrain);
+        return header;
+    }();
+    return parallel;
+}
+
 std::string_view runtimeFor(const Skeleton& model)
 {
     if (model.cacheGroups <= 1) return runtimeSource;
@@ -509,7 +523,7 @@ std::uint64_t snapshotIdentity(const Skeleton& model)
     add(model.className);
     add(std::to_string(model.simThreads));
     add(std::to_string(model.cacheGroups));
-    add(runtimeHeader);
+    add(runtimeHeaderFor(model));
     add(runtimeFor(model));
     for (const auto& field : model.publicMembers) add(field);
     for (const auto& field : model.privateMembers) add(field);
@@ -1046,7 +1060,7 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     std::filesystem::create_directories(output);
     writeFile(output, headers[0], [&](auto& out) { renderHeader(out, model); });
     writeFile(output, headers[1], [&](auto& out) {
-        std::string headerText(runtimeHeader);
+        std::string headerText(runtimeHeaderFor(model));
         out << "#define GRHSIM_SIM_GROUPS " << model.cacheGroups << "\n";
         out << "#define GRHSIM_SIM_GROUP_CORES " << model.simThreads / model.cacheGroups << "\n";
         out << "#define GRHSIM_SIM_THREADS " << model.simThreads << "\n";

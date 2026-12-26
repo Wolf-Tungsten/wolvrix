@@ -5,6 +5,21 @@
 
 namespace wolvrix::lib::transform::emit {
 
+inline constexpr std::string_view parallelShortDrain = R"GRHSIM(        if constexpr (Bytes <= sizeof(std::uint64_t)) {
+            std::uint64_t left = 0, right = 0, active = 0;
+            std::memcpy(&left, src, Bytes);
+            if (second) std::memcpy(&right, second, Bytes);
+            if (left | right) {
+                std::memcpy(&active, dst, Bytes);
+                active |= left | right;
+                std::memcpy(dst, &active, Bytes);
+                if (left) std::memset(src, 0, Bytes);
+                if (right) std::memset(second, 0, Bytes);
+            }
+            return;
+        }
+)GRHSIM";
+
 inline constexpr std::string_view parallelAssignment = R"GRHSIM(    const auto buildLanes = [&] {
 )GRHSIM";
 

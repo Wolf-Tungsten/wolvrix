@@ -307,6 +307,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     bool archived = false, sparseRead = false, sharedWrite = false;
     bool atomicIncoming = false, splitLines = false;
     bool groupedTests = false;
+    bool colocated = false;
     require(!incoming || (threads > 1 && !counts), "unexpected split notification storage");
     if (threads > 1 && !counts) require(incoming, "missing full-byte publication coverage");
     const auto manifest = read(dir / "manifest.json");
@@ -316,6 +317,15 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             manifest.find("\"" + file.path().filename().string() + "\"") == manifest.npos)
             continue;
         const auto code = read(file.path());
+        for (auto task = code.find("::p_compute_event_fast_task_"); task != code.npos && !colocated;
+             task = code.find("::p_compute_event_fast_task_", task + 1)) {
+            const auto end = code.find("\n}", task);
+            const auto call = code.find("p_compute_batch_", task);
+            if (end == code.npos || call >= end) continue;
+            const auto batch = code.substr(call, code.find('(', call) - call);
+            const auto next = code.find("::p_compute_batch_", end);
+            colocated = next != code.npos && code.compare(next + 2, batch.size() + 1, batch + "(") == 0;
+        }
         for (unsigned first = 1; first <= 32; first <<= 1) {
             for (unsigned width : {3U, 4U}) {
                 const auto mask = ((1U << width) - 1U) * first;
@@ -409,6 +419,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     if (incoming && threads == 2)
         require(sparseRead && sharedWrite, "missing sparse guard or shared publication coverage");
     const bool dual = incoming && schedule.cacheGroups == 2;
+    if (dual) require(colocated, "missing dual-group task entry before its first batch");
     require(groupedTests == dual, "incorrect dual-group pending byte guards");
     require(atomicIncoming == dual && splitLines == dual, "incorrect dual-group publication coverage");
     std::size_t end = 0;

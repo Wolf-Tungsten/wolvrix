@@ -109,6 +109,34 @@ void checkPlan() {
         require(first[index] == (inside ? 0 : index & 2));
         require(second[index] == (inside ? 0 : index & 4));
     }
+    const auto shortStrip = []<std::size_t Bytes>() {
+        for (unsigned sources = 0; sources < 4; ++sources) {
+            std::array<std::uint8_t, Bytes + 2> target, left, right;
+            target.fill(1);
+            left.fill(2);
+            right.fill(4);
+            for (std::size_t index = 1; index <= Bytes; ++index) {
+                left[index] = (sources & 1) && index == Bytes ? 2 : 0;
+                right[index] = (sources & 2) && index == 1 ? 4 : 0;
+            }
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                Sync<true>::drain<Bytes>(target.data() + 1, left.data() + 1,
+                                         sources & 2 ? right.data() + 1 : nullptr);
+                for (std::size_t index = 0; index < target.size(); ++index) {
+                    const bool inside = index && index <= Bytes;
+                    const auto bits = (index == Bytes ? (sources & 1) * 2 : 0) |
+                                      (index == 1 ? (sources & 2) * 2 : 0);
+                    require(target[index] == (1 | bits));
+                    require(left[index] == (inside ? 0 : 2));
+                    require(right[index] == (inside ? 0 : 4));
+                }
+            }
+        }
+    };
+    shortStrip.template operator()<1>();
+    shortStrip.template operator()<3>();
+    shortStrip.template operator()<5>();
+    shortStrip.template operator()<8>();
     ComputePlan plan;
     Values blocked;
     blocked.forceBypass = true;

@@ -176,6 +176,8 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     const auto source = read(dir / "grhsim_top_runtime.cpp");
     require((source.find("Priority::Remaining") != source.npos) == (schedule.cacheGroups > 1),
             "whole-plan selection must be confined to multi-group models");
+    require((source.find("Priority::Queue") != source.npos) == (schedule.cacheGroups > 1),
+            "queue-aware scheduling must be confined to multi-group models");
     require(runtime.find("#define GRHSIM_SIM_GROUPS " + std::to_string(schedule.cacheGroups) + "\n") != runtime.npos &&
             runtime.find("#define GRHSIM_SIM_GROUP_CORES " + std::to_string(threads / schedule.cacheGroups) + "\n")
                 != runtime.npos, "incorrect cache topology macros");

@@ -16,9 +16,40 @@ inline constexpr std::string_view parallelSelection = R"GRHSIM(        return av
         std::vector<Id> homes(n);
         for (Id task : order) homes[task] = nodes[task].thread;
         std::vector<Lane> selected;
+        std::vector<Id> selectedOrder;
         std::uint64_t best = 0;
-        enum class Priority { Weighted, Slack, Earliest, Remaining };
-        for (auto priority : {Priority::Weighted, Priority::Slack, Priority::Earliest, Priority::Remaining}) {
+        const auto queueOrder = [&] {
+            std::vector<Id> next(n, n);
+            for (const auto& lane : selected) {
+                for (std::size_t pos = 1; pos < lane.steps.size(); ++pos)
+                    next[lane.steps[pos - 1].id] = lane.steps[pos].id;
+            }
+            std::vector<Timings> downstream(n);
+            std::vector<std::uint64_t> weight(n);
+            for (auto pos = n; pos-- > 0;) {
+                const auto task = selectedOrder[pos];
+                const auto cost = nodes[task].cost;
+                auto& tail = downstream[task];
+                for (unsigned frame = 0; frame < frames; ++frame) {
+                    if (next[task] < n) tail[frame] = std::max(tail[frame], downstream[next[task]][frame]);
+                    const auto ticks = std::min(timings_[task][frame], 3 * cost);
+                    tail[frame] += std::max<std::uint64_t>(1, (ticks + cost) / 2);
+                    weight[task] += tail[frame];
+                }
+                for (Id pred : inputs(task)) {
+                    const auto delay = remote(homes[pred], homes[task]) ? remoteTransfer : 0;
+                    for (unsigned frame = 0; frame < frames; ++frame)
+                        downstream[pred][frame] = std::max(downstream[pred][frame], tail[frame] + delay);
+                }
+            }
+            order = selectedOrder;
+            std::stable_sort(order.begin(), order.end(), [&](Id left, Id right) {
+                return weight[left] > weight[right];
+            });
+        };
+        enum class Priority { Weighted, Slack, Earliest, Remaining, Queue };
+        for (auto priority : {Priority::Weighted, Priority::Slack, Priority::Earliest, Priority::Remaining,
+                              Priority::Queue}) {
             if (priority != Priority::Weighted) {
                 for (Id task : order) nodes[task].thread = homes[task];
                 for (auto& lane : lanes_) {
@@ -26,6 +57,10 @@ inline constexpr std::string_view parallelSelection = R"GRHSIM(        return av
                     lane.waits.clear();
                     lane.inputs.clear();
                 }
+            }
+            if (priority == Priority::Queue) {
+                queueOrder();
+            } else if (priority != Priority::Weighted) {
                 std::sort(order.begin(), order.end(), [&](Id left, Id right) {
                     const auto& first = nodes[left];
                     const auto& second = nodes[right];
@@ -44,6 +79,7 @@ inline constexpr std::string_view parallelSelection = R"GRHSIM(        return av
                 span += last;
             }
             if (priority == Priority::Weighted || span < best) {
+                if (priority != Priority::Queue) selectedOrder = order;
                 selected.swap(lanes_);
                 lanes_.resize(threads);
                 best = span;

@@ -3735,9 +3735,25 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         const bool exclusive = uniform && !shape.activity.taskBytes.empty();
         emit("        " + access + "::clearByte(" + active + (exclusive ? ", 255U);" : ", eligibleByte);"));
         if (options.dynamicCounts) emit("        ++grh_count_eligible_words_;");
+        const bool groupTests = parallel && model.cacheGroups == 2 && !model.stateCut && share;
+        std::size_t groupEnd = 0;
         for (std::size_t bit = 0; bit < count; ++bit) {
             const auto node = nodes[bit];
             const auto slot = begin + bit;
+            if (groupTests && bit >= groupEnd) {
+                groupEnd = bit;
+                while (groupEnd < count && groupEnd - bit < 4) {
+                    const auto& next = calls[begin + groupEnd];
+                    if (next.group != partition::noNode && (next.run != 1 || next.sparseMask)) break;
+                    ++groupEnd;
+                }
+                if (groupEnd - bit >= 3) {
+                    const auto mask = ((1U << (groupEnd - bit)) - 1U) << (bitBegin + bit);
+                    emit("        if ((pendingByte & " + std::to_string(mask) + "U) != 0) {");
+                } else {
+                    groupEnd = 0;
+                }
+            }
             if (share && calls[slot].group != partition::noNode) {
                 const auto& call = calls[slot];
                 if (!call.run) continue;
@@ -3776,6 +3792,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             if (shape.activity.perfCounters) emit("            " + shape.activity.countPerf("computeBatchExecCount"));
             for (const auto& statement : bodies[slot]) append(group, statement, line);
             emit("        }");
+            if (bit + 1 == groupEnd) emit("        }");
         }
         emit("    }");
         emit("}");

@@ -306,6 +306,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     bool published = false, drained = false, initialized = false, combined = false;
     bool archived = false, sparseRead = false, sharedWrite = false;
     bool atomicIncoming = false, splitLines = false;
+    bool groupedTests = false;
     require(!incoming || (threads > 1 && !counts), "unexpected split notification storage");
     if (threads > 1 && !counts) require(incoming, "missing full-byte publication coverage");
     const auto manifest = read(dir / "manifest.json");
@@ -315,6 +316,14 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             manifest.find("\"" + file.path().filename().string() + "\"") == manifest.npos)
             continue;
         const auto code = read(file.path());
+        for (unsigned first = 1; first <= 32; first <<= 1) {
+            for (unsigned width : {3U, 4U}) {
+                const auto mask = ((1U << width) - 1U) * first;
+                groupedTests |= code.find("if ((pendingByte & " + std::to_string(mask) + "U) != 0) {\n"
+                                          "            if ((pendingByte & " + std::to_string(first) +
+                                          "U) != 0) {") != code.npos;
+            }
+        }
         published |= code.find("Sync<false>::orByte(grh_incoming_[") != code.npos;
         atomicIncoming |= code.find("Sync::orByte(grh_incoming_[") != code.npos;
         drained |= code.find("auto* src0 = &grh_incoming_[") != code.npos;
@@ -400,6 +409,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     if (incoming && threads == 2)
         require(sparseRead && sharedWrite, "missing sparse guard or shared publication coverage");
     const bool dual = incoming && schedule.cacheGroups == 2;
+    require(groupedTests == dual, "incorrect dual-group pending byte guards");
     require(atomicIncoming == dual && splitLines == dual, "incorrect dual-group publication coverage");
     std::size_t end = 0;
     for (const auto& [offset, range] : spans) {

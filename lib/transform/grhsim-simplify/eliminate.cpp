@@ -2879,6 +2879,37 @@ bool coalesceWriters(Graph& graph, std::size_t threads, std::span<const Writer> 
 
 } // namespace
 
+void canonicalizeTrace(const Graph& graph, std::span<const ValueId> order, std::vector<ValueId>& aliases)
+{
+    aliases.resize(idCapacity(graph.values()));
+    std::vector<std::uint32_t> heads(order.size()), links(order.size());
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        const auto value = order[index];
+        if (!value || aliases[value.index]) continue;
+        const auto operation = graph.valueDef(value);
+        if (graph.opKind(operation) == op::assign) {
+            const auto args = graph.opOperands(operation);
+            if (args.size() == 1 && graph.sameValueType(value, args.front())) {
+                aliases[value.index] = canonical(aliases, args.front());
+                continue;
+            }
+        }
+        if (!cseCandidate(graph, operation, false) || operationEffect(graph, operation) != OpEffect::Pure) continue;
+        auto& head = heads[expressionHash(graph, operation, aliases) % heads.size()];
+        for (auto link = head; link; link = links[link - 1]) {
+            const auto candidate = order[link - 1];
+            if (equivalent(graph, operation, graph.valueDef(candidate), aliases)) {
+                aliases[value.index] = candidate;
+                break;
+            }
+        }
+        if (!aliases[value.index]) {
+            links[index] = head;
+            head = index + 1;
+        }
+    }
+}
+
 bool isAlwaysEnabled(const Graph& graph, ValueId enable)
 {
     const auto bits = literal(graph, enable);

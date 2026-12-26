@@ -203,7 +203,6 @@ class ThreadPool {
     }
     void worker(std::uint32_t t);
     void dispatch(std::uint32_t mode);
-    void stop();
     void invoke(std::uint32_t t) {
         progress_[t].again = false;
         progress_[t].error = {};
@@ -218,6 +217,8 @@ class ThreadPool {
 public:
     explicit ThreadPool(std::uint32_t n);
     ~ThreadPool();
+    void stop();
+    void start();
     unsigned cacheGroupSize() const { return groupSize_; }
     void prepareProgress(std::size_t longest) {
         if (!groupSize_) return;
@@ -1083,6 +1084,7 @@ struct DumpField {
     std::uint32_t slot;
     std::uint32_t width;
     bool isSigned;
+    bool hidden;
 };
 
 // Generated, prefix-compressed descriptors. The current name remains valid
@@ -1527,7 +1529,8 @@ bool DumpCursor::next(DumpField& field)
     field.pool = static_cast<std::uint32_t>(decode());
     field.slot = static_cast<std::uint32_t>(decode());
     const auto bits = decode();
-    field.width = static_cast<std::uint32_t>(bits >> 1);
+    field.width = static_cast<std::uint32_t>(bits >> 2);
+    field.hidden = (bits & 2U) != 0;
     field.isSigned = (bits & 1U) != 0;
     return true;
 }
@@ -1890,8 +1893,19 @@ void selectCores(std::vector<int>& cpus, unsigned n)
 
 ThreadPool::ThreadPool(std::uint32_t n) : progress_(n)
 {
+    start();
+}
+
+void ThreadPool::start()
+{
+    if (!workers_.empty()) throw std::logic_error("GRHSIM workers already running");
+    const auto n = static_cast<std::uint32_t>(progress_.size());
+    command_.store(0, std::memory_order_relaxed);
+    groupSize_ = 0;
+    spins_ = 200000;
     std::vector<int> cpus;
 #if defined(__linux__)
+    caller_ = pthread_self();
     if (sched_getaffinity(0, sizeof(original_), &original_) == 0) {
         if (static_cast<unsigned>(CPU_COUNT(&original_)) < n) spins_ = 64;
         else if (!std::getenv("GRHSIM_NO_PIN"))
@@ -1931,16 +1945,18 @@ ThreadPool::ThreadPool(std::uint32_t n) : progress_(n)
 ThreadPool::~ThreadPool()
 {
     stop();
-#if defined(__linux__)
-    if (pinned_ && pthread_equal(caller_, pthread_self()))
-        pthread_setaffinity_np(caller_, sizeof(original_), &original_);
-#endif
 }
 
 void ThreadPool::stop()
 {
     dispatch(0);
     for (auto& thread : workers_) thread.join();
+    workers_.clear();
+#if defined(__linux__)
+    if (pinned_ && pthread_equal(caller_, pthread_self()))
+        pthread_setaffinity_np(caller_, sizeof(original_), &original_);
+    pinned_ = false;
+#endif
 }
 
 void ThreadPool::dispatch(std::uint32_t mode)

@@ -2417,6 +2417,16 @@ void nameModel(Shape& shape, std::string_view publicTop) {
     shape.waveform = waveform && std::string_view(waveform) == "1";
 }
 
+bool traceVisible(const LogicalType& type, std::string_view name, bool memory) {
+    if (type.kind != ValueType::Logic) return true;
+    if (name.empty() && type.width <= 4096 && type.shape.empty()) return true;
+    const auto* limits = std::getenv("WOLVRIX_GRHSIM_TRACE_LIMITS");
+    if (!limits) return true;
+    if (std::string_view(limits) == "mixed" && !memory) return type.leafWidth() <= 4096;
+    if (!memory && (name.starts_with('_') || name.find("$_") != name.npos)) return false;
+    return type.width <= 4096 && (type.shape.empty() || type.width <= 32 * type.leafWidth());
+}
+
 std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
                           std::unordered_set<std::string>& names) {
     const auto member = identifier(port.name);
@@ -2424,7 +2434,7 @@ std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
         throw std::invalid_argument("Event-staged port names collide after C++ sanitization: " + member);
     const auto type = graph.valueLogicalType(port.value);
     shape.publicMembers.push_back(publicType(type) + " " + member + "{};");
-    if (shape.waveform)
+    if (shape.waveform && traceVisible(type, port.name))
         shape.waveformPorts.push_back("wave->add(model_." + member + ", " + quoteCpp(port.name) +
             ", " + number(type.kind == ValueType::Logic ? type.leafWidth() : 0) + ");");
     shape.initialize.push_back({{}, "model_." + member + " = {};\n"});
@@ -2739,7 +2749,9 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
     encode(pool);
     encode(slot);
     const auto width = leaf.kind == ValueType::Logic ? leaf.width : 0;
-    encode(2ULL * width + leaf.isSigned);
+    const bool hidden = shape.waveform && !traceVisible(state.type, name,
+        !scalar && graph.opAttrRange(op).find("firrtl.memory").has_value());
+    encode(4ULL * width + 2 * hidden + leaf.isSigned);
     shape.dumpState.push_back({op, "    " + quoteCpp(row) + "\n"});
     previousName = name;
 }

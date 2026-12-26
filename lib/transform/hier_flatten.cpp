@@ -1370,8 +1370,8 @@ namespace wolvrix::lib::transform
             // parent value or changing hierarchical state identifiers.
             if (!state.debugPatterns.empty())
             {
-                auto recordPort = [&](const auto& port) {
-                    auto path = makeHierName(childPrefix, port.name);
+                auto recordPort = [&](const auto& port, const auto& name) {
+                    auto path = makeHierName(childPrefix, name);
                     std::ranges::replace(path, '$', '.');
                     for (const auto& pattern : state.debugPatterns)
                     {
@@ -1385,8 +1385,12 @@ namespace wolvrix::lib::transform
                         break;
                     }
                 };
-                for (const auto& port : childInputs) recordPort(port);
-                for (const auto& port : childOutputs) recordPort(port);
+                for (const auto& port : childInputs) recordPort(port, port.name);
+                for (const auto& port : childOutputs) {
+                    recordPort(port, port.name);
+                    if (port.name.starts_with("__xmr_r_") && child->isDeclaredSymbol(child->valueSymbol(port.value)))
+                        recordPort(port, child->valueDisplayName(port.value));
+                }
             }
             bool externalAdapter = false;
             if (const auto linkedKind = child->metadata("ingest.link.kind"))

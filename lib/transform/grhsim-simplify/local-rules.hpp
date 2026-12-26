@@ -26,6 +26,8 @@ bool constantZero(const core::Graph& graph, core::ValueId value);
 std::optional<bool> unsignedZeroComparison(const core::Graph& graph, core::OperationId operation);
 bool constantEnable(const core::Graph& graph, core::ValueId value);
 bool removableLocally(const core::Graph& graph, core::OperationId operation);
+void canonicalizeTrace(const core::Graph& graph, std::span<const core::ValueId> order,
+                       std::vector<core::ValueId>& aliases);
 
 inline void saveLocalExpression(partition::LocalNode& plan, partition::LocalMember& rewrite,
                                 partition::LocalExpression expression)

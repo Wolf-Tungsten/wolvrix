@@ -16,6 +16,8 @@
 
 #if defined(__linux__)
 #include <sched.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -291,8 +293,57 @@ int main(int argc, char**) {
             break;
         }
     }
+    cpu_set_t initialMask;
+    require(sched_getaffinity(0, sizeof(initialMask), &initialMask) == 0);
 #endif
     auto model = std::make_unique<GrhSIM_top>();
+    model->init();
+#if defined(__linux__)
+    cpu_set_t runningMask;
+    require(sched_getaffinity(0, sizeof(runningMask), &runningMask) == 0);
+#endif
+    for (unsigned round = 0; round < 3; ++round) {
+        model->clk = 0;
+        model->reset = round == 0;
+        model->eval();
+        model->clk = 1;
+        model->eval();
+        require(model->step_q == round);
+        model->prepare_fork();
+#if defined(__linux__)
+        cpu_set_t currentMask;
+        require(sched_getaffinity(0, sizeof(currentMask), &currentMask) == 0);
+        require(CPU_EQUAL(&initialMask, &currentMask));
+#endif
+#if defined(__linux__) && !__has_feature(thread_sanitizer)
+        const auto child = fork();
+        if (!child) alarm(15);
+#endif
+        model->resume_after_fork();
+#if defined(__linux__)
+        require(sched_getaffinity(0, sizeof(currentMask), &currentMask) == 0);
+        require(CPU_EQUAL(&runningMask, &currentMask));
+#endif
+#if defined(__linux__) && !__has_feature(thread_sanitizer)
+        require(child >= 0);
+        if (!child) {
+            model->reset = 0;
+            model->clk = 0;
+            model->eval();
+            model->clk = 1;
+            model->eval();
+            require(model->step_q == round + 1);
+            model.reset();
+            _exit(0);
+        }
+        int status = 0;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+        require(model->step_q == round);
+    }
+    model.reset();
+    observedA = observedB = 0;
+    model = std::make_unique<GrhSIM_top>();
     model->init();
     // Reach the first calibration during the clocked part of the test.
     for (unsigned i = 0; i < 32768 - 2048; ++i) model->eval();

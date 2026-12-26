@@ -163,7 +163,7 @@ public:
     }
 
     template<class T>
-    void add(const T& cell, const char* name, std::uint32_t width, const void* pool = nullptr)
+    fstHandle add(const T& cell, const char* name, std::uint32_t width, const void* pool = nullptr)
     {
         if constexpr (requires { std::tuple_size<T>::value; }) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -184,14 +184,17 @@ public:
                     // libfst may read one extra word for an exact multiple of 64 bits.
                     words_.resize(offset + size * (sizeof(Element) / 8) + 1);
                     signals_.push_back({cell.data(), &sampleMemory<Element, size>, offset, width, first});
-                    return;
+                    return first;
                 }
             }
 #endif
+            fstHandle first = 0;
             for (std::size_t i = 0; i < cell.size(); ++i) {
                 auto element = std::string(name) + "[" + std::to_string(i) + "]";
-                add(cell[i], element.c_str(), width, cell.data());
+                const auto handle = add(cell[i], element.c_str(), width, cell.data());
+                if (!i) first = handle;
             }
+            return first;
         } else {
             constexpr auto kind = std::is_same_v<T, double> ? FST_VT_VCD_REAL :
                                   std::is_same_v<T, std::string> ? FST_VT_GEN_STRING : FST_VT_SV_LOGIC;
@@ -202,7 +205,7 @@ public:
                           std::is_same_v<T, std::uint32_t> || std::is_same_v<T, std::uint64_t>) {
                 if (width <= 64) {
                     std::get<Scalars<T>>(scalars_).add(cell, width, handle, pool);
-                    return;
+                    return handle;
                 }
             }
             const auto index = std::is_same_v<T, std::string> ? strings_.size() : words_.size();
@@ -213,6 +216,7 @@ public:
                 words_.resize(index + 1 + width / 64);
             }
             signals_.push_back({&cell, &sample<T>, index, width, handle});
+            return handle;
         }
     }
 
@@ -234,6 +238,7 @@ public:
         fstWriterSetScope(writer_, FST_ST_VCD_MODULE, "state", nullptr);
         DumpField field;
         while (fields.next(field)) {
+            if (field.hidden) continue;
             const auto& source = pools[field.pool];
             source.bind(*this, source.base, field);
         }
@@ -260,6 +265,22 @@ public:
 )GRHSIM";
 
 inline constexpr std::string_view waveformNetMethods = R"GRHSIM(
+    template<class T>
+    fstHandle alias(const T& cell, const char* name, std::uint32_t width, fstHandle handle)
+    {
+        if constexpr (requires { std::tuple_size<T>::value; }) {
+            for (std::size_t index = 0; index < cell.size(); ++index) {
+                auto element = std::string(name) + "[" + std::to_string(index) + "]";
+                handle = alias(cell[index], element.c_str(), width, handle);
+            }
+            return handle;
+        } else {
+            if (!handle || fstWriterCreateVar(writer_, FST_VT_SV_LOGIC, FST_VD_IMPLICIT, width, name, handle) != handle)
+                throw std::runtime_error("Invalid GRHSIM FST alias");
+            return handle + 1;
+        }
+    }
+
     void enterScope(const char* name) { fstWriterSetScope(writer_, FST_ST_VCD_MODULE, name, nullptr); }
     void leaveScope() { fstWriterSetUpscope(writer_); }
 

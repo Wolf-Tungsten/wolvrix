@@ -4344,6 +4344,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         init.push_back("grh_sample_.reset();");
     }
     addFunction(model.functions, "void", "init", "", std::move(init), true);
+    addFunction(model.functions, "void", "prepare_fork", "",
+                model.simThreads > 1 ? Code{"mt_pool_.stop();"} : Code{}, true);
+    addFunction(model.functions, "void", "resume_after_fork", "",
+                model.simThreads > 1 ? Code{"mt_pool_.start();"} : Code{}, true);
     // Shadow bits are produced only by Compute and drained in the same branch.
     // A resample alone cannot wake top slots if clearing a pulse is unobservable.
     const bool skipIdleResample = shape.activity.eventTwoLayer && !shape.activity.observableEventPulses &&

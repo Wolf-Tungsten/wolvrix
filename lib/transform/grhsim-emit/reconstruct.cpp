@@ -1,7 +1,9 @@
 #include "reconstruct.hpp"
 #include "shape-internal.hpp"
 #include "../constant_index.hpp"
+#include "../grhsim-simplify/local-rules.hpp"
 #include "../../emit/grhsim-emit/coverage_runtime_text.hpp"
+#include "../../emit/grhsim-emit/trace_runtime_text.hpp"
 
 #include "core/attributes.hpp"
 #include "dialect/grh/builders.hpp"
@@ -61,8 +63,11 @@ class Reconstruction {
     Cone before, after, trace;
     static constexpr std::size_t chunk = 256;
     std::vector<ValueId> traceOrder;
+    std::unordered_map<ValueId, std::size_t, ValueIdHash> traceInputs;
     std::vector<std::size_t> traceSlots;
     std::size_t traceBytes = 0;
+    std::size_t aliasCount = 0;
+    Code schedule;
     std::map<std::string, std::pair<std::string, std::size_t>> pools;
     std::size_t slots = 0;
     bool coverage = std::getenv("WOLVRIX_GRHSIM_COVERAGE");
@@ -263,12 +268,93 @@ class Reconstruction {
                ";\nif (reuseTrace" + same + ") break;\n" + save + "}\n";
     }
 
+    void scheduleTrace(const std::vector<std::size_t>& defined) {
+        struct Edge {
+            std::size_t producer, pool, slot, consumer;
+            auto operator<=>(const Edge&) const = default;
+        };
+        std::vector<Edge> edges;
+        std::unordered_map<std::string_view, std::size_t> banks;
+        const auto count = (trace.code.size() + chunk - 1) / chunk;
+        schedule.push_back("plan.reset(" + number(count) + ");");
+        for (std::size_t block = 0; block < count; ++block) {
+            const auto start = block * chunk;
+            const auto end = std::min(start + chunk, trace.code.size());
+            const auto initial = edges.size();
+            const auto watch = [&](std::size_t producer, std::string_view cell, const LogicalType& type) {
+                if (type.kind != ValueType::Logic || type.width <= 0 || type.width > 32768) return false;
+                const auto open = cell.find('[');
+                if (open == cell.npos || !cell.ends_with(']')) return false;
+                const auto name = cell.substr(0, open);
+                std::size_t slot = 0;
+                const auto last = cell.data() + cell.size() - 1;
+                const auto parsed = std::from_chars(cell.data() + open + 1, last, slot);
+                if (parsed.ptr != last || parsed.ec != std::errc{}) return false;
+                const auto [bank, fresh] = banks.emplace(name, banks.size());
+                if (fresh) schedule.push_back("plan.pool(" + std::string(name) + ");");
+                edges.push_back({producer, bank->second, slot, block});
+                return true;
+            };
+            bool safe = true;
+            for (auto index = start; index < end && safe; ++index) {
+                const auto id = index < traceOrder.size() ? traceOrder[index] : ValueId{};
+                if (!id) {
+                    safe = trace.code[index].empty();
+                    continue;
+                }
+                const auto op = graph.valueDef(id);
+                const auto kind = graph.opKind(op);
+                if (grh::isRegisterReadPortKind(kind) || kind == grh::op::latchReadPort) {
+                    const auto& state = states.at(partition::stateDeclaration(graph, op));
+                    safe = state.member.starts_with("live.grh_state_") && watch(0, state.member, state.type);
+                }
+                for (const auto arg : graph.opOperands(op)) {
+                    const auto source = inputs.contains(arg) ? traceInputs.at(arg) : defined[arg.index];
+                    if (source < start && !watch(source / chunk + 1, names.at(arg), graph.valueLogicalType(arg))) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if (!safe) {
+                edges.resize(initial);
+                schedule.push_back("plan.require(" + number(block) + ");");
+            }
+        }
+        std::ranges::sort(edges);
+        edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+        std::vector<bool> sends(count + 1);
+        for (std::size_t start = 0; start < edges.size();) {
+            std::string row = "{ static constexpr grh_runtime::TraceSchedule::Edge edges[] = {\n";
+            const auto end = std::min(start + 512, edges.size());
+            while (start < end) {
+                const auto& edge = edges[start++];
+                sends[edge.producer] = true;
+                row += "{" + number(edge.producer) + "," + number(edge.pool) + "," +
+                       number(edge.slot) + "," + number(edge.consumer) + "},\n";
+            }
+            schedule.push_back(row + "}; plan.bind(edges, std::size(edges)); }");
+        }
+        schedule.push_back("plan.finish(" + number(count) + ");");
+        for (std::size_t block = 0; block < count; ++block) {
+            const auto start = block * chunk;
+            const auto end = std::min(start + chunk, trace.code.size());
+            trace.code[start].insert(0, "if (!(plan.active[" + number(block / 8) + "] & " +
+                                      number(1u << (block % 8)) + ")) break;\n");
+            if (sends[block + 1]) trace.code[end - 1] += "\nplan.publish(" + number(block + 1) + ");";
+        }
+    }
+
     // Every net has one definition in postorder. A block can reuse all of its
     // outputs when its incoming values and the live states it reads are equal.
     // Bound both the gather cost and the per-observer working set.
     void cacheTraceBlocks(std::vector<std::size_t>& defined) {
         for (std::size_t i = 0; i < traceOrder.size(); ++i)
             if (traceOrder[i]) defined[traceOrder[i].index] = i;
+        if (trace.code.size() >= 16384) {
+            scheduleTrace(defined);
+            return;
+        }
         for (std::size_t start = 0; start < trace.code.size(); start += chunk) {
             const auto end = std::min(start + chunk, trace.code.size());
             std::vector<TraceRange> sources;
@@ -409,6 +495,7 @@ class Reconstruction {
             else if (&cone == &trace) var = inputs.contains(value) ? traceCell(value, type) : "";
             std::string code;
             if (auto input = inputs.find(value); input != inputs.end()) {
+                if (&cone == &trace) traceInputs.emplace(value, cone.code.size());
                 code = inputCode(input->second, var, type, "", nullptr, false);
             } else {
                 const auto op = graph.valueDef(value);
@@ -561,7 +648,7 @@ class Reconstruction {
         auto select = [&](const std::string& path, ValueId value) {
             if (hidePrivate && (path.starts_with("_") || path.find("._") != std::string::npos)) return;
             const auto type = graph.valueLogicalType(value);
-            if (type.kind != ValueType::Logic || type.width <= 0) return;
+            if (type.kind != ValueType::Logic || type.width <= 0 || !traceVisible(type)) return;
             for (std::size_t i = 0; i < patterns.size(); ++i) {
                 if (fnmatch(patterns[i].c_str(), path.c_str(), 0)) continue;
                 matched[i] = true;
@@ -598,12 +685,51 @@ class Reconstruction {
         // Keep trace locals out of coverage and history, which run at other phases.
         ValueNames saved;
         saved.swap(names);
+        if (selected.size() >= 16384) {
+            for (const auto& [path, value] : selected) {
+                try { require(trace, value); }
+                catch (const Missing&) {}
+            }
+            std::unordered_map<std::string_view, ValueId> reads;
+            std::vector<ValueId> aliases;
+            for (const auto value : traceOrder) {
+                if (!value) continue;
+                const auto op = graph.valueDef(value);
+                const auto kind = graph.opKind(op);
+                if ((!grh::isRegisterReadPortKind(kind) && kind != grh::op::latchReadPort) ||
+                    !graph.opOperands(op).empty()) continue;
+                const auto& state = states.at(partition::stateDeclaration(graph, op));
+                if (!state.member.starts_with("live.") || graph.valueLogicalType(value) != state.type) continue;
+                const auto [position, fresh] = reads.emplace(state.member, value);
+                if (!fresh && graph.sameValueType(value, position->second)) {
+                    if (value.index >= aliases.size()) aliases.resize(std::size_t(value.index) + 1);
+                    aliases[value.index] = position->second;
+                }
+            }
+            simplify::canonicalizeTrace(graph, traceOrder, aliases);
+            for (auto& entry : selected)
+                if (const auto alias = aliases[entry.second.index]) entry.second = alias;
+        }
+        struct Declaration {
+            std::size_t position;
+            std::size_t alias = 0;
+        };
+        std::unordered_map<ValueId, Declaration, ValueIdHash> declarations;
         Code scopes;
-        for (const auto& [path, value] : selected) {
+        for (const auto& [path, selectedValue] : selected) {
             try {
+                auto value = selectedValue;
                 require(trace, value);
+                const auto type = graph.valueLogicalType(value);
+                while (!inputs.contains(value)) {
+                    const auto op = graph.valueDef(value);
+                    if (!op || graph.opKind(op) != grh::op::assign) break;
+                    const auto args = graph.opOperands(op);
+                    if (args.size() != 1 || graph.valueLogicalType(args.front()) != type) break;
+                    value = args.front();
+                }
                 auto& cell = names.at(value);
-                if (cell.empty()) cell = traceCell(value, graph.valueLogicalType(value));
+                if (cell.empty()) cell = traceCell(value, type);
                 Code next{"nets"};
                 std::string_view leaf(path);
                 for (auto dot = leaf.find('.'); dot != leaf.npos; dot = leaf.find('.')) {
@@ -616,10 +742,19 @@ class Reconstruction {
                 for (auto i = shared; i < next.size(); ++i)
                     connect.push_back("wave.enterScope(" + quoteCpp(next[i]) + ");");
                 scopes = std::move(next);
-                const auto type = graph.valueLogicalType(value);
                 const auto& pool = pools.at(privateType(type)).first;
-                connect.push_back("wave.add(" + cell + ", " + quoteCpp(leaf) + ", " +
-                                  number(type.leafWidth()) + ", " + pool + ");");
+                const auto args = cell + ", " + quoteCpp(leaf) + ", " + number(type.leafWidth()) + ", ";
+                const auto [position, fresh] = declarations.try_emplace(value, Declaration{connect.size()});
+                if (fresh) {
+                    connect.push_back("wave.add(" + args + pool + ");");
+                } else {
+                    auto& first = position->second;
+                    if (!first.alias) {
+                        first.alias = ++aliasCount;
+                        connect[first.position].insert(0, "aliases[" + number(first.alias - 1) + "] = ");
+                    }
+                    connect.push_back("wave.alias(" + args + "aliases[" + number(first.alias - 1) + "]);");
+                }
             } catch (const Missing& error) {
                 unavailable.push_back("net\t-\t-\t" + path + "\t" + error.what());
             }
@@ -637,26 +772,28 @@ class Reconstruction {
 
     void method(std::ostream& out, std::string name, const Code& code, bool wave = false) {
         const std::string arg = wave ? "grh_runtime::Waveform& wave" : "";
-        constexpr std::size_t perFile = 16384;
+        const bool withAliases = wave && aliasCount;
+        const auto partArgs = arg + (withAliases ? ", fstHandle* aliases" : "");
+        const std::size_t perFile = &code == &schedule ? chunk : 16384;
         // Amortize dispatch while keeping each trace block independently
         // skippable and its temporary names local to that block.
         constexpr std::size_t traceBatch = 8 * chunk;
-        static_assert(perFile % traceBatch == 0);
+        static_assert(16384 % traceBatch == 0);
         const bool tracing = &code == &trace.code;
         const auto step = tracing ? traceBatch : chunk;
         std::ofstream file;
         file.exceptions(std::ios::failbit | std::ios::badbit);
         for (std::size_t i = 0; i < code.size(); i += step) {
-            if (!parts.empty() && code.size() >= perFile) {
+            if (!parts.empty() && (code.size() >= perFile || &code == &schedule)) {
                 if (i % perFile == 0) {
                     if (file.is_open()) file.close();
                     file.open(parts.string() + number(part++) + ".cpp");
                     file << "#include \"" << parts.filename().string() << ".hpp\"\n";
                 }
-                out << "    void " << name << i << "(" << arg << ");\n";
-                file << "void " << dataType << "::" << name << i << "(" << arg << ") {\n";
+                out << "    void " << name << i << "(" << partArgs << ");\n";
+                file << "void " << dataType << "::" << name << i << "(" << partArgs << ") {\n";
             } else {
-                out << "    void " << name << i << "(" << arg << ") {\n";
+                out << "    void " << name << i << "(" << partArgs << ") {\n";
             }
             std::ostream& body = file.is_open() ? file : out;
             for (auto start = i; start < std::min(i + step, code.size()); start += chunk) {
@@ -669,8 +806,12 @@ class Reconstruction {
         }
         if (file.is_open()) file.close();
         out << "    void " << name << "(" << arg << ") {\n";
-        for (std::size_t i = 0; i < code.size(); i += step)
-            out << "        " << name << i << "(" << (wave ? "wave" : "") << ");\n";
+        if (withAliases) out << "        std::vector<fstHandle> aliases(" << aliasCount << ");\n";
+        if (tracing && !schedule.empty()) out << "        if (!reuseTrace) prepare();\n        plan.begin(reuseTrace);\n";
+        for (std::size_t i = 0; i < code.size(); i += step) {
+            if (tracing && !schedule.empty()) out << "        if (plan.active[" << i / step << "]) ";
+            out << "        " << name << i << "(" << (withAliases ? "wave, aliases.data()" : wave ? "wave" : "") << ");\n";
+        }
         out << "    }\n";
     }
 
@@ -730,6 +871,7 @@ public:
         out << "#include \"" << stem << "_internal.hpp\"\n";
         if (!replay.empty()) out << "#include <cstring>\n";
         if (coverage) out << coverageRuntimeHeader;
+        if (!schedule.empty()) out << traceRuntimeHeader;
         out << "\nstruct " << debug << "::Data {\n    " << model << "& dut;\n"
             << "    " << model << "::Impl& live;\n";
         for (const auto& field : fields) out << "    " << field << '\n';
@@ -755,6 +897,10 @@ public:
         }
         if (nets) {
             out << "    bool reuseTrace = false, traceReady = false;\n";
+            if (!schedule.empty()) {
+                out << "    grh_runtime::TraceSchedule plan;\n";
+                method(out, "prepare", schedule);
+            }
             if (traceBytes) out << "    unsigned char traceCache[" << traceBytes << "];\n";
             method(out, "connect", connect, true);
             method(out, "trace", trace.code);

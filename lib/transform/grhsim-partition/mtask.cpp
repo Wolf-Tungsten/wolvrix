@@ -462,7 +462,38 @@ void splitDependentTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
     dag.rebuild();
 }
 
-void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered) {
+void reduceBoxEdges(Dag& dag) {
+    Ids rank(dag.nodes.size());
+    for (NodeId index = 0; index < dag.order.size(); ++index) rank[dag.order[index]] = index;
+    std::vector<Ids> rows(dag.order.size());
+    for (auto id : dag.order) {
+        auto& node = dag.nodes[id];
+        for (auto pred : node.pred) rows[rank[id]].push_back(rank[pred]);
+        node.pred.clear();
+        node.succ.clear();
+    }
+    reducePredecessors(rows);
+    for (NodeId index = 0; index < rows.size(); ++index)
+        for (auto pred : rows[index])
+            dag.nodes[dag.order[pred]].succ.push_back(dag.order[index]);
+    dag.rebuild();
+}
+
+void restoreTaskEdges(const Graph& graph, const Schedule& schedule, Dag& dag) {
+    Ids owner(dag.nodes.size());
+    for (auto id : dag.order) {
+        auto& node = dag.nodes[id];
+        for (auto member : node.members) owner[member] = id;
+        node.pred.clear();
+        node.succ.clear();
+    }
+    visitEdges(graph, schedule, [](NodeId) { return true; }, [&](NodeId source, NodeId dest, std::size_t, bool) {
+        if (owner[source] != owner[dest]) dag.nodes[owner[source]].succ.push_back(owner[dest]);
+    });
+    dag.rebuild();
+}
+
+void coarsen(const Graph& graph, Dag& dag, const Schedule& schedule, uint64_t total, bool clustered) {
     const auto target = 32 * schedule.simThreads;
     const bool large = dag.order.size() > 16 * target;
     // On a multi-cluster graph keep each cache group together through
@@ -477,6 +508,8 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered)
         : UINT64_MAX / 4;
     const auto& nodes = dag.nodes;
     place(dag, clustered ? schedule.cacheGroups : schedule.simThreads, total);
+    const bool reduce = large && schedule.cacheGroups == 2;
+    if (reduce) reduceBoxEdges(dag);
     // A whole connected component in a two-level band is convex. Excluded
     // hubs can only be sources or sinks within that band, so cannot relay
     // between two components. Never contract a partial component.
@@ -621,6 +654,7 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered)
         }
     });
     stitch(0, clustered);
+    if (reduce) restoreTaskEdges(graph, schedule, dag);
 }
 
 // A net is a published value or a state, counted once per neighboring
@@ -861,7 +895,7 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
             costs.reserve(n);
             for (const auto& node : nodes) costs.push_back(node.cost);
         }
-        coarsen(dag, schedule, plan.totalCost, clustered);
+        coarsen(graph, dag, schedule, plan.totalCost, clustered);
         // P-34 numbers boxes in topological order. Restrict that order to
         // each cluster, preserving its activity and event locality.
         for (auto u : dag.order)

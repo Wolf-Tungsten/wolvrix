@@ -803,6 +803,23 @@ void synthetic() {
     require(dual.compute == reversed.compute && dual.mtasks == reversed.mtasks, "cache cut depends on pin order");
     require(dual.mtasks->maxThreadCost * 8 < dual.mtasks->totalCost, "cache cut overloaded a lane");
 
+    auto shortcuts = dual;
+    shortcuts.mtasks.reset();
+    std::ranges::sort(shortcuts.compute);
+    auto withShortcuts = ordered;
+    for (NodeId source = 0; source + 2 * stride < count; ++source) {
+        const auto dest = source + 2 * stride;
+        shortcuts.boundaries.push_back(Boundary{.producer = source, .consumers = {dest, dest}});
+        withShortcuts.emplace(source, dest);
+    }
+    auto permutedShortcuts = shortcuts;
+    std::ranges::reverse(permutedShortcuts.boundaries);
+    planMTasks(graph, shortcuts);
+    planMTasks(graph, permutedShortcuts);
+    checkPlan(shortcuts, withShortcuts, 128);
+    require(shortcuts.compute == permutedShortcuts.compute && shortcuts.mtasks == permutedShortcuts.mtasks,
+            "transitive box edges depend on input order");
+
     Schedule relay;
     relay.partitionMode = PartitionMode::EventTwoLayer;
     relay.simThreads = 16;

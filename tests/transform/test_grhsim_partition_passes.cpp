@@ -1721,7 +1721,49 @@ void testFiniteSiblings()
         const bool shared = detectors == 2 || detectors == 3;
         require((pass.finiteWidening != 0) == shared, "finite siblings require overlap and at most three edges");
         if (shared) require(ownerOf(result, a) == ownerOf(result, b), "unexpected pure sibling ownership");
+        if (detectors != 2) continue;
+
+        auto repacked = result;
+        repacked.simThreads = 16;
+        repacked.cacheGroups = 2;
+        partition::partitionGraph(f.graph, repacked, 1);
+        require(repacked.mtasks && repacked.partitionMetrics.eventContraction->mergeSiblings.finiteWidening == 0,
+                "Parallel planning with one build worker must not inherit serial sibling widening");
+        repacked.simThreads = 1;
+        repacked.cacheGroups = 1;
+        partition::partitionGraph(f.graph, repacked, 16);
+        require(!repacked.mtasks && repacked.compute == result.compute &&
+                std::ranges::equal(repacked.nodes, result.nodes, [](const auto& left, const auto& right) {
+                    return left.members == right.members && left.snEvent == right.snEvent;
+                }), "Replanning for serial execution must restore every event box and its member order");
     }
+}
+
+void testParallelRegionPacking()
+{
+    EventPackingProfile fixture;
+    for (const auto state : {"left_enable", "right_enable", "left_data", "right_data"})
+        fixture.declareRegister(state);
+    const auto leftEnable = fixture.read("read_left_enable", "left_enable");
+    const auto rightEnable = fixture.read("read_right_enable", "right_enable");
+    const auto leftData = fixture.read("read_left_data", "left_data");
+    const auto rightData = fixture.read("read_right_data", "right_data");
+    const auto left = fixture.write("left", "reg", fixture.clk, fixture.value(leftEnable), fixture.value(leftData));
+    const auto right = fixture.write("right", "second", fixture.clk, fixture.value(rightEnable), fixture.value(rightData));
+
+    auto schedule = fixture.pack({}, 3, false, 8, 1);
+    require(schedule.nodes.size() == 3 && ownerOf(schedule, leftEnable) != ownerOf(schedule, left),
+            "Serial packing must retain the interleaved read order");
+    schedule.simThreads = 16;
+    schedule.cacheGroups = 2;
+    partition::partitionGraph(fixture.graph, schedule, 1);
+    require(schedule.nodes.size() == 2 &&
+            schedule.nodes[ownerOf(schedule, left)].members == std::vector{leftEnable, leftData, left} &&
+            schedule.nodes[ownerOf(schedule, right)].members == std::vector{rightEnable, rightData, right},
+            "Parallel regions must bring both inputs to each writer within capacity three");
+    schedule.capacity = 6;
+    partition::partitionGraph(fixture.graph, schedule, 1);
+    require(schedule.nodes.size() == 1, "Parallel regions must not impose hard box boundaries");
 }
 
 void testEventSiblings()
@@ -7158,6 +7200,7 @@ int main()
         testEventGuardedDataCost();
         testEventPackingWakeAndGuard();
         testFiniteSiblings();
+        testParallelRegionPacking();
         testEventSiblings();
         testEventPackingStructuralOverlap();
         testCoEnabledRegisterWakes();

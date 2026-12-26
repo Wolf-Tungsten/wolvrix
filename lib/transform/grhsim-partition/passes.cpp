@@ -37,6 +37,8 @@ namespace wolvrix::lib::transform::partition {
 namespace {
 using namespace core;
 
+constexpr std::size_t stateCutFixedCost = 160;
+
 enum class Step { Decode, Cones, Coarsen, Partition, Duplicate, Order, Verify, VerifyEvents, Stats, Local, Shape, VerifyPlan, Skeleton };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
@@ -636,7 +638,7 @@ public:
                         !options_.clusterCopies && !semanticOwnership.is_open() && !schedule.stateCut) {
                         cutStateCones(graph, schedule, options_.threads);
                         if (schedule.stateCut && !options_.fixedCost && schedule.exactWakeSources && schedule.sameActivity)
-                            schedule.fixedCost = serialEventFixedCost;
+                            schedule.fixedCost = stateCutFixedCost;
                     }
                     partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr,
                                    guideModel, semanticOwnership.is_open() ? &semanticOwnership : nullptr,

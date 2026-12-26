@@ -248,6 +248,65 @@ std::string readFile(const fs::path& path) {
 
 const fs::path root = WOLVRIX_GRHSIM_MTASK_ARTIFACT_DIR;
 
+void checkSharedStorageOrder() {
+    Schedule schedule;
+    schedule.simThreads = 4;
+    schedule.cacheGroups = 2;
+    schedule.partitionMode = PartitionMode::EventTwoLayer;
+    schedule.nodes.resize(8);
+    schedule.compute = {0, 1, 2, 3, 4, 5, 6, 7};
+    auto& plan = schedule.mtasks.emplace();
+    plan.simThreads = schedule.simThreads;
+    plan.tasks = {
+        {.id = 0, .thread = 0, .slotBegin = 0, .slotCount = 5},
+        {.id = 1, .thread = 0, .slotBegin = 5, .slotCount = 1},
+        {.id = 2, .thread = 1, .slotBegin = 6, .slotCount = 1},
+        {.id = 3, .thread = 2, .slotBegin = 7, .slotCount = 1},
+    };
+    schedule.boundaries = {
+        {.producer = 0, .consumers = {3, 6}},
+        {.producer = 0, .consumers = {7}},
+        {.producer = 1, .consumers = {6}},
+        {.producer = 2, .consumers = {5}},
+        {.producer = 3, .consumers = {4}},
+        {.producer = 4, .output = true},
+        {.consumers = {0}},
+    };
+    schedule.states.resize(7);
+    schedule.states[0].writers = {0};
+    schedule.states[0].readers = {7};
+    schedule.states[1].writers = {0};
+    schedule.states[1].readers = {6};
+    schedule.states[2].writers = {1};
+    schedule.states[2].readers = {5};
+    schedule.states[3].writers = {1};
+    schedule.states[3].readers = {2};
+    schedule.states[4].writers = {0, 5};
+    schedule.states[5].writers = {6};
+    const auto grouped = storageOrder(schedule);
+    require(grouped.nodes == std::vector<NodeId>{3, 5, 2, 1, 0, 4, 6, 7},
+            "Compute storage lost thread, reach or stable order");
+    require(grouped.states == std::vector<std::size_t>{3, 2, 4, 1, 0, 5, 6},
+            "State storage ignored readers, prior writers or last writer ownership");
+
+    const auto checkOriginal = [&] {
+        const auto original = storageOrder(schedule);
+        require(original.nodes == schedule.compute &&
+                original.states == std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6},
+                "Shared storage order leaked into another layout");
+    };
+    schedule.cacheGroups = 1;
+    checkOriginal();
+    schedule.cacheGroups = 2;
+    schedule.demand = std::make_shared<DemandPlan>();
+    checkOriginal();
+    schedule.demand.reset();
+    schedule.stateCut = std::make_shared<StateCut>();
+    schedule.stateCut->owner.resize(schedule.states.size());
+    schedule.stateCut->exported.resize(schedule.states.size());
+    checkOriginal();
+}
+
 void checkStorageOrder() {
     Schedule schedule;
     schedule.nodes.resize(4);
@@ -802,6 +861,7 @@ int main() {
         checkWarContraction(true);
         checkClusterPlacement();
         checkStorageOrder();
+        checkSharedStorageOrder();
         checkProjectedOrder();
         synthetic();
         for (auto threads : {1, 2, 4}) {

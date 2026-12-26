@@ -79,8 +79,54 @@ static StorageOrder naturalStorageOrder(const Schedule& schedule) {
     });
     return order;
 }
+
+static void groupSharedStorage(const Schedule& schedule, StorageOrder& order) {
+    enum class Reach { Task, Thread, Group, Shared };
+    const auto cores = schedule.simThreads / schedule.cacheGroups;
+    std::vector<const MTask*> owner(schedule.nodes.size());
+    for (const auto& task : schedule.mtasks->tasks)
+        for (const auto node : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
+            owner[node] = &task;
+
+    const auto distance = [&](NodeId producer, NodeId consumer) {
+        const auto* source = owner[producer];
+        const auto* target = owner[consumer];
+        if (source == target) return Reach::Task;
+        if (source->thread == target->thread) return Reach::Thread;
+        return source->thread / cores == target->thread / cores ? Reach::Group : Reach::Shared;
+    };
+    std::vector<Reach> reach(order.nodes.size(), Reach::Task);
+    for (const auto& boundary : schedule.boundaries) {
+        if (boundary.producer == noNode) continue;
+        auto& farthest = reach[boundary.producer];
+        if (boundary.event || boundary.output || boundary.nba) farthest = Reach::Shared;
+        for (const auto consumer : boundary.consumers)
+            farthest = std::max(farthest, distance(boundary.producer, consumer));
+    }
+    std::ranges::stable_sort(order.nodes, {}, [&](NodeId node) {
+        return std::pair{owner[node]->thread, reach[node]};
+    });
+
+    std::vector<std::pair<std::size_t, Reach>> groups(order.states.size(), {schedule.simThreads, Reach::Task});
+    for (const auto index : order.states) {
+        const auto& state = schedule.states[index];
+        if (state.writers.empty()) continue;
+        const auto producer = state.writers.back();
+        auto farthest = state.nba.empty() ? Reach::Task : Reach::Shared;
+        for (const auto writer : state.writers)
+            farthest = std::max(farthest, distance(producer, writer));
+        for (const auto reader : state.readers)
+            farthest = std::max(farthest, distance(producer, reader));
+        groups[index] = {owner[producer]->thread, farthest};
+    }
+    std::ranges::stable_sort(order.states, {}, [&](std::size_t index) { return groups[index]; });
+}
+
 StorageOrder storageOrder(const Schedule& schedule) {
     auto order = naturalStorageOrder(schedule);
+    if (schedule.mtasks && schedule.simThreads > 1 && schedule.cacheGroups == 2 &&
+        !schedule.stateCut && !schedule.demand)
+        groupSharedStorage(schedule, order);
     if (schedule.stateCut) {
         const auto& cut = *schedule.stateCut;
         std::ranges::stable_sort(order.states, {}, [&](auto i) {

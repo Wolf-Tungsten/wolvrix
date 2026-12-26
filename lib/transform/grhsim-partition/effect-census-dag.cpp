@@ -2,6 +2,7 @@
 #include "event-packing-cost.hpp"
 #include "event-semantic-nodes.hpp"
 #include "shape-decisions.hpp"
+#include "state-cut.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
@@ -1016,7 +1017,8 @@ void orderEventMembers(const Graph& graph, const EventAnalysis& analysis, Node& 
 class StructuralEventCost {
 public:
     StructuralEventCost(const Graph& graph, const Schedule& schedule, const EventNodeOwnership& ownership,
-                        const Dag& dag, const EventAnalysis& analysis, const LocalValues& phaseValues)
+                        const Dag& dag, const EventAnalysis& analysis, const LocalValues& phaseValues,
+                        bool bundleRegisterWakes)
         : schedule_(schedule), clusters_(dag.leaders.size())
     {
         const auto owner = [&](OperationId op) {
@@ -1050,7 +1052,7 @@ public:
         // Within one cache group, price co-enabled registers as one potential
         // wake. Their actual change notifications and WAR edges stay separate.
         // Preserve separate sources for placement across cache groups.
-        if (schedule.cacheGroups == 1) {
+        if (bundleRegisterWakes) {
             std::map<std::pair<EventId, uint32_t>, uint32_t> bundles;
             for (const auto op : schedule.units) {
                 if (graph.opKind(op) != sim::op::registerWritePort) continue;
@@ -1591,11 +1593,70 @@ private:
     double size_ = 0;
 };
 
+struct SerialEventPlan {
+    static constexpr bool finiteSiblings = true;
+    static constexpr bool bundleRegisterWakes = true;
+    static constexpr std::span<const uint32_t> lanes{};
+
+    static bool canContract(CensusNode, CensusNode) { return true; }
+    static void contracted(CensusNode, CensusNode) {}
+};
+
+class ParallelEventPlan {
+public:
+    ParallelEventPlan(const Schedule& schedule, const EventNodeOwnership& ownership, const Dag& dag)
+        : finiteSiblings(schedule.stateCut != nullptr), bundleRegisterWakes(schedule.cacheGroups == 1)
+    {
+        if (schedule.stateCut) {
+            lanes.reserve(ownership.representatives.size());
+            for (const auto op : ownership.representatives)
+                lanes.push_back(schedule.stateCut->operation[op.index]);
+        } else if (schedule.eventContract && schedule.cacheGroups == 2) {
+            frontiers_.resize(dag.outgoing.size());
+            for (CensusNode node = 0; node < frontiers_.size(); ++node) {
+                for (const auto arc : dag.outgoing[node]) {
+                    if (arc.kinds != readBeforeWrite) continue;
+                    frontiers_[node].releases = true;
+                    frontiers_[arc.to].waits = true;
+                }
+            }
+        }
+    }
+
+    bool canContract(CensusNode from, CensusNode into) const
+    {
+        if (!lanes.empty()) return lanes[from] == lanes[into];
+        if (frontiers_.empty()) return true;
+        const auto& left = frontiers_[from];
+        const auto& right = frontiers_[into];
+        return !(left.releases && right.waits) && !(left.waits && right.releases);
+    }
+
+    void contracted(CensusNode from, CensusNode into)
+    {
+        if (frontiers_.empty()) return;
+        frontiers_[into].releases |= frontiers_[from].releases;
+        frontiers_[into].waits |= frontiers_[from].waits;
+    }
+
+    const bool finiteSiblings;
+    const bool bundleRegisterWakes;
+    std::vector<uint32_t> lanes;
+
+private:
+    struct WarFrontier {
+        bool releases = false;
+        bool waits = false;
+    };
+    std::vector<WarFrontier> frontiers_;
+};
+
+template <typename Plan>
 class EventContraction {
 public:
-    EventContraction(Dag& dag, NodeEvents& sets, const EffectAggregation& aggregation,
+    EventContraction(Plan& plan, Dag& dag, NodeEvents& sets, const EffectAggregation& aggregation,
                      std::vector<EventId> external, std::span<const CensusNode> order, bool exactCycles)
-        : dag_(dag), sets_(sets), links_(dag.outgoing.size()), events_(std::move(external)),
+        : plan_(plan), dag_(dag), sets_(sets), links_(dag.outgoing.size()), events_(std::move(external)),
           fixed_(links_.size(), emptyEvent), external_(events_), roots_(links_.size(), 1),
           exactCycles_(exactCycles), seen_(links_.size()), proposed_(links_.size(), emptyEvent)
     {
@@ -1626,12 +1687,9 @@ public:
     {
         if (exactCycles_ && schedule.exactWakeSources) {
             const auto phaseValues = phasePublications(graph, schedule, nba);
-            cost_.emplace(graph, schedule, ownership, dag_, analysis, phaseValues);
+            cost_.emplace(graph, schedule, ownership, dag_, analysis, phaseValues, plan_.bundleRegisterWakes);
             cost_->trackReaders(graph, analysis, ownership, phaseValues);
         }
-        finiteSiblings_ = schedule.simThreads == 1 || schedule.stateCut;
-        if (schedule.stateCut)
-            for (auto op : ownership.representatives) lanes_.push_back(schedule.stateCut->operation[op.index]);
         metrics.semanticNodes = order.size();
         const auto mergeDegreeOne = [&](std::span<const CensusNode> current) {
             const auto out = metrics.mergeOut1.accepted;
@@ -1709,7 +1767,7 @@ private:
     // Keep effects in their exact domains and charge for all added edges.
     bool sharedGate(CensusNode a, CensusNode b) const
     {
-        if (!finiteSiblings_ || fixed_[a] != emptyEvent || fixed_[b] != emptyEvent) return false;
+        if (!plan_.finiteSiblings || fixed_[a] != emptyEvent || fixed_[b] != emptyEvent) return false;
         const auto& left = sets_.event(events_[a]);
         const auto& right = sets_.event(events_[b]);
         if (left.kind != EventKind::Gate || right.kind != EventKind::Gate ||
@@ -1732,7 +1790,7 @@ private:
             if (key.second.empty())
                 continue;
             const auto& gate = sets_.event(events_[node]);
-            if (finiteSiblings_ && fixed_[node] == emptyEvent && gate.kind == EventKind::Gate &&
+            if (plan_.finiteSiblings && fixed_[node] == emptyEvent && gate.kind == EventKind::Gate &&
                 gate.detectors.size() > 1 && gate.detectors.size() <= 3)
                 key.first = sets_.intern({EventKind::Gate, {gate.detectors.front()}});
             auto [it, inserted] = open.try_emplace(std::move(key), node);
@@ -1880,7 +1938,7 @@ private:
     void consider(CensusNode source, CensusNode target, CensusNode from, CensusNode into,
                   EventContractionPassMetrics& metrics)
     {
-        if (!lanes_.empty() && lanes_[from] != lanes_[into]) return;
+        if (!plan_.canContract(from, into)) return;
         ++metrics.attempted;
         const auto fixedFrom = fixed_[from], fixedInto = fixed_[into];
         if (fixedFrom != emptyEvent && fixedInto != emptyEvent && fixedFrom != fixedInto) {
@@ -1936,6 +1994,7 @@ private:
         fixed_[into] = fixed;
         external_[into] = sets_.join(external_[into], external_[from]);
         roots_[into] += roots_[from];
+        plan_.contracted(from, into);
         dag_.leaders[from] = into;
         mergeLinks(from, into);
         ++metrics.accepted;
@@ -1989,6 +2048,7 @@ private:
         return order;
     }
 
+    Plan& plan_;
     Dag& dag_;
     NodeEvents& sets_;
     std::vector<ClusterLinks> links_;
@@ -1996,8 +2056,6 @@ private:
     std::vector<EventId> fixed_;
     std::vector<EventId> external_;
     std::vector<std::size_t> roots_;
-    std::vector<uint32_t> lanes_;
-    bool finiteSiblings_ = false;
     bool exactCycles_;
     std::optional<StructuralEventCost> cost_;
     std::vector<std::size_t> seen_;
@@ -2150,7 +2208,7 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
                                          const EventNodeOwnership& ownership, Dag& dag,
                                          std::span<const CensusNode> order,
                                          std::span<EventId> events, NodeEvents& lattice,
-                                         std::span<const std::size_t> roots,
+                                         std::span<const std::size_t> roots, std::span<const uint32_t> lanes,
                                          const LocalValues& phaseValues, StructuralEventCost* structural,
                                          EventPackingMetrics& metrics, const guide::Model& model)
 {
@@ -2259,8 +2317,7 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
             activity->reset();
         for (std::size_t begin = end; begin != 0;) {
             --begin;
-            if (schedule.stateCut && schedule.stateCut->operation[ownership.representatives[order[begin]].index] !=
-                schedule.stateCut->operation[ownership.representatives[order[end-1]].index]) break;
+            if (!lanes.empty() && lanes[order[begin]] != lanes[order[end - 1]]) break;
             const auto clusterWeight = roots.empty() ? std::size_t{1} : roots[order[begin]];
             const bool oversized = clusterWeight > schedule.capacity;
             if (oversized ? begin + 1 != end : clusterWeight > schedule.capacity - weight)
@@ -2608,11 +2665,135 @@ EventGuideMetrics collectEventGuideMetrics(const Graph& graph, const Schedule& s
     return summarizeGuide(schedule, folded, model);
 }
 
+namespace {
+
+struct EventBoxPlanner {
+    const Graph& graph;
+    Schedule& schedule;
+    std::size_t threads;
+    const guide::Model& model;
+    EventAnalysis& analysis;
+    const EffectAggregation& aggregation;
+    const EventNodeOwnership& ownership;
+    Dag& dag;
+    std::span<const CensusNode> order;
+    std::span<const OperationId> nba;
+
+    void planSerial() const
+    {
+        SerialEventPlan plan;
+        pack(plan);
+    }
+
+    void planParallel() const
+    {
+        ParallelEventPlan plan(schedule, ownership, dag);
+        pack(plan);
+        if (schedule.stateCut) planStateWorkers(graph, schedule);
+        else planMTasks(graph, schedule);
+    }
+
+    void pack(auto& plan) const
+    {
+        const auto collectOriginalOrder = [&] {
+            std::vector<uint32_t> originalOrder(order.size(), UINT32_MAX);
+            for (uint32_t i = 0; i < schedule.units.size(); ++i) {
+                const auto node = ownership.ownerByOp[schedule.units[i].index];
+                if (node != kNoCensusNode) {
+                    const auto leader = dag.owner(node);
+                    originalOrder[leader] = std::min(originalOrder[leader], i);
+                }
+            }
+            return originalOrder;
+        };
+        auto folded = model;
+        const auto finishBoxes = [&](std::span<EventId> events, NodeEvents& eventLattice,
+                                     std::span<const std::size_t> roots) {
+            if (model.sampleCount() && schedule.capacity == 1)
+                guide::foldEventNeeds(folded, graph, analysis, schedule.units);
+            if (model.sampleCount() && schedule.capacity > 1) {
+                std::vector<EventId> domains;
+                domains.reserve(schedule.units.size());
+                for (const auto op : schedule.units) {
+                    const auto node = dag.owner(ownership.ownerByOp[op.index]);
+                    const auto* annotation = analysis.find(op);
+                    const auto own = annotation->selfEvent ? annotation->selfEvent : annotation->userEvent;
+                    domains.push_back(node == kNoCensusNode ? own : events[node]);
+                }
+                guide::foldEventNeeds(folded, graph, analysis, schedule.units, {eventLattice.domains(), domains});
+            }
+            const auto b2Start = std::chrono::steady_clock::now();
+            LocalValues phaseValues;
+            std::optional<StructuralEventCost> structural;
+            EdgeSavings savings;
+            if (schedule.capacity > 1) {
+                phaseValues = phasePublications(graph, schedule, nba);
+                if (schedule.exactWakeSources && !model.sampleCount()) {
+                    structural.emplace(graph, schedule, ownership, dag, analysis, phaseValues,
+                                       plan.bundleRegisterWakes);
+                    savings = singleReaderValues(graph, schedule, analysis, ownership, dag, nba);
+                }
+            }
+            auto* cost = structural ? &*structural : nullptr;
+            auto finalOrder = orderEventNodes(dag, events, collectOriginalOrder(), savings, cost);
+            if (!plan.lanes.empty())
+                std::ranges::stable_sort(finalOrder, {}, [&](auto node) { return plan.lanes[node]; });
+            const auto expected = schedule.partitionMetrics.eventContraction ?
+                schedule.partitionMetrics.eventContraction->supernodes : order.size();
+            if (finalOrder.size() != expected)
+                throw std::logic_error("Event cluster DAG contains a dependency cycle");
+            if (schedule.capacity > 1) {
+                auto& metrics = schedule.partitionMetrics.eventPacking.emplace();
+                metrics.clusters = finalOrder.size();
+                metrics.b2Seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - b2Start).count();
+                metrics.b2PeakRssKiB = processPeakRssKiB();
+                const auto b3Start = std::chrono::steady_clock::now();
+                finalOrder = packEventClusters(graph, schedule, analysis, ownership, dag,
+                                               finalOrder, events, eventLattice, roots, plan.lanes,
+                                               phaseValues, cost, metrics, folded);
+                if (!model.sampleCount()) orderSimilarBoxes(graph, schedule, ownership, dag, events, finalOrder);
+                metrics.b3Seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - b3Start).count();
+                metrics.b3PeakRssKiB = processPeakRssKiB();
+            }
+            publishEventBoxes(graph, schedule, analysis, aggregation, ownership, dag, finalOrder,
+                              events, eventLattice, nba, roots);
+        };
+        if (schedule.eventContract) {
+            auto& metrics = schedule.partitionMetrics.eventContraction.emplace();
+            metrics.baselinePeakRssKiB = processPeakRssKiB();
+            const auto start = std::chrono::steady_clock::now();
+            NodeEvents sets(analysis);
+            auto external = collectExternalDemands(graph, schedule, analysis, ownership, sets, nba);
+            EventContraction contraction(plan, dag, sets, aggregation, std::move(external), order,
+                                         model.sampleCount() == 0);
+            contraction.run(order, metrics, graph, schedule, analysis, ownership, nba);
+            metrics.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            metrics.peakRssKiB = processPeakRssKiB();
+            finishBoxes(contraction.events(), sets, contraction.roots());
+        } else {
+            auto events = collectNodeEvents(graph, schedule, analysis, aggregation, ownership, dag, order, nba);
+            NodeEvents sets(analysis);
+            finishBoxes(events, sets, {});
+        }
+        buildBoundaries(graph, schedule, threads);
+        if (model.sampleCount())
+            schedule.partitionMetrics.eventGuide = summarizeGuide(schedule, folded, model);
+    }
+};
+
+}
+
 void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads,
                          const guide::Model& model, std::ostream* semanticOwnership)
 {
     if (schedule.capacity == 0)
         throw std::invalid_argument("Stage-two event-two-layer requires positive capacity");
+    if (schedule.simThreads == 1 && schedule.stateCut)
+        throw std::invalid_argument("State cuts require multiple simulation threads");
+    if (schedule.simThreads == 1 && schedule.cacheGroups != 1)
+        throw std::invalid_argument("Cache groups must divide simulation threads");
     const auto identities = collectDetectorIdentities(graph);
     auto analysis = analyzeEvents(graph, schedule.cones, &identities);
     std::optional<WriterGroups> writers;
@@ -2655,90 +2836,10 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
         if (semanticOwnership)
             writeEventNodeOwnership(*semanticOwnership, graph, analysis, aggregation, ownership,
                                     schedule.decodeFamilies, nba);
-        const auto collectOriginalOrder = [&] {
-            std::vector<uint32_t> originalOrder(order.size(), UINT32_MAX);
-            for (uint32_t i = 0; i < schedule.units.size(); ++i) {
-                const auto node = ownership.ownerByOp[schedule.units[i].index];
-                if (node != kNoCensusNode) {
-                    const auto leader = dag.owner(node);
-                    originalOrder[leader] = std::min(originalOrder[leader], i);
-                }
-            }
-            return originalOrder;
-        };
-        auto folded = model;
-        const auto finishBoxes = [&](std::span<EventId> events, NodeEvents& eventLattice,
-                                     std::span<const std::size_t> roots) {
-            if (model.sampleCount() && schedule.capacity == 1)
-                guide::foldEventNeeds(folded, graph, analysis, schedule.units);
-            if (model.sampleCount() && schedule.capacity > 1) {
-                std::vector<EventId> domains;
-                domains.reserve(schedule.units.size());
-                for (const auto op : schedule.units) {
-                    const auto node = dag.owner(ownership.ownerByOp[op.index]);
-                    const auto* annotation = analysis.find(op);
-                    const auto own = annotation->selfEvent ? annotation->selfEvent : annotation->userEvent;
-                    domains.push_back(node == kNoCensusNode ? own : events[node]);
-                }
-                guide::foldEventNeeds(folded, graph, analysis, schedule.units, {eventLattice.domains(), domains});
-            }
-            const auto b2Start = std::chrono::steady_clock::now();
-            LocalValues phaseValues;
-            std::optional<StructuralEventCost> structural;
-            EdgeSavings savings;
-            if (schedule.capacity > 1) {
-                phaseValues = phasePublications(graph, schedule, nba);
-                if (schedule.exactWakeSources && !model.sampleCount()) {
-                    structural.emplace(graph, schedule, ownership, dag, analysis, phaseValues);
-                    savings = singleReaderValues(graph, schedule, analysis, ownership, dag, nba);
-                }
-            }
-            auto* cost = structural ? &*structural : nullptr;
-            auto finalOrder = orderEventNodes(dag, events, collectOriginalOrder(), savings, cost);
-            if (schedule.stateCut)
-                std::ranges::stable_sort(finalOrder, {}, [&](auto node) {
-                    return schedule.stateCut->operation[ownership.representatives[node].index];
-                });
-            const auto expected = schedule.partitionMetrics.eventContraction ?
-                schedule.partitionMetrics.eventContraction->supernodes : order.size();
-            if (finalOrder.size() != expected)
-                throw std::logic_error("Event cluster DAG contains a dependency cycle");
-            if (schedule.capacity > 1) {
-                auto& metrics = schedule.partitionMetrics.eventPacking.emplace();
-                metrics.clusters = finalOrder.size();
-                metrics.b2Seconds = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - b2Start).count();
-                metrics.b2PeakRssKiB = processPeakRssKiB();
-                const auto b3Start = std::chrono::steady_clock::now();
-                finalOrder = packEventClusters(graph, schedule, analysis, ownership, dag,
-                                               finalOrder, events, eventLattice, roots, phaseValues, cost, metrics, folded);
-                if (!model.sampleCount()) orderSimilarBoxes(graph, schedule, ownership, dag, events, finalOrder);
-                metrics.b3Seconds = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - b3Start).count();
-                metrics.b3PeakRssKiB = processPeakRssKiB();
-            }
-            publishEventBoxes(graph, schedule, analysis, aggregation, ownership, dag, finalOrder,
-                              events, eventLattice, nba, roots);
-        };
-        if (schedule.eventContract) {
-            auto& metrics = schedule.partitionMetrics.eventContraction.emplace();
-            metrics.baselinePeakRssKiB = processPeakRssKiB();
-            const auto start = std::chrono::steady_clock::now();
-            NodeEvents sets(analysis);
-            auto external = collectExternalDemands(graph, schedule, analysis, ownership, sets, nba);
-            EventContraction contraction(dag, sets, aggregation, std::move(external), order, model.sampleCount() == 0);
-            contraction.run(order, metrics, graph, schedule, analysis, ownership, nba);
-            metrics.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            metrics.peakRssKiB = processPeakRssKiB();
-            finishBoxes(contraction.events(), sets, contraction.roots());
-        } else {
-            auto events = collectNodeEvents(graph, schedule, analysis, aggregation, ownership, dag, order, nba);
-            NodeEvents sets(analysis);
-            finishBoxes(events, sets, {});
-        }
-        buildBoundaries(graph, schedule, threads);
-        if (model.sampleCount())
-            schedule.partitionMetrics.eventGuide = summarizeGuide(schedule, folded, model);
+        const EventBoxPlanner planner{graph, schedule, threads, model, analysis, aggregation, ownership,
+                                      dag, order, nba};
+        if (schedule.simThreads == 1) planner.planSerial();
+        else planner.planParallel();
         return;
     }
     throw std::invalid_argument("Event partition dependency cycle has no legal writer suffix in " + graph.symbol());

@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <span>
@@ -410,6 +411,72 @@ void sharedCone(std::size_t threads, bool keepDeclared) {
     }), "lost shared output event");
 }
 
+void checkWarContraction(bool mixed) {
+    Fixture fixture(false);
+    auto& graph = fixture.graph;
+    const auto clock = fixture.edge("clk");
+    for (auto name : {"first", "second", "saved"})
+        grh::setStateLogicalType(graph, fixture.add(grh::op::registerDecl, name), fixture.bit);
+    const auto read = [&](const std::string& state) {
+        const auto port = fixture.add(grh::op::registerReadPort, "read_" + state);
+        graph.setAttr(port, "regSymbol", state);
+        return fixture.result(port);
+    };
+    const auto write = [&](const std::string& state, ValueId enable, ValueId data) {
+        const auto port = fixture.add(sim::op::registerWritePort, "write_" + state, {clock, enable, data});
+        graph.setAttr(port, "regSymbol", state);
+        graph.setAttr(port, "writerOrder", int64_t{0});
+        return port;
+    };
+    const auto first = read("first");
+    const auto second = read("second");
+    const auto save = write("saved", fixture.input("save"), first);
+    const auto update = write("first", mixed ? first : fixture.input("enable"), second);
+    const auto reload = write("second", fixture.input("reload"), fixture.input("data"));
+    for (auto [threads, groups] : {std::pair{1u, 1u}, {8u, 1u}, {16u, 2u}, {16u, 4u}}) {
+        Schedule schedule;
+        schedule.partitionMode = PartitionMode::EventTwoLayer;
+        schedule.capacity = 1;
+        schedule.eventContract = true;
+        schedule.simThreads = threads;
+        schedule.cacheGroups = groups;
+        schedule.cones = classifyCones(graph, 1);
+        coarsenGraph(graph, schedule, 1);
+        partitionGraph(graph, schedule, 1);
+        require(verifyScheduleEvents(graph, schedule).diagnostics.empty(), "invalid WAR contraction");
+        std::unordered_map<OperationId, NodeId, OperationIdHash> owner;
+        for (auto node : schedule.compute)
+            for (auto op : schedule.nodes[node].members)
+                owner.emplace(op, node);
+        const auto readFirst = owner.at(graph.valueDef(first));
+        const auto readSecond = owner.at(graph.valueDef(second));
+        require((readSecond != owner.at(update)) == (groups == 2 && !mixed),
+                "only dual-cluster B1 should separate two pure WAR edges");
+        if (threads > 1) {
+            checkPlan(schedule, {{readFirst, owner.at(save)}, {readFirst, owner.at(update)},
+                                 {readSecond, owner.at(update)}, {readSecond, owner.at(reload)}});
+            if (groups == 2 && !mixed) {
+                schedule.capacity = schedule.units.size();
+                schedule.fixedCost = costPartitionFixedCost;
+                partitionGraph(graph, schedule, 1);
+                require(schedule.partitionMetrics.eventContraction.value().supernodes > 1 &&
+                        schedule.compute.size() == 1, "B1 WAR filter leaked into B3 packing");
+                require(verifyScheduleEvents(graph, schedule).diagnostics.empty(), "invalid WAR box");
+            }
+        } else {
+            require(!schedule.mtasks, "single-thread WAR plan created tasks");
+            schedule.stateCut = std::make_shared<StateCut>();
+            bool rejected = false;
+            try {
+                partitionGraph(graph, schedule, 1);
+            } catch (const std::invalid_argument& error) {
+                rejected = std::string_view(error.what()) == "State cuts require multiple simulation threads";
+            }
+            require(rejected, "single-thread plan accepted stale state cuts");
+        }
+    }
+}
+
 void checkClusterPlacement() {
     Fixture f(false);
     auto& graph = f.graph;
@@ -710,6 +777,8 @@ int main() {
             require(!transform::makePass("grhsim-partition-merge", args, message), "accepted invalid option");
         }
         checkStatelessDemand();
+        checkWarContraction(false);
+        checkWarContraction(true);
         checkClusterPlacement();
         checkStorageOrder();
         checkProjectedOrder();

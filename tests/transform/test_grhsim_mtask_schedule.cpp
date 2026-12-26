@@ -646,12 +646,26 @@ void synthetic() {
         ordered.emplace(u, far);
     }
     auto reversed = dual;
+    auto values = dual;
+    for (const auto& state : dual.states)
+        values.boundaries.push_back(Boundary{.producer = state.readers.front(), .consumers = state.writers});
+    auto mixed = values;
+    values.states.clear();
+    auto repeated = values;
+    for (const auto& state : dual.states)
+        repeated.boundaries.push_back(Boundary{.producer = state.readers.front(), .consumers = state.writers});
     std::ranges::reverse(reversed.states);
     std::ranges::reverse(reversed.boundaries);
     for (auto& row : reversed.boundaries) std::ranges::reverse(row.consumers);
     planMTasks(graph, dual);
     planMTasks(graph, reversed);
+    planMTasks(graph, values);
     checkPlan(dual, ordered, 128);
+    checkPlan(values, ordered, 128);
+    require(dual.mtasks->tasks.size() > values.mtasks->tasks.size(), "independent WAR links not separated");
+    planMTasks(graph, mixed);
+    planMTasks(graph, repeated);
+    require(mixed.mtasks == repeated.mtasks, "mixed value and WAR links treated as pure WAR");
     require(dual.compute == reversed.compute && dual.mtasks == reversed.mtasks, "cache cut depends on pin order");
     require(dual.mtasks->maxThreadCost * 8 < dual.mtasks->totalCost, "cache cut overloaded a lane");
 

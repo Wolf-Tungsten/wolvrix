@@ -98,18 +98,18 @@ void visitEdges(const Graph& graph, const Schedule& schedule, Keep keep, Add add
     for (const auto& row : schedule.boundaries) {
         if (row.producer == noNode || !keep(row.producer)) continue;
         for (auto v : row.consumers)
-            if (keep(v)) add(row.producer, v, row.consumers.size());
+            if (keep(v)) add(row.producer, v, row.consumers.size(), false);
     }
     for (const auto& state : schedule.states) {
         for (auto reader : state.readers) {
             if (!keep(reader)) continue;
             for (auto writer : state.writers)
-                if (keep(writer)) add(reader, writer, state.readers.size() * state.writers.size());
+                if (keep(writer)) add(reader, writer, state.readers.size() * state.writers.size(), true);
         }
         NodeId previous = noNode;
         for (auto writer : state.writers) {
             if (!keep(writer)) continue;
-            if (previous != noNode) add(previous, writer, 1);
+            if (previous != noNode) add(previous, writer, 1, false);
             previous = writer;
         }
     }
@@ -124,7 +124,7 @@ void visitEdges(const Graph& graph, const Schedule& schedule, Keep keep, Add add
     for (auto op : orderedEffects(graph)) {
         const auto it = effects.find(op);
         if (it == effects.end() || relaxEffectOrder(graph, op, schedule.threadsDpi)) continue;
-        if (previous != noNode) add(previous, it->second, 1);
+        if (previous != noNode) add(previous, it->second, 1, false);
         previous = it->second;
     }
 }
@@ -142,7 +142,7 @@ Dag supernodes(const Graph& graph, const Schedule& schedule, MTaskSchedule& plan
         node.cost = computeNodeCost(graph, schedule.nodes[u]);
         plan.totalCost += node.cost;
     }
-    const auto add = [&](NodeId u, NodeId v, std::size_t fanout = 1) {
+    const auto add = [&](NodeId u, NodeId v, std::size_t fanout, bool) {
         if (u == noNode || u == v)
             return;
         if (u >= dag.nodes.size() || v >= dag.nodes.size())
@@ -278,9 +278,171 @@ void splitWideTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
             group.members.push_back(member);
         }
     }
-    visitEdges(graph, schedule, [](NodeId) { return true; }, [&](NodeId source, NodeId dest, std::size_t) {
+    visitEdges(graph, schedule, [](NodeId) { return true; }, [&](NodeId source, NodeId dest, std::size_t, bool) {
         if (owner[source] != owner[dest]) next[owner[source]].succ.push_back(owner[dest]);
     });
+    dag.nodes.swap(next);
+    dag.rebuild();
+}
+
+void reducePredecessors(std::vector<Ids>& pred) {
+    // Visit candidates latest first. Once a producer is retained, its
+    // ancestors are redundant. The reduced rows below id are already final.
+    Ids seen(pred.size(), noNode), stack;
+    for (NodeId id = 0; id < pred.size(); ++id) {
+        auto& row = pred[id];
+        if (row.empty()) continue;
+        std::ranges::sort(row, std::greater{});
+        if (row.front() >= id) throw std::invalid_argument("Non-topological MTask projection");
+        const auto first = row.back();
+        auto out = row.begin();
+        for (auto p : row) {
+            if (seen[p] == id) continue;
+            *out++ = p;
+            stack.push_back(p);
+            seen[p] = id;
+            while (!stack.empty()) {
+                const auto v = stack.back();
+                stack.pop_back();
+                for (auto ancestor : pred[v]) {
+                    if (ancestor < first) break;
+                    if (seen[ancestor] == id) continue;
+                    seen[ancestor] = id;
+                    stack.push_back(ancestor);
+                }
+            }
+        }
+        row.erase(out, row.end());
+    }
+}
+
+struct BoxInput {
+    NodeId source;
+    bool war;
+};
+
+struct WarLinks {
+    Ids before;
+    std::vector<Ids> readers;
+};
+
+std::vector<WarLinks> warLinks(const std::vector<Ids>& groups, const Ids& owner,
+                               const std::vector<std::vector<BoxInput>>& inputs) {
+    std::vector<Ids> pred(groups.size());
+    for (NodeId task = 0; task < groups.size(); ++task) {
+        for (auto member : groups[task]) {
+            for (auto edge : inputs[member]) {
+                const auto source = owner[edge.source];
+                if (source != task) pred[task].push_back(source);
+            }
+        }
+    }
+    reducePredecessors(pred);
+    std::vector<WarLinks> links(groups.size());
+    Ids mixed(groups.size(), noNode), selected(groups.size(), noNode);
+    for (NodeId task = 0; task < groups.size(); ++task) {
+        for (auto member : groups[task])
+            for (auto edge : inputs[member])
+                if (!edge.war) mixed[owner[edge.source]] = task;
+        for (auto source : pred[task]) {
+            if (mixed[source] == task) continue;
+            links[task].before.push_back(source);
+            links[source].readers.emplace_back();
+            selected[source] = task;
+        }
+        for (auto member : groups[task]) {
+            for (auto edge : inputs[member]) {
+                const auto source = owner[edge.source];
+                if (selected[source] == task) links[source].readers.back().push_back(edge.source);
+            }
+        }
+    }
+    return links;
+}
+
+void splitWarTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
+                   const std::vector<uint64_t>& costs) {
+    const auto budget = 128 * schedule.simThreads;
+    if (schedule.cacheGroups != 2 || dag.order.size() >= budget || schedule.states.empty()) return;
+
+    std::vector<std::vector<BoxInput>> inputs(costs.size());
+    visitEdges(graph, schedule, [](NodeId) { return true; },
+               [&](NodeId source, NodeId dest, std::size_t, bool war) {
+                   if (source != dest) inputs[dest].push_back({source, war});
+               });
+
+    std::vector<Ids> groups;
+    Ids parts(costs.size()), owner(costs.size());
+    for (auto task : dag.order) {
+        groups.push_back(dag.nodes[task].members);
+        for (auto member : groups.back()) parts[member] = dag.nodes[task].part;
+    }
+    std::vector<bool> late(costs.size()), best(costs.size());
+    while (groups.size() < budget) {
+        for (NodeId task = 0; task < groups.size(); ++task)
+            for (auto member : groups[task]) owner[member] = task;
+        const auto links = warLinks(groups, owner, inputs);
+        std::vector<Ids> next;
+        auto remaining = budget - groups.size();
+        for (NodeId task = 0; task < groups.size(); ++task) {
+            auto& members = groups[task];
+            const auto& link = links[task];
+            if (!remaining || members.size() == 1 || link.readers.empty() || link.before.empty()) {
+                next.push_back(std::move(members));
+                continue;
+            }
+            std::pair<std::size_t, std::size_t> score{};
+            for (auto before : link.before) {
+                std::size_t delayed = 0;
+                for (auto member : members) {
+                    late[member] = std::ranges::any_of(inputs[member], [&](auto edge) {
+                        const auto source = owner[edge.source];
+                        return source == before || (source == task && late[edge.source]);
+                    });
+                    delayed += late[member];
+                }
+                if (delayed == members.size()) continue;
+                const std::size_t freed = std::ranges::count_if(link.readers, [&](const Ids& readers) {
+                    return std::ranges::none_of(readers, [&](auto reader) { return late[reader]; });
+                });
+                const auto candidate = std::pair{freed, std::min(delayed, members.size() - delayed)};
+                if (freed && candidate > score) {
+                    score = candidate;
+                    for (auto member : members) best[member] = late[member];
+                }
+            }
+            if (!score.first) {
+                next.push_back(std::move(members));
+                continue;
+            }
+            Ids ready, waiting;
+            for (auto member : members) (best[member] ? waiting : ready).push_back(member);
+            next.push_back(std::move(ready));
+            next.push_back(std::move(waiting));
+            --remaining;
+        }
+        groups.swap(next);
+        if (groups.size() == next.size()) break;
+    }
+    if (groups.size() == dag.order.size()) return;
+
+    std::vector<Cluster> next(costs.size());
+    for (auto& members : groups) {
+        const auto target = members.front();
+        auto& item = next[target];
+        item.part = parts[target];
+        for (auto member : members) {
+            owner[member] = target;
+            item.cost += costs[member];
+        }
+        item.members = std::move(members);
+    }
+    for (NodeId dest = 0; dest < costs.size(); ++dest) {
+        for (auto edge : inputs[dest]) {
+            const auto source = owner[edge.source];
+            if (source != owner[dest]) next[source].succ.push_back(owner[dest]);
+        }
+    }
     dag.nodes.swap(next);
     dag.rebuild();
 }
@@ -532,38 +694,11 @@ std::vector<Ids> projectMTaskPredecessors(const core::Graph& graph, const Schedu
     }
     std::vector<Ids> pred(plan.tasks.size());
     visitEdges(graph, schedule, [&](NodeId u) { return owner.at(u) != noNode; },
-               [&](NodeId u, NodeId v, std::size_t) {
+               [&](NodeId u, NodeId v, std::size_t, bool) {
                    const auto a = owner[u], b = owner[v];
                    if (a != b) pred[b].push_back(a);
                });
-    // Visit candidates latest first. Once a producer is retained, its
-    // ancestors are redundant. The reduced rows below id are already final.
-    Ids seen(pred.size(), noNode), stack;
-    for (NodeId id = 0; id < pred.size(); ++id) {
-        auto& row = pred[id];
-        if (row.empty()) continue;
-        std::ranges::sort(row, std::greater{});
-        if (row.front() >= id) throw std::invalid_argument("Non-topological MTask projection");
-        const auto first = row.back();
-        auto out = row.begin();
-        for (auto p : row) {
-            if (seen[p] == id) continue;
-            *out++ = p;
-            stack.push_back(p);
-            seen[p] = id;
-            while (!stack.empty()) {
-                const auto v = stack.back();
-                stack.pop_back();
-                for (auto ancestor : pred[v]) {
-                    if (ancestor < first) break;
-                    if (seen[ancestor] == id) continue;
-                    seen[ancestor] = id;
-                    stack.push_back(ancestor);
-                }
-            }
-        }
-        row.erase(out, row.end());
-    }
+    reducePredecessors(pred);
     return pred;
 }
 
@@ -629,6 +764,7 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
         for (auto u : dag.order)
             std::ranges::sort(dag.nodes[u].members);
         if (clustered) splitWideTasks(graph, schedule, dag, costs, plan.totalCost);
+        if (clustered) splitWarTasks(graph, schedule, dag, costs);
     }
 
     std::vector<uint64_t> bottom(n), finish(n), available(threads), work(threads);

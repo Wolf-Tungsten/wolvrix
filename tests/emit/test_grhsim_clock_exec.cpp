@@ -89,8 +89,13 @@ int main() {
         const auto root = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : WOLVRIX_CLOCK_ARTIFACTS) /
                           "grhsim-clock-exec";
         check(root, "cascade", 1, false);
+        const auto bindings = root / "observer.tsv";
+        fs::remove(bindings);
+        setenv("WOLVRIX_GRHSIM_BINDINGS", bindings.c_str(), 1);
         check(root, "cascade", 2, false);
+        fs::remove(bindings);
         check(root, "internal", 1, true);
+        unsetenv("WOLVRIX_GRHSIM_BINDINGS");
         check(root, "internal", 2, true);
         check(root, "visible", 1, false);
         check(root, "derived", 2, false);

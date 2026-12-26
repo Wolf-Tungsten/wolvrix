@@ -4368,11 +4368,8 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
                            " != " + primary->cell + ") && (" + primary->unchanged + ");");
         entry.emplace_back("if (clock_only) {");
         entry.emplace_back("    " + primary->cell + " = " + primary->port + ";");
-        if (model.deferNegedge) {
-            std::string idle = "!" + primary->port;
-            if (model.waveform) idle += " && !grh_waveform_";
-            entry.emplace_back("    if (" + idle + ") { deferred_negedge_ = true; return; }");
-        }
+        if (model.deferNegedge)
+            entry.emplace_back("    if (!" + primary->port + ") { deferred_negedge_ = true; return; }");
         entry.emplace_back("}");
         entry.emplace_back("eval_step(clock_only);");
         addFunction(model.functions, "void", "eval", "", std::move(entry), true);
@@ -4480,7 +4477,6 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     addFunction(model.functions, "void", "configure_waveform", "bool enabled",
                 {"configure_waveform(enabled, nullptr);"}, true, "", "enabled");
     if (model.waveform) {
-        model.privateMembers.push_back("std::unique_ptr<grh_runtime::Waveform> grh_waveform_{};");
         Code open{"grh_waveform_.reset();", "if (!enabled) return;",
                   "auto wave = std::make_unique<grh_runtime::Waveform>(path, \"" +
                       model.fileStem.substr(filePrefix.size()) + "\");"};

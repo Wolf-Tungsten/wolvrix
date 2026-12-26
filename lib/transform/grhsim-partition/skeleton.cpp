@@ -819,6 +819,8 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addOutput(skeleton, shape, options.maxFunctionOps);
             render::addFixedPoints(skeleton, shape, options, threads);
             render::addSampling(skeleton, shape, options);
+            if (skeleton.waveform)
+                skeleton.privateMembers.emplace_back("std::unique_ptr<grh_runtime::Waveform> grh_waveform_{};");
             break;
         }
         case SkeletonStep::PlanTranslationUnits:

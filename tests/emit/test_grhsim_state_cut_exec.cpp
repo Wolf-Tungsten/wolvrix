@@ -81,10 +81,6 @@ void emitModel(const fs::path& dir, int threads, bool observe, bool dual = false
         require(!schedule.stateCut, "state cut must be opt-in");
         return;
     }
-    if (observe) {
-        require(!schedule.stateCut, "deep tracing needs the original netlist");
-        return;
-    }
     if (threads > 1) {
         require(schedule.stateCut && schedule.stateCut->exports > 0, "missing shared state");
         const auto& cut = *schedule.stateCut;
@@ -108,6 +104,7 @@ void emitModel(const fs::path& dir, int threads, bool observe, bool dual = false
                     require(schedule.stateCut->lane[wire.producer] == schedule.stateCut->lane[user],
                             "shared combinational boundary");
     }
+    if (observe) return;
     const auto dynamic = "-dynamic-counts=0";
     run("grhsim-partition-local");
     run("grhsim-partition-shape", {"-dispatch=gsim-byte", "-max-function-ops=1", "-elide-perf-counters=1", "-backdoor=1", dynamic});

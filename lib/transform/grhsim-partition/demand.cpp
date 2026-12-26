@@ -115,11 +115,7 @@ bool counter(const Graph& g, Candidate& c) {
 
 bool demandEnabled() {
     const auto* enabled = std::getenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
-    if (!enabled || std::string_view(enabled) != "1") return false;
-    if (std::getenv("WOLVRIX_GRHSIM_BINDINGS") || std::getenv("WOLVRIX_GRHSIM_NETS") ||
-        std::getenv("WOLVRIX_GRHSIM_HISTORY") || std::getenv("WOLVRIX_GRHSIM_COVERAGE"))
-        return false;
-    return true;
+    return enabled && std::string_view(enabled) == "1";
 }
 
 std::shared_ptr<DemandPlan> planDemand(Graph& g) {

@@ -759,7 +759,6 @@ class Reconstruction {
                 unavailable.push_back("net\t-\t-\t" + path + "\t" + error.what());
             }
         }
-        if (!selected.empty() && connect.empty()) throw std::invalid_argument("No selected net can be reconstructed");
         for (std::size_t i = 0; i < scopes.size(); ++i) connect.push_back("wave.leaveScope();");
         lowerTrace();
         names.swap(saved);
@@ -917,15 +916,18 @@ public:
         out << debug << "::Debug(" << model << "& d) : data_(std::make_unique<Data>(d)) {}\n"
             << debug << "::~Debug() {" << (nets ? " if (data_->attached) data_->dut.configure_waveform(false); " : "") << "}\n"
             << "void " << debug << "::eval() {\n    auto& d = *data_;\n";
+        if (!replay.empty()) out << "    d.live.sync_observer();\n";
+        else if (coverage) out << "    if (d.enabled) d.live.sync_observer();\n";
         if (coverage) out << "    if (d.enabled) { d.before(); d.hit(); }\n";
         if (!replay.empty()) out << "    d.checkHistory(); d.capture();\n";
         out << "    d.dut.eval();\n";
-        if (!replay.empty()) out << "    d.advance(); ++d.steps;\n";
+        if (!replay.empty()) out << "    d.live.sync_observer(); d.advance(); ++d.steps;\n";
+        else if (coverage) out << "    if (d.enabled) d.live.sync_observer();\n";
         if (coverage) out << "    if (d.enabled) { d.after(); d.sample(); d.seeded = true; }\n";
         out << "}\n";
         if (!replay.empty()) {
             out << "void " << debug << "::transfer_history(const std::function<void(void*, std::size_t)>& transfer, bool loading) {\n"
-                << "    auto& d = *data_;\n    if (!loading) d.checkHistory();\n";
+                << "    auto& d = *data_;\n    d.live.sync_observer();\n    if (!loading) d.checkHistory();\n";
             // Store the ordered layout so a different observer fails before reading its payload.
             for (const auto& name : historyMembers) {
                 out << "    { char expected[] = \"" << name << "\"; char actual[sizeof(expected)];\n"
@@ -940,7 +942,7 @@ public:
         }
         if (coverage) {
             out << "void " << debug << "::resync() {\n"
-                << "    data_->counts.discontinue();\n    data_->before();\n"
+                << "    data_->live.sync_observer();\n    data_->counts.discontinue();\n    data_->before();\n"
                 << "    data_->seeded = data_->live.runtime_.evaluationCount() != 0;\n}\n"
                 << "void " << debug << "::configure_coverage(bool enabled) {\n"
                 << "    if (enabled && !data_->enabled) resync();\n    data_->enabled = enabled;\n}\n"
@@ -955,6 +957,7 @@ public:
                 << "void " << debug << "::dump_waveform(std::uint64_t time) {\n"
                 << (replay.empty() ? "" : "    if (data_->attached) data_->checkHistory();\n")
                 << "    if (data_->attached) {\n"
+                << "        data_->live.sync_observer();\n"
                 << "        data_->reuseTrace = std::exchange(data_->traceReady, false);\n"
                 << "        data_->trace();\n        data_->traceReady = true;\n"
                 << "        data_->dut.dump_waveform(time);\n    }\n}\n";

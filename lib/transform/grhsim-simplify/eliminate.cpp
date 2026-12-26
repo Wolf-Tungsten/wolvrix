@@ -3062,7 +3062,7 @@ bool extractFireDetectors(const Graph& graph, ValueId fire, std::vector<Operatio
 
 bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats)
 {
-    if (!options.unread || std::getenv("WOLVRIX_GRHSIM_BINDINGS") != nullptr) return false;
+    if (!options.unread) return false;
 
     struct LatchEntry {
         OperationId decl;

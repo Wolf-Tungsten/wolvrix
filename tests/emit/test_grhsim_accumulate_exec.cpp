@@ -112,11 +112,8 @@ void emitModel(const fs::path& dir, int threads, bool observe) {
     const auto schedule = requireSessionValue<partition::SessionSchedule>(
                               &session, partition::scheduleSessionKey(*design.findGraph("top")))
                               .schedule;
-    if (observe) {
-        require(!schedule.demand, "deep tracing must retain ordinary state and task cones");
-        return;
-    }
     require(schedule.demand && schedule.demand->writers.size() == 258, "missing accumulator bank");
+    if (observe) return;
     const auto dynamic = "-dynamic-counts=0";
     run("grhsim-partition-local");
     run("grhsim-partition-shape", {"-dispatch=gsim-byte", "-max-function-ops=128", "-backdoor=1", dynamic});

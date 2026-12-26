@@ -474,6 +474,7 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
         writeSignature(out, function, {}, false);
         out << ";\n";
     }
+    out << "    void sync_observer() {" << (model.deferNegedge ? " flush_negedge(); " : "") << "}\n";
     if (model.snapshot)
         out << "    void snapshot(const std::function<void(void*, std::size_t)>& transfer, bool loading);\n";
     out << "};\n";

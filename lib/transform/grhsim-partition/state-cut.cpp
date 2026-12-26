@@ -315,9 +315,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads) {
     const unsigned slicesPerThread = schedule.cacheGroups > 1 && schedule.simThreads >= 16 ? 2 : 4;
     const auto p = static_cast<uint32_t>(std::min<std::size_t>(64, slicesPerThread * schedule.simThreads));
     if (schedule.simThreads <= 1 || schedule.simThreads > 64 || schedule.units.empty() ||
-        schedule.demand || !graph.inoutPorts().empty() ||
-        std::getenv("WOLVRIX_GRHSIM_NETS") || std::getenv("WOLVRIX_GRHSIM_BINDINGS") ||
-        std::getenv("WOLVRIX_GRHSIM_HISTORY") || std::getenv("WOLVRIX_GRHSIM_COVERAGE")) return;
+        schedule.demand || !graph.inoutPorts().empty()) return;
 
     const auto& units = schedule.units;
     const auto size = std::ranges::max(graph.operations(), {}, &OperationId::index).index + 1;

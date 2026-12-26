@@ -218,7 +218,7 @@ bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& option
             while (foldClockGates(graph, options, stats)) {}
         }
     }
-    if (options.packNarrow && !std::getenv("WOLVRIX_GRHSIM_BINDINGS"))
+    if (options.packNarrow)
         changed |= packNarrowStates(graph, threads, options.keepDeclared);
     const auto after = changed ? countState(graph, threads) : before;
     changed |= annotateWriteGroups(graph, threads, options.groups, stats);

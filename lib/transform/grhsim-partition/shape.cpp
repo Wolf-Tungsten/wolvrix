@@ -1937,10 +1937,6 @@ std::optional<Shape::PrimaryClock> planPrimaryClock(
 
     // Defer only the original, single-input direct-clock case.
     if (events.size() != (falling ? 2u : 1u)) return clock;
-    // Debug observers can read live storage without entering the public API.
-    if (std::getenv("WOLVRIX_GRHSIM_BINDINGS") || std::getenv("WOLVRIX_GRHSIM_NETS") ||
-        std::getenv("WOLVRIX_GRHSIM_HISTORY") || std::getenv("WOLVRIX_GRHSIM_COVERAGE"))
-        return clock;
 
     // Only register writes may execute in the deferred prefix. Stop at
     // clocked state, but walk all combinational paths from outputs to reads.

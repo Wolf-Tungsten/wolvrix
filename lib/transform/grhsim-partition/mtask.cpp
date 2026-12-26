@@ -9,6 +9,7 @@
 #include <bit>
 #include <numeric>
 #include <queue>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -321,13 +322,14 @@ struct BoxInput {
     bool war;
 };
 
-struct WarLinks {
+struct SplitLinks {
     Ids before;
-    std::vector<Ids> readers;
+    std::vector<Ids> producers;
 };
 
-std::vector<WarLinks> warLinks(const std::vector<Ids>& groups, const Ids& owner,
-                               const std::vector<std::vector<BoxInput>>& inputs) {
+std::vector<SplitLinks> splitLinks(const std::vector<Ids>& groups, const Ids& owner,
+                                   const std::vector<std::vector<BoxInput>>& inputs,
+                                   std::span<const NodeId> remoteParts) {
     std::vector<Ids> pred(groups.size());
     for (NodeId task = 0; task < groups.size(); ++task) {
         for (auto member : groups[task]) {
@@ -338,32 +340,42 @@ std::vector<WarLinks> warLinks(const std::vector<Ids>& groups, const Ids& owner,
         }
     }
     reducePredecessors(pred);
-    std::vector<WarLinks> links(groups.size());
-    Ids mixed(groups.size(), noNode), selected(groups.size(), noNode);
+    std::vector<SplitLinks> links(groups.size());
+    Ids depth(groups.size()), mixed(groups.size(), noNode), selected(groups.size(), noNode);
     for (NodeId task = 0; task < groups.size(); ++task) {
-        for (auto member : groups[task])
-            for (auto edge : inputs[member])
-                if (!edge.war) mixed[owner[edge.source]] = task;
+        if (remoteParts.empty()) {
+            for (auto member : groups[task])
+                for (auto edge : inputs[member])
+                    if (!edge.war) mixed[owner[edge.source]] = task;
+        }
+        auto& before = links[task].before;
         for (auto source : pred[task]) {
-            if (mixed[source] == task) continue;
-            links[task].before.push_back(source);
-            links[source].readers.emplace_back();
+            if (remoteParts.empty()) {
+                if (mixed[source] == task) continue;
+                before.push_back(source);
+            } else {
+                depth[task] = std::max(depth[task], depth[source] + 1);
+                if (remoteParts[groups[source].front()] == remoteParts[groups[task].front()]) continue;
+                if (before.empty()) before.push_back(source);
+                else if (depth[source] > depth[before.front()]) before.front() = source;
+            }
+            links[source].producers.emplace_back();
             selected[source] = task;
         }
         for (auto member : groups[task]) {
             for (auto edge : inputs[member]) {
                 const auto source = owner[edge.source];
-                if (selected[source] == task) links[source].readers.back().push_back(edge.source);
+                if (selected[source] == task) links[source].producers.back().push_back(edge.source);
             }
         }
     }
     return links;
 }
 
-void splitWarTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
-                   const std::vector<uint64_t>& costs) {
+void splitDependentTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
+                         const std::vector<uint64_t>& costs) {
     const auto budget = 128 * schedule.simThreads;
-    if (schedule.cacheGroups != 2 || dag.order.size() >= budget || schedule.states.empty()) return;
+    if (schedule.cacheGroups != 2 || dag.order.size() >= budget) return;
 
     std::vector<std::vector<BoxInput>> inputs(costs.size());
     visitEdges(graph, schedule, [](NodeId) { return true; },
@@ -378,16 +390,18 @@ void splitWarTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
         for (auto member : groups.back()) parts[member] = dag.nodes[task].part;
     }
     std::vector<bool> late(costs.size()), best(costs.size());
+    std::span<const NodeId> remoteParts;
+    if (schedule.states.empty()) remoteParts = parts;
     while (groups.size() < budget) {
         for (NodeId task = 0; task < groups.size(); ++task)
             for (auto member : groups[task]) owner[member] = task;
-        const auto links = warLinks(groups, owner, inputs);
+        const auto links = splitLinks(groups, owner, inputs, remoteParts);
         std::vector<Ids> next;
         auto remaining = budget - groups.size();
         for (NodeId task = 0; task < groups.size(); ++task) {
             auto& members = groups[task];
             const auto& link = links[task];
-            if (!remaining || members.size() == 1 || link.readers.empty() || link.before.empty()) {
+            if (!remaining || members.size() == 1 || link.producers.empty() || link.before.empty()) {
                 next.push_back(std::move(members));
                 continue;
             }
@@ -402,8 +416,8 @@ void splitWarTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
                     delayed += late[member];
                 }
                 if (delayed == members.size()) continue;
-                const std::size_t freed = std::ranges::count_if(link.readers, [&](const Ids& readers) {
-                    return std::ranges::none_of(readers, [&](auto reader) { return late[reader]; });
+                const std::size_t freed = std::ranges::count_if(link.producers, [&](const Ids& producers) {
+                    return std::ranges::none_of(producers, [&](auto producer) { return late[producer]; });
                 });
                 const auto candidate = std::pair{freed, std::min(delayed, members.size() - delayed)};
                 if (freed && candidate > score) {
@@ -422,7 +436,8 @@ void splitWarTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
             --remaining;
         }
         groups.swap(next);
-        if (groups.size() == next.size()) break;
+        if (!remoteParts.empty()) break;
+        if (groups.size() == next.size()) remoteParts = parts;
     }
     if (groups.size() == dag.order.size()) return;
 
@@ -764,7 +779,7 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
         for (auto u : dag.order)
             std::ranges::sort(dag.nodes[u].members);
         if (clustered) splitWideTasks(graph, schedule, dag, costs, plan.totalCost);
-        if (clustered) splitWarTasks(graph, schedule, dag, costs);
+        if (clustered) splitDependentTasks(graph, schedule, dag, costs);
     }
 
     std::vector<uint64_t> bottom(n), finish(n), available(threads), work(threads);

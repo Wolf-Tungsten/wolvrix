@@ -736,6 +736,27 @@ void synthetic() {
     require(dual.compute == reversed.compute && dual.mtasks == reversed.mtasks, "cache cut depends on pin order");
     require(dual.mtasks->maxThreadCost * 8 < dual.mtasks->totalCost, "cache cut overloaded a lane");
 
+    Schedule relay;
+    relay.partitionMode = PartitionMode::EventTwoLayer;
+    relay.simThreads = 16;
+    relay.cacheGroups = 2;
+    Edges relayEdges;
+    constexpr NodeId columns = 256, boxes = 8 * columns;
+    for (NodeId source = 0; source < boxes; ++source) {
+        relay.compute.push_back(source);
+        relay.nodes.push_back(Node{.snEvent = Event{EventKind::Top, {}}});
+        const auto next = source + columns;
+        if (next >= boxes) continue;
+        const auto across = next - source % columns + (source + 11) % columns;
+        relay.boundaries.push_back(Boundary{.producer = source, .consumers = {next, across}});
+        relayEdges.emplace(source, next);
+        relayEdges.emplace(source, across);
+    }
+    planMTasks(graph, relay);
+    checkPlan(relay, relayEdges, 128);
+    require(4 * relay.simThreads * relay.mtasks->criticalPathCost <= 3 * relay.mtasks->totalCost,
+            "cross-cluster relay chained unrelated inputs");
+
     Schedule bridge;
     bridge.partitionMode = PartitionMode::EventTwoLayer;
     bridge.simThreads = 4;

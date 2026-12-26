@@ -664,6 +664,14 @@ void synthetic() {
     std::ranges::reverse(permuted.boundaries);
     for (auto& row : permuted.boundaries)
         std::ranges::reverse(row.consumers);
+    auto paired = bus;
+    auto reversedBus = permuted;
+    paired.cacheGroups = reversedBus.cacheGroups = 2;
+    planMTasks(graph, paired);
+    planMTasks(graph, reversedBus);
+    checkPlan(paired, dependencies, 128);
+    require(paired.compute == reversedBus.compute && paired.mtasks == reversedBus.mtasks,
+            "dual-group placement depends on repeated net or broadcast pin order");
     planMTasks(graph, bus);
     planMTasks(graph, permuted);
     checkPlan(bus, dependencies);

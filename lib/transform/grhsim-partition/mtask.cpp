@@ -250,7 +250,7 @@ void place(Dag& dag, std::size_t threads, uint64_t total) {
     for (auto u : dag.order) dag.nodes[u].part = part[u];
 }
 
-void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total);
+void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total, bool refine);
 
 void splitWideTasks(const Graph& graph, const Schedule& schedule, Dag& dag,
                     const std::vector<uint64_t>& costs, uint64_t total) {
@@ -579,7 +579,7 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered)
     stitch(1);
     // Cut before packing independent nodes into level buckets. A bucket
     // spanning both sides would force a permanent remote reader or writer.
-    if (clustered && schedule.cacheGroups == 2) cacheBisection(schedule, dag, total);
+    if (clustered && schedule.cacheGroups == 2) cacheBisection(schedule, dag, total, large);
     // Equal-level buckets preserve strict level increase along every edge.
     contract(dag, target, cap, UINT64_MAX / 4, [&](auto join) {
         Ids sorted = dag.order;
@@ -626,7 +626,90 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total, bool clustered)
 // A net is a published value or a state, counted once per neighboring
 // task. Bisect the contracted graph before assigning lanes. Both fanout
 // and reader/writer multiplicity would bias an ordinary edge cut.
-void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total) {
+struct CacheNet {
+    unsigned pins[2]{};
+
+    int64_t gain(unsigned side, int64_t count) const {
+        const int64_t from = pins[side], to = pins[1 - side];
+        return 128 * (int(from == count) - int(to == 0)) + 128 * count * (to - from + count) / (from + to);
+    }
+};
+
+using CachePair = std::pair<NodeId, NodeId>;
+using Couplings = std::unordered_map<CachePair, uint64_t, slang::hash<CachePair>>;
+
+void refineCacheGroups(const Dag& dag, const Couplings& coupled, const std::vector<Ids>& incident,
+                       std::vector<CacheNet>& nets, std::vector<uint8_t>& side,
+                       uint64_t (&load)[2], uint64_t total) {
+    struct Branch {
+        NodeId left = noNode, right = noNode;
+        uint64_t cost = 0;
+        unsigned height = 0;
+    };
+    const auto leaves = side.size();
+    std::vector<Branch> tree(leaves);
+    Ids parent(leaves);
+    for (auto id : dag.order) {
+        tree[id].cost = dag.nodes[id].cost;
+        parent[id] = id;
+    }
+    const auto root = [&](NodeId id) {
+        while (id != parent[id]) id = parent[id];
+        return id;
+    };
+    std::vector<std::tuple<uint64_t, NodeId, NodeId>> edges;
+    for (const auto& [pair, weight] : coupled)
+        if (side[pair.first] == side[pair.second]) edges.emplace_back(weight, pair.first, pair.second);
+    std::ranges::sort(edges, std::greater{});
+    const auto slack = total / 32;
+    for (const auto& [weight, first, second] : edges) {
+        const auto left = root(first), right = root(second);
+        if (left == right) continue;
+        const auto cost = tree[left].cost + tree[right].cost;
+        const auto height = 1 + std::max(tree[left].height, tree[right].height);
+        if (cost > slack || height > 24) continue;
+        const auto id = tree.size();
+        tree.push_back({left, right, cost, height});
+        parent[left] = parent[right] = id;
+        parent.push_back(id);
+        side.push_back(side[left]);
+    }
+    Ids counts(nets.size()), indices, pending;
+    for (auto group = tree.size(); group-- > leaves;) {
+        const auto old = side[group], next = static_cast<uint8_t>(1 - old);
+        const auto& block = tree[group];
+        side[block.left] = side[block.right] = old;
+        if (load[next] + block.cost > total / 2 + slack) continue;
+        pending.push_back(group);
+        indices.clear();
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            if (id >= leaves) {
+                pending.push_back(tree[id].left);
+                pending.push_back(tree[id].right);
+                continue;
+            }
+            for (auto index : incident[id])
+                if (!counts[index]++) indices.push_back(index);
+        }
+        int64_t gain = 0;
+        for (auto index : indices) gain += nets[index].gain(old, counts[index]);
+        if (gain > 0) {
+            for (auto index : indices) {
+                nets[index].pins[old] -= counts[index];
+                nets[index].pins[next] += counts[index];
+            }
+            load[old] -= block.cost;
+            load[next] += block.cost;
+            side[block.left] = side[block.right] = next;
+        }
+        for (auto index : indices) counts[index] = 0;
+    }
+    side.resize(leaves);
+}
+
+void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total, bool refine) {
     Ids owner(dag.nodes.size());
     for (auto u : dag.order)
         for (auto member : dag.nodes[u].members)
@@ -639,14 +722,19 @@ void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total) {
         side[id] = load[0] >= total / 2;
         load[side[id]] += dag.nodes[id].cost;
     }
-    struct Net { unsigned pins[2]{}; };
-    std::vector<Net> nets;
+    std::vector<CacheNet> nets;
+    Couplings coupled;
     std::vector<Ids> incident(owner.size());
     Ids pins;
     const auto add = [&] {
         std::ranges::sort(pins);
         pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
         if (pins.size() > 1) {
+            if (refine && pins.size() <= 8) {
+                for (auto left : pins)
+                    for (auto right : pins)
+                        if (left < right) coupled[{left, right}] += 256 / (pins.size() - 1);
+            }
             auto& net = nets.emplace_back();
             for (auto id : pins) {
                 ++net.pins[side[id]];
@@ -678,8 +766,7 @@ void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total) {
                 const auto& net = nets[index];
                 // Net elimination plus a normalized pairwise gain for
                 // moving one more pin of an already split high-fanout net.
-                const int64_t from = net.pins[old], to = net.pins[next];
-                gain += 128 * (int(from == 1) - int(to == 0)) + 128 * (to - from + 1) / (from + to);
+                gain += net.gain(old, 1);
             }
             if (gain <= 0) continue;
             for (auto index : incident[id]) {
@@ -693,6 +780,7 @@ void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total) {
         }
         if (!changed) break;
     }
+    if (refine) refineCacheGroups(dag, coupled, incident, nets, side, load, total);
     for (auto id : order) dag.nodes[id].part = side[id];
 }
 

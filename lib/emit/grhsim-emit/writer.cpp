@@ -1,6 +1,7 @@
 #include "emit/grhsim-emit/writer.hpp"
 
 #include "backdoor_runtime_text.hpp"
+#include "parallel_runtime_text.hpp"
 #include "runtime_text.hpp"
 #include "snapshot_runtime_text.hpp"
 #include "waveform_runtime_text.hpp"
@@ -41,6 +42,22 @@ void indent(std::ostream& out, std::string_view text)
         if (newline == std::string_view::npos) break;
         text.remove_prefix(newline + 1);
     }
+}
+
+std::string_view runtimeFor(const Skeleton& model)
+{
+    if (model.cacheGroups <= 1) return runtimeSource;
+    static const auto parallel = [] {
+        constexpr auto begin = runtimeSource.find("    using Progress =");
+        constexpr auto end = runtimeSource.find("    longest_ = 0;", begin);
+        static_assert(begin != std::string_view::npos && end != std::string_view::npos);
+        std::ostringstream out;
+        out << runtimeSource.substr(0, begin) << parallelAssignment;
+        indent(out, runtimeSource.substr(begin, end - begin));
+        out << parallelSelection << runtimeSource.substr(end);
+        return out.str();
+    }();
+    return parallel;
 }
 
 using core::detail::FirrtlProvenance;
@@ -493,7 +510,7 @@ std::uint64_t snapshotIdentity(const Skeleton& model)
     add(std::to_string(model.simThreads));
     add(std::to_string(model.cacheGroups));
     add(runtimeHeader);
-    add(runtimeSource);
+    add(runtimeFor(model));
     for (const auto& field : model.publicMembers) add(field);
     for (const auto& field : model.privateMembers) add(field);
     for (const auto& field : model.snapshotFields) add(field);
@@ -1087,7 +1104,7 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
             source.path = model.fileStem + "_runtime.cpp";
             writeFile(output, source, [&](auto& out) {
                 out << "#include \"" << runtime << "\"\n"
-                    << runtimeSource;
+                    << runtimeFor(model);
             });
         } else {
             source.path = model.fileStem + "_api.cpp";

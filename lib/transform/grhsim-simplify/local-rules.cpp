@@ -7,7 +7,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 
 namespace wolvrix::lib::transform::simplify {
 
@@ -76,6 +79,99 @@ std::optional<std::uint64_t> constantBits(const Graph& graph, OperationId operat
     if (!text)
         return std::nullopt;
     return localConstantBits(*text, graph.valueWidth(result), graph.valueSigned(result)).getRawPtr()[0];
+}
+
+bool envLocalReduceEnabled()
+{
+    const char* s = std::getenv("GRHSIM_P8_LOCAL_REDUCE");
+    if (!s || !*s) return true;
+    return std::string_view(s) != "0";
+}
+
+std::size_t envLocalReduceMinFanin()
+{
+    const char* s = std::getenv("GRHSIM_P8_LOCAL_REDUCE_MIN");
+    if (!s || !*s) return 4;
+    const std::string_view sv(s);
+    std::size_t v = 4;
+    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 2)
+        return v;
+    return 4;
+}
+
+bool envShannonExitEnabled()
+{
+    const char* s = std::getenv("GRHSIM_P8_SHANNON_EXIT");
+    if (!s || !*s) return true;
+    return std::string_view(s) != "0";
+}
+
+std::size_t envShannonMinCost()
+{
+    const char* s = std::getenv("GRHSIM_P8_SHANNON_MIN_COST");
+    if (!s || !*s) return 40;
+    const std::string_view sv(s);
+    std::size_t v = 40;
+    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
+        return v;
+    return 40;
+}
+
+std::size_t envShannonColdCost()
+{
+    const char* s = std::getenv("GRHSIM_P8_SHANNON_COLD_COST");
+    if (!s || !*s) return 32;
+    const std::string_view sv(s);
+    std::size_t v = 32;
+    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
+        return v;
+    return 32;
+}
+
+bool isColdPredicate(const Graph& graph, ValueId cond)
+{
+    const auto def = graph.valueDef(cond);
+    if (!def) return false;
+    const auto k = graph.opKind(def);
+    const auto a = graph.opOperands(def);
+    if (k == op::reduceAnd && a.size() == 1 && graph.valueWidth(a[0]) >= 4) return true;
+    if (k == op::eq && a.size() == 2 && graph.valueWidth(a[0]) >= 6 &&
+        (logicConstant(graph, a[0]).has_value() || logicConstant(graph, a[1]).has_value()))
+        return true;
+    return false;
+}
+
+bool isPureShannonOp(OperationKind kind)
+{
+    switch (kind) {
+    case op::constant: case op::assign:
+    case op::add: case op::sub: case op::mul:
+    case op::bitAnd: case op::bitOr: case op::bitXor: case op::bitXnor: case op::bitNot:
+    case op::logicAnd: case op::logicOr: case op::logicNot:
+    case op::reduceAnd: case op::reduceOr: case op::reduceXor:
+    case op::reduceNor: case op::reduceNand: case op::reduceXnor:
+    case op::eq: case op::ne: case op::caseEq: case op::caseNe:
+    case op::lt: case op::le: case op::gt: case op::ge:
+    case op::shl: case op::lShr: case op::aShr:
+    case op::mux: case op::concat: case op::replicate:
+    case op::sliceStatic: case op::sliceDynamic:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::size_t shannonOpWeight(const Graph& graph, OperationId opId, ValueId res)
+{
+    const auto k = graph.opKind(opId);
+    if (k == op::constant || k == op::assign) return 0;
+    const auto w = graph.valueWidth(res);
+    if (w > 64) return 6;
+    if (k == op::mul) return 4;
+    return 1;
 }
 
 } // namespace
@@ -878,6 +974,430 @@ void LocalRules::foldPriorityRun(std::size_t index, ValueId result)
     saveLocalExpression(plan_, rewrite, std::move(expression));
 }
 
+void LocalRules::foldAssemblyReduction(std::size_t index, ValueId result, const LocalValueSet& used)
+{
+    if (!envLocalReduceEnabled()) return;
+    if (!nativeScalar(graph_, result) || graph_.valueWidth(result) != 1 || graph_.valueSigned(result))
+        return;
+
+    const auto operation = node_.members[index];
+    const auto kind = graph_.opKind(operation);
+    const auto args = graph_.opOperands(operation);
+
+    bool isAnd = false;
+    bool isXor = false;
+    bool invert = false;
+    ValueId source{};
+
+    if (kind == op::reduceOr && args.size() == 1) {
+        isAnd = false; invert = false; source = args[0];
+    } else if (kind == op::reduceNor && args.size() == 1) {
+        isAnd = false; invert = true; source = args[0];
+    } else if (kind == op::reduceAnd && args.size() == 1) {
+        isAnd = true; invert = false; source = args[0];
+    } else if (kind == op::reduceNand && args.size() == 1) {
+        isAnd = true; invert = true; source = args[0];
+    } else if (kind == op::reduceXor && args.size() == 1) {
+        isXor = true; invert = false; source = args[0];
+    } else if (kind == op::reduceXnor && args.size() == 1) {
+        isXor = true; invert = true; source = args[0];
+    } else if ((kind == op::eq || kind == op::ne) && args.size() == 2) {
+        if (!scalarLogic(graph_, args[0]) || !scalarLogic(graph_, args[1]) ||
+            graph_.valueSigned(args[0]) || graph_.valueSigned(args[1]) ||
+            graph_.valueWidth(args[0]) != graph_.valueWidth(args[1]))
+            return;
+        auto matchConst = [&](ValueId candidate, ValueId litVal) -> bool {
+            const auto lit = logicConstant(graph_, litVal);
+            if (!lit || lit->hasUnknown()) return false;
+            if (!static_cast<bool>(lit->reductionOr())) {
+                isAnd = false;
+                invert = (kind == op::eq);
+                source = candidate;
+                return true;
+            }
+            if (static_cast<bool>(lit->reductionAnd())) {
+                isAnd = true;
+                invert = (kind == op::ne);
+                source = candidate;
+                return true;
+            }
+            return false;
+        };
+        if (!matchConst(args[0], args[1]) && !matchConst(args[1], args[0]))
+            return;
+    } else {
+        return;
+    }
+
+    if (!source || !scalarLogic(graph_, source) || graph_.valueSigned(source))
+        return;
+    const auto sourceWidth = graph_.valueWidth(source);
+    const auto minFanin = envLocalReduceMinFanin();
+    if (sourceWidth < static_cast<std::int32_t>(minFanin) || sourceWidth > 1024)
+        return;
+
+    auto canFlattenConcat = [&](ValueId val, OperationId expectedUser) -> const Fact* {
+        if (!val || !scalarLogic(graph_, val) || graph_.valueSigned(val))
+            return nullptr;
+        if (plan_.canonical(val) != val)
+            return nullptr;
+        if (used.contains(val) || published(val) || (retained_ && retained_->contains(val)))
+            return nullptr;
+        const auto users = graph_.valueUsers(val);
+        if (users.size() != 1 || users.front().operation != expectedUser)
+            return nullptr;
+        const auto* srcFact = fact(val);
+        if (!srcFact || srcFact->member == partition::noNode || srcFact->member >= index ||
+            !sameRegion(srcFact->member, index))
+            return nullptr;
+        const auto& srcRewrite = plan_.members[srcFact->member];
+        if (srcRewrite.omit || srcRewrite.replacement || srcRewrite.expression >= 0 ||
+            srcRewrite.select != LocalSelect::None)
+            return nullptr;
+        if (graph_.opKind(node_.members[srcFact->member]) != op::concat)
+            return nullptr;
+        return srcFact;
+    };
+
+    const auto* rootFact = canFlattenConcat(source, operation);
+    if (!rootFact)
+        return;
+
+    std::vector<ValueId> rawLeaves;
+    rawLeaves.reserve(static_cast<std::size_t>(sourceWidth));
+    constexpr std::size_t kMaxDepth = 16;
+    constexpr std::size_t kMaxLeaves = 1024;
+
+    auto collectLeaves = [&](auto&& self, const Fact* concatFact, std::size_t depth) -> bool {
+        if (depth > kMaxDepth) return false;
+        const auto concatOp = node_.members[concatFact->member];
+        const auto cArgs = graph_.opOperands(concatOp);
+        if (cArgs.empty()) return false;
+        for (const auto arg : cArgs) {
+            if (!scalarLogic(graph_, arg) || graph_.valueSigned(arg))
+                return false;
+            const auto w = graph_.valueWidth(arg);
+            if (w == 1) {
+                if (rawLeaves.size() >= kMaxLeaves || !availableIn(arg, index))
+                    return false;
+                rawLeaves.push_back(arg);
+            } else if (w > 1) {
+                const auto* subFact = canFlattenConcat(arg, concatOp);
+                if (!subFact) return false;
+                if (!self(self, subFact, depth + 1)) return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!collectLeaves(collectLeaves, rootFact, 0))
+        return;
+    if (rawLeaves.size() < minFanin || rawLeaves.size() > kMaxLeaves)
+        return;
+
+    auto& rewrite = plan_.members[index];
+    std::vector<ValueId> surviving;
+    surviving.reserve(rawLeaves.size());
+    LocalValueSet seen;
+    seen.reserve(rawLeaves.size());
+    std::unordered_map<ValueId, bool, ValueIdHash> xorParity;
+    if (isXor) xorParity.reserve(rawLeaves.size());
+
+    for (const auto raw : rawLeaves) {
+        const auto leaf = plan_.canonical(raw);
+        if (!availableIn(leaf, index))
+            return;
+        if (const auto* f = fact(leaf); f && f->member != partition::noNode && f->member >= index)
+            return;
+        std::optional<bool> constBit;
+        if (const auto* f = fact(leaf); f && f->constant) {
+            constBit = ((*f->constant) & 1ULL) != 0;
+        } else if (const auto lit = logicConstant(graph_, leaf); lit && !lit->hasUnknown()) {
+            constBit = static_cast<bool>(lit->reductionOr());
+        }
+        if (constBit.has_value()) {
+            if (isXor) {
+                if (*constBit) invert = !invert;
+                continue;
+            }
+            if (!isAnd && *constBit) {
+                LocalExpression expr{op::constant};
+                expr.literal = invert ? "1'h0" : "1'h1";
+                rewrite.expressionWidth = options_.widths ? 1 : -1;
+                saveLocalExpression(plan_, rewrite, std::move(expr));
+                return;
+            }
+            if (isAnd && !*constBit) {
+                LocalExpression expr{op::constant};
+                expr.literal = invert ? "1'h1" : "1'h0";
+                rewrite.expressionWidth = options_.widths ? 1 : -1;
+                saveLocalExpression(plan_, rewrite, std::move(expr));
+                return;
+            }
+            continue;
+        }
+        if (isXor) {
+            xorParity[leaf] = !xorParity[leaf];
+            if (seen.insert(leaf).second)
+                surviving.push_back(leaf);
+        } else if (seen.insert(leaf).second) {
+            surviving.push_back(leaf);
+        }
+    }
+
+    if (isXor) {
+        std::vector<ValueId> oddLeaves;
+        oddLeaves.reserve(surviving.size());
+        for (const auto leaf : surviving) {
+            if (xorParity[leaf]) oddLeaves.push_back(leaf);
+        }
+        surviving = std::move(oddLeaves);
+    }
+
+    if (surviving.empty()) {
+        LocalExpression expr{op::constant};
+        expr.literal = (isXor ? invert : (isAnd ^ invert)) ? "1'h1" : "1'h0";
+        rewrite.expressionWidth = options_.widths ? 1 : -1;
+        saveLocalExpression(plan_, rewrite, std::move(expr));
+        return;
+    }
+
+    if (surviving.size() == 1 && !invert && sameNativeType(graph_, result, surviving.front()) &&
+        width(surviving.front()) <= 1) {
+        rewrite.replacement = surviving.front();
+        rewrite.expressionWidth = options_.widths ? 1 : -1;
+        return;
+    }
+
+    const auto redKind = isXor ? (invert ? op::reduceXnor : op::reduceXor)
+                               : (isAnd ? (invert ? op::reduceNand : op::reduceAnd)
+                                        : (invert ? op::reduceNor : op::reduceOr));
+    LocalExpression expr{redKind};
+    expr.parts.reserve(surviving.size());
+    for (const auto leaf : surviving)
+        expr.parts.push_back({leaf, 0, 1});
+    rewrite.expressionWidth = options_.widths ? 1 : -1;
+    saveLocalExpression(plan_, rewrite, std::move(expr));
+}
+
+void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalValueSet& used)
+{
+    if (!envShannonExitEnabled()) return;
+    if (!scalarLogic(graph_, result)) return;
+    const auto operation = node_.members[index];
+    if (graph_.opKind(operation) != op::mux) return;
+    const auto args = graph_.opOperands(operation);
+    if (args.size() != 3) return;
+    const ValueId cond = plan_.canonical(args[0]);
+    if (!nativeScalar(graph_, cond) || graph_.valueWidth(cond) != 1 || graph_.valueSigned(cond))
+        return;
+    if (!availableIn(cond, index)) return;
+    if (!scalarLogic(graph_, args[1]) || !scalarLogic(graph_, args[2])) return;
+    if (!graph_.sameValueType(result, args[1]) || !graph_.sameValueType(result, args[2])) return;
+
+    const std::size_t minCost = envShannonMinCost();
+    const std::size_t minColdCost = envShannonColdCost();
+    const bool coldTrue = isColdPredicate(graph_, cond);
+    constexpr std::size_t kMaxConeOps = 128;
+
+    struct Candidate {
+        int armIdx = 0; // 1 = true arm, 2 = false arm
+        ValueId armVal{};
+        ValueId fallbackVal{};
+        std::size_t cost = 0;
+        std::vector<std::size_t> members;
+        std::vector<ValueId> extLeaves;
+    };
+
+    auto tryArm = [&](int armIdx, std::size_t threshold) -> Candidate {
+        Candidate best;
+        const ValueId rawArm = args[static_cast<std::size_t>(armIdx)];
+        const ValueId fallback = plan_.canonical(args[static_cast<std::size_t>(3 - armIdx)]);
+        if (!availableIn(fallback, index)) return best;
+        if (plan_.canonical(rawArm) != rawArm) return best;
+        if (rawArm == cond || rawArm == fallback) return best;
+        if (used.contains(rawArm) || published(rawArm) || (retained_ && retained_->contains(rawArm)))
+            return best;
+
+        auto eligibleMember = [&](ValueId v) -> const Fact* {
+            if (!v || !scalarLogic(graph_, v) || graph_.valueWidth(v) > 256 || plan_.canonical(v) != v) return nullptr;
+            if (used.contains(v) || published(v) || (retained_ && retained_->contains(v))) return nullptr;
+            const auto* f = fact(v);
+            if (!f || f->member == partition::noNode || f->member >= index ||
+                !sameRegion(f->member, index))
+                return nullptr;
+            const auto& m = plan_.members[f->member];
+            if (m.omit || m.replacement || m.expression >= 0 || m.select != LocalSelect::None || m.hasProgSynth())
+                return nullptr;
+            const auto opId = node_.members[f->member];
+            if (!isPureShannonOp(graph_.opKind(opId)) || graph_.opResults(opId).size() != 1)
+                return nullptr;
+            return f;
+        };
+
+        const auto* rootFact = eligibleMember(rawArm);
+        if (!rootFact) return best;
+
+        // Bounded backward discovery of candidate internal ops (handles internal DAG diamonds too).
+        std::unordered_set<OperationId, OperationIdHash> candOps;
+        std::vector<std::size_t> candMembers;
+        std::vector<std::size_t> queue{rootFact->member};
+        candOps.insert(node_.members[rootFact->member]);
+        candMembers.push_back(rootFact->member);
+
+        for (std::size_t q = 0; q < queue.size() && candMembers.size() < kMaxConeOps; ++q) {
+            const auto mIdx = queue[q];
+            const auto mOp = node_.members[mIdx];
+            for (const auto a : graph_.opOperands(mOp)) {
+                const auto* af = eligibleMember(a);
+                if (!af) continue;
+                const auto aOp = node_.members[af->member];
+                if (candOps.insert(aOp).second) {
+                    candMembers.push_back(af->member);
+                    queue.push_back(af->member);
+                    if (candMembers.size() >= kMaxConeOps) break;
+                }
+            }
+        }
+
+        // Fixed-point MFFC pruning: drop any op that has a user outside (candOps U {operation}).
+        bool pruned = true;
+        while (pruned) {
+            pruned = false;
+            std::vector<std::size_t> nextMembers;
+            nextMembers.reserve(candMembers.size());
+            for (const auto mIdx : candMembers) {
+                const auto mOp = node_.members[mIdx];
+                const auto mRes = graph_.opResults(mOp).front();
+                bool closed = true;
+                for (const auto& u : graph_.valueUsers(mRes)) {
+                    if (u.operation != operation && !candOps.contains(u.operation)) {
+                        closed = false;
+                        break;
+                    }
+                }
+                if (closed && mRes != cond && mRes != fallback) {
+                    nextMembers.push_back(mIdx);
+                } else {
+                    candOps.erase(mOp);
+                    pruned = true;
+                }
+            }
+            candMembers = std::move(nextMembers);
+        }
+
+        if (!candOps.contains(node_.members[rootFact->member])) return best;
+        std::ranges::sort(candMembers);
+
+        // Compute weighted cost and collect deduplicated external leaves.
+        std::size_t totalCost = 0;
+        LocalValueSet extSeen;
+        std::vector<ValueId> extLeaves;
+        for (const auto mIdx : candMembers) {
+            const auto mOp = node_.members[mIdx];
+            const auto mRes = graph_.opResults(mOp).front();
+            totalCost += shannonOpWeight(graph_, mOp, mRes);
+            for (const auto rawArg : graph_.opOperands(mOp)) {
+                const auto def = graph_.valueDef(rawArg);
+                if (def && candOps.contains(def)) continue;
+                const ValueId leaf = plan_.canonical(rawArg);
+                if (!availableIn(leaf, index)) return best;
+                if (const auto* lf = fact(leaf); lf && lf->member != partition::noNode && lf->member >= index)
+                    return best;
+                if (extSeen.insert(leaf).second)
+                    extLeaves.push_back(leaf);
+            }
+        }
+        if (totalCost < threshold) return best;
+
+        best.armIdx = armIdx;
+        best.armVal = rawArm;
+        best.fallbackVal = fallback;
+        best.cost = totalCost;
+        best.members = std::move(candMembers);
+        best.extLeaves = std::move(extLeaves);
+        return best;
+    };
+
+    // Evaluate both arms with a lower threshold (20) to check for two-sided disjoint Shannon first!
+    constexpr std::size_t kTwoSidedArmMin = 20;
+    Candidate cTrue = tryArm(1, kTwoSidedArmMin);
+    Candidate cFalse = tryArm(2, kTwoSidedArmMin);
+
+    if (cTrue.armIdx != 0 && cFalse.armIdx != 0 && cTrue.cost + cFalse.cost >= 44) {
+        // Verify disjointness: neither arm's members overlap or reference the other's internal results.
+        std::unordered_set<std::size_t> tSet(cTrue.members.begin(), cTrue.members.end());
+        bool disjoint = true;
+        for (const auto mIdx : cFalse.members) {
+            if (tSet.contains(mIdx)) { disjoint = false; break; }
+        }
+        if (disjoint) {
+            LocalValueSet extSeen;
+            std::vector<ValueId> mergedLeaves;
+            LocalValueSet tRes, fRes;
+            for (const auto mIdx : cTrue.members) tRes.insert(graph_.opResults(node_.members[mIdx]).front());
+            for (const auto mIdx : cFalse.members) fRes.insert(graph_.opResults(node_.members[mIdx]).front());
+            for (const auto leaf : cTrue.extLeaves) {
+                if (fRes.contains(leaf)) { disjoint = false; break; }
+                if (extSeen.insert(leaf).second) mergedLeaves.push_back(leaf);
+            }
+            for (const auto leaf : cFalse.extLeaves) {
+                if (tRes.contains(leaf)) { disjoint = false; break; }
+                if (extSeen.insert(leaf).second) mergedLeaves.push_back(leaf);
+            }
+            if (disjoint) {
+                auto& rewrite = plan_.members[index];
+                rewrite.selectTrue = {};
+                rewrite.selectFalse = {};
+                rewrite.select = LocalSelect::None;
+                rewrite.expressionWidth = -1;
+
+                LocalExpression expr{op::mux};
+                expr.condition = cond;
+                expr.array = cTrue.armVal;
+                expr.priorityFallback = cFalse.armVal;
+                expr.readLow = 3; // Two-sided Shannon: part.low==1 -> true arm, part.low==2 -> false arm
+                expr.parts.reserve(mergedLeaves.size() + cTrue.members.size() + cFalse.members.size());
+                for (const auto leaf : mergedLeaves)
+                    expr.parts.push_back({leaf, 0, 0});
+                for (const auto mIdx : cTrue.members)
+                    expr.parts.push_back({graph_.opResults(node_.members[mIdx]).front(), 1, 0});
+                for (const auto mIdx : cFalse.members)
+                    expr.parts.push_back({graph_.opResults(node_.members[mIdx]).front(), 2, 0});
+                saveLocalExpression(plan_, rewrite, std::move(expr));
+                return;
+            }
+        }
+    }
+
+    // One-sided Shannon: require cold threshold when cond is a cold conjunctive/eq predicate on TRUE arm, else minCost.
+    const std::size_t trueReq = coldTrue ? std::min(minCost, minColdCost) : minCost;
+    const bool okTrue = (cTrue.armIdx != 0 && cTrue.cost >= trueReq);
+    const bool okFalse = (cFalse.armIdx != 0 && cFalse.cost >= minCost);
+    if (!okTrue && !okFalse) return;
+    Candidate& chosen = (okFalse && (!okTrue || cFalse.cost > cTrue.cost)) ? cFalse : cTrue;
+
+    auto& rewrite = plan_.members[index];
+    rewrite.selectTrue = {};
+    rewrite.selectFalse = {};
+    rewrite.select = LocalSelect::None;
+    rewrite.expressionWidth = -1;
+
+    LocalExpression expr{op::mux};
+    expr.condition = cond;
+    expr.priorityFallback = chosen.fallbackVal;
+    expr.array = chosen.armVal;
+    expr.readLow = chosen.armIdx; // 1 = guard true arm, 2 = guard false arm
+    expr.parts.reserve(chosen.extLeaves.size() + chosen.members.size());
+    for (const auto leaf : chosen.extLeaves)
+        expr.parts.push_back({leaf, 0, 0});
+    for (const auto mIdx : chosen.members)
+        expr.parts.push_back({graph_.opResults(node_.members[mIdx]).front(), 1, 0});
+    saveLocalExpression(plan_, rewrite, std::move(expr));
+}
+
 void LocalRules::dropDead()
 {
     LocalValueSet used;
@@ -895,8 +1415,18 @@ void LocalRules::dropDead()
             continue;
         }
         if (options_.selects && !rewrite.replacement && rewrite.expression < 0 && results.size() == 1 &&
-            graph_.opKind(operation) == op::mux && !core::detail::firrtlProvenanceEnabled())
+            graph_.opKind(operation) == op::mux && !core::detail::firrtlProvenanceEnabled()) {
             foldPriorityRun(index, results.front());
+            if (!rewrite.replacement && rewrite.expression < 0)
+                foldShannonMux(index, results.front(), used);
+        }
+        if (!rewrite.replacement && rewrite.expression < 0 && results.size() == 1 &&
+            !core::detail::firrtlProvenanceEnabled()) {
+            const auto k = graph_.opKind(operation);
+            if (k == op::reduceOr || k == op::reduceNor || k == op::reduceAnd || k == op::reduceNand ||
+                k == op::reduceXor || k == op::reduceXnor || k == op::eq || k == op::ne)
+                foldAssemblyReduction(index, results.front(), used);
+        }
         localOperands(graph_, plan_, operation, rewrite, [&](ValueId operand) { used.emplace(operand); });
     }
 }

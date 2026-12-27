@@ -45,6 +45,16 @@ void localOperands(const core::Graph& graph, const partition::LocalNode& plan,
         return;
     }
     if (const auto* expression = plan.expression(rewrite)) {
+        if (expression->kind == dialect::grh::op::mux && expression->readLow != 0) {
+            if (expression->condition)
+                use(expression->condition);
+            if (expression->readLow != 3 && expression->priorityFallback)
+                use(expression->priorityFallback);
+            for (const auto& part : expression->parts)
+                if (part.low == 0)
+                    use(part.value);
+            return;
+        }
         if (expression->condition)
             use(expression->condition);
         if (expression->array)
@@ -134,6 +144,8 @@ private:
     };
 
     void foldPriorityRun(std::size_t index, core::ValueId result);
+    void foldAssemblyReduction(std::size_t index, core::ValueId result, const LocalValueSet& used);
+    void foldShannonMux(std::size_t index, core::ValueId result, const LocalValueSet& used);
     std::int32_t width(core::ValueId value) const;
     const Fact* fact(core::ValueId value) const;
     std::int32_t expressionWidth(core::OperationId operation, core::ValueId result,

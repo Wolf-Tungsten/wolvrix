@@ -19,6 +19,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <iterator>
 #include <map>
@@ -1599,12 +1602,14 @@ struct SerialEventPlan {
 
     static bool canContract(CensusNode, CensusNode) { return true; }
     static void contracted(CensusNode, CensusNode) {}
+    static uint32_t laneOf(CensusNode) { return 0u; }
 };
 
 class ParallelEventPlan {
 public:
     ParallelEventPlan(const Schedule& schedule, const EventNodeOwnership& ownership, const Dag& dag)
-        : finiteSiblings(schedule.stateCut != nullptr), bundleRegisterWakes(schedule.cacheGroups == 1)
+        : finiteSiblings(schedule.stateCut && !schedule.stateCut->hierarchical),
+          bundleRegisterWakes(schedule.cacheGroups == 1)
     {
         if (schedule.stateCut) {
             lanes.reserve(ownership.representatives.size());
@@ -1637,6 +1642,8 @@ public:
         frontiers_[into].releases |= frontiers_[from].releases;
         frontiers_[into].waits |= frontiers_[from].waits;
     }
+
+    uint32_t laneOf(CensusNode u) const { return (!lanes.empty() && u < lanes.size()) ? lanes[u] : 0u; }
 
     const bool finiteSiblings;
     const bool bundleRegisterWakes;
@@ -1682,7 +1689,7 @@ public:
 
     void run(std::span<const CensusNode> order, EventContractionMetrics& metrics, const Graph& graph,
              const Schedule& schedule, const EventAnalysis& analysis, const EventNodeOwnership& ownership,
-             std::span<const OperationId> nba)
+             std::span<const OperationId> nba, const guide::Model* jointModel = nullptr)
     {
         if (exactCycles_ && schedule.exactWakeSources) {
             const auto phaseValues = phasePublications(graph, schedule, nba);
@@ -1726,6 +1733,26 @@ public:
                 mergeDegreeOne(activeTopologicalOrder());
             }
         }
+        cost_.reset();
+        // Phase-8 P8A-3: Bit-Parallel BoolDiff Joint-Activity Horizontal Cover Merging
+        // Default OFF (opt-in via GRHSIM_P8_JOINT_COVER=1): Wave 8.2 ablation showed
+        // horizontal cross-DAG merges increased task-graph sync edges (+37%) on 8T; kept
+        // behind flag for future delta_edges <= 0 guarded research.
+        const bool wantJointCover = [] {
+            if (const char* v = std::getenv("GRHSIM_P8_JOINT_COVER"); v && v[0] != '\0') {
+                const std::string_view sv(v);
+                return sv == "1" || sv == "true" || sv == "on";
+            }
+            return false;
+        }();
+        if (wantJointCover && schedule.capacity > 1 && jointModel && jointModel->supportsJointActivityCover()) {
+            const auto before = metrics.mergeSiblings.accepted;
+            mergeJointActivity(schedule.capacityLimit(), metrics.mergeSiblings, graph, schedule, ownership, *jointModel);
+            if (metrics.mergeSiblings.accepted != before) {
+                rebuildDag();
+                mergeDegreeOne(activeTopologicalOrder());
+            }
+        }
         for (CensusNode node = 0; node < links_.size(); ++node) {
             auto leader = node;
             while (dag_.leaders[leader] != leader)
@@ -1737,7 +1764,6 @@ public:
                 current = next;
             }
         }
-        cost_.reset();
         metrics.supernodes = order.size() - metrics.mergeOut1.accepted - metrics.mergeIn1.accepted -
                              metrics.mergeSiblings.accepted;
     }
@@ -1841,6 +1867,267 @@ private:
                     consider(into, node, node, into, metrics);
             }
             for (auto key : sources) last[key] = dag_.leaders[node];
+        }
+    }
+
+    // Fail-closed bidirectional reachability check (skipping direct edge src->dst when skipDirect==true).
+    // Returns true if a path exists or search budget is exceeded (conservatively rejects merge!).
+    bool hasCyclePath(CensusNode src, CensusNode dst, bool skipDirect)
+    {
+        if (src == dst) return true;
+        const auto& out = links_[src].outgoing;
+        const auto& in = links_[dst].incoming;
+        if (out.empty() || in.empty()) return false;
+        if (skipDirect && ((out.size() == 1 || in.size() == 1) && out.contains(dst)))
+            return false;
+        const auto fMark = ++search_;
+        const auto bMark = ++search_;
+        queue_.assign(1, src);
+        reverseQueue_.assign(1, dst);
+        seen_[src] = fMark;
+        seen_[dst] = bMark;
+        std::size_t fi = 0, bi = 0, visited = 0;
+        constexpr std::size_t kMaxSearch = 4096;
+        while (fi < queue_.size() && bi < reverseQueue_.size()) {
+            const bool rev = links_[reverseQueue_[bi]].incoming.size() < links_[queue_[fi]].outgoing.size();
+            const auto node = rev ? reverseQueue_[bi++] : queue_[fi++];
+            const auto& edges = rev ? links_[node].incoming : links_[node].outgoing;
+            auto& q = rev ? reverseQueue_ : queue_;
+            const auto own = rev ? bMark : fMark;
+            const auto other = rev ? fMark : bMark;
+            for (const auto& arc : edges) {
+                if (++visited > kMaxSearch) return true; // Fail-closed!
+                const auto next = arc.first;
+                if (skipDirect && node == (rev ? dst : src) && next == (rev ? src : dst))
+                    continue;
+                if (seen_[next] == other) return true;
+                if (seen_[next] != own) {
+                    seen_[next] = own;
+                    q.push_back(next);
+                }
+            }
+        }
+        return false;
+    }
+
+    // Phase-8 P8A-3: Bit-Parallel BoolDiff Joint-Activity Horizontal Cover Merging.
+    void mergeJointActivity(std::size_t limit, EventContractionPassMetrics& metrics, const Graph& graph,
+                            const Schedule& schedule, const EventNodeOwnership& ownership,
+                            const guide::Model& jointModel)
+    {
+        guide::JointCoverOptions opts;
+        opts.maxCandidates = 8;
+        opts.maxMembers = static_cast<std::uint32_t>(std::min<std::size_t>(limit, 64u));
+        opts.maxCompanionRatio = 0.05;
+        opts.minimumGainTicks = 0.5;
+        opts.requireEveryWorkload = true;
+        opts.protectColdMembers = true;
+        auto ws = jointModel.makeJointActivityWorkspace(opts);
+        if (!ws.valid()) return;
+
+        const std::size_t N = links_.size();
+        const std::size_t effLimit = std::min<std::size_t>(limit, opts.maxMembers);
+        // Gather pure member ops for each surviving leader node (pure deterministic compute only!).
+        std::vector<std::vector<OperationId>> members(N);
+        std::vector<uint8_t> pureEligible(N, 1u);
+        for (CensusNode u = 0; u < N; ++u) {
+            if (dag_.leaders[u] != u || fixed_[u] != emptyEvent || roots_[u] >= effLimit)
+                pureEligible[u] = 0u;
+        }
+        for (const auto op : schedule.units) {
+            if (op.index >= ownership.ownerByOp.size()) continue;
+            const auto orig = ownership.ownerByOp[op.index];
+            if (orig == kNoCensusNode) continue;
+            auto leader = orig;
+            while (dag_.leaders[leader] != leader) leader = dag_.leaders[leader];
+            if (!pureEligible[leader]) continue;
+            const auto kind = graph.opKind(op);
+            if (operationEffect(graph, op) != OpEffect::Pure || isRead(kind) || isWrite(kind) ||
+                isCall(kind) || kind == simplify::fixedPoint) {
+                pureEligible[leader] = 0u;
+                members[leader].clear();
+                continue;
+            }
+            members[leader].push_back(op);
+        }
+
+        constexpr guide::JointActivityWorkspace::CoverId kNoCover = UINT32_MAX;
+        std::vector<guide::JointActivityWorkspace::CoverId> coverOf(N, kNoCover);
+        std::size_t pureClusters = 0;
+        for (CensusNode u = 0; u < N; ++u)
+            if (pureEligible[u] && !members[u].empty() && members[u].size() <= effLimit) ++pureClusters;
+        ws.reserveCovers(pureClusters * 2);
+        pureClusters = 0;
+        for (CensusNode u = 0; u < N; ++u) {
+            if (!pureEligible[u] || members[u].empty()) continue;
+            if (members[u].size() > effLimit) {
+                pureEligible[u] = 0u;
+                continue;
+            }
+            coverOf[u] = ws.makeCover(members[u]);
+            ++pureClusters;
+        }
+        members.clear();
+        members.shrink_to_fit();
+        if (pureClusters < 2) return;
+
+        auto tryCommit = [&](CensusNode from, CensusNode into, bool isDirectEdge,
+                             const guide::JointMergeContext& ctx) -> bool {
+            if (from == into || dag_.leaders[from] != from || dag_.leaders[into] != into) return false;
+            if (coverOf[from] == kNoCover || coverOf[into] == kNoCover) return false;
+            if (fixed_[from] != emptyEvent || fixed_[into] != emptyEvent) return false;
+            if (events_[from] != events_[into]) return false;
+            if (roots_[from] + roots_[into] > effLimit) return false;
+            if (!plan_.canContract(from, into)) return false;
+            if (!ws.respectsUnionCaps(coverOf[from], coverOf[into])) return false;
+            const auto score = ws.scoreMerge(coverOf[from], coverOf[into], ctx);
+            if (!score.respectsCaps || !score.profitable) return false;
+            ++metrics.attempted;
+            if (isDirectEdge) {
+                if (hasCyclePath(from, into, /*skipDirect=*/true)) {
+                    ++metrics.cycles;
+                    return false;
+                }
+            } else {
+                if (hasCyclePath(from, into, /*skipDirect=*/false) ||
+                    hasCyclePath(into, from, /*skipDirect=*/false)) {
+                    ++metrics.cycles;
+                    return false;
+                }
+            }
+            external_[into] = sets_.join(external_[into], external_[from]);
+            roots_[into] += roots_[from];
+            plan_.contracted(from, into);
+            dag_.leaders[from] = into;
+            mergeLinks(from, into);
+            coverOf[into] = ws.merge(coverOf[into], coverOf[from]);
+            coverOf[from] = kNoCover;
+            ++metrics.accepted;
+            ++metrics.sameEvent;
+            return true;
+        };
+
+        // Pass A: Direct pure DATA edges (u -> v) in reverse topological order.
+        std::size_t edgeMerges = 0;
+        const auto topoA = activeTopologicalOrder();
+        for (auto it = topoA.rbegin(); it != topoA.rend(); ++it) {
+            const CensusNode u = *it;
+            if (dag_.leaders[u] != u || coverOf[u] == kNoCover) continue;
+            CensusNode bestV = kNoCensusNode;
+            double bestGain = 0.0;
+            bool bestSingleOut = (links_[u].outgoing.size() == 1);
+            for (const auto& [v, kinds] : links_[u].outgoing) {
+                if (!(kinds & pureData) || (kinds & ~pureData) != 0) continue;
+                if (v == u || dag_.leaders[v] != v || coverOf[v] == kNoCover) continue;
+                if (events_[u] != events_[v] || roots_[u] + roots_[v] > effLimit || !plan_.canContract(u, v))
+                    continue;
+                if (!ws.respectsUnionCaps(coverOf[u], coverOf[v])) continue;
+                guide::JointMergeContext ctx;
+                ctx.dispatchCheckTicks = 2.0;
+                ctx.dispatchEnterTicks = 2.5;
+                if (bestSingleOut) {
+                    ctx.eliminatedNotifyTicks = 4.5;
+                    ctx.internalEdgeToggleProb = {0.35, 0.35, 0.35};
+                }
+                const auto sc = ws.scoreMerge(coverOf[u], coverOf[v], ctx);
+                if (sc.respectsCaps && sc.profitable && sc.robustGain > bestGain) {
+                    bestGain = sc.robustGain;
+                    bestV = v;
+                }
+            }
+            if (bestV != kNoCensusNode) {
+                guide::JointMergeContext ctx;
+                ctx.dispatchCheckTicks = 2.0;
+                ctx.dispatchEnterTicks = 2.5;
+                if (bestSingleOut) {
+                    ctx.eliminatedNotifyTicks = 4.5;
+                    ctx.internalEdgeToggleProb = {0.35, 0.35, 0.35};
+                }
+                if (tryCommit(u, bestV, /*isDirectEdge=*/true, ctx))
+                    ++edgeMerges;
+            }
+        }
+        if (edgeMerges > 0) rebuildDag();
+
+        // Pass B: Structural sibling buckets (D = 8 recent open pure clusters sharing event + island + primary DATA pred).
+        std::size_t sibMerges = 0;
+        using SibKey = std::tuple<EventId, uint32_t, CensusNode>;
+        std::unordered_map<SibKey, std::vector<CensusNode>, slang::hash<SibKey>> buckets;
+        const auto topoB = activeTopologicalOrder();
+        for (const CensusNode u : topoB) {
+            if (dag_.leaders[u] != u || coverOf[u] == kNoCover) continue;
+            CensusNode firstPred = kNoCensusNode;
+            for (const auto& [p, kinds] : links_[u].incoming) {
+                if ((kinds & pureData) && p < firstPred) firstPred = p;
+            }
+            if (firstPred == kNoCensusNode) continue;
+            const uint32_t isl = plan_.laneOf(u);
+            auto& bucket = buckets[{events_[u], isl, firstPred}];
+            CensusNode bestPeer = kNoCensusNode;
+            double bestGain = 0.0;
+            guide::JointMergeContext ctx;
+            ctx.dispatchCheckTicks = 2.0;
+            ctx.dispatchEnterTicks = 2.5;
+            for (auto bit = bucket.rbegin(); bit != bucket.rend(); ++bit) {
+                const CensusNode peer = *bit;
+                if (dag_.leaders[peer] != peer || coverOf[peer] == kNoCover) continue;
+                if (links_[peer].outgoing.contains(u) || links_[u].outgoing.contains(peer)) continue;
+                if (roots_[peer] + roots_[u] > effLimit || !plan_.canContract(u, peer)) continue;
+                if (!ws.respectsUnionCaps(coverOf[u], coverOf[peer])) continue;
+                const auto sc = ws.scoreMerge(coverOf[u], coverOf[peer], ctx);
+                if (sc.respectsCaps && sc.profitable && sc.robustGain > bestGain) {
+                    bestGain = sc.robustGain;
+                    bestPeer = peer;
+                }
+            }
+            if (bestPeer != kNoCensusNode && tryCommit(u, bestPeer, /*isDirectEdge=*/false, ctx)) {
+                ++sibMerges;
+            } else {
+                if (bucket.size() >= opts.maxCandidates)
+                    bucket.erase(bucket.begin());
+                bucket.push_back(u);
+            }
+        }
+        // Pass C: Exact-activity signature bucketing via P8A-3 ws.signatureHash() (zero companion waste!).
+        std::size_t sigMerges = 0;
+        if (sibMerges > 0) rebuildDag();
+        using SigKey = std::tuple<EventId, uint32_t, uint64_t>;
+        std::unordered_map<SigKey, std::vector<CensusNode>, slang::hash<SigKey>> sigBuckets;
+        const auto topoC = activeTopologicalOrder();
+        for (const CensusNode u : topoC) {
+            if (dag_.leaders[u] != u || coverOf[u] == kNoCover) continue;
+            if (ws.isAlwaysCold(coverOf[u])) continue; // Never co-locate always-cold ops with hot ops
+            const uint32_t isl = plan_.laneOf(u);
+            const uint64_t sh = ws.signatureHash(coverOf[u]);
+            auto& bucket = sigBuckets[{events_[u], isl, sh}];
+            CensusNode bestPeer = kNoCensusNode;
+            double bestGain = 0.0;
+            guide::JointMergeContext ctx;
+            ctx.dispatchCheckTicks = 2.0;
+            ctx.dispatchEnterTicks = 2.5;
+            for (auto bit = bucket.rbegin(); bit != bucket.rend(); ++bit) {
+                const CensusNode peer = *bit;
+                if (dag_.leaders[peer] != peer || coverOf[peer] == kNoCover) continue;
+                if (links_[peer].outgoing.contains(u) || links_[u].outgoing.contains(peer)) continue;
+                if (roots_[peer] + roots_[u] > effLimit || !plan_.canContract(u, peer)) continue;
+                if (!ws.respectsUnionCaps(coverOf[u], coverOf[peer])) continue;
+                const auto sc = ws.scoreMerge(coverOf[u], coverOf[peer], ctx);
+                if (sc.respectsCaps && sc.profitable && sc.robustGain > bestGain) {
+                    bestGain = sc.robustGain;
+                    bestPeer = peer;
+                }
+            }
+            if (bestPeer != kNoCensusNode && tryCommit(u, bestPeer, /*isDirectEdge=*/false, ctx)) {
+                ++sigMerges;
+            } else {
+                if (bucket.size() >= opts.maxCandidates)
+                    bucket.erase(bucket.begin());
+                bucket.push_back(u);
+            }
+        }
+        if (const auto* dbg = std::getenv("GRHSIM_MTASK_DEBUG"); dbg && dbg[0] == '1') {
+            std::fprintf(stderr, "[mtask-dbg-p8a3-cover] pureClusters=%zu edgeMerges=%zu sibMerges=%zu sigMerges=%zu\n",
+                         pureClusters, edgeMerges, sibMerges, sigMerges);
         }
     }
 
@@ -2664,6 +2951,205 @@ EventGuideMetrics collectEventGuideMetrics(const Graph& graph, const Schedule& s
     return summarizeGuide(schedule, folded, model);
 }
 
+// P3A-1: Pre-B3 low-fanout WAR seed selection (strictly multi-CCD `cacheGroups > 1` only).
+// Runs immediately after the first acyclic mandatory DAG, before EventContraction / packEventClusters,
+// never mutating `schedule.demand->writers` and preserving the mandatory DAG as automatic rollback.
+std::vector<OperationId> selectPreB3WarSeeds(const Graph& graph, const Schedule& schedule,
+                                             const EffectAggregation& aggregation,
+                                             const EventNodeOwnership& ownership, const Dag& dag,
+                                             std::span<const CensusNode> order,
+                                             std::span<const OperationId> existingNba,
+                                             const guide::Model& model)
+{
+    if (schedule.cacheGroups <= 1 || schedule.simThreads < 16 || schedule.stateCut ||
+        model.sampleCount() == 0 || order.size() < 1024)
+        return {};
+    if (const auto* m = std::getenv("GRHSIM_SELECTIVE_NBA_MODE"); m && (std::string_view(m) == "off" || std::string_view(m) == "0"))
+        return {};
+    std::size_t preBudget = 32;
+    if (const auto* v = std::getenv("GRHSIM_WAR_PRE_BUDGET"); v && v[0] != '\0') {
+        char* end = nullptr;
+        const auto n = std::strtoull(v, &end, 10);
+        if (end && end != v && n <= 1024) preBudget = static_cast<std::size_t>(n);
+    }
+    if (preBudget == 0)
+        return {};
+    std::size_t preFanout = 16;
+    if (const auto* v = std::getenv("GRHSIM_WAR_PRE_FANOUT"); v && v[0] != '\0') {
+        char* end = nullptr;
+        const auto n = std::strtoull(v, &end, 10);
+        if (end && end != v && n >= 1 && n <= 4096) preFanout = static_cast<std::size_t>(n);
+    }
+
+    const std::size_t N = dag.outgoing.size();
+    std::unordered_set<OperationId, OperationIdHash> alreadyNba(existingNba.begin(), existingNba.end());
+
+    // 1. Collect all active Compute write ops per registerDecl & find dominant clock fire value.
+    std::unordered_map<OperationId, std::vector<std::pair<OperationId, CensusNode>>, OperationIdHash> writesByState;
+    std::unordered_map<uint32_t, std::size_t> fireCounts;
+    std::size_t totalRegWrites = 0;
+    for (CensusNode eff = 0; eff < aggregation.nodes.size(); ++eff) {
+        for (const auto op : aggregation.nodes[eff].effects) {
+            const auto kind = graph.opKind(op);
+            if (!isWrite(kind)) continue;
+            const auto decl = stateDeclaration(graph, op);
+            if (!decl || graph.opKind(decl) != dialect::grh::op::registerDecl) continue;
+            writesByState[decl].emplace_back(op, eff);
+            if (kind != sim::op::latchWritePort) {
+                const auto args = graph.opOperands(op);
+                if (!args.empty()) {
+                    ++fireCounts[args[0].index];
+                    ++totalRegWrites;
+                }
+            }
+        }
+    }
+    uint32_t domFire = UINT32_MAX;
+    std::size_t domCnt = 0;
+    for (const auto& [valIdx, cnt] : fireCounts) {
+        if (cnt > domCnt || (cnt == domCnt && valIdx < domFire)) {
+            domCnt = cnt;
+            domFire = valIdx;
+        }
+    }
+    const bool enforceDomFire = totalRegWrites >= 64 && domCnt * 2 >= totalRegWrites;
+
+    // 2. Filter to single-writer native <=64b 2-state scalar posedge registerDecls (P3C sparse-compatible).
+    struct SeedState {
+        OperationId decl;
+        OperationId writeOp;
+        CensusNode writerNode = kNoCensusNode;
+        uint32_t bytes = 1;
+        std::vector<CensusNode> readers;
+    };
+    std::vector<SeedState> cands;
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> declToCand;
+    for (const auto& [decl, wList] : writesByState) {
+        if (wList.size() != 1) continue;
+        const auto [wOp, wNode] = wList.front();
+        if (alreadyNba.contains(wOp)) continue;
+        const auto kind = graph.opKind(wOp);
+        if (kind == sim::op::latchWritePort || !readAttribute<int64_t>(graph, wOp, "writerOrder").has_value())
+            continue;
+        const auto args = graph.opOperands(wOp);
+        if (enforceDomFire && (args.empty() || args[0].index != domFire))
+            continue;
+        const auto stType = dialect::grh::stateLogicalType(graph, decl);
+        if (stType.kind != ValueType::Logic || stType.domain != LogicDomain::TwoState ||
+            !stType.shape.empty() || stType.width < 1 || stType.width > 64)
+            continue;
+        declToCand.emplace(decl, cands.size());
+        cands.push_back({decl, wOp, wNode, static_cast<uint32_t>((stType.width + 7) / 8), {}});
+    }
+    if (cands.empty())
+        return {};
+
+    // Collect reader DAG nodes for each candidate state.
+    for (const auto op : graph.operations()) {
+        if (!isRead(graph.opKind(op))) continue;
+        const auto it = declToCand.find(stateDeclaration(graph, op));
+        if (it == declToCand.end()) continue;
+        const auto rNode = op.index < ownership.ownerByOp.size() ? dag.owner(ownership.ownerByOp[op.index]) : kNoCensusNode;
+        if (rNode != kNoCensusNode && rNode != cands[it->second].writerNode)
+            cands[it->second].readers.push_back(rNode);
+    }
+    for (auto& c : cands) {
+        std::ranges::sort(c.readers);
+        c.readers.erase(std::unique(c.readers.begin(), c.readers.end()), c.readers.end());
+    }
+
+    // 3. Compute calibrated node weights & forward/backward CP distances on the mandatory DAG.
+    std::vector<std::vector<OperationId>> nodeMembers(N);
+    std::vector<uint64_t> nodeStaticCost(N, 4);
+    for (const auto op : schedule.units) {
+        if (op.index >= ownership.ownerByOp.size()) continue;
+        const auto u = dag.owner(ownership.ownerByOp[op.index]);
+        if (u == kNoCensusNode || u >= N) continue;
+        nodeMembers[u].push_back(op);
+        nodeStaticCost[u] += guide::estimateEmissionSize(graph.opKind(op), guide::emissionSizeWidth(graph, op)).value_or(1);
+    }
+    std::vector<uint64_t> nodeW(N, 1);
+    for (CensusNode u = 0; u < N; ++u) {
+        const uint64_t sc = nodeStaticCost[u];
+        const uint64_t maxSane = std::max<uint64_t>(sc * 8, 65536);
+        nodeW[u] = std::clamp<uint64_t>(model.calibratedNodeWeight(sc, nodeMembers[u]), 1, maxSane);
+    }
+    std::vector<uint64_t> topD(N, 0), botD(N, 0);
+    uint64_t cp0 = 1;
+    for (auto u : order) {
+        topD[u] += nodeW[u];
+        if (topD[u] > cp0) cp0 = topD[u];
+        for (const auto& arc : dag.outgoing[u])
+            if (topD[u] > topD[arc.to]) topD[arc.to] = topD[u];
+    }
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        const auto u = *it;
+        uint64_t maxS = 0;
+        for (const auto& arc : dag.outgoing[u])
+            if (botD[arc.to] > maxS) maxS = botD[arc.to];
+        botD[u] = nodeW[u] + maxS;
+    }
+
+    // Index WAR-only arcs (readBeforeWrite set and NO data/writerOrder/effectOrder).
+    const auto arcKey = [](CensusNode u, CensusNode v) -> uint64_t {
+        return (static_cast<uint64_t>(u) << 32) | static_cast<uint64_t>(v);
+    };
+    std::unordered_set<uint64_t> warOnlyArcs;
+    warOnlyArcs.reserve(N * 2);
+    for (CensusNode u = 0; u < N; ++u) {
+        for (const auto& arc : dag.outgoing[u]) {
+            if ((arc.kinds & readBeforeWrite) != 0 &&
+                (arc.kinds & (data | writerOrder | effectOrder)) == 0)
+                warOnlyArcs.insert(arcKey(u, arc.to));
+        }
+    }
+    if (warOnlyArcs.empty())
+        return {};
+
+    // 4. Score eligible low-fanout WAR states by slack-weighted CP exposure / sparse commit cost.
+    struct ScoredSeed {
+        double score;
+        OperationId writeOp;
+    };
+    std::vector<ScoredSeed> scored;
+    const double slackScale = std::max(1.0, 0.05 * static_cast<double>(cp0));
+    for (const auto& c : cands) {
+        if (c.readers.empty() || c.readers.size() > preFanout) continue;
+        double gain = 0.0;
+        for (auto r : c.readers) {
+            if (!warOnlyArcs.contains(arcKey(r, c.writerNode))) continue;
+            const uint64_t tu = topD[r];
+            const uint64_t bv = botD[c.writerNode];
+            const uint64_t gainBound = std::min(tu, bv);
+            if (gainBound * 20 < cp0) continue;
+            const uint64_t pathLen = tu + bv;
+            const double slack = pathLen < cp0 ? static_cast<double>(cp0 - pathLen) : 0.0;
+            gain += std::exp(-slack / slackScale) * static_cast<double>(gainBound);
+        }
+        if (gain <= 0.0) continue;
+        const double pChg = std::clamp(model.stateChangeProb(c.decl), 0.005, 1.0);
+        const double cost = 1.0 + static_cast<double>(c.bytes) * 0.25 +
+                            1.5 * pChg * static_cast<double>(c.readers.size());
+        scored.push_back({gain / cost, c.writeOp});
+    }
+    if (scored.empty())
+        return {};
+    std::ranges::sort(scored, [](const ScoredSeed& a, const ScoredSeed& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.writeOp.index < b.writeOp.index;
+    });
+    const auto take = std::min(preBudget, scored.size());
+    std::vector<OperationId> out;
+    out.reserve(take);
+    for (std::size_t i = 0; i < take; ++i)
+        out.push_back(scored[i].writeOp);
+    if (const auto* dbg = std::getenv("GRHSIM_MTASK_DEBUG"); dbg && dbg[0] == '1') {
+        std::fprintf(stderr, "[mtask-dbg-preb3] seeded=%zu/%zu (cands=%zu, cp0=%llu)\n",
+                     out.size(), preBudget, scored.size(), static_cast<unsigned long long>(cp0));
+    }
+    return out;
+}
+
 namespace {
 
 void groupParallelRegions(const Dag& dag, std::vector<CensusNode>& sequence)
@@ -2702,6 +3188,7 @@ struct EventPlanning {
     Schedule& schedule;
     std::size_t threads;
     const guide::Model& model;
+    const guide::Model* jointModel = nullptr;
     EventAnalysis& analysis;
     const EffectAggregation& aggregation;
     const EventNodeOwnership& ownership;
@@ -2722,7 +3209,7 @@ struct EventPlanning {
         auto external = collectExternalDemands(graph, schedule, analysis, ownership, lattice, nba);
         EventContraction contraction(policy, dag, lattice, aggregation, std::move(external), order,
                                      model.sampleCount() == 0);
-        contraction.run(order, metrics, graph, schedule, analysis, ownership, nba);
+        contraction.run(order, metrics, graph, schedule, analysis, ownership, nba, jointModel);
         metrics.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         metrics.peakRssKiB = processPeakRssKiB();
         return {contraction.takeEvents(), std::move(lattice), contraction.takeRoots()};
@@ -2826,15 +3313,15 @@ struct EventPlanning {
             groupParallelRegions(dag, sequence);
         if (schedule.capacity > 1) packIntervals(sequence, clusters, pricing, plan.lanes);
         publish(sequence, clusters, pricing.folded);
-        if (schedule.stateCut) planStateWorkers(graph, schedule);
-        else planMTasks(graph, schedule);
+        // NOTE: partitionGraph() invokes planStateWorkers(graph, schedule, guidePtr) or
+        // applySelectiveNba + planMTasks(graph, schedule, guidePtr) immediately after partitionEventNodes().
     }
 };
-
 }
 
 void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t threads,
-                         const guide::Model& model, std::ostream* semanticOwnership)
+                         const guide::Model& model, std::ostream* semanticOwnership,
+                         const guide::Model* jointActivityModel)
 {
     if (schedule.capacity == 0)
         throw std::invalid_argument("Stage-two event-two-layer requires positive capacity");
@@ -2859,15 +3346,15 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
     while (!pending.empty()) {
         auto nba = std::move(pending.front());
         pending.pop_front();
-        const auto aggregation = collectEffectAggregation(graph, schedule.cones, analysis, nullptr, nba,
-                                                          semanticOwnership != nullptr, schedule.simThreads,
-                                                          schedule.threadsDpi, schedule.stateCut.get());
-        const auto ownership = formEventNodes(graph, schedule, analysis, aggregation, nba);
+        auto aggregation = collectEffectAggregation(graph, schedule.cones, analysis, nullptr, nba,
+                                                    semanticOwnership != nullptr, schedule.simThreads,
+                                                    schedule.threadsDpi, schedule.stateCut.get());
+        auto ownership = formEventNodes(graph, schedule, analysis, aggregation, nba);
         auto dag = buildDag(graph, analysis, aggregation, ownership.ownerByOp,
                             ownership.representatives.size(), nullptr, schedule.eventContract || schedule.exactWakeSources,
                             schedule.stateCut.get());
         dag.coalesce();
-        const auto order = dag.topologicalOrder();
+        auto order = dag.topologicalOrder();
         if (order.size() != dag.outgoing.size()) {
             if (!writers)
                 writers = collectWriterGroups(graph, schedule);
@@ -2881,11 +3368,36 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
             }
             continue;
         }
+        // P3A-1: Optional Pre-B3 low-fanout WAR seed (multi-CCD only; mandatory DAG preserved as rollback).
+        if (auto seeds = selectPreB3WarSeeds(graph, schedule, aggregation, ownership, dag, order, nba, model);
+            !seeds.empty()) {
+            auto seededNba = nba;
+            seededNba.insert(seededNba.end(), seeds.begin(), seeds.end());
+            std::ranges::sort(seededNba, {}, &OperationId::index);
+            seededNba.erase(std::unique(seededNba.begin(), seededNba.end()), seededNba.end());
+            auto seededAgg = collectEffectAggregation(graph, schedule.cones, analysis, nullptr, seededNba,
+                                                      semanticOwnership != nullptr, schedule.simThreads,
+                                                      schedule.threadsDpi, schedule.stateCut.get());
+            auto seededOwn = formEventNodes(graph, schedule, analysis, seededAgg, seededNba);
+            auto seededDag = buildDag(graph, analysis, seededAgg, seededOwn.ownerByOp,
+                                      seededOwn.representatives.size(), nullptr,
+                                      schedule.eventContract || schedule.exactWakeSources,
+                                      schedule.stateCut.get());
+            seededDag.coalesce();
+            auto seededOrder = seededDag.topologicalOrder();
+            if (seededOrder.size() == seededDag.outgoing.size()) {
+                nba = std::move(seededNba);
+                aggregation = std::move(seededAgg);
+                ownership = std::move(seededOwn);
+                dag = std::move(seededDag);
+                order = std::move(seededOrder);
+            }
+        }
         if (semanticOwnership)
             writeEventNodeOwnership(*semanticOwnership, graph, analysis, aggregation, ownership,
                                     schedule.decodeFamilies, nba);
-        const EventPlanning planner{graph, schedule, threads, model, analysis, aggregation, ownership,
-                                    dag, order, nba};
+        const EventPlanning planner{graph, schedule, threads, model, jointActivityModel, analysis, aggregation,
+                                    ownership, dag, order, nba};
         if (schedule.simThreads == 1) planner.planSerial();
         else planner.planParallel();
         return;

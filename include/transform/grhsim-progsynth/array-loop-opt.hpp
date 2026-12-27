@@ -1,0 +1,79 @@
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_PROGSYNTH_ARRAY_LOOP_OPT_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_PROGSYNTH_ARRAY_LOOP_OPT_HPP
+
+#include "transform/grhsim-emit/skeleton.hpp"
+
+#include <cstddef>
+#include <vector>
+
+namespace wolvrix::lib::transform::progsynth {
+
+struct ArrayLoopOptStats {
+    std::size_t functionsTouched = 0;
+    std::size_t rowOrRuns = 0;
+    std::size_t rowOrRows = 0;
+    std::size_t maskedZeroRuns = 0;
+    std::size_t maskedZeroElems = 0;
+    std::size_t maskedCopyRuns = 0;
+    std::size_t maskedCopyElems = 0;
+    std::size_t maskedMod8Runs = 0;
+    std::size_t maskedMod8Elems = 0;
+    std::size_t maskedOrPairRuns = 0;
+    std::size_t maskedOrPairElems = 0;
+    std::size_t guardedZeroKRuns = 0;
+    std::size_t guardedZeroKBlocks = 0;
+    std::size_t guardedCopyKRuns = 0;
+    std::size_t guardedCopyKBlocks = 0;
+    std::size_t pack56Tables = 0;
+    std::size_t pack56Entries = 0;
+    std::size_t memcpyLoops = 0;
+    std::size_t memcpyLoopElems = 0;
+    std::size_t arrayCopyRuns = 0;
+    std::size_t arrayCopyElems = 0;
+    std::size_t sat2Runs = 0;
+    std::size_t sat2Elems = 0;
+    std::size_t prio3Runs = 0;
+    std::size_t prio3Tuples = 0;
+    std::size_t bitPackRuns = 0;
+    std::size_t bitPackWords = 0;
+    std::size_t revCopyRuns = 0;
+    std::size_t revCopyElems = 0;
+    // Phase-8 Wave 8.1 (`P8E-1a`, `P8E-1b`, `P8E-2`, `P8E-3`)
+    std::size_t p8VecNzRuns = 0;
+    std::size_t p8VecNzLanes = 0;
+    std::size_t p8PredSingle = 0;
+    std::size_t p8PredWide = 0;
+    std::size_t p8PredTerms = 0;
+    std::size_t p8SparseWriteLoops = 0;
+    std::size_t p8SparseWriteGroups = 0;
+    std::size_t p8GuardHoistGroups = 0;
+    std::size_t p8GuardHoistWrites = 0;
+    std::size_t p8SharedMaskHoisted = 0;
+    // Phase-8 Wave 8.2 (`P82E-1` Dot-OR/Indexed-Select, `P82E-2` Priority-Tree, `P8E-4a` Crossbar)
+    std::size_t p82RawDotOrs = 0;
+    std::size_t p82OneHotIndexed = 0;
+    std::size_t p82ContigDotOrs = 0;
+    std::size_t p82DotOrTerms = 0;
+    std::size_t p82PrioTrees = 0;
+    std::size_t p82PrioLanes = 0;
+    std::size_t p82CrossbarLoops = 0;
+    std::size_t p82CrossbarGroups = 0;
+    // Phase-9 Wave 9 (`P9E-1` Vector Publish, `P9E-3` Guard Skip, `P9E-4a` Wide ZeroFill, `P9E-4b` Counter Bank)
+    std::size_t p9VecPubRuns = 0;
+    std::size_t p9VecPubElems = 0;
+    std::size_t p9GuardSkipRuns = 0;
+    std::size_t p9GuardSkipBranches = 0;
+    std::size_t p9WideZeroFills = 0;
+    std::size_t p9CounterBanks = 0;
+    std::size_t p9CounterEntries = 0;
+};
+
+// Optimize unrolled contiguous row-OR and masked/guarded state-array update loops
+// in generated compute_node_* / p_compute_batch_* functions using out-of-line
+// AVX-512 runtime kernels (0 AVX-512 intrinsics emitted in model TUs).
+// Controlled by env `GRHSIM_PROGSYNTH_ARRAY_LOOP` (default ON; `0` disables).
+ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functions);
+
+} // namespace wolvrix::lib::transform::progsynth
+
+#endif // WOLVRIX_TRANSFORM_GRHSIM_PROGSYNTH_ARRAY_LOOP_OPT_HPP

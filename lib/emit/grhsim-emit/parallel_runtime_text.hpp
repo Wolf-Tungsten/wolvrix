@@ -54,7 +54,7 @@ inline constexpr std::string_view parallelAssignment = R"GRHSIM(    const auto b
 
 inline constexpr std::string_view parallelSelection = R"GRHSIM(        return available;
     };
-    if (!samples_ || !groupSize) {
+    if (!samples_ || !groupSize || timings_.size() < n) {
         buildLanes();
     } else {
         std::vector<Id> homes(n);

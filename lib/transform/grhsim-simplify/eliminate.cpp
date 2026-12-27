@@ -797,14 +797,68 @@ std::size_t hashAttribute(AttrValueView value)
 
 bool semanticAttribute(std::string_view key)
 {
-    return key != sourceAttr && !core::detail::isFirrtlProvenanceKey(key);
+    return key != sourceAttr && key != regionAttr && !core::detail::isFirrtlProvenanceKey(key);
 }
 
-std::size_t expressionHash(const Graph& graph, OperationId operation, const Aliases& aliases)
+std::vector<uint8_t> collectFireTreeOps(const Graph& graph)
+{
+    std::vector<uint8_t> inFire(idCapacity(graph.operations()), 0);
+    std::vector<ValueId> pending;
+    for (const auto operation : graph.operations()) {
+        const auto kind = graph.opKind(operation);
+        const bool isCall = kind == sim::op::systemTask || kind == sim::op::dpicCall;
+        if ((sim::isWriter(kind) && kind != sim::op::latchWritePort) || isCall) {
+            const auto args = graph.opOperands(operation);
+            if (!args.empty()) pending.push_back(args.front());
+        }
+    }
+    std::unordered_set<ValueId, ValueIdHash> visited;
+    while (!pending.empty()) {
+        const auto v = pending.back();
+        pending.pop_back();
+        if (!visited.insert(v).second) continue;
+        const auto def = graph.valueDef(v);
+        if (!def || def.index >= inFire.size()) continue;
+        const auto kind = graph.opKind(def);
+        if (kind == sim::op::edgeDetect || kind == op::constant) {
+            inFire[def.index] = 1;
+        } else if (kind == op::bitOr) {
+            inFire[def.index] = 1;
+            for (const auto arg : graph.opOperands(def)) pending.push_back(arg);
+        }
+    }
+    return inFire;
+}
+
+bool commutativeCseOp(const Graph& graph, OperationId operation, const std::vector<uint8_t>* fireOps)
+{
+    if (!fireOps) return false;
+    if (operation.index < fireOps->size() && (*fireOps)[operation.index]) return false;
+    const auto kind = graph.opKind(operation);
+    if (kind != op::bitAnd && kind != op::bitOr && kind != op::bitXor && kind != op::bitXnor &&
+        kind != op::eq && kind != op::ne)
+        return false;
+    const auto args = graph.opOperands(operation);
+    const auto results = graph.opResults(operation);
+    if (args.size() != 2 || results.size() != 1) return false;
+    return scalarIndex(graph, results[0]) && scalarIndex(graph, args[0]) && scalarIndex(graph, args[1]);
+}
+
+std::size_t expressionHash(const Graph& graph, OperationId operation, const Aliases& aliases,
+                           const std::vector<uint8_t>* fireOps = nullptr)
 {
     std::size_t hash = static_cast<std::size_t>(graph.opKind(operation));
-    for (const auto operand : graph.opOperands(operation))
-        hash = combine(hash, canonical(aliases, operand).index);
+    const auto operands = graph.opOperands(operation);
+    if (commutativeCseOp(graph, operation, fireOps)) {
+        auto lhs = canonical(aliases, operands[0]).index;
+        auto rhs = canonical(aliases, operands[1]).index;
+        if (rhs < lhs) std::swap(lhs, rhs);
+        hash = combine(hash, lhs);
+        hash = combine(hash, rhs);
+    } else {
+        for (const auto operand : operands)
+            hash = combine(hash, canonical(aliases, operand).index);
+    }
     const auto result = graph.opResults(operation).front();
     hash = combine(hash, static_cast<std::size_t>(graph.valueType(result)));
     hash = combine(hash, graph.valueWidth(result));
@@ -813,32 +867,41 @@ std::size_t expressionHash(const Graph& graph, OperationId operation, const Alia
     hash = combine(hash, hashRange(graph.valueShape(result)));
     std::size_t attributes = 0;
     for (const auto attr : graph.opAttrRange(operation)) {
-        if (semanticAttribute(attr.key()))
+        if (semanticAttribute(attr.key()) || attr.key() == regionAttr)
             attributes ^= combine(std::hash<std::string_view>{}(attr.key()), hashAttribute(attr.value()));
     }
     return combine(hash, attributes);
 }
 
-bool equivalent(const Graph& graph, OperationId a, OperationId b, const Aliases& aliases)
+bool equivalent(const Graph& graph, OperationId a, OperationId b, const Aliases& aliases,
+                const std::vector<uint8_t>* fireOps = nullptr)
 {
     if (graph.opKind(a) != graph.opKind(b) ||
         !graph.sameValueType(graph.opResults(a).front(), graph.opResults(b).front())) return false;
     const auto aOperands = graph.opOperands(a);
     const auto bOperands = graph.opOperands(b);
     if (aOperands.size() != bOperands.size()) return false;
-    for (std::size_t i = 0; i < aOperands.size(); ++i)
-        if (canonical(aliases, aOperands[i]) != canonical(aliases, bOperands[i])) return false;
+    if (commutativeCseOp(graph, a, fireOps) && commutativeCseOp(graph, b, fireOps)) {
+        auto a0 = canonical(aliases, aOperands[0]);
+        auto a1 = canonical(aliases, aOperands[1]);
+        auto b0 = canonical(aliases, bOperands[0]);
+        auto b1 = canonical(aliases, bOperands[1]);
+        if (!((a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0))) return false;
+    } else {
+        for (std::size_t i = 0; i < aOperands.size(); ++i)
+            if (canonical(aliases, aOperands[i]) != canonical(aliases, bOperands[i])) return false;
+    }
     const auto aAttrs = graph.opAttrRange(a);
     const auto bAttrs = graph.opAttrRange(b);
     std::size_t count = 0;
     for (const auto attr : aAttrs) {
-        if (!semanticAttribute(attr.key())) continue;
+        if (!semanticAttribute(attr.key()) && attr.key() != regionAttr) continue;
         const auto other = bAttrs.find(attr.key());
         if (!other || !(attr.value() == other->value())) return false;
         ++count;
     }
     for (const auto attr : bAttrs) {
-        if (semanticAttribute(attr.key())) {
+        if (semanticAttribute(attr.key()) || attr.key() == regionAttr) {
             if (!count) return false;
             --count;
         }
@@ -1982,6 +2045,7 @@ bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 {
     const auto levels = topologicalLevels(graph, threads);
     const auto protectedValue = protectedValues(graph, threads, keepDeclared);
+    const auto fireOps = collectFireTreeOps(graph);
     Aliases aliases(idCapacity(graph.values()));
     struct Candidate { OperationId operation; std::size_t hash; };
     const std::size_t bucketCount = std::max<std::size_t>(1, 4 * threads);
@@ -1992,7 +2056,7 @@ bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared)
         parallelFor(candidates.size(), candidates.size() < 1024 ? 1 : threads, [&](std::size_t i) {
             const auto operation = levels.operations[begin + i];
             if (cseCandidate(graph, operation, keepDeclared))
-                candidates[i] = {operation, expressionHash(graph, operation, aliases)};
+                candidates[i] = {operation, expressionHash(graph, operation, aliases, &fireOps)};
         });
         for (const auto& candidate : candidates)
             if (candidate.operation) buckets[candidate.hash % bucketCount].push_back(candidate);
@@ -2008,7 +2072,7 @@ bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared)
                 if (!protectedValue[result.index]) {
                     for (auto link = head; link; link = links[link - 1]) {
                         const auto& candidate = bucket[link - 1];
-                        if (candidate.hash != hash || !equivalent(graph, operation, candidate.operation, aliases))
+                        if (candidate.hash != hash || !equivalent(graph, operation, candidate.operation, aliases, &fireOps))
                             continue;
                         const auto representative = graph.opResults(candidate.operation).front();
                         if (!aliases[result.index] || representative.index < aliases[result.index].index)

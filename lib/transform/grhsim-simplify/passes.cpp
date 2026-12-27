@@ -259,13 +259,22 @@ const bool registered = [] {
     return true;
 }();
 
-enum class Step { Projection, Import, Normalize, Eliminate, Share, Cheapen, State, Verify, Stats };
+enum class Step { Projection, Import, Normalize, Eliminate, Share, Cheapen, Canonical, Assembly, Priority, WordMatch, P8Factor, P8Interval, P8Boolean, P8Hold, P8Slice, State, Verify, Stats };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-simplify-two-state", Step::Projection},
     {"grhsim-simplify-import", Step::Import}, {"grhsim-simplify-normalize", Step::Normalize},
     {"grhsim-simplify-fold", Step::Eliminate},
     {"grhsim-simplify-share", Step::Share}, {"grhsim-simplify-cheapen", Step::Cheapen},
+    {"grhsim-simplify-canonical", Step::Canonical},
+    {"grhsim-simplify-assembly", Step::Assembly},
+    {"grhsim-simplify-priority", Step::Priority},
+    {"grhsim-simplify-wordmatch", Step::WordMatch},
+    {"grhsim-simplify-p8-factor", Step::P8Factor},
+    {"grhsim-simplify-p8-interval", Step::P8Interval},
+    {"grhsim-simplify-p8-boolean", Step::P8Boolean},
+    {"grhsim-simplify-p8-hold", Step::P8Hold},
+    {"grhsim-simplify-p8-slice", Step::P8Slice},
     {"grhsim-simplify-state", Step::State},
     {"grhsim-simplify-verify", Step::Verify},
 };
@@ -276,6 +285,13 @@ struct Options {
     bool requireDeadOperation = false;
     bool allGraphs = false;
     StateOptions state;
+    CanonicalOptions canonical;
+    WordMatchOptions wordMatch;
+    P8FactorOptions p8Factor;
+    P8IntervalOptions p8Interval;
+    P8BooleanOptions p8Boolean;
+    P8HoldOptions p8Hold;
+    P8SliceOptions p8Slice;
     std::string top;
     std::filesystem::path checkpoint;
     std::filesystem::path statsOutput;
@@ -420,6 +436,33 @@ public:
                     case Step::Cheapen:
                         result.changed |= cheapenGraph(*graph, options_.threads, keepDeclared);
                         break;
+                    case Step::Canonical:
+                        result.changed |= canonicalizeGraph(*graph, options_.threads, keepDeclared, options_.canonical);
+                        break;
+                    case Step::Assembly:
+                        result.changed |= rewriteExtendedAssemblies(*graph, options_.threads, keepDeclared);
+                        break;
+                    case Step::Priority:
+                        result.changed |= eliminateExclusivePriorityMasks(*graph, options_.threads, keepDeclared);
+                        break;
+                    case Step::WordMatch:
+                        result.changed |= rewriteWordMatches(*graph, options_.threads, keepDeclared, options_.wordMatch);
+                        break;
+                    case Step::P8Factor:
+                        result.changed |= factorPredicateRectangles(*graph, options_.threads, keepDeclared, options_.p8Factor);
+                        break;
+                    case Step::P8Interval:
+                        result.changed |= simplifyUnsignedIntervals(*graph, options_.threads, keepDeclared, options_.p8Interval);
+                        break;
+                    case Step::P8Boolean:
+                        result.changed |= simplifyP8Boolean(*graph, options_.threads, keepDeclared, options_.p8Boolean);
+                        break;
+                    case Step::P8Hold:
+                        result.changed |= simplifySparseHolds(*graph, options_.threads, keepDeclared, options_.p8Hold);
+                        break;
+                    case Step::P8Slice:
+                        result.changed |= simplifySliceReassembly(*graph, options_.threads, keepDeclared, options_.p8Slice);
+                        break;
                     case Step::State:
                         result.changed |= optimizeState(*graph, options_.threads, stateOptions);
                         break;
@@ -514,6 +557,52 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             (std::string_view(value) == "0" || std::string_view(value) == "1"))
             options.state.splitArrays = std::string_view(value) == "1";
     }
+    const auto applyWordMatchMode = [](WordMatchOptions& wm, std::string_view mode) -> bool {
+        if (mode == "off") {
+            wm.enabled = false;
+            return true;
+        }
+        if (mode == "region") {
+            wm.enabled = true;
+            wm.sharing = WordMatchSharing::Region;
+            wm.concatReduce = false;
+            wm.prefixFactor = false;
+            wm.andLift = true;
+            wm.cubeMin = true;
+            wm.boundarySafe = false;
+            return true;
+        }
+        if (mode == "safe") {
+            wm.enabled = true;
+            wm.sharing = WordMatchSharing::Region;
+            wm.concatReduce = false;
+            wm.prefixFactor = false;
+            wm.andLift = true;
+            wm.cubeMin = false;
+            wm.boundarySafe = true;
+            return true;
+        }
+        if (mode == "legacy") {
+            wm.enabled = true;
+            wm.sharing = WordMatchSharing::Global;
+            wm.concatReduce = true;
+            wm.prefixFactor = true;
+            wm.andLift = true;
+            wm.cubeMin = true;
+            wm.boundarySafe = false;
+            return true;
+        }
+        return false;
+    };
+    if (step == Step::WordMatch) {
+        if (const auto* mode = std::getenv("GRHSIM_WORDMATCH_MODE"); mode && *mode)
+            applyWordMatchMode(options.wordMatch, mode);
+    }
+    if (step == Step::Canonical) {
+        if (const auto* bal = std::getenv("GRHSIM_BALANCE_MUX"); bal &&
+            (std::string_view(bal) == "0" || std::string_view(bal) == "1"))
+            options.canonical.balanceMux = std::string_view(bal) == "1";
+    }
     std::unordered_set<std::string_view> seen;
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');
@@ -535,6 +624,92 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 if (flag != std::end(stateFlags)) {
                     options.state.*flag->second = value == "1";
                     continue;
+                }
+            }
+            if (options.step == Step::Canonical && key == "-balance-mux" && (value == "0" || value == "1")) {
+                options.canonical.balanceMux = value == "1";
+                continue;
+            }
+            if (options.step == Step::P8Interval && (value == "0" || value == "1")) {
+                if (key == "-unit") { options.p8Interval.unitIntervals = value == "1"; continue; }
+                if (key == "-modular") { options.p8Interval.modularRanges = value == "1"; continue; }
+                if (key == "-preserve-histogram") { options.p8Interval.preserveHistogram = value == "1"; continue; }
+            }
+            if (options.step == Step::P8Boolean && (value == "0" || value == "1")) {
+                if (key == "-implication") { options.p8Boolean.compositeImplication = value == "1"; continue; }
+                if (key == "-known-nonzero") { options.p8Boolean.knownNonzero = value == "1"; continue; }
+                if (key == "-mux-factor") { options.p8Boolean.muxFactor = value == "1"; continue; }
+                if (key == "-resub6") { options.p8Boolean.resub6 = value == "1"; continue; }
+            }
+            if (options.step == Step::P8Hold) {
+                if (value == "0" || value == "1") {
+                    if (key == "-h1") { options.p8Hold.h1 = value == "1"; continue; }
+                    if (key == "-h23") { options.p8Hold.h23 = value == "1"; continue; }
+                    if (key == "-preserve-histogram") { options.p8Hold.preserveHistogram = value == "1"; continue; }
+                    if (key == "-zero-cmp-only") { options.p8Hold.zeroCmpOnly = value == "1"; continue; }
+                    if (key == "-wide-only") { options.p8Hold.wideOnly = value == "1"; continue; }
+                    if (key == "-skip-perf") { options.p8Hold.skipPerf = value == "1"; continue; }
+                }
+                if (key == "-max-overrides") {
+                    uint32_t parsed = 0;
+                    const auto res = std::from_chars(value.data(), value.data() + value.size(), parsed);
+                    if (res.ec == std::errc{} && res.ptr == value.data() + value.size() && parsed <= 4) {
+                        options.p8Hold.maxOverrides = parsed;
+                        continue;
+                    }
+                }
+            }
+            if (options.step == Step::P8Slice && (value == "0" || value == "1")) {
+                if (key == "-full") { options.p8Slice.fullReassembly = value == "1"; continue; }
+                if (key == "-partial") { options.p8Slice.partialRunFusion = value == "1"; continue; }
+            }
+            if (options.step == Step::P8Factor) {
+                std::size_t parsed = 0;
+                const auto res = std::from_chars(value.data(), value.data() + value.size(), parsed);
+                if (res.ec == std::errc{} && res.ptr == value.data() + value.size()) {
+                    if (key == "-min-products" && parsed >= 2) { options.p8Factor.minProducts = parsed; continue; }
+                    if (key == "-max-products" && parsed >= 2) { options.p8Factor.maxProducts = parsed; continue; }
+                    if (key == "-min-saving-percent" && parsed <= 100) { options.p8Factor.minSavingPercent = parsed; continue; }
+                    if (key == "-min-net-removed") { options.p8Factor.minNetRemoved = parsed; continue; }
+                }
+            }
+            if (options.step == Step::WordMatch) {
+                if (key == "-mode" && applyWordMatchMode(options.wordMatch, value)) continue;
+                if (key == "-sharing") {
+                    if (value == "global") {
+                        options.wordMatch.sharing = WordMatchSharing::Global;
+                        continue;
+                    }
+                    if (value == "region") {
+                        options.wordMatch.sharing = WordMatchSharing::Region;
+                        continue;
+                    }
+                    if (value == "private") {
+                        options.wordMatch.sharing = WordMatchSharing::Private;
+                        continue;
+                    }
+                }
+                if (value == "0" || value == "1") {
+                    if (key == "-concat-reduce") {
+                        options.wordMatch.concatReduce = value == "1";
+                        continue;
+                    }
+                    if (key == "-prefix-factor") {
+                        options.wordMatch.prefixFactor = value == "1";
+                        continue;
+                    }
+                    if (key == "-and-lift") {
+                        options.wordMatch.andLift = value == "1";
+                        continue;
+                    }
+                    if (key == "-cube-min") {
+                        options.wordMatch.cubeMin = value == "1";
+                        continue;
+                    }
+                    if (key == "-boundary-safe") {
+                        options.wordMatch.boundarySafe = value == "1";
+                        continue;
+                    }
                 }
             }
             if (key == "-top") {

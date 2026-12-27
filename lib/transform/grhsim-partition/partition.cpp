@@ -1,12 +1,14 @@
 #include "transform/grhsim-partition/partition.hpp"
 
 #include "effect-census.hpp"
+#include "state-cut.hpp"
 #include "structure-phases.hpp"
 #include "structure.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
+#include "transform/grhsim-partition/mtask.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "../grhsim-simplify/local-rules.hpp"
@@ -1311,7 +1313,14 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     if (schedule.partitionMode == PartitionMode::EventTwoLayer) {
         if (units.size() >= noUnit)
             throw std::invalid_argument("Too many stage-two partition units");
-        partitionEventNodes(graph, schedule, threads, model, semanticOwnership);
+        const auto* guidePtr = model.sampleCount() ? &model : nullptr;
+        partitionEventNodes(graph, schedule, threads, model.forStructuralPacking(), semanticOwnership, guidePtr);
+        if (schedule.stateCut) {
+            planStateWorkers(graph, schedule, guidePtr);
+        } else {
+            applySelectiveNba(graph, schedule, threads, guidePtr);
+            planMTasks(graph, schedule, guidePtr);
+        }
         if (!schedule.copies.empty()) {
             std::unordered_map<OperationId, Copy*, OperationIdHash> pending;
             for (auto& copy : schedule.copies)

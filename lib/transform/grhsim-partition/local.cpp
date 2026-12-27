@@ -1,4 +1,7 @@
 #include "transform/grhsim-partition/local.hpp"
+#include "transform/grhsim-progsynth/local-synth.hpp"
+#include "transform/grhsim-progsynth/masked-pop-matrix.hpp"
+#include "transform/grhsim-progsynth/segment-tile.hpp"
 
 #include "core/attributes.hpp"
 #include "core/detail/firrtl_provenance.hpp"
@@ -12,6 +15,8 @@
 #include "shape-decisions.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 namespace wolvrix::lib::transform::partition {
 namespace {
@@ -420,10 +425,10 @@ void NodePlanner::planCaches()
             continue;
         const auto region = regionOf(i);
         const auto condition = options_.selects && !rewrite.replacement.valid() && rewrite.expression < 0 &&
-            graph_.opKind(operation) == op::mux
+            !rewrite.hasProgSynth() && graph_.opKind(operation) == op::mux
             ? plan_.canonical(graph_.opOperands(operation).front()) : ValueId{};
         bool firstOperand = true;
-        localOperands(graph_, plan_, operation, rewrite, [&](ValueId operand) {
+        auto recordOperand = [&](ValueId operand) {
             if (std::exchange(firstOperand, false) && condition == operand) {
                 const auto cache = conditionUses.find(region);
                 if (cache != conditionUses.end()) {
@@ -435,7 +440,41 @@ void NodePlanner::planCaches()
             }
             if (persistentOperand(operand) && !constant(operand))
                 loadUses[region].add(operand, i, provenance ? operation : OperationId{});
-        });
+        };
+        if (const auto* dp = plan_.discretePopSum(rewrite)) {
+            for (const auto b : dp->bits) recordOperand(plan_.canonical(b));
+        } else if (const auto* sp = plan_.smallPriority(rewrite)) {
+            for (const auto c : sp->conditions) recordOperand(plan_.canonical(c));
+            recordOperand(plan_.canonical(sp->fallback));
+        } else if (const auto* oh = plan_.ohToUInt(rewrite)) {
+            recordOperand(plan_.canonical(oh->source));
+        } else if (const auto* wb = plan_.wideByteNonZero(rewrite)) {
+            recordOperand(plan_.canonical(wb->source));
+        } else if (const auto* ms = plan_.matrixSimd(rewrite)) {
+            if (rewrite.matrixSimdOutput == 0) {
+                for (const auto sv : ms->sharedVals) recordOperand(plan_.canonical(sv));
+                for (const auto mv : ms->matVals) recordOperand(plan_.canonical(mv));
+            }
+            if (rewrite.matrixSimdOutput >= 0 &&
+                static_cast<std::size_t>(rewrite.matrixSimdOutput) < ms->colResiduals.size()) {
+                for (const auto rv : ms->colResiduals[static_cast<std::size_t>(rewrite.matrixSimdOutput)])
+                    recordOperand(plan_.canonical(rv));
+            }
+        } else if (const auto* pm = plan_.maskedPopMatrix(rewrite)) {
+            // Only cache shared scalar selectors; keep `dataVals` directly addressable in
+            // persistent pools (`grh_storage_0[base + c]`) for direct byte-lane AVX-512 loads.
+            if ((rewrite.maskedPopMatrixOutput & 0x100) != 0) {
+                for (const auto sv : pm->selectors0) recordOperand(plan_.canonical(sv));
+                for (const auto sv : pm->selectors1) recordOperand(plan_.canonical(sv));
+            }
+        } else if (const auto* rt = plan_.reductionTile(rewrite)) {
+            // Keep `sels`, `dataVals`, and `pt.dataVals` directly addressable in contiguous
+            // pools/frame arrays for 64-byte AVX-512 tiled loads (and zero frame bloat!).
+            for (const auto& pt : rt->packedTiles) recordOperand(plan_.canonical(pt.selMask));
+            for (const auto rv : rt->residuals) recordOperand(plan_.canonical(rv));
+        } else {
+            localOperands(graph_, plan_, operation, rewrite, recordOperand);
+        }
     }
     for (const auto& [region, uses] : loadUses) {
         for (const auto& [value, use] : uses.ordered) {
@@ -507,6 +546,23 @@ void NodePlanner::simplifyAndPlanReadsWrites(const AgendaStep<LocalStep>& step)
     }
     if (options_.dead)
         rules_.dropDead();
+    // Module E Phase-2 + Phase-3 local synthesis passes (run strictly after dropDead, before planCaches).
+    if (!positions_.empty()) {
+        // P3E.1 must run BEFORE planLocalDiscreteIdioms so it sees raw `popcount(bitpack(bitAnd(...)))`.
+        progsynth::planLocalMaskedPopMatrix(graph_, node_, boundaries_, positions_, guards_, epochs_,
+                                            visible_, retainedDecoderValues_, decoderRows_, plan_, stats_);
+        progsynth::planLocalDiscreteIdioms(graph_, node_, boundaries_, positions_, guards_, epochs_,
+                                           visible_, retainedDecoderValues_, decoderRows_, plan_, stats_);
+        progsynth::planLocalOhToUInt(graph_, node_, boundaries_, positions_, guards_, epochs_,
+                                     visible_, retainedDecoderValues_, decoderRows_, plan_, stats_);
+        progsynth::planLocalWideByteNonZero(graph_, node_, boundaries_, positions_, guards_, epochs_,
+                                            visible_, retainedDecoderValues_, decoderRows_, plan_, stats_);
+        progsynth::planLocalMatrixSimd(graph_, node_, boundaries_, positions_, guards_, epochs_,
+                                       visible_, retainedDecoderValues_, decoderRows_, plan_, stats_);
+        // P3E.4 runs AFTER planLocalMatrixSimd to tile giant segmented/unsegmented masked-OR trees.
+        progsynth::planLocalReductionTile(graph_, node_, boundaries_, positions_, guards_, epochs_,
+                                          visible_, retainedDecoderValues_, decoderRows_, plan_, stats_);
+    }
     if (options_.loads || options_.selects) {
         const Action caches{planCachesAction, alwaysLegal, alwaysWorthwhile,
                             [&](const Node&) { planCaches(); }};
@@ -546,6 +602,18 @@ LocalStats& LocalStats::operator+=(const LocalStats& rhs)
     rowReadsElided += rhs.rowReadsElided;
     projectedReads += rhs.projectedReads;
     aggregateWrites += rhs.aggregateWrites;
+    discretePopSums += rhs.discretePopSums;
+    smallPriorities += rhs.smallPriorities;
+    ohToUInts += rhs.ohToUInts;
+    wideByteNonZeros += rhs.wideByteNonZeros;
+    wideByteNonZeroLanes += rhs.wideByteNonZeroLanes;
+    matrixSimds += rhs.matrixSimds;
+    matrixSimdOutputs += rhs.matrixSimdOutputs;
+    sharedPermMatrices += rhs.sharedPermMatrices;
+    maskedPopMatrices += rhs.maskedPopMatrices;
+    maskedPopMatrixOutputs += rhs.maskedPopMatrixOutputs;
+    reductionTiles += rhs.reductionTiles;
+    reductionTileTerms += rhs.reductionTileTerms;
     return *this;
 }
 
@@ -576,6 +644,18 @@ LocalPlan buildLocalPlan(const Graph& graph, const Schedule& schedule,
         } else {
             plan.byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
         }
+    }
+    if (const char* logEnv = std::getenv("GRHSIM_PROGSYNTH_LOG_STATS");
+        logEnv && std::string_view(logEnv) == "1") {
+        std::fprintf(stderr,
+                     "[grhsim-progsynth local] discretePopSums=%zu smallPriorities=%zu ohToUInts=%zu "
+                     "wideByteNonZeros=%zu (lanes=%zu) matrixSimds=%zu (outputs=%zu, sharedPerm=%zu) "
+                     "maskedPopMatrices=%zu (outputs=%zu) reductionTiles=%zu (terms=%zu)\n",
+                     plan.stats.discretePopSums, plan.stats.smallPriorities, plan.stats.ohToUInts,
+                     plan.stats.wideByteNonZeros, plan.stats.wideByteNonZeroLanes,
+                     plan.stats.matrixSimds, plan.stats.matrixSimdOutputs, plan.stats.sharedPermMatrices,
+                     plan.stats.maskedPopMatrices, plan.stats.maskedPopMatrixOutputs,
+                     plan.stats.reductionTiles, plan.stats.reductionTileTerms);
     }
     return plan;
 }

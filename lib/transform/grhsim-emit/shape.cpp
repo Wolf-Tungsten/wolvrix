@@ -11,6 +11,9 @@
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-progsynth/idiom-emit.hpp"
+#include "transform/grhsim-progsynth/masked-pop-matrix.hpp"
+#include "transform/grhsim-progsynth/segment-tile.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "slang/numeric/SVInt.h"
@@ -460,6 +463,19 @@ static std::string changeCode(bool bytes, const std::string& target, const std::
     return code;
 }
 
+static bool simpleLvalue(std::string_view text) {
+    if (text.empty() || (!std::isalpha(static_cast<unsigned char>(text.front())) && text.front() != '_'))
+        return false;
+    int depth = 0;
+    for (const unsigned char ch : text) {
+        if (ch == '[') ++depth;
+        else if (ch == ']') {
+            if (--depth < 0) return false;
+        } else if (ch != '_' && ch != '.' && !std::isalnum(ch)) return false;
+    }
+    return depth == 0;
+}
+
 std::string Lowering::publish(ValueId id, std::string_view expr, int32_t expressionWidth,
                               bool borrowedArray) const {
     const auto destination = storage(id, true);
@@ -476,9 +492,21 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
     const bool inRange = expressionWidth >= 0 && expressionWidth <= type.width &&
                          type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64;
     const auto normalized = inRange ? cast(uintType(type.width), expr) : clean(expr, type);
+    const bool wideByteBitInt = !borrowedArray && type.kind == ValueType::Logic && type.shape.empty() &&
+        type.domain == LogicDomain::TwoState && type.width > 128 && !largeWidth(type.width) &&
+        type.width % 8 == 0 && !observed;
+    const auto wideBytes = wideByteBitInt ? number(type.width / 8) : std::string{};
+    const auto wideRef = (wideByteBitInt && simpleLvalue(expr)) ? std::string(expr) : normalized;
+    const auto sameWideType =
+        "std::endian::native == std::endian::little && "
+        "std::is_same_v<std::remove_cvref_t<decltype(next)>, std::remove_cvref_t<decltype(" + destination + ")>>";
     const auto difference = [&] {
         if ((observed || notifyOutput) && type.kind == ValueType::Real)
             return "std::bit_cast<std::uint64_t>(next) != std::bit_cast<std::uint64_t>(" + destination + ")";
+        if (wideByteBitInt)
+            return "([&]() { if constexpr (" + sameWideType + ") return std::memcmp(&next, &" + destination +
+                   ", " + wideBytes + ") != 0; else return static_cast<std::remove_cvref_t<decltype(" +
+                   destination + ")>>(next) != " + destination + "; })()";
         return borrowedArray
             ? "!std::equal(next, next + " + destination + ".size(), " + destination + ".begin())"
             : "next != " + destination;
@@ -486,7 +514,11 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
     const auto store = [&] {
         auto code = borrowedArray
             ? "std::copy(next, next + " + destination + ".size(), " + destination + ".begin());\n"
-            : destination + " = next;\n";
+            : wideByteBitInt
+                ? "if constexpr (" + sameWideType + ") std::memcpy(&" + destination +
+                  ", &next, " + wideBytes + "); else " + destination +
+                  " = static_cast<std::remove_cvref_t<decltype(" + destination + ")>>(next);\n"
+                : destination + " = next;\n";
         if (observed) code += publishOutputs(*publication, "next", type);
         return code;
     };
@@ -503,10 +535,12 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                    guarded(difference(), (countChange ? std::string("grh_count_changed = true;\n") :
                                           std::string{}) + store()) + "}\n";
         if (countChange)
-            return "{\nconst auto& next = " + normalized + ";\n"
+            return "{\nconst auto& next = " + wideRef + ";\n"
                    "grh_count_changed |= " + difference() + ";\n" + store() + "}\n";
         if (borrowedArray)
             return "{\nconst auto* next = " + normalized + ";\n" + store() + "}\n";
+        if (wideByteBitInt)
+            return "{\nconst auto& next = " + wideRef + ";\n" + store() + "}\n";
         return destination + " = " + normalized + ";\n";
     };
     const auto maskedStore = [&](const std::string& updates, bool filtered = false) {
@@ -542,7 +576,8 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
                                    std::string{}) + store() + notify) + "}\n";
     }
     const auto& valueRow = activity_.values[boundary->second];
-    if (valueRow.fallback == partition::noNode && valueRow.words.empty() && !valueRow.eventResample && !notifyOutput)
+    const bool needsActivity = activity_.valueNeedsActivity(boundary->second);
+    if (!needsActivity && !valueRow.eventResample && !notifyOutput)
         return plainStore();
     if (phase_ == Phase::Compute && node_ != partition::noNode) {
         const auto scalar = useScalarPublication(type, observed);
@@ -554,22 +589,26 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         }
         std::string updates;
         if (valueRow.fallback != partition::noNode) {
-            const auto row = valueRow.fallback;
-            const auto flag = "grh_value_changed_" + number(row);
-            if (coalescesPublication(valuePublications_, row)) {
-                std::size_t repeatedAttempts = 0;
-                if (activity_.eventTwoLayer && activity_.dynamicCounts)
-                    for (const auto& word : activity_.valueFallbacks[row].words)
-                        repeatedAttempts += std::popcount(word.mask);
-                updates = deferPublication(flag, scalar ? "change_mask != 0" : "", repeatedAttempts);
-            } else {
-                updates = activity_.valueTableChanged(row, node_);
-                if (scalar) updates = guarded("change_mask != 0", updates);
+            if (activity_.fallbackHasLiveConsumers(valueRow.fallback)) {
+                const auto row = valueRow.fallback;
+                const auto flag = "grh_value_changed_" + number(row);
+                if (coalescesPublication(valuePublications_, row)) {
+                    std::size_t repeatedAttempts = 0;
+                    if (activity_.eventTwoLayer && activity_.dynamicCounts)
+                        for (const auto& word : activity_.valueFallbacks[row].words)
+                            repeatedAttempts += std::popcount(word.mask);
+                    updates = deferPublication(flag, scalar ? "change_mask != 0" : "", repeatedAttempts);
+                } else {
+                    updates = activity_.valueTableChanged(row, node_);
+                    if (scalar) updates = guarded("change_mask != 0", updates);
+                }
             }
         } else {
             const auto aggregates = valueRow.readsProducer ? std::span<const ActivityPlan::WordMask>{} : aggregatedWords_;
             const auto filter = activity_.valueFilters.find(boundary->second);
-            for (const auto& row : valueRow.words) {
+            for (const auto& rawRow : valueRow.words) {
+                const auto row = activity_.effectiveWordMask(rawRow);
+                if (!row.mask) continue;
                 if (filter != activity_.valueFilters.end())
                     updates += activity_.publishFiltered(filter->second, row, node_, aggregates, frame_);
                 else
@@ -586,7 +625,7 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         }
         if (notifyOutput) updates += activity_.dirtyOutputValue(id, false, scalar ? "change_mask" : "");
         if (scalar) return maskedStore(updates, activity_.valueFilters.contains(boundary->second));
-        return "{\nconst auto& next = " + normalized + ";\nif (" + difference() + ") {\n" +
+        return "{\nconst auto& next = " + wideRef + ";\nif (" + difference() + ") {\n" +
                (activity_.valueFilters.contains(boundary->second) ? "const auto grh_diff = next ^ " + destination + ";\n" : "") +
                (countChange ? std::string("grh_count_changed = true;\n") : std::string{}) +
                store() + updates + "}\n}\n";
@@ -699,19 +738,6 @@ static bool scalarConcat(const Graph& graph, std::span<const ValueId> args, cons
     return offset == type.width;
 }
 
-static bool simpleLvalue(std::string_view text) {
-    if (text.empty() || (!std::isalpha(static_cast<unsigned char>(text.front())) && text.front() != '_'))
-        return false;
-    int depth = 0;
-    for (const unsigned char ch : text) {
-        if (ch == '[') ++depth;
-        else if (ch == ']') {
-            if (--depth < 0) return false;
-        } else if (ch != '_' && ch != '.' && !std::isalnum(ch)) return false;
-    }
-    return depth == 0;
-}
-
 std::string Lowering::pure(OperationId op, ValueId result, const partition::LocalMember* local) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
@@ -721,6 +747,139 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
     const auto publishResult = [&](std::string expr) {
         return publish(result, expr, local ? local->expressionWidth : -1);
     };
+    if (const auto* dp = local && localPlan_ ? localPlan_->discretePopSum(*local) : nullptr) {
+        std::vector<std::string> terms;
+        terms.reserve(dp->bits.size());
+        for (const auto b : dp->bits) terms.push_back(value(b));
+        return publishResult(progsynth::emitBalancedSumExpr(terms, dp->resultWidth));
+    }
+    if (const auto* sp = local && localPlan_ ? localPlan_->smallPriority(*local) : nullptr) {
+        std::vector<std::string> conds;
+        conds.reserve(sp->conditions.size());
+        for (const auto c : sp->conditions) conds.push_back(value(c));
+        return publishResult(progsynth::emitSmallPriorityTernaryExpr(
+            conds, value(sp->fallback), uintType(sp->resultWidth)));
+    }
+    if (const auto* oh = local && localPlan_ ? localPlan_->ohToUInt(*local) : nullptr) {
+        const auto srcMask = oh->sourceWidth == 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << oh->sourceWidth) - 1ULL);
+        const char* fn = oh->sourceWidth <= 32 ? "grh_progsynth_ohtouint_u32" : "grh_progsynth_ohtouint_u64";
+        const char* argTy = oh->sourceWidth <= 32 ? "std::uint32_t" : "std::uint64_t";
+        return publishResult(std::string(fn) + "(static_cast<" + argTy + ">(static_cast<std::uint64_t>(" +
+                             value(oh->source) + ") & " + hexWord(srcMask) + "))");
+    }
+    if (const auto* wb = local && localPlan_ ? localPlan_->wideByteNonZero(*local) : nullptr) {
+        const auto wbId = static_cast<std::uint32_t>(local->wideByteNonZero);
+        const bool isFirst = (local->wideByteNonZeroLane & 0x100) != 0;
+        const auto lane = static_cast<std::uint32_t>(local->wideByteNonZeroLane & 0xFF);
+        const std::string mv = "grh_ps_wbnz_" + number(wbId);
+        std::string prefix;
+        if (isFirst) {
+            prefix = "const std::uint64_t " + mv + " = grh_progsynth_wide_byte_nz_mask(&(" +
+                     value(wb->source) + "), " + number(wb->byteBase) + "U, " +
+                     number(wb->byteCount) + "U);\n";
+        }
+        return prefix + publishResult("static_cast<std::uint8_t>((" + mv + " >> " + number(lane) + "U) & 1U)");
+    }
+    if (const auto* ms = local && localPlan_ ? localPlan_->matrixSimd(*local) : nullptr) {
+        const auto msId = static_cast<std::uint32_t>(local->matrixSimd);
+        const auto outIdx = static_cast<std::uint32_t>(local->matrixSimdOutput);
+        const std::string outArr = "grh_ps_mat_" + number(msId);
+        std::string prefix;
+        if (outIdx == 0) {
+            const std::size_t nR = ms->numRows;
+            const std::size_t nC = ms->numCols;
+            prefix = "alignas(64) std::uint8_t " + outArr + "[" + number(nC) + "];\n{\n";
+            if (ms->sharedContigState && ms->sharedPerm.size() == nR) {
+                const auto& st = states_.at(ms->sharedContigState);
+                prefix += "alignas(32) static constexpr std::uint8_t " + outArr + "_perm[" + number(nR) + "] = {";
+                for (std::size_t i = 0; i < nR; ++i) {
+                    if (i) prefix += ",";
+                    prefix += number(ms->sharedPerm[i]);
+                }
+                prefix += "};\nalignas(32) std::uint8_t " + outArr + "_sh[" + number(nR) + "];\n";
+                prefix += "grh_progsynth_load_perm_u8(&" + st.member + "[" + number(ms->sharedContigBase) + "], " +
+                          outArr + "_perm, " + outArr + "_sh, " + number(nR) + "U);\n";
+            } else {
+                prefix += "alignas(32) const std::uint8_t " + outArr + "_sh[" + number(nR) + "] = {";
+                for (std::size_t i = 0; i < nR; ++i) {
+                    if (i) prefix += ",";
+                    const auto vExpr = value(ms->sharedVals[i]);
+                    prefix += ms->sharedInverts[i]
+                        ? ("static_cast<std::uint8_t>(((" + vExpr + ") & 1U) == 0U)")
+                        : ("static_cast<std::uint8_t>(" + vExpr + ")");
+                }
+                prefix += "};\n";
+            }
+            prefix += "alignas(64) const std::uint8_t " + outArr + "_m[" + number(nR * nC) + "] = {";
+            for (std::size_t k = 0; k < nR * nC; ++k) {
+                if (k) prefix += ",";
+                const auto vExpr = value(ms->matVals[k]);
+                prefix += (!ms->sharedSelects && ms->matInverts[k])
+                    ? ("static_cast<std::uint8_t>(((" + vExpr + ") & 1U) == 0U)")
+                    : ("static_cast<std::uint8_t>(" + vExpr + ")");
+            }
+            prefix += "};\n";
+            if (ms->sharedSelects) {
+                const char* fn = ms->isDot1b ? "grh_progsynth_mat_dot1b_u8" : "grh_progsynth_mat_mux1h_u8";
+                prefix += std::string(fn) + "(" + outArr + "_sh, " + outArr + "_m, " + outArr + ", " +
+                          number(nR) + "U, " + number(nC) + "U);\n}\n";
+            } else {
+                prefix += "grh_progsynth_mat_shared_data_u8(" + outArr + "_sh, " + outArr + "_m, " + outArr + ", " +
+                          number(nR) + "U, " + number(nC) + "U, " + (ms->isDot1b ? "true" : "false") + ");\n}\n";
+            }
+        }
+        std::string resExpr = outArr + "[" + number(outIdx) + "]";
+        for (const auto rv : ms->colResiduals[outIdx])
+            resExpr = "(" + resExpr + " | static_cast<std::uint8_t>(" + value(rv) + "))";
+        const std::uint32_t maskBits = (1U << ms->colWidths[outIdx]) - 1U;
+        return prefix + publishResult("static_cast<std::uint8_t>((" + resExpr + ") & " + number(maskBits) + "U)");
+    }
+    if (const auto* pm = local && localPlan_ ? localPlan_->maskedPopMatrix(*local) : nullptr) {
+        const auto pmId = static_cast<std::uint32_t>(local->maskedPopMatrix);
+        const bool isFirst = (local->maskedPopMatrixOutput & 0x100) != 0;
+        const auto outIdx = static_cast<std::uint32_t>(local->maskedPopMatrixOutput & 0xFF);
+        std::string prefix;
+        if (isFirst) {
+            std::vector<std::string> s0, s1, dv;
+            s0.reserve(pm->selectors0.size());
+            for (const auto v : pm->selectors0) s0.push_back(value(v));
+            s1.reserve(pm->selectors1.size());
+            for (const auto v : pm->selectors1) s1.push_back(value(v));
+            dv.reserve(pm->dataVals.size());
+            for (const auto v : pm->dataVals) dv.push_back(value(v));
+            prefix = progsynth::emitMaskedPopMatrix(pmId, *pm, s0, s1, dv);
+        }
+        const std::uint32_t maskBits = pm->outputWidths[outIdx] >= 32 ? ~0U : ((1U << pm->outputWidths[outIdx]) - 1U);
+        return prefix + publishResult("static_cast<std::uint8_t>(grh_ps_popm_" + number(pmId) + "[" +
+                                      number(outIdx) + "] & " + number(maskBits) + "U)");
+    }
+    if (const auto* rt = local && localPlan_ ? localPlan_->reductionTile(*local) : nullptr) {
+        auto tileDataExpr = [&](std::size_t idx, const auto& refs, const auto& vals) -> std::string {
+            if (idx < refs.size() && refs[idx].state) {
+                std::string expr = states_.at(refs[idx].state).member;
+                for (const auto coord : refs[idx].indices) expr += "[" + number(coord) + "]";
+                return expr;
+            }
+            return value(vals[idx]);
+        };
+        std::vector<std::string> se, de, pme, re;
+        se.reserve(rt->sels.size());
+        for (const auto v : rt->sels) se.push_back(value(v));
+        de.reserve(rt->dataVals.size());
+        for (std::size_t k = 0; k < rt->dataVals.size(); ++k)
+            de.push_back(tileDataExpr(k, rt->dataStateRefs, rt->dataVals));
+        re.reserve(rt->residuals.size());
+        for (const auto v : rt->residuals) re.push_back(value(v));
+        std::vector<std::vector<std::string>> pde(rt->packedTiles.size());
+        pme.reserve(rt->packedTiles.size());
+        for (std::size_t t = 0; t < rt->packedTiles.size(); ++t) {
+            pme.push_back(value(rt->packedTiles[t].selMask));
+            pde[t].reserve(rt->packedTiles[t].dataVals.size());
+            for (std::size_t a = 0; a < rt->packedTiles[t].dataVals.size(); ++a)
+                pde[t].push_back(tileDataExpr(a, rt->packedTiles[t].dataStateRefs, rt->packedTiles[t].dataVals));
+        }
+        return publishResult(progsynth::emitLocalReductionTile(*rt, se, de, pme, pde, re));
+    }
     if (local && local->replacement)
         return publishResult(value(local->replacement));
     if (const auto* expression = local && localPlan_ ? localPlan_->expression(*local) : nullptr) {
@@ -751,7 +910,118 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         case grh::op::bitOr: return publishResult("(" + project(0) + " | " + project(1) + ")");
         case grh::op::bitXor: return publishResult("(" + project(0) + " ^ " + project(1) + ")");
         case grh::op::bitXnor: return publishResult("~(" + project(0) + " ^ " + project(1) + ")");
+        case grh::op::reduceOr:
+        case grh::op::reduceNor:
+        case grh::op::reduceAnd:
+        case grh::op::reduceNand:
+        case grh::op::reduceXor:
+        case grh::op::reduceXnor: {
+            const bool isXor = expression->kind == grh::op::reduceXor || expression->kind == grh::op::reduceXnor;
+            const bool isAnd = expression->kind == grh::op::reduceAnd || expression->kind == grh::op::reduceNand;
+            const bool invert = expression->kind == grh::op::reduceNor || expression->kind == grh::op::reduceNand ||
+                                expression->kind == grh::op::reduceXnor;
+            const std::string_view opSym = isXor ? " ^ " : (isAnd ? " & " : " | ");
+            const std::string_view cmpSym = invert ? " == 0" : " != 0";
+            constexpr std::size_t kChunk = 16;
+            const auto& parts = expression->parts;
+            auto joinTerms = [&](std::size_t begin, std::size_t end) {
+                std::string expr;
+                for (std::size_t i = begin; i < end; ++i) {
+                    if (i > begin) expr += opSym;
+                    expr += "static_cast<std::uint32_t>(" + value(parts[i].value) + ")";
+                }
+                return expr;
+            };
+            if (parts.size() <= kChunk) {
+                return publishResult("((" + joinTerms(0, parts.size()) + ") & 1U)" + std::string(cmpSym));
+            }
+            std::string code = "{\n";
+            std::vector<std::string> level;
+            const std::size_t numChunks = (parts.size() + kChunk - 1) / kChunk;
+            level.reserve(numChunks);
+            for (std::size_t c = 0; c < numChunks; ++c) {
+                const auto name = "grh_red_" + number(c);
+                const auto end = std::min(parts.size(), (c + 1) * kChunk);
+                code += "const std::uint32_t " + name + " = " + joinTerms(c * kChunk, end) + ";\n";
+                level.push_back(name);
+            }
+            std::size_t gen = 0;
+            while (level.size() > kChunk) {
+                std::vector<std::string> nextLevel;
+                const std::size_t nextChunks = (level.size() + kChunk - 1) / kChunk;
+                nextLevel.reserve(nextChunks);
+                for (std::size_t c = 0; c < nextChunks; ++c) {
+                    const auto name = "grh_red_l" + number(gen) + "_" + number(c);
+                    const auto end = std::min(level.size(), (c + 1) * kChunk);
+                    std::string expr;
+                    for (std::size_t i = c * kChunk; i < end; ++i) {
+                        if (i > c * kChunk) expr += opSym;
+                        expr += level[i];
+                    }
+                    code += "const std::uint32_t " + name + " = " + expr + ";\n";
+                    nextLevel.push_back(name);
+                }
+                level = std::move(nextLevel);
+                ++gen;
+            }
+            std::string finalExpr;
+            for (std::size_t i = 0; i < level.size(); ++i) {
+                if (i > 0) finalExpr += opSym;
+                finalExpr += level[i];
+            }
+            code += publishResult("((" + finalExpr + ") & 1U)" + std::string(cmpSym));
+            return code + "}\n";
+        }
         case grh::op::mux: {
+            if (expression->readLow != 0) {
+                auto emitArm = [&](int32_t armTag, ValueId armVal, const std::string& outName) {
+                    ValueNames innerLocals;
+                    if (locals_) innerLocals = *locals_;
+                    std::string decls;
+                    std::vector<OperationId> mffcOps;
+                    for (const auto& part : expression->parts) {
+                        if (part.low != armTag) continue;
+                        const auto mffcOp = graph_.valueDef(part.value);
+                        const auto mffcType = storageType(graph_, part.value, elements_);
+                        const auto tmpName = "grh_sh_" + number(part.value.index);
+                        innerLocals[part.value] = tmpName;
+                        decls += privateType(mffcType) + " " + tmpName + "{};\n";
+                        mffcOps.push_back(mffcOp);
+                    }
+                    Lowering inner = *this;
+                    inner.locals_ = &innerLocals;
+                    std::string body;
+                    for (const auto mffcOp : mffcOps) {
+                        const auto tmpRes = graph_.opResults(mffcOp).front();
+                        const auto asmName = "grh_sh_asm_" + number(mffcOp.index);
+                        if (auto assembly = inner.assembly(mffcOp, asmName)) {
+                            body += "{\n" + assembly->type + " " + asmName + " = " + assembly->initial + ";\n";
+                            for (const auto& step : assembly->steps) body += step;
+                            body += inner.publish(tmpRes, asmName) + "}\n";
+                        } else {
+                            body += inner.pure(mffcOp, tmpRes, nullptr);
+                        }
+                    }
+                    return decls + body + outName + " = " + inner.value(armVal) + ";\n";
+                };
+                const auto outName = "grh_sh_out_" + number(result.index);
+                if (expression->readLow == 3) {
+                    return "{\n" + privateType(type) + " " + outName + "{};\n" +
+                           "if (" + predicate(expression->condition) + ") {\n" +
+                           emitArm(1, expression->array, outName) +
+                           "} else {\n" +
+                           emitArm(2, expression->priorityFallback, outName) +
+                           "}\n" + publishResult(outName) + "}\n";
+                }
+                const std::string condExpr = expression->readLow == 1
+                    ? predicate(expression->condition)
+                    : ("!(" + predicate(expression->condition) + ")");
+                return "{\n" + privateType(type) + " " + outName + "{};\n" +
+                       "if (" + condExpr + ") {\n" +
+                       emitArm(1, expression->array, outName) +
+                       "} else {\n" + outName + " = " + value(expression->priorityFallback) + ";\n}\n" +
+                       publishResult(outName) + "}\n";
+            }
             if (expression->priorityFallback) {
                 std::string terms;
                 for (const auto& part : expression->parts) {
@@ -1027,6 +1297,28 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                 const auto def = graph_.valueDef(v);
                 return def && graph_.opKind(def) == grh::op::constant;
             })) {
+            if (type.width > 0 && type.width <= 64) {
+                const std::uint64_t valMask = UINT64_MAX >> (64 - type.width);
+                std::vector<std::uint64_t> cVals;
+                std::vector<std::string> cSpellings;
+                cVals.reserve(args.size() - 1);
+                cSpellings.reserve(args.size() - 1);
+                bool allTwoStateU64 = true;
+                for (size_t i = 1; i < args.size(); ++i) {
+                    const auto bits = simplify::logicConstant(graph_, args[i]);
+                    if (!bits || bits->hasUnknown() || bits->getBitWidth() > 64) {
+                        allTwoStateU64 = false;
+                        break;
+                    }
+                    cVals.push_back(bits->getRawPtr()[0] & valMask);
+                    cSpellings.push_back(operand(i));
+                }
+                if (allTwoStateU64) {
+                    if (auto folded = progsynth::tryEmitFoldedOneHotMuxConst(
+                            select, operandType(0).width, word, zero, cVals, cSpellings))
+                        return publishResult(*folded);
+                }
+            }
             std::string table = "{\nstatic constexpr " + word + " choices[] = {";
             for (size_t i = 1; i < args.size(); ++i) table += cast(word, operand(i)) + ",";
             return table + "};\n" + lookup("choices", "") + "}\n";
@@ -1216,6 +1508,64 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
         if (kind == grh::op::concat && scalarConcat(graph_, args, type, elements_, [](auto&&...) {}))
             return std::nullopt;
         const auto representation = kind == grh::op::concat ? planConcat(graph_, args, type, elements_) : Concat::Flat;
+        // Fast little-endian byte-aligned _BitInt concat (e.g. 17136b/17808b DPI vectors & 72b structs):
+        // store each byte-aligned leaf directly into reinterpret_cast<std::uint8_t*>(&bits) + byteOff,
+        // eliminating _BitInt(144..17808) PairTree shift chains and multi-KB stack spills!
+        if (kind == grh::op::concat && type.shape.empty() && type.kind == ValueType::Logic &&
+            type.domain == LogicDomain::TwoState && type.width > 64 && !largeWidth(type.width) &&
+            type.width % 8 == 0 && args.size() >= 2 &&
+            std::ranges::all_of(args, [&](ValueId arg) {
+                const auto lt = storageType(graph_, arg, elements_);
+                return lt.shape.empty() && lt.kind == ValueType::Logic &&
+                       lt.domain == LogicDomain::TwoState && lt.width > 0 && lt.width % 8 == 0 &&
+                       !largeWidth(lt.width);
+            })) {
+            std::string fastBody = "auto* const grh_bp = reinterpret_cast<std::uint8_t*>(&" + bits + ");\n";
+            int32_t byteOff = 0;
+            for (auto it = args.rbegin(); it != args.rend(); ++it) {
+                const auto arg = *it;
+                const auto w = graph_.valueWidth(arg);
+                const auto nbytes = w / 8;
+                if (const auto cst = simplify::logicConstant(graph_, arg);
+                    cst && !cst->hasUnknown() && cst->countOnes() == 0) {
+                    byteOff += nbytes;
+                    continue;
+                }
+                const auto vExpr = value(arg);
+                if (w == 8) {
+                    fastBody += "grh_bp[" + number(byteOff) + "] = static_cast<std::uint8_t>(" + vExpr + ");\n";
+                } else if (w <= 64) {
+                    const auto uType = uintType(w);
+                    fastBody += "{ const " + uType + " grh_v = static_cast<" + uType + ">(" + vExpr +
+                                "); std::memcpy(grh_bp + " + number(byteOff) + ", &grh_v, " + number(nbytes) + "); }\n";
+                } else if (simpleLvalue(vExpr) && storageType(graph_, arg, elements_).width == w) {
+                    fastBody += "std::memcpy(grh_bp + " + number(byteOff) + ", &" + vExpr + ", " +
+                                number(nbytes) + ");\n";
+                } else {
+                    const auto uType = uintType(w, true);
+                    fastBody += "{ const " + uType + " grh_v = static_cast<" + uType + ">(" + vExpr +
+                                "); std::memcpy(grh_bp + " + number(byteOff) + ", &grh_v, " + number(nbytes) + "); }\n";
+                }
+                byteOff += nbytes;
+            }
+            std::string slowBody;
+            int32_t bitOff = 0;
+            for (auto it = args.rbegin(); it != args.rend(); ++it) {
+                const auto arg = *it;
+                const auto w = graph_.valueWidth(arg);
+                if (const auto cst = simplify::logicConstant(graph_, arg);
+                    cst && !cst->hasUnknown() && cst->countOnes() == 0) {
+                    bitOff += w;
+                    continue;
+                }
+                slowBody += bits + " |= " + cast(wide, value(arg)) + " << " + number(bitOff) + ";\n";
+                bitOff += w;
+            }
+            assembly.steps.push_back(
+                "if constexpr (std::endian::native == std::endian::little) {\n" + fastBody +
+                "} else {\n" + slowBody + "}\n");
+            return assembly;
+        }
         if (representation == Concat::PairTree) {
             // Build at the width of each pair. A flat chain would shift and
             // OR a full-width value for every input, stressing the optimizer.
@@ -1421,8 +1771,81 @@ std::string Lowering::writeNotification(OperationId op, const StateShape& state,
                         activity_.eventTwoLayer ? aggregatedWords_ : std::span<const ActivityPlan::WordMask>{}, frame_, op));
 }
 
+namespace {
+
+partition::CommitKind resolveCommitKind(const ActivityPlan& activity, const StateShape& state,
+                                        bool nba, bool isSparseNba) {
+    if (const auto* entry = activity.transfer(state.index)) {
+        if (nba || isSparseNba) {
+            throw std::logic_error(
+                "Exported state #" + number(state.index) +
+                " cannot also be lowered through NBA/sparse-NBA (CommitKind overlap violation)");
+        }
+        const bool isScalar = state.type.shape.empty();
+        if (isScalar && entry->pending.empty()) {
+            throw std::logic_error(
+                "ExportScalar state #" + number(state.index) + " missing pending buffer");
+        }
+        if (!isScalar && !entry->pending.empty()) {
+            throw std::logic_error(
+                "ExportArray state #" + number(state.index) + " unexpectedly assigned scalar pending buffer");
+        }
+        return isScalar ? partition::CommitKind::ExportScalar
+                        : partition::CommitKind::ExportArray;
+    }
+    return (nba || isSparseNba) ? partition::CommitKind::LocalNba
+                                : partition::CommitKind::LocalInPlace;
+}
+
+} // namespace
+
+std::string Lowering::lowerSparseStage(OperationId op, std::string_view nextExpr, std::string_view addedVar,
+                                       std::uint64_t dirtyBit, bool allowChangeFilter, bool omitFireGuard) const {
+    const auto args = graph_.opOperands(op);
+    const auto declaration = partition::stateDeclaration(graph_, op);
+    const auto& state = states_.at(declaration);
+    (void)resolveCommitKind(activity_, state, /*nba=*/false, /*isSparseNba=*/true);
+    const bool masked = partition::shape_detail::needsWriteMask(graph_, op, state.type, false);
+    const std::size_t dataSlot = partition::shape_detail::dataOperand(graph_, op);
+    const auto data = value(args[dataSlot]);
+    const auto leaf = leafType(state.type);
+    const auto maskValue = masked ? value(args.back()) : std::string{};
+    std::string guard;
+    if (!omitFireGuard) addPredicate(guard, condition(value(args[0])), false);
+    if (!simplify::constantEnable(graph_, args[1])) addPredicate(guard, condition(value(args[1])), false);
+    if (masked) addPredicate(guard, condition(maskValue), false);
+    const auto replacement = masked
+        ? "((" + state.member + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
+        : data;
+    std::string body = "const auto grh_next = " + clean(replacement, leaf) + ";\n";
+    const std::string stageAssign = std::string(nextExpr) + " = grh_next;\n" +
+        std::string(addedVar) + " |= UINT64_C(" + std::to_string(dirtyBit) + ");\n";
+    if (allowChangeFilter)
+        body += guarded("grh_next != " + state.member, stageAssign);
+    else
+        body += stageAssign;
+    return scoped(guard, body);
+}
+
+std::string Lowering::lowerSparseCommit(OperationId op, std::string_view nextExpr, bool changeFiltered) const {
+    const auto declaration = partition::stateDeclaration(graph_, op);
+    const auto& state = states_.at(declaration);
+    (void)resolveCommitKind(activity_, state, /*nba=*/false, /*isSparseNba=*/true);
+    const auto notify = writeNotification(op, state, /*nba=*/true);
+    if (changeFiltered) {
+        return "{\n" + state.member + " = " + std::string(nextExpr) + ";\n" + notify + "}\n";
+    }
+    return "{\nconst auto next = " + std::string(nextExpr) + ";\n" +
+           guarded("next != " + state.member, state.member + " = next;\n" + notify) + "}\n";
+}
+
 Statement Lowering::commitWrite(OperationId op, const std::string& candidate) const {
     const auto& state = states_.at(partition::stateDeclaration(graph_, op));
+    const auto commitKind = resolveCommitKind(activity_, state, /*nba=*/false, /*isSparseNba=*/false);
+    if (commitKind == partition::CommitKind::ExportArray) {
+        throw std::logic_error(
+            "ExportArray state #" + number(state.index) + " cannot use scalar commitWrite");
+    }
     const auto diff = activity_.stateFilters.contains(state.index)
         ? "const auto grh_diff = " + candidate + " ^ " + state.member + ";\n" : "";
     const auto flag = publications_ ? publications_->change(op, frame_) : std::string{};
@@ -1430,9 +1853,11 @@ Statement Lowering::commitWrite(OperationId op, const std::string& candidate) co
     const bool branchless = !sampling_ && partition::useBranchlessCommitWrite(
         graph_, op, state.type, activity_, state.index, node_, deferred);
     Statement statement{};
-    if (const auto* entry = activity_.transfer(state.index)) {
+    if (commitKind == partition::CommitKind::ExportScalar) {
+        const auto* entry = activity_.transfer(state.index);
         statement.code = guarded(candidate + " != " + state.member,
             assignment(entry->pending, candidate) + entry->dirty + " |= " + entry->bit + ";\n");
+        if (!entry->single) statement.code += "else " + entry->dirty + " &= ~" + entry->bit + ";\n";
     } else if (!branchless) {
         const auto notify = flag.empty() ? writeNotification(op, state, false) : flag + " |= 1U;\n";
         statement.code = notify.empty() ? assignment(state.member, candidate) :
@@ -1473,6 +1898,11 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto args = graph_.opOperands(op);
     const auto declaration = partition::stateDeclaration(graph_, op);
     const auto& state = states_.at(declaration);
+    const auto commitKind = replay ? partition::CommitKind::LocalInPlace
+                                   : resolveCommitKind(activity_, state, nba, /*isSparseNba=*/false);
+    const bool isExportedPhase1 = !replay && candidate.empty() &&
+        (commitKind == partition::CommitKind::ExportScalar ||
+         commitKind == partition::CommitKind::ExportArray);
     const bool latch = kind == sim::op::latchWritePort;
     const bool indexed = kind == sim::op::registerWriteArrayPort || kind == sim::op::registerWriteArrayMaskPort;
     const bool inPlace = activity_.eventTwoLayer && !nba;
@@ -1487,7 +1917,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto maskValue = masked ? operand(args.size() - 1) : std::string{};
     const bool deferred = coalescesPublication(statePublications_, state.index);
     branchlessGuard = branchlessGuard && inPlace && !sampling_ && !sharedEnable && operands.empty() &&
-        canSelectWrite(op, !candidate.empty());
+        !isExportedPhase1 && canSelectWrite(op, !candidate.empty());
     std::string guard;
     const auto appendGuard = [&](std::string predicate) {
         addPredicate(guard, predicate, branchlessGuard);
@@ -1506,19 +1936,28 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto dataStorage = storageType(graph_, args[dataSlot], elements_);
     const auto maskStorage = masked ? storageType(graph_, args.back(), elements_) : LogicalType{};
     const auto preparationWithSample = std::string(preparation) + sampleWrite(declaration);
-    if (const auto* entry = activity_.transfer(state.index); entry && !nba && !replay && candidate.empty()) {
+    if (isExportedPhase1) {
+        const auto* entry = activity_.transfer(state.index);
         const auto mark = entry->dirty + " |= " + entry->bit + ";\n";
         auto code = preparationWithSample;
-        if (!entry->pending.empty()) {
+        if (commitKind == partition::CommitKind::ExportScalar) {
             const auto current = entry->single ? state.member :
                 "((" + entry->dirty + " & " + entry->bit + ") ? " + entry->pending + " : " + state.member + ")";
-            const auto replacement = masked ?
-                "((" + current + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))" : data;
+            const auto maskExpr = leaf.width > 64 ? cast(uintType(leaf.width), maskValue) : "(" + maskValue + ")";
+            const auto dataExpr = leaf.width > 64 ? cast(uintType(leaf.width), data) : "(" + data + ")";
+            const auto replacement = masked
+                ? "((" + current + " & ~" + maskExpr + ") | (" + dataExpr + " & " + maskExpr + "))"
+                : data;
             code += "const auto next = " + clean(replacement, leaf) + ";\n";
             code += guarded("next != " + state.member, assignment(entry->pending, "next") + mark);
             if (!entry->single) code += "else " + entry->dirty + " &= ~" + entry->bit + ";\n";
         } else {
-            const auto& names = activity_.transfers->logs.at(op);
+            const auto logIt = activity_.transfers->logs.find(op);
+            if (logIt == activity_.transfers->logs.end()) {
+                throw std::logic_error(
+                    "ExportArray write port missing transfer log for state #" + number(state.index));
+            }
+            const auto& names = logIt->second;
             for (std::size_t k = enable + 1; k < args.size(); ++k)
                 code += assignment(names[k], operand(k));
             code += names[enable] + " = true;\n" + mark;
@@ -1533,7 +1972,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         if (masked) call += ", " + maskValue + ", " + maskOffset;
         return call + ")";
     };
-    const bool branchless = candidate.empty() && (branchlessGuard || (!nba &&
+    const bool branchless = candidate.empty() && !replay && (branchlessGuard || (!nba &&
         partition::useBranchlessStateWrite(graph_, op, state.type, activity_, state.index, node_, deferred)));
     const auto flag = branchless && publications_ ? publications_->change(op, frame_) : std::string{};
     const auto notify = replay ? std::string("grh_changed = true;\n") : !flag.empty() ? std::string{} : branchless
@@ -1795,7 +2234,8 @@ static std::size_t decoderStride(const DecodeShape& layout) {
 Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t familyId,
                        std::span<const OperationId> members, const DecodeShape& layout,
                        const ActivityPlan& activity, std::size_t activitySlot,
-                       const Graph& graph, const OutputPublications& publications) {
+                       const Graph& graph, const OutputPublications& publications,
+                       std::string_view dictLookup) {
     const auto backward = std::ranges::any_of(layout.words, [](const auto& word) { return word.backward != 0; });
     const auto resample = std::ranges::any_of(layout.rows, &DecodeShape::Row::eventResample);
     std::string outputCases;
@@ -1820,7 +2260,7 @@ Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t family
         !backward && !resample && outputCases.empty() &&
         std::ranges::equal(words.first(words.size() - stride), words.subspan(stride));
     std::string code = "{\nconst auto input = static_cast<std::uint64_t>(" + layout.input + ");\n";
-    code += decoderLookup(family, layout);
+    code += dictLookup.empty() ? decoderLookup(family, layout) : std::string(dictLookup);
     if (!layout.words.empty()) {
         if (!stride) {
             code += "static constexpr std::size_t wordOffsets[] = {0,\n";
@@ -2301,8 +2741,16 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
             body += "std::array<" + std::string(word) + ", " +
                 number((static_cast<std::uint64_t>(type.width) + 31) / 32) + "> " + local + "{};\n";
             const auto width = number(type.width);
-            if (source) body += "grh_runtime::dpiPack<" + width + ">(" + local + ", " +
-                clean(value(source), type) + ");\n";
+            if (source) {
+                const auto srcExpr = value(source);
+                const auto srcType = storageType(graph_, source, elements_);
+                const bool directWideRef = type.width > 64 && !largeWidth(type.width) &&
+                    srcType.shape.empty() && srcType.kind == ValueType::Logic &&
+                    srcType.domain == LogicDomain::TwoState && srcType.width == type.width &&
+                    simpleLvalue(srcExpr);
+                body += "grh_runtime::dpiPack<" + width + ">(" + local + ", " +
+                    (directWideRef ? srcExpr : clean(srcExpr, type)) + ");\n";
+            }
             if (result) {
                 const auto unpacked = local + "_bits";
                 publishResults += privateType(type) + " " + unpacked + ";\n" +
@@ -2388,9 +2836,10 @@ std::string storageCellName(std::string_view prefix, std::size_t pool, std::size
 }
 
 void declareStoragePool(Shape& shape, std::string_view prefix, std::size_t id,
-                        const std::string& type, std::size_t cells, bool fillElements) {
+                        const std::string& type, std::size_t cells, bool fillElements, bool align64) {
     const auto name = std::string(prefix) + number(id);
-    shape.members.push_back("std::array<" + type + ", " + number(cells) + "> " + name + "{};");
+    shape.members.push_back((align64 ? "alignas(64) " : "") + std::string("std::array<") + type + ", " +
+                            number(cells) + "> " + name + "{};");
     // Private arrays are flat. Filling the outer pool with {} would create
     // an entire RAM temporary on the host stack in unoptimized builds.
     if (fillElements)
@@ -2962,7 +3411,7 @@ OperationShape makeOperation(const Design& design, const Graph& graph, const Low
     OperationShape result;
     const auto kind = graph.opKind(op);
     const std::string prefix = phase == Phase::Compute ? "grh_c" : phase == Phase::Event ? "grh_e" : "grh_o";
-    if ((!local || (!local->replacement && local->expression < 0)) &&
+    if ((!local || (!local->replacement && local->expression < 0 && !local->hasProgSynth())) &&
         addAssembly(result, graph, lowering, op, prefix)) return result;
     if (kind == simplify::fixedPoint) {
         const auto bodyName = readAttribute<std::string>(graph, op, "bodyGraph").value();

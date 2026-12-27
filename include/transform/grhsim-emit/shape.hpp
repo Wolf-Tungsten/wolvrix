@@ -192,6 +192,53 @@ struct ActivityPlan {
     bool activityWordRegisters = defaultActivityWordRegisters;
     bool perfCounters = !defaultElidePerfCounters;
 
+    enum class HotMode : std::uint8_t { EventDriven = 0, GuardedGroup = 1, DirectFastPure = 2 };
+    enum class DirectKind : std::uint8_t { None = 0, DominantOnly = 1, FastWithFallback = 2, AllEligible = 3 };
+    struct HotNodePlan {
+        HotMode mode = HotMode::EventDriven;
+        DirectKind direct = DirectKind::None;
+        std::uint32_t task = UINT32_MAX;
+        std::uint32_t group = UINT32_MAX;
+        bool permanentlyDeadActivity = false;
+    };
+    struct HotByte {
+        std::uint8_t ownedMask = 0;
+        std::uint8_t permanentlyDirect = 0;
+        std::uint8_t fastDirect = 0;
+        std::uint8_t guardLeaders = 0;
+        std::uint8_t guardFollowers = 0;
+        std::uint8_t liveActivity = 0;
+    };
+    struct GuardGroup {
+        std::uint32_t task = 0;
+        std::uint32_t firstSlot = 0;
+        std::uint32_t memberCount = 0;
+        std::uint32_t physicalByte = 0;
+        std::uint8_t leaderBit = 0;
+        std::uint8_t memberMask = 0;
+    };
+    struct HotPlan {
+        core::OperationId dominantDetector{};
+        std::string dominantGate;
+        std::vector<HotNodePlan> nodes;
+        std::vector<HotByte> bytes;
+        std::vector<GuardGroup> groups;
+        std::vector<std::uint64_t> deadWordMask;
+        std::vector<std::size_t> guardLeaderSlot;
+        std::unordered_set<std::size_t> pullFallbackRows;
+        std::unordered_set<std::size_t> pullBoundaries;
+        std::size_t directNodes = 0;
+        std::size_t deadBytes = 0;
+        std::size_t guardedGroups = 0;
+        std::size_t guardedMembers = 0;
+        std::size_t elidedValueComparisons = 0;
+    };
+    std::optional<HotPlan> hotPlan;
+
+    WordMask effectiveWordMask(WordMask raw) const;
+    bool fallbackHasLiveConsumers(std::size_t row) const;
+    bool valueNeedsActivity(std::size_t boundary) const;
+
     bool indexedWords() const { return eventTwoLayer && !gsimByteDispatch && slots.size() > activityWordBits; }
     std::string dirtyEventValue(core::ValueId value, std::string_view maskExpr = {}) const;
     std::string dirtyAllEvents() const;
@@ -376,6 +423,7 @@ struct Shape {
     std::vector<std::string> publicMembers;
     std::vector<std::string> members;
     std::vector<std::string> declarations;
+    std::string decodeDictDefinitions;
     std::vector<std::string> initializeBytes; // All real slots active, trailing padding clear.
     std::vector<Statement> initialize;
     std::vector<Statement> input;
@@ -400,6 +448,51 @@ struct Shape {
     std::vector<std::string> nodePrologues; // Per-node activity-mask declarations.
     std::vector<std::string> nodeEpilogues; // Per-node coalesced activity updates.
     std::vector<std::vector<Statement>> nba; // Indexed by partition state ID.
+    std::vector<std::uint32_t> nbaOwnerThread; // Optional owning thread per state for distributed NBA.
+    struct SparseCommitEntry {
+        std::size_t stateIndex = 0;
+        core::OperationId declaration{};
+        core::OperationId writeOp{};
+        std::uint8_t widthClass = 3; // 0=U8, 1=U16, 2=U32, 3=U64
+        std::uint32_t bitWidth = 1;
+        std::uint32_t ownerLane = 0;
+        std::uint32_t ownerCcd = 0;
+        std::uint32_t anchorTask = UINT32_MAX;
+        std::uint32_t slotInOwner = 0;
+        std::uint32_t dirtyWord = 0;
+        std::uint64_t dirtyBit = 0;
+        std::uint32_t localTypedIndex = 0;
+        std::uint32_t logicalNextPoolIndex = 0;
+        bool allowChangeFilter = true;
+        std::string stageCode;
+        std::string commitCode;
+    };
+    struct SparseLaneLayout {
+        std::uint32_t lane = 0;
+        std::uint32_t ccd = 0;
+        std::uint32_t stateCount = 0;
+        std::uint32_t dirtyWords = 0;
+        std::array<std::uint32_t, 4> typedCounts{};
+        std::vector<std::uint32_t> entryIndices;
+    };
+    struct SparseCommitLowering {
+        bool enabled = false;
+        bool dynamicMaskEnabled = true;
+        bool changeFilterEnabled = true;
+        bool inlineCommitEnabled = false;
+        core::ValueId fireValue{};
+        std::string fireExpr;
+        std::vector<SparseCommitEntry> entries;
+        std::vector<SparseLaneLayout> lanes;
+        std::vector<std::vector<std::uint32_t>> byAnchor;
+        std::vector<std::uint8_t> isSparseState;
+        std::vector<std::uint8_t> isBankState;
+        std::vector<std::uint8_t> isLegacyState;
+        std::size_t simThreads = 1;
+        std::size_t numCcds = 1;
+    };
+    std::optional<SparseCommitLowering> sparseCommit;
+    bool allNbaEventGated = false;
     std::vector<std::string> nodeGates; // C++ predicates indexed by node ID.
     std::vector<core::ValueId> boundaryValues; // Stage-two boundary order.
     std::unordered_map<core::ValueId, std::string, core::ValueIdHash> stringLiterals;

@@ -5,6 +5,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
+#include "transform/grhsim-progsynth/histogram.hpp"
 #include "../grhsim-partition/skeleton-decisions.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
 
@@ -17,6 +18,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -293,7 +295,7 @@ Code poolDispatch(const std::string& name, std::size_t threads, unsigned mode, E
     }
     code.emplace_back("    default: return false;");
     code.emplace_back("    }");
-    code.emplace_back("}, this);");
+    code.emplace_back("}, this, mt_pool_.ccdMaskForThreads(" + std::to_string(threads) + "));");
     return code;
 }
 
@@ -476,6 +478,7 @@ bool addPhysicalMasks(Skeleton& model, const ActivityPlan& activity, const std::
     for (std::size_t index = 0; index < table.entries.size(); index += 2) {
         const auto word = table.entries[index];
         auto mask = table.entries[index + 1];
+        if (activity.hotPlan && !state) mask = activity.effectiveWordMask({word, mask, 0}).mask;
         while (mask) {
             const auto shift = std::countr_zero(mask) & ~7;
             const auto bits = static_cast<std::uint8_t>(mask >> shift);
@@ -515,8 +518,11 @@ std::string activityStorage(const ActivityPlan& activity, std::size_t bytes)
         size = std::max(size, part.offset + 1);
         if (b % 16 == 0) offsets += "\n        ";
         if (b % 16 == 0) links += "\n        ";
+        const auto liveMask = (activity.hotPlan && b < activity.hotPlan->bytes.size())
+            ? static_cast<unsigned>(part.mask & activity.hotPlan->bytes[b].liveActivity)
+            : part.mask;
         offsets += std::to_string(part.offset) + ",";
-        links += std::to_string((std::uint64_t(part.next) << 8) | part.mask) + ",";
+        links += std::to_string((std::uint64_t(part.next) << 8) | liveMask) + ",";
     }
     const std::string indexType = size <= UINT16_MAX ? "std::uint16_t" : size <= UINT32_MAX ? "std::uint32_t" : "std::size_t";
     const std::string linkType = activity.taskBytes.size() <= (UINT32_MAX >> 8) ? "std::uint32_t" : "std::uint64_t";
@@ -702,7 +708,7 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         (activity.slots.size() % activityWordBits != 0);
     model.privateMembers.emplace_back("static constexpr std::size_t SimThreads = " +
                                       std::to_string(model.simThreads) + ";");
-    model.privateMembers.emplace_back(model.stateCut ? "using Sync = grh_runtime::Sync<false>;" :
+    model.privateMembers.emplace_back((model.stateCut && !model.hierStateCut) ? "using Sync = grh_runtime::Sync<false>;" :
         "using Sync = grh_runtime::Sync<(SimThreads > 1)>;");
     if (activity.gsimByteDispatch)
         addByteActivity(model, activity);
@@ -1645,7 +1651,8 @@ std::string addByteNode(std::vector<ModelFunction>& functions, partition::NodeId
 
 void addByteGuards(Code& groups, std::span<const std::string_view> gates, std::size_t begin,
                    std::size_t limit, bool dynamicCounts, bool allGated, bool uniformGate,
-                   std::size_t firstSlot, std::size_t stopSlot)
+                   std::size_t firstSlot, std::size_t stopSlot,
+                   std::span<const std::uint8_t> byteHasDirect = {})
 {
     const auto wrap = [&](std::size_t first, std::size_t end, std::string condition, std::string_view tail) {
         groups[first].code.insert(0, "if (" + condition + ") {\n");
@@ -1664,6 +1671,10 @@ void addByteGuards(Code& groups, std::span<const std::string_view> gates, std::s
             if (groups[i].code.empty() || (i + 8 != end && groups[i + 8].code.empty()) ||
                 !std::any_of(groups.begin() + i + 1, groups.begin() + i + 8,
                              [](const auto& s) { return !s.code.empty(); })) continue;
+            const bool hasDirectWord = !byteHasDirect.empty() &&
+                std::any_of(byteHasDirect.begin() + i, byteHasDirect.begin() + i + 8,
+                            [](std::uint8_t v) { return v != 0; });
+            if (hasDirectWord) continue;
             wrap(i, i + 8, "__builtin_expect(hasActivity(" + std::to_string(i / 8) + "), 0)",
                  dynamicCounts ? "} else { grh_count_scanned_words_ += 8; }\n" : "}\n");
         }
@@ -1694,7 +1705,8 @@ bool localIdentifier(std::string_view token)
     for (std::string_view prefix : {"grh_l_", "grh_load_", "grh_condition_", "grh_c_assembly_",
                                     "grh_active_mask_", "grh_chg_", "grh_diff_", "grh_next_", "grh_write_enabled_",
                                     "grh_value_changed_", "grh_state_changed_", "grh_write_",
-                                    "grh_seg_chg_", "grh_seg_active_mask_"}) {
+                                    "grh_seg_chg_", "grh_seg_active_mask_",
+                                    "grh_ps_wbnz_", "grh_ps_mat_", "grh_ps_popm_"}) {
         if (!token.starts_with(prefix)) continue;
         const auto suffix = token.substr(prefix.size());
         return !suffix.empty() && suffix.find_first_not_of("0123456789_") == suffix.npos;
@@ -1945,6 +1957,7 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
     std::vector<SharedCall> calls(bodies.size());
     // Never use an outlined pair to lower the threshold for inline sites.
     std::vector<std::unordered_map<std::string_view, std::vector<std::size_t>>> cohorts(
+        model.hierStateCut ? 2 * (std::max<std::size_t>(1, model.cacheGroups) + 1) :
         model.stateCut ? 2 * (shape.activity.transfers->workers.size() + 1) : 2);
     const auto key = [&](std::size_t slot) {
         return (model.stateCut ? slotGroup[slot] * 2 : 0) + bodies[slot].outlined;
@@ -2159,6 +2172,268 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
 
 // Guard only consecutive byte ORs of the same change bit. A zero mask
 // otherwise still pays for table lookups and read-modify-write operations.
+unsigned resolveGuardSharedStores(const Skeleton& model)
+{
+    if (const char* s = std::getenv("GRHSIM_GUARD_SHARED_STORES"); s && *s) {
+        char* end = nullptr;
+        const auto v = std::strtoul(s, &end, 10);
+        if (end && !*end) return static_cast<unsigned>(v);
+    }
+    return (model.cacheGroups > 1 && !model.hierStateCut) ? 1U : 0U;
+}
+
+// Guard unconditional silent stores on unchanged scalar boundary publications
+// (e.g. Step-1 registerReadPort -> grh_storage_* + Sync::orByte(grh_incoming_[...]))
+// with `if (__builtin_expect(next != dst, 0))` so unchanged reads (~95-99%) do
+// ZERO stores and ZERO cross-CCD RFO invalidations.
+std::size_t guardSilentStoresInText(std::string& code, bool allowStateDst, bool allStorageBlocks)
+{
+    constexpr std::string_view kBlockStartA = "{\nauto next = ";
+    constexpr std::string_view kBlockStartB = "{\nconst auto next = ";
+    if (code.find(kBlockStartA) == std::string::npos && code.find(kBlockStartB) == std::string::npos) return 0;
+
+    std::string out;
+    out.reserve(code.size() + 256);
+    std::size_t pos = 0;
+    std::size_t guardedCount = 0;
+    const std::string_view sv = code;
+
+    while (true) {
+        const auto startA = sv.find(kBlockStartA, pos);
+        const auto startB = sv.find(kBlockStartB, pos);
+        const auto start = std::min(startA, startB);
+        if (start == std::string_view::npos) {
+            out.append(sv.substr(pos));
+            break;
+        }
+        // Only match block boundaries at start of text or after newline.
+        if (start > 0 && sv[start - 1] != '\n') {
+            out.append(sv.substr(pos, start - pos + 1));
+            pos = start + 1;
+            continue;
+        }
+        // Find matching closing '}' for this block.
+        int depth = 0;
+        std::size_t close = std::string_view::npos;
+        for (std::size_t k = start; k < sv.size(); ++k) {
+            if (sv[k] == '{') ++depth;
+            else if (sv[k] == '}') {
+                if (--depth == 0) {
+                    close = k;
+                    break;
+                }
+            }
+        }
+        if (close == std::string_view::npos) {
+            out.append(sv.substr(pos));
+            break;
+        }
+        const std::size_t blockEnd = (close + 1 < sv.size() && sv[close + 1] == '\n') ? close + 2 : close + 1;
+        const std::string_view block = sv.substr(start, close - start); // without trailing '}'
+
+        // Parse lines inside block after "{\n".
+        std::size_t cur = 2; // skip "{\n"
+        auto nextLine = [&](std::string_view& line) -> bool {
+            if (cur >= block.size()) return false;
+            const auto nl = block.find('\n', cur);
+            if (nl == std::string_view::npos) {
+                line = block.substr(cur);
+                cur = block.size();
+            } else {
+                line = block.substr(cur, nl - cur);
+                cur = nl + 1;
+            }
+            return true;
+        };
+
+        std::string_view autoNextLine;
+        bool matched = false;
+        std::string replacement;
+
+        if (nextLine(autoNextLine) &&
+            (autoNextLine.starts_with("auto next = ") || autoNextLine.starts_with("const auto next = ")) &&
+            autoNextLine.ends_with(';')) {
+            std::string_view line;
+            const std::size_t afterNext = cur;
+            if (nextLine(line)) {
+                // Pattern 2: `grh_chg_<id> |= static_cast<std::uint8_t>(next != grh_storage_<dst>);`
+                // ONLY on `grh_storage_*` (never `grh_state_*`, preserving progsynth array-loop-opt).
+                constexpr std::string_view kChgMid = " |= static_cast<std::uint8_t>(next != ";
+                if (line.starts_with("grh_chg_") && line.ends_with(");")) {
+                    const auto mid = line.find(kChgMid);
+                    if (mid != std::string_view::npos) {
+                        const auto flagName = line.substr(0, mid);
+                        const auto dst = line.substr(mid + kChgMid.size(), line.size() - (mid + kChgMid.size()) - 2);
+                        std::string_view storeLine;
+                        if (dst.starts_with("grh_storage_") && nextLine(storeLine) &&
+                            storeLine == std::string(dst) + " = next;" && cur == block.size()) {
+                            replacement.reserve(block.size() + 64);
+                            replacement += "{\n";
+                            replacement += autoNextLine;
+                            replacement += "\nif (__builtin_expect(next != ";
+                            replacement += dst;
+                            replacement += ", 0)) {\n";
+                            replacement += flagName;
+                            replacement += " = 1U;\n";
+                            replacement += storeLine;
+                            replacement += "\n}\n}";
+                            if (close + 1 < sv.size() && sv[close + 1] == '\n') replacement += '\n';
+                            matched = true;
+                        }
+                    }
+                }
+
+                // Pattern 1: maskedStore (`change_bit` / `change_mask`)
+                if (!matched) {
+                    cur = afterNext;
+                    std::string_view diffLine;
+                    std::string_view cmpLine;
+                    if (nextLine(cmpLine)) {
+                        if (cmpLine.starts_with("const auto grh_diff = next ^ ") && cmpLine.ends_with(';')) {
+                            diffLine = cmpLine;
+                            if (!nextLine(cmpLine)) cmpLine = {};
+                        }
+                        std::string_view dst;
+                        bool hasChangeBit = false;
+                        bool hasChangeMask = false;
+                        constexpr std::string_view kBitNeq =
+                            "const std::uint8_t change_bit = static_cast<std::uint8_t>(next != ";
+                        constexpr std::string_view kBitXor =
+                            "const std::uint8_t change_bit = static_cast<std::uint8_t>(next ^ ";
+                        constexpr std::string_view kMaskNeq =
+                            "const auto change_mask = -static_cast<std::uint64_t>(next != ";
+                        if (cmpLine.starts_with(kBitNeq) && cmpLine.ends_with(");")) {
+                            dst = cmpLine.substr(kBitNeq.size(), cmpLine.size() - kBitNeq.size() - 2);
+                            hasChangeBit = true;
+                        } else if (cmpLine.starts_with(kBitXor) && cmpLine.ends_with(");")) {
+                            dst = cmpLine.substr(kBitXor.size(), cmpLine.size() - kBitXor.size() - 2);
+                            hasChangeBit = true;
+                        } else if (cmpLine.starts_with(kMaskNeq) && cmpLine.ends_with(");")) {
+                            dst = cmpLine.substr(kMaskNeq.size(), cmpLine.size() - kMaskNeq.size() - 2);
+                            hasChangeMask = true;
+                        }
+                        const bool validDst = !dst.empty() && dst.find(';') == std::string_view::npos &&
+                            (dst.starts_with("grh_storage_") || (allowStateDst && dst.starts_with("grh_state_")));
+                        if (validDst) {
+                            std::string_view optLine;
+                            bool hasCountChange = false;
+                            std::string_view storeLine;
+                            bool haveStore = false;
+                            while (nextLine(optLine)) {
+                                if (!hasChangeMask &&
+                                    optLine == "const auto change_mask = -static_cast<std::uint64_t>(change_bit);") {
+                                    hasChangeMask = true;
+                                    continue;
+                                }
+                                if (!hasCountChange && optLine == "grh_count_changed |= change_mask != 0;") {
+                                    hasCountChange = true;
+                                    continue;
+                                }
+                                if (optLine.size() == dst.size() + 8 && optLine.starts_with(dst) &&
+                                    optLine.ends_with(" = next;")) {
+                                    storeLine = optLine;
+                                    haveStore = true;
+                                }
+                                break;
+                            }
+                            if (haveStore) {
+                                const std::string_view updates = block.substr(cur);
+                                const bool wantBlock = allStorageBlocks ||
+                                    autoNextLine.find("grh_state_") != std::string_view::npos ||
+                                    updates.find("grh_incoming_[") != std::string_view::npos ||
+                                    updates.find("Sync::orByte(active_[") != std::string_view::npos;
+                                // Verify every non-empty line in updates is gated by change_bit / change_mask / grh_diff
+                                // (or control-flow delimiters inside an `if (change_mask != 0)` block).
+                                bool updatesSafe = wantBlock;
+                                if (updatesSafe && !updates.empty()) {
+                                    int guardIfDepth = 0;
+                                    std::size_t uPos = 0;
+                                    while (uPos < updates.size()) {
+                                        const auto uNl = updates.find('\n', uPos);
+                                        const auto uLine = (uNl == std::string_view::npos)
+                                            ? updates.substr(uPos)
+                                            : updates.substr(uPos, uNl - uPos);
+                                        uPos = (uNl == std::string_view::npos) ? updates.size() : uNl + 1;
+                                        const auto firstNonWs = uLine.find_first_not_of(" \t");
+                                        if (firstNonWs == std::string_view::npos) continue;
+                                        const auto trimmed = uLine.substr(firstNonWs);
+                                        if (trimmed.find("change_bit") != std::string_view::npos ||
+                                            trimmed.find("change_mask") != std::string_view::npos ||
+                                            trimmed.find("grh_diff") != std::string_view::npos) {
+                                            for (char ch : trimmed) {
+                                                if (ch == '{') ++guardIfDepth;
+                                                else if (ch == '}') --guardIfDepth;
+                                            }
+                                            continue;
+                                        }
+                                        if (guardIfDepth > 0) {
+                                            for (char ch : trimmed) {
+                                                if (ch == '{') ++guardIfDepth;
+                                                else if (ch == '}') --guardIfDepth;
+                                            }
+                                            continue;
+                                        }
+                                        updatesSafe = false;
+                                        break;
+                                    }
+                                    if (guardIfDepth != 0) updatesSafe = false;
+                                }
+                                if (updatesSafe) {
+                                    replacement.reserve(block.size() + 128);
+                                    replacement += "{\n";
+                                    replacement += autoNextLine;
+                                    replacement += "\nif (__builtin_expect(next != ";
+                                    replacement += dst;
+                                    replacement += ", 0)) {\n";
+                                    if (hasChangeBit)
+                                        replacement += "[[maybe_unused]] constexpr std::uint8_t change_bit = 1U;\n";
+                                    if (hasChangeMask)
+                                        replacement += "[[maybe_unused]] constexpr std::uint64_t change_mask = UINT64_MAX;\n";
+                                    if (!diffLine.empty()) {
+                                        replacement += diffLine;
+                                        replacement += '\n';
+                                    }
+                                    if (hasCountChange)
+                                        replacement += "grh_count_changed = true;\n";
+                                    replacement += storeLine;
+                                    replacement += '\n';
+                                    replacement += updates;
+                                    replacement += "}\n}";
+                                    if (close + 1 < sv.size() && sv[close + 1] == '\n') replacement += '\n';
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out.append(sv.substr(pos, start - pos));
+        if (matched) {
+            out.append(replacement);
+            ++guardedCount;
+        } else {
+            out.append(sv.substr(start, blockEnd - start));
+        }
+        pos = blockEnd;
+    }
+
+    if (guardedCount > 0) code = std::move(out);
+    return guardedCount;
+}
+
+void guardComputeSilentStores(std::vector<ModelFunction>& functions, unsigned guardMode, std::size_t threads)
+{
+    const bool allStorage = (guardMode >= 2U);
+    simplify::parallelFor(functions.size(), threads, [&](std::size_t idx) {
+        auto& fn = functions[idx];
+        if (!fn.name.starts_with("p_compute_batch_") && !fn.name.starts_with("compute_node_")) return;
+        for (auto& stmt : fn.statements)
+            guardSilentStoresInText(stmt.code, /*allowStateDst=*/false, allStorage);
+    });
+}
+
 void guardSharedPublications(std::string& code)
 {
     constexpr std::string_view marker = "], static_cast<std::uint8_t>(-";
@@ -2419,6 +2694,79 @@ void bindWriteControls(Code& loop, const Shape::PrivateWrites& guard)
     loop.emplace_back("};\nif (" + test + ") [[likely]] grh_run(" + constants + ");\nelse grh_run(" + values + ");");
 }
 
+progsynth::RearmCertificate certifySharedRearm(const SharedGroup& helper)
+{
+    progsynth::RearmCertificate cert;
+    if (!helper.masked || helper.pending || helper.again ||
+        helper.code.find(SharedBody::part) != std::string::npos) {
+        return cert;
+    }
+    const std::string_view code = helper.code;
+    cert.fixedIterationMask = !helper.pending;
+    cert.noIntermediateDrain = (code.find("Sync::drain") == std::string_view::npos) &&
+                               (code.find("grh_incoming_") == std::string_view::npos);
+    cert.noIntermediateClear = (code.find("clearByte") == std::string_view::npos);
+    cert.noInterveningRelease = (code.find("runtime_.") == std::string_view::npos) &&
+                                (code.find("mt_pool_.") == std::string_view::npos) &&
+                                (code.find("memory_order") == std::string_view::npos) &&
+                                (code.find(".store(") == std::string_view::npos) &&
+                                (code.find(".publish(") == std::string_view::npos);
+    cert.noExceptionalExit = (code.find("throw") == std::string_view::npos) &&
+                             (code.find("return") == std::string_view::npos) &&
+                             (code.find("continue") == std::string_view::npos) &&
+                             (code.find("std::exit") == std::string_view::npos);
+
+    // Verify every active_[ reference is exclusively a standalone void-discarded
+    // Sync::orByte(active_[...], ...) statement (no loadByte, no hasActivity, no return-value use).
+    bool oldUnused = !helper.again && (code.find("orBackwardByte") == std::string_view::npos);
+    bool noObs = (code.find("loadByte") == std::string_view::npos) &&
+                 (code.find("hasActivity") == std::string_view::npos) &&
+                 (code.find("grh_incoming_") == std::string_view::npos);
+    std::size_t orByteCount = 0;
+    constexpr std::string_view kActive = "active_[";
+    constexpr std::array<std::string_view, 3> kOrBytePrefixes{
+        "Sync::orByte(",
+        "grh_runtime::Sync<false>::orByte(",
+        "grh_runtime::Sync<true>::orByte("
+    };
+    for (std::size_t pos = 0; (pos = code.find(kActive, pos)) != std::string_view::npos; pos += kActive.size()) {
+        std::size_t matchedPrefixLen = 0;
+        for (auto pfx : kOrBytePrefixes) {
+            if (pos >= pfx.size() && code.substr(pos - pfx.size(), pfx.size()) == pfx) {
+                matchedPrefixLen = pfx.size();
+                break;
+            }
+        }
+        if (matchedPrefixLen == 0) {
+            noObs = false;
+            break;
+        }
+        const std::size_t callStart = pos - matchedPrefixLen;
+        std::size_t prev = callStart;
+        while (prev > 0 && (code[prev - 1] == ' ' || code[prev - 1] == '\t' ||
+                            code[prev - 1] == '\n' || code[prev - 1] == '\r')) {
+            --prev;
+        }
+        if (prev > 0) {
+            const char ch = code[prev - 1];
+            if (ch != ';' && ch != '{' && ch != '}' && ch != ')') {
+                oldUnused = false;
+                break;
+            }
+        }
+        ++orByteCount;
+    }
+    cert.oldValueUnused = oldUnused;
+    cert.noIntermediateObservation = noObs;
+    cert.guardsPreserved = true;
+    cert.atomicProtocolPreserved = true;
+    cert.valid = (orByteCount > 0) && cert.fixedIterationMask && cert.oldValueUnused &&
+                 cert.noIntermediateObservation && cert.noIntermediateDrain &&
+                 cert.noIntermediateClear && cert.noInterveningRelease &&
+                 cert.noExceptionalExit && cert.guardsPreserved && cert.atomicProtocolPreserved;
+    return cert;
+}
+
 void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
 {
     auto& functions = model.functions;
@@ -2426,6 +2774,17 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
     for (std::size_t group = 0; group < helpers.size(); ++group) {
         auto& helper = helpers[group];
         if (!(helper.single || helper.masked || helper.sparse || helper.bytes)) continue;
+        std::optional<progsynth::MaskedLoopSpecialization> maskedSpec;
+        if (!helper.pending && !helper.again && helper.code.find(SharedBody::part) == std::string::npos) {
+            const auto rearmCert = certifySharedRearm(helper);
+            if (helper.masked) {
+                maskedSpec = progsynth::trySpecializeSharedMaskedLoop(
+                    helper.code, helper.declaration, helper.table, helper.wideMask, rearmCert);
+            }
+            if (auto hist = progsynth::trySpecializeSharedHistogram(
+                    helper.code, helper.declaration, helper.table, &rearmCert))
+                helper.code = std::move(*hist);
+        }
         const auto firstHelper = functions.size();
         model.privateMembers.push_back(std::move(helper.declaration));
         const auto id = std::to_string(group);
@@ -2453,9 +2812,14 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
             helper.code = std::string(remaining);
         }
         const auto& code = helper.code;
+        const unsigned guardMode = resolveGuardSharedStores(model);
+        auto guardedCode = code;
+        if (guardMode >= 1U && !helper.again)
+            guardSilentStoresInText(guardedCode, /*allowStateDst=*/true, /*allStorageBlocks=*/true);
         if (helper.single)
             addFunction(functions, "[[gnu::noinline]] void", "compute_shared_" + id,
-                        "const " + type + "& __restrict__ p" + extra, {code});
+                        "const " + type + "& __restrict__ p" + extra,
+                        {guardMode >= 1U && !helper.again ? guardedCode : code});
         if (helper.masked) {
             Code loop;
             auto row = code;
@@ -2465,19 +2829,33 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
                     skeleton_detail::packByteStores(model, row, helper.bounds);
             }
             if (helper.pending) {
+                if (guardMode >= 1U && !helper.again)
+                    guardSilentStoresInText(row, /*allowStateDst=*/true, /*allStorageBlocks=*/true);
                 // A publication may wake a later eligible bit in this run.
                 loop = {"unsigned grh_done = 0;",
                         "while (const unsigned grh_m = (pendingByte & grh_run_mask) & ~grh_done) {",
                         "    const auto grh_b = static_cast<unsigned>(__builtin_ctz(grh_m));",
                         "    grh_done |= 1U << grh_b;",
                         "    const auto& p = grh_rows[grh_b - grh_bit0];", std::move(row), "}"};
+            } else if (maskedSpec) {
+                if (!maskedSpec->preamble.empty()) loop.emplace_back(std::move(maskedSpec->preamble));
+                loop.emplace_back("do {");
+                loop.emplace_back(helper.wideMask
+                    ? "    const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctzll(grh_m))];"
+                    : "    const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))];");
+                loop.emplace_back(std::move(maskedSpec->rowBody));
+                loop.emplace_back(helper.wideMask ? "    grh_m &= grh_m - 1ULL;" : "    grh_m &= grh_m - 1U;");
+                loop.emplace_back("} while (grh_m);");
+                if (!maskedSpec->epilogue.empty()) loop.emplace_back(std::move(maskedSpec->epilogue));
             } else {
                 if (!helper.again) {
-                    guardSharedPublications(row);
                     if (helper.wideMask) {
                         auto preamble = packSharedTags(model, row);
                         if (!preamble.empty()) loop.emplace_back(std::move(preamble));
                     }
+                    if (guardMode >= 1U)
+                        guardSilentStoresInText(row, /*allowStateDst=*/true, /*allStorageBlocks=*/true);
+                    guardSharedPublications(row);
                 }
                 loop.emplace_back("do {");
                 loop.emplace_back(helper.wideMask
@@ -2499,7 +2877,7 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
                 "do {",
                 "    const auto grh_b = static_cast<unsigned>(__builtin_ctz(grh_m));",
                 "    const auto& p = grh_rows[(grh_map >> (grh_b * 3U)) & 7U];",
-                code, "    grh_m &= grh_m - 1U;", "} while (grh_m);"});
+                guardMode >= 1U && !helper.again ? guardedCode : code, "    grh_m &= grh_m - 1U;", "} while (grh_m);"});
         if (helper.bytes)
             addFunction(functions, "[[gnu::noinline]] void", "compute_shared_bytes_" + id,
                         "std::size_t grh_b0, unsigned grh_n, " + rows, {
@@ -2514,7 +2892,7 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
                 "        Sync::clearByte(active_[grh_byte], 255);",
                 "        do {",
                 "            const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))];",
-                code, "            grh_m &= grh_m - 1U;", "        } while (grh_m);", "    }", "}"});
+                guardMode >= 1U && !helper.again ? guardedCode : code, "            grh_m &= grh_m - 1U;", "        } while (grh_m);", "    }", "}"});
         for (auto i = firstHelper; i < functions.size(); ++i) functions[i].cacheGroup = helper.cacheGroup;
         functions.back().tableDefinition = std::move(helper.table);
     }
@@ -2857,10 +3235,14 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
     return result;
 }
 
+void coalesceRouteOrRunsInText(std::string& text, const ActivityPlan& activity);
+
 struct ReaderSignals {
     std::vector<Code> entry;
+    bool usesPullLines = false;
 
-    void plan(Skeleton& model, const partition::Schedule& schedule, const ActivityPlan& activity)
+    void plan(Skeleton& model, const partition::Schedule& schedule, const ActivityPlan& activity,
+              const std::vector<std::vector<std::size_t>>& fastPred)
     {
         if (model.cacheGroups <= 1 || activity.taskBytes.empty() || activity.dynamicCounts ||
             activity.perfCounters || model.sampleState || model.stateCut) return;
@@ -2868,17 +3250,123 @@ struct ReaderSignals {
         if (publish == model.functions.end() ||
             publish->parameters != "std::size_t value, std::size_t first, std::size_t last") return;
         const auto& tasks = schedule.mtasks->tasks;
+        const std::size_t taskCount = tasks.size();
+        const std::size_t ccdCount = std::max<std::size_t>(1, model.cacheGroups);
+        const std::size_t ccdSize = std::max<std::size_t>(1, model.simThreads / ccdCount);
         std::vector<std::size_t> owner(schedule.compute.size());
-        for (const auto& task : tasks)
+        std::vector<std::size_t> taskCcd(taskCount, 0);
+        for (const auto& task : tasks) {
             std::fill_n(owner.begin() + task.slotBegin, task.slotCount, task.id);
+            taskCcd[task.id] = std::min(ccdCount - 1, task.thread / ccdSize);
+        }
 
+        const auto envFlag = [](const char* name, bool def) {
+            const char* s = std::getenv(name);
+            if (!s || !*s) return def;
+            return std::string_view(s) != "0";
+        };
+        const bool forcePullLines = envFlag("GRHSIM_FORCE_PULL_LINES", false);
+        const bool pullLineMode = envFlag("GRHSIM_HOT_CLASSIFY", true) && envFlag("GRHSIM_PULL_EDGES", true) &&
+                                  (activity.hotPlan.has_value() || forcePullLines);
+
+        // Compute exact directed Fast reachability bitset on projected MTask DAG (never symmetric MTaskOrder!).
+        const std::size_t reachWords = (taskCount + 63) / 64;
+        std::vector<std::uint64_t> fastReaches(taskCount * reachWords, 0);
+        const auto isReach = [&](std::size_t p, std::size_t c) -> bool {
+            return p < c && ((fastReaches[p * reachWords + (c >> 6)] >> (c & 63)) & 1ULL) != 0;
+        };
+        if (pullLineMode && taskCount > 1) {
+            std::vector<std::vector<std::size_t>> succ(taskCount);
+            for (std::size_t c = 0; c < taskCount; ++c)
+                for (const auto p : fastPred[c]) succ[p].push_back(c);
+            for (std::size_t p = taskCount; p-- > 0;) {
+                auto* rowP = &fastReaches[p * reachWords];
+                for (const auto c : succ[p]) {
+                    rowP[c >> 6] |= std::uint64_t{1} << (c & 63);
+                    const auto* rowC = &fastReaches[c * reachWords];
+                    for (std::size_t w = 0; w < reachWords; ++w) rowP[w] |= rowC[w];
+                }
+            }
+        }
+
+        if (!pullLineMode) {
+            // Exact Phase-2 legacy ReaderSignals fallback when GRHSIM_HOT_CLASSIFY=0 or GRHSIM_PULL_EDGES=0.
+            std::map<std::size_t, std::size_t> sources;
+            std::vector<std::size_t> uses(activity.valueFallbacks.size());
+            for (std::size_t index = 0; index < activity.values.size(); ++index) {
+                const auto row = activity.values[index].fallback;
+                if (row == partition::noNode) continue;
+                const auto& table = activity.valueFallbacks[row];
+                if (table.backward || table.words.size() < 32 || table.words.size() > 128) continue;
+                const auto producer = schedule.boundaries[index].producer;
+                const auto slot = producer == partition::noNode ? partition::noNode : activity.slots[producer];
+                const auto task = slot == partition::noNode || std::ranges::binary_search(
+                    table.words, slot / activityWordBits, {}, &ActivityPlan::WordMask::word) ? partition::noNode : owner[slot];
+                ++uses[row];
+                const auto [it, inserted] = sources.try_emplace(row, task);
+                if (!inserted && it->second != task) it->second = partition::noNode;
+            }
+            std::erase_if(sources, [&](const auto& item) { return item.second == partition::noNode || uses[item.first] < 2; });
+            std::map<ActivityPlan::WordMask, std::size_t> frequency;
+            for (const auto& source : sources)
+                for (const auto& word : activity.valueFallbacks[source.first].words) ++frequency[word];
+            using Target = std::tuple<std::size_t, std::size_t, unsigned>;
+            std::map<Target, std::string> readers;
+            std::string dispatch;
+            for (const auto& [row, producer] : sources) {
+                const auto& words = activity.valueFallbacks[row].words;
+                const std::size_t common = std::ranges::count_if(words, [&](const auto& word) {
+                    return frequency.at(word) > 1;
+                });
+                if (common * 8 < words.size() * 7) continue;
+                const auto flag = "grh_signal_" + std::to_string(row);
+                std::map<std::pair<std::size_t, std::size_t>, unsigned> targets;
+                for (const auto& rawWord : words) {
+                    const auto word = activity.effectiveWordMask(rawWord);
+                    for (auto bits = word.mask; bits; bits &= bits - 1) {
+                        const auto slot = word.word * activityWordBits + std::countr_zero(bits);
+                        targets[{owner.at(slot), activity.byteIndex(slot)}] |= 1U << (slot % 8);
+                    }
+                }
+                if (targets.empty() || targets.begin()->first.first < producer) continue;
+                if (entry.empty()) entry.resize(taskCount);
+                model.privateMembers.emplace_back("alignas(64) bool " + flag + " = false;");
+                entry[producer].emplace_back(flag + " = false;");
+                dispatch += "case " + std::to_string(row) + ":\n";
+                dispatch += "    if (last != " + std::to_string(words.size()) + ") break;\n";
+                dispatch += "    " + flag + " = true;\n";
+                for (auto [target, mask] : targets) {
+                    const auto [task, byte] = target;
+                    if (task == producer) {
+                        dispatch += "    Sync::orByte(active_[" + std::to_string(byte) + "], " + std::to_string(mask) + ");\n";
+                        continue;
+                    }
+                    auto& condition = readers[{task, byte, mask}];
+                    if (!condition.empty()) condition += " | ";
+                    condition += flag;
+                }
+                dispatch += "    return;\n";
+            }
+            if (entry.empty()) return;
+            model.privateMembers.emplace_back("bool grh_pull_ = false;");
+            publish->statements.insert(publish->statements.begin(),
+                "if (grh_pull_ && first == 0) switch (value) {\n" + dispatch + "}");
+            for (const auto& [target, condition] : readers) {
+                const auto [task, byte, mask] = target;
+                entry[task].emplace_back("if (" + condition + ") active_[" + std::to_string(byte) +
+                                         "] |= " + std::to_string(mask) + ";");
+            }
+            return;
+        }
+
+        // P3.3 Generalized Fast-Only Producer-Owned 64-bit PullLine with Read-Before-Clear!
         std::map<std::size_t, std::size_t> sources;
         std::vector<std::size_t> uses(activity.valueFallbacks.size());
         for (std::size_t index = 0; index < activity.values.size(); ++index) {
             const auto row = activity.values[index].fallback;
             if (row == partition::noNode) continue;
             const auto& table = activity.valueFallbacks[row];
-            if (table.backward || table.words.size() < 32 || table.words.size() > 128) continue;
+            if (table.backward) continue;
             const auto producer = schedule.boundaries[index].producer;
             const auto slot = producer == partition::noNode ? partition::noNode : activity.slots[producer];
             const auto task = slot == partition::noNode || std::ranges::binary_search(
@@ -2887,60 +3375,423 @@ struct ReaderSignals {
             const auto [it, inserted] = sources.try_emplace(row, task);
             if (!inserted && it->second != task) it->second = partition::noNode;
         }
-        std::erase_if(sources, [&](const auto& item) { return item.second == partition::noNode || uses[item.first] < 2; });
-        std::map<ActivityPlan::WordMask, std::size_t> frequency;
-        for (const auto& source : sources)
-            for (const auto& word : activity.valueFallbacks[source.first].words) ++frequency[word];
-        using Target = std::tuple<std::size_t, std::size_t, unsigned>;
-        std::map<Target, std::string> readers;
-        std::string dispatch;
+        std::erase_if(sources, [&](const auto& item) { return item.second == partition::noNode; });
+
+        const bool hasDinicPulls = activity.hotPlan && !activity.hotPlan->pullFallbackRows.empty();
+        // Group eligible rows by producer task, verifying strict directed fastReachability & cross-CCD fanout.
+        struct RouteTargets {
+            std::size_t row = 0;
+            std::size_t producer = 0;
+            std::size_t wordCount = 0;
+            std::map<std::pair<std::size_t, std::size_t>, unsigned> targets;
+        };
+        std::vector<RouteTargets> selected;
         for (const auto& [row, producer] : sources) {
             const auto& words = activity.valueFallbacks[row].words;
-            const std::size_t common = std::ranges::count_if(words, [&](const auto& word) {
-                return frequency.at(word) > 1;
-            });
-            if (common * 8 < words.size() * 7) continue;
-            const auto flag = "grh_signal_" + std::to_string(row);
+            const bool dinicSelected = hasDinicPulls && activity.hotPlan->pullFallbackRows.contains(row);
+            if (!dinicSelected && (words.size() < 16 || words.size() > 256)) continue;
             std::map<std::pair<std::size_t, std::size_t>, unsigned> targets;
-            for (const auto& word : words) {
+            std::uint64_t remoteCcdMask = 0;
+            bool allReachable = true;
+            const auto pCcd = taskCcd[producer];
+            for (const auto& rawWord : words) {
+                const auto word = activity.effectiveWordMask(rawWord);
                 for (auto bits = word.mask; bits; bits &= bits - 1) {
                     const auto slot = word.word * activityWordBits + std::countr_zero(bits);
-                    targets[{owner.at(slot), activity.byteIndex(slot)}] |= 1U << (slot % 8);
+                    const auto cTask = owner.at(slot);
+                    if (cTask != producer) {
+                        if (!isReach(producer, cTask)) {
+                            allReachable = false;
+                            break;
+                        }
+                        if (taskCcd[cTask] != pCcd) remoteCcdMask |= UINT64_C(1) << taskCcd[cTask];
+                    }
+                    targets[{cTask, activity.byteIndex(slot)}] |= 1U << (slot % 8);
                 }
+                if (!allReachable) break;
             }
-            if (targets.empty() || targets.begin()->first.first < producer) continue;
-            if (entry.empty()) entry.resize(tasks.size());
-            model.privateMembers.emplace_back("alignas(64) bool " + flag + " = false;");
-            entry[producer].emplace_back(flag + " = false;");
-            dispatch += "case " + std::to_string(row) + ":\n";
-            dispatch += "    if (last != " + std::to_string(words.size()) + ") break;\n";
-            dispatch += "    " + flag + " = true;\n";
-            for (auto [target, mask] : targets) {
-                const auto [task, byte] = target;
-                if (task == producer) {
-                    dispatch += "    Sync::orByte(active_[" + std::to_string(byte) + "], " + std::to_string(mask) + ");\n";
+            if (!allReachable || targets.empty()) continue;
+            const auto remoteCcds = std::popcount(remoteCcdMask);
+            if (!dinicSelected && (remoteCcds < 3 || targets.size() < 16)) continue;
+            if (dinicSelected && remoteCcds == 0) continue;
+            selected.push_back({row, producer, words.size(), std::move(targets)});
+        }
+        if (selected.empty()) return;
+
+        // Allocate producer-owned 64B PullLines (512 route bits per cache line, 1 writer MTask per line!).
+        std::map<std::size_t, std::size_t> prodNextBit;
+        std::map<std::pair<std::size_t, std::size_t>, std::size_t> prodLineIdx; // (producer, localLine) -> globalLine
+        std::size_t totalLines = 0;
+        // consumerTask -> (globalLine, wordInLine) -> (byte, dstMask) -> srcBitMask
+        std::map<std::size_t, std::map<std::pair<std::size_t, std::size_t>,
+                 std::map<std::pair<std::size_t, unsigned>, std::uint64_t>>> consumerSubs;
+        std::map<std::size_t, std::set<std::pair<std::size_t, std::size_t>>> producerOwnedWords;
+
+        entry.resize(taskCount);
+        usesPullLines = true;
+        std::string dispatch;
+        for (const auto& rt : selected) {
+            const auto bitIdx = prodNextBit[rt.producer]++;
+            const auto localLine = bitIdx / 512;
+            const auto wordInLine = (bitIdx % 512) / 64;
+            const auto bitInWord = bitIdx % 64;
+            auto [itLine, ins] = prodLineIdx.try_emplace({rt.producer, localLine}, totalLines);
+            if (ins) ++totalLines;
+            const auto gLine = itLine->second;
+            producerOwnedWords[rt.producer].insert({gLine, wordInLine});
+            const std::uint64_t bitMask = UINT64_C(1) << bitInWord;
+
+            dispatch += "case " + std::to_string(rt.row) + ":\n";
+            dispatch += "    if (last != " + std::to_string(rt.wordCount) + ") break;\n";
+            dispatch += "    grh_pull_lines_[" + std::to_string(gLine) + "].words[" +
+                        std::to_string(wordInLine) + "] |= " + std::to_string(bitMask) + "ULL;\n";
+            for (const auto& [target, mask] : rt.targets) {
+                const auto [cTask, byte] = target;
+                if (cTask == rt.producer) {
+                    dispatch += "    grh_runtime::Sync<false>::orByte(active_[" + std::to_string(byte) +
+                                "], " + std::to_string(mask) + "U);\n";
                     continue;
                 }
-                auto& condition = readers[{task, byte, mask}];
-                if (!condition.empty()) condition += " | ";
-                condition += flag;
+                consumerSubs[cTask][{gLine, wordInLine}][{byte, mask}] |= bitMask;
             }
             dispatch += "    return;\n";
         }
-        if (entry.empty()) return;
+
+        // Producer entry: read-before-clear keeps quiet lines in MESI-S (0 S->M RFOs!).
+        for (const auto& [prod, owned] : producerOwnedWords) {
+            for (const auto& [gLine, w] : owned) {
+                const auto ref = "grh_pull_lines_[" + std::to_string(gLine) + "].words[" + std::to_string(w) + "]";
+                entry[prod].emplace_back("if (" + ref + ") " + ref + " = 0ULL;");
+            }
+        }
+        // Consumer entry: merge identical single-destination checks across producers AND
+        // group multi-destination routes under one cold branch per (producerLine, wordInLine).
+        for (const auto& [cTask, wordMap] : consumerSubs) {
+            std::map<std::vector<std::pair<std::size_t, unsigned>>, std::vector<std::string>> mergedSinglePreds;
+            for (const auto& [lw, dstMap] : wordMap) {
+                const auto [gLine, w] = lw;
+                std::uint64_t allMask = 0;
+                for (const auto& [_, srcMask] : dstMap) allMask |= srcMask;
+                std::map<std::uint64_t, std::vector<std::pair<std::size_t, unsigned>>> bySrc;
+                for (const auto& [dst, srcMask] : dstMap) bySrc[srcMask].push_back(dst);
+                if (bySrc.size() == 1) {
+                    const auto& [srcMask, dsts] = *bySrc.begin();
+                    mergedSinglePreds[dsts].push_back("(grh_pull_lines_[" + std::to_string(gLine) +
+                        "].words[" + std::to_string(w) + "] & " + std::to_string(srcMask) + "ULL)");
+                    continue;
+                }
+                const std::string var = "grh_pl_" + std::to_string(gLine) + "_" + std::to_string(w);
+                std::string block = "if (const auto " + var + " = grh_pull_lines_[" + std::to_string(gLine) +
+                                    "].words[" + std::to_string(w) + "] & " + std::to_string(allMask) +
+                                    "ULL; __builtin_expect(" + var + " != 0ULL, 0)) {\n";
+                for (const auto& [srcMask, dsts] : bySrc) {
+                    const bool needInner = (srcMask != allMask);
+                    if (needInner) block += "    if (" + var + " & " + std::to_string(srcMask) + "ULL) {\n";
+                    std::string inner;
+                    for (const auto& [byte, dstMask] : dsts) {
+                        inner += "grh_runtime::Sync<false>::orByte(active_[" + std::to_string(byte) +
+                                 "], " + std::to_string(dstMask) + "U);\n";
+                    }
+                    coalesceRouteOrRunsInText(inner, activity);
+                    block += inner;
+                    if (needInner) block += "    }\n";
+                }
+                block += "}";
+                entry[cTask].emplace_back(std::move(block));
+            }
+            for (const auto& [dsts, terms] : mergedSinglePreds) {
+                std::string cond;
+                for (std::size_t i = 0; i < terms.size(); ++i) {
+                    if (i) cond += " | ";
+                    cond += terms[i];
+                }
+                std::string inner;
+                for (const auto& [byte, dstMask] : dsts) {
+                    inner += "grh_runtime::Sync<false>::orByte(active_[" + std::to_string(byte) +
+                             "], " + std::to_string(dstMask) + "U);\n";
+                }
+                coalesceRouteOrRunsInText(inner, activity);
+                entry[cTask].emplace_back("if (__builtin_expect((" + cond + ") != 0ULL, 0)) {\n" + inner + "}");
+            }
+        }
+
+        model.privateMembers.emplace_back(
+            "struct alignas(64) PullLine { std::array<std::uint64_t, 8> words{}; };\n"
+            "std::array<PullLine, " + std::to_string(totalLines) + "> grh_pull_lines_{};");
         model.privateMembers.emplace_back("bool grh_pull_ = false;");
+        if (const auto init = std::ranges::find(model.functions, "init", &ModelFunction::name);
+            init != model.functions.end()) {
+            init->statements.insert(init->statements.begin(), "grh_pull_lines_.fill({});");
+        }
         publish->statements.insert(publish->statements.begin(),
             "if (grh_pull_ && first == 0) switch (value) {\n" + dispatch + "}");
-        for (const auto& [target, condition] : readers) {
-            const auto [task, byte, mask] = target;
-            entry[task].emplace_back("if (" + condition + ") active_[" + std::to_string(byte) +
-                                     "] |= " + std::to_string(mask) + ";");
-        }
     }
 };
 
 // Only detector pulses are invariant across the opaque calls. Keep every
 // activity load in the original order, including within a grouped span.
+enum class CommitPlacementMode { Auto, CompactCcd0, DistributedOwner, Serial };
+
+CommitPlacementMode resolveCommitPlacementMode()
+{
+    const char* s = std::getenv("GRHSIM_COMMIT_PLACEMENT");
+    if (s && std::string_view(s) == "compact") return CommitPlacementMode::CompactCcd0;
+    if (s && std::string_view(s) == "distributed") return CommitPlacementMode::DistributedOwner;
+    if (s && std::string_view(s) == "serial") return CommitPlacementMode::Serial;
+    return CommitPlacementMode::Auto;
+}
+
+std::size_t countEffectiveNbaStates(const Shape& shape)
+{
+    std::vector<bool> banked(shape.nba.size(), false);
+    for (const auto& row : shape.bank)
+        if (row.state < banked.size()) banked[row.state] = true;
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < shape.nba.size(); ++i)
+        if (!banked[i] && !shape.nba[i].empty()) ++count;
+    return count;
+}
+
+std::size_t resolveNbaLaneCount(const Skeleton& model, const Shape& shape)
+{
+    if (model.simThreads <= 8) return model.simThreads;
+    const auto mode = resolveCommitPlacementMode();
+    if (mode == CommitPlacementMode::CompactCcd0)
+        return std::min<std::size_t>(model.simThreads, 8);
+    if (mode == CommitPlacementMode::DistributedOwner)
+        return model.simThreads;
+    const auto nonEmpty = countEffectiveNbaStates(shape);
+    if (nonEmpty >= 16 * model.simThreads) return model.simThreads;
+    return std::min<std::size_t>(model.simThreads, 8);
+}
+
+std::size_t resolveParallelNbaMinStates()
+{
+    if (const char* s = std::getenv("GRHSIM_PARALLEL_NBA_MIN_STATES"); s && *s) {
+        char* end = nullptr;
+        const auto v = std::strtoull(s, &end, 10);
+        if (end && !*end) return static_cast<std::size_t>(v);
+    }
+    return 256;
+}
+
+bool isSparseCommitActive(const Skeleton& model, const Shape& shape)
+{
+    return model.parallelNba && shape.sparseCommit && shape.sparseCommit->enabled &&
+           !shape.sparseCommit->entries.empty() && !model.deferNegedge && !model.stateCut &&
+           model.cacheGroups > 1 && resolveCommitPlacementMode() != CommitPlacementMode::Serial;
+}
+
+bool hasHierLocalNba(const Skeleton& model, const Shape& shape)
+{
+    if (!model.hierStateCut || model.deferNegedge || !shape.activity.eventTwoLayer ||
+        model.dynamicCounts || shape.activity.perfCounters || model.sampleState || !model.nbaAllRegisters)
+        return false;
+    if (!shape.bank.empty()) return true;
+    return std::ranges::any_of(shape.nba, [](const auto& row) { return !row.empty(); });
+}
+
+enum class LegacyNbaMode : std::uint8_t { Compact, Root, Auto };
+LegacyNbaMode resolveLegacyNbaMode()
+{
+    if (const char* s = std::getenv("GRHSIM_LEGACY_NBA_MODE"); s && *s) {
+        const std::string_view sv(s);
+        if (sv == "root") return LegacyNbaMode::Root;
+        if (sv == "auto") return LegacyNbaMode::Auto;
+        if (sv == "compact") return LegacyNbaMode::Compact;
+    }
+    return LegacyNbaMode::Auto;
+}
+
+// P-RouteCoalesce: merge consecutive non-atomic byte-unpacking ORs of the same
+// 64-bit expression (e.g. grh_active_mask_*) into single wide orRun<2|4|8> calls.
+void coalesceRouteOrRunsInText(std::string& text, const ActivityPlan& activity)
+{
+    constexpr std::string_view prefix = "grh_runtime::Sync<false>::orByte(";
+    if (text.find(prefix) == std::string::npos) return;
+
+    enum class Kind { None, ShiftExpr, ConstByte, ChangeBit };
+    struct ParsedLine {
+        std::string_view raw;
+        Kind kind = Kind::None;
+        std::string_view indent;
+        std::string_view array;
+        std::size_t index = 0;
+        std::string_view expr;
+        std::size_t shift = 0;
+        std::uint8_t mask = 0;
+    };
+    const auto parseLine = [&](std::string_view line) -> ParsedLine {
+        ParsedLine out{line};
+        const auto first = line.find_first_not_of(" \t");
+        if (first == std::string_view::npos) return out;
+        out.indent = line.substr(0, first);
+        auto sv = line.substr(first);
+        if (!sv.starts_with(prefix)) return out;
+        sv.remove_prefix(prefix.size());
+        if (sv.starts_with("grh_incoming_[")) {
+            out.array = "grh_incoming_";
+            sv.remove_prefix(std::string_view("grh_incoming_[").size());
+        } else if (sv.starts_with("active_[")) {
+            out.array = "active_";
+            sv.remove_prefix(std::string_view("active_[").size());
+        } else {
+            return out;
+        }
+        ByteLine cur{sv};
+        if (!cur.number(out.index) || !cur.take("], ")) return out;
+        sv = cur.rest;
+        // Pattern 1: static_cast<std::uint8_t>((EXPR) >> SHIFT));
+        constexpr std::string_view shiftPfx = "static_cast<std::uint8_t>((";
+        if (sv.starts_with(shiftPfx)) {
+            auto inner = sv.substr(shiftPfx.size());
+            constexpr std::string_view mid = ") >> ";
+            const auto midPos = inner.rfind(mid);
+            if (midPos != std::string_view::npos) {
+                ByteLine shiftCur{inner.substr(midPos + mid.size())};
+                if (shiftCur.number(out.shift) && shiftCur.rest == "));" &&
+                    (out.shift & 7U) == 0 && out.shift <= 56) {
+                    out.expr = inner.substr(0, midPos);
+                    out.kind = Kind::ShiftExpr;
+                    return out;
+                }
+            }
+        }
+        // Pattern 2: static_cast<std::uint8_t>(-CHANGE) & MASKU);
+        constexpr std::string_view chgPfx = "static_cast<std::uint8_t>(-";
+        if (sv.starts_with(chgPfx)) {
+            auto inner = sv.substr(chgPfx.size());
+            constexpr std::string_view chgMid = ") & ";
+            const auto midPos = inner.find(chgMid);
+            if (midPos != std::string_view::npos) {
+                ByteLine mCur{inner.substr(midPos + chgMid.size())};
+                std::size_t mv = 0;
+                if (mCur.number(mv) && mCur.rest == "U);" && mv > 0 && mv <= 255) {
+                    out.expr = inner.substr(0, midPos);
+                    out.mask = static_cast<std::uint8_t>(mv);
+                    out.kind = Kind::ChangeBit;
+                    return out;
+                }
+            }
+        }
+        // Pattern 3: constant byte MASKU);
+        ByteLine cCur{sv};
+        std::size_t cv = 0;
+        if (cCur.number(cv) && cCur.rest == "U);" && cv > 0 && cv <= 255) {
+            out.mask = static_cast<std::uint8_t>(cv);
+            out.kind = Kind::ConstByte;
+            return out;
+        }
+        return out;
+    };
+    const auto contiguous = [&](std::string_view array, std::size_t prevIdx, std::size_t nextIdx) -> bool {
+        if (nextIdx != prevIdx + 1) return false;
+        if (array == "grh_incoming_") return true;
+        if (activity.taskBytes.empty()) return true;
+        return nextIdx < activity.taskBytes.size() &&
+               activity.taskBytes[nextIdx].offset == activity.taskBytes[prevIdx].offset + 1;
+    };
+
+    std::vector<ParsedLine> lines;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        const auto nl = text.find('\n', pos);
+        const auto end = (nl == std::string::npos) ? text.size() : nl;
+        lines.push_back(parseLine(std::string_view(text).substr(pos, end - pos)));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+
+    bool changed = false;
+    std::string rebuilt;
+    rebuilt.reserve(text.size());
+    for (std::size_t i = 0; i < lines.size();) {
+        if (i) rebuilt.push_back('\n');
+        if (lines[i].kind == Kind::None) {
+            rebuilt.append(lines[i].raw);
+            ++i;
+            continue;
+        }
+        std::size_t runEnd = i + 1;
+        while (runEnd < lines.size() && lines[runEnd].kind == lines[i].kind &&
+               lines[runEnd].indent == lines[i].indent &&
+               lines[runEnd].array == lines[i].array &&
+               lines[runEnd].expr == lines[i].expr &&
+               (lines[i].kind != Kind::ShiftExpr || lines[runEnd].shift == lines[runEnd - 1].shift + 8) &&
+               contiguous(lines[i].array, lines[runEnd - 1].index, lines[runEnd].index)) {
+            ++runEnd;
+        }
+        const std::size_t runLen = runEnd - i;
+        if (runLen < 2) {
+            rebuilt.append(lines[i].raw);
+            ++i;
+            continue;
+        }
+        changed = true;
+        std::size_t k = i;
+        bool firstOut = true;
+        while (k < runEnd) {
+            if (!firstOut) rebuilt.push_back('\n');
+            firstOut = false;
+            const std::size_t rem = runEnd - k;
+            const std::size_t chunk = rem >= 8 ? 8 : (rem >= 4 ? 4 : (rem >= 2 ? 2 : 1));
+            if (chunk == 1) {
+                rebuilt.append(lines[k].raw);
+                ++k;
+                continue;
+            }
+            rebuilt.append(lines[k].indent);
+            rebuilt += "grh_runtime::Sync<false>::orRun<";
+            rebuilt += std::to_string(chunk);
+            rebuilt += ">(&";
+            rebuilt.append(lines[k].array);
+            rebuilt += "[";
+            rebuilt += std::to_string(lines[k].index);
+            rebuilt += "], ";
+            if (lines[k].kind == Kind::ShiftExpr) {
+                if (lines[k].shift == 0) {
+                    rebuilt += "(";
+                    rebuilt.append(lines[k].expr);
+                    rebuilt += ")";
+                } else {
+                    rebuilt += "((";
+                    rebuilt.append(lines[k].expr);
+                    rebuilt += ") >> ";
+                    rebuilt += std::to_string(lines[k].shift);
+                    rebuilt += ")";
+                }
+            } else {
+                std::uint64_t packed = 0;
+                for (std::size_t c = 0; c < chunk; ++c)
+                    packed |= static_cast<std::uint64_t>(lines[k + c].mask) << (8 * c);
+                if (lines[k].kind == Kind::ConstByte) {
+                    rebuilt += wordMask(packed);
+                } else {
+                    rebuilt += "(-static_cast<std::uint64_t>(";
+                    rebuilt.append(lines[k].expr);
+                    rebuilt += ") & " + wordMask(packed) + ")";
+                }
+            }
+            rebuilt += ");";
+            k += chunk;
+        }
+        i = runEnd;
+    }
+    if (changed) text = std::move(rebuilt);
+}
+
+void coalesceRouteOrRuns(std::vector<Code>& bodies, std::vector<std::vector<ModelFunction>>& helpers,
+                         const ActivityPlan& activity)
+{
+    if (const char* s = std::getenv("GRHSIM_ROUTE_COALESCE"); s && std::string_view(s) == "0")
+        return;
+    for (auto& code : bodies)
+        for (auto& st : code) coalesceRouteOrRunsInText(st.code, activity);
+    for (auto& group : helpers)
+        for (auto& fn : group)
+            for (auto& st : fn.statements) coalesceRouteOrRunsInText(st.code, activity);
+}
+
 struct DormantTask {
     std::string guard;
     std::vector<std::vector<std::size_t>> predecessors;
@@ -3026,7 +3877,8 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
         }
     }
     enum class Mode { Top, Fast, Slow, Sparse };
-    const auto emitSequence = [&](const std::string& name, Mode mode, ThreadSequence calls) {
+    const auto emitSequence = [&](const std::string& name, Mode mode, ThreadSequence calls,
+                                  const Code& epilogue = {}) {
         const bool projected = mode == Mode::Top || mode == Mode::Sparse;
         for (auto& batch : calls) {
             if (projected) {
@@ -3087,6 +3939,11 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             auto code = dispatch.finish();
             body.insert(body.end(), std::make_move_iterator(code.begin()), std::make_move_iterator(code.end()));
             if (!split) {
+                if (!epilogue.empty()) {
+                    const auto pos = (!body.empty() && body.back().code.starts_with("return "))
+                        ? body.end() - 1 : body.end();
+                    body.insert(pos, epilogue.begin(), epilogue.end());
+                }
                 addFunction(model.functions, "bool", name, "", std::move(body));
                 return;
             }
@@ -3094,12 +3951,192 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             addFunction(model.functions, "[[gnu::noinline]] bool", child, "", std::move(body));
             parent.emplace_back("again |= " + child + "();");
         } while (i < calls.size());
+        if (!epilogue.empty())
+            parent.insert(parent.end(), epilogue.begin(), epilogue.end());
         parent.emplace_back("return again;");
         addFunction(model.functions, "bool", name, "", std::move(parent));
     };
     const auto emit = [&](const std::string& name, Mode mode) {
         if (sequences.size() == 1) return emitSequence(name, mode, sequences.front());
 
+        if (model.hierStateCut) {
+            const auto& cut = *schedule.stateCut;
+            const auto& tasks = schedule.mtasks->tasks;
+            std::vector<ThreadSequence> batches(tasks.size());
+            std::vector<bool> keep(tasks.size());
+            for (const auto& seq : sequences) {
+                for (const auto& batch : seq) {
+                    batches[batch.task].push_back(batch);
+                    if (mode == Mode::Top ? !batch.topInvocation.empty() : mode != Mode::Sparse || batch.sparse)
+                        keep[batch.task] = true;
+                }
+            }
+            const auto pred = partition::projectMTaskPredecessors(graph, schedule, keep);
+            const auto count = static_cast<std::size_t>(std::ranges::count(keep, true));
+            if (!count) {
+                addFunction(model.functions, "bool", name, "", {"return false;"});
+                return;
+            }
+            const auto lanesPerIsland = std::max<std::uint32_t>(1U, cut.lanesPerIsland);
+            for (const auto& task : tasks) {
+                const auto id = task.id;
+                if (!keep[id]) continue;
+                const auto first = model.functions.size();
+                emitSequence(name + "_task_" + std::to_string(id), mode, batches[id]);
+                for (auto i = first; i < model.functions.size(); ++i)
+                    model.functions[i].cacheGroup = 1 + static_cast<std::size_t>(cut.physicalCcdOfLane(task.thread));
+                planes.prependDrain(model.functions.back().statements, id, model.cacheGroups > 1);
+            }
+            Code body;
+            if ((mode == Mode::Top || mode == Mode::Sparse) && count <= 128) {
+                std::uint64_t keptLanesMask = 0;
+                std::uint64_t keptCcdsMask = 0;
+                body.emplace_back("bool again = false;");
+                for (const auto& task : tasks) {
+                    if (keep[task.id]) {
+                        keptLanesMask |= (UINT64_C(1) << task.thread);
+                        keptCcdsMask |= (UINT64_C(1) << cut.physicalCcdOfLane(task.thread));
+                        body.emplace_back("again |= " + name + "_task_" + std::to_string(task.id) + "();");
+                    }
+                }
+                body.emplace_back("if (runtime_.hasDeferredExit()) return false;");
+                body.emplace_back("std::uint64_t active_senders = 0;");
+                const auto& workers = shape.activity.transfers->workers;
+                for (std::size_t t = 0; t < workers.size(); ++t) {
+                    if (!workers[t].states.empty() && (keptLanesMask & (UINT64_C(1) << t)))
+                        body.emplace_back("again |= p_commit_" + std::to_string(t) + "(active_senders);");
+                }
+                body.emplace_back("if (active_senders) p_pull_inline(active_senders);");
+                body.emplace_back("join_round_flags(" + std::to_string(keptCcdsMask) + "ULL);");
+                body.emplace_back("return again;");
+                addFunction(model.functions, "bool", name, "", std::move(body));
+                return;
+            }
+            const auto plan = name + "_plan_";
+            model.privateMembers.emplace_back("grh_runtime::HierStateCutPlan " + plan + ";");
+            const auto islandCount = cut.islandCount;
+            std::vector<std::uint32_t> localIndex(tasks.size(), UINT32_MAX);
+            for (std::uint32_t c = 0; c < islandCount; ++c) {
+                const auto begin = cut.islandTaskBegin[c];
+                const auto end = cut.islandTaskEnd[c];
+                std::uint32_t nextLocal = 0;
+                for (std::uint32_t id = begin; id < end; ++id) {
+                    if (keep[id]) localIndex[id] = nextLocal++;
+                }
+                if (nextLocal == 0) continue;
+                const auto cStr = std::to_string(c);
+                body.emplace_back("static constexpr std::array<grh_runtime::HierStateCutPlan::Task, " +
+                                  std::to_string(nextLocal) + "> tasks_" + cStr + "{{");
+                std::size_t edgeCount = 0;
+                Code predRows;
+                for (std::uint32_t id = begin; id < end; ++id) {
+                    if (!keep[id]) continue;
+                    const auto& task = tasks[id];
+                    std::string row;
+                    for (auto p : pred[id]) {
+                        if (p < begin || p >= end || localIndex[p] == UINT32_MAX)
+                            throw std::logic_error("Cross-island combinational dependency in HierStateCut");
+                        if (!row.empty()) row += ", ";
+                        row += std::to_string(localIndex[p]);
+                        ++edgeCount;
+                    }
+                    if (!row.empty()) predRows.emplace_back(row + ",");
+                    const std::uint32_t localHome = (task.thread % lanesPerIsland) |
+                        (task.fixedWorker ? (UINT32_C(1) << 31) : 0U);
+                    body.emplace_back("    {[](void* p) { return static_cast<Impl*>(p)->" + name + "_task_" +
+                                      std::to_string(id) + "(); }, " + std::to_string(localHome) + "U, " +
+                                      std::to_string(edgeCount) + "},");
+                }
+                body.emplace_back("}};");
+                if (edgeCount > 0) {
+                    body.emplace_back("static constexpr std::array<std::uint32_t, " +
+                                      std::to_string(edgeCount) + "> preds_" + cStr + "{");
+                    for (auto& row : predRows) body.push_back(std::move(row));
+                    body.emplace_back("};");
+                }
+            }
+            body.emplace_back("const std::array<grh_runtime::HierStateCutPlan::IslandSpec, " +
+                              std::to_string(islandCount) + "> islands{{");
+            for (std::uint32_t c = 0; c < islandCount; ++c) {
+                const auto begin = cut.islandTaskBegin[c];
+                const auto end = cut.islandTaskEnd[c];
+                std::size_t kCount = 0, eCount = 0;
+                for (std::uint32_t id = begin; id < end; ++id) {
+                    if (!keep[id]) continue;
+                    ++kCount;
+                    eCount += pred[id].size();
+                }
+                const auto cStr = std::to_string(c);
+                if (kCount == 0) {
+                    body.emplace_back("    {{}, {}},");
+                } else if (eCount == 0) {
+                    body.emplace_back("    {tasks_" + cStr + ", {}},");
+                } else {
+                    body.emplace_back("    {tasks_" + cStr + ", preds_" + cStr + "},");
+                }
+            }
+            body.emplace_back("}};");
+            if (mode == Mode::Fast && !planes.spans.empty()) {
+                for (std::uint32_t c = 0; c < islandCount; ++c) {
+                    const auto begin = cut.islandTaskBegin[c];
+                    const auto end = cut.islandTaskEnd[c];
+                    std::size_t kCount = 0;
+                    for (std::uint32_t id = begin; id < end; ++id)
+                        if (keep[id]) ++kCount;
+                    if (!kCount) continue;
+                    const auto cStr = std::to_string(c);
+                    body.emplace_back("static constexpr std::array<std::size_t, " + std::to_string(kCount) +
+                                      "> sources_" + cStr + "{");
+                    for (std::uint32_t id = begin; id < end; ++id) {
+                        if (!keep[id]) continue;
+                        const auto& span = planes.spans[id];
+                        const auto offset = span.width ? std::to_string(planes.offsets[span.begin][0]) :
+                                                         "std::numeric_limits<std::size_t>::max()";
+                        body.emplace_back("    " + offset + ",");
+                    }
+                    body.emplace_back("};");
+                }
+                body.emplace_back("const std::array<std::span<const std::size_t>, " +
+                                  std::to_string(islandCount) + "> island_sources{{");
+                for (std::uint32_t c = 0; c < islandCount; ++c) {
+                    const auto begin = cut.islandTaskBegin[c];
+                    const auto end = cut.islandTaskEnd[c];
+                    bool hasAny = false;
+                    for (std::uint32_t id = begin; id < end; ++id)
+                        if (keep[id]) { hasAny = true; break; }
+                    body.emplace_back(hasAny ? ("    sources_" + std::to_string(c) + ",") : "    {},");
+                }
+                body.emplace_back("}};");
+                body.emplace_back(plan + ".bindSources(grh_incoming_, island_sources);");
+            }
+            const bool fuseLocalNba = hasHierLocalNba(model, shape) && mode != Mode::Top;
+            const char* freezeArg = (mode != Mode::Fast || schedule.mtasks->freezeSchedule) ? "true" : "false";
+            const std::string localNbaArg = fuseLocalNba
+                ? "[](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_local_nba_lane(t); }"
+                : "nullptr";
+            const std::uint32_t modeCode =
+                mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
+            const char* rawSumFilter = std::getenv("GRHSIM_HIER_B2_SUMMARY_FILTER");
+            const bool useSumFilter = rawSumFilter && *rawSumFilter && std::string_view(rawSumFilter) != "0";
+            body.emplace_back("const bool grh_again = " + plan +
+                              ".run(mt_pool_, runtime_, this, runtime_.evaluationCount(), islands, " +
+                              std::string(freezeArg) + ", " + localNbaArg +
+                              ", [](void* p, std::uint32_t t, std::uint64_t& m) { return static_cast<Impl*>(p)->commit_export_lane(t, m); }" +
+                              ", [](void* p, std::uint32_t t, std::uint64_t m) { static_cast<Impl*>(p)->pull_export_lane(t, m); }" +
+                              ", nullptr" +
+                              ", [](void* p, std::uint32_t c) noexcept { return static_cast<Impl*>(p)->round_flags_dirty_ccd(c); }, " +
+                              std::to_string(modeCode) + "U" +
+                              (useSumFilter
+                                  ? ", [](void* p, std::uint32_t t, std::uint64_t& m, std::uint64_t& s0) { return static_cast<Impl*>(p)->commit_export_lane_summary(t, m, s0); }"
+                                    ", [](void* p, std::uint32_t t, std::uint64_t m, const std::uint64_t* sum) { static_cast<Impl*>(p)->pull_export_lane_summary(t, m, sum); });"
+                                  : ", nullptr, nullptr);"));
+            if (fuseLocalNba)
+                body.emplace_back("if (!runtime_.hasDeferredExit()) nba_committed_ = true;");
+            body.emplace_back("if (const auto grh_rd = " + plan + ".lastRoundDirtyMask()) join_round_flags(grh_rd);");
+            body.emplace_back("return grh_again;");
+            addFunction(model.functions, "bool", name, "", std::move(body));
+            return;
+        }
         if (model.stateCut) {
             std::size_t retained = 0;
             std::uint64_t mask = 0;
@@ -3165,25 +4202,83 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
         const auto count = std::ranges::count(keep, true);
         ReaderSignals signals;
         if (mode == Mode::Fast && static_cast<std::size_t>(count) == tasks.size())
-            signals.plan(model, schedule, shape.activity);
+            signals.plan(model, schedule, shape.activity, pred);
+        if (mode == Mode::Fast && signals.usesPullLines && static_cast<std::size_t>(count) != tasks.size())
+            throw std::logic_error("Incomplete Fast pull projection");
         if (!count) {
             addFunction(model.functions, "bool", name, "", {"return false;"});
             return;
         }
 
+        const auto countU = static_cast<std::size_t>(count);
+        const bool sparseFastMode = isSparseCommitActive(model, shape) && mode == Mode::Fast &&
+                                    countU == tasks.size();
+        const auto buildAnchorEpilogue = [&](std::size_t taskId) -> Code {
+            if (!sparseFastMode) return {};
+            const auto& sc = *shape.sparseCommit;
+            if (taskId >= sc.byAnchor.size() || sc.byAnchor[taskId].empty()) return {};
+            const auto& idxs = sc.byAnchor[taskId];
+            const auto ownerLane = sc.entries[idxs.front()].ownerLane;
+            std::set<std::uint32_t> words;
+            for (const auto ei : idxs) words.insert(sc.entries[ei].dirtyWord);
+            Code ep;
+            ep.emplace_back("if (__builtin_expect(commit_state_ == CommitState::Staging, 1)) {");
+            const bool needFireCheck = (sc.fireExpr != dominant);
+            if (needFireCheck)
+                ep.emplace_back("    if (" + sc.fireExpr + " != 0) {");
+            ep.emplace_back("    auto& grh_sl = sparse_lane_" + std::to_string(ownerLane) + "_;");
+            for (const auto w : words)
+                ep.emplace_back("    std::uint64_t grh_sd_" + std::to_string(w) + " = 0ULL;");
+            for (const auto ei : idxs)
+                ep.emplace_back(sc.entries[ei].stageCode);
+            if (words.size() == 1) {
+                const auto w = *words.begin();
+                ep.emplace_back("    if (grh_sd_" + std::to_string(w) + ") { grh_sl.dirty[" +
+                                std::to_string(w) + "] |= grh_sd_" + std::to_string(w) +
+                                "; mt_pool_.markLaneCommitDirty(" + std::to_string(ownerLane) + "U); }");
+            } else {
+                ep.emplace_back("    bool grh_any_sd = false;");
+                for (const auto w : words) {
+                    ep.emplace_back("    if (grh_sd_" + std::to_string(w) + ") { grh_sl.dirty[" +
+                                    std::to_string(w) + "] |= grh_sd_" + std::to_string(w) +
+                                    "; grh_any_sd = true; }");
+                }
+                ep.emplace_back("    if (grh_any_sd) mt_pool_.markLaneCommitDirty(" +
+                                std::to_string(ownerLane) + "U);");
+            }
+            if (needFireCheck) ep.emplace_back("    }");
+            ep.emplace_back("}");
+            return ep;
+        };
         // Each mode numbers its retained tasks densely in the original slot order.
         std::vector<std::size_t> index(tasks.size());
         std::size_t next = 0, edges = 0;
         Code body{"static constexpr std::array<grh_runtime::ComputePlan::Task, " + std::to_string(count) +
                   "> tasks{{"};
         Code rows;
+        // Compute DAG depth and active lane count over kept tasks to decide
+        // structural parallelism gain G = N - max(D, ceil(N / L)).
+        std::vector<std::size_t> dagDepth(tasks.size(), 0);
+        std::size_t maxDepth = 0;
+        std::vector<bool> laneUsed(model.simThreads, false);
+        std::size_t activeLanes = 0;
+        std::size_t retainedSlots = 0;
         for (const auto& task : tasks) {
             const auto id = task.id;
             if (!keep[id]) continue;
             index[id] = next++;
+            retainedSlots += task.slotCount;
+            std::size_t d = 1;
+            for (auto p : pred[id]) d = std::max(d, dagDepth[p] + 1);
+            dagDepth[id] = d;
+            maxDepth = std::max(maxDepth, d);
+            if (task.thread < laneUsed.size() && !laneUsed[task.thread]) {
+                laneUsed[task.thread] = true;
+                ++activeLanes;
+            }
             const auto child = name + "_task_" + std::to_string(id);
             const auto first = model.functions.size();
-            emitSequence(child, mode, std::move(batches[id]));
+            emitSequence(child, mode, std::move(batches[id]), buildAnchorEpilogue(id));
             if (model.cacheGroups > 1)
                 for (auto i = first; i < model.functions.size(); ++i)
                     model.functions[i].cacheGroup = 1 + task.thread / (model.simThreads / model.cacheGroups);
@@ -3199,8 +4294,12 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 rows.emplace_back(std::move(row));
             }
             edges += pred[id].size();
+            const bool emitFixedBit = task.fixedWorker && (mode == Mode::Fast || mode == Mode::Slow);
+            const auto homeField = emitFixedBit
+                ? (static_cast<std::uint32_t>(task.thread) | (UINT32_C(1) << 31))
+                : static_cast<std::uint32_t>(task.thread);
             body.emplace_back("    {[](void* p) { return static_cast<Impl*>(p)->" + child + "(); }, " +
-                              std::to_string(task.thread) + ", " + std::to_string(edges) + "},");
+                              std::to_string(homeField) + "U, " + std::to_string(edges) + "},");
         }
         body.emplace_back("}};");
         body.emplace_back("static constexpr std::array<std::uint32_t, " + std::to_string(edges) + "> pred{");
@@ -3210,7 +4309,13 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             body.emplace_back("struct ResetPull { bool& active; ~ResetPull() { active = false; } } reset{grh_pull_};");
             body.emplace_back("grh_pull_ = true;");
         }
-        if ((mode == Mode::Top || mode == Mode::Sparse) && count <= 128) {
+        const auto effLanes = std::max<std::size_t>(1, activeLanes);
+        const auto lowerBound = std::max(maxDepth, (countU + effLanes - 1) / effLanes);
+        const auto gain = countU > lowerBound ? countU - lowerBound : 0;
+        const bool forceSerialProjected = (model.simThreads <= 8)
+            ? (countU <= 128)
+            : (countU <= 1 || gain < 2 || (countU <= 128 && retainedSlots < 256));
+        if ((mode == Mode::Top || mode == Mode::Sparse) && forceSerialProjected) {
             body.emplace_back("(void)tasks;");
             body.emplace_back("(void)pred;");
             body.emplace_back("bool again = false;");
@@ -3229,10 +4334,14 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                                   "    for (const auto& task : tasks) again |= task.call(this);\n"
                                   "    return again;\n}");
             }
-            std::string commit;
-            if (model.parallelNba && mode != Mode::Top && mode != Mode::Sparse)
-                commit = ", [](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_lane(t); }";
-            if (mode == Mode::Fast && model.cacheGroups == 2 && !model.stateCut && !planes.spans.empty()) {
+            const char* modeArg = (mode == Mode::Top) ? "grh_runtime::ComputePlan::Mode::Top"
+                : (mode == Mode::Sparse) ? "grh_runtime::ComputePlan::Mode::Sparse"
+                : (mode == Mode::Slow) ? "grh_runtime::ComputePlan::Mode::Slow"
+                                       : "grh_runtime::ComputePlan::Mode::Fast";
+            const char* freezeArg = (mode == Mode::Fast && schedule.mtasks->freezeSchedule) ? "true" : "false";
+            const bool bindDualSources =
+                mode == Mode::Fast && model.cacheGroups == 2 && !model.stateCut && !planes.spans.empty();
+            if (bindDualSources) {
                 body.emplace_back("static constexpr std::array<std::size_t, tasks.size()> sources{");
                 for (const auto& task : tasks) {
                     if (!keep[task.id]) continue;
@@ -3244,7 +4353,9 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 body.emplace_back("};");
                 body.emplace_back(plan + ".bindSources(grh_incoming_, sources);");
             }
-            if ((mode == Mode::Fast || (mode == Mode::Slow && dominant.empty())) &&
+            const bool useFusedNba =
+                model.parallelNba && mode != Mode::Top && mode != Mode::Sparse && !isSparseCommitActive(model, shape);
+            if (!sparseFastMode && (mode == Mode::Fast || (mode == Mode::Slow && dominant.empty())) &&
                 !dormant.guard.empty() && static_cast<std::size_t>(count) == tasks.size() && pred != dormant.predecessors) {
                 const auto quiet = name + "_inactive_plan_";
                 model.privateMembers.emplace_back("grh_runtime::ComputePlan " + quiet + ";");
@@ -3270,14 +4381,50 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                     body.emplace_back("        " + line);
                 }
                 body.emplace_back("    };");
-                if (mode == Mode::Fast && !planes.spans.empty())
+                if (bindDualSources)
                     body.emplace_back("    " + quiet + ".bindSources(grh_incoming_, sources);");
-                body.emplace_back("    return " + quiet + ".run(mt_pool_, this, runtime_.evaluationCount(), adjusted, reduced" +
-                                  commit + ");");
+                if (useFusedNba) {
+                    const auto nbaLanes = resolveNbaLaneCount(model, shape);
+                    body.emplace_back("    return " + quiet + ".runFused(mt_pool_, this, runtime_.evaluationCount(), adjusted, reduced, " +
+                                      std::string(modeArg) + ", " + freezeArg +
+                                      ", [](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_lane(t); }" +
+                                      ", mt_pool_.ccdMaskForThreads(" + std::to_string(nbaLanes) + ")" +
+                                      ", [](void* p) { return static_cast<Impl*>(p)->should_commit(); });");
+                } else {
+                    body.emplace_back("    return " + quiet + ".run(mt_pool_, this, runtime_.evaluationCount(), adjusted, reduced, " +
+                                      std::string(modeArg) + ", " + freezeArg + ");");
+                }
                 body.emplace_back("}");
             }
-            body.emplace_back("return " + plan + ".run(mt_pool_, this, runtime_.evaluationCount(), tasks, pred" +
-                              commit + ");");
+            if (sparseFastMode) {
+                body.emplace_back("const bool grh_stage = !runtime_.hasDeferredTasks() && " + plan +
+                                  ".sparseCommitReady(mt_pool_, " + std::string(modeArg) + ", " + freezeArg + ");");
+                body.emplace_back("if (grh_stage) commit_state_ = CommitState::Staging;");
+                body.emplace_back("try {");
+                body.emplace_back("    const bool grh_again = " + plan +
+                                  ".runFused(mt_pool_, this, runtime_.evaluationCount(), tasks, pred, " +
+                                  std::string(modeArg) + ", " + freezeArg +
+                                  ", [](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_lane(t); }" +
+                                  ", 0ULL, nullptr" +
+                                  ", [](void* p, std::uint64_t dirtyMask) { return static_cast<Impl*>(p)->decide_commit(dirtyMask); });");
+                body.emplace_back("    if (commit_state_ == CommitState::Staged) { commit_state_ = CommitState::Complete; nba_committed_ = true; }");
+                body.emplace_back("    else if (commit_state_ == CommitState::Staging) { discard_sparse_commit(); }");
+                body.emplace_back("    return grh_again;");
+                body.emplace_back("} catch (...) {");
+                body.emplace_back("    discard_sparse_commit();");
+                body.emplace_back("    throw;");
+                body.emplace_back("}");
+            } else if (useFusedNba) {
+                const auto nbaLanes = resolveNbaLaneCount(model, shape);
+                body.emplace_back("return " + plan + ".runFused(mt_pool_, this, runtime_.evaluationCount(), tasks, pred, " +
+                                  std::string(modeArg) + ", " + freezeArg +
+                                  ", [](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_lane(t); }" +
+                                  ", mt_pool_.ccdMaskForThreads(" + std::to_string(nbaLanes) + ")" +
+                                  ", [](void* p) { return static_cast<Impl*>(p)->should_commit(); });");
+            } else {
+                body.emplace_back("return " + plan + ".run(mt_pool_, this, runtime_.evaluationCount(), tasks, pred, " +
+                                  std::string(modeArg) + ", " + freezeArg + ");");
+            }
         }
         addFunction(model.functions, "bool", name, "", std::move(body));
     };
@@ -3631,10 +4778,12 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     std::vector<std::size_t> slotGroup;
     if (model.stateCut || model.cacheGroups > 1) {
         slotGroup.resize(schedule.compute.size());
+        const auto ccdSize = std::max<std::size_t>(1, model.simThreads / std::max<std::size_t>(1, model.cacheGroups));
         for (const auto& task : schedule.mtasks->tasks)
             std::fill_n(slotGroup.begin() + task.slotBegin, task.slotCount,
+                        model.hierStateCut ? 1 + static_cast<std::size_t>(schedule.stateCut->physicalCcdOfLane(task.thread)) :
                         model.stateCut ? 1 + schedule.stateCut->lane[schedule.compute[task.slotBegin]] :
-                                         1 + task.thread / (model.simThreads / model.cacheGroups));
+                                         1 + task.thread / ccdSize);
     }
     simplify::parallelFor(words, threads, [&](std::size_t word) {
         plan::InlineBudget inlineBudget(options.inlineLimits && !options.dynamicCounts);
@@ -3673,7 +4822,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             for (const auto& statement : local) size += statement.code.size() + 1;
             const bool inlineBody = small && (options.dynamicCounts || size <= nodeBudget) && inlineBudget.fits(local);
             if (share) {
-                if ((model.stateCut || !schedule.mtasks) && shape.nodeSegments[node].ends.empty())
+                if (((model.stateCut && !model.hierStateCut) || !schedule.mtasks) && shape.nodeSegments[node].ends.empty())
                     candidates[slot] = parseSharedBody(local);
                 candidates[slot].outlined = !inlineBody;
             } else if (!inlineBody) {
@@ -3704,7 +4853,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             rare[node] = !gates || std::ranges::any_of(*gates, [&](auto g) { return uses.at(g) <= sparseFanout; });
         }
     }
-    if (parallel && !model.stateCut && !options.dynamicCounts) {
+    if (parallel && (!model.stateCut || model.hierStateCut) && !options.dynamicCounts) {
         const auto& tasks = schedule.mtasks->tasks;
         const auto taskCount = tasks.size();
         std::vector<bool> keepAll(taskCount, true), keepTop(taskCount), keepSparse(taskCount);
@@ -3794,14 +4943,17 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 relaxChainOrderedSync(fn.statements);
     }
     PublicationPlanes planes;
-    if (share && parallel && !model.stateCut) {
+    if (share && parallel && (!model.stateCut || model.hierStateCut)) {
         planes = separatePublishers(model, schedule, shape.activity, order, bodies, outlinedHelpers);
+        coalesceRouteOrRuns(bodies, outlinedHelpers, shape.activity);
         simplify::parallelFor(bodies.size(), threads, [&](std::size_t slot) {
             if (!shape.nodeSegments[schedule.compute[slot]].ends.empty()) return;
             const bool outlined = candidates[slot].outlined;
             candidates[slot] = parseSharedBody(bodies[slot]);
             candidates[slot].outlined = outlined;
         });
+    } else if (parallel && (!model.stateCut || model.hierStateCut)) {
+        coalesceRouteOrRuns(bodies, outlinedHelpers, shape.activity);
     }
     // Match only after the publisher planes and synchronization choices
     // are final. A singleton frame shape cannot save a segment definition.
@@ -3890,36 +5042,78 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         header.normal = makeHeader(false);
         if (!options.dynamicCounts && !uniform && !header.hasTop) header.onEvent = makeHeader(true);
 
-        const auto active = "active_[" + std::to_string(shape.activity.byteIndex(begin)) + "]";
+        const auto physByte = shape.activity.byteIndex(begin);
+        const auto active = "active_[" + std::to_string(physByte) + "]";
+        const auto* hotPlan = shape.activity.hotPlan ? &*shape.activity.hotPlan : nullptr;
+        const auto hotByte = (hotPlan && physByte < hotPlan->bytes.size())
+            ? hotPlan->bytes[physByte]
+            : ActivityPlan::HotByte{};
+        const std::uint8_t sliceMask = static_cast<std::uint8_t>(((1U << count) - 1U) << bitBegin);
+        const std::uint8_t directMask = static_cast<std::uint8_t>(hotByte.permanentlyDirect & sliceMask);
+        const std::uint8_t followerMask = static_cast<std::uint8_t>(hotByte.guardFollowers & sliceMask);
+        const bool allDirect = hotPlan && uniform && directMask == sliceMask && directMask != 0 &&
+                               !options.dynamicCounts && !shape.activity.perfCounters;
+        const bool mixedDirect = hotPlan && directMask != 0 && !allDirect &&
+                                 !options.dynamicCounts && !shape.activity.perfCounters;
+
         auto& group = groups[byte];
         group.origin = nodeOrigin(schedule, nodes.front(), provenance);
         std::size_t line = 2; // The two header lines are inserted after choosing the batch.
         const auto emit = [&](ModelStatement statement) { append(group, statement, line); };
         const std::string access = parallel && (count == 8 || !shape.activity.taskBytes.empty())
             ? "grh_runtime::Sync<false>" : "Sync";
-        emit("    const auto activeByte = " + access + "::loadByte(" + active + ");");
-        if (options.dynamicCounts) {
-            emit("    ++grh_count_scanned_words_;");
-            emit("    grh_count_nonempty_words_ += activeByte != 0;");
-        }
-        const std::string selected = uniform && bitBegin == 0 && count == 8 ? "activeByte" :
-            "static_cast<std::uint8_t>(activeByte & eligibleByte)";
-        if (parallel && selected == "activeByte") emit("    if (activeByte != 0) {");
-        else emit("    if (__builtin_expect(" + selected + " != 0, 0)) {");
-        emit("        auto pendingByte = " + selected + ";");
         const bool exclusive = uniform && !shape.activity.taskBytes.empty();
-        emit("        " + access + "::clearByte(" + active + (exclusive ? ", 255U);" : ", eligibleByte);"));
-        if (options.dynamicCounts) emit("        ++grh_count_eligible_words_;");
+        if (allDirect) {
+            emit("    {");
+            emit("        [[maybe_unused]] std::uint8_t pendingByte = " + std::to_string(directMask) + "U;");
+        } else if (mixedDirect) {
+            emit("    const auto activeByte = " + access + "::loadByte(" + active + ");");
+            const std::string selected = uniform && bitBegin == 0 && count == 8 ? "activeByte" :
+                "static_cast<std::uint8_t>(activeByte & eligibleByte)";
+            if (uniform) {
+                emit("    if (" + selected + " != 0) " + access + "::clearByte(" + active +
+                     (exclusive ? ", 255U);" : ", eligibleByte);"));
+                emit("    {");
+                emit("        auto pendingByte = static_cast<std::uint8_t>(" + selected + " | " +
+                     std::to_string(directMask) + "U);");
+            } else {
+                emit("    const auto forcedByte = static_cast<std::uint8_t>(eligibleByte & " +
+                     std::to_string(directMask) + "U);");
+                emit("    const auto liveByte = " + selected + ";");
+                emit("    if (static_cast<std::uint8_t>(liveByte | forcedByte) != 0) {");
+                emit("        auto pendingByte = static_cast<std::uint8_t>(liveByte | forcedByte);");
+                emit("        if (liveByte != 0) " + access + "::clearByte(" + active + ", eligibleByte);");
+            }
+        } else {
+            emit("    const auto activeByte = " + access + "::loadByte(" + active + ");");
+            if (options.dynamicCounts) {
+                emit("    ++grh_count_scanned_words_;");
+                emit("    grh_count_nonempty_words_ += activeByte != 0;");
+            }
+            const std::string selected = uniform && bitBegin == 0 && count == 8 ? "activeByte" :
+                "static_cast<std::uint8_t>(activeByte & eligibleByte)";
+            if (parallel && selected == "activeByte") emit("    if (activeByte != 0) {");
+            else emit("    if (__builtin_expect(" + selected + " != 0, 0)) {");
+            emit("        auto pendingByte = " + selected + ";");
+            emit("        " + access + "::clearByte(" + active + (exclusive ? ", 255U);" : ", eligibleByte);"));
+            if (options.dynamicCounts) emit("        ++grh_count_eligible_words_;");
+        }
         const bool groupTests = parallel && model.cacheGroups == 2 && !model.stateCut && share;
         std::size_t groupEnd = 0;
         for (std::size_t bit = 0; bit < count; ++bit) {
             const auto node = nodes[bit];
             const auto slot = begin + bit;
+            const std::uint8_t bitMask = static_cast<std::uint8_t>(1U << (bitBegin + bit));
             if (groupTests && bit >= groupEnd) {
                 groupEnd = bit;
                 while (groupEnd < count && groupEnd - bit < 4) {
                     const auto& next = calls[begin + groupEnd];
                     if (next.group != partition::noNode && (next.run != 1 || next.sparseMask)) break;
+                    const auto nextNode = nodes[groupEnd];
+                    const std::uint8_t nextMask = static_cast<std::uint8_t>(1U << (bitBegin + groupEnd));
+                    if (hotPlan && (((directMask & nextMask) != 0 && (allDirect || uniform)) ||
+                                    hotPlan->nodes[nextNode].mode == ActivityPlan::HotMode::GuardedGroup))
+                        break;
                     ++groupEnd;
                 }
                 if (groupEnd - bit >= 3) {
@@ -3933,6 +5127,23 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 const auto& call = calls[slot];
                 if (!call.run) continue;
                 if (call.run > 1 || call.sparseMask) {
+                    // If this shared helper run overlaps any GuardGroup, expand leader bits into pendingByte
+                    // so the helper executes all guarded followers cleanly with zero helper fragmentation!
+                    if (hotPlan && followerMask != 0) {
+                        const std::uint8_t runMask = static_cast<std::uint8_t>(((1U << call.run) - 1U) << (bitBegin + bit));
+                        if ((followerMask & runMask) != 0) {
+                            for (std::size_t k = 0; k < call.run; ++k) {
+                                const auto mNode = nodes[bit + k];
+                                const auto& hn = hotPlan->nodes[mNode];
+                                if (hn.mode == ActivityPlan::HotMode::GuardedGroup &&
+                                    hotPlan->groups[hn.group].firstSlot == begin + bit + k) {
+                                    const auto& grp = hotPlan->groups[hn.group];
+                                    emit("        if (pendingByte & " + std::to_string(grp.leaderBit) +
+                                         "U) pendingByte |= " + std::to_string(grp.memberMask) + "U;");
+                                }
+                            }
+                        }
+                    }
                     // This helper consumes a snapshot of just these rows.
                     // Never prefilter a helper that can update pendingByte.
                     const auto run = nodes.subspan(bit, call.run);
@@ -3962,8 +5173,56 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 else
                     bodies[slot] = {call.dispatch(bitBegin + bit)};
             }
+            if (hotPlan && (directMask & bitMask) != 0 && (allDirect || uniform)) {
+                emit("        {");
+                for (const auto& statement : bodies[slot]) append(group, statement, line);
+                emit("        }");
+                continue;
+            }
+            if (hotPlan && hotPlan->nodes[node].mode == ActivityPlan::HotMode::GuardedGroup) {
+                const auto& grp = hotPlan->groups[hotPlan->nodes[node].group];
+                if (slot == grp.firstSlot && bit + grp.memberCount <= count) {
+                    // Check that none of the remaining group members start a multi-row shared helper.
+                    bool canGroupEmit = true;
+                    for (std::uint32_t k = 1; k < grp.memberCount; ++k) {
+                        if (share && calls[slot + k].group != partition::noNode &&
+                            (calls[slot + k].run > 1 || calls[slot + k].sparseMask)) {
+                            canGroupEmit = false;
+                            break;
+                        }
+                    }
+                    if (canGroupEmit) {
+                        auto origin = nodeOrigin(schedule, node, provenance);
+                        emit({"        if ((pendingByte & " + std::to_string(grp.leaderBit) + "U) != 0) {", origin});
+                        for (std::uint32_t k = 0; k < grp.memberCount; ++k) {
+                            const auto mSlot = slot + k;
+                            if (k > 0 && share && calls[mSlot].group != partition::noNode) {
+                                const auto& mCall = calls[mSlot];
+                                if (!candidates[mSlot].outlined && candidates[mSlot].key.size() < 1200)
+                                    calls[mSlot].group = partition::noNode;
+                                else
+                                    bodies[mSlot] = {mCall.dispatch(bitBegin + bit + k)};
+                            }
+                            emit("            {");
+                            for (const auto& statement : bodies[mSlot]) append(group, statement, line);
+                            emit("            }");
+                        }
+                        emit("        }");
+                        bit += grp.memberCount - 1;
+                        continue;
+                    }
+                }
+                if (slot != grp.firstSlot) {
+                    // Fallback if a member started a multi-row helper: leader already expanded or guards it.
+                    auto origin = nodeOrigin(schedule, node, provenance);
+                    emit({"        if ((pendingByte & " + std::to_string(grp.leaderBit) + "U) != 0) {", origin});
+                    for (const auto& statement : bodies[slot]) append(group, statement, line);
+                    emit("        }");
+                    continue;
+                }
+            }
             auto origin = nodeOrigin(schedule, node, provenance);
-            emit({"        if ((pendingByte & " + std::to_string(1U << (bitBegin + bit)) + "U) != 0) {", origin});
+            emit({"        if ((pendingByte & " + std::to_string(bitMask) + "U) != 0) {", origin});
             if (shape.activity.perfCounters) emit("            " + shape.activity.countPerf("computeBatchExecCount"));
             for (const auto& statement : bodies[slot]) append(group, statement, line);
             emit("        }");
@@ -3985,7 +5244,23 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     const auto batchSize = std::min<std::size_t>(options.maxFunctionOps, 256);
     const auto forward = share && shape.activity.eventTwoLayer ? firstForwardByte(schedule, shape) :
                                                                 std::vector<std::size_t>{};
-    const auto lanes = model.stateCut ? schedule.stateCut->sliceCount() : model.simThreads;
+    std::vector<std::uint8_t> byteHasDirect(bytes, 0);
+    std::vector<std::uint8_t> byteHasHot(bytes, 0);
+    if (shape.activity.hotPlan) {
+        const auto& hp = *shape.activity.hotPlan;
+        for (std::size_t slot = 0; slot < schedule.compute.size(); ++slot) {
+            const auto pb = shape.activity.byteIndex(slot);
+            if (pb >= hp.bytes.size()) continue;
+            const auto bitMask = static_cast<std::uint8_t>(1U << (slot % 8));
+            if ((hp.bytes[pb].permanentlyDirect & bitMask) != 0) {
+                byteHasDirect[slot / 8] = 1;
+                byteHasHot[slot / 8] = 1;
+            }
+            if ((hp.bytes[pb].guardFollowers & bitMask) != 0)
+                byteHasHot[slot / 8] = 1;
+        }
+    }
+    const auto lanes = (model.stateCut && !model.hierStateCut) ? schedule.stateCut->sliceCount() : model.simThreads;
     std::vector<ThreadSequence> sequences(lanes);
     // Keep each worker's instruction stream contiguous in archive order.
     std::vector<std::vector<ModelFunction>> batches(lanes);
@@ -4027,8 +5302,8 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             if (share) {
                 const auto& first = calls[std::max(i * 8, task ? task->slotBegin : 0)];
                 auto stop = i;
-                if (header.uniform && first.run == 8 && !first.usesPending) {
-                    while (stop < end && headers[stop].uniform && gates[stop] == gates[i]) {
+                if (header.uniform && first.run == 8 && !first.usesPending && !byteHasHot[i]) {
+                    while (stop < end && headers[stop].uniform && gates[stop] == gates[i] && !byteHasHot[stop]) {
                         const auto& next = calls[stop * 8];
                         if (next.run != 8 || next.group != first.group || next.row != first.row + (stop - i) * 8)
                             break;
@@ -4070,11 +5345,15 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             }
             groups[i].code.insert(0, allGated && !header.onEvent.empty() ? header.onEvent : header.normal);
         }
-        const bool singleWord = same && end - begin == bytesPerWord;
-        if (!singleWord) addByteGuards(groups, gates, begin, end, options.dynamicCounts, allGated, uniformGate, start, stop);
+        const bool batchHasDirect = std::any_of(byteHasDirect.begin() + begin, byteHasDirect.begin() + end,
+                                                [](std::uint8_t v) { return v != 0; });
+        const bool singleWord = !batchHasDirect && same && end - begin == bytesPerWord;
+        if (!singleWord)
+            addByteGuards(groups, gates, begin, end, options.dynamicCounts, allGated, uniformGate, start, stop,
+                          byteHasDirect);
         Code batch(std::make_move_iterator(groups.begin() + begin), std::make_move_iterator(groups.begin() + end));
         auto origin = scaffold(firstOrigin(batch));
-        const auto thread = model.stateCut ? schedule.stateCut->lane[schedule.compute[start]] :
+        const auto thread = (model.stateCut && !model.hierStateCut) ? schedule.stateCut->lane[schedule.compute[start]] :
                                              task ? task->thread : 0;
         auto& sequence = sequences[thread];
         const auto name = "p_compute_batch_" + std::to_string(thread) + "_" + std::to_string(sequence.size());
@@ -4086,14 +5365,14 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         }
         addFunction(batches[thread], again ? "bool" : "void", name, event ? "bool has_event" : "", std::move(batch),
                     false, {}, {}, origin);
-        if (model.stateCut) batches[thread].back().cacheGroup = 1 + thread;
+        if (model.stateCut && !model.hierStateCut) batches[thread].back().cacheGroup = 1 + thread;
         else if (model.cacheGroups > 1)
             batches[thread].back().cacheGroup = 1 + thread / (model.simThreads / model.cacheGroups);
         const auto firstWord = begin / bytesPerWord;
         const auto endWord = (end + bytesPerWord - 1) / bytesPerWord;
         std::string call;
-        const bool wideGuard = aligned;
-        if (!wideGuard && !options.dynamicCounts && !shape.activity.taskBytes.empty() && end - begin >= 2) {
+        const bool wideGuard = !batchHasDirect && aligned;
+        if (!batchHasDirect && !wideGuard && !options.dynamicCounts && !shape.activity.taskBytes.empty() && end - begin >= 2) {
             // A split logical byte has its own physical part at either end.
             // Follow the first mapping once and scan the contiguous task span.
             const auto head = std::to_string(shape.activity.byteIndex(start));
@@ -4247,7 +5526,11 @@ void addCompute(Skeleton& model, const core::Graph& graph, const partition::Sche
         for (const auto& field : segments.fields) declaration += "    " + field + "\n";
         model.declarations.push_back(declaration + "};");
     }
-    if (shape.activity.gsimByteDispatch) return;
+    if (shape.activity.gsimByteDispatch) {
+        if (const unsigned guardMode = resolveGuardSharedStores(model); guardMode >= 1U)
+            guardComputeSilentStores(model.functions, guardMode, threads);
+        return;
+    }
     const auto words = schedule.compute.size() / activityWordBits +
         (schedule.compute.size() % activityWordBits != 0);
     const bool eventTwoLayer = shape.activity.eventTwoLayer;
@@ -4376,19 +5659,370 @@ void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
     const auto arguments = eventTwoLayer ? "has_event, " + flag : flag;
     // Each state has exactly one owner. Shared dirty masks use Sync and
     // continuation is reduced by the pool after the last state commits.
-    if (model.parallelNba) {
+    if (isSparseCommitActive(model, shape)) {
+        const auto& sc = *shape.sparseCommit;
         model.privateMembers.emplace_back("bool nba_committed_ = false;");
+        model.privateMembers.emplace_back("enum class CommitState : std::uint8_t { Legacy, Staging, Staged, Complete };");
+        model.privateMembers.emplace_back("CommitState commit_state_ = CommitState::Legacy;");
+        std::vector<std::uint32_t> sparseOwnerLanes;
+        for (const auto& lane : sc.lanes) {
+            if (lane.stateCount == 0) continue;
+            sparseOwnerLanes.push_back(lane.lane);
+            std::string def = "struct alignas(64) SparseLane_" + std::to_string(lane.lane) + " {\n"
+                              "    std::uint64_t dirty[" + std::to_string(lane.dirtyWords) + "]{};\n";
+            if (lane.typedCounts[3]) def += "    std::uint64_t next64[" + std::to_string(lane.typedCounts[3]) + "]{};\n";
+            if (lane.typedCounts[2]) def += "    std::uint32_t next32[" + std::to_string(lane.typedCounts[2]) + "]{};\n";
+            if (lane.typedCounts[1]) def += "    std::uint16_t next16[" + std::to_string(lane.typedCounts[1]) + "]{};\n";
+            if (lane.typedCounts[0]) def += "    std::uint8_t next8[" + std::to_string(lane.typedCounts[0]) + "]{};\n";
+            def += "};";
+            model.privateMembers.emplace_back(std::move(def));
+            model.privateMembers.emplace_back("SparseLane_" + std::to_string(lane.lane) +
+                                              " sparse_lane_" + std::to_string(lane.lane) + "_{};");
+        }
+        // Distribute remaining legacy NBA states + demand bank across CCD-0 lanes (or lane 0 if root-only).
+        const auto coresPerCcd = std::max<std::size_t>(1, model.simThreads / model.cacheGroups);
+        const auto legacyMode = resolveLegacyNbaMode();
+        std::vector<std::size_t> legacyStates;
+        std::size_t totalLegacyStmts = 0;
+        for (std::size_t s = 0; s < shape.nba.size(); ++s) {
+            if (s < sc.isLegacyState.size() && sc.isLegacyState[s] && !shape.nba[s].empty()) {
+                legacyStates.push_back(s);
+                totalLegacyStmts += shape.nba[s].size();
+            }
+        }
+        const bool rootOnlyLegacy = (legacyMode == LegacyNbaMode::Root) ||
+            (legacyMode == LegacyNbaMode::Auto && totalLegacyStmts <= 24 && bank.empty());
+        const std::size_t legacyLaneCount = rootOnlyLegacy ? 1 : std::min<std::size_t>(model.simThreads, coresPerCcd);
+        std::vector<std::vector<std::size_t>> laneLegacyStates(model.simThreads);
+        if (!legacyStates.empty()) {
+            std::ranges::stable_sort(legacyStates, [&](std::size_t a, std::size_t b) {
+                return shape.nba[a].size() > shape.nba[b].size();
+            });
+            std::vector<std::size_t> laneWeight(legacyLaneCount, 0);
+            for (auto s : legacyStates) {
+                const auto best = static_cast<std::size_t>(
+                    std::min_element(laneWeight.begin(), laneWeight.end()) - laneWeight.begin());
+                laneLegacyStates[best].push_back(s);
+                laneWeight[best] += std::max<std::size_t>(1, shape.nba[s].size());
+            }
+        }
+        std::vector<std::uint32_t> legacyActiveLanes;
+        std::vector<std::uint32_t> allCommitLanes;
+        for (std::size_t lane = 0; lane < model.simThreads; ++lane) {
+            const bool hasBank = !bank.empty() && lane < legacyLaneCount;
+            const bool hasLegacy = !laneLegacyStates[lane].empty() || hasBank;
+            const bool hasSparse = lane < sc.lanes.size() && sc.lanes[lane].stateCount > 0;
+            if (hasLegacy) legacyActiveLanes.push_back(static_cast<std::uint32_t>(lane));
+            if (hasLegacy || hasSparse) allCommitLanes.push_back(static_cast<std::uint32_t>(lane));
+        }
+
+        // Emit cold discard helper clearing all nonempty dirty words on abort / deferred tasks / exception.
+        Code discardBody;
+        for (const auto laneId : sparseOwnerLanes) {
+            const auto& lane = sc.lanes[laneId];
+            for (std::uint32_t w = 0; w < lane.dirtyWords; ++w)
+                discardBody.emplace_back("sparse_lane_" + std::to_string(laneId) + "_.dirty[" +
+                                         std::to_string(w) + "] = 0ULL;");
+        }
+        discardBody.emplace_back("commit_state_ = CommitState::Legacy;");
+        discardBody.emplace_back("nba_committed_ = false;");
+        addFunction(model.functions, "[[gnu::cold]] void", "discard_sparse_commit", "", std::move(discardBody));
+
+        // Emit per-lane commit function (legacy/bank + adaptive sparse drain) for EVERY active commit lane.
+        for (const auto lane : allCommitLanes) {
+            const auto first = model.functions.size();
+            const std::string child = "p_commit_lane_" + std::to_string(lane);
+            Code body;
+            if (!bank.empty() && lane < legacyLaneCount)
+                emitBank(body, lane, legacyLaneCount);
+            for (auto s : laneLegacyStates[lane]) {
+                auto statements = takeCode(shape.nba[s], model.provenanceGraph);
+                for (auto& statement : statements) body.push_back(std::move(statement));
+            }
+            if (lane < sc.lanes.size() && sc.lanes[lane].stateCount > 0) {
+                const auto& sl = sc.lanes[lane];
+                for (std::uint32_t w = 0; w < sl.dirtyWords; ++w) {
+                    std::vector<std::uint32_t> wordEntries;
+                    for (const auto ei : sl.entryIndices)
+                        if (sc.entries[ei].dirtyWord == w) wordEntries.push_back(ei);
+                    if (wordEntries.empty()) continue;
+                    const std::string laneRef = "sparse_lane_" + std::to_string(lane) + "_";
+                    const std::string dRef = laneRef + ".dirty[" + std::to_string(w) + "]";
+                    std::string wordCode;
+                    if (wordEntries.size() == 1) {
+                        const auto& e = sc.entries[wordEntries.front()];
+                        wordCode = "if (__builtin_expect(" + dRef + " != 0ULL, 0)) {\n"
+                                   "    auto& grh_sl = " + laneRef + ";\n"
+                                   "    " + dRef + " = 0ULL;\n" +
+                                   e.commitCode +
+                                   "}";
+                    } else if (wordEntries.size() <= 8) {
+                        wordCode = "if (const std::uint64_t grh_dm = " + dRef + "; __builtin_expect(grh_dm != 0ULL, 0)) {\n"
+                                   "    auto& grh_sl = " + laneRef + ";\n"
+                                   "    " + dRef + " = 0ULL;\n";
+                        for (const auto ei : wordEntries) {
+                            const auto& e = sc.entries[ei];
+                            wordCode += "    if (grh_dm & UINT64_C(" + std::to_string(e.dirtyBit) + ")) " + e.commitCode;
+                        }
+                        wordCode += "}";
+                    } else {
+                        wordCode = "if (std::uint64_t grh_dm = " + dRef + "; __builtin_expect(grh_dm != 0ULL, 0)) {\n"
+                                   "    auto& grh_sl = " + laneRef + ";\n"
+                                   "    " + dRef + " = 0ULL;\n"
+                                   "    do {\n"
+                                   "        const unsigned grh_bit = static_cast<unsigned>(__builtin_ctzll(grh_dm));\n"
+                                   "        grh_dm &= grh_dm - 1ULL;\n"
+                                   "        switch (grh_bit) {\n";
+                        for (const auto ei : wordEntries) {
+                            const auto& e = sc.entries[ei];
+                            wordCode += "        case " + std::to_string(e.slotInOwner & 63U) + ": " +
+                                        e.commitCode + " break;\n";
+                        }
+                        wordCode += "        default: break;\n"
+                                    "        }\n"
+                                    "    } while (grh_dm);\n"
+                                    "}";
+                    }
+                    body.emplace_back(std::move(wordCode));
+                }
+            }
+            body = splitBody(model.functions, child, parameters, arguments, "", std::move(body),
+                             options.maxFunctionOps);
+            body.insert(body.begin(), "bool " + flag + " = false;");
+            body.insert(body.begin(), "constexpr bool has_event = true;");
+            body.emplace_back("return " + flag + ";");
+            addFunction(model.functions, "bool", child, "", std::move(body));
+            if (model.cacheGroups > 1)
+                for (auto i = first; i < model.functions.size(); ++i)
+                    model.functions[i].cacheGroup = 1 + lane / coresPerCcd;
+        }
+
+        // Emit commit_lane(thread) covering ALL active commit lanes.
+        Code commit{"switch (thread) {"};
+        for (const auto lane : allCommitLanes) {
+            const auto id = std::to_string(lane);
+            commit.emplace_back("case " + id + ": return p_commit_lane_" + id + "();");
+        }
+        commit.emplace_back("default: return false;");
+        commit.emplace_back("}");
+        addFunction(model.functions, "bool", "commit_lane", "std::uint32_t thread", std::move(commit));
+
+        // Emit decide_commit(dirtyCcdMask) using runtime-discovered topology_.threadCcd!
+        auto laneArrayLiteral = [](const std::vector<std::uint32_t>& lanes, std::string_view name) {
+            std::string s = "static constexpr std::array<std::uint32_t, " + std::to_string(lanes.size()) + "> " +
+                            std::string(name) + "{";
+            for (std::size_t i = 0; i < lanes.size(); ++i) {
+                if (i) s += ", ";
+                s += std::to_string(lanes[i]) + "U";
+            }
+            s += "};";
+            return s;
+        };
+        Code decide{"if (runtime_.hasDeferredTasks()) { discard_sparse_commit(); return {0ULL, false, false, 0ULL}; }"};
+        if (!shape.nbaTriggers.empty() && shape.nbaTriggers.size() <= 32) {
+            std::string any;
+            for (const auto& trigger : shape.nbaTriggers) {
+                if (!any.empty()) any += " || ";
+                any += "(" + trigger + " != 0)";
+            }
+            decide.emplace_back("if (!(" + any + ")) { discard_sparse_commit(); return {0ULL, false, false, 0ULL}; }");
+        }
+        if (legacyActiveLanes.empty()) {
+            decide.emplace_back("const std::uint64_t legacyMask = 0ULL;");
+        } else {
+            decide.emplace_back(laneArrayLiteral(legacyActiveLanes, "kLegacyLanes"));
+            decide.emplace_back("const std::uint64_t legacyMask = mt_pool_.ccdMaskForLaneList(kLegacyLanes);");
+        }
+        if (sc.dynamicMaskEnabled) {
+            decide.emplace_back("const std::uint64_t sparseMask = dirtyCcdMask;");
+        } else {
+            decide.emplace_back(laneArrayLiteral(sparseOwnerLanes, "kSparseLanes"));
+            decide.emplace_back("const std::uint64_t sparseMask = mt_pool_.ccdMaskForLaneList(kSparseLanes);");
+        }
+        decide.emplace_back("const std::uint64_t requiredMask = legacyMask | sparseMask;");
+        decide.emplace_back("if (requiredMask == 0ULL) { commit_state_ = CommitState::Complete; nba_committed_ = true; return {0ULL, true, false, 0ULL}; }");
+        decide.emplace_back("commit_state_ = CommitState::Staged;");
+        const bool rootOnlyLegal = rootOnlyLegacy && legacyActiveLanes.size() <= 1 &&
+            (legacyActiveLanes.empty() || legacyActiveLanes.front() == 0);
+        const bool allowInlineDrain = sc.dynamicMaskEnabled && model.simThreads <= 64 &&
+            (legacyActiveLanes.empty() || (totalLegacyStmts <= 24 && bank.empty()));
+        if (allowInlineDrain) {
+            std::uint64_t legacyLaneBits = 0ULL;
+            for (const auto l : legacyActiveLanes)
+                if (l < 64U) legacyLaneBits |= (UINT64_C(1) << l);
+            decide.emplace_back("const std::uint64_t grh_comb = mt_pool_.lastDirtyLaneMask() | UINT64_C(" +
+                                std::to_string(legacyLaneBits) + ");");
+            decide.emplace_back("const std::uint64_t grh_inline = (grh_comb != 0ULL && "
+                                "static_cast<unsigned>(__builtin_popcountll(grh_comb)) <= mt_pool_.sparseInlineMaxLanes()) "
+                                "? grh_comb : 0ULL;");
+            decide.emplace_back(std::string("return {requiredMask, true, ") +
+                                (rootOnlyLegal ? "(dirtyCcdMask == 0ULL)" : "false") + ", grh_inline};");
+        } else {
+            decide.emplace_back(std::string("return {requiredMask, true, ") +
+                                (rootOnlyLegal ? "(dirtyCcdMask == 0ULL)" : "false") + ", 0ULL};");
+        }
+        addFunction(model.functions, "grh_runtime::ThreadPool::CommitDecision", "decide_commit",
+                    "std::uint64_t dirtyCcdMask", std::move(decide));
+
+        // Emit cold fallback staging per sparse owner (reuses p_commit_lane_* -> ZERO duplicated notification .text!).
+        for (const auto lane : sparseOwnerLanes) {
+            const auto first = model.functions.size();
+            const auto& sl = sc.lanes[lane];
+            Code body;
+            body.emplace_back("auto& grh_sl = sparse_lane_" + std::to_string(lane) + "_;");
+            for (std::uint32_t w = 0; w < sl.dirtyWords; ++w)
+                body.emplace_back("grh_sl.dirty[" + std::to_string(w) + "] = 0ULL;");
+            body.emplace_back("if (" + sc.fireExpr + " != 0) {");
+            for (std::uint32_t w = 0; w < sl.dirtyWords; ++w)
+                body.emplace_back("    std::uint64_t grh_sd_" + std::to_string(w) + " = 0ULL;");
+            for (const auto ei : sl.entryIndices)
+                body.emplace_back(sc.entries[ei].stageCode);
+            for (std::uint32_t w = 0; w < sl.dirtyWords; ++w)
+                body.emplace_back("    grh_sl.dirty[" + std::to_string(w) + "] = grh_sd_" + std::to_string(w) + ";");
+            body.emplace_back("}");
+            body.emplace_back("return false;");
+            addFunction(model.functions, "[[gnu::cold]] bool",
+                        "p_nba_stage_fallback_" + std::to_string(lane), "", std::move(body));
+            if (model.cacheGroups > 1)
+                for (auto i = first; i < model.functions.size(); ++i)
+                    model.functions[i].cacheGroup = 1 + lane / coresPerCcd;
+        }
+        Code stageDispatch{"switch (thread) {"};
+        for (const auto lane : sparseOwnerLanes) {
+            const auto id = std::to_string(lane);
+            stageDispatch.emplace_back("case " + id + ": return p_nba_stage_fallback_" + id + "();");
+        }
+        stageDispatch.emplace_back("default: return false;");
+        stageDispatch.emplace_back("}");
+        addFunction(model.functions, "[[gnu::cold]] bool", "stage_fallback_lane", "std::uint32_t thread",
+                    std::move(stageDispatch));
+
+        // Emit cold fallback p_nba(has_event): 2-wave race-free reuse of p_commit_lane_*!
+        Code fallback;
+        if (shape.activity.observableEventPulses)
+            fallback.emplace_back("need_event_ |= has_event;");
+        fallback.emplace_back("if (!has_event || nba_committed_) return false;");
+        if (!shape.nbaTriggers.empty() && shape.nbaTriggers.size() <= 32) {
+            std::string any;
+            for (const auto& trigger : shape.nbaTriggers) {
+                if (!any.empty()) any += " || ";
+                any += "(" + trigger + " != 0)";
+            }
+            fallback.emplace_back("if (!(" + any + ")) return false;");
+        }
+        fallback.emplace_back(laneArrayLiteral(sparseOwnerLanes, "kSparseLanes"));
+        fallback.emplace_back(laneArrayLiteral(allCommitLanes, "kCommitLanes"));
+        fallback.emplace_back("mt_pool_.run(4, [](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->stage_fallback_lane(t); }, this, mt_pool_.ccdMaskForLaneList(kSparseLanes));");
+        fallback.emplace_back("const bool again = mt_pool_.run(4, [](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_lane(t); }, this, mt_pool_.ccdMaskForLaneList(kCommitLanes));");
+        fallback.emplace_back("commit_state_ = CommitState::Complete;");
+        fallback.emplace_back("nba_committed_ = true;");
+        fallback.emplace_back("return again;");
+        addFunction(model.functions, "bool", "p_nba", "bool has_event", std::move(fallback));
+        return;
+    }
+    if (hasHierLocalNba(model, shape)) {
+        model.privateMembers.emplace_back("bool nba_committed_ = false;");
+        const auto nbaLanes = model.simThreads;
+        std::vector<std::vector<std::size_t>> laneStates(nbaLanes);
+        const bool useOwners = (shape.nbaOwnerThread.size() == shape.nba.size());
         std::vector<std::size_t> states;
         for (std::size_t i = 0; i < shape.nba.size(); ++i)
             if (!shape.nba[i].empty()) states.push_back(i);
-        auto pool = poolDispatch("p_nba_lane", model.simThreads, 4, [&](const auto& child, auto lane) {
-            const auto start = states.size() * lane / model.simThreads;
-            const auto end = states.size() * (lane + 1) / model.simThreads;
+        if (useOwners) {
+            for (auto s : states) laneStates[shape.nbaOwnerThread[s] % nbaLanes].push_back(s);
+        } else {
+            std::ranges::stable_sort(states, [&](std::size_t a, std::size_t b) {
+                return shape.nba[a].size() > shape.nba[b].size();
+            });
+            std::vector<std::size_t> laneWeight(nbaLanes, 0);
+            for (auto s : states) {
+                const auto best = static_cast<std::size_t>(
+                    std::min_element(laneWeight.begin(), laneWeight.end()) - laneWeight.begin());
+                laneStates[best].push_back(s);
+                laneWeight[best] += std::max<std::size_t>(1, shape.nba[s].size());
+            }
+        }
+        std::vector<std::uint32_t> activeLanes;
+        for (std::size_t lane = 0; lane < nbaLanes; ++lane) {
+            const bool hasBank = !bank.empty() && lane == 0;
+            if (!hasBank && laneStates[lane].empty()) continue;
+            activeLanes.push_back(static_cast<std::uint32_t>(lane));
+            const auto child = "p_nba_local_lane_" + std::to_string(lane);
             const auto first = model.functions.size();
             Code body;
-            emitBank(body, lane, model.simThreads);
-            for (auto i = start; i < end; ++i) {
-                auto statements = takeCode(shape.nba[states[i]], model.provenanceGraph);
+            if (hasBank) emitBank(body, 0, 1);
+            for (auto s : laneStates[lane]) {
+                auto statements = takeCode(shape.nba[s], model.provenanceGraph);
+                for (auto& statement : statements) body.push_back(std::move(statement));
+            }
+            body = splitBody(model.functions, child, parameters, arguments, "", std::move(body),
+                             options.maxFunctionOps);
+            body.insert(body.begin(), "bool " + flag + " = false;");
+            body.insert(body.begin(), "constexpr bool has_event = true;");
+            body.emplace_back("return " + flag + ";");
+            addFunction(model.functions, "bool", child, "", std::move(body));
+            const auto physL = std::max<std::size_t>(
+                1, model.simThreads / std::max<std::size_t>(1, model.cacheGroups));
+            for (auto i = first; i < model.functions.size(); ++i) {
+                const auto ccd = model.cacheGroups > 1 ? (lane / physL) : 0;
+                skeleton_detail::bindRoundFlagsForLane(model.functions[i], shape.activity, ccd);
+                if (model.cacheGroups > 1)
+                    model.functions[i].cacheGroup = 1 + ccd;
+            }
+        }
+        Code commitDisp{"switch (thread) {"};
+        for (auto lane : activeLanes) {
+            const auto id = std::to_string(lane);
+            commitDisp.emplace_back("case " + id + "U: return p_nba_local_lane_" + id + "();");
+        }
+        commitDisp.emplace_back("default: return false;\n}");
+        addFunction(model.functions, "bool", "commit_local_nba_lane", "std::uint32_t thread", std::move(commitDisp));
+        Code fallback{"if (!has_event || nba_committed_) return false;"};
+        if (shape.activity.observableEventPulses)
+            fallback.emplace_back("need_event_ |= has_event;");
+        fallback.emplace_back("bool " + flag + " = false;");
+        for (auto lane : activeLanes)
+            fallback.emplace_back(flag + " |= p_nba_local_lane_" + std::to_string(lane) + "();");
+        const auto ccdCount = std::max<std::size_t>(1, model.cacheGroups);
+        const std::uint64_t allCcdsMask = ccdCount >= 64
+            ? ~UINT64_C(0) : ((UINT64_C(1) << ccdCount) - 1);
+        fallback.emplace_back("join_round_flags(" + std::to_string(allCcdsMask) + "ULL);");
+        fallback.emplace_back("return " + flag + ";");
+        addFunction(model.functions, "bool", "p_nba", "bool has_event", std::move(fallback));
+        return;
+    }
+    if (model.parallelNba) {
+        model.privateMembers.emplace_back("bool nba_committed_ = false;");
+        const auto nbaLanes = resolveNbaLaneCount(model, shape);
+        std::vector<std::size_t> states;
+        for (std::size_t i = 0; i < shape.nba.size(); ++i)
+            if (!shape.nba[i].empty()) states.push_back(i);
+        // Assign NBA states across nbaLanes: use explicit owner thread in distributed mode
+        // when provided by partitioner, else LPT-balance by statement weight across nbaLanes.
+        std::vector<std::vector<std::size_t>> laneStates(nbaLanes);
+        const bool useOwners = (nbaLanes == model.simThreads) &&
+                               (shape.nbaOwnerThread.size() == shape.nba.size());
+        if (useOwners) {
+            for (auto s : states)
+                laneStates[shape.nbaOwnerThread[s] % nbaLanes].push_back(s);
+        } else {
+            std::ranges::stable_sort(states, [&](std::size_t a, std::size_t b) {
+                return shape.nba[a].size() > shape.nba[b].size();
+            });
+            std::vector<std::size_t> laneWeight(nbaLanes, 0);
+            for (auto s : states) {
+                const auto best = static_cast<std::size_t>(
+                    std::min_element(laneWeight.begin(), laneWeight.end()) - laneWeight.begin());
+                laneStates[best].push_back(s);
+                laneWeight[best] += std::max<std::size_t>(1, shape.nba[s].size());
+            }
+        }
+        auto pool = poolDispatch("p_nba_lane", nbaLanes, 4, [&](const auto& child, auto lane) {
+            const auto first = model.functions.size();
+            Code body;
+            emitBank(body, lane, nbaLanes);
+            for (auto s : laneStates[lane]) {
+                auto statements = takeCode(shape.nba[s], model.provenanceGraph);
                 for (auto& statement : statements) body.push_back(std::move(statement));
             }
             body = splitBody(model.functions, child, parameters, arguments, "", std::move(body),
@@ -4401,9 +6035,20 @@ void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
                 for (auto i = first; i < model.functions.size(); ++i)
                     model.functions[i].cacheGroup = 1 + lane / (model.simThreads / model.cacheGroups);
         });
-        Code commit{"if (runtime_.hasDeferredTasks()) return false;",
-                    "if (!thread) nba_committed_ = true;", "switch (thread) {"};
-        for (std::size_t lane = 0; lane < model.simThreads; ++lane) {
+        Code shouldCommit{"if (runtime_.hasDeferredTasks()) return false;"};
+        if (!shape.nbaTriggers.empty() && shape.nbaTriggers.size() <= 32) {
+            std::string any;
+            for (const auto& trigger : shape.nbaTriggers) {
+                if (!any.empty()) any += " || ";
+                any += "(" + trigger + " != 0)";
+            }
+            shouldCommit.emplace_back("if (!(" + any + ")) return false;");
+        }
+        shouldCommit.emplace_back("nba_committed_ = true;");
+        shouldCommit.emplace_back("return true;");
+        addFunction(model.functions, "bool", "should_commit", "", std::move(shouldCommit));
+        Code commit{"switch (thread) {"};
+        for (std::size_t lane = 0; lane < nbaLanes; ++lane) {
             const auto id = std::to_string(lane);
             commit.emplace_back("case " + id + ": return p_nba_lane_" + id + "();");
         }
@@ -4412,7 +6057,7 @@ void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
         addFunction(model.functions, "bool", "commit_lane", "std::uint32_t thread", std::move(commit));
         if (model.deferNegedge) {
             std::string prefix = "if (deferred_negedge_) {\n    bool again = false;\n";
-            for (std::size_t lane = 0; lane < model.simThreads; ++lane)
+            for (std::size_t lane = 0; lane < nbaLanes; ++lane)
                 prefix += "    again |= p_nba_lane_" + std::to_string(lane) + "();\n";
             pool.insert(pool.begin(), prefix + "    return again;\n}");
         }
@@ -4484,6 +6129,16 @@ void addFixedPoints(Skeleton& model, Shape& shape, const SkeletonOptions& option
 
 void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
 {
+    const auto commitMode = resolveCommitPlacementMode();
+    if (commitMode == CommitPlacementMode::Serial) {
+        model.parallelNba = false;
+    } else if (!model.parallelNba && !model.stateCut && model.simThreads > 8 &&
+               shape.activity.eventTwoLayer && shape.activity.parallel &&
+               !model.dynamicCounts && !shape.activity.perfCounters && !model.sampleState &&
+               model.nbaAllRegisters) {
+        const auto minStates = (commitMode == CommitPlacementMode::Auto) ? resolveParallelNbaMinStates() : std::size_t{16};
+        if (countEffectiveNbaStates(shape) >= minStates) model.parallelNba = true;
+    }
     model.publicMembers.push_back(model.className + "();");
     model.publicMembers.push_back("~" + model.className + "();");
     model.publicMembers.push_back(model.className + "(const " + model.className + "&) = delete;");
@@ -4577,9 +6232,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     // A resample alone cannot wake top slots if clearing a pulse is unobservable.
     const bool skipIdleResample = shape.activity.eventTwoLayer && !shape.activity.observableEventPulses &&
         !options.dynamicCounts && !shape.activity.perfCounters && !model.sampleState &&
-        std::ranges::all_of(shape.nba, [](const auto& list) {
-            return std::ranges::all_of(list, [](const auto& s) { return s.code.find("has_event") != std::string::npos; });
-        });
+        shape.allNbaEventGated;
     Code eval;
     if (model.backdoor) eval.emplace_back("grh_backdoor_ready_ = false;");
     eval.emplace_back("runtime_.beginEval();");
@@ -4625,7 +6278,11 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
             "        has_event = p_event();",
             "    }",
         });
-        if (model.parallelNba) eval.emplace_back("    nba_committed_ = false;");
+        if (model.parallelNba || hasHierLocalNba(model, shape)) {
+            eval.emplace_back("    nba_committed_ = false;");
+            if (model.parallelNba && isSparseCommitActive(model, shape))
+                eval.emplace_back("    commit_state_ = CommitState::Legacy;");
+        }
         if (skipIdleResample) {
             eval.insert(eval.end(), {
                 "    bool again = false;",
@@ -5302,13 +6959,17 @@ std::string ActivityPlan::valueChanged(std::size_t boundary) const
     const auto& target = values.at(boundary);
     if (target.fallback != partition::noNode) return valueTableChanged(target.fallback);
     std::string result;
-    for (const auto& word : target.words)
+    for (const auto& rawWord : target.words) {
+        const auto word = effectiveWordMask(rawWord);
+        if (!word.mask) continue;
         result += markComputeActive({word.word, word.mask, 0}, {}, partition::noNode) + "\n";
+    }
     return result;
 }
 
 std::string ActivityPlan::valueTableChanged(std::size_t row, std::size_t publisherSlot) const
 {
+    if (!fallbackHasLiveConsumers(row)) return {};
     const auto& table = valueFallbacks.at(row);
     std::string result;
     auto local = table.words.size();
@@ -5316,7 +6977,8 @@ std::string ActivityPlan::valueTableChanged(std::size_t row, std::size_t publish
         const auto word = publisherSlot / activityWordBits;
         const auto it = std::ranges::lower_bound(table.words, word, {}, &WordMask::word);
         if (it != table.words.end() && it->word == word) {
-            result = publishBytes(*this, *it, {}, publisherSlot, ByteSource::Constant) + "\n";
+            const auto eff = effectiveWordMask(*it);
+            if (eff.mask) result = publishBytes(*this, eff, {}, publisherSlot, ByteSource::Constant) + "\n";
             local = static_cast<std::size_t>(it - table.words.begin());
         }
     }
@@ -5552,6 +7214,14 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.simThreads = schedule.simThreads;
     model.cacheGroups = schedule.cacheGroups;
     model.stateCut = schedule.stateCut != nullptr;
+    model.hierStateCut = schedule.stateCut && schedule.stateCut->hierarchical;
+    if (model.hierStateCut) {
+        model.hierIslands = schedule.stateCut->islandCount;
+        model.hierIslandLanes = schedule.stateCut->lanesPerIsland;
+    }
+    model.nbaAllRegisters = std::ranges::all_of(schedule.states, [&](const auto& state) {
+        return state.nba.empty() || graph.opKind(state.declaration) == dialect::grh::op::registerDecl;
+    });
     if (model.stateCut)
         for (auto& member : model.privateMembers)
             if (member.starts_with("std::array<")) member.insert(0, "alignas(64) ");

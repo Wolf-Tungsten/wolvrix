@@ -30,20 +30,41 @@ inline constexpr std::string_view runtimeHeader = R"GRHSIM(
 #include <vector>
 
 #include <atomic>
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__AVX512BW__) || defined(__AVX2__))
+#include <immintrin.h>
+#endif
 #if GRHSIM_SIM_THREADS > 1
 #include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
 #include <thread>
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#endif
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
 #endif
 
+#endif
+
+#if defined(__clang__)
+#if __has_feature(thread_sanitizer)
+#define GRHSIM_TSAN 1
+#else
+#define GRHSIM_TSAN 0
+#endif
+#else
+#define GRHSIM_TSAN 0
+#endif
+
+#ifndef GRHSIM_ENABLE_SPARSE_COMMIT
+#define GRHSIM_ENABLE_SPARSE_COMMIT 0
+#endif
+
+#ifndef GRHSIM_HIER_ISLANDS
+#define GRHSIM_HIER_ISLANDS GRHSIM_SIM_GROUPS
+#endif
+#ifndef GRHSIM_HIER_ISLAND_LANES
+#define GRHSIM_HIER_ISLAND_LANES GRHSIM_SIM_GROUP_CORES
 #endif
 
 namespace grh_runtime {
@@ -58,6 +79,19 @@ struct Sync {
     // The destination can be unaligned, and adjacent bytes may belong to another task.
     template<std::size_t Bytes>
     static void drain(std::uint8_t* dst, std::uint8_t* src, std::uint8_t* second = nullptr) {
+        if constexpr (Bytes <= sizeof(std::uint64_t)) {
+            std::uint64_t left = 0, right = 0, active = 0;
+            std::memcpy(&left, src, Bytes);
+            if (second) std::memcpy(&right, second, Bytes);
+            if (left | right) {
+                std::memcpy(&active, dst, Bytes);
+                active |= left | right;
+                std::memcpy(dst, &active, Bytes);
+                if (left) std::memset(src, 0, Bytes);
+                if (right) std::memset(second, 0, Bytes);
+            }
+            return;
+        }
 #if GRHSIM_SIM_THREADS > 1 && defined(__AVX512BW__)
         // Suppress writes to clean bytes, including the partial last line.
         for (std::size_t i = 0; i < Bytes; i += 64) {
@@ -111,8 +145,30 @@ struct Sync {
             return old;
         } else {
             if (!v) return 0;
-            return std::atomic_ref(b).fetch_or(v, std::memory_order_relaxed);
+            auto ref = std::atomic_ref(b);
+#if GRHSIM_SIM_GROUPS > 1
+            // Multi-CCD: read-before-RMW avoids ~218-tick cross-CCD RFOs.
+            // Single-CCD (8T): skip extra branch & +500KB .text inside shared L3.
+            const auto old = ref.load(std::memory_order_relaxed);
+            if ((old & v) == v) return old;
+#endif
+            return ref.fetch_or(v, std::memory_order_relaxed);
         }
+    }
+    // P-RouteCoalesce: coalesced non-atomic 2/4/8-byte OR into contiguous active_[] or grh_incoming_[] runs.
+    template<std::size_t Bytes>
+    [[gnu::always_inline]] static void orRun(std::uint8_t* dst, std::uint64_t bits) noexcept {
+        static_assert(!Parallel && (Bytes == 2 || Bytes == 4 || Bytes == 8));
+        using Word = std::conditional_t<Bytes == 8, std::uint64_t,
+                     std::conditional_t<Bytes == 4, std::uint32_t, std::uint16_t>>;
+        const auto v = static_cast<Word>(bits);
+#if GRHSIM_SIM_GROUPS > 1
+        if (!v) return;
+#endif
+        Word cur;
+        std::memcpy(&cur, dst, Bytes);
+        cur |= v;
+        std::memcpy(dst, &cur, Bytes);
     }
     static bool orBackwardByte(std::uint8_t& b, std::uint8_t v, std::uint8_t back) {
         if constexpr (!Parallel) {
@@ -148,25 +204,78 @@ struct Sync {
 
 #if GRHSIM_SIM_THREADS > 1
 class ThreadPool {
+public:
+    using FnPtr = bool (*)(void*, std::uint32_t);
+    using HierFastFn = bool (*)(void*, std::uint32_t, std::uint64_t, std::uint8_t);
+    static constexpr std::uint8_t kCmdHierFast = 0x08U;
+    static constexpr std::uint8_t kCmdHierSample = 0x01U;
+    static constexpr std::uint8_t kCmdHierProfile = 0x02U;
+    static constexpr std::uint8_t kCmdHierDump = 0x04U;
+    struct Topology {
+        bool valid = false;
+        std::uint32_t ccdCount = 1;
+        std::vector<std::uint32_t> threadCcd;
+        std::vector<std::vector<std::uint32_t>> ccdMembers;
+        std::vector<std::uint32_t> ccdLeader;
+    };
+    struct FusedResult {
+        bool again = false;
+        bool ranPhase2 = false;
+        bool again2 = false;
+    };
+    struct CommitDecision {
+        std::uint64_t requiredCcdMask = 0;
+        bool approved = false;
+        bool rootOnlyLegal = false;
+        std::uint64_t inlineDrainMask = 0;
+    };
+
+private:
     static constexpr std::uint32_t DONE = UINT32_MAX;
     struct alignas(64) ProgressLine {
         std::atomic<std::uint64_t> step{0};
         std::uint64_t mask = 0;
         bool again = false;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+        bool commitDirty = false;
+#endif
         std::exception_ptr error;
     };
-    using FnPtr = bool (*)(void*, std::uint32_t);
-    std::vector<ProgressLine> progress_;
+    static_assert(sizeof(ProgressLine) == 64);
     // Keep independent prefixes on separate lines across cache groups.
     // The original line remains the join and exception channel.
     struct alignas(64) Prefix {
         std::atomic<std::uint64_t> stamp{0};
     };
+    struct alignas(64) CcdCommand {
+        std::atomic<std::uint64_t> command{0};
+    };
+    static_assert(sizeof(CcdCommand) == 64);
+    struct alignas(64) CcdParking {
+        std::atomic<std::uint32_t> parked{0};
+        std::mutex mutex;
+        std::condition_variable wake;
+    };
+    struct alignas(64) CcdResult {
+        std::atomic<std::uint64_t> doneSeq{0};
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+        std::uint64_t dirtyLaneMask = 0;
+#endif
+        bool again = false;
+        std::uint32_t firstErrorLane = UINT32_MAX;
+    };
+    static_assert(sizeof(CcdResult) == 64);
+    std::vector<ProgressLine> progress_;
     static constexpr std::size_t stepsPerLine = 1;
     std::vector<Prefix> prefixes_;
     std::size_t stride_ = 0;
     std::size_t prefix(std::uint32_t t, std::uint32_t step) const {
         return t * stride_ + (step - 1) / stepsPerLine;
+    }
+    std::uint32_t observedRelaxed(std::uint32_t t, std::uint32_t step) const {
+        const auto stamp = prefixes_[prefix(t, step)].stamp.load(std::memory_order_relaxed);
+        return static_cast<std::uint32_t>(stamp >> 32) == static_cast<std::uint32_t>(epoch_)
+            ? static_cast<std::uint32_t>(stamp) : 0;
     }
     std::uint32_t observed(std::uint32_t t, std::uint32_t step) const {
         const auto stamp = prefixes_[prefix(t, step)].stamp.load(std::memory_order_acquire);
@@ -176,13 +285,23 @@ class ThreadPool {
     std::vector<std::thread> workers_;
     unsigned spins_ = 200000;
     unsigned groupSize_ = 0;
+    Topology topology_{};
+    std::unique_ptr<CcdCommand[]> ccdCmd_;
+    std::unique_ptr<CcdParking[]> ccdPark_;
+    std::unique_ptr<CcdResult[]> ccdResult_;
+    alignas(64) std::atomic<std::uint32_t> anyParked_{0};
+    HierFastFn hierFastFn_ = nullptr;
+    void* hierFastDesc_ = nullptr;
     FnPtr fn_ = nullptr;
     void* self_ = nullptr;
     std::uint64_t epoch_ = 0;
-    alignas(64) std::atomic<std::uint64_t> command_{0};
-    alignas(64) std::atomic<std::uint32_t> parked_{0};
-    std::mutex mutex_;
-    std::condition_variable wake_;
+    std::uint64_t generation_ = 0;
+    bool inSession_ = false;
+    bool joinOoo_ = true;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+    unsigned sparseInlineMaxLanes_ = 16;
+    std::uint64_t lastDirtyLaneMask_ = 0;
+#endif
 #if defined(__linux__)
     cpu_set_t original_{};
     bool pinned_ = false;
@@ -193,26 +312,21 @@ class ThreadPool {
 #if defined(__x86_64__) || defined(__i386__)
 #if defined(__clang__)
 #if __has_feature(thread_sanitizer)
-        for (unsigned i = 0; i < 64; ++i) _mm_pause();
+        for (unsigned i = 0; i < 64; ++i) __builtin_ia32_pause();
 #endif
 #endif
-        _mm_pause();
+        __builtin_ia32_pause();
 #elif defined(__aarch64__)
         __asm__ volatile("yield");
 #endif
     }
     void worker(std::uint32_t t);
-    void dispatch(std::uint32_t mode);
-    void invoke(std::uint32_t t) {
-        progress_[t].again = false;
-        progress_[t].error = {};
-        try {
-            finishThread(t, fn_(self_, t));
-        } catch (...) {
-            progress_[t].error = std::current_exception();
-            finishThread(t, false);
-        }
-    }
+    std::uint64_t dispatch(std::uint32_t mode, std::uint64_t activeCcdMask);
+    void wakeParkedCcds(std::uint64_t activeCcdMask);
+    void waitLaneDone(std::uint32_t t, std::uint64_t seq);
+    void waitCcdDone(std::uint32_t ccd, std::uint64_t seq);
+    void invokeAndArrive(std::uint32_t t, std::uint64_t seq);
+    void invokeHierFastAndArrive(std::uint32_t t, std::uint64_t seq, std::uint8_t flags);
 
 public:
     explicit ThreadPool(std::uint32_t n);
@@ -220,6 +334,46 @@ public:
     void stop();
     void start();
     unsigned cacheGroupSize() const { return groupSize_; }
+    unsigned spins() const { return spins_; }
+    std::uint64_t currentEpoch() const noexcept { return epoch_; }
+    std::uint64_t generation() const noexcept { return generation_; }
+    void installHierFast(HierFastFn fn, void* desc) noexcept {
+        hierFastFn_ = fn;
+        hierFastDesc_ = desc;
+    }
+    bool runHierFast(std::uint8_t flags);
+    std::uint32_t threadCount() const noexcept { return static_cast<std::uint32_t>(progress_.size()); }
+    const Topology& topology() const noexcept { return topology_; }
+    static void spinPause() noexcept { pause(); }
+    void wakeParked(std::uint64_t activeCcdMask) { wakeParkedCcds(activeCcdMask); }
+    bool hasStepPrefixes() const noexcept { return stride_ != 0; }
+    std::uint64_t allCcdMask() const noexcept {
+        return topology_.ccdCount >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << topology_.ccdCount) - 1);
+    }
+    std::uint64_t ccdMaskForThreads(std::size_t activeThreads) const noexcept {
+        if (topology_.ccdCount <= 1) return UINT64_C(1);
+        const auto limit = std::min<std::size_t>(activeThreads, topology_.threadCcd.size());
+        std::uint64_t mask = UINT64_C(1) << topology_.threadCcd[0];
+        for (std::size_t t = 0; t < limit; ++t) mask |= UINT64_C(1) << topology_.threadCcd[t];
+        return mask;
+    }
+    std::uint64_t ccdMaskForLaneList(std::span<const std::uint32_t> lanes) const noexcept {
+        if (lanes.empty()) return UINT64_C(0);
+        if (topology_.ccdCount <= 1) return UINT64_C(1);
+        std::uint64_t mask = 0;
+        for (const auto lane : lanes) {
+            if (lane < topology_.threadCcd.size())
+                mask |= UINT64_C(1) << topology_.threadCcd[lane];
+        }
+        return mask;
+    }
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+    void markLaneCommitDirty(std::uint32_t t) noexcept {
+        progress_[t].commitDirty = true;
+    }
+    unsigned sparseInlineMaxLanes() const noexcept { return sparseInlineMaxLanes_; }
+    std::uint64_t lastDirtyLaneMask() const noexcept { return lastDirtyLaneMask_; }
+#endif
     void prepareProgress(std::size_t longest) {
         if (!groupSize_) return;
         const auto count = (longest + stepsPerLine - 1) / stepsPerLine;
@@ -227,22 +381,33 @@ public:
         prefixes_ = std::vector<Prefix>(count * progress_.size());
         stride_ = count;
     }
-    bool run(std::uint32_t mode, FnPtr fn, void* self);
+    bool run(std::uint32_t mode, FnPtr fn, void* self, std::uint64_t activeCcdMask = ~UINT64_C(0));
+    FusedResult runFused(std::uint32_t mode,
+                         FnPtr fn1, void* self1, std::uint64_t activeCcdMask1,
+                         FnPtr fn2, void* self2, std::uint64_t activeCcdMask2,
+                         bool (*shouldRun2)(void*), void* shouldCtx,
+                         CommitDecision (*decide2)(void*, std::uint64_t) = nullptr);
     void publish(std::uint32_t t, std::uint32_t step) {
         auto& stamp = stride_ && step != DONE ? prefixes_[prefix(t, step)].stamp : progress_[t].step;
         stamp.store((epoch_ << 32) | step, std::memory_order_release);
     }
     void finishThread(std::uint32_t t, bool again) {
         progress_[t].again = again;
-        publish(t, DONE);
+        progress_[t].step.store((epoch_ << 32) | DONE, std::memory_order_release);
+    }
+    bool reachedRelaxed(std::uint32_t t, std::uint32_t step) const {
+        if (step != DONE && stride_ && observedRelaxed(t, step) >= step) return true;
+        const auto seen = progress_[t].step.load(std::memory_order_relaxed);
+        return static_cast<std::uint32_t>(seen >> 32) == static_cast<std::uint32_t>(epoch_) &&
+               static_cast<std::uint32_t>(seen) >= step;
     }
     bool reached(std::uint32_t t, std::uint32_t step) const {
         if (step != DONE && stride_ && observed(t, step) >= step) return true;
         const auto& line = progress_[t];
-        const auto goal = (epoch_ << 32) | step;
         const auto seen = line.step.load(std::memory_order_acquire);
-        // At most one epoch apart, including wrap of the low 32 epoch bits.
-        if (seen - goal >= (UINT64_C(1) << 63)) return false;
+        if (static_cast<std::uint32_t>(seen >> 32) != static_cast<std::uint32_t>(epoch_) ||
+            static_cast<std::uint32_t>(seen) < step)
+            return false;
         if (static_cast<std::uint32_t>(seen) == DONE && step != DONE && line.error) std::rethrow_exception(line.error);
         return true;
     }
@@ -251,35 +416,38 @@ public:
         if (stride_ && step != DONE) {
             // A bypass probe may conservatively miss a completed lane. The
             // blocking path always checks DONE as well, including failures.
+#if GRHSIM_TSAN
+            if (observedRelaxed(t, step) < step) return false;
+#endif
             cached = std::max(cached, observed(t, step));
             return cached >= step;
         }
         const auto& line = progress_[t];
         const auto currentEpoch = static_cast<std::uint32_t>(epoch_);
-        const auto goal = (epoch_ << 32) | step;
+#if GRHSIM_TSAN
+        const auto seenRel = line.step.load(std::memory_order_relaxed);
+        if (static_cast<std::uint32_t>(seenRel >> 32) != currentEpoch ||
+            static_cast<std::uint32_t>(seenRel) < step)
+            return false;
+#endif
         const auto seen = line.step.load(std::memory_order_acquire);
         const auto seenStep = static_cast<std::uint32_t>(seen);
-        if (seen - goal >= (UINT64_C(1) << 63)) {
-            if (static_cast<std::uint32_t>(seen >> 32) == currentEpoch) cached = seenStep;
+        if (static_cast<std::uint32_t>(seen >> 32) != currentEpoch) return false;
+        if (seenStep < step) {
+            cached = seenStep;
             return false;
         }
         if (seenStep == DONE && step != DONE && line.error) std::rethrow_exception(line.error);
-        cached = static_cast<std::uint32_t>(seen >> 32) == currentEpoch ? seenStep : DONE;
+        cached = seenStep;
         return true;
     }
     template<class Ready>
-    void waitUntil(Ready ready) {
+    void waitUntil(Ready ready, std::uint64_t wakeMask = ~UINT64_C(0)) {
         for (unsigned left = std::min(spins_, 4096U); left; --left) {
             if (ready()) return;
             pause();
         }
-        // A concurrent parker can miss the release store while dispatch
-        // misses parked_. Under the mutex it is either already waiting,
-        // or must acquire the mutex after us and see the new command.
-        {
-            std::lock_guard lock(mutex_);
-            if (parked_.load(std::memory_order_relaxed)) wake_.notify_all();
-        }
+        wakeParkedCcds(wakeMask);
         for (unsigned left = spins_; !ready(); ) {
             if (left) { --left; pause(); }
             else std::this_thread::yield();
@@ -289,29 +457,42 @@ public:
     // On the second barrier all workers have already seen the command.
     void rendezvous(std::uint32_t t, std::uint32_t step) {
         publish(t, step);
+        const auto allMask = allCcdMask();
         for (std::uint32_t i = 0; i < progress_.size(); ++i) {
             if (i == t) continue;
-            while (!reached(i, step)) {
-                if (!t && step == 1 && parked_.load(std::memory_order_acquire)) {
-                    waitFor(i, step);
-                    break;
+            while (!reachedRelaxed(i, step)) {
+                if (!t && step == 1) {
+                    const auto c = topology_.threadCcd[i];
+                    if (ccdPark_[c].parked.load(std::memory_order_acquire)) {
+                        waitFor(i, step);
+                        break;
+                    }
                 }
                 pause();
             }
+            (void)reached(i, step);
         }
+        (void)allMask;
     }
     std::uint64_t rendezvousMask(std::uint32_t t, std::uint32_t step, std::uint64_t mask) {
         progress_[t].mask = mask;
         publish(t, step);
         for (std::uint32_t i = 0; i < progress_.size(); ++i) {
             if (i == t) continue;
-            while (!reached(i, step)) pause();
+            while (!reachedRelaxed(i, step)) pause();
+            (void)reached(i, step);
             mask |= progress_[i].mask;
         }
         return mask;
     }
     void waitFor(std::uint32_t t, std::uint32_t step) {
-        waitUntil([&] { return reached(t, step); });
+        const auto wakeMask = UINT64_C(1) << topology_.threadCcd[t];
+#if GRHSIM_TSAN
+        waitUntil([&] { return reachedRelaxed(t, step); }, wakeMask);
+        (void)reached(t, step);
+#else
+        waitUntil([&] { return reached(t, step); }, wakeMask);
+#endif
     }
 };
 
@@ -323,31 +504,175 @@ struct InterestPage {
 struct InterestWord {
     std::uint64_t mask;
     std::uint32_t first;
+    std::uint32_t uniform;
 };
+static_assert(sizeof(InterestWord) == 16);
 
 template<class Bank>
 inline bool pullState(const Bank* banks, std::uint8_t* active, std::span<const InterestPage> pages,
                       const InterestWord* words, const std::uint32_t* rows, const std::uint32_t* targets) {
     bool changed = false;
-    for (auto page : pages) {
+    const auto applyEntry = [&](std::uint32_t entry) noexcept {
+        changed = true;
+        if (__builtin_expect((entry & 0x80000000U) == 0U, 1)) {
+            active[entry >> 8] |= static_cast<std::uint8_t>(entry);
+        } else {
+            auto index = entry & 0x7fffffffU;
+            std::uint32_t target;
+            do {
+                target = targets[index++];
+                active[(target & 0x7fffffffU) >> 8] |= static_cast<std::uint8_t>(target);
+            } while (target >> 31);
+        }
+    };
+    for (const auto& page : pages) {
         const auto& bank = banks[page.sender];
         auto wm = bank.summary[page.page] & page.mask;
         while (wm) {
+            const auto wBit = wm & -wm;
             const auto w = std::countr_zero(wm);
-            const auto row = words[page.first + w];
+            const auto wordIdx = page.first + static_cast<std::uint32_t>(std::popcount(page.mask & (wBit - 1)));
+            const auto& row = words[wordIdx];
             auto bm = bank.changed[page.page * 64 + w] & row.mask;
-            while (bm) {
-                const auto low = bm & -bm;
-                auto index = rows[row.first + std::popcount(row.mask & (low - 1))];
-                std::uint32_t target;
-                do {
-                    changed = true;
-                    target = targets[index++];
-                    active[(target & 0x7fffffffU) >> 8] |= static_cast<std::uint8_t>(target);
-                } while (target >> 31);
-                bm &= bm - 1;
+            if (bm) {
+                if (row.uniform) {
+                    applyEntry(row.uniform);
+                } else {
+                    do {
+                        const auto low = bm & -bm;
+                        const auto entry = rows[row.first + static_cast<std::uint32_t>(std::popcount(row.mask & (low - 1)))];
+                        applyEntry(entry);
+                        bm &= bm - 1;
+                    } while (bm);
+                }
             }
             wm &= wm - 1;
+        }
+    }
+    return changed;
+}
+
+// P8D-8: Fast summaryPages == 1 pull helper using L1D-resident packed b2Summaries_ word `wm`
+// (never touches exported_changed_[s].summary[0]; goes directly to prefetched changed[w] line!).
+inline bool pullStateSummary1(const std::uint64_t* changedWords, std::uint8_t* active,
+                              std::uint64_t wm, std::uint64_t pageMask, std::uint32_t pageFirst,
+                              const InterestWord* words, const std::uint32_t* rows,
+                              const std::uint32_t* targets) noexcept {
+    bool changed = false;
+    const auto applyEntry = [&](std::uint32_t entry) noexcept {
+        changed = true;
+        if (__builtin_expect((entry & 0x80000000U) == 0U, 1)) {
+            active[entry >> 8] |= static_cast<std::uint8_t>(entry);
+        } else {
+            auto index = entry & 0x7fffffffU;
+            std::uint32_t target;
+            do {
+                target = targets[index++];
+                active[(target & 0x7fffffffU) >> 8] |= static_cast<std::uint8_t>(target);
+            } while (target >> 31);
+        }
+    };
+    while (wm) {
+        const auto wBit = wm & -wm;
+        const auto w = std::countr_zero(wm);
+        const auto wordIdx = pageFirst + static_cast<std::uint32_t>(std::popcount(pageMask & (wBit - 1)));
+        const auto& row = words[wordIdx];
+        auto bm = changedWords[w] & row.mask;
+        if (bm) {
+            if (row.uniform) {
+                applyEntry(row.uniform);
+            } else {
+                do {
+                    const auto low = bm & -bm;
+                    const auto entry = rows[row.first + static_cast<std::uint32_t>(std::popcount(row.mask & (low - 1)))];
+                    applyEntry(entry);
+                    bm &= bm - 1;
+                } while (bm);
+            }
+        }
+        wm &= wm - 1;
+    }
+    return changed;
+}
+
+// P9D-2: Direct single-page (summaryPages == 1) pull with stack sender list,
+// configurable deep prefetch distance PrefDist (saturating cross-CCD MSHRs),
+// and optional DeferHiCl pass (processes CL0 words 0..6 hot in L1D while prefetching
+// remote CL1/CL2/CL3 changed[w >= 7] lines for a zero-stall second pass).
+template<unsigned PrefDist = 8U, bool DeferHiCl = true, class Bank>
+[[gnu::always_inline]] inline bool pullStateFast(
+    const Bank* banks, std::uint8_t* active,
+    std::uint64_t m, unsigned ringShift,
+    const std::uint32_t* begin,
+    const InterestPage* pages,
+    const InterestWord* words,
+    const std::uint32_t* rows,
+    const std::uint32_t* targets) noexcept {
+    std::uint8_t list[64];
+    unsigned n = 0;
+    if (ringShift == 0U) {
+        while (m) {
+            list[n++] = static_cast<std::uint8_t>(std::countr_zero(m));
+            m &= m - 1;
+        }
+    } else {
+        std::uint64_t rm = std::rotr(m, ringShift);
+        while (rm) {
+            list[n++] = static_cast<std::uint8_t>((static_cast<unsigned>(std::countr_zero(rm)) + ringShift) & 63U);
+            rm &= rm - 1;
+        }
+    }
+    const unsigned pre = (n < PrefDist) ? n : PrefDist;
+    for (unsigned k = 0; k < pre; ++k) {
+        __builtin_prefetch(&banks[list[k]], 0, 1);
+    }
+    constexpr std::size_t bankWords = std::tuple_size_v<decltype(Bank::changed)>;
+    bool changed = false;
+    if constexpr (!DeferHiCl || bankWords <= 7U) {
+        for (unsigned i = 0; i < n; ++i) {
+            if (i + PrefDist < n) __builtin_prefetch(&banks[list[i + PrefDist]], 0, 1);
+            const unsigned s = list[i];
+            const auto& pg = pages[begin[s]];
+            const auto& bank = banks[s];
+            const auto wm = bank.summary[0] & pg.mask;
+            if (wm) {
+                changed |= pullStateSummary1(bank.changed.data(), active, wm, pg.mask, pg.first,
+                                             words, rows, targets);
+            }
+        }
+    } else {
+        struct Defer { std::uint8_t s; std::uint64_t wm; };
+        Defer def[64];
+        unsigned nd = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            if (i + PrefDist < n) __builtin_prefetch(&banks[list[i + PrefDist]], 0, 1);
+            const unsigned s = list[i];
+            const auto& pg = pages[begin[s]];
+            const auto& bank = banks[s];
+            const auto wm = bank.summary[0] & pg.mask;
+            if (!wm) continue;
+            const auto wmLo = wm & UINT64_C(0x7f);
+            const auto wmHi = wm & ~UINT64_C(0x7f);
+            if (wmHi) {
+                if constexpr (bankWords > 7U)  if (wmHi & (UINT64_C(0xff) << 7))  __builtin_prefetch(&bank.changed[7], 0, 1);
+                if constexpr (bankWords > 15U) if (wmHi & (UINT64_C(0xff) << 15)) __builtin_prefetch(&bank.changed[15], 0, 1);
+                if constexpr (bankWords > 23U) if (wmHi & (UINT64_C(0xff) << 23)) __builtin_prefetch(&bank.changed[23], 0, 1);
+                if constexpr (bankWords > 31U) if (wmHi & (UINT64_C(0xff) << 31)) __builtin_prefetch(&bank.changed[31], 0, 1);
+                if constexpr (bankWords > 39U) if (wmHi & (UINT64_C(0xff) << 39)) __builtin_prefetch(&bank.changed[39], 0, 1);
+                if constexpr (bankWords > 47U) if (wmHi & (UINT64_C(0xff) << 47)) __builtin_prefetch(&bank.changed[47], 0, 1);
+                if constexpr (bankWords > 55U) if (wmHi & (UINT64_C(0xff) << 55)) __builtin_prefetch(&bank.changed[55], 0, 1);
+                def[nd++] = {static_cast<std::uint8_t>(s), wmHi};
+            }
+            if (wmLo) {
+                changed |= pullStateSummary1(bank.changed.data(), active, wmLo, pg.mask, pg.first,
+                                             words, rows, targets);
+            }
+        }
+        for (unsigned j = 0; j < nd; ++j) {
+            const unsigned s = def[j].s;
+            const auto& pg = pages[begin[s]];
+            changed |= pullStateSummary1(banks[s].changed.data(), active, def[j].wm, pg.mask, pg.first,
+                                         words, rows, targets);
         }
     }
     return changed;
@@ -378,7 +703,9 @@ inline void commitScalarRun(T* q, const T* d, std::uint64_t* dirty, std::size_t 
 
 class ComputePlan {
 public:
+    enum class Mode { Fast, Slow, Sparse, Top };
     struct Task {
+        static constexpr std::uint32_t kFixedHomeBit = UINT32_C(1) << 31;
         bool (*call)(void*);
         std::uint32_t home;
         std::uint32_t end; // Cumulative number of predecessor indices.
@@ -391,8 +718,27 @@ public:
     }
 
     using Commit = bool (*)(void*, std::uint32_t);
+    ComputePlan() = default;
+    ~ComputePlan();
+    ComputePlan(const ComputePlan&) = delete;
+    ComputePlan& operator=(const ComputePlan&) = delete;
     bool run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
-             std::span<const std::uint32_t> predecessors, Commit commit = nullptr);
+             std::span<const std::uint32_t> predecessors, Commit commit = nullptr) {
+        if (commit)
+            return runFused(pool, self, eval, tasks, predecessors, Mode::Fast, false, commit,
+                            pool.allCcdMask(), nullptr);
+        return run(pool, self, eval, tasks, predecessors, Mode::Fast, false);
+    }
+    bool run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
+             std::span<const std::uint32_t> predecessors, Mode mode, bool freezeSchedule = false);
+    bool runFused(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
+                  std::span<const std::uint32_t> predecessors, Mode mode, bool freezeSchedule,
+                  Commit commit, std::uint64_t commitCcdMask, bool (*shouldCommit)(void*),
+                  ThreadPool::CommitDecision (*decideCommit)(void*, std::uint64_t) = nullptr);
+    bool sparseCommitReady(ThreadPool& pool, Mode mode, bool freezeSchedule) {
+        initPolicy(pool, mode, freezeSchedule);
+        return fuseNba_ && !singleCcd_ && pool.threadCount() == GRHSIM_SIM_THREADS;
+    }
 
 private:
     struct Wait {
@@ -409,6 +755,21 @@ private:
         std::vector<Step> steps;
         std::vector<Wait> waits, inputs;
     };
+    struct alignas(64) TaskDumpLane {
+        std::vector<std::uint64_t> ticks;
+        std::vector<std::uint64_t> calls;
+    };
+    struct TaskDumpRecord {
+        std::uint32_t window = 0;
+        std::uint32_t mode = 0;
+        std::uint32_t island = 0;
+        std::uint32_t task = 0;
+        std::uint32_t executionLane = 0;
+        std::uint64_t invocations = 0;
+        std::uint64_t sampledCalls = 0;
+        std::uint64_t computeTicks = 0;
+        std::uint64_t guestCycles = 0;
+    };
 
 #if GRHSIM_SIM_GROUPS > 1
     static constexpr unsigned frames = 8;
@@ -421,27 +782,61 @@ private:
         ThreadPool& pool;
         void* self;
         Lane* lanes;
-        Commit commit;
+        std::uint32_t oooWindow = 12;
+        TaskDumpLane* dumpLane = nullptr;
 #if GRHSIM_SIM_GROUPS > 1
         Timings* timings = nullptr;
         unsigned frame = 0;
 #endif
-        alignas(64) std::atomic<unsigned> arrived{0};
     };
     template<bool Sample>
     static bool execute(void* ptr, std::uint32_t t);
-    template<bool Sample>
-    static bool executeAndCommit(void* ptr, std::uint32_t t);
+    static bool runSerial(void* self, std::span<const Task> tasks) {
+        bool again = false;
+        for (const auto& task : tasks) again |= task.call(self);
+        return again;
+    }
 
     std::vector<Lane> lanes_;
     std::size_t longest_ = 0;
     std::vector<std::uint64_t> estimates_;
     static constexpr std::uint64_t sampleInterval = 16384;
     std::uint64_t nextSample_ = 512;
+    std::uint64_t invocations_ = 0;
     std::uint32_t samples_ = 0;
     std::uint32_t window_ = 256;
+    std::uint32_t recalCount_ = 0;
+    bool initialized_ = false;
+    bool allowCrossCcd_ = false;
+    bool singleCcd_ = false;
+    bool adaptiveSerial_ = false;
+    bool serialSelected_ = false;
+    bool fuseNba_ = true;
+    std::uint32_t oooWindow_ = 12;
+    std::uint32_t xccdPriorityBonus_ = 300U;
+    std::uint64_t activeCcdMask_ = ~UINT64_C(0);
+    std::uint64_t nextProbe_ = 0;
+    std::uint32_t probeRemaining_ = 0;
+    std::vector<std::uint64_t> serialProbeTicks_;
+    std::vector<std::uint64_t> parallelProbeTicks_;
+    bool dumpTasksEnabled_ = false;
+    bool frozenPolicy_ = false;
+    std::string dumpTasksPath_;
+    std::uint32_t dumpMode_ = 0;
+    std::uint32_t dumpWindow_ = 0;
+    std::uint32_t dumpStride_ = 1;
+    std::uint64_t dumpWarmup_ = 0;
+    std::uint64_t dumpWindowInvocations_ = 0;
+    std::uint64_t dumpWindowStartEval_ = 0;
+    std::uint64_t dumpLastEval_ = 0;
+    std::uint64_t dumpSchedFingerprint_ = 0;
+    std::vector<TaskDumpLane> dumpLanes_;
+    std::vector<TaskDumpRecord> dumpRecords_;
 
-    void schedule(std::span<const Task> tasks, std::span<const std::uint32_t> predecessors, unsigned groupSize);
+    void flushDumpWindow();
+    void initPolicy(const ThreadPool& pool, Mode mode, bool freezeSchedule);
+    void schedule(const ThreadPool& pool, std::span<const Task> tasks,
+                  std::span<const std::uint32_t> predecessors);
 };
 
 class Runtime;
@@ -482,6 +877,376 @@ private:
     void schedule(unsigned n, const std::uint64_t* traffic);
     template<bool Sample>
     static bool execute(void* ptr, std::uint32_t t);
+};
+
+// 2-Level Hierarchical RepCut Plan: I autonomous logical islands x B local lanes
+// mapped onto P physical CCDs x L physical lanes (I*B == P*L == T, B divides L).
+// Zero intra-cycle cross-island waits; 2 hierarchical physical-CCD barriers per cycle
+// (Barrier 1: Gather-Replay-Release, Barrier 2: Gather-OR-Release for 64-bit active_senders;
+// when P == 1, inter-CCD hops are bypassed while keeping full T-worker L3-local gather/release).
+class HierStateCutPlan {
+public:
+    using Task = ComputePlan::Task;
+    using CommitLocalFn = bool (*)(void*, std::uint32_t);
+    using CommitExportFn = bool (*)(void*, std::uint32_t, std::uint64_t&);
+    using CommitExportSummaryFn = bool (*)(void*, std::uint32_t, std::uint64_t&, std::uint64_t&);
+    using PullFn = void (*)(void*, std::uint32_t, std::uint64_t);
+    using PullWithSummaryFn = void (*)(void*, std::uint32_t, std::uint64_t, const std::uint64_t*);
+    using ReplayGateFn = bool (*)(void*);
+    using RoundDirtyFn = bool (*)(void*, std::uint32_t) noexcept;
+
+    struct IslandSpec {
+        std::span<const Task> tasks;
+        std::span<const std::uint32_t> preds;
+    };
+
+    HierStateCutPlan() = default;
+    ~HierStateCutPlan();
+    HierStateCutPlan(const HierStateCutPlan&) = delete;
+    HierStateCutPlan& operator=(const HierStateCutPlan&) = delete;
+
+    bool run(ThreadPool& pool, Runtime& runtime, void* self, std::uint64_t eval,
+             std::span<const IslandSpec> islands, bool freezeSchedule,
+             CommitLocalFn commitLocalNba, CommitExportFn commitExports,
+             PullFn pullTargets, ReplayGateFn replayGate = nullptr,
+             RoundDirtyFn roundDirty = nullptr, std::uint32_t mode = 0U,
+             CommitExportSummaryFn commitExportsSummary = nullptr,
+             PullWithSummaryFn pullTargetsSummary = nullptr);
+
+    std::uint64_t lastRoundDirtyMask() const noexcept { return lastRoundDirtyMask_; }
+
+    void bindSources(std::span<const std::uint8_t> input,
+                     std::span<const std::span<const std::size_t>> islandOffsets) {
+        if (islandOffsets.size() != logicalIslands) return;
+        bool changed = false;
+        for (unsigned isl = 0; isl < logicalIslands; ++isl) {
+            auto& plan = islands_[isl];
+            if (plan.input_.data() != input.data() ||
+                plan.offsets_.data() != islandOffsets[isl].data()) {
+                plan.input_ = input;
+                plan.offsets_ = islandOffsets[isl];
+                changed = true;
+            }
+        }
+        if (changed && islands_[0].built_ && prefetchIncoming_) {
+            for (unsigned isl = 0; isl < logicalIslands; ++isl)
+                islands_[isl].linkSources(islands_[isl].activeBuf_);
+        }
+    }
+
+private:
+    static constexpr unsigned threads = GRHSIM_SIM_THREADS;
+    static constexpr unsigned physGroups = (GRHSIM_SIM_GROUPS > 0 ? GRHSIM_SIM_GROUPS : 1);
+    static constexpr unsigned physCores = (GRHSIM_SIM_GROUP_CORES > 0 ? GRHSIM_SIM_GROUP_CORES : threads);
+    static constexpr unsigned logicalIslands = (GRHSIM_HIER_ISLANDS > 0 ? GRHSIM_HIER_ISLANDS : physGroups);
+    static constexpr unsigned islandLanes = (GRHSIM_HIER_ISLAND_LANES > 0 ? GRHSIM_HIER_ISLAND_LANES : physCores);
+    static constexpr std::uint32_t kCancelStep = UINT32_MAX;
+
+    static void spinPoll(unsigned& spins, unsigned bareLimit) noexcept {
+#if GRHSIM_TSAN
+        (void)spins;
+        (void)bareLimit;
+        ThreadPool::spinPause();
+        return;
+#endif
+        if (spins < bareLimit) {
+            ++spins;
+            return;
+        }
+        ThreadPool::spinPause();
+    }
+
+    struct LocalWait {
+        std::uint16_t lane, step;
+    };
+    static_assert(sizeof(LocalWait) == 4);
+    struct HotLocalStep {
+        bool (*call)(void*);
+        std::uint16_t end;
+        std::uint16_t inputEnd;
+        std::uint16_t localDeps;
+        std::uint16_t flags; // bit 0: publish
+    };
+    static_assert(sizeof(HotLocalStep) == 16);
+    struct ColdLocalStep {
+        std::uint32_t id = 0;
+        std::uint64_t ticks = 0;
+        std::uint64_t peak = 0;
+    };
+    struct alignas(64) LocalLane {
+        std::vector<HotLocalStep> steps;
+        std::vector<ColdLocalStep> cold;
+        std::vector<LocalWait> waits, inputs;
+        std::vector<const std::uint8_t*> nextSources;
+        std::vector<std::uint64_t> dumpTicks;
+        std::vector<std::uint64_t> dumpCalls;
+    };
+    struct alignas(64) LocalProgress {
+        std::atomic<std::uint64_t> step{0};
+    };
+    struct alignas(64) IslandLocalPlan {
+        std::array<std::array<LocalLane, islandLanes>, 2> lanes_{};
+        std::array<LocalProgress, islandLanes> progress_{};
+        std::vector<std::uint64_t> estimates_;
+        std::span<const std::uint8_t> input_{};
+        std::span<const std::size_t> offsets_{};
+        unsigned activeBuf_ = 0;
+        bool built_ = false;
+
+        void linkSources(unsigned buf) {
+            for (auto& lane : lanes_[buf]) {
+                if (offsets_.empty() || input_.empty()) {
+                    lane.nextSources.clear();
+                    continue;
+                }
+                lane.nextSources.assign(lane.steps.size(), nullptr);
+                for (std::size_t pos = 1; pos < lane.cold.size(); ++pos) {
+                    const auto id = lane.cold[pos].id;
+                    if (id < offsets_.size()) {
+                        const auto off = offsets_[id];
+                        if (off < input_.size()) lane.nextSources[pos - 1] = &input_[off];
+                    }
+                }
+            }
+        }
+
+        void resetProgress() noexcept {
+            for (auto& p : progress_) p.step.store(0, std::memory_order_relaxed);
+        }
+        void publishLocal(std::uint32_t l, std::uint64_t epochShift, std::uint32_t step) noexcept {
+            progress_[l].step.store(epochShift | step, std::memory_order_release);
+        }
+        bool reachedLocal(std::uint32_t l, std::uint64_t epochShift, std::uint32_t want,
+                          std::uint32_t& known, bool& cancelled) const noexcept {
+            if (known >= want) return true;
+            const auto raw = progress_[l].step.load(std::memory_order_acquire);
+            if ((raw & ~UINT64_C(0xffffffff)) != epochShift) return false;
+            const auto cur = static_cast<std::uint32_t>(raw);
+            if (cur == kCancelStep) {
+                cancelled = true;
+                return true;
+            }
+            known = cur;
+            return cur >= want;
+        }
+        bool waitLocal(std::uint32_t l, std::uint64_t epochShift, std::uint32_t want,
+                       std::uint32_t& known, unsigned bareSpins) const noexcept {
+            unsigned spins = 0;
+            for (;;) {
+                const auto raw = progress_[l].step.load(std::memory_order_relaxed);
+                if ((raw & ~UINT64_C(0xffffffff)) == epochShift) {
+                    const auto cur = static_cast<std::uint32_t>(raw);
+                    if (cur == kCancelStep || cur >= want) {
+                        const auto acq = progress_[l].step.load(std::memory_order_acquire);
+                        const auto acqCur = static_cast<std::uint32_t>(acq);
+                        if (acqCur == kCancelStep) return false;
+                        known = acqCur;
+                        return true;
+                    }
+                }
+                spinPoll(spins, bareSpins);
+            }
+        }
+        bool scheduleLocal(const IslandSpec& spec, std::uint32_t samples, unsigned dstBuf);
+        template<bool Sample>
+        bool executeLocal(void* self, std::uint32_t l, std::uint64_t epochShift,
+                          std::uint32_t oooWindow, unsigned localBareSpins,
+                          bool dumpTasks) noexcept(false);
+    };
+
+    enum class B1Decision : std::uint64_t {
+        Commit = 1,
+        AbortExit = 2,
+        AbortError = 3
+    };
+
+    struct alignas(64) B1LaneArrive {
+        std::atomic<std::uint64_t> seq{0};
+        std::exception_ptr error{};
+    };
+    struct alignas(64) B1CcdArrive {
+        std::atomic<std::uint64_t> seq{0};
+        std::uint32_t firstErr = UINT32_MAX;
+    };
+    struct alignas(64) B1Release {
+        std::atomic<std::uint64_t> packed{0};
+    };
+    struct alignas(64) B1TreeSlot {
+        std::atomic<std::uint64_t> packed{0};
+    };
+    struct alignas(64) B2LaneArrive {
+        std::atomic<std::uint64_t> seq{0};
+        std::uint64_t mask = 0;
+        std::uint64_t summary0 = 0;
+        std::exception_ptr error{};
+    };
+    struct alignas(64) B2CcdArrive {
+        std::atomic<std::uint64_t> seq{0};
+        std::uint64_t mask = 0;
+        std::uint64_t roundDirty = 0;
+        std::uint32_t firstErr = UINT32_MAX;
+    };
+    struct alignas(64) B2Release {
+        std::atomic<std::uint64_t> seq{0};
+        std::uint64_t activeMask = 0;
+        bool failed = false;
+    };
+    struct alignas(64) ButterflySlot {
+        std::atomic<std::uint64_t> seq{0};
+        std::uint64_t mask = 0;
+        std::uint64_t roundDirty = 0;
+        std::uint32_t firstErr = UINT32_MAX;
+    };
+    static constexpr unsigned kBflyRounds =
+        (physGroups <= 1U) ? 1U : static_cast<unsigned>(std::bit_width(physGroups - 1U));
+    struct alignas(64) LaneProf {
+        std::uint64_t p1Ticks = 0;
+        std::uint64_t b1Ticks = 0;
+        std::uint64_t p2Ticks = 0;
+        std::uint64_t b2Ticks = 0;
+        std::uint64_t p3Ticks = 0;
+        std::uint64_t curT0 = 0, curT1 = 0, curT2 = 0, curT3 = 0, curT4 = 0, curT5 = 0;
+        bool curCompleted = false;
+    };
+    struct TaskDumpRecord {
+        std::uint32_t window = 0;
+        std::uint32_t mode = 0;
+        std::uint32_t island = 0;
+        std::uint32_t task = 0;
+        std::uint32_t executionLane = 0;
+        std::uint64_t invocations = 0;
+        std::uint64_t sampledCalls = 0;
+        std::uint64_t computeTicks = 0;
+        std::uint64_t guestCycles = 0;
+    };
+
+    struct Context {
+        ThreadPool& pool;
+        Runtime& runtime;
+        void* self;
+        HierStateCutPlan& plan;
+        std::uint64_t seq;
+        std::uint64_t localEpochShift;
+        std::uint32_t oooWindow;
+        unsigned barrierBareSpins;
+        unsigned localBareSpins;
+        CommitLocalFn commitLocalNba;
+        CommitExportFn commitExports;
+        CommitExportSummaryFn commitExportsSummary;
+        PullFn pullTargets;
+        PullWithSummaryFn pullTargetsSummary;
+        ReplayGateFn replayGate;
+        RoundDirtyFn roundDirty;
+        bool sampleProfile;
+        bool dumpTasks;
+    };
+
+    // P8D-5: Immutable installed Fast descriptor (strictly read-only across steady-state cycles,
+    // eliminating per-cycle stack Context + ThreadPool::fn_/self_ 64-way cross-CCD read storm!).
+    struct alignas(64) FastDescriptor {
+        ThreadPool* pool = nullptr;
+        Runtime* runtime = nullptr;
+        void* self = nullptr;
+        HierStateCutPlan* plan = nullptr;
+        CommitLocalFn commitLocalNba = nullptr;
+        CommitExportFn commitExports = nullptr;
+        CommitExportSummaryFn commitExportsSummary = nullptr;
+        PullFn pullTargets = nullptr;
+        PullWithSummaryFn pullTargetsSummary = nullptr;
+        ReplayGateFn replayGate = nullptr;
+        RoundDirtyFn roundDirty = nullptr;
+        std::uint32_t oooWindow = 12;
+        unsigned barrierBareSpins = 64;
+        unsigned localBareSpins = 8;
+    };
+
+    std::array<IslandLocalPlan, logicalIslands> islands_{};
+    std::array<B1LaneArrive, threads> b1Lane_{};
+    std::array<B1CcdArrive, physGroups> b1Ccd_{};
+    std::array<B1Release, physGroups> b1CcdRel_{};
+    std::array<B1TreeSlot, physGroups> b1Tree_{};
+    std::array<B2LaneArrive, threads> b2Lane_{};
+    std::array<B2CcdArrive, physGroups> b2Ccd_{};
+    std::array<B2Release, physGroups> b2CcdRel_{};
+    std::array<std::array<std::array<ButterflySlot, physGroups>, kBflyRounds>, 2> b2Bfly_{};
+    // P8D-8: Packed 512B L1D-resident summary directory (1 exclusive 64B line per 8-core physical CCD).
+    alignas(64) std::array<std::uint64_t, ((threads + 7U) & ~7U)> b2Summaries_{};
+    FastDescriptor fastDesc_{};
+    std::exception_ptr replayError_{};
+    std::uint32_t b1FirstErr_ = UINT32_MAX;
+    std::uint32_t b2FirstErr_ = UINT32_MAX;
+    std::uint64_t lastRoundDirtyMask_ = 0;
+
+    std::uint64_t seq_ = 0;
+    std::uint32_t localEpoch_ = 0;
+    std::uint64_t lastPoolSeq_ = 0;
+    std::uint64_t lastPoolGen_ = 0;
+    static constexpr std::uint64_t sampleInterval = 16384;
+    std::uint64_t nextSample_ = 512;
+    std::uint32_t samples_ = 0;
+    std::uint32_t window_ = 256;
+    std::uint32_t oooWindow_ = 12;
+    unsigned barrierBareSpins_ = 64U;
+    unsigned localBareSpins_ = 8U;
+    bool initialized_ = false;
+    bool frozen_ = false;
+    bool profileEnabled_ = false;
+    bool fastDispatchEnabled_ = true;
+    bool prefetchIncoming_ = false;
+    bool fastInstalled_ = false;
+    bool b1OooGather_ = true;
+    bool b1TreeBcast_ = false;
+    std::uint8_t b2ReduceMode_ = 1U; // 0=central, 1=ooo, 2=butterfly
+    std::uint64_t profCalls_ = 0;
+    std::uint64_t profSampled_ = 0;
+    std::uint64_t profFrontierSampled_ = 0;
+    std::uint64_t profActivePopSum_ = 0;
+    std::uint64_t profDispFrontier_ = 0;
+    std::uint64_t profP1Frontier_ = 0;
+    std::uint64_t profB1Frontier_ = 0;
+    std::uint64_t profP2Frontier_ = 0;
+    std::uint64_t profB2Frontier_ = 0;
+    std::uint64_t profP3Frontier_ = 0;
+    std::uint64_t profJoinFrontier_ = 0;
+    std::uint64_t profTotalFrontier_ = 0;
+    std::array<LaneProf, threads> prof_{};
+
+    bool dumpTasksEnabled_ = false;
+    std::string dumpTasksPath_;
+    std::uint32_t dumpMode_ = 0;
+    std::uint32_t dumpWindow_ = 0;
+    std::uint32_t dumpStride_ = 1;
+    std::uint64_t dumpWarmup_ = 0;
+    std::uint64_t dumpInvocations_ = 0;
+    std::uint64_t dumpWindowInvocations_ = 0;
+    std::uint64_t dumpWindowStartEval_ = 0;
+    std::uint64_t dumpLastEval_ = 0;
+    std::uint64_t dumpSchedFingerprint_ = 0;
+    std::vector<TaskDumpRecord> dumpRecords_;
+
+    void resetBarriersAndProgress() noexcept;
+    void flushDumpWindow();
+    void updateDumpFingerprint();
+    void initPolicy(bool freezeSchedule, std::uint32_t mode);
+    B1Decision gatherReplayRelease(ThreadPool& pool, Runtime& runtime, void* self,
+                                   ReplayGateFn replayGate, std::uint64_t seq, unsigned bareSpins,
+                                   std::uint32_t t, std::uint32_t c, std::uint32_t l);
+    bool gatherOrRelease(void* self, RoundDirtyFn roundDirty, std::uint64_t seq, unsigned bareSpins,
+                         bool sampleProfile, bool packSummary, std::uint32_t t, std::uint32_t c, std::uint32_t l,
+                         std::uint64_t localMask, std::uint64_t localSummary0,
+                         std::uint64_t& activeMask);
+    template<bool Sample>
+    bool executeCore(ThreadPool& pool, Runtime& runtime, void* self,
+                     std::uint64_t seq, std::uint64_t localEpochShift,
+                     std::uint32_t oooWindow, unsigned barrierBareSpins, unsigned localBareSpins,
+                     CommitLocalFn commitLocalNba, CommitExportFn commitExports,
+                     CommitExportSummaryFn commitExportsSummary,
+                     PullFn pullTargets, PullWithSummaryFn pullTargetsSummary,
+                     ReplayGateFn replayGate, RoundDirtyFn roundDirty,
+                     bool sampleProfile, bool dumpTasks, std::uint32_t t);
+    template<bool Sample>
+    static bool executeHierarchical(void* ptr, std::uint32_t t);
+    static bool executeFastEntry(void* desc, std::uint32_t t, std::uint64_t seq, std::uint8_t flags);
 };
 
 #endif
@@ -554,6 +1319,49 @@ template<std::size_t Bytes>
     }
     std::memcpy(dst, &s0, sizeof(Word));
     return true;
+}
+
+// P9D-3: Fast sparse dirty-port scanner for contiguous bool write-log arrays (stride == 1).
+// Uses pure AVX2 (32 B/iter, 0 %zmm/EVEX) + 8B SWAR fallback, clearing flags[i] = false
+// before invoking fn(i) in exact ascending port order (preserving last-port-wins semantics).
+template<typename Fn>
+[[gnu::always_inline]] inline void forEachDirtyPort(bool* flags, std::size_t count, Fn&& fn)
+{
+    static_assert(sizeof(bool) == 1);
+    std::size_t i = 0;
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__AVX2__)
+    const __m256i zero = _mm256_setzero_si256();
+    for (; i + 32 <= count; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(flags + i));
+        std::uint32_t mask = ~static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)));
+        if (__builtin_expect(mask != 0U, 0)) {
+            do {
+                const auto bit = static_cast<std::size_t>(std::countr_zero(mask));
+                flags[i + bit] = false;
+                fn(i + bit);
+                mask &= mask - 1U;
+            } while (mask);
+        }
+    }
+#endif
+    for (; i + 8 <= count; i += 8) {
+        std::uint64_t word;
+        std::memcpy(&word, flags + i, 8);
+        if (__builtin_expect(word != 0ULL, 0)) {
+            for (std::size_t b = 0; b < 8; ++b) {
+                if (flags[i + b]) {
+                    flags[i + b] = false;
+                    fn(i + b);
+                }
+            }
+        }
+    }
+    for (; i < count; ++i) {
+        if (flags[i]) {
+            flags[i] = false;
+            fn(i);
+        }
+    }
 }
 
 template<std::size_t Count, bool Bitwise = false, class Enable, class Data>
@@ -1233,6 +2041,9 @@ inline constexpr std::string_view runtimeSource = R"GRHSIM(
 #include <iostream>
 #include <iterator>
 #include <sstream>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace grh_runtime {
 namespace {
@@ -1888,7 +2699,30 @@ void selectCores(std::vector<int>& cpus, unsigned n)
     append(cpus);
     cpus.swap(selected);
 }
+
+std::string readSysfsLine(const std::string& path)
+{
+    char line[4096];
+    auto* file = std::fopen(path.c_str(), "r");
+    if (!file) return {};
+    const bool ok = std::fgets(line, sizeof(line), file) != nullptr;
+    std::fclose(file);
+    if (!ok) return {};
+    std::string s(line);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    return s;
+}
 #endif
+
+std::uint32_t envUint32(const char* key, std::uint32_t fallback)
+{
+    if (const char* text = std::getenv(key); text && *text) {
+        char* end = nullptr;
+        const auto val = std::strtoul(text, &end, 10);
+        if (end && !*end) return static_cast<std::uint32_t>(val);
+    }
+    return fallback;
+}
 } // namespace
 
 ThreadPool::ThreadPool(std::uint32_t n) : progress_(n)
@@ -1900,7 +2734,16 @@ void ThreadPool::start()
 {
     if (!workers_.empty()) throw std::logic_error("GRHSIM workers already running");
     const auto n = static_cast<std::uint32_t>(progress_.size());
-    command_.store(0, std::memory_order_relaxed);
+    epoch_ = 0;
+    ++generation_;
+    anyParked_.store(0U, std::memory_order_relaxed);
+    for (auto& line : progress_) {
+        line.step.store(0, std::memory_order_relaxed);
+        line.mask = 0;
+        line.again = false;
+        line.error = {};
+    }
+    for (auto& line : prefixes_) line.stamp.store(0, std::memory_order_relaxed);
     groupSize_ = 0;
     spins_ = 200000;
     std::vector<int> cpus;
@@ -1920,6 +2763,61 @@ void ThreadPool::start()
                 groupSize_ = *end || size < 2 || size >= n || n % size ? 0u : static_cast<unsigned>(size);
             }
         }
+    }
+#endif
+    // Discover exact hardware L3/CCD groups before spawning workers so every
+    // worker knows its CCD wake/join channel from its first spin.
+    topology_ = {};
+    topology_.threadCcd.assign(n, 0);
+#if defined(__linux__)
+    if (cpus.size() == n) {
+        std::vector<std::string> keys;
+        bool allSysfs = true;
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const auto key = readSysfsLine("/sys/devices/system/cpu/cpu" + std::to_string(cpus[t]) +
+                                           "/cache/index3/shared_cpu_list");
+            if (key.empty()) {
+                allSysfs = false;
+                break;
+            }
+            const auto it = std::find(keys.begin(), keys.end(), key);
+            std::uint32_t ccd = static_cast<std::uint32_t>(it - keys.begin());
+            if (it == keys.end()) keys.push_back(key);
+            topology_.threadCcd[t] = ccd;
+        }
+        if (allSysfs && !keys.empty()) {
+            topology_.valid = true;
+            topology_.ccdCount = static_cast<std::uint32_t>(keys.size());
+            if (!groupSize_ && topology_.ccdCount > 1 && n % topology_.ccdCount == 0)
+                groupSize_ = n / topology_.ccdCount;
+        }
+    }
+#endif
+    if (!topology_.valid) {
+        if (groupSize_ >= 2 && n % groupSize_ == 0) {
+            topology_.ccdCount = n / groupSize_;
+            for (std::uint32_t t = 0; t < n; ++t) topology_.threadCcd[t] = t / groupSize_;
+        } else {
+            topology_.ccdCount = 1;
+            topology_.threadCcd.assign(n, 0);
+        }
+    }
+    topology_.ccdMembers.assign(topology_.ccdCount, {});
+    topology_.ccdLeader.assign(topology_.ccdCount, UINT32_MAX);
+    for (std::uint32_t t = 0; t < n; ++t) {
+        const auto c = topology_.threadCcd[t];
+        if (topology_.ccdLeader[c] == UINT32_MAX) topology_.ccdLeader[c] = t;
+        topology_.ccdMembers[c].push_back(t);
+    }
+    ccdCmd_ = std::make_unique<CcdCommand[]>(topology_.ccdCount);
+    ccdPark_ = std::make_unique<CcdParking[]>(topology_.ccdCount);
+    ccdResult_ = std::make_unique<CcdResult[]>(topology_.ccdCount);
+    joinOoo_ = (envUint32("GRHSIM_JOIN_OOO", 1U) != 0U);
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+    if (const char* env = std::getenv("GRHSIM_SPARSE_INLINE_MAX_LANES"); env && *env) {
+        char* end = nullptr;
+        const auto v = std::strtoull(env, &end, 10);
+        if (end && !*end) sparseInlineMaxLanes_ = static_cast<unsigned>(std::min<unsigned long long>(v, 64ULL));
     }
 #endif
     try {
@@ -1949,9 +2847,11 @@ ThreadPool::~ThreadPool()
 
 void ThreadPool::stop()
 {
-    dispatch(0);
-    for (auto& thread : workers_) thread.join();
-    workers_.clear();
+    if (!workers_.empty()) {
+        dispatch(0, allCcdMask());
+        for (auto& thread : workers_) thread.join();
+        workers_.clear();
+    }
 #if defined(__linux__)
     if (pinned_ && pthread_equal(caller_, pthread_self()))
         pthread_setaffinity_np(caller_, sizeof(original_), &original_);
@@ -1959,64 +2859,457 @@ void ThreadPool::stop()
 #endif
 }
 
-void ThreadPool::dispatch(std::uint32_t mode)
+void ThreadPool::wakeParkedCcds(std::uint64_t activeCcdMask)
+{
+    const auto mask = activeCcdMask & allCcdMask();
+    for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+        if (!(mask & (UINT64_C(1) << c))) continue;
+        std::lock_guard lock(ccdPark_[c].mutex);
+        if (ccdPark_[c].parked.load(std::memory_order_relaxed))
+            ccdPark_[c].wake.notify_all();
+    }
+}
+
+std::uint64_t ThreadPool::dispatch(std::uint32_t mode, std::uint64_t activeCcdMask)
 {
     // A prefix can be unused across several schedules, even over wrap.
-    if (static_cast<std::uint32_t>(epoch_) == UINT32_MAX)
+    if (static_cast<std::uint32_t>(epoch_) == UINT32_MAX) {
         for (auto& line : prefixes_) line.stamp.store(0, std::memory_order_relaxed);
-    command_.store((++epoch_ << 8) | mode, std::memory_order_release);
-    // Stop has no subsequent join loop to resolve a parking race.
-    if (!mode || parked_.load(std::memory_order_acquire)) {
-        std::lock_guard lock(mutex_);
-        wake_.notify_all();
+        ++epoch_; // Skip low-32 == 0 so zeroed prefix stamps can never match.
     }
+    const auto seq = ++epoch_;
+    const auto cmd = (seq << 8) | mode;
+    const auto mask = (mode ? (activeCcdMask & allCcdMask()) : allCcdMask());
+    const auto ccd0 = topology_.threadCcd[0];
+    // Loop 1: wake remote CCDs first (pipelining cross-CCD RFOs across Infinity Fabric),
+    // then local CCD 0 last, avoiding same-line store->acquire-load store-buffer stalls.
+    for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+        if (c == ccd0 || !(mask & (UINT64_C(1) << c))) continue;
+        ccdCmd_[c].command.store(cmd, std::memory_order_release);
+    }
+    if (mask & (UINT64_C(1) << ccd0))
+        ccdCmd_[ccd0].command.store(cmd, std::memory_order_release);
+    // Loop 2: notify any parked workers (skip 8-CL CcdParking scan when anyParked_ == 0!).
+    if (__builtin_expect(!mode || anyParked_.load(std::memory_order_relaxed) != 0U, 0)) {
+        for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+            if (!(mask & (UINT64_C(1) << c))) continue;
+            if (__builtin_expect(!mode || ccdPark_[c].parked.load(std::memory_order_relaxed) != 0, 0)) {
+                std::lock_guard lock(ccdPark_[c].mutex);
+                ccdPark_[c].wake.notify_all();
+            }
+        }
+    }
+    return seq;
+}
+
+void ThreadPool::waitLaneDone(std::uint32_t t, std::uint64_t seq)
+{
+    const auto goal = (seq << 32) | DONE;
+#if !GRHSIM_TSAN
+    for (unsigned bare = 0; bare < 64U; ++bare) {
+        if (progress_[t].step.load(std::memory_order_relaxed) == goal) {
+            (void)progress_[t].step.load(std::memory_order_acquire);
+            return;
+        }
+    }
+#endif
+    const auto wakeMask = UINT64_C(1) << topology_.threadCcd[t];
+    waitUntil([&] { return progress_[t].step.load(std::memory_order_relaxed) == goal; }, wakeMask);
+    (void)progress_[t].step.load(std::memory_order_acquire);
+}
+
+void ThreadPool::waitCcdDone(std::uint32_t ccd, std::uint64_t seq)
+{
+#if !GRHSIM_TSAN
+    for (unsigned bare = 0; bare < 64U; ++bare) {
+        if (ccdResult_[ccd].doneSeq.load(std::memory_order_relaxed) == seq) {
+            (void)ccdResult_[ccd].doneSeq.load(std::memory_order_acquire);
+            return;
+        }
+    }
+#endif
+    const auto wakeMask = UINT64_C(1) << ccd;
+    waitUntil([&] { return ccdResult_[ccd].doneSeq.load(std::memory_order_relaxed) == seq; }, wakeMask);
+    (void)ccdResult_[ccd].doneSeq.load(std::memory_order_acquire);
+}
+
+void ThreadPool::invokeAndArrive(std::uint32_t t, std::uint64_t seq)
+{
+    auto& line = progress_[t];
+    line.again = false;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+    line.commitDirty = false;
+#endif
+    if (__builtin_expect(static_cast<bool>(line.error), 0)) line.error = {};
+    try {
+        line.again = fn_(self_, t);
+    } catch (...) {
+        line.error = std::current_exception();
+        line.again = false;
+    }
+    line.step.store((seq << 32) | DONE, std::memory_order_release);
+    if (topology_.ccdCount <= 1) return;
+    const auto c = topology_.threadCcd[t];
+    if (topology_.ccdLeader[c] != t) return;
+    // Per-CCD leader joins only its <= 7 local-L3 siblings, then publishes 1 line.
+    bool ccdAgain = line.again;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+    std::uint64_t ccdDirtyLanes = (line.commitDirty && t < 64U) ? (UINT64_C(1) << t) : UINT64_C(0);
+#endif
+    std::uint32_t firstErr = line.error ? t : UINT32_MAX;
+    for (auto m : topology_.ccdMembers[c]) {
+        if (m == t) continue;
+        waitLaneDone(m, seq);
+        ccdAgain |= progress_[m].again;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+        if (progress_[m].commitDirty && m < 64U) ccdDirtyLanes |= (UINT64_C(1) << m);
+#endif
+        if (progress_[m].error && m < firstErr) firstErr = m;
+    }
+    ccdResult_[c].again = ccdAgain;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+    ccdResult_[c].dirtyLaneMask = ccdDirtyLanes;
+#endif
+    ccdResult_[c].firstErrorLane = firstErr;
+    if (t != 0) ccdResult_[c].doneSeq.store(seq, std::memory_order_release);
+}
+
+void ThreadPool::invokeHierFastAndArrive(std::uint32_t t, std::uint64_t seq, std::uint8_t flags)
+{
+    auto& line = progress_[t];
+    line.again = false;
+    if (__builtin_expect(static_cast<bool>(line.error), 0)) line.error = {};
+    try {
+        line.again = hierFastFn_(hierFastDesc_, t, seq, flags);
+    } catch (...) {
+        line.error = std::current_exception();
+        line.again = false;
+    }
+    line.step.store((seq << 32) | DONE, std::memory_order_release);
+    if (topology_.ccdCount <= 1) return;
+    const auto c = topology_.threadCcd[t];
+    if (topology_.ccdLeader[c] != t) return;
+    bool ccdAgain = line.again;
+    std::uint32_t firstErr = line.error ? t : UINT32_MAX;
+    const auto& members = topology_.ccdMembers[c];
+    if (joinOoo_ && members.size() > 2U && members.size() <= 64U) {
+        const auto goal = (seq << 32) | DONE;
+        std::uint64_t pending = 0;
+        for (std::size_t idx = 0; idx < members.size(); ++idx)
+            if (members[idx] != t) pending |= (UINT64_C(1) << idx);
+        unsigned spins = 0;
+        while (pending) {
+            std::uint64_t scan = pending;
+            bool progressed = false;
+            while (scan) {
+                const auto idx = static_cast<unsigned>(std::countr_zero(scan));
+                scan &= scan - 1ULL;
+                const auto m = members[idx];
+                if (progress_[m].step.load(std::memory_order_relaxed) == goal) {
+                    (void)progress_[m].step.load(std::memory_order_acquire);
+                    ccdAgain |= progress_[m].again;
+                    if (progress_[m].error && m < firstErr) firstErr = m;
+                    pending &= ~(UINT64_C(1) << idx);
+                    progressed = true;
+                }
+            }
+            if (!pending) break;
+            if (!progressed) {
+#if !GRHSIM_TSAN
+                if (spins < 64U) ++spins;
+                else pause();
+#else
+                (void)spins;
+                pause();
+#endif
+            } else {
+                spins = 0;
+            }
+        }
+    } else {
+        for (auto m : members) {
+            if (m == t) continue;
+            waitLaneDone(m, seq);
+            ccdAgain |= progress_[m].again;
+            if (progress_[m].error && m < firstErr) firstErr = m;
+        }
+    }
+    ccdResult_[c].again = ccdAgain;
+    ccdResult_[c].firstErrorLane = firstErr;
+    if (t != 0) ccdResult_[c].doneSeq.store(seq, std::memory_order_release);
+}
+
+bool ThreadPool::runHierFast(std::uint8_t flags)
+{
+    const auto mask = allCcdMask();
+    const auto seq = dispatch(static_cast<std::uint32_t>(kCmdHierFast | (flags & 7U)), mask);
+    invokeHierFastAndArrive(0, seq, static_cast<std::uint8_t>(flags & 7U));
+    const auto ccd0 = topology_.threadCcd[0];
+    bool again = false;
+    std::uint32_t firstErr = UINT32_MAX;
+    if (topology_.ccdCount <= 1) {
+        for (std::uint32_t t = 1; t < progress_.size(); ++t) waitLaneDone(t, seq);
+        for (std::uint32_t t = 0; t < progress_.size(); ++t) {
+            again |= progress_[t].again;
+            if (progress_[t].error && t < firstErr) firstErr = t;
+        }
+    } else {
+        again = ccdResult_[ccd0].again;
+        firstErr = ccdResult_[ccd0].firstErrorLane;
+        if (joinOoo_ && topology_.ccdCount > 2U && topology_.ccdCount <= 64U) {
+            std::uint64_t pending = allCcdMask() & ~(UINT64_C(1) << ccd0);
+            unsigned spins = 0;
+            unsigned wakeSpins = 0;
+            while (pending) {
+                std::uint64_t scan = pending;
+                bool progressed = false;
+                while (scan) {
+                    const auto c = static_cast<std::uint32_t>(std::countr_zero(scan));
+                    scan &= scan - 1ULL;
+                    if (ccdResult_[c].doneSeq.load(std::memory_order_relaxed) == seq) {
+                        (void)ccdResult_[c].doneSeq.load(std::memory_order_acquire);
+                        again |= ccdResult_[c].again;
+                        if (ccdResult_[c].firstErrorLane < firstErr) firstErr = ccdResult_[c].firstErrorLane;
+                        pending &= ~(UINT64_C(1) << c);
+                        progressed = true;
+                    }
+                }
+                if (!pending) break;
+                if (!progressed) {
+                    if (++wakeSpins == 4096U) { wakeParkedCcds(pending); wakeSpins = 0; }
+#if !GRHSIM_TSAN
+                    if (spins < 64U) ++spins;
+                    else pause();
+#else
+                    (void)spins;
+                    pause();
+#endif
+                } else {
+                    spins = 0;
+                }
+            }
+        } else {
+            for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+                if (c == ccd0) continue;
+                waitCcdDone(c, seq);
+                again |= ccdResult_[c].again;
+                if (ccdResult_[c].firstErrorLane < firstErr) firstErr = ccdResult_[c].firstErrorLane;
+            }
+        }
+    }
+    if (firstErr != UINT32_MAX) std::rethrow_exception(progress_[firstErr].error);
+    return again;
 }
 
 void ThreadPool::worker(std::uint32_t t)
 {
     auto idleSpins = spins_;
-#if defined(__has_feature)
-#if __has_feature(thread_sanitizer)
+#if GRHSIM_TSAN
     // Instrumented loads of the same command word serialize in the
     // sanitizer. Park idle workers early, keeping every acquire visible.
     idleSpins = 64;
 #endif
-#endif
+    const auto ccd = topology_.threadCcd[t];
+    auto& cmdLine = ccdCmd_[ccd];
+    auto& park = ccdPark_[ccd];
     std::uint64_t seen = 0;
     for (;;) {
-        auto cmd = command_.load(std::memory_order_acquire);
+        auto cmd = cmdLine.command.load(std::memory_order_relaxed);
         for (unsigned spin = 0; cmd == seen && spin < idleSpins; ++spin) {
+#if !GRHSIM_TSAN
+            if (spin >= 64U) pause();
+#else
             pause();
-            cmd = command_.load(std::memory_order_acquire);
+#endif
+            cmd = cmdLine.command.load(std::memory_order_relaxed);
         }
-        if (cmd == seen) {
-            std::unique_lock lock(mutex_);
-            ++parked_;
-            wake_.wait(lock, [&] {
-                cmd = command_.load(std::memory_order_seq_cst);
+        if (cmd != seen) {
+            cmd = cmdLine.command.load(std::memory_order_acquire);
+        } else {
+            std::unique_lock lock(park.mutex);
+            park.parked.fetch_add(1, std::memory_order_seq_cst);
+            anyParked_.fetch_add(1, std::memory_order_seq_cst);
+            park.wake.wait(lock, [&] {
+                cmd = cmdLine.command.load(std::memory_order_seq_cst);
                 return cmd != seen;
             });
-            --parked_;
+            anyParked_.fetch_sub(1, std::memory_order_relaxed);
+            park.parked.fetch_sub(1, std::memory_order_relaxed);
         }
-        if (!(cmd & 255)) return;
+        const auto mode = static_cast<std::uint8_t>(cmd & 255U);
+        if (!mode) return;
         seen = cmd;
-        invoke(t);
+        if (mode & kCmdHierFast)
+            invokeHierFastAndArrive(t, cmd >> 8, static_cast<std::uint8_t>(mode & 7U));
+        else
+            invokeAndArrive(t, cmd >> 8);
     }
 }
 
-bool ThreadPool::run(std::uint32_t mode, FnPtr fn, void* self)
+bool ThreadPool::run(std::uint32_t mode, FnPtr fn, void* self, std::uint64_t activeCcdMask)
 {
+    const auto mask = (activeCcdMask & allCcdMask()) | (UINT64_C(1) << topology_.threadCcd[0]);
     fn_ = fn;
     self_ = self;
-    dispatch(mode);
-    invoke(0);
-    for (std::uint32_t t = 1; t < progress_.size(); ++t) waitFor(t, DONE);
-    bool again = false;
-    for (const auto& line : progress_) {
-        if (line.error) std::rethrow_exception(line.error);
-        again |= line.again;
+    const auto seq = dispatch(mode, mask);
+    invokeAndArrive(0, seq);
+    const auto ccd0 = topology_.threadCcd[0];
+    if (topology_.ccdCount <= 1) {
+        for (std::uint32_t t = 1; t < progress_.size(); ++t) waitLaneDone(t, seq);
+    } else {
+        for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+            if (c == ccd0 || !(mask & (UINT64_C(1) << c))) continue;
+            waitCcdDone(c, seq);
+        }
     }
+    if (inSession_) (void)seq;
+    bool again = false;
+    std::uint32_t firstErr = UINT32_MAX;
+    if (topology_.ccdCount <= 1) {
+        for (std::uint32_t t = 0; t < progress_.size(); ++t) {
+            again |= progress_[t].again;
+            if (progress_[t].error && t < firstErr) firstErr = t;
+        }
+    } else {
+        again = ccdResult_[ccd0].again;
+        firstErr = ccdResult_[ccd0].firstErrorLane;
+        for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+            if (c == ccd0 || !(mask & (UINT64_C(1) << c))) continue;
+            again |= ccdResult_[c].again;
+            if (ccdResult_[c].firstErrorLane < firstErr) firstErr = ccdResult_[c].firstErrorLane;
+        }
+    }
+    if (firstErr != UINT32_MAX) std::rethrow_exception(progress_[firstErr].error);
     return again;
+}
+
+ThreadPool::FusedResult ThreadPool::runFused(std::uint32_t mode,
+                                             FnPtr fn1, void* self1, std::uint64_t activeCcdMask1,
+                                             FnPtr fn2, void* self2, std::uint64_t activeCcdMask2,
+                                             bool (*shouldRun2)(void*), void* shouldCtx,
+                                             CommitDecision (*decide2)(void*, std::uint64_t))
+{
+    const auto ccd0 = topology_.threadCcd[0];
+    const auto rootBit = UINT64_C(1) << ccd0;
+    const auto mask1 = (activeCcdMask1 & allCcdMask()) | rootBit;
+    fn_ = fn1;
+    self_ = self1;
+    const auto seq = dispatch(mode, mask1);
+    invokeAndArrive(0, seq);
+    if (topology_.ccdCount <= 1) {
+        for (std::uint32_t t = 1; t < progress_.size(); ++t) waitLaneDone(t, seq);
+    } else {
+        for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+            if (c == ccd0 || !(mask1 & (UINT64_C(1) << c))) continue;
+            waitCcdDone(c, seq);
+        }
+    }
+    if (inSession_) (void)seq;
+    bool again1 = false;
+    std::uint32_t firstErr1 = UINT32_MAX;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+    std::uint64_t dirtyCcdMask = 0;
+    std::uint64_t dirtyLaneMask = 0;
+#endif
+    if (topology_.ccdCount <= 1) {
+        for (std::uint32_t t = 0; t < progress_.size(); ++t) {
+            again1 |= progress_[t].again;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+            if (progress_[t].commitDirty) {
+                dirtyCcdMask |= rootBit;
+                if (t < 64U) dirtyLaneMask |= (UINT64_C(1) << t);
+            }
+#endif
+            if (progress_[t].error && t < firstErr1) firstErr1 = t;
+        }
+    } else {
+        again1 = ccdResult_[ccd0].again;
+        firstErr1 = ccdResult_[ccd0].firstErrorLane;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+        if (const auto dm0 = ccdResult_[ccd0].dirtyLaneMask) {
+            dirtyCcdMask |= rootBit;
+            dirtyLaneMask |= dm0;
+        }
+#endif
+        for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+            if (c == ccd0 || !(mask1 & (UINT64_C(1) << c))) continue;
+            again1 |= ccdResult_[c].again;
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+            if (const auto dm = ccdResult_[c].dirtyLaneMask) {
+                dirtyCcdMask |= UINT64_C(1) << c;
+                dirtyLaneMask |= dm;
+            }
+#endif
+            if (ccdResult_[c].firstErrorLane < firstErr1) firstErr1 = ccdResult_[c].firstErrorLane;
+        }
+    }
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+    lastDirtyLaneMask_ = dirtyLaneMask;
+#endif
+    const std::exception_ptr err1 = (firstErr1 != UINT32_MAX) ? progress_[firstErr1].error : nullptr;
+    if (err1) std::rethrow_exception(err1);
+    std::uint64_t mask2 = 0;
+    std::uint64_t inlineDrainMask2 = 0;
+    bool run2 = false;
+    bool rootOnly2 = false;
+    if (fn2) {
+        if (decide2) {
+#if GRHSIM_ENABLE_SPARSE_COMMIT
+            const auto dec = decide2(shouldCtx, dirtyCcdMask);
+#else
+            const auto dec = decide2(shouldCtx, UINT64_C(0));
+#endif
+            if (dec.approved) {
+                mask2 = dec.requiredCcdMask & allCcdMask();
+                inlineDrainMask2 = dec.inlineDrainMask;
+                run2 = (mask2 != 0) || (inlineDrainMask2 != 0);
+                rootOnly2 = dec.rootOnlyLegal && (mask2 == rootBit);
+            }
+        } else if (!shouldRun2 || shouldRun2(shouldCtx)) {
+            mask2 = (activeCcdMask2 & allCcdMask()) | rootBit;
+            run2 = true;
+        }
+    }
+    if (!run2)
+        return {again1, false, false};
+    bool again2 = false;
+    if (inlineDrainMask2 != 0ULL) {
+        std::uint64_t dl = inlineDrainMask2;
+        while (dl) {
+            const auto lane = static_cast<std::uint32_t>(__builtin_ctzll(dl));
+            dl &= dl - 1ULL;
+            again2 |= fn2(self2, lane);
+        }
+    } else if (rootOnly2) {
+        again2 = fn2(self2, 0);
+    } else {
+        fn_ = fn2;
+        self_ = self2;
+        const auto seq2 = dispatch(4, mask2);
+        const bool runRoot = (topology_.ccdCount <= 1) || ((mask2 & rootBit) != 0);
+        if (runRoot) invokeAndArrive(0, seq2);
+        std::uint32_t firstErr2 = UINT32_MAX;
+        if (topology_.ccdCount <= 1) {
+            for (std::uint32_t t = 1; t < progress_.size(); ++t) waitLaneDone(t, seq2);
+            for (std::uint32_t t = 0; t < progress_.size(); ++t) {
+                again2 |= progress_[t].again;
+                if (progress_[t].error && t < firstErr2) firstErr2 = t;
+            }
+        } else {
+            if (runRoot) {
+                again2 = ccdResult_[ccd0].again;
+                firstErr2 = ccdResult_[ccd0].firstErrorLane;
+            }
+            for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+                if (c == ccd0 || !(mask2 & (UINT64_C(1) << c))) continue;
+                waitCcdDone(c, seq2);
+                again2 |= ccdResult_[c].again;
+                if (ccdResult_[c].firstErrorLane < firstErr2) firstErr2 = ccdResult_[c].firstErrorLane;
+            }
+        }
+        if (firstErr2 != UINT32_MAX) std::rethrow_exception(progress_[firstErr2].error);
+    }
+    return {again1, true, again2};
 }
 
 namespace {
@@ -2184,30 +3477,1311 @@ bool StateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::span
     return again;
 }
 
-void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uint32_t> predecessors,
-                           unsigned groupSize)
+namespace {
+template<class Record>
+void writeTaskCalibrationJson(const std::string& basePath, const char* planKind, std::uint32_t mode,
+                              unsigned simThreads, unsigned physGroups, unsigned physCores,
+                              unsigned logicalIslands, unsigned islandLanes,
+                              std::uint32_t oooWindow, bool frozen, std::uint64_t invocations,
+                              std::uint32_t sampledWindows, std::uint64_t schedFingerprint,
+                              const std::vector<Record>& records)
+{
+    if (basePath.empty() || records.empty()) return;
+    const std::string outPath = (mode == 0U) ? basePath : (basePath + ".mode" + std::to_string(mode));
+    std::FILE* f = std::fopen(outPath.c_str(), "w");
+    if (!f) return;
+    std::fprintf(f,
+        "{\"schema\":\"grhsim-task-cal-v1\",\"plan\":\"%s\",\"mode\":%u,"
+        "\"sim_threads\":%u,\"phys_groups\":%u,\"phys_cores\":%u,"
+        "\"logical_islands\":%u,\"island_lanes\":%u,\"ooo_window\":%u,"
+        "\"frozen\":%s,\"invocations\":%llu,\"sampled_windows\":%u,"
+        "\"schedule_fingerprint\":\"0x%016llx\",\"tasks\":[\n",
+        planKind, mode, simThreads, physGroups, physCores, logicalIslands, islandLanes,
+        oooWindow, frozen ? "true" : "false",
+        static_cast<unsigned long long>(invocations), sampledWindows,
+        static_cast<unsigned long long>(schedFingerprint));
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& r = records[i];
+        std::fprintf(f,
+            "  {\"window\":%u,\"mode\":%u,\"island\":%u,\"task\":%u,\"execution_lane\":%u,"
+            "\"invocations\":%llu,\"sampled_calls\":%llu,\"compute_ticks\":%llu,\"guest_cycles\":%llu}%s\n",
+            r.window, r.mode, r.island, r.task, r.executionLane,
+            static_cast<unsigned long long>(r.invocations),
+            static_cast<unsigned long long>(r.sampledCalls),
+            static_cast<unsigned long long>(r.computeTicks),
+            static_cast<unsigned long long>(r.guestCycles),
+            (i + 1 < records.size()) ? "," : "");
+    }
+    std::fprintf(f, "]}\n");
+    std::fclose(f);
+}
+} // namespace
+
+void HierStateCutPlan::updateDumpFingerprint()
+{
+    std::uint64_t fp = UINT64_C(14695981039346656037);
+    const auto mix = [&](std::uint64_t v) {
+        fp ^= v;
+        fp *= UINT64_C(1099511628211);
+    };
+    mix(threads);
+    mix(logicalIslands);
+    mix(islandLanes);
+    for (unsigned isl = 0; isl < logicalIslands; ++isl) {
+        const auto& lanes = islands_[isl].lanes_[islands_[isl].activeBuf_];
+        for (unsigned il = 0; il < islandLanes; ++il) {
+            const auto gl = isl * islandLanes + il;
+            for (const auto& c : lanes[il].cold) {
+                mix((static_cast<std::uint64_t>(isl) << 32) | c.id);
+                mix(gl);
+            }
+        }
+    }
+    dumpSchedFingerprint_ = fp;
+}
+
+void HierStateCutPlan::flushDumpWindow()
+{
+    if (!dumpTasksEnabled_ || dumpWindowInvocations_ == 0) return;
+    const std::uint64_t guestCycles = (dumpLastEval_ >= dumpWindowStartEval_)
+        ? (dumpLastEval_ - dumpWindowStartEval_ + 1ULL) : dumpWindowInvocations_;
+    bool anySample = false;
+    for (unsigned isl = 0; isl < logicalIslands; ++isl) {
+        auto& lanes = islands_[isl].lanes_[islands_[isl].activeBuf_];
+        for (unsigned il = 0; il < islandLanes; ++il) {
+            auto& lane = lanes[il];
+            const auto gl = isl * islandLanes + il;
+            for (std::size_t s = 0; s < lane.cold.size(); ++s) {
+                const auto sc = (s < lane.dumpCalls.size()) ? lane.dumpCalls[s] : 0ULL;
+                const auto tk = (s < lane.dumpTicks.size()) ? lane.dumpTicks[s] : 0ULL;
+                if (sc == 0ULL) continue;
+                anySample = true;
+                dumpRecords_.push_back({
+                    dumpWindow_, dumpMode_, isl, lane.cold[s].id, gl,
+                    dumpWindowInvocations_, sc, tk, guestCycles
+                });
+                lane.dumpCalls[s] = 0;
+                lane.dumpTicks[s] = 0;
+            }
+        }
+    }
+    if (anySample) ++dumpWindow_;
+    dumpWindowInvocations_ = 0;
+    dumpWindowStartEval_ = 0;
+}
+
+HierStateCutPlan::~HierStateCutPlan()
+{
+    if (dumpTasksEnabled_) {
+        flushDumpWindow();
+        writeTaskCalibrationJson(
+            dumpTasksPath_, "hier", dumpMode_, threads, physGroups, physCores,
+            logicalIslands, islandLanes, oooWindow_, frozen_, dumpInvocations_,
+            dumpWindow_, dumpSchedFingerprint_, dumpRecords_);
+    }
+    if (!profileEnabled_ || !profSampled_) return;
+    const double scale = static_cast<double>(profCalls_) / static_cast<double>(profSampled_);
+    std::fprintf(stderr,
+        "\n=== GRHSIM HIER-REPCUT PROFILE (%uT = %u islands x %u lanes on %u CCDs x %u cores, calls=%llu sampled=%llu) ===\n",
+        threads, logicalIslands, islandLanes, physGroups, physCores,
+        static_cast<unsigned long long>(profCalls_),
+        static_cast<unsigned long long>(profSampled_));
+    double maxIslP1 = 0.0, sumB1 = 0.0, sumP2 = 0.0, sumB2 = 0.0, sumP3 = 0.0;
+    for (unsigned isl = 0; isl < logicalIslands; ++isl) {
+        double islP1 = 0.0, islP1Max = 0.0, islP2 = 0.0, islP3 = 0.0;
+        for (unsigned il = 0; il < islandLanes; ++il) {
+            const auto& lp = prof_[isl * islandLanes + il];
+            const double p1 = static_cast<double>(lp.p1Ticks) * scale / static_cast<double>(profCalls_);
+            islP1 += p1;
+            if (p1 > islP1Max) islP1Max = p1;
+            islP2 += static_cast<double>(lp.p2Ticks) * scale / static_cast<double>(profCalls_);
+            islP3 += static_cast<double>(lp.p3Ticks) * scale / static_cast<double>(profCalls_);
+            sumB1 += static_cast<double>(lp.b1Ticks) * scale / static_cast<double>(profCalls_);
+            sumP2 += static_cast<double>(lp.p2Ticks) * scale / static_cast<double>(profCalls_);
+            sumB2 += static_cast<double>(lp.b2Ticks) * scale / static_cast<double>(profCalls_);
+            sumP3 += static_cast<double>(lp.p3Ticks) * scale / static_cast<double>(profCalls_);
+        }
+        islP1 /= islandLanes;
+        islP2 /= islandLanes;
+        islP3 /= islandLanes;
+        if (islP1 > maxIslP1) maxIslP1 = islP1;
+        std::fprintf(stderr, "  Island[%u]: p1_mean=%.0f  p1_max=%.0f  p2_commit=%.0f  p3_pull=%.0f t/c\n",
+                     isl, islP1, islP1Max, islP2, islP3);
+    }
+    std::fprintf(stderr,
+        "  Lane-avg: max_isl_p1=%.0f  b1=%.0f  p2_commit=%.0f  b2=%.0f  p3_pull=%.0f  avg_active_senders=%.1f\n",
+        maxIslP1, sumB1 / threads, sumP2 / threads, sumB2 / threads, sumP3 / threads,
+        static_cast<double>(profActivePopSum_) / static_cast<double>(profSampled_));
+    if (profFrontierSampled_) {
+        const double invF = 1.0 / static_cast<double>(profFrontierSampled_);
+        std::fprintf(stderr,
+            "  Additive-Frontier (exact sum=total, n=%llu): disp=%.0f  p1=%.0f  b1=%.0f  p2=%.0f  b2=%.0f  p3=%.0f  join=%.0f  total=%.0f t/c\n",
+            static_cast<unsigned long long>(profFrontierSampled_),
+            profDispFrontier_ * invF, profP1Frontier_ * invF, profB1Frontier_ * invF,
+            profP2Frontier_ * invF, profB2Frontier_ * invF, profP3Frontier_ * invF,
+            profJoinFrontier_ * invF, profTotalFrontier_ * invF);
+    }
+}
+
+void HierStateCutPlan::resetBarriersAndProgress() noexcept
+{
+    for (auto& isl : islands_) isl.resetProgress();
+    for (auto& x : b1Lane_) x.seq.store(0, std::memory_order_relaxed);
+    for (auto& x : b1Ccd_) x.seq.store(0, std::memory_order_relaxed);
+    for (auto& x : b1CcdRel_) x.packed.store(0, std::memory_order_relaxed);
+    for (auto& x : b1Tree_) x.packed.store(0, std::memory_order_relaxed);
+    for (auto& x : b2Lane_) x.seq.store(0, std::memory_order_relaxed);
+    for (auto& x : b2Ccd_) x.seq.store(0, std::memory_order_relaxed);
+    for (auto& x : b2CcdRel_) x.seq.store(0, std::memory_order_relaxed);
+    for (auto& buf : b2Bfly_)
+        for (auto& round : buf)
+            for (auto& slot : round) slot.seq.store(0, std::memory_order_relaxed);
+    seq_ = 0ULL;
+    localEpoch_ = 0U;
+}
+
+void HierStateCutPlan::initPolicy(bool freezeSchedule, std::uint32_t mode)
+{
+    if (initialized_) return;
+    initialized_ = true;
+    const char* rawFreeze = std::getenv("GRHSIM_FREEZE_SCHEDULE");
+    frozen_ = (rawFreeze && *rawFreeze)
+        ? (envUint32("GRHSIM_FREEZE_SCHEDULE", 0U) != 0)
+        : freezeSchedule;
+    if (frozen_) nextSample_ = UINT64_MAX;
+    oooWindow_ = std::min<std::uint32_t>(12U, envUint32("GRHSIM_OOO_WINDOW", 12U));
+    barrierBareSpins_ = envUint32("GRHSIM_BARRIER_BARE_SPINS", 64U);
+    localBareSpins_ = envUint32("GRHSIM_LOCAL_BARE_SPINS", 8U);
+    profileEnabled_ = (envUint32("GRHSIM_HIER_PROFILE", 0U) != 0);
+    fastDispatchEnabled_ = (envUint32("GRHSIM_HIER_FAST_DISPATCH", 1U) != 0);
+    // Gate Hier incoming prefetch OFF by default (proven +453 t/c p3 regression on 64T #457).
+    prefetchIncoming_ = (envUint32("GRHSIM_HIER_PREFETCH_INCOMING", 0U) != 0);
+    // P9D-1: Selectable B1 gather/broadcast & B2 reduce modes (defaults: ooo gather + direct bcast + ooo B2).
+    if (const char* s = std::getenv("GRHSIM_B1_GATHER"); s && *s) {
+        b1OooGather_ = (std::string_view(s) != "seq");
+    }
+    if (const char* s = std::getenv("GRHSIM_B1_BCAST"); s && *s) {
+        b1TreeBcast_ = (std::string_view(s) == "tree");
+    }
+    if (const char* s = std::getenv("GRHSIM_B2_REDUCE"); s && *s) {
+        const std::string_view sv(s);
+        if (sv == "butterfly") b2ReduceMode_ = 2U;
+        else if (sv == "central") b2ReduceMode_ = 0U;
+        else b2ReduceMode_ = 1U;
+    }
+    dumpMode_ = mode;
+    if (const char* dumpPath = std::getenv("GRHSIM_DUMP_TASKS"); dumpPath && *dumpPath) {
+        dumpTasksEnabled_ = true;
+        dumpTasksPath_ = dumpPath;
+        dumpWarmup_ = envUint32("GRHSIM_DUMP_TASKS_WARMUP", 0U);
+        dumpStride_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_DUMP_TASKS_STRIDE", 1U));
+    }
+}
+
+bool HierStateCutPlan::IslandLocalPlan::scheduleLocal(const IslandSpec& spec, std::uint32_t samples, unsigned dstBuf)
 {
     using Id = std::uint32_t;
-    const auto n = tasks.size();
-    constexpr auto threads = GRHSIM_SIM_THREADS;
+    const auto tasks = spec.tasks;
+    const auto predecessors = spec.preds;
+    const auto n = static_cast<Id>(tasks.size());
+    auto& dstLanes = lanes_[dstBuf];
+    for (auto& lane : dstLanes) {
+        lane.steps.clear();
+        lane.cold.clear();
+        lane.waits.clear();
+        lane.inputs.clear();
+        lane.dumpTicks.clear();
+        lane.dumpCalls.clear();
+    }
+    if (n == 0) {
+        built_ = true;
+        return true;
+    }
+    if (n >= 65535U) throw std::length_error("HierStateCutPlan island task count exceeds uint16_t step index");
+    const auto rawHome = [](std::uint32_t h) noexcept -> Id { return h & ~Task::kFixedHomeBit; };
     const auto inputs = [&](Id id) {
         const auto begin = id ? tasks[id - 1].end : 0;
         return predecessors.subspan(begin, tasks[id].end - begin);
     };
-    // Consecutive pinned lanes may share a last-level cache. A zero group size
-    // keeps the uniform model for unpinned or unknown placements.
-    const auto remote = [groupSize](Id a, Id b) { return groupSize && a / groupSize != b / groupSize; };
-    constexpr unsigned transfer = 150;
-    constexpr unsigned remoteTransfer = 5 * transfer;
+    struct Node {
+        std::uint64_t cost = 0, bottom = 0, top = 0, finish = 0;
+        Id thread = 0, step = 0, rank = 0;
+        bool fixed = false;
+    };
+    std::vector<Node> nodes(n);
+    std::vector<Id> order(n);
+    for (Id i = 0; i < n; ++i) {
+        order[i] = i;
+        const auto h = rawHome(tasks[i].home);
+        if (h >= islandLanes) throw std::logic_error("Invalid HierStateCutPlan local task home");
+        nodes[i].fixed = (tasks[i].home & Task::kFixedHomeBit) != 0;
+        nodes[i].thread = h;
+    }
+    if (samples) {
+        estimates_.resize(n, 0);
+        auto& srcLanes = lanes_[activeBuf_];
+        std::vector<Id> curLane(n, 0);
+        std::vector<Id> lanePrev(n, UINT32_MAX);
+        std::vector<Id> laneNext(n, UINT32_MAX);
+        for (Id l = 0; l < islandLanes; ++l) {
+            Id prevId = UINT32_MAX;
+            for (const auto& c : srcLanes[l].cold) {
+                curLane[c.id] = l;
+                lanePrev[c.id] = prevId;
+                if (prevId != UINT32_MAX) laneNext[prevId] = c.id;
+                prevId = c.id;
+                const auto sample = (samples > 1) ? (c.ticks - c.peak) / (samples - 1) : c.ticks;
+                auto& estimate = estimates_[c.id];
+                estimate = ComputePlan::updatedCost(estimate, sample);
+                nodes[c.id].cost = estimate;
+            }
+        }
+        // Calibrated Zen-4 shared-L3 intra-CCD transfer (120t), wait (80t), and adaptive home affinity.
+        constexpr unsigned transfer = 120U;
+        constexpr unsigned waitPenalty = 80U;
+        Id fixedCount = 0;
+        for (Id i = 0; i < n; ++i)
+            if (nodes[i].fixed) ++fixedCount;
+        const unsigned refillPenalty = (fixedCount * 100U < n * 30U) ? 70U : 120U;
+        for (Id i = 0; i < n; ++i) {
+            for (auto p : inputs(i))
+                nodes[i].top = std::max(nodes[i].top, nodes[p].top + nodes[p].cost);
+        }
+        for (auto i = n; i-- > 0;) {
+            nodes[i].bottom += nodes[i].cost;
+            for (auto p : inputs(i))
+                nodes[p].bottom = std::max(nodes[p].bottom, nodes[i].bottom);
+        }
+        // P8D-4: Exact Kahn topological replay of activeBuf_ lane sequences + semantic predecessors
+        // (fixes prior bug that iterated raw task IDs instead of actual reordered lane order).
+        std::uint64_t curMakespan = 0;
+        {
+            std::vector<Id> inDeg(n, 0);
+            std::vector<std::vector<Id>> succ(n);
+            for (Id i = 0; i < n; ++i) {
+                const auto row = inputs(i);
+                inDeg[i] = static_cast<Id>(row.size()) + (lanePrev[i] != UINT32_MAX ? 1U : 0U);
+                for (auto p : row) succ[p].push_back(i);
+            }
+            std::vector<Id> ready;
+            ready.reserve(n);
+            for (Id i = 0; i < n; ++i)
+                if (inDeg[i] == 0) ready.push_back(i);
+            std::vector<std::uint64_t> curStart(n, 0);
+            std::vector<std::uint64_t> curFin(n, 0);
+            for (std::size_t head = 0; head < ready.size(); ++head) {
+                const auto u = ready[head];
+                const auto fin = curStart[u] + std::max<std::uint64_t>(nodes[u].cost, 16U);
+                curFin[u] = fin;
+                if (fin > curMakespan) curMakespan = fin;
+                for (auto v : succ[u]) {
+                    const auto arr = fin + (curLane[u] == curLane[v] ? 0U : transfer);
+                    if (arr > curStart[v]) curStart[v] = arr;
+                    if (--inDeg[v] == 0) ready.push_back(v);
+                }
+                if (laneNext[u] != UINT32_MAX) {
+                    const auto v = laneNext[u];
+                    if (fin > curStart[v]) curStart[v] = fin;
+                    if (--inDeg[v] == 0) ready.push_back(v);
+                }
+            }
+        }
+        std::sort(order.begin(), order.end(), [&](Id a, Id b) {
+            const auto left = 4 * nodes[a].bottom + nodes[b].top;
+            const auto right = 4 * nodes[b].bottom + nodes[a].top;
+            return left == right ? a < b : left > right;
+        });
+        using Progress = std::array<Id, islandLanes>;
+        std::vector<Progress> published(n);
+        std::array<Progress, islandLanes> known{};
+        std::array<std::uint64_t, islandLanes> available{};
+        std::vector<Id> pred;
+        Id rank = 0;
+        for (auto i : order) {
+            auto& node = nodes[i];
+            node.rank = rank++;
+            const auto row = inputs(i);
+            pred.assign(row.begin(), row.end());
+            std::sort(pred.begin(), pred.end(), [&](Id a, Id b) { return nodes[a].rank > nodes[b].rank; });
+            std::uint64_t best = UINT64_MAX;
+            const auto home = node.thread;
+            const auto evalLane = [&](Id t) {
+                auto start = available[t];
+                auto progress = known[t];
+                unsigned waits = 0;
+                for (auto p : pred) {
+                    const auto& source = nodes[p];
+                    start = std::max(start, source.finish + (source.thread == t ? 0 : transfer));
+                    if (progress[source.thread] < source.step) {
+                        ++waits;
+                        for (Id k = 0; k < islandLanes; ++k)
+                            progress[k] = std::max(progress[k], published[p][k]);
+                    }
+                }
+                const auto refill = (home == t) ? 0U : refillPenalty;
+                const auto score = start + refill + waitPenalty * waits;
+                if (score < best) {
+                    best = score;
+                    node.thread = t;
+                    node.finish = start + std::max<std::uint64_t>(node.cost, 16U);
+                }
+            };
+            if (node.fixed) {
+                evalLane(home);
+            } else {
+                for (Id t = 0; t < islandLanes; ++t) evalLane(t);
+            }
+            available[node.thread] = node.finish;
+            auto& lane = dstLanes[node.thread];
+            auto& progress = known[node.thread];
+            Progress prefix{};
+            if (lane.cold.size() > 12) prefix = published[lane.cold[lane.cold.size() - 13].id];
+            std::uint16_t localDeps = 0;
+            for (auto p : pred) {
+                const auto& src = nodes[p];
+                if (src.thread == node.thread) {
+                    const auto distance = lane.steps.size() + 1 - src.step;
+                    if (distance <= 12) localDeps |= static_cast<std::uint16_t>(1U << (12 - distance));
+                    continue;
+                }
+                if (prefix[src.thread] < src.step) {
+                    lane.inputs.push_back({static_cast<std::uint16_t>(src.thread), static_cast<std::uint16_t>(src.step)});
+                    prefix[src.thread] = src.step;
+                }
+                if (progress[src.thread] >= src.step) continue;
+                lane.waits.push_back({static_cast<std::uint16_t>(src.thread), static_cast<std::uint16_t>(src.step)});
+                dstLanes[src.thread].steps[src.step - 1].flags |= 1U;
+                for (Id k = 0; k < islandLanes; ++k)
+                    progress[k] = std::max(progress[k], published[p][k]);
+            }
+            if (lane.waits.size() > 65535U || lane.inputs.size() > 65535U)
+                throw std::length_error("HierStateCutPlan local wait/input table exceeds uint16_t index");
+            node.step = ++progress[node.thread];
+            published[i] = progress;
+            lane.steps.push_back({tasks[i].call, static_cast<std::uint16_t>(lane.waits.size()),
+                                  static_cast<std::uint16_t>(lane.inputs.size()), localDeps, 0U});
+            lane.cold.push_back({i, 0ULL, 0ULL});
+        }
+        for (auto& lane : dstLanes) {
+            lane.dumpTicks.assign(lane.steps.size(), 0ULL);
+            lane.dumpCalls.assign(lane.steps.size(), 0ULL);
+        }
+        std::uint64_t newMakespan = 0;
+        for (Id t = 0; t < islandLanes; ++t)
+            if (available[t] > newMakespan) newMakespan = available[t];
+        built_ = true;
+        // Adopt recalibrated schedule only if predicted makespan strictly improves by >= 5%.
+        if (curMakespan > 0 && newMakespan * 100ULL >= curMakespan * 95ULL) {
+            for (auto& lane : srcLanes)
+                for (auto& c : lane.cold) { c.ticks = 0; c.peak = 0; }
+            return false;
+        }
+        return true;
+    }
+
+    // Initial / frozen schedule: preserve exact compiler-assigned local homes & topological order.
+    using Progress = std::array<Id, islandLanes>;
+    std::vector<Progress> published(n);
+    std::array<Progress, islandLanes> known{};
+    std::vector<Id> pred;
+    Id rank = 0;
+    for (auto i : order) {
+        auto& node = nodes[i];
+        node.rank = rank++;
+        const auto row = inputs(i);
+        pred.assign(row.begin(), row.end());
+        std::sort(pred.begin(), pred.end(), [&](Id a, Id b) { return nodes[a].rank > nodes[b].rank; });
+        auto& lane = dstLanes[node.thread];
+        auto& progress = known[node.thread];
+        Progress prefix{};
+        if (lane.cold.size() > 12) prefix = published[lane.cold[lane.cold.size() - 13].id];
+        std::uint16_t localDeps = 0;
+        for (auto p : pred) {
+            const auto& src = nodes[p];
+            if (src.thread == node.thread) {
+                const auto distance = lane.steps.size() + 1 - src.step;
+                if (distance <= 12) localDeps |= static_cast<std::uint16_t>(1U << (12 - distance));
+                continue;
+            }
+            if (prefix[src.thread] < src.step) {
+                lane.inputs.push_back({static_cast<std::uint16_t>(src.thread), static_cast<std::uint16_t>(src.step)});
+                prefix[src.thread] = src.step;
+            }
+            if (progress[src.thread] >= src.step) continue;
+            lane.waits.push_back({static_cast<std::uint16_t>(src.thread), static_cast<std::uint16_t>(src.step)});
+            dstLanes[src.thread].steps[src.step - 1].flags |= 1U;
+            for (Id k = 0; k < islandLanes; ++k)
+                progress[k] = std::max(progress[k], published[p][k]);
+        }
+        if (lane.waits.size() > 65535U || lane.inputs.size() > 65535U)
+            throw std::length_error("HierStateCutPlan local wait/input table exceeds uint16_t index");
+        node.step = ++progress[node.thread];
+        published[i] = progress;
+        lane.steps.push_back({tasks[i].call, static_cast<std::uint16_t>(lane.waits.size()),
+                              static_cast<std::uint16_t>(lane.inputs.size()), localDeps, 0U});
+        lane.cold.push_back({i, 0ULL, 0ULL});
+    }
+    for (auto& lane : dstLanes) {
+        lane.dumpTicks.assign(lane.steps.size(), 0ULL);
+        lane.dumpCalls.assign(lane.steps.size(), 0ULL);
+    }
+    built_ = true;
+    return true;
+}
+
+template<bool Sample>
+bool HierStateCutPlan::IslandLocalPlan::executeLocal(void* self, std::uint32_t l, std::uint64_t epochShift,
+                                                     std::uint32_t oooWindow, unsigned localBareSpins,
+                                                     bool dumpTasks)
+{
+    auto& lane = lanes_[activeBuf_][l];
+    if (lane.steps.empty()) return false;
+    std::array<std::uint32_t, islandLanes> known{};
+    std::uint32_t cursor = 0;
+    bool again = false;
+    std::uint32_t completed = 0;
+    try {
+        for (std::size_t i = 0; i < lane.steps.size(); ++i, completed >>= 1) {
+            const auto& step = lane.steps[i];
+#if defined(__GNUC__) || defined(__clang__)
+            if constexpr (!Sample) {
+                if (!lane.nextSources.empty()) {
+                    if (const auto* nextSrc = lane.nextSources[i]) __builtin_prefetch(nextSrc, 0, 3);
+                }
+            }
+#endif
+            while (cursor < step.end) {
+                const auto wait = lane.waits[cursor++];
+                bool cancelled = false;
+                if (reachedLocal(wait.lane, epochShift, wait.step, known[wait.lane], cancelled)) {
+                    if (cancelled) {
+                        publishLocal(l, epochShift, kCancelStep);
+                        return false;
+                    }
+                    continue;
+                }
+                if constexpr (!Sample) {
+                    if (oooWindow) {
+                        const auto stop = std::min(i + 1 + static_cast<std::size_t>(oooWindow), lane.steps.size());
+                        for (auto j = i + 1; j < stop; ++j) {
+                            const auto bit = 1U << (j - i);
+                            if (completed & bit) continue;
+                            const auto& candidate = lane.steps[j];
+                            if ((candidate.localDeps >> (12 - (j - i))) & ~completed) continue;
+                            auto k = lane.steps[j - 1].inputEnd;
+                            while (k < candidate.inputEnd) {
+                                const auto input = lane.inputs[k];
+                                bool inCancel = false;
+                                if (!reachedLocal(input.lane, epochShift, input.step, known[input.lane], inCancel))
+                                    break;
+                                if (inCancel) {
+                                    publishLocal(l, epochShift, kCancelStep);
+                                    return false;
+                                }
+                                ++k;
+                            }
+                            if (k != candidate.inputEnd) continue;
+                            const auto dt0 = __builtin_expect(dumpTasks, 0) ? sampleTicks() : 0;
+                            again |= candidate.call(self);
+                            if (__builtin_expect(dumpTasks, 0)) {
+                                lane.dumpTicks[j] += sampleTicks() - dt0;
+                                ++lane.dumpCalls[j];
+                            }
+                            completed |= bit;
+                            if (reachedLocal(wait.lane, epochShift, wait.step, known[wait.lane], cancelled)) {
+                                if (cancelled) {
+                                    publishLocal(l, epochShift, kCancelStep);
+                                    return false;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!reachedLocal(wait.lane, epochShift, wait.step, known[wait.lane], cancelled)) {
+                    if (!waitLocal(wait.lane, epochShift, wait.step, known[wait.lane], localBareSpins)) {
+                        publishLocal(l, epochShift, kCancelStep);
+                        return false;
+                    }
+                } else if (cancelled) {
+                    publishLocal(l, epochShift, kCancelStep);
+                    return false;
+                }
+            }
+            if (!(completed & 1)) {
+                const bool needTime = Sample || __builtin_expect(dumpTasks, 0);
+                const auto start = needTime ? sampleTicks() : 0;
+                again |= step.call(self);
+                if (needTime) {
+                    const auto elapsed = sampleTicks() - start;
+                    if constexpr (Sample) {
+                        auto& c = lane.cold[i];
+                        c.ticks += elapsed;
+                        c.peak = std::max(c.peak, elapsed);
+                    }
+                    if (__builtin_expect(dumpTasks, 0)) {
+                        lane.dumpTicks[i] += elapsed;
+                        ++lane.dumpCalls[i];
+                    }
+                }
+            }
+            if (step.flags & 1U) publishLocal(l, epochShift, static_cast<std::uint32_t>(i + 1));
+        }
+    } catch (...) {
+        publishLocal(l, epochShift, kCancelStep);
+        throw;
+    }
+    return again;
+}
+
+HierStateCutPlan::B1Decision HierStateCutPlan::gatherReplayRelease(
+    ThreadPool& pool, Runtime& runtime, void* self, ReplayGateFn replayGate,
+    std::uint64_t seq, unsigned bareSpins, std::uint32_t t, std::uint32_t c, std::uint32_t l)
+{
+    // Step 1: lane t publishes Phase-1 completion (release).
+    b1Lane_[t].seq.store(seq, std::memory_order_release);
+
+    if (l != 0) {
+        // Non-leader polls ONLY its physical CCD-local release line (L3-local).
+        std::uint64_t packed = 0;
+        unsigned spins = 0;
+        for (;;) {
+            packed = b1CcdRel_[c].packed.load(std::memory_order_relaxed);
+            if ((packed >> 2) == seq) {
+                packed = b1CcdRel_[c].packed.load(std::memory_order_acquire);
+                break;
+            }
+            spinPoll(spins, bareSpins);
+        }
+        return static_cast<B1Decision>(packed & 3ULL);
+    }
+
+    // Step 2: Physical CCD leader gathers its <= (physCores-1) local siblings (L3-local).
+    std::uint32_t firstErr = b1Lane_[t].error ? t : UINT32_MAX;
+    const auto base = c * physCores;
+    const auto end = std::min<std::uint32_t>(base + physCores, threads);
+    if (b1OooGather_ && (end - base) > 2U && (end - base) <= 64U) {
+        std::uint64_t pending = ((UINT64_C(1) << (end - base)) - 1ULL) & ~UINT64_C(1);
+        std::uint32_t wakeSpins = 0;
+        unsigned spins = 0;
+        while (pending) {
+            std::uint64_t scan = pending;
+            bool progressed = false;
+            while (scan) {
+                const auto off = static_cast<std::uint32_t>(std::countr_zero(scan));
+                scan &= scan - 1ULL;
+                const auto m = base + off;
+                if (b1Lane_[m].seq.load(std::memory_order_relaxed) == seq) {
+                    (void)b1Lane_[m].seq.load(std::memory_order_acquire);
+                    if (b1Lane_[m].error && m < firstErr) firstErr = m;
+                    pending &= ~(UINT64_C(1) << off);
+                    progressed = true;
+                }
+            }
+            if (!pending) break;
+            if (!progressed) {
+                if (t == 0 && ++wakeSpins == 4096U) {
+                    pool.wakeParked(pool.allCcdMask());
+                    wakeSpins = 0;
+                }
+                spinPoll(spins, bareSpins);
+            } else {
+                spins = 0;
+            }
+        }
+    } else {
+        for (std::uint32_t m = base + 1; m < end; ++m) {
+            std::uint32_t wakeSpins = 0;
+            unsigned spins = 0;
+            while (b1Lane_[m].seq.load(std::memory_order_relaxed) != seq) {
+                if (t == 0 && ++wakeSpins == 4096U) {
+                    pool.wakeParked(pool.allCcdMask());
+                    wakeSpins = 0;
+                }
+                spinPoll(spins, bareSpins);
+            }
+            (void)b1Lane_[m].seq.load(std::memory_order_acquire);
+            if (b1Lane_[m].error && m < firstErr) firstErr = m;
+        }
+    }
+
+    constexpr unsigned activeCcds = (threads + physCores - 1U) / physCores;
+    if constexpr (physGroups > 1) {
+        if (c != 0) {
+            b1Ccd_[c].firstErr = firstErr;
+            b1Ccd_[c].seq.store(seq, std::memory_order_release);
+            std::uint64_t packed = 0;
+            unsigned spins = 0;
+            if (b1TreeBcast_) {
+                // Selectable binomial tree broadcast on dedicated 1-to-1 b1Tree_[c] slots.
+                for (;;) {
+                    packed = b1Tree_[c].packed.load(std::memory_order_relaxed);
+                    if ((packed >> 2) == seq) {
+                        packed = b1Tree_[c].packed.load(std::memory_order_acquire);
+                        break;
+                    }
+                    spinPoll(spins, bareSpins);
+                }
+                const unsigned tz = static_cast<unsigned>(std::countr_zero(c));
+                for (unsigned step = tz; step-- > 0;) {
+                    const unsigned child = c | (1U << step);
+                    if (child < activeCcds)
+                        b1Tree_[child].packed.store(packed, std::memory_order_release);
+                }
+                b1CcdRel_[c].packed.store(packed, std::memory_order_release);
+            } else {
+                // Default 1-hop direct broadcast: remote CCD leader polls b1CcdRel_[c] written by Thread 0.
+                for (;;) {
+                    packed = b1CcdRel_[c].packed.load(std::memory_order_relaxed);
+                    if ((packed >> 2) == seq) {
+                        packed = b1CcdRel_[c].packed.load(std::memory_order_acquire);
+                        break;
+                    }
+                    spinPoll(spins, bareSpins);
+                }
+            }
+            return static_cast<B1Decision>(packed & 3ULL);
+        }
+
+        // Step 3: Thread 0 (CCD 0 leader) gathers all remote physical CCD leaders.
+        if (b1OooGather_ && activeCcds > 2U && activeCcds <= 64U) {
+            std::uint64_t pending = ((UINT64_C(1) << activeCcds) - 1ULL) & ~UINT64_C(1);
+            std::uint32_t wakeSpins = 0;
+            unsigned spins = 0;
+            while (pending) {
+                std::uint64_t scan = pending;
+                bool progressed = false;
+                while (scan) {
+                    const auto rc = static_cast<std::uint32_t>(std::countr_zero(scan));
+                    scan &= scan - 1ULL;
+                    if (b1Ccd_[rc].seq.load(std::memory_order_relaxed) == seq) {
+                        (void)b1Ccd_[rc].seq.load(std::memory_order_acquire);
+                        if (b1Ccd_[rc].firstErr < firstErr) firstErr = b1Ccd_[rc].firstErr;
+                        pending &= ~(UINT64_C(1) << rc);
+                        progressed = true;
+                    }
+                }
+                if (!pending) break;
+                if (!progressed) {
+                    if (++wakeSpins == 4096U) {
+                        pool.wakeParked(pool.allCcdMask());
+                        wakeSpins = 0;
+                    }
+                    spinPoll(spins, bareSpins);
+                } else {
+                    spins = 0;
+                }
+            }
+        } else {
+            for (std::uint32_t rc = 1; rc < activeCcds; ++rc) {
+                std::uint32_t wakeSpins = 0;
+                unsigned spins = 0;
+                while (b1Ccd_[rc].seq.load(std::memory_order_relaxed) != seq) {
+                    if (++wakeSpins == 4096U) {
+                        pool.wakeParked(pool.allCcdMask());
+                        wakeSpins = 0;
+                    }
+                    spinPoll(spins, bareSpins);
+                }
+                (void)b1Ccd_[rc].seq.load(std::memory_order_acquire);
+                if (b1Ccd_[rc].firstErr < firstErr) firstErr = b1Ccd_[rc].firstErr;
+            }
+        }
+    }
+
+    // All lanes are strictly quiescent! Resolve exceptions & ordered replay gate BEFORE commit.
+    b1FirstErr_ = firstErr;
+    if (__builtin_expect(static_cast<bool>(replayError_), 0)) replayError_ = {};
+    B1Decision decision = B1Decision::Commit;
+    if (firstErr != UINT32_MAX) {
+        decision = B1Decision::AbortError;
+    } else if (runtime.hasDeferredExit()) {
+        decision = B1Decision::AbortExit;
+    } else if (replayGate) {
+        try {
+            if (!replayGate(self)) decision = B1Decision::AbortExit;
+        } catch (...) {
+            replayError_ = std::current_exception();
+            decision = B1Decision::AbortError;
+        }
+    }
+    const auto packed = (seq << 2) | static_cast<std::uint64_t>(decision);
+    if constexpr (physGroups > 1) {
+        if (b1TreeBcast_) {
+            unsigned bit = 1U;
+            while ((bit << 1) < activeCcds) bit <<= 1;
+            for (; bit > 0U; bit >>= 1) {
+                if (bit < activeCcds) b1Tree_[bit].packed.store(packed, std::memory_order_release);
+            }
+        } else {
+            for (std::uint32_t rc = 1; rc < activeCcds; ++rc)
+                b1CcdRel_[rc].packed.store(packed, std::memory_order_release);
+        }
+    }
+    b1CcdRel_[0].packed.store(packed, std::memory_order_release);
+    return decision;
+}
+
+bool HierStateCutPlan::gatherOrRelease(
+    void* self, RoundDirtyFn roundDirty, std::uint64_t seq, unsigned bareSpins,
+    bool sampleProfile, bool packSummary, std::uint32_t t, std::uint32_t c, std::uint32_t l,
+    std::uint64_t localMask, std::uint64_t localSummary0, std::uint64_t& activeMask)
+{
+    b2Lane_[t].mask = localMask;
+    if (__builtin_expect(packSummary, 0)) b2Lane_[t].summary0 = localSummary0;
+    b2Lane_[t].seq.store(seq, std::memory_order_release);
+
+    if (l != 0) {
+        unsigned spins = 0;
+        while (b2CcdRel_[c].seq.load(std::memory_order_relaxed) != seq) spinPoll(spins, bareSpins);
+        (void)b2CcdRel_[c].seq.load(std::memory_order_acquire);
+        activeMask = b2CcdRel_[c].activeMask;
+        return !b2CcdRel_[c].failed;
+    }
+
+    std::uint64_t ccdMask = localMask;
+    std::uint32_t firstErr = b2Lane_[t].error ? t : UINT32_MAX;
+    const auto base = c * physCores;
+    const auto end = std::min<std::uint32_t>(base + physCores, threads);
+    if (__builtin_expect(packSummary, 0)) b2Summaries_[base] = localSummary0;
+    if (b2ReduceMode_ != 0U && (end - base) > 2U && (end - base) <= 64U) {
+        std::uint64_t pending = ((UINT64_C(1) << (end - base)) - 1ULL) & ~UINT64_C(1);
+        unsigned spins = 0;
+        while (pending) {
+            std::uint64_t scan = pending;
+            bool progressed = false;
+            while (scan) {
+                const auto off = static_cast<std::uint32_t>(std::countr_zero(scan));
+                scan &= scan - 1ULL;
+                const auto m = base + off;
+                if (b2Lane_[m].seq.load(std::memory_order_relaxed) == seq) {
+                    (void)b2Lane_[m].seq.load(std::memory_order_acquire);
+                    ccdMask |= b2Lane_[m].mask;
+                    if (__builtin_expect(packSummary, 0)) b2Summaries_[m] = b2Lane_[m].summary0;
+                    if (b2Lane_[m].error && m < firstErr) firstErr = m;
+                    pending &= ~(UINT64_C(1) << off);
+                    progressed = true;
+                }
+            }
+            if (!pending) break;
+            if (!progressed) spinPoll(spins, bareSpins);
+            else spins = 0;
+        }
+    } else {
+        for (std::uint32_t m = base + 1; m < end; ++m) {
+            unsigned spins = 0;
+            while (b2Lane_[m].seq.load(std::memory_order_relaxed) != seq) spinPoll(spins, bareSpins);
+            (void)b2Lane_[m].seq.load(std::memory_order_acquire);
+            ccdMask |= b2Lane_[m].mask;
+            if (__builtin_expect(packSummary, 0)) b2Summaries_[m] = b2Lane_[m].summary0;
+            if (b2Lane_[m].error && m < firstErr) firstErr = m;
+        }
+    }
+    // All local siblings in physical CCD c have completed Phase 1 + Phase 2 (release-acquire):
+    // CCD leader checks physical CCD-local round_flags_[c] (noexcept).
+    const std::uint64_t ccdRoundDirty =
+        (!roundDirty || roundDirty(self, c)) ? (UINT64_C(1) << c) : 0ULL;
+
+    std::uint64_t globMask = ccdMask;
+    std::uint64_t globRoundDirty = ccdRoundDirty;
+    constexpr unsigned activeCcds = (threads + physCores - 1U) / physCores;
+    if constexpr (physGroups > 1) {
+        if (b2ReduceMode_ == 2U && activeCcds >= 2U) {
+            // Selectable dissemination/butterfly all-reduce: ceil(log2(P)) parallel rounds,
+            // double-buffered by (seq & 1) for zero overwrite risk, pure L3-local release.
+            const unsigned buf = static_cast<unsigned>(seq & 1ULL);
+            unsigned k = 0;
+            for (unsigned dist = 1U; dist < activeCcds; dist <<= 1, ++k) {
+                auto& mySlot = b2Bfly_[buf][k][c];
+                mySlot.mask = globMask;
+                mySlot.roundDirty = globRoundDirty;
+                mySlot.firstErr = firstErr;
+                mySlot.seq.store(seq, std::memory_order_release);
+
+                const unsigned src = (c + activeCcds - dist) % activeCcds;
+                const auto& peerSlot = b2Bfly_[buf][k][src];
+                unsigned spins = 0;
+                while (peerSlot.seq.load(std::memory_order_relaxed) != seq) spinPoll(spins, bareSpins);
+                (void)peerSlot.seq.load(std::memory_order_acquire);
+                globMask |= peerSlot.mask;
+                globRoundDirty |= peerSlot.roundDirty;
+                if (peerSlot.firstErr < firstErr) firstErr = peerSlot.firstErr;
+            }
+            const bool failed = (firstErr != UINT32_MAX);
+            if (c == 0) {
+                b2FirstErr_ = firstErr;
+                lastRoundDirtyMask_ = globRoundDirty;
+                if (sampleProfile) profActivePopSum_ += static_cast<std::uint64_t>(__builtin_popcountll(globMask));
+            }
+            b2CcdRel_[c].activeMask = globMask;
+            b2CcdRel_[c].failed = failed;
+            b2CcdRel_[c].seq.store(seq, std::memory_order_release);
+            activeMask = globMask;
+            return !failed;
+        }
+
+        if (c != 0) {
+            b2Ccd_[c].mask = ccdMask;
+            b2Ccd_[c].roundDirty = ccdRoundDirty;
+            b2Ccd_[c].firstErr = firstErr;
+            b2Ccd_[c].seq.store(seq, std::memory_order_release);
+            unsigned spins = 0;
+            while (b2CcdRel_[c].seq.load(std::memory_order_relaxed) != seq) spinPoll(spins, bareSpins);
+            (void)b2CcdRel_[c].seq.load(std::memory_order_acquire);
+            activeMask = b2CcdRel_[c].activeMask;
+            return !b2CcdRel_[c].failed;
+        }
+
+        if (b2ReduceMode_ == 1U && activeCcds > 2U && activeCcds <= 64U) {
+            std::uint64_t pending = ((UINT64_C(1) << activeCcds) - 1ULL) & ~UINT64_C(1);
+            unsigned spins = 0;
+            while (pending) {
+                std::uint64_t scan = pending;
+                bool progressed = false;
+                while (scan) {
+                    const auto rc = static_cast<std::uint32_t>(std::countr_zero(scan));
+                    scan &= scan - 1ULL;
+                    if (b2Ccd_[rc].seq.load(std::memory_order_relaxed) == seq) {
+                        (void)b2Ccd_[rc].seq.load(std::memory_order_acquire);
+                        globMask |= b2Ccd_[rc].mask;
+                        globRoundDirty |= b2Ccd_[rc].roundDirty;
+                        if (b2Ccd_[rc].firstErr < firstErr) firstErr = b2Ccd_[rc].firstErr;
+                        pending &= ~(UINT64_C(1) << rc);
+                        progressed = true;
+                    }
+                }
+                if (!pending) break;
+                if (!progressed) spinPoll(spins, bareSpins);
+                else spins = 0;
+            }
+        } else {
+            for (std::uint32_t rc = 1; rc < activeCcds; ++rc) {
+                unsigned spins = 0;
+                while (b2Ccd_[rc].seq.load(std::memory_order_relaxed) != seq) spinPoll(spins, bareSpins);
+                (void)b2Ccd_[rc].seq.load(std::memory_order_acquire);
+                globMask |= b2Ccd_[rc].mask;
+                globRoundDirty |= b2Ccd_[rc].roundDirty;
+                if (b2Ccd_[rc].firstErr < firstErr) firstErr = b2Ccd_[rc].firstErr;
+            }
+        }
+    }
+    b2FirstErr_ = firstErr;
+    lastRoundDirtyMask_ = globRoundDirty;
+    const bool failed = (firstErr != UINT32_MAX);
+    // Pipelined remote-first direct per-CCD broadcast (skipped at compile time when P == 1).
+    if constexpr (physGroups > 1) {
+        for (std::uint32_t rc = 1; rc < activeCcds; ++rc) {
+            b2CcdRel_[rc].activeMask = globMask;
+            b2CcdRel_[rc].failed = failed;
+            b2CcdRel_[rc].seq.store(seq, std::memory_order_release);
+        }
+    }
+    b2CcdRel_[0].activeMask = globMask;
+    b2CcdRel_[0].failed = failed;
+    b2CcdRel_[0].seq.store(seq, std::memory_order_release);
+    if (sampleProfile) profActivePopSum_ += static_cast<std::uint64_t>(__builtin_popcountll(globMask));
+    activeMask = globMask;
+    return !failed;
+}
+
+template<bool Sample>
+bool HierStateCutPlan::executeCore(
+    ThreadPool& pool, Runtime& runtime, void* self,
+    std::uint64_t seq, std::uint64_t localEpochShift,
+    std::uint32_t oooWindow, unsigned barrierBareSpins, unsigned localBareSpins,
+    CommitLocalFn commitLocalNba, CommitExportFn commitExports,
+    CommitExportSummaryFn commitExportsSummary,
+    PullFn pullTargets, PullWithSummaryFn pullTargetsSummary,
+    ReplayGateFn replayGate, RoundDirtyFn roundDirty,
+    bool sampleProfile, bool dumpTasks, std::uint32_t t)
+{
+    const auto isl = t / islandLanes;
+    const auto il = t % islandLanes;
+    const auto c = t / physCores;
+    const auto l = t % physCores;
+    const bool prof = sampleProfile;
+
+    if (__builtin_expect(static_cast<bool>(b1Lane_[t].error), 0)) b1Lane_[t].error = {};
+    if (__builtin_expect(static_cast<bool>(b2Lane_[t].error), 0)) b2Lane_[t].error = {};
+    if (prof) prof_[t].curCompleted = false;
+
+    const auto t0 = prof ? sampleTicks() : 0;
+    bool again = false;
+    try {
+        again = islands_[isl].template executeLocal<Sample>(
+            self, il, localEpochShift, oooWindow, localBareSpins, dumpTasks);
+    } catch (...) {
+        b1Lane_[t].error = std::current_exception();
+        again = false;
+    }
+    const auto t1 = prof ? sampleTicks() : 0;
+
+    const auto decision = gatherReplayRelease(pool, runtime, self, replayGate, seq, barrierBareSpins, t, c, l);
+    const auto t2 = prof ? sampleTicks() : 0;
+    if (decision != B1Decision::Commit) {
+        if (prof) {
+            prof_[t].p1Ticks += t1 - t0;
+            prof_[t].b1Ticks += t2 - t1;
+        }
+        return false;
+    }
+
+    std::uint64_t localChanged = 0;
+    std::uint64_t localSummary0 = 0;
+    try {
+        if (commitLocalNba) again |= commitLocalNba(self, t);
+        if (commitExportsSummary) again |= commitExportsSummary(self, t, localChanged, localSummary0);
+        else if (commitExports) again |= commitExports(self, t, localChanged);
+    } catch (...) {
+        b2Lane_[t].error = std::current_exception();
+        localChanged = 0;
+        localSummary0 = 0;
+    }
+    const auto t3 = prof ? sampleTicks() : 0;
+
+    std::uint64_t activeMask = 0;
+    const bool packSummary = (pullTargetsSummary != nullptr);
+    const bool ok2 = gatherOrRelease(self, roundDirty, seq, barrierBareSpins, prof, packSummary, t, c, l,
+                                     localChanged, localSummary0, activeMask);
+    const auto t4 = prof ? sampleTicks() : 0;
+
+    if (ok2 && activeMask) {
+        if (pullTargetsSummary) pullTargetsSummary(self, t, activeMask, b2Summaries_.data());
+        else if (pullTargets) pullTargets(self, t, activeMask);
+    }
+    const auto t5 = prof ? sampleTicks() : 0;
+
+    if (prof) {
+        auto& lp = prof_[t];
+        lp.p1Ticks += t1 - t0;
+        lp.b1Ticks += t2 - t1;
+        lp.p2Ticks += t3 - t2;
+        lp.b2Ticks += t4 - t3;
+        lp.p3Ticks += t5 - t4;
+        lp.curT0 = t0;
+        lp.curT1 = t1;
+        lp.curT2 = t2;
+        lp.curT3 = t3;
+        lp.curT4 = t4;
+        lp.curT5 = t5;
+        lp.curCompleted = true;
+    }
+    return again;
+}
+
+template<bool Sample>
+bool HierStateCutPlan::executeHierarchical(void* ptr, std::uint32_t t)
+{
+    auto& ctx = *static_cast<Context*>(ptr);
+    return ctx.plan.template executeCore<Sample>(
+        ctx.pool, ctx.runtime, ctx.self, ctx.seq, ctx.localEpochShift,
+        ctx.oooWindow, ctx.barrierBareSpins, ctx.localBareSpins,
+        ctx.commitLocalNba, ctx.commitExports, ctx.commitExportsSummary,
+        ctx.pullTargets, ctx.pullTargetsSummary,
+        ctx.replayGate, ctx.roundDirty, ctx.sampleProfile, ctx.dumpTasks, t);
+}
+
+bool HierStateCutPlan::executeFastEntry(void* descPtr, std::uint32_t t, std::uint64_t seq, std::uint8_t flags)
+{
+    const auto& d = *static_cast<const FastDescriptor*>(descPtr);
+    const auto localEpochShift = (seq & UINT64_C(0xffffffff)) << 32;
+    const bool sampleProf = (flags & ThreadPool::kCmdHierProfile) != 0U;
+    const bool doDump = (flags & ThreadPool::kCmdHierDump) != 0U;
+    if (__builtin_expect((flags & ThreadPool::kCmdHierSample) == 0U, 1)) {
+        return d.plan->template executeCore<false>(
+            *d.pool, *d.runtime, d.self, seq, localEpochShift,
+            d.oooWindow, d.barrierBareSpins, d.localBareSpins,
+            d.commitLocalNba, d.commitExports, d.commitExportsSummary,
+            d.pullTargets, d.pullTargetsSummary,
+            d.replayGate, d.roundDirty, sampleProf, doDump, t);
+    }
+    return d.plan->template executeCore<true>(
+        *d.pool, *d.runtime, d.self, seq, localEpochShift,
+        d.oooWindow, d.barrierBareSpins, d.localBareSpins,
+        d.commitLocalNba, d.commitExports, d.commitExportsSummary,
+        d.pullTargets, d.pullTargetsSummary,
+        d.replayGate, d.roundDirty, sampleProf, doDump, t);
+}
+
+bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::uint64_t eval,
+                           std::span<const IslandSpec> islands, bool freezeSchedule,
+                           CommitLocalFn commitLocalNba, CommitExportFn commitExports,
+                           PullFn pullTargets, ReplayGateFn replayGate,
+                           RoundDirtyFn roundDirty, std::uint32_t mode,
+                           CommitExportSummaryFn commitExportsSummary,
+                           PullWithSummaryFn pullTargetsSummary)
+{
+    initPolicy(freezeSchedule, mode);
+    if (islands.size() != logicalIslands) throw std::logic_error("HierStateCutPlan island count mismatch");
+    if (!islands_[0].built_) {
+        for (unsigned isl = 0; isl < logicalIslands; ++isl) {
+            islands_[isl].scheduleLocal(islands[isl], 0, 0);
+            islands_[isl].activeBuf_ = 0;
+            if (prefetchIncoming_) islands_[isl].linkSources(0);
+        }
+        if (dumpTasksEnabled_) updateDumpFingerprint();
+    }
+    const bool sampleProf = profileEnabled_ && ((profCalls_++ % 127ULL) == 0ULL);
+    if (sampleProf) ++profSampled_;
+    bool doDump = false;
+    if (dumpTasksEnabled_) {
+        ++dumpInvocations_;
+        if (eval >= dumpWarmup_) {
+            if (dumpWindowInvocations_ == 0) dumpWindowStartEval_ = eval;
+            dumpLastEval_ = eval;
+            doDump = ((dumpWindowInvocations_++ % dumpStride_) == 0ULL);
+        }
+    }
+    b1FirstErr_ = UINT32_MAX;
+    b2FirstErr_ = UINT32_MAX;
+    if (__builtin_expect(static_cast<bool>(replayError_), 0)) replayError_ = {};
+    lastRoundDirtyMask_ = (physGroups >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << physGroups) - 1ULL);
+
+    const bool doSample = !frozen_ && eval >= nextSample_;
+    const bool useFast = fastDispatchEnabled_ && (mode == 0U) && (pool.threadCount() == threads);
+    const auto r0 = sampleProf ? sampleTicks() : 0;
+    bool again = false;
+    if (useFast) {
+        // Quiescently reset barriers/progress if ThreadPool restarted (LightSSS stop/start) or 32-bit epoch wraps.
+        const auto curPoolEpoch = pool.currentEpoch();
+        const auto curPoolGen = pool.generation();
+        if (__builtin_expect(curPoolGen != lastPoolGen_ || curPoolEpoch < lastPoolSeq_ ||
+                             (curPoolEpoch & UINT64_C(0xffffffff)) == UINT64_C(0xffffffff) ||
+                             curPoolEpoch >= (UINT64_C(1) << 54), 0)) {
+            resetBarriersAndProgress();
+            lastPoolGen_ = curPoolGen;
+        }
+        if (__builtin_expect(!fastInstalled_ || fastDesc_.pool != &pool || fastDesc_.runtime != &runtime ||
+                             fastDesc_.self != self || fastDesc_.commitLocalNba != commitLocalNba ||
+                             fastDesc_.commitExports != commitExports ||
+                             fastDesc_.commitExportsSummary != commitExportsSummary ||
+                             fastDesc_.pullTargets != pullTargets ||
+                             fastDesc_.pullTargetsSummary != pullTargetsSummary ||
+                             fastDesc_.replayGate != replayGate || fastDesc_.roundDirty != roundDirty, 0)) {
+            fastDesc_ = {&pool, &runtime, self, this, commitLocalNba, commitExports,
+                         commitExportsSummary, pullTargets, pullTargetsSummary,
+                         replayGate, roundDirty, oooWindow_, barrierBareSpins_, localBareSpins_};
+            fastInstalled_ = true;
+        }
+        pool.installHierFast(&executeFastEntry, &fastDesc_);
+        const std::uint8_t flags =
+            (doSample ? ThreadPool::kCmdHierSample : 0U) |
+            (sampleProf ? ThreadPool::kCmdHierProfile : 0U) |
+            (doDump ? ThreadPool::kCmdHierDump : 0U);
+        again = pool.runHierFast(flags);
+        lastPoolSeq_ = pool.currentEpoch();
+    } else {
+        if (lastPoolSeq_ != 0ULL) {
+            resetBarriersAndProgress();
+            lastPoolSeq_ = 0ULL;
+        }
+        if (++localEpoch_ == 0U) {
+            for (auto& isl : islands_) isl.resetProgress();
+            localEpoch_ = 1U;
+        }
+        // P8D-2: 62-bit sequence wrap quiescent reset for B1/B2 slots.
+        if (++seq_ >= (UINT64_C(1) << 61)) {
+            resetBarriersAndProgress();
+            seq_ = 1ULL;
+            localEpoch_ = 1U;
+        }
+        const auto seq = seq_;
+        const auto localEpochShift = static_cast<std::uint64_t>(localEpoch_) << 32;
+        Context ctx{pool, runtime, self, *this, seq, localEpochShift, oooWindow_,
+                    barrierBareSpins_, localBareSpins_,
+                    commitLocalNba, commitExports, commitExportsSummary,
+                    pullTargets, pullTargetsSummary, replayGate, roundDirty,
+                    sampleProf, doDump};
+        if (!doSample) {
+            again = pool.run(1, executeHierarchical<false>, &ctx, pool.allCcdMask());
+        } else {
+            again = pool.run(1, executeHierarchical<true>, &ctx, pool.allCcdMask());
+        }
+    }
+    const auto r1 = sampleProf ? sampleTicks() : 0;
+    if (sampleProf) {
+        bool allDone = true;
+        std::uint64_t f0 = r0, f1 = r0, f2 = r0, f3 = r0, f4 = r0, f5 = r0;
+        for (unsigned t = 0; t < threads; ++t) {
+            const auto& lp = prof_[t];
+            if (!lp.curCompleted) { allDone = false; break; }
+            if (lp.curT0 > f0) f0 = lp.curT0;
+            if (lp.curT1 > f1) f1 = lp.curT1;
+            if (lp.curT2 > f2) f2 = lp.curT2;
+            if (lp.curT3 > f3) f3 = lp.curT3;
+            if (lp.curT4 > f4) f4 = lp.curT4;
+            if (lp.curT5 > f5) f5 = lp.curT5;
+        }
+        if (allDone && r1 >= f5) {
+            if (f1 < f0) f1 = f0;
+            if (f2 < f1) f2 = f1;
+            if (f3 < f2) f3 = f2;
+            if (f4 < f3) f4 = f3;
+            if (f5 < f4) f5 = f4;
+            profDispFrontier_ += (f0 - r0);
+            profP1Frontier_ += (f1 - f0);
+            profB1Frontier_ += (f2 - f1);
+            profP2Frontier_ += (f3 - f2);
+            profB2Frontier_ += (f4 - f3);
+            profP3Frontier_ += (f5 - f4);
+            profJoinFrontier_ += (r1 - f5);
+            profTotalFrontier_ += (r1 - r0);
+            ++profFrontierSampled_;
+        }
+    }
+    if (b1FirstErr_ != UINT32_MAX) std::rethrow_exception(b1Lane_[b1FirstErr_].error);
+    if (replayError_) std::rethrow_exception(replayError_);
+    if (b2FirstErr_ != UINT32_MAX) std::rethrow_exception(b2Lane_[b2FirstErr_].error);
+
+    if (doSample && ++samples_ == window_) {
+        // Quiescent double-buffered local schedule rebuild for all I islands (never migrates fixed owners).
+        bool anySwapped = false;
+        for (unsigned isl = 0; isl < logicalIslands; ++isl) {
+            const unsigned nextBuf = 1U - islands_[isl].activeBuf_;
+            if (islands_[isl].scheduleLocal(islands[isl], samples_, nextBuf)) {
+                if (!anySwapped && dumpTasksEnabled_) flushDumpWindow();
+                islands_[isl].activeBuf_ = nextBuf;
+                if (prefetchIncoming_) islands_[isl].linkSources(nextBuf);
+                anySwapped = true;
+            }
+        }
+        if (anySwapped && dumpTasksEnabled_) updateDumpFingerprint();
+        samples_ = 0;
+        window_ = 128;
+        nextSample_ = eval + sampleInterval;
+    }
+    return again;
+}
+
+void ComputePlan::flushDumpWindow()
+{
+    if (!dumpTasksEnabled_ || dumpWindowInvocations_ == 0 || dumpLanes_.size() != lanes_.size()) return;
+    const std::uint64_t guestCycles = (dumpLastEval_ >= dumpWindowStartEval_)
+        ? (dumpLastEval_ - dumpWindowStartEval_ + 1ULL) : dumpWindowInvocations_;
+    bool anySample = false;
+    for (std::uint32_t t = 0; t < lanes_.size(); ++t) {
+        const auto& lane = lanes_[t];
+        auto& dl = dumpLanes_[t];
+        const auto lim = std::min(lane.steps.size(), dl.calls.size());
+        for (std::size_t s = 0; s < lim; ++s) {
+            const auto sc = dl.calls[s];
+            const auto tk = dl.ticks[s];
+            if (sc == 0ULL) continue;
+            anySample = true;
+            dumpRecords_.push_back({
+                dumpWindow_, dumpMode_, 0U, lane.steps[s].id, t,
+                dumpWindowInvocations_, sc, tk, guestCycles
+            });
+            dl.calls[s] = 0;
+            dl.ticks[s] = 0;
+        }
+    }
+    if (anySample) ++dumpWindow_;
+    dumpWindowInvocations_ = 0;
+    dumpWindowStartEval_ = 0;
+}
+
+ComputePlan::~ComputePlan()
+{
+    if (!dumpTasksEnabled_) return;
+    flushDumpWindow();
+    constexpr unsigned physG = (GRHSIM_SIM_GROUPS > 0 ? GRHSIM_SIM_GROUPS : 1);
+    constexpr unsigned physL = (GRHSIM_SIM_GROUP_CORES > 0 ? GRHSIM_SIM_GROUP_CORES : GRHSIM_SIM_THREADS);
+    writeTaskCalibrationJson(
+        dumpTasksPath_, "compute", dumpMode_, GRHSIM_SIM_THREADS, physG, physL,
+        1U, GRHSIM_SIM_THREADS, oooWindow_, frozenPolicy_, invocations_,
+        dumpWindow_, dumpSchedFingerprint_, dumpRecords_);
+}
+
+void ComputePlan::initPolicy(const ThreadPool& pool, Mode mode, bool freezeSchedule)
+{
+    if (initialized_) return;
+    initialized_ = true;
+    const auto& topo = pool.topology();
+    const char* rawFreeze = std::getenv("GRHSIM_FREEZE_SCHEDULE");
+    const bool frozen = (rawFreeze && *rawFreeze)
+        ? (envUint32("GRHSIM_FREEZE_SCHEDULE", 0U) != 0)
+        : freezeSchedule;
+    frozenPolicy_ = frozen;
+    if (frozen) nextSample_ = UINT64_MAX;
+    fuseNba_ = (envUint32("GRHSIM_FUSE_NBA", 1U) != 0);
+    oooWindow_ = std::min<std::uint32_t>(12U, envUint32("GRHSIM_OOO_WINDOW", 12U));
+    xccdPriorityBonus_ = envUint32("GRHSIM_XCCD_PRIORITY_BONUS", 300U);
+    dumpMode_ = mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
+    if (const char* dumpPath = std::getenv("GRHSIM_DUMP_TASKS"); dumpPath && *dumpPath) {
+        dumpTasksEnabled_ = true;
+        dumpTasksPath_ = dumpPath;
+        dumpWarmup_ = envUint32("GRHSIM_DUMP_TASKS_WARMUP", 0U);
+        dumpStride_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_DUMP_TASKS_STRIDE", 1U));
+    }
+    // Hard home-CCD lock (0 cross-CCD migrations) when multi-CCD sysfs topology is valid;
+    // override via GRHSIM_ALLOW_CROSS_CCD=1.
+    allowCrossCcd_ = !topo.valid || topo.ccdCount <= 1 || envUint32("GRHSIM_ALLOW_CROSS_CCD", 0U) != 0;
+    activeCcdMask_ = pool.allCcdMask();
+    singleCcd_ = false;
+    if (mode == Mode::Top || mode == Mode::Sparse) {
+        const char* envKey = (mode == Mode::Top) ? "GRHSIM_TOP_THREADS" : "GRHSIM_SPARSE_THREADS";
+        const char* raw = std::getenv(envKey);
+        if (raw && *raw && std::string_view(raw) != "auto") {
+            const auto req = envUint32(envKey, 1U);
+            serialSelected_ = (req == 1U);
+            adaptiveSerial_ = false;
+            singleCcd_ = (req > 1U && req <= 8U);
+        } else {
+            // Adaptive serial vs CCD-0 parallel (preferring serial unless parallel wins >= 5%):
+            // zero 8T regression while unlocking parallel CCD-0 Top/Sparse on 64T!
+            adaptiveSerial_ = true;
+            serialSelected_ = (mode == Mode::Top);
+            singleCcd_ = true;
+            nextProbe_ = 16;
+            probeRemaining_ = 0;
+        }
+    }
+    if (singleCcd_) activeCcdMask_ = UINT64_C(1) << topo.threadCcd[0];
+}
+
+void ComputePlan::schedule(const ThreadPool& pool, std::span<const Task> tasks,
+                           std::span<const std::uint32_t> predecessors)
+{
+    using Id = std::uint32_t;
+    const auto n = tasks.size();
+    constexpr auto threads = GRHSIM_SIM_THREADS;
+    const auto& topo = pool.topology();
+    const auto groupSize = pool.cacheGroupSize();
+    const auto ccd0 = topo.threadCcd[0];
+    const auto& ccd0Members = topo.ccdMembers[ccd0];
+    const auto rawHome = [](std::uint32_t h) noexcept -> Id { return h & ~Task::kFixedHomeBit; };
+    bool anyEmptyCcd = false;
+    if (!singleCcd_ && topo.ccdCount > 1) {
+        std::uint64_t usedCcds = 0;
+        for (Id i = 0; i < n; ++i)
+            usedCcds |= UINT64_C(1) << topo.threadCcd[rawHome(tasks[i].home) % threads];
+        anyEmptyCcd = (usedCcds != pool.allCcdMask());
+    }
+    const bool lockCcd = !singleCcd_ && !allowCrossCcd_ && !anyEmptyCcd && topo.ccdCount > 1;
+    const auto inputs = [&](Id id) {
+        const auto begin = id ? tasks[id - 1].end : 0;
+        return predecessors.subspan(begin, tasks[id].end - begin);
+    };
+    const auto remote = [&](Id a, Id b) {
+        if (singleCcd_) return false;
+        if (topo.ccdCount > 1) return topo.threadCcd[a] != topo.threadCcd[b];
+        return groupSize && a / groupSize != b / groupSize;
+    };
+    // Calibrated Zen-4 L3-shared intra-CCD transfer (60t) vs cross-CCD (750t) on multi-CCD
+    // prevents intra-CCD chains from piling onto one straggler lane while keeping 8T identical to v0.5.0.
+    const unsigned transfer = (topo.ccdCount > 1 && !singleCcd_) ? 60U : 150U;
+    const unsigned remoteTransfer = 750U;
+    const unsigned waitPenalty = (topo.ccdCount > 1 && !singleCcd_) ? 25U : 50U;
     std::array<Id, threads> placement{};
     for (Id i = 0; i < threads; ++i) placement[i] = i;
-    if (groupSize) {
-        // Permute entire lanes so that balancing and per-lane ordering survive.
+    if (groupSize && !lockCcd && !singleCcd_) {
+        // Permute entire lanes only when cross-CCD migration is explicitly enabled.
         std::vector<std::array<Id, threads>> edges(threads);
         for (Id i = 0; i < n; ++i) {
-            const auto a = tasks[i].home;
+            const auto a = rawHome(tasks[i].home);
             for (auto p : inputs(i)) {
-                const auto b = tasks[p].home;
+                const auto b = rawHome(tasks[p].home);
                 if (a == b) continue;
                 ++edges[a][b];
                 ++edges[b][a];
@@ -2241,13 +4815,25 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         std::uint64_t cost = 0, bottom = 0, top = 0;
         Timings finish{};
         Id thread, step, rank;
+        bool fixed = false;
     };
     std::vector<Node> nodes(n);
     std::vector<Id> order(n);
+    std::vector<Id> ccdTasks(topo.ccdCount, 0);
     for (Id i = 0; i < n; ++i) {
         order[i] = i;
-        nodes[i].thread = placement[tasks[i].home];
+        const auto h = rawHome(tasks[i].home);
+        if (h >= threads) throw std::logic_error("Invalid ComputePlan task home");
+        nodes[i].fixed = (tasks[i].home & Task::kFixedHomeBit) != 0;
+        if (nodes[i].fixed && !singleCcd_)
+            nodes[i].thread = h;
+        else if (singleCcd_)
+            nodes[i].thread = ccd0Members[h % ccd0Members.size()];
+        else
+            nodes[i].thread = placement[h];
+        ++ccdTasks[topo.threadCcd[nodes[i].thread]];
     }
+    if (dumpTasksEnabled_) flushDumpWindow();
     lanes_.resize(threads);
     if (samples_) estimates_.resize(n);
     for (auto& lane : lanes_) {
@@ -2264,9 +4850,8 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         lane.inputs.clear();
     }
     if (samples_) {
-        if (groupSize) {
-            // Avoid moving hot code for small differences in measured load.
-            // Score new cut edges per tick of load moved toward balance.
+        if (groupSize && !lockCcd && !singleCcd_) {
+            // Only rebalance across CCDs when GRHSIM_ALLOW_CROSS_CCD=1.
             const auto groups = threads / groupSize;
             std::vector<std::uint64_t> load(groups);
             std::uint64_t total = 0;
@@ -2296,7 +4881,7 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
                 double price = 0;
                 for (Id i = 0; i < n; ++i) {
                     const auto cost = nodes[i].cost;
-                    if (nodes[i].thread / groupSize != from || cost > gap * 3 / 4) continue;
+                    if (nodes[i].fixed || nodes[i].thread / groupSize != from || cost > gap * 3 / 4) continue;
                     const auto gain = std::min(gap - cost, cost);
                     const auto score = (std::max(0, delta[i]) + 1.0) / gain;
                     if (best == n || score < price) {
@@ -2311,15 +4896,36 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
                 load[to] += node.cost;
             }
         }
-        // Charge remote publication after balancing the groups. Lane assignment
-        // below preserves that adjusted group for each task.
+        // Charge remote publication while preserving hard CCD ownership.
         // Along every edge bottom decreases strictly and top increases.
         for (Id i = 0; i < n; ++i) {
             for (auto p : inputs(i))
                 nodes[i].top = std::max(nodes[i].top, nodes[p].top + nodes[p].cost);
         }
+        std::vector<std::uint64_t> remoteCcdMask;
+        std::vector<Id> remoteOutEdges;
+        const bool useXccdPriority = (topo.ccdCount > 1 && !singleCcd_ && xccdPriorityBonus_ != 0U);
+        if (useXccdPriority) {
+            remoteCcdMask.assign(n, 0);
+            remoteOutEdges.assign(n, 0);
+            for (Id i = 0; i < n; ++i) {
+                const auto ci = topo.threadCcd[nodes[i].thread];
+                for (auto p : inputs(i)) {
+                    if (topo.threadCcd[nodes[p].thread] != ci) {
+                        remoteCcdMask[p] |= (UINT64_C(1) << ci);
+                        ++remoteOutEdges[p];
+                    }
+                }
+            }
+        }
         for (auto i = n; i-- > 0;) {
-            nodes[i].bottom += nodes[i].cost;
+            std::uint64_t xccdBonus = 0;
+            if (useXccdPriority && remoteOutEdges[i]) {
+                const auto remCcds = static_cast<std::uint64_t>(__builtin_popcountll(remoteCcdMask[i]));
+                const auto remOuts = static_cast<std::uint64_t>(std::min<Id>(remoteOutEdges[i], 16U));
+                xccdBonus = remCcds * xccdPriorityBonus_ + (remOuts * xccdPriorityBonus_) / 4U;
+            }
+            nodes[i].bottom += nodes[i].cost + xccdBonus;
             for (auto p : inputs(i))
                 nodes[p].bottom = std::max(nodes[p].bottom, nodes[i].bottom +
                     (remote(nodes[p].thread, nodes[i].thread) ? remoteTransfer : 0));
@@ -2347,20 +4953,23 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
         if (samples_) {
             std::uint64_t best = UINT64_MAX;
             const auto home = node.thread;
+            const auto homeCcd = singleCcd_ ? ccd0 : topo.threadCcd[home];
+            const auto ccdSize = std::max<std::size_t>(1, topo.ccdMembers[homeCcd].size());
+            const auto ccdStepCap = (ccdTasks[homeCcd] * 5U) / (4U * ccdSize) + 4U;
 #if GRHSIM_SIM_GROUPS > 1
             Timings duration;
-            duration.fill(node.cost);
-            if (groupSize) {
+            const auto floorCost = (topo.ccdCount > 1 && !singleCcd_)
+                ? std::max<std::uint64_t>(node.cost, 32U) : node.cost;
+            duration.fill(floorCost);
+            if (groupSize && !singleCcd_) {
                 for (unsigned frame = 0; frame < frames; ++frame) {
                     const auto ticks = std::min(timings_[i][frame], 3 * node.cost);
-                    duration[frame] = std::max<std::uint64_t>(1, (ticks + node.cost) / 2);
+                    const auto d = std::max<std::uint64_t>(1, (ticks + node.cost) / 2);
+                    duration[frame] = (topo.ccdCount > 1) ? std::max<std::uint64_t>(d, 32U) : d;
                 }
             }
 #endif
-            for (Id t = 0; t < threads; ++t) {
-                // Use the measured group after rebalancing.
-                // With unknown topology all lanes remain candidates.
-                if (remote(home, t)) continue;
+            const auto evalLane = [&](Id t) {
                 auto start = available[t];
                 auto progress = known[t];
                 unsigned waits = 0;
@@ -2380,11 +4989,14 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
                     }
                 }
                 const auto refill = home == t ? 0 : transfer / 3;
+                const auto steps = lanes_[t].steps.size();
+                const std::uint64_t spreadPenalty = (topo.ccdCount > 1 && !singleCcd_ && steps >= ccdStepCap)
+                    ? static_cast<std::uint64_t>(steps - ccdStepCap + 1) * 200U : 0U;
 #if GRHSIM_SIM_GROUPS > 1
-                std::uint64_t score = frames * (refill + 50 * waits);
+                std::uint64_t score = frames * (refill + waitPenalty * waits + spreadPenalty);
                 for (auto tick : start) score += tick;
 #else
-                const auto score = start + refill + 50 * waits;
+                const auto score = start + refill + waitPenalty * waits + spreadPenalty;
 #endif
                 if (score < best) {
                     best = score;
@@ -2395,6 +5007,18 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
 #else
                     node.finish = start + node.cost;
 #endif
+                }
+            };
+            if (node.fixed) {
+                evalLane(home);
+            } else if (singleCcd_) {
+                for (auto t : ccd0Members) evalLane(t);
+            } else if (lockCcd) {
+                for (auto t : topo.ccdMembers[homeCcd]) evalLane(t);
+            } else {
+                for (Id t = 0; t < threads; ++t) {
+                    if (remote(home, t)) continue;
+                    evalLane(t);
                 }
             }
             available[node.thread] = node.finish;
@@ -2433,6 +5057,25 @@ void ComputePlan::schedule(std::span<const Task> tasks, std::span<const std::uin
     }
     longest_ = 0;
     for (const auto& lane : lanes_) longest_ = std::max(longest_, lane.steps.size());
+    if (dumpTasksEnabled_) {
+        dumpLanes_.resize(threads);
+        std::uint64_t fp = UINT64_C(14695981039346656037);
+        for (Id t = 0; t < threads; ++t) {
+            dumpLanes_[t].ticks.assign(lanes_[t].steps.size(), 0ULL);
+            dumpLanes_[t].calls.assign(lanes_[t].steps.size(), 0ULL);
+            for (const auto& st : lanes_[t].steps) {
+                fp ^= (static_cast<std::uint64_t>(t) << 32) | st.id;
+                fp *= UINT64_C(1099511628211);
+            }
+        }
+        dumpSchedFingerprint_ = fp;
+    }
+    if (!singleCcd_) {
+        std::uint64_t mask = UINT64_C(1) << ccd0;
+        for (Id t = 0; t < threads; ++t)
+            if (!lanes_[t].steps.empty()) mask |= (UINT64_C(1) << topo.threadCcd[t]);
+        activeCcdMask_ = mask;
+    }
 }
 
 template<bool Sample>
@@ -2440,36 +5083,45 @@ bool ComputePlan::execute(void* ptr, std::uint32_t t)
 {
     auto& ctx = *static_cast<Context*>(ptr);
     auto& lane = ctx.lanes[t];
+    if (lane.steps.empty()) return false;
     std::array<std::uint32_t, GRHSIM_SIM_THREADS> known{};
     std::uint32_t cursor = 0;
     bool again = false;
     // A later step can use idle time, but only the contiguous prefix may
     // publish progress. Its normal waits still run when it reaches the front.
     std::uint32_t completed = 0;
+    const auto oooWin = ctx.oooWindow;
     for (std::size_t i = 0; i < lane.steps.size(); ++i, completed >>= 1) {
         auto& step = lane.steps[i];
         while (cursor < step.end) {
             const auto wait = lane.waits[cursor++];
             if (ctx.pool.reached(wait.lane, wait.step, known[wait.lane])) continue;
             if constexpr (!Sample) {
-                const auto stop = std::min(i + 13, lane.steps.size());
-                for (auto j = i + 1; j < stop; ++j) {
-                    const auto bit = 1U << (j - i);
-                    if (completed & bit) continue;
-                    // The reduced waits can depend on earlier steps in this
-                    // lane. Check all graph predecessors before bypassing them.
-                    const auto& candidate = lane.steps[j];
-                    if ((candidate.localDeps >> (12 - (j - i))) & ~completed) continue;
-                    auto k = lane.steps[j - 1].inputEnd;
-                    while (k < candidate.inputEnd) {
-                        const auto input = lane.inputs[k];
-                        if (!ctx.pool.reached(input.lane, input.step, known[input.lane])) break;
-                        ++k;
+                if (oooWin) {
+                    const auto stop = std::min(i + 1 + static_cast<std::size_t>(oooWin), lane.steps.size());
+                    for (auto j = i + 1; j < stop; ++j) {
+                        const auto bit = 1U << (j - i);
+                        if (completed & bit) continue;
+                        // The reduced waits can depend on earlier steps in this
+                        // lane. Check all graph predecessors before bypassing them.
+                        const auto& candidate = lane.steps[j];
+                        if ((candidate.localDeps >> (12 - (j - i))) & ~completed) continue;
+                        auto k = lane.steps[j - 1].inputEnd;
+                        while (k < candidate.inputEnd) {
+                            const auto input = lane.inputs[k];
+                            if (!ctx.pool.reached(input.lane, input.step, known[input.lane])) break;
+                            ++k;
+                        }
+                        if (k != candidate.inputEnd) continue;
+                        const auto _dt0 = __builtin_expect(ctx.dumpLane != nullptr, 0) ? sampleTicks() : 0;
+                        again |= candidate.call(ctx.self);
+                        if (__builtin_expect(ctx.dumpLane != nullptr, 0)) {
+                            ctx.dumpLane[t].ticks[j] += sampleTicks() - _dt0;
+                            ++ctx.dumpLane[t].calls[j];
+                        }
+                        completed |= bit;
+                        if (ctx.pool.reached(wait.lane, wait.step, known[wait.lane])) break;
                     }
-                    if (k != candidate.inputEnd) continue;
-                    again |= candidate.call(ctx.self);
-                    completed |= bit;
-                    if (ctx.pool.reached(wait.lane, wait.step, known[wait.lane])) break;
                 }
             }
             if (!ctx.pool.reached(wait.lane, wait.step, known[wait.lane])) {
@@ -2478,15 +5130,22 @@ bool ComputePlan::execute(void* ptr, std::uint32_t t)
             }
         }
         if (!(completed & 1)) {
-            const auto start = Sample ? sampleTicks() : 0;
+            const bool _needTime = Sample || __builtin_expect(ctx.dumpLane != nullptr, 0);
+            const auto start = _needTime ? sampleTicks() : 0;
             again |= step.call(ctx.self);
-            if constexpr (Sample) {
+            if (_needTime) {
                 const auto elapsed = sampleTicks() - start;
-                step.ticks += elapsed;
+                if constexpr (Sample) {
+                    step.ticks += elapsed;
 #if GRHSIM_SIM_GROUPS > 1
-                if (ctx.timings) ctx.timings[step.id][ctx.frame] = elapsed;
+                    if (ctx.timings) ctx.timings[step.id][ctx.frame] = elapsed;
 #endif
-                step.peak = std::max(step.peak, elapsed);
+                    step.peak = std::max(step.peak, elapsed);
+                }
+                if (__builtin_expect(ctx.dumpLane != nullptr, 0)) {
+                    ctx.dumpLane[t].ticks[i] += elapsed;
+                    ++ctx.dumpLane[t].calls[i];
+                }
             }
         }
         if (step.publish) ctx.pool.publish(t, static_cast<std::uint32_t>(i + 1));
@@ -2494,51 +5153,113 @@ bool ComputePlan::execute(void* ptr, std::uint32_t t)
     return again;
 }
 
-template<bool Sample>
-bool ComputePlan::executeAndCommit(void* ptr, std::uint32_t t)
+bool ComputePlan::run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
+                      std::span<const std::uint32_t> predecessors, Mode mode, bool freezeSchedule)
 {
-    auto& ctx = *static_cast<Context*>(ptr);
-    // On failure unblock the phase before invoke() publishes the exception
-    // to any lanes still waiting for this lane's Compute prefix.
-    constexpr unsigned cancel = 1U << 31;
-    bool again;
-    try {
-        again = execute<Sample>(ptr, t);
-    } catch (...) {
-        ctx.arrived.fetch_or(cancel, std::memory_order_release);
-        throw;
+    initPolicy(pool, mode, freezeSchedule);
+    ++invocations_;
+    const auto runParallel = [&] {
+        if (lanes_.empty()) schedule(pool, tasks, predecessors);
+        pool.prepareProgress(longest_);
+        TaskDumpLane* dumpPtr = nullptr;
+        if (dumpTasksEnabled_ && eval >= dumpWarmup_) {
+            if (dumpWindowInvocations_ == 0) dumpWindowStartEval_ = eval;
+            dumpLastEval_ = eval;
+            if ((dumpWindowInvocations_++ % dumpStride_) == 0ULL) dumpPtr = dumpLanes_.data();
+        }
+        Context context{pool, self, lanes_.data(), oooWindow_, dumpPtr};
+        if (eval < nextSample_) {
+            return pool.run(1, execute<false>, &context, activeCcdMask_);
+        }
+#if GRHSIM_SIM_GROUPS > 1
+        if (pool.cacheGroupSize() && !singleCcd_ && samples_ + frames >= window_) {
+            timings_.resize(tasks.size());
+            context.timings = timings_.data();
+            context.frame = samples_ + frames - window_;
+        }
+#endif
+        const bool again = pool.run(1, execute<true>, &context, activeCcdMask_);
+        if (++samples_ == window_) {
+            schedule(pool, tasks, predecessors);
+            samples_ = 0;
+            window_ = 128;
+            ++recalCount_;
+            nextSample_ = eval + ((pool.topology().ccdCount > 1 && recalCount_ == 1) ? 4096U : sampleInterval);
+        }
+        return again;
+    };
+    if (adaptiveSerial_) {
+        if (!probeRemaining_ && invocations_ >= nextProbe_) {
+            probeRemaining_ = 64;
+            serialProbeTicks_.clear();
+            parallelProbeTicks_.clear();
+            serialProbeTicks_.reserve(32);
+            parallelProbeTicks_.reserve(32);
+        }
+        if (probeRemaining_) {
+            const bool trySerial = (probeRemaining_ & 1U) != 0;
+            --probeRemaining_;
+            const auto t0 = sampleTicks();
+            const bool again = trySerial ? runSerial(self, tasks) : runParallel();
+            const auto dt = sampleTicks() - t0;
+            if (trySerial) serialProbeTicks_.push_back(dt);
+            else parallelProbeTicks_.push_back(dt);
+            if (!probeRemaining_) {
+                auto median = [](std::vector<std::uint64_t>& v) {
+                    if (v.empty()) return std::uint64_t{0};
+                    const auto mid = v.size() / 2;
+                    std::nth_element(v.begin(), v.begin() + mid, v.end());
+                    return v[mid];
+                };
+                const auto sMed = median(serialProbeTicks_);
+                const auto pMed = median(parallelProbeTicks_);
+                // Prefer serial unless parallel is at least 5% faster.
+                serialSelected_ = !(pMed * 20 < sMed * 19);
+                nextProbe_ = invocations_ + 32768;
+            }
+            return again;
+        }
     }
-    // A continuation requests another round after this round's NBA.
-    // Publish every Compute store even if a lane requested a continuation.
-    ctx.arrived.fetch_add(1, std::memory_order_acq_rel);
-    ctx.pool.waitUntil([&] { return ctx.arrived.load(std::memory_order_acquire) >= GRHSIM_SIM_THREADS; });
-    if (ctx.arrived.load(std::memory_order_relaxed) & cancel) return false;
-    again |= ctx.commit(ctx.self, t);
-    return again;
+    if (serialSelected_) return runSerial(self, tasks);
+    return runParallel();
 }
 
-bool ComputePlan::run(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
-                      std::span<const std::uint32_t> predecessors, Commit commit)
+bool ComputePlan::runFused(ThreadPool& pool, void* self, std::uint64_t eval, std::span<const Task> tasks,
+                           std::span<const std::uint32_t> predecessors, Mode mode, bool freezeSchedule,
+                           Commit commit, std::uint64_t commitCcdMask, bool (*shouldCommit)(void*),
+                           ThreadPool::CommitDecision (*decideCommit)(void*, std::uint64_t))
 {
-    if (lanes_.empty()) schedule(tasks, predecessors, pool.cacheGroupSize());
+    initPolicy(pool, mode, freezeSchedule);
+    if (!fuseNba_ || !commit) return run(pool, self, eval, tasks, predecessors, mode, freezeSchedule);
+    ++invocations_;
+    if (lanes_.empty()) schedule(pool, tasks, predecessors);
     pool.prepareProgress(longest_);
-    Context context{pool, self, lanes_.data(), commit};
-    if (eval < nextSample_) return pool.run(1, commit ? executeAndCommit<false> : execute<false>, &context);
+    TaskDumpLane* dumpPtr = nullptr;
+    if (dumpTasksEnabled_ && eval >= dumpWarmup_) {
+        if (dumpWindowInvocations_ == 0) dumpWindowStartEval_ = eval;
+        dumpLastEval_ = eval;
+        if ((dumpWindowInvocations_++ % dumpStride_) == 0ULL) dumpPtr = dumpLanes_.data();
+    }
+    Context context{pool, self, lanes_.data(), oooWindow_, dumpPtr};
+    const bool sampling = (eval >= nextSample_);
 #if GRHSIM_SIM_GROUPS > 1
-    if (pool.cacheGroupSize() && samples_ + frames >= window_) {
+    if (sampling && pool.cacheGroupSize() && !singleCcd_ && samples_ + frames >= window_) {
         timings_.resize(tasks.size());
         context.timings = timings_.data();
         context.frame = samples_ + frames - window_;
     }
 #endif
-    const bool again = pool.run(1, commit ? executeAndCommit<true> : execute<true>, &context);
-    if (++samples_ == window_) {
-        schedule(tasks, predecessors, pool.cacheGroupSize());
+    const auto fn1 = sampling ? execute<true> : execute<false>;
+    const auto res = pool.runFused(1, fn1, &context, activeCcdMask_,
+                                   commit, self, commitCcdMask, shouldCommit, self, decideCommit);
+    if (sampling && ++samples_ == window_) {
+        schedule(pool, tasks, predecessors);
         samples_ = 0;
         window_ = 128;
-        nextSample_ = eval + sampleInterval;
+        ++recalCount_;
+        nextSample_ = eval + ((pool.topology().ccdCount > 1 && recalCount_ == 1) ? 4096U : sampleInterval);
     }
-    return again;
+    return res.again || res.again2;
 }
 
 } // namespace grh_runtime

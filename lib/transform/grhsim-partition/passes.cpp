@@ -320,18 +320,57 @@ void writeStats(const std::filesystem::path& path, const Graph& graph, const Sch
             if (row.producer != noNode)
                 for (auto reader : row.consumers)
                     raw += home[row.producer] != home[reader];
+        std::size_t nbaStates = 0, nbaWriters = 0;
+        for (const auto& state : schedule.states) {
+            if (!state.nba.empty()) {
+                ++nbaStates;
+                nbaWriters += state.nba.size();
+            }
+        }
+        uint64_t maxBLevel = 0;
+        std::size_t topTasks = 0;
+        for (const auto& task : plan->tasks) {
+            maxBLevel = std::max(maxBLevel, task.bLevel);
+            topTasks += task.hasTop;
+        }
         output << ",\n  \"cross_group_war_pairs\": " << war << ", \"cross_group_raw_pairs\": " << raw;
         output << ",\n  \"cache_groups\": " << schedule.cacheGroups
                << ", \"group_cores\": " << cores << ", \"cross_group_waits\": " << remote;
         if (schedule.cacheGroups > 1) writeRemoteProducers(output, schedule, *plan);
         output << ",\n  \"mtask_schedule\": {\"sim_threads\": " << plan->simThreads
+               << ", \"placement_mode\": \"" << placementModeName(plan->placementMode) << "\""
                << ", \"tasks\": " << plan->tasks.size() << ", \"total_cost\": " << plan->totalCost
                << ", \"critical_path_cost\": " << plan->criticalPathCost
                << ", \"parallelism\": " << (plan->criticalPathCost ?
                       static_cast<double>(plan->totalCost) / plan->criticalPathCost : 0.0)
                << ", \"max_thread_cost\": " << plan->maxThreadCost
                << ", \"dag_edges\": " << plan->dagEdges
-               << ", \"cross_thread_waits\": " << plan->crossThreadWaits << "}";
+               << ", \"cross_thread_waits\": " << plan->crossThreadWaits
+               << ", \"cross_ccd_waits\": " << remote
+               << ", \"top_tasks\": " << topTasks
+               << ", \"selective_nba_states\": " << nbaStates
+               << ", \"selective_nba_writers\": " << nbaWriters
+               << ", \"max_b_level\": " << maxBLevel
+               << ", \"freeze_schedule\": " << (plan->freezeSchedule ? "true" : "false");
+        if (!plan->spanAudit.empty()) {
+            output << ", \"span_audit\": [";
+            for (std::size_t i = 0; i < plan->spanAudit.size(); ++i) {
+                const auto& st = plan->spanAudit[i];
+                if (i) output << ", ";
+                output << "{\"stage\": \"" << st.name << "\""
+                       << ", \"nodes\": " << st.nodes
+                       << ", \"edges\": " << st.edges
+                       << ", \"static_work\": " << st.staticWork
+                       << ", \"static_span\": " << st.staticSpan
+                       << ", \"calibrated_work\": " << st.calibratedWork
+                       << ", \"calibrated_span\": " << st.calibratedSpan
+                       << ", \"scenario_mean_span\": " << st.scenarioMeanSpan
+                       << ", \"scenario_p95_span\": " << st.scenarioP95Span
+                       << ", \"depth\": " << st.depth << "}";
+            }
+            output << "]";
+        }
+        output << "}";
     }
     if (!schedule.decodeFamilies.empty()) {
         std::size_t comparisons = 0;
@@ -492,6 +531,10 @@ public:
             const guide::Model emptyModel;
             auto* sessionModel = getSessionValue<guide::Model>(guide::modelSessionKey(graph));
             const auto& guideModel = sessionModel ? *sessionModel : emptyModel;
+            // With -guide-use=placement-only, preserve 100% of v0.5.0's lean structural
+            // Stage-2 packing (fixedCost=96/160, co-enabled bundling, orderSimilarBoxes)
+            // while feeding full BoolDiff + K=96 scenarios into 64T placement & scheduling!
+            const auto structuralModel = guideModel.forStructuralPacking();
             if (options_.step == Step::Cones) {
                 Schedule schedule;
                 schedule.partitionMode = options_.partitionMode.value_or(PartitionMode::Legacy);
@@ -504,7 +547,7 @@ public:
                                         options_.activityDrivenOutputs);
                 if (options_.inMemory && schedule.partitionMode == PartitionMode::EventTwoLayer)
                     schedule.demand = planDemand(graph);
-                schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel,
+                schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, structuralModel,
                                                schedule.partitionMode == PartitionMode::EventTwoLayer);
                 eraseSessionValue(key);
                 if (options_.inMemory) {
@@ -527,7 +570,7 @@ public:
                 cached->verified = false;
             switch (options_.step) {
                 case Step::Coarsen:
-                    coarsenGraph(graph, schedule, options_.threads, guideModel);
+                    coarsenGraph(graph, schedule, options_.threads, structuralModel);
                     break;
                 case Step::Partition: {
                     const auto previousMode = schedule.partitionMode;
@@ -542,7 +585,7 @@ public:
                     checkEventConfiguration(mode, capacity, eventContract, schedule.cones.activityDrivenOutputs);
                     configureThreads(schedule, mode);
                     if (options_.duplication.epsilon > 0 &&
-                        (mode != PartitionMode::EventTwoLayer || guideModel.sampleCount()))
+                        (mode != PartitionMode::EventTwoLayer || structuralModel.sampleCount()))
                         throw std::invalid_argument("Stage-two merge -epsilon requires zero-sample event-two-layer");
                     if (mode != previousMode) {
                         schedule.copies.clear();
@@ -557,7 +600,7 @@ public:
                     auto defaultCost = legacy ? defaultFixedCost : costPartitionFixedCost;
                     // Amortize dispatch over larger boxes when the exact wake
                     // sets are available. Keep more independent work for MT.
-                    if (eventContract && options_.exactWakeSources && options_.sameActivity && !guideModel.sampleCount())
+                    if (eventContract && options_.exactWakeSources && options_.sameActivity && !structuralModel.sampleCount())
                         defaultCost = schedule.simThreads == 1 ? serialEventFixedCost : parallelEventFixedCost;
                     auto fixedCost = options_.fixedCost.value_or(defaultCost);
                     if (legacy && options_.legacyFixedCost &&
@@ -566,8 +609,8 @@ public:
                     const bool outputPhaseLocal = mode == PartitionMode::EventTwoLayer;
                     if (schedule.cones.outputPhaseLocal != outputPhaseLocal) {
                         schedule.cones = classifyCones(graph, options_.threads, schedule.cones.activityDrivenOutputs,
-                                                       guideModel, outputPhaseLocal);
-                        coarsenGraph(graph, schedule, options_.threads, guideModel);
+                                                       structuralModel, outputPhaseLocal);
+                        coarsenGraph(graph, schedule, options_.threads, structuralModel);
                     }
                     schedule.partitionMode = mode;
                     schedule.capacity = capacity;
@@ -632,18 +675,24 @@ public:
                             throw std::runtime_error("Cannot open semantic ownership output " +
                                                      options_.semanticOwnershipOutput.string());
                     }
+                    const auto hierGeom = resolveHierGeometry(schedule.simThreads, schedule.cacheGroups);
+                    const bool wantHierStateCut = hierGeom.has_value();
+                    const bool wantStateCut = options_.stateCut || wantHierStateCut;
                     if (options_.duplication.epsilon > 0)
-                        splitEventWriteData(graph, schedule, options_.duplication.epsilon, options_.threads, keepDeclaredSymbols());
-                    if (options_.stateCut && cached && mode == PartitionMode::EventTwoLayer && !guideModel.sampleCount() &&
+                        splitEventWriteData(graph, schedule, options_.duplication.epsilon, options_.threads,
+                                            keepDeclaredSymbols(), sessionModel);
+                    if (wantStateCut && cached && mode == PartitionMode::EventTwoLayer &&
+                        (wantHierStateCut || !structuralModel.sampleCount()) &&
                         !options_.clusterCopies && !semanticOwnership.is_open() && !schedule.stateCut) {
-                        cutStateCones(graph, schedule, options_.threads);
-                        if (schedule.stateCut && !options_.fixedCost && schedule.exactWakeSources && schedule.sameActivity)
+                        cutStateCones(graph, schedule, options_.threads, wantHierStateCut ? sessionModel : nullptr);
+                        if (schedule.stateCut && !schedule.stateCut->hierarchical &&
+                            !options_.fixedCost && schedule.exactWakeSources && schedule.sameActivity)
                             schedule.fixedCost = stateCutFixedCost;
                     }
                     partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr,
                                    guideModel, semanticOwnership.is_open() ? &semanticOwnership : nullptr,
                                    keepDeclaredSymbols());
-                    if (options_.clusterCopies && !semanticOwnership.is_open() && !guideModel.sampleCount()) {
+                    if (options_.clusterCopies && !semanticOwnership.is_open() && !structuralModel.sampleCount()) {
                         const auto added = replicateClusterInputs(graph, schedule, options_.threads,
                                                                   options_.clusterCopies, keepDeclaredSymbols());
                         if (added) {
@@ -827,11 +876,11 @@ public:
                     info(graph, std::string(statsVersion) + " edges=" + std::to_string(stats.edges));
                     if (!options_.statsOutput.empty()) {
                         if (!cached && schedule.partitionMode == PartitionMode::EventTwoLayer &&
-                            guideModel.sampleCount()) {
+                            structuralModel.sampleCount()) {
                             const auto identities = collectDetectorIdentities(graph);
                             const auto analysis = analyzeEvents(graph, schedule.cones, &identities);
                             schedule.partitionMetrics.eventGuide =
-                                collectEventGuideMetrics(graph, schedule, analysis, guideModel);
+                                collectEventGuideMetrics(graph, schedule, analysis, structuralModel);
                         }
                         writeStats(options_.statsOutput, graph, schedule, stats, options_.crossNodeValues);
                         result.artifacts.push_back(options_.statsOutput.string());
@@ -1100,7 +1149,8 @@ private:
         if (!plan)
             return;
         const auto& options = options_.shape;
-        if (plan->schedule.stateCut && (options.dynamicCounts || options.sampleState || !options.elidePerfCounters)) {
+        if (plan->schedule.stateCut && !plan->schedule.stateCut->hierarchical &&
+            (options.dynamicCounts || options.sampleState || !options.elidePerfCounters)) {
             // Instrumentation can be requested after merge. Rebuild the full
             // dependency DAG, including WAR, before choosing adaptive tasks.
             plan->schedule.stateCut.reset();
@@ -1109,12 +1159,34 @@ private:
         }
         const bool segmentLargeSupernodes = options.segmentLargeSupernodes.value_or(
             plan->schedule.partitionMode == PartitionMode::EventTwoLayer);
+        auto* sessionModel = getSessionValue<guide::Model>(guide::modelSessionKey(graph));
         plan->shape = planShape(graph.owner(), graph, plan->schedule, options_.threads, options.maxFunctionOps,
                                 options.dynamicCounts, plan->local ? &*plan->local : nullptr,
                                 options.preciseRoundContinuation, options.activityWordRegisters,
                                 options.elidePerfCounters, segmentLargeSupernodes, options.sampleState,
                                 options.segmentMaxOps, options.dispatch == emit::ComputeDispatch::GsimByte, options.backdoor,
-                                options_.top);
+                                options_.top, sessionModel);
+        if (plan->shape->activity.hotPlan) {
+            const auto& hp = *plan->shape->activity.hotPlan;
+            info(graph, "hot_plan: direct_nodes=" + std::to_string(hp.directNodes) +
+                        " dead_bytes=" + std::to_string(hp.deadBytes) +
+                        " guarded_groups=" + std::to_string(hp.guardedGroups) +
+                        " guarded_members=" + std::to_string(hp.guardedMembers) +
+                        " elided_value_cmps=" + std::to_string(hp.elidedValueComparisons) +
+                        " pull_fallbacks=" + std::to_string(hp.pullFallbackRows.size()));
+        }
+        if (plan->shape->sparseCommit && plan->shape->sparseCommit->enabled) {
+            const auto& sc = *plan->shape->sparseCommit;
+            std::size_t activeOwners = 0, activeAnchors = 0, legacyCount = 0;
+            for (const auto& l : sc.lanes) if (l.stateCount) ++activeOwners;
+            for (const auto& a : sc.byAnchor) if (!a.empty()) ++activeAnchors;
+            for (auto v : sc.isLegacyState) if (v) ++legacyCount;
+            info(graph, "sparse_commit: states=" + std::to_string(sc.entries.size()) +
+                        " owners=" + std::to_string(activeOwners) +
+                        " anchors=" + std::to_string(activeAnchors) +
+                        " legacy=" + std::to_string(legacyCount) +
+                        " dyn_mask=" + std::to_string(sc.dynamicMaskEnabled ? 1 : 0));
+        }
         if (plan->schedule.partitionMode == PartitionMode::EventTwoLayer) {
             const auto& shape = *plan->shape;
             std::size_t accumulatorNodes = 0;

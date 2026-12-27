@@ -9,13 +9,14 @@ int main() {
     auto model = std::make_unique<GrhSIM_top>();
     model->init();
     const auto edge = [&](bool arm, bool suppress, bool stall, unsigned delta, unsigned expected) {
-        model->arm = arm;
+        if (arm) model->arm = true;
         model->suppress = suppress;
         model->stall = stall;
         model->delta = delta;
         model->arg0 = 31;
         model->clk = 0;
         model->eval();
+        model->arm = arm;
         model->clk = 1;
         model->eval();
         if (model->value != expected) throw std::runtime_error("Incorrect enabled write");

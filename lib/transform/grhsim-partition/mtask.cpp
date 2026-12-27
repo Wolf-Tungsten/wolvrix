@@ -821,7 +821,7 @@ void cacheBisection(const Schedule& schedule, Dag& dag, uint64_t total, bool ref
 } // namespace
 
 std::vector<Ids> projectMTaskPredecessors(const core::Graph& graph, const Schedule& schedule,
-                                         const std::vector<bool>& keep) {
+                                         const std::vector<bool>& keep, std::optional<std::size_t> inactiveReader) {
     const auto& plan = *schedule.mtasks;
     Ids owner(schedule.nodes.size(), noNode);
     for (const auto& task : plan.tasks) {
@@ -831,7 +831,8 @@ std::vector<Ids> projectMTaskPredecessors(const core::Graph& graph, const Schedu
     }
     std::vector<Ids> pred(plan.tasks.size());
     visitEdges(graph, schedule, [&](NodeId u) { return owner.at(u) != noNode; },
-               [&](NodeId u, NodeId v, std::size_t, bool) {
+               [&](NodeId u, NodeId v, std::size_t, bool war) {
+                   if (war && inactiveReader == u) return;
                    const auto a = owner[u], b = owner[v];
                    if (a != b) pred[b].push_back(a);
                });

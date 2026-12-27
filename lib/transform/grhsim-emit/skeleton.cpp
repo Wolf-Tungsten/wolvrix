@@ -2,9 +2,11 @@
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
+#include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "../grhsim-partition/skeleton-decisions.hpp"
+#include "../grhsim-simplify/local-rules.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +19,7 @@
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "shape-internal.hpp"
 #include "shared-rows.hpp"
@@ -2938,9 +2941,66 @@ struct ReaderSignals {
 
 // Only detector pulses are invariant across the opaque calls. Keep every
 // activity load in the original order, including within a grouped span.
+struct DormantTask {
+    std::string guard;
+    std::vector<std::vector<std::size_t>> predecessors;
+
+    void plan(const core::Graph& graph, const partition::Schedule& schedule, const Shape& shape,
+              const std::vector<bool>& keep, partition::MTaskOrder& order)
+    {
+        auto selected = partition::noNode;
+        for (const auto& [node, cut] : shape.activity.stickyEnable) {
+            if (cut.size() != 1 || shape.nodeSegments[node].taskEnableBoundary != cut.front()) continue;
+            if (selected != partition::noNode) {
+                const auto size = schedule.nodes[node].members.size();
+                const auto best = schedule.nodes[selected].members.size();
+                if (size < best || (size == best && node > selected)) continue;
+            }
+            selected = node;
+        }
+        if (selected == partition::noNode) return;
+        const auto boundary = *shape.nodeSegments[selected].taskEnableBoundary;
+        const auto enable = schedule.boundaries[boundary].value;
+        std::unordered_map<std::size_t, std::size_t> locations;
+        locations.reserve(schedule.boundaries.size());
+        for (std::size_t index = 0; index < schedule.boundaries.size(); ++index)
+            locations.emplace(schedule.boundaries[index].value.index, index);
+        std::vector<core::ValueId> pending{enable};
+        std::unordered_set<std::size_t> seen;
+        while (!pending.empty()) {
+            const auto value = pending.back();
+            pending.pop_back();
+            if (!seen.insert(value.index).second || !simplify::nativeScalar(graph, value) ||
+                graph.valueWidth(value) != 1) continue;
+            if (value != enable) {
+                if (const auto pos = locations.find(value.index); pos != locations.end()) {
+                    const auto index = pos->second;
+                    if (schedule.boundaries[index].producer == partition::noNode &&
+                        !shape.boundarySlots[index].empty() &&
+                        std::ranges::any_of(graph.inputPorts(), [&](const auto& port) { return port.value == value; })) {
+                        guard = shape.boundarySlots[index] + " == 0 && " + shape.boundarySlots[boundary] + " == 0";
+                        break;
+                    }
+                    continue;
+                }
+            }
+            const auto op = graph.valueDef(value);
+            if (!op) continue;
+            const auto kind = graph.opKind(op);
+            if (kind != dialect::grh::op::bitAnd && kind != dialect::grh::op::logicAnd &&
+                kind != dialect::grh::op::assign) continue;
+            for (auto arg : graph.opOperands(op)) pending.push_back(arg);
+        }
+        if (guard.empty()) return;
+        predecessors = partition::projectMTaskPredecessors(graph, schedule, keep, selected);
+        order.include(predecessors, keep);
+    }
+};
+
 void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<ThreadSequence>& sequences,
                        const partition::Schedule& schedule, const std::map<std::string_view, std::size_t>& uses,
-                       const Shape& shape, bool trackTopActive, const PublicationPlanes& planes)
+                       const Shape& shape, bool trackTopActive, const PublicationPlanes& planes,
+                       const DormantTask& dormant)
 {
     std::map<std::string_view, std::size_t> frequency;
     for (const auto& sequence : sequences) {
@@ -3183,6 +3243,38 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 }
                 body.emplace_back("};");
                 body.emplace_back(plan + ".bindSources(grh_incoming_, sources);");
+            }
+            if ((mode == Mode::Fast || (mode == Mode::Slow && dominant.empty())) &&
+                !dormant.guard.empty() && static_cast<std::size_t>(count) == tasks.size() && pred != dormant.predecessors) {
+                const auto quiet = name + "_inactive_plan_";
+                model.privateMembers.emplace_back("grh_runtime::ComputePlan " + quiet + ";");
+                body.emplace_back("if (" + dormant.guard + ") {");
+                body.emplace_back("    static const auto adjusted = [] {");
+                body.emplace_back("        auto copy = tasks;");
+                body.emplace_back("        constexpr std::uint32_t ends[] = {");
+                std::size_t total = 0;
+                for (const auto& row : dormant.predecessors) {
+                    total += row.size();
+                    body.emplace_back("            " + std::to_string(total) + ",");
+                }
+                body.emplace_back("        };");
+                body.emplace_back("        for (std::size_t index = 0; index < copy.size(); ++index) copy[index].end = ends[index];");
+                body.emplace_back("        return copy;");
+                body.emplace_back("    }();");
+                body.emplace_back("    static constexpr std::array<std::uint32_t, " + std::to_string(total) + "> reduced{");
+                for (const auto& row : dormant.predecessors) {
+                    std::string line;
+                    for (auto parent : row) line += std::to_string(parent) + ", ";
+                    if (line.empty()) continue;
+                    line.pop_back();
+                    body.emplace_back("        " + line);
+                }
+                body.emplace_back("    };");
+                if (mode == Mode::Fast && !planes.spans.empty())
+                    body.emplace_back("    " + quiet + ".bindSources(grh_incoming_, sources);");
+                body.emplace_back("    return " + quiet + ".run(mt_pool_, this, runtime_.evaluationCount(), adjusted, reduced" +
+                                  commit + ");");
+                body.emplace_back("}");
             }
             body.emplace_back("return " + plan + ".run(mt_pool_, this, runtime_.evaluationCount(), tasks, pred" +
                               commit + ");");
@@ -3599,6 +3691,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     std::vector<bool> rare;
     std::vector<bool> chainOrdered;
     partition::MTaskOrder order;
+    DormantTask dormant;
     if ((parallel || trackTopActive) && !options.dynamicCounts) {
         rare.resize(schedule.compute.size());
         for (const auto& node : schedule.compute) {
@@ -3623,6 +3716,8 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         }
         for (const auto* keep : {&keepAll, &keepTop, &keepSparse})
             order.include(partition::projectMTaskPredecessors(graph, schedule, *keep), *keep);
+        if (share && model.cacheGroups == 2 && !model.stateCut)
+            dormant.plan(graph, schedule, shape, keepAll, order);
         std::vector<std::uint32_t> taskOfSlot(schedule.compute.size());
         for (const auto& task : tasks)
             std::fill_n(taskOfSlot.begin() + task.slotBegin, task.slotCount, task.id);
@@ -4029,7 +4124,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     }
     for (auto& batch : batches) appendFunctions(model.functions, std::move(batch));
     if (model.stateCut) skeleton_detail::addStateTransfers(model, schedule, shape);
-    emitEventDispatch(graph, model, sequences, schedule, uses, shape, trackTopActive, planes);
+    emitEventDispatch(graph, model, sequences, schedule, uses, shape, trackTopActive, planes, dormant);
     addFunction(model.functions, "bool", "p_compute", "bool has_event",
                 {"return has_event ? p_compute_event() : p_compute_top();"});
     emitSharedHelpers(model, sharedHelpers);

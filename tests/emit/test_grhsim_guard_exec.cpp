@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace {
 using namespace wolvrix::lib;
@@ -20,7 +21,7 @@ void require(bool ok, const std::string& why) {
     if (!ok) throw std::runtime_error(why);
 }
 
-void emitModel(const fs::path& dir, bool stateCut) {
+void emitModel(const fs::path& dir, bool stateCut, bool dual = false) {
     ingest::IngestRequest request;
     request.sources.push_back({ingest::SourceLanguage::SystemVerilog, fs::path(WOLVRIX_GUARD_DATA) / "guard.sv", "test"});
     request.tops = {"top"};
@@ -44,7 +45,8 @@ void emitModel(const fs::path& dir, bool stateCut) {
     for (auto step : {"two-state", "import", "normalize", "fold", "share", "cheapen", "state"})
         run(std::string("grhsim-simplify-") + step);
     run("grhsim-simplify-verify");
-    run("grhsim-partition-cones", {"-in-memory", "-partition-mode=event-two-layer", "-capacity=64", "-sim-threads=2"});
+    run("grhsim-partition-cones", {"-in-memory", "-partition-mode=event-two-layer", "-capacity=64", "-sim-threads=2",
+                                   dual ? "-cache-groups=2" : "-cache-groups=1"});
     run("grhsim-partition-coarsen", {"-in-memory"});
     if (stateCut)
         run("grhsim-partition-merge", {"-in-memory", "-sim-threads=2", "-exact-wake-sources", "-same-activity", "-state-cut"});
@@ -68,6 +70,9 @@ void emitModel(const fs::path& dir, bool stateCut) {
     if (!stateCut) require(segmented, "Missing multi-segment guarded task");
     run("grhsim-partition-skeleton", {"-dispatch=gsim-byte", "-elide-perf-counters=1"});
     run("grhsim-emit", {"-output=" + dir.string()});
+    std::ifstream header(dir / "grhsim_top_internal.hpp");
+    const std::string code{std::istreambuf_iterator<char>(header), {}};
+    require(header && (code.find("_inactive_plan_") != code.npos) == dual, "Unexpected dormant reader plan");
 }
 
 void execute(const fs::path& dir) {
@@ -84,10 +89,11 @@ void execute(const fs::path& dir) {
     // The first edge has the cut set and the call suppressed. The next
     // two keep that cut high, including across a snapshot. The last one
     // observes a payload changed while the cut was zero.
-    for (const auto& [before, payload] : {std::pair{3, 7}, {10, 11}, {27, 23}}) {
+    for (const auto& [before, previous, payload] : {std::tuple{3, 3, 7}, {10, 7, 11}, {27, 22, 23}}) {
         std::string label;
         int value;
         require((output >> label >> value) && label == "sample" && value == before, "Wrong task order or old state");
+        require((output >> value) && value == previous, "Wrong previous payload");
         for (int i = 0; i < 64; ++i)
             require((output >> value) && value == (payload ^ (i == 0 ? 31 : 0)), "Wrong guarded argument");
     }
@@ -108,6 +114,10 @@ int main() {
             emitModel(model, stateCut);
             execute(model);
         }
+        const auto dual = dir / "dual";
+        fs::create_directories(dual);
+        emitModel(dual, false, true);
+        execute(dual);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

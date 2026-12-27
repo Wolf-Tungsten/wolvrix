@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace wolvrix::lib::transform::partition {
@@ -57,7 +58,8 @@ private:
 
 // Include all slots of retained tasks, since disabled slots can share dispatch bytes.
 std::vector<std::vector<std::size_t>> projectMTaskPredecessors(const core::Graph& graph, const Schedule& schedule,
-                                                              const std::vector<bool>& keep);
+                                                              const std::vector<bool>& keep,
+                                                              std::optional<std::size_t> inactiveReader = std::nullopt);
 void planMTasks(const core::Graph& graph, Schedule& schedule);
 
 } // namespace wolvrix::lib::transform::partition

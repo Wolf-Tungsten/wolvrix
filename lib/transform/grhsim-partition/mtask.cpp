@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <map>
 #include <numeric>
 #include <queue>
 #include <span>
@@ -493,6 +494,71 @@ void restoreTaskEdges(const Graph& graph, const Schedule& schedule, Dag& dag) {
     dag.rebuild();
 }
 
+void packShortTasks(const Graph& graph, const Schedule& schedule, Dag& dag, uint64_t total) {
+    const auto target = 32 * schedule.simThreads;
+    if (schedule.cacheGroups != 2 || dag.nodes.size() <= 16 * target ||
+        dag.order.size() <= target || dag.order.size() > 4 * target)
+        return;
+
+    const auto limit = total / dag.order.size();
+    const auto& nodes = dag.nodes;
+    reduceBoxEdges(dag);
+    Ids height(nodes.size());
+    for (auto iter = dag.order.rbegin(); iter != dag.order.rend(); ++iter)
+        for (auto next : nodes[*iter].succ)
+            height[*iter] = std::max(height[*iter], height[next] + 1);
+
+    std::map<std::tuple<std::size_t, std::size_t, NodeId>, Ids> rows;
+    for (auto id : dag.order) {
+        const auto& node = nodes[id];
+        if (node.cost <= limit / 4)
+            rows[{node.part, node.level, height[id]}].push_back(id);
+    }
+    contract(dag, target, limit, UINT64_MAX / 4, [&](auto join) {
+        std::vector<bool> taken(nodes.size()), marked(nodes.size());
+        Ids parents;
+        auto include = [&](NodeId id) {
+            taken[id] = true;
+            for (auto parent : nodes[id].pred) {
+                if (marked[parent]) continue;
+                marked[parent] = true;
+                parents.push_back(parent);
+            }
+        };
+        for (auto& [key, row] : rows) {
+            std::ranges::stable_sort(row, {}, [&](auto id) {
+                return std::pair{nodes[id].distTop, nodes[id].pred.size()};
+            });
+            for (auto base : row) {
+                if (taken[base]) continue;
+                const auto& block = nodes[base];
+                include(base);
+                for (unsigned count = 1; count < 8; ++count) {
+                    auto choice = noNode;
+                    std::tuple<std::ptrdiff_t, std::size_t, uint64_t> best{};
+                    for (auto id : row) {
+                        const auto& node = nodes[id];
+                        if (taken[id] || node.cost + block.cost > limit) continue;
+                        const auto common = std::ranges::count_if(node.pred, [&](auto parent) { return marked[parent]; });
+                        const auto [early, late] = std::minmax(node.distTop, block.distTop);
+                        const auto score = std::tuple{-common, node.pred.size() - common, late - early};
+                        if (choice == noNode || score < best) {
+                            choice = id;
+                            best = score;
+                        }
+                    }
+                    if (choice == noNode || !join(choice, base)) break;
+                    include(choice);
+                }
+                for (auto parent : parents) marked[parent] = false;
+                parents.clear();
+            }
+        }
+    });
+    for (auto id : dag.order) std::ranges::sort(dag.nodes[id].members);
+    restoreTaskEdges(graph, schedule, dag);
+}
+
 void coarsen(const Graph& graph, Dag& dag, const Schedule& schedule, uint64_t total, bool clustered) {
     const auto target = 32 * schedule.simThreads;
     const bool large = dag.order.size() > 16 * target;
@@ -903,6 +969,7 @@ void planMTasks(const Graph& graph, Schedule& schedule) {
             std::ranges::sort(dag.nodes[u].members);
         if (clustered) splitWideTasks(graph, schedule, dag, costs, plan.totalCost);
         if (clustered) splitDependentTasks(graph, schedule, dag, costs);
+        packShortTasks(graph, schedule, dag, plan.totalCost);
     }
 
     std::vector<uint64_t> bottom(n), finish(n), available(threads), work(threads);

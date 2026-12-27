@@ -619,6 +619,37 @@ void checkProjectedOrder() {
     require(!order.ordered(65, 63), "later projection erased a conflict");
 }
 
+void checkShortRows() {
+    Design design;
+    auto& graph = design.createGraph("short_rows");
+    Schedule rows;
+    rows.partitionMode = PartitionMode::EventTwoLayer;
+    rows.simThreads = 4;
+    rows.cacheGroups = 2;
+    Edges edges;
+    constexpr NodeId width = 48, count = 43 * width;
+    for (NodeId source = 0; source < count; ++source) {
+        rows.compute.push_back(source);
+        rows.nodes.push_back(Node{.snEvent = Event{EventKind::Top, {}}});
+        if (source + width >= count) continue;
+        auto& net = rows.boundaries.emplace_back();
+        net.producer = source;
+        const NodeId fanout = source % 24 == 0 ? 16 : 2;
+        for (NodeId offset = 0; offset < fanout; ++offset) {
+            const auto dest = source - source % width + width + (source + offset) % width;
+            net.consumers.push_back(dest);
+            edges.emplace(source, dest);
+        }
+    }
+    auto reversed = rows;
+    std::ranges::reverse(reversed.boundaries);
+    planMTasks(graph, rows);
+    planMTasks(graph, reversed);
+    checkPlan(rows, edges, 128);
+    require(rows.mtasks->tasks.size() < 6 * width, "unpacked short tasks between broadcasts");
+    require(rows.compute == reversed.compute && rows.mtasks == reversed.mtasks, "unstable short task packing");
+}
+
 void synthetic() {
     Design design;
     auto& graph = design.createGraph("synthetic");
@@ -888,6 +919,7 @@ int main() {
         checkStorageOrder();
         checkSharedStorageOrder();
         checkProjectedOrder();
+        checkShortRows();
         synthetic();
         for (auto threads : {1, 2, 4}) {
             sharedCone(threads, false);

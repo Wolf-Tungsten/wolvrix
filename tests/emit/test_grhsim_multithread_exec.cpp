@@ -307,6 +307,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     bool archived = false, sparseRead = false, sharedWrite = false;
     bool atomicIncoming = false, splitLines = false;
     bool groupedTests = false;
+    bool groupedPublications = false;
     bool colocated = false;
     require(!incoming || (threads > 1 && !counts), "unexpected split notification storage");
     if (threads > 1 && !counts) require(incoming, "missing full-byte publication coverage");
@@ -317,6 +318,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             manifest.find("\"" + file.path().filename().string() + "\"") == manifest.npos)
             continue;
         const auto code = read(file.path());
+        groupedPublications |= code.find("if ((grh_active_mask_") != code.npos;
         for (auto task = code.find("::p_compute_event_fast_task_"); task != code.npos && !colocated;
              task = code.find("::p_compute_event_fast_task_", task + 1)) {
             const auto end = code.find("\n}", task);
@@ -421,6 +423,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     const bool dual = incoming && schedule.cacheGroups == 2;
     if (dual) require(colocated, "missing dual-group task entry before its first batch");
     require(groupedTests == dual, "incorrect dual-group pending byte guards");
+    require(groupedPublications == dual, "incorrect dual-group publication guards");
     require(atomicIncoming == dual && splitLines == dual, "incorrect dual-group publication coverage");
     std::size_t end = 0;
     for (const auto& [offset, range] : spans) {

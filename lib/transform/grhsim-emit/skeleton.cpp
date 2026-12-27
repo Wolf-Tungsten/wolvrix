@@ -2213,6 +2213,69 @@ void guardSharedPublications(std::string& code)
     code.insert(start, guard);
 }
 
+std::string_view forwardAccumulator(ByteLine line)
+{
+    std::size_t index;
+    if ((!line.take("Sync::orByte(") && !line.take("grh_runtime::Sync<false>::orByte(")) ||
+        (!line.take("grh_incoming_[") && !line.take("active_[")) ||
+        !line.number(index) || !line.take("], ")) return {};
+    const bool shifted = line.take("static_cast<std::uint8_t>((");
+    const auto begin = line.rest;
+    if (!line.take("grh_active_mask_") || !line.number(index) || !line.take("_") || !line.number(index))
+        return {};
+    const auto name = begin.substr(0, begin.size() - line.rest.size());
+    if (shifted && (!line.take(") >> ") || !line.number(index) || index >= 64 || !line.take(")"))) return {};
+    if (line.take(" & ") && (!line.number(index) || !line.take("U"))) return {};
+    return line.rest == ");" ? name : std::string_view{};
+}
+
+void guardEmptyPublications(Code& body)
+{
+    for (auto& statement : body) {
+        auto& code = statement.code;
+        if (code.find("grh_active_mask_") == code.npos || code.find("::orByte(") == code.npos) continue;
+        ByteLine lines{code};
+        std::string result;
+        auto pending = lines.rest;
+        while (!lines.rest.empty()) {
+            const auto begin = lines.rest;
+            const auto first = forwardAccumulator({lines.line()});
+            if (first.empty()) continue;
+            std::array<std::string_view, 4> masks{first};
+            std::size_t count = 1;
+            const auto afterFirst = lines.rest;
+            bool overflow = false;
+            while (!lines.rest.empty()) {
+                auto next = lines;
+                const auto name = forwardAccumulator({next.line()});
+                if (name.empty()) break;
+                if (std::ranges::find(masks, name) == masks.end()) {
+                    if (count == masks.size()) overflow = true;
+                    else masks[count++] = name;
+                }
+                lines = next;
+            }
+            if (overflow || afterFirst.size() == lines.rest.size()) continue;
+            std::sort(masks.begin(), masks.begin() + count);
+            result += pending.substr(0, pending.size() - begin.size());
+            result += "if ((";
+            for (std::size_t mask = 0; mask < count; ++mask) {
+                if (mask) result += " | ";
+                result += masks[mask];
+            }
+            result += ") != 0) {\n";
+            result += begin.substr(0, begin.size() - lines.rest.size());
+            if (result.back() != '\n') result += '\n';
+            result += "}\n";
+            pending = lines.rest;
+        }
+        if (!result.empty()) {
+            result += pending;
+            code = std::move(result);
+        }
+    }
+}
+
 // Recognize a private OR reduction of (byte tag == query) & valid. At this
 // point the parameterizer has left only row-invariant indices as literals.
 std::string packSharedTags(const Skeleton& model, std::string& code)
@@ -3676,6 +3739,11 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         const auto call = addByteNode(outlinedHelpers[slot / 8], schedule.compute[slot], std::move(local), {});
         if (!slotGroup.empty()) outlinedHelpers[slot / 8].back().cacheGroup = slotGroup[slot];
         local = {"            " + call};
+    }
+    if (share && parallel && model.cacheGroups == 2 && !model.stateCut) {
+        for (auto& body : bodies) guardEmptyPublications(body);
+        for (auto& group : outlinedHelpers)
+            for (auto& function : group) guardEmptyPublications(function.statements);
     }
     const auto append = [provenance](ModelStatement& out, const ModelStatement& statement, std::size_t& line) {
         if (provenance && statement.origin) out.sites.push_back({line, statement.origin});

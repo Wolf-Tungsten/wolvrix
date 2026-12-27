@@ -20,6 +20,35 @@ inline constexpr std::string_view parallelShortDrain = R"GRHSIM(        if const
         }
 )GRHSIM";
 
+inline constexpr std::string_view parallelSources = R"GRHSIM(    void bindSources(std::span<const std::uint8_t> input, std::span<const std::size_t> offsets) {
+        if (input.data() == input_.data() && offsets.data() == offsets_.data()) return;
+        input_ = input;
+        offsets_ = offsets;
+        linkSources();
+    }
+
+private:
+    std::span<const std::uint8_t> input_;
+    std::span<const std::size_t> offsets_;
+
+    void linkSources() {
+        if (offsets_.empty()) return;
+        for (auto& lane : lanes_) {
+            for (std::size_t pos = 1; pos < lane.steps.size(); ++pos) {
+                const auto offset = offsets_[lane.steps[pos].id];
+                lane.steps[pos - 1].source = offset < input_.size() ? &input_[offset] : nullptr;
+            }
+        }
+    }
+)GRHSIM";
+
+inline constexpr std::string_view parallelPrefetch = R"GRHSIM(#if defined(__GNUC__) || defined(__clang__)
+        if constexpr (!Sample) {
+            if (step.source) __builtin_prefetch(step.source, 0, 3);
+        }
+#endif
+)GRHSIM";
+
 inline constexpr std::string_view parallelAssignment = R"GRHSIM(    const auto buildLanes = [&] {
 )GRHSIM";
 

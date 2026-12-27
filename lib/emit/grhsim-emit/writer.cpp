@@ -50,8 +50,14 @@ std::string_view runtimeHeaderFor(const Skeleton& model)
     static const auto parallel = [] {
         constexpr auto drain = runtimeHeader.find("    static void drain(");
         constexpr auto newline = runtimeHeader.find('\n', drain);
-        static_assert(newline != std::string_view::npos);
+        constexpr auto plan = runtimeHeader.find("class ComputePlan {");
+        constexpr auto access = runtimeHeader.find("private:\n", plan);
+        constexpr auto step = runtimeHeader.find("    struct Step {", access);
+        constexpr auto end = runtimeHeader.find("    };", step);
+        static_assert(newline < plan && plan < access && access < step && step < end && end != std::string_view::npos);
         std::string header(runtimeHeader);
+        header.insert(end, "        const std::uint8_t* source = nullptr;\n");
+        header.replace(access, std::string_view("private:\n").size(), parallelSources);
         header.insert(newline + 1, parallelShortDrain);
         return header;
     }();
@@ -61,16 +67,26 @@ std::string_view runtimeHeaderFor(const Skeleton& model)
 std::string_view runtimeFor(const Skeleton& model)
 {
     if (model.cacheGroups <= 1) return runtimeSource;
-    static const auto parallel = [] {
+    const auto compose = [](bool prefetch) {
         constexpr auto begin = runtimeSource.find("    using Progress =");
         constexpr auto end = runtimeSource.find("    longest_ = 0;", begin);
-        static_assert(begin != std::string_view::npos && end != std::string_view::npos);
+        constexpr auto wait = runtimeSource.find("        while (cursor < step.end) {", end);
+        static_assert(begin < end && end < wait && wait != std::string_view::npos);
         std::ostringstream out;
         out << runtimeSource.substr(0, begin) << parallelAssignment;
         indent(out, runtimeSource.substr(begin, end - begin));
-        out << parallelSelection << runtimeSource.substr(end);
+        out << parallelSelection;
+        if (prefetch) out << "    linkSources();\n";
+        out << runtimeSource.substr(end, wait - end);
+        if (prefetch) out << parallelPrefetch;
+        out << runtimeSource.substr(wait);
         return out.str();
-    }();
+    };
+    if (model.cacheGroups == 2 && !model.stateCut) {
+        static const auto dual = compose(true);
+        return dual;
+    }
+    static const auto parallel = compose(false);
     return parallel;
 }
 

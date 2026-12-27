@@ -308,6 +308,8 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     bool atomicIncoming = false, splitLines = false;
     bool groupedTests = false;
     bool groupedPublications = false;
+    std::map<std::size_t, std::size_t> firstSources;
+    std::string sourceTable;
     bool colocated = false;
     require(!incoming || (threads > 1 && !counts), "unexpected split notification storage");
     if (threads > 1 && !counts) require(incoming, "missing full-byte publication coverage");
@@ -319,6 +321,12 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             continue;
         const auto code = read(file.path());
         groupedPublications |= code.find("if ((grh_active_mask_") != code.npos;
+        const auto binding = code.find("p_compute_event_fast_plan_.bindSources(grh_incoming_, sources);");
+        if (binding != code.npos) {
+            const auto table = code.rfind(" sources{\n", binding);
+            require(table != code.npos && sourceTable.empty(), "missing or duplicate prefetch table");
+            sourceTable = code.substr(table, binding - table);
+        }
         for (auto task = code.find("::p_compute_event_fast_task_"); task != code.npos && !colocated;
              task = code.find("::p_compute_event_fast_task_", task + 1)) {
             const auto end = code.find("\n}", task);
@@ -368,6 +376,7 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
             const auto start = body.find(source);
             require(start != body.npos, "missing first notification source");
             const auto offset = std::stoul(body.substr(start + source.size()));
+            firstSources.emplace(owner.id, offset);
             constexpr std::string_view other = "auto* src1 = &grh_incoming_[";
             const auto position = body.find(other);
             require(!second || position != body.npos, "missing second notification source");
@@ -424,6 +433,18 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     if (dual) require(colocated, "missing dual-group task entry before its first batch");
     require(groupedTests == dual, "incorrect dual-group pending byte guards");
     require(groupedPublications == dual, "incorrect dual-group publication guards");
+    require((source.find("__builtin_prefetch(step.source") != source.npos) == (schedule.cacheGroups == 2),
+            "unexpected prefetch runtime");
+    require(!sourceTable.empty() == dual, "incorrect notification prefetch binding");
+    if (dual) {
+        std::string expected = " sources{\n";
+        for (const auto& task : schedule.mtasks->tasks) {
+            const auto offset = firstSources.find(task.id);
+            expected += "        " + (offset == firstSources.end() ? "std::numeric_limits<std::size_t>::max()" :
+                                     std::to_string(offset->second)) + ",\n";
+        }
+        require(sourceTable == expected + "    };\n    ", "prefetch table does not match notification sources");
+    }
     require(atomicIncoming == dual && splitLines == dual, "incorrect dual-group publication coverage");
     std::size_t end = 0;
     for (const auto& [offset, range] : spans) {

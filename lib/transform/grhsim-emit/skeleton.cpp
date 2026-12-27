@@ -3172,6 +3172,18 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             std::string commit;
             if (model.parallelNba && mode != Mode::Top && mode != Mode::Sparse)
                 commit = ", [](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_lane(t); }";
+            if (mode == Mode::Fast && model.cacheGroups == 2 && !model.stateCut && !planes.spans.empty()) {
+                body.emplace_back("static constexpr std::array<std::size_t, tasks.size()> sources{");
+                for (const auto& task : tasks) {
+                    if (!keep[task.id]) continue;
+                    const auto& span = planes.spans[task.id];
+                    const auto offset = span.width ? std::to_string(planes.offsets[span.begin][0]) :
+                                                     "std::numeric_limits<std::size_t>::max()";
+                    body.emplace_back("    " + offset + ",");
+                }
+                body.emplace_back("};");
+                body.emplace_back(plan + ".bindSources(grh_incoming_, sources);");
+            }
             body.emplace_back("return " + plan + ".run(mt_pool_, this, runtime_.evaluationCount(), tasks, pred" +
                               commit + ");");
         }

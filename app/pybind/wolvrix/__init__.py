@@ -126,6 +126,7 @@ class Session:
         out_design: str = "design.main",
         slang_args: list[str] | None = None,
         replace: bool = False,
+        generation_args: list[str] | None = None,
     ) -> list[dict]:
         self._ensure_open()
         success, diagnostics = _native.session_read_sv(
@@ -135,6 +136,7 @@ class Session:
             slang_args=slang_args or [],
             replace=replace,
             log_level=self._log_level,
+            **({"generation_args": generation_args} if generation_args else {}),
         )
         return self._complete_action(
             "read_sv",
@@ -156,6 +158,7 @@ class Session:
         out_design: str = "design.main",
         replace: bool = False,
         pipeline: str = "ingest",
+        generation_args: list[str] | None = None,
     ) -> list[dict]:
         self._ensure_open()
         success, diagnostics = _native.session_read_sources(
@@ -164,6 +167,7 @@ class Session:
             firrtl_options=firrtl_options or {}, external_bindings=external_bindings or [],
             replace=replace, log_level=self._log_level,
             **({"pipeline": pipeline} if pipeline != "ingest" else {}),
+            **({"generation_args": generation_args} if generation_args else {}),
         )
         return self._complete_action(
             "read_sources", diagnostics, success=bool(success), out_design=out_design,
@@ -182,6 +186,7 @@ class Session:
         out_design: str = "design.main",
         replace: bool = False,
         pipeline: str = "ingest",
+        generation_args: list[str] | None = None,
     ) -> list[dict]:
         self._ensure_open()
         success, diagnostics = _native.session_read_firrtl(
@@ -190,6 +195,7 @@ class Session:
             firrtl_options=firrtl_options or {}, external_bindings=external_bindings or [],
             replace=replace, log_level=self._log_level,
             **({"pipeline": pipeline} if pipeline != "ingest" else {}),
+            **({"generation_args": generation_args} if generation_args else {}),
         )
         return self._complete_action(
             "read_firrtl", diagnostics, success=bool(success), out_design=out_design, path=path,

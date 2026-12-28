@@ -163,6 +163,7 @@ InterfaceScanResult scanInterfaces(const IngestRequest& request) {
 }
 
 IngestResult readSources(const IngestRequest& request) {
+    const core::GenerationScope generation(request.generation.empty() ? nullptr : &request.generation);
     const bool hasFirrtl = std::any_of(request.sources.begin(), request.sources.end(),
                                       [](const IngestSource& source) {
                                           return source.language == SourceLanguage::Firrtl;

@@ -552,11 +552,6 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                                       std::string& error)
 {
     Options options{.step = step};
-    if (step == Step::State) {
-        if (const auto* value = std::getenv("GRHSIM_SIMPLIFY_SPLIT_ARRAYS"); value &&
-            (std::string_view(value) == "0" || std::string_view(value) == "1"))
-            options.state.splitArrays = std::string_view(value) == "1";
-    }
     const auto applyWordMatchMode = [](WordMatchOptions& wm, std::string_view mode) -> bool {
         if (mode == "off") {
             wm.enabled = false;
@@ -594,15 +589,6 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         }
         return false;
     };
-    if (step == Step::WordMatch) {
-        if (const auto* mode = std::getenv("GRHSIM_WORDMATCH_MODE"); mode && *mode)
-            applyWordMatchMode(options.wordMatch, mode);
-    }
-    if (step == Step::Canonical) {
-        if (const auto* bal = std::getenv("GRHSIM_BALANCE_MUX"); bal &&
-            (std::string_view(bal) == "0" || std::string_view(bal) == "1"))
-            options.canonical.balanceMux = std::string_view(bal) == "1";
-    }
     std::unordered_set<std::string_view> seen;
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');
@@ -648,7 +634,6 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                     if (key == "-h1") { options.p8Hold.h1 = value == "1"; continue; }
                     if (key == "-h23") { options.p8Hold.h23 = value == "1"; continue; }
                     if (key == "-preserve-histogram") { options.p8Hold.preserveHistogram = value == "1"; continue; }
-                    if (key == "-zero-cmp-only") { options.p8Hold.zeroCmpOnly = value == "1"; continue; }
                     if (key == "-wide-only") { options.p8Hold.wideOnly = value == "1"; continue; }
                     if (key == "-skip-perf") { options.p8Hold.skipPerf = value == "1"; continue; }
                 }

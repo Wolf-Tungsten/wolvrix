@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
 
 #include "../grhsim-degree-one.hpp"
@@ -577,18 +578,18 @@ struct SemanticDegreeOneOptions {
 
 SemanticDegreeOneOptions semanticDegreeOneOptions()
 {
-    const auto* value = std::getenv("GRHSIM_SEMANTIC_DEGREE_ONE");
+    const auto* value = core::generationOption("semantic-degree-one");
     const std::string_view mode = value ? value : "";
     if (mode.empty() || mode == "off")
         return {};
     if (mode != "strict" && mode != "coarse")
-        throw std::invalid_argument("GRHSIM_SEMANTIC_DEGREE_ONE must be off, strict, or coarse");
+        throw std::invalid_argument("-gen-semantic-degree-one must be off, strict, or coarse");
     SemanticDegreeOneOptions options{.enabled = true, .oversized = mode == "coarse"};
-    if (const auto* text = std::getenv("GRHSIM_SEMANTIC_DEGREE_ONE_RAW_MAX")) {
+    if (const auto* text = core::generationOption("semantic-degree-one-raw-max")) {
         const auto end = text + std::char_traits<char>::length(text);
         const auto parsed = std::from_chars(text, end, options.maxOperations);
         if (parsed.ptr != end || parsed.ec != std::errc{} || options.maxOperations == 0)
-            throw std::invalid_argument("GRHSIM_SEMANTIC_DEGREE_ONE_RAW_MAX must be positive");
+            throw std::invalid_argument("-gen-semantic-degree-one-raw-max must be positive");
     }
     return options;
 }

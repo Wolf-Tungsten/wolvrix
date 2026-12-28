@@ -61,7 +61,7 @@ std::optional<std::string> trySpecializeSharedHistogram(
 // P8E-3: Loop-level specialization for `helper.masked && !helper.pending && !helper.again`.
 // Emits `{preamble, rowBody, epilogue}` hoisted around `do { const auto& p = ...; <rowBody>; grh_m &= grh_m - 1; } while (grh_m);`:
 //   - Coalesces consecutive same-byte `Sync::orByte(active_[idx], mask)` rearms ONLY when `cert.isCertified()`
-//     and `GRHSIM_PROGSYNTH_P8_REARM_COALESCE` is enabled (preserving exact per-row guards & atomic protocol).
+//     and `-gen-progsynth-p8-rearm-coalesce` is enabled (preserving exact per-row guards & atomic protocol).
 //   - Specializes unit-stride / affine histograms (including nested inner-guard `1398` class) and
 //     64-bit perf-counter accumulators (`1350`/`1352` class) with loop-invariant reset hoisting.
 std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(

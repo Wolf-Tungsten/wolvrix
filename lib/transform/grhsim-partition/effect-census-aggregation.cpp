@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "effect-census.hpp"
 
 #include "core/attributes.hpp"
@@ -33,7 +34,7 @@ using Groups = std::vector<Group>;
 
 std::size_t maxGuardGroupStates()
 {
-    const auto* setting = std::getenv("GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES");
+    const auto* setting = core::generationOption("partition-max-guard-group-states");
     if (!setting || !*setting) return defaultMaxGuardGroupStates;
     const std::string_view text(setting);
     if (text == "0") return std::numeric_limits<std::size_t>::max();

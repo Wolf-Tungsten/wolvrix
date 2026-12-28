@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-guide/model.hpp"
 #include "transform/grhsim-guide/hot-classification.hpp"
 
@@ -4824,15 +4825,6 @@ HotClassificationBuildResult buildHotClassificationProblem(const Model& model,
     const double r = priors.coreToTscRatio;
 
     // Phase-4 sparse-safe DirectFastPure calibration overrides (defaults in HotPlanBuildOptions).
-    const auto readEnvDouble = [](const char* name, double defVal, double lo, double hi) -> double {
-        if (const char* s = std::getenv(name); s && *s) {
-            char* end = nullptr;
-            const double v = std::strtod(s, &end);
-            if (end && end != s && std::isfinite(v))
-                return std::clamp(v, lo, hi);
-        }
-        return std::clamp(defVal, lo, hi);
-    };
     // Phase-6 P6A-m6b / Phase-7 P7A-m7c: Empirically calibrated rising-carry sparse-safe DirectFastPure floors:
     // - hierarchicalIsland == true (autonomous 1x8 CCD island): 0.55 floor (above XiangShan's 0.45-0.52
     //   half-rate cluster; kills the 2.6x partial-direct explosion while disabling PullGeneration).
@@ -4843,10 +4835,10 @@ HotClassificationBuildResult buildHotClassificationProblem(const Model& model,
                            : (options.cacheGroups >= 4 ? 0.48
                               : (options.cacheGroups >= 2 ? 0.25 : 0.0));
     const double defaultMinDirect = std::max(options.minDirectActProb, topoFloor);
-    const double minDirectProb = readEnvDouble("GRHSIM_HOT_MIN_DIRECT_PROB", defaultMinDirect, 0.0, 1.0);
-    const double tageDamp = readEnvDouble("GRHSIM_HOT_TAGE_DAMP", options.tageBranchDamp, 0.0, 1.0);
-    const double minPlainRemoteToggle = readEnvDouble(
-        "GRHSIM_HOT_PLAIN_REMOTE_TOGGLE", options.minPlainStoreRemoteToggle, 0.0, 1.0);
+    const double minDirectProb = core::generationFraction("hot-min-direct-prob", defaultMinDirect);
+    const double tageDamp = core::generationFraction("hot-tage-damp", options.tageBranchDamp);
+    const double minPlainRemoteToggle = core::generationFraction(
+        "hot-plain-remote-toggle", options.minPlainStoreRemoteToggle);
     const double bPen = priors.branchMispredictTicks * tageDamp;
     const double tSlot = 1.0 * r;
     const double hSlot = 0.5 * r;
@@ -5379,20 +5371,11 @@ HotModeFeedback buildSeedHotFeedback(const Model& model,
     const double tSlot = 1.0 * r;
     const double hSlot = 0.5 * r;
 
-    const auto readEnvDoubleFb = [](const char* name, double defVal, double lo, double hi) -> double {
-        if (const char* s = std::getenv(name); s && *s) {
-            char* end = nullptr;
-            const double v = std::strtod(s, &end);
-            if (end && end != s && std::isfinite(v))
-                return std::clamp(v, lo, hi);
-        }
-        return std::clamp(defVal, lo, hi);
-    };
     const double topoFloorFb = options.hierarchicalIsland ? 0.55
                              : (options.cacheGroups >= 4 ? 0.48
                                 : (options.cacheGroups >= 2 ? 0.25 : 0.0));
     const double defaultMinDirectFb = std::max(options.minDirectActProb, topoFloorFb);
-    const double minDirectProbFb = readEnvDoubleFb("GRHSIM_HOT_MIN_DIRECT_PROB", defaultMinDirectFb, 0.0, 1.0);
+    const double minDirectProbFb = core::generationFraction("hot-min-direct-prob", defaultMinDirectFb);
 
     fb.nodes.resize(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -6373,15 +6356,6 @@ bool parseHexU64(std::string_view text, std::uint64_t& out) noexcept
     return ec == std::errc{} && ptr == text.data() + text.size();
 }
 
-double envBoolFlag(const char* name, bool defaultVal) noexcept
-{
-    const char* v = std::getenv(name);
-    if (!v || !*v)
-        return defaultVal ? 1.0 : 0.0;
-    if (v[0] == '0' && v[1] == '\0')
-        return 0.0;
-    return 1.0;
-}
 } // namespace
 
 bool writeCalMap01(const std::filesystem::path& path, const CalMapData& data)
@@ -6490,14 +6464,35 @@ bool writeRegionCalibration01(const std::filesystem::path& path, const RegionCal
     return static_cast<bool>(out);
 }
 
-bool readRegionCalibration01(const std::filesystem::path& path, RegionCalibrationData& out)
+static bool readRegionCalibration01(const std::filesystem::path& path, RegionCalibrationData& out)
 {
     out = {};
     std::ifstream in(path);
     if (!in)
         return false;
+    auto parseFiniteDouble = [](const std::string& s, double& dst) -> bool {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        const double v = std::strtod(s.c_str(), &end);
+        if (errno != 0 || end == s.c_str() || *end != '\0' || !std::isfinite(v))
+            return false;
+        dst = v;
+        return true;
+    };
+    auto parseStrictU32 = [](const char* s, std::uint32_t& dst) -> bool {
+        if (!s || !*s) return false;
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long v = std::strtoul(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0' || v > UINT32_MAX)
+            return false;
+        dst = static_cast<std::uint32_t>(v);
+        return true;
+    };
     std::string line;
     bool sawMagic = false;
+    bool sawData = false;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
@@ -6513,16 +6508,17 @@ bool readRegionCalibration01(const std::filesystem::path& path, RegionCalibratio
             std::istringstream ss(line.substr(11));
             std::string tok;
             while (ss >> tok) {
-                if (tok.starts_with("semantic="))
-                    parseHexU64(tok.substr(9), out.semanticFingerprint);
-                else if (tok.starts_with("compiler="))
-                    parseHexU64(tok.substr(9), out.compilerFingerprint);
-                else if (tok.starts_with("threads="))
-                    out.sourceThreads = static_cast<std::uint32_t>(std::strtoul(tok.c_str() + 8, nullptr, 10));
-                else if (tok.starts_with("islands="))
-                    out.sourceIslands = static_cast<std::uint32_t>(std::strtoul(tok.c_str() + 8, nullptr, 10));
-                else if (tok.starts_with("ccds="))
-                    out.sourcePhysicalCcds = static_cast<std::uint32_t>(std::strtoul(tok.c_str() + 5, nullptr, 10));
+                if (tok.starts_with("semantic=")) {
+                    if (!parseHexU64(tok.substr(9), out.semanticFingerprint)) return false;
+                } else if (tok.starts_with("compiler=")) {
+                    if (!parseHexU64(tok.substr(9), out.compilerFingerprint)) return false;
+                } else if (tok.starts_with("threads=")) {
+                    if (!parseStrictU32(tok.c_str() + 8, out.sourceThreads)) return false;
+                } else if (tok.starts_with("islands=")) {
+                    if (!parseStrictU32(tok.c_str() + 8, out.sourceIslands)) return false;
+                } else if (tok.starts_with("ccds=")) {
+                    if (!parseStrictU32(tok.c_str() + 5, out.sourcePhysicalCcds)) return false;
+                }
             }
             continue;
         }
@@ -6532,16 +6528,19 @@ bool readRegionCalibration01(const std::filesystem::path& path, RegionCalibratio
             while (ss >> tok) {
                 auto eqPos = tok.find('=');
                 if (eqPos == std::string::npos)
-                    continue;
+                    return false;
                 const std::string_view k(tok.data(), eqPos);
-                const double val = std::max(0.0, std::strtod(tok.c_str() + eqPos + 1, nullptr));
-                if (k == "localNotifyRun") out.priors.localNotifyRunTicks = val;
-                else if (k == "localNotifyLine") out.priors.localNotifyLineTicks = val;
-                else if (k == "boundaryCompare") out.priors.boundaryCompareTicks = val;
-                else if (k == "dispatchCheck") out.priors.dispatchCheckTicks = val;
-                else if (k == "branchMiss") out.priors.branchMissTicks = val;
-                else if (k == "sharedHelper") out.priors.sharedHelperTicks = val;
-                else if (k == "fallbackTable") out.priors.fallbackTableTicks = val;
+                double rawVal = 0.0;
+                if (!parseFiniteDouble(tok.substr(eqPos + 1), rawVal) || rawVal < 0.0)
+                    return false;
+                sawData = true;
+                if (k == "localNotifyRun") out.priors.localNotifyRunTicks = rawVal;
+                else if (k == "localNotifyLine") out.priors.localNotifyLineTicks = rawVal;
+                else if (k == "boundaryCompare") out.priors.boundaryCompareTicks = rawVal;
+                else if (k == "dispatchCheck") out.priors.dispatchCheckTicks = rawVal;
+                else if (k == "branchMiss") out.priors.branchMissTicks = rawVal;
+                else if (k == "sharedHelper") out.priors.sharedHelperTicks = rawVal;
+                else if (k == "fallbackTable") out.priors.fallbackTableTicks = rawVal;
             }
             continue;
         }
@@ -6550,33 +6549,44 @@ bool readRegionCalibration01(const std::filesystem::path& path, RegionCalibratio
         if (line.starts_with("R\t")) {
             std::istringstream ss(line.substr(2));
             std::string kHex, pHex, multS, varS, effS;
-            if (std::getline(ss, kHex, '\t') && std::getline(ss, pHex, '\t') &&
-                std::getline(ss, multS, '\t') && std::getline(ss, varS, '\t') &&
-                std::getline(ss, effS, '\t')) {
-                CalibratedRegion r;
-                if (parseHexU64(kHex, r.stableKey)) {
-                    parseHexU64(pHex, r.parentKey);
-                    r.multiplier = static_cast<float>(std::strtod(multS.c_str(), nullptr));
-                    r.posteriorVariance = static_cast<float>(std::strtod(varS.c_str(), nullptr));
-                    r.effectiveSamples = static_cast<float>(std::strtod(effS.c_str(), nullptr));
-                    std::getline(ss, r.regionName);
-                    out.regions.push_back(std::move(r));
-                }
-            }
+            if (!std::getline(ss, kHex, '\t') || !std::getline(ss, pHex, '\t') ||
+                !std::getline(ss, multS, '\t') || !std::getline(ss, varS, '\t') ||
+                !std::getline(ss, effS, '\t'))
+                return false;
+            CalibratedRegion r;
+            double multD = 0.0, varD = 0.0, effD = 0.0;
+            if (!parseHexU64(kHex, r.stableKey) || !parseHexU64(pHex, r.parentKey) ||
+                !parseFiniteDouble(multS, multD) || !parseFiniteDouble(varS, varD) ||
+                !parseFiniteDouble(effS, effD) || multD <= 0.0 || varD < 0.0 || effD < 0.0)
+                return false;
+            r.multiplier = static_cast<float>(multD);
+            r.posteriorVariance = static_cast<float>(varD);
+            r.effectiveSamples = static_cast<float>(effD);
+            std::getline(ss, r.regionName);
+            out.regions.push_back(std::move(r));
+            sawData = true;
         } else if (line.starts_with("S\t")) {
             std::istringstream ss(line.substr(2));
             std::string multS, confS;
-            if (std::getline(ss, multS, '\t') && std::getline(ss, confS, '\t')) {
-                CalibratedState s;
-                s.multiplier = static_cast<float>(std::strtod(multS.c_str(), nullptr));
-                s.confidence = static_cast<float>(std::strtod(confS.c_str(), nullptr));
-                std::getline(ss, s.stateSymbol);
-                if (!s.stateSymbol.empty())
-                    out.states.push_back(std::move(s));
-            }
+            if (!std::getline(ss, multS, '\t') || !std::getline(ss, confS, '\t'))
+                return false;
+            CalibratedState s;
+            double multD = 0.0, confD = 0.0;
+            if (!parseFiniteDouble(multS, multD) || !parseFiniteDouble(confS, confD) ||
+                multD <= 0.0 || confD < 0.0)
+                return false;
+            s.multiplier = static_cast<float>(multD);
+            s.confidence = static_cast<float>(confD);
+            std::getline(ss, s.stateSymbol);
+            if (s.stateSymbol.empty())
+                return false;
+            out.states.push_back(std::move(s));
+            sawData = true;
+        } else {
+            return false;
         }
     }
-    return sawMagic;
+    return sawMagic && sawData;
 }
 
 bool Model::hasSiliconCalibration() const noexcept
@@ -6792,9 +6802,9 @@ RepCutScenarioTable Model::buildRepCutScenarioTable(const core::Graph& graph,
     }
 
     const bool usePhysical = options.physicalNotifications &&
-                             (envBoolFlag("GRHSIM_REPCUT_PHYSICAL_COST", true) > 0.5);
+                             core::generationFlag("repcut-physical-cost", true);
     const bool useCompanion = options.provisionalCover &&
-                              (envBoolFlag("GRHSIM_REPCUT_COMPANION_COST", true) > 0.5);
+                              core::generationFlag("repcut-companion-cost", true);
     const double trust = std::clamp(options.analyticalTrust, 0.0, 1.0);
     if ((!usePhysical && !useCompanion) || trust <= 0.0)
         return tbl;

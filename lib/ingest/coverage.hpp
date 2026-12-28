@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/generation_options.hpp"
 #include "core/wolvrix.hpp"
 
 #include <cstdlib>
@@ -10,9 +11,9 @@
 namespace wolvrix::lib::ingest {
 
 inline std::string_view moduleCoverage(std::string_view module) {
-    const char* kinds = std::getenv("WOLVRIX_GRHSIM_COVERAGE");
+    const char* kinds = core::generationOption("coverage");
     if (!kinds) return {};
-    const char* filter = std::getenv("WOLVRIX_GRHSIM_COVERAGE_MODULES");
+    const char* filter = core::generationOption("coverage-modules");
     if (!filter) return kinds;
     std::string_view patterns(filter);
     while (!patterns.empty()) {

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -29,7 +30,7 @@ void require(bool ok) {
 #ifdef PARALLEL_MODEL
 // Step 1 waits on lane 1. Step 2 may bypass it, step 3 may not.
 // A join on lane 1 must see both branches, including after recalibration.
-void checkPlan() {
+void checkPlan(const grh_runtime::ScheduleOptions& options) {
     using namespace grh_runtime;
     static_assert(ComputePlan::updatedCost(0, 0) == 1);
     static_assert(ComputePlan::updatedCost(0, 20) == 20);
@@ -85,7 +86,18 @@ void checkPlan() {
          }, 1, 5},
     };
     static constexpr std::uint32_t inputs[] = {0, 2, 1, 4, 3};
-    ThreadPool pool(GRHSIM_SIM_THREADS);
+    ThreadPool pool(GRHSIM_SIM_THREADS, options);
+    const auto& topology = pool.topology();
+    require(topology.ccdCount == GRHSIM_SIM_GROUPS);
+    for (unsigned lane = 0; lane < GRHSIM_SIM_THREADS; ++lane)
+        require(topology.threadCcd[lane] == lane / GRHSIM_SIM_GROUP_CORES);
+    if (!options.pin) require(!topology.valid);
+    if (!topology.valid || GRHSIM_SIM_GROUPS == 1) require(!pool.cacheGroupSize());
+    if (!options.locality) {
+        require(!pool.cacheGroupSize());
+    } else if (topology.valid && GRHSIM_SIM_GROUPS > 1) {
+        require(pool.cacheGroupSize() == GRHSIM_SIM_GROUP_CORES);
+    }
     std::array<std::uint8_t, 18> dst{}, src{};
     dst.fill(1);
     src.fill(2);
@@ -304,10 +316,14 @@ extern "C" void mix(std::uint32_t x, std::uint32_t* y) {
 extern "C" void observe_a(std::uint32_t x) { observedA = observedA * 31 + x; }
 extern "C" void observe_b(std::uint32_t x) { observedB = observedB * 17 + x; }
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
+    GrhSIM_top::RuntimeOptions options;
+    const std::string_view mode = argc > 1 ? argv[1] : "";
+    options.schedule.pin = mode != "unpinned";
+    options.schedule.locality = mode != "flat";
 #ifdef PARALLEL_MODEL
     checkFileOrder();
-    checkPlan();
+    checkPlan(options.schedule);
 #endif
 #if defined(__linux__)
     if (argc == 3) {
@@ -318,13 +334,18 @@ int main(int argc, char**) {
             CPU_ZERO(&mask);
             CPU_SET(cpu, &mask);
             require(sched_setaffinity(0, sizeof(mask), &mask) == 0);
+#ifdef PARALLEL_MODEL
+            grh_runtime::ThreadPool restricted(GRHSIM_SIM_THREADS);
+            require(!restricted.topology().valid && !restricted.cacheGroupSize());
+            require(restricted.topology().ccdCount == GRHSIM_SIM_GROUPS);
+#endif
             break;
         }
     }
     cpu_set_t initialMask;
     require(sched_getaffinity(0, sizeof(initialMask), &initialMask) == 0);
 #endif
-    auto model = std::make_unique<GrhSIM_top>();
+    auto model = std::make_unique<GrhSIM_top>(options);
     model->init();
 #if defined(__linux__)
     cpu_set_t runningMask;
@@ -371,7 +392,7 @@ int main(int argc, char**) {
     }
     model.reset();
     observedA = observedB = 0;
-    model = std::make_unique<GrhSIM_top>();
+    model = std::make_unique<GrhSIM_top>(options);
     model->init();
     // Reach the first calibration during the clocked part of the test.
     for (unsigned i = 0; i < 32768 - 2048; ++i) model->eval();
@@ -465,7 +486,7 @@ int main(int argc, char**) {
                 require(model->backdoor_read_logic(ids.front(), observed) == Status::ok &&
                         observed[0] == sentinel[0]);
                 model.reset();
-                model = std::make_unique<GrhSIM_top>();
+                model = std::make_unique<GrhSIM_top>(options);
                 model->init();
                 std::size_t pos = 0;
                 model->load_snapshot([&](void* p, std::size_t size) {

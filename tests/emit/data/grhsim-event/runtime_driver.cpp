@@ -9,7 +9,14 @@
 
 int main(int argc, char** argv)
 {
-    GrhSIM_top model;
+    GrhSIM_top::RuntimeOptions options;
+    if (argc > 2) {
+        const bool finish = std::string_view(argv[1]) == "finish";
+        options.sample.path = argv[2];
+        options.sample.length = finish ? 5 : 2;
+        options.sample.count = finish ? 1 : 2;
+    }
+    GrhSIM_top model(options);
     model.init();
     model.eval();
     using Wide = unsigned _BitInt(128);

@@ -94,7 +94,10 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     SessionStore session;
     const auto run = [&](std::string_view name, std::initializer_list<std::string_view> args = {}) {
         std::string message;
-        auto pass = transform::makePass(name, {args.begin(), args.size()}, message);
+        std::vector<std::string_view> arguments(args);
+        if (name == "grhsim-partition-skeleton") arguments.push_back("-gen-snapshot=1");
+        if (name == "grhsim-partition-shape") arguments.push_back("-gen-waveform=1");
+        auto pass = transform::makePass(name, arguments, message);
         require(bool(pass), message);
         PassManager manager(PassManagerOptions{.session = &session});
         manager.addPass(std::move(pass));
@@ -316,10 +319,13 @@ void emitModel(const fs::path& dir, int threads, bool all, bool counts, bool fil
     const auto manifest = read(dir / "manifest.json");
     // A previous emission may have left more translation units in this directory.
     for (const auto& file : fs::directory_iterator(dir)) {
-        if (file.path().extension() != ".cpp" ||
+        const auto extension = file.path().extension();
+        if ((extension != ".cpp" && extension != ".hpp") ||
             manifest.find("\"" + file.path().filename().string() + "\"") == manifest.npos)
             continue;
         const auto code = read(file.path());
+        require(code.find("getenv(") == code.npos, "environment lookup in " + file.path().string());
+        if (extension != ".cpp") continue;
         groupedPublications |= code.find("if ((grh_active_mask_") != code.npos;
         const auto binding = code.find("p_compute_event_fast_plan_.bindSources(grh_incoming_, sources);");
         if (binding != code.npos) {
@@ -482,14 +488,16 @@ void execute(const fs::path& dir, int threads, bool sanitize, bool filters = fal
              << "\t"
              << "TSAN_OPTIONS=halt_on_error=1 ./runner > output.txt\n"
              << "\tmv state.txt original.txt\n"
-             << "\tGRHSIM_NO_PIN=1 TSAN_OPTIONS=halt_on_error=1 ./runner resume > replay.txt\n"
+             << "\tTSAN_OPTIONS=halt_on_error=1 ./runner unpinned > replay.txt\n"
              << "\tcmp output.txt replay.txt && cmp original.txt state.txt\n";
     if (threads == 4 && !sanitize)
         makefile << "\t./runner resume one-cpu > single-cpu.txt\n"
                  << "\tcmp output.txt single-cpu.txt && cmp original.txt state.txt\n";
     if (threads == 16)
-        makefile << "\tGRHSIM_LLC_GROUP_SIZE=8 TSAN_OPTIONS=halt_on_error=1 ./runner resume > grouped.txt\n"
-                 << "\tcmp output.txt grouped.txt && cmp original.txt state.txt\n";
+        makefile << "\tTSAN_OPTIONS=halt_on_error=1 ./runner grouped > grouped.txt\n"
+                 << "\tcmp output.txt grouped.txt && cmp original.txt state.txt\n"
+                 << "\tTSAN_OPTIONS=halt_on_error=1 ./runner flat > flat.txt\n"
+                 << "\tcmp output.txt flat.txt && cmp original.txt state.txt\n";
     makefile.close();
     const auto command = "make -C \"" + dir.string() + "\" -f runner.mk -j6 CXX=clang++ check > \"" +
                          (dir / "run.log").string() + "\" 2>&1";
@@ -508,8 +516,6 @@ void execute(const fs::path& dir, int threads, bool sanitize, bool filters = fal
 int main(int argc, char** argv) {
     try {
         checkBytePublications();
-        setenv("WOLVRIX_GRHSIM_SNAPSHOT", "1", 1);
-        setenv("WOLVRIX_GRHSIM_WAVEFORM", "1", 1);
         const bool filters = argc == 2 && std::string_view(argv[1]) == "--filters";
         const auto root = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : WOLVRIX_MT_ARTIFACTS) /
                           (filters ? "grhsim-filter-exec" : "grhsim-multithread-exec");

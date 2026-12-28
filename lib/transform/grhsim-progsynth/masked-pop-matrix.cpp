@@ -177,7 +177,7 @@ void planLocalMaskedPopMatrix(
     partition::LocalStats& stats)
 {
     if (core::detail::firrtlProvenanceEnabled()) return;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_POP_MATRIX", true)) return;
+    if (!core::generationFlag("progsynth-pop-matrix", true)) return;
     if (node.members.size() < 64 || positions.empty()) return;
     if (!isUnguardedPopNode(graph, node, plan)) return;
 

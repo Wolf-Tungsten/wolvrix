@@ -371,7 +371,7 @@ core::PassResult GrhToGrhsimPass::run()
 {
     core::PassResult result;
     Graph* graph = nullptr;
-    const bool phaseTiming = std::getenv("WOLVRIX_SIMPLIFY_PHASE_TIMING") != nullptr;
+    const bool phaseTiming = core::generationFlag("phase-timing");
     const auto timingStart = std::chrono::steady_clock::now();
     auto previousPhase = timingStart;
     const auto phase = [&](const char* name) {

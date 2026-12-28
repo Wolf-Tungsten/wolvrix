@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "effect-census.hpp"
 #include "event-packing-cost.hpp"
 #include "event-semantic-nodes.hpp"
@@ -1742,11 +1743,11 @@ public:
         }
         cost_.reset();
         // Phase-8 P8A-3: Bit-Parallel BoolDiff Joint-Activity Horizontal Cover Merging
-        // Default OFF (opt-in via GRHSIM_P8_JOINT_COVER=1): Wave 8.2 ablation showed
+        // Default OFF (opt-in via -gen-p8-joint-cover=1): Wave 8.2 ablation showed
         // horizontal cross-DAG merges increased task-graph sync edges (+37%) on 8T; kept
         // behind flag for future delta_edges <= 0 guarded research.
         const bool wantJointCover = [] {
-            if (const char* v = std::getenv("GRHSIM_P8_JOINT_COVER"); v && v[0] != '\0') {
+            if (const char* v = core::generationOption("p8-joint-cover"); v && v[0] != '\0') {
                 const std::string_view sv(v);
                 return sv == "1" || sv == "true" || sv == "on";
             }
@@ -2132,7 +2133,7 @@ private:
                 bucket.push_back(u);
             }
         }
-        if (const auto* dbg = std::getenv("GRHSIM_MTASK_DEBUG"); dbg && dbg[0] == '1') {
+        if (core::generationFlag("mtask-debug")) {
             std::fprintf(stderr, "[mtask-dbg-p8a3-cover] pureClusters=%zu edgeMerges=%zu sibMerges=%zu sigMerges=%zu\n",
                          pureClusters, edgeMerges, sibMerges, sigMerges);
         }
@@ -2979,10 +2980,10 @@ std::vector<OperationId> selectPreB3WarSeeds(const Graph& graph, const Schedule&
     if (schedule.cacheGroups <= 1 || schedule.simThreads < 16 || schedule.stateCut ||
         model.sampleCount() == 0 || order.size() < 1024)
         return {};
-    if (const auto* m = std::getenv("GRHSIM_SELECTIVE_NBA_MODE"); m && (std::string_view(m) == "off" || std::string_view(m) == "0"))
+    if (const auto* m = core::generationOption("selective-nba-mode"); m && (std::string_view(m) == "off" || std::string_view(m) == "0"))
         return {};
     std::size_t preBudget = 32;
-    if (const auto* v = std::getenv("GRHSIM_WAR_PRE_BUDGET"); v && v[0] != '\0') {
+    if (const auto* v = core::generationOption("war-pre-budget"); v && v[0] != '\0') {
         char* end = nullptr;
         const auto n = std::strtoull(v, &end, 10);
         if (end && end != v && n <= 1024) preBudget = static_cast<std::size_t>(n);
@@ -2990,7 +2991,7 @@ std::vector<OperationId> selectPreB3WarSeeds(const Graph& graph, const Schedule&
     if (preBudget == 0)
         return {};
     std::size_t preFanout = 16;
-    if (const auto* v = std::getenv("GRHSIM_WAR_PRE_FANOUT"); v && v[0] != '\0') {
+    if (const auto* v = core::generationOption("war-pre-fanout"); v && v[0] != '\0') {
         char* end = nullptr;
         const auto n = std::strtoull(v, &end, 10);
         if (end && end != v && n >= 1 && n <= 4096) preFanout = static_cast<std::size_t>(n);
@@ -3158,7 +3159,7 @@ std::vector<OperationId> selectPreB3WarSeeds(const Graph& graph, const Schedule&
     out.reserve(take);
     for (std::size_t i = 0; i < take; ++i)
         out.push_back(scored[i].writeOp);
-    if (const auto* dbg = std::getenv("GRHSIM_MTASK_DEBUG"); dbg && dbg[0] == '1') {
+    if (core::generationFlag("mtask-debug")) {
         std::fprintf(stderr, "[mtask-dbg-preb3] seeded=%zu/%zu (cands=%zu, cp0=%llu)\n",
                      out.size(), preBudget, scored.size(), static_cast<unsigned long long>(cp0));
     }
@@ -3198,7 +3199,7 @@ struct EventPricing {
     StructuralEventCost* cost() { return structural ? &*structural : nullptr; }
 };
 
-// Wave 13 Pillar 1 (GRHSIM_W13_TREE_SPLIT, default 0): Post-StateCut zero-replication balanced
+// Wave 13 Pillar 1 (-gen-w13-tree-split, default 0): Post-StateCut zero-replication balanced
 // backward-closed splitting of hot monolithic T2 pure expression cones into 2..4 parallel EventNodes
 // inside the SAME CCD island, with strict anti-contraction splitGroup protection.
 std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& schedule,
@@ -3206,22 +3207,14 @@ std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& s
                                            EventNodeOwnership& ownership,
                                            const guide::Model* costModel)
 {
-    auto parseSizeEnv = [](const char* name, std::size_t defVal) -> std::size_t {
-        if (const char* v = std::getenv(name); v && *v) {
-            char* end = nullptr;
-            const unsigned long long parsed = std::strtoull(v, &end, 10);
-            if (end != v && *end == '\0') return static_cast<std::size_t>(parsed);
-        }
-        return defVal;
-    };
-    const std::size_t splitWays = parseSizeEnv("GRHSIM_W13_TREE_SPLIT", 0u);
+    const std::size_t splitWays = core::generationSize("w13-tree-split", 0u);
     if (splitWays < 2 || !schedule.stateCut || !schedule.stateCut->hierarchical)
         return {};
 
     const auto& cut = *schedule.stateCut;
-    const std::size_t minTicks = parseSizeEnv("GRHSIM_W13_TREE_MIN_TICKS", 1500u);
-    const std::size_t maxValues = std::clamp<std::size_t>(parseSizeEnv("GRHSIM_W13_TREE_MAX_VALUES", 8u), 1u, 32u);
-    const std::size_t maxBytes = std::clamp<std::size_t>(parseSizeEnv("GRHSIM_W13_TREE_MAX_BYTES", 128u), 1u, 2048u);
+    const std::size_t minTicks = core::generationSize("w13-tree-min-ticks", 1500u);
+    const std::size_t maxValues = std::clamp<std::size_t>(core::generationSize("w13-tree-max-values", 8u), 1u, 32u);
+    const std::size_t maxBytes = std::clamp<std::size_t>(core::generationSize("w13-tree-max-bytes", 128u), 1u, 2048u);
     const std::size_t maxPerIsland = splitWays >= 4 ? 24u : 12u;
     const bool hasGuide = costModel && costModel->sampleCount() > 0;
 
@@ -3474,7 +3467,7 @@ std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& s
     }
 
     if (totalSplits == 0) return {};
-    if (const char* dbg = std::getenv("GRHSIM_MTASK_DEBUG"); dbg && dbg[0] == '1') {
+    if (core::generationFlag("mtask-debug")) {
         std::fprintf(stderr, "[w13-tree-split] ways=%zu splits=%zu totalEstTicks=%.0f isl=[",
                      splitWays, totalSplits, totalSplitTicks);
         for (std::size_t c = 0; c < numIslands; ++c)

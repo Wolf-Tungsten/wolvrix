@@ -246,7 +246,7 @@ void flushRun(const std::vector<ParsedOrByte>& run, std::string& out, RouteCoale
 
 RouteCoalesceStats coalesceLocalOrBytesInCode(std::string& code) {
     RouteCoalesceStats stats;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_ROUTE_COALESCE", true)) return stats;
+    if (!core::generationFlag("progsynth-route-coalesce", true)) return stats;
     if (code.find(kLocalOrBytePrefix) == std::string::npos) return stats;
 
     std::string rewritten;
@@ -287,7 +287,7 @@ RouteCoalesceStats coalesceLocalOrBytesInCode(std::string& code) {
 
 RouteCoalesceStats coalesceLocalOrBytesInStatements(std::vector<emit::ModelStatement>& statements) {
     RouteCoalesceStats total;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_ROUTE_COALESCE", true)) return total;
+    if (!core::generationFlag("progsynth-route-coalesce", true)) return total;
     if (statements.empty()) return total;
 
     // Pass 1: Coalesce multi-line runs within each individual statement.

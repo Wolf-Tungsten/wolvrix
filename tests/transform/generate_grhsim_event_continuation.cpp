@@ -888,13 +888,11 @@ int main(int argc, char** argv)
 {
     try {
         require(argc == 2, "Expected a path for the generated continuation fixture");
-        // The generated code exercises optimizations disabled in provenance mode.
-        unsetenv("GRHSIM_TRACK_PROVENANCE");
         std::ofstream out(argv[1]);
         out.exceptions(std::ios::failbit | std::ios::badbit);
         // This single-TU fixture bypasses the model writer and has no cluster-specific section.
         out << "#define GRHSIM_LAMBDA_TEXT\n#define GRHSIM_LAMBDA_FRONT\n";
-        out << emit::runtimeHeader << emit::runtimeSource;
+        out << emit::runtimeOptions << emit::runtimeHeader << emit::runtimeSource;
         generate(out, false, false, "MemberWordContinuation");
         generate(out, true, false, "LocalWordContinuation");
         generate(out, true, true, "ObservablePulseContinuation");

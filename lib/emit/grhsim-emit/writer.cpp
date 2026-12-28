@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "emit/grhsim-emit/writer.hpp"
 
 #include "backdoor_runtime_text.hpp"
@@ -470,8 +471,8 @@ void renderHeader(std::ostream& out, const Skeleton& model)
             << model.maxNativeWidth << " bits\"\n#endif\n\n";
     if (model.snapshot) out << "#include <cstddef>\n#include <functional>\n\n";
     if (model.backdoor) out << "#include <span>\n#include <string_view>\n\n";
-    out << "class " << model.className << " {\npublic:\n";
-    if (std::getenv("WOLVRIX_GRHSIM_BINDINGS")) out << "    class Debug;\n";
+    out << runtimeOptions << "\nclass " << model.className << " {\npublic:\n";
+    if (core::generationOption("bindings")) out << "    class Debug;\n";
     if (model.backdoor) {
         out << "    enum class BackdoorStatus : std::uint8_t {\n"
                "        ok, invalid_state_id, wrong_type, wrong_word_count, wrong_phase\n    };\n";
@@ -540,6 +541,7 @@ std::uint64_t snapshotIdentity(const Skeleton& model)
     add(model.className);
     add(std::to_string(model.simThreads));
     add(std::to_string(model.cacheGroups));
+    add(runtimeOptions);
     add(runtimeHeaderFor(model));
     add(runtimeFor(model));
     add(progsynth::kProgsynthRuntimeHeader);
@@ -582,29 +584,11 @@ void renderSnapshot(std::ostream& out, const Skeleton& model)
 void renderDynamicCounts(std::ostream& out, const Skeleton& model)
 {
     const auto impl = model.className + "::Impl::";
-    out << "\nstd::uint64_t " << impl << R"cpp(dynamicCountEnv(const char* key, std::uint64_t fallback)
+    out << "\nvoid " << impl << R"cpp(observeDynamicCounts()
 {
-    if (const auto* text = std::getenv(key)) {
-        std::uint64_t result = 0;
-        const std::string_view value(text);
-        const auto end = value.data() + value.size();
-        const auto parsed = std::from_chars(value.data(), end, result);
-        if (parsed.ec == std::errc{} && parsed.ptr == end) return result;
-    }
-    return fallback;
-}
-
-std::string )cpp" << impl << R"cpp(dynamicCountPath()
-{
-    if (const auto* path = std::getenv("WOLVRIX_GRHSIM_COUNTS_PATH")) return path;
-    return {};
-}
-
-void )cpp" << impl << R"cpp(observeDynamicCounts()
-{
-    const auto stride = std::max(std::uint64_t{1}, grh_count_stride_);
-    if (grh_count_path_.empty() || perf_.evalCount < grh_count_offset_) return;
-    const auto evals = perf_.evalCount - grh_count_offset_;
+    const auto stride = std::max(std::uint64_t{1}, grh_counts_.evalsPerCycle);
+    if (grh_counts_.path.empty() || perf_.evalCount < grh_counts_.offset) return;
+    const auto evals = perf_.evalCount - grh_counts_.offset;
     if (evals % stride != 0) return;
     const auto cycles = evals / stride;
     if (cycles == 0) saveDynamicCounts(".0.bin");
@@ -615,14 +599,14 @@ void )cpp" << impl << R"cpp(observeDynamicCounts()
 
 void )cpp" << impl << R"cpp(saveDynamicCounts(const char* suffix) const noexcept
 {
-    if (grh_count_path_.empty() || perf_.evalCount < grh_count_offset_) return;
-    const auto stride = std::max(std::uint64_t{1}, grh_count_stride_);
-    const auto evals = perf_.evalCount - grh_count_offset_;
+    if (grh_counts_.path.empty() || perf_.evalCount < grh_counts_.offset) return;
+    const auto stride = std::max(std::uint64_t{1}, grh_counts_.evalsPerCycle);
+    const auto evals = perf_.evalCount - grh_counts_.offset;
     if (evals % stride != 0) return;
     const std::uint64_t header[] = {1, grh_count_exec_.size(), evals / stride,
         perf_.evalCount, perf_.totalRoundCount, grh_count_attempts_, grh_count_transitions_};
     try {
-        const auto path = grh_count_path_ + suffix;
+        const auto path = grh_counts_.path + suffix;
         const auto temporary = path + ".tmp";
         if (auto* stream = std::fopen(temporary.c_str(), "wb")) {
             const auto complete =
@@ -681,16 +665,22 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
 {
     out << "#include \"" << internal << "\"\n\n#include <cstdint>\n#include <cstdlib>\n#include <limits>\n#include <new>\n"
         << "#if defined(__linux__)\n#include <sys/mman.h>\n#endif\n";
-    if (model.dynamicCounts) out << "#include <charconv>\n";
     if (model.backdoor) out << "#include <variant>\n";
     out << '\n';
     const auto prefix = model.className + "::";
     // Aggregate initialization avoids Clang's 16-bit constructor-initializer count.
     // Keeping allocation outside the aggregate initializer bounds optimization time.
-    out << prefix << model.className << "()\n{\n"
+    out << prefix << model.className << "() : " << model.className << "(RuntimeOptions{"
+        << (model.dynamicCounts ? ".counts = Impl::default_counts()" : "") << "}) {}\n"
+        << prefix << model.className << "(const RuntimeOptions& options)\n{\n"
         << "    const auto construct = [](void* storage, " << model.className
-        << "& model) __attribute__((noinline)) {\n"
-        << "        return ::new (storage) Impl{.model_ = model};\n"
+        << "& model, [[maybe_unused]] const RuntimeOptions& config) __attribute__((noinline)) {\n"
+        << "        return ::new (storage) Impl{.model_ = model";
+    if (model.simThreads > 1)
+        out << ", .mt_pool_ = grh_runtime::ThreadPool{" << model.simThreads << ", config.schedule}";
+    if (model.sampleState) out << ", .grh_sample_ = grh_sampling::Runtime{config.sample}";
+    if (model.dynamicCounts) out << ", .grh_counts_ = config.counts";
+    out << "};\n"
         << "    };\n"
         << "    constexpr auto alignment = std::align_val_t{alignof(Impl)};\n"
         << "    constexpr bool overAligned = alignof(Impl) > __STDCPP_DEFAULT_NEW_ALIGNMENT__;\n"
@@ -698,7 +688,7 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "    std::size_t mappedBytes = 0;\n"
         << "#if defined(__linux__)\n"
         << "    constexpr std::size_t huge = std::size_t{2} << 20;\n"
-        << "    if (sizeof(Impl) >= huge && !std::getenv(\"GRHSIM_NO_HUGEPAGE\")) {\n"
+        << "    if (sizeof(Impl) >= huge && options.hugePages) {\n"
         << "        const std::size_t alignedSize = ((sizeof(Impl) + huge - 1) / huge) * huge;\n"
         << "        if (alignedSize >= sizeof(Impl) && alignedSize <= std::numeric_limits<std::size_t>::max() - huge) {\n"
         << "            void* raw = ::mmap(nullptr, alignedSize + huge, PROT_READ | PROT_WRITE,\n"
@@ -722,7 +712,7 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "            : ::operator new(sizeof(Impl));\n"
         << "    }\n"
         << "    try {\n"
-        << "        auto* ptr = construct(storage, *this);\n"
+        << "        auto* ptr = construct(storage, *this, options);\n"
         << "        ptr->grh_mapped_bytes_ = mappedBytes;\n";
     if (model.hasStateShadows) out << "        ptr->init_shadow_pools();\n";
     out << "        impl_.reset(ptr);\n"
@@ -744,7 +734,7 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
     if (model.dynamicCounts) {
         out << R"cpp(    if (impl_) {
         impl_->saveDynamicCounts(".latest.bin");
-        if (!impl_->grh_count_path_.empty()) {
+        if (!impl_->grh_counts_.path.empty()) {
             std::fprintf(stderr, "GRHSIM_DISPATCH scanned_words=%llu nonempty_words=%llu eligible_words=%llu "
                                  "event_blocks=%llu event_total=%llu\n",
                          static_cast<unsigned long long>(impl_->grh_count_scanned_words_),
@@ -1145,8 +1135,8 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
                    "#define GRHSIM_GROUP_TEXT(g) [[gnu::section(\".text.grhsim.\" #g)]]\n"
                    "#else\n#define GRHSIM_GROUP_TEXT(g)\n#endif\n";
         if (model.snapshot) headerText.insert(headerText.find("    void beginEval();"), snapshotRuntimeMethod);
-        out << headerText << '\n' << progsynth::kProgsynthRuntimeHeader << '\n';
-        if (model.waveform && std::getenv("WOLVRIX_GRHSIM_DEEP_TRACE")) {
+        out << runtimeOptions << headerText << '\n' << progsynth::kProgsynthRuntimeHeader << '\n';
+        if (model.waveform && core::generationFlag("deep-trace")) {
             constexpr auto pos = waveformRuntimeHeader.find("    struct Pool {");
             static_assert(pos != std::string_view::npos);
             out << waveformRuntimeHeader.substr(0, pos) << waveformNetMethods << waveformRuntimeHeader.substr(pos);
@@ -1160,7 +1150,7 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
         writeFile(output, index, [&](auto& out) { indexHash = renderBackdoorIndex(out, *model.backdoor); }, false);
     }
     if (model.sampleState) {
-        writeFile(output, headers.back(), [&](auto& out) { out << windowRuntimeText; });
+        writeFile(output, headers.back(), [&](auto& out) { out << runtimeOptions << windowRuntimeText; });
         File objects{"sample-objects.tsv"};
         writeFile(output, objects, [&](auto& out) {
             out << "id\tclass\tbits\tleaf_bits\tkey\tname\treason\n";

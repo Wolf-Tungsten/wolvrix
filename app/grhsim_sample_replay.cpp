@@ -47,8 +47,7 @@ bool isState(const replay::Object& object) {
     return object.category == "register" || object.category == "memory";
 }
 
-std::size_t replayThreadCount() {
-    const char* configured = std::getenv("GRHSIM_SAMPLE_REPLAY_THREADS");
+std::size_t replayThreadCount(const char* configured) {
     if (!configured || !*configured) {
         return std::max(1u, std::thread::hardware_concurrency());
     }
@@ -56,7 +55,7 @@ std::size_t replayThreadCount() {
     const auto end = configured + std::char_traits<char>::length(configured);
     const auto parsed = std::from_chars(configured, end, count);
     if (parsed.ec != std::errc{} || parsed.ptr != end || !count || count > 256) {
-        throw std::runtime_error("GRHSIM_SAMPLE_REPLAY_THREADS must be between 1 and 256");
+        throw std::runtime_error("Replay thread count must be between 1 and 256");
     }
     return count;
 }
@@ -424,7 +423,8 @@ const core::Graph& selectGraph(const core::Design& design, std::string_view name
 }
 
 bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
-                   const std::vector<replay::Object>& objects, TraceReader& trace, const std::string& prefix) {
+                   const std::vector<replay::Object>& objects, TraceReader& trace, const std::string& prefix,
+                   std::size_t threadCount) {
     auto counts = openOutput(prefix, ".counts.tsv");
     auto summary = openOutput(prefix, ".summary.tsv");
     auto mismatches = openOutput(prefix, ".mismatches.tsv");
@@ -435,7 +435,6 @@ bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
                "\tcompared_value_phases\tchanged_value_phases\tcompared_state_phases\tchanged_state_phases"
                "\tmismatch_reasons\tmissing_operations\n";
     mismatches << "window_start\tcycle\tphase\tobject_key\tclass\treason\trecorded_writes\treplayed_writes\n";
-    const auto threadCount = replayThreadCount();
     replay::SampleSignatureWriter signatures(prefix, plan.valueCount());
     const auto activityStart = Clock::now();
     replay::SampleActivityPlan activity(graph);
@@ -625,17 +624,18 @@ bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 5 || argc > 6) {
-        std::cerr << "usage: grhsim-sample-replay SIMPLIFY_JSON OBJECTS_TSV TRACE OUTPUT_PREFIX [GRAPH]\n";
+    if (argc < 5 || argc > 7) {
+        std::cerr << "usage: grhsim-sample-replay SIMPLIFY_JSON OBJECTS_TSV TRACE OUTPUT_PREFIX [GRAPH [THREADS]]\n";
         return 2;
     }
     try {
+        const auto threadCount = replayThreadCount(argc == 7 ? argv[6] : nullptr);
         auto design = core::LoadJson().loadFile(argv[1]);
-        const auto& graph = selectGraph(design, argc == 6 ? argv[5] : "");
+        const auto& graph = selectGraph(design, argc >= 6 ? argv[5] : "");
         const auto objects = readObjects(argv[2]);
         TraceReader trace(argv[3]);
         const replay::ReplayPlan plan(graph, objects);
-        return replayWindows(graph, plan, objects, trace, argv[4]) ? 0 : 1;
+        return replayWindows(graph, plan, objects, trace, argv[4], threadCount) ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "grhsim-sample-replay: " << error.what() << '\n';
         return 2;

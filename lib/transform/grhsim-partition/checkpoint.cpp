@@ -141,7 +141,7 @@ private:
 void publishSchedule(Graph& graph, const Schedule& schedule)
 {
     const bool eventTwoLayer = schedule.partitionMode == PartitionMode::EventTwoLayer;
-    if (!schedule.cacheGroups || schedule.simThreads % schedule.cacheGroups || !schedule.simThreads ||
+    if (!schedule.cacheGroups || schedule.cacheGroups > 64 || schedule.simThreads % schedule.cacheGroups || !schedule.simThreads ||
         schedule.simThreads > 256 || (schedule.simThreads > 1 && !eventTwoLayer) ||
         (schedule.mtasks && (schedule.simThreads == 1 || schedule.mtasks->simThreads != schedule.simThreads)))
         throw std::invalid_argument("Invalid stage-two simulation thread configuration");
@@ -543,7 +543,7 @@ Schedule readSchedule(const Graph& graph)
     if (reader.nextIs(topologyMarker)) {
         reader.next();
         result.cacheGroups = reader.size();
-        if (!result.cacheGroups || !reader.nextIs(threadsMarker))
+        if (!result.cacheGroups || result.cacheGroups > 64 || !reader.nextIs(threadsMarker))
             throw std::invalid_argument("Invalid cache topology");
     }
     if (reader.nextIs(threadsMarker)) {

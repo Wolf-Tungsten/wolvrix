@@ -2,6 +2,7 @@
 #define WOLVRIX_TRANSFORM_HPP
 
 #include "core/diagnostics.hpp"
+#include "core/generation_options.hpp"
 #include "core/logging.hpp"
 #include "core/wolvrix.hpp"
 
@@ -166,6 +167,9 @@ namespace wolvrix::lib::core
         const std::string &name() const noexcept { return name_; }
         const std::string &description() const noexcept { return description_; }
         void setName(std::string name) { name_ = std::move(name); }
+        void setGenerationOptions(std::shared_ptr<const GenerationOptions> options) {
+            generation_ = std::move(options);
+        }
 
     protected:
         std::vector<Graph*> graphs(bool sourceOrder = false) const;
@@ -289,6 +293,7 @@ namespace wolvrix::lib::core
         void clearContext() { context_ = nullptr; }
 
         std::string id_;
+        std::shared_ptr<const GenerationOptions> generation_;
         std::string name_;
         std::string description_;
         InputValidator inputValidator_ = nullptr;

@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "reconstruct.hpp"
 #include "shape-internal.hpp"
 #include "../constant_index.hpp"
@@ -70,8 +71,8 @@ class Reconstruction {
     Code schedule;
     std::map<std::string, std::pair<std::string, std::size_t>> pools;
     std::size_t slots = 0;
-    bool coverage = std::getenv("WOLVRIX_GRHSIM_COVERAGE");
-    bool nets = std::getenv("WOLVRIX_GRHSIM_NETS");
+    bool coverage = core::generationOption("coverage");
+    bool nets = core::generationOption("nets");
 
     struct Missing : std::runtime_error { using std::runtime_error::runtime_error; };
 
@@ -98,7 +99,7 @@ class Reconstruction {
     Operations replay;
     Cone history;
     Code update, historyMembers, fillHistory;
-    bool keepHistory = std::getenv("WOLVRIX_GRHSIM_HISTORY");
+    bool keepHistory = core::generationFlag("history");
 
     // History is opt-in. Require a closed set of deterministic registers with
     // input-derived clocks. Read all operands before committing any updates.
@@ -606,7 +607,7 @@ class Reconstruction {
     }
 
     void findSites() {
-        if (const auto* specs = std::getenv("WOLVRIX_GRHSIM_FSMS")) {
+        if (const auto* specs = core::generationOption("fsms")) {
             std::istringstream list(specs);
             for (std::string spec; std::getline(list, spec);) {
                 const auto cut = spec.find('=');
@@ -639,8 +640,8 @@ class Reconstruction {
     }
 
     void findNets() {
-        std::istringstream options(std::getenv("WOLVRIX_GRHSIM_NETS"));
-        const bool hidePrivate = std::getenv("WOLVRIX_GRHSIM_HIDE_UNDERSCORE") != nullptr;
+        std::istringstream options(core::generationOption("nets"));
+        const bool hidePrivate = core::generationFlag("hide-underscore");
         Code patterns;
         for (std::string pattern; std::getline(options, pattern);) patterns.push_back(pattern);
         std::vector<bool> matched(patterns.size());

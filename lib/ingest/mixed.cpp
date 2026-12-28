@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "mixed.hpp"
 #include "core/attributes.hpp"
 #include "dialect/grh/builders.hpp"
@@ -40,6 +41,7 @@ namespace {
 // See firrtl.cpp.  The switch is sampled once per process so the default
 // path pays only the branch in each timer constructor and no clock calls.
 bool stageProfileEnabled() noexcept {
+    if (core::GenerationScope::current()) return core::generationFlag("ingest-profile");
     static const bool enabled = [] {
         const char* value = std::getenv("WOLVRIX_FIRRTL_INGEST_PROFILE");
         return value && value[0] && value[0] != '0';
@@ -169,7 +171,10 @@ public:
         workers_.reserve(count);
         try {
             for (std::size_t index = 0; index < count; ++index)
-                workers_.emplace_back([this] { run(); });
+                workers_.emplace_back([this, options = core::GenerationScope::current()] {
+                    const core::GenerationScope scope(options);
+                    run();
+                });
         } catch (...) {
             {
                 std::lock_guard lock(mutex_);
@@ -290,11 +295,11 @@ void Transaction::error(std::string message, const ModuleSignature* signature) {
 std::filesystem::path Transaction::write(std::string_view contents, std::string_view extension) {
     if (directory_.empty()) {
         static std::atomic<uint64_t> sequence{0};
-        directory_ = std::filesystem::temp_directory_path() / "wolvrix-ingest-transactions" /
+        const auto* scratch = core::generationOption("ingest-transaction-dir");
+        const auto root = scratch ? std::filesystem::path(scratch)
+                                  : std::filesystem::temp_directory_path() / "wolvrix-ingest-transactions";
+        directory_ = root /
             (std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(sequence++));
-        if (const char* scratch = std::getenv("WOLVRIX_INGEST_TRANSACTION_DIR"); scratch && *scratch) {
-            directory_ = std::filesystem::path(scratch) / directory_.filename();
-        }
         std::filesystem::create_directories(directory_);
     }
     const auto path = directory_ / (std::to_string(file_++) + std::string(extension));

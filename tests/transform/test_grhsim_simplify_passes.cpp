@@ -65,6 +65,24 @@ bool run(Design& design, std::string_view name, std::initializer_list<std::strin
     return result.changed;
 }
 
+void checkSimplifyOptions()
+{
+    std::string error;
+    const auto parse = [&](std::string_view pass, std::initializer_list<std::string_view> arguments) {
+        error.clear();
+        return transform::makePass(pass, arguments, error);
+    };
+    constexpr auto hold = "grhsim-simplify-p8-hold";
+    require(parse(hold, {"-h1=0", "-h23=1", "-max-overrides=4"}) != nullptr, "valid hold options rejected");
+    require(!parse(hold, {"-zero-cmp-only=0"}) && error.find("-zero-cmp-only") != std::string::npos,
+            "accepted obsolete hold option");
+    require(!parse(hold, {"-max-overrides=5"}), "accepted excessive hold depth");
+    require(!parse(hold, {"-h23=1", "-h23=0"}), "accepted duplicate hold option");
+    require(parse("grhsim-simplify-wordmatch", {"-mode=safe", "-sharing=private"}) != nullptr,
+            "valid wordmatch options rejected");
+    require(!parse("grhsim-simplify-wordmatch", {"-mode=invalid"}), "accepted unknown wordmatch mode");
+}
+
 void checkArithmeticPrefixes()
 {
     Design design;
@@ -2027,6 +2045,7 @@ void checkFixedPointInterface()
 int main()
 {
     try {
+        checkSimplifyOptions();
         checkArithmeticPrefixes();
         checkElimination();
         checkPackedRegisters();

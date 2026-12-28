@@ -4,6 +4,8 @@
 #include "transform/grhsim-emit/skeleton.hpp"
 
 #include <cstddef>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace wolvrix::lib::transform::progsynth {
@@ -97,8 +99,9 @@ struct ArrayLoopOptStats {
 // Optimize unrolled contiguous row-OR and masked/guarded state-array update loops
 // in generated compute_node_* / p_compute_batch_* functions using out-of-line
 // AVX-512 runtime kernels (0 AVX-512 intrinsics emitted in model TUs).
-// Controlled by env `GRHSIM_PROGSYNTH_ARRAY_LOOP` (default ON; `0` disables).
-ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functions);
+// Controlled by `-gen-progsynth-array-loop` (default ON; `0` disables).
+ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functions,
+                                        const std::unordered_set<std::string>& bytePools = {});
 
 } // namespace wolvrix::lib::transform::progsynth
 

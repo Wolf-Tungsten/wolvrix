@@ -137,7 +137,6 @@ struct RegionCalibrationData {
 };
 
 bool writeRegionCalibration01(const std::filesystem::path& path, const RegionCalibrationData& data);
-bool readRegionCalibration01(const std::filesystem::path& path, RegionCalibrationData& out);
 
 struct SiliconCalibrationOptions {
     double minMultiplier = 0.5;

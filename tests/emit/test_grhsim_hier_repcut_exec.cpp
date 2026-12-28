@@ -446,8 +446,11 @@ extern "C" void hrc_maybe_throw(std::uint32_t boom, std::uint32_t x) {
     if (boom) throw std::runtime_error("intentional_dpi_throw_" + std::to_string(x));
 }
 
-int main() {
-    auto model = std::make_unique<GrhSIM_top>();
+int main(int argc, char** argv) {
+    GrhSIM_top::RuntimeOptions options;
+    if (argc == 2 && std::string(argv[1]) == "split")
+        options.schedule.dispatch = grh_runtime::ScheduleOptions::Dispatch::Split;
+    auto model = std::make_unique<GrhSIM_top>(options);
     model->init();
     model->eval();
 
@@ -492,7 +495,6 @@ int main() {
     }
     std::printf("steady sum_a=%08x sum_b=%08x\n", model->sum_a, model->sum_b);
 
-    // 5. Exception safety: trigger DPI throw mid-eval and confirm NO barrier deadlock!
     bool caught = false;
     try {
         model->clk = 0;
@@ -504,6 +506,15 @@ int main() {
         caught = (std::string(e.what()).find("intentional_dpi_throw_") != std::string::npos);
     }
     require(caught, "expected DPI exception was not propagated");
+    model->boom = 0;
+    model->active_a = 0;
+    model->active_b = 0;
+    model->data = 0x13579bdfu;
+    model->clk = 0;
+    model->eval();
+    model->clk = 1;
+    model->eval();
+    std::printf("post_resume sum_a=%08x sum_b=%08x\n", model->sum_a, model->sum_b);
     std::puts("exception_caught=1");
     return 0;
 }
@@ -766,7 +777,6 @@ int main() {
 struct EmitConfig {
     std::string hierFlag = "-state-cut";
     bool strictHier = true;
-    bool useEnvHier = false;
 };
 
 void emitDesign(
@@ -777,8 +787,6 @@ void emitDesign(
     const EmitConfig& cfg,
     bool verifyStructural,
     int hierIslands = 0) {
-    if (hierIslands > 0) setenv("GRHSIM_HIER_ISLANDS", std::to_string(hierIslands).c_str(), 1);
-    else unsetenv("GRHSIM_HIER_ISLANDS");
     ingest::IngestRequest request;
     request.sources.push_back({ingest::SourceLanguage::SystemVerilog, svPath, "test"});
     request.tops = {"top"};
@@ -791,7 +799,13 @@ void emitDesign(
     SessionStore session;
     const auto run = [&](std::string_view name, std::initializer_list<std::string_view> args = {}) {
         std::string message;
-        auto pass = transform::makePass(name, {args.begin(), args.size()}, message);
+        std::vector<std::string_view> arguments(args);
+        arguments.push_back("-gen-snapshot=1");
+        arguments.push_back("-gen-waveform=1");
+        const auto islands = "-gen-hier-islands=" + std::to_string(hierIslands);
+        if (hierIslands > 0) arguments.push_back(islands);
+        if (!cfg.hierFlag.empty()) arguments.push_back("-gen-hier-repcut=1");
+        auto pass = transform::makePass(name, arguments, message);
         require(bool(pass), "makePass(" + std::string(name) + "): " + message);
         PassManager manager(PassManagerOptions{.session = &session});
         manager.addPass(std::move(pass));
@@ -815,7 +829,7 @@ void emitDesign(
         {"-in-memory", "-partition-mode=event-two-layer", "-capacity=1", countArg, groupArg, "-threads-dpi=all"});
     run("grhsim-partition-coarsen", {"-in-memory"});
 
-    if (threads > 1 && !cfg.useEnvHier && !cfg.hierFlag.empty()) {
+    if (threads > 1 && !cfg.hierFlag.empty()) {
         run("grhsim-partition-merge", {"-in-memory", "-same-activity", "-exact-wake-sources", cfg.hierFlag});
     } else {
         run("grhsim-partition-merge", {"-in-memory", "-same-activity", "-exact-wake-sources"});
@@ -900,7 +914,6 @@ void emitDesign(
                 header.find("StateCutPlan") != header.npos,
                 "strictHier: emitted header missing StateCutPlan / HierStateCutPlan (silent fallback!)");
     }
-    unsetenv("GRHSIM_HIER_ISLANDS");
 }
 
 struct TsanToolchain {
@@ -1077,6 +1090,8 @@ void runBarrierStressSuite(const fs::path& root, const EmitConfig& cfg) {
         emitDesign(svPath, dir, threads, groups, cfg, /*verifyStructural=*/false);
         buildAndRun(dir, drvPath, threads, "");
         require(readFile(dir / "out_normal.txt") == goldenOut, label + ": barrier stress output mismatch vs 1T!");
+        buildAndRun(dir, drvPath, threads, "split");
+        require(readFile(dir / "out_split.txt") == goldenOut, label + ": split wakeup mismatch vs 1T!");
         std::cerr << "[PASS] BarrierStress (T6: empty-island, parked-wake, exception, 640-epoch) " << label << " (TSan 0-race)\n";
     }
 }
@@ -1148,6 +1163,77 @@ void runP8NonCanonWidthsSuite(const fs::path& root, const EmitConfig& cfg, bool 
     }
 }
 
+void runSenderMask256UnitTest(const fs::path& root) {
+    const fs::path dir = root / "sendermask_256t";
+    fs::create_directories(dir);
+    const fs::path src = dir / "test_sendermask.cpp";
+    const fs::path bin = dir / "test_sendermask";
+    std::string hdrText = readFile(root / "barrier_4t_c2" / "grhsim_top_runtime.hpp");
+    const std::string needle = "#define GRHSIM_SIM_THREADS ";
+    const auto pos = hdrText.find(needle);
+    require(pos != std::string::npos, "missing GRHSIM_SIM_THREADS define in runtime header");
+    const auto eol = hdrText.find('\n', pos);
+    hdrText.replace(pos, eol - pos, "#define GRHSIM_SIM_THREADS 256");
+    writeFile(dir / "rt256.hpp", hdrText);
+
+    writeFile(src, R"CPP(
+#include "rt256.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+int main() {
+    static_assert(sizeof(grh_runtime::SenderMask) == 32, "256T SenderMask must be 4 x uint64_t");
+    using M = grh_runtime::SenderMask;
+    M a{};
+    assert(!static_cast<bool>(a));
+    assert(grh_runtime::senderMaskPopcount(a) == 0);
+    const std::vector<unsigned> testBits = {0U, 1U, 63U, 64U, 65U, 127U, 128U, 191U, 192U, 254U, 255U};
+    for (unsigned b : testBits) a.set(b);
+    assert(static_cast<bool>(a));
+    assert(grh_runtime::senderMaskPopcount(a) == 11);
+    for (unsigned b : testBits) assert(a.test(b));
+    assert(!a.test(2U) && !a.test(129U) && !a.test(253U));
+
+    M b{};
+    b.set(64U);
+    b.set(255U);
+    M inter = a & b;
+    assert(grh_runtime::senderMaskPopcount(inter) == 2);
+    assert(inter.test(64U) && inter.test(255U) && !inter.test(0U));
+
+    M merged{};
+    merged |= a;
+    merged |= b;
+    assert(grh_runtime::senderMaskPopcount(merged) == 11);
+
+    std::uint8_t list0[256]{};
+    const unsigned n0 = grh_runtime::expandSenderMask(a, 0U, list0);
+    assert(n0 == testBits.size());
+    for (unsigned i = 0; i < n0; ++i) assert(list0[i] == testBits[i]);
+
+    std::uint8_t listR[256]{};
+    const unsigned nR = grh_runtime::expandSenderMask(a, 130U, listR);
+    assert(nR == testBits.size());
+    assert(listR[0] == 191U);
+    assert(listR[1] == 128U);
+    std::vector<unsigned> sorted(listR, listR + nR);
+    std::sort(sorted.begin(), sorted.end());
+    assert(sorted == testBits);
+    std::puts("[PASS] SenderMask 256T boundary bits (0..255) & ring rotation verified!");
+    return 0;
+}
+)CPP");
+    const auto& tc = detectTsanToolchain(root);
+    const std::string cmd = "\"" + tc.cxx + "\" -std=c++20 -O2 " + tc.baseFlags +
+                            " -DWOLVRIX_GRHSIM_WAVEFORM=0 -I\"" + dir.string() +
+                            "\" -I\"" WOLVRIX_MT_FST_INCLUDE "\" \"" + src.string() +
+                            "\" -pthread -o \"" + bin.string() + "\"";
+    require(std::system(cmd.c_str()) == 0, "SenderMask 256T test failed to compile");
+    require(std::system(bin.string().c_str()) == 0, "SenderMask 256T test failed at runtime");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1166,12 +1252,6 @@ int main(int argc, char** argv) {
             else if (arg.starts_with("--hier-flag=")) cfg.hierFlag = std::string(arg.substr(12));
         }
 
-        unsetenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
-        setenv("WOLVRIX_GRHSIM_WAVEFORM", "1", 1);
-        setenv("WOLVRIX_GRHSIM_SNAPSHOT", "1", 1);
-        unsetenv("WOLVRIX_GRHSIM_NETS");
-        if (!cfg.hierFlag.empty()) setenv("GRHSIM_HIER_REPCUT", "1", 1);
-        else unsetenv("GRHSIM_HIER_REPCUT");
 
         const fs::path root =
             fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : WOLVRIX_MT_ARTIFACTS) / "grhsim-hier-repcut-exec";
@@ -1182,6 +1262,7 @@ int main(int argc, char** argv) {
         runBarrierStressSuite(root, cfg);
         runP8Bit63RearmSuite(root, cfg, testGeom);
         runP8NonCanonWidthsSuite(root, cfg, testGeom);
+        runSenderMask256UnitTest(root);
         std::cerr << "=== ALL PHASE-7/8 HIERARCHICAL REPCUT DIRECTED TESTS PASSED ===\n";
         return 0;
     } catch (const std::exception& error) {

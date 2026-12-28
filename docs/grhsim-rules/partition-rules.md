@@ -71,7 +71,7 @@
 
 ## 分图指导模型
 
-`grhsim-guide` 将只读模型交给分图会话。接口以图内值 ID 查询 `chg(v)`、`tru(c)`，以运算 ID 查询 `need(o)`，另提供静态发射分量 `size(o)`。画像和预定义来源使用同一位串接口。P-26、P-27 以完整的 `need` 判断同活动。
+`grhsim-guide` 将只读模型交给分图会话。接口以图内值 ID 查询 `chg(v)`、`tru(c)`，以运算 ID 查询 `need(o)`，另提供静态发射分量 `size(o)`。生产分图只使用当前图：默认零样本，也可选择预定义来源。外部画像仅用于模型单元测试，不能作为生成输入。P-26、P-27 以完整的 `need` 判断同活动。
 
 事件两层分图在有样本时按规范边沿域折算 Compute 运算的 `need`。`K=1` 使用 Z1 运算域。`K>1` 使用 B1 后簇的实际事件域，从原始活动重新归集，B3 的候选和最终统计复用同一份折算。分图统计 `event_guide` 的 `samples` 是相位数，`operations` 是 Compute 运算数，`raw_need_hits` 和 `folded_need_hits` 分别是折算前后逐运算 `need` 置位数之和。`box_executed_ops` 对各箱成员的折算需求取并，以置位数乘成员数后求和，计入同箱陪跑。`cross_box_notifications` 对普通 Compute 跨箱值累加 `popcount(chg(v)) × 不同读箱数`。这两个数量按来源位串作估计，窗口内可有多次实际调度轮次。零样本时省略此项。
 
@@ -85,11 +85,11 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 
 标量、数组与锁存读口在地址等操作数之外还接收目标状态的改值。边沿读箱先读后写，当相位 `p` 的写口改变状态时，此项活动对读口记在严格晚于 `p` 的本窗第一个命中。对可同相位续轮的 `⊤` 读箱，该活动记在 `p`。写口只由同状态其他写者的改值唤醒。预定义来源对其他写口的 `fire AND enable AND mask` 取并。画像的 `.state.signatures.bin` 仅记录声明的同相位初、终值是否不同；单写者可排除自身，多写者以声明级变化近似其他写口的通知。画像没有同相位内逐写口来源与先后关系，多写口对写口的需求按最早可用命中估计。自读写箱的读需求由箱内对应读口提供。
 
-状态签名按声明运算的序列化序号寻址。未采集的状态保守地按全活跃处理。使用旧画像进行含状态访问的事件折算时，须从原采样重放生成这份旁表。各族签名所附的 `.signatures.windows.tsv` 指明独立采样窗。仅有签名而没有窗索引的输入按一个连续窗解释。相较 R28，`raw_need_hits` 仍按全部显式操作数的原始签名汇总；`folded_need_hits` 与由其推导的箱内执行数采用上述活动来源。
+状态签名按声明运算的序列化序号寻址。未采集的状态保守地按全活跃处理。各族签名所附的 `.signatures.windows.tsv` 指明独立采样窗。仅有签名而没有窗索引的输入按一个连续窗解释。相较 R28，`raw_need_hits` 仍按全部显式操作数的原始签名汇总；`folded_need_hits` 与由其推导的箱内执行数采用上述活动来源。
 
 可重新激活的边沿调用（`eventDriven=true` 且 `procKind` 为非 `initial`）把条件在命中相位的 `tru(callCond)` 后移至本窗下一个命中相位，计入调用自身需求。例如相位 1、4、7 命中，运算在相位 2 有活动，则将需求记在 4。若调用条件只在相位 4 命中时为真，重新激活记在 7。若相位 7 属于新窗口，前一窗的重新激活在窗尾丢弃。
 
-### 画像来源
+### 画像来源（仅测试夹具）
 
 | 查询 | 定义 |
 | --- | --- |
@@ -101,7 +101,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
 签名按窗口、周期、相位连续排列，窗首无前相位。执行频率为 `popcount(need(A))/N`，合并唤醒频率为 `popcount(need(A) OR need(B))/N`，只因 A 唤醒而 B 陪跑的相位数为 `popcount(need(A) AND NOT need(B))`，守卫内频率为 `popcount(need(A) AND tru(c))/N`。例如在 8 相位中，`01100100`、`00100101` 共同活动 2 相位，两方各独有 1 相位，合并共唤醒 4 相位。
 
 - **旁表** 同一前缀下的 `.signatures.bin`、`.need.signatures.bin`、`.tru.signatures.bin` 使用相同相位数。值和运算使用化简检查点中的序列化顺序。按 `kind`、`width` 查询的 `.size.tsv` 由 `make write_grhsim_sample_size` 独立生成。
-- **缺省** `-source=profile` 且无前缀时发布零样本模型，查询把每条记录视作在一个虚拟相位中活动，分量为 1。有前缀时，零签名表示采样窗口内始终为 0，缺席的键按全窗活动处理。
+- **缺省** 未指定来源时发布零样本模型，查询把每条记录视作在一个虚拟相位中活动，分量为 1。测试夹具中的零签名表示采样窗口内始终为 0，缺席的键按全窗活动处理。
 - **代码位置** `lib/transform/grhsim-guide/passes.cpp` · `makeGuideModelPass`、`GuideModelPass::run`；`lib/transform/grhsim-guide/model.cpp` · `Model::load`、`Model::executionFrequency`、`Model::mergedWakeFrequency`、`Model::companionCycles`、`Model::guardedExecutionFrequency`；`lib/transform/grhsim-guide/size.cpp` · `emissionSizeWidth`、`estimateEmissionSize`。
 
 ### 预定义来源 v0
@@ -147,7 +147,7 @@ Z1 为效果运算给出自身事件，为纯运算给出读者需求事件。�
   | 容量 | `-capacity=N` 取 `1…INT64_MAX`，`partition.py`、`emit.py`、`reference.py --capacity`、`GRHSIM_EVENT_PARTITION_CAPACITY` 缺省均为 12,288，直接调用 pass 的默认容量为 64。发布版 `bin/grhsim` 的 `partition_model` 对任意模拟线程数统一采用容量 64、复制预算 0.10、精确唤醒源与同活动合并。整机 staged 入口的 `--max-supernode-nodes` 省略时用 12,288，显式值为 `1…2147483647`。根 Make 的 `xs_grhsim` 和 `xs_firrtl_grhsim` 共用 `GRHSIM_EVENT_PARTITION_CAPACITY`，默认 12,288，`event-two-layer` 模式默认 1。检查点容量 0 在 `Schedule::capacityLimit()` 解释为 `size_t` 上限。 |
   | 同源容量豁免 | `-unbounded-same-source`、`--unbounded-same-source`、整机 `--event-staged-unbounded-same-source` 默认关。`GRHSIM_PARTITION_UNBOUNDED_SAME_SOURCE` 默认 `0`，取 `1` 转发。只放宽初始同源合并。 |
   | 精确唤醒源 | `-exact-wake-sources`、`--exact-wake-sources`、整机 `--event-staged-exact-wake-sources` 默认关。`GRHSIM_PARTITION_EXACT_WAKE_SOURCES` 默认 `0`，取 `1` 开启。 |
-  | 同源数据相邻 | `-same-source-adjacent` 默认关，GRHSIM 驱动读取 `GRHSIM_PARTITION_SAME_SOURCE_ADJACENT`（默认 `0`，取 `1` 开启）。只在精确唤醒源模式下为初始同源合并增加直接数据依赖条件。 |
+  | 同源数据相邻 | `-same-source-adjacent` 默认关，Make 显式转发 `GRHSIM_PARTITION_SAME_SOURCE_ADJACENT`（默认 `0`，取 `1` 开启）。只在精确唤醒源模式下为初始同源合并增加直接数据依赖条件。 |
 
   `minDecodeRows=8` 是阶段一的标注及校验门槛，恰满 8 行即够。事件模式的 `formEventNodes` 筛除未进入 Compute 或需求事件为 `∅` 的行，保留至少一行的原子语义族，过滤后每个活跃族进入 P-22。旧模式按完整候选族接收。直接解码 pass 支持 `-top=NAME`、正整数 `-threads=N`，扫描串行。选图依次取显式名称、图模式已选图、设计的全部顶层，仅有一图时回退到该图。GRHSIM Python 驱动在化简循环后调用一次，早于化简校验、检查点、`grhsim-guide` 和定锥。无专用 Make 变量。
 - **例子** `i:u3` 的 `eq(i,0)` 到 `eq(i,7)` 标为族 0，重复比较保留原运算。八个入族比较同属一个效果区间且族的操作数生产者都先于最早成员时，同入一个权重为 1 的解码节点。原子性检查失败时逐个按普通组合单元分图。`pack` 容量为 2，Compute 拓扑序为 `[a,b,c,call,d,e]` 时，三个组合箱分别为 `[a,b]`、`[c]`、`[d,e]`，另建调用节点。
@@ -204,7 +204,7 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
   | 候选合法 | 搬移原件、更新 owner 与两侧权重。整趟后按原单位序重填成员。只从非 External 组合消费者收集操作数边，External 组合运算也可作为生产者。剔除节点内边，来自其他组合节点的多条操作数边各计入度。按最小就绪原节点号拓扑排序，只排非空组合节点。 |
   | `legacy` 且固定代价为 0 | 沿用初始节点的唤醒源。其余模式和代价组合先清空唤醒源，再逐成员将指纹按位或进新 owner，精确模式则取并集。 |
 
-- **参数** `-capacity=N` 默认 64。`-unbounded-same-source` 的容量豁免只用于初始同源合并。`-inline-capacity` 默认关，Make 和 GRHSIM Python 驱动用 `GRHSIM_PARTITION_INLINE_CAPACITY=1` 启用。开启时，检验搬移后目标节点的容量，对已同节点的合格生产者免计 1，并随搬移更新两侧容量。`GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE=1` 可在 P-26 合并时按本步的私有性、可移动性和效果区间条件预留目标容量。
+- **参数** `-capacity=N` 默认 64。`-unbounded-same-source` 的容量豁免只用于初始同源合并。`-inline-capacity` 默认关，Make 和 GRHSIM Python 驱动用 `GRHSIM_PARTITION_INLINE_CAPACITY=1` 启用。开启时，检验搬移后目标节点的容量，对已同节点的合格生产者免计 1，并随搬移更新两侧容量。`-gen-partition-activity-reserve-private=1` 可在 P-26 合并时按本步的私有性、可移动性和效果区间条件预留目标容量。
 - **免计条件** 生产者是单结果纯组合运算，结果为无形状二态 Logic，所有使用都来自同一纯组合 Compute 运算。端口、外部实例端口、声明符号和阶段可见值保留计量。覆盖 S-16 的同宽同符号 ≤64 位复制，以及 S-14 的 >64 位标量拼接或按位非被唯一静态切片吸收的子集。切片限 ≤64 位无形状二态、位段完全在源内，拼接要求单一操作数覆盖全段，按位非要求输入覆盖全段。含固定点的效果区间和其他依赖局部事实的改写保留计量。
 - **例子** `A:[t=xor(a,b)]`、`B:[v=and(t,c)]`，同区间且仅 `v` 接输出 → `B:[t,v]`，空 A 随分区压实移除。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionGraph`、`PrivateProducers`、`uniqueConsumer`、`privateProducerMerge`、`fitsCapacity`、`RebuildCombinational`、`includeSources`；`lib/transform/grhsim-partition/cones.cpp` · `classifyCones`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`。
@@ -233,15 +233,14 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
   | 条件 | 结果 |
   | --- | --- |
   | `legacy`（默认） | 使用指纹时，任一侧某通道占位 `>56` 则拒绝。令 `extra=WL*U(R,L)+WR*U(L,R)`，`saved` 是被右节点引用的不同左节点结果数，第三方仍读取也计。`overlap` 为交集与并集之比，指纹用四通道置位和，精确模式用集合大小，并集空取 1，`F=0` 时忽略这一项。无值边时，`F=0` 保留边界，`F>0` 允许进入同一严格正收益判据 `B*saved+F*overlap>W*extra`。 |
-  | `adjacent` 或 `graph`，任一侧没有画像命中或未指定画像 | 使用指纹时，任一侧某通道占位 `>56` 则拒绝。令 `l=U(L,R)`、`r=U(R,L)`，相同唤醒源键时 `l=r=0`。共同频次 `b=min(max(U(L,∅)−l,0),max(U(R,∅)−r,0))`，精确模式等于交集大小。用 `l,r,b` 计算下述共同判据。 |
-  | `adjacent` 或 `graph`，两侧均有画像命中，零执行也算命中 | 每侧取私有搬移后成员命中的旧节点 ID 去重，合并后取并集。画像给出每旧节点执行率 `p=executions/N`。两侧共有、左独有、右独有 ID 的未命中率为 `mC,mL,mR`，各为组内 `∏(1−p)`，空组取 1。同一旧 ID 同时命中两侧，不同旧 ID 的边际执行事件按独立估算，输入计数不包含它们的共现次数。令 `b=1−mC+mC*(1−mL)*(1−mR)`、`l=mC*(1−mL)*mR`、`r=mC*mL*(1−mR)`，用下述共同判据。此分支允许某通道超过 56 位。 |
-  | `equal` | 跳过相邻及图邻居代价收缩，压实初始分组、私有并入和拓扑重建的结果，按开关执行 `TopoMinCut`。拒绝画像，仍解析代价参数。 |
+  | `adjacent` 或 `graph` | 使用指纹时，任一侧某通道占位 `>56` 则拒绝。令 `l=U(L,R)`、`r=U(R,L)`，相同唤醒源键时 `l=r=0`。共同频次 `b=min(max(U(L,∅)−l,0),max(U(R,∅)−r,0))`，精确模式等于交集大小。用 `l,r,b` 计算下述共同判据。 |
+  | `equal` | 跳过相邻及图邻居代价收缩，压实初始分组、私有并入和拓扑重建的结果，按开关执行 `TopoMinCut`。仍解析代价参数。 |
   | `semantic` | `grhsim-partition-merge` 建立每个 Compute 运算到语义根的归属。定序、状态写合法化完成后，`grhsim-partition-order` 沿合法顺序把完整语义节点装入调度超节点。每个语义节点占一个容量单位。 |
   | `pack` | 使用 P-01 的拓扑装箱和 P-03 的效果建组，跳过 `SameActivity`、`PrivateProducers`、`RebuildCombinational`、`AdjacentCost`、`GraphCost`、`CompactPartition`、`TopoMinCut` 和 `SplitActivity`。分图驱动跳过指导模型及签名加载。复制预算按 0 处理，定序后跳过 P-11、P-12。 |
 
   **两层分区（`semantic`）**。第一层按逆拓扑序确定每个运算所属的语义根。对单结果纯组合运算和状态读，逐个检查其结果的用途。若所有用途都是同一效果区间内已归入同一根的表达式读者，且结果对端口和其他阶段均不可见，就把生产者也归入该根。操作数重复或表达式内部分叉后汇合都可满足此条件。调用和可观察的输出保留语义边界。合法的解码族以及同一状态同一事件门的写口各自作为语义整体。此层独立于 `K`。
 
-  **装箱前度一收缩实验。** `GRHSIM_SEMANTIC_DEGREE_ONE` 默认 `off`。`strict` 或 `coarse` 在 NBA 剥离与合法定序后对完整语义根按唯一数据后继和唯一数据前驱做一遍逆序、一遍正序的收缩。顺序校验使用数据、状态、外部效果和终止提交约束的并集。普通组合簇不能吸收可观察、跨阶段、解码、外部效果或不动点成员。一入度候选保留普通外部输入，纯计算向标量寄存器写移动时，其外部用途均须是目标写的 data 操作数。重拓扑后，DP 按每簇所含的原始语义根计容量。`strict` 每箱至多为 `K`，`coarse` 允许已有超 `K` 的簇单独成箱，保存并复核实际根数。`GRHSIM_SEMANTIC_DEGREE_ONE_RAW_MAX` 可单独限制新增簇的原始运算总数。
+  **装箱前度一收缩实验。** `-gen-semantic-degree-one` 默认 `off`。`strict` 或 `coarse` 在 NBA 剥离与合法定序后对完整语义根按唯一数据后继和唯一数据前驱做一遍逆序、一遍正序的收缩。顺序校验使用数据、状态、外部效果和终止提交约束的并集。普通组合簇不能吸收可观察、跨阶段、解码、外部效果或不动点成员。一入度候选保留普通外部输入，纯计算向标量寄存器写移动时，其外部用途均须是目标写的 data 操作数。重拓扑后，DP 按每簇所含的原始语义根计容量。`strict` 每箱至多为 `K`，`coarse` 允许已有超 `K` 的簇单独成箱，保存并复核实际根数。`-gen-semantic-degree-one-raw-max` 可单独限制新增簇的原始运算总数。
 
   例如，`t = a ^ b` 分别供 `left = t & t` 和 `right = ~t` 使用，两支汇入 `out = left | right`。仅导出 `out` 时，四个运算同属一个 node。若还导出 `left`，则出现两个可观察结果。此时 `t` 单独成根供两方读取，`left` 保留自己的根，`right` 仍归入 `out`。
 
@@ -255,15 +254,14 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
   | 控制 | 入口与默认 |
   | --- | --- |
   | 模式 | `-partition-mode=MODE` 默认 `legacy`。独立驱动 `--partition-mode`、整机 `--event-staged-partition-mode` 默认 `None`，`GRHSIM_PARTITION_MODE` 默认空，缺省省略转发。 |
-  | 拓扑最小割 | `-topo-mincut` 默认关。GRHSIM 驱动读取 `GRHSIM_PARTITION_TOPO_MINCUT`，设为 `1` 时启用。 |
-  | 折叠容量 | `-inline-capacity` 默认关，环境和 Make 的 `GRHSIM_PARTITION_INLINE_CAPACITY=1` 启用。相邻／图边收缩的容量计合并后节点，装箱容量计整个箱，均按 P-04 的条件对已内化的生产者免计 1。沿用原有收益权重、最小割目标及并列判据。 |
-  | 表达式容量 | 环境和 Make 的 `GRHSIM_PARTITION_EXPRESSION_CAPACITY=1` 启用，默认关。使用 P-04 私有搬移及 P-05 代价收缩、最小割装箱的容量记账。组合生产者结果只有一个 SSA 操作数位置读取、没有端口、阶段可见或声明符号用途，且读者与生产者均为可移动、非固定点的 Pure Compute 单结果运算，结果均为无数组形状的 ≤64 位二态 Logic，原单位处于同一 P-05 效果区间时，该生产者在两端同节点才免计 1。该口径优先于 `-inline-capacity`，允许任意满足这些条件的运算种类。初始同源、P-26、定序后的写组容量继续以原成员权重计量。 |
-  | 画像 | `-partition-profile=PATH` 默认空，独立驱动 `--partition-profile`、整机 `--event-staged-partition-profile` 默认 `None`，`GRHSIM_PARTITION_FREQUENCY_PROFILE` 默认空。只允许 `adjacent`、`graph`。文件为空白分隔的头 `evals N` 与 `opOrdinal nodeId executions` 行，`N>0`，序号 `opOrdinal` 按 `graph.operations()` 从 1 起，不超过图内运算总数且不得重复，`nodeId` 是 32 位无符号旧节点 ID，`0≤executions≤N`，同一 ID 的执行率须相同。 |
-  | 容量及代价 | `K` 见 P-01。`legacy` 的 `B/F/W` 默认 `4/0/1`。零样本 `event-two-layer` 同时启用收缩、`-exact-wake-sources` 和 `-same-activity` 时，单线程采用 `8/160/1`，多线程采用 `8/96/1`。其余非 `legacy` 配置采用 `8/40/1`。显式传入的 `-fixed-cost`（含 0）优先。`-boundary-cost=N`、`-wake-cost=N` 为正整数，`-fixed-cost=N` 为非负整数，三者上限 `INT64_MAX`。`--boundary-cost` 和整机 `--event-staged-boundary-cost` 默认 `None`，`GRHSIM_PARTITION_BOUNDARY_COST` 默认空。`--fixed-cost` 与整机 `--event-staged-fixed-cost` 默认 0，只有非零值转发。香山专用及 ROB 包装读取 `GRHSIM_PARTITION_FIXED_COST`，默认为 0。`legacy` 分图 pass 缺省 `-fixed-cost` 时也读取该环境变量，`0` 或未设时关闭无值边收缩，`1` 用最小正进入代价启用，显式 pass 参数优先。无外围 `wake-cost` 入口。 |
+  | 拓扑最小割 | `-topo-mincut` 默认关。Make 显式转发 `GRHSIM_PARTITION_TOPO_MINCUT`，设为 `1` 时启用。 |
+  | 折叠容量 | `-inline-capacity` 默认关，参数和 Make 的 `GRHSIM_PARTITION_INLINE_CAPACITY=1` 启用。相邻／图边收缩的容量计合并后节点，装箱容量计整个箱，均按 P-04 的条件对已内化的生产者免计 1。沿用原有收益权重、最小割目标及并列判据。 |
+  | 表达式容量 | 参数 `-gen-partition-expression-capacity=1` 或 Make 的 `GRHSIM_PARTITION_EXPRESSION_CAPACITY=1` 启用，默认关。使用 P-04 私有搬移及 P-05 代价收缩、最小割装箱的容量记账。组合生产者结果只有一个 SSA 操作数位置读取、没有端口、阶段可见或声明符号用途，且读者与生产者均为可移动、非固定点的 Pure Compute 单结果运算，结果均为无数组形状的 ≤64 位二态 Logic，原单位处于同一 P-05 效果区间时，该生产者在两端同节点才免计 1。该口径优先于 `-inline-capacity`，允许任意满足这些条件的运算种类。初始同源、P-26、定序后的写组容量继续以原成员权重计量。 |
+  | 容量及代价 | `K` 见 P-01。`legacy` 的 `B/F/W` 默认 `4/0/1`。零样本 `event-two-layer` 同时启用收缩、`-exact-wake-sources` 和 `-same-activity` 时，单线程采用 `8/160/1`，多线程采用 `8/96/1`。其余非 `legacy` 配置采用 `8/40/1`。显式传入的 `-fixed-cost`（含 0）优先。`-boundary-cost=N`、`-wake-cost=N` 为正整数，`-fixed-cost=N` 为非负整数，三者上限 `INT64_MAX`。`--boundary-cost` 和整机 `--event-staged-boundary-cost` 默认 `None`，`GRHSIM_PARTITION_BOUNDARY_COST` 默认空。`--fixed-cost` 与整机 `--event-staged-fixed-cost` 默认 0，只有非零值转发。香山专用及 ROB 包装读取 `GRHSIM_PARTITION_FIXED_COST`，默认为 0。`legacy` 分图 pass 默认固定代价为 0，`0` 或未设时关闭无值边收缩，`1` 用最小正进入代价启用，显式 pass 参数优先。无外围 `wake-cost` 入口。 |
 - **例子** 两个已进入 `AdjacentCost` 的相邻组合节点各有 17 个成员，唤醒指纹相同且未超过饱和限制，没有跨节点值边，此时 `overlap=1`、`extra=0`、`saved=0`。`F=0` 保留两节点，`F=1` 在其他合法条件通过时收缩为一节点。相邻 `[and(a,b)]` 和 `[mux(a,b,c)]` 的三源互异且指纹无碰撞时，`overlap=2/3`、`extra=1`、`saved=0`，`F=1` 仍保留两节点。
   `TopoMinCut` 输入为三个相邻单运算节点 `A、B、C`，`A` 的同一结果被 `B、C` 读取，`B` 的结果只被 `C` 读取。容量为 2 时，`[A] [B,C]` 的跨箱值数为 1，`[A,B] [C]` 为 2，所以输出 `[A] [B,C]`。容量为 1 时，输出 `[A] [B] [C]`，`A` 的结果只计 1 次，合计为 2。
   表达式容量开启时，若 `A` 产出 `xor(a,b)`，`B` 产出 `and(A,c)` 并独占 `A` 的结果，合法合并后 `[A,B]` 的容量用量为 1，仍含两个运算。合格边数及日程末尾已内化的边数写入分图诊断。
-- **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`partitionGraph`、`AdjacentCost`、`adjacentCostMerge`、`validCostPair`、`profitable`、`profitableLegacyMerge`、`sourceOverlap`、`sourceWeight`、`staticFrequency`、`saturatedSources`、`localValueEdges`、`PartitionProfile::PartitionProfile`、`PartitionProfile::owner`、`PartitionProfile::frequency`、`mergeProfiles`、`profitableCostMerge`、`fitsCapacity`、`GraphCost`、`CompactPartition`、`TopoMinCut`、`topoMinCutMerge`、`graphCostMerge`、`CandidateGraph::CandidateGraph`、`CandidateGraph::rank`、`CandidateGraph::prepare`、`CandidateGraph::contract`、`Owners::find`、`Owners::join`、`sortUnique`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `defaultFixedCost`、`costPartitionFixedCost`。
+- **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`partitionGraph`、`AdjacentCost`、`adjacentCostMerge`、`validCostPair`、`profitable`、`profitableLegacyMerge`、`sourceOverlap`、`sourceWeight`、`staticFrequency`、`saturatedSources`、`localValueEdges`、`profitableCostMerge`、`fitsCapacity`、`GraphCost`、`CompactPartition`、`TopoMinCut`、`topoMinCutMerge`、`graphCostMerge`、`CandidateGraph::CandidateGraph`、`CandidateGraph::rank`、`CandidateGraph::prepare`、`CandidateGraph::contract`、`Owners::find`、`Owners::join`、`sortUnique`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `defaultFixedCost`、`costPartitionFixedCost`。
 
 ### P-06 在运算数预算内复制或吸收小生产者
 
@@ -271,7 +269,7 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 - **R-06b 即时任务参数隔离**　在同一复制预算内，若一个廉价表达式恰有两个使用槽，一个是有条件的边沿即时任务实参，另一个是写口或廉价运算，则可把该表达式和仅供它使用的窄标量寄存器读复制给任务。至少需一个这样的读，复制成员满足 A1 的可复制性要求。排除延迟显示、无条件任务、任务结果和跨阶段使用。例 `s = add(read(r),inc)` 同时送写数据和输出任务，复制后写侧保留 `s`，仅在任务侧求 `add(read(r),inc)` 的副本。原有共享输入和唤醒条件保持。重建事件分析后，两个读都必须在原位写之前完成。不能只依据能到达任务就移动上游生产者。
 - **单运算读口**　允许门控写口的全部 Compute 槽及 Gate、Top 纯组合读者接收窄读副本。例中 `write(fire,r,r,d,r)` 依次使用事件、使能、数组下标、数据、掩码。槽 0 不参与，目标内其余三个 `r` 共用同一副本。按 A2 和 A3 预演归属分组，保留原写组号与组内使能共享。仍排除跨相位、解码族、同源目标及其他外部用途。
-- **消融开关**　`GRHSIM_PARTITION_SCALAR_STATE_READ_LOCALIZATION=0` 关闭标量读本地化，恢复两用定址数组读优先。默认开启。
+- **消融开关**　`-gen-partition-scalar-state-read-localization=0` 关闭标量读本地化，恢复两用定址数组读优先。默认开启。
 - **预算例外**　正 epsilon 且本地化开启时，单运算的合格标量读或定址数组读可在余量为零时继续扫描。通过上述事件、私有锥及边界消除检查后，若至多一个固定读者且副本组数为 1～7，直接读状态替代读发布槽，免扣预算。普通组合锥仍受剩余预算约束。例如三个不同门控消费者可保留一处原读并复制两份。
 - **例子**　`t = xor(a,b)` 同时供主时钟写口 `write(fire,en,t)` 和异域读者使用。复制后写口读 `write(fire,en,xor_copy(a,b))`，异域读者读 `t`。第一个操作数是事件资格，第二个是使能，第三个是写数据。
 - **做什么** 用消费者内的局部运算替代可获益的跨节点传值。部分接收时保留生产者，全部接收时移入一个原件并撤去生产者节点。
@@ -289,8 +287,8 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 - **分组前复制** `splitSharedValues` 在粗化之后、`InitialCombinational` 之前运行。生产值须恰有两个不同的 Compute 组合读者，且无状态写、调用、端口、具名边界或其他阶段用途。生产者是可复制的单结果纯组合运算，生产者与读者均排除解码族成员。沿操作数向上纳入仅由当前锥内的一个运算读取的合格上游。锥与两读者须在同一效果区间，整个锥最多 4 个运算。按原单位序选候选，原件供较早的读者，副本供较晚的读者。若复制会使已拆开的值再次共享，则跳过相关候选。后续由 P-04 判断是否合并，预算按新增运算计。
 
-- **参数** `-epsilon` 为 `[0,1]` 内有限数，默认 0，预算为 `epsilon × 复制前图内运算总数`。`epsilon=0` 跳过变换。驱动使用显式 `--duplicate-epsilon` 或 `--event-staged-duplicate-epsilon`，缺省读 `GRHSIM_PARTITION_DUPLICATE_EPSILON`。LogPerf 显式传 0。驱动可通过 `GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS` 覆盖成员上限。直接 duplicate 的 `-max-members=4`、`-boundary-cost=4` 为正整数，`-fixed-cost=4`、`-wake-cost=1` 可为 0。这些整数参数上限为 `INT64_MAX`，由 `grhsim-partition-duplicate` 独立解析，外部同名分图代价只传给 `grhsim-partition-merge`。`-decisions-output` 默认空。驱动用 `GRHSIM_PARTITION_DUPLICATE_DECISIONS=1` 或 `partition.py run --duplicate-decisions` 开启决定表，写出 `duplicate-decisions.csv`。`GRHSIM_TRACK_PROVENANCE` 的来源处理见开关清单。
-- **分组前参数** `GRHSIM_PARTITION_SPLIT_SHARED=1` 启用，默认关。拆分的克隆继承原运算及其结果的指导记录。独立的分图频率画像要求关闭此拆分。`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET` 取 `[0,1]` 内有限数，默认 `0.01`。预算基数为复制前图内运算总数。`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS=1` 请求输出候选锥大小统计，可与拆分开关独立使用。
+- **参数** `-epsilon` 为 `[0,1]` 内有限数，默认 0，预算为 `epsilon × 复制前图内运算总数`。`epsilon=0` 跳过变换。驱动使用显式 `--duplicate-epsilon` 或 `--event-staged-duplicate-epsilon`。LogPerf 显式传 0。驱动可通过 `duplicate-max-members=N` 覆盖成员上限。直接 duplicate 的 `-max-members=4`、`-boundary-cost=4` 为正整数，`-fixed-cost=4`、`-wake-cost=1` 可为 0。这些整数参数上限为 `INT64_MAX`，由 `grhsim-partition-duplicate` 独立解析，外部同名分图代价只传给 `grhsim-partition-merge`。`-decisions-output` 默认空。驱动用 `partition.py run --duplicate-decisions` 开启决定表，写出 `duplicate-decisions.csv`。`-gen-track-provenance` 的来源处理见开关清单。
+- **分组前参数** `-gen-partition-split-shared=1` 启用，默认关。拆分的克隆继承原运算及其结果的指导记录。`-gen-partition-split-shared-budget` 取 `[0,1]` 内有限数，默认 `0.01`。预算基数为复制前图内运算总数。`-gen-partition-split-shared-census=1` 请求输出候选锥大小统计，可与拆分开关独立使用。
 - **例子** `P:[v=and(a,b)]` 的两个合格消费者 `D1,D2` 各读一次 `v`，也各自读取 `a,b`。分组前有至少一个运算的预算时，保留 D1 对 `v` 的读取，并将 D2 的读取改到 `v2=and(a,b)`。如果进入分组后的复制步骤，默认代价得收益 16、代价 1，新增工作不超预算时 → 低编号 D1 接收原 `v`，D2 得副本，清空 P。
 - **代码位置** `lib/transform/grhsim-partition/duplicate.cpp` · `splitEventWriteData`、`splitSharedValues`、`cloneProducer`、`cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`duplicateScore`、`absorb`、`census`、`duplicateAgenda`、`DuplicateProducers`、`duplicateGraph`、`duplicateProducer`；`lib/transform/grhsim-partition/partition.cpp` · `addSource`、`sourceWeight`、`buildBoundaries`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `DuplicateOptions`、`Schedule::capacityLimit`。
 
@@ -600,7 +598,7 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 ### P-21 按参数数目选择系统任务描述符表
 
-- **即时参数延后求值**　仅在内存划分会话显式设置 `WOLVRIX_GRHSIM_ACCUMULATE_BANK=1` 时复制私有图。设置同前缀的 `BINDINGS`、`NETS`、`HISTORY` 或 `COVERAGE` 时禁用。仅处理单事件门、无结果、使能非常量的即时边沿任务，排除延迟显示、初始和结束过程。操作数 0 为触发脉冲，1 为使能，2 起为数据。逆拓扑移除所有用途均进入此类数据或已证明计数反馈的无符号二态标量赋值、加、除、按位与或、归约或和选择。保留共享输入及非分组状态读，记录原参数次序和逐项类型。私有图不导出为检查点。
+- **即时参数延后求值**　仅在内存划分会话显式设置 `-gen-accumulate-bank=1` 时复制私有图。设置同前缀的 `BINDINGS`、`NETS`、`HISTORY` 或 `COVERAGE` 时禁用。仅处理单事件门、无结果、使能非常量的即时边沿任务，排除延迟显示、初始和结束过程。操作数 0 为触发脉冲，1 为使能，2 起为数据。逆拓扑移除所有用途均进入此类数据或已证明计数反馈的无符号二态标量赋值、加、除、按位与或、归约或和选择。保留共享输入及非分组状态读，记录原参数次序和逐项类型。私有图不导出为检查点。
 
 - **做什么** `PlanStorageAndScopes` 为参数较多的系统任务选择静态来源表、运行时池基址和调用方提供的参数描述符缓冲区。少量参数逐一构造 `arg`。
 - **何时适用** 任务名去掉一个前导 `$` 后须在 E-16 的支持列表内，`procKind` 须允许发射（`final` 被拒绝）。计数为操作数槽 2 起的数据个数加 `sim::kLiteralFormat` 的存在位。运行时格式操作数已在数据区间，FIRRTL `printf` 降成的 `write` 使用字面量属性，空字面值也计一项。
@@ -716,7 +714,7 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 - **是否合法** 保护外部效果和原子解码族，保留效果区间及已有容量限制。若两个单元之间还有经过第三个单元的依赖路径，收缩会造成环，候选不适用。完整调度仍由 `grhsim-partition-verify` 独立复核归属、依赖顺序、状态读写、效果和边界。
 - **私有生产者预留** 可为初始分图中满足 P-04 源节点、唯一读者节点和效果区间条件的外来运算保留容量。目标成员签名须一致，且源节点签名混杂或与目标签名不同，这些生产者无法在 P-26 内化。按运算原权重计预留，合并时将双方的预留计入容量并合计转给新节点。P-04 仍按实际节点和容量执行。
 - **值不值** 逐位相同的签名表示两边在相同相位活动，预计陪跑为零。合法候选无条件应用。
-- **参数** 直接调用 `grhsim-partition-merge` 时默认关，staged 脚本与 Make 默认开。脚本用 `--same-activity` 或 `--no-same-activity`，整机 staged 入口用 `--event-staged-same-activity` 或 `--no-event-staged-same-activity`，Make／环境用 `GRHSIM_PARTITION_SAME_ACTIVITY`（默认 1，设为 0 关闭）。签名提供样本，零样本模型下跳过。`GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE` 缺省为 0，设为 1 开启私有生产者预留。
+- **参数** 直接调用 `grhsim-partition-merge` 时默认关，staged 脚本与 Make 默认开。脚本用 `--same-activity` 或 `--no-same-activity`，整机 staged 入口用 `--event-staged-same-activity` 或 `--no-event-staged-same-activity`，Make用 `GRHSIM_PARTITION_SAME_ACTIVITY`（默认 1，设为 0 关闭）。签名提供样本，零样本模型下跳过。`-gen-partition-activity-reserve-private` 缺省为 0，设为 1 开启私有生产者预留。
 - **统计** 记录本步前后的节点数、Compute 直接相连且 `need` 相同的运算对数、初始同节点对数及本步归并对数。终轮按节点对去重，依次归入保护节点、内部签名混杂、跨效果区间、超容量、扣除预留后超容量或存在替代路径。开启预留时单独输出对应的拒绝数。
 - **例子** A 产出 `v`，B 读取 `v`，两者的 `need` 都是 `00101100`，合法时同处一个单元。若 A 至 B 还经过 C，则须保留能使 C 正确定序的边界。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`sameActivityMerge`、`CandidateGraph::prepare`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`。
@@ -726,14 +724,14 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 - **改什么** 对每个现有组合单元按 `need` 逐位相等分组。把成员少于下限的组并入成员数最大的组，并列时取原成员序最先出现的组。至少保留两个组才可拆分，每个运算及其 SSA 定义和使用沿用原身份。
 - **是否合法** 仅拆分由纯运算或状态读构成的普通组合单元。原子解码族与效果节点受保护，子组保留父单元的效果区间。同一父单元的子组按 SSA 跨组依赖构图，遇环拒绝拆分。完整调度由 `grhsim-partition-verify` 检查。
 - **值不值** 以各组成员 `need` 的逐位或为组的预计活动。对每个成员，累计拆分前后少掉的预计活动相位数乘 `size(o)`，得到加权陪跑节省。额外进入按各子组活动相位数之和减父单元活动相位数计，系数 `w_entry=40`。传递按不同 `(值, 目标子组)` 对计数，乘 `popcount(chg(v))`，系数 `w_value=8`。父单元内生产的值计所有新增跨组对，其他 Compute 单元生产的值只计第二个及后续目标子组。`w_guard=1`，此动作增加的守卫数为零。节省严格大于代价时应用。
-- **参数** `grhsim-partition-merge -split-activity` 默认关，`-split-activity-min-members=N` 默认 4，取正整数。`partition.py`、`emit.py` 用 `--split-activity` 和 `--split-activity-min-members`，整机 staged 入口用 `--event-staged-split-activity` 和 `--event-staged-split-activity-min-members`。Make／环境用 `GRHSIM_PARTITION_SPLIT_ACTIVITY=1` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS`。零样本模型下跳过。
+- **参数** `grhsim-partition-merge -split-activity` 默认关，`-split-activity-min-members=N` 默认 4，取正整数。`partition.py`、`emit.py` 用 `--split-activity` 和 `--split-activity-min-members`，整机 staged 入口用 `--event-staged-split-activity` 和 `--event-staged-split-activity-min-members`。Make用 `GRHSIM_PARTITION_SPLIT_ACTIVITY=1` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS`。零样本模型下跳过。
 - **统计** 同活动合并开启时，在 P-26 完成后汇总内部签名数分布和拆分候选，P-27 执行时另记判据为正的候选及实际拆分的单元与成员数。
 - **例子** 在下限为 4 时，成员数为 10、7、2 的三个签名组先折成 12、7 两组，再按依赖和判据决定是否落地。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`splitActivity`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`。
 
 ### P-28 聚合事件效果节点
 
-- **分组上限**　`GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES` 默认 32，正整数覆盖上限，0 取消上限。此限制只作用于跨状态的同守卫效果根。按 `(writerOrder, operation.index)` 排序，规范化恒等拷贝并合并相邻重复守卫。按事件和完整有序元组分桶，元组须含 1～8 个有效非常量守卫，按根序分块独立判环。`[en, reset]` 可与相同元组合并，不能与 `[reset, en]` 合并。`[1'b1, reset]` 整根排除。原始 `same_guard` 分布仍按写口统计。
+- **分组上限**　`-gen-partition-max-guard-group-states` 默认 32，正整数覆盖上限，0 取消上限。此限制只作用于跨状态的同守卫效果根。按 `(writerOrder, operation.index)` 排序，规范化恒等拷贝并合并相邻重复守卫。按事件和完整有序元组分桶，元组须含 1～8 个有效非常量守卫，按根序分块独立判环。`[en, reset]` 可与相同元组合并，不能与 `[reset, en]` 合并。`[1'b1, reset]` 整根排除。原始 `same_guard` 分布仍按写口统计。
 
 - **做什么**　`event-two-layer` 先归并同状态同事件写口，再把不同状态间同事件、同规范且非常量守卫的写组按确定顺序分成至多 32 个状态一组，最后按效果顺序归并相邻的同事件同条件调用。同状态写口归并和调用归并不受该状态数上限影响。常量守卫（包括规范根为 `constant` 的 `1'b0` 和 `1'b1`）不参与跨状态写组归并，但同状态同事件写口仍归并。每个跨状态子组独立执行依赖环检查和合并。仅由写节点使用、且只读取本节点所写状态的操作数私有锥整体归入。按 P-02 判定相位使用，Output 本地重算保留该锥的 Compute 私有性，实际跨相位发布仍使该值对外可见。效果成员的共同自身事件作为 v2 节点行的 `sn_event`。
 - **例子**　状态 `q` 和 `r` 的写口共用动态输入守卫 `en` 且事件相同，会跨状态归并；守卫为 `1'b1` 时保留两个写节点。`q` 上多个同事件写口即使共用常量守卫 `1'b1`，仍按 `writerOrder` 归并到同一写节点。`q <= q + 1` 的 `read(q)` 和加法归入 `q` 的写节点，即使顶层端口也在 Output 读取 `q`。`q <= r + 1` 中读取其他状态 `r` 的整条私有锥保留在写节点外。
@@ -789,7 +787,7 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 - **零样本结构唤醒**　设置 `GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 时，按 `activityOperands` 提取簇外非常量输入，写入和调用的事件资格单独判定。另计状态读取、存在簇外写口的状态、边沿调用的重新激活和输入采样。值与状态分开标识，重复来源计一次。设区间的外部唤醒源并集为 U，发码大小合计为 S，未估价运算按 1 计。代价为 `B × 外发值数 + |U| × (F + W × S)`。每个源等权。向左扩窗纳入生产簇时，从 U 移除该簇提供的值，加入其外部唤醒源。如果仍有箱外或跨相位读者，第一项继续收取发布代价。显式发布收益限制可叠加。有样本时按指导成本计算。
 - **例子**　两个单独的写口各有一个独立使能，共享一条写数据，各计 4 单位工作。共同唤醒省一次进入，两个独立唤醒各增加 4 单位陪跑。没有内化值且 `W=1` 时，`F=7` 选分箱，`F=9` 选合箱。
-- **零样本发布收益实验**　生成时设置 `GRHSIM_PARTITION_REQUIRE_PUBLICATION_SAVING=1`，让零样本 B3 的多簇候选须比逐簇单独装箱至少少发布一个值。一个值的所有 Compute 读者均进入区间且无跨阶段需求时，计一个收益。两个独立写者会分箱。若一个生产者供两个独立写者读取，容量允许时仍会考察包含三者的完整区间。该开关缺省为 0。有样本的 B3 继续使用指导成本。开启实验后，统计 `event_packing.publication_saving` 记录逐簇装箱的发布值数、被拒区间数，以及同一输入按原判据和实验判据分别得到的箱数、多簇箱数、没有内化发布值的多簇箱数和内化值总数。
+- **零样本发布收益实验**　生成时设置 `-gen-partition-require-publication-saving=1`，让零样本 B3 的多簇候选须比逐簇单独装箱至少少发布一个值。一个值的所有 Compute 读者均进入区间且无跨阶段需求时，计一个收益。两个独立写者会分箱。若一个生产者供两个独立写者读取，容量允许时仍会考察包含三者的完整区间。该开关缺省为 0。有样本的 B3 继续使用指导成本。开启实验后，统计 `event_packing.publication_saving` 记录逐簇装箱的发布值数、被拒区间数，以及同一输入按原判据和实验判据分别得到的箱数、多簇箱数、没有内化发布值的多簇箱数和内化值总数。
 - **做什么**　B3 在 B2 全序上动态规划连续区间。簇的重量为所属第一层语义节点数。区间总重量不超过容量 `K >= 1`，单个重量超过 `K` 的 B1 簇独占一箱。接受同事件域的连续区间，四类边收缩后仍无环，箱内效果成员的自身事件一致，箱外事件保持不变。零样本代价为 `C(i,j) = B * external_values(i,j) + F`，其中 `B`、`F` 取 `boundaryCost`、`fixedCost`，前者乘该箱向其他箱或阶段发布的去重 Compute 值数。各值最后一个 Compute 读者进入当前区间时扣去其发布成本，需要跨阶段发布的值始终计入。所有 `need` 相同，陪跑代价为零。比较累计代价，平局取箱数少者。缺省发布代价 8，进入代价 40。
 - **有指导的成本**　`K>1` 且预定义或画像模型有样本时，令区间的 `R` 为簇内各成员折算需求的按位或，用 `|X|` 表示置位数。区间成本为 `B × Σ外发值 |chg(v)| + F × |R| + W × (无条件分量 × |R| + Σ守卫分量 × |R AND tru(c)|)`。三项使用相同采样窗，公共分母可以省去。一次外发值发布按值计一次。进入开销按命中相位数计，`W` 使用 `wakeCost`，缺省为 1。对所有合法装箱方案，独立各簇本身的执行成本总和固定，比较总执行成本等价于比较额外陪跑。B3 的候选只含同域簇，事件放宽成本为零。
 - **守卫分量**　运算按指导模型的 `size(op)` 计费。写口与调用按实际使能或条件的 `tru(c)` 计费，条件检查记一次无条件工作。带掩码写口的非零测试在使能为真时计费，主体按使能与掩码非零的交集计费。写口已估价的 `size` 含条件检查，单位回退值用于未估价效果的主体。数组地址有效性及最终写值是否改变均随采样变化，静态分量中按有效地址路径估计。预装箱簇内使用 P-19 规划出的共享守卫和私有生产者，保留跨阶段值及解码输入、结果。共享写组只计一次条件检查，私有生产者的分量只记到对应守卫。合箱后 C1 重排或保存边界变化可能改变 P-19 可覆盖的生产者，此处的守卫分量按合箱前簇的规划估计。DP 扩窗时按簇合并需求位串并对各守卫的汇总分量求交。
@@ -799,7 +797,7 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 ### P-34 定事件箱内序并物化边界
 
-- **状态边界分片**　显式启用 `-state-cut` 或 `WOLVRIX_GRHSIM_STATE_CUT=1` 后，内存中的两层事件计划在 2 至 64 线程、无引导样本、无额外簇复制和语义归属导出时，可由 `state-cut.cpp` 在装箱前按写目标划分。固定点、双向端口、深层观测等不满足复制前提时保留依赖图。计数或采样请求在形态规划时重建完整依赖。将同一声明的全部写口、不能复制的调用与依赖其结果的效果、必须保序的效果分别合并为不可拆散的根。纯组合锥和读口按需要复制，跨相位可见值保留原件。装箱后核对每箱只有一个归属，所有 Compute 组合边在片内，所有写口归属声明所在片。
+- **状态边界分片**　显式启用 `-state-cut` 后，内存中的两层事件计划在 2 至 64 线程、无引导样本、无额外簇复制和语义归属导出时，可由 `state-cut.cpp` 在装箱前按写目标划分。固定点、双向端口、深层观测等不满足复制前提时保留依赖图。计数或采样请求在形态规划时重建完整依赖。将同一声明的全部写口、不能复制的调用与依赖其结果的效果、必须保序的效果分别合并为不可拆散的根。纯组合锥和读口按需要复制，跨相位可见值保留原件。装箱后核对每箱只有一个归属，所有 Compute 组合边在片内，所有写口归属声明所在片。
 - **负载估计**　线程数为 T，片数通常为 `min(64,4T)`。多簇且 T 不小于 16 时取 `min(64,2T)`，限制组合锥复制与跨簇通信。按共同读者和写目标建立超边，粗化后用原生 RepCut 划分，再逐级细化。引用计数只沿变化的反向闭包更新成本。过载片移出根时，只试低于平均值且共享入射超边或为最轻两片之一的目标。每个操作用一个 64 位掩码记录包含它的片。所有候选片共用一次反向遍历，每片只计入缺少的操作，超过容量即排除，试算不改目标片引用计数。按跨片读状态的位宽累计双向亲和度。每个非空片独占一个按缓存行对齐的活动区，统计中的线程号表示初始归属。例中 4 个线程处理 16 片，片 5 的寄存器由片 9 读取。片 9 复制所需读锥，片 5 独占写口并在读屏障后提交寄存器。
 
 - **连续计数行**　私有图仅接受同一边沿检测器驱动、有严格写序的无符号二态 64 位标量。每条读路径只能进入自身写数据或即时任务数据，选择树叶限保持、共同常量和一次独立步长加法。按写序以最后有效写为准。内部写操作数依次为触发、清除条件、门控增量，复位常量另存。例如先清零后加 3 同时成立时提交旧值加 3。按触发、清除条件、常量稳定排序，保留原状态，增量逐行独占连续槽。验证行序、槽位、写归属、参数引用和边界，拒绝残余硬件读。
@@ -831,17 +829,17 @@ P-04、P-05 的容量判断和 P-06 的复制沿用化简阶段的 `keepDeclared
 
 `optimizeOrderedGraph` 统计受读先于写约束的写节点及状态唤醒边。`PartitionPass::run` 固定打印 `moved_write_nodes=0`，现有定序路线也未递增 `PartitionImprovement::mergedCombinational`。实现见 `lib/transform/grhsim-partition/partition.cpp` 的 `collectStats`、同目录 `passes.cpp` 的 `writeStats` 与 `PartitionPass::run`、`order.cpp` 的 `optimizeOrderedGraph`。
 
-- **参数** `grhsim-stats -part=partition -model-output=PATH` 默认空，`run_partition` 将临时 `model.json` 在成功后移到输出目录，完整驱动写到 `partition/model.json`。该统计分支的 `-cross-node-values` 默认关，`run_partition(cross_node_values=…)` 开启后额外计至少有一个跨节点读者的已发布值。完整 GRHSIM 流程以环境 `WOLVRIX_GRHSIM_CROSS_NODE_VALUES` 恰为 `1` 开启，LogPerf staged 包装显式传 1。
+- **参数** `grhsim-stats -part=partition -model-output=PATH` 默认空，`run_partition` 将临时 `model.json` 在成功后移到输出目录，完整驱动写到 `partition/model.json`。该统计分支的 `-cross-node-values` 默认关，`run_partition(cross_node_values=…)` 开启后额外计至少有一个跨节点读者的已发布值。完整 GRHSIM 流程传 `cross-node-values=1` 开启，LogPerf staged 包装显式传 1。
 
 `writeStructureStats` 在 `-structure-output=DIR` 设置时另写 `structure.json`、`modules.tsv`、`members.tsv`。SN 取定序后 Compute 节点数及组合、写、调用分类。成员按实际运算计数，大小从 0 至 15 逐值分桶，再用 16–20、21–35、36–64、65–128、129+。普通数据 XV 取有 Compute 生产者和不同 Compute 读者的 SSA 边界值，分别对值、（值，读者节点）、（生产节点，读者节点）去重。状态 XV 使用 `Schedule::states` 的读者列表，每个状态声明作为虚拟生产者，分别对声明和（声明，读者节点）去重，数组或存储器的多个读取端口按同一声明归并。写入状态和纯定序边排除。已发布状态读取结果的跨节点 SSA 消费仍计普通数据传递。`e` 等于普通数据的（值，读者节点）对数，`published_values` 还包括 Event、Output、NBA 等外部阶段读者使用的发布值。
 
-模块实例以 FIRRTL 来源路径为先，其次取保留的模块层次符号（$ 分隔），缺失时单列 `(unattributed)`。按实际实例最多成员的归属统计节点，并列按实例路径排序。跨实例节点按完整实例路径判定。跨节点值按生产者实例归属。层次前缀使用 `-structure-depth=N`（默认 4），`-structure-retained-instance=PATH` 可保留指定实例整行。启用 `WOLVRIX_GRHSIM_STRUCTURE_PHASES` 时另记录分图日程各步骤计数到该环境变量指定的文件。P-01 使用精确来源集合时，同目录下的 `initial-singletons.tsv` 另汇总初始组合单成员节点的保护、来源集合、效果区间和容量原因。实现见同目录 `structure.cpp`、`structure-phases.hpp`。
+模块实例以 FIRRTL 来源路径为先，其次取保留的模块层次符号（$ 分隔），缺失时单列 `(unattributed)`。按实际实例最多成员的归属统计节点，并列按实例路径排序。跨实例节点按完整实例路径判定。跨节点值按生产者实例归属。层次前缀使用 `-structure-depth=N`（默认 4），`-structure-retained-instance=PATH` 可保留指定实例整行。启用 `-gen-structure-phases` 时另记录分图日程各步骤计数到该参数指定的文件。P-01 使用精确来源集合时，同目录下的 `initial-singletons.tsv` 另汇总初始组合单成员节点的保护、来源集合、效果区间和容量原因。实现见同目录 `structure.cpp`、`structure-phases.hpp`。
 
-设置 `WOLVRIX_GRHSIM_STRUCTURE_INSTANCE_PHASES` 指定实例分步 TSV。以 `WOLVRIX_GRHSIM_STRUCTURE_INSTANCES` 传入逗号分隔的实例路径，以图顶层为参照，`*` 表示全图。每步记录该子树的多数归属节点数、纯子树节点数、内外混合节点数、触及节点数及成员数。先在完整实例路径上做多数归属及平票处理，再汇总到所选子树。化简后所有运算列在 `partitionInput`，`classifyCones` 和 `coarsenGraph` 只计 Compute 运算，这三行按每个运算一个成员统计。
+设置 `-gen-structure-instance-phases` 指定实例分步 TSV。以 `-gen-structure-instances` 传入逗号分隔的实例路径，以图顶层为参照，`*` 表示全图。每步记录该子树的多数归属节点数、纯子树节点数、内外混合节点数、触及节点数及成员数。先在完整实例路径上做多数归属及平票处理，再汇总到所选子树。化简后所有运算列在 `partitionInput`，`classifyCones` 和 `coarsenGraph` 只计 Compute 运算，这三行按每个运算一个成员统计。
 
-设置 `WOLVRIX_GRHSIM_STRUCTURE_EXAMPLES` 可另存所选子树的成员明细，含初始组合节点、私用生产者移入后的节点及最终节点。初始记录附来源名称、运算类型和位宽、效果区间、唤醒源指纹和原子解码族。Pack 模式无效果区间及唤醒源指纹记录。定序后由 `grhsim-stats -part=partition` 记录最终节点。两份 TSV 默认关闭，启用时追加到指定文件，独立于原有结构输出。
+设置 `-gen-structure-examples` 可另存所选子树的成员明细，含初始组合节点、私用生产者移入后的节点及最终节点。初始记录附来源名称、运算类型和位宽、效果区间、唤醒源指纹和原子解码族。Pack 模式无效果区间及唤醒源指纹记录。定序后由 `grhsim-stats -part=partition` 记录最终节点。两份 TSV 默认关闭，启用时追加到指定文件，独立于原有结构输出。
 
-`WOLVRIX_GRHSIM_STRUCTURE_CROSS_VALUES=1` 与 `-structure-output=DIR` 一起启用逐值诊断，默认关闭。`cross-values.tsv` 每个普通 XV 一行，记录生产运算及节点、同节点和跨节点的 Compute 读者、写及调用读者、Event／Output／NBA 阶段用途和直接端口用途。延迟显示的延迟实参计入 Output 阶段。读者以运算为单位去重，同一运算的多个操作数槽引用同一值只计一个读者。`single-reader-operations.tsv` 对所有结果只供同一个 Compute 运算且无阶段或端口用途的生产运算计数，另列其跨节点生产运算、跨节点值及纯生产运算子集。
+`-gen-structure-cross-values=1` 与 `-structure-output=DIR` 一起启用逐值诊断，默认关闭。`cross-values.tsv` 每个普通 XV 一行，记录生产运算及节点、同节点和跨节点的 Compute 读者、写及调用读者、Event／Output／NBA 阶段用途和直接端口用途。延迟显示的延迟实参计入 Output 阶段。读者以运算为单位去重，同一运算的多个操作数槽引用同一值只计一个读者。`single-reader-operations.tsv` 对所有结果只供同一个 Compute 运算且无阶段或端口用途的生产运算计数，另列其跨节点生产运算、跨节点值及纯生产运算子集。
 
 同一内存调度中执行 `TopoMinCut` 时，逐值诊断还记录 `PrivateProducers` 的生产者判断，并用实际装箱前的拓扑序检查单读者边。检查区分效果区间、端点保护、两端合并容量、连续跨度容量、装箱分段、动态规划切口和装箱后再跨界。对需要非连续收缩的组合节点检查是否存在经过第三节点的替代数据路径，达到搜索上限时单列未决。装箱证据不进入检查点。实现见同目录 `partition.cpp`、`structure.cpp` 和 `passes.cpp`。
 
@@ -884,6 +882,33 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 
 | 参数 | 入口、默认及效果 |
 | --- | --- |
+| **生成期：任务规划** | 下列默认值指库的默认选项。任务层次、目标数及选择性 NBA 模式、WAR 上限、预算存在显式覆盖时，覆盖值优先于公共生成参数。 |
+| `-gen-mtask-hier`、`-gen-mtask-inter-ratio`、`-gen-mtask-target-tasks` | 分层任务默认 1，跨组延迟倍率 4（1～64），目标任务数 0（自动，上限 65536）。任务分层不等于启用分层 State-Cut。 |
+| `-gen-producer-first-lanes`、`-gen-mtask-debug` | 默认优先安排生产者，0 关闭。调试默认关，设为 1 时打印规划诊断。 |
+| `-gen-selective-nba-mode` | 默认 `cp-weighted`，别名 `weighted-cp`；可选 `off` 或 0、`depth44`、`war-hub`、1（WAR 枢纽与深度结合）。未显式指定时，小于 2 组、16 线程或 1024 节点的图默认跳过该优化。 |
+| `-gen-selective-nba-war-cap`、`-gen-selective-nba-budget`、`-gen-selective-nba-fanout-cap` | WAR 上限 350，选择预算 256（前两项上限均为 100000）；加权关键路径模式的热点扇出上限 48。 |
+| `-gen-war-sparse-only`、`-gen-war-pre-budget`、`-gen-war-pre-fanout` | 默认限制为适合稀疏提交的候选。预选预算 32（0～1024，0 关闭），扇出参数 16（1～4096）；预选要求非零样本。 |
+| `-gen-p8-joint-cover`、`-gen-joint-cover-audit` | 默认均关。前者设为 1 后允许联合活动覆盖，要求模型支持且容量大于 1。后者为 1 时对支持的模型运行审计。 |
+| **生成期：分层 State-Cut** | 逻辑岛是调度单位，物理组由生成入口的拓扑决定。修改这些参数后需重新生成。 |
+| `-gen-hier-repcut`、`-gen-hier-islands` | 默认关，1 开启。逻辑岛数默认等于物理组数，须为 2～64、整除总线程数且每岛线程数能整除组宽；布局不满足条件时不采用分层方案。 |
+| `-gen-hier-pairing`、`-gen-hier-shadow` | 每组两岛、多组且总岛数不超过 16 时默认按流量配对，`identity` 保留原顺序。分层跨岛读取默认使用影子状态，0 关闭。 |
+| `-gen-repcut-phys-aux`、`-gen-repcut-physical-cost`、`-gen-repcut-companion-cost`、`-gen-repcut-cp-aware` | 默认均开。分别允许物理通知辅助信息、物理通知代价、临时覆盖的陪跑代价及有场景指导时的关键路径估算。代价项仍需相应模型选项开启。 |
+| `-gen-array-no-cut-bits` | 默认 1048576 位，大数组避免切分的门槛；0 关闭。 |
+| `-gen-island-clone`、`-gen-island-clone-budget` | 岛内纯计算锥复制默认关，1 开启。预算为操作数的 0.005，限制到 0～0.03。 |
+| `-gen-island-clone-max-ops`、`-gen-island-clone-max-depth`、`-gen-island-clone-topk` | 单锥最多 8 个操作（1～16）、深度 4（1～8）、每岛候选上限 32（1～256）。 |
+| `-gen-island-scenario-sched`、`-gen-early-release-split`、`-gen-early-release-max-splits` | 场景调度默认关；提前释放拆分默认跟随场景调度，可单独覆盖。拆分上限默认 16（0～64）。 |
+| `-gen-p10-cp-squeeze`、`-gen-island-tasks-per-core` | 关键路径压缩默认关。组数 ≤2、3～4、≥5 时每核目标分别为 64、52、48，开启压缩后为 64、44、32。显式目标限制到 8～96。 |
+| `-gen-p2-commit-balance` | 第二阶段提交均衡默认开，0 关闭。 |
+| `-gen-w13-tree-split`、`-gen-w13-tree-min-ticks`、`-gen-w13-tree-max-values`、`-gen-w13-tree-max-bytes` | 分层树拆分默认 0，小于 2 不拆。代价下限 1500，跨界值数上限 8（1～32），字节上限 128（1～2048）。 |
+| `-gen-save-island-assign`、`-gen-emit-cal-map` | 默认空。非空路径分别用于导出分层状态的岛归属和任务校准映射；只输出，不作为下一次生成的输入。 |
+| **生成期：状态提交** | 以下开关决定布局和依赖处理，不改变仿真线程池大小。 |
+| `-gen-w13-phantom-war` | 默认开，仅对可证明计算阶段不写回的延迟导出状态豁免相应的先读后写依赖；0 保守保留依赖。 |
+| `-gen-w13-local-nba`、`-gen-w13-local-nba-budget`、`-gen-w13-local-nba-island-cap` | 默认关闭，`quiescent` 或 `QUIESCENT` 允许在所有工作线程成功结束后提交岛内 NBA。全局预算默认 0，每岛上限 16；候选选择要求二者均大于 0。 |
+| `-gen-sparse-state-align`、`-gen-sparse-nba-emit` | 稀疏状态默认按所有者线程（`lane`）对齐，`ccd` 按组，`none` 或 0 关闭对齐。稀疏发射默认允许，仍须通过发射条件检查。 |
+| `-gen-commit-placement` | 生成期由分图与发射共用。未设置或无法识别时按 `auto` 处理：多组且有 NBA 写入的状态数 ≤ 2048 时，所有者优先放在第 0 组。`compact` 强制集中，`distributed` 按数据来源和读者亲和性分配，`serial` 选线程 0 并关闭普通并行提交。分层 State-Cut 的本地 NBA 所有者仍由岛内布局决定。 |
+| `-gen-sparse-nba` | 默认开。为通过单写者、标量位宽、时钟及依赖检查的状态建立稀疏提交计划。关时走常规提交。 |
+| `-gen-sparse-nba-change-filter` | 默认开。按值是否变化过滤稀疏状态更新；不改变提交时序。 |
+| `-gen-dynamic-nba-mask` | 默认开。按脏状态选择参与提交的组；关时使用全部稀疏所有者所在组。三项稀疏开关均接受 1 或 0。 |
 | `-top=NAME` | `partition.py`、`emit.py run --top`，整机 `top` 位置参数，`GRHSIM_PIPELINE_TOP`。独立 Make 默认空，GRHSIM Python 驱动省略时从会话推导，整机显式传顶层。 |
 | `-threads=N` | `partition.py`、`emit.py`、`reference.py --threads`，整机 `--flatten-threads`，`GRHSIM_PIPELINE_THREADS`、`XS_FIRRTL_FLATTEN_THREADS`。pass 默认 1，GRHSIM 脚本和 `GRHSIM_PIPELINE_THREADS` 默认 4，整机省略或为 0 时用 4。用于并行准备、规划及校验，`parallelFor` 取 `min(N,任务数)`，粗化和结构统计串行。 |
 | `-in-memory` | `run_partition(in_memory=…)`。直接 pass 默认关，脚本默认开，`scripts/grhsim/medium.py` 单重放分图时显式传假。 |
@@ -893,8 +918,8 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 输出 | `partition.py run --output`、`emit.py run --output` 必填。Make 的 `GRHSIM_PARTITION_OUTPUT` 默认 `$(GRHSIM_PARTITION_WORK)/partition`，`GRHSIM_EMIT_OUTPUT` 默认 `$(GRHSIM_EMIT_WORK)/design`；完整驱动在外层输出目录下用 `partition/`。分图写 `timing.json`、`model.json` 及启用的检查点和复制决定表。完整计时路径为 `partition/timing.json`，schema 为 `wolvrix.grhsim.partition-timing.v1`，统计标签为 `grhsim-stats/partition`。独立分图回放的读取标签为 `read-simplify-checkpoint`。批量验证目录为 `partition-hdlbits/` 和 `partition-firrtl/`，对应日志为 `test-grhsim-partition-hdlbits.log` 和 `test-grhsim-partition-firrtl.log`。 |
 | `GRHSIM_PARTITION_WORK` | 默认 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02`，设置独立分图输出根及暂存路径。 |
 | `-partition-mode=event-two-layer`、`--partition-mode event-two-layer`、`GRHSIM_PARTITION_MODE` | 默认关闭。独立分图和正常代码生成入口均可启用 P-28～P-34，以事件校验器核对调度。整机选项为 `--event-staged-partition-mode`。 |
-| `-cache-groups=G`、`-group-cores=C` | `--threads=GxC` 指定缓存簇和每簇物理核，总数为 1 至 256。整数按环境变量 GRHSIM_CACHE_GROUPS 或可用三级缓存组和物理核推导，否则用单簇。多簇在宏任务合并前先分 G 组，按组内 C 个线程放置。跨簇读写保留读先于写的依赖。仅有跨簇读者不会触发写口移入 NBA，环路消解所需的写序后缀仍按原规则处理。多簇统计中的 `cross_group_raw_blockers` 按估计有等待的远端消费任务数列出前八个生产节点。按初始任务成本和线程顺序推算完成时间，生产任务晚于消费线程上一步完成时计入，同一节点对同一消费任务仅计一次。 |
-| `-state-cut` | 默认关闭。合并阶段显式指定此标志或设 `WOLVRIX_GRHSIM_STATE_CUT=1` 时，尝试按状态边界分片。环境变量未设、空或为 0 时保留宏任务调度。 |
+| `-cache-groups=G`、`-group-cores=C` | `--threads=GxC` 指定缓存簇和每簇物理核，最多 64 簇，总线程数为 1 至 256。整数按可用三级缓存组和物理核推导，否则用单簇。多簇在宏任务合并前先分 G 组，按组内 C 个线程放置。跨簇读写保留读先于写的依赖。仅有跨簇读者不会触发写口移入 NBA，环路消解所需的写序后缀仍按原规则处理。多簇统计中的 `cross_group_raw_blockers` 按估计有等待的远端消费任务数列出前八个生产节点。按初始任务成本和线程顺序推算完成时间，生产任务晚于消费线程上一步完成时计入，同一节点对同一消费任务仅计一次。 |
+| `-state-cut` | 默认关闭。合并阶段显式指定此标志 时，尝试按状态边界分片。未设置时保留宏任务调度。 |
 | `-cluster-copies=N` | 默认 0。每个远端簇最多一份纯表达式副本，要求全部输入已有或为常量，复制后重新分图。 |
 | `-sim-threads=N`、`-threads-dpi=none/all` | `grhsim` 的 --threads N 和 --threads-dpi none/all，默认 1 和 `none`。定锥和合并均接收，合并省略时沿用定锥设置。N 为 1～256，N > 1 仅支持 `event-two-layer`。 |
 | `-event-contract=0/1`、`--event-contract 0/1`、`GRHSIM_EVENT_CONTRACT` | 事件模式接受任意正容量。缺省 `K=1` 时关闭 B1，`K>1` 时开启 B1。显式 `0` 关闭、`1` 开启 P-31。整机选项为 `--event-staged-event-contract`。 |
@@ -905,15 +930,14 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | `-effect-census-output=PATH`、`--effect-census-output`、`F58_EFFECT_CENSUS` | 默认关闭。指定输出路径启用只读效果普查。`partition.py run` 同时输出已校验分图的跨节点值对照。`f58_event_census` 支持从冻结化简检查点重放。 |
 | `--oracle` | `partition.py suite` 必填，指定执行调度检查点验证的参考程序。 |
 | `checkpoint-dir` | 整机 `--checkpoint-dir` 缺省为最终 GRH 的父目录下 `event-staged/`，设置检查点、统计及计时的上级目录。 |
-| `GRHSIM_TRACK_PROVENANCE` | 环境值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集分图各 pass 的来源覆盖，按注册名标记 pass，指导模型用 `grhsim-guide`，统计用 `grhsim-stats/partition`。复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
-| `-source=profile/predefined`、`GRHSIM_GUIDE_SOURCE` | 缺省 `profile`。驱动将环境值传给 `grhsim-guide`。预定义来源从化简图生成记录。 |
-| `-sample-signatures=PREFIX`、`GRHSIM_GUIDE_SAMPLE_PREFIX` | 默认空。驱动将绝对文件前缀传给 `grhsim-guide`。采样前缀应与当前化简图对应。 |
+| `-gen-track-provenance` | 参数值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集分图各 pass 的来源覆盖，按注册名标记 pass，指导模型用 `grhsim-guide`，统计用 `grhsim-stats/partition`。复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
+| `-source=predefined`、`guide-source=predefined` | 默认零样本。预定义来源从当前化简图生成记录，不读外部权重。 |
 | `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 直接调用 pass 时默认关，staged 脚本与 Make 默认开，可设为 `0` 关闭。P-26 需要非空签名窗口。 |
-| `GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE` | 默认关，环境或 Make 取 `1` 时从 P-26 合并的容量中为后续 P-04 私有生产者预留。 |
-| `-topo-mincut`、`GRHSIM_PARTITION_TOPO_MINCUT` | 默认关，环境或 Make 取 `1` 时开启 P-05 的拓扑最小割装箱。 |
-| `-inline-capacity`、`GRHSIM_PARTITION_INLINE_CAPACITY` | 默认关，环境或 Make 取 `1` 时在 P-04 和 P-05 的容量中免计合格的已内化生产者。 |
-| `GRHSIM_PARTITION_EXPRESSION_CAPACITY` | 默认关，环境或 Make 取 `1` 时以 P-05 的单用途表达式条件给 P-04 和 P-05 的已内化生产者免计容量。 |
-| `-split-activity`、`GRHSIM_PARTITION_SPLIT_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-27。另需非空签名窗口。 |
+| `-gen-partition-activity-reserve-private` | 默认关，参数或 Make 取 `1` 时从 P-26 合并的容量中为后续 P-04 私有生产者预留。 |
+| `-topo-mincut`、`GRHSIM_PARTITION_TOPO_MINCUT` | 直接调用默认关，Make 默认传 `1` 开启 P-05 的拓扑最小割装箱。 |
+| `-inline-capacity`、`GRHSIM_PARTITION_INLINE_CAPACITY` | 默认关，参数或 Make 取 `1` 时在 P-04 和 P-05 的容量中免计合格的已内化生产者。 |
+| `-gen-partition-expression-capacity` | 默认关，参数或 Make 取 `1` 时以 P-05 的单用途表达式条件给 P-04 和 P-05 的已内化生产者免计容量。 |
+| `-split-activity`、`GRHSIM_PARTITION_SPLIT_ACTIVITY` | 默认关，参数或 Make 取 `1` 时开启 P-27。另需非空签名窗口。 |
 | `-split-activity-min-members=N`、`GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 默认 4，设置 P-27 的最小签名组成员数。 |
 
 ## 校验清单
@@ -934,7 +958,6 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | 值有异于生产者的 Compute 消费节点、被 NBA 使用，或有 Compute 生产者且被 Event／Output 使用时恰有一行，其余不登记。核对图内值、生产者（可为 `noNode`）、无重复消费者及 Event／Output／NBA 标志。延迟显示逐槽检查，槽 2 起按 Output 使用且跳过该槽的 Compute 消费者收集；端口及 inout 的 `out`/`oe` 也置 Output。两节点均排入 Compute 时值唤醒严格前向。 | `boundary:` 值缺失或重复、生产者／消费者／相位不符或存在后向唤醒。 | `verify.cpp` · `Facts::Facts`、`checkBoundaries`；`cones.cpp` · `isDelayedDisplay` |
 | 解码索引有效，每族一个无门组合节点；按首行比较找到上游原族，输入和升序的常量、比较操作及结果完全一致，成员数与行数相等（至少 8 行），比较在该节点及整个调度恰一次。列表可为空。 | `Invalid stage-two decoder node`、`Stage-two decoder node lost family members`、`Stage-two decoder family has no owner node` 或原标注读取异常。 | `verify.cpp` · `verifySchedule`；`decode.cpp` · `readDecodeFamilies`、`decodeCandidate` |
 | 读解码标注时，两项计数均缺则返回空。否则均须为正整数，`族数 ≤ floor(比较数/8)`，比较数不超过全图操作数，固定点体不可登记。只读带整数族号的 `eq`，要求族号在 `[0,族数)`，实读数等于登记数，每族至少 8 行且同一输入、常量不重复，各族输入互异。 | `Invalid stage-one decode family census`、`Invalid stage-one decoder comparison`、`Stage-one decoder family inputs differ`、`Stage-one decoder comparison count disagrees with annotations` 或 `Stage-one decoder family requires distinct inputs and constants`。 | `decode.cpp` · `readDecodeFamilies`、`decodeCandidate` |
-| 画像文件可读，头部及各行符合 P-05，只有 adjacent 和 graph 可指定画像。 | `Cannot read stage-two partition profile`、`Invalid stage-two partition profile header`、`Invalid stage-two partition profile row`、`Repeated operation in stage-two partition profile`、`Inconsistent node executions in stage-two partition profile` 或 `Stage-two partition profiles require adjacent or graph mode`。 | `partition.cpp` · `PartitionProfile::PartitionProfile`；`passes.cpp` · `PartitionPass::run`、`makePartitionPass` |
 | 定锥要求外层 SSA 无环，门展开要求存在合法 `fire` 和检测器。粗化拒绝遍历到仍在访问的 SSA 生产者。 | `Stage two requires an acyclic outer graph`、`Missing fire for`、`Invalid fire for`、`Missing edge detectors for`、`SSA cycle at`。 | `cones.cpp` · `topologicalOperations`、`eventGate`；`order.cpp` · `effectTopologicalOperations` |
 | 私有并入后重建的组合依赖须无环。 | `Cyclic stage-two combination partition`。 | `partition.cpp` · `partitionGraph`、`RebuildCombinational` |
 | 无可剥离状态时检查剩余强连通分量，且定序压实前要求 Compute 序长度等于非空节点数。 | `data or effect dependency cycle from node` 或 `incomplete Compute order without a dependency cycle`。 | `order.cpp` · `chooseState`、`orderGraph` |

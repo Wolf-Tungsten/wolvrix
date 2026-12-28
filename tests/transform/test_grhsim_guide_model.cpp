@@ -1,6 +1,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "grhsim_guide_fixture.hpp"
 #include "transform/grhsim-guide/hot-classification.hpp"
 #include "transform/grhsim-guide/model.hpp"
 #include "transform/grhsim-guide/size.hpp"
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -116,6 +118,23 @@ void testGuidePass()
     runGuidePass(design, session, {});
     const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
     require(model.sampleCount() == 0, "Guide model pass did not publish an empty model");
+    require(guide::TargetTopology::forThreads(16).isSingleCcd(), "Guide guessed two groups for 16 threads");
+    const std::string_view invalidLayout[]{"-target-threads=12", "-ccd-count=5"};
+    std::string layoutError;
+    require(!transform::makePass("grhsim-guide", invalidLayout, layoutError) && !layoutError.empty(),
+            "Guide accepted a fractional group width");
+    for (std::string_view option : {"-source=profile", "-source=bool-diff", "-sample-signatures=x",
+                                    "-state-trace=x", "-rdtsc-weights=x", "-scenario-weights=x",
+                                    "-silicon-cal=x", "-allow-cross-topology-tsv"}) {
+        std::string error;
+        const std::string_view args[]{option};
+        require(!transform::makePass("grhsim-guide", args, error) && !error.empty(),
+                "External profile options must not be accepted");
+    }
+    std::string error;
+    const std::string_view args[]{"-in-memory", "-partition-mode=graph", "-partition-profile=x"};
+    require(!transform::makePass("grhsim-partition-merge", args, error) && !error.empty(),
+            "External partition frequencies must not be accepted");
 }
 
 void testPredefinedGuidePass()
@@ -168,9 +187,14 @@ void testPredefinedGuidePass()
     const auto never = op(grh::op::mux, {result(zeroOp), result(mux), result(add)}, byte);
 
     core::SessionStore session;
-    const std::string_view options[]{"-source=predefined"};
+    const std::string_view options[]{"-source=predefined", "-ccd-count=2", "-target-threads=12"};
+    setenv("GRHSIM_REPCUT_SILICON_CAL", "missing-calibration", 1);
     runGuidePass(design, session, options);
+    unsetenv("GRHSIM_REPCUT_SILICON_CAL");
     const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
+    require(!model.hasSiliconCalibration(), "Static guide must not use external calibration");
+    require(model.targetTopology().ccdCount == 2 && model.targetTopology().coresPerCcd == 6,
+            "Guide lost the requested 2x6 layout");
     const auto word = [](guide::BitView record) {
         require(record.samples == 64 && record.words.size() == 1, "Expected a one-word synthetic record");
         return record.words.front();
@@ -292,11 +316,7 @@ void testSampledGuidePass()
     input.writeRows(".need.signatures.bin", {0b01100100, 0b00100101});
     input.writeRows(".tru.signatures.bin", {0b00100101, 0, -1, -1});
     input.writeSizes();
-    const auto option = "-sample-signatures=" + input.prefix().string();
-    const std::string_view args[]{"-top=top", option};
-    core::SessionStore session;
-    runGuidePass(design, session, args);
-    const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
+    const auto model = guide::GuideModelFixture::load(graph, input.prefix());
     require(model.sampleCount() == 8, "Expected eight sampled phases");
     require(guide::count(model.chg(guard)) == 3 && guide::count(model.chg(clearGuard)) == 0,
             "Expected measured changes keyed by live graph IDs");
@@ -326,7 +346,7 @@ void testSampledGuidePass()
     input.writeRows(".need.signatures.bin", {0b01100100});
     bool rejected = false;
     try {
-        guide::Model::load(graph, input.prefix());
+        guide::GuideModelFixture::load(graph, input.prefix());
     } catch (const std::runtime_error& error) {
         rejected = std::string_view(error.what()).find("key count") != std::string_view::npos;
     }
@@ -371,7 +391,7 @@ void testSameActivityPartition()
     fixture.writeRows(".need.signatures.bin", {0b0011, 0b0101, 0b0011, 0b0011, 0b0011, 0b0011});
     fixture.writeRows(".tru.signatures.bin", {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1});
     fixture.writeSizes();
-    const auto model = guide::Model::load(graph, fixture.prefix());
+    const auto model = guide::GuideModelFixture::load(graph, fixture.prefix());
 
     const auto run = [&](bool enabled, const guide::Model& guideModel) {
         partition::Schedule schedule;
@@ -379,7 +399,7 @@ void testSameActivityPartition()
         schedule.partitionMode = partition::PartitionMode::Equal;
         schedule.cones = partition::classifyCones(graph, 1, true);
         partition::coarsenGraph(graph, schedule, 1);
-        partition::partitionGraph(graph, schedule, 1, nullptr, guideModel);
+        partition::partitionGraph(graph, schedule, 1, guideModel);
         partition::orderGraph(graph, schedule, 1);
         const auto errors = partition::verifySchedule(graph, schedule, 1);
         require(errors.empty(), errors.empty() ? "" : errors.front());
@@ -438,7 +458,7 @@ void testSameActivityPrivateReservation()
     fixture.writeRows(".need.signatures.bin", {1, 3, 3});
     fixture.writeRows(".tru.signatures.bin", {-1, -1, -1, -1, -1, -1});
     fixture.writeSizes();
-    const auto model = guide::Model::load(graph, fixture.prefix());
+    const auto model = guide::GuideModelFixture::load(graph, fixture.prefix());
     const auto run = [&](bool reserve) {
         partition::Schedule schedule;
         schedule.capacity = 2;
@@ -447,7 +467,7 @@ void testSameActivityPrivateReservation()
         schedule.activityReservePrivate = reserve;
         schedule.cones = partition::classifyCones(graph, 1, true);
         partition::coarsenGraph(graph, schedule, 1);
-        partition::partitionGraph(graph, schedule, 1, nullptr, model);
+        partition::partitionGraph(graph, schedule, 1, model);
         return schedule.partitionMetrics;
     };
     const auto unreserved = run(false);
@@ -481,7 +501,7 @@ void testSplitActivityPartition(bool cyclicGroups)
     fixture.writeRows(".need.signatures.bin", {0, 255, 0, 255, 0, 255, 0, 255});
     fixture.writeRows(".tru.signatures.bin", {-1, -1, -1, -1, -1, -1, -1, -1, -1});
     fixture.writeSizes();
-    const auto model = guide::Model::load(graph, fixture.prefix());
+    const auto model = guide::GuideModelFixture::load(graph, fixture.prefix());
 
     const auto run = [&](bool enabled, const guide::Model& guideModel,
                          std::size_t minimum = partition::defaultSplitActivityMinMembers) {
@@ -491,7 +511,7 @@ void testSplitActivityPartition(bool cyclicGroups)
         schedule.splitActivityMinMembers = minimum;
         schedule.cones = partition::classifyCones(graph, 1, true);
         partition::coarsenGraph(graph, schedule, 1);
-        partition::partitionGraph(graph, schedule, 1, nullptr, guideModel);
+        partition::partitionGraph(graph, schedule, 1, guideModel);
         partition::orderGraph(graph, schedule, 1);
         const auto errors = partition::verifySchedule(graph, schedule, 1);
         require(errors.empty(), errors.empty() ? "" : errors.front());
@@ -523,7 +543,7 @@ void testSplitActivityPartition(bool cyclicGroups)
             }), "Expected identical signatures within each split unit");
         }
         fixture.writeRows(".need.signatures.bin", {127, 255, 127, 255, 127, 255, 127, 255});
-        const auto overlapping = run(true, guide::Model::load(graph, fixture.prefix()));
+        const auto overlapping = run(true, guide::GuideModelFixture::load(graph, fixture.prefix()));
         require(overlapping.nodes.size() == 1 && overlapping.partitionMetrics.splitActivity->positive == 0,
                 "Extra unit entries must outweigh the small saving for overlapping signatures");
     }
@@ -769,9 +789,10 @@ void testBoolDiffCoreAndMultiWorkload()
 
     core::SessionStore session;
     const std::string arg1 = "-state-trace=" + tr1.string() + ":0.75";
-    const std::string arg2 = "-state-trace=" + tr2.string() + ":0.25";
-    const std::string_view passArgs[]{"-source=bool-diff", arg1, arg2, "-sketch-phases=64", "-cold-floor=0.02"};
-    runGuidePass(design, session, passArgs);
+    guide::BoolDiffOptions traceOptions;
+    traceOptions.traces = {{tr1, 0.75}, {tr2, 0.25}};
+    traceOptions.sketchPhases = 64;
+    guide::GuideModelFixture::publish(session, graph, guide::GuideModelFixture::buildBoolDiff(graph, traceOptions));
     const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
 
     require(model.source() == guide::ModelSource::BoolDiff, "Expected BoolDiff source");
@@ -903,8 +924,8 @@ void testBoolDiffCoreAndMultiWorkload()
         opts1.threads = 1;
         guide::BoolDiffOptions opts4 = opts1;
         opts4.threads = 4;
-        const auto m1 = guide::Model::buildBoolDiff(graph, opts1);
-        const auto m4 = guide::Model::buildBoolDiff(graph, opts4);
+        const auto m1 = guide::GuideModelFixture::buildBoolDiff(graph, opts1);
+        const auto m4 = guide::GuideModelFixture::buildBoolDiff(graph, opts4);
         for (const auto v : {data, guard, res(xorSelf), res(addOp), res(arrRead)}) {
             require(std::ranges::equal(m1.chg(v).words, m4.chg(v).words) &&
                         std::ranges::equal(m1.tru(v).words, m4.tru(v).words) &&
@@ -1002,7 +1023,7 @@ void testBoolDiffTailBitMasking()
         guide::BoolDiffOptions opts;
         opts.traces.push_back({path, 1.0});
         opts.sketchPhases = 0;
-        const auto model = guide::Model::buildBoolDiff(graph, opts);
+        const auto model = guide::GuideModelFixture::buildBoolDiff(graph, opts);
         require(model.sampleCount() == kLen, "Unexpected sampleCount for K=" + std::to_string(kLen));
         const std::size_t expectedTrans = (kLen <= 64) ? (kLen - 1) : 63;
         require(guide::count(model.chg(x)) == expectedTrans && guide::count(model.chg(y)) == expectedTrans,
@@ -1131,11 +1152,8 @@ void testRdtscWeightsAndBlending()
         out << "I\t" << idxVal.index << "\t400.0\n";
     }
 
-    core::SessionStore session;
-    const std::string argW = "-rdtsc-weights=" + tsvPath.string();
-    const std::string_view args[]{"-source=predefined", argW, "-rdtsc-blend=0.85"};
-    runGuidePass(design, session, args);
-    const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
+    auto model = guide::buildPredefinedModel(graph);
+    guide::GuideModelFixture::loadTicks(model, graph, tsvPath);
 
     require(model.hasRdtscWeights(), "Expected RDTSC weights to be loaded");
     require(approx(model.rdtscTicks(wrA1), 500.0) && approx(model.rdtscTicks(wrA2), 500.0),
@@ -1185,11 +1203,8 @@ void testRdtscWeightsAndBlending()
         out << "D\ttopdown_iq_dpic\t8000,5000,9000\n";
         out << "V\thot$comb_val\t200,400,600\n";
     }
-    core::SessionStore scenSession;
-    const std::string argS = "-scenario-weights=" + scenPath.string();
-    const std::string_view scenArgs[]{"-source=predefined", argS, "-scenario-blend=1.0"};
-    runGuidePass(design, scenSession, scenArgs);
-    const auto& smodel = core::requireSessionValue<guide::Model>(&scenSession, guide::modelSessionKey(graph));
+    auto smodel = guide::buildPredefinedModel(graph);
+    guide::GuideModelFixture::loadScenarios(smodel, graph, scenPath, 1.0, false);
 
     require(smodel.scenarioCount() == 3 && smodel.scenarioWorkloads().size() == 3 &&
                 smodel.scenarioWorkloads()[0] == "coremark" &&
@@ -1337,23 +1352,12 @@ void testWave5PhaseConditionalAndPortableScenarios()
     const auto tr1 = fx.writeTrace("coremark.grhsrc", fields, 4096, {makeBlock(100, true)});
     const auto tr2 = fx.writeTrace("microbench.grhsrc", fields, 4096, {makeBlock(200, false)});
 
-    // Also create a dummy 64T external scenario TSV to verify the P0.15 single-CCD cross-topology guard!
-    const auto extTsv = tr1.parent_path() / "ext_64t.tsv";
-    {
-        std::ofstream out(extTsv);
-        out << "#scenarios 2 coremark microbench\n";
-        out << "S\tcore$reg_pos\t99999,88888\n";
-    }
-
-    // 1. Run grhsim-guide with -target-threads=8 AND external TSV -> P0.15 MUST block 64T TSV & build portable scenarios!
-    core::SessionStore s8;
-    const std::string a1 = "-state-trace=" + tr1.string() + ":0.75";
-    const std::string a2 = "-state-trace=" + tr2.string() + ":0.25";
-    const std::string aExt = "-scenario-weights=" + extTsv.string();
-    const std::string_view args8[]{"-source=bool-diff", a1, a2, "-sketch-phases=64",
-                                   "-target-threads=8", "-portable-scenarios=16", aExt};
-    runGuidePass(design, s8, args8);
-    const auto& m8 = core::requireSessionValue<guide::Model>(&s8, guide::modelSessionKey(graph));
+    guide::BoolDiffOptions portable;
+    portable.traces = {{tr1, 0.75}, {tr2, 0.25}};
+    portable.sketchPhases = 64;
+    portable.targetTopology = guide::TargetTopology::forThreads(8);
+    portable.portableScenarios = 16;
+    const auto m8 = guide::GuideModelFixture::buildBoolDiff(graph, portable);
 
     // P0.13 assertions: zero clock-plane aliasing on constant -> array -> scalar!
     require(m8.toggleProb(scalarFromArr) == 0.0 && m8.maxToggleProb(scalarFromArr) == 0.0 &&
@@ -1379,7 +1383,7 @@ void testWave5PhaseConditionalAndPortableScenarios()
 
     // P0.15 assertions: 64T external TSV was blocked on 8T, portable K=16 scenarios built instead!
     require(m8.targetTopology().isSingleCcd() && m8.hasPortableScenarios() && m8.scenarioCount() == 16,
-            "Single-CCD 8T build must reject external 64T TSV and produce K=16 portable scenarios");
+            "Single-CCD 8T build must produce K=16 portable scenarios");
     require(m8.scenarioWorkloadWeights().size() == 16, "Expected explicit per-scenario workload weights");
     double wSum = 0.0;
     for (const double w : m8.scenarioWorkloadWeights())
@@ -1408,15 +1412,6 @@ void testWave5PhaseConditionalAndPortableScenarios()
         require(sc8[s] == sc64[s],
                 "Wave 5.1 P1.01 invariant violated: pure local body work must satisfy localBody8 == localBody64");
     }
-
-    // Verify -allow-cross-topology-tsv explicitly overrides the 8T guard when requested.
-    core::SessionStore sAllow;
-    const std::string_view argsAllow[]{"-source=bool-diff", a1, a2, "-sketch-phases=64",
-                                       "-target-threads=8", aExt, "-allow-cross-topology-tsv"};
-    runGuidePass(design, sAllow, argsAllow);
-    const auto& mAllow = core::requireSessionValue<guide::Model>(&sAllow, guide::modelSessionKey(graph));
-    require(!mAllow.hasPortableScenarios() && mAllow.scenarioCount() == 2,
-            "-allow-cross-topology-tsv must explicitly permit loading external TSV on 8T");
 }
 
 void testWave51PhysicalCostAndTemporalPredictor()
@@ -1517,7 +1512,7 @@ void testWave51PhysicalCostAndTemporalPredictor()
     opts.sketchPhases = 64;
     opts.targetTopology = guide::TargetTopology::forThreads(64, 8);
     opts.portableScenarios = 16;
-    auto model = guide::Model::buildBoolDiff(graph, opts);
+    auto model = guide::GuideModelFixture::buildBoolDiff(graph, opts);
 
     // 1. P0.20 Execution-Region Companion Demand:
     // Fused EventDriven box with [hotAdd + 6 silent 128b mul companions]:
@@ -1711,14 +1706,14 @@ void testWave51PhysicalCostAndTemporalPredictor()
     bool threwMismatch = false;
     try {
         auto tmp8 = model8;
-        tmp8.loadScenarioWeights(graph, tsv64, 0.85, false);
+        guide::GuideModelFixture::loadScenarios(tmp8, graph, tsv64, 0.85, false);
     } catch (const std::exception&) {
         threwMismatch = true;
     }
     require(threwMismatch, "P0.24: loading #topology threads=64 TSV onto 8T model must fail without override");
     // Matching 8T TSV on 8T model MUST succeed and preserve explicit #weights!
     auto tmp8Ok = model8;
-    const auto st8 = tmp8Ok.loadScenarioWeights(graph, tsv8, 0.85, false);
+    const auto st8 = guide::GuideModelFixture::loadScenarios(tmp8Ok, graph, tsv8, 0.85, false);
     require(st8.scenarioCount == 2 && tmp8Ok.scenarioWorkloadWeights().size() == 2 &&
                 approx(tmp8Ok.scenarioWorkloadWeights()[0], 0.6, 1e-6) &&
                 approx(tmp8Ok.scenarioWorkloadWeights()[1], 0.4, 1e-6),
@@ -1831,7 +1826,7 @@ void testV050WordOpsBoolDiffAndSizes()
     opts.traces.push_back({tr, 1.0});
     opts.sketchPhases = 64;
     opts.guideUse = guide::GuideUse::PlacementOnly;
-    const auto model = guide::Model::buildBoolDiff(graph, opts);
+    const auto model = guide::GuideModelFixture::buildBoolDiff(graph, opts);
 
     require(approx(model.toggleProb(bpVal), 1.0, 1e-6) &&
                 approx(model.toggleProb(ctzVal), 1.0, 1e-6) &&
@@ -2280,11 +2275,11 @@ void testPhase5PhantomDeadWeightAndMegaNodeCalibration()
     opts8.traces = {{tracePath, 1.0}};
     opts8.portableScenarios = 16;
     opts8.targetTopology = guide::TargetTopology::forThreads(8, 8);
-    const auto m8 = guide::Model::buildBoolDiff(graph, opts8);
+    const auto m8 = guide::GuideModelFixture::buildBoolDiff(graph, opts8);
 
     guide::BoolDiffOptions opts64 = opts8;
     opts64.targetTopology = guide::TargetTopology::forThreads(64, 8);
-    const auto m64 = guide::Model::buildBoolDiff(graph, opts64);
+    const auto m64 = guide::GuideModelFixture::buildBoolDiff(graph, opts64);
 
     // A. Dead >2048b op must NOT have phantom 0.05*opTicks weight in nodeScenarioWeights!
     const std::array<core::OperationId, 1> deadWideArr{deadWideOp};
@@ -2382,7 +2377,7 @@ void testPhase6RisingCarryAndMultiWriterGuard()
     opts.traces = {{tr, 1.0}};
     opts.portableScenarios = 16;
     opts.targetTopology = guide::TargetTopology::forThreads(64, 8);
-    const auto model = guide::Model::buildBoolDiff(graph, opts);
+    const auto model = guide::GuideModelFixture::buildBoolDiff(graph, opts);
 
     // 1. P6A rising-edge carry: BOTH registerReadPort AND register-driven comb MUST have ~1.0 rising activity,
     //    AND stale nodeScenarioWeights (post-invalidateEventNeeds/clone) MUST match fresh bit-for-bit!
@@ -2568,7 +2563,7 @@ void testPhase7HierRepCutModelApis()
     opts.traces = {{tr, 1.0}};
     opts.portableScenarios = 32;
     opts.targetTopology = guide::TargetTopology::forThreads(64, 8);
-    auto model = guide::Model::buildBoolDiff(graph, opts);
+    auto model = guide::GuideModelFixture::buildBoolDiff(graph, opts);
 
     // 1. P7A.1: stateToggleRatePerCycle must normalize half-cycles -> ~0.50/cycle (NOT 0.25!).
     const double tr0 = model.stateToggleRatePerCycle(r0Decl);
@@ -2653,7 +2648,7 @@ void testPhase7HierRepCutModelApis()
     const auto alwaysHotV = graph.createTemporaryValue(byte);
     graph.addResult(alwaysHot, alwaysHotV);
     graph.bindOutputPort("o_hot", alwaysHotV);
-    const auto deadModel = guide::Model::buildBoolDiff(graph, opts);
+    const auto deadModel = guide::GuideModelFixture::buildBoolDiff(graph, opts);
     require(deadModel.opLiveTicks(deadOp) == 0.0 && deadModel.opWorkloadLiveTicks(deadOp)[0] == 0.0,
             "P7A-m7b: dead individual op must report exact 0.0 live ticks!");
     const std::array<core::OperationId, 1> deadArr{deadOp};
@@ -2761,7 +2756,7 @@ void testPhase7HierRepCutModelApis()
         o2.traces = {{tr2, 1.0}};
         o2.portableScenarios = 16;
         o2.targetTopology = guide::TargetTopology::forThreads(64, 8);
-        const auto m2 = guide::Model::buildBoolDiff(g2, o2);
+        const auto m2 = guide::GuideModelFixture::buildBoolDiff(g2, o2);
 
         const double rawScalar = guide::estimateZen4OpCost(g2, scalarOp).bodyTicks;
         const double rawWide = guide::estimateZen4OpCost(g2, wideOp).bodyTicks;
@@ -2953,7 +2948,7 @@ void testPhase8CalibrationAndJointCover()
     opts.portableScenarios = 32;
     opts.targetTopology = guide::TargetTopology::forThreads(64, 8);
     opts.guideUse = guide::GuideUse::PlacementOnly;
-    auto model = guide::Model::buildBoolDiff(graph, opts);
+    auto model = guide::GuideModelFixture::buildBoolDiff(graph, opts);
 
     // 3. Write & load GrhRegionCalibration01, verify provenance rejection + valid load + clone conservation
     guide::RegionCalibrationData cal;
@@ -2970,13 +2965,19 @@ void testPhase8CalibrationAndJointCover()
     cal.regions.push_back({guide::computeStableRegionKey("SimTop$core$cold$rB", 3),
                            guide::computeStableRegionKey("SimTop$core$cold$rB", 2),
                            0.6f, 0.05f, 20.0f, "SimTop$core$cold"});
+    for (const auto* invalid : {"", "#provenance threads=8junk\nS\t1\t1\tstate", "S\tnan\t1\tstate",
+                                "S\t1\t-1\tstate", "R\t1\t2\t1\t0", "#priors localNotifyRun=inf"}) {
+        std::ofstream(calPath) << "#GrhRegionCalibration01\n" << invalid << '\n';
+        const auto rejected = guide::GuideModelFixture::calibrate(model, graph, calPath, {});
+        require(!rejected.valid && !model.hasSiliconCalibration(), "Accepted malformed calibration data");
+    }
     require(guide::writeRegionCalibration01(calPath, cal), "P8A-1: writeRegionCalibration01 failed");
 
     // Provenance mismatch must be rejected when requireSemanticMatch=true
     guide::SiliconCalibrationOptions badOpts;
     badOpts.requireSemanticMatch = true;
     badOpts.expectedSemanticFingerprint = 0xDEADBEEFULL;
-    const auto badSt = model.loadSiliconCalibration(graph, calPath, badOpts);
+    const auto badSt = guide::GuideModelFixture::calibrate(model, graph, calPath, badOpts);
     require(!badSt.valid && !model.hasSiliconCalibration(),
             "P8A-1: loadSiliconCalibration must reject incompatible semantic fingerprint!");
 
@@ -2987,7 +2988,7 @@ void testPhase8CalibrationAndJointCover()
     guide::SiliconCalibrationOptions okOpts;
     okOpts.requireSemanticMatch = true;
     okOpts.expectedSemanticFingerprint = 0x12345678ULL;
-    const auto okSt = model.loadSiliconCalibration(graph, calPath, okOpts);
+    const auto okSt = guide::GuideModelFixture::calibrate(model, graph, calPath, okOpts);
     require(okSt.valid && model.hasSiliconCalibration() && okSt.stateDeclsMatched == 2,
             "P8A-1: valid silicon calibration load failed");
     require(std::abs(model.calibratedBodyTicks(wrA) - rawWrA * 1.8) < 1e-3 &&

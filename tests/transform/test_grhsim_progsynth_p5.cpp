@@ -23,14 +23,8 @@ using namespace wolvrix::lib::transform;
 
 namespace {
 
-std::filesystem::path makeTempDir() {
-    const char* tmpEnv = std::getenv("TMPDIR");
-    std::filesystem::path base = (tmpEnv && tmpEnv[0]) ? std::filesystem::path(tmpEnv)
-                                                       : std::filesystem::temp_directory_path();
-    std::filesystem::path dir = base / "grhsim_progsynth_p5_test_tmp";
-    std::filesystem::create_directories(dir);
-    return dir;
-}
+const std::string cxx = "\"" WOLVRIX_CXX "\"";
+const std::filesystem::path tmpDir = ".";
 
 void writeText(const std::filesystem::path& p, const std::string& content) {
     std::ofstream out(p, std::ios::binary);
@@ -38,12 +32,6 @@ void writeText(const std::filesystem::path& p, const std::string& content) {
     out << content;
     out.close();
     assert(out.good());
-}
-
-std::string findCompiler() {
-    if (std::filesystem::exists("/home/zhaoxueyan/grhsim/build/tools/bin/clang++"))
-        return "/home/zhaoxueyan/grhsim/build/tools/bin/clang++";
-    return "c++";
 }
 
 // =============================================================================
@@ -436,7 +424,6 @@ void testArrayLoopOptEndToEnd() {
 
     // Compile BOTH caller (under -mno-avx512f) and out-of-line runtime (under -fno-slp-vectorize)
     // and verify 100% bit-exact equivalence over 2,000 randomized trials + PROT_NONE guard-page test!
-    const auto tmpDir = makeTempDir();
     const auto rtCpp = tmpDir / "p5_rt.cpp";
     const auto testCpp = tmpDir / "p5_caller.cpp";
     const auto binPath = tmpDir / "p5_verify_bin";
@@ -548,7 +535,6 @@ int main() {
 )";
     writeText(testCpp, callerSrc);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -fno-slp-vectorize -c " + rtCpp.string() + " -o " + (tmpDir / "p5_rt.o").string() + " && " +
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -c " + testCpp.string() + " -o " + (tmpDir / "p5_caller.o").string() + " && " +
@@ -709,7 +695,6 @@ void testP6ETransformsEndToEnd() {
     PS_CHECK(optMcp.find("for (std::size_t grh_mi = 0; grh_mi < 24U; ++grh_mi)") != std::string::npos);
 
     // Compile and verify 100% bit-exact equivalence across 1,000 randomized trials!
-    const auto tmpDir = makeTempDir();
     const auto rtCpp = tmpDir / "p6_rt.cpp";
     const auto testCpp = tmpDir / "p6_caller.cpp";
     const auto binPath = tmpDir / "p6_verify_bin";
@@ -812,7 +797,6 @@ int main() {
 )";
     writeText(testCpp, callerSrc);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -fno-slp-vectorize -c " + rtCpp.string() + " -o " + (tmpDir / "p6_rt.o").string() + " && " +
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -c " + testCpp.string() + " -o " + (tmpDir / "p6_caller.o").string() + " && " +
@@ -941,7 +925,6 @@ void testP6EM6BTransformsEndToEnd() {
     PS_CHECK(optCode.find("grh_progsynth_prio3_gate_s4_u8(") != std::string::npos);
     PS_CHECK(optCode.find("grh_progsynth_sat2_update_u8(") != std::string::npos);
 
-    const auto tmpDir = makeTempDir();
     const auto rtCpp = tmpDir / "p6b_rt.cpp";
     const auto testCpp = tmpDir / "p6b_caller.cpp";
     const auto binPath = tmpDir / "p6b_verify_bin";
@@ -1016,7 +999,6 @@ int main() {
 )";
     writeText(testCpp, callerSrc);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -fno-slp-vectorize -c " + rtCpp.string() + " -o " + (tmpDir / "p6b_rt.o").string() + " && " +
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -c " + testCpp.string() + " -o " + (tmpDir / "p6b_caller.o").string() + " && " +
@@ -1210,7 +1192,6 @@ grh_state_4[static_cast<std::size_t>(p.f2) + 2U] = grh_c2;
     PS_CHECK(optS240.find("grh_progsynth_row_or_u8(") != std::string::npos);
     PS_CHECK(optS240.find("grh_progsynth_masked_copy(") != std::string::npos);
 
-    const auto tmpDir = makeTempDir();
     const auto rtCpp = tmpDir / "p7e_rt.cpp";
     const auto testCpp = tmpDir / "p7e_caller.cpp";
     const auto binPath = tmpDir / "p7e_verify_bin";
@@ -1296,7 +1277,6 @@ int main() {
 )";
     writeText(testCpp, callerSrc);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -fno-slp-vectorize -c " + rtCpp.string() + " -o " + (tmpDir / "p7e_rt.o").string() + " && " +
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -c " + testCpp.string() + " -o " + (tmpDir / "p7e_caller.o").string() + " && " +
@@ -1614,7 +1594,6 @@ grh_state_4[static_cast<std::size_t>(p.f2) + 2U] = grh_c2;
 
     // Compile & run 1000 randomized differential trials (including non-canonical 0..255 bytes!)
     // + PROT_NONE guard-page test + zero-EVEX/AVX-512VL disassembly audit!
-    const auto tmpDir = makeTempDir();
     const auto testCpp = tmpDir / "p8w1_caller.cpp";
     const auto objPath = tmpDir / "p8w1_caller.o";
     const auto binPath = tmpDir / "p8w1_verify_bin";
@@ -1735,7 +1714,6 @@ int main() {
 )";
     writeText(testCpp, src);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
         testCpp.string() + " -o " + objPath.string() + " && " +
@@ -2090,7 +2068,6 @@ void testP8Wave2TransformsEndToEnd() {
     PS_CHECK(opt1286.find("__builtin_shufflevector") != std::string::npos);
     PS_CHECK(opt52602.find("grh_ps_xb3_") != std::string::npos);
 
-    const auto tmpDir = makeTempDir();
     const auto testCpp = tmpDir / "p8w2_caller.cpp";
     const auto objPath = tmpDir / "p8w2_caller.o";
     const auto binPath = tmpDir / "p8w2_verify_bin";
@@ -2237,7 +2214,6 @@ int main() {
 )";
     writeText(testCpp, src);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
         testCpp.string() + " -o " + objPath.string() + " && " +
@@ -2538,7 +2514,28 @@ void testP9WaveTransformsEndToEnd() {
     const std::string orig62744 = joinFn(fn62744);
 
     std::vector<emit::ModelFunction> fns{fnPub, fn38316, fn58130, fnZf, fn62624, fn62744};
-    const auto stats = progsynth::optimizeNodeFunctions(fns);
+    const auto stats = progsynth::optimizeNodeFunctions(fns, {
+        "grh_storage_0", "grh_storage_1", "grh_storage_10", "grh_storage_11", "grh_storage_12",
+        "grh_storage_13", "grh_storage_14", "grh_storage_15", "grh_storage_16", "grh_storage_17"});
+
+    emit::ModelFunction compare;
+    compare.name = "compute_node_90002";
+    for (int lane = 0; lane < 16; ++lane) {
+        const auto index = std::to_string(lane);
+        compare.statements.emplace_back(
+            "{\nauto next = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_storage_0[" +
+            index + "]) == static_cast<std::uint32_t>(grh_storage_2[50])));\n"
+            "grh_chg_0 |= static_cast<std::uint8_t>(next != grh_storage_10[" + index + "]);\n"
+            "grh_storage_10[" + index + "] = next;\n}");
+    }
+    const auto compareRuns = [&](const std::unordered_set<std::string>& bytePools) {
+        std::vector<emit::ModelFunction> functions{compare};
+        return progsynth::optimizeNodeFunctions(functions, bytePools).p9VecPubRuns;
+    };
+    PS_CHECK(compareRuns({"grh_storage_0", "grh_storage_2", "grh_storage_10"}) == 1);
+    PS_CHECK(compareRuns({"grh_storage_2", "grh_storage_10"}) == 0);
+    PS_CHECK(compareRuns({"grh_storage_0", "grh_storage_10"}) == 0);
+    PS_CHECK(compareRuns({"grh_storage_0", "grh_storage_2"}) == 0);
 
     PS_CHECK(stats.p9VecPubRuns == 9 && stats.p9VecPubElems == 48 + 19 + 24 + 35 + 16 * 5); // 2 negative runs rejected!
     PS_CHECK(stats.p82ContigDotOrs == 1 && stats.p82DotOrTerms == 19);
@@ -2560,7 +2557,6 @@ void testP9WaveTransformsEndToEnd() {
     PS_CHECK(optZf.find("if ((grh_zf_cond != 0))") != std::string::npos); // Enclosing `if` guard MUST remain intact!
     PS_CHECK(opt62624.find("grh_ps_cb_") != std::string::npos);
 
-    const auto tmpDir = makeTempDir();
     const auto testCpp = tmpDir / "p9w_caller.cpp";
     const auto objPath = tmpDir / "p9w_caller.o";
     const auto binPath = tmpDir / "p9w_verify_bin";
@@ -2716,7 +2712,6 @@ int main() {
 )";
     writeText(testCpp, src);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
         testCpp.string() + " -o " + objPath.string() + " && " +
@@ -2996,7 +2991,6 @@ grh_state_4[static_cast<std::size_t>(p.f2) + 2U] = grh_c2;
     PS_CHECK(opt85081.find("grh_ps_s2b_") != std::string::npos);
     PS_CHECK(opt85081.find("__builtin_ia32_pmovmskb256") != std::string::npos);
 
-    const auto tmpDir = makeTempDir();
     const auto testCpp = tmpDir / "p10w_caller.cpp";
     const auto objPath = tmpDir / "p10w_caller.o";
     const auto binPath = tmpDir / "p10w_verify_bin";
@@ -3132,7 +3126,6 @@ int main() {
 )";
     writeText(testCpp, src);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
         testCpp.string() + " -o " + objPath.string() + " && " +
@@ -3260,7 +3253,8 @@ if ((grh_shadow_0[1] != 0) | (grh_shadow_0[2] != 0)) {
 
     const std::string origP11 = joinFn(fnP11);
     std::vector<emit::ModelFunction> fns{fnP11};
-    const auto stats = progsynth::optimizeNodeFunctions(fns);
+    const auto stats = progsynth::optimizeNodeFunctions(fns, {
+        "grh_storage_10", "grh_storage_11", "grh_storage_12", "grh_shadow_0"});
 
     // Expect: 2 P9E/P11E-1 runs (38 + 27 = 65 elems; shadow write rejected!),
     //         5 P11E-2 wide runs (6 + 11 + 19 + 16 + 8 = 60 elems; overlapping u64 copy rejected!)
@@ -3273,7 +3267,6 @@ if ((grh_shadow_0[1] != 0) | (grh_shadow_0[2] != 0)) {
     PS_CHECK(optP11.find("__builtin_ia32_pmovmskb256") != std::string::npos);
     PS_CHECK(optP11.find("__builtin_ia32_pmovmskb128") != std::string::npos);
 
-    const auto tmpDir = makeTempDir();
     const auto testCpp = tmpDir / "p11w_caller.cpp";
     const auto objPath = tmpDir / "p11w_caller.o";
     const auto binPath = tmpDir / "p11w_verify_bin";
@@ -3379,7 +3372,6 @@ int main() {
 )";
     writeText(testCpp, src);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
         testCpp.string() + " -o " + objPath.string() + " && " +
@@ -3550,7 +3542,6 @@ void testP12WaveTransformsEndToEnd() {
     PS_CHECK(optP12.find("std::memcmp(&grh_storage_13") == std::string::npos);
     PS_CHECK(optP12.find("std::memcmp(&grh_storage_14") != std::string::npos);
 
-    const auto tmpDir = makeTempDir();
     const auto testCpp = tmpDir / "p12w_caller.cpp";
     const auto objPath = tmpDir / "p12w_caller.o";
     const auto binPath = tmpDir / "p12w_verify_bin";
@@ -3654,7 +3645,6 @@ int main() {
 )";
     writeText(testCpp, src);
 
-    const std::string cxx = findCompiler();
     const std::string cmd =
         cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
         testCpp.string() + " -o " + objPath.string() + " && " +

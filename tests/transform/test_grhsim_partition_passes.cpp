@@ -2,6 +2,8 @@
 #include "core/load.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
+#include "grhsim_guide_fixture.hpp"
+#include "grhsim-test-options.hpp"
 #include "../../app/grhsim_sample_activity.hpp"
 #include "../../app/grhsim_sample_signature_writer.hpp"
 #include "../../lib/transform/grhsim-event-session.hpp"
@@ -71,30 +73,6 @@ void testNativeInsertion()
             "Only scalar and narrow array projections can exceed sixteen lanes");
 }
 
-class ScopedEnvironment {
-public:
-    ScopedEnvironment(const char* name, const char* value) : name_(name)
-    {
-        if (const auto* previous = std::getenv(name))
-            previous_ = previous;
-        require(setenv(name, value, 1) == 0, "Cannot set test environment");
-    }
-
-    ScopedEnvironment(const ScopedEnvironment&) = delete;
-    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
-
-    ~ScopedEnvironment()
-    {
-        if (previous_)
-            setenv(name_, previous_->c_str(), 1);
-        else
-            unsetenv(name_);
-    }
-
-private:
-    const char* name_;
-    std::optional<std::string> previous_;
-};
 
 struct Fixture {
     Design design;
@@ -139,7 +117,7 @@ struct Fixture {
     void runPass(std::string_view name, std::span<const std::string_view> arguments)
     {
         std::string error;
-        auto pass = transform::makePass(name, arguments, error);
+        auto pass = TestGeneration::makePass(name, arguments, error);
         require(static_cast<bool>(pass), error);
         PassManager manager;
         manager.addPass(std::move(pass));
@@ -499,12 +477,12 @@ void testEventCensusStatsOutput()
 
     std::string error;
     constexpr std::string_view missingOutput[]{"-part=partition", "-event-census-only"};
-    require(!transform::makePass("grhsim-stats", missingOutput, error),
+    require(!TestGeneration::makePass("grhsim-stats", missingOutput, error),
             "Event census only requires an output path");
     constexpr std::string_view emptyOutput[]{"-part=partition", "-event-census-output="};
-    require(!transform::makePass("grhsim-stats", emptyOutput, error), "The event census accepted an empty path");
+    require(!TestGeneration::makePass("grhsim-stats", emptyOutput, error), "The event census accepted an empty path");
     constexpr std::string_view missingCanonicalOutput[]{"-part=partition", "-event-census-canonical-roots"};
-    require(!transform::makePass("grhsim-stats", missingCanonicalOutput, error),
+    require(!TestGeneration::makePass("grhsim-stats", missingCanonicalOutput, error),
             "Canonical event census requires an output path");
 }
 
@@ -695,7 +673,7 @@ void testPartitionStatsAndRegistration()
         "-dead=0", "-selects=0", "-loads=0", "-known-bits=0", "-wide-slices=0", "-aggregates=0",
         "-effect-nodes=0"};
     std::string error;
-    auto pass = transform::makePass(local, arguments, error);
+    auto pass = TestGeneration::makePass(local, arguments, error);
     require(static_cast<bool>(pass), error);
     constexpr std::string_view shape = "grhsim-partition-shape";
     require(std::ranges::count(transform::availableTransformPasses(), shape) == 1,
@@ -703,7 +681,7 @@ void testPartitionStatsAndRegistration()
     constexpr std::string_view shapeArguments[]{"-top=top", "-threads=2", "-max-function-ops=1",
         "-dynamic-counts=0", "-round-continuation=legacy", "-activity-word-registers=0",
         "-elide-perf-counters=0", "-segment-large-supernodes=1"};
-    auto shapePass = transform::makePass(shape, shapeArguments, error);
+    auto shapePass = TestGeneration::makePass(shape, shapeArguments, error);
     require(static_cast<bool>(shapePass), error);
     constexpr std::string_view skeleton = "grhsim-partition-skeleton";
     require(std::ranges::count(transform::availableTransformPasses(), skeleton) == 1,
@@ -715,20 +693,20 @@ void testPartitionStatsAndRegistration()
     constexpr std::string_view verify = "grhsim-partition-verify-plan";
     require(std::ranges::count(transform::availableTransformPasses(), verify) == 1,
             "plan verification pass registration missing");
-    auto verifyPass = transform::makePass(verify, {}, error);
+    auto verifyPass = TestGeneration::makePass(verify, {}, error);
     require(static_cast<bool>(verifyPass), error);
     for (const auto name : {"grhsim-emit-verify", "grhsim-emit-emit", "grhsim-guide-model",
                             "grhsim-partition-partition", "grhsim-simplify-eliminate",
                             "grhsim-simplify-project-two-state"}) {
-        require(!transform::makePass(name, {}, error) &&
+        require(!TestGeneration::makePass(name, {}, error) &&
                 (error.starts_with("unknown pass: ") || error.starts_with("Unknown stage-one pass: ") ||
                  error.starts_with("Unknown stage-two pass: ")),
                 "obsolete name must report an unknown pass: " + std::string(name));
     }
-    auto skeletonPass = transform::makePass(skeleton, skeletonArguments, error);
+    auto skeletonPass = TestGeneration::makePass(skeleton, skeletonArguments, error);
     require(static_cast<bool>(skeletonPass), error);
     constexpr std::string_view invalidByteBudget[]{"-gsim-byte-node-budget=0"};
-    require(!transform::makePass(skeleton, invalidByteBudget, error),
+    require(!TestGeneration::makePass(skeleton, invalidByteBudget, error),
             "The gsim-byte inline budget must be a positive integer");
     SessionStore session;
     PassManager manager(PassManagerOptions{.session = &session});
@@ -869,7 +847,7 @@ partition::NodeId ownerOf(const partition::Schedule& schedule, OperationId opera
 void testTopoMinCut()
 {
     // Exercise packing on the same shared input in both topology modes.
-    const ScopedEnvironment split("GRHSIM_PARTITION_SPLIT_SHARED", "0");
+    const TestGeneration split{"-gen-partition-split-shared=" + std::string("0")};
     Fixture f;
     auto& graph = f.graph;
     const auto a = f.input("a");
@@ -961,7 +939,7 @@ void testTopoMinCut()
 
 void testSplitSharedValues()
 {
-    const ScopedEnvironment split("GRHSIM_PARTITION_SPLIT_SHARED", "1");
+    const TestGeneration split{"-gen-partition-split-shared=" + std::string("1")};
     Fixture f;
     auto& graph = f.graph;
     const auto a = f.input("a");
@@ -973,7 +951,7 @@ void testSplitSharedValues()
     const auto first = f.add(grh::op::bitOr, "first", {f.value(producer), c});
     const auto second = f.add(grh::op::bitXor, "second", {f.value(producer), d});
     const auto run = [&](const char* ratio) {
-        const ScopedEnvironment budget("GRHSIM_PARTITION_SPLIT_SHARED_BUDGET", ratio);
+        const TestGeneration budget{"-gen-partition-split-shared-budget=" + std::string(ratio)};
         for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-merge",
                                 "grhsim-partition-duplicate", "grhsim-partition-order", "grhsim-partition-verify"})
             f.pass(name, "-threads=4", "-capacity=3");
@@ -1269,7 +1247,7 @@ void runSchedulePass(Design& design, SessionStore& session, std::string_view nam
                      std::string_view expectedError = {})
 {
     std::string diagnostic;
-    auto pass = transform::makePass(name, std::span(arguments.begin(), arguments.size()), diagnostic);
+    auto pass = TestGeneration::makePass(name, std::span(arguments.begin(), arguments.size()), diagnostic);
     require(static_cast<bool>(pass), "Cannot create " + std::string(name) + ": " + diagnostic);
     PassManager manager(PassManagerOptions{.session = &session});
     manager.addPass(std::move(pass));
@@ -1379,7 +1357,6 @@ void testEventGuideWindows()
     sizes.close();
     require(sizes.good(), "Cannot write event profile size table");
 
-    const auto signatures = "-sample-signatures=" + prefix;
     const auto partitionWith = [&](SessionStore& session, bool twoLayer) -> const partition::Schedule& {
         const auto mode = twoLayer ? "-partition-mode=event-two-layer" : "-partition-mode=legacy";
         runSchedulePass(f.design, session, "grhsim-partition-cones", {"-in-memory", mode});
@@ -1388,7 +1365,7 @@ void testEventGuideWindows()
         return requireSessionValue<partition::SessionSchedule>(&session, partition::scheduleSessionKey(graph)).schedule;
     };
     SessionStore profiled, predefined, empty;
-    runSchedulePass(f.design, profiled, "grhsim-guide", {"-source=profile", signatures});
+    guide::GuideModelFixture::publish(profiled, graph, guide::GuideModelFixture::load(graph, prefix));
     const auto& profile = requireSessionValue<guide::Model>(&profiled, guide::modelSessionKey(graph));
     const auto& schedule = partitionWith(profiled, true);
     const auto identities = partition::collectDetectorIdentities(graph);
@@ -1453,7 +1430,7 @@ void testEventGuideWindows()
     mismatched.close();
     require(mismatched.good(), "Cannot write mismatched state windows");
     SessionStore misaligned;
-    runSchedulePass(f.design, misaligned, "grhsim-guide", {"-source=profile", signatures});
+    guide::GuideModelFixture::publish(misaligned, graph, guide::GuideModelFixture::load(graph, prefix));
     runSchedulePass(f.design, misaligned, "grhsim-partition-cones", {"-in-memory", "-partition-mode=event-two-layer"});
     runSchedulePass(f.design, misaligned, "grhsim-partition-coarsen", {"-in-memory"});
     runSchedulePass(f.design, misaligned, "grhsim-partition-merge", {"-in-memory", "-capacity=1"}, "window");
@@ -1519,8 +1496,7 @@ void testEventGuideNotifications()
     require(sizes.good(), "Cannot write notification profile sizes");
 
     SessionStore session;
-    const auto signatures = "-sample-signatures=" + prefix;
-    runSchedulePass(f.design, session, "grhsim-guide", {"-source=profile", signatures});
+    guide::GuideModelFixture::publish(session, graph, guide::GuideModelFixture::load(graph, prefix));
     const auto& model = requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
     partition::Schedule schedule;
     schedule.cones = partition::classifyCones(graph, 1, false, {}, true);
@@ -1570,7 +1546,7 @@ struct EventPackingProfile : EventFixture {
                  "grhsim.registerWriteMaskPort\t1\t10\ngrh.bitAnd\t1\t2\n";
         sizes.close();
         require(sizes.good(), "Cannot write packing profile sizes");
-        return transform::guide::Model::load(graph, prefix);
+        return transform::guide::GuideModelFixture::load(graph, prefix);
     }
 
     partition::Schedule pack(const transform::guide::Model& model, std::size_t k, bool contract,
@@ -1586,7 +1562,7 @@ struct EventPackingProfile : EventFixture {
         schedule.fixedCost = fixed;
         schedule.cones = partition::classifyCones(graph, 1, false, model, true);
         partition::coarsenGraph(graph, schedule, 1, model);
-        partition::partitionGraph(graph, schedule, 1, nullptr, model);
+        partition::partitionGraph(graph, schedule, 1, model);
         const auto verification = partition::verifyScheduleEvents(graph, schedule);
         require(verification.diagnostics.empty(),
                 verification.diagnostics.empty() ? "" : verification.diagnostics.front());
@@ -1769,7 +1745,7 @@ void testParallelRegionPacking()
 void testEventSiblings()
 {
     EventPackingProfile f;
-    const ScopedEnvironment separateRoots("GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES", "1");
+    const TestGeneration separateRoots{"-gen-partition-max-guard-group-states=" + std::string("1")};
     for (int i = 0; i < 31; ++i) {
         const auto state = "field_" + std::to_string(i);
         f.declareRegister(state);
@@ -2026,13 +2002,10 @@ void testEventPackingPublication()
 
 void testEmitBudgets()
 {
-    const ScopedEnvironment limit("GRHSIM_EMIT_MAX_FUNCTION_OPS", "128");
-    const ScopedEnvironment node("GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET", "65536");
-    const ScopedEnvironment batch("GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET", "262144");
     const auto check = [](std::string_view pass, std::initializer_list<std::string_view> args,
                           std::string_view invalid = {}) {
         std::string error;
-        const auto built = partition::makePartitionPass(pass, args, error);
+        const auto built = transform::makePass(pass, args, error);
         require(invalid.empty() ? built && error.empty() : !built && error.find(invalid) != error.npos,
                 "Wrong emitter budget precedence in " + std::string(pass) + " " + error);
     };
@@ -2040,30 +2013,29 @@ void testEmitBudgets()
     constexpr auto skeleton = "grhsim-partition-skeleton";
     check(shape, {});
     check(skeleton, {});
-    {
-        const ScopedEnvironment bad("GRHSIM_EMIT_MAX_FUNCTION_OPS", "0");
-        for (auto pass : {shape, skeleton}) {
-            check(pass, {}, "GRHSIM_EMIT_MAX_FUNCTION_OPS");
-            check(pass, {"-max-function-ops=32"});
-        }
+    for (auto pass : {shape, skeleton}) {
+        check(pass, {"-max-function-ops=0"}, "-max-function-ops");
+        check(pass, {"-max-function-ops=32"});
     }
-    {
-        const ScopedEnvironment bad("GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET", "1x");
-        check(shape, {});
-        check(skeleton, {}, "GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET");
-        check(skeleton, {"-gsim-byte-node-budget=128"});
-    }
-    {
-        const ScopedEnvironment bad("GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET", "-1");
-        check(shape, {});
-        check(skeleton, {}, "GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET");
-        check(skeleton, {"-gsim-byte-batch-budget=65536"});
-    }
+    check(skeleton, {"-gsim-byte-node-budget=1x"}, "-gsim-byte-node-budget");
+    check(skeleton, {"-gsim-byte-batch-budget=-1"}, "-gsim-byte-batch-budget");
+    check(skeleton, {"-gsim-byte-node-budget=128", "-gsim-byte-batch-budget=65536"});
+    check(shape, {"-gen-waveform=1"});
+    check(shape, {"-gen-waveform=1", "-gen-waveform=0"}, "Duplicate");
+    check(shape, {"-gen-waveform=invalid"}, "Invalid");
+    check(shape, {"-gen-mtask-inter-ratio=0"}, "Invalid");
+    check(shape, {"-gen-mtask-inter-ratio=64"});
+    check(shape, {"-gen-mtask-inter-ratio=65"}, "Invalid");
+    check(shape, {"-gen-hot-min-direct-prob=nan"}, "Invalid");
+    check(shape, {"-gen-p8-shannon-min-cost=3"}, "Invalid");
+    check(shape, {"-gen-unknown=1"}, "Unknown");
+    check(shape, {"-gen-commit-placement=invalid"}, "Invalid");
 }
 
 void testInheritedPartitionCosts()
 {
-    const auto check = [](partition::PartitionMode mode, std::size_t boundaryCost, std::size_t fixedCost) {
+    const auto check = [](partition::PartitionMode mode, std::size_t boundaryCost, std::size_t fixedCost,
+                          bool explicitCost = false) {
         Fixture fixture;
         fixture.add(grh::op::bitNot, "compute", {fixture.input("input")});
         SessionStore session;
@@ -2074,23 +2046,20 @@ void testInheritedPartitionCosts()
             runSchedulePass(fixture.design, session, "grhsim-partition-cones", {"-in-memory"});
         }
         runSchedulePass(fixture.design, session, "grhsim-partition-coarsen", {"-in-memory"});
-        runSchedulePass(fixture.design, session, "grhsim-partition-merge", {"-in-memory"});
+        if (explicitCost)
+            runSchedulePass(fixture.design, session, "grhsim-partition-merge", {"-in-memory", "-fixed-cost=17"});
+        else
+            runSchedulePass(fixture.design, session, "grhsim-partition-merge", {"-in-memory"});
         const auto& schedule = requireSessionValue<partition::SessionSchedule>(
             &session, partition::scheduleSessionKey(fixture.graph)).schedule;
         require(schedule.partitionMode == mode && schedule.boundaryCost == boundaryCost &&
                 schedule.fixedCost == fixedCost,
                 "Merge without a mode must select costs for the inherited partition mode");
     };
-    {
-        const ScopedEnvironment fixedCost("GRHSIM_PARTITION_FIXED_COST", "");
-        check(partition::PartitionMode::Legacy, partition::defaultBoundaryCost, partition::defaultFixedCost);
-    }
-    {
-        const ScopedEnvironment fixedCost("GRHSIM_PARTITION_FIXED_COST", "17");
-        check(partition::PartitionMode::Legacy, partition::defaultBoundaryCost, 17);
-        check(partition::PartitionMode::Semantic, partition::costPartitionBoundaryCost,
-              partition::costPartitionFixedCost);
-    }
+    check(partition::PartitionMode::Legacy, partition::defaultBoundaryCost, partition::defaultFixedCost);
+    check(partition::PartitionMode::Legacy, partition::defaultBoundaryCost, 17, true);
+    check(partition::PartitionMode::Semantic, partition::costPartitionBoundaryCost,
+          partition::costPartitionFixedCost);
     const auto event = [](std::initializer_list<std::string_view> options, std::size_t expected) {
         Fixture fixture;
         fixture.add(grh::op::bitNot, "compute", {fixture.input("input")});
@@ -6011,8 +5980,9 @@ void testEventWriteDataCopies()
 
 void testEventConeCopies()
 {
-    const auto pack = [](EventFixture& f, std::string_view boundary, std::string_view epsilon = "-epsilon=1") {
-        const std::string_view mode[]{"-partition-mode=event-two-layer"};
+    const auto pack = [](EventFixture& f, std::string_view boundary, std::string_view epsilon = "-epsilon=1",
+                         std::string_view groups = "-cache-groups=1") {
+        const std::string_view mode[]{"-partition-mode=event-two-layer", groups, "-group-cores=1"};
         f.runPass("grhsim-partition-cones", mode);
         f.pass("grhsim-partition-coarsen");
         const std::string_view merge[]{epsilon, "-capacity=1", boundary};
@@ -6089,21 +6059,23 @@ void testEventConeCopies()
                 "A cloned old-value read must stay with its consumer and precede the state write");
     }
 
-    EventFixture scalar;
-    scalar.declareRegister("peer");
-    const auto sharedRead = scalar.read("shared_scalar_read", "reg");
-    const auto scalarUpdate = scalar.invert("scalar_update", scalar.value(sharedRead));
-    const auto scalarSnapshot = scalar.invert("scalar_snapshot", scalar.value(sharedRead));
-    scalar.write("scalar_write_a", "reg", scalar.clk, scalar.enable, scalar.value(scalarUpdate));
-    scalar.write("scalar_write_b", "peer", scalar.rst, scalar.enable, scalar.value(scalarSnapshot));
-    const auto scalarSchedule = pack(scalar, "-boundary-cost=8", "-epsilon=0.000001");
-    const auto localizedRead = scalar.graph.valueDef(scalar.graph.opOperands(scalarSnapshot).front());
-    require(std::ranges::count_if(scalarSchedule.copies, [&](const partition::Copy& copy) {
-                return copy.original == sharedRead;
-            }) == 1 &&
-            scalar.graph.opKind(localizedRead) == grh::op::registerReadPort &&
-            ownerOf(scalarSchedule, localizedRead) == ownerOf(scalarSchedule, scalarSnapshot),
-            "A narrow scalar state read shared across write domains must be localized once");
+    for (const auto groups : {"-cache-groups=1", "-cache-groups=2"}) {
+        EventFixture scalar;
+        scalar.declareRegister("peer");
+        const auto sharedRead = scalar.read("shared_scalar_read", "reg");
+        const auto scalarUpdate = scalar.invert("scalar_update", scalar.value(sharedRead));
+        const auto scalarSnapshot = scalar.invert("scalar_snapshot", scalar.value(sharedRead));
+        scalar.write("scalar_write_a", "reg", scalar.clk, scalar.enable, scalar.value(scalarUpdate));
+        scalar.write("scalar_write_b", "peer", scalar.rst, scalar.enable, scalar.value(scalarSnapshot));
+        const auto scalarSchedule = pack(scalar, "-boundary-cost=8", "-epsilon=0.000001", groups);
+        const auto localizedRead = scalar.graph.valueDef(scalar.graph.opOperands(scalarSnapshot).front());
+        require(std::ranges::count_if(scalarSchedule.copies, [&](const partition::Copy& copy) {
+                    return copy.original == sharedRead;
+                }) == 1 &&
+                scalar.graph.opKind(localizedRead) == grh::op::registerReadPort &&
+                ownerOf(scalarSchedule, localizedRead) == ownerOf(scalarSchedule, scalarSnapshot),
+                "A narrow scalar state read shared across write domains must be localized once");
+    }
 
     for (int readers = 2; readers <= 9; ++readers) {
         EventFixture multi;
@@ -6283,7 +6255,7 @@ void testEventTwoLayerWriteGroups()
             "A single ordered multi-port register must skip both disabled writes together");
 
     const auto checkGuardLimit = [](const char* limit, std::size_t maximum) {
-        const ScopedEnvironment setting("GRHSIM_PARTITION_MAX_GUARD_GROUP_STATES", limit);
+        const TestGeneration setting{"-gen-partition-max-guard-group-states=" + std::string(limit)};
         EventFixture bounded;
         constexpr std::size_t states = 70;
         for (std::size_t i = 0; i < states; ++i) {
@@ -6984,7 +6956,7 @@ void testSemanticDegreeOne()
     }
 
     const auto run = [&](const char* mode, const char* capacity) {
-        const ScopedEnvironment selected("GRHSIM_SEMANTIC_DEGREE_ONE", mode);
+        const TestGeneration selected{"-gen-semantic-degree-one=" + std::string(mode)};
         return runSemanticPartition(fixture, capacity);
     };
     const auto off = run("off", "-capacity=1");
@@ -7063,7 +7035,7 @@ void testSemanticTerminalCommits()
             ownerOf(schedule, call) < ownerOf(schedule, after),
             "Commit writes with ready inputs before stop, and preserve a later call's write dependency");
     for (const auto* mode : {"strict", "coarse"}) {
-        const ScopedEnvironment selected("GRHSIM_SEMANTIC_DEGREE_ONE", mode);
+        const TestGeneration selected{"-gen-semantic-degree-one=" + std::string(mode)};
         const auto candidate = runSemanticPartition(f, "-capacity=15");
         require(ownerOf(candidate, prerequisite) == ownerOf(candidate, before) &&
                 ownerOf(candidate, publicValue) != ownerOf(candidate, visibleWrite) &&
@@ -7163,9 +7135,10 @@ void testWriteGroupDependency()
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
+        const TestGeneration generation{argc == 2 ? argv[1] : "-gen-track-provenance=0"};
         testNativeInsertion();
         testZeroInitializerElision();
         testCones();

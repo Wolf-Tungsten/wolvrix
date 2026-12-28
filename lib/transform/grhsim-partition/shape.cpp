@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-partition/skeleton.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
@@ -46,9 +47,7 @@ using emit::inlineReadLanes;
 std::vector<std::uint32_t> planNbaOwnerThreads(const core::Graph& graph, const Schedule& schedule) {
     if (!schedule.mtasks || schedule.states.empty()) return {};
     const auto threads = schedule.simThreads;
-    const std::size_t numCcds = schedule.cacheGroups > 1
-        ? schedule.cacheGroups
-        : ((threads >= 16 && threads % 8 == 0) ? threads / 8 : 1);
+    const std::size_t numCcds = std::max<std::size_t>(1, schedule.cacheGroups);
     const std::size_t coresPerCcd = std::max<std::size_t>(1, threads / numCcds);
     std::vector<std::uint32_t> nodeCcd(schedule.nodes.size(), 0);
     for (const auto& task : schedule.mtasks->tasks) {
@@ -82,22 +81,11 @@ std::vector<std::uint32_t> planNbaOwnerThreads(const core::Graph& graph, const S
         return owners;
     }
 
-    // P0.26: Honor GRHSIM_COMMIT_PLACEMENT=distributed|compact|serial.
-    // Default (compact): pack <= 2048 selective NBA states across CCD 0 cores 0..coresPerCcd-1.
-    // Distributed: route each NBA state to its affinity CCD with zero CCD-0 clamp.
-    bool packSingleCcd = numCcds > 1 && totalNbaStates <= 2048;
-    bool forceSerialLane0 = false;
-    if (const auto* placementEnv = std::getenv("GRHSIM_COMMIT_PLACEMENT")) {
-        const std::string_view mode(placementEnv);
-        if (mode == "distributed") {
-            packSingleCcd = false;
-        } else if (mode == "serial") {
-            packSingleCcd = true;
-            forceSerialLane0 = true;
-        } else if (mode == "compact") {
-            packSingleCcd = numCcds > 1;
-        }
-    }
+    const auto placement = resolveCommitPlacementMode();
+    const bool forceSerialLane0 = placement == CommitPlacementMode::Serial;
+    const bool packSingleCcd = forceSerialLane0 ||
+        (numCcds > 1 && (placement == CommitPlacementMode::CompactCcd0 ||
+                         (placement == CommitPlacementMode::Auto && totalNbaStates <= 2048)));
 
     std::vector<std::uint32_t> owners(schedule.states.size(), UINT32_MAX);
     std::vector<std::size_t> laneLoad(threads, 0);
@@ -2270,12 +2258,6 @@ std::optional<Shape::PrimaryClock> planPrimaryClock(
     return clock;
 }
 
-bool hotEnvFlag(const char* name, bool defaultVal) {
-    const char* s = std::getenv(name);
-    if (!s || !*s) return defaultVal;
-    return std::string_view(s) != "0";
-}
-
 std::optional<ActivityPlan::HotPlan> buildHotPlan(const Graph& graph, const Schedule& schedule,
                                                   const ActivityPlan& activity,
                                                   const guide::Model* guideModel,
@@ -2284,13 +2266,13 @@ std::optional<ActivityPlan::HotPlan> buildHotPlan(const Graph& graph, const Sche
     const bool isHierCut = schedule.stateCut && schedule.stateCut->hierarchical;
     if (!guideModel || guideModel->sampleCount() == 0 || !gsimByteDispatch || !activity.eventTwoLayer ||
         dynamicCounts || !elidePerfCounters || sampleState || (schedule.stateCut && !isHierCut) ||
-        (isHierCut && !hotEnvFlag("GRHSIM_HIER_HOT_PLAN", true)) ||
-        core::detail::firrtlProvenanceEnabled() || !hotEnvFlag("GRHSIM_HOT_CLASSIFY", true))
+        (isHierCut && !core::generationFlag("hier-hot-plan", true)) ||
+        core::detail::firrtlProvenanceEnabled() || !core::generationFlag("hot-classify", true))
         return std::nullopt;
 
-    const bool enableDirect = hotEnvFlag("GRHSIM_DIRECT_FAST", true);
-    const bool enableGuarded = hotEnvFlag("GRHSIM_GUARDED_GROUPS", true);
-    const bool enablePull = !isHierCut && hotEnvFlag("GRHSIM_PULL_EDGES", schedule.cacheGroups > 1) && schedule.cacheGroups > 1;
+    const bool enableDirect = core::generationFlag("direct-fast", true);
+    const bool enableGuarded = core::generationFlag("guarded-groups", true);
+    const bool enablePull = !isHierCut && core::generationFlag("pull-edges", schedule.cacheGroups > 1) && schedule.cacheGroups > 1;
     if (!enableDirect && !enableGuarded && !enablePull) return std::nullopt;
 
     const std::size_t nodeCount = schedule.nodes.size();
@@ -2842,7 +2824,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     std::optional<SparseCommitPlan> candidateSparsePlan;
     const bool sparseEmitAllowed = eventTwoLayer && schedule.mtasks && schedule.cacheGroups > 1 &&
         !schedule.stateCut && !dynamicCounts && elidePerfCounters && !sampleState &&
-        !core::detail::firrtlProvenanceEnabled() && hotEnvFlag("GRHSIM_SPARSE_NBA_EMIT", true);
+        !core::detail::firrtlProvenanceEnabled() && core::generationFlag("sparse-nba-emit", true);
     if (sparseEmitAllowed) {
         auto sp = buildSparseCommitPlan(graph, schedule);
         if (sp.enabled && !sp.empty() && sp.fireValue && verifySparseCommitPlan(graph, schedule, sp)) {
@@ -2855,7 +2837,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     }
     enum class SparseAlignMode : std::uint8_t { None, Ccd, Lane };
     SparseAlignMode sparseAlignMode = SparseAlignMode::Lane;
-    if (const char* env = std::getenv("GRHSIM_SPARSE_STATE_ALIGN"); env && *env) {
+    if (const char* env = core::generationOption("sparse-state-align"); env && *env) {
         const std::string_view sv(env);
         if (sv == "none" || sv == "0") sparseAlignMode = SparseAlignMode::None;
         else if (sv == "ccd") sparseAlignMode = SparseAlignMode::Ccd;
@@ -2915,7 +2897,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             return std::tie(state.path, state.declaration.index, state.declaration.generation);
         });
     }
-    if (const auto* path = std::getenv("WOLVRIX_GRHSIM_BINDINGS")) {
+    if (const auto* path = core::generationOption("bindings")) {
         std::ofstream bindings;
         bindings.exceptions(std::ios::badbit | std::ios::failbit);
         bindings.open(path, std::ios::app);
@@ -3342,7 +3324,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         // writerLane, marks one rollbackAnchor per exported state, and routes ONLY Phase::Compute
         // remote reads through grh_shadow_* (eliminating cross-CCD b1 & p2 RFO invalidations!).
         const bool wantHierShadow = cut.hierarchical && cut.islandCount > 1 && [] {
-            if (const char* v = std::getenv("GRHSIM_HIER_SHADOW"); v && v[0] != '\0')
+            if (const char* v = core::generationOption("hier-shadow"); v && v[0] != '\0')
                 return std::string_view(v) != "0";
             return true;
         }();
@@ -3454,7 +3436,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             sp.allExportsHaveAnchor = allAnchors;
             sp.eventWritesShadowed = eventWritesShadowed;
 
-            if (std::getenv("GRHSIM_MTASK_DEBUG") && std::getenv("GRHSIM_MTASK_DEBUG")[0] == '1') {
+            if (core::generationFlag("mtask-debug")) {
                 std::fprintf(stderr,
                              "[shape-dbg-hier-shadow] copies=%zu pools=%zu bytes=%llu allShadowed=%d allAnchors=%d eventWrites=%d\n",
                              sp.copies.size(), shadows.poolCount(),
@@ -4520,7 +4502,6 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         lowering.enabled = true;
         lowering.dynamicMaskEnabled = sp.dynamicMaskEnabled;
         lowering.changeFilterEnabled = sp.changeFilterEnabled;
-        lowering.inlineCommitEnabled = false; // Strictly disabled in Phase 4 (keep GRHSIM_INLINE_NBA=0).
         lowering.fireValue = sp.fireValue;
         lowering.fireExpr = nba.value(sp.fireValue);
         lowering.simThreads = schedule.simThreads;

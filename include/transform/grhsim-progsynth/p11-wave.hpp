@@ -85,7 +85,7 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                                      ArrayLoopOptStats& stats,
                                      std::size_t& uid,
                                      bool isSharedHelper) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P11_WIDE_VEC_PUB", true)) return false;
+    if (!core::generationFlag("progsynth-p11-wide-vec-pub", true)) return false;
     if (stmts.size() < 4) return false;
 
     std::size_t hint = 0;
@@ -99,7 +99,7 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
     if (hint < 4) return false;
 
     const auto depths = computeBraceDepths(stmts);
-    const bool allowMultiChg = progsynthEnvEnabled("GRHSIM_PROGSYNTH_P11_MULTI_CHG", true);
+    const bool allowMultiChg = core::generationFlag("progsynth-p11-multi-chg", true);
 
     auto parseWideOp = [](std::string_view tok) -> WideOperand {
         tok = unwrapStaticCast(tok);
@@ -460,7 +460,7 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                 // Byte-replicated 32-bit pmovmskb256 masks (`0xFF` per u64, `0xF` per u32, `0x3` per u16!)
                 code += "#if defined(__AVX2__)\n"
                         "using B32 = std::uint8_t __attribute__((vector_size(32)));\n"
-                        "using S32 = std::int8_t __attribute__((vector_size(32)));\n"
+                        "using S32 = char __attribute__((vector_size(32)));\n"
                         "const B32 bo = __builtin_bit_cast(B32, vo);\n"
                         "const B32 bn = __builtin_bit_cast(B32, vn);\n"
                         "const std::uint32_t dm = static_cast<std::uint32_t>(__builtin_ia32_pmovmskb256(__builtin_bit_cast(S32, static_cast<B32>(bo != bn))));\n"

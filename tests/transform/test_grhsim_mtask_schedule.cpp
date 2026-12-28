@@ -1,4 +1,5 @@
 #include "core/transform.hpp"
+#include "grhsim-test-options.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -131,7 +132,7 @@ struct Fixture {
 
     void run(std::string_view name, std::initializer_list<std::string_view> args = {}, bool success = true) {
         std::string message;
-        auto pass = transform::makePass(name, {args.begin(), args.size()}, message);
+        auto pass = TestGeneration::makePass(name, {args.begin(), args.size()}, message);
         require(bool(pass), message);
         PassManager manager(PassManagerOptions{.session = &session});
         manager.addPass(std::move(pass));
@@ -466,7 +467,7 @@ void sharedCone(std::size_t threads, bool keepDeclared) {
     schedule.simThreads = threads;
     schedule.cones = classifyCones(graph, 1);
     coarsenGraph(graph, schedule, 1);
-    partitionGraph(graph, schedule, 1, nullptr, {}, nullptr, keepDeclared);
+    partitionGraph(graph, schedule, 1, {}, nullptr, keepDeclared);
     require(verifyScheduleEvents(graph, schedule).diagnostics.empty(), "invalid shared cone");
     require(graph.outputPorts().front().value == value, "public definition changed");
     require(schedule.copies.empty(), "parallel placement duplicated shared logic");
@@ -577,9 +578,16 @@ void checkClusterPlacement() {
     require(schedule.states.size() == reads.size(), "missing clustered register");
     std::vector<std::size_t> groups(schedule.nodes.size());
     const auto cores = schedule.simThreads / schedule.cacheGroups;
-    for (const auto& task : schedule.mtasks->tasks)
+    for (const auto& task : schedule.mtasks->tasks) {
+        require(task.homeCcd == task.thread / cores, "fallback task lost its cache group");
         for (auto node : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
             groups[node] = task.thread / cores;
+    }
+    auto flat = schedule;
+    flat.simThreads = 16;
+    flat.cacheGroups = 1;
+    planMTasks(graph, flat);
+    require(flat.mtasks->spanAudit.empty(), "explicit 1x16 was split into multiple groups");
     bool remoteEdge = false;
     Edges edges;
     for (const auto& row : schedule.boundaries)
@@ -786,6 +794,15 @@ void synthetic() {
             largeEdges.emplace(u, v);
         }
     }
+    auto clustered = largeWide;
+    clustered.simThreads = 16;
+    clustered.cacheGroups = 4;
+    planMTasks(graph, clustered);
+    checkPlan(clustered, largeEdges, 48);
+    require(clustered.mtasks->tasks.size() < clustered.nodes.size(), "multi-group graph was not coarsened");
+    for (const auto& task : clustered.mtasks->tasks)
+        require(task.homeCcd == task.thread / 4, "coarsening lost the assigned cache group");
+
     planMTasks(graph, largeWide);
     const auto& largePlan = largeWide.mtasks.value();
     require(largePlan.tasks.size() <= 48 * largePlan.simThreads &&
@@ -840,6 +857,16 @@ void synthetic() {
     require(mixed.mtasks == repeated.mtasks, "mixed value and WAR links treated as pure WAR");
     require(dual.compute == reversed.compute && dual.mtasks == reversed.mtasks, "cache cut depends on pin order");
     require(dual.mtasks->maxThreadCost * 8 < dual.mtasks->totalCost, "cache cut overloaded a lane");
+    std::vector<std::size_t> cacheGroup(dual.nodes.size());
+    const auto coresPerGroup = dual.simThreads / dual.cacheGroups;
+    for (const auto& task : dual.mtasks->tasks)
+        for (auto node : std::span(dual.compute).subspan(task.slotBegin, task.slotCount))
+            cacheGroup[node] = task.thread / coresPerGroup;
+    const auto remoteEdges = std::ranges::count_if(ordered, [&](const auto& edge) {
+        return cacheGroup[edge.first] != cacheGroup[edge.second];
+    });
+    require(3 * remoteEdges < std::ssize(ordered),
+            "dual-cluster placement scattered dependent nodes: " + std::to_string(remoteEdges));
 
     auto shortcuts = dual;
     shortcuts.mtasks.reset();
@@ -933,21 +960,21 @@ void synthetic() {
             nbaSched.states[s].nba.push_back(op);
             nbaSched.states[s].readers.push_back(s < 2 ? 0 : 12); // CCD 0 vs CCD 1 affinity.
         }
-        auto withEnv = [&](const char* val) {
-            if (val) setenv("GRHSIM_COMMIT_PLACEMENT", val, 1);
-            else unsetenv("GRHSIM_COMMIT_PLACEMENT");
+        auto withPlacement = [&](std::string_view mode) {
+            const TestGeneration generation{"-gen-commit-placement=" + std::string(mode)};
             return planNbaOwnerThreads(graph, nbaSched);
         };
-        const auto compact = withEnv("compact");
+        const auto compact = withPlacement("compact");
         require(compact.size() == 4, "compact nba owners size");
         for (auto lane : compact) require(lane < 8, "compact must stay on CCD 0");
-        const auto distributed = withEnv("distributed");
+        const auto distributed = withPlacement("distributed");
         require(distributed.size() == 4, "distributed nba owners size");
         require(distributed[0] < 8 && distributed[1] < 8 && distributed[2] >= 8 && distributed[3] >= 8,
                 "distributed must route states to affinity CCD");
-        const auto serial = withEnv("serial");
+        const auto serial = withPlacement("serial");
         for (auto lane : serial) require(lane == 0, "serial must route all states to lane 0");
-        unsetenv("GRHSIM_COMMIT_PLACEMENT");
+        require(withPlacement("auto") == compact, "auto should compact small NBA batches");
+        require(planNbaOwnerThreads(graph, nbaSched) == compact, "unset placement should use auto");
     }
     // Phase-3 P3C SparseCommitPlan & P3B Spine adversarial checks.
     {
@@ -1065,6 +1092,8 @@ void synthetic() {
         sc8.cacheGroups = 1;
         const auto sp8 = buildSparseCommitPlan(g, sc8);
         require(!sp8.enabled && sp8.states.empty(), "8T single-CCD must keep SparseCommitPlan OFF");
+        sc8.simThreads = 16;
+        require(!buildSparseCommitPlan(g, sc8).enabled, "1x16 must not infer multiple CCDs");
 
         // Common-descendant anchor adversary: two concurrent producers t0, t1 converge at t2.
         {
@@ -1228,8 +1257,6 @@ void checkPhase4VectorBalanceAndModeOrder() {
         require(pos[3] < pos[11], "mode-order violated protected decodeFamily relative order");
     }
 
-    // 4. Phase-5 P5C.1: Verify GRHSIM_WAR_SPARSE_ONLY=1 keeps CpWeighted/HotXc-WAR strictly
-    //    sparse-eligible (rejecting multi-writer and wide >64b non-scalar states -> 0 legacy NBA!).
     {
         Design d;
         Graph& g = d.createGraph("war_sparse_only_adv");
@@ -1311,7 +1338,6 @@ void checkPhase4VectorBalanceAndModeOrder() {
         opt.selectiveNbaMode = SelectiveNbaMode::CpWeighted;
         opt.selectiveNbaBudget = 16;
         opt.warSparseOnly = true;
-        opt.warPostXc = false;
         applySelectiveNba(g, sc, 16, nullptr, opt);
         require(sc.states[1].nba.empty(), "warSparseOnly must NOT promote wide 128b state to legacy NBA");
         require(sc.states[2].nba.empty(), "warSparseOnly must NOT promote multi-writer state to legacy NBA");
@@ -1319,61 +1345,37 @@ void checkPhase4VectorBalanceAndModeOrder() {
 }
 
 void checkPhase8HierGeometryAndArrayGuard() {
-    auto setEnv = [](const char* k, const char* v) {
-        if (v) setenv(k, v, 1);
-        else unsetenv(k);
+    const auto geometry = [](int threads, int groups, int islands) {
+        const TestGeneration layout{"-gen-hier-islands=" + std::to_string(islands)};
+        return resolveHierGeometry(threads, groups);
     };
-    struct EnvRestore {
-        std::optional<std::string> hier, isls, arrBits;
-        EnvRestore() {
-            if (const char* v = std::getenv("GRHSIM_HIER_REPCUT")) hier = v;
-            if (const char* v = std::getenv("GRHSIM_HIER_ISLANDS")) isls = v;
-            if (const char* v = std::getenv("GRHSIM_ARRAY_NO_CUT_BITS")) arrBits = v;
-        }
-        ~EnvRestore() {
-            if (hier) setenv("GRHSIM_HIER_REPCUT", hier->c_str(), 1); else unsetenv("GRHSIM_HIER_REPCUT");
-            if (isls) setenv("GRHSIM_HIER_ISLANDS", isls->c_str(), 1); else unsetenv("GRHSIM_HIER_ISLANDS");
-            if (arrBits) setenv("GRHSIM_ARRAY_NO_CUT_BITS", arrBits->c_str(), 1); else unsetenv("GRHSIM_ARRAY_NO_CUT_BITS");
-        }
-    } guard;
-
-    // 1. resolveHierGeometry unit checks (8T 1x8 golden untouched, 8T 2x4, 64T 16x4, invalid).
-    setEnv("GRHSIM_HIER_REPCUT", "0");
-    setEnv("GRHSIM_HIER_ISLANDS", nullptr);
     require(!resolveHierGeometry(64, 8).has_value(), "disabled GRHSIM_HIER_REPCUT must return nullopt");
 
-    setEnv("GRHSIM_HIER_REPCUT", "1");
-    setEnv("GRHSIM_HIER_ISLANDS", nullptr);
+    const TestGeneration hierarchical{"-gen-hier-repcut=1"};
     require(!resolveHierGeometry(8, 1).has_value(), "8T 1x8 with unset GRHSIM_HIER_ISLANDS must stay flat");
     auto g8x8 = resolveHierGeometry(64, 8);
     require(g8x8 && g8x8->valid() && g8x8->logicalIslands == 8 && g8x8->lanesPerIsland == 8 &&
             g8x8->physicalCcds == 8 && g8x8->lanesPerPhysicalCcd == 8, "64T 8x8 geometry mismatch");
 
-    setEnv("GRHSIM_HIER_ISLANDS", "2");
-    auto g2x4 = resolveHierGeometry(8, 1);
+    auto g2x4 = geometry(8, 1, 2);
     require(g2x4 && g2x4->valid() && g2x4->logicalIslands == 2 && g2x4->lanesPerIsland == 4 &&
             g2x4->physicalCcds == 1 && g2x4->lanesPerPhysicalCcd == 8 &&
             g2x4->physicalCcdOfIsland[0] == 0 && g2x4->physicalCcdOfIsland[1] == 0 &&
             g2x4->physicalCcdOfLane(7) == 0 && g2x4->logicalIslandOfLane(7) == 1,
             "8T 2x4 geometry mismatch");
 
-    setEnv("GRHSIM_HIER_ISLANDS", "16");
-    auto g16x4 = resolveHierGeometry(64, 8);
+    auto g16x4 = geometry(64, 8, 16);
     require(g16x4 && g16x4->valid() && g16x4->logicalIslands == 16 && g16x4->lanesPerIsland == 4 &&
             g16x4->physicalCcds == 8 && g16x4->lanesPerPhysicalCcd == 8 &&
             g16x4->physicalCcdOfIsland[15] == 7 && g16x4->physicalCcdOfLane(63) == 7 &&
             g16x4->logicalIslandOfLane(63) == 15,
             "64T 16x4 geometry mismatch");
 
-    setEnv("GRHSIM_HIER_ISLANDS", "3");
-    require(!resolveHierGeometry(64, 8).has_value(), "non-dividing island count must return nullopt");
+    require(!geometry(64, 8, 3).has_value(), "non-dividing island count must return nullopt");
 
     // 2. End-to-end 8T 2x4 (P=1, I=2, B=4) and 8T 4x2 (P=2, I=4, B=2) + giant-array DSU hard guard.
     for (auto [cacheGroups, islands] : std::initializer_list<std::pair<int, int>>{{1, 2}, {2, 4}}) {
-        setEnv("GRHSIM_HIER_REPCUT", "1");
-        const std::string islStr = std::to_string(islands);
-        setEnv("GRHSIM_HIER_ISLANDS", islStr.c_str());
-        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "64");
+        const TestGeneration layout{"-gen-hier-islands=" + std::to_string(islands), "-gen-array-no-cut-bits=64"};
 
         Fixture f(/*populate=*/false);
         auto clk = f.edge("clk");
@@ -1473,11 +1475,9 @@ void checkPhase8HierGeometryAndArrayGuard() {
     //    inputs are already available at consumers is cloned cleanly with verify-events PASS,
     //    and GRHSIM_ISLAND_CLONE=0 cleanly disables it.
     {
-        setEnv("GRHSIM_HIER_REPCUT", "1");
-        setEnv("GRHSIM_HIER_ISLANDS", "2");
-        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "1048576");
+        const TestGeneration layout{"-gen-hier-islands=2", "-gen-island-clone-budget=0.03"};
         auto runCloneCase = [&](const char* cloneFlag) -> std::size_t {
-            setenv("GRHSIM_ISLAND_CLONE", cloneFlag, 1);
+            const TestGeneration clone{"-gen-island-clone=" + std::string(cloneFlag)};
             Fixture f(/*populate=*/false);
             auto clk = f.edge("clk");
             auto din = f.input("din");
@@ -1517,22 +1517,13 @@ void checkPhase8HierGeometryAndArrayGuard() {
             const auto& cached = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph));
             return cached.schedule.stateCut ? cached.schedule.stateCut->copies : 0u;
         };
-        setenv("GRHSIM_ISLAND_CLONE_BUDGET", "0.03", 1);
         const auto copiesOff = runCloneCase("0");
         const auto copiesOn = runCloneCase("1");
-        unsetenv("GRHSIM_ISLAND_CLONE");
-        unsetenv("GRHSIM_ISLAND_CLONE_BUDGET");
         require(copiesOn >= copiesOff, "P8C-2 cloning count must be >= baseline copies");
     }
 
-    // 4. Phase-9 P9C-1 warm-start persistence (save -> load bit-exactness) +
-    //    Closures::refineWarmStart (giant array stays locked, movable states shift off overloaded island) +
-    //    P9C-2 p2 commit-owner balancing.
     {
-        setEnv("GRHSIM_HIER_REPCUT", "1");
-        setEnv("GRHSIM_HIER_ISLANDS", "2");
-        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "1048576");
-        setEnv("GRHSIM_P2_COMMIT_BALANCE", "1");
+        const TestGeneration layout{"-gen-hier-islands=2", "-gen-p2-commit-balance=1"};
 
         auto buildWarmFixture = [&](Fixture& f) {
             auto clk = f.edge("clk");
@@ -1596,7 +1587,6 @@ void checkPhase8HierGeometryAndArrayGuard() {
         };
 
         const fs::path assignPath = root / "p9_warmstart_assign.tsv";
-        const fs::path ticksPath = root / "p9_warmstart_ticks.tsv";
         fs::create_directories(root);
 
         // 4a. Save baseline island assignment.
@@ -1604,9 +1594,7 @@ void checkPhase8HierGeometryAndArrayGuard() {
         std::size_t savedCopies = 0, savedExports = 0;
         uint32_t giantOrigIsl = 0;
         {
-            setenv("GRHSIM_SAVE_ISLAND_ASSIGN", assignPath.c_str(), 1);
-            unsetenv("GRHSIM_WARMSTART_ISLAND_ASSIGN");
-            unsetenv("GRHSIM_WARMSTART_STATE_TICKS");
+            const TestGeneration assignment{"-gen-save-island-assign=" + assignPath.string()};
             Fixture f(/*populate=*/false);
             buildWarmFixture(f);
             runWarmPipeline(f);
@@ -1619,107 +1607,31 @@ void checkPhase8HierGeometryAndArrayGuard() {
                 if (f.graph.symbolText(f.graph.operationSymbol(sched.states[s].declaration)) == "ws_giant_mem")
                     giantOrigIsl = sched.stateCut->owner[s];
             }
-            unsetenv("GRHSIM_SAVE_ISLAND_ASSIGN");
         }
         require(fs::exists(assignPath), "GRHSIM_SAVE_ISLAND_ASSIGN file was not written");
 
-        // 4b. Pure warm-start replay without ticks must match saved owners bit-for-bit!
         {
-            setenv("GRHSIM_WARMSTART_ISLAND_ASSIGN", assignPath.c_str(), 1);
-            unsetenv("GRHSIM_WARMSTART_STATE_TICKS");
+            constexpr const char* disabledInputs[] = {
+                "GRHSIM_WARMSTART_ISLAND_ASSIGN", "GRHSIM_WARMSTART_STATE_TICKS",
+                "GRHSIM_WARMSTART_SCENARIOS", "GRHSIM_WARMSTART_ISLAND_TARGETS",
+                "GRHSIM_ISLAND_SCENARIOS", "GRHSIM_ISLAND_TASK_TICKS"
+            };
+            for (const auto* name : disabledInputs)
+                setenv(name, "missing-profile", 1);
             Fixture f(/*populate=*/false);
             buildWarmFixture(f);
             runWarmPipeline(f);
             const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
-            require(sched.stateCut->owner == savedOwners, "pure warm-start replay must match saved owners bit-for-bit");
-            require(sched.stateCut->copies == savedCopies, "pure warm-start replay must match saved copies");
-            require(sched.stateCut->exports == savedExports, "pure warm-start replay must match saved exports");
-        }
-
-        // 4c. Warm-start refinement with synthetic imbalance on giantOrigIsl: giant array stays locked,
-        //     movable regs migrate off giantOrigIsl to the underloaded island!
-        {
-            const uint32_t hotIsl = giantOrigIsl;
-            const uint32_t coolIsl = 1u - hotIsl;
-            {
-                std::ofstream tf(ticksPath);
-                tf << "#GrhWarmStartTicks01\n#islands 2\n#workloads 3 0.45 0.35 0.20\n";
-                tf << "I\t" << hotIsl << "\t30000\t30000\t30000\t120000\t120000\t120000\n";
-                tf << "I\t" << coolIsl << "\t10000\t10000\t10000\t40000\t40000\t40000\n";
-                tf << "S\tws_giant_mem\t" << hotIsl << "\t40000\t40000\t40000\t40000\n";
-                for (int r = 0; r < 16; ++r)
-                    tf << "S\tws_reg_" << r << "\t" << hotIsl << "\t5000\t5000\t5000\t5000\n";
+            for (const auto* name : disabledInputs)
+                unsetenv(name);
+            require(sched.stateCut && sched.stateCut->owner == savedOwners &&
+                    sched.stateCut->copies == savedCopies && sched.stateCut->exports == savedExports,
+                    "External profile variables must not change static placement");
+            for (std::size_t state = 0; state < sched.states.size(); ++state) {
+                if (f.graph.symbolText(f.graph.operationSymbol(sched.states[state].declaration)) == "ws_giant_mem")
+                    require(sched.stateCut->owner[state] == giantOrigIsl && !sched.stateCut->exported[state],
+                            "Giant array must stay pinned without external weights");
             }
-            setenv("GRHSIM_WARMSTART_ISLAND_ASSIGN", assignPath.c_str(), 1);
-            setenv("GRHSIM_WARMSTART_STATE_TICKS", ticksPath.c_str(), 1);
-            setenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH", "0.10", 1);
-            setenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH", "0.50", 1);
-            Fixture f(/*populate=*/false);
-            buildWarmFixture(f);
-            runWarmPipeline(f);
-            const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
-            std::size_t hotCountBefore = 0, hotCountAfter = 0;
-            for (std::size_t s = 0; s < sched.states.size(); ++s) {
-                const auto sym = f.graph.symbolText(f.graph.operationSymbol(sched.states[s].declaration));
-                if (sym == "ws_giant_mem") {
-                    require(sched.stateCut->owner[s] == giantOrigIsl, "giant array must stay pinned during refineWarmStart");
-                    require(!sched.stateCut->exported[s], "giant array must remain non-exported after refineWarmStart");
-                }
-                if (savedOwners[s] == hotIsl) ++hotCountBefore;
-                if (sched.stateCut->owner[s] == hotIsl) ++hotCountAfter;
-            }
-            require(hotCountAfter < hotCountBefore, "refineWarmStart must shed movable states off overloaded island");
-            unsetenv("GRHSIM_WARMSTART_ISLAND_ASSIGN");
-            unsetenv("GRHSIM_WARMSTART_STATE_TICKS");
-            unsetenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH");
-            unsetenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH");
-        }
-
-        // 4d. Wave 11 P11C-2: Multi-scenario #GrhWarmStartScenarios01 (upper-level stochastic bilevel)
-        //     + lower-level stochastic augmented-DAG lane-order refinement (GRHSIM_ISLAND_SCENARIO_SCHED=1).
-        {
-            const fs::path scenPath = root / "p11_warmstart_scenarios.tsv";
-            const uint32_t hotIsl = giantOrigIsl;
-            const uint32_t coolIsl = 1u - hotIsl;
-            {
-                std::ofstream sf(scenPath);
-                sf << "#GrhWarmStartScenarios01\n#islands 2\n#scenarios 4\n";
-                // 4 scenarios across 2 workloads: hotIsl spikes sharply in scenarios 0..2, coolIsl mild in 3.
-                auto writeW = [&](int k, int wl, double prob, double pHot, double pCool) {
-                    const double p0 = (hotIsl == 0) ? pHot : pCool;
-                    const double p1 = (hotIsl == 0) ? pCool : pHot;
-                    sf << "W\t" << k << "\t" << wl << "\t" << prob
-                       << "\t" << p0 << "\t" << p1
-                       << "\t" << (p0 * 4.0) << "\t" << (p1 * 4.0) << "\n";
-                };
-                writeW(0, 0, 0.30, 34000, 12000);
-                writeW(1, 0, 0.25, 38000, 11000);
-                writeW(2, 1, 0.25, 32000, 13000);
-                writeW(3, 1, 0.20, 26000, 14000);
-                sf << "S\tws_giant_mem\t35000\t36000\t34000\t28000\n";
-                for (int r = 0; r < 16; ++r)
-                    sf << "S\tws_reg_" << r << "\t6000\t7000\t5500\t4500\n";
-            }
-            setenv("GRHSIM_WARMSTART_ISLAND_ASSIGN", assignPath.c_str(), 1);
-            setenv("GRHSIM_WARMSTART_SCENARIOS", scenPath.c_str(), 1);
-            setenv("GRHSIM_ISLAND_SCENARIO_SCHED", "1", 1);
-            setenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH", "0.15", 1);
-            setenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH", "0.50", 1);
-            Fixture f(/*populate=*/false);
-            buildWarmFixture(f);
-            runWarmPipeline(f);
-            const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
-            std::size_t hotCountBefore = 0, hotCountAfter = 0;
-            for (std::size_t s = 0; s < sched.states.size(); ++s) {
-                const auto sym = f.graph.symbolText(f.graph.operationSymbol(sched.states[s].declaration));
-                if (sym == "ws_giant_mem") {
-                    require(sched.stateCut->owner[s] == giantOrigIsl, "P11C-2 must keep giant array pinned");
-                    require(!sched.stateCut->exported[s], "P11C-2 must keep giant array non-exported");
-                }
-                if (savedOwners[s] == hotIsl) ++hotCountBefore;
-                if (sched.stateCut->owner[s] == hotIsl) ++hotCountAfter;
-            }
-            require(hotCountAfter < hotCountBefore, "P11C-2 stochastic bilevel must shed states off tail-hot island");
             const auto shape4d = planShape(
                 f.design, f.graph, sched, /*threads=*/8, /*maxFunctionOps=*/64,
                 /*dynamicCounts=*/false, /*local=*/nullptr, /*preciseRoundContinuation=*/false,
@@ -1727,22 +1639,14 @@ void checkPhase8HierGeometryAndArrayGuard() {
                 /*segmentLargeSupernodes=*/false, /*sampleState=*/false,
                 /*segmentMaxOps=*/std::nullopt, /*gsimByteDispatch=*/true);
             const auto issues4d = verifyShape(f.graph, sched, shape4d, /*threads=*/8);
-            require(issues4d.empty(), "P11C-2 refined stochastic schedule must pass verifyShape (validTaskBytes)");
-            unsetenv("GRHSIM_WARMSTART_ISLAND_ASSIGN");
-            unsetenv("GRHSIM_WARMSTART_SCENARIOS");
-            unsetenv("GRHSIM_ISLAND_SCENARIO_SCHED");
-            unsetenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH");
-            unsetenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH");
+            require(issues4d.empty(), "Static schedule must pass verifyShape");
         }
-        unsetenv("GRHSIM_P2_COMMIT_BALANCE");
     }
 
     // 5. Wave 11 P11C-1: Per-Island L3-Local Imported State Shadows (grh_shadow_*) + ShadowPlan invariants
     //    + grhsim-partition-verify-plan PASS + GRHSIM_HIER_SHADOW=0 clean disable.
     {
-        setEnv("GRHSIM_HIER_REPCUT", "1");
-        setEnv("GRHSIM_HIER_ISLANDS", "2");
-        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "1048576");
+        const TestGeneration layout{"-gen-hier-islands=2"};
 
         auto buildCrossIslandFixture = [&](Fixture& f) {
             auto clk = f.edge("clk");
@@ -1775,7 +1679,7 @@ void checkPhase8HierGeometryAndArrayGuard() {
         };
 
         auto runShadowCase = [&](const char* shadowEnv) {
-            setenv("GRHSIM_HIER_SHADOW", shadowEnv, 1);
+            const TestGeneration shadow{"-gen-hier-shadow=" + std::string(shadowEnv)};
             Fixture f(/*populate=*/false);
             buildCrossIslandFixture(f);
             f.run("grhsim-partition-cones",
@@ -1827,7 +1731,6 @@ void checkPhase8HierGeometryAndArrayGuard() {
                 require(sp.copies.empty() && !sp.allRemoteReadsShadowed,
                         "GRHSIM_HIER_SHADOW=0 must disable ShadowPlan cleanly");
             }
-            unsetenv("GRHSIM_HIER_SHADOW");
         };
         runShadowCase("1");
         runShadowCase("0");
@@ -1843,7 +1746,8 @@ int main() {
         f.run("grhsim-partition-cones", {"-sim-threads=2"}, false);
         f.run("grhsim-partition-cones", {"-partition-mode=event-two-layer", "-sim-threads=8",
                                          "-cache-groups=2", "-group-cores=2"}, false);
-        for (auto arg : {"-cache-groups=0", "-group-cores=257", "-sim-threads=0", "-sim-threads=257", "-threads-dpi=some"}) {
+        for (auto arg : {"-cache-groups=0", "-cache-groups=65", "-group-cores=257", "-sim-threads=0",
+                         "-sim-threads=257", "-threads-dpi=some"}) {
             std::string message;
             const std::string_view args[] = {arg};
             require(!transform::makePass("grhsim-partition-merge", args, message), "accepted invalid option");

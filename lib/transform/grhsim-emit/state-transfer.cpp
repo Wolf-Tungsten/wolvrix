@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "state-transfer.hpp"
 
 #include <algorithm>
@@ -27,7 +28,7 @@ std::string mask(uint64_t bits) { return to_string(bits) + "ULL"; }
 enum class PullRingMode { Lane, Pair, Quad, Ccd, None };
 
 PullRingMode resolvePullRingMode() {
-    const char* raw = std::getenv("GRHSIM_PULL_RING");
+    const char* raw = core::generationOption("pull-ring");
     if (!raw || !*raw) return PullRingMode::Lane;
     const std::string_view sv(raw);
     if (sv == "pair") return PullRingMode::Pair;
@@ -37,54 +38,24 @@ PullRingMode resolvePullRingMode() {
     return PullRingMode::Lane;
 }
 
-enum class PullClBalanceMode { Cap, Ccd, Global, Off };
-
-PullClBalanceMode resolvePullClBalanceMode() {
-    const char* raw = std::getenv("GRHSIM_PULL_CL_BALANCE");
-    if (!raw || !*raw) return PullClBalanceMode::Ccd;
-    const std::string_view sv(raw);
-    if (sv == "0" || sv == "off") return PullClBalanceMode::Off;
-    if (sv == "cap") return PullClBalanceMode::Cap;
-    if (sv == "global") return PullClBalanceMode::Global;
-    return PullClBalanceMode::Ccd;
-}
-
-bool pullSummaryFilterEnabled() {
-    const char* raw = std::getenv("GRHSIM_HIER_B2_SUMMARY_FILTER");
-    return raw && *raw && std::string_view(raw) != "0";
-}
-
 bool pullFastListEnabled() {
-    const char* raw = std::getenv("GRHSIM_PULL_FAST_LIST");
-    return !raw || !*raw || std::string_view(raw) != "0";
+    return core::generationFlag("pull-fast-list", true);
 }
 
 unsigned resolvePullPrefetchDist() {
-    if (const char* raw = std::getenv("GRHSIM_PULL_PREF_DIST"); raw && *raw) {
-        char* end = nullptr;
-        const auto v = std::strtoull(raw, &end, 10);
-        if (end && !*end && v >= 2ULL && v <= 16ULL) return static_cast<unsigned>(v);
-    }
-    return 8U;
+    return static_cast<unsigned>(core::generationSize("pull-pref-dist", 8));
 }
 
 bool pullDeferHiEnabled() {
-    const char* raw = std::getenv("GRHSIM_PULL_DEFER_HI");
-    return !raw || !*raw || std::string_view(raw) != "0";
+    return core::generationFlag("pull-defer-hi", true);
 }
 
 bool shadowDeltaBankEnabled() {
-    const char* raw = std::getenv("GRHSIM_SHADOW_DELTA_BANK");
-    return raw && *raw && std::string_view(raw) != "0";
+    return core::generationFlag("shadow-delta-bank");
 }
 
 std::size_t resolvePullClCapPct() {
-    if (const char* raw = std::getenv("GRHSIM_PULL_CL_CAP_PCT"); raw && *raw) {
-        char* end = nullptr;
-        const auto v = std::strtoull(raw, &end, 10);
-        if (end && !*end && v >= 100ULL && v <= 1000ULL) return static_cast<std::size_t>(v);
-    }
-    return 120U;
+    return core::generationSize("pull-cl-cap-pct", 120);
 }
 
 // P8D-1 Compact Interest Tables:
@@ -473,6 +444,20 @@ void roundFields(const ActivityPlan& activity, auto visit) {
 }
 
 } // namespace
+
+PullClBalanceMode resolvePullClBalanceMode() {
+    const char* raw = core::generationOption("pull-cl-balance");
+    if (!raw || !*raw) return PullClBalanceMode::Ccd;
+    const std::string_view sv(raw);
+    if (sv == "0" || sv == "off") return PullClBalanceMode::Off;
+    if (sv == "cap") return PullClBalanceMode::Cap;
+    if (sv == "global") return PullClBalanceMode::Global;
+    return PullClBalanceMode::Ccd;
+}
+
+bool pullSummaryFilterEnabled() {
+    return core::generationFlag("hier-b2-summary-filter");
+}
 
 void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, const Shape& shape) {
     const auto& act = shape.activity;
@@ -886,12 +871,15 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             srcPoolMap.try_emplace(sc.srcPool, 0);
             dstPoolMap.try_emplace(sc.shadowPool, 0);
         }
-        uint16_t nextSrc = 0;
-        for (auto& [raw, compact] : srcPoolMap) compact = nextSrc++;
-        uint16_t nextDst = 0;
-        for (auto& [raw, compact] : dstPoolMap) compact = nextDst++;
-        if (nextSrc == 0 || nextDst == 0)
+        if (srcPoolMap.empty() || dstPoolMap.empty())
             throw std::logic_error("Non-empty ShadowPlan with zero pools");
+        if (srcPoolMap.size() > static_cast<std::size_t>(UINT16_MAX) ||
+            dstPoolMap.size() > static_cast<std::size_t>(UINT16_MAX))
+            throw std::logic_error("ShadowPlan pool count exceeds uint16_t descriptor limit");
+        std::size_t nextSrc = 0;
+        for (auto& [raw, compact] : srcPoolMap) compact = static_cast<uint16_t>(nextSrc++);
+        std::size_t nextDst = 0;
+        for (auto& [raw, compact] : dstPoolMap) compact = static_cast<uint16_t>(nextDst++);
         model.privateMembers.push_back("bool shadow_pools_ready_ = false;");
         model.privateMembers.push_back("std::array<void*, " + to_string(nextSrc) + "> shadow_src_pools_{};");
         model.privateMembers.push_back("std::array<void*, " + to_string(nextDst) + "> shadow_dst_pools_{};");
@@ -956,9 +944,24 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             rbBody.emplace_back("for (const auto& e : kAnchors) grh_runtime::applyShadowRollbackDesc(canon, anchors, e);");
         }
         rbBody.emplace_back("sync_shadows();");
-        rbBody.emplace_back("clear_round_flags();");
+        rbBody.emplace_back("discard_staged_exports();");
         auto& rbFn = function(model, "void", "rollback_exports_and_shadows", std::move(rbBody), 0);
         rbFn.qualifiers = " noexcept";
+    }
+    if (hier) {
+        Code discardBody;
+        for (std::size_t a = 0; a < count; ++a)
+            discardBody.emplace_back("dirty_words_" + to_string(a) + ".fill(0);");
+        for (const auto& member : model.privateMembers) {
+            const auto pos = member.find(" grh_log_");
+            if (pos != std::string::npos && member.ends_with("{};")) {
+                const auto name = member.substr(pos + 1, member.size() - pos - 4);
+                discardBody.emplace_back(name + ".fill({});");
+            }
+        }
+        discardBody.emplace_back("clear_round_flags();");
+        auto& discFn = function(model, "void", "discard_staged_exports", std::move(discardBody), 0);
+        discFn.qualifiers = " noexcept";
     }
 
     const bool wideMask = count > 64;

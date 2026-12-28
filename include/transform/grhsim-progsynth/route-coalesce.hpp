@@ -38,7 +38,7 @@ struct RouteCoalesceStats {
 //   `grh_active_mask_*` variable to eliminate shifts & casts altogether.
 //   NEVER touches atomic `Sync::orByte`, NEVER spans a gap byte, NEVER reorders
 //   across any non-`Sync<false>::orByte` statement.
-//   Gated by `GRHSIM_PROGSYNTH_ROUTE_COALESCE` (default enabled).
+//   Gated by `-gen-progsynth-route-coalesce` (default enabled).
 // =============================================================================
 RouteCoalesceStats coalesceLocalOrBytesInCode(std::string& code);
 RouteCoalesceStats coalesceLocalOrBytesInStatements(std::vector<emit::ModelStatement>& statements);

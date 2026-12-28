@@ -268,7 +268,7 @@ struct BoolTerm {
 //   - 64 contiguous byte stores `grh_storage_0[base + 0..63] = bit(var, b)`
 // Emits ONE zero-RFO AVX-512 call (`grh_progsynth_unpack4x16_u8` or `grh_progsynth_unpack64_bits_u8`)!
 std::optional<std::string> trySpecializeSharedBitUnpack(const std::vector<std::string_view>& lines) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_UNPACK64", true)) return std::nullopt;
+    if (!core::generationFlag("progsynth-unpack64", true)) return std::nullopt;
     // Must have K decls + K loads + 64 stores = 2*K + 64 lines (1 <= K <= 8).
     if (lines.size() < 66 || lines.size() > 80 || ((lines.size() - 64) % 2) != 0) return std::nullopt;
     const std::size_t K = (lines.size() - 64) / 2;
@@ -608,7 +608,7 @@ std::optional<std::string> specializeHistogramCore(
     const ParsedRearmCall* coalesceRearm,
     HistUnswitchInfo* unswitchOut = nullptr)
 {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_SHARED_HIST", true)) return std::nullopt;
+    if (!core::generationFlag("progsynth-shared-hist", true)) return std::nullopt;
 
     // Split non-empty trimmed lines.
     std::vector<std::string_view> lines;
@@ -1265,7 +1265,7 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
     bool wideMask,
     const RearmCertificate& cert)
 {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_SHARED_MASK", true)) return std::nullopt;
+    if (!core::generationFlag("progsynth-p8-shared-mask", true)) return std::nullopt;
 
     // Require zero early exits (`return` / `continue` / `break`) so epilogue flush ALWAYS executes.
     if (helperCode.find("return") != std::string_view::npos ||
@@ -1288,7 +1288,7 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
     std::string outerCond;
     if (!hasSingleTopLevelOuterIf(lines, outerCond)) return std::nullopt;
 
-    const bool allowUnswitch = progsynthEnvEnabled("GRHSIM_PROGSYNTH_P10_SHARED_UNSWITCH", true);
+    const bool allowUnswitch = core::generationFlag("progsynth-p10-shared-unswitch", true);
     const bool outerInvariant = allowUnswitch && isLoopInvariantSharedExpr(outerCond, helperCode);
 
     auto stripOuterIf = [&](std::string_view body) -> std::string {
@@ -1299,7 +1299,7 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
         return std::string(body.substr(firstNl + 1, lastBrace - firstNl - 1));
     };
 
-    const bool canRearm = progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_REARM_COALESCE", true) && cert.isCertified();
+    const bool canRearm = core::generationFlag("progsynth-p8-rearm-coalesce", true) && cert.isCertified();
     std::optional<ParsedRearmCall> rcOpt;
     if (canRearm) {
         rcOpt = parseRearmCall(lines[1]);

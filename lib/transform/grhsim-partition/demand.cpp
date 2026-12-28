@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "demand.hpp"
 
 #include "../grhsim-simplify/local-rules.hpp"
@@ -114,7 +115,7 @@ bool counter(const Graph& g, Candidate& c) {
 } // namespace
 
 bool demandEnabled() {
-    const auto* enabled = std::getenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
+    const auto* enabled = core::generationOption("accumulate-bank");
     return enabled && std::string_view(enabled) == "1";
 }
 

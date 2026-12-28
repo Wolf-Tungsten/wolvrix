@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "semantic.hpp"
 #include "../coverage.hpp"
 #include "dialect/grh/builders.hpp"
@@ -1732,7 +1733,7 @@ ModuleSignature Lowerer::run() {
         semanticTree = &graph_.getOrCreateSemanticTree(std::string(semantics_.source.unit()),
             std::string(semantics_.source.circuit()), std::string(module.name));
     std::set<std::string> names; std::vector<std::string> elided;
-    const bool traceNets = std::getenv("WOLVRIX_GRHSIM_NETS") != nullptr;
+    const bool traceNets = core::generationOption("nets") != nullptr;
     rootDrivers_.reserve(semantics_.declarationOrder.size());
     for (const auto& name : semantics_.declarationOrder) {
         const auto& declaration = semantics_.declaration(name);

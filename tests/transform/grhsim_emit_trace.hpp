@@ -84,8 +84,10 @@ inline void writeHarness(const Graph& graph, const std::filesystem::path& direct
         out << "}\n";
     }
     // Compare model effects in interpreter order while leaving C stderr diagnostics separate.
-    out << "int main() {\n    std::cerr.rdbuf(std::cout.rdbuf());\n"
-        << "    GrhSIM_" << model << " sim;\n    sim.init();\n"
+    out << "int main(int argc, char** argv) {\n    std::cerr.rdbuf(std::cout.rdbuf());\n"
+        << "    GrhSIM_" << model << "::RuntimeOptions options;\n"
+        << "    if (argc == 2) options.counts = {\"counts\", std::stoull(argv[1]), 1};\n"
+        << "    GrhSIM_" << model << " sim(options);\n    sim.init();\n"
         << "    std::ifstream input(\"inputs.txt\");\n"
         << "    for (std::size_t step = 0; input >> step;) {\n"
         << "        std::printf(\"@eval %zu\\n\", step);\n";

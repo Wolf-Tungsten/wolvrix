@@ -303,6 +303,7 @@ std::optional<slang::SVInt> evaluateExprNode(
         break;
     }
     case ExprNode::Kind::Constant:
+        if (node.constant.hasUnknown()) return std::nullopt;
         result = normalizeSVInt(node.constant, node.width, node.isSigned);
         break;
     case ExprNode::Kind::Assign:
@@ -632,29 +633,40 @@ bool isPureBitwiseOp(const Graph& graph, OperationId operation, int32_t laneWidt
 
 bool isPureBitwiseExpr(const ReplacementExpr& expr, int32_t laneWidth)
 {
+    if (expr.root >= expr.nodes.size() || expr.nodes[expr.root].width != laneWidth) return false;
     for (const auto& node : expr.nodes) {
+        for (const auto opIdx : node.operands) {
+            if (opIdx >= expr.nodes.size()) return false;
+        }
         switch (node.kind) {
         case ExprNode::Kind::Leaf:
             if (node.width != laneWidth && node.width != 1) return false;
             break;
         case ExprNode::Kind::Constant:
-            if (node.width != laneWidth) return false;
+            if (node.width != laneWidth || node.constant.hasUnknown()) return false;
             if (static_cast<bool>(node.constant.reductionOr()) && !static_cast<bool>(node.constant.reductionAnd()))
                 return false;
             break;
         case ExprNode::Kind::Assign:
         case ExprNode::Kind::BitNot:
-            if (node.width != laneWidth || node.operands.size() != 1) return false;
+            if (node.width != laneWidth || node.operands.size() != 1 ||
+                expr.nodes[node.operands[0]].width != laneWidth)
+                return false;
             break;
         case ExprNode::Kind::BitAnd:
         case ExprNode::Kind::BitOr:
         case ExprNode::Kind::BitXor:
         case ExprNode::Kind::BitXnor:
-            if (node.width != laneWidth || node.operands.size() != 2) return false;
+            if (node.width != laneWidth || node.operands.size() != 2 ||
+                expr.nodes[node.operands[0]].width != laneWidth ||
+                expr.nodes[node.operands[1]].width != laneWidth)
+                return false;
             break;
         case ExprNode::Kind::Mux:
             if (node.width != laneWidth || node.operands.size() != 3 ||
-                expr.nodes[node.operands[0]].width != 1)
+                expr.nodes[node.operands[0]].width != 1 ||
+                expr.nodes[node.operands[1]].width != laneWidth ||
+                expr.nodes[node.operands[2]].width != laneWidth)
                 return false;
             break;
         default:
@@ -970,11 +982,14 @@ ProofResult verifyBooleanConeEquivalence(
     if (!collectCone(graph, originalRoot, stopLeaves, postOrder, leaves, visitedValues, leafSet, 256))
         return {ProofStatus::Unsupported, "original cone exceeds verification budget or uses unsupported op"};
 
+    constexpr uint32_t kMaxRepresentableEnumBits = 62U;
+    const uint32_t safeMaxInputBits = std::min(maxInputBits, kMaxRepresentableEnumBits);
+
     uint64_t totalBits = 0;
     for (const auto leaf : leaves) totalBits += static_cast<uint64_t>(graph.valueWidth(leaf));
 
     // Path 1: Exact exhaustive truth-table verification over all 2^(totalBits) assignments.
-    if (totalBits <= maxInputBits) {
+    if (totalBits <= safeMaxInputBits) {
         const uint64_t combinations = uint64_t{1} << totalBits;
         std::unordered_map<ValueId, slang::SVInt, ValueIdHash> env;
         env.reserve(leaves.size() + postOrder.size());
@@ -1026,14 +1041,13 @@ ProofResult verifyBooleanConeEquivalence(
 
     // Path 2: Width-parametric bit-lane proof for pure bitwise vector identities.
     const int32_t laneWidth = graph.valueWidth(originalRoot);
-    if (leaves.size() <= maxInputBits &&
+    if (leaves.size() <= safeMaxInputBits &&
         std::ranges::all_of(leaves, [&](ValueId v) {
             const auto w = graph.valueWidth(v);
             return w == laneWidth || w == 1;
         }) &&
         std::ranges::all_of(postOrder, [&](OperationId opId) { return isPureBitwiseOp(graph, opId, laneWidth); }) &&
         isPureBitwiseExpr(replacement, laneWidth)) {
-        // Every bit lane is identical and independent: evaluate lane 0 across all 2^(leaves.size()) bit combos.
         const uint64_t combinations = uint64_t{1} << leaves.size();
         std::unordered_map<ValueId, slang::SVInt, ValueIdHash> env;
         env.reserve(leaves.size() + postOrder.size());
@@ -1061,9 +1075,9 @@ ProofResult verifyBooleanConeEquivalence(
             std::ranges::fill(exprMemo, std::nullopt);
             const auto replVal = evaluateExprNode(replacement, replacement.root, env, exprMemo);
             if (!replVal) return {ProofStatus::Unsupported, "failed lane evaluation of replacement"};
-            const bool origBit = getBit(env.at(originalRoot), 0);
-            const bool replBit = getBit(*replVal, 0);
-            if (origBit != replBit) {
+            const auto origNorm = normalizeSVInt(env.at(originalRoot), laneWidth, false);
+            const auto replNorm = normalizeSVInt(*replVal, laneWidth, false);
+            if (!static_cast<bool>(origNorm == replNorm)) {
                 return {ProofStatus::Rejected, "width-parametric lane mismatch at assignment " + std::to_string(mask)};
             }
         }
@@ -1099,14 +1113,17 @@ ProofResult verifyControlFactEquivalence(
     if (leafSet.insert(condition).second) leaves.push_back(condition);
     if (leafSet.insert(replacementValue).second) leaves.push_back(replacementValue);
 
+    constexpr uint32_t kMaxRepresentableEnumBits = 62U;
+    const uint32_t safeMaxInputBits = std::min(maxInputBits, kMaxRepresentableEnumBits);
+
     const int32_t laneWidth = graph.valueWidth(originalRoot);
     uint64_t totalBits = 0;
     for (const auto leaf : leaves) totalBits += static_cast<uint64_t>(graph.valueWidth(leaf));
 
     // If multi-bit but pure bitwise/mux over `laneWidth`, reduce to 1-bit lane check!
-    const bool laneMode = totalBits > maxInputBits;
+    const bool laneMode = totalBits > safeMaxInputBits;
     if (laneMode) {
-        if (leaves.size() > maxInputBits ||
+        if (leaves.size() > safeMaxInputBits ||
             !std::ranges::all_of(leaves, [&](ValueId v) {
                 return graph.valueWidth(v) == laneWidth || graph.valueWidth(v) == 1;
             }) ||
@@ -1114,7 +1131,10 @@ ProofResult verifyControlFactEquivalence(
             return {ProofStatus::Unsupported, "control-fact cone exceeds bit budget"};
     }
 
-    const uint64_t combinations = uint64_t{1} << (laneMode ? leaves.size() : totalBits);
+    const uint64_t enumBits = laneMode ? static_cast<uint64_t>(leaves.size()) : totalBits;
+    if (enumBits > kMaxRepresentableEnumBits)
+        return {ProofStatus::Unsupported, "control-fact cone exceeds representable bit budget"};
+    const uint64_t combinations = uint64_t{1} << enumBits;
     std::unordered_map<ValueId, slang::SVInt, ValueIdHash> env;
     std::vector<slang::SVInt> opArgs;
 

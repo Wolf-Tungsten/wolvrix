@@ -301,9 +301,9 @@ struct HierGeometry {
     }
 };
 
-// Resolve requested Hierarchical RepCut geometry from environment (GRHSIM_HIER_REPCUT + optional
-// GRHSIM_HIER_ISLANDS). Returns std::nullopt when Hierarchical RepCut is disabled or inapplicable
-// (preserving 8T 1x8 golden path when GRHSIM_HIER_ISLANDS is unset).
+// Resolve requested Hierarchical RepCut geometry from generation options (-gen-hier-repcut + optional
+// -gen-hier-islands). Returns std::nullopt when Hierarchical RepCut is disabled or inapplicable
+// (preserving 8T 1x8 golden path when -gen-hier-islands is unset).
 std::optional<HierGeometry> resolveHierGeometry(std::size_t simThreads, std::size_t physicalCcds);
 
 // Ownership is indexed by operation, then by box and declaration after packing.
@@ -481,7 +481,7 @@ Cones classifyConesForAnalysis(const core::Graph& graph, std::size_t threads, bo
 void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                   const guide::Model& model = {});
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
-                    std::istream* profile = nullptr, const guide::Model& model = {},
+                    const guide::Model& model = {},
                     std::ostream* semanticOwnership = nullptr, bool keepDeclared = true);
 void packOrderedSemanticNodes(const core::Graph& graph, Schedule& schedule, const guide::Model& model,
                               std::span<const std::size_t> rootWeights = {});

@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-guide/model.hpp"
 
 #include "internal.hpp"
@@ -81,7 +82,8 @@ void parallelFor(std::size_t numThreads, std::size_t count, Fn&& fn)
     std::vector<std::thread> workers;
     workers.reserve(w);
     for (std::size_t tid = 0; tid < w; ++tid) {
-        workers.emplace_back([&, tid]() {
+        workers.emplace_back([&, tid, options = core::GenerationScope::current()]() {
+            const core::GenerationScope scope(options);
             try {
                 while (true) {
                     const std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);

@@ -3952,8 +3952,9 @@ struct StmtLowererState {
     // residual flatten above this width means a missing field-wise lowering.
     int32_t aggregateFlattenWarnWidthLimit() const
     {
+        constexpr int32_t fallback = 4096;
+        if (core::GenerationScope::current()) return fallback;
         static const int32_t limit = [] {
-            constexpr int32_t fallback = 4096;
             const char* env = std::getenv("WOLVRIX_AGGREGATE_FLATTEN_WARN_WIDTH");
             if (!env || !*env)
             {
@@ -3989,6 +3990,16 @@ struct StmtLowererState {
         diagnostics->warn(location, std::move(message));
     }
 
+    static bool fieldwiseDebugEnabled()
+    {
+        if (core::GenerationScope::current()) return false;
+        static const bool enabled = [] {
+            const char* env = std::getenv("WOLVRIX_FIELDWISE_DEBUG");
+            return env && *env && *env != '0';
+        }();
+        return enabled;
+    }
+
     // stage-07.1: lower a flat-typed struct RHS whose top level is a
     // replicate/concat of struct values directly into per-leaf values, so the
     // whole-array flat value (elements x struct width) never materializes.
@@ -3999,12 +4010,8 @@ struct StmtLowererState {
                                  const slang::ast::Expression& rhs,
                                  std::vector<ExprNodeId>& out)
     {
-        static const bool debug = [] {
-            const char* env = std::getenv("WOLVRIX_FIELDWISE_DEBUG");
-            return env && *env && *env != '0';
-        }();
         auto bail = [&](std::string_view why) {
-            if (debug)
+            if (fieldwiseDebugEnabled())
             {
                 std::string message("field-wise RHS bail: ");
                 message.append(why);
@@ -27119,7 +27126,8 @@ void runPlanQueueParallel(PlanTaskQueue& queue, std::size_t threadCount,
         }
     };
 
-    auto worker = [&]() {
+    auto worker = [&, generation = wolvrix::lib::core::GenerationScope::current()]() {
+        const wolvrix::lib::core::GenerationScope scope(generation);
         PlanKey key;
         while (queue.waitPop(key, &state.cancel))
         {

@@ -377,6 +377,7 @@ namespace wolvrix::lib::core
                 continue;
             }
 
+            const GenerationScope generation(pass->generation_.get());
             pass->setContext(&context);
             bool valid = true;
             for (const auto* graph : pass->graphs(pass->usesSourceGraphOrder())) {
@@ -399,7 +400,9 @@ namespace wolvrix::lib::core
             PassResult passResult;
             if (allowGraphThreads && !selected && options_.graphThreads > 1 && pass->cloneGraphKernel()) {
                 PassManager workers(options_);
-                workers.addPass(pass->cloneGraphKernel(), pass->name());
+                auto kernel = pass->cloneGraphKernel();
+                kernel->setGenerationOptions(pass->generation_);
+                workers.addPass(std::move(kernel), pass->name());
                 const auto parallel = workers.runGraphPipeline(design, diags);
                 passResult.changed = parallel.changed;
                 passResult.failed = !parallel.success;
@@ -560,6 +563,7 @@ namespace wolvrix::lib::core
                     auto& stage = *task.stages[i];
                     const auto started = std::chrono::steady_clock::now();
                     try {
+                        const GenerationScope generation(pipeline_[i].instance->generation_.get());
                         auto pass = pipeline_[i].instance->cloneGraphKernel();
                         pass->setName(pipeline_[i].instance->name());
                         PassContext context{design, stage.diagnostics, options_.verbosity, options_.logLevel,

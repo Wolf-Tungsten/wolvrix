@@ -34,7 +34,7 @@ std::string read(const fs::path& path) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
-enum class CutMode { Flag, Environment, Default };
+enum class CutMode { Flag, Default };
 
 void emitModel(const fs::path& dir, int threads, bool observe, bool dual = false, CutMode mode = CutMode::Flag) {
     ingest::IngestRequest request;
@@ -48,7 +48,11 @@ void emitModel(const fs::path& dir, int threads, bool observe, bool dual = false
     SessionStore session;
     const auto run = [&](std::string_view name, std::initializer_list<std::string_view> args = {}) {
         std::string message;
-        auto pass = transform::makePass(name, {args.begin(), args.size()}, message);
+        std::vector<std::string_view> arguments(args);
+        arguments.push_back("-gen-snapshot=1");
+        arguments.push_back("-gen-waveform=1");
+        if (observe) arguments.push_back("-gen-nets=*");
+        auto pass = transform::makePass(name, arguments, message);
         require(bool(pass), message);
         PassManager manager(PassManagerOptions{.session = &session});
         manager.addPass(std::move(pass));
@@ -152,17 +156,10 @@ void execute(const fs::path& dir, int threads) {
 
 int main() {
     try {
-        unsetenv("WOLVRIX_GRHSIM_ACCUMULATE_BANK");
-        setenv("WOLVRIX_GRHSIM_WAVEFORM", "1", 1);
-        setenv("WOLVRIX_GRHSIM_SNAPSHOT", "1", 1);
         const auto root =
             fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : WOLVRIX_MT_ARTIFACTS) / "grhsim-state-cut-exec";
-        unsetenv("WOLVRIX_GRHSIM_STATE_CUT");
-        unsetenv("WOLVRIX_GRHSIM_NETS");
         emitModel(root, 4, false, false, CutMode::Default);
-        setenv("WOLVRIX_GRHSIM_NETS", "*", 1);
         emitModel(root, 4, true);
-        unsetenv("WOLVRIX_GRHSIM_NETS");
         for (int threads : {1, 2, 4, 8, 16}) {
             auto dir = root / std::to_string(threads);
             fs::create_directories(dir);
@@ -170,9 +167,7 @@ int main() {
             execute(dir, threads);
         }
         fs::create_directories(root / "dual");
-        setenv("WOLVRIX_GRHSIM_STATE_CUT", "1", 1);
-        emitModel(root / "dual", 16, false, true, CutMode::Environment);
-        unsetenv("WOLVRIX_GRHSIM_STATE_CUT");
+        emitModel(root / "dual", 16, false, true);
         execute(root / "dual", 16);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -21,7 +21,7 @@ void require(bool ok, const std::string& why) {
     if (!ok) throw std::runtime_error(why);
 }
 
-void check(const fs::path& root, std::string name, int threads, bool canDefer) {
+void check(const fs::path& root, std::string name, int threads, bool canDefer, const fs::path& bindings = {}) {
     ingest::IngestRequest request;
     request.sources.push_back({ingest::SourceLanguage::SystemVerilog, fs::path(WOLVRIX_CLOCK_DATA) / (name + ".sv"), "test"});
     request.tops = {"top"};
@@ -32,7 +32,12 @@ void check(const fs::path& root, std::string name, int threads, bool canDefer) {
     SessionStore session;
     const auto run = [&](std::string_view name, std::initializer_list<std::string_view> args = {}) {
         std::string message;
-        auto pass = transform::makePass(name, {args.begin(), args.size()}, message);
+        std::vector<std::string_view> arguments(args);
+        arguments.push_back("-gen-snapshot=1");
+        arguments.push_back("-gen-waveform=1");
+        const auto binding = "-gen-bindings=" + bindings.string();
+        if (!bindings.empty()) arguments.push_back(binding);
+        auto pass = transform::makePass(name, arguments, message);
         require(bool(pass), message);
         PassManager manager(PassManagerOptions{.keepDeclaredSymbols = false, .session = &session});
         manager.addPass(std::move(pass));
@@ -84,18 +89,14 @@ void check(const fs::path& root, std::string name, int threads, bool canDefer) {
 
 int main() {
     try {
-        setenv("WOLVRIX_GRHSIM_WAVEFORM", "1", 1);
-        setenv("WOLVRIX_GRHSIM_SNAPSHOT", "1", 1);
         const auto root = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : WOLVRIX_CLOCK_ARTIFACTS) /
                           "grhsim-clock-exec";
         check(root, "cascade", 1, false);
         const auto bindings = root / "observer.tsv";
         fs::remove(bindings);
-        setenv("WOLVRIX_GRHSIM_BINDINGS", bindings.c_str(), 1);
-        check(root, "cascade", 2, false);
+        check(root, "cascade", 2, false, bindings);
         fs::remove(bindings);
-        check(root, "internal", 1, true);
-        unsetenv("WOLVRIX_GRHSIM_BINDINGS");
+        check(root, "internal", 1, true, bindings);
         check(root, "internal", 2, true);
         check(root, "visible", 1, false);
         check(root, "derived", 2, false);

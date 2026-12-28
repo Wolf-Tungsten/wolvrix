@@ -66,11 +66,11 @@ struct TargetTopology {
     double intraCcdLineReadTicks = 144.0;
     double crossCcdLineReadTicks = 432.0;
 
-    static TargetTopology forThreads(std::uint32_t threads, std::uint32_t coresPerCcdIn = 8) noexcept
+    static TargetTopology forThreads(std::uint32_t threads, std::uint32_t coresPerCcdIn = 0) noexcept
     {
         TargetTopology t;
         t.simThreads = threads;
-        t.coresPerCcd = std::max<std::uint32_t>(1, coresPerCcdIn);
+        t.coresPerCcd = std::max<std::uint32_t>(1, coresPerCcdIn ? coresPerCcdIn : threads);
         t.ccdCount = (threads == 0) ? 1u : std::max<std::uint32_t>(1u, (threads + t.coresPerCcd - 1u) / t.coresPerCcd);
         return t;
     }
@@ -312,25 +312,9 @@ struct RepCutCoherenceReport {
 
 class Model {
 public:
-    // The files must originate from this exact simplified graph. Record keys
-    // are dense serialization ordinals and are mapped back to live IDs.
-    static Model load(const core::Graph& graph, const std::filesystem::path& samplePrefix);
-
-    // Build a calibrated short-trace Boolean-difference activity model from one
-    // or more weighted GrhSrc01 traces.
-    static Model buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& options);
-
-    // Load measured Zen-4 RDTSC per-symbol weights (TSV: kind\tkey\tticks) into
-    // this model so calibratedNodeWeight() / summarizeNode() reflect real measured ticks.
-    RdtscLoadStats loadRdtscWeights(const core::Graph& graph, const std::filesystem::path& path,
-                                    double blend = 0.85, bool allowCrossTopology = false);
     bool hasRdtscWeights() const noexcept;
     double rdtscTicks(core::OperationId operation) const noexcept;
 
-    // Load multi-scenario Zen-4 RDTSC duration vectors (TSV: #scenarios K wl_0 ... wl_{K-1},
-    // rows kind\tkey\tt_0,...,t_{K-1}) for Wave 4 scenario-aware scheduling & weighted-CP NBA.
-    ScenarioLoadStats loadScenarioWeights(const core::Graph& graph, const std::filesystem::path& path,
-                                          double blend = 0.85, bool allowCrossTopology = false);
     // Wave 5.0/5.1: extract K correlated rising-edge scenarios directly from canonical
     // foldedNeed() bit-planes paired with pure local Zen-4 body costs (zero external TSV!).
     PortableScenarioStats buildPortableScenarios(std::size_t count = 96,
@@ -452,11 +436,6 @@ public:
     RepCutScenarioTable buildRepCutScenarioTable(std::span<const core::OperationId> ops,
                                                  std::size_t maxScenarios = 96) const;
 
-    // Phase-8 P8A-1/2/3: Empirical-Bayes silicon calibration, execution-region RepCut scenario table,
-    // and bit-parallel joint-activity horizontal cover workspace (decoupled from forStructuralPacking()).
-    SiliconCalibrationStats loadSiliconCalibration(const core::Graph& graph,
-                                                   const std::filesystem::path& calibrationPath,
-                                                   const SiliconCalibrationOptions& options = {});
     bool hasSiliconCalibration() const noexcept;
     double calibratedBodyTicks(core::OperationId operation) const noexcept;
     double calibrationConfidence(core::OperationId operation) const noexcept;
@@ -496,6 +475,27 @@ public:
                                           double maxMinorityProb = 0.05) const;
 
 private:
+    friend struct GuideModelFixture;
+    // The files must originate from this exact simplified graph. Record keys
+    // are dense serialization ordinals and are mapped back to live IDs.
+    static Model load(const core::Graph& graph, const std::filesystem::path& samplePrefix);
+
+    // Build a calibrated short-trace Boolean-difference activity model from one
+    // or more weighted GrhSrc01 traces.
+    static Model buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& options);
+
+    // Load measured Zen-4 RDTSC per-symbol weights (TSV: kind\tkey\tticks) into
+    // this model so calibratedNodeWeight() / summarizeNode() reflect real measured ticks.
+    RdtscLoadStats loadRdtscWeights(const core::Graph& graph, const std::filesystem::path& path,
+                                    double blend = 0.85, bool allowCrossTopology = false);
+    // Load multi-scenario Zen-4 RDTSC duration vectors (TSV: #scenarios K wl_0 ... wl_{K-1},
+    // rows kind\tkey\tt_0,...,t_{K-1}) for Wave 4 scenario-aware scheduling & weighted-CP NBA.
+    ScenarioLoadStats loadScenarioWeights(const core::Graph& graph, const std::filesystem::path& path,
+                                          double blend = 0.85, bool allowCrossTopology = false);
+    SiliconCalibrationStats loadSiliconCalibration(const core::Graph& graph,
+                                                   const std::filesystem::path& calibrationPath,
+                                                   const SiliconCalibrationOptions& options = {});
+
     struct Data;
     struct EventNeeds;
     friend class JointActivityWorkspace;

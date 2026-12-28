@@ -63,7 +63,7 @@
   | `-backdoor=1` | 生成 `BackdoorStatus` 和按 `uint32_t state_id` 访问的六个方法。读写 `logic` 用 `uint64_t` 字数组的 span，读写 `real` 用 `double`，`string` 读入调用方字符串，写入时复制 `string_view`。仅在 `eval()` 正常返回后开放，进入下一次 `init()` 或 `eval()` 时关闭。 |
   | 活动驱动输出 | 内部头增加 `<bit>` |
   | 动态计数 | 内部头增加 `<string>`，API 源增加 `<charconv>`、`<cstdlib>` |
-- **参数** 在生成模型时分别设置环境变量 `WOLVRIX_GRHSIM_WAVEFORM=1`、`WOLVRIX_GRHSIM_SNAPSHOT=1`。两项默认关闭，可单独启用或同时启用。`eval()` 内不插入波形和快照调用。启用波形时，模型编译需包含 `external/libfst/src`，宿主链接 `wolvrix-libfst` 和 zlib。模型快照与状态采样模式互斥。头文件的类型能力、动态计数和活动输出开关分别见 E-02、E-09、E-22。
+- **参数** 在生成模型时分别传入 pass 参数 `-gen-waveform=1`、`-gen-snapshot=1`。两项默认关闭，可单独启用或同时启用。`eval()` 内不插入波形和快照调用。启用波形时，模型编译需包含 `external/libfst/src`，宿主链接 `wolvrix-libfst` 和 zlib。模型快照与状态采样模式互斥。头文件的类型能力、动态计数和活动输出开关分别见 E-02、E-09、E-22。
 - **例子** `LogPerfEndpoint` 的一位无符号复位输入 `reset` 和公开方法 `eval()` → `class GrhSIM_LogPerfEndpoint` 中声明 `bool reset{};`，API 源以 `impl_->eval();` 实现公开方法。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `nameModel`、`identifier`、`addPublicPort`、`inputCode`、`Lowering::write`；`lib/transform/grhsim-emit/skeleton.cpp` · `makeSkeleton`、`addPublicApi`；`lib/emit/grhsim-emit/writer.cpp` · `writeSignature`、`renderHeader`、`renderInternal`、`renderApi`、`renderFunctions`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`；`lib/emit/grhsim-emit/waveform_runtime_text.hpp` · `Waveform`；`lib/emit/grhsim-emit/writer.cpp` · `renderSnapshot`、`snapshotIdentity`。
@@ -155,7 +155,8 @@ resumed.eval();
 - **同轮通知**　`StateCutPlan` 先执行片内计算，所有旧值读取完成后，每线程按实际执行的片号提交。遇到延迟的终止任务跳过提交，普通打印仍按序回放。第二次同步前，各线程把变化发送片的位图写入自己的进度行，再发布步号。每个接收片由一个线程负责，仅读取有变化且有订阅的发送片。汇合时归并轮标志。仅含顶层活动或稀疏事件的投影至多保留 128 批时，调用线程按相同的计算、提交、接收顺序内联执行。例如下降沿上两片交换寄存器，均先采样旧值，再互换并唤醒读者。
 
 - **簇拓扑**　`-cache-groups`、`-group-cores` 必须与分图一致。模型宏 GRHSIM_SIM_GROUPS、GRHSIM_SIM_GROUP_CORES 的乘积为 GRHSIM_SIM_THREADS。Linux 先按三级缓存分组并按物理核去重，优先选足额的簇，最后才补同核线程。不同簇的热批函数和其独占计算函数分翻译单元。纯边沿拍末写足够多且无采样和计数时按状态分线程，活动位原子发布，各线程的继续求值标志取或。
-- **缓存局部性**　设置 `GRHSIM_LLC_GROUP_SIZE` 时按连续绑定的线程编号分组。组宽须至少为 2、小于线程数且整除线程数。未指定时使用编译期簇宽。单簇、显式参数无效或关闭绑定时沿用统一代价。初始映射按生产者与消费者之间的边数交换整条线程序列，减少跨组边。每次校准从该映射出发。各簇负载取所含任务估计耗时之和。最重簇和最轻簇之差 d 大于平均负载的四分之一时，从最重簇向最轻簇试移一个任务。候选成本 c 不超过 3d/4，按 (1 + max(0, 新增跨簇边净数)) / min(c, d − c) 从小到大选取，同分按任务号。逐次重算负载与边割，直至落入阈值或无候选。随后在新簇内选线程，跨簇传输和等待代价按组内的五倍计。统一代价模式仍可选所有线程。依赖、完成发布和等待条件保持原样。
+- **缓存局部性**　运行时不改变生成期布局。按允许的共享三级缓存和 SMT 兄弟列表验证分组；只有各组物理核足额且所有线程绑核成功，才启用多组距离评分和默认的组内迁移限制。`schedule.locality` 默认为真，设为假可关闭该策略。失配时不重新分图，逻辑同步组和依赖不变。设置 `schedule.topologyDebug = true` 可在标准错误查看分组和实际绑核结果。
+- **线程重排**　启用局部性且允许跨组迁移时，初始映射按生产者与消费者的边数交换整条线程序列以减少跨组边。采样校准时，若最重簇和最轻簇的负载差 d 大于平均负载的四分之一，则尝试转移代价不超过 3d/4 的非固定任务。按 (1 + max(0, 新增跨簇边净数)) / min(c, d − c) 从小到大选择代价为 c 的候选，同分按任务号。逐次重算负载与边割，直至达到阈值或无候选。随后在目标组内选线程。
 
 
 - **字节访问**　`gsim-byte` 共用 `ByteDispatcher` 和编译期 `Sync`。1T 直接执行原序批次。多线程下，任务独占物理字节时，消费和任务内直接发布可用普通读写。若这个字节至多有一个外部发布任务，该任务也可直接置位。多个外部发布任务在完整图和共同保留它们的投影中均形成有序链时，也可放宽已证明有序的直接发布。无法证明有序的跨任务发布使用原子访问。整字跳空不能越过任务边界。相同的初始线程号不保证重排后的互斥。
@@ -216,7 +217,7 @@ resumed.eval();
   | 事件模式的叶段 K 有 `callGuards[K]` | 在该调用点判断已在前段取值的写使能，例如 `if (frame.grh_write_enabled_3053) compute_node_245581_segment_3(again, frame);`。关闭时整个叶段跳过。调用进入批函数时条件随调用一起分批。 |
   | `shape.nodeSegments[N].fields` 非空 | 声明 `GRHFrame_N` 类型，分段正文构造一个帧供各段共用。段函数的帧和其他独立引用形参使用 `__restrict__`。每个有更新的活动字用段内 `std::uint64_t grh_seg_active_mask_…` 累加，段尾向帧按位或一次。普通模式从零开始，动态计数从帧中先前的值开始，以保留重复激活尝试的计数。 |
 
-- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647，并控制批处理。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。成员阈值由 Shape 的 `-segment-max-ops` 控制，省略时 `event-two-layer` 为 4,096，旧模式沿用 `maxFunctionOps`。事件模式另按 512 KiB 源码预算尝试切段。独立 `--segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 可传正整数覆盖，省略时不转发。独立启动器的 Shape 和 Skeleton 也读取 `GRHSIM_EMIT_MAX_FUNCTION_OPS`。Skeleton 还读取 E-08 的两个字节预算环境变量。显式传入的同名 pass 参数优先，空环境值沿用缺省值，其余值按对应参数校验。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
+- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`GRHSIM_EMIT_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647，并控制批处理。Shape 的 `-segment-large-supernodes` 按模式取缺省值，`event-two-layer` 开启，旧模式关闭。两种模式均接受显式 `0` 或 `1` 覆盖。成员阈值由 Shape 的 `-segment-max-ops` 控制，省略时 `event-two-layer` 为 4,096，旧模式沿用 `maxFunctionOps`。事件模式另按 512 KiB 源码预算尝试切段。独立 `--segment-max-ops`、整机 `--event-staged-segment-max-ops` 和 Make 的 `GRHSIM_PARTITION_SEGMENT_MAX_OPS` 可传正整数覆盖，省略时不转发。生成器只使用显式 pass 参数和内置默认值。驱动转发见 P-23，有效活动字和计数设置见 E-08、E-09。
 - **例子** 节点 1071 有两段且共用帧字段，未启用活动字和动态计数 → `GRHFrame_1071 frame;`，逐次调用 `compute_node_1071_segment_0(changed, frame)` 和 `compute_node_1071_segment_1(changed, frame)`，尾序可读取帧上的通知掩码。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`、`addInput`、`addEvent`、`addOutput`、`addPhase`、`addCone`、`dirtyDispatch`、`computeFrame`、`takeComputeBody`、`localizeActivity`、`addCompute`、`addLegacyComputeWord`、`addStraightComputeWord`、`addSwitchComputeWord`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
@@ -314,10 +315,10 @@ resumed.eval();
   | 快照文件 | 本机字节序的 `uint64_t` 序列，七项文件头按版本 1、数组长度、周期号、eval 总数、轮总数、置位尝试、0→1 变更排列，再按节点 ID 依次存整个执行数组、整个变化数组。先以二进制写 `.tmp`，三段完整写入且关闭成功才改名，写、关闭或改名失败后尝试移除已打开的临时文件。失败诊断见末尾校验清单。 |
   | 动态计数节点表 | 已验证且具一致计数骨架时，在模型文件前写 `dynamic-count-nodes.tsv`。旧模式保持表头 `node\tkind\toperations\top_kinds\texamples\toperation_ordinals`，`kind` 为组合／写／调用。`event-two-layer` 使用 `node\tevent\toperations\top_kinds\texamples\toperation_ordinals`，`event` 为 `top` 或 `gate`，由节点的 `sn_event` 判定，不读取旧 `Node::kind` 投影。两种格式均按箱 ID 从 0 开始排列，保留成员数、按名称排序的操作种类计数、样本及按成员顺序的操作序号。操作序号按 `graph.operations()` 从 1 起。样本依次取有有效状态声明的读写或调用（调用优先用 `name`，无属性用操作显示名）、具有命名符号的结果或操作，最后按成员显示名补齐。制表、换行、回车换成空格后去重，至多 3 项。`logperf_counts.py` 同时读取旧 `kind` 和新 `event` 表头，快照数组继续以箱 ID 索引。写流诊断见末尾校验清单。 |
 
-- **参数** `-dynamic-counts`、`--dynamic-counts`、`--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS` 默认 0。`-elide-perf-counters`、`--elide-perf-counters`、`--event-staged-elide-perf-counters`、`GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 默认省略计数（1）。动态计数强制保留。其余情况先取显式选项，再取非空环境开关，0 保留、1 省略。未指定时 `WOLVRIX_GRHSIM_PERF=1` 或驱动的 `-DWOLVRIX_GRHSIM_PERF=1` 令 shape 和 skeleton 都保留计数。运行时 `WOLVRIX_GRHSIM_COUNTS_PATH` 默认空，`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET` 默认 0，`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` 默认 1。环境数字须完整解析为无符号十进制数，失败取默认，实际步长至少为 1。
+- **参数** `-dynamic-counts`、`--dynamic-counts`、`--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS` 默认 0。`-elide-perf-counters`、`--elide-perf-counters`、`--event-staged-elide-perf-counters`、`GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 默认省略计数（1）。动态计数强制保留。其余情况按显式参数，0 保留、1 省略。未指定时驱动的 `-DWOLVRIX_GRHSIM_PERF=1` 令 shape 和 skeleton 都保留计数。运行时 `counts.path` 默认空，`counts.offset` 默认 0，`counts.evalsPerCycle` 默认 1。无参构造可用 `-gen-counts-prefix` 和 `-gen-counts-stride` 预设；显式构造使用传入值。
 - **例子** 在路径前缀 `run/counts`、offset 为 98、stride 为 2 时成功收敛到 `evalCount=16098` → 周期 8000，同次写 `run/counts.8000.bin` 和 `run/counts.latest.bin`。
 - **窗口采样** `GRHSIM_EVENT_SAMPLE=1` 给形态规划和发射 pass 传 `-sample-state=1`，两处默认 0，取值须一致。开启时从求值入口选择普通调用路径或采样调用路径，后者记录化简图对象的窗口期初值、取值变化、守卫通过的写入及外部调用。稳定对象键、位宽及未覆盖原因写入 `sample-objects.tsv`。关闭时沿用原模型文件。
-- **窗口参数** `GRHSIM_SAMPLE_PATH` 指定二进制记录路径，空路径关闭运行时记录。`GRHSIM_SAMPLE_START` 的零基起始周期默认 0，`GRHSIM_SAMPLE_LENGTH` 的窗口长度默认 0，`GRHSIM_SAMPLE_COUNT` 的窗口数默认 1，`GRHSIM_SAMPLE_INTERVAL` 的起点间隔默认等于长度，非空窗口要求间隔至少等于长度。`GRHSIM_SAMPLE_EVALS_PER_CYCLE` 默认 1，独立 ROB 回放传 2，先低相位再高相位。
+- **窗口参数** `sample.path` 指定二进制记录路径，空路径关闭运行时记录。`sample.start` 的零基起始周期默认 0，`sample.length` 的窗口长度默认 0，`sample.count` 的窗口数默认 1，`sample.interval` 的起点间隔默认等于长度，非空窗口要求间隔至少等于长度。`sample.evalsPerCycle` 默认 1，独立 ROB 回放传 2，先低相位再高相位。
 - **窗口内终止** 进入 `$finish`、`$stop` 或 `$fatal` 时先写调用记录，再以 `T` 刷出当前未收敛的求值。正常收敛以 `X` 结束并包含期末状态。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `addActivity`、`takeComputeBody`、`addPublicApi`、`addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`ActivityPlan::markActive`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`、`lowerDecoder`；`lib/transform/grhsim-emit/passes.cpp` · `writeDynamicCountMetadata`、`EmitPass::run`；`lib/emit/grhsim-emit/writer.cpp` · `renderDynamicCounts`、`renderApi`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planShape`。
@@ -731,7 +732,7 @@ resumed.eval();
   | 运算旁表 | 每个函数 TU 的 `.operations.tsv` 用虚拟行 ID 对应主运算、贡献运算或供值的生产者。每条运算记录图编号及代数、运算编号及代数、运算类型、`size(o)` 采用的位宽和该运算自己的 FIRRTL 来源集编号。 |
   | 来源字典 | 各 TU 按首次出现记录局部字典，再按 TU 顺序合并为从 1 起的全局编号。来源集记录截断数和有序来源 ID，字段转义反斜杠、制表、换行及回车。`provenance.tsv` 的格式标记为 `grhsim-emit-compact-v1`；`provenance/` 内含 `sources.tsv`、`sets.tsv`、`units.tsv` 和分组位置记录。 |
 
-- **参数** pass 与 GRHSIM Python 驱动都读取 `GRHSIM_TRACK_PROVENANCE`，未设置时关，精确值 `1` 开。GRHSIM 通用 Make 目标继承环境，LogPerf 包装的 `LOGPERF_PROVENANCE` 默认 1。分派选项见 E-08。
+- **参数** 各阶段显式传入 `-gen-track-provenance`，未设置时关，精确值 `1` 开。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认 1。分派选项见 E-08。
 - **例子** 某输入批首个有来源的语句取 FIRRTL 行 `A.fir:10`，虚拟行分配到 274733 → 批调用前写 `#line 274733 "grhsim_provenance.fir"`，位置旁表将 274733 与下一行的 C++ 物理行相连。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `collectNodeProvenance`、`makeSkeleton`、`makeOrigin`、`takeStatement`、`takeCode`、`firstOrigin`、`scaffold`、`nodeOrigin`、`splitBody`、`addPhase`、`addCone`、`addNba`、`takeComputeBody`、`addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`；`lib/emit/grhsim-emit/writer.cpp` · `renderFunctions`、`ProvenanceWriter::lookup`、`ProvenanceWriter::mark`、`ProvenanceWriter::lineId`、`ProvenanceWriter::writeDispatch`、`ProvenanceWriter::intern`、`linePurpose`、`purposeName`、`provenanceId`、`nodeId`、`writeSite`、`writeProvenanceFile`、`Dictionary::intern`、`writeField`、`writeDictionaries`、`writeModel`。
 
@@ -764,6 +765,63 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 
 | 参数 | 默认及作用 |
 | --- | --- |
+| **生成期：波形与热点分类** | 以下参数在生成代码时显式传入，不是运行时调度开关。 |
+| `-gen-trace-limits` | 库默认不额外限制。发布入口 `grhsim-release/bin/grhsim` 仅在波形级别为 `default` 且未指定匹配条件时设置：纯 SV 用 `sv`，含 FIRRTL 用 `mixed`。前者按名称、总位宽与形状筛选；后者对非存储器只检查叶位宽 ≤4096。 |
+| `-gen-hot-classify`、`-gen-hier-hot-plan`、`-gen-direct-fast`、`-gen-guarded-groups` | 默认均开。分别允许热点分类、分层热点计划、直接快速执行及带守卫的分组。子选项不能绕过热点计划本身的生效条件。 |
+| `-gen-hot-min-direct-prob`、`-gen-hot-tage-damp`、`-gen-hot-plain-remote-toggle` | 直接执行概率门槛默认取模型配置和拓扑下限的较大者（单组 0、2～3 组 0.25、至少 4 组 0.48、分层岛 0.55）；分支惩罚衰减 0.85，普通远程存储翻转门槛 0.20。三者范围均为 0～1。 |
+| `-gen-pull-edges`、`-gen-force-pull-lines` | 普通多组热点计划默认允许拉取边。强制生成拉取行默认关，开启后可不要求已有热点计划，但仍要求热点分类和拉取边开关开启。 |
+| `-gen-w13-local-or-direct` | 分层且岛数不少于组数时默认允许直接执行本地 OR，0 关闭。 |
+| **生成期：代码模式改写** | 下列布尔开关用 0 关闭、1 开启。开启仅允许匹配，不能绕过形状、依赖或代价检查。统计选项不启用改写。 |
+| `-gen-progsynth-log-stats`、`-gen-progsynth-array-loop-stats`、`-gen-progsynth-p8-stats` | 默认关。第一项设为 1 输出优化统计；后两项任一开启即输出数组循环统计。 |
+| `-gen-progsynth-decode-dict`、`-gen-progsynth-decode-dict-min-instances` | 解码字典默认开，最小实例数 3，接受 1～1024。 |
+| `-gen-progsynth-idiom-cost`、`-gen-progsynth-fold-onehot-lut`、`-gen-progsynth-ohtouint` | 默认开，分别控制模式代价筛选、独热常量查表折叠与独热转整数。 |
+| `-gen-progsynth-array-copy`、`-gen-progsynth-array-loop`、`-gen-progsynth-memcpy-loop`、`-gen-progsynth-revcopy` | 默认开，控制数组复制、数组循环、批量复制循环与逆序复制。 |
+| `-gen-progsynth-bitpack`、`-gen-progsynth-pack56`、`-gen-progsynth-unpack64`、`-gen-progsynth-wide-bytenz` | 默认开，控制位打包、56 位打包、64 位解包与宽值逐字节非零检测。 |
+| `-gen-progsynth-matrix`、`-gen-progsynth-pop-matrix`、`-gen-progsynth-discrete-pop`、`-gen-progsynth-seg-tile` | 默认开，控制矩阵、矩阵置位计数、离散置位计数与分段分块。 |
+| `-gen-progsynth-balanced-pe`、`-gen-progsynth-prio3-gate`、`-gen-progsynth-small-ctz`、`-gen-progsynth-sat2-update` | 默认开，控制平衡优先编码、三级优先门控、小位宽尾零计数与两位饱和更新。 |
+| `-gen-progsynth-shared-hist`、`-gen-progsynth-shared-perm`、`-gen-progsynth-route-coalesce` | 默认开，控制共享直方图、共享置换与路由合并改写。路由改写与发射端合并开关分别检查。 |
+| `-gen-progsynth-p8-crossbar`、`-gen-progsynth-p8-predicate`、`-gen-progsynth-p8-shared-mask`、`-gen-progsynth-p8-vector-nz` | 默认开，控制交叉开关、谓词、共享掩码及向量非零检测。 |
+| `-gen-progsynth-p8-rearm-coalesce`、`-gen-progsynth-p8-sparse-write`、`-gen-progsynth-p8-tile-lowbit` | 默认开，控制重新激活合并、稀疏写与分块低位处理。 |
+| `-gen-progsynth-p82-dotor`、`-gen-progsynth-p82-prio` | 默认开，控制点积式按位或与优先选择。 |
+| `-gen-progsynth-p9-counter`、`-gen-progsynth-p9-guard-skip`、`-gen-progsynth-p9-vec-pub`、`-gen-progsynth-p9-zerofill` | 默认开，控制计数器、守卫跳过、向量发布与清零。字节向量发布要求目标及引用的输入池（含广播源和条件）均为字节元素，否则保留原始表达式，不截断宽比较。 |
+| `-gen-progsynth-p10-arr-bypass`、`-gen-progsynth-p10-bitint-extract`、`-gen-progsynth-p10-dotor-table` | 默认开，控制数组旁路、任意位宽整数提取与按位或查表。 |
+| `-gen-progsynth-p10-sat2-bank`、`-gen-progsynth-p10-shared-unswitch` | 默认开，控制两位饱和计数器组与共享条件外提。 |
+| `-gen-progsynth-p11-multi-chg`、`-gen-progsynth-p11-wide-vec-pub` | 默认开，控制多值变化检测与宽向量发布。 |
+| `-gen-progsynth-p12-bitint-byte-pub`、`-gen-progsynth-p12-bulk-fuse` | 默认开，控制任意位宽整数按字节发布和批量融合。 |
+| `-gen-progsynth-p13-cam`、`-gen-progsynth-p13-frame-dotor`、`-gen-progsynth-p13-pack72`、`-gen-progsynth-p13-unpack` | 默认开，控制内容寻址匹配、帧内按位或、72 位打包和解包。帧内门控归约先按原宽度判断选择值是否非零，再转为字节；仅连续单字节元素可直接整段复制。 |
+| **生成期：发布与提交** | 生成模型时读取。修改后需要重新生成，不是仿真进程参数。 |
+| `-gen-guard-shared-stores` | 多组且未用分层 State-Cut 时默认 1，其余 0。0 关闭，1 为符合条件的共享写入增加值变化检查，≥ 2 扩展到更多存储块。 |
+| `-gen-route-coalesce` | 默认开，设为 0 关闭。将可合并的连续非原子字节 OR 写入改为宽写入。 |
+| `-gen-w13-publication-planes` | 默认 2，可选 3、4 或 `auto`。控制多个发布者的写入平面划分，自动模式按发布链选择。 |
+| `-gen-commit-placement`、`-gen-parallel-nba-min-states` | 布局见[分图开关](partition-rules.md#开关清单)。非 State-Cut、超过 8 线程且满足并行条件时，`auto` 额外启用并行提交的阈值默认 256 个有效非分库状态；显式集中或分布布局用 16，串行布局禁用。此阈值不是分图的所有者集中阈值。 |
+| `-gen-legacy-nba-mode` | 稀疏提交之外的常规 NBA 语句默认 `auto`：无分库且语句数 ≤ 24 时选根线程。可指定 `root` 或 `compact`。 |
+| **生成期：分层状态传输** | 以下选项决定导出状态的接收者、扫描顺序和生成的拉取代码。 |
+| `-gen-pull-cl-balance`、`-gen-pull-cl-cap-pct` | 默认 `ccd`，在组内均衡缓存行；`off` 或 0 关闭。`cap` 允许超过局部上限后跨组分配，上限默认 120%，取值 100～1000；`global` 全局均衡。后两种模式禁用仅组内 B1 屏障。 |
+| `-gen-pull-ring` | 默认 `lane`，按线程轮转扫描起点；`pair`、`quad`、`ccd` 分别按双线程、四线程或物理组对齐；`none` 或 0 不轮转。 |
+| `-gen-hier-b2-summary-filter` | 默认关，设为 1 时启用 B2 摘要回调。单页摘要可过滤拉取；开启后不使用仅组内 B1 和 P2→P3 流式路径。 |
+| `-gen-pull-fast-list`、`-gen-pull-pref-dist`、`-gen-pull-defer-hi` | 单页且未走摘要过滤时默认使用快速列表，预取距离默认 8（2～16），默认延后处理高位部分。首末两项设为 0 关闭。 |
+| `-gen-shadow-delta-bank` | 默认关，设为 1 时为满足单页要求的影子状态生成增量存储。 |
+| **运行期：线程与调度** | 向模型构造函数传入 `RuntimeOptions`，下列字段均按实例生效，不改变生成期的线程数和缓存组布局。 |
+| `hugePages` | 默认开启。Linux 上模型实现对象 ≥ 2 MiB 时尝试对齐映射并建议使用透明大页，失败则正常分配。 |
+| `schedule.dispatch` | 默认 `Local` 按组派发；`Split` 使用分离派发，`Global` 仅在线程池只有一个组时生效。 |
+| `schedule.joinOoo`、`schedule.workerBareSpins` | 默认 1、64。允许线程池在符合规模条件时乱序收集完成信号；后者控制工作线程初始忙等次数。 |
+| `schedule.freeze` | 未指定时继承生成计划，1 禁用基于采样的重调度，0 允许。普通与分层计划均适用；不关闭独立诊断输出。 |
+| `schedule.oooWindow` | 默认 12，上限 12，控制执行时检查后续就绪任务的窗口。 |
+| `schedule.topThreads`、`schedule.sparseThreads` | 默认 `auto`，在串行与第 0 组并行间自适应。1 固定串行，大于 1 且不超过组宽时限单组，否则允许全池；不是精确线程数。 |
+| `schedule.allowCrossCcd`、`schedule.crossCcdPriorityBonus` | 普通计划默认 0、300。局部性有效且无空组时默认禁止跨组迁移；前者非零放宽约束。后者为跨组生产者的优先级加成系数，0 关闭。 |
+| `schedule.fuseNba`、`schedule.sparseInlineMaxLanes` | 默认 1、16。符合条件时合并计算与提交派发。稀疏动态掩码路径最多允许 64 个线程，活动线程数不超过阈值时可内联清空提交队列，阈值 0 关闭；不提前在计算阶段写回状态。 |
+| **运行期：分层 State-Cut** | B1 为计算结束后的同步，B2 为导出提交后的归约。下列策略仅在对应路径生效。 |
+| `schedule.fastDispatch`、`schedule.prefetchIncoming` | 默认 1、0。Fast 模式且线程池满员时允许快速派发；第二项开启入边预取。 |
+| `schedule.barrierBareSpins`、`schedule.localBareSpins` | 默认 64、8，分别控制屏障与本地等待的初始忙等次数。 |
+| `schedule.refillPenalty` | 岛内重调度的迁移代价，默认按固定任务占比从 70 增至 120，可指定整数覆盖。 |
+| `schedule.b1LocalOnly` | 默认 1。仅在跨组读均有影子、导出均有锚点、无跨组拉取溢出并满足流式等安全条件时使用局部屏障；设为 0 强制走常规 B1。 |
+| `schedule.b1OooGather` | 默认允许乱序收集；false 强制顺序收集。 |
+| `schedule.b1AllToAll`、`schedule.b1TreeBcast` | 默认全互联。树形广播默认禁用全互联；显式指定全互联时优先。 |
+| `schedule.b2Reduce`、`schedule.streaming` | 默认允许 P2→P3 流式拉取，不能流式时用乱序归约。显式指定 `Central`、`Butterfly` 或 `OutOfOrder` 后默认关闭流式，显式流式设置优先。 |
+| **运行期：诊断** | 仅输出诊断，不提供将文件读回分图的入口。 |
+| `schedule.taskPath`、`schedule.taskWarmup`、`schedule.taskStride` | 路径默认空，预热 0，步长 1（最小 1）。有样本时输出任务耗时 JSON；Fast 用指定路径，其他模式追加 `.modeN`。 |
+| `schedule.hierProfile` | 默认 0。开启分层计划的分阶段计时统计。 |
+| `schedule.frontierPath`、`schedule.frontierWarmup`、`schedule.frontierStride`、`schedule.frontierMax` | 路径默认空，预热 0，步长 127，最多 4096 条采样（步长和上限最小 1）。分层计划输出各线程阶段时间戳与等待数据，制表符分隔。 |
 | `-top`、独立 `--top`、`GRHSIM_PIPELINE_TOP`、香山位置参数 `top` | pass 空时按单图 kernel、唯一设计顶层、唯一工作图的顺序选图，否则报错。 |
 | `-threads`、独立 `--threads`、香山 `--flatten-threads`、`XS_FIRRTL_FLATTEN_THREADS`、`GRHSIM_PIPELINE_THREADS` | pass 1，独立与 GRHSIM 包装 4，香山缺省或传 0 用 4，LogPerf 包装用 `LOGPERF_THREADS` 默认 16。作用包括局部计划、形态、校验、骨架和文件发射。 |
 | `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints`、`GRHSIM_PIPELINE_STORE_CHECKPOINTS`、`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | `grhsim-partition-verify-plan` 的路径缺省空。独立入口和香山入口默认写，两个 Make 变量均为 1。香山、ROB 和 LogPerf 生成包装显式关闭。独立驱动默认在阶段输出目录写 `partition-plan.json`。 |
@@ -782,8 +840,8 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | `--word-dispatch-counts-only`、`--decoder-families-only`、`--activity-outputs-only` | 参考对照的用例筛选，缺省全关。 |
 | `GRHSIM_MEMORY_WORK`、`GRHSIM_TERMINATION_WORK` | 存储器和终止用例的工作目录，默认在 `GRHSIM_EMIT_WORK` 的绝对路径下分别取 `memory` 和 `termination`。两项用例读取 `wolvrix/tests/emit/data/grhsim-event/` 下的 `memory.fir`、`termination.fir`。 |
 | `GRHSIM_VERY_WIDE_REFERENCE`、`GRHSIM_VERY_WIDE_WORK`、`GRHSIM_VERY_WIDE_WIDTH` | 旧 event 超宽用例读取 `wolvrix/tests/emit/data/grhsim-event/very_wide.sv`，对照输入默认取 `$(GRHSIM_REFERENCE_WORK)/directed`，输出默认取 `$(GRHSIM_EMIT_WORK)/very-wide-event`。位宽默认 79263，另有 131073 位对拍。选择 8388609 位时只生成 event-staged 模型并预处理公开头，模拟 `__BITINT_MAXWIDTH__=8388608`，检查 E-02 对所需 8388672 位的诊断。 |
-| `GRHSIM_FROZEN_EVENT_BASELINE`、`GRHSIM_RULES_CHECK` | 冻结的旧 event HDLBits 与 trace 对照目录默认空。规则一致性检查默认启用，值为 `0` 时聚合回归跳过该检查。 |
-| `WOLVRIX_GRHSIM_CROSS_NODE_VALUES` | 缺省关，驱动仅值 `1` 时附加分图跨节点值统计，LogPerf 包装显式传 1。详见[分图表](partition-rules.md)。 |
+| `--frozen-event-baseline`、`GRHSIM_FROZEN_EVENT_BASELINE`、`GRHSIM_RULES_CHECK` | 冻结的旧 event HDLBits 与 trace 对照目录默认空。规则一致性检查默认启用，值为 `0` 时聚合回归跳过该检查。 |
+| `cross-node-values=1` | 缺省关，驱动仅值 `1` 时附加分图跨节点值统计，LogPerf 包装显式传 1。详见[分图表](partition-rules.md)。 |
 
 ### 检查、诊断及代码位置
 

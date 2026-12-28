@@ -164,22 +164,34 @@ namespace wolvrix::app::pybind
         }
         return action;
     }
+    void parseGeneration(PyObject* values, ingest::IngestRequest& request) {
+        if (values == Py_None) return;
+        std::vector<std::string> arguments;
+        strings(values, arguments);
+        std::string error;
+        for (const auto& argument : arguments) {
+            if (!request.generation.parse(argument, error)) throw std::invalid_argument(error);
+        }
+    }
+
     PyObject* readMixed(PyObject* args, PyObject* kwargs, bool firrtlOnly) {
         PyObject *sessionObj, *inputs, *tops = Py_None, *slangArgs = Py_None, *firrtlOptions = Py_None, *bindings = Py_None;
+        PyObject* generationArgs = Py_None;
         const char *output, *root = "", *level = "info", *pipeline = "ingest"; int replace = 0; PyObject* svSources = Py_None;
-        static const char* sourceKeys[] = {"session", "sources", "out_design", "tops", "input_root", "slang_args", "firrtl_options", "external_bindings", "replace", "log_level", "pipeline", nullptr};
-        static const char* firrtlKeys[] = {"session", "path", "out_design", "tops", "input_root", "slang_args", "firrtl_options", "external_bindings", "replace", "log_level", "sv_sources", "pipeline", nullptr};
+        static const char* sourceKeys[] = {"session", "sources", "out_design", "tops", "input_root", "slang_args", "firrtl_options", "external_bindings", "replace", "log_level", "pipeline", "generation_args", nullptr};
+        static const char* firrtlKeys[] = {"session", "path", "out_design", "tops", "input_root", "slang_args", "firrtl_options", "external_bindings", "replace", "log_level", "sv_sources", "pipeline", "generation_args", nullptr};
         const bool parsed = firrtlOnly ?
-            PyArg_ParseTupleAndKeywords(args, kwargs, "OOs|OsOOOpsOs", const_cast<char**>(firrtlKeys),
+            PyArg_ParseTupleAndKeywords(args, kwargs, "OOs|OsOOOpsOsO", const_cast<char**>(firrtlKeys),
                 &sessionObj, &inputs, &output, &tops, &root, &slangArgs, &firrtlOptions, &bindings,
-                &replace, &level, &svSources, &pipeline) :
-            PyArg_ParseTupleAndKeywords(args, kwargs, "OOs|OsOOOpss", const_cast<char**>(sourceKeys),
+                &replace, &level, &svSources, &pipeline, &generationArgs) :
+            PyArg_ParseTupleAndKeywords(args, kwargs, "OOs|OsOOOpssO", const_cast<char**>(sourceKeys),
                 &sessionObj, &inputs, &output, &tops, &root, &slangArgs, &firrtlOptions, &bindings,
-                &replace, &level, &pipeline);
+                &replace, &level, &pipeline, &generationArgs);
         if (!parsed) return nullptr;
         auto* session = getSessionHandle(sessionObj); if (!session) return nullptr;
         try {
             ingest::IngestRequest request; request.inputRoot = root;
+            parseGeneration(generationArgs, request);
             if (std::string_view(pipeline) == "grh-pre-flatten") request.pipeline = ingest::IngestPipeline::GrhPreFlatten;
             else if (std::string_view(pipeline) != "ingest") throw std::invalid_argument("pipeline must be 'ingest' or 'grh-pre-flatten'");
             bool ok; request.logLevel = parseLogLevel(level, ok); if (!ok) throw std::invalid_argument("unknown log_level");
@@ -212,13 +224,14 @@ namespace wolvrix::app::pybind
         PyObject *pathObj = nullptr;
         const char *outDesign = nullptr;
         PyObject *slangArgsObj = Py_None;
+        PyObject *generationArgs = Py_None;
         int replace = 0;
         const char *logLevelText = "info";
         static const char *kwlist[] = {
-            "session", "path", "out_design", "slang_args", "replace", "log_level", nullptr};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOs|Ops", const_cast<char **>(kwlist),
+            "session", "path", "out_design", "slang_args", "replace", "log_level", "generation_args", nullptr};
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OOs|OpsO", const_cast<char **>(kwlist),
                                          &sessionObj, &pathObj, &outDesign,
-                                         &slangArgsObj, &replace, &logLevelText))
+                                         &slangArgsObj, &replace, &logLevelText, &generationArgs))
         {
             return nullptr;
         }
@@ -275,6 +288,12 @@ namespace wolvrix::app::pybind
         }
 
         wolvrix::lib::ingest::IngestRequest request;
+        try {
+            parseGeneration(generationArgs, request);
+        } catch (const std::exception& failure) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, failure.what());
+            return nullptr;
+        }
         if (path)
         {
             request.sources.push_back({wolvrix::lib::ingest::SourceLanguage::SystemVerilog, path, {}});

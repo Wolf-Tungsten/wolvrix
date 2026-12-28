@@ -1,6 +1,7 @@
 #ifndef WOLVRIX_TRANSFORM_GRHSIM_PARTITION_COMMIT_PLAN_HPP
 #define WOLVRIX_TRANSFORM_GRHSIM_PARTITION_COMMIT_PLAN_HPP
 
+#include "core/generation_options.hpp"
 #include "core/attributes.hpp"
 #include "core/wolvrix.hpp"
 #include "dialect/grh/builders.hpp"
@@ -22,6 +23,17 @@
 #include <vector>
 
 namespace wolvrix::lib::transform::partition {
+
+enum class CommitPlacementMode { Auto, CompactCcd0, DistributedOwner, Serial };
+
+inline CommitPlacementMode resolveCommitPlacementMode() {
+    const char* raw = core::generationOption("commit-placement");
+    const std::string_view mode = raw ? raw : "";
+    if (mode == "compact") return CommitPlacementMode::CompactCcd0;
+    if (mode == "distributed") return CommitPlacementMode::DistributedOwner;
+    if (mode == "serial") return CommitPlacementMode::Serial;
+    return CommitPlacementMode::Auto;
+}
 
 // Native scalar storage width class for owner-local distributed sparse commit (P3C).
 enum class SparseScalarWidth : uint8_t {
@@ -78,25 +90,16 @@ struct OwnerSparseSlice {
 };
 
 struct SparseCommitOptions {
-    bool enabled = true;                  // GRHSIM_SPARSE_NBA=1|0
-    bool changeFilter = true;             // GRHSIM_SPARSE_NBA_CHANGE_FILTER=1|0
-    bool dynamicMask = true;              // GRHSIM_DYNAMIC_NBA_MASK=1|0
-    bool inlineCommit = false;            // GRHSIM_INLINE_NBA=0|1 (default 0: quiescent Phase-2 commit)
+    bool enabled = true;                  // -gen-sparse-nba=1|0
+    bool changeFilter = true;             // -gen-sparse-nba-change-filter=1|0
+    bool dynamicMask = true;              // -gen-dynamic-nba-mask=1|0
     std::size_t maxStates = 4096;         // Hard payload cap (<= 35.25 KiB scratch+dirty at 4096 states).
 };
 
 inline SparseCommitOptions resolveSparseCommitOptions(SparseCommitOptions options = {}) {
-    auto readBool = [](const char* name, bool& dst) {
-        if (const auto* v = std::getenv(name); v && v[0] != '\0') {
-            const std::string_view sv(v);
-            if (sv == "0" || sv == "false" || sv == "off") dst = false;
-            else if (sv == "1" || sv == "true" || sv == "on") dst = true;
-        }
-    };
-    readBool("GRHSIM_SPARSE_NBA", options.enabled);
-    readBool("GRHSIM_SPARSE_NBA_CHANGE_FILTER", options.changeFilter);
-    readBool("GRHSIM_DYNAMIC_NBA_MASK", options.dynamicMask);
-    readBool("GRHSIM_INLINE_NBA", options.inlineCommit);
+    options.enabled = core::generationFlag("sparse-nba", options.enabled);
+    options.changeFilter = core::generationFlag("sparse-nba-change-filter", options.changeFilter);
+    options.dynamicMask = core::generationFlag("dynamic-nba-mask", options.dynamicMask);
     return options;
 }
 
@@ -105,7 +108,6 @@ struct SparseCommitPlan {
     bool enabled = false;
     bool dynamicMaskEnabled = false;
     bool changeFilterEnabled = false;
-    bool inlineCommitEnabled = false;
     std::size_t simThreads = 1;
     std::size_t numCcds = 1;
     std::size_t coresPerCcd = 1;
@@ -207,16 +209,13 @@ inline SparseCommitPlan buildSparseCommitPlan(const core::Graph& graph, const Sc
     const auto& tasks = schedule.mtasks->tasks;
     plan.fixedWorkers.assign(tasks.size(), 0);
     const std::size_t threads = schedule.simThreads;
-    const std::size_t numCcds = schedule.cacheGroups > 1
-        ? schedule.cacheGroups
-        : ((threads >= 16 && threads % 8 == 0) ? threads / 8 : 1);
+    const std::size_t numCcds = std::max<std::size_t>(1, schedule.cacheGroups);
     if (!forceSingleCcd && numCcds < 2)
         return plan;
 
     plan.enabled = true;
     plan.dynamicMaskEnabled = options.dynamicMask;
     plan.changeFilterEnabled = options.changeFilter;
-    plan.inlineCommitEnabled = options.inlineCommit;
     plan.numCcds = numCcds;
     plan.coresPerCcd = std::max<std::size_t>(1, threads / numCcds);
     plan.owners.resize(threads);

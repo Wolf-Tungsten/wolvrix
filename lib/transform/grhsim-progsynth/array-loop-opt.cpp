@@ -1490,7 +1490,7 @@ struct Pack56Entry {
 };
 
 bool runPack56Pass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& stats, std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_PACK56", true)) return false;
+    if (!core::generationFlag("progsynth-pack56", true)) return false;
     // Quick bailout if function doesn't have both wbnz and 7-byte memcpy assembly.
     bool hasWbnz = false, hasMem7 = false;
     for (const auto& st : stmts) {
@@ -1503,8 +1503,8 @@ bool runPack56Pass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& 
     const auto depths = computeStatementEntryDepths(stmts);
     const auto idStats = buildIdentStats(stmts);
 
-    // 1. Collect all `grh_ps_wbnz_*` calls and single-use 56-bit gather triples.
     std::vector<std::string> wbnzNames;
+    std::vector<std::size_t> wbnzDefStmts;
     std::unordered_map<std::string, std::uint16_t> wbnzNameToIdx;
     std::unordered_map<std::string, Pack56Entry> packedMap;
 
@@ -1548,6 +1548,7 @@ bool runPack56Pass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& 
         if (!curWbnzDecl.empty() && !wbnzNameToIdx.contains(wbnzVar)) {
             wbnzNameToIdx[wbnzVar] = static_cast<std::uint16_t>(wbnzNames.size());
             wbnzNames.push_back(wbnzVar);
+            wbnzDefStmts.push_back(i);
         }
         const auto wIt = wbnzNameToIdx.find(wbnzVar);
         if (wIt == wbnzNameToIdx.end()) continue;
@@ -1708,16 +1709,50 @@ bool runPack56Pass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& 
 
         // Soundness: verify NO intervening statement between earliest bitStmt and sIdx mutates storage/state!
         std::size_t minStmt = sIdx;
-        for (const auto* e : ordered) minStmt = std::min(minStmt, e->bitStmt);
+        std::unordered_set<std::size_t> ownStmts;
+        ownStmts.reserve(ordered.size() * 3U + 4U);
+        for (const auto* e : ordered) {
+            minStmt = std::min(minStmt, e->bitStmt);
+            ownStmts.insert(e->bitStmt);
+            ownStmts.insert(e->aliasStmt);
+            ownStmts.insert(e->gatherStmt);
+        }
         bool cleanRange = true;
         for (std::size_t j = minStmt; j < sIdx; ++j) {
-            if (stmts[j].code.find("grh_storage_") != std::string::npos &&
-                stmts[j].code.find("] = ") != std::string::npos) {
+            if (ownStmts.contains(j)) continue;
+            const auto& c = stmts[j].code;
+            const bool hasNonReadonlyPs =
+                c.find("grh_progsynth_") != std::string::npos &&
+                c.find("grh_progsynth_wide_byte_nz_mask(") == std::string::npos;
+            if (c.find("_dpic_") != std::string::npos ||
+                ((c.find("grh_storage_") != std::string::npos || c.find("grh_state_") != std::string::npos) &&
+                 (c.find("] = ") != std::string::npos || c.find("] |= ") != std::string::npos ||
+                  c.find("] &= ") != std::string::npos || c.find("] ^= ") != std::string::npos ||
+                  c.find("memcpy(&grh_storage_") != std::string::npos ||
+                  c.find("memcpy(&grh_state_") != std::string::npos ||
+                  c.find("memset(&grh_storage_") != std::string::npos ||
+                  c.find("memset(&grh_state_") != std::string::npos ||
+                  hasNonReadonlyPs))) {
                 cleanRange = false;
                 break;
             }
         }
         if (!cleanRange) continue;
+
+        std::vector<std::string> localWbnzNames;
+        std::unordered_map<std::uint16_t, std::uint16_t> wIdxRemap;
+        bool wbnzDominates = true;
+        for (const auto* e : ordered) {
+            if (e->wIdx >= wbnzDefStmts.size() || wbnzDefStmts[e->wIdx] >= sIdx) {
+                wbnzDominates = false;
+                break;
+            }
+            if (!wIdxRemap.contains(e->wIdx)) {
+                wIdxRemap[e->wIdx] = static_cast<std::uint16_t>(localWbnzNames.size());
+                localWbnzNames.push_back(wbnzNames[e->wIdx]);
+            }
+        }
+        if (!wbnzDominates || localWbnzNames.empty()) continue;
 
         // Find the publish destination `<dstVar>` at the end of the assembly statement:
         //   `const auto& next = <asmName>;`
@@ -1740,10 +1775,10 @@ bool runPack56Pass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& 
         std::string out;
         out.reserve(512 + N * 44);
         out += "{\n";
-        out += "const std::uint64_t grh_ps_p56_wbnz_" + std::to_string(id) + "[" + std::to_string(wbnzNames.size()) + "] = {";
-        for (std::size_t w = 0; w < wbnzNames.size(); ++w) {
+        out += "const std::uint64_t grh_ps_p56_wbnz_" + std::to_string(id) + "[" + std::to_string(localWbnzNames.size()) + "] = {";
+        for (std::size_t w = 0; w < localWbnzNames.size(); ++w) {
             if (w) out += ", ";
-            out += wbnzNames[w];
+            out += localWbnzNames[w];
         }
         out += "};\n";
         out += "static constexpr GrhPsPack56Desc grh_ps_p56_" + std::to_string(id) + "[" + std::to_string(N) + "] = {\n";
@@ -1751,7 +1786,7 @@ bool runPack56Pass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& 
             const auto& e = *ordered[k];
             out += "    {" + std::to_string(e.i0) + "U," + std::to_string(e.i1) + "U," +
                    std::to_string(e.i2) + "U," + std::to_string(e.i3) + "U," +
-                   std::to_string(e.i4) + "U," + std::to_string(e.wIdx) + "U," +
+                   std::to_string(e.i4) + "U," + std::to_string(wIdxRemap.at(e.wIdx)) + "U," +
                    std::to_string(e.wBit) + "U},\n";
         }
         out += "};\n";
@@ -1838,7 +1873,7 @@ std::optional<MemcpyPackLine> parseMemcpyPackLine(std::string_view ln) {
 }
 
 bool runMemcpyLoopPass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& stats) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_MEMCPY_LOOP", true)) return false;
+    if (!core::generationFlag("progsynth-memcpy-loop", true)) return false;
     bool anyChanged = false;
     for (auto& st : stmts) {
         if (st.code.find("std::memcpy(grh_bp + ") == std::string::npos) continue;
@@ -1950,7 +1985,7 @@ std::optional<ArrayCopyEntry> parseArrayCopyStmt(
 }
 
 bool runArrayCopyPass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& stats) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_ARRAY_COPY", true)) return false;
+    if (!core::generationFlag("progsynth-array-copy", true)) return false;
     const auto depths = computeStatementEntryDepths(stmts);
     bool anyChanged = false;
     std::size_t i = 0;
@@ -2180,7 +2215,7 @@ std::optional<Sat2Entry> parseSat2Entry(
 }
 
 bool runSat2UpdatePass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& stats) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_SAT2_UPDATE", true)) return false;
+    if (!core::generationFlag("progsynth-sat2-update", true)) return false;
     bool hasHint = false;
     for (const auto& st : stmts) {
         if (st.code.find(" == 0x3ULL);") != std::string::npos) { hasHint = true; break; }
@@ -2374,7 +2409,7 @@ std::optional<Prio3Tuple> parsePrio3Tuple(
 }
 
 bool runPrio3GatePass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& stats) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_PRIO3_GATE", true)) return false;
+    if (!core::generationFlag("progsynth-prio3-gate", true)) return false;
     bool hasHint = false;
     for (const auto& st : stmts) {
         if (st.code.find(" != 0) & frame.grh_locals_") != std::string::npos) { hasHint = true; break; }
@@ -2519,7 +2554,7 @@ bool runPrio3GatePass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStat
 // `4,096` lines -> ONE out-of-line AVX-512 call, 100% bit-exact for all 8-bit values 0..255!).
 // =============================================================================
 bool runWideBitPackPass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& stats) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_BITPACK", true)) return false;
+    if (!core::generationFlag("progsynth-bitpack", true)) return false;
     bool anyChanged = false;
 
     for (auto& st : stmts) {
@@ -2660,7 +2695,7 @@ bool runWideBitPackPass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptSt
 // (e.g. `compute_node_122821_segment_4` 4,096 reverse copies -> ONE AVX-512 call!).
 // =============================================================================
 bool runArrayRevCopyPass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptStats& stats) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_REVCOPY", true)) return false;
+    if (!core::generationFlag("progsynth-revcopy", true)) return false;
     bool anyChanged = false;
 
     for (auto& st : stmts) {
@@ -2760,9 +2795,10 @@ bool runArrayRevCopyPass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptS
 
 } // namespace
 
-ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functions) {
+ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functions,
+                                        const std::unordered_set<std::string>& bytePools) {
     ArrayLoopOptStats stats;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_ARRAY_LOOP", true)) return stats;
+    if (!core::generationFlag("progsynth-array-loop", true)) return stats;
 
     // Phase-13 Wave 13 (`P13E-1`, default ON): Cross-function & single-function Pack72 direct-DPI packing!
     // Must run on the full function list before per-function passes so segmented `segment_0` + `segment_1`
@@ -2791,7 +2827,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             if (fn.statements.size() >= 16) {
                 if (p82_detail::runP82NodePasses(fn.statements, stats, uid)) touched = true;
                 if (p13_detail::runP13NodePasses(fn.statements, stats, uid)) touched = true;
-                if (p9_detail::runP9Passes(fn.statements, stats, uid, /*isSharedHelper=*/true)) touched = true;
+                if (p9_detail::runP9Passes(fn.statements, stats, uid, true, bytePools)) touched = true;
                 if (p11_detail::runP11Passes(fn.statements, stats, uid, /*isSharedHelper=*/true)) touched = true;
                 if (p8_detail::runAffinePredicateVecPass(fn.statements, stats, uid)) touched = true;
                 if (p8_detail::runShiftFreePredicatePass(fn.statements, stats, uid)) touched = true;
@@ -2806,7 +2842,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                     if (p82_detail::runPriorityTreePass(sub, stats, uid)) subTouched = true;
                     if (p82_detail::runAffineCrossbar3Pass(sub, stats, uid)) subTouched = true;
                     if (p13_detail::runP13NodePasses(sub, stats, uid)) subTouched = true;
-                    if (p9_detail::runP9Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
+                    if (p9_detail::runP9Passes(sub, stats, uid, true, bytePools)) subTouched = true;
                     if (p11_detail::runP11Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
                     if (p12_detail::runP12Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
                     if (p8_detail::runAffinePredicateVecPass(sub, stats, uid)) subTouched = true;
@@ -2864,7 +2900,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                         if (p82_detail::runPriorityTreePass(arm, stats, uid)) c = true;
                         if (p82_detail::runAffineCrossbar3Pass(arm, stats, uid)) c = true;
                         if (p13_detail::runP13NodePasses(arm, stats, uid)) c = true;
-                        if (p9_detail::runVectorPublishPass(arm, stats, uid, /*isSharedHelper=*/false)) c = true;
+                        if (p9_detail::runVectorPublishPass(arm, stats, uid, false, bytePools)) c = true;
                         if (p9_detail::runSparseGatedGuardSkipPass(arm, stats, uid)) c = true;
                         if (p9_detail::runWideZeroFillPass(arm, stats, uid)) c = true;
                         if (p9_detail::runSparseCounterBank64Pass(arm, stats, uid)) c = true;
@@ -2885,7 +2921,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
         // Phase-13 Wave 13 (`P13E-3a` Decode Multi-Mask Unpack, `P13E-2` CAM Mode A/B, `P13E-4a` Frame Dot-OR; default ON)
         if (p13_detail::runP13NodePasses(fn.statements, stats, uid)) touched = true;
         // Phase-9 Wave 9: Vectorized Contiguous Publish, Sparse Broadcast Guard-Skip, Wide Zero-Fill, Sparse Counter Banks!
-        if (p9_detail::runP9Passes(fn.statements, stats, uid, /*isSharedHelper=*/false)) touched = true;
+        if (p9_detail::runP9Passes(fn.statements, stats, uid, false, bytePools)) touched = true;
         // Phase-10 Wave 10: BitInt Dynamic 1-Bit Limb Extract, Zero-Copy std::array Bypass, Compact AVX2 Sat2 Bank!
         if (p10_detail::runP10Passes(fn.statements, stats, uid)) touched = true;
         // Phase-11 Wave 11: Branch-Free Multi-Byte (u16/u32/u64) AVX2 Vector Publish!
@@ -2902,8 +2938,8 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
         if (touched) ++stats.functionsTouched;
     }
 
-    if (progsynthEnvEnabled("GRHSIM_PROGSYNTH_ARRAY_LOOP_STATS", false) ||
-        progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_STATS", false)) {
+    if (core::generationFlag("progsynth-array-loop-stats", false) ||
+        core::generationFlag("progsynth-p8-stats", false)) {
         std::fprintf(stderr,
             "[progsynth-array-loop] fns=%zu rowOr=%zu(%zu rows) mZero=%zu(%zu) mCopy=%zu(%zu) "
             "mMod8=%zu(%zu) mOrPair=%zu(%zu) gZeroK=%zu(%zu) gCopyK=%zu(%zu) pack56=%zu(%zu) "

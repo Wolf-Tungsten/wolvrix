@@ -22,6 +22,7 @@ namespace {
 // the normal ingest path or its output.  CPU time is process-wide, so nested
 // and overlapping timers are diagnostic intervals and must not be summed.
 bool stageProfileEnabled() noexcept {
+    if (core::GenerationScope::current()) return core::generationFlag("ingest-profile");
     static const bool enabled = [] {
         const char* value = std::getenv("WOLVRIX_FIRRTL_INGEST_PROFILE");
         return value && value[0] && value[0] != '0';
@@ -202,7 +203,8 @@ InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
         });
         std::atomic<std::size_t> next{0};
         StageTimer parseTimer("firrtl_parse_interface_summary");
-        const auto parse = [&] {
+        const auto parse = [&, options = core::GenerationScope::current()] {
+            const core::GenerationScope scope(options);
             for (;;) {
                 const auto job = next.fetch_add(1, std::memory_order_relaxed);
                 if (job >= jobs.size()) return;

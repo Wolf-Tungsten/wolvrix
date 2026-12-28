@@ -170,7 +170,7 @@ void planLocalReductionTile(
     partition::LocalStats& stats)
 {
     if (core::detail::firrtlProvenanceEnabled()) return;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_SEG_TILE", true)) return;
+    if (!core::generationFlag("progsynth-seg-tile", true)) return;
     if (node.members.size() < 32 || positions.empty()) return;
 
     // Build exact canonical user lists + pinned set for safe reverse-topo DCE.
@@ -604,7 +604,7 @@ std::string emitLocalReductionTile(
     //   Measured 2.0-3.03x faster than out-of-line AVX-512 on Zen 4 (zero call overhead,
     //   zero <immintrin.h>, zero %zmm / EVEX)!
     const bool enableLowBitInline =
-        (rt.resultWidth == 1) && progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_TILE_LOWBIT", true);
+        (rt.resultWidth == 1) && core::generationFlag("progsynth-p8-tile-lowbit", true);
     auto emitContigTile = [&](const std::string& sPtr, const std::string& dPtr,
                               std::size_t runLen, bool inv) -> std::string {
         if (enableLowBitInline && (runLen == 16U || runLen == 32U || runLen == 64U)) {

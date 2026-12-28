@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "../constant_index.hpp"
@@ -912,7 +913,7 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
 {
     if (!options.splitArrays) return false;
     std::ofstream bindings;
-    if (const auto* path = std::getenv("WOLVRIX_GRHSIM_BINDINGS")) {
+    if (const auto* path = core::generationOption("bindings")) {
         bindings.exceptions(std::ios::badbit | std::ios::failbit);
         bindings.open(path, std::ios::app);
     }
@@ -1196,7 +1197,7 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
     // graph order. The hash is only an index for the exact transition check.
     std::unordered_multimap<std::size_t, std::size_t> representatives;
     std::ofstream bindings;
-    if (const auto* path = std::getenv("WOLVRIX_GRHSIM_BINDINGS")) {
+    if (const auto* path = core::generationOption("bindings")) {
         bindings.exceptions(std::ios::badbit | std::ios::failbit);
         bindings.open(path, std::ios::app);
     }

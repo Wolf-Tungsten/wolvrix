@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "state-cut.hpp"
 
 #include "../repcut-placement.hpp"
@@ -22,7 +23,6 @@
 #include <fstream>
 #include <random>
 #include <ranges>
-#include <sstream>
 #include <string_view>
 
 namespace wolvrix::lib::transform::partition {
@@ -694,875 +694,6 @@ public:
             if (moved == 0) break;
         }
     }
-
-    struct WarmStartContext {
-        uint32_t lanesPerIsland = 8;
-        std::size_t baseUnitCount = 1;
-        std::array<double, 3> wlWeights{0.45, 0.35, 0.20};
-        std::size_t numWorkloads = 3;
-        std::vector<std::array<double, 3>> islP1;      // [p][3] measured p1_max per island
-        std::vector<std::array<double, 3>> islSum;     // [p][3] measured 8-core task_sum per island
-        std::vector<std::array<double, 3>> vertexTick; // [numVerts][3] attributed silicon ticks per vertex
-        std::vector<std::string> vertexSymbol;         // [numVerts] primary RTL hierarchy symbol for module clustering
-        std::span<const uint8_t> pinnedVertex;         // [numVerts] 1 = locked (giant arrays)
-        std::span<const uint32_t> opReadState;         // [size] tracked state id or none
-        std::span<const std::vector<uint32_t>> rootOwnedStates;
-        std::span<const uint64_t> stateBitWidth;       // [numTrackedStates]
-        std::span<const double> stateP2Weight;         // [numTrackedStates] Phase-2 commit cost (array ports + memcmp + toggle)
-        std::span<const double> stateP3Weight;         // [numTrackedStates] Phase-3 per-remote-reader pull/shadow cost
-        std::span<const uint8_t> stateNoNewExport;     // [numTrackedStates] 1 = forbid newly exporting (>=128p or >=512B array)
-        std::size_t numTrackedStates = 0;
-        // Wave 11 (P11C-2): Optional K-window stochastic multi-scenario matrix (#GrhWarmStartScenarios01).
-        std::size_t numScenarios = 0;
-        std::vector<double> scenProb;                  // [K] normalized probabilities summing to 1.0
-        std::vector<uint8_t> scenWl;                   // [K] workload index in {0, 1, 2}
-        std::vector<double> scenIslP1;                 // [p * K] observed p1_max(c, k)
-        std::vector<double> scenIslSum;                // [p * K] observed task_sum(c, k)
-        std::vector<float> vertScenTick;               // [numVerts * K] attributed ticks(v, k)
-        double maxOpRepGrowth = 0.015;
-        double maxExportGrowth = 0.025;
-        double maxRemoteBitsGrowth = 0.20;
-        double targetRatio = 1.06;
-        std::size_t maxMovedVertices = 8000;
-        bool allowExportColoc = true;
-    };
-
-    void refineWarmStart(Indices& part, const HyperGraph& h,
-                         const guide::RepCutScenarioTable* scenTbl,
-                         const Indices& opToUnitIdx, const Indices& statCost,
-                         const WarmStartContext& ctx) {
-        const std::size_t p = load.size();
-        const std::size_t nVerts = part.size();
-        if (p <= 1 || nVerts == 0) return;
-        const std::size_t nWl = std::clamp<std::size_t>(ctx.numWorkloads, 1, 3);
-        const bool hasScen = scenTbl && scenTbl->numScenarios > 0 && !opToUnitIdx.empty();
-        const bool trackExports = ctx.numTrackedStates > 0 &&
-                                  ctx.opReadState.size() == members_.size() &&
-                                  ctx.rootOwnedStates.size() == nVerts &&
-                                  ctx.stateBitWidth.size() == ctx.numTrackedStates;
-
-        auto opLiveOf = [&](uint32_t op) -> double {
-            if (hasScen && op < opToUnitIdx.size() && opToUnitIdx[op] != none)
-                return scenTbl->estimatedLiveCost(opToUnitIdx[op]);
-            return op < cost_.size() ? double(cost_[op]) : 1.0;
-        };
-
-        std::vector<uint64_t> statLoad(p, 0);
-        std::vector<double> initGuideLive(p, 0.0);
-        std::vector<uint32_t> readerRefs;
-        std::vector<uint64_t> readerMask;
-        std::vector<uint32_t> stateOwner;
-        uint64_t totalActiveOps = 0;
-        int64_t totalExportedStates = 0;
-        int64_t totalRemoteBits = 0;
-        double totalP2Score = 0.0;
-        double totalP3Score = 0.0;
-        const bool hasP23Weights = trackExports &&
-                                   ctx.stateP2Weight.size() == ctx.numTrackedStates &&
-                                   ctx.stateP3Weight.size() == ctx.numTrackedStates;
-        const bool hasNoNewExp = trackExports && ctx.stateNoNewExport.size() == ctx.numTrackedStates;
-
-        if (trackExports) {
-            readerRefs.assign(ctx.numTrackedStates * p, 0u);
-            readerMask.assign(ctx.numTrackedStates, 0ull);
-            stateOwner.assign(ctx.numTrackedStates, 0u);
-            for (std::size_t v = 0; v < nVerts; ++v)
-                for (uint32_t sid : ctx.rootOwnedStates[v])
-                    if (sid < ctx.numTrackedStates) stateOwner[sid] = part[v];
-        }
-        for (uint32_t op = 0; op < members_.size(); ++op) {
-            const uint64_t m = members_[op];
-            if (!m) continue;
-            const uint64_t sc = op < statCost.size() ? statCost[op] : 1u;
-            const uint32_t rsid = trackExports ? ctx.opReadState[op] : none;
-            for (uint64_t bits = m; bits; bits &= bits - 1) {
-                const auto c = static_cast<uint32_t>(std::countr_zero(bits));
-                ++totalActiveOps;
-                statLoad[c] += sc;
-                initGuideLive[c] += opLiveOf(op);
-                if (rsid != none) {
-                    if (readerRefs[static_cast<std::size_t>(rsid) * p + c]++ == 0)
-                        readerMask[rsid] |= (uint64_t{1} << c);
-                }
-            }
-        }
-        if (trackExports) {
-            for (std::size_t s = 0; s < ctx.numTrackedStates; ++s) {
-                const uint64_t rem = readerMask[s] & ~(uint64_t{1} << stateOwner[s]);
-                if (rem != 0ull) {
-                    ++totalExportedStates;
-                    const auto nRem = static_cast<int64_t>(std::popcount(rem));
-                    totalRemoteBits += nRem * static_cast<int64_t>(ctx.stateBitWidth[s]);
-                    if (hasP23Weights) {
-                        totalP2Score += ctx.stateP2Weight[s];
-                        totalP3Score += double(nRem) * ctx.stateP3Weight[s];
-                    }
-                }
-            }
-        }
-
-        const uint64_t initActiveOps = totalActiveOps;
-        const int64_t initExports = totalExportedStates;
-        const int64_t initRemoteBits = totalRemoteBits;
-        const double initP2Score = totalP2Score;
-        const double initP3Score = totalP3Score;
-        // Calibrate marginal p2/p3 tick prices to m9-base silicon (p2~1200 t/c, p3~4500 t/c).
-        const double p2TickPerUnit = (hasP23Weights && initP2Score > 1.0) ? (1400.0 / initP2Score) : 0.0;
-        const double p3TickPerUnit = (hasP23Weights && initP3Score > 1.0) ? (4500.0 / initP3Score) : 0.0;
-        const double baseU = double(std::max<std::size_t>(1, ctx.baseUnitCount));
-        const uint64_t maxAllowedActiveOps = static_cast<uint64_t>(
-            std::llround(double(initActiveOps) * (1.0 + std::max(0.0, ctx.maxOpRepGrowth))));
-        const int64_t maxAllowedExports = static_cast<int64_t>(
-            std::llround(double(std::max<int64_t>(1, initExports)) * (1.0 + std::max(0.0, ctx.maxExportGrowth))));
-        const int64_t maxAllowedRemoteBits = std::max<int64_t>(
-            initRemoteBits + 131072,
-            static_cast<int64_t>(std::llround(double(initRemoteBits) * (1.0 + std::max(0.0, ctx.maxRemoteBitsGrowth)))));
-
-        std::vector<std::array<double, 3>> curP1 = ctx.islP1;
-        std::vector<std::array<double, 3>> curSum = ctx.islSum;
-        std::vector<std::array<double, 3>> alpha(p);
-        std::vector<std::array<double, 3>> alphaDst(p);
-        std::vector<std::array<double, 3>> ticksPerGuide(p);
-        const double invB = 1.0 / double(std::max<uint32_t>(1u, ctx.lanesPerIsland));
-        for (std::size_t c = 0; c < p; ++c) {
-            for (std::size_t w = 0; w < nWl; ++w) {
-                alpha[c][w] = curSum[c][w] > 1e-6 ? (curP1[c][w] / curSum[c][w]) : invB;
-                alphaDst[c][w] = std::max(alpha[c][w], invB);
-                ticksPerGuide[c][w] = (initGuideLive[c] > 1e-6) ? (curSum[c][w] / initGuideLive[c]) : 1.0;
-            }
-        }
-
-        // Wave 11 (P11C-2): Multi-scenario stochastic state (K aligned windows across CM/MB/LX).
-        const std::size_t nScen = ctx.numScenarios;
-        const bool hasStochScen = nScen > 0 && ctx.scenProb.size() == nScen &&
-                                  ctx.scenIslP1.size() == p * nScen &&
-                                  ctx.scenIslSum.size() == p * nScen &&
-                                  ctx.vertScenTick.size() == nVerts * nScen;
-        std::vector<double> curScenP1 = hasStochScen ? ctx.scenIslP1 : std::vector<double>{};
-        std::vector<double> curScenSum = hasStochScen ? ctx.scenIslSum : std::vector<double>{};
-        std::vector<double> scenAlpha(hasStochScen ? p * nScen : 0, invB);
-        std::vector<double> scenAlphaDst(hasStochScen ? p * nScen : 0, invB);
-        std::vector<double> scenTicksPerGuide(hasStochScen ? p * nScen : 0, 1.0);
-        std::array<double, 3> scenWlProbSum{0.0, 0.0, 0.0};
-        std::vector<std::array<uint32_t, 3>> top3Scen(hasStochScen ? nScen : 0);
-        std::vector<double> scenTailShare(p, 0.0);
-        std::vector<double> scenQ(hasStochScen ? p * nScen : 0, 0.0);
-        auto refreshStochMeta = [&]() {
-            if (!hasStochScen) return;
-            std::ranges::fill(scenTailShare, 0.0);
-            for (std::size_t k = 0; k < nScen; ++k) {
-                std::array<uint32_t, 3> bIdx{0, none, none};
-                std::array<double, 3> bVal{-1.0, -1.0, -1.0};
-                for (uint32_t c = 0; c < p; ++c) {
-                    const double v = curScenP1[c * nScen + k];
-                    if (v > bVal[0]) {
-                        bVal[2] = bVal[1]; bIdx[2] = bIdx[1];
-                        bVal[1] = bVal[0]; bIdx[1] = bIdx[0];
-                        bVal[0] = v; bIdx[0] = c;
-                    } else if (v > bVal[1]) {
-                        bVal[2] = bVal[1]; bIdx[2] = bIdx[1];
-                        bVal[1] = v; bIdx[1] = c;
-                    } else if (v > bVal[2]) {
-                        bVal[2] = v; bIdx[2] = c;
-                    }
-                }
-                top3Scen[k] = bIdx;
-                scenTailShare[bIdx[0]] += ctx.scenProb[k];
-                // Softmax island criticality q_{c,k} for tail-participation pressure ranking.
-                const double tau = std::max(100.0, bVal[0] * 0.04);
-                double z = 0.0;
-                for (uint32_t c = 0; c < p; ++c) {
-                    const double e = std::exp((curScenP1[c * nScen + k] - bVal[0]) / tau);
-                    scenQ[c * nScen + k] = e;
-                    z += e;
-                }
-                if (z > 1e-12)
-                    for (uint32_t c = 0; c < p; ++c) scenQ[c * nScen + k] /= z;
-            }
-        };
-        if (hasStochScen) {
-            for (std::size_t k = 0; k < nScen; ++k) {
-                const uint8_t w = k < ctx.scenWl.size() && ctx.scenWl[k] < 3 ? ctx.scenWl[k] : 0u;
-                scenWlProbSum[w] += ctx.scenProb[k];
-                for (std::size_t c = 0; c < p; ++c) {
-                    const double s = curScenSum[c * nScen + k];
-                    const double p1v = curScenP1[c * nScen + k];
-                    scenAlpha[c * nScen + k] = s > 1e-6 ? (p1v / s) : invB;
-                    scenAlphaDst[c * nScen + k] = std::max(scenAlpha[c * nScen + k], invB);
-                    scenTicksPerGuide[c * nScen + k] = initGuideLive[c] > 1e-6 ? (s / initGuideLive[c]) : 1.0;
-                }
-            }
-            refreshStochMeta();
-        }
-
-        auto blendP1Of = [&](uint32_t c) -> double {
-            double b = 0.0;
-            for (std::size_t w = 0; w < nWl; ++w) b += ctx.wlWeights[w] * curP1[c][w];
-            return b;
-        };
-        auto ratioOf = [&](const std::vector<std::array<double, 3>>& arr) -> double {
-            double bSum = 0.0, bMax = 0.0;
-            for (std::size_t c = 0; c < p; ++c) {
-                double v = 0.0;
-                for (std::size_t w = 0; w < nWl; ++w) v += ctx.wlWeights[w] * arr[c][w];
-                bSum += v;
-                if (v > bMax) bMax = v;
-            }
-            const double bMean = bSum / double(p);
-            return bMean > 1e-6 ? (bMax / bMean) : 1.0;
-        };
-        const double initRatio = ratioOf(curP1);
-
-        std::vector<std::pair<double, double>> scenSortBuf(hasStochScen ? nScen : 0);
-        auto evalStochObjWith = [&](uint32_t cA, std::span<const double> pA,
-                                    uint32_t cB, std::span<const double> pB) -> double {
-            double eMax = 0.0;
-            std::array<double, 3> wlSum{0.0, 0.0, 0.0};
-            for (std::size_t k = 0; k < nScen; ++k) {
-                double mx = 0.0;
-                if (cA != none) mx = std::max(mx, pA[k]);
-                if (cB != none) mx = std::max(mx, pB[k]);
-                for (uint32_t idx : top3Scen[k]) {
-                    if (idx == none || idx == cA || idx == cB) continue;
-                    mx = std::max(mx, curScenP1[idx * nScen + k]);
-                    break;
-                }
-                const double pr = ctx.scenProb[k];
-                eMax += pr * mx;
-                const uint8_t w = k < ctx.scenWl.size() && ctx.scenWl[k] < 3 ? ctx.scenWl[k] : 0u;
-                wlSum[w] += pr * mx;
-                scenSortBuf[k] = {mx, pr};
-            }
-            // Exact upper-5% CVaR_0.95 over scenario maxima.
-            std::ranges::sort(scenSortBuf, std::greater{}, [](const auto& kv) { return kv.first; });
-            double tailMass = 0.0, tailWeighted = 0.0;
-            constexpr double kTailAlpha = 0.05;
-            for (const auto& [mx, pr] : scenSortBuf) {
-                const double take = std::min(pr, kTailAlpha - tailMass);
-                if (take <= 0.0) break;
-                tailWeighted += take * mx;
-                tailMass += take;
-                if (tailMass >= kTailAlpha - 1e-9) break;
-            }
-            const double cvar95 = tailMass > 1e-9 ? (tailWeighted / tailMass) : eMax;
-            double maxWl = 0.0;
-            for (std::size_t w = 0; w < 3; ++w)
-                if (scenWlProbSum[w] > 1e-9) maxWl = std::max(maxWl, wlSum[w] / scenWlProbSum[w]);
-            return 0.65 * eMax + 0.25 * cvar95 + 0.10 * maxWl;
-        };
-        const double initStochJ = hasStochScen ? evalStochObjWith(none, {}, none, {}) : 0.0;
-
-        auto evalObjWith = [&](uint32_t cA, const std::array<double, 3>& pA,
-                               uint32_t cB, const std::array<double, 3>& pB) -> double {
-            double obj = 0.0;
-            for (std::size_t w = 0; w < nWl; ++w) {
-                double sumW = 0.0, maxW = 0.0;
-                for (uint32_t c = 0; c < p; ++c) {
-                    const double v = (c == cA) ? pA[w] : ((c == cB) ? pB[w] : curP1[c][w]);
-                    sumW += v;
-                    if (v > maxW) maxW = v;
-                }
-                const double meanW = sumW / double(p);
-                double varPen = 0.0;
-                if (meanW > 1e-6) {
-                    const double thresh = meanW * 1.02;
-                    for (uint32_t c = 0; c < p; ++c) {
-                        const double v = (c == cA) ? pA[w] : ((c == cB) ? pB[w] : curP1[c][w]);
-                        if (v > thresh) {
-                            const double d = v - thresh;
-                            varPen += (d * d) / meanW;
-                        }
-                    }
-                }
-                obj += ctx.wlWeights[w] * (maxW + 1.0 * varPen);
-            }
-            return obj;
-        };
-
-        auto updateWarm = [&](uint32_t root, uint32_t c, bool add, uint64_t& outOps, double& outLive) {
-            if (trackExports && add) {
-                for (uint32_t sid : ctx.rootOwnedStates[root]) {
-                    if (sid >= ctx.numTrackedStates) continue;
-                    const uint64_t oldRem = readerMask[sid] & ~(uint64_t{1} << stateOwner[sid]);
-                    stateOwner[sid] = c;
-                    const uint64_t newRem = readerMask[sid] & ~(uint64_t{1} << c);
-                    const int64_t dExp = int64_t(newRem != 0ull) - int64_t(oldRem != 0ull);
-                    const int64_t dRem = int64_t(std::popcount(newRem)) - int64_t(std::popcount(oldRem));
-                    totalExportedStates += dExp;
-                    totalRemoteBits += dRem * static_cast<int64_t>(ctx.stateBitWidth[sid]);
-                    if (hasP23Weights) {
-                        totalP2Score += double(dExp) * ctx.stateP2Weight[sid];
-                        totalP3Score += double(dRem) * ctx.stateP3Weight[sid];
-                    }
-                }
-            }
-            auto& refs = users_[c];
-            work_ = roots_[root];
-            while (!work_.empty()) {
-                const auto op = work_.back();
-                work_.pop_back();
-                if (add ? refs[op]++ != 0 : --refs[op] != 0) continue;
-                members_[op] ^= uint64_t{1} << c;
-                const uint64_t sc = op < statCost.size() ? statCost[op] : 1u;
-                const double lv = opLiveOf(op);
-                ++outOps;
-                outLive += lv;
-                if (add) {
-                    ++totalActiveOps;
-                    load[c] += cost_[op];
-                    statLoad[c] += sc;
-                } else {
-                    --totalActiveOps;
-                    load[c] -= cost_[op];
-                    statLoad[c] -= sc;
-                }
-                if (trackExports && ctx.opReadState[op] != none) {
-                    const uint32_t sid = ctx.opReadState[op];
-                    const uint64_t oldRem = readerMask[sid] & ~(uint64_t{1} << stateOwner[sid]);
-                    auto& rref = readerRefs[static_cast<std::size_t>(sid) * p + c];
-                    if (add) {
-                        if (rref++ == 0) readerMask[sid] |= (uint64_t{1} << c);
-                    } else {
-                        if (--rref == 0) readerMask[sid] &= ~(uint64_t{1} << c);
-                    }
-                    const uint64_t newRem = readerMask[sid] & ~(uint64_t{1} << stateOwner[sid]);
-                    const int64_t dExp = int64_t(newRem != 0ull) - int64_t(oldRem != 0ull);
-                    const int64_t dRem = int64_t(std::popcount(newRem)) - int64_t(std::popcount(oldRem));
-                    totalExportedStates += dExp;
-                    totalRemoteBits += dRem * static_cast<int64_t>(ctx.stateBitWidth[sid]);
-                    if (hasP23Weights) {
-                        totalP2Score += double(dExp) * ctx.stateP2Weight[sid];
-                        totalP3Score += double(dRem) * ctx.stateP3Weight[sid];
-                    }
-                }
-                work_.insert(work_.end(), inputs_[op].begin(), inputs_[op].end());
-            }
-        };
-
-        const auto inc = incident(h);
-        Indices pins(h.edges.size() * p, 0);
-        for (std::size_t v = 0; v < nVerts; ++v)
-            for (auto e : inc[v]) ++pins[e * p + part[v]];
-
-        Indices seen(cost_.size(), 0);
-        uint32_t stamp = 0;
-        std::vector<uint32_t> sidOwnedStamp(ctx.numTrackedStates, 0);
-        std::vector<uint32_t> sidReadStamp(ctx.numTrackedStates, 0);
-        std::vector<uint32_t> sidSeenStamp(ctx.numTrackedStates, 0);
-        uint32_t sidStamp = 0;
-        std::vector<uint32_t> touchedSids;
-        std::vector<Indices> deltaRawOps(p);
-        std::vector<uint64_t> deltaOpsCnt(p);
-        std::vector<uint64_t> deltaStat(p);
-        std::vector<double> deltaLive(p);
-        std::vector<double> grpScenTickBuf(hasStochScen ? nScen : 0, 0.0);
-        std::vector<double> newSrcScenP1Buf(hasStochScen ? nScen : 0, 0.0);
-        std::vector<double> newSrcScenSumBuf(hasStochScen ? nScen : 0, 0.0);
-        std::vector<double> newDstScenP1Buf(hasStochScen ? nScen : 0, 0.0);
-        std::vector<double> newDstScenSumBuf(hasStochScen ? nScen : 0, 0.0);
-        std::vector<double> bestSrcScenP1Buf(hasStochScen ? nScen : 0, 0.0);
-        std::vector<double> bestDstScenP1Buf(hasStochScen ? nScen : 0, 0.0);
-        std::vector<double> bestSrcScenSumBuf(hasStochScen ? nScen : 0, 0.0);
-        std::vector<double> bestDstScenSumBuf(hasStochScen ? nScen : 0, 0.0);
-
-        auto tryMoveGroup = [&](std::span<const uint32_t> group, double maxRepMult,
-                                std::size_t& movedVerts, std::size_t& movedGroups,
-                                bool colocMode = false) -> bool {
-            if (group.empty()) return false;
-            const uint32_t src = part[group.front()];
-            for (uint32_t v : group) {
-                if (part[v] != src) return false;
-                if (v < ctx.pinnedVertex.size() && ctx.pinnedVertex[v]) return false;
-            }
-            std::array<double, 3> grpTick{0.0, 0.0, 0.0};
-            double grpBlendTick = 0.0;
-            for (uint32_t v : group) {
-                for (std::size_t w = 0; w < nWl; ++w) {
-                    grpTick[w] += ctx.vertexTick[v][w];
-                    grpBlendTick += ctx.wlWeights[w] * ctx.vertexTick[v][w];
-                }
-            }
-            if (hasStochScen) {
-                std::ranges::fill(grpScenTickBuf, 0.0);
-                for (uint32_t v : group) {
-                    const float* row = ctx.vertScenTick.data() + static_cast<std::size_t>(v) * nScen;
-                    for (std::size_t k = 0; k < nScen; ++k) grpScenTickBuf[k] += double(row[k]);
-                }
-            }
-            if (!colocMode && grpBlendTick <= 1e-6) return false;
-
-            std::array<double, 3> meanW{0.0, 0.0, 0.0};
-            double meanBlend = 0.0;
-            for (uint32_t c = 0; c < p; ++c) {
-                for (std::size_t w = 0; w < nWl; ++w) meanW[w] += curP1[c][w];
-                meanBlend += blendP1Of(c);
-            }
-            for (std::size_t w = 0; w < nWl; ++w) meanW[w] /= double(p);
-            meanBlend /= double(p);
-            const double srcBlend = blendP1Of(src);
-            if (!colocMode) {
-                bool srcOver = srcBlend > meanBlend * 1.02 ||
-                               (hasStochScen && scenTailShare[src] > 1.15 / double(p));
-                if (!srcOver) {
-                    for (std::size_t w = 0; w < nWl; ++w)
-                        if (curP1[src][w] > meanW[w] * 1.04) { srcOver = true; break; }
-                }
-                if (!srcOver) return false;
-            }
-
-            // Eligible destinations: underloaded islands (or low-tail-share islands in stochastic mode).
-            uint64_t candidates = 0;
-            for (uint32_t dst = 0; dst < p; ++dst) {
-                if (dst == src) continue;
-                if (colocMode) {
-                    if (blendP1Of(dst) < meanBlend * 1.04)
-                        candidates |= (uint64_t{1} << dst);
-                } else {
-                    if ((blendP1Of(dst) < meanBlend * 1.015 && blendP1Of(dst) < srcBlend * 0.96) ||
-                        (hasStochScen && scenTailShare[dst] < 0.80 / double(p) && blendP1Of(dst) < meanBlend * 1.02))
-                        candidates |= (uint64_t{1} << dst);
-                }
-            }
-            if (!candidates) return false;
-
-            // Compute exact full cone ops & live mass of group once via BFS.
-            if (!++stamp) { std::ranges::fill(seen, 0); ++stamp; }
-            uint64_t fullConeOps = 0;
-            double fullConeLive = 0.0;
-            work_.clear();
-            for (uint32_t v : group)
-                work_.insert(work_.end(), roots_[v].begin(), roots_[v].end());
-            while (!work_.empty()) {
-                const auto op = work_.back();
-                work_.pop_back();
-                if (seen[op] == stamp) continue;
-                seen[op] = stamp;
-                ++fullConeOps;
-                fullConeLive += opLiveOf(op);
-                work_.insert(work_.end(), inputs_[op].begin(), inputs_[op].end());
-            }
-            if (fullConeOps == 0) return false;
-
-            const double baseObj = hasStochScen
-                ? (evalStochObjWith(none, {}, none, {}) + 0.15 * evalObjWith(none, {}, none, {}))
-                : evalObjWith(none, {}, none, {});
-            const uint64_t opsBeforeRemove = totalActiveOps;
-            const int64_t expBeforeRemove = totalExportedStates;
-            const int64_t rbitsBeforeRemove = totalRemoteBits;
-            const double p2BeforeRemove = totalP2Score;
-            const double p3BeforeRemove = totalP3Score;
-            uint64_t removedOps = 0;
-            double removedLive = 0.0;
-            for (uint32_t v : group)
-                updateWarm(v, src, false, removedOps, removedLive);
-
-            const double removedFrac = (fullConeLive > 1e-9)
-                ? std::clamp(removedLive / fullConeLive, 0.0, 1.0)
-                : std::clamp(double(removedOps) / double(fullConeOps), 0.0, 1.0);
-
-            uint32_t best = src;
-            double bestObj = baseObj;
-            std::array<double, 3> bestSrcP1{}, bestDstP1{}, bestSrcSum{}, bestDstSum{};
-
-            if (removedOps > 0 && (removedFrac > 0.05 || removedOps >= 32)) {
-                std::array<double, 3> newSrcSum = curSum[src];
-                std::array<double, 3> newSrcP1 = curP1[src];
-                for (std::size_t w = 0; w < nWl; ++w) {
-                    double dSum = grpTick[w] * removedFrac;
-                    if (hasScen && initGuideLive[src] > 1e-6) {
-                        // Clamp state-attributed ticks against actual op-level removedLive so
-                        // co-packed 1-op registers never masquerade as multi-thousand-op cones!
-                        const double guideSum = removedLive * ticksPerGuide[src][w];
-                        dSum = std::clamp(dSum, guideSum * 0.5, guideSum * 2.0);
-                    }
-                    newSrcSum[w] = std::max(0.0, curSum[src][w] - dSum);
-                    newSrcP1[w] = std::max(0.0, curP1[src][w] - dSum * alpha[src][w]);
-                }
-                if (hasStochScen) {
-                    for (std::size_t k = 0; k < nScen; ++k) {
-                        double dSum = grpScenTickBuf[k] * removedFrac;
-                        if (hasScen && initGuideLive[src] > 1e-6) {
-                            const double gSum = removedLive * scenTicksPerGuide[src * nScen + k];
-                            dSum = std::clamp(dSum, gSum * 0.5, gSum * 2.0);
-                        }
-                        newSrcScenSumBuf[k] = std::max(0.0, curScenSum[src * nScen + k] - dSum);
-                        newSrcScenP1Buf[k] = std::max(0.0, curScenP1[src * nScen + k] - dSum * scenAlpha[src * nScen + k]);
-                    }
-                }
-                const double avgStat = double(std::accumulate(statLoad.begin(), statLoad.end(), uint64_t{})) / double(p);
-                // Allow cool islands with large cold structures (e.g., I1 l2cache at 16.0k) to absorb
-                // hot cones up to 1.85x avgStat (still well inside 32 MB CCD L3!).
-                const uint64_t statCap = static_cast<uint64_t>(avgStat * 1.85);
-                const uint64_t maxAddOps = static_cast<uint64_t>(std::ceil(double(removedOps) * maxRepMult)) + 8;
-
-                if (!++stamp) { std::ranges::fill(seen, 0); ++stamp; }
-                for (uint64_t bits = candidates; bits; bits &= bits - 1) {
-                    const auto dst = std::countr_zero(bits);
-                    deltaRawOps[dst].clear();
-                    deltaOpsCnt[dst] = 0;
-                    deltaStat[dst] = 0;
-                    deltaLive[dst] = 0.0;
-                }
-                uint64_t activeCand = candidates;
-                work_.clear();
-                for (uint32_t v : group)
-                    work_.insert(work_.end(), roots_[v].begin(), roots_[v].end());
-                while (activeCand && !work_.empty()) {
-                    const auto op = work_.back();
-                    work_.pop_back();
-                    auto missing = activeCand & ~members_[op];
-                    if (!missing || seen[op] == stamp) continue;
-                    seen[op] = stamp;
-                    const uint64_t sc = op < statCost.size() ? statCost[op] : 1u;
-                    const double lv = opLiveOf(op);
-                    for (; missing; missing &= missing - 1) {
-                        const auto dst = std::countr_zero(missing);
-                        ++deltaOpsCnt[dst];
-                        deltaStat[dst] += sc;
-                        deltaLive[dst] += lv;
-                        if (deltaOpsCnt[dst] > maxAddOps || statLoad[dst] + deltaStat[dst] > statCap) {
-                            activeCand &= ~(uint64_t{1} << dst);
-                            continue;
-                        }
-                        if (trackExports && ctx.opReadState[op] != none)
-                            deltaRawOps[dst].push_back(op);
-                    }
-                    work_.insert(work_.end(), inputs_[op].begin(), inputs_[op].end());
-                }
-
-                for (uint64_t bits = activeCand; bits; bits &= bits - 1) {
-                    const auto dst = std::countr_zero(bits);
-                    const int64_t netNewClones = static_cast<int64_t>(deltaOpsCnt[dst]) - static_cast<int64_t>(removedOps);
-                    if (static_cast<int64_t>(opsBeforeRemove) + netNewClones > static_cast<int64_t>(maxAllowedActiveOps))
-                        continue;
-
-                    const double addedFrac = (fullConeLive > 1e-9)
-                        ? std::clamp(deltaLive[dst] / fullConeLive, 0.0, 1.0)
-                        : std::clamp(double(deltaOpsCnt[dst]) / double(fullConeOps), 0.0, 1.0);
-                    std::array<double, 3> newDstSum = curSum[dst];
-                    std::array<double, 3> newDstP1 = curP1[dst];
-                    double newDstBlend = 0.0, newSrcBlend = 0.0;
-                    bool overshoot = false;
-                    for (std::size_t w = 0; w < nWl; ++w) {
-                        double dSum = grpTick[w] * addedFrac;
-                        if (hasScen && initGuideLive[src] > 1e-6) {
-                            const double guideSum = deltaLive[dst] * ticksPerGuide[src][w];
-                            dSum = std::clamp(dSum, guideSum * 0.5, guideSum * 2.0);
-                        }
-                        newDstSum[w] = curSum[dst][w] + dSum;
-                        newDstP1[w] = curP1[dst][w] + dSum * alphaDst[dst][w];
-                        newDstBlend += ctx.wlWeights[w] * newDstP1[w];
-                        newSrcBlend += ctx.wlWeights[w] * newSrcP1[w];
-                        if (newDstP1[w] > std::max(meanW[w] * 1.05, curP1[src][w] - 1.0))
-                            overshoot = true;
-                    }
-                    if (overshoot || (!colocMode && newDstBlend > std::max(meanBlend * 1.03, newSrcBlend))) continue;
-                    if (colocMode && newDstBlend > meanBlend * 1.045) continue;
-                    if (hasStochScen) {
-                        for (std::size_t k = 0; k < nScen; ++k) {
-                            double dSum = grpScenTickBuf[k] * addedFrac;
-                            if (hasScen && initGuideLive[src] > 1e-6) {
-                                const double gSum = deltaLive[dst] * scenTicksPerGuide[src * nScen + k];
-                                dSum = std::clamp(dSum, gSum * 0.5, gSum * 2.0);
-                            }
-                            newDstScenSumBuf[k] = curScenSum[dst * nScen + k] + dSum;
-                            newDstScenP1Buf[k] = curScenP1[dst * nScen + k] + dSum * scenAlphaDst[dst * nScen + k];
-                        }
-                    }
-
-                    int64_t candExports = totalExportedStates;
-                    int64_t candRemoteBits = totalRemoteBits;
-                    double candP2 = totalP2Score;
-                    double candP3 = totalP3Score;
-                    bool violatesHeavyArrayGuard = false;
-                    if (trackExports) {
-                        if (!++sidStamp) {
-                            std::ranges::fill(sidOwnedStamp, 0);
-                            std::ranges::fill(sidReadStamp, 0);
-                            std::ranges::fill(sidSeenStamp, 0);
-                            ++sidStamp;
-                        }
-                        touchedSids.clear();
-                        for (uint32_t v : group) {
-                            for (uint32_t sid : ctx.rootOwnedStates[v]) {
-                                if (sid >= ctx.numTrackedStates) continue;
-                                sidOwnedStamp[sid] = sidStamp;
-                                if (sidSeenStamp[sid] != sidStamp) {
-                                    sidSeenStamp[sid] = sidStamp;
-                                    touchedSids.push_back(sid);
-                                }
-                            }
-                        }
-                        for (uint32_t op : deltaRawOps[dst]) {
-                            const uint32_t sid = ctx.opReadState[op];
-                            if (sid >= ctx.numTrackedStates) continue;
-                            sidReadStamp[sid] = sidStamp;
-                            if (sidSeenStamp[sid] != sidStamp) {
-                                sidSeenStamp[sid] = sidStamp;
-                                touchedSids.push_back(sid);
-                            }
-                        }
-                        for (uint32_t sid : touchedSids) {
-                            const uint64_t oldMask = readerMask[sid];
-                            const uint32_t oldOwn = stateOwner[sid];
-                            const uint64_t oldRem = oldMask & ~(uint64_t{1} << oldOwn);
-                            const uint64_t newMask = oldMask | (sidReadStamp[sid] == sidStamp ? (uint64_t{1} << dst) : 0ull);
-                            const uint32_t newOwn = (sidOwnedStamp[sid] == sidStamp) ? dst : oldOwn;
-                            const uint64_t newRem = newMask & ~(uint64_t{1} << newOwn);
-                            // P10C-1 Hard Guard: NEVER newly export an unexported heavy array (>=128p or >=512B)!
-                            if (hasNoNewExp && ctx.stateNoNewExport[sid] && oldRem == 0ull && newRem != 0ull) {
-                                violatesHeavyArrayGuard = true;
-                                break;
-                            }
-                            const int64_t dExp = int64_t(newRem != 0ull) - int64_t(oldRem != 0ull);
-                            const int64_t dRem = int64_t(std::popcount(newRem)) - int64_t(std::popcount(oldRem));
-                            candExports += dExp;
-                            candRemoteBits += dRem * static_cast<int64_t>(ctx.stateBitWidth[sid]);
-                            if (hasP23Weights) {
-                                candP2 += double(dExp) * ctx.stateP2Weight[sid];
-                                candP3 += double(dRem) * ctx.stateP3Weight[sid];
-                            }
-                        }
-                    }
-                    if (violatesHeavyArrayGuard) continue;
-                    if (candExports > maxAllowedExports || candRemoteBits > maxAllowedRemoteBits) continue;
-                    if (colocMode && (candP2 + candP3) >= (p2BeforeRemove + p3BeforeRemove) - 1e-3) continue;
-
-                    const double clonePen = double(std::max<int64_t>(0, netNewClones)) * 0.015;
-                    // Joint Bilevel p1 + p2 + p3 objective (rewards negative p2/p3 delta = export co-location!).
-                    const double p23DeltaTicks = hasP23Weights
-                        ? ((candP2 - p2BeforeRemove) * p2TickPerUnit + (candP3 - p3BeforeRemove) * p3TickPerUnit)
-                        : (double(std::max<int64_t>(0, candExports - expBeforeRemove)) * 0.25 +
-                           double(std::max<int64_t>(0, candRemoteBits - rbitsBeforeRemove)) * 0.0003);
-                    const double p1Obj = hasStochScen
-                        ? (evalStochObjWith(src, newSrcScenP1Buf, dst, newDstScenP1Buf) +
-                           0.15 * evalObjWith(src, newSrcP1, dst, newDstP1))
-                        : evalObjWith(src, newSrcP1, dst, newDstP1);
-                    const double candObj = p1Obj + clonePen + p23DeltaTicks;
-                    if (candObj + 1e-4 < bestObj) {
-                        bestObj = candObj;
-                        best = dst;
-                        bestSrcP1 = newSrcP1;
-                        bestDstP1 = newDstP1;
-                        bestSrcSum = newSrcSum;
-                        bestDstSum = newDstSum;
-                        if (hasStochScen) {
-                            bestSrcScenP1Buf = newSrcScenP1Buf;
-                            bestDstScenP1Buf = newDstScenP1Buf;
-                            bestSrcScenSumBuf = newSrcScenSumBuf;
-                            bestDstScenSumBuf = newDstScenSumBuf;
-                        }
-                    }
-                }
-            }
-
-            if (best != src) {
-                uint64_t dummyOps = 0;
-                double dummyLive = 0.0;
-                for (uint32_t v : group) {
-                    for (auto e : inc[v]) {
-                        --pins[e * p + src];
-                        ++pins[e * p + best];
-                    }
-                    part[v] = best;
-                    updateWarm(v, best, true, dummyOps, dummyLive);
-                }
-                curP1[src] = bestSrcP1;
-                curP1[best] = bestDstP1;
-                curSum[src] = bestSrcSum;
-                curSum[best] = bestDstSum;
-                if (hasStochScen) {
-                    std::copy(bestSrcScenP1Buf.begin(), bestSrcScenP1Buf.end(), curScenP1.begin() + src * nScen);
-                    std::copy(bestDstScenP1Buf.begin(), bestDstScenP1Buf.end(), curScenP1.begin() + best * nScen);
-                    std::copy(bestSrcScenSumBuf.begin(), bestSrcScenSumBuf.end(), curScenSum.begin() + src * nScen);
-                    std::copy(bestDstScenSumBuf.begin(), bestDstScenSumBuf.end(), curScenSum.begin() + best * nScen);
-                    refreshStochMeta();
-                }
-                movedVerts += group.size();
-                ++movedGroups;
-                return true;
-            }
-            uint64_t dummyOps = 0;
-            double dummyLive = 0.0;
-            for (uint32_t v : group)
-                updateWarm(v, src, true, dummyOps, dummyLive);
-            return false;
-        };
-
-        // Rank vertices by Astra tail-participation pressure (if K-scenario) or blend silicon tick.
-        Indices order(nVerts);
-        std::iota(order.begin(), order.end(), 0u);
-        auto vBlendTick = [&](uint32_t v) {
-            if (hasStochScen) {
-                const uint32_t c = part[v];
-                const float* row = ctx.vertScenTick.data() + static_cast<std::size_t>(v) * nScen;
-                double press = 0.0;
-                for (std::size_t k = 0; k < nScen; ++k)
-                    press += ctx.scenProb[k] * scenQ[c * nScen + k] * double(row[k]);
-                return press;
-            }
-            double s = 0.0;
-            for (std::size_t w = 0; w < nWl; ++w) s += ctx.wlWeights[w] * ctx.vertexTick[v][w];
-            return s;
-        };
-        std::ranges::stable_sort(order, std::greater{}, vBlendTick);
-
-        std::size_t totalMovedVerts = 0, totalMovedGroups = 0;
-        const std::array<double, 6> repSchedule{1.10, 1.20, 1.35, 1.50, 1.65, 1.80};
-        auto stochImbalance = [&]() -> double {
-            if (!hasStochScen) return ratioOf(curP1);
-            double eRatio = 0.0;
-            for (std::size_t k = 0; k < nScen; ++k) {
-                double sumK = 0.0, maxK = 0.0;
-                for (uint32_t c = 0; c < p; ++c) {
-                    const double v = curScenP1[c * nScen + k];
-                    sumK += v;
-                    if (v > maxK) maxK = v;
-                }
-                const double meanK = sumK / double(p);
-                if (meanK > 1e-6) eRatio += ctx.scenProb[k] * (maxK / meanK);
-                else eRatio += ctx.scenProb[k];
-            }
-            return std::max(eRatio, ratioOf(curP1));
-        };
-        auto needsBalance = [&]() -> bool {
-            return stochImbalance() > ctx.targetRatio;
-        };
-
-        // Phase B1: Coherent RTL Sub-Module Hierarchy Moves (depths 8, 7, 6, 5, 9 on overloaded islands).
-        // Moves whole low-cut hardware blocks (e.g., prefetcher, sbuffer, LoadUnit, ctrlBlock/vecRegion
-        // sub-blocks) atomically together so internal cones move with ~0% opRep and minimal/negative exports!
-        if (ctx.vertexSymbol.size() == nVerts && needsBalance()) {
-            auto prefixAtDepth = [](const std::string& sym, unsigned depth) -> std::string_view {
-                std::size_t pos = 0;
-                for (unsigned d = 0; d < depth; ++d) {
-                    const auto next = sym.find('$', pos);
-                    if (next == std::string::npos) return std::string_view(sym);
-                    pos = next + 1;
-                }
-                return std::string_view(sym).substr(0, pos > 0 ? pos - 1 : 0);
-            };
-            for (const double modRepMult : {1.35, 2.00, 3.00}) {
-                for (const unsigned depth : {8u, 7u, 6u, 5u, 9u}) {
-                    if (!needsBalance() || totalMovedVerts >= ctx.maxMovedVertices) break;
-                    // Group vertices by (currentIsland, hierarchyPrefix) so each cluster lives on one island.
-                    std::unordered_map<std::string, std::vector<uint32_t>> modGroups;
-                    for (uint32_t v = 0; v < nVerts; ++v) {
-                        if (v < ctx.pinnedVertex.size() && ctx.pinnedVertex[v]) continue;
-                        if (ctx.vertexSymbol[v].empty()) continue;
-                        const auto pfx = prefixAtDepth(ctx.vertexSymbol[v], depth);
-                        if (pfx.empty()) continue;
-                        std::string key = std::to_string(part[v]) + "|" + std::string(pfx);
-                        modGroups[std::move(key)].push_back(v);
-                    }
-                    std::vector<std::pair<double, std::vector<uint32_t>>> rankedMods;
-                    rankedMods.reserve(modGroups.size());
-                    for (auto& [k, verts] : modGroups) {
-                        if (verts.size() < 2 || verts.size() > 4500) continue;
-                        double ts = 0.0;
-                        for (uint32_t v : verts) ts += vBlendTick(v);
-                        if (ts > 1e-3) rankedMods.emplace_back(ts, std::move(verts));
-                    }
-                    std::ranges::stable_sort(rankedMods, std::greater{}, [](const auto& kv) { return kv.first; });
-                    for (const auto& [ts, verts] : rankedMods) {
-                        (void)ts;
-                        if (!needsBalance() || totalMovedVerts >= ctx.maxMovedVertices) break;
-                        tryMoveGroup(verts, modRepMult, totalMovedVerts, totalMovedGroups);
-                    }
-                }
-            }
-        }
-
-        // Phase A: Single-vertex surgical boundary moves (strictly low-replication first).
-        for (unsigned pass = 0; pass < repSchedule.size(); ++pass) {
-            if (!needsBalance() || totalMovedVerts >= ctx.maxMovedVertices) break;
-            std::size_t passMoved = 0;
-            for (uint32_t v : order) {
-                if (!needsBalance() || totalMovedVerts >= ctx.maxMovedVertices) break;
-                const uint32_t one[1] = {v};
-                if (tryMoveGroup(one, repSchedule[pass], totalMovedVerts, totalMovedGroups))
-                    ++passMoved;
-            }
-            // Phase B: Sibling-cone micro-cluster moves (2..32 vertices sharing a private hyperedge
-            // on an overloaded island — moves the entire shared combinational cone together with ~0 clones!).
-            if (needsBalance() && totalMovedVerts < ctx.maxMovedVertices && pass >= 1) {
-                std::vector<std::pair<double, uint32_t>> candEdges;
-                for (uint32_t e = 0; e < h.edges.size(); ++e) {
-                    const auto& en = h.edges[e].nodes;
-                    if (en.size() < 2 || en.size() > 32) continue;
-                    // Check if all pins sit on one overloaded island with no pinned giant arrays.
-                    const uint32_t c0 = part[en.front()];
-                    if (pins[e * p + c0] != en.size()) continue;
-                    double tickSum = 0.0;
-                    bool hasPinned = false;
-                    for (uint32_t v : en) {
-                        if (v < ctx.pinnedVertex.size() && ctx.pinnedVertex[v]) { hasPinned = true; break; }
-                        tickSum += vBlendTick(v);
-                    }
-                    if (!hasPinned && tickSum > 1e-3)
-                        candEdges.emplace_back(tickSum, e);
-                }
-                std::ranges::stable_sort(candEdges, std::greater{}, [](const auto& kv) { return kv.first; });
-                std::size_t triedClus = 0;
-                for (const auto& [ts, e] : candEdges) {
-                    (void)ts;
-                    if (!needsBalance() || totalMovedVerts >= ctx.maxMovedVertices || triedClus >= 256)
-                        break;
-                    ++triedClus;
-                    if (tryMoveGroup(h.edges[e].nodes, repSchedule[pass], totalMovedVerts, totalMovedGroups))
-                        ++passMoved;
-                }
-            }
-            if (passMoved == 0 && pass >= 2) break;
-        }
-
-        // Phase C (P10C-1 / P11C-2): Hot-Export Pull-Back / Shadow-Traffic Co-Location Pass.
-        // Pulls already-cut heavy arrays (e.g., topdownCancelTimeFixVec 6.4KB @ p=1.0) & high-toggle
-        // exported states onto their reader island whenever dst stays <= 1.045x mean!
-        std::size_t colocMoved = 0;
-        if (ctx.allowExportColoc && hasP23Weights && totalMovedVerts < ctx.maxMovedVertices) {
-            std::vector<std::pair<double, uint32_t>> hotExpVerts;
-            for (uint32_t v = 0; v < nVerts; ++v) {
-                if (v < ctx.pinnedVertex.size() && ctx.pinnedVertex[v]) continue;
-                double hotScore = 0.0;
-                for (uint32_t sid : ctx.rootOwnedStates[v]) {
-                    if (sid >= ctx.numTrackedStates) continue;
-                    const uint64_t rem = readerMask[sid] & ~(uint64_t{1} << stateOwner[sid]);
-                    if (rem == 0ull) continue;
-                    hotScore += ctx.stateP2Weight[sid] * p2TickPerUnit +
-                                double(std::popcount(rem)) * ctx.stateP3Weight[sid] * p3TickPerUnit;
-                }
-                if (hotScore >= 0.5) hotExpVerts.emplace_back(hotScore, v);
-            }
-            std::ranges::stable_sort(hotExpVerts, std::greater{}, [](const auto& kv) { return kv.first; });
-            std::size_t triedColoc = 0;
-            for (const auto& [hs, v] : hotExpVerts) {
-                (void)hs;
-                if (totalMovedVerts >= ctx.maxMovedVertices || triedColoc >= 2000) break;
-                ++triedColoc;
-                const uint32_t one[1] = {v};
-                if (tryMoveGroup(one, 1.65, totalMovedVerts, totalMovedGroups, /*colocMode=*/true))
-                    ++colocMoved;
-            }
-        }
-
-        const double finRatio = ratioOf(curP1);
-        const double finStochJ = hasStochScen ? evalStochObjWith(none, {}, none, {}) : 0.0;
-        std::fprintf(stderr,
-                     "[mtask-dbg-warmstart] moved=%zu(%zu grp, coloc=%zu) opRep=%.3fx->%.3fx exports=%lld->%lld remoteBits=%lld->%lld p2s=%.0f->%.0f p3s=%.0f->%.0f predMaxMean=%.3fx->%.3fx",
-                     totalMovedVerts, totalMovedGroups, colocMoved,
-                     double(initActiveOps) / baseU, double(totalActiveOps) / baseU,
-                     static_cast<long long>(initExports), static_cast<long long>(totalExportedStates),
-                     static_cast<long long>(initRemoteBits), static_cast<long long>(totalRemoteBits),
-                     initP2Score, totalP2Score, initP3Score, totalP3Score,
-                     initRatio, finRatio);
-        if (hasStochScen)
-            std::fprintf(stderr, " stochJ=%.0f->%.0f(K=%zu)", initStochJ, finStochJ, nScen);
-        std::fprintf(stderr, " predP1=[");
-        for (std::size_t c = 0; c < p; ++c)
-            std::fprintf(stderr, "%s%.1fk", c ? "," : "", blendP1Of(static_cast<uint32_t>(c)) * 1e-3);
-        std::fprintf(stderr, "]\n");
-    }
 };
 
 // Keep cardinality exact on every swap. First minimize overload, then the
@@ -1625,23 +756,15 @@ Indices groupWorkers(const std::vector<uint64_t>& load, const std::vector<uint64
 }
 } // namespace
 
-static bool hierRepCutEnvEnabled() noexcept {
-    if (const char* v = std::getenv("GRHSIM_HIER_REPCUT"); v && v[0] != '\0') {
-        const std::string_view sv(v);
-        if (sv == "1" || sv == "true" || sv == "on") return true;
-    }
-    return false;
-}
-
 std::optional<HierGeometry> resolveHierGeometry(std::size_t simThreads, std::size_t physicalCcds) {
-    if (!hierRepCutEnvEnabled()) return std::nullopt;
+    if (!core::generationFlag("hier-repcut")) return std::nullopt;
     if (simThreads <= 1 || simThreads > 256) return std::nullopt;
     const std::size_t P = std::max<std::size_t>(1, physicalCcds);
     if (simThreads % P != 0) return std::nullopt;
     const std::size_t L = simThreads / P;
 
     std::size_t I = P;
-    if (const char* v = std::getenv("GRHSIM_HIER_ISLANDS"); v && v[0] != '\0') {
+    if (const char* v = core::generationOption("hier-islands"); v && v[0] != '\0') {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(v, &end, 10);
         if (end != v && *end == '\0' && parsed > 0) I = static_cast<std::size_t>(parsed);
@@ -1706,47 +829,6 @@ static Indices solvePhysicalPairing(std::span<const uint64_t> traffic, uint32_t 
     return lane;
 }
 
-static std::vector<int32_t> quantizeCutWeights(std::span<const uint64_t> raw, uint64_t maxSum) {
-    uint64_t sum = 0;
-    for (auto w : raw) sum += std::max<uint64_t>(1, w);
-    std::vector<int32_t> out(raw.size(), 1);
-    if (sum == 0) return out;
-    const double sc = sum > maxSum ? static_cast<double>(maxSum) / static_cast<double>(sum) : 1.0;
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        const double v = std::max(1.0, static_cast<double>(std::max<uint64_t>(1, raw[i])) * sc);
-        out[i] = static_cast<int32_t>(std::min<double>(v, static_cast<double>(INT32_MAX / 4)));
-    }
-    return out;
-}
-
-static Indices solveMtKaHyParOuter(const HyperGraph& h, std::span<const uint64_t> rawVW,
-                                   std::span<const uint64_t> rawEW, uint32_t C, double imbalance) {
-    const std::size_t nv = rawVW.size();
-    if (C <= 1 || nv < C) {
-        Indices part(nv, 0);
-        for (std::size_t i = 0; i < nv; ++i) part[i] = static_cast<uint32_t>(i % std::max<uint32_t>(1, C));
-        return part;
-    }
-    const auto vw = quantizeCutWeights(rawVW, uint64_t{1} << 29);
-    std::vector<std::size_t> offs;
-    offs.reserve(h.edges.size() + 1);
-    offs.push_back(0);
-    std::vector<uint32_t> pins;
-    std::vector<uint64_t> filteredEW;
-    filteredEW.reserve(h.edges.size());
-    for (std::size_t e = 0; e < h.edges.size(); ++e) {
-        if (h.edges[e].nodes.size() < 2) continue;
-        pins.insert(pins.end(), h.edges[e].nodes.begin(), h.edges[e].nodes.end());
-        offs.push_back(pins.size());
-        filteredEW.push_back(e < rawEW.size() ? rawEW[e] : h.edges[e].weight);
-    }
-    const auto ew = quantizeCutWeights(filteredEW, uint64_t{1} << 29);
-    std::string err;
-    if (auto opt = partitionHypergraphKm1(nv, offs, pins, ew, vw, C, imbalance, /*seed=*/0, /*threads=*/8, err))
-        return std::move(*opt);
-    return solve(h, C);
-}
-
 void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide::Model* model) {
     const auto hierGeom = resolveHierGeometry(schedule.simThreads, schedule.cacheGroups);
     const bool wantHier = hierGeom.has_value();
@@ -1769,7 +851,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         guide::RepCutCostOptions repOpts;
         repOpts.scenarios = 96;
         const bool physAux = [] {
-            if (const char* v = std::getenv("GRHSIM_REPCUT_PHYS_AUX"); v && v[0] != '\0')
+            if (const char* v = core::generationOption("repcut-phys-aux"); v && v[0] != '\0')
                 return std::string_view(v) != "0";
             return true;
         }();
@@ -1854,10 +936,9 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     }
 
     // Phase-8 P8C-1a: Structural Giant-Array Hard DSU Guard (with Astra §3.3 Gamma <= 0.85 admission guard).
-    std::vector<uint8_t> protectedGiantDecl(size, 0u);
     if (wantHier) {
         uint64_t noCutBits = uint64_t{1} << 20; // 1 Mibit default
-        if (const char* v = std::getenv("GRHSIM_ARRAY_NO_CUT_BITS"); v && v[0] != '\0') {
+        if (const char* v = core::generationOption("array-no-cut-bits"); v && v[0] != '\0') {
             char* end = nullptr;
             const unsigned long long parsed = std::strtoull(v, &end, 10);
             if (end != v && *end == '\0') noCutBits = static_cast<uint64_t>(parsed);
@@ -1934,7 +1015,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                 std::size_t admitted = giantDecls.size();
                 if (gamma <= gammaLimit) {
                     parent.swap(trialP);
-                    protectedGiantDecl = isGiantDecl;
                 } else {
                     // Greedily admit largest protected arrays that keep Gamma <= gammaLimit.
                     std::vector<uint8_t> kept(size, 0u);
@@ -1955,10 +1035,9 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                     if (admitted > 0) {
                         applyMask(kept, trialP);
                         parent.swap(trialP);
-                        protectedGiantDecl = kept;
                     }
                 }
-                if (std::getenv("GRHSIM_MTASK_DEBUG") && std::getenv("GRHSIM_MTASK_DEBUG")[0] == '1') {
+                if (core::generationFlag("mtask-debug")) {
                     std::fprintf(stderr,
                                  "[mtask-dbg-hier-array-guard] protected=%zu/%zu Gamma=%.3f\n",
                                  admitted, giantDecls.size(), gamma);
@@ -1975,12 +1054,10 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         } else remap[i] = remap[root(i)];
     }
     if (h.nodeWeights.size() < 2 && !wantHier) return;
-    std::vector<uint64_t> rawNodeW(h.nodeWeights.size(), 0);
     std::vector<Indices> roots(h.nodeWeights.size());
     for (auto op : units) if (vertex[op.index] != none) {
         auto v = remap[vertex[op.index]];
         const uint64_t w = useGuide ? static_cast<uint64_t>(cost[op.index]) : uint64_t{64};
-        rawNodeW[v] += w;
         h.nodeWeights[v] += static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX / 8, w));
         roots[v].push_back(op.index);
         for (auto d : inputs[op.index]) users[d].push_back(v);
@@ -1989,7 +1066,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         const auto rv = remap[v];
         roots[rv].push_back(i);
         users[i].push_back(rv);
-        rawNodeW[rv] += 64;
         h.nodeWeights[rv] += 64;
     }
     std::unordered_map<Indices, uint64_t, KeyHash> weights;
@@ -2007,7 +1083,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             const uint64_t opEdgeW = useGuide ? std::max<uint64_t>(statCost[i], opLiveW) : uint64_t{1};
             for (auto n : dst) {
                 const uint64_t addW = useGuide ? (opLiveW / dst.size()) : (64 / dst.size());
-                rawNodeW[n] += addW;
                 h.nodeWeights[n] += static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX / 8, addW));
             }
             if (dst.size() > 1) weights[dst] += opEdgeW;
@@ -2057,537 +1132,26 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         Indices{}.swap(dst);
     }
     users.clear();
-    std::vector<uint64_t> rawEdgeW;
     h.edges.reserve(weights.size());
-    rawEdgeW.reserve(weights.size());
     std::vector<std::pair<Indices, uint64_t>> sortedEdges(weights.begin(), weights.end());
     weights.clear();
     std::ranges::sort(sortedEdges, {}, [](const auto& kv) { return kv.first; });
     for (auto& [nodes, w] : sortedEdges) {
         h.edges.push_back({std::move(nodes), static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX / 8, w))});
-        rawEdgeW.push_back(w);
     }
     sortedEdges.clear();
 
-    // Phase-9/11 P9C-1 / P11C-2: Optional Warm-Start Island Assignment & Stochastic Scenario Loader.
-    const char* warmAssignPath = wantHier ? std::getenv("GRHSIM_WARMSTART_ISLAND_ASSIGN") : nullptr;
-    const char* warmTicksPath = wantHier ? std::getenv("GRHSIM_WARMSTART_STATE_TICKS") : nullptr;
-    const char* warmScenPath = wantHier ? std::getenv("GRHSIM_WARMSTART_SCENARIOS") : nullptr;
-    const char* warmTargetsEnv = wantHier ? std::getenv("GRHSIM_WARMSTART_ISLAND_TARGETS") : nullptr;
-    const bool hasWarmAssign = warmAssignPath && warmAssignPath[0] != '\0';
-    const bool hasWarmScen = warmScenPath && warmScenPath[0] != '\0';
-    const bool hasWarmTicks = hasWarmScen ||
-                              (warmTicksPath && warmTicksPath[0] != '\0') ||
-                              (warmTargetsEnv && warmTargetsEnv[0] != '\0');
-    bool usedWarmStart = false;
     Indices part;
-    if (hasWarmAssign) {
-        std::ifstream fin(warmAssignPath);
-        if (!fin)
-            throw std::runtime_error(std::string("Failed to open GRHSIM_WARMSTART_ISLAND_ASSIGN: ") + warmAssignPath);
-        std::unordered_map<std::string, uint32_t> symToIsl;
-        std::unordered_map<std::string, uint32_t> opSymToIsl;
-        std::unordered_map<std::string, uint32_t> valSymToIsl;
-        std::unordered_map<uint32_t, uint32_t> vertIdxToIsl;
-        std::string line;
-        while (std::getline(fin, line)) {
-            if (line.empty()) continue;
-            if (line[0] == '#') {
-                std::istringstream hdr(line);
-                std::string tag;
-                uint32_t fileIslands = 0;
-                if (hdr >> tag >> fileIslands && tag == "#islands" && fileIslands != p) {
-                    throw std::runtime_error("GRHSIM_WARMSTART_ISLAND_ASSIGN #islands (" +
-                                             std::to_string(fileIslands) + ") != active islands (" +
-                                             std::to_string(p) + ")");
-                }
-                continue;
-            }
-            std::string sym;
-            uint32_t isl = 0;
-            const auto tab = line.find('\t');
-            if (tab != std::string::npos) {
-                sym = line.substr(0, tab);
-                isl = static_cast<uint32_t>(std::strtoul(line.c_str() + tab + 1, nullptr, 10));
-            } else {
-                std::istringstream ls(line);
-                if (!(ls >> sym >> isl)) continue;
-            }
-            if (isl >= p) continue;
-            if (sym.starts_with("@OP:")) opSymToIsl[sym.substr(4)] = isl;
-            else if (sym.starts_with("@VAL:")) valSymToIsl[sym.substr(5)] = isl;
-            else if (sym.starts_with("@V:")) {
-                const uint32_t vid = static_cast<uint32_t>(std::strtoul(sym.c_str() + 3, nullptr, 10));
-                vertIdxToIsl[vid] = isl;
-            } else symToIsl[std::move(sym)] = isl;
-        }
-        const std::size_t nVerts = h.nodeWeights.size();
-        part.assign(nVerts, none);
-        std::vector<std::vector<uint32_t>> votes(nVerts, std::vector<uint32_t>(p, 0u));
-        std::size_t matchedStates = 0, totalStates = 0, matchedNonState = 0;
-        for (auto op : graph.operations()) {
-            if (state[op.index] == none) continue;
-            ++totalStates;
-            const auto sym = graph.symbolText(graph.operationSymbol(op));
-            if (sym.empty()) continue;
-            const auto it = symToIsl.find(std::string(sym));
-            if (it != symToIsl.end()) {
-                ++votes[remap[state[op.index]]][it->second];
-                ++matchedStates;
-            }
-        }
-        std::vector<uint64_t> assignedW(p, 0);
-        for (std::size_t v = 0; v < nVerts; ++v) {
-            uint32_t bestC = none, bestCnt = 0;
-            for (uint32_t c = 0; c < p; ++c) {
-                if (votes[v][c] > bestCnt) {
-                    bestCnt = votes[v][c];
-                    bestC = c;
-                }
-            }
-            if (bestC != none) {
-                part[v] = bestC;
-                assignedW[bestC] += rawNodeW[v];
-            }
-        }
-        // Match non-state vertices (DPI/external calls, output roots) via saved @OP:/@VAL:/@V: keys.
-        if (!opSymToIsl.empty() || !valSymToIsl.empty() || !vertIdxToIsl.empty()) {
-            std::vector<OperationId> opByIndex(size);
-            for (auto op : units) opByIndex[op.index] = op;
-            for (std::size_t v = 0; v < nVerts; ++v) {
-                if (part[v] != none) continue;
-                uint32_t hit = none;
-                for (uint32_t opIdx : roots[v]) {
-                    if (opIdx >= size || !opByIndex[opIdx]) continue;
-                    const auto op = opByIndex[opIdx];
-                    if (!opSymToIsl.empty()) {
-                        const auto sym = graph.symbolText(graph.operationSymbol(op));
-                        if (!sym.empty()) {
-                            if (const auto it = opSymToIsl.find(std::string(sym)); it != opSymToIsl.end()) {
-                                hit = it->second;
-                                break;
-                            }
-                        }
-                    }
-                    if (!valSymToIsl.empty()) {
-                        for (auto res : graph.opResults(op)) {
-                            const auto vsym = graph.symbolText(graph.valueSymbol(res));
-                            if (!vsym.empty()) {
-                                if (const auto it = valSymToIsl.find(std::string(vsym)); it != valSymToIsl.end()) {
-                                    hit = it->second;
-                                    break;
-                                }
-                            }
-                        }
-                        if (hit != none) break;
-                    }
-                }
-                if (hit == none && !vertIdxToIsl.empty()) {
-                    if (const auto it = vertIdxToIsl.find(static_cast<uint32_t>(v)); it != vertIdxToIsl.end())
-                        hit = it->second;
-                }
-                if (hit != none) {
-                    part[v] = hit;
-                    assignedW[hit] += rawNodeW[v];
-                    ++matchedNonState;
-                }
-            }
-        }
-        // Place any still-unassigned non-state vertices by max incident hyperedge weight.
-        const auto incWarm = incident(h);
-        for (std::size_t v = 0; v < nVerts; ++v) {
-            if (part[v] != none) continue;
-            std::vector<uint64_t> eScore(p, 0);
-            uint64_t bestScore = 0;
-            uint32_t bestC = none;
-            for (auto e : incWarm[v]) {
-                const uint64_t ew = e < rawEdgeW.size() ? rawEdgeW[e] : h.edges[e].weight;
-                for (auto u : h.edges[e].nodes) {
-                    if (part[u] != none) {
-                        eScore[part[u]] += ew;
-                        if (eScore[part[u]] > bestScore) {
-                            bestScore = eScore[part[u]];
-                            bestC = part[u];
-                        }
-                    }
-                }
-            }
-            if (bestC == none) {
-                bestC = static_cast<uint32_t>(
-                    std::min_element(assignedW.begin(), assignedW.end()) - assignedW.begin());
-            }
-            part[v] = bestC;
-            assignedW[bestC] += rawNodeW[v];
-        }
-        usedWarmStart = true;
-        std::fprintf(stderr, "[mtask-dbg-warmstart-load] file=%s matchedStates=%zu/%zu matchedNonState=%zu verts=%zu\n",
-                     warmAssignPath, matchedStates, totalStates, matchedNonState, nVerts);
+    if (wantHier && (p == 1 || h.nodeWeights.size() < p)) {
+        part.resize(h.nodeWeights.size());
+        if (p > 1) std::iota(part.begin(), part.end(), 0u);
     } else {
-        part = wantHier ? solveMtKaHyParOuter(h, rawNodeW, rawEdgeW, p, /*imbalance=*/0.03) : solve(h, p);
+        part = solve(h, p);
     }
-
     Closures closure(inputs, cost, roots, part, p);
-    if (wantHier && hasWarmTicks) {
-        const std::size_t nRoots = h.nodeWeights.size();
-        std::vector<uint32_t> declToTracked(size, none);
-        std::vector<std::vector<uint32_t>> rootOwnedStates(nRoots);
-        std::vector<uint64_t> stateBitWidth;
-        std::vector<double> stateP2Weight;
-        std::vector<double> stateP3Weight;
-        std::vector<uint8_t> stateNoNewExport;
-        std::vector<uint32_t> stateWriteOps;
-        std::unordered_map<std::string, uint32_t> symToVert;
-        std::vector<std::string> vertexSymbol(nRoots);
-        for (auto op : graph.operations()) {
-            const uint32_t i = op.index;
-            if (state[i] == none) continue;
-            const uint32_t sid = static_cast<uint32_t>(stateBitWidth.size());
-            declToTracked[i] = sid;
-            const uint32_t rv = remap[state[i]];
-            rootOwnedStates[rv].push_back(sid);
-            stateBitWidth.push_back(dialect::grh::stateLogicalType(graph, op).width);
-            stateWriteOps.push_back(0u);
-            const auto sym = graph.symbolText(graph.operationSymbol(op));
-            if (!sym.empty()) {
-                symToVert.emplace(std::string(sym), rv);
-                if (vertexSymbol[rv].empty()) vertexSymbol[rv] = std::string(sym);
-            }
-        }
-        std::vector<uint32_t> opReadState(size, none);
-        for (auto op : units) {
-            const auto kind = graph.opKind(op);
-            if (isRead(kind)) {
-                const auto decl = stateDeclaration(graph, op);
-                if (decl.index < size) opReadState[op.index] = declToTracked[decl.index];
-            } else if (isWrite(kind)) {
-                const auto decl = stateDeclaration(graph, op);
-                if (decl.index < size && declToTracked[decl.index] != none)
-                    ++stateWriteOps[declToTracked[decl.index]];
-            }
-        }
-        // Wave 11 (P11C-2): Uncap shadow-traffic pricing up to 16 KB (co-locates e.g. topdownCancelTimeFixVec 6.4KB @ p=1.0).
-        const bool shadowCost = [] {
-            if (const char* v = std::getenv("GRHSIM_WARMSTART_SHADOW_COST"); v && v[0] != '\0')
-                return std::string_view(v) != "0";
-            return true;
-        }();
-        const uint64_t p3ByteCap = shadowCost ? uint64_t{16384} : uint64_t{1024};
-        stateP2Weight.assign(stateBitWidth.size(), 1.0);
-        stateP3Weight.assign(stateBitWidth.size(), 1.0);
-        stateNoNewExport.assign(stateBitWidth.size(), 0u);
-        for (auto op : graph.operations()) {
-            const uint32_t i = op.index;
-            if (state[i] == none || declToTracked[i] == none) continue;
-            const uint32_t sid = declToTracked[i];
-            const auto lt = dialect::grh::stateLogicalType(graph, op);
-            const bool isArr = !lt.shape.empty();
-            const uint64_t bytes = std::max<uint64_t>(1, (static_cast<uint64_t>(lt.width) + 7) / 8);
-            const double tr = useGuide ? model->stateToggleRatePerCycle(op) : 0.05;
-            const uint32_t nW = std::max<uint32_t>(1, stateWriteOps[sid]);
-            if (isArr) {
-                const uint64_t effB = std::min<uint64_t>(bytes, 8192);
-                stateP2Weight[sid] = 24.0 + 0.5 * double(nW) + double(effB) / 16.0 +
-                                     tr * (32.0 + double(nW) * 0.5 + double(effB) * 0.25);
-                stateP3Weight[sid] = 0.5 + tr * 8.0 * (1.0 + double(std::min<uint64_t>(bytes, p3ByteCap)) / 64.0);
-                // P10C-1 Hard Guard (#502): forbid newly exporting high-port (>=128p) or wide (>=512B) arrays!
-                if (nW >= 128 || bytes >= 512) stateNoNewExport[sid] = 1u;
-            } else {
-                stateP2Weight[sid] = 1.0 + tr * 8.0;
-                stateP3Weight[sid] = 0.25 + tr * 8.0 * (1.0 + double(bytes) / 64.0);
-            }
-        }
-        std::vector<uint8_t> pinnedVertex(nRoots, 0u);
-        for (uint32_t i = 0; i < size; ++i)
-            if (protectedGiantDecl[i] && state[i] != none)
-                pinnedVertex[remap[state[i]]] = 1u;
-
-        Closures::WarmStartContext wctx;
-        wctx.lanesPerIsland = hierGeom->lanesPerIsland;
-        wctx.baseUnitCount = units.size();
-        wctx.islP1.assign(p, {0.0, 0.0, 0.0});
-        wctx.islSum.assign(p, {0.0, 0.0, 0.0});
-        wctx.vertexTick.assign(nRoots, {0.0, 0.0, 0.0});
-        wctx.vertexSymbol = std::move(vertexSymbol);
-        wctx.pinnedVertex = pinnedVertex;
-        wctx.opReadState = opReadState;
-        wctx.rootOwnedStates = rootOwnedStates;
-        wctx.stateBitWidth = stateBitWidth;
-        wctx.stateP2Weight = stateP2Weight;
-        wctx.stateP3Weight = stateP3Weight;
-        wctx.stateNoNewExport = stateNoNewExport;
-        wctx.numTrackedStates = stateBitWidth.size();
-
-        auto parseEnvDouble = [](const char* name, double defVal, double lo, double hi) -> double {
-            if (const char* v = std::getenv(name); v && v[0] != '\0') {
-                char* end = nullptr;
-                const double d = std::strtod(v, &end);
-                if (end != v && std::isfinite(d)) return std::clamp(d, lo, hi);
-            }
-            return defVal;
-        };
-        wctx.maxOpRepGrowth = parseEnvDouble("GRHSIM_WARMSTART_MAX_OPREP_GROWTH", 0.015, 0.0, 0.20);
-        wctx.maxExportGrowth = parseEnvDouble("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH", 0.025, 0.0, 0.50);
-        wctx.maxRemoteBitsGrowth = parseEnvDouble("GRHSIM_WARMSTART_MAX_RBITS_GROWTH", 0.20, 0.0, 2.0);
-        wctx.targetRatio = parseEnvDouble("GRHSIM_WARMSTART_TARGET_RATIO", 1.06, 1.005, 2.0);
-        if (const char* v = std::getenv("GRHSIM_WARMSTART_ALLOW_COLOC"); v && v[0] != '\0')
-            wctx.allowExportColoc = std::string_view(v) != "0";
-        if (const char* v = std::getenv("GRHSIM_WARMSTART_MAX_MOVES"); v && v[0] != '\0')
-            wctx.maxMovedVertices = std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 200000);
-
-        bool hasIslRows = false, hasStateRows = false;
-        // Wave 11 (P11C-2): Parse multi-scenario #GrhWarmStartScenarios01 file (GRHSIM_WARMSTART_SCENARIOS).
-        if (hasWarmScen) {
-            std::ifstream sf(warmScenPath);
-            if (!sf)
-                throw std::runtime_error(std::string("Failed to open GRHSIM_WARMSTART_SCENARIOS: ") + warmScenPath);
-            std::size_t declaredScen = 0;
-            std::size_t scenRows = 0, stateScenRows = 0;
-            std::vector<double> valsBuf;
-            std::string line;
-            auto ensureScenStorage = [&](std::size_t kNeeded) {
-                if (wctx.numScenarios >= kNeeded) return;
-                const std::size_t oldK = wctx.numScenarios;
-                wctx.numScenarios = kNeeded;
-                wctx.scenProb.resize(kNeeded, 0.0);
-                wctx.scenWl.resize(kNeeded, 0u);
-                std::vector<double> nextP1(p * kNeeded, 0.0);
-                std::vector<double> nextSum(p * kNeeded, 0.0);
-                for (uint32_t c = 0; c < p; ++c) {
-                    for (std::size_t k = 0; k < oldK; ++k) {
-                        nextP1[c * kNeeded + k] = wctx.scenIslP1[c * oldK + k];
-                        nextSum[c * kNeeded + k] = wctx.scenIslSum[c * oldK + k];
-                    }
-                }
-                wctx.scenIslP1.swap(nextP1);
-                wctx.scenIslSum.swap(nextSum);
-            };
-            while (std::getline(sf, line)) {
-                if (line.empty()) continue;
-                if (line[0] == '#') {
-                    std::istringstream hs(line);
-                    std::string tag;
-                    uint64_t val = 0;
-                    if (hs >> tag >> val) {
-                        if (tag == "#islands" && val != p) {
-                            throw std::runtime_error("GRHSIM_WARMSTART_SCENARIOS #islands (" +
-                                                     std::to_string(val) + ") != active islands (" +
-                                                     std::to_string(p) + ")");
-                        } else if (tag == "#scenarios" && val > 0 && val <= 4096) {
-                            declaredScen = static_cast<std::size_t>(val);
-                            ensureScenStorage(declaredScen);
-                        }
-                    }
-                    continue;
-                }
-                if (line.size() >= 2 && (line[0] == 'W' || line[0] == 'R') && (line[1] == '\t' || line[1] == ' ')) {
-                    // W\t<k>\t<wlIdx>\t<prob>\t<p1_0..p1_{p-1}>\t<sum_0..sum_{p-1}>
-                    std::istringstream ls(line.substr(2));
-                    std::size_t k = 0;
-                    uint32_t wlIdx = 0;
-                    double prob = 0.0;
-                    if (!(ls >> k >> wlIdx >> prob)) continue;
-                    if (k >= 4096) continue;
-                    ensureScenStorage(k + 1);
-                    wctx.scenProb[k] = std::max(0.0, prob);
-                    wctx.scenWl[k] = static_cast<uint8_t>(std::min<uint32_t>(wlIdx, 2u));
-                    for (uint32_t c = 0; c < p; ++c) {
-                        double v = 0.0;
-                        if (ls >> v) wctx.scenIslP1[c * wctx.numScenarios + k] = std::max(0.0, v);
-                    }
-                    for (uint32_t c = 0; c < p; ++c) {
-                        double v = 0.0;
-                        if (ls >> v) wctx.scenIslSum[c * wctx.numScenarios + k] = std::max(0.0, v);
-                    }
-                    ++scenRows;
-                } else if (line.size() >= 2 && line[0] == 'S' && (line[1] == '\t' || line[1] == ' ')) {
-                    // S\t<sym>\t<t_0..t_{K-1}>  (also accepts optional <origIsl> column before t_0)
-                    if (wctx.numScenarios == 0) continue;
-                    if (wctx.vertScenTick.empty())
-                        wctx.vertScenTick.assign(nRoots * wctx.numScenarios, 0.0f);
-                    const auto tab1 = line.find('\t', 2);
-                    if (tab1 == std::string::npos) continue;
-                    const std::string sym = line.substr(2, tab1 - 2);
-                    const auto it = symToVert.find(sym);
-                    if (it == symToVert.end()) continue;
-                    valsBuf.clear();
-                    const char* cur = line.c_str() + tab1 + 1;
-                    const char* endPtr = line.c_str() + line.size();
-                    while (cur < endPtr) {
-                        while (cur < endPtr && (*cur == '\t' || *cur == ' ' || *cur == '\r')) ++cur;
-                        if (cur >= endPtr) break;
-                        char* next = nullptr;
-                        const double v = std::strtod(cur, &next);
-                        if (next == cur) break;
-                        valsBuf.push_back(v);
-                        cur = next;
-                    }
-                    const std::size_t nS = wctx.numScenarios;
-                    std::size_t off = 0;
-                    if (valsBuf.size() == nS + 1) off = 1; // skip optional origIsland column
-                    else if (valsBuf.size() < nS) continue;
-                    float* dstRow = wctx.vertScenTick.data() + static_cast<std::size_t>(it->second) * nS;
-                    for (std::size_t k = 0; k < nS; ++k)
-                        dstRow[k] += static_cast<float>(std::max(0.0, valsBuf[off + k]));
-                    ++stateScenRows;
-                }
-            }
-            if (wctx.numScenarios > 0 && scenRows > 0) {
-                double pSum = 0.0;
-                for (double pr : wctx.scenProb) pSum += pr;
-                if (pSum > 1e-12) {
-                    for (double& pr : wctx.scenProb) pr /= pSum;
-                } else {
-                    const double u = 1.0 / double(wctx.numScenarios);
-                    std::ranges::fill(wctx.scenProb, u);
-                }
-                if (wctx.vertScenTick.empty())
-                    wctx.vertScenTick.assign(nRoots * wctx.numScenarios, 0.0f);
-                // Derive per-workload aggregate islP1/islSum/vertexTick from scenarios when standalone.
-                std::array<double, 3> wlProb{0.0, 0.0, 0.0};
-                std::size_t maxWl = 0;
-                for (std::size_t k = 0; k < wctx.numScenarios; ++k) {
-                    const std::size_t w = std::min<std::size_t>(wctx.scenWl[k], 2u);
-                    wlProb[w] += wctx.scenProb[k];
-                    if (wctx.scenProb[k] > 0.0) maxWl = std::max(maxWl, w);
-                }
-                wctx.numWorkloads = maxWl + 1;
-                double wTot = 0.0;
-                for (std::size_t w = 0; w < wctx.numWorkloads; ++w) wTot += wlProb[w];
-                if (wTot > 1e-9) {
-                    for (std::size_t w = 0; w < wctx.numWorkloads; ++w)
-                        wctx.wlWeights[w] = wlProb[w] / wTot;
-                }
-                const std::size_t nS = wctx.numScenarios;
-                for (uint32_t c = 0; c < p; ++c) {
-                    for (std::size_t w = 0; w < wctx.numWorkloads; ++w) {
-                        if (wlProb[w] <= 1e-12) continue;
-                        double p1Acc = 0.0, sumAcc = 0.0;
-                        for (std::size_t k = 0; k < nS; ++k) {
-                            if (wctx.scenWl[k] != w) continue;
-                            p1Acc += wctx.scenProb[k] * wctx.scenIslP1[c * nS + k];
-                            sumAcc += wctx.scenProb[k] * wctx.scenIslSum[c * nS + k];
-                        }
-                        wctx.islP1[c][w] = p1Acc / wlProb[w];
-                        wctx.islSum[c][w] = sumAcc / wlProb[w];
-                    }
-                }
-                hasIslRows = true;
-                if (stateScenRows > 0) {
-                    for (std::size_t v = 0; v < nRoots; ++v) {
-                        const float* row = wctx.vertScenTick.data() + v * nS;
-                        for (std::size_t w = 0; w < wctx.numWorkloads; ++w) {
-                            if (wlProb[w] <= 1e-12) continue;
-                            double acc = 0.0;
-                            for (std::size_t k = 0; k < nS; ++k) {
-                                if (wctx.scenWl[k] != w) continue;
-                                acc += wctx.scenProb[k] * double(row[k]);
-                            }
-                            wctx.vertexTick[v][w] = acc / wlProb[w];
-                        }
-                    }
-                    hasStateRows = true;
-                }
-                std::fprintf(stderr,
-                             "[mtask-dbg-warmstart-scen] file=%s scenarios=%zu wl=%zu stateRows=%zu\n",
-                             warmScenPath, wctx.numScenarios, wctx.numWorkloads, stateScenRows);
-            }
-        }
-        if (warmTicksPath && warmTicksPath[0] != '\0') {
-            std::ifstream tf(warmTicksPath);
-            if (!tf)
-                throw std::runtime_error(std::string("Failed to open GRHSIM_WARMSTART_STATE_TICKS: ") + warmTicksPath);
-            std::string line;
-            while (std::getline(tf, line)) {
-                if (line.empty()) continue;
-                if (line[0] == '#') {
-                    std::istringstream hs(line);
-                    std::string tag;
-                    if (hs >> tag && tag == "#workloads") {
-                        std::size_t nw = 3;
-                        double w0 = 0.45, w1 = 0.35, w2 = 0.20;
-                        if (hs >> nw) {
-                            wctx.numWorkloads = std::clamp<std::size_t>(nw, 1, 3);
-                            if (hs >> w0) wctx.wlWeights[0] = w0;
-                            if (hs >> w1) wctx.wlWeights[1] = w1;
-                            if (hs >> w2) wctx.wlWeights[2] = w2;
-                            double wSum = 0.0;
-                            for (std::size_t k = 0; k < wctx.numWorkloads; ++k) wSum += wctx.wlWeights[k];
-                            if (wSum > 1e-9)
-                                for (std::size_t k = 0; k < wctx.numWorkloads; ++k) wctx.wlWeights[k] /= wSum;
-                        }
-                    }
-                    continue;
-                }
-                if (line.size() >= 2 && line[0] == 'I' && (line[1] == '\t' || line[1] == ' ')) {
-                    std::istringstream ls(line.substr(2));
-                    uint32_t isl = 0;
-                    double p0 = 0, p1 = 0, p2 = 0, s0 = 0, s1 = 0, s2 = 0;
-                    if (ls >> isl >> p0 >> p1 >> p2 >> s0 >> s1 >> s2 && isl < p) {
-                        wctx.islP1[isl] = {p0, p1, p2};
-                        wctx.islSum[isl] = {s0, s1, s2};
-                        hasIslRows = true;
-                    }
-                } else if (line.size() >= 2 && line[0] == 'S' && (line[1] == '\t' || line[1] == ' ')) {
-                    // S\t<stateDeclSymbol>\t<origIsland>\t<tick_cm>\t<tick_mb>\t<tick_lx>[\t<tick_blend>]
-                    std::string rest = line.substr(2);
-                    const auto t1 = rest.find('\t');
-                    if (t1 == std::string::npos) continue;
-                    const std::string sym = rest.substr(0, t1);
-                    std::istringstream ls(rest.substr(t1 + 1));
-                    uint32_t origIsl = 0;
-                    double t0 = 0, t1v = 0, t2 = 0;
-                    if (ls >> origIsl >> t0 >> t1v >> t2) {
-                        const auto it = symToVert.find(sym);
-                        if (it != symToVert.end()) {
-                            wctx.vertexTick[it->second][0] += std::max(0.0, t0);
-                            wctx.vertexTick[it->second][1] += std::max(0.0, t1v);
-                            wctx.vertexTick[it->second][2] += std::max(0.0, t2);
-                            hasStateRows = true;
-                        }
-                    }
-                }
-            }
-        }
-        if (warmTargetsEnv && warmTargetsEnv[0] != '\0') {
-            std::string s(warmTargetsEnv);
-            for (char& ch : s) if (ch == ',' || ch == ';') ch = ' ';
-            std::istringstream ts(s);
-            for (uint32_t c = 0; c < p; ++c) {
-                double val = 0.0;
-                if (ts >> val && val > 0.0) {
-                    wctx.islP1[c] = {val, val, val};
-                    hasIslRows = true;
-                }
-            }
-        }
-        // Fallbacks when only S rows or only I rows are provided.
-        if (hasStateRows && !hasIslRows) {
-            for (std::size_t v = 0; v < nRoots; ++v)
-                for (std::size_t w = 0; w < wctx.numWorkloads; ++w)
-                    wctx.islSum[part[v]][w] += wctx.vertexTick[v][w];
-            for (uint32_t c = 0; c < p; ++c)
-                for (std::size_t w = 0; w < wctx.numWorkloads; ++w)
-                    wctx.islP1[c][w] = wctx.islSum[c][w] / double(std::max<uint32_t>(1, hierGeom->lanesPerIsland));
-        } else if (hasIslRows && !hasStateRows) {
-            std::vector<double> islRaw(p, 0.0);
-            for (std::size_t v = 0; v < nRoots; ++v) islRaw[part[v]] += double(std::max<uint64_t>(1, rawNodeW[v]));
-            for (uint32_t c = 0; c < p; ++c)
-                for (std::size_t w = 0; w < wctx.numWorkloads; ++w)
-                    if (wctx.islSum[c][w] <= 1e-6)
-                        wctx.islSum[c][w] = wctx.islP1[c][w] * double(std::max<uint32_t>(1, hierGeom->lanesPerIsland));
-            for (std::size_t v = 0; v < nRoots; ++v) {
-                const uint32_t c = part[v];
-                const double frac = double(std::max<uint64_t>(1, rawNodeW[v])) / std::max(1.0, islRaw[c]);
-                for (std::size_t w = 0; w < wctx.numWorkloads; ++w)
-                    wctx.vertexTick[v][w] = wctx.islSum[c][w] * frac;
-            }
-        }
-        closure.refineWarmStart(part, h, useGuide ? &scenTbl : nullptr, opToUnitIdx, statCost, wctx);
-    } else if (usedWarmStart) {
-        // Pure warm-start replay without ticks: preserve loaded assignment bit-for-bit!
-    } else if (wantHier && useGuide && scenTbl.numScenarios > 0) {
+    if (wantHier && useGuide && scenTbl.numScenarios > 0) {
         const bool cpAware = [] {
-            if (const char* v = std::getenv("GRHSIM_REPCUT_CP_AWARE"); v && v[0] != '\0')
+            if (const char* v = core::generationOption("repcut-cp-aware"); v && v[0] != '\0')
                 return std::string_view(v) != "0";
             return true;
         }();
@@ -2671,8 +1235,8 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     }
     Indices lane(p);
     if (wantHier) {
-        const bool wantExactPair = !usedWarmStart && [] {
-            if (const char* v = std::getenv("GRHSIM_HIER_PAIRING"); v && v[0] != '\0')
+        const bool wantExactPair = [] {
+            if (const char* v = core::generationOption("hier-pairing"); v && v[0] != '\0')
                 return std::string_view(v) != "identity";
             return true;
         }();
@@ -2687,7 +1251,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
 
     // Phase-9 P9C-1: Optional canonical island assignment saver (#GrhIslandAssign01).
     if (wantHier) {
-        if (const char* savePath = std::getenv("GRHSIM_SAVE_ISLAND_ASSIGN"); savePath && savePath[0] != '\0') {
+        if (const char* savePath = core::generationOption("save-island-assign"); savePath && savePath[0] != '\0') {
             std::vector<std::pair<std::string, uint32_t>> rows;
             std::vector<uint8_t> hasStateVert(h.nodeWeights.size(), 0u);
             for (auto op : graph.operations()) {
@@ -2699,7 +1263,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                 rows.emplace_back(std::string(sym), lane[part[rv]]);
             }
             // Also persist non-state vertices (DPI/external calls, output roots) via @OP:/@VAL:/@V:
-            // so save->warmstart replay is 100.000% bit-exact across all vertices!
             std::vector<OperationId> opByIndex(size);
             for (auto op : units) opByIndex[op.index] = op;
             std::size_t nonStateRows = 0;
@@ -2724,7 +1287,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             std::ranges::sort(rows);
             std::ofstream fout(savePath);
             if (!fout)
-                throw std::runtime_error(std::string("Failed to open GRHSIM_SAVE_ISLAND_ASSIGN: ") + savePath);
+                throw std::runtime_error(std::string("Failed to open -gen-save-island-assign: ") + savePath);
             fout << "#GrhIslandAssign01\n#islands " << p << "\n";
             for (const auto& [sym, isl] : rows)
                 fout << sym << '\t' << isl << '\n';
@@ -2819,26 +1382,20 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     cut.copies = replicas.size();
 
     // Phase-8 P8C-2: Selective Intra-Island Pure Critical DATA-Edge Cloning
-    // Default OFF (opt-in via GRHSIM_ISLAND_CLONE=1): Wave 8.2 64T ablation showed
+    // Default OFF (opt-in via -gen-island-clone=1): Wave 8.2 64T ablation showed
     // +967 t/c p1 overhead from unguided static cone cloning; kept behind flag for future
     // closed-loop replay-guided cloning.
-    const bool wantIslandClone = wantHier && [] {
-        if (const char* v = std::getenv("GRHSIM_ISLAND_CLONE"); v && v[0] != '\0') {
-            const std::string_view sv(v);
-            return sv == "1" || sv == "true" || sv == "on";
-        }
-        return false;
-    }();
+    const bool wantIslandClone = wantHier && core::generationFlag("island-clone");
     if (wantIslandClone && !postCutOps.empty()) {
         std::size_t maxConeOps = 8, maxConeDepth = 4, topKPerIsl = 32;
         double budgetFrac = 0.005;
-        if (const char* v = std::getenv("GRHSIM_ISLAND_CLONE_MAX_OPS"); v && v[0] != '\0')
+        if (const char* v = core::generationOption("island-clone-max-ops"); v && v[0] != '\0')
             maxConeOps = std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 16);
-        if (const char* v = std::getenv("GRHSIM_ISLAND_CLONE_MAX_DEPTH"); v && v[0] != '\0')
+        if (const char* v = core::generationOption("island-clone-max-depth"); v && v[0] != '\0')
             maxConeDepth = std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 8);
-        if (const char* v = std::getenv("GRHSIM_ISLAND_CLONE_TOPK"); v && v[0] != '\0')
+        if (const char* v = core::generationOption("island-clone-topk"); v && v[0] != '\0')
             topKPerIsl = std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 1, 256);
-        if (const char* v = std::getenv("GRHSIM_ISLAND_CLONE_BUDGET"); v && v[0] != '\0')
+        if (const char* v = core::generationOption("island-clone-budget"); v && v[0] != '\0')
             budgetFrac = std::clamp(std::strtod(v, nullptr), 0.0, 0.03);
         const std::size_t opBudget = static_cast<std::size_t>(double(units.size()) * budgetFrac);
 
@@ -3055,7 +1612,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                 }
             }
             cut.copies += addedOps;
-            if (std::getenv("GRHSIM_MTASK_DEBUG") && std::getenv("GRHSIM_MTASK_DEBUG")[0] == '1') {
+            if (core::generationFlag("mtask-debug")) {
                 std::fprintf(stderr, "[mtask-dbg-p8c2-clone] clonedCones=%zu addedOps=%zu budget=%zu\n",
                              clonedCones, addedOps, opBudget);
             }
@@ -3072,7 +1629,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         guide::inheritClonedRecordsBatch(*model, clonedRecords);
         guide::invalidateEventNeeds(*model);
     }
-    if (wantHier && std::getenv("GRHSIM_MTASK_DEBUG") && std::getenv("GRHSIM_MTASK_DEBUG")[0] == '1') {
+    if (wantHier && core::generationFlag("mtask-debug")) {
         std::fprintf(stderr,
                      "[mtask-dbg-hier-repcut] C=%u B=%u units=%zu clones=%zu opRep=%.3fx",
                      cut.islandCount, cut.lanesPerIsland, units.size(), cut.copies,
@@ -3980,7 +2537,7 @@ static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule,
         }
     }
 
-    if (std::getenv("GRHSIM_MTASK_DEBUG") && std::getenv("GRHSIM_MTASK_DEBUG")[0] == '1') {
+    if (core::generationFlag("mtask-debug")) {
         std::size_t fixedCnt = 0;
         for (const auto& t : plan.tasks) fixedCnt += t.fixedWorker ? 1 : 0;
         std::fprintf(stderr,

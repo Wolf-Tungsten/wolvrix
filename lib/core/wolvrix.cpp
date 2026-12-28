@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "core/wolvrix.hpp"
 #include "core/detail/attribute_keys.hpp"
 #include "core/detail/block_executor.hpp"
@@ -54,11 +55,8 @@ namespace wolvrix::lib::core
         }
 
         bool firrtlProvenanceEnabled() {
-            static const bool enabled = [] {
-                const auto* setting = std::getenv("GRHSIM_TRACK_PROVENANCE");
-                return setting && std::string_view(setting) == "1";
-            }();
-            return enabled;
+            const auto* setting = core::generationOption("track-provenance");
+            return setting && std::string_view(setting) == "1";
         }
 
         FirrtlProvenance firrtlProvenance(const Graph& graph, OperationId operation) {

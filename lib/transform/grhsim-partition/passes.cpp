@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "state-cut.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 
@@ -90,7 +91,6 @@ struct Options {
     std::optional<std::size_t> boundaryCost;
     std::size_t wakeCost = defaultWakeCost;
     std::optional<std::size_t> fixedCost;
-    std::optional<std::string> legacyFixedCost;
     DuplicateOptions duplication;
     LocalOptions local;
     ShapeOptions shape;
@@ -110,7 +110,6 @@ struct Options {
     std::size_t structureDepth = 4;
     std::string structureRetainedInstance;
     std::filesystem::path decisionsOutput;
-    std::filesystem::path partitionProfile;
     std::filesystem::path semanticOwnershipOutput;
     std::optional<bool> eventContract;
     bool requirePublicationSaving = false;
@@ -593,9 +592,6 @@ public:
                     }
                     if (!options_.semanticOwnershipOutput.empty() && mode != PartitionMode::EventTwoLayer)
                         throw std::invalid_argument("-semantic-ownership-output requires -partition-mode=event-two-layer");
-                    if (!options_.partitionProfile.empty() &&
-                        mode != PartitionMode::Adjacent && mode != PartitionMode::Graph)
-                        throw std::invalid_argument("Stage-two partition profiles require adjacent or graph mode");
                     const bool legacy = mode == PartitionMode::Legacy;
                     auto defaultCost = legacy ? defaultFixedCost : costPartitionFixedCost;
                     // Amortize dispatch over larger boxes when the exact wake
@@ -603,9 +599,6 @@ public:
                     if (eventContract && options_.exactWakeSources && options_.sameActivity && !structuralModel.sampleCount())
                         defaultCost = schedule.simThreads == 1 ? serialEventFixedCost : parallelEventFixedCost;
                     auto fixedCost = options_.fixedCost.value_or(defaultCost);
-                    if (legacy && options_.legacyFixedCost &&
-                        !parseNonnegative(*options_.legacyFixedCost, fixedCost))
-                        throw std::invalid_argument("Invalid GRHSIM_PARTITION_FIXED_COST: " + *options_.legacyFixedCost);
                     const bool outputPhaseLocal = mode == PartitionMode::EventTwoLayer;
                     if (schedule.cones.outputPhaseLocal != outputPhaseLocal) {
                         schedule.cones = classifyCones(graph, options_.threads, schedule.cones.activityDrivenOutputs,
@@ -631,15 +624,6 @@ public:
                         legacy ? defaultBoundaryCost : costPartitionBoundaryCost);
                     schedule.wakeCost = options_.wakeCost;
                     schedule.fixedCost = fixedCost;
-                    std::ifstream profile;
-                    if (!options_.partitionProfile.empty()) {
-                        profile.open(options_.partitionProfile);
-                        if (!profile)
-                            throw std::runtime_error("Cannot read stage-two partition profile " +
-                                                     options_.partitionProfile.string());
-                    }
-                    if (options_.splitSharedBudget && profile.is_open())
-                        throw std::invalid_argument("Stage-two shared value splitting requires a partition without a partition-frequency profile");
                     if (schedule.partitionMode != PartitionMode::Semantic &&
                         schedule.partitionMode != PartitionMode::EventTwoLayer &&
                         (options_.splitSharedBudget || options_.splitSharedCensus)) {
@@ -689,14 +673,14 @@ public:
                             !options_.fixedCost && schedule.exactWakeSources && schedule.sameActivity)
                             schedule.fixedCost = stateCutFixedCost;
                     }
-                    partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr,
-                                   guideModel, semanticOwnership.is_open() ? &semanticOwnership : nullptr,
+                    partitionGraph(graph, schedule, options_.threads, guideModel,
+                                   semanticOwnership.is_open() ? &semanticOwnership : nullptr,
                                    keepDeclaredSymbols());
                     if (options_.clusterCopies && !semanticOwnership.is_open() && !structuralModel.sampleCount()) {
                         const auto added = replicateClusterInputs(graph, schedule, options_.threads,
                                                                   options_.clusterCopies, keepDeclaredSymbols());
                         if (added) {
-                            partitionGraph(graph, schedule, options_.threads, nullptr, guideModel, nullptr,
+                            partitionGraph(graph, schedule, options_.threads, guideModel, nullptr,
                                            keepDeclaredSymbols());
                             info(graph, "replicated cluster inputs=" + std::to_string(added));
                         }
@@ -933,8 +917,8 @@ private:
         const auto groups = options_.cacheGroups.value_or(schedule.cacheGroups);
         const auto count = options_.simThreads.value_or(options_.groupCores ?
             groups * *options_.groupCores : schedule.simThreads);
-        if (count > 256 || count % groups || (options_.groupCores && count / groups != *options_.groupCores))
-            throw std::invalid_argument("Expected sim-threads = cache-groups * group-cores <= 256");
+        if (groups > 64 || count > 256 || count % groups || (options_.groupCores && count / groups != *options_.groupCores))
+            throw std::invalid_argument("Expected cache-groups <= 64 and sim-threads = cache-groups * group-cores <= 256");
         schedule.cacheGroups = groups;
         if (count > 1 && mode != PartitionMode::EventTwoLayer)
             throw std::invalid_argument("-sim-threads > 1 requires -partition-mode=event-two-layer");
@@ -1537,7 +1521,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             }
             if (options.step == Step::Cones || options.step == Step::Partition) {
                 std::size_t count = 0;
-                if (key == "-cache-groups" && parsePositive(value, count, 256)) {
+                if (key == "-cache-groups" && parsePositive(value, count, 64)) {
                     options.cacheGroups = count;
                     continue;
                 }
@@ -1576,10 +1560,6 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                     options.partitionMode = mode->second;
                     continue;
                 }
-            }
-            if (key == "-partition-profile" && options.step == Step::Partition) {
-                options.partitionProfile = value;
-                continue;
             }
             if (key == "-event-contract" && (options.step == Step::Cones || options.step == Step::Partition) &&
                 (value == "0" || value == "1")) {
@@ -1664,35 +1644,6 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
         return nullptr;
     }
-    if (options.step == Step::Shape || options.step == Step::Skeleton) {
-        // The stand-alone launcher can use the same budgets as emit.mk.
-        // Explicit pass arguments take precedence, including in a child make.
-        const auto readBudget = [&](std::string_view key, const char* variable) {
-            if (seen.contains(key)) return true;
-            const auto* value = std::getenv(variable);
-            if (!value || !*value) return true;
-            if (options.step == Step::Shape && applyShapeOption(options.shape, key, value)) return true;
-            if (options.step == Step::Skeleton && applySkeletonOption(options.skeleton, key, value)) return true;
-            error = "Invalid " + std::string(variable) + ": " + value;
-            return false;
-        };
-        if (!readBudget("-max-function-ops", "GRHSIM_EMIT_MAX_FUNCTION_OPS")) return nullptr;
-        if (options.step == Step::Skeleton &&
-            (!readBudget("-gsim-byte-node-budget", "GRHSIM_EMIT_GSIM_BYTE_NODE_BUDGET") ||
-             !readBudget("-gsim-byte-batch-budget", "GRHSIM_EMIT_GSIM_BYTE_BATCH_BUDGET")))
-            return nullptr;
-    }
-    if ((step == Step::Shape || step == Step::Skeleton) && !seen.contains("-elide-perf-counters")) {
-        const auto* elide = std::getenv("GRHSIM_EVENT_ELIDE_PERF_COUNTERS");
-        const auto* perf = std::getenv("WOLVRIX_GRHSIM_PERF");
-        if (elide && *elide && std::string_view(elide) != "0" && std::string_view(elide) != "1") {
-            error = "Invalid GRHSIM_EVENT_ELIDE_PERF_COUNTERS: " + std::string(elide);
-            return nullptr;
-        }
-        const bool omit = elide && *elide ? *elide == '1' :
-            emit::defaultElidePerfCounters && !(perf && std::string_view(perf) == "1");
-        options.shape.elidePerfCounters = options.skeleton.elidePerfCounters = omit;
-    }
     if (options.eventCensusOnly && (options.eventCensusOutput.empty() ||
                                      !options.statsOutput.empty() || !options.structureOutput.empty() ||
                                      options.crossNodeValues)) {
@@ -1709,44 +1660,12 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             error = "-semantic-ownership-output requires -partition-mode=event-two-layer";
             return nullptr;
         }
-        const auto enabled = [](const char* name) {
-            const auto* value = std::getenv(name);
-            if (!value || !*value || std::string_view(value) == "0")
-                return false;
-            if (std::string_view(value) == "1")
-                return true;
-            throw std::invalid_argument(std::string("Invalid ") + name + ": " + value);
-        };
-        try {
-            options.stateCut = options.stateCut || enabled("WOLVRIX_GRHSIM_STATE_CUT");
-            options.requirePublicationSaving = enabled("GRHSIM_PARTITION_REQUIRE_PUBLICATION_SAVING");
-            options.activityReservePrivate = enabled("GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE");
-            options.expressionCapacity = enabled("GRHSIM_PARTITION_EXPRESSION_CAPACITY");
-            options.splitSharedCensus = enabled("GRHSIM_PARTITION_SPLIT_SHARED_CENSUS");
-            if (enabled("GRHSIM_PARTITION_SPLIT_SHARED")) {
-                auto budget = defaultSplitSharedBudget;
-                if (const auto* value = std::getenv("GRHSIM_PARTITION_SPLIT_SHARED_BUDGET"); value && *value) {
-                    const auto end = value + std::char_traits<char>::length(value);
-                    const auto parsed = std::from_chars(value, end, budget);
-                    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(budget) || budget < 0 || budget > 1)
-                        throw std::invalid_argument("Invalid GRHSIM_PARTITION_SPLIT_SHARED_BUDGET: " + std::string(value));
-                }
-                options.splitSharedBudget = budget;
-            }
-        } catch (const std::invalid_argument& exception) {
-            error = exception.what();
-            return nullptr;
-        }
-        if (!options.partitionProfile.empty() && options.partitionMode &&
-            options.partitionMode != PartitionMode::Adjacent && options.partitionMode != PartitionMode::Graph) {
-            error = "Stage-two partition profiles require adjacent or graph mode";
-            return nullptr;
-        }
-        if (!options.fixedCost && (!options.partitionMode || options.partitionMode == PartitionMode::Legacy)) {
-            const auto* fixedCost = std::getenv("GRHSIM_PARTITION_FIXED_COST");
-            if (fixedCost && *fixedCost)
-                options.legacyFixedCost = fixedCost;
-        }
+        options.requirePublicationSaving = core::generationFlag("partition-require-publication-saving");
+        options.activityReservePrivate = core::generationFlag("partition-activity-reserve-private");
+        options.expressionCapacity = core::generationFlag("partition-expression-capacity");
+        options.splitSharedCensus = core::generationFlag("partition-split-shared-census");
+        if (core::generationFlag("partition-split-shared"))
+            options.splitSharedBudget = core::generationFraction("partition-split-shared-budget", defaultSplitSharedBudget);
     }
     return std::make_unique<PartitionPass>(name, std::move(options));
 }

@@ -6,9 +6,87 @@
 
 namespace wolvrix::lib::transform::emit {
 
+inline constexpr std::string_view runtimeOptions = R"GRHSIM(
+#ifndef WOLVRIX_GRHSIM_RUNTIME_OPTIONS_HPP
+#define WOLVRIX_GRHSIM_RUNTIME_OPTIONS_HPP
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace grh_runtime {
+
+struct ScheduleOptions {
+    enum class Dispatch { Local, Split, Global };
+    enum class Reduction { Central, OutOfOrder, Butterfly };
+    bool pin = true;
+    bool locality = true;
+    bool topologyDebug = false;
+    std::optional<bool> freeze;
+    bool joinOoo = true;
+    Dispatch dispatch = Dispatch::Local;
+    std::uint32_t workerBareSpins = 64;
+    std::uint32_t sparseInlineMaxLanes = 16;
+    std::uint32_t oooWindow = 12;
+    std::uint32_t barrierBareSpins = 64;
+    std::uint32_t localBareSpins = 8;
+    bool hierProfile = false;
+    bool fastDispatch = true;
+    bool prefetchIncoming = false;
+    bool b1OooGather = true;
+    bool b1TreeBcast = false;
+    std::optional<bool> b1AllToAll;
+    bool b1LocalOnly = true;
+    std::optional<Reduction> b2Reduce;
+    std::optional<bool> streaming;
+    std::optional<std::uint32_t> refillPenalty;
+    bool fuseNba = true;
+    std::uint32_t crossCcdPriorityBonus = 300;
+    bool allowCrossCcd = false;
+    std::optional<std::uint32_t> topThreads;
+    std::optional<std::uint32_t> sparseThreads;
+    std::string taskPath;
+    std::uint32_t taskWarmup = 0;
+    std::uint32_t taskStride = 1;
+    std::string frontierPath;
+    std::uint32_t frontierWarmup = 0;
+    std::uint32_t frontierStride = 127;
+    std::uint32_t frontierMax = 4096;
+};
+
+struct SampleOptions {
+    std::string path;
+    std::uint64_t start = 0;
+    std::uint64_t length = 0;
+    std::uint64_t count = 1;
+    std::optional<std::uint64_t> interval;
+    std::uint32_t evalsPerCycle = 1;
+};
+
+struct CountOptions {
+    std::string path;
+    std::uint64_t offset = 0;
+    std::uint64_t evalsPerCycle = 1;
+};
+
+struct RuntimeOptions {
+    bool hugePages = true;
+    ScheduleOptions schedule;
+    SampleOptions sample;
+    CountOptions counts;
+};
+
+}
+#endif
+)GRHSIM";
+
 inline constexpr std::string_view runtimeHeader = R"GRHSIM(
 #ifndef WOLVRIX_GRHSIM_GENERATED_RUNTIME_HPP
 #define WOLVRIX_GRHSIM_GENERATED_RUNTIME_HPP
+
+#ifndef __clang__
+#error "GRHSIM generated models require Clang. Build with CXX=clang++."
+#endif
 
 #include <algorithm>
 #include <array>
@@ -267,6 +345,7 @@ private:
         std::uint32_t firstErrorLane = UINT32_MAX;
     };
     static_assert(sizeof(CcdResult) == 64);
+    const ScheduleOptions options_;
     std::vector<ProgressLine> progress_;
     static constexpr std::size_t stepsPerLine = 1;
     std::vector<Prefix> prefixes_;
@@ -341,7 +420,8 @@ private:
     void invokeHierFastAndArrive(std::uint32_t t, std::uint64_t seq, std::uint8_t flags);
 
 public:
-    explicit ThreadPool(std::uint32_t n);
+    explicit ThreadPool(std::uint32_t n, const ScheduleOptions& options = {});
+    const ScheduleOptions& options() const noexcept { return options_; }
     ~ThreadPool();
     void stop();
     void start();
@@ -1447,6 +1527,7 @@ public:
         PullDeferFn pullDefer;
         FlushShadowsFn flushShadows;
         RollbackFn rollbackExports;
+        RollbackFn discardStaged;
     };
 
     struct IslandSpec {
@@ -1619,7 +1700,7 @@ private:
                 spinPoll(spins, bareSpins);
             }
         }
-        bool scheduleLocal(const IslandSpec& spec, std::uint32_t samples, unsigned dstBuf);
+        bool scheduleLocal(const IslandSpec& spec, std::uint32_t samples, unsigned dstBuf, const ScheduleOptions& options);
         template<bool Sample>
         bool executeLocal(void* self, std::uint32_t l, std::uint64_t epochShift,
                           std::uint32_t oooWindow, unsigned localBareSpins,
@@ -1797,7 +1878,7 @@ private:
     bool b1TreeBcast_ = false;
     bool b1All2All_ = true;
     bool streamingP2P3_ = true;
-    bool b1LocalOnlyEnv_ = true;
+    bool b1LocalOnly_ = true;
     bool b1LocalAborted_ = false;
     bool lastAborted_ = false;
     std::uint8_t b2ReduceMode_ = 1U; // 0=central, 1=ooo, 2=butterfly
@@ -1839,7 +1920,7 @@ private:
     void resetBarriersAndProgress() noexcept;
     void flushDumpWindow();
     void updateDumpFingerprint();
-    void initPolicy(bool freezeSchedule, std::uint32_t mode);
+    void initPolicy(const ScheduleOptions& options, bool freezeSchedule, std::uint32_t mode);
     B1Decision gatherReplayRelease(ThreadPool& pool, Runtime& runtime, void* self,
                                    ReplayGateFn replayGate, std::uint64_t seq, unsigned bareSpins,
                                    std::uint32_t t, std::uint32_t c, std::uint32_t l);
@@ -2649,6 +2730,9 @@ inline constexpr std::string_view runtimeSource = R"GRHSIM(
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
+#if GRHSIM_SIM_THREADS > 1 && defined(__linux__)
+#include <filesystem>
+#endif
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -3273,72 +3357,112 @@ namespace grh_runtime {
 
 namespace {
 #if defined(__linux__)
-void selectCores(std::vector<int>& cpus, unsigned n)
+std::string readSysfsLine(const std::filesystem::path& path)
 {
-    const auto key = [](int cpu, const char* suffix) {
-        auto path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + suffix;
-        char line[4096];
-        auto* file = std::fopen(path.c_str(), "r");
-        if (!file) return std::string{};
-        const bool ok = std::fgets(line, sizeof(line), file) && std::strchr(line, '\n');
-        std::fclose(file);
-        return ok ? std::string(line) : std::string{};
-    };
-    std::vector<std::string> caches, cores;
-    std::vector<std::vector<int>> buckets;
-    for (int cpu : cpus) {
-        const auto core = key(cpu, "/topology/thread_siblings_list");
-        if (!core.empty() && std::find(cores.begin(), cores.end(), core) != cores.end()) continue;
-        cores.push_back(core);
-        const auto cache = key(cpu, "/cache/index3/shared_cpu_list");
-        const auto index = std::find(caches.begin(), caches.end(), cache) - caches.begin();
-        if (static_cast<std::size_t>(index) == caches.size()) {
-            caches.push_back(cache);
-            buckets.emplace_back();
-        }
-        buckets[index].push_back(cpu);
-    }
-    std::vector<int> selected;
-    constexpr unsigned width = GRHSIM_SIM_GROUP_CORES;
-    for (const auto& bucket : buckets)
-        if (bucket.size() >= width && selected.size() + width <= n)
-            selected.insert(selected.end(), bucket.begin(), bucket.begin() + width);
-    const auto append = [&](const auto& list) {
-        for (int cpu : list)
-            if (selected.size() < n && std::find(selected.begin(), selected.end(), cpu) == selected.end())
-                selected.push_back(cpu);
-    };
-    for (const auto& bucket : buckets) append(bucket);
-    append(cpus);
-    cpus.swap(selected);
+    std::ifstream file(path);
+    std::string line;
+    if (!std::getline(file, line)) return {};
+    return line;
 }
 
-std::string readSysfsLine(const std::string& path)
+std::vector<int> cpuMembers(const std::filesystem::path& path, int cpu, const std::vector<int>& allowed)
 {
-    char line[4096];
-    auto* file = std::fopen(path.c_str(), "r");
-    if (!file) return {};
-    const bool ok = std::fgets(line, sizeof(line), file) != nullptr;
-    std::fclose(file);
-    if (!ok) return {};
-    std::string s(line);
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-    return s;
+    const auto line = readSysfsLine(path);
+    const auto* cursor = line.data();
+    const auto* end = cursor + line.size();
+    std::vector<int> members;
+    while (cursor < end) {
+        unsigned first = 0;
+        const auto low = std::from_chars(cursor, end, first);
+        if (low.ec != std::errc{}) return {};
+        cursor = low.ptr;
+        unsigned last = first;
+        if (cursor != end && *cursor == '-') {
+            const auto high = std::from_chars(cursor + 1, end, last);
+            if (high.ec != std::errc{} || last < first) return {};
+            cursor = high.ptr;
+        }
+        for (const auto index : allowed)
+            if (first <= static_cast<unsigned>(index) && static_cast<unsigned>(index) <= last)
+                members.push_back(index);
+        if (cursor == end) break;
+        if (*cursor++ != ',' || cursor == end) return {};
+    }
+    std::sort(members.begin(), members.end());
+    members.erase(std::unique(members.begin(), members.end()), members.end());
+    if (!std::binary_search(members.begin(), members.end(), cpu)) return {};
+    return members;
+}
+
+std::vector<int> sharedL3(const std::filesystem::path& root, int cpu, const std::vector<int>& allowed)
+{
+    std::error_code error;
+    std::filesystem::directory_iterator entry(root / "cache", error);
+    std::filesystem::path cache;
+    for (; !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        const auto& path = entry->path();
+        const auto name = path.filename().string();
+        if (!name.starts_with("index") || name.size() == 5 || name.find_first_not_of("0123456789", 5) != name.npos)
+            continue;
+        const auto level = readSysfsLine(path / "level");
+        if (level.empty()) return {};
+        if (level != "3") continue;
+        const auto type = readSysfsLine(path / "type");
+        if (type.empty()) return {};
+        if (type != "Unified") continue;
+        if (!cache.empty()) return {};
+        cache = path;
+    }
+    if (error || cache.empty()) return {};
+    return cpuMembers(cache / "shared_cpu_list", cpu, allowed);
+}
+
+bool selectCores(std::vector<int>& cpus, unsigned count)
+{
+    constexpr unsigned width = GRHSIM_SIM_GROUP_CORES;
+    std::vector<std::vector<int>> cores(CPU_SETSIZE), caches(CPU_SETSIZE);
+    for (const int cpu : cpus) {
+        const std::filesystem::path root("/sys/devices/system/cpu/cpu" + std::to_string(cpu));
+        cores[cpu] = cpuMembers(root / "topology/thread_siblings_list", cpu, cpus);
+        caches[cpu] = sharedL3(root, cpu, cpus);
+    }
+    const auto consistent = [](const auto& mapping, int cpu) {
+        const auto& members = mapping[cpu];
+        return !members.empty() && std::all_of(members.begin(), members.end(),
+            [&](int member) { return mapping[member] == members; });
+    };
+    bool verified = count == GRHSIM_SIM_THREADS && GRHSIM_SIM_GROUPS <= 64;
+    std::map<int, std::vector<int>> buckets;
+    for (const int cpu : cpus) {
+        const auto& core = cores[cpu];
+        const auto& cache = caches[cpu];
+        const bool knownCore = consistent(cores, cpu);
+        const bool knownCache = consistent(caches, cpu);
+        if (!knownCore || !knownCache || !std::includes(cache.begin(), cache.end(), core.begin(), core.end()))
+            verified = false;
+        if (!knownCore || cpu == core.front()) buckets[knownCache ? cache.front() : cpu].push_back(cpu);
+    }
+    std::vector<int> selected;
+    for (const auto& [key, bucket] : buckets)
+        if (bucket.size() >= width && selected.size() + width <= count)
+            selected.insert(selected.end(), bucket.begin(), bucket.begin() + width);
+    verified = verified && selected.size() == count;
+    const auto append = [&](const auto& list) {
+        for (int cpu : list)
+            if (selected.size() < count && std::find(selected.begin(), selected.end(), cpu) == selected.end())
+                selected.push_back(cpu);
+    };
+    for (const auto& [key, bucket] : buckets) append(bucket);
+    append(cpus);
+    cpus.swap(selected);
+    return verified;
 }
 #endif
 
-std::uint32_t envUint32(const char* key, std::uint32_t fallback)
-{
-    if (const char* text = std::getenv(key); text && *text) {
-        char* end = nullptr;
-        const auto val = std::strtoul(text, &end, 10);
-        if (end && !*end) return static_cast<std::uint32_t>(val);
-    }
-    return fallback;
-}
 } // namespace
 
-ThreadPool::ThreadPool(std::uint32_t n) : progress_(n)
+ThreadPool::ThreadPool(std::uint32_t n, const ScheduleOptions& options)
+    : options_(options), progress_(n)
 {
     start();
 }
@@ -3360,60 +3484,23 @@ void ThreadPool::start()
     groupSize_ = 0;
     spins_ = 200000;
     std::vector<int> cpus;
+    bool verified = false;
 #if defined(__linux__)
     caller_ = pthread_self();
     if (sched_getaffinity(0, sizeof(original_), &original_) == 0) {
         if (static_cast<unsigned>(CPU_COUNT(&original_)) < n) spins_ = 64;
-        else if (!std::getenv("GRHSIM_NO_PIN"))
+        else if (options_.pin)
             for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
                 if (CPU_ISSET(cpu, &original_)) cpus.push_back(cpu);
-        if (!cpus.empty()) {
-            selectCores(cpus, n);
-            if (GRHSIM_SIM_GROUPS > 1) groupSize_ = GRHSIM_SIM_GROUP_CORES;
-            if (const auto* text = std::getenv("GRHSIM_LLC_GROUP_SIZE")) {
-                char* end = nullptr;
-                const auto size = std::strtoul(text, &end, 10);
-                groupSize_ = *end || size < 2 || size >= n || n % size ? 0u : static_cast<unsigned>(size);
-            }
-        }
+        if (!cpus.empty()) verified = selectCores(cpus, n);
     }
 #endif
-    // Discover exact hardware L3/CCD groups before spawning workers so every
-    // worker knows its CCD wake/join channel from its first spin.
     topology_ = {};
     topology_.threadCcd.assign(n, 0);
-#if defined(__linux__)
-    if (cpus.size() == n) {
-        std::vector<std::string> keys;
-        bool allSysfs = true;
-        for (std::uint32_t t = 0; t < n; ++t) {
-            const auto key = readSysfsLine("/sys/devices/system/cpu/cpu" + std::to_string(cpus[t]) +
-                                           "/cache/index3/shared_cpu_list");
-            if (key.empty()) {
-                allSysfs = false;
-                break;
-            }
-            const auto it = std::find(keys.begin(), keys.end(), key);
-            std::uint32_t ccd = static_cast<std::uint32_t>(it - keys.begin());
-            if (it == keys.end()) keys.push_back(key);
-            topology_.threadCcd[t] = ccd;
-        }
-        if (allSysfs && !keys.empty()) {
-            topology_.valid = true;
-            topology_.ccdCount = static_cast<std::uint32_t>(keys.size());
-            if (!groupSize_ && topology_.ccdCount > 1 && n % topology_.ccdCount == 0)
-                groupSize_ = n / topology_.ccdCount;
-        }
-    }
-#endif
-    if (!topology_.valid) {
-        if (groupSize_ >= 2 && n % groupSize_ == 0) {
-            topology_.ccdCount = n / groupSize_;
-            for (std::uint32_t t = 0; t < n; ++t) topology_.threadCcd[t] = t / groupSize_;
-        } else {
-            topology_.ccdCount = 1;
-            topology_.threadCcd.assign(n, 0);
-        }
+    if (n == GRHSIM_SIM_THREADS && GRHSIM_SIM_GROUPS <= 64) {
+        topology_.ccdCount = GRHSIM_SIM_GROUPS;
+        for (std::uint32_t lane = 0; lane < n; ++lane)
+            topology_.threadCcd[lane] = lane / GRHSIM_SIM_GROUP_CORES;
     }
     topology_.ccdMembers.assign(topology_.ccdCount, {});
     topology_.ccdLeader.assign(topology_.ccdCount, UINT32_MAX);
@@ -3427,21 +3514,12 @@ void ThreadPool::start()
     ccdPark_ = std::make_unique<CcdParking[]>(topology_.ccdCount);
     ccdResult_ = std::make_unique<CcdResult[]>(topology_.ccdCount);
     globalCmd_.command.store(0, std::memory_order_relaxed);
-    fastBinding_.joinOoo = (envUint32("GRHSIM_JOIN_OOO", 1U) != 0U);
-    fastBinding_.splitDispatch = false;
-    fastBinding_.globalDispatch = false;
-    if (const char* dm = std::getenv("GRHSIM_DISPATCH_MODE"); dm && *dm) {
-        const std::string_view sv(dm);
-        fastBinding_.splitDispatch = (sv == "split");
-        fastBinding_.globalDispatch = (sv == "global");
-    }
-    fastBinding_.workerBareSpins = envUint32("GRHSIM_WORKER_BARE_SPINS", 64U);
+    fastBinding_.joinOoo = options_.joinOoo;
+    fastBinding_.splitDispatch = options_.dispatch == ScheduleOptions::Dispatch::Split;
+    fastBinding_.globalDispatch = options_.dispatch == ScheduleOptions::Dispatch::Global && topology_.ccdCount == 1;
+    fastBinding_.workerBareSpins = options_.workerBareSpins;
 #if GRHSIM_ENABLE_SPARSE_COMMIT
-    if (const char* env = std::getenv("GRHSIM_SPARSE_INLINE_MAX_LANES"); env && *env) {
-        char* end = nullptr;
-        const auto v = std::strtoull(env, &end, 10);
-        if (end && !*end) sparseInlineMaxLanes_ = static_cast<unsigned>(std::min<unsigned long long>(v, 64ULL));
-    }
+    sparseInlineMaxLanes_ = std::min(options_.sparseInlineMaxLanes, 64U);
 #endif
     try {
         for (std::uint32_t t = 1; t < n; ++t)
@@ -3457,10 +3535,25 @@ void ThreadPool::start()
         CPU_SET(cpus[t], &mask);
         const auto thread = t ? workers_[t - 1].native_handle() : caller_;
         const int status = pthread_setaffinity_np(thread, sizeof(mask), &mask);
-        if (status) groupSize_ = 0;
+        if (status) {
+            cpus[t] = -1;
+            verified = false;
+        }
         if (!t) pinned_ = status == 0;
     }
 #endif
+    topology_.valid = verified;
+    if (verified && topology_.ccdCount > 1 && options_.locality)
+        groupSize_ = GRHSIM_SIM_GROUP_CORES;
+    if (options_.topologyDebug) {
+        std::ostringstream report;
+        report << "grhsim: layout=" << GRHSIM_SIM_GROUPS << 'x' << GRHSIM_SIM_GROUP_CORES
+               << " verified=" << verified << " locality_width=" << groupSize_ << " lane_cpus=";
+        if (cpus.empty()) report << (!options_.pin ? "disabled" : "unavailable");
+        for (std::size_t lane = 0; lane < cpus.size(); ++lane)
+            report << (lane ? "," : "") << cpus[lane];
+        std::fprintf(stderr, "%s\n", report.str().c_str());
+    }
 }
 
 ThreadPool::~ThreadPool()
@@ -3506,7 +3599,7 @@ std::uint64_t ThreadPool::dispatch(std::uint32_t mode, std::uint64_t activeCcdMa
     const auto ccd0 = topology_.threadCcd[0];
     // Loop 1: wake remote CCDs first (pipelining cross-CCD RFOs across Infinity Fabric),
     // then local CCD 0 last, avoiding same-line store->acquire-load store-buffer stalls.
-    if (fastBinding_.globalDispatch && (!mode || mask == allCcdMask())) {
+    if (fastBinding_.globalDispatch) {
         globalCmd_.command.store(cmd, std::memory_order_release);
     } else if (fastBinding_.splitDispatch) {
         for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
@@ -3527,10 +3620,11 @@ std::uint64_t ThreadPool::dispatch(std::uint32_t mode, std::uint64_t activeCcdMa
             ccdCmd_[ccd0].command.store(cmd, std::memory_order_release);
     }
     // Loop 2: notify any parked workers (skip 8-CL CcdParking scan when anyParked_ == 0!).
-    if (__builtin_expect(!mode || anyParked_.load(std::memory_order_relaxed) != 0U, 0)) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (__builtin_expect(!mode || anyParked_.load(std::memory_order_seq_cst) != 0U, 0)) {
         for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
             if (!(mask & (UINT64_C(1) << c))) continue;
-            if (__builtin_expect(!mode || ccdPark_[c].parked.load(std::memory_order_relaxed) != 0, 0)) {
+            if (__builtin_expect(!mode || ccdPark_[c].parked.load(std::memory_order_seq_cst) != 0, 0)) {
                 std::lock_guard lock(ccdPark_[c].mutex);
                 ccdPark_[c].wake.notify_all();
             }
@@ -3779,7 +3873,11 @@ void ThreadPool::worker(std::uint32_t t)
             park.parked.fetch_sub(1, std::memory_order_relaxed);
         }
         if (useSplit && isLeader) {
-            ccdSibCmd_[ccd].command.store(cmd, std::memory_order_release);
+            ccdSibCmd_[ccd].command.store(cmd, std::memory_order_seq_cst);
+            if (__builtin_expect(park.parked.load(std::memory_order_seq_cst) != 0U, 0)) {
+                std::lock_guard lock(park.mutex);
+                park.wake.notify_all();
+            }
         }
         const auto mode = static_cast<std::uint8_t>(cmd & 255U);
         if (!mode) return;
@@ -4317,65 +4415,41 @@ void HierStateCutPlan::resetBarriersAndProgress() noexcept
     localEpoch_ = 0U;
 }
 
-void HierStateCutPlan::initPolicy(bool freezeSchedule, std::uint32_t mode)
+void HierStateCutPlan::initPolicy(const ScheduleOptions& options, bool freezeSchedule, std::uint32_t mode)
 {
     if (initialized_) return;
     initialized_ = true;
-    const char* rawFreeze = std::getenv("GRHSIM_FREEZE_SCHEDULE");
-    frozen_ = (rawFreeze && *rawFreeze)
-        ? (envUint32("GRHSIM_FREEZE_SCHEDULE", 0U) != 0)
-        : freezeSchedule;
+    frozen_ = options.freeze.value_or(freezeSchedule);
     if (frozen_) nextSample_ = UINT64_MAX;
-    oooWindow_ = std::min<std::uint32_t>(12U, envUint32("GRHSIM_OOO_WINDOW", 12U));
-    barrierBareSpins_ = envUint32("GRHSIM_BARRIER_BARE_SPINS", 64U);
-    localBareSpins_ = envUint32("GRHSIM_LOCAL_BARE_SPINS", 8U);
-    profileEnabled_ = (envUint32("GRHSIM_HIER_PROFILE", 0U) != 0);
-    fastDispatchEnabled_ = (envUint32("GRHSIM_HIER_FAST_DISPATCH", 1U) != 0);
-    // Gate Hier incoming prefetch OFF by default (proven +453 t/c p3 regression on 64T #457).
-    prefetchIncoming_ = (envUint32("GRHSIM_HIER_PREFETCH_INCOMING", 0U) != 0);
-    // P9D-1 + P10D-1/2: Selectable B1 gather/broadcast/all2all & streaming p2->p3 / B2 reduce modes.
-    // Defaults: P10D-1 streaming p2->p3 ON + P10D-2 1-hop all2all B1 ON (unless explicitly overridden
-    // via GRHSIM_B1_BCAST=tree, GRHSIM_B1_MODE=star, GRHSIM_B2_REDUCE=central|butterfly, or GRHSIM_STREAMING_P2P3=0).
-    if (const char* s = std::getenv("GRHSIM_B1_GATHER"); s && *s) {
-        b1OooGather_ = (std::string_view(s) != "seq");
-    }
-    if (const char* s = std::getenv("GRHSIM_B1_BCAST"); s && *s) {
-        b1TreeBcast_ = (std::string_view(s) == "tree");
-    }
-    b1All2All_ = !b1TreeBcast_;
-    if (const char* s = std::getenv("GRHSIM_B1_MODE"); s && *s) {
-        b1All2All_ = (std::string_view(s) == "all2all");
-    }
-    bool explicitB2Reduce = false;
-    if (const char* s = std::getenv("GRHSIM_B2_REDUCE"); s && *s) {
-        const std::string_view sv(s);
-        explicitB2Reduce = true;
-        if (sv == "butterfly") b2ReduceMode_ = 2U;
-        else if (sv == "central") b2ReduceMode_ = 0U;
-        else b2ReduceMode_ = 1U;
-    }
-    streamingP2P3_ = !explicitB2Reduce;
-    if (const char* s = std::getenv("GRHSIM_STREAMING_P2P3"); s && *s) {
-        streamingP2P3_ = (std::string_view(s) != "0");
-    }
-    b1LocalOnlyEnv_ = (envUint32("GRHSIM_B1_LOCAL_ONLY", 1U) != 0U);
+    oooWindow_ = std::min(12U, options.oooWindow);
+    barrierBareSpins_ = options.barrierBareSpins;
+    localBareSpins_ = options.localBareSpins;
+    profileEnabled_ = options.hierProfile;
+    fastDispatchEnabled_ = options.fastDispatch;
+    prefetchIncoming_ = options.prefetchIncoming;
+    b1OooGather_ = options.b1OooGather;
+    b1TreeBcast_ = options.b1TreeBcast;
+    b1All2All_ = options.b1AllToAll.value_or(!b1TreeBcast_);
+    b2ReduceMode_ = static_cast<std::uint8_t>(options.b2Reduce.value_or(ScheduleOptions::Reduction::OutOfOrder));
+    streamingP2P3_ = options.streaming.value_or(!options.b2Reduce);
+    b1LocalOnly_ = options.b1LocalOnly;
     dumpMode_ = mode;
-    if (const char* dumpPath = std::getenv("GRHSIM_DUMP_TASKS"); dumpPath && *dumpPath) {
+    if (!options.taskPath.empty()) {
         dumpTasksEnabled_ = true;
-        dumpTasksPath_ = dumpPath;
-        dumpWarmup_ = envUint32("GRHSIM_DUMP_TASKS_WARMUP", 0U);
-        dumpStride_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_DUMP_TASKS_STRIDE", 1U));
+        dumpTasksPath_ = options.taskPath;
+        dumpWarmup_ = options.taskWarmup;
+        dumpStride_ = std::max(1U, options.taskStride);
     }
-    if (const char* fPath = std::getenv("GRHSIM_DUMP_FRONTIER_SAMPLES"); fPath && *fPath) {
+    if (!options.frontierPath.empty()) {
         dumpFrontierEnabled_ = true;
-        dumpFrontierPath_ = fPath;
-        dumpFrontierWarmup_ = envUint32("GRHSIM_FRONTIER_WARMUP", 0U);
-        dumpFrontierStride_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_FRONTIER_STRIDE", 127U));
-        dumpFrontierMax_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_FRONTIER_MAX", 4096U));
+        dumpFrontierPath_ = options.frontierPath;
+        dumpFrontierWarmup_ = options.frontierWarmup;
+        dumpFrontierStride_ = std::max(1U, options.frontierStride);
+        dumpFrontierMax_ = std::max(1U, options.frontierMax);
     }
 }
 
-bool HierStateCutPlan::IslandLocalPlan::scheduleLocal(const IslandSpec& spec, std::uint32_t samples, unsigned dstBuf)
+bool HierStateCutPlan::IslandLocalPlan::scheduleLocal(const IslandSpec& spec, std::uint32_t samples, unsigned dstBuf, const ScheduleOptions& options)
 {
     using Id = std::uint32_t;
     const auto tasks = spec.tasks;
@@ -4434,14 +4508,14 @@ bool HierStateCutPlan::IslandLocalPlan::scheduleLocal(const IslandSpec& spec, st
             }
         }
         // Calibrated Zen-4 shared-L3 intra-CCD transfer (120t), wait (80t), and smooth home affinity
-        // (replaces the prior 30% fixedCount cliff with smooth ramp 70..120, overridable via GRHSIM_REFILL_PENALTY).
+        // (replaces the prior 30% fixedCount cliff with smooth ramp 70..120).
         constexpr unsigned transfer = 120U;
         constexpr unsigned waitPenalty = 80U;
         Id fixedCount = 0;
         for (Id i = 0; i < n; ++i)
             if (nodes[i].fixed) ++fixedCount;
         const unsigned smoothRefill = 70U + std::min<unsigned>(50U, (fixedCount * 100U) / std::max<Id>(1U, n));
-        const unsigned refillPenalty = envUint32("GRHSIM_REFILL_PENALTY", smoothRefill);
+        const unsigned refillPenalty = options.refillPenalty.value_or(smoothRefill);
         for (Id i = 0; i < n; ++i) {
             for (auto p : inputs(i))
                 nodes[i].top = std::max(nodes[i].top, nodes[p].top + nodes[p].cost);
@@ -4910,7 +4984,7 @@ HierStateCutPlan::B1Decision HierStateCutPlan::gatherReplayRelease(
 
         // Step 3: Thread 0 (CCD 0 leader) gathers all remote physical CCD leaders.
         if (b1OooGather_ && activeCcds > 2U && activeCcds <= 64U) {
-            std::uint64_t pending = ((UINT64_C(1) << activeCcds) - 1ULL) & ~UINT64_C(1);
+            std::uint64_t pending = (~UINT64_C(0) >> (64U - activeCcds)) & ~UINT64_C(1);
             std::uint32_t wakeSpins = 0;
             unsigned spins = 0;
             while (pending) {
@@ -5098,7 +5172,7 @@ bool HierStateCutPlan::gatherOrRelease(
         }
 
         if (b2ReduceMode_ == 1U && activeCcds > 2U && activeCcds <= 64U) {
-            std::uint64_t pending = ((UINT64_C(1) << activeCcds) - 1ULL) & ~UINT64_C(1);
+            std::uint64_t pending = (~UINT64_C(0) >> (64U - activeCcds)) & ~UINT64_C(1);
             unsigned spins = 0;
             while (pending) {
                 std::uint64_t scan = pending;
@@ -5188,7 +5262,7 @@ bool HierStateCutPlan::executeCore(
     const auto t1 = prof ? sampleTicks() : 0;
 
     constexpr unsigned activeCcds = (threads + physCores - 1U) / physCores;
-    const bool useB1Local = (physGroups > 1) && b1LocalOnlyEnv_ && shadowHooks.b1LocalEligible &&
+    const bool useB1Local = (physGroups > 1) && b1LocalOnly_ && shadowHooks.b1LocalEligible &&
         shadowHooks.pullDefer && shadowHooks.flushShadows && shadowHooks.rollbackExports &&
         streamingP2P3_ && !replayGate && !commitLocalNba && !pullTargetsSummary &&
         activeCcds >= 2U && activeCcds <= 64U;
@@ -5659,11 +5733,11 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
                            PullWithSummaryFn pullTargetsSummary,
                            ShadowHooks shadowHooks)
 {
-    initPolicy(freezeSchedule, mode);
+    initPolicy(pool.options(), freezeSchedule, mode);
     if (islands.size() != logicalIslands) throw std::logic_error("HierStateCutPlan island count mismatch");
     if (!islands_[0].built_) {
         for (unsigned isl = 0; isl < logicalIslands; ++isl) {
-            islands_[isl].scheduleLocal(islands[isl], 0, 0);
+            islands_[isl].scheduleLocal(islands[isl], 0, 0, pool.options());
             islands_[isl].activeBuf_ = 0;
             if (prefetchIncoming_) islands_[isl].linkSources(0);
         }
@@ -5690,7 +5764,7 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
     b1LocalAborted_ = false;
     lastAborted_ = false;
     if (__builtin_expect(static_cast<bool>(replayError_), 0)) replayError_ = {};
-    lastRoundDirtyMask_ = (physGroups >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << physGroups) - 1ULL);
+    lastRoundDirtyMask_ = (physGroups >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << (physGroups & 63U)) - 1ULL);
 
     const bool doSample = !frozen_ && eval >= nextSample_;
     const bool useFast = fastDispatchEnabled_ && (mode == 0U) && (pool.threadCount() == threads);
@@ -5716,7 +5790,8 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
                              fastDesc_.shadowHooks.b1LocalEligible != shadowHooks.b1LocalEligible ||
                              fastDesc_.shadowHooks.pullDefer != shadowHooks.pullDefer ||
                              fastDesc_.shadowHooks.flushShadows != shadowHooks.flushShadows ||
-                             fastDesc_.shadowHooks.rollbackExports != shadowHooks.rollbackExports, 0)) {
+                             fastDesc_.shadowHooks.rollbackExports != shadowHooks.rollbackExports ||
+                             fastDesc_.shadowHooks.discardStaged != shadowHooks.discardStaged, 0)) {
             fastDesc_ = {&pool, &runtime, self, this, commitLocalNba, commitExports,
                          commitExportsSummary, pullTargets, pullTargetsSummary,
                          replayGate, roundDirty, shadowHooks, oooWindow_, barrierBareSpins_, localBareSpins_};
@@ -5802,11 +5877,19 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
             }
         }
     }
+    bool didRollback = false;
     if (__builtin_expect(b1LocalAborted_, 0)) {
         b1LocalAborted_ = false;
         lastAborted_ = true;
         if (shadowHooks.rollbackExports) shadowHooks.rollbackExports(self);
+        else if (shadowHooks.discardStaged) shadowHooks.discardStaged(self);
+        didRollback = true;
         again = false;
+    }
+    const bool anyAbort = (b1FirstErr_ != UINT32_MAX) || static_cast<bool>(replayError_) ||
+                          (b2FirstErr_ != UINT32_MAX) || runtime.hasDeferredExit();
+    if (__builtin_expect(anyAbort && !didRollback, 0)) {
+        if (shadowHooks.discardStaged) shadowHooks.discardStaged(self);
     }
     if (b1FirstErr_ != UINT32_MAX) {
         lastAborted_ = true;
@@ -5826,7 +5909,7 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
         bool anySwapped = false;
         for (unsigned isl = 0; isl < logicalIslands; ++isl) {
             const unsigned nextBuf = 1U - islands_[isl].activeBuf_;
-            if (islands_[isl].scheduleLocal(islands[isl], samples_, nextBuf)) {
+            if (islands_[isl].scheduleLocal(islands[isl], samples_, nextBuf, pool.options())) {
                 if (!anySwapped && dumpTasksEnabled_) flushDumpWindow();
                 islands_[isl].activeBuf_ = nextBuf;
                 if (prefetchIncoming_) islands_[isl].linkSources(nextBuf);
@@ -5886,35 +5969,29 @@ void ComputePlan::initPolicy(const ThreadPool& pool, Mode mode, bool freezeSched
     if (initialized_) return;
     initialized_ = true;
     const auto& topo = pool.topology();
-    const char* rawFreeze = std::getenv("GRHSIM_FREEZE_SCHEDULE");
-    const bool frozen = (rawFreeze && *rawFreeze)
-        ? (envUint32("GRHSIM_FREEZE_SCHEDULE", 0U) != 0)
-        : freezeSchedule;
-    frozenPolicy_ = frozen;
-    if (frozen) nextSample_ = UINT64_MAX;
-    fuseNba_ = (envUint32("GRHSIM_FUSE_NBA", 1U) != 0);
-    oooWindow_ = std::min<std::uint32_t>(12U, envUint32("GRHSIM_OOO_WINDOW", 12U));
-    xccdPriorityBonus_ = envUint32("GRHSIM_XCCD_PRIORITY_BONUS", 300U);
+    const auto& options = pool.options();
+    frozenPolicy_ = options.freeze.value_or(freezeSchedule);
+    if (frozenPolicy_) nextSample_ = UINT64_MAX;
+    fuseNba_ = options.fuseNba;
+    oooWindow_ = std::min(12U, options.oooWindow);
+    xccdPriorityBonus_ = options.crossCcdPriorityBonus;
     dumpMode_ = mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
-    if (const char* dumpPath = std::getenv("GRHSIM_DUMP_TASKS"); dumpPath && *dumpPath) {
+    if (!options.taskPath.empty()) {
         dumpTasksEnabled_ = true;
-        dumpTasksPath_ = dumpPath;
-        dumpWarmup_ = envUint32("GRHSIM_DUMP_TASKS_WARMUP", 0U);
-        dumpStride_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_DUMP_TASKS_STRIDE", 1U));
+        dumpTasksPath_ = options.taskPath;
+        dumpWarmup_ = options.taskWarmup;
+        dumpStride_ = std::max(1U, options.taskStride);
     }
-    // Hard home-CCD lock (0 cross-CCD migrations) when multi-CCD sysfs topology is valid;
-    // override via GRHSIM_ALLOW_CROSS_CCD=1.
-    allowCrossCcd_ = !topo.valid || topo.ccdCount <= 1 || envUint32("GRHSIM_ALLOW_CROSS_CCD", 0U) != 0;
+    allowCrossCcd_ = options.allowCrossCcd;
     activeCcdMask_ = pool.allCcdMask();
     singleCcd_ = false;
     if (mode == Mode::Top || mode == Mode::Sparse) {
-        const char* envKey = (mode == Mode::Top) ? "GRHSIM_TOP_THREADS" : "GRHSIM_SPARSE_THREADS";
-        const char* raw = std::getenv(envKey);
-        if (raw && *raw && std::string_view(raw) != "auto") {
-            const auto req = envUint32(envKey, 1U);
+        const auto requested = mode == Mode::Top ? options.topThreads : options.sparseThreads;
+        if (requested) {
+            const auto req = *requested;
             serialSelected_ = (req == 1U);
             adaptiveSerial_ = false;
-            singleCcd_ = (req > 1U && req <= 8U);
+            singleCcd_ = (req > 1U && req <= GRHSIM_SIM_GROUP_CORES);
         } else {
             // Adaptive serial vs CCD-0 parallel (preferring serial unless parallel wins >= 5%):
             // zero 8T regression while unlocking parallel CCD-0 Top/Sparse on 64T!
@@ -5940,27 +6017,26 @@ void ComputePlan::schedule(const ThreadPool& pool, std::span<const Task> tasks,
     const auto& ccd0Members = topo.ccdMembers[ccd0];
     const auto rawHome = [](std::uint32_t h) noexcept -> Id { return h & ~Task::kFixedHomeBit; };
     bool anyEmptyCcd = false;
-    if (!singleCcd_ && topo.ccdCount > 1) {
+    const bool useLocality = groupSize && !singleCcd_;
+    if (useLocality) {
         std::uint64_t usedCcds = 0;
         for (Id i = 0; i < n; ++i)
             usedCcds |= UINT64_C(1) << topo.threadCcd[rawHome(tasks[i].home) % threads];
         anyEmptyCcd = (usedCcds != pool.allCcdMask());
     }
-    const bool lockCcd = !singleCcd_ && !allowCrossCcd_ && !anyEmptyCcd && topo.ccdCount > 1;
+    const bool lockCcd = useLocality && !allowCrossCcd_ && !anyEmptyCcd;
     const auto inputs = [&](Id id) {
         const auto begin = id ? tasks[id - 1].end : 0;
         return predecessors.subspan(begin, tasks[id].end - begin);
     };
     const auto remote = [&](Id a, Id b) {
-        if (singleCcd_) return false;
-        if (topo.ccdCount > 1) return topo.threadCcd[a] != topo.threadCcd[b];
-        return groupSize && a / groupSize != b / groupSize;
+        return useLocality && topo.threadCcd[a] != topo.threadCcd[b];
     };
     // Calibrated Zen-4 L3-shared intra-CCD transfer (60t) vs cross-CCD (750t) on multi-CCD
     // prevents intra-CCD chains from piling onto one straggler lane while keeping 8T identical to v0.5.0.
-    const unsigned transfer = (topo.ccdCount > 1 && !singleCcd_) ? 60U : 150U;
+    const unsigned transfer = useLocality ? 60U : 150U;
     const unsigned remoteTransfer = 750U;
-    const unsigned waitPenalty = (topo.ccdCount > 1 && !singleCcd_) ? 25U : 50U;
+    const unsigned waitPenalty = useLocality ? 25U : 50U;
     std::array<Id, threads> placement{};
     for (Id i = 0; i < threads; ++i) placement[i] = i;
     if (groupSize && !lockCcd && !singleCcd_) {
@@ -6039,7 +6115,7 @@ void ComputePlan::schedule(const ThreadPool& pool, std::span<const Task> tasks,
     }
     if (samples_) {
         if (groupSize && !lockCcd && !singleCcd_) {
-            // Only rebalance across CCDs when GRHSIM_ALLOW_CROSS_CCD=1.
+            // Only rebalance across CCDs when explicitly enabled.
             const auto groups = threads / groupSize;
             std::vector<std::uint64_t> load(groups);
             std::uint64_t total = 0;
@@ -6092,7 +6168,7 @@ void ComputePlan::schedule(const ThreadPool& pool, std::span<const Task> tasks,
         }
         std::vector<std::uint64_t> remoteCcdMask;
         std::vector<Id> remoteOutEdges;
-        const bool useXccdPriority = (topo.ccdCount > 1 && !singleCcd_ && xccdPriorityBonus_ != 0U);
+        const bool useXccdPriority = (useLocality && xccdPriorityBonus_ != 0U);
         if (useXccdPriority) {
             remoteCcdMask.assign(n, 0);
             remoteOutEdges.assign(n, 0);
@@ -6146,7 +6222,7 @@ void ComputePlan::schedule(const ThreadPool& pool, std::span<const Task> tasks,
             const auto ccdStepCap = (ccdTasks[homeCcd] * 5U) / (4U * ccdSize) + 4U;
 #if GRHSIM_SIM_GROUPS > 1
             Timings duration;
-            const auto floorCost = (topo.ccdCount > 1 && !singleCcd_)
+            const auto floorCost = useLocality
                 ? std::max<std::uint64_t>(node.cost, 32U) : node.cost;
             duration.fill(floorCost);
             if (groupSize && !singleCcd_) {
@@ -6178,7 +6254,7 @@ void ComputePlan::schedule(const ThreadPool& pool, std::span<const Task> tasks,
                 }
                 const auto refill = home == t ? 0 : transfer / 3;
                 const auto steps = lanes_[t].steps.size();
-                const std::uint64_t spreadPenalty = (topo.ccdCount > 1 && !singleCcd_ && steps >= ccdStepCap)
+                const std::uint64_t spreadPenalty = (useLocality && steps >= ccdStepCap)
                     ? static_cast<std::uint64_t>(steps - ccdStepCap + 1) * 200U : 0U;
 #if GRHSIM_SIM_GROUPS > 1
                 std::uint64_t score = frames * (refill + waitPenalty * waits + spreadPenalty);
@@ -6372,7 +6448,7 @@ bool ComputePlan::run(ThreadPool& pool, void* self, std::uint64_t eval, std::spa
             samples_ = 0;
             window_ = 128;
             ++recalCount_;
-            nextSample_ = eval + ((pool.topology().ccdCount > 1 && recalCount_ == 1) ? 4096U : sampleInterval);
+            nextSample_ = eval + ((pool.cacheGroupSize() && recalCount_ == 1) ? 4096U : sampleInterval);
         }
         return again;
     };
@@ -6445,7 +6521,7 @@ bool ComputePlan::runFused(ThreadPool& pool, void* self, std::uint64_t eval, std
         samples_ = 0;
         window_ = 128;
         ++recalCount_;
-        nextSample_ = eval + ((pool.topology().ccdCount > 1 && recalCount_ == 1) ? 4096U : sampleInterval);
+        nextSample_ = eval + ((pool.cacheGroupSize() && recalCount_ == 1) ? 4096U : sampleInterval);
     }
     return res.again || res.again2;
 }

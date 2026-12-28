@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-partition/local.hpp"
 #include "transform/grhsim-progsynth/local-synth.hpp"
 #include "transform/grhsim-progsynth/masked-pop-matrix.hpp"
@@ -645,7 +646,7 @@ LocalPlan buildLocalPlan(const Graph& graph, const Schedule& schedule,
             plan.byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
         }
     }
-    if (const char* logEnv = std::getenv("GRHSIM_PROGSYNTH_LOG_STATS");
+    if (const char* logEnv = core::generationOption("progsynth-log-stats");
         logEnv && std::string_view(logEnv) == "1") {
         std::fprintf(stderr,
                      "[grhsim-progsynth local] discretePopSums=%zu smallPriorities=%zu ohToUInts=%zu "

@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "structure.hpp"
 #include "structure-phases.hpp"
 
@@ -516,7 +517,7 @@ std::string statePath(const core::Graph& graph, core::OperationId declaration)
 
 bool crossValueStructureEnabled()
 {
-    const char* enabled = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_CROSS_VALUES");
+    const char* enabled = core::generationOption("structure-cross-values");
     return enabled && std::string_view(enabled) == "1";
 }
 
@@ -546,7 +547,7 @@ struct StructurePhases::Instances {
 
     Instances(const Graph& graph, const char* countsPath, const char* examplesPath) : graph(graph)
     {
-        const char* configuredPaths = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_INSTANCES");
+        const char* configuredPaths = core::generationOption("structure-instances");
         std::string_view rest = configuredPaths ? configuredPaths : "";
         for (;;) {
             const auto comma = rest.find(',');
@@ -713,13 +714,13 @@ struct StructurePhases::Instances {
 
 StructurePhases::StructurePhases(const Graph& graph)
 {
-    if (const char* path = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_PHASES"); path && *path) {
+    if (const char* path = core::generationOption("structure-phases"); path && *path) {
         output_.open(path, std::ios::app);
         if (!output_)
             throw std::runtime_error("Cannot open partition structure phase output");
     }
-    const auto* counts = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_INSTANCE_PHASES");
-    const auto* examples = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_EXAMPLES");
+    const auto* counts = core::generationOption("structure-instance-phases");
+    const auto* examples = core::generationOption("structure-examples");
     if (counts && !*counts) counts = nullptr;
     if (examples && !*examples) examples = nullptr;
     if (counts || examples)
@@ -880,7 +881,7 @@ void StructurePhases::recordInitialSingletons(const Schedule& schedule, std::spa
         if (nodes[node].members.size() == 1)
             ++counts[static_cast<std::size_t>(classify(node))];
 
-    const auto path = std::filesystem::path(std::getenv("WOLVRIX_GRHSIM_STRUCTURE_PHASES")).parent_path() /
+    const auto path = std::filesystem::path(core::generationOption("structure-phases")).parent_path() /
                       "initial-singletons.tsv";
     std::ofstream output(path);
     requireOutput(output, path);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/generation_options.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-partition/partition.hpp"
@@ -19,39 +20,17 @@ enum class W13LocalNbaMode : std::uint8_t {
     Quiescent = 1,
 };
 
-inline bool parseW13BoolEnv(const char* name, bool defaultVal = false) noexcept
-{
-    const char* raw = std::getenv(name);
-    if (!raw || !*raw) return defaultVal;
-    const std::string_view sv(raw);
-    if (sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON") return true;
-    if (sv == "0" || sv == "false" || sv == "FALSE" || sv == "off" || sv == "OFF") return false;
-    return defaultVal;
-}
 
-inline std::size_t parseW13SizeEnv(const char* name, std::size_t defaultVal) noexcept
-{
-    const char* raw = std::getenv(name);
-    if (!raw || !*raw) return defaultVal;
-    const std::string_view sv(raw);
-    std::size_t val = defaultVal;
-    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), val);
-        res.ec == std::errc{} && res.ptr == sv.data() + sv.size())
-        return val;
-    return defaultVal;
-}
-
-// P2-A toggle: GRHSIM_W13_PHANTOM_WAR (default 0 = champion-preserving).
 inline bool w13PhantomWarEnabled() noexcept
 {
-    return parseW13BoolEnv("GRHSIM_W13_PHANTOM_WAR", true);
+    return core::generationFlag("w13-phantom-war", true);
 }
 
-// P2-B toggles: GRHSIM_W13_LOCAL_NBA=off|quiescent (default off),
-// GRHSIM_W13_LOCAL_NBA_BUDGET (default 0), GRHSIM_W13_LOCAL_NBA_ISLAND_CAP (default 16).
+// P2-B toggles: -gen-w13-local-nba=off|quiescent (default off),
+// -gen-w13-local-nba-budget (default 0), -gen-w13-local-nba-island-cap (default 16).
 inline W13LocalNbaMode w13LocalNbaMode() noexcept
 {
-    const char* raw = std::getenv("GRHSIM_W13_LOCAL_NBA");
+    const char* raw = core::generationOption("w13-local-nba");
     if (!raw || !*raw) return W13LocalNbaMode::Off;
     const std::string_view sv(raw);
     if (sv == "quiescent" || sv == "QUIESCENT") return W13LocalNbaMode::Quiescent;
@@ -60,12 +39,12 @@ inline W13LocalNbaMode w13LocalNbaMode() noexcept
 
 inline std::size_t w13LocalNbaBudget() noexcept
 {
-    return parseW13SizeEnv("GRHSIM_W13_LOCAL_NBA_BUDGET", 0u);
+    return core::generationSize("w13-local-nba-budget", 0u);
 }
 
 inline std::size_t w13LocalNbaIslandCap() noexcept
 {
-    return parseW13SizeEnv("GRHSIM_W13_LOCAL_NBA_ISLAND_CAP", 16u);
+    return core::generationSize("w13-local-nba-island-cap", 16u);
 }
 
 // True iff state `s` is a pure hierarchical exported state whose Phase-1 Compute writes
@@ -87,7 +66,7 @@ inline bool isDeferredExportState(const Schedule& schedule, std::size_t s) noexc
 }
 
 // Exact Astra §4.1 planning predicate (2-arg overload without Graph, for callers that
-// only inspect Schedule). Returns false only when GRHSIM_W13_PHANTOM_WAR=1 AND state `s`
+// only inspect Schedule). Returns false only when -gen-w13-phantom-war=1 AND state `s`
 // is a proven deferred exported state (or has no Compute writers).
 inline bool requiresComputeWar(const Schedule& schedule, std::size_t s) noexcept
 {

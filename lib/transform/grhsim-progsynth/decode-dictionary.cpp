@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-progsynth/decode-dictionary.hpp"
 #include "transform/grhsim-progsynth/idiom-emit.hpp"
 
@@ -333,11 +334,11 @@ DecodeDictionaryPlan buildDecodeDictionaries(
     const partition::Schedule& schedule)
 {
     DecodeDictionaryPlan plan;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_DECODE_DICT", true)) return plan;
+    if (!core::generationFlag("progsynth-decode-dict", true)) return plan;
     if (schedule.decodeFamilies.empty()) return plan;
 
     std::size_t minInstances = 3;
-    if (const char* env = std::getenv("GRHSIM_PROGSYNTH_DECODE_DICT_MIN_INSTANCES")) {
+    if (const char* env = core::generationOption("progsynth-decode-dict-min-instances")) {
         const long v = std::strtol(env, nullptr, 10);
         if (v >= 1 && v <= 1024) minInstances = static_cast<std::size_t>(v);
     }
@@ -437,7 +438,7 @@ DecodeDictionaryPlan buildDecodeDictionaries(
         plan.dicts.push_back(std::move(*dictOpt));
     }
 
-    if (const char* logEnv = std::getenv("GRHSIM_PROGSYNTH_LOG_STATS");
+    if (const char* logEnv = core::generationOption("progsynth-log-stats");
         logEnv && std::string_view(logEnv) == "1") {
         std::fprintf(stderr,
                      "[grhsim-progsynth decode-dict] dicts=%zu boundFamilies=%zu totalRodataBytes=%zu\n",

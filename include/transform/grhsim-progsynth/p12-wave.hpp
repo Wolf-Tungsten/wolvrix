@@ -172,7 +172,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                             ArrayLoopOptStats& stats,
                             std::size_t& uid,
                             bool isSharedHelper) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P12_BULK_FUSE", true)) return false;
+    if (!core::generationFlag("progsynth-p12-bulk-fuse", true)) return false;
     if (stmts.size() < 9) return false;
 
     bool hasBulkDecl = false;
@@ -971,7 +971,7 @@ struct ParsedBitIntBytePub {
 inline bool runBitIntBytePublishPass(std::vector<emit::ModelStatement>& stmts,
                                      ArrayLoopOptStats& stats,
                                      std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P12_BITINT_BYTE_PUB", true)) return false;
+    if (!core::generationFlag("progsynth-p12-bitint-byte-pub", true)) return false;
     if (stmts.size() < 16) return false;
 
     std::size_t hint = 0;
@@ -986,7 +986,7 @@ inline bool runBitIntBytePublishPass(std::vector<emit::ModelStatement>& stmts,
     const auto idCounts = p8_detail::countAllIdentifiers(stmts);
     WriteIndex writeIdx;
     writeIdx.record(stmts);
-    const bool allowMultiChg = progsynthEnvEnabled("GRHSIM_PROGSYNTH_P11_MULTI_CHG", true);
+    const bool allowMultiChg = core::generationFlag("progsynth-p11-multi-chg", true);
 
     std::unordered_set<std::string> declaredVars;
     for (const auto& st : stmts) {
@@ -1250,7 +1250,7 @@ inline bool runBitIntBytePublishPass(std::vector<emit::ModelStatement>& stmts,
                 const std::string pmov = (W == 32U) ? "__builtin_ia32_pmovmskb256" : "__builtin_ia32_pmovmskb128";
                 const std::string macro = (W == 32U) ? "__AVX2__" : "__SSE2__";
                 code += "#if defined(" + macro + ")\n"
-                        "using " + sty + " = std::int8_t __attribute__((vector_size(" + wStr + ")));\n"
+                        "using " + sty + " = char __attribute__((vector_size(" + wStr + ")));\n"
                         "const std::uint32_t dm = static_cast<std::uint32_t>(" + pmov + "(__builtin_bit_cast(" + sty + ", static_cast<" + vty + ">(vo != vn))));\n"
                         "#else\n"
                         "std::uint32_t dm = 0U;\n"

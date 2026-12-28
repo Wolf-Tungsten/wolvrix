@@ -32,7 +32,9 @@ void emitModel(const fs::path& dir, bool stateCut, bool dual = false) {
     SessionStore session;
     const auto run = [&](std::string_view name, std::initializer_list<std::string_view> args = {}) {
         std::string message;
-        auto pass = transform::makePass(name, {args.begin(), args.size()}, message);
+        std::vector<std::string_view> arguments(args);
+        arguments.push_back("-gen-snapshot=1");
+        auto pass = transform::makePass(name, arguments, message);
         require(bool(pass), message);
         PassManager manager(PassManagerOptions{.keepDeclaredSymbols = false, .session = &session});
         manager.addPass(std::move(pass));
@@ -104,8 +106,6 @@ void execute(const fs::path& dir) {
 
 int main() {
     try {
-        setenv("WOLVRIX_GRHSIM_WAVEFORM", "0", 1);
-        setenv("WOLVRIX_GRHSIM_SNAPSHOT", "1", 1);
         const auto dir = fs::path(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : WOLVRIX_GUARD_ARTIFACTS) /
                          "grhsim-guard-exec";
         for (bool stateCut : {false, true}) {

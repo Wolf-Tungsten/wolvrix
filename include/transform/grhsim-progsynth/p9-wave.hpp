@@ -140,8 +140,9 @@ struct ParsedPubLane {
 inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                                  ArrayLoopOptStats& stats,
                                  std::size_t& uid,
-                                 bool isSharedHelper) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P9_VEC_PUB", true)) return false;
+                                 bool isSharedHelper,
+                                 const std::unordered_set<std::string>& bytePools) {
+    if (!core::generationFlag("progsynth-p9-vec-pub", true)) return false;
     if (stmts.size() < 8) return false;
 
     std::size_t pubHint = 0;
@@ -648,9 +649,23 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
     };
 
     // Collect all publish statements + skip over owned helper statements between them!
+    const auto isByteRef = [&](const AffineByteRef& ref) {
+        const auto& prefix = ref.arrayPrefix;
+        const auto row = prefix.find('[');
+        if (row == std::string::npos)
+            return bytePools.contains(prefix) || prefix.starts_with("grh_ps_snap_");
+        return prefix.ends_with(']') && prefix.find('[', row + 1) == std::string::npos &&
+               bytePools.contains(prefix.substr(0, row) + "[]");
+    };
+    const auto isByteOperand = [&](const ByteOperand& operand) {
+        return operand.kind != ByteOperand::Kind::Ref || isByteRef(operand.ref);
+    };
     std::vector<std::optional<ParsedPubLane>> parsed(stmts.size());
     for (std::size_t i = 0; i < stmts.size(); ++i) {
-        parsed[i] = parsePublishStmt(i);
+        auto lane = parsePublishStmt(i);
+        if (lane && isByteRef(lane->dstRef) && isByteOperand(lane->a) &&
+            isByteOperand(lane->b) && isByteOperand(lane->cond))
+            parsed[i] = std::move(lane);
     }
 
     struct VecRun {
@@ -673,7 +688,7 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
         bool aVec = false, bVec = false, cVec = false;
         bool dirInit = false;
 
-        const bool allowMultiChg = progsynthEnvEnabled("GRHSIM_PROGSYNTH_P11_MULTI_CHG", true);
+        const bool allowMultiChg = core::generationFlag("progsynth-p11-multi-chg", true);
         std::unordered_set<std::string> runChgVars{l0.chgVar};
 
         std::size_t scan = i + 1;
@@ -904,8 +919,8 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                 for (std::size_t q = 0; q < W / 8U; ++q) code += (q ? " | " : "") + std::string("dw[") + std::to_string(q) + "]";
                 code += ";\n}\n";
             } else if (W == 8U) {
-                // 8B branch-free multi-chgVar via 64-bit byte-replicated masks (1 test+setne per group!)
                 code += "const V8 df = vo ^ vn;\n"
+                        "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)\n"
                         "std::uint64_t dw; __builtin_memcpy(&dw, &df, 8);\n";
                 std::vector<std::uint64_t> gMasks(chgList.size(), 0ULL);
                 for (std::size_t k = 0; k < 8U; ++k) {
@@ -916,14 +931,19 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                         code += chgList[g] + " |= static_cast<std::uint8_t>((dw & " + std::to_string(gMasks[g]) + "ULL) != 0ULL);\n";
                     }
                 }
-                code += "}\n";
+                code += "#else\n"
+                        "std::uint8_t db[8]; __builtin_memcpy(db, &df, 8);\n";
+                for (std::size_t k = 0; k < 8U; ++k) {
+                    code += vr.lanes[off + k].chgVar + " |= static_cast<std::uint8_t>(db[" + std::to_string(k) + "U] != 0U);\n";
+                }
+                code += "#endif\n}\n";
             } else {
                 // 32B / 16B branch-free multi-chgVar via AVX2/SSE pmovmskb (Z3 QF_BV UNSAT proven!)
                 const std::string sty = "S" + wStr;
                 const std::string pmov = (W == 32U) ? "__builtin_ia32_pmovmskb256" : "__builtin_ia32_pmovmskb128";
                 const std::string macro = (W == 32U) ? "__AVX2__" : "__SSE2__";
                 code += "#if defined(" + macro + ")\n"
-                        "using " + sty + " = std::int8_t __attribute__((vector_size(" + wStr + ")));\n"
+                        "using " + sty + " = char __attribute__((vector_size(" + wStr + ")));\n"
                         "const std::uint32_t dm = static_cast<std::uint32_t>(" + pmov + "(__builtin_bit_cast(" + sty + ", static_cast<" + vty + ">(vo != vn))));\n"
                         "#else\n"
                         "std::uint32_t dm = 0U;\n"
@@ -1043,7 +1063,7 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
 inline bool runSparseGatedGuardSkipPass(std::vector<emit::ModelStatement>& stmts,
                                         ArrayLoopOptStats& stats,
                                         std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P9_GUARD_SKIP", true)) return false;
+    if (!core::generationFlag("progsynth-p9-guard-skip", true)) return false;
     if (stmts.size() < 32) return false;
 
     const auto depths = computeBraceDepths(stmts);
@@ -1181,7 +1201,7 @@ inline bool runSparseGatedGuardSkipPass(std::vector<emit::ModelStatement>& stmts
         while (off + 32U <= N) {
             code += "{\n#if defined(__AVX2__)\n"
                     "    using V32 = std::uint8_t __attribute__((vector_size(32)));\n"
-                    "    using S32 = std::int8_t __attribute__((vector_size(32)));\n"
+                    "    using S32 = char __attribute__((vector_size(32)));\n"
                     "    V32 vs; __builtin_memcpy(&vs, " + pfx + "_s + " + std::to_string(off) + "U, 32);\n"
                     "    const S32 sm = __builtin_bit_cast(S32, static_cast<V32>((vs & " + pfx + "_m) != V32{}));\n"
                     "    const std::uint32_t bm = static_cast<std::uint32_t>(__builtin_ia32_pmovmskb256(sm));\n"
@@ -1232,7 +1252,7 @@ inline bool runSparseGatedGuardSkipPass(std::vector<emit::ModelStatement>& stmts
 inline bool runWideZeroFillPass(std::vector<emit::ModelStatement>& stmts,
                                 ArrayLoopOptStats& stats,
                                 std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P9_ZEROFILL", true)) return false;
+    if (!core::generationFlag("progsynth-p9-zerofill", true)) return false;
 
     auto isSafeFlagLine = [](std::string_view ln) -> bool {
         if (!ln.ends_with(";")) return false;
@@ -1453,7 +1473,7 @@ struct CounterEntry64 {
 inline bool runSparseCounterBank64Pass(std::vector<emit::ModelStatement>& stmts,
                                        ArrayLoopOptStats& stats,
                                        std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P9_COUNTER", true)) return false;
+    if (!core::generationFlag("progsynth-p9-counter", true)) return false;
     if (stmts.size() < 48) return false;
 
     std::size_t u64Hint = 0;
@@ -1768,7 +1788,7 @@ inline bool runSparseCounterBank64Pass(std::vector<emit::ModelStatement>& stmts,
 inline bool runSparseWriteBankPass(std::vector<emit::ModelStatement>& stmts,
                                    ArrayLoopOptStats& stats,
                                    std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P9_COUNTER", true)) return false;
+    if (!core::generationFlag("progsynth-p9-counter", true)) return false;
     if (stmts.size() < 16) return false;
 
     std::size_t hint = 0;
@@ -1995,7 +2015,8 @@ inline bool runSparseWriteBankPass(std::vector<emit::ModelStatement>& stmts,
 inline bool runP9Passes(std::vector<emit::ModelStatement>& stmts,
                         ArrayLoopOptStats& stats,
                         std::size_t& uid,
-                        bool isSharedHelper) {
+                        bool isSharedHelper,
+                        const std::unordered_set<std::string>& bytePools) {
     bool hasBundled = false;
     if (!isSharedHelper) {
         for (const auto& st : stmts) {
@@ -2007,7 +2028,7 @@ inline bool runP9Passes(std::vector<emit::ModelStatement>& stmts,
     }
     auto runOn = [&](std::vector<emit::ModelStatement>& work) -> bool {
         bool c = false;
-        if (runVectorPublishPass(work, stats, uid, isSharedHelper)) c = true;
+        if (runVectorPublishPass(work, stats, uid, isSharedHelper, bytePools)) c = true;
         if (!isSharedHelper) {
             if (runSparseGatedGuardSkipPass(work, stats, uid)) c = true;
             if (runWideZeroFillPass(work, stats, uid)) c = true;

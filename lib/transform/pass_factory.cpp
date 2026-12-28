@@ -125,7 +125,39 @@ namespace wolvrix::lib::transform
         };
     }
 
+    static std::unique_ptr<core::Pass> buildPass(std::string_view name,
+                                                std::span<const std::string_view> args,
+                                                std::string& error);
+
     std::unique_ptr<core::Pass> makePass(std::string_view name,
+                                         std::span<const std::string_view> args,
+                                         std::string& error)
+    {
+        std::shared_ptr<core::GenerationOptions> generation;
+        std::vector<std::string_view> local;
+        for (const auto argument : args) {
+            if (!argument.starts_with("-gen-")) {
+                local.push_back(argument);
+                continue;
+            }
+            if (!generation) {
+                const auto normalized = normalizePassName(name);
+                if (!normalized.starts_with("grhsim-") && normalized != "hier-flatten" &&
+                    normalized != "xmr-resolve" && normalized != "grh-to-grhsim") {
+                    error = "Generation options not supported by " + normalized;
+                    return nullptr;
+                }
+                generation = std::make_shared<core::GenerationOptions>();
+            }
+            if (!generation->parse(argument, error)) return nullptr;
+        }
+        const core::GenerationScope scope(generation.get());
+        auto pass = buildPass(name, local, error);
+        if (pass) pass->setGenerationOptions(std::move(generation));
+        return pass;
+    }
+
+    static std::unique_ptr<core::Pass> buildPass(std::string_view name,
                                    std::span<const std::string_view> args,
                                    std::string &error)
     {

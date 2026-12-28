@@ -333,8 +333,7 @@ void testLocalPlanners() {
 // 5. Compile & execute the actual emitted runtime helpers (`kProgsynthRuntimeHelpers`)
 //    with Clang-22 -O3 -march=znver4 + PROT_NONE guard page!
 void testRuntimeHelpersBitExactAndProtNone() {
-    const auto tmpDir = std::filesystem::path("/home/zhaoxueyan/grhsim/build/swarm/prog-synth/v050_helper_test");
-    std::filesystem::create_directories(tmpDir);
+    const std::filesystem::path tmpDir = ".";
     const auto cppPath = tmpDir / "harness.cpp";
     const auto binPath = tmpDir / "harness";
 
@@ -430,9 +429,7 @@ int main() {
 )HARNESS";
     f.close();
 
-    const std::string cxx = std::filesystem::exists("/home/zhaoxueyan/grhsim/build/tools/bin/clang++")
-        ? "/home/zhaoxueyan/grhsim/build/tools/bin/clang++"
-        : "clang++";
+    const std::string cxx = "\"" WOLVRIX_CXX "\"";
     const std::string cmd = "TMPDIR=" + tmpDir.string() + " " + cxx +
                             " -O3 -march=native -std=c++20 " + cppPath.string() +
                             " -o " + binPath.string() + " && " + binPath.string();

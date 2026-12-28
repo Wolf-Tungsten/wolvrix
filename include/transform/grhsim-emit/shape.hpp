@@ -443,6 +443,7 @@ struct Shape {
     std::string fileStem;
     std::vector<std::string> publicMembers;
     std::vector<std::string> members;
+    std::unordered_set<std::string> bytePools;
     std::vector<std::string> declarations;
     std::string decodeDictDefinitions;
     std::vector<std::string> initializeBytes; // All real slots active, trailing padding clear.

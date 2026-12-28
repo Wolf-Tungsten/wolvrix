@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-partition/skeleton.hpp"
 
 #include "../constant_index.hpp"
@@ -837,8 +838,8 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addFixedPoints(skeleton, shape, options, threads);
             render::addSampling(skeleton, shape, options);
             if (!options.dynamicCounts && !skeleton.provenanceGraph)
-                progsynth::optimizeNodeFunctions(skeleton.functions);
-            if (const char* calMapPath = std::getenv("GRHSIM_EMIT_CAL_MAP"); calMapPath && *calMapPath) {
+                progsynth::optimizeNodeFunctions(skeleton.functions, shape.bytePools);
+            if (const char* calMapPath = core::generationOption("emit-cal-map"); calMapPath && *calMapPath) {
                 guide::CalMapData cal;
                 const bool hier = schedule.stateCut && schedule.stateCut->hierarchical;
                 const auto physCcds = static_cast<std::uint32_t>(std::max<std::size_t>(1, schedule.cacheGroups));

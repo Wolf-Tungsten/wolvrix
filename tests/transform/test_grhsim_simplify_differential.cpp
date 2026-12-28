@@ -353,6 +353,34 @@ void testV050WordOpsPreservationAndEquivalence()
     require(proof.proven(), "v0.5.0 word-ops differential equivalence failed: " + proof.reason);
 }
 
+void testWidthParametricOneBitCounterexample()
+{
+    Design design;
+    auto& g = design.createGraph("onebit_counterexample");
+    const auto x = g.createTemporaryValue({ValueType::Logic, 16, false, LogicDomain::TwoState, {}});
+    const auto s = g.createTemporaryValue({ValueType::Logic, 1, false, LogicDomain::TwoState, {}});
+    g.bindInputPort("x", x);
+    g.bindInputPort("s", s);
+    const auto zero = makeConst(g, 16, 0);
+    const auto origRoot = makeOp(g, grh::op::mux, 16, {s, x, zero});
+
+    simplify::ReplacementExpr repl;
+    const auto lx = repl.addLeaf(x, 16, false);
+    const auto ls = repl.addLeaf(s, 1, false);
+    repl.root = repl.addBinary(simplify::ExprNode::Kind::BitAnd, lx, ls, 16, false);
+
+    const auto res = simplify::verifyBooleanConeEquivalence(g, origRoot, repl, 12);
+    require(!res.proven(), "Width-parametric equivalence must NOT prove mux(s, x, 0) == (x & 1-bit s)!");
+
+    simplify::ReplacementExpr unkRepl;
+    unkRepl.root = unkRepl.addConstant(slang::SVInt::fromString("16'hxxxx"));
+    const auto resUnk = simplify::verifyBooleanConeEquivalence(g, origRoot, unkRepl, 12);
+    require(!resUnk.proven(), "Unknown constant replacement must not be proven equivalent!");
+
+    const auto resHuge = simplify::verifyBooleanConeEquivalence(g, origRoot, repl, 128);
+    require(!resHuge.proven(), "Huge maxInputBits must stay safe and never prove an invalid rewrite!");
+}
+
 } // namespace
 
 int main()
@@ -388,6 +416,7 @@ int main()
             require(res.proven(), "Wide trial " + std::to_string(trial) + " failed: " + res.reason);
         }
         testV050WordOpsPreservationAndEquivalence();
+        testWidthParametricOneBitCounterexample();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

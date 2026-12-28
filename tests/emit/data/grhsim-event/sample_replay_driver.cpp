@@ -6,7 +6,9 @@
 
 int main()
 {
-    GrhSIM_top model;
+    GrhSIM_top::RuntimeOptions options;
+    options.sample = {.path = "sample.bin", .length = 3, .count = 2, .interval = 4, .evalsPerCycle = 2};
+    GrhSIM_top model(options);
     model.init();
     std::array<std::uint8_t, 4> memory{};
     std::uint8_t first = 0;

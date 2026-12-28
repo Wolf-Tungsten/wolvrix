@@ -698,7 +698,7 @@ int main(int argc, char** argv)
         out.exceptions(std::ios::failbit | std::ios::badbit);
         // This single-TU fixture bypasses the model writer and has no cluster-specific section.
         out << "#define GRHSIM_LAMBDA_TEXT\n#define GRHSIM_LAMBDA_FRONT\n";
-        out << emit::runtimeHeader;
+        out << emit::runtimeOptions << emit::runtimeHeader;
         generateReductions(out);
         generateDecoderRows(out);
         generateSharedRows(out);

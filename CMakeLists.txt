@@ -51,30 +51,6 @@ set(WOLVRIX_MIMALLOC_GENERIC_COLLECT "1000000" CACHE STRING
 option(WOLVRIX_MIMALLOC_STATS "Count bundled mimalloc allocations for diagnostic runs" OFF)
 add_subdirectory(external/slang)
 
-option(WOLVRIX_MTKAHYPAR_BUILD_SHARED "Build vendored mt-kahypar as a shared library" OFF)
-option(WOLVRIX_ENABLE_MT_KAHYPAR "Enable vendored mt-kahypar integration" ON)
-set(WOLVRIX_HAVE_MT_KAHYPAR 0)
-if (WOLVRIX_ENABLE_MT_KAHYPAR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/mt-kahypar/CMakeLists.txt")
-    block(SCOPE_FOR VARIABLES)
-        set(BUILD_SHARED_LIBS ${WOLVRIX_MTKAHYPAR_BUILD_SHARED})
-        set(KAHYPAR_PYTHON OFF)
-        set(KAHYPAR_ENABLE_TESTING OFF)
-        set(KAHYPAR_INSTALL_CLI OFF)
-        set(KAHYPAR_BUILD_DEBIAN_PACKAGE OFF)
-        if (NOT DEFINED KAHYPAR_DOWNLOAD_TBB)
-            set(KAHYPAR_DOWNLOAD_TBB ON)
-        endif()
-        if (NOT DEFINED KAHYPAR_DISABLE_HWLOC)
-            set(KAHYPAR_DISABLE_HWLOC OFF)
-        endif()
-        add_subdirectory(external/mt-kahypar EXCLUDE_FROM_ALL)
-    endblock()
-endif()
-if (TARGET MtKaHyPar::mtkahypar)
-    set(WOLVRIX_HAVE_MT_KAHYPAR 1)
-    message(STATUS "MtKaHyPar enabled from vendored source")
-endif()
-
 option(WOLVRIX_ENABLE_LIBFST "Enable vendored libfst integration" ON)
 set(WOLVRIX_HAVE_LIBFST 0)
 if (WOLVRIX_ENABLE_LIBFST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src/fstapi.c")
@@ -116,6 +92,7 @@ add_library(wolvrix-grh-core-objects OBJECT
     lib/core/toposort.cpp
     lib/core/store.cpp
     lib/core/transform.cpp
+    lib/core/generation_options.cpp
 )
 target_include_directories(wolvrix-grh-core-objects PUBLIC include)
 target_link_libraries(wolvrix-grh-core-objects PUBLIC slang::slang)
@@ -285,14 +262,6 @@ if (WOLVRIX_MIMALLOC_STATS AND NOT WOLVRIX_HAVE_MIMALLOC_STATS)
     message(FATAL_ERROR "WOLVRIX_MIMALLOC_STATS requires the bundled static mimalloc allocator")
 endif()
 
-
-if (WOLVRIX_HAVE_MT_KAHYPAR)
-    target_link_libraries(wolvrix-lib
-        PRIVATE
-            MtKaHyPar::mtkahypar
-    )
-endif()
-
 if (WOLVRIX_HAVE_LIBFST)
     target_link_libraries(wolvrix-lib
         PRIVATE
@@ -302,7 +271,6 @@ endif()
 
 target_compile_definitions(wolvrix-lib
     PUBLIC
-        WOLVRIX_HAVE_MT_KAHYPAR=${WOLVRIX_HAVE_MT_KAHYPAR}
         WOLVRIX_HAVE_LIBFST=${WOLVRIX_HAVE_LIBFST}
     PRIVATE
         WOLVRIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
@@ -529,17 +497,23 @@ target_link_libraries(grhsim-reconstruct PRIVATE wolvrix-lib)
 target_compile_definitions(grhsim-reconstruct PRIVATE RECONSTRUCT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-reconstruct")
 register_test_exe(grhsim-reconstruct)
 
-add_executable(grhsim-progsynth-v050-test tests/transform/test_grhsim_progsynth_v050.cpp)
-target_link_libraries(grhsim-progsynth-v050-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-progsynth-v050-test)
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
+    set(GRHSIM_CLANGXX "${CMAKE_CXX_COMPILER}")
+else()
+    set(GRHSIM_CLANGXX "clang++")
+endif()
 
-add_executable(grhsim-progsynth-p3-test tests/transform/test_grhsim_progsynth_p3.cpp)
-target_link_libraries(grhsim-progsynth-p3-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-progsynth-p3-test)
-
-add_executable(grhsim-progsynth-p5-test tests/transform/test_grhsim_progsynth_p5.cpp)
-target_link_libraries(grhsim-progsynth-p5-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-progsynth-p5-test)
+foreach(suite IN ITEMS v050 p3 p5 p13)
+    set(progsynth_target "grhsim-progsynth-${suite}-test")
+    set(progsynth_dir "${CMAKE_BINARY_DIR}/artifacts/${progsynth_target}")
+    file(MAKE_DIRECTORY "${progsynth_dir}")
+    add_executable(${progsynth_target} tests/transform/test_grhsim_progsynth_${suite}.cpp)
+    target_link_libraries(${progsynth_target} PRIVATE wolvrix-lib)
+    target_compile_definitions(${progsynth_target} PRIVATE WOLVRIX_CXX="${GRHSIM_CLANGXX}")
+    register_test_exe(${progsynth_target})
+    set_tests_properties(${progsynth_target} PROPERTIES WORKING_DIRECTORY "${progsynth_dir}")
+endforeach()
+target_compile_options(grhsim-progsynth-p13-test PRIVATE -UNDEBUG)
 
 add_executable(grhsim-simplify-pass-tests tests/transform/test_grhsim_simplify_passes.cpp)
 target_link_libraries(grhsim-simplify-pass-tests PRIVATE wolvrix-lib)
@@ -592,9 +566,7 @@ target_include_directories(grhsim-partition-pass-tests PRIVATE "${WOLF_SV_TEST_A
 target_compile_definitions(grhsim-partition-pass-tests PRIVATE
     WOLVRIX_GRHSIM_PARTITION_PASS_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partition-passes")
 register_test_exe(grhsim-partition-pass-tests)
-add_test(NAME grhsim-partition-pass-provenance-tests COMMAND $<TARGET_FILE:grhsim-partition-pass-tests>)
-set_tests_properties(grhsim-partition-pass-tests PROPERTIES ENVIRONMENT "GRHSIM_TRACK_PROVENANCE=0")
-set_tests_properties(grhsim-partition-pass-provenance-tests PROPERTIES ENVIRONMENT "GRHSIM_TRACK_PROVENANCE=1")
+add_test(NAME grhsim-partition-pass-provenance-tests COMMAND $<TARGET_FILE:grhsim-partition-pass-tests> -gen-track-provenance=1)
 set_tests_properties(grhsim-partition-pass-tests grhsim-partition-pass-provenance-tests
     PROPERTIES RESOURCE_LOCK grhsim_partition_pass_artifacts)
 
@@ -693,7 +665,7 @@ if(TARGET wolvrix-libfst)
     add_executable(grhsim-hier-repcut-exec tests/emit/test_grhsim_hier_repcut_exec.cpp)
     target_link_libraries(grhsim-hier-repcut-exec PRIVATE wolvrix-lib)
     target_compile_definitions(grhsim-hier-repcut-exec PRIVATE
-        WOLVRIX_CXX="${CMAKE_CXX_COMPILER}"
+        WOLVRIX_CXX="${GRHSIM_CLANGXX}"
         WOLVRIX_MT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/emit/data/mt"
         WOLVRIX_MT_FST_INCLUDE="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src"
         WOLVRIX_MT_FST_LIBRARY="$<TARGET_FILE:wolvrix-libfst>"

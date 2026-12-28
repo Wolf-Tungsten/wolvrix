@@ -5,10 +5,15 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
-int main(int argc, char**) {
-    auto model = std::make_unique<GrhSIM_top>();
+int main(int argc, char** argv) {
+    GrhSIM_top::RuntimeOptions options;
+    const std::string_view mode = argc > 1 ? argv[1] : "";
+    options.schedule.pin = mode != "unpinned";
+    options.schedule.locality = mode != "flat";
+    auto model = std::make_unique<GrhSIM_top>(options);
     model->init();
     model->configure_waveform(true, "trace.fst");
     auto* state = std::fopen("state.txt", "w");
@@ -46,7 +51,7 @@ int main(int argc, char**) {
             image.insert(image.end(), start, start + size);
         });
         if (argc > 1) {
-            model = std::make_unique<GrhSIM_top>();
+            model = std::make_unique<GrhSIM_top>(options);
             model->init();
             std::size_t pos = 0;
             model->load_snapshot([&](void* p, std::size_t size) {

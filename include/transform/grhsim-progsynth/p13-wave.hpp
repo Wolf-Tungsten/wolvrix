@@ -3,21 +3,21 @@
 
 // =============================================================================
 // Phase-13 Wave 13 Certified Behavioral Synthesis (`GrhSygusCert06`, Z3 5.5.0)
-//   - P13E-1 (`GRHSIM_PROGSYNTH_P13_PACK72`, default 1):
+//   - P13E-1 (`-gen-progsynth-p13-pack72`, default 1):
 //       Cross-function & single-function Pack72 direct-DPI packing into `arg_1`
 //       (238 x 9 = 2,142 B -> 2,144 B with 2 zero pad bytes, exact shift-derived
 //       byte order) + Pack56 avoidable intermediate copy elimination.
-//   - P13E-3a (`GRHSIM_PROGSYNTH_P13_UNPACK`, default 1):
+//   - P13E-3a (`-gen-progsynth-p13-unpack`, default 1):
 //       Decode multi-mask arbitrary-bit-offset AVX2 unpack (`vpshufb` + `vpand`
 //       + `vpcmpeqb` + `~pmovmskb(cmpeq(vo, vn)) & laneMask`) with exact `!=`
 //       vs `^` non-canonical 0..255 soundness and grouped heterogeneous
 //       activity-mask coalescing (intra-node only; keeps Decode lanes independent).
-//   - P13E-2 (`GRHSIM_PROGSYNTH_P13_CAM`, default 1):
+//   - P13E-2 (`-gen-progsynth-p13-cam`, default 1):
 //       Byte-SIMD associative CAM:
 //         Mode A: Reused port-vector CAM (>= 8 ports, >= 8 queries) hoisted once.
 //         Mode B: Contiguous entry-vector CAM (>= 8 lanes) with fused publish.
 //       Strictly enforces `((vpcmpeqb & 1) & valid & enable)` (`NEG-1` safe!).
-//   - P13E-4a (`GRHSIM_PROGSYNTH_P13_FRAME_DOTOR`, default 1):
+//   - P13E-4a (`-gen-progsynth-p13-frame-dotor`, default 1):
 //       Dedicated read-only `frame.grh_locals_*` / storage Dot-OR matcher (does
 //       NOT broaden `parseAffineByteRef()`) with true 8-byte SWAR/SSE + 16B/32B
 //       VEX paths and strict proven-boolean `(0 - bool(s)) & d` gate check
@@ -26,6 +26,7 @@
 // ALL emitted model code is strictly 0 %zmm, 0 %k0..7, and 0 EVEX instructions.
 // =============================================================================
 
+#include "core/generation_options.hpp"
 #include "transform/grhsim-emit/skeleton.hpp"
 #include "transform/grhsim-progsynth/array-loop-opt.hpp"
 #include "transform/grhsim-progsynth/idiom-emit.hpp"
@@ -63,15 +64,6 @@ using p82_detail::isValidIdentSv;
 using p82_detail::parseSimpleAssign;
 using p82_detail::parseSimpleVarDecl;
 using p82_detail::sweepDeadDecls;
-
-inline bool p13EnvEnabled(const char* name, bool defaultVal = false) noexcept {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return defaultVal;
-    const std::string_view sv(v);
-    if (sv == "0" || sv == "false" || sv == "off" || sv == "no") return false;
-    if (sv == "1" || sv == "true" || sv == "on" || sv == "yes") return true;
-    return defaultVal;
-}
 
 // =============================================================================
 // Shared Parsing Helpers (Local to P13 — Never Mutates P8/P82 Matchers!)
@@ -555,7 +547,7 @@ inline std::optional<Pack72AssemblyInfo> parsePack72AssemblyAndDpi(
 inline bool runPack72DirectDpiPass(std::vector<emit::ModelFunction>& functions,
                                    ArrayLoopOptStats& stats,
                                    std::size_t& uid) {
-    if (!p13EnvEnabled("GRHSIM_PROGSYNTH_P13_PACK72", true)) return false;
+    if (!core::generationFlag("progsynth-p13-pack72", true)) return false;
 
     bool anyChanged = false;
     for (std::size_t f1Idx = 0; f1Idx < functions.size(); ++f1Idx) {
@@ -603,13 +595,17 @@ inline bool runPack72DirectDpiPass(std::vector<emit::ModelFunction>& functions,
 
             // Partition slots into local `_BitInt(72)` vars in `fn1` vs `frame.grh_locals_<F>[idx]`!
             std::unordered_map<std::string, std::size_t> localSlotByteOff;
+            bool dupLocalSource = false;
             std::string framePrefix;
             bool mixedFramePrefix = false;
             std::vector<std::pair<std::size_t, std::size_t>> frameIdxToByteOff; // (frameIdx, byteOff)
             std::vector<Pack72Slot> otherSlots;
             for (const auto& sl : info.slots) {
                 if (isValidIdentSv(sl.srcExpr)) {
-                    localSlotByteOff[sl.srcExpr] = sl.byteOff;
+                    if (!localSlotByteOff.emplace(sl.srcExpr, sl.byteOff).second) {
+                        dupLocalSource = true;
+                        break;
+                    }
                 } else if (auto fr = parseP13ArrayRef(sl.srcExpr, /*allowFrame=*/true, /*allow2D=*/false);
                            fr && fr->prefix.starts_with("frame.grh_locals_")) {
                     if (framePrefix.empty()) framePrefix = fr->prefix;
@@ -619,6 +615,7 @@ inline bool runPack72DirectDpiPass(std::vector<emit::ModelFunction>& functions,
                     otherSlots.push_back(sl);
                 }
             }
+            if (dupLocalSource || mixedFramePrefix) continue;
 
             // Parse all local `_BitInt(72)` record statements in `fn1` matching `localSlotByteOff`!
             std::unordered_map<std::string, ParsedBitInt72Rec> localRecs;
@@ -774,6 +771,14 @@ inline bool runPack72DirectDpiPass(std::vector<emit::ModelFunction>& functions,
             // Build replacement for `info.asmStmtIdx`: copy any remaining non-rewritten slots directly into `dstPtrName`!
             std::string asmRep;
             asmRep.reserve(1024);
+            auto emitBitInt72Copy = [&](const std::string& expr, std::size_t bo, const char* indent) {
+                asmRep += std::string(indent) + "{ const unsigned _BitInt(72) grh_v = static_cast<unsigned _BitInt(72)>(" +
+                          expr + "); if constexpr (std::endian::native == std::endian::little) { __builtin_memcpy(" +
+                          dstPtrName + " + " + std::to_string(bo) +
+                          "U, &grh_v, 9U); } else { for (unsigned grh_b = 0U; grh_b < 9U; ++grh_b) " +
+                          dstPtrName + "[" + std::to_string(bo) +
+                          "U + grh_b] = static_cast<std::uint8_t>(grh_v >> (grh_b * 8U)); } }\n";
+            };
             if (canFuseCrossSegment) {
                 const std::size_t M = frameIdxToByteOff.size();
                 asmRep += "if constexpr (std::endian::native == std::endian::little && sizeof(" +
@@ -783,29 +788,21 @@ inline bool runPack72DirectDpiPass(std::vector<emit::ModelFunction>& functions,
                           std::to_string(M * 9U) + "U);\n";
                 asmRep += "} else {\n";
                 for (const auto& [fi, bo] : frameIdxToByteOff) {
-                    asmRep += "    { const unsigned _BitInt(72) grh_v = static_cast<unsigned _BitInt(72)>(" +
-                              framePrefix + "[" + std::to_string(fi) + "]); __builtin_memcpy(" +
-                              dstPtrName + " + " + std::to_string(bo) + "U, &grh_v, 9U); }\n";
+                    emitBitInt72Copy(framePrefix + "[" + std::to_string(fi) + "]", bo, "    ");
                 }
                 asmRep += "}\n";
             } else {
                 for (const auto& [fi, bo] : frameIdxToByteOff) {
-                    asmRep += "{ const unsigned _BitInt(72) grh_v = static_cast<unsigned _BitInt(72)>(" +
-                              framePrefix + "[" + std::to_string(fi) + "]); __builtin_memcpy(" +
-                              dstPtrName + " + " + std::to_string(bo) + "U, &grh_v, 9U); }\n";
+                    emitBitInt72Copy(framePrefix + "[" + std::to_string(fi) + "]", bo, "");
                 }
             }
             for (const auto& sl : info.slots) {
                 if (isValidIdentSv(sl.srcExpr) && !localRecs.contains(sl.srcExpr)) {
-                    asmRep += "{ const unsigned _BitInt(72) grh_v = static_cast<unsigned _BitInt(72)>(" +
-                              sl.srcExpr + "); __builtin_memcpy(" + dstPtrName + " + " +
-                              std::to_string(sl.byteOff) + "U, &grh_v, 9U); }\n";
+                    emitBitInt72Copy(sl.srcExpr, sl.byteOff, "");
                 }
             }
             for (const auto& sl : otherSlots) {
-                asmRep += "{ const unsigned _BitInt(72) grh_v = static_cast<unsigned _BitInt(72)>(" +
-                          sl.srcExpr + "); __builtin_memcpy(" + dstPtrName + " + " +
-                          std::to_string(sl.byteOff) + "U, &grh_v, 9U); }\n";
+                emitBitInt72Copy(sl.srcExpr, sl.byteOff, "");
             }
 
             if (hoistIdx == info.asmStmtIdx) {
@@ -846,7 +843,7 @@ inline bool runPack72DirectDpiPass(std::vector<emit::ModelFunction>& functions,
 //   followed immediately by `dpiPack<B>(<argVar>, <tmpVar>);` -> pack directly into `<argVar>.data()`!
 inline bool runPack56DirectDpiElimPass(std::vector<emit::ModelStatement>& stmts,
                                        ArrayLoopOptStats& stats) {
-    if (!p13EnvEnabled("GRHSIM_PROGSYNTH_P13_PACK72", true)) return false;
+    if (!core::generationFlag("progsynth-p13-pack72", true)) return false;
 
     bool anyChanged = false;
     std::unordered_set<std::string> deadVars;
@@ -1177,7 +1174,7 @@ inline std::optional<UnpackLane> parseUnpackLaneStmt(const emit::ModelStatement&
 inline bool runDecodeMultiMaskUnpackPass(std::vector<emit::ModelStatement>& stmts,
                                          ArrayLoopOptStats& stats,
                                          std::size_t& uid) {
-    if (!p13EnvEnabled("GRHSIM_PROGSYNTH_P13_UNPACK", true)) return false;
+    if (!core::generationFlag("progsynth-p13-unpack", true)) return false;
 
     const auto depths = computeBraceDepths(stmts);
     bool anyChanged = false;
@@ -1623,7 +1620,11 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
 
         // Every leaf must be a single-use `andMap` entry `hit_p = valid_p & eq_p` (either operand order),
         // where `eq_p` is a single-use `eqMap` entry `tag_p == queryExpr` with ONE shared `queryExpr`!
-        std::vector<std::pair<std::string, std::string>> eqPairs; // (op0, op1) resolved
+        struct ResolvedOp {
+            std::string expr;
+            std::size_t defStmt = 0;
+        };
+        std::vector<std::pair<ResolvedOp, ResolvedOp>> eqPairs; // (op0, op1) resolved with def stmt
         std::vector<std::string> validExprs;
         std::size_t firstStmt = rootStmt;
         std::size_t firstEqStmt = rootStmt;
@@ -1653,29 +1654,35 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
             firstStmt = std::min(firstStmt, eqDef.stmtIdx);
             firstEqStmt = std::min(firstEqStmt, eqDef.stmtIdx);
 
-            auto resolveLoad = [&](const std::string& tok) -> std::string {
+            auto resolveLoad = [&](const std::string& tok, std::size_t useStmt) -> ResolvedOp {
                 if (const auto itL = loadMap.find(tok); itL != loadMap.end() && isSsa(tok)) {
                     firstStmt = std::min(firstStmt, itL->second.second);
                     if (isSingleUse(tok)) {
                         dStmts.push_back(itL->second.second);
                         dVars.push_back(tok);
                     }
-                    return itL->second.first;
+                    return {itL->second.first, itL->second.second};
                 }
-                return tok;
+                return {tok, useStmt};
             };
-            eqPairs.emplace_back(resolveLoad(eqDef.a), resolveLoad(eqDef.b));
-            validExprs.push_back(resolveLoad(valRaw));
+            eqPairs.emplace_back(resolveLoad(eqDef.a, eqDef.stmtIdx), resolveLoad(eqDef.b, eqDef.stmtIdx));
+            auto rv = resolveLoad(valRaw, itA->second.stmtIdx);
+            if (rv.defStmt < itA->second.stmtIdx &&
+                writeIdx.hasWriteInOpenRange(rv.expr, rv.defStmt, itA->second.stmtIdx)) {
+                ok = false;
+                break;
+            }
+            validExprs.push_back(std::move(rv.expr));
         }
         if (!ok) continue;
 
         // Identify the common `queryExpr` shared by ALL `eqPairs`!
         std::string queryExpr;
-        const std::string cand0 = eqPairs[0].first;
-        const std::string cand1 = eqPairs[0].second;
+        const std::string& cand0 = eqPairs[0].first.expr;
+        const std::string& cand1 = eqPairs[0].second.expr;
         auto checkCand = [&](const std::string& cand) -> bool {
             for (const auto& [x, y] : eqPairs) {
-                if (x != cand && y != cand) return false;
+                if (x.expr != cand && y.expr != cand) return false;
             }
             return true;
         };
@@ -1685,11 +1692,19 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
 
         std::vector<std::string> tags;
         tags.reserve(eqPairs.size());
+        std::size_t queryEarliestStmt = firstEqStmt;
         for (const auto& [x, y] : eqPairs) {
-            tags.push_back(x == queryExpr ? y : x);
+            const auto& qOp = (x.expr == queryExpr) ? x : y;
+            const auto& tOp = (x.expr == queryExpr) ? y : x;
+            queryEarliestStmt = std::min(queryEarliestStmt, qOp.defStmt);
+            if (tOp.defStmt < rootStmt && writeIdx.hasWriteInOpenRange(tOp.expr, tOp.defStmt, rootStmt)) {
+                ok = false;
+                break;
+            }
+            tags.push_back(tOp.expr);
         }
-        // Check zero intervening writes to queryExpr AFTER its first comparison `firstEqStmt` up to `rootStmt`!
-        if (writeIdx.hasWriteInOpenRange(queryExpr, firstEqStmt, rootStmt)) continue;
+        if (!ok) continue;
+        if (writeIdx.hasWriteInOpenRange(queryExpr, queryEarliestStmt, rootStmt)) continue;
 
         queries.push_back(CamQuery{
             rootVar, rootStmt, firstStmt, std::move(queryExpr),
@@ -1767,9 +1782,15 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
         hoist += "using " + sTy + " = char __attribute__((vector_size(" + std::to_string(vecW) + ")));\n";
         hoist += "const " + vTy + " " + vZeroName + "{};\n";
         if (contigTags) {
-            hoist += vTy + " " + vTagsName + "{}; if constexpr (sizeof(" + tags[0] + ") == 1U) "
+            hoist += vTy + " " + vTagsName + "{}; if constexpr (sizeof(" + tags[0] + ") == 1U) { "
                      "__builtin_memcpy(&" + vTagsName + ", &" + contigTags->prefix + "[" +
-                     std::to_string(contigTags->index) + "], " + std::to_string(P) + "U);\n";
+                     std::to_string(contigTags->index) + "], " + std::to_string(P) + "U); } else { " +
+                     vTagsName + " = " + vTy + "{";
+            for (std::size_t k = 0; k < vecW; ++k) {
+                if (k) hoist += ", ";
+                hoist += (k < P) ? ("static_cast<std::uint8_t>(" + tags[k] + ")") : "0U";
+            }
+            hoist += "}; }\n";
         } else {
             hoist += "const " + vTy + " " + vTagsName + " = {";
             for (std::size_t k = 0; k < vecW; ++k) {
@@ -1779,9 +1800,15 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
             hoist += "};\n";
         }
         if (contigValids) {
-            hoist += vTy + " " + vVal1Name + "{}; if constexpr (sizeof(" + valids[0] + ") == 1U) "
+            hoist += vTy + " " + vVal1Name + "{}; if constexpr (sizeof(" + valids[0] + ") == 1U) { "
                      "__builtin_memcpy(&" + vVal1Name + ", &" + contigValids->prefix + "[" +
-                     std::to_string(contigValids->index) + "], " + std::to_string(P) + "U);\n";
+                     std::to_string(contigValids->index) + "], " + std::to_string(P) + "U); } else { " +
+                     vVal1Name + " = " + vTy + "{";
+            for (std::size_t k = 0; k < vecW; ++k) {
+                if (k) hoist += ", ";
+                hoist += (k < P) ? ("static_cast<std::uint8_t>(" + valids[k] + ")") : "0U";
+            }
+            hoist += "}; }\n";
             hoist += vVal1Name + " = " + vVal1Name + " & static_cast<std::uint8_t>(1U);\n";
         } else {
             hoist += "const " + vTy + " " + vVal1Name + " = {";
@@ -1929,15 +1956,25 @@ inline bool runCamModeBPass(std::vector<emit::ModelStatement>& stmts,
         if (!eqOp || eqOp->op != '=' || !isSingleUse(eqOp->lhs)) return std::nullopt;
 
         std::vector<std::size_t> hoistLoads;
+        std::vector<std::string> hoistRhsPrefixes;
         std::size_t cur = s0 + 1;
         while (cur < stmts.size() && stmts[cur].code.empty()) ++cur;
-        // Allow an intervening `const auto grh_load_* = <arr[idx]>;` right before `ve_k`!
         while (cur < stmts.size() && depths[cur] == 0) {
             const auto ls = splitLinesTrimmed(stmts[cur].code);
-            if (ls.size() == 1 && ls[0].starts_with("const auto ") && ls[0].find(" = ") != std::string_view::npos) {
-                hoistLoads.push_back(cur);
-                ++cur;
-                continue;
+            if (ls.size() == 1 && ls[0].starts_with("const auto ") && ls[0].ends_with(";")) {
+                const auto eq = ls[0].find(" = ");
+                if (eq != std::string_view::npos) {
+                    const auto lhsId = trimSv(ls[0].substr(11, eq - 11));
+                    const auto rhsExpr = trimSv(ls[0].substr(eq + 3, ls[0].size() - eq - 4));
+                    if (isValidIdentSv(lhsId)) {
+                        if (auto ref = parseP13ArrayRef(rhsExpr, /*allowFrame=*/true, /*allow2D=*/true)) {
+                            hoistLoads.push_back(cur);
+                            hoistRhsPrefixes.push_back(std::move(ref->prefix));
+                            ++cur;
+                            continue;
+                        }
+                    }
+                }
             }
             break;
         }
@@ -1994,12 +2031,14 @@ inline bool runCamModeBPass(std::vector<emit::ModelStatement>& stmts,
             return std::nullopt;
         }
 
-        // Reject if any input directly references `dstRef->prefix` (prevents aliasing on contiguous store!)
         auto touchesDst = [&](const std::string& e) {
             return e.find(dstRef->prefix) != std::string::npos;
         };
         if (touchesDst(eqOp->a) || touchesDst(eqOp->b) || touchesDst(validExpr) || touchesDst(enableExpr))
             return std::nullopt;
+        for (const auto& hp : hoistRhsPrefixes) {
+            if (touchesDst(hp)) return std::nullopt;
+        }
 
         return ModeBLane{
             s0, cur, eqOp->a, eqOp->b, std::move(validExpr), std::move(enableExpr),
@@ -2144,7 +2183,7 @@ inline bool runCamModeBPass(std::vector<emit::ModelStatement>& stmts,
 inline bool runCamSimdPass(std::vector<emit::ModelStatement>& stmts,
                            ArrayLoopOptStats& stats,
                            std::size_t& uid) {
-    if (!p13EnvEnabled("GRHSIM_PROGSYNTH_P13_CAM", true)) return false;
+    if (!core::generationFlag("progsynth-p13-cam", true)) return false;
     bool changed = false;
     if (runCamModeAPass(stmts, stats, uid)) changed = true;
     if (runCamModeBPass(stmts, stats, uid)) changed = true;
@@ -2165,7 +2204,7 @@ inline bool runCamSimdPass(std::vector<emit::ModelStatement>& stmts,
 inline bool runFrameDotOrPass(std::vector<emit::ModelStatement>& stmts,
                               ArrayLoopOptStats& stats,
                               std::size_t& uid) {
-    if (!p13EnvEnabled("GRHSIM_PROGSYNTH_P13_FRAME_DOTOR", true)) return false;
+    if (!core::generationFlag("progsynth-p13-frame-dotor", true)) return false;
 
     const auto depths = computeBraceDepths(stmts);
     const auto idCounts = countAllIdentsP13(stmts);
@@ -2225,15 +2264,69 @@ inline bool runFrameDotOrPass(std::vector<emit::ModelStatement>& stmts,
         const std::string lhsStr(lhs);
         ++defCounts[lhsStr];
 
+        auto isTopLevelBoolExpr = [](std::string_view e) -> bool {
+            e = stripOuterParens(e);
+            if (e.empty()) return false;
+            auto hasTopLevelOp = [](std::string_view sv, std::string_view op, std::size_t& posOut) -> bool {
+                int depth = 0;
+                for (std::size_t k = 0; k + op.size() <= sv.size(); ++k) {
+                    const char c = sv[k];
+                    if (c == '(' || c == '[') ++depth;
+                    else if (c == ')' || c == ']') { if (--depth < 0) return false; }
+                    else if (depth == 0 && sv.substr(k, op.size()) == op) {
+                        posOut = k;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto hasAnyTopLevelNonCmpOp = [](std::string_view sv) -> bool {
+                int depth = 0;
+                for (std::size_t k = 0; k < sv.size(); ++k) {
+                    const char c = sv[k];
+                    if (c == '(' || c == '[') ++depth;
+                    else if (c == ')' || c == ']') { if (--depth < 0) return true; }
+                    else if (depth == 0) {
+                        if (c == '|' || c == '&' || c == '^' || c == '+' || c == '-' || c == '*' || c == '/' || c == '?' || c == ':')
+                            return true;
+                    }
+                }
+                return depth != 0;
+            };
+            if (e.starts_with("!(") && e.ends_with(")")) {
+                int depth = 0;
+                bool wrapsAll = true;
+                for (std::size_t k = 1; k + 1 < e.size(); ++k) {
+                    if (e[k] == '(') ++depth;
+                    else if (e[k] == ')') { --depth; if (depth == 0) { wrapsAll = false; break; } }
+                }
+                if (wrapsAll) return true;
+            }
+            if (e.ends_with(" & 0x1ULL") || e.ends_with(" & 1U") || e.ends_with(" & 1ULL")) {
+                const auto amp = e.rfind(" & ");
+                const auto lhsPart = trimSv(e.substr(0, amp));
+                int depth = 0;
+                bool okAnd = !lhsPart.empty();
+                for (char c : lhsPart) {
+                    if (c == '(' || c == '[') ++depth;
+                    else if (c == ')' || c == ']') { if (--depth < 0) { okAnd = false; break; } }
+                    else if (depth == 0 && (c == '|' || c == '^' || c == '?' || c == ':')) { okAnd = false; break; }
+                }
+                if (okAnd && depth == 0) return true;
+            }
+            std::size_t pos = 0;
+            if ((hasTopLevelOp(e, " != ", pos) || hasTopLevelOp(e, " == ", pos)) && !hasAnyTopLevelNonCmpOp(e)) {
+                return true;
+            }
+            return false;
+        };
+
         // Track SSA variables proven to hold strictly {0, 1}
         constexpr std::string_view kU8Cast = "static_cast<std::uint8_t>(";
         if (!rhs.starts_with(kU8Cast) || !rhs.ends_with(")")) continue;
         auto inner = stripOuterParens(rhs.substr(kU8Cast.size(), rhs.size() - kU8Cast.size() - 1));
 
-        if (inner.find(" != 0") != std::string_view::npos ||
-            inner.find(" == ") != std::string_view::npos ||
-            inner.starts_with("!(") ||
-            inner.ends_with("& 0x1ULL")) {
+        if (isTopLevelBoolExpr(inner)) {
             provenBoolVars.insert(lhsStr);
         }
 
@@ -2247,9 +2340,8 @@ inline bool runFrameDotOrPass(std::vector<emit::ModelStatement>& stmts,
                 const auto dExpr = trimSv(inner.substr(mid + kGateMid.size(), inner.size() - mid - kGateMid.size() - 1));
                 if (!cExpr.empty() && !dExpr.empty()) {
                     // STRICT Z3 E4.2 + NEG-4 SOUNDNESS CHECK:
-                    // Accept ONLY if `cExpr` is inline `(<x> != 0)` OR a proven boolean `{0,1}` variable!
                     auto cStrip = stripOuterParens(cExpr);
-                    if (cStrip.ends_with(" != 0")) {
+                    if (cStrip.ends_with(" != 0") && isTopLevelBoolExpr(cStrip)) {
                         const auto selExpr = trimSv(cStrip.substr(0, cStrip.size() - 5));
                         if (!selExpr.empty()) {
                             boolGates[lhsStr] = BoolGateInfo{std::string(selExpr), std::string(dExpr), true, i};
@@ -2432,21 +2524,24 @@ inline bool runFrameDotOrPass(std::vector<emit::ModelStatement>& stmts,
         rep += "{\n";
 
         if (isRawAnd && N == 8U) {
-            // TRUE 8-byte SWAR `uint64_t` path (`E4.1` + `E4.4`)!
             const auto cs = checkContigRange(terms, 0, 8, true);
             const auto cd = checkContigRange(terms, 0, 8, false);
             rep += "std::uint64_t sw_s = 0ULL, sw_d = 0ULL;\n";
             if (cs) {
-                rep += "if constexpr (sizeof(" + terms[0].sel + ") == 1U) __builtin_memcpy(&sw_s, &" +
-                       cs->prefix + "[" + std::to_string(cs->index) + "], 8U);\n";
+                rep += "if constexpr (sizeof(" + terms[0].sel + ") == 1U) { __builtin_memcpy(&sw_s, &" +
+                       cs->prefix + "[" + std::to_string(cs->index) + "], 8U); } else { const std::uint8_t sa[8] = {";
+                for (std::size_t k = 0; k < 8; ++k) { if (k) rep += ","; rep += "static_cast<std::uint8_t>(" + terms[k].sel + ")"; }
+                rep += "}; __builtin_memcpy(&sw_s, sa, 8U); }\n";
             } else {
                 rep += "const std::uint8_t sa[8] = {";
                 for (std::size_t k = 0; k < 8; ++k) { if (k) rep += ","; rep += "static_cast<std::uint8_t>(" + terms[k].sel + ")"; }
                 rep += "}; __builtin_memcpy(&sw_s, sa, 8U);\n";
             }
             if (cd) {
-                rep += "if constexpr (sizeof(" + terms[0].data + ") == 1U) __builtin_memcpy(&sw_d, &" +
-                       cd->prefix + "[" + std::to_string(cd->index) + "], 8U);\n";
+                rep += "if constexpr (sizeof(" + terms[0].data + ") == 1U) { __builtin_memcpy(&sw_d, &" +
+                       cd->prefix + "[" + std::to_string(cd->index) + "], 8U); } else { const std::uint8_t da[8] = {";
+                for (std::size_t k = 0; k < 8; ++k) { if (k) rep += ","; rep += "static_cast<std::uint8_t>(" + terms[k].data + ")"; }
+                rep += "}; __builtin_memcpy(&sw_d, da, 8U); }\n";
             } else {
                 rep += "const std::uint8_t da[8] = {";
                 for (std::size_t k = 0; k < 8; ++k) { if (k) rep += ","; rep += "static_cast<std::uint8_t>(" + terms[k].data + ")"; }
@@ -2469,19 +2564,27 @@ inline bool runFrameDotOrPass(std::vector<emit::ModelStatement>& stmts,
                 const auto cd = checkContigRange(terms, off, cw, false);
                 rep += "{\n";
                 if (cs) {
-                    rep += "V vs{}; if constexpr (sizeof(" + terms[off].sel + ") == 1U) __builtin_memcpy(&vs, &" +
-                           cs->prefix + "[" + std::to_string(cs->index) + "], " + std::to_string(cw) + "U);\n";
+                    rep += "V vs{}; if constexpr (sizeof(" + terms[off].sel + ") == 1U) { __builtin_memcpy(&vs, &" +
+                           cs->prefix + "[" + std::to_string(cs->index) + "], " + std::to_string(cw) +
+                           "U); } else { vs = V{";
                 } else {
                     rep += "const V vs = {";
+                }
+                for (std::size_t lane = 0; lane < cw; ++lane) {
+                    if (lane) rep += ",";
+                    rep += "static_cast<std::uint8_t>(" + terms[off + lane].sel;
+                    rep += isBoolGated ? " != 0)" : ")";
+                }
+                rep += cs ? "}; }\n" : "};\n";
+                if (cd) {
+                    rep += "V vd{}; if constexpr (sizeof(" + terms[off].data + ") == 1U) { __builtin_memcpy(&vd, &" +
+                           cd->prefix + "[" + std::to_string(cd->index) + "], " + std::to_string(cw) +
+                           "U); } else { vd = V{";
                     for (std::size_t k = 0; k < vecW; ++k) {
                         if (k) rep += ",";
-                        rep += (k < cw) ? ("static_cast<std::uint8_t>(" + terms[off + k].sel + ")") : "0U";
+                        rep += (k < cw) ? ("static_cast<std::uint8_t>(" + terms[off + k].data + ")") : "0U";
                     }
-                    rep += "};\n";
-                }
-                if (cd) {
-                    rep += "V vd{}; if constexpr (sizeof(" + terms[off].data + ") == 1U) __builtin_memcpy(&vd, &" +
-                           cd->prefix + "[" + std::to_string(cd->index) + "], " + std::to_string(cw) + "U);\n";
+                    rep += "}; }\n";
                 } else {
                     rep += "const V vd = {";
                     for (std::size_t k = 0; k < vecW; ++k) {

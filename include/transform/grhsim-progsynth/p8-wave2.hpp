@@ -218,7 +218,7 @@ inline std::string emitNzMask32Lambda() {
     return "[](const std::uint8_t* __restrict__ p) -> std::uint32_t {\n"
            "#if defined(__AVX2__)\n"
            "    using V32 = std::uint8_t __attribute__((vector_size(32)));\n"
-           "    using S32 = std::int8_t __attribute__((vector_size(32)));\n"
+           "    using S32 = char __attribute__((vector_size(32)));\n"
            "    V32 v; __builtin_memcpy(&v, p, 32);\n"
            "    const S32 m = __builtin_bit_cast(S32, static_cast<V32>(v != V32{}));\n"
            "    return static_cast<std::uint32_t>(__builtin_ia32_pmovmskb256(m));\n"
@@ -249,7 +249,7 @@ inline std::string emitNzMaskNExpr(const std::string& ptrExpr, std::size_t n) {
     if (off + 16U <= n) {
         code += "    {\n#if defined(__SSE2__)\n"
                 "        using V16 = std::uint8_t __attribute__((vector_size(16)));\n"
-                "        using S16 = std::int8_t __attribute__((vector_size(16)));\n"
+                "        using S16 = char __attribute__((vector_size(16)));\n"
                 "        V16 v; __builtin_memcpy(&v, p + " + std::to_string(off) + "U, 16);\n"
                 "        const S16 sm = __builtin_bit_cast(S16, static_cast<V16>(v != V16{}));\n"
                 "        m |= (static_cast<std::uint64_t>(static_cast<std::uint32_t>(__builtin_ia32_pmovmskb128(sm))) << " + std::to_string(off) + "U);\n"
@@ -413,7 +413,7 @@ inline std::string emitInlineDotOrExpr(const AffineByteRef& selBase,
 inline bool runDotOrAndIndexedSelectPass(std::vector<emit::ModelStatement>& stmts,
                                          ArrayLoopOptStats& stats,
                                          std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P82_DOTOR", true)) return false;
+    if (!core::generationFlag("progsynth-p82-dotor", true)) return false;
     if (stmts.size() < 32) return false;
 
     // Fast reject if function has fewer than 15 byte-OR statements.
@@ -951,7 +951,7 @@ inline bool runDotOrAndIndexedSelectPass(std::vector<emit::ModelStatement>& stmt
                 std::vector<std::uint32_t> tblOffs;
                 if (selContig && !dataPiecewise && !dataRefs.empty() &&
                     dataRefs[0].baseExpr.empty() &&
-                    progsynthEnvEnabled("GRHSIM_PROGSYNTH_P10_DOTOR_TABLE", true)) {
+                    core::generationFlag("progsynth-p10-dotor-table", true)) {
                     tblArr = dataRefs[0].arrayPrefix;
                     tblOffs.reserve(dataRefs.size());
                     dataTable = true;
@@ -1233,7 +1233,7 @@ struct Prio8OutLane {
 inline bool runPriorityTreePass(std::vector<emit::ModelStatement>& stmts,
                                 ArrayLoopOptStats& stats,
                                 std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P82_PRIO", true)) return false;
+    if (!core::generationFlag("progsynth-p82-prio", true)) return false;
     if (stmts.size() < 64) return false;
 
     std::size_t unpredCount = 0;
@@ -2012,7 +2012,7 @@ inline std::optional<CrossbarPair> parseCrossbarPair(std::string_view s0, std::s
 inline bool runAffineCrossbar3Pass(std::vector<emit::ModelStatement>& stmts,
                                    ArrayLoopOptStats& stats,
                                    std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_CROSSBAR", true)) return false;
+    if (!core::generationFlag("progsynth-p8-crossbar", true)) return false;
     if (stmts.size() < 16) return false;
 
     bool hasHint = false;

@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "shape-internal.hpp"
 #include "../constant_index.hpp"
 #include "../grhsim-partition/shape-decisions.hpp"
@@ -2838,6 +2839,8 @@ std::string storageCellName(std::string_view prefix, std::size_t pool, std::size
 void declareStoragePool(Shape& shape, std::string_view prefix, std::size_t id,
                         const std::string& type, std::size_t cells, bool fillElements, bool align64) {
     const auto name = std::string(prefix) + number(id);
+    if (type == "std::uint8_t") shape.bytePools.insert(name);
+    else if (type.starts_with("std::array<std::uint8_t,")) shape.bytePools.insert(name + "[]");
     shape.members.push_back((align64 ? "alignas(64) " : "") + std::string("std::array<") + type + ", " +
                             number(cells) + "> " + name + "{};");
     // Private arrays are flat. Filling the outer pool with {} would create
@@ -2862,14 +2865,13 @@ void nameModel(Shape& shape, std::string_view publicTop) {
     const auto root = identifier(publicTop);
     shape.className = "GrhSIM_" + root;
     shape.fileStem = "grhsim_" + root;
-    const auto* waveform = std::getenv("WOLVRIX_GRHSIM_WAVEFORM");
-    shape.waveform = waveform && std::string_view(waveform) == "1";
+    shape.waveform = core::generationFlag("waveform");
 }
 
 bool traceVisible(const LogicalType& type, std::string_view name, bool memory) {
     if (type.kind != ValueType::Logic) return true;
     if (name.empty() && type.width <= 4096 && type.shape.empty()) return true;
-    const auto* limits = std::getenv("WOLVRIX_GRHSIM_TRACE_LIMITS");
+    const auto* limits = core::generationOption("trace-limits");
     if (!limits) return true;
     if (std::string_view(limits) == "mixed" && !memory) return type.leafWidth() <= 4096;
     if (!memory && (name.starts_with('_') || name.find("$_") != name.npos)) return false;

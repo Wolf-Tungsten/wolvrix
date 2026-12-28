@@ -121,7 +121,7 @@ inline std::size_t countWholeIdentInStmts(const std::vector<emit::ModelStatement
 inline bool runBitIntDynamicBitExtractPass(std::vector<emit::ModelStatement>& stmts,
                                            ArrayLoopOptStats& stats,
                                            std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P10_BITINT_EXTRACT", true)) return false;
+    if (!core::generationFlag("progsynth-p10-bitint-extract", true)) return false;
     if (stmts.size() < 2) return false;
 
     bool hasHint = false;
@@ -235,10 +235,11 @@ inline bool runBitIntDynamicBitExtractPass(std::vector<emit::ModelStatement>& st
 
         const std::string bi = "grh_ps_bi_" + std::to_string(uid++);
         std::string repl = "{\n"
-            "const std::uint32_t " + bi + " = static_cast<std::uint32_t>(" + std::string(idxExpr) + ");\n" +
-            std::string(outLhs) + " = (" + bi + " < " + wStr + "U)\n"
+            "const auto " + bi + "_raw = (" + std::string(idxExpr) + ");\n" +
+            "const std::uint64_t " + bi + "_u64 = static_cast<std::uint64_t>(" + bi + "_raw);\n" +
+            std::string(outLhs) + " = (" + bi + "_u64 < " + wStr + "ULL)\n"
             "    ? static_cast<std::uint8_t>((grh_runtime::loadBitIntLimb(" + std::string(srcExpr) +
-            ", static_cast<std::size_t>((" + bi + " >> 6U) * 8U)) >> (" + bi + " & 63U)) & 1ULL)\n"
+            ", static_cast<std::size_t>((static_cast<std::uint32_t>(" + bi + "_u64) >> 6U) * 8U)) >> (static_cast<std::uint32_t>(" + bi + "_u64) & 63U)) & 1ULL)\n"
             "    : static_cast<std::uint8_t>(0U);\n}";
 
         stmts[i].code.clear();
@@ -267,7 +268,7 @@ inline bool runBitIntDynamicBitExtractPass(std::vector<emit::ModelStatement>& st
 inline bool runArraySingleWriteBypassPass(std::vector<emit::ModelStatement>& stmts,
                                           ArrayLoopOptStats& stats,
                                           std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P10_ARR_BYPASS", true)) return false;
+    if (!core::generationFlag("progsynth-p10-arr-bypass", true)) return false;
     if (stmts.size() < 2) return false;
 
     bool hasHint = false;
@@ -433,7 +434,7 @@ inline bool runArraySingleWriteBypassPass(std::vector<emit::ModelStatement>& stm
 inline bool runSat2CounterBankPass(std::vector<emit::ModelStatement>& stmts,
                                    ArrayLoopOptStats& stats,
                                    std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P10_SAT2_BANK", true)) return false;
+    if (!core::generationFlag("progsynth-p10-sat2-bank", true)) return false;
     if (stmts.size() < 16) return false;
 
     std::size_t hint = 0;
@@ -681,8 +682,8 @@ inline bool runSat2CounterBankPass(std::vector<emit::ModelStatement>& stmts,
                     "#if defined(__AVX2__)\n"
                     "    using V32 = std::uint8_t __attribute__((vector_size(32)));\n"
                     "    using V16 = std::uint8_t __attribute__((vector_size(16)));\n"
-                    "    using S32 = std::int8_t __attribute__((vector_size(32)));\n"
-                    "    using S16 = std::int8_t __attribute__((vector_size(16)));\n"
+                    "    using S32 = char __attribute__((vector_size(32)));\n"
+                    "    using S16 = char __attribute__((vector_size(16)));\n"
                     "    V16 vr; __builtin_memcpy(&vr, " + pfx + "_rp + idx, 16);\n"
                     "    V32 vdi; __builtin_memcpy(&vdi, " + pfx + "_dp + idx * 2U, 32);\n"
                     "    const std::uint32_t mr = static_cast<std::uint32_t>(__builtin_ia32_pmovmskb128(__builtin_bit_cast(S16, static_cast<V16>(vr != V16{}))));\n"

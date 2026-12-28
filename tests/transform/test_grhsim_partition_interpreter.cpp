@@ -1061,7 +1061,7 @@ struct EventTwoLayerFixture {
         schedule.eventContract = contract;
         schedule.cones = staged::classifyCones(graph, 1, false, {}, true);
         staged::coarsenGraph(graph, schedule, 1);
-        staged::partitionGraph(graph, schedule, 1, nullptr, {}, ownership);
+        staged::partitionGraph(graph, schedule, 1, {}, ownership);
         const auto verification = staged::verifyScheduleEvents(graph, schedule);
         require(verification.diagnostics.empty(),
                 verification.diagnostics.empty() ? "" : verification.diagnostics.front());
@@ -3410,26 +3410,17 @@ void testCheckpoint(const std::filesystem::path& path, const std::filesystem::pa
 
 int main(int argc, char** argv) {
     try {
-        if (const auto* work = std::getenv("WOLVRIX_GRHSIM_EVENT_MODEL_WORK")) {
-            eventModelWork = work;
-        }
-        if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_EVENT_PACKING_TEST")) {
-            require(!eventModelWork.empty(), "Missing event packing work directory");
-            testEventPacking();
-        } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_EVENT_CONTRACT_TEST")) {
-            require(!eventModelWork.empty(), "Missing event contraction work directory");
-            testEventContraction();
-        } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_SEGMENTATION_TEST")) {
-            require(!eventModelWork.empty(), "Missing segmentation work directory");
-            testSegmentation();
-        } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_STRING_CONSTANTS_TEST")) {
-            require(!eventModelWork.empty(), "Missing string constants work directory");
-            testStringConstants();
-        } else if (argc == 1 && std::getenv("WOLVRIX_GRHSIM_MIXED_DECODER_TEST")) {
-            require(!eventModelWork.empty(), "Missing mixed decoder work directory");
-            testMixedDecoders();
-        } else if (argc == 1 && !eventModelWork.empty()) {
-            testEventTwoLayerTiming();
+        if (argc == 4 && std::string_view(argv[1]) == "--scenario") {
+            const std::string_view scenario(argv[2]);
+            eventModelWork = argv[3];
+            require(!eventModelWork.empty(), "Missing scenario work directory");
+            if (scenario == "event-packing") testEventPacking();
+            else if (scenario == "event-contract") testEventContraction();
+            else if (scenario == "segmentation") testSegmentation();
+            else if (scenario == "string-constants") testStringConstants();
+            else if (scenario == "mixed-decoder") testMixedDecoders();
+            else if (scenario == "event-model") testEventTwoLayerTiming();
+            else throw std::invalid_argument("Unknown interpreter scenario");
         } else if (argc == 1) {
             testPartitionDuplicateConsumers();
             testPartitionDuplicateCapacity();
@@ -3451,7 +3442,7 @@ int main(int argc, char** argv) {
             else throw std::invalid_argument("invalid --checkpoint arguments");
         } else {
             throw std::invalid_argument(
-                "usage: grhsim-partition-interpreter-test [--checkpoint partition.json "
+                "usage: grhsim-partition-interpreter-test [--scenario NAME WORK | --checkpoint partition.json "
                 "[simplify.json | --simplify-checkpoint simplify.json]]");
         }
     } catch (const Unsupported& error) {

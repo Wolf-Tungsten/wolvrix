@@ -1,6 +1,7 @@
 #ifndef WOLVRIX_TRANSFORM_GRHSIM_PROGSYNTH_IDIOM_EMIT_HPP
 #define WOLVRIX_TRANSFORM_GRHSIM_PROGSYNTH_IDIOM_EMIT_HPP
 
+#include "core/generation_options.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -9,12 +10,6 @@
 #include <string_view>
 
 namespace wolvrix::lib::transform::progsynth {
-
-inline bool progsynthEnvEnabled(const char* name, bool defaultVal = true) noexcept {
-    const char* env = std::getenv(name);
-    if (!env || env[0] == '\0') return defaultVal;
-    return std::string_view(env) != "0";
-}
 
 // =============================================================================
 // P2.1c: Constant-LUT `oneHotMux` BMI1 / Algebraic Folding
@@ -32,7 +27,7 @@ inline std::optional<std::string> tryEmitFoldedOneHotMuxConst(
     std::span<const std::uint64_t> constValues,
     std::span<const std::string> constSpellings)
 {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_FOLD_ONEHOT_LUT", true)) return std::nullopt;
+    if (!core::generationFlag("progsynth-fold-onehot-lut", true)) return std::nullopt;
     if (constValues.empty() || selectWidth <= 0 || selectWidth > 64) return std::nullopt;
     const std::size_t n = constValues.size();
     const std::uint64_t selMask = selectWidth == 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << selectWidth) - 1ULL);
@@ -144,10 +139,6 @@ inline std::string emitSmallPriorityTernaryExpr(
 //     `-O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false`
 //     (full AVX2 + full SLP vectorization enabled, ZERO `-fno-slp-vectorize`!).
 //   - `kProgsynthRuntimeSource`: Emitted ONCE into `grhsim_<Top>_runtime.cpp`.
-//     Defines all 10 AVX-512 kernels with `__attribute__((target("avx512...")))`
-//     so they execute genuine Zen-4 ZMM instructions (`vpternlogd`, `vpermb`,
-//     `vptestmb`, `vpaddb`, `vpcmpuw`) regardless of whether `runtime.cpp` is
-//     compiled with `-mno-avx512f` or `-fno-slp-vectorize`!
 // =============================================================================
 inline constexpr std::string_view kProgsynthRuntimeHeader = R"PROGSYNTH(
 // --- grhsim-progsynth scalar/BMI1 inline helpers + out-of-line AVX-512 decls ---
@@ -529,25 +520,19 @@ inline void grh_progsynth_rev_copy_u8(
 )PROGSYNTH";
 
 inline constexpr std::string_view kProgsynthRuntimeSource = R"PROGSYNTH(
-// --- grhsim-progsynth Out-of-Line Zen-4 AVX-512 Kernel Definitions (compiled ONCE in runtime.cpp!) ---
+#include <bit>
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
 
-#if defined(__x86_64__) && (defined(__AVX512F__) || defined(__znver4__) || defined(__znver5__) || defined(GRHSIM_PROGSYNTH_AVX512_TARGET))
+#if defined(__x86_64__) && defined(__AVX512F__) && defined(__AVX512BW__) && \
+    defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512VBMI__)
 #define GRH_PS_HAVE_AVX512 1
-#if defined(__clang__) || defined(__GNUC__)
-#define GRH_PS_AVX512_FN __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi")))
-#else
-#define GRH_PS_AVX512_FN
-#endif
 #else
 #define GRH_PS_HAVE_AVX512 0
-#define GRH_PS_AVX512_FN
 #endif
 
 #if GRH_PS_HAVE_AVX512
-GRH_PS_AVX512_FN
 static inline std::uint8_t grh_progsynth_hreduce_or_u8_impl(__m512i v) noexcept {
     const __m256i lo256 = _mm512_castsi512_si256(v);
     const __m256i hi256 = _mm512_extracti64x4_epi64(v, 1);
@@ -564,7 +549,6 @@ static inline std::uint8_t grh_progsynth_hreduce_or_u8_impl(__m512i v) noexcept 
 }
 #endif
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_wide_byte_nz_mask(
     const void* __restrict__ base, std::size_t byteOffset, std::uint32_t count) noexcept {
     const auto* p = static_cast<const std::uint8_t*>(base) + byteOffset;
@@ -580,7 +564,6 @@ std::uint64_t grh_progsynth_wide_byte_nz_mask(
 #endif
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_load_perm_u8(
     const std::uint8_t* __restrict__ base,
     const std::uint8_t* __restrict__ perm,
@@ -611,7 +594,6 @@ void grh_progsynth_load_perm_u8(
     for (std::size_t i = 0; i < n; ++i) dst[i] = base[perm[i]];
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_mat_mux1h_u8(
     const std::uint8_t* __restrict__ sels,
     const std::uint8_t* __restrict__ mat,
@@ -649,7 +631,6 @@ void grh_progsynth_mat_mux1h_u8(
     }
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_mat_dot1b_u8(
     const std::uint8_t* __restrict__ sels,
     const std::uint8_t* __restrict__ mat,
@@ -688,7 +669,6 @@ void grh_progsynth_mat_dot1b_u8(
     for (std::size_t c = 0; c < numCols; ++c) out[c] &= 1U;
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_mat_shared_data_u8(
     const std::uint8_t* __restrict__ sharedData,
     const std::uint8_t* __restrict__ selsRowMajor,
@@ -741,7 +721,6 @@ void grh_progsynth_mat_shared_data_u8(
     }
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_popm_s1_u8(
     const std::uint8_t* const* __restrict__ rowPtrs,
     const std::uint8_t* __restrict__ sels,
@@ -778,7 +757,6 @@ void grh_progsynth_popm_s1_u8(
     }
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_popm_i2_u8(
     const std::uint8_t* const* __restrict__ rowPtrs,
     const std::uint8_t* __restrict__ sels0,
@@ -827,7 +805,6 @@ void grh_progsynth_popm_i2_u8(
     }
 }
 
-GRH_PS_AVX512_FN
 unsigned grh_progsynth_hist_bin_monotonic_u16(
     std::uint64_t x,
     std::uint16_t e0, std::uint16_t e1, std::uint16_t e2, std::uint16_t e3,
@@ -855,7 +832,6 @@ unsigned grh_progsynth_hist_bin_monotonic_u16(
     return numBins;
 }
 
-GRH_PS_AVX512_FN
 std::uint8_t grh_progsynth_seg_tile_or_u8(
     const std::uint8_t* __restrict__ sels,
     const std::uint8_t* __restrict__ data,
@@ -900,7 +876,6 @@ std::uint8_t grh_progsynth_seg_tile_or_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 std::uint8_t grh_progsynth_seg_tile_mask64_or_u8(
     std::uint64_t selMask,
     const std::uint8_t* __restrict__ data,
@@ -924,7 +899,6 @@ std::uint8_t grh_progsynth_seg_tile_mask64_or_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 static inline std::uint64_t grh_progsynth_en_mask64_impl(
     const std::uint8_t* __restrict__ en, std::size_t n) noexcept {
     if (n == 0U) return 0ULL;
@@ -940,7 +914,6 @@ static inline std::uint64_t grh_progsynth_en_mask64_impl(
 #endif
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_row_or_u8(
     const std::uint8_t* const* __restrict__ srcs1,
     std::size_t k1,
@@ -1004,7 +977,6 @@ void grh_progsynth_row_or_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_zero_u8(
     std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ en, std::size_t n) noexcept {
     const std::uint64_t em = grh_progsynth_en_mask64_impl(en, n);
@@ -1024,7 +996,6 @@ std::uint64_t grh_progsynth_masked_zero_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_zero_u16(
     std::uint16_t* __restrict__ dst, const std::uint8_t* __restrict__ en, std::size_t n) noexcept {
     std::uint64_t em = grh_progsynth_en_mask64_impl(en, n);
@@ -1038,7 +1009,6 @@ std::uint64_t grh_progsynth_masked_zero_u16(
     return chg;
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_zero_u32(
     std::uint32_t* __restrict__ dst, const std::uint8_t* __restrict__ en, std::size_t n) noexcept {
     std::uint64_t em = grh_progsynth_en_mask64_impl(en, n);
@@ -1052,7 +1022,6 @@ std::uint64_t grh_progsynth_masked_zero_u32(
     return chg;
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_zero_u64(
     std::uint64_t* __restrict__ dst, const std::uint8_t* __restrict__ en, std::size_t n) noexcept {
     std::uint64_t em = grh_progsynth_en_mask64_impl(en, n);
@@ -1066,7 +1035,6 @@ std::uint64_t grh_progsynth_masked_zero_u64(
     return chg;
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_copy_u8(
     std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint8_t* __restrict__ val, std::uint8_t valMask, std::size_t n) noexcept {
@@ -1091,7 +1059,6 @@ std::uint64_t grh_progsynth_masked_copy_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_copy_u16(
     std::uint16_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint16_t* __restrict__ val, std::uint16_t valMask, std::size_t n) noexcept {
@@ -1107,7 +1074,6 @@ std::uint64_t grh_progsynth_masked_copy_u16(
     return chg;
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_copy_u32(
     std::uint32_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint32_t* __restrict__ val, std::uint32_t valMask, std::size_t n) noexcept {
@@ -1123,7 +1089,6 @@ std::uint64_t grh_progsynth_masked_copy_u32(
     return chg;
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_copy_u64(
     std::uint64_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint64_t* __restrict__ val, std::uint64_t valMask, std::size_t n) noexcept {
@@ -1139,7 +1104,6 @@ std::uint64_t grh_progsynth_masked_copy_u64(
     return chg;
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_copy_mod8_u8(
     std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint8_t* __restrict__ val8, std::uint8_t valMask, std::size_t n) noexcept {
@@ -1166,7 +1130,6 @@ std::uint64_t grh_progsynth_masked_copy_mod8_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_masked_or_pair_u8(
     std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ oldSnap,
     const std::uint8_t* __restrict__ en, const std::uint8_t* __restrict__ pairSrc,
@@ -1187,7 +1150,6 @@ std::uint64_t grh_progsynth_masked_or_pair_u8(
 }
 
 template<class T>
-GRH_PS_AVX512_FN
 static inline std::uint64_t grh_progsynth_sparse_zero_k_impl(
     T* __restrict__ dst, const std::uint8_t* __restrict__ en, std::size_t n, std::size_t k) noexcept {
     std::uint64_t em = grh_progsynth_en_mask64_impl(en, n);
@@ -1208,7 +1170,6 @@ static inline std::uint64_t grh_progsynth_sparse_zero_k_impl(
 }
 
 template<class T>
-GRH_PS_AVX512_FN
 static inline std::uint64_t grh_progsynth_sparse_copy_k_impl(
     T* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const T* __restrict__ src, T valMask, std::size_t n, std::size_t k) noexcept {
@@ -1232,59 +1193,50 @@ static inline std::uint64_t grh_progsynth_sparse_copy_k_impl(
     return chg;
 }
 
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_sparse_zero_k_u8(
     std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     std::size_t n, std::size_t k) noexcept {
     return grh_progsynth_sparse_zero_k_impl(dst, en, n, k);
 }
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_sparse_zero_k_u16(
     std::uint16_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     std::size_t n, std::size_t k) noexcept {
     return grh_progsynth_sparse_zero_k_impl(dst, en, n, k);
 }
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_sparse_zero_k_u32(
     std::uint32_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     std::size_t n, std::size_t k) noexcept {
     return grh_progsynth_sparse_zero_k_impl(dst, en, n, k);
 }
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_sparse_zero_k_u64(
     std::uint64_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     std::size_t n, std::size_t k) noexcept {
     return grh_progsynth_sparse_zero_k_impl(dst, en, n, k);
 }
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_sparse_copy_k_u8(
     std::uint8_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint8_t* __restrict__ src, std::uint8_t valMask,
     std::size_t n, std::size_t k) noexcept {
     return grh_progsynth_sparse_copy_k_impl(dst, en, src, valMask, n, k);
 }
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_sparse_copy_k_u16(
     std::uint16_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint16_t* __restrict__ src, std::uint16_t valMask,
     std::size_t n, std::size_t k) noexcept {
     return grh_progsynth_sparse_copy_k_impl(dst, en, src, valMask, n, k);
 }
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_sparse_copy_k_u32(
     std::uint32_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint32_t* __restrict__ src, std::uint32_t valMask,
     std::size_t n, std::size_t k) noexcept {
     return grh_progsynth_sparse_copy_k_impl(dst, en, src, valMask, n, k);
 }
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_sparse_copy_k_u64(
     std::uint64_t* __restrict__ dst, const std::uint8_t* __restrict__ en,
     const std::uint64_t* __restrict__ src, std::uint64_t valMask,
     std::size_t n, std::size_t k) noexcept {
     return grh_progsynth_sparse_copy_k_impl(dst, en, src, valMask, n, k);
 }
-GRH_PS_AVX512_FN
 std::uint64_t grh_progsynth_en_mask64(
     const std::uint8_t* __restrict__ en, std::size_t n) noexcept {
     return grh_progsynth_en_mask64_impl(en, n);
@@ -1299,27 +1251,42 @@ static inline void grh_progsynth_pack56_table_impl(
     std::size_t n,
     std::uint8_t* __restrict__ dst) noexcept {
     if (n == 0U) return;
-    for (std::size_t i = 0; i + 1U < n; ++i) {
-        const auto& d = desc[i];
-        const std::uint64_t v =
-            static_cast<std::uint64_t>(s0[d.i0]) |
-            (static_cast<std::uint64_t>(s1[d.i1]) << 8U) |
-            (static_cast<std::uint64_t>(s0[d.i2]) << 24U) |
-            (static_cast<std::uint64_t>(s0[d.i3]) << 32U) |
-            (static_cast<std::uint64_t>(s0[d.i4]) << 40U) |
-            (static_cast<std::uint64_t>((wbnz[d.wIdx] >> d.wBit) & 1ULL) << 48U);
-        std::memcpy(dst + i * 7U, &v, 8U);
-    }
-    {
-        const auto& d = desc[n - 1U];
-        const std::uint64_t v =
-            static_cast<std::uint64_t>(s0[d.i0]) |
-            (static_cast<std::uint64_t>(s1[d.i1]) << 8U) |
-            (static_cast<std::uint64_t>(s0[d.i2]) << 24U) |
-            (static_cast<std::uint64_t>(s0[d.i3]) << 32U) |
-            (static_cast<std::uint64_t>(s0[d.i4]) << 40U) |
-            (static_cast<std::uint64_t>((wbnz[d.wIdx] >> d.wBit) & 1ULL) << 48U);
-        std::memcpy(dst + (n - 1U) * 7U, &v, 7U);
+    if constexpr (std::endian::native == std::endian::little) {
+        for (std::size_t i = 0; i + 1U < n; ++i) {
+            const auto& d = desc[i];
+            const std::uint64_t v =
+                static_cast<std::uint64_t>(s0[d.i0]) |
+                (static_cast<std::uint64_t>(s1[d.i1]) << 8U) |
+                (static_cast<std::uint64_t>(s0[d.i2]) << 24U) |
+                (static_cast<std::uint64_t>(s0[d.i3]) << 32U) |
+                (static_cast<std::uint64_t>(s0[d.i4]) << 40U) |
+                (static_cast<std::uint64_t>((wbnz[d.wIdx] >> d.wBit) & 1ULL) << 48U);
+            std::memcpy(dst + i * 7U, &v, 8U);
+        }
+        {
+            const auto& d = desc[n - 1U];
+            const std::uint64_t v =
+                static_cast<std::uint64_t>(s0[d.i0]) |
+                (static_cast<std::uint64_t>(s1[d.i1]) << 8U) |
+                (static_cast<std::uint64_t>(s0[d.i2]) << 24U) |
+                (static_cast<std::uint64_t>(s0[d.i3]) << 32U) |
+                (static_cast<std::uint64_t>(s0[d.i4]) << 40U) |
+                (static_cast<std::uint64_t>((wbnz[d.wIdx] >> d.wBit) & 1ULL) << 48U);
+            std::memcpy(dst + (n - 1U) * 7U, &v, 7U);
+        }
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& d = desc[i];
+            const std::uint16_t v1 = static_cast<std::uint16_t>(s1[d.i1]);
+            std::uint8_t* p = dst + i * 7U;
+            p[0] = s0[d.i0];
+            p[1] = static_cast<std::uint8_t>(v1 & 0xFFU);
+            p[2] = static_cast<std::uint8_t>((v1 >> 8U) & 0xFFU);
+            p[3] = s0[d.i2];
+            p[4] = s0[d.i3];
+            p[5] = s0[d.i4];
+            p[6] = static_cast<std::uint8_t>((wbnz[d.wIdx] >> d.wBit) & 1ULL);
+        }
     }
 }
 
@@ -1343,7 +1310,6 @@ void grh_progsynth_pack56_table(
     grh_progsynth_pack56_table_impl(s0, s32, wbnz, desc, n, dst);
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_unpack64_bits_u8(
     std::uint64_t bits, std::uint8_t* __restrict__ dst64) noexcept {
 #if GRH_PS_HAVE_AVX512
@@ -1360,7 +1326,6 @@ void grh_progsynth_unpack64_bits_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 std::uint8_t grh_progsynth_sat2_update_u8(
     std::uint8_t* __restrict__ cell,
     const std::uint8_t* __restrict__ oldVal,
@@ -1439,7 +1404,6 @@ std::uint8_t grh_progsynth_sat2_update_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_prio3_gate_u8(
     std::uint8_t* __restrict__ dst,
     const std::uint8_t* __restrict__ src,
@@ -1483,7 +1447,6 @@ void grh_progsynth_prio3_gate_u8(
     }
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_prio3_gate_s4_u8(
     std::uint8_t* __restrict__ dst,
     const std::uint8_t* __restrict__ src,
@@ -1518,7 +1481,6 @@ void grh_progsynth_prio3_gate_s4_u8(
     }
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_pack_bits_u8(
     const std::uint8_t* __restrict__ srcLo,
     std::size_t numWords,
@@ -1565,7 +1527,6 @@ void grh_progsynth_pack_bits_u8(
 #endif
 }
 
-GRH_PS_AVX512_FN
 void grh_progsynth_rev_copy_u8(
     std::uint8_t* __restrict__ dst,
     const std::uint8_t* __restrict__ srcLo,
@@ -1586,7 +1547,6 @@ void grh_progsynth_rev_copy_u8(
         dst[i] = srcLo[n - 1U - i];
     }
 }
-#undef GRH_PS_AVX512_FN
 #undef GRH_PS_HAVE_AVX512
 )PROGSYNTH";
 

@@ -1,6 +1,7 @@
 #ifndef WOLVRIX_INGEST_INGEST_HPP
 #define WOLVRIX_INGEST_INGEST_HPP
 
+#include "core/generation_options.hpp"
 #include "core/wolvrix.hpp"
 #include "core/logging.hpp"
 
@@ -150,6 +151,7 @@ struct IngestRequest {
     // graph; GrhPreFlatten additionally runs the production prefix, with
     // cross-graph barriers followed by fused graph-local worker chains.
     IngestPipeline pipeline = IngestPipeline::Ingest;
+    core::GenerationOptions generation;
 };
 
 class SourceOwner {

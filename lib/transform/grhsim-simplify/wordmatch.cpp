@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "../scalar-logic.hpp"
@@ -2055,7 +2056,7 @@ bool rewriteWordMatches(Graph& graph, std::size_t threads, bool keepDeclared, co
             partition::annotateDecodeFamilies(graph);
     }
 
-    if (const auto* dbg = std::getenv("GRHSIM_WORDMATCH_DEBUG"); dbg && std::string_view(dbg) != "0") {
+    if (core::generationFlag("wordmatch-debug")) {
         const char* modeName =
             options.sharing == WordMatchSharing::Global ? "global"
             : (options.sharing == WordMatchSharing::Region ? "region" : "private");

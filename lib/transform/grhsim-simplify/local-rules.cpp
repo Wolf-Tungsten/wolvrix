@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "local-rules.hpp"
 
 #include "core/attributes.hpp"
@@ -7,7 +8,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <charconv>
 #include <cstdlib>
 #include <limits>
 #include <string_view>
@@ -79,92 +79,6 @@ std::optional<std::uint64_t> constantBits(const Graph& graph, OperationId operat
     if (!text)
         return std::nullopt;
     return localConstantBits(*text, graph.valueWidth(result), graph.valueSigned(result)).getRawPtr()[0];
-}
-
-bool envLocalReduceEnabled()
-{
-    const char* s = std::getenv("GRHSIM_P8_LOCAL_REDUCE");
-    if (!s || !*s) return true;
-    return std::string_view(s) != "0";
-}
-
-std::size_t envLocalReduceMinFanin()
-{
-    const char* s = std::getenv("GRHSIM_P8_LOCAL_REDUCE_MIN");
-    if (!s || !*s) return 4;
-    const std::string_view sv(s);
-    std::size_t v = 4;
-    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 2)
-        return v;
-    return 4;
-}
-
-bool envShannonExitEnabled()
-{
-    const char* s = std::getenv("GRHSIM_P8_SHANNON_EXIT");
-    if (!s || !*s) return true;
-    return std::string_view(s) != "0";
-}
-
-std::size_t envShannonMinCost()
-{
-    const char* s = std::getenv("GRHSIM_P8_SHANNON_MIN_COST");
-    if (!s || !*s) return 40;
-    const std::string_view sv(s);
-    std::size_t v = 40;
-    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
-        return v;
-    return 40;
-}
-
-std::size_t envShannonColdCost()
-{
-    const char* s = std::getenv("GRHSIM_P8_SHANNON_COLD_COST");
-    if (!s || !*s) return 32;
-    const std::string_view sv(s);
-    std::size_t v = 32;
-    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
-        return v;
-    return 32;
-}
-
-std::size_t envShannonMaskCost()
-{
-    const char* s = std::getenv("GRHSIM_P8_SHANNON_MASK_COST");
-    if (!s || !*s) return 40;
-    const std::string_view sv(s);
-    std::size_t v = 40;
-    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
-        return v;
-    return 40;
-}
-
-std::size_t envShannonSharedCost()
-{
-    const char* s = std::getenv("GRHSIM_P8_SHANNON_SHARED_COST");
-    if (!s || !*s) return 40;
-    const std::string_view sv(s);
-    std::size_t v = 40;
-    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
-        return v;
-    return 40;
-}
-
-std::size_t envShannonTwoSidedMin()
-{
-    const char* s = std::getenv("GRHSIM_P8_SHANNON_TWO_MIN");
-    if (!s || !*s) return 20;
-    const std::string_view sv(s);
-    std::size_t v = 20;
-    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
-        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
-        return v;
-    return 20;
 }
 
 bool isColdPredicate(const Graph& graph, ValueId cond)
@@ -1012,7 +926,7 @@ void LocalRules::foldPriorityRun(std::size_t index, ValueId result)
 
 void LocalRules::foldAssemblyReduction(std::size_t index, ValueId result, const LocalValueSet& used)
 {
-    if (!envLocalReduceEnabled()) return;
+    if (!core::generationFlag("p8-local-reduce", true)) return;
     if (!nativeScalar(graph_, result) || graph_.valueWidth(result) != 1 || graph_.valueSigned(result))
         return;
 
@@ -1068,7 +982,7 @@ void LocalRules::foldAssemblyReduction(std::size_t index, ValueId result, const 
     if (!source || !scalarLogic(graph_, source) || graph_.valueSigned(source))
         return;
     const auto sourceWidth = graph_.valueWidth(source);
-    const auto minFanin = envLocalReduceMinFanin();
+    const auto minFanin = core::generationSize("p8-local-reduce-min", 4);
     if (sourceWidth < static_cast<std::int32_t>(minFanin) || sourceWidth > 1024)
         return;
 
@@ -1221,7 +1135,7 @@ void LocalRules::foldAssemblyReduction(std::size_t index, ValueId result, const 
 void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalValueSet& used,
                                 std::uint32_t sharedCondCount)
 {
-    if (!envShannonExitEnabled()) return;
+    if (!core::generationFlag("p8-shannon-exit", true)) return;
     if (!scalarLogic(graph_, result)) return;
     const auto operation = node_.members[index];
     if (graph_.opKind(operation) != op::mux) return;
@@ -1234,10 +1148,10 @@ void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalVa
     if (!scalarLogic(graph_, args[1]) || !scalarLogic(graph_, args[2])) return;
     if (!graph_.sameValueType(result, args[1]) || !graph_.sameValueType(result, args[2])) return;
 
-    const std::size_t minCost = envShannonMinCost();
-    const std::size_t minColdCost = envShannonColdCost();
-    const std::size_t minMaskCost = envShannonMaskCost();
-    const std::size_t minSharedCost = envShannonSharedCost();
+    const std::size_t minCost = core::generationSize("p8-shannon-min-cost", 40);
+    const std::size_t minColdCost = core::generationSize("p8-shannon-cold-cost", 32);
+    const std::size_t minMaskCost = core::generationSize("p8-shannon-mask-cost", 40);
+    const std::size_t minSharedCost = core::generationSize("p8-shannon-shared-cost", 40);
     const bool coldTrue = isColdPredicate(graph_, cond);
     const auto selKind = plan_.members[index].select;
     const bool isZeroMaskTrue = (selKind == LocalSelect::MaskTrue || selKind == LocalSelect::And);
@@ -1364,7 +1278,7 @@ void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalVa
     };
 
     // Evaluate both arms with a lower threshold to check for two-sided disjoint Shannon first!
-    const std::size_t twoSidedArmMin = envShannonTwoSidedMin();
+    const std::size_t twoSidedArmMin = core::generationSize("p8-shannon-two-min", 20);
     const std::size_t probeMin = std::min({twoSidedArmMin, minCost, minColdCost, minMaskCost, minSharedCost});
     Candidate cTrue = tryArm(1, probeMin);
     Candidate cFalse = tryArm(2, probeMin);
@@ -1454,7 +1368,7 @@ void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalVa
 void LocalRules::dropDead()
 {
     std::unordered_map<std::uint64_t, std::uint32_t> condCounts;
-    if (options_.selects && envShannonExitEnabled() && !core::detail::firrtlProvenanceEnabled()) {
+    if (options_.selects && core::generationFlag("p8-shannon-exit", true) && !core::detail::firrtlProvenanceEnabled()) {
         for (std::size_t i = 0; i < node_.members.size(); ++i) {
             const auto& m = plan_.members[i];
             if (m.omit || m.replacement || m.expression >= 0) continue;

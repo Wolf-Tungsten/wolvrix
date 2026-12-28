@@ -134,7 +134,7 @@ struct Matcher {
                     return;
                 }
                 const progsynth::Zen4KernelCostModel costModel;
-                const bool gateDiscrete = progsynth::progsynthEnvEnabled("GRHSIM_PROGSYNTH_IDIOM_COST", true);
+                const bool gateDiscrete = core::generationFlag("progsynth-idiom-cost", true);
                 if (!gateDiscrete || costModel.shouldPackDiscreteCtz(bits.size())) {
                     replace(root, sim::op::ctz, {pack(bits), tail});
                     ++stats.trailing;
@@ -226,7 +226,7 @@ struct Matcher {
     }
 
     void priorityTree(OperationId root, ValueId out) {
-        if (!progsynth::progsynthEnvEnabled("GRHSIM_PROGSYNTH_BALANCED_PE", true)) return;
+        if (!core::generationFlag("progsynth-balanced-pe", true)) return;
         Inputs bits;
         ValueId fallback{};
         if (!collectPriorityTree(out, out, bits, fallback, 0, 12) || bits.size() < 4 || !fallback) return;

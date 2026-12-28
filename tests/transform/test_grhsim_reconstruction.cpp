@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "core/store.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -61,9 +62,10 @@ void check() {
         << "constant frozen 1'b1 \"\"\n"
         << "cell wrongWidth grh_state_0[8] std::uint8_t:2\n";
     std::ofstream(dir / "grhsim_Top.hpp") << "// public API\n";
-    setenv("WOLVRIX_GRHSIM_COVERAGE", "branch", 1);
-    unsetenv("WOLVRIX_GRHSIM_NETS");
-    unsetenv("WOLVRIX_GRHSIM_FSMS");
+    GenerationOptions generation;
+    std::string error;
+    require(generation.parse("-gen-coverage=branch", error), error);
+    const GenerationScope scope(&generation);
     emit::writeReconstruction(graph, dir / "bindings", dir);
     require(StoreJson().storeToString(design) == before, "reconstruction changed the input graph");
     const auto cpp = read(dir / "grhsim_Top_debug.cpp");

@@ -44,7 +44,8 @@ void parallelFor(std::size_t count, std::size_t threads, Body&& body)
     {
         std::vector<std::jthread> pool;
         pool.reserve(workers - 1);
-        const auto run = [&](std::size_t worker) {
+        const auto run = [&, options = core::GenerationScope::current()](std::size_t worker) {
+            const core::GenerationScope scope(options);
             const auto start = worker * (count / workers) + std::min(worker, count % workers);
             const auto end = start + count / workers + (worker < count % workers ? 1 : 0);
             try {
@@ -146,7 +147,6 @@ struct P8HoldOptions {
     bool h1 = true;
     bool h23 = true;
     bool preserveHistogram = true;
-    bool zeroCmpOnly = true;
     bool wideOnly = false;
     bool skipPerf = true;
     uint32_t maxOverrides = 3;

@@ -78,9 +78,6 @@ struct VectorBalanceConfig {
 };
 
 // Stage-A Pre-Coarsening 4D Vector FM CCD Balance Refinement.
-// Operates on canonical hypergraph (nv vertices, C CCDs) directly after Mt-KaHyPar CCD solve
-// and before intra-CCD core partitioning. Maintains exact O(deg(v)) KM1 cut deltas via per-net
-// CCD pin counts and drives ALL workload dimensions simultaneously to <= targetRatio.
 inline VectorBalanceStats refineCcdBalance4D(
     std::size_t nv,
     std::size_t C,

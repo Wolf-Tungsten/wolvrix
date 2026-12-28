@@ -162,8 +162,8 @@ void planLocalDiscreteIdioms(
     partition::LocalStats& stats)
 {
     if (core::detail::firrtlProvenanceEnabled()) return;
-    const bool enablePop = progsynthEnvEnabled("GRHSIM_PROGSYNTH_DISCRETE_POP", true);
-    const bool enableSmallCtz = progsynthEnvEnabled("GRHSIM_PROGSYNTH_SMALL_CTZ", true);
+    const bool enablePop = core::generationFlag("progsynth-discrete-pop", true);
+    const bool enableSmallCtz = core::generationFlag("progsynth-small-ctz", true);
     if ((!enablePop && !enableSmallCtz) || positions.empty()) return;
 
     const Zen4KernelCostModel costModel;
@@ -296,7 +296,7 @@ void planLocalOhToUInt(
     partition::LocalStats& stats)
 {
     if (core::detail::firrtlProvenanceEnabled()) return;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_OHTOUINT", true)) return;
+    if (!core::generationFlag("progsynth-ohtouint", true)) return;
     if (node.members.size() < 12 || positions.empty()) return;
 
     // Build exact canonical user lists across all live members for safe reverse-topo DCE.
@@ -601,7 +601,7 @@ void planLocalWideByteNonZero(
     partition::LocalStats& stats)
 {
     if (core::detail::firrtlProvenanceEnabled()) return;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_WIDE_BYTENZ", true)) return;
+    if (!core::generationFlag("progsynth-wide-bytenz", true)) return;
     if (node.members.size() < 32 || positions.empty()) return;
     if (!isSingleSegmentUnguarded(graph, node, plan, 2500)) return;
 
@@ -829,8 +829,8 @@ void planLocalMatrixSimd(
     partition::LocalStats& stats)
 {
     if (core::detail::firrtlProvenanceEnabled()) return;
-    const bool enableMatrix = progsynthEnvEnabled("GRHSIM_PROGSYNTH_MATRIX", true);
-    const bool enableSharedPerm = progsynthEnvEnabled("GRHSIM_PROGSYNTH_SHARED_PERM", true);
+    const bool enableMatrix = core::generationFlag("progsynth-matrix", true);
+    const bool enableSharedPerm = core::generationFlag("progsynth-shared-perm", true);
     if ((!enableMatrix && !enableSharedPerm) || node.members.size() < 24 || positions.empty()) return;
     if (!isSingleSegmentUnguarded(graph, node, plan, 1500)) return;
 

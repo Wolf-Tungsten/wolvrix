@@ -1,9 +1,11 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-emit/skeleton.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-partition/commit-plan.hpp"
 #include "transform/grhsim-partition/war-policy.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-progsynth/histogram.hpp"
@@ -33,7 +35,9 @@ namespace {
 
 using Code = std::vector<ModelStatement>;
 using Origin = std::shared_ptr<const CppOrigin>;
+using partition::CommitPlacementMode;
 using partition::SkeletonOptions;
+using partition::resolveCommitPlacementMode;
 namespace plan = partition::skeleton_detail;
 
 std::string continuationFlag(const ActivityPlan& activity)
@@ -711,7 +715,7 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
                                       std::to_string(model.simThreads) + ";");
     const bool directLocalOr = model.hierStateCut &&
         (model.hierIslands >= model.cacheGroups) &&
-        partition::parseW13BoolEnv("GRHSIM_W13_LOCAL_OR_DIRECT", true);
+        core::generationFlag("w13-local-or-direct", true);
     model.privateMembers.emplace_back(
         (model.stateCut && !model.hierStateCut) ? "using Sync = grh_runtime::Sync<false>;" :
         directLocalOr ? "using Sync = grh_runtime::Sync<(SimThreads > 1), true>;" :
@@ -752,14 +756,11 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         model.privateMembers.push_back(activity.parallel ?
             "std::atomic<std::uint64_t> grh_count_attempts_{}, grh_count_transitions_{};" :
             "std::uint64_t grh_count_attempts_{}, grh_count_transitions_{};");
-        model.privateMembers.push_back(
-            "static std::uint64_t dynamicCountEnv(const char* key, std::uint64_t fallback);");
-        model.privateMembers.push_back("static std::string dynamicCountPath();");
-        model.privateMembers.push_back("std::string grh_count_path_ = dynamicCountPath();");
-        model.privateMembers.push_back(
-            "std::uint64_t grh_count_offset_ = dynamicCountEnv(\"WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET\", 0);");
-        model.privateMembers.push_back(
-            "std::uint64_t grh_count_stride_ = dynamicCountEnv(\"WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE\", 1);");
+        const auto* prefix = core::generationOption("counts-prefix");
+        const auto stride = core::generationSize("counts-stride", 1);
+        model.privateMembers.push_back("static grh_runtime::CountOptions default_counts() { return {" +
+            shape_detail::quoteCpp(prefix ? prefix : "") + ", 0, " + std::to_string(stride) + "ULL}; }");
+        model.privateMembers.push_back("grh_runtime::CountOptions grh_counts_;");
         model.privateMembers.push_back("void observeDynamicCounts();");
         model.privateMembers.push_back("void saveDynamicCounts(const char* suffix) const noexcept;");
         const std::string update = activity.indexedWords() ? "    activateWord(word, mask);\n" : "    active_[word] |= mask;\n";
@@ -2180,7 +2181,7 @@ std::vector<SharedCall> shareBodies(const Skeleton& model, const Shape& shape,
 // otherwise still pays for table lookups and read-modify-write operations.
 unsigned resolveGuardSharedStores(const Skeleton& model)
 {
-    if (const char* s = std::getenv("GRHSIM_GUARD_SHARED_STORES"); s && *s) {
+    if (const char* s = core::generationOption("guard-shared-stores"); s && *s) {
         char* end = nullptr;
         const auto v = std::strtoul(s, &end, 10);
         if (end && !*end) return static_cast<unsigned>(v);
@@ -3041,7 +3042,7 @@ enum class W13PublicationPlanesMode : std::uint8_t { Fixed2, Fixed3, Fixed4, Aut
 
 W13PublicationPlanesMode resolveW13PublicationPlanesMode() noexcept
 {
-    const char* raw = std::getenv("GRHSIM_W13_PUBLICATION_PLANES");
+    const char* raw = core::generationOption("w13-publication-planes");
     if (!raw || !*raw) return W13PublicationPlanesMode::Fixed2;
     const std::string_view sv(raw);
     if (sv == "auto" || sv == "AUTO") return W13PublicationPlanesMode::Auto;
@@ -3319,13 +3320,8 @@ struct ReaderSignals {
             taskCcd[task.id] = std::min(ccdCount - 1, task.thread / ccdSize);
         }
 
-        const auto envFlag = [](const char* name, bool def) {
-            const char* s = std::getenv(name);
-            if (!s || !*s) return def;
-            return std::string_view(s) != "0";
-        };
-        const bool forcePullLines = envFlag("GRHSIM_FORCE_PULL_LINES", false);
-        const bool pullLineMode = envFlag("GRHSIM_HOT_CLASSIFY", true) && envFlag("GRHSIM_PULL_EDGES", true) &&
+        const bool forcePullLines = core::generationFlag("force-pull-lines", false);
+        const bool pullLineMode = core::generationFlag("hot-classify", true) && core::generationFlag("pull-edges", true) &&
                                   (activity.hotPlan.has_value() || forcePullLines);
 
         // Compute exact directed Fast reachability bitset on projected MTask DAG (never symmetric MTaskOrder!).
@@ -3349,7 +3345,7 @@ struct ReaderSignals {
         }
 
         if (!pullLineMode) {
-            // Exact Phase-2 legacy ReaderSignals fallback when GRHSIM_HOT_CLASSIFY=0 or GRHSIM_PULL_EDGES=0.
+            // Exact Phase-2 legacy ReaderSignals fallback when -gen-hot-classify=0 or -gen-pull-edges=0.
             std::map<std::size_t, std::size_t> sources;
             std::vector<std::size_t> uses(activity.valueFallbacks.size());
             for (std::size_t index = 0; index < activity.values.size(); ++index) {
@@ -3587,19 +3583,6 @@ struct ReaderSignals {
     }
 };
 
-// Only detector pulses are invariant across the opaque calls. Keep every
-// activity load in the original order, including within a grouped span.
-enum class CommitPlacementMode { Auto, CompactCcd0, DistributedOwner, Serial };
-
-CommitPlacementMode resolveCommitPlacementMode()
-{
-    const char* s = std::getenv("GRHSIM_COMMIT_PLACEMENT");
-    if (s && std::string_view(s) == "compact") return CommitPlacementMode::CompactCcd0;
-    if (s && std::string_view(s) == "distributed") return CommitPlacementMode::DistributedOwner;
-    if (s && std::string_view(s) == "serial") return CommitPlacementMode::Serial;
-    return CommitPlacementMode::Auto;
-}
-
 std::size_t countEffectiveNbaStates(const Shape& shape)
 {
     std::vector<bool> banked(shape.nba.size(), false);
@@ -3626,7 +3609,7 @@ std::size_t resolveNbaLaneCount(const Skeleton& model, const Shape& shape)
 
 std::size_t resolveParallelNbaMinStates()
 {
-    if (const char* s = std::getenv("GRHSIM_PARALLEL_NBA_MIN_STATES"); s && *s) {
+    if (const char* s = core::generationOption("parallel-nba-min-states"); s && *s) {
         char* end = nullptr;
         const auto v = std::strtoull(s, &end, 10);
         if (end && !*end) return static_cast<std::size_t>(v);
@@ -3653,7 +3636,7 @@ bool hasHierLocalNba(const Skeleton& model, const Shape& shape)
 enum class LegacyNbaMode : std::uint8_t { Compact, Root, Auto };
 LegacyNbaMode resolveLegacyNbaMode()
 {
-    if (const char* s = std::getenv("GRHSIM_LEGACY_NBA_MODE"); s && *s) {
+    if (const char* s = core::generationOption("legacy-nba-mode"); s && *s) {
         const std::string_view sv(s);
         if (sv == "root") return LegacyNbaMode::Root;
         if (sv == "auto") return LegacyNbaMode::Auto;
@@ -3842,7 +3825,7 @@ void coalesceRouteOrRunsInText(std::string& text, const ActivityPlan& activity)
 void coalesceRouteOrRuns(std::vector<Code>& bodies, std::vector<std::vector<ModelFunction>>& helpers,
                          const ActivityPlan& activity)
 {
-    if (const char* s = std::getenv("GRHSIM_ROUTE_COALESCE"); s && std::string_view(s) == "0")
+    if (const char* s = core::generationOption("route-coalesce"); s && std::string_view(s) == "0")
         return;
     for (auto& code : bodies)
         for (auto& st : code) coalesceRouteOrRunsInText(st.code, activity);
@@ -4184,11 +4167,10 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 : "nullptr";
             const std::uint32_t modeCode =
                 mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
-            const char* rawSumFilter = std::getenv("GRHSIM_HIER_B2_SUMMARY_FILTER");
-            const bool useSumFilter = rawSumFilter && *rawSumFilter && std::string_view(rawSumFilter) != "0";
-            const char* rawClBal = std::getenv("GRHSIM_PULL_CL_BALANCE");
-            const bool crossCcdPullSpill = rawClBal && *rawClBal &&
-                (std::string_view(rawClBal) == "cap" || std::string_view(rawClBal) == "global");
+            const auto balance = skeleton_detail::resolvePullClBalanceMode();
+            const bool crossCcdPullSpill = balance == skeleton_detail::PullClBalanceMode::Cap ||
+                                           balance == skeleton_detail::PullClBalanceMode::Global;
+            const bool useSumFilter = skeleton_detail::pullSummaryFilterEnabled();
             const bool b1LocalEligible =
                 model.hasStateShadows && !crossCcdPullSpill && !useSumFilter && !fuseLocalNba &&
                 shape.activity.transfers &&
@@ -4198,8 +4180,10 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 ? ", grh_runtime::HierStateCutPlan::ShadowHooks{true, "
                   "[](void* p, std::uint32_t t, grh_runtime::SenderMask m, grh_runtime::ShadowDeferBuf* d) { static_cast<Impl*>(p)->pull_export_lane_defer(t, m, d); }, "
                   "[](void* p, const grh_runtime::ShadowDeferBuf& d) noexcept { static_cast<Impl*>(p)->flush_shadow_defer(d); }, "
-                  "[](void* p) noexcept { static_cast<Impl*>(p)->rollback_exports_and_shadows(); }}"
-                : "";
+                  "[](void* p) noexcept { static_cast<Impl*>(p)->rollback_exports_and_shadows(); }, "
+                  "[](void* p) noexcept { static_cast<Impl*>(p)->discard_staged_exports(); }}"
+                : ", grh_runtime::HierStateCutPlan::ShadowHooks{false, nullptr, nullptr, nullptr, "
+                  "[](void* p) noexcept { static_cast<Impl*>(p)->discard_staged_exports(); }}";
             body.emplace_back((quiescentLocalNba ? "bool grh_again = " : "const bool grh_again = ") + plan +
                               ".run(mt_pool_, runtime_, this, runtime_.evaluationCount(), islands, " +
                               std::string(freezeArg) + ", " + localNbaArg +
@@ -6241,7 +6225,9 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         const auto minStates = (commitMode == CommitPlacementMode::Auto) ? resolveParallelNbaMinStates() : std::size_t{16};
         if (countEffectiveNbaStates(shape) >= minStates) model.parallelNba = true;
     }
+    model.publicMembers.push_back("using RuntimeOptions = grh_runtime::RuntimeOptions;");
     model.publicMembers.push_back(model.className + "();");
+    model.publicMembers.push_back("explicit " + model.className + "(const RuntimeOptions& options);");
     model.publicMembers.push_back("~" + model.className + "();");
     model.publicMembers.push_back(model.className + "(const " + model.className + "&) = delete;");
     model.publicMembers.push_back(model.className + "& operator=(const " + model.className + "&) = delete;");
@@ -6254,7 +6240,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "};");
     if (shape.activity.perfCounters) model.privateMembers.push_back("PerfCounters perf_{};");
     if (model.simThreads > 1)
-        model.privateMembers.emplace_back("grh_runtime::ThreadPool mt_pool_{" + std::to_string(model.simThreads) + "};");
+        model.privateMembers.emplace_back("grh_runtime::ThreadPool mt_pool_;");
     constexpr std::string_view filePrefix = "grhsim_";
     model.privateMembers.push_back("grh_runtime::Runtime runtime_{\"" +
                                    model.fileStem.substr(filePrefix.size()) + "\"};");
@@ -7300,8 +7286,7 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
             if (field.ends_with("> grh_state_0{};") || field.ends_with("> grh_storage_0{};"))
                 field.insert(0, "alignas(64) ");
     }
-    const auto* snapshot = std::getenv("WOLVRIX_GRHSIM_SNAPSHOT");
-    model.snapshot = snapshot && std::string_view(snapshot) == "1";
+    model.snapshot = core::generationFlag("snapshot");
     if (model.snapshot) {
         // Shape contains only individual value-initialized fields. Capture these
         // before adding references, runtime resources, helper code or tables.

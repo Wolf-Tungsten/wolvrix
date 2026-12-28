@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/hier_flatten.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/detail/rewrite_provenance.hpp"
@@ -2767,8 +2768,10 @@ namespace wolvrix::lib::transform
     core::PassResult HierFlattenPass::run()
     {
         core::PassResult result;
-        const char *profileEnv = std::getenv("WOLVRIX_HIER_FLATTEN_PROFILE");
-        const bool profile = profileEnv && std::string_view(profileEnv) == "1";
+        const bool profile = core::GenerationScope::current() ? core::generationFlag("flatten-profile") : [] {
+            const auto* value = std::getenv("WOLVRIX_HIER_FLATTEN_PROFILE");
+            return value && std::string_view(value) == "1";
+        }();
         const auto passStarted = profile ? FlattenClock::now() : FlattenClock::time_point{};
         FlattenMetrics metrics;
         const auto emitProfile = [&]() {
@@ -2874,7 +2877,7 @@ namespace wolvrix::lib::transform
         state.profile = profile;
         state.numThreads = numThreads;
         state.symProtect = options_.symProtect;
-        if (const auto* patterns = std::getenv("WOLVRIX_GRHSIM_NETS"))
+        if (const auto* patterns = core::generationOption("nets"))
         {
             std::istringstream stream(patterns);
             for (std::string pattern; std::getline(stream, pattern);)

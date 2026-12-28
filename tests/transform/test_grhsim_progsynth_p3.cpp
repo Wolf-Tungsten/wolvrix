@@ -57,9 +57,7 @@ ValueId makeConst(Graph& g, int32_t width, const std::string& literal, std::vect
 // runtime TU ONCE with `kProgsynthRuntimeSource`, link, and execute!
 void compileAndRunCpp(const std::string& tag, const std::string& cppBody) {
     namespace fs = std::filesystem;
-    const fs::path workDir = "/home/zhaoxueyan/grhsim/build/swarm/prog-synth/p3_ctest_tmp";
-    std::error_code ec;
-    fs::create_directories(workDir, ec);
+    const fs::path workDir = ".";
     const fs::path hdrPath = workDir / "ps_rt.hpp";
     const fs::path rtPath = workDir / "ps_rt.cpp";
     const fs::path rtObjPath = workDir / "ps_rt.o";
@@ -94,10 +92,7 @@ void compileAndRunCpp(const std::string& tag, const std::string& cppBody) {
             << cppBody << "\n";
     }
 
-    const std::string clang = fs::exists("/home/zhaoxueyan/grhsim/build/tools/bin/clang++")
-        ? "/home/zhaoxueyan/grhsim/build/tools/bin/clang++"
-        : "clang++";
-    // Compile BOTH runtime TU and caller TU with `-mno-avx512f` (`GRH_PS_AVX512_FN` activates AVX-512 in runtime TU!).
+    const std::string clang = "\"" WOLVRIX_CXX "\"";
     const std::string cmd =
         "TMPDIR=" + workDir.string() + " " + clang +
         " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false"
@@ -111,7 +106,13 @@ void compileAndRunCpp(const std::string& tag, const std::string& cppBody) {
         " " + objPath.string() + " " + rtObjPath.string() + " -o " + binPath.string() +
         " && " + binPath.string();
     const int rc = std::system(cmd.c_str());
-    require(rc == 0, "compiled -mno-avx512f caller + out-of-line AVX-512 runtime test failed for " + tag);
+    require(rc == 0, "compiled -mno-avx512f caller and runtime test failed for " + tag);
+    require(std::system("objdump -d ps_rt.o > ps_rt.asm") == 0, "cannot inspect ProgSynth runtime");
+    std::ifstream assembly("ps_rt.asm");
+    require(assembly.good(), "cannot read ProgSynth runtime assembly");
+    for (std::string line; std::getline(assembly, line);)
+        require(line.find("%zmm") == std::string::npos && line.find("%k") == std::string::npos,
+                "AVX-512 instruction emitted with -mno-avx512f: " + line);
 }
 
 // =============================================================================

@@ -15,7 +15,6 @@
 
 #include <bit>
 #include <cmath>
-#include <istream>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -413,82 +412,6 @@ void sortUnique(std::vector<T>& values)
 {
     std::ranges::sort(values);
     values.erase(std::unique(values.begin(), values.end()), values.end());
-}
-
-using ProfileNodes = std::vector<uint32_t>;
-
-class PartitionProfile {
-public:
-    PartitionProfile(const Graph& graph, std::istream& input)
-    {
-        std::string label;
-        uint64_t evaluations;
-        if (!(input >> label >> evaluations) || label != "evals" || !evaluations)
-            throw std::invalid_argument("Invalid stage-two partition profile header");
-        const auto operations = graph.operations();
-        const auto maxOperation = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
-        owners_.resize(static_cast<std::size_t>(maxOperation) + 1, noUnit);
-        std::unordered_map<uint32_t, uint32_t> dense;
-        for (;;) {
-            input >> std::ws;
-            if (input.eof())
-                break;
-            std::size_t ordinal;
-            uint32_t id;
-            uint64_t executions;
-            if (!(input >> ordinal >> id >> executions) || !ordinal || ordinal > operations.size() ||
-                executions > evaluations)
-                throw std::invalid_argument("Invalid stage-two partition profile row");
-            auto& owner = owners_[operations[ordinal - 1].index];
-            if (owner != noUnit)
-                throw std::invalid_argument("Repeated operation in stage-two partition profile");
-            const auto [node, created] = dense.try_emplace(id, rates_.size());
-            const auto rate = static_cast<long double>(executions) / evaluations;
-            owner = node->second;
-            if (created)
-                rates_.push_back(rate);
-            else if (rates_[owner] != rate)
-                throw std::invalid_argument("Inconsistent node executions in stage-two partition profile");
-        }
-    }
-
-    uint32_t owner(OperationId operation) const { return owners_[operation.index]; }
-
-    MergeFrequency frequency(const ProfileNodes& left, const ProfileNodes& right) const
-    {
-        long double missCommon = 1;
-        long double missLeft = 1;
-        long double missRight = 1;
-        auto l = left.begin();
-        auto r = right.begin();
-        while (l != left.end() || r != right.end()) {
-            if (r == right.end() || (l != left.end() && *l < *r)) {
-                missLeft *= 1 - rates_[*l++];
-            } else if (l == left.end() || *r < *l) {
-                missRight *= 1 - rates_[*r++];
-            } else {
-                missCommon *= 1 - rates_[*l++];
-                ++r;
-            }
-        }
-        // The same recorded node hits both groups. Separate recorded nodes
-        // are treated as independent because the counters contain marginals.
-        return {1 - missCommon + missCommon * (1 - missLeft) * (1 - missRight),
-                missCommon * (1 - missLeft) * missRight, missCommon * missLeft * (1 - missRight)};
-    }
-
-private:
-    std::vector<uint32_t> owners_;
-    std::vector<long double> rates_;
-};
-
-void mergeProfiles(ProfileNodes& left, ProfileNodes& right)
-{
-    ProfileNodes combined;
-    combined.reserve(left.size() + right.size());
-    std::ranges::set_union(left, right, std::back_inserter(combined));
-    left.swap(combined);
-    right.clear();
 }
 
 bool profitableCostMerge(const Schedule& schedule, MergeFrequency frequency, std::size_t leftWeight,
@@ -1286,7 +1209,7 @@ void packOrderedSemanticNodes(const Graph& graph, Schedule& schedule, const guid
     StructurePhases{graph}.record("SemanticPacking", schedule);
 }
 
-void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads, std::istream* profileInput,
+void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                     const guide::Model& model, std::ostream* semanticOwnership, bool keepDeclared)
 {
     const auto capacity = schedule.capacityLimit();
@@ -2103,8 +2026,6 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             throw std::logic_error("Cyclic stage-two combination partition");
     };
 
-    std::optional<PartitionProfile> profile;
-    std::vector<ProfileNodes> profileNodes;
     std::optional<Owners> unions;
     std::vector<uint32_t> matched;
     const auto mergedCapacity = [&](uint32_t left, uint32_t right) {
@@ -2142,12 +2063,10 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                             sourceWeight(leftSources, rightSources), sourceWeight(rightSources, leftSources)};
                 }, weights[left], weights[right]);
         }
-        const bool measured = profile && !profileNodes[left].empty() && !profileNodes[right].empty();
-        if (!measured && !exact && (saturatedSources(nodeSources[left]) || saturatedSources(nodeSources[right])))
+        if (!exact && (saturatedSources(nodeSources[left]) || saturatedSources(nodeSources[right])))
             return false;
-        const auto frequency = measured ? profile->frequency(profileNodes[left], profileNodes[right])
-                               : exact ? sourceSets->frequency(exactNodeSources[left], exactNodeSources[right])
-                                        : staticFrequency(nodeSources[left], nodeSources[right]);
+        const auto frequency = exact ? sourceSets->frequency(exactNodeSources[left], exactNodeSources[right])
+                                     : staticFrequency(nodeSources[left], nodeSources[right]);
         const auto extra = weights[left] * frequency.rightOnly + weights[right] * frequency.leftOnly;
         if (schedule.fixedCost * frequency.both > schedule.wakeCost * extra)
             return true;
@@ -2159,24 +2078,9 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     };
     const auto mergeMembers = [&](uint32_t left, uint32_t right) {
         mergeCombinationalNodes(left, right);
-        if (profile)
-            mergeProfiles(profileNodes[left], profileNodes[right]);
         ++metrics.beneficialMerges;
     };
     const auto adjacentCost = [&](const Step& step) {
-        if (profileInput) {
-            profile.emplace(graph, *profileInput);
-            profileNodes.resize(combCount);
-            for (const auto node : topological) {
-                auto& hits = profileNodes[node];
-                for (const auto member : schedule.nodes[node].members) {
-                    const auto owner = profile->owner(member);
-                    if (owner != noUnit)
-                        hits.push_back(owner);
-                }
-                sortUnique(hits);
-            }
-        }
         unions.emplace(schedule.nodes.size());
         if (!legacy && schedule.partitionMode != PartitionMode::Adjacent &&
             schedule.partitionMode != PartitionMode::Graph)

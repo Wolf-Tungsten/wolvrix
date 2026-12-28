@@ -87,7 +87,7 @@ static PyMethodDef WolvrixMethods[] = {
     {"session_rename", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_rename), METH_VARARGS | METH_KEYWORDS,
      "session_rename(session, src, dst, replace=False)"},
     {"session_read_sv", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_read_sv), METH_VARARGS | METH_KEYWORDS,
-     "session_read_sv(session, path, out_design, slang_args=None, replace=False, log_level='info') -> (success, diagnostics)"},
+     "session_read_sv(session, path, out_design, slang_args=None, replace=False, log_level='info', generation_args=None) -> (success, diagnostics)"},
     {"session_read_sources", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_read_sources), METH_VARARGS | METH_KEYWORDS,
      "Read and link a mixed source request transactionally."},
     {"session_read_firrtl", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_read_firrtl), METH_VARARGS | METH_KEYWORDS,

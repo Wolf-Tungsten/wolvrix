@@ -429,14 +429,9 @@ OpCostFeatures estimateZen4OpCost(const core::Graph& graph, core::OperationId op
         const double effLimbs = static_cast<double>(std::min<std::uint32_t>(limbs, 64));
         f.uops = 40.0 + 3.0 * ins + 2.0 * effLimbs;
         f.depLatencyCycles = 60.0 + 1.5 * ins;
-        bool isHeavyTopDown = false;
-        if (const auto attr = graph.opAttrRange(operation).find("targetImportSymbol")) {
-            const auto sym = attr->value().asString();
-            if (sym.find("topdown_") != std::string_view::npos || sym.find("difftest_") != std::string_view::npos)
-                isHeavyTopDown = true;
-        }
+        const bool isWideDpi = (f.inputCount >= 16U || limbs >= 8U);
         // Post-P5D memcpy DPI packing eliminates wide _BitInt shift-tree overhead; keep bounded <= 4000 cyc.
-        coreCycles = 120.0 + (isHeavyTopDown ? 8.0 : 3.0) * ins + (isHeavyTopDown ? 4.0 : 2.0) * effLimbs;
+        coreCycles = 120.0 + (isWideDpi ? 8.0 : 3.0) * ins + (isWideDpi ? 4.0 : 2.0) * effLimbs;
         coreCycles = std::min(coreCycles, 4000.0);
         break;
     }

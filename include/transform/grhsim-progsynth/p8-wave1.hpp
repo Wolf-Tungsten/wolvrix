@@ -554,18 +554,24 @@ inline bool runAffinePredicateVecPass(
     std::vector<emit::ModelStatement>& stmts,
     ArrayLoopOptStats& stats,
     std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_VECTOR_NZ", true)) return false;
+    if (!core::generationFlag("progsynth-p8-vector-nz", true)) return false;
     if (stmts.size() < 24) return false;
 
     const auto idCounts = countAllIdentifiers(stmts);
 
     // Pre-scan simple top-level `grh_vK = static_cast<std::uint8_t>(grh_state_X[...]);` loads
-    // (used for optional guard vector `G[j]` as in `compute_shared_788`).
-    std::unordered_map<std::string, AffineByteRef> simpleLoads;
-    for (const auto& st : stmts) {
+    std::unordered_map<std::string, std::pair<AffineByteRef, std::size_t>> simpleLoads;
+    std::unordered_map<std::string, std::size_t> loadDefCounts;
+    for (std::size_t si = 0; si < stmts.size(); ++si) {
+        const auto& st = stmts[si];
         if (st.code.find('\n') != std::string::npos) continue;
         if (auto ld = parseSimpleByteLoad(st.code)) {
-            simpleLoads.emplace(std::move(ld->first), std::move(ld->second));
+            const std::size_t c = ++loadDefCounts[ld->first];
+            if (c == 1U) {
+                simpleLoads.emplace(std::move(ld->first), std::make_pair(std::move(ld->second), si));
+            } else {
+                simpleLoads.erase(ld->first);
+            }
         }
     }
 
@@ -575,6 +581,7 @@ inline bool runAffinePredicateVecPass(
         std::uint32_t laneIdx = 0;
         std::string bulkDeclStmt; // non-empty only if `std::uint8_t grh_bulk_values[N];` appeared inside row 0
         std::optional<AffineByteRef> guardVec;
+        std::size_t guardDefStmt = 0;
         struct Col {
             AffineByteRef mem;
             std::string invMask;
@@ -641,8 +648,9 @@ inline bool runAffinePredicateVecPass(
             const auto itNz = idCounts.find(nzVar);
             if (itNz == idCounts.end() || itNz->second > 3) return std::nullopt;
             const auto itG = simpleLoads.find(gVar);
-            if (itG == simpleLoads.end()) return std::nullopt;
-            row.guardVec = itG->second;
+            if (itG == simpleLoads.end() || itG->second.second >= bulkIdx) return std::nullopt;
+            row.guardVec = itG->second.first;
+            row.guardDefStmt = itG->second.second;
             row.internalVars.push_back(nzVar);
             asmTarget = std::move(tVar);
             --cur;
@@ -762,6 +770,34 @@ inline bool runAffinePredicateVecPass(
         }
 
         if (run.size() >= 16) {
+            bool guardClean = true;
+            if (run.front().guardVec.has_value()) {
+                std::size_t minGuardDef = run.front().startStmt;
+                for (const auto& r : run) minGuardDef = std::min(minGuardDef, r.guardDefStmt);
+                const std::string& gBase = run.front().guardVec->arrayPrefix;
+                for (std::size_t k = minGuardDef + 1U; k < run.back().endStmt; ++k) {
+                    const auto& c = stmts[k].code;
+                    if (c.find("memcpy(") != std::string::npos ||
+                        c.find("memset(") != std::string::npos ||
+                        c.find("grh_progsynth_") != std::string::npos ||
+                        c.find("_dpic_") != std::string::npos) {
+                        if (c.find(gBase) != std::string::npos || c.find("_dpic_") != std::string::npos) {
+                            guardClean = false;
+                            break;
+                        }
+                    }
+                    if (c.find(gBase) != std::string::npos &&
+                        (c.find("] = ") != std::string::npos || c.find("] |= ") != std::string::npos ||
+                         c.find("] &= ") != std::string::npos || c.find("] ^= ") != std::string::npos)) {
+                        guardClean = false;
+                        break;
+                    }
+                }
+            }
+            if (!guardClean) {
+                i = run.back().endStmt;
+                continue;
+            }
             const auto& f = run.front();
             const std::size_t N = run.size();
             const std::size_t K = f.cols.size();
@@ -915,7 +951,7 @@ inline bool runShiftFreePredicatePass(
     std::vector<emit::ModelStatement>& stmts,
     ArrayLoopOptStats& stats,
     std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_PREDICATE", true)) return false;
+    if (!core::generationFlag("progsynth-p8-predicate", true)) return false;
     if (stmts.size() < 2) return false;
 
     // Build occurrence index per `grh_` identifier: list of statement indices where it appears.
@@ -1285,7 +1321,7 @@ inline bool runSparseStructuredWritePass(
     std::vector<emit::ModelStatement>& stmts,
     ArrayLoopOptStats& stats,
     std::size_t& uid) {
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_SPARSE_WRITE", true)) return false;
+    if (!core::generationFlag("progsynth-p8-sparse-write", true)) return false;
     if (stmts.size() < 4) return false;
 
     const auto idCounts = countAllIdentifiers(stmts);

@@ -3,6 +3,7 @@
 #include "transform/grhsim-partition/agenda.hpp"
 #include "transform/grhsim-partition/events.hpp"
 #include "transform/grhsim-partition/commit-plan.hpp"
+#include "transform/grhsim-partition/war-policy.hpp"
 #include "transform/grhsim-guide/hot-classification.hpp"
 #include "transform/grhsim-progsynth/decode-dictionary.hpp"
 
@@ -68,6 +69,18 @@ std::vector<std::uint32_t> planNbaOwnerThreads(const core::Graph& graph, const S
     for (const auto& state : schedule.states)
         if (!state.nba.empty()) ++totalNbaStates;
     if (totalNbaStates == 0) return {};
+
+    // Wave 13 P2-B (Astra §4.2 Finding D): Under Hierarchical StateCut, always place
+    // LocalNba commits on their authoritative StateCut owner lane inside the owning island
+    // instead of CCD-0 compact packing or generic affinity voting.
+    if (schedule.stateCut && schedule.stateCut->hierarchical) {
+        std::vector<std::uint32_t> owners(schedule.states.size(), UINT32_MAX);
+        for (std::size_t i = 0; i < schedule.states.size(); ++i) {
+            if (!schedule.states[i].nba.empty())
+                owners[i] = hierLocalNbaOwnerLane(schedule, i);
+        }
+        return owners;
+    }
 
     // P0.26: Honor GRHSIM_COMMIT_PLACEMENT=distributed|compact|serial.
     // Default (compact): pack <= 2048 selective NBA states across CCD 0 cores 0..coresPerCcd-1.
@@ -245,6 +258,7 @@ StorageOrder storageOrder(const Schedule& schedule, std::span<const std::uint32_
     if (schedule.mtasks && schedule.simThreads > 1 && schedule.cacheGroups == 2 &&
         !schedule.stateCut && !schedule.demand)
         groupSharedStorage(schedule, order);
+    std::vector<States> islandStates;
     if (schedule.stateCut) {
         const auto& cut = *schedule.stateCut;
         if (cut.hierarchical) {
@@ -957,11 +971,15 @@ public:
         }
     }
 
-    std::pair<std::size_t, std::size_t> allocate(const std::string& type, bool fillElements = false) {
+    std::pair<std::size_t, std::size_t> allocate(const std::string& type, bool fillElements = false,
+                                                 bool forceAlign64 = false) {
         const auto [entry, inserted] = byType_.try_emplace(type, pools_.size());
-        if (inserted) pools_.push_back({type, 0, fillElements, false, noNode});
+        if (inserted) pools_.push_back({type, 0, fillElements, forceAlign64, noNode});
+        else if (forceAlign64) pools_[entry->second].align64 = true;
         return {entry->second, pools_[entry->second].cells++};
     }
+
+    std::size_t poolCount() const noexcept { return pools_.size(); }
 
     std::string add(const std::string& type) {
         const auto [pool, cell] = allocate(type);
@@ -3033,7 +3051,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         shape.rewrites.decodeComparisons += family.rows.size();
     };
     for (auto id : order.nodes) {
-        if (schedule.stateCut) {
+        std::vector<States> islandStates;
+    if (schedule.stateCut) {
             persistent.selectOwner(schedule.stateCut->hierarchical ? schedule.stateCut->islandOfNode[id]
                                                                    : schedule.stateCut->lane[id]);
         }
@@ -3171,6 +3190,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     const auto nba = Lowering(graph, Phase::Compute, computeNames, computeNames, states, boundaries,
                              shape.activity, partition::noNode, false, nullptr, &elements)
                          .withSamples(shape.sampling).withStringLiterals(stringLiterals);
+    std::vector<States> islandStates;
     if (schedule.stateCut) {
         const auto& cut = *schedule.stateCut;
         auto& transfers = *(shape.activity.transfers = std::make_shared<emit::StateTransfers>());
@@ -3215,7 +3235,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             entry.pending = pending + "[" + number(cell) + "]";
             entry.current = state.member;
             entry.single = ports[i].size() == 1;
-            if (!entry.single && row.writers.size() == 1) {
+            const bool mergedWritesAllowed =
+                shape.activity.eventTwoLayer && !shape.activity.perfCounters &&
+                !shape.activity.dynamicCounts && !shape.sampling;
+            if (!entry.single && mergedWritesAllowed && row.writers.size() == 1) {
                 const auto& box = schedule.nodes[row.writers.front()];
                 entry.single = shape_detail::planMergedWrites(graph, box, shape.segmentMaxOps).contains(row.declaration);
             }
@@ -3312,6 +3335,135 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             entry.bit = hexWord(uint64_t{1} << (entry.index % 64));
         }
         logs.declare(shape);
+
+        // Wave 11 Pillar A (P11C-1): Per-Island L3-Local Imported State Shadows (`grh_shadow_*`).
+        // Authoritatively derives remote reader islands from schedule.states[i].readers BEFORE
+        // sticky/activity elision, allocates typed alignas(64) pools grouped by unique p3_pull
+        // writerLane, marks one rollbackAnchor per exported state, and routes ONLY Phase::Compute
+        // remote reads through grh_shadow_* (eliminating cross-CCD b1 & p2 RFO invalidations!).
+        const bool wantHierShadow = cut.hierarchical && cut.islandCount > 1 && [] {
+            if (const char* v = std::getenv("GRHSIM_HIER_SHADOW"); v && v[0] != '\0')
+                return std::string_view(v) != "0";
+            return true;
+        }();
+        if (wantHierShadow) {
+            const uint32_t C = cut.islandCount;
+            const uint32_t B = cut.lanesPerIsland;
+            std::vector<uint8_t> eventWritesState(schedule.states.size(), 0u);
+            for (auto op : schedule.cones.event) {
+                if (!isWrite(graph.opKind(op))) continue;
+                const auto decl = stateDeclaration(graph, op);
+                if (const auto it = states.find(decl); it != states.end())
+                    eventWritesState[it->second.index] = 1u;
+            }
+            auto& sp = transfers.shadowPlan;
+            sp.copies.clear();
+            bool allShadowed = true;
+            bool allAnchors = true;
+            bool eventWritesShadowed = false;
+            std::vector<uint64_t> laneShadowLoad(static_cast<std::size_t>(C) * B, 0u);
+
+            for (std::size_t i = 0; i < schedule.states.size(); ++i) {
+                if (!cut.exported[i]) continue;
+                const auto& row = schedule.states[i];
+                const uint32_t ownerIsl = cut.owner[i];
+                const auto& st = states.at(row.declaration);
+                const bool hasTransfer = transfers.entries[i].index != partition::noNode;
+                const bool triviallyCopyable = (st.type.kind != ValueType::String);
+
+                // Collect authoritative remote reader islands directly from schedule.states[i].readers.
+                uint64_t remMask = 0;
+                for (auto node : row.readers) {
+                    if (node < cut.islandOfNode.size()) {
+                        const uint32_t rIsl = cut.islandOfNode[node];
+                        if (rIsl < C && rIsl != ownerIsl) remMask |= (uint64_t{1} << rIsl);
+                    }
+                }
+                if (!hasTransfer || !triviallyCopyable) {
+                    if (remMask != 0) allShadowed = false;
+                    if (!ports[i].empty()) allAnchors = false;
+                    continue;
+                }
+                if (remMask == 0) {
+                    if (!ports[i].empty()) allAnchors = false;
+                    continue;
+                }
+                const uint64_t rawBytes = std::max<uint64_t>(1, (static_cast<uint64_t>(st.type.width) + 7) / 8);
+                const uint32_t approxBytes = static_cast<uint32_t>(std::min<uint64_t>(rawBytes, UINT32_MAX));
+                const uint32_t srcLane = cut.transferOwner(i);
+                const uint32_t srcBit = static_cast<uint32_t>(transfers.entries[i].index);
+                const auto [srcPool, srcCell] = cells[i];
+                const bool isArr = !st.type.shape.empty();
+                bool firstAnchor = true;
+
+                for (uint64_t bits = remMask; bits; bits &= bits - 1) {
+                    const uint32_t dst = static_cast<uint32_t>(std::countr_zero(bits));
+                    // Balance shadow copy bytes + per-state overhead evenly across dst's B lanes.
+                    uint32_t bestLocal = 0;
+                    uint64_t bestLoad = UINT64_MAX;
+                    const std::size_t baseLane = static_cast<std::size_t>(dst) * B;
+                    for (uint32_t l = 0; l < B; ++l) {
+                        if (laneShadowLoad[baseLane + l] < bestLoad) {
+                            bestLoad = laneShadowLoad[baseLane + l];
+                            bestLocal = l;
+                        }
+                    }
+                    const uint32_t wLane = static_cast<uint32_t>(baseLane + bestLocal);
+                    laneShadowLoad[wLane] += static_cast<uint64_t>(approxBytes) + 16u;
+
+                    emit::StateTransfers::ShadowCopy sc{};
+                    sc.state = i;
+                    sc.sourceLane = srcLane;
+                    sc.sourceBit = srcBit;
+                    sc.dstIsland = dst;
+                    sc.writerLane = wLane;
+                    sc.srcPool = static_cast<uint32_t>(srcPool);
+                    sc.srcCell = static_cast<uint32_t>(srcCell);
+                    sc.bytes = approxBytes;
+                    sc.isArray = isArr;
+                    sc.rollbackAnchor = firstAnchor;
+                    firstAnchor = false;
+                    sp.copies.push_back(sc);
+                }
+                if (eventWritesState[i]) eventWritesShadowed = true;
+            }
+
+            // Sort by (writerLane, sourceLane, sourceBit) BEFORE typed Storage allocation so every
+            // (writerLane, type) gets ONE contiguous alignas(64) std::array<T, N> (0 false sharing!).
+            std::ranges::sort(sp.copies, {}, [](const auto& c) {
+                return std::tuple{c.writerLane, c.sourceLane, c.sourceBit, c.dstIsland, c.state};
+            });
+
+            Storage shadows("grh_shadow_");
+            islandStates.assign(C, states);
+            uint64_t totalShadowBytes = 0;
+            for (auto& copy : sp.copies) {
+                const auto decl = schedule.states[copy.state].declaration;
+                const auto& st = states.at(decl);
+                const auto storageTypeName = privateType(st.type);
+                const bool fillElems = !st.type.shape.empty() && !smallLeafArray(st.type);
+                shadows.selectOwner(copy.writerLane);
+                const auto [poolId, cellId] = shadows.allocate(storageTypeName, fillElems, /*forceAlign64=*/true);
+                copy.shadowPool = static_cast<uint32_t>(poolId);
+                copy.shadowCell = static_cast<uint32_t>(cellId);
+                islandStates[copy.dstIsland].at(decl).member = storageCellName("grh_shadow_", poolId, cellId);
+                totalShadowBytes += copy.bytes;
+            }
+            shadows.declare(shape);
+            sp.allRemoteReadsShadowed = allShadowed;
+            sp.allExportsHaveAnchor = allAnchors;
+            sp.eventWritesShadowed = eventWritesShadowed;
+
+            if (std::getenv("GRHSIM_MTASK_DEBUG") && std::getenv("GRHSIM_MTASK_DEBUG")[0] == '1') {
+                std::fprintf(stderr,
+                             "[shape-dbg-hier-shadow] copies=%zu pools=%zu bytes=%llu allShadowed=%d allAnchors=%d eventWrites=%d\n",
+                             sp.copies.size(), shadows.poolCount(),
+                             static_cast<unsigned long long>(totalShadowBytes),
+                             sp.allRemoteReadsShadowed ? 1 : 0,
+                             sp.allExportsHaveAnchor ? 1 : 0,
+                             sp.eventWritesShadowed ? 1 : 0);
+            }
+        }
     }
     partition::LocalValues persistentValues;
     for (const auto& [value, name] : computeNames)
@@ -4091,7 +4243,11 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                   elements, stringLiterals, guards.deferred, rewrite, &omitted);
                 ValueNames loads, conditions;
                 shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
-                const auto compute = Lowering(graph, Phase::Compute, computeNames, computeNames, states,
+                const auto& nodeStates = (!islandStates.empty() && schedule.stateCut &&
+                                          slot < schedule.stateCut->islandOfNode.size())
+                    ? islandStates[schedule.stateCut->islandOfNode[slot]]
+                    : states;
+                const auto compute = Lowering(graph, Phase::Compute, computeNames, computeNames, nodeStates,
                                               boundaries, shape.activity, activitySlot, !detectors(node).empty(), &local,
                                               &elements, aggregated, &valuePublications, &statePublications,
                                               rewrite, &loads, &conditions)

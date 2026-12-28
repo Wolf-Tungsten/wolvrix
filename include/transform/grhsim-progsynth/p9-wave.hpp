@@ -434,7 +434,7 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
             }
         }
         auto dstRef = parseAffineByteRef(dstExpr);
-        if (!dstRef) return std::nullopt;
+        if (!dstRef || dstRef->arrayPrefix.starts_with("grh_shadow_")) return std::nullopt;
         lane.dstRef = std::move(*dstRef);
 
         const auto rhsRaw = stripOuterParens(l0.substr(kNextPfx.size(), l0.size() - kNextPfx.size() - 2));
@@ -673,6 +673,9 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
         bool aVec = false, bVec = false, cVec = false;
         bool dirInit = false;
 
+        const bool allowMultiChg = progsynthEnvEnabled("GRHSIM_PROGSYNTH_P11_MULTI_CHG", true);
+        std::unordered_set<std::string> runChgVars{l0.chgVar};
+
         std::size_t scan = i + 1;
         while (scan < stmts.size()) {
             // Allow at most 3 single-use helper statements immediately before the next publish block!
@@ -695,8 +698,12 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
             if (!gapOwned) break;
 
             const std::size_t step = run.size();
-            if (lN.op != l0.op || lN.chgVar != l0.chgVar ||
-                lN.chgKind != l0.chgKind || lN.chgShiftOrMask != l0.chgShiftOrMask ||
+            const bool chgCompatible =
+                (lN.chgKind == l0.chgKind && lN.chgShiftOrMask == l0.chgShiftOrMask) &&
+                (lN.chgVar == l0.chgVar ||
+                 (allowMultiChg && l0.chgKind == ParsedPubLane::ChgKind::DirectNe &&
+                  (runChgVars.contains(lN.chgVar) || runChgVars.size() < 16U)));
+            if (lN.op != l0.op || !chgCompatible ||
                 !lN.dstRef.sameBase(l0.dstRef) || lN.dstRef.offset != l0.dstRef.offset + step)
                 break;
 
@@ -732,6 +739,7 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
             }
             if (!ok) break;
             dirInit = true;
+            runChgVars.insert(lN.chgVar);
             run.push_back(lN);
             scan = nextPub + 1;
         }
@@ -813,6 +821,17 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
             code += "const std::uint64_t " + pfx + "_w = " + wExpr + ";\n";
         }
 
+        // Detect whether all lanes share one chgVar or span multiple DirectNe chgVars (`P11E-1`)!
+        std::vector<std::string> chgList;
+        std::unordered_map<std::string, std::size_t> chgIdx;
+        for (const auto& ln : vr.lanes) {
+            if (!chgIdx.contains(ln.chgVar)) {
+                chgIdx[ln.chgVar] = chgList.size();
+                chgList.push_back(ln.chgVar);
+            }
+        }
+        const bool multiChg = (chgList.size() > 1U);
+
         // Helper to emit chunk body for vector width W in {32, 16, 8}!
         auto emitChunk = [&](std::size_t W, std::size_t off) {
             const std::string vty = "V" + std::to_string(W);
@@ -877,65 +896,105 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                 }
             }
             code += vty + " vo; __builtin_memcpy(&vo, " + pfx + "_d + " + oStr + "U, " + wStr + ");\n"
-                    "__builtin_memcpy(" + pfx + "_d + " + oStr + "U, &vn, " + wStr + ");\n"
-                    "const " + vty + " df = vo ^ vn;\n"
-                    "std::uint64_t dw[" + std::to_string(W / 8U) + "]; __builtin_memcpy(dw, &df, " + wStr + ");\n"
-                    + pfx + "_chg |= ";
-            for (std::size_t q = 0; q < W / 8U; ++q) code += (q ? " | " : "") + std::string("dw[") + std::to_string(q) + "]";
-            code += ";\n}\n";
+                    "__builtin_memcpy(" + pfx + "_d + " + oStr + "U, &vn, " + wStr + ");\n";
+            if (!multiChg) {
+                code += "const " + vty + " df = vo ^ vn;\n"
+                        "std::uint64_t dw[" + std::to_string(W / 8U) + "]; __builtin_memcpy(dw, &df, " + wStr + ");\n"
+                        + pfx + "_chg |= ";
+                for (std::size_t q = 0; q < W / 8U; ++q) code += (q ? " | " : "") + std::string("dw[") + std::to_string(q) + "]";
+                code += ";\n}\n";
+            } else if (W == 8U) {
+                // 8B branch-free multi-chgVar via 64-bit byte-replicated masks (1 test+setne per group!)
+                code += "const V8 df = vo ^ vn;\n"
+                        "std::uint64_t dw; __builtin_memcpy(&dw, &df, 8);\n";
+                std::vector<std::uint64_t> gMasks(chgList.size(), 0ULL);
+                for (std::size_t k = 0; k < 8U; ++k) {
+                    gMasks[chgIdx.at(vr.lanes[off + k].chgVar)] |= (0xFFULL << (k * 8U));
+                }
+                for (std::size_t g = 0; g < chgList.size(); ++g) {
+                    if (gMasks[g] != 0ULL) {
+                        code += chgList[g] + " |= static_cast<std::uint8_t>((dw & " + std::to_string(gMasks[g]) + "ULL) != 0ULL);\n";
+                    }
+                }
+                code += "}\n";
+            } else {
+                // 32B / 16B branch-free multi-chgVar via AVX2/SSE pmovmskb (Z3 QF_BV UNSAT proven!)
+                const std::string sty = "S" + wStr;
+                const std::string pmov = (W == 32U) ? "__builtin_ia32_pmovmskb256" : "__builtin_ia32_pmovmskb128";
+                const std::string macro = (W == 32U) ? "__AVX2__" : "__SSE2__";
+                code += "#if defined(" + macro + ")\n"
+                        "using " + sty + " = std::int8_t __attribute__((vector_size(" + wStr + ")));\n"
+                        "const std::uint32_t dm = static_cast<std::uint32_t>(" + pmov + "(__builtin_bit_cast(" + sty + ", static_cast<" + vty + ">(vo != vn))));\n"
+                        "#else\n"
+                        "std::uint32_t dm = 0U;\n"
+                        "for (unsigned q = 0U; q < " + wStr + "U; ++q) dm |= (static_cast<std::uint32_t>(vo[q] != vn[q]) << q);\n"
+                        "#endif\n";
+                std::vector<std::uint32_t> gMasks(chgList.size(), 0U);
+                for (std::size_t k = 0; k < W; ++k) {
+                    gMasks[chgIdx.at(vr.lanes[off + k].chgVar)] |= (std::uint32_t{1} << k);
+                }
+                for (std::size_t g = 0; g < chgList.size(); ++g) {
+                    if (gMasks[g] != 0U) {
+                        code += chgList[g] + " |= static_cast<std::uint8_t>((dm & " + std::to_string(gMasks[g]) + "U) != 0U);\n";
+                    }
+                }
+                code += "}\n";
+            }
         };
 
-        code += "std::uint64_t " + pfx + "_chg = 0ULL;\n";
+        if (!multiChg) code += "std::uint64_t " + pfx + "_chg = 0ULL;\n";
         std::size_t off = 0;
         while (off + 32U <= N) { emitChunk(32U, off); off += 32U; }
         if (off + 16U <= N) { emitChunk(16U, off); off += 16U; }
         if (off + 8U <= N) { emitChunk(8U, off); off += 8U; }
         if (off < N) {
-            code += "for (std::size_t k = " + std::to_string(off) + "U; k < " + std::to_string(N) + "U; ++k) {\n";
-            auto scA = vr.aIsVec ? (pfx + "_a[k]") : (pfx + "_as");
-            auto scB = vr.bIsVec ? (pfx + "_b[k]") : (pfx + "_bs");
-            auto scC = vr.cIsVec ? (pfx + "_c[k]") : (pfx + "_cs");
-            std::string rhs;
-            switch (f.op) {
-            case ParsedPubLane::Op::CopyMask:
-                rhs = (f.constMask == 0xFFU) ? scA : ("static_cast<std::uint8_t>(" + scA + " & " + std::to_string(f.constMask) + "U)");
-                break;
-            case ParsedPubLane::Op::ConstFill:
-                rhs = "static_cast<std::uint8_t>(" + std::to_string(f.constMask) + "U)";
-                break;
-            case ParsedPubLane::Op::NotMask:
-                rhs = "static_cast<std::uint8_t>((~" + scA + ") & " + std::to_string(f.constMask) + "U)";
-                break;
-            case ParsedPubLane::Op::NeZero:
-                rhs = "static_cast<std::uint8_t>(" + scA + " != 0U)";
-                break;
-            case ParsedPubLane::Op::EqZero:
-                rhs = "static_cast<std::uint8_t>(" + scA + " == 0U)";
-                break;
-            case ParsedPubLane::Op::BitAnd:
-                rhs = "static_cast<std::uint8_t>(" + scA + " & " + scB + ")";
-                break;
-            case ParsedPubLane::Op::BitOr:
-                rhs = "static_cast<std::uint8_t>(" + scA + " | " + scB + ")";
-                break;
-            case ParsedPubLane::Op::BitXor:
-                rhs = "static_cast<std::uint8_t>(" + scA + " ^ " + scB + ")";
-                break;
-            case ParsedPubLane::Op::EqByte:
-                rhs = "static_cast<std::uint8_t>(" + scA + " == " + scB + ")";
-                break;
-            case ParsedPubLane::Op::Mux:
-                rhs = "static_cast<std::uint8_t>((" + scC + " != 0U) ? " + scA + " : " + scB + ")";
-                break;
-            case ParsedPubLane::Op::WordBitUnpack:
-                rhs = "static_cast<std::uint8_t>((" + pfx + "_w >> k) & 1ULL)";
-                break;
+            auto emitTailRhs = [&](const std::string& kStr) -> std::string {
+                auto scA = vr.aIsVec ? (pfx + "_a[" + kStr + "]") : (pfx + "_as");
+                auto scB = vr.bIsVec ? (pfx + "_b[" + kStr + "]") : (pfx + "_bs");
+                auto scC = vr.cIsVec ? (pfx + "_c[" + kStr + "]") : (pfx + "_cs");
+                switch (f.op) {
+                case ParsedPubLane::Op::CopyMask:
+                    return (f.constMask == 0xFFU) ? scA : ("static_cast<std::uint8_t>(" + scA + " & " + std::to_string(f.constMask) + "U)");
+                case ParsedPubLane::Op::ConstFill:
+                    return "static_cast<std::uint8_t>(" + std::to_string(f.constMask) + "U)";
+                case ParsedPubLane::Op::NotMask:
+                    return "static_cast<std::uint8_t>((~" + scA + ") & " + std::to_string(f.constMask) + "U)";
+                case ParsedPubLane::Op::NeZero:
+                    return "static_cast<std::uint8_t>(" + scA + " != 0U)";
+                case ParsedPubLane::Op::EqZero:
+                    return "static_cast<std::uint8_t>(" + scA + " == 0U)";
+                case ParsedPubLane::Op::BitAnd:
+                    return "static_cast<std::uint8_t>(" + scA + " & " + scB + ")";
+                case ParsedPubLane::Op::BitOr:
+                    return "static_cast<std::uint8_t>(" + scA + " | " + scB + ")";
+                case ParsedPubLane::Op::BitXor:
+                    return "static_cast<std::uint8_t>(" + scA + " ^ " + scB + ")";
+                case ParsedPubLane::Op::EqByte:
+                    return "static_cast<std::uint8_t>(" + scA + " == " + scB + ")";
+                case ParsedPubLane::Op::Mux:
+                    return "static_cast<std::uint8_t>((" + scC + " != 0U) ? " + scA + " : " + scB + ")";
+                case ParsedPubLane::Op::WordBitUnpack:
+                    return "static_cast<std::uint8_t>((" + pfx + "_w >> " + kStr + ") & 1ULL)";
+                }
+                return "0U";
+            };
+            if (!multiChg) {
+                code += "for (std::size_t k = " + std::to_string(off) + "U; k < " + std::to_string(N) + "U; ++k) {\n"
+                        "    const std::uint8_t vn = " + emitTailRhs("k") + ";\n"
+                        "    " + pfx + "_chg |= static_cast<std::uint64_t>(vn ^ " + pfx + "_d[k]);\n"
+                        "    " + pfx + "_d[k] = vn;\n}\n";
+            } else {
+                for (std::size_t k = off; k < N; ++k) {
+                    const std::string ks = std::to_string(k) + "U";
+                    code += "{\n    const std::uint8_t vn = " + emitTailRhs(ks) + ";\n"
+                            "    " + vr.lanes[k].chgVar + " |= static_cast<std::uint8_t>(vn != " + pfx + "_d[" + ks + "]);\n"
+                            "    " + pfx + "_d[" + ks + "] = vn;\n}\n";
+                }
             }
-            code += "    const std::uint8_t vn = " + rhs + ";\n"
-                    "    " + pfx + "_chg |= static_cast<std::uint64_t>(vn ^ " + pfx + "_d[k]);\n"
-                    "    " + pfx + "_d[k] = vn;\n}\n";
         }
-        if (f.chgKind == ParsedPubLane::ChgKind::DirectNe) {
+        if (multiChg) {
+            code += "}";
+        } else if (f.chgKind == ParsedPubLane::ChgKind::DirectNe) {
             code += f.chgVar + " |= static_cast<std::uint8_t>(" + pfx + "_chg != 0ULL);\n}";
         } else if (f.chgKind == ParsedPubLane::ChgKind::ShiftNe) {
             code += f.chgVar + " |= static_cast<std::uint8_t>(static_cast<std::uint8_t>(" + pfx +

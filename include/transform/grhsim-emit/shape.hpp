@@ -49,9 +49,30 @@ struct StateTransfers {
         std::vector<std::size_t> states;
         std::vector<Run> scalars;
     };
+    struct ShadowCopy {
+        std::size_t state = partition::noNode; // canonical index into schedule.states
+        std::uint32_t sourceLane = 0;          // cut.transferOwner(state) in [0..SliceCount)
+        std::uint32_t sourceBit = 0;           // transfers.entries[state].index (worker-relative)
+        std::uint32_t dstIsland = 0;           // destination logical island [0..islandCount)
+        std::uint32_t writerLane = 0;          // unique p3_pull writer lane in dst's physical CCD
+        std::uint32_t srcPool = 0;             // pool id of grh_state_<srcPool>
+        std::uint32_t srcCell = 0;             // element index in grh_state_<srcPool>[srcCell]
+        std::uint32_t shadowPool = 0;          // pool id of grh_shadow_<shadowPool>
+        std::uint32_t shadowCell = 0;          // element index in grh_shadow_<shadowPool>[shadowCell]
+        std::uint32_t bytes = 0;               // approximate byte size
+        bool isArray = false;                  // !state.type.shape.empty()
+        bool rollbackAnchor = false;           // true for exactly one copy per exported state
+    };
+    struct ShadowPlan {
+        std::vector<ShadowCopy> copies;        // sorted by (writerLane, sourceLane, sourceBit)
+        bool allRemoteReadsShadowed = false;   // true iff 100% of remote-read exported states are shadowed
+        bool allExportsHaveAnchor = false;     // true iff 100% of exported states (!ports[s].empty()) have an anchor
+        bool eventWritesShadowed = false;      // true iff Event cone writes any shadowed state
+    };
     std::vector<Worker> workers;
     std::vector<Entry> entries;
     std::unordered_map<core::OperationId, std::vector<std::string>, core::OperationIdHash> logs;
+    ShadowPlan shadowPlan;
     const Entry* find(std::size_t state) const {
         return entries[state].index == partition::noNode ? nullptr : &entries[state];
     }

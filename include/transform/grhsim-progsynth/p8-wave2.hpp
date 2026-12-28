@@ -688,6 +688,9 @@ inline bool runDotOrAndIndexedSelectPass(std::vector<emit::ModelStatement>& stmt
         AffineByteRef selBase;
         std::string idxVar;
         std::vector<PieceRun> dataRuns;
+        bool useOffsetTable = false;
+        std::string tableArr;
+        std::vector<std::uint32_t> tableOffs;
         std::size_t termCount = 0;
     };
 
@@ -938,12 +941,39 @@ inline bool runDotOrAndIndexedSelectPass(std::vector<emit::ModelStatement>& stmt
                     if (!sSnap.empty()) maybeSnaps.push_back(std::move(sSnap));
                 }
                 std::vector<PieceRun> sRuns, dRuns;
-                if (selOk && compressPiecewiseRuns(selRefs, 1, sRuns) &&
-                    compressPiecewiseRuns(dataRefs, 8, dRuns)) {
+                const bool selContig = selOk && compressPiecewiseRuns(selRefs, 1, sRuns);
+                const bool dataPiecewise = selContig && compressPiecewiseRuns(dataRefs, 8, dRuns);
+                // P10E-2: If dataRefs are non-contiguous (>8 runs) on ONE static byte array
+                // (e.g. `8T #25 compute_node_62685` 754 terms & `64T #14 42207_segment_0` 740 terms!),
+                // use a compact `static constexpr std::uint32_t kOff[N]` table + 0/1/multi-hot sparse loop!
+                bool dataTable = false;
+                std::string tblArr;
+                std::vector<std::uint32_t> tblOffs;
+                if (selContig && !dataPiecewise && !dataRefs.empty() &&
+                    dataRefs[0].baseExpr.empty() &&
+                    progsynthEnvEnabled("GRHSIM_PROGSYNTH_P10_DOTOR_TABLE", true)) {
+                    tblArr = dataRefs[0].arrayPrefix;
+                    tblOffs.reserve(dataRefs.size());
+                    dataTable = true;
+                    for (const auto& dr : dataRefs) {
+                        if (dr.arrayPrefix != tblArr || !dr.baseExpr.empty() || dr.offset > UINT32_MAX) {
+                            dataTable = false;
+                            break;
+                        }
+                        tblOffs.push_back(static_cast<std::uint32_t>(dr.offset));
+                    }
+                }
+                if (selContig && (dataPiecewise || dataTable)) {
                     bool writeConflict = writeIdx.hasWriteInRange(sRuns[0].base.arrayPrefix, earliestRead, rootStmt);
-                    for (const auto& dr : dRuns) {
-                        if (writeIdx.hasWriteInRange(dr.base.arrayPrefix, earliestRead, rootStmt)) {
-                            writeConflict = true; break;
+                    if (dataPiecewise) {
+                        for (const auto& dr : dRuns) {
+                            if (writeIdx.hasWriteInRange(dr.base.arrayPrefix, earliestRead, rootStmt)) {
+                                writeConflict = true; break;
+                            }
+                        }
+                    } else {
+                        if (writeIdx.hasWriteInRange(tblArr, earliestRead, rootStmt)) {
+                            writeConflict = true;
                         }
                     }
                     if (!writeConflict) {
@@ -958,7 +988,13 @@ inline bool runDotOrAndIndexedSelectPass(std::vector<emit::ModelStatement>& stmt
                         mt.maybeDeadSnapshots = std::move(maybeSnaps);
                         mt.maybeDeadConds = std::move(maybeConds);
                         mt.selBase = sRuns[0].base;
-                        mt.dataRuns = std::move(dRuns);
+                        if (dataPiecewise) {
+                            mt.dataRuns = std::move(dRuns);
+                        } else {
+                            mt.useOffsetTable = true;
+                            mt.tableArr = std::move(tblArr);
+                            mt.tableOffs = std::move(tblOffs);
+                        }
                         mt.termCount = leaves.size();
                         for (const auto s : mt.deadStmts) claimedStmts.insert(s);
                         claimedStmts.insert(rootStmt);
@@ -1068,15 +1104,40 @@ inline bool runDotOrAndIndexedSelectPass(std::vector<emit::ModelStatement>& stmt
                 const std::string ptr = mt.selBase.emitPtrAt(mt.selBase.offset);
                 repl += "const std::uint64_t " + smVar + " = " + emitNzMaskNExpr(ptr, mt.termCount) + ";\n";
             }
-            repl += "if (" + smVar + " == 0ULL) {\n"
-                    "    " + mt.rootVar + " = 0U;\n"
-                    "} else if ((" + smVar + " & (" + smVar + " - 1ULL)) == 0ULL) {\n"
-                    "    const std::size_t grh_ps_k = static_cast<std::size_t>(__builtin_ctzll(" + smVar + "));\n"
-                    "    " + mt.rootVar + " = static_cast<std::uint8_t>(" + emitPiecewiseLoadExpr(mt.dataRuns, "grh_ps_k") + ");\n"
-                    "} else {\n"
-                    "    " + mt.rootVar + " = " +
-                    emitInlineDotOrExpr(mt.selBase, mt.dataRuns, mt.termCount, /*rawAnd=*/false) + ";\n"
-                    "}";
+            if (mt.useOffsetTable) {
+                const std::string tName = "grh_ps_doff_" + std::to_string(uid++);
+                std::string tbl = "static constexpr std::uint32_t " + tName + "[" +
+                                  std::to_string(mt.tableOffs.size()) + "] = {";
+                for (std::size_t q = 0; q < mt.tableOffs.size(); ++q) {
+                    if (q) tbl += ",";
+                    tbl += std::to_string(mt.tableOffs[q]);
+                }
+                tbl += "};\n";
+                repl += "{\n" + tbl +
+                        "if (" + smVar + " == 0ULL) {\n"
+                        "    " + mt.rootVar + " = 0U;\n"
+                        "} else if ((" + smVar + " & (" + smVar + " - 1ULL)) == 0ULL) {\n"
+                        "    " + mt.rootVar + " = static_cast<std::uint8_t>(" + mt.tableArr + "[" + tName + "[__builtin_ctzll(" + smVar + ")]]);\n"
+                        "} else {\n"
+                        "    std::uint8_t grh_ps_acc = 0U;\n"
+                        "    std::uint64_t grh_ps_m = " + smVar + ";\n"
+                        "    do {\n"
+                        "        grh_ps_acc |= static_cast<std::uint8_t>(" + mt.tableArr + "[" + tName + "[__builtin_ctzll(grh_ps_m)]]);\n"
+                        "        grh_ps_m &= grh_ps_m - 1ULL;\n"
+                        "    } while (grh_ps_m);\n"
+                        "    " + mt.rootVar + " = grh_ps_acc;\n"
+                        "}\n}";
+            } else {
+                repl += "if (" + smVar + " == 0ULL) {\n"
+                        "    " + mt.rootVar + " = 0U;\n"
+                        "} else if ((" + smVar + " & (" + smVar + " - 1ULL)) == 0ULL) {\n"
+                        "    const std::size_t grh_ps_k = static_cast<std::size_t>(__builtin_ctzll(" + smVar + "));\n"
+                        "    " + mt.rootVar + " = static_cast<std::uint8_t>(" + emitPiecewiseLoadExpr(mt.dataRuns, "grh_ps_k") + ");\n"
+                        "} else {\n"
+                        "    " + mt.rootVar + " = " +
+                        emitInlineDotOrExpr(mt.selBase, mt.dataRuns, mt.termCount, /*rawAnd=*/false) + ";\n"
+                        "}";
+            }
             ++stats.p82ContigDotOrs;
             stats.p82DotOrTerms += mt.termCount;
         }

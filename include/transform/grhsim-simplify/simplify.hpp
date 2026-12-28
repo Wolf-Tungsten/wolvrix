@@ -110,6 +110,8 @@ struct P8BooleanOptions {
     bool knownNonzero = true;
     bool muxFactor = true;
     bool resub6 = true;
+    bool nestedMux = true;
+    bool bitMask = true;
 };
 
 struct HistogramIntervalBin {
@@ -153,6 +155,7 @@ struct P8HoldOptions {
 struct P8SliceOptions {
     bool fullReassembly = true;
     bool partialRunFusion = true;
+    bool sliceCollapse = true;
 };
 
 bool simplifySparseHolds(core::Graph& graph, std::size_t threads, bool keepDeclared = true,

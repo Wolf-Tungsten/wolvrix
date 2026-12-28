@@ -1003,6 +1003,178 @@ void testPhase9Wave9()
     }
 }
 
+void testPhase10Wave10()
+{
+    // 1. P10B-2: Exact bit-origin sliceCollapse (concat, lShr, invariant mux, constant mux slice)
+    {
+        Design d;
+        auto& g = d.createGraph("p10_slice_collapse");
+        d.markAsTop("p10_slice_collapse");
+        const auto c = addInput(g, "c", 1);
+        const auto a = addInput(g, "a", 32);
+        const auto b = addInput(g, "b", 32);
+        const auto common = addInput(g, "common", 16);
+
+        // slice(concat(a, b), 47, 32) -> slice(a, 15, 0)
+        const auto catAB = addOp(g, grh::op::concat, 64, {a, b});
+        const auto slCat = addOp(g, grh::op::sliceStatic, 16, {catAB});
+        g.setAttr(g.valueDef(slCat), "sliceStart", int64_t{32});
+        g.setAttr(g.valueDef(slCat), "sliceEnd", int64_t{47});
+
+        // slice(lShr(a, 8), 15, 0) -> slice(a, 23, 8)
+        const auto sh8 = addConst(g, 32, "32'h8");
+        const auto shifted = addOp(g, grh::op::lShr, 32, {a, sh8});
+        const auto slShr = addOp(g, grh::op::sliceStatic, 16, {shifted});
+        g.setAttr(g.valueDef(slShr), "sliceStart", int64_t{0});
+        g.setAttr(g.valueDef(slShr), "sliceEnd", int64_t{15});
+
+        // slice(mux(c, concat(a, common), concat(b, common)), 15, 0) -> common (invariant mux bypass!)
+        const auto catT = addOp(g, grh::op::concat, 48, {a, common});
+        const auto catF = addOp(g, grh::op::concat, 48, {b, common});
+        const auto muxInv = addOp(g, grh::op::mux, 48, {c, catT, catF});
+        const auto slMuxInv = addOp(g, grh::op::sliceStatic, 16, {muxInv});
+        g.setAttr(g.valueDef(slMuxInv), "sliceStart", int64_t{0});
+        g.setAttr(g.valueDef(slMuxInv), "sliceEnd", int64_t{15});
+
+        // slice(mux(c, concat(a, 16'h5a5a), concat(b, 16'h5a5a)), 15, 0) -> 16'h5a5a
+        const auto k5a = addConst(g, 16, "16'h5a5a");
+        const auto catTK = addOp(g, grh::op::concat, 48, {a, k5a});
+        const auto catFK = addOp(g, grh::op::concat, 48, {b, k5a});
+        const auto muxK = addOp(g, grh::op::mux, 48, {c, catTK, catFK});
+        const auto slMuxK = addOp(g, grh::op::sliceStatic, 16, {muxK});
+        g.setAttr(g.valueDef(slMuxK), "sliceStart", int64_t{0});
+        g.setAttr(g.valueDef(slMuxK), "sliceEnd", int64_t{15});
+
+        addOutput(g, "z_cat", slCat);
+        addOutput(g, "z_shr", slShr);
+        addOutput(g, "z_inv", slMuxInv);
+        addOutput(g, "z_const", slMuxK);
+
+        runPass(d, "grhsim-simplify-import");
+        runPass(d, "grhsim-simplify-normalize");
+        auto before = d.clone();
+        const bool changed = runPass(d, "grhsim-simplify-p8-slice", {"-full=0", "-partial=0", "-slice-collapse=1"});
+        require(changed, "Expected P10 sliceCollapse to simplify concat/lShr/mux slices");
+        require(countKind(g, grh::op::concat) == 0, "Expected dead concats eliminated after sliceCollapse");
+        require(countKind(g, grh::op::lShr) == 0, "Expected dead lShr eliminated after sliceCollapse");
+        require(countKind(g, grh::op::mux) == 0, "Expected invariant muxes eliminated after sliceCollapse");
+        const auto diff = simplify::verifyDifferentialEquivalence(*before.findGraph("p10_slice_collapse"), g, 256);
+        require(diff.proven(), "Differential equivalence failed for P10 sliceCollapse: " + diff.reason);
+        runPass(d, "grhsim-simplify-verify");
+    }
+
+    // 2. P10B-2 / P12B-1: firrtl.when-preserving nestedMux + bitMask + resub6
+    {
+        Design d;
+        auto& g = d.createGraph("p10_bool_when_mask");
+        d.markAsTop("p10_bool_when_mask");
+        const auto c1 = addInput(g, "c1", 1);
+        const auto c2 = addInput(g, "c2", 1);
+        const auto c3 = addInput(g, "c3", 1);
+        const auto x = addInput(g, "x", 8);
+        const auto y = addInput(g, "y", 8);
+
+        // Non-when mux(c1, x, mux(c2, x, y)) -> mux(c1 | c2, x, y)
+        const auto mInner1 = addOp(g, grh::op::mux, 8, {c2, x, y});
+        const auto mOuter1 = addOp(g, grh::op::mux, 8, {c1, x, mInner1});
+
+        // Non-when mux(c1, mux(c2, x, y), y) -> mux(c1 & c2, x, y)
+        const auto mInner2 = addOp(g, grh::op::mux, 8, {c2, x, y});
+        const auto mOuter2 = addOp(g, grh::op::mux, 8, {c1, mInner2, y});
+
+        // firrtl.when-tagged mux MUST be preserved untouched (protects partition/guide semantic anchors!)
+        const auto mWhenInner = addOp(g, grh::op::mux, 8, {c2, x, y});
+        const auto mWhenOuter = addOp(g, grh::op::mux, 8, {c1, x, mWhenInner});
+        g.setAttr(g.valueDef(mWhenOuter), "firrtl.when", true);
+
+        // Single-bit masks: eq(x & 8'h10, 8'h10), eq(x & 8'h10, 8'h0), reduceOr(x & 8'h04)
+        const auto m10 = addConst(g, 8, "8'h10");
+        const auto m04 = addConst(g, 8, "8'h04");
+        const auto z8 = addConst(g, 8, "8'h0");
+        const auto xm10 = addOp(g, grh::op::bitAnd, 8, {x, m10});
+        const auto eqBit4 = addOp(g, grh::op::eq, 1, {xm10, m10});
+        const auto eqBit4Zero = addOp(g, grh::op::eq, 1, {xm10, z8});
+        const auto xm04 = addOp(g, grh::op::bitAnd, 8, {x, m04});
+        const auto redBit2 = addOp(g, grh::op::reduceOr, 1, {xm04});
+
+        // Non-when 1-bit mux(c1, c2, c1 & c3) -> resub6 collapses to c1 & c2
+        const auto c1c3 = addOp(g, grh::op::bitAnd, 1, {c1, c3});
+        const auto mBool = addOp(g, grh::op::mux, 1, {c1, c2, c1c3});
+
+        addOutput(g, "z_m1", mOuter1);
+        addOutput(g, "z_m2", mOuter2);
+        addOutput(g, "z_mw", mWhenOuter);
+        addOutput(g, "z_b4", eqBit4);
+        addOutput(g, "z_b4z", eqBit4Zero);
+        addOutput(g, "z_b2", redBit2);
+        addOutput(g, "z_mb", mBool);
+
+        runPass(d, "grhsim-simplify-import");
+        runPass(d, "grhsim-simplify-normalize");
+        auto before = d.clone();
+        const bool changed = runPass(d, "grhsim-simplify-p8-boolean",
+                                     {"-implication=0", "-known-nonzero=0", "-mux-factor=0",
+                                      "-nested-mux=1", "-bit-mask=1", "-resub6=1"});
+        require(changed, "Expected P12B boolean pass to simplify non-when nested muxes, bit masks, and resub6");
+        require(countKind(g, grh::op::mux) == 4, "Expected 7 muxes -> 4 muxes (2 collapsed + 2 firrtl.when preserved)");
+        require(countKind(g, grh::op::eq) == 0, "Expected single-bit mask eqs collapsed to sliceStatic");
+        require(countKind(g, grh::op::reduceOr) == 0, "Expected single-bit mask reduceOr collapsed to sliceStatic");
+        const auto diff = simplify::verifyDifferentialEquivalence(*before.findGraph("p10_bool_when_mask"), g, 256);
+        require(diff.proven(), "Differential equivalence failed for P12B bool/when/mask: " + diff.reason);
+        runPass(d, "grhsim-simplify-verify");
+    }
+
+    // 3. P10B-1: Shannon Early-Exit through inner LocalSelect zero-masked muxes + 2-bit assembly reduction
+    {
+        Design d;
+        auto& g = d.createGraph("p10_shannon_inner_select");
+        d.markAsTop("p10_shannon_inner_select");
+        const auto en = addInput(g, "en", 1);
+        const auto s = addInput(g, "s", 1);
+        const auto x = addInput(g, "x", 64);
+        const auto z64 = addConst(g, 64, "64'h0");
+        ValueId cur = x;
+        for (int i = 0; i < 42; ++i) {
+            const auto k = addConst(g, 64, "64'h" + std::to_string(i + 3));
+            const auto step = addOp(g, (i & 1) ? grh::op::bitXor : grh::op::add, 64, {cur, k});
+            // Interleave inner zero-masked muxes (which planSelect marks LocalSelect::MaskTrue!)
+            cur = (i % 7 == 3) ? addOp(g, grh::op::mux, 64, {s, step, z64}) : step;
+        }
+        const auto out = addOp(g, grh::op::mux, 64, {en, cur, z64});
+        const auto cat2 = addOp(g, grh::op::concat, 2, {en, s});
+        const auto red2 = addOp(g, grh::op::reduceOr, 1, {cat2});
+        addOutput(g, "z", out);
+        addOutput(g, "r", red2);
+
+        runPass(d, "grhsim-simplify-import");
+        runPass(d, "grhsim-simplify-normalize");
+        {
+            PassManager pm;
+            auto addP = [&](std::string_view n, std::initializer_list<std::string_view> a = {}) {
+                std::vector<std::string_view> args{"-threads=1"};
+                args.insert(args.end(), a.begin(), a.end());
+                std::string err;
+                auto p = transform::makePass(n, args, err);
+                require(static_cast<bool>(p), err);
+                pm.addPass(std::move(p));
+            };
+            addP("grhsim-partition-cones", {"-partition-mode=event-two-layer", "-in-memory"});
+            addP("grhsim-partition-coarsen", {"-in-memory"});
+            addP("grhsim-partition-merge", {"-partition-mode=event-two-layer", "-in-memory"});
+            addP("grhsim-partition-verify-events", {"-in-memory"});
+            addP("grhsim-partition-local");
+            addP("grhsim-partition-shape", {"-dispatch=gsim-byte"});
+            addP("grhsim-partition-verify-plan");
+            PassDiagnostics diag;
+            const auto res = pm.run(d, diag);
+            if (!res.success) {
+                for (const auto& m : diag.messages()) std::cerr << m.context << ": " << m.message << '\n';
+                throw std::runtime_error("Wave 10 Shannon inner-select + 2-bit reduce partition/verify-plan failed");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1016,6 +1188,7 @@ int main()
         testPhase8Wave81();
         testPhase8Wave82();
         testPhase9Wave9();
+        testPhase10Wave10();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

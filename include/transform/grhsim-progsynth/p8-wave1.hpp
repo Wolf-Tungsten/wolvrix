@@ -252,7 +252,8 @@ struct AffineByteRef {
 
 inline std::optional<AffineByteRef> parseAffineByteRef(std::string_view sv) {
     sv = unwrapStaticCast(sv);
-    if (!(sv.starts_with("grh_storage_") || sv.starts_with("grh_state_")))
+    if (!(sv.starts_with("grh_storage_") || sv.starts_with("grh_state_") ||
+          sv.starts_with("grh_shadow_") || sv.starts_with("grh_ps_snap_")))
         return std::nullopt;
     if (sv.back() != ']') return std::nullopt;
     const auto lastLb = sv.rfind('[');

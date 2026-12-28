@@ -69,7 +69,7 @@ inline constexpr std::string_view runtimeHeader = R"GRHSIM(
 
 namespace grh_runtime {
 
-template <bool Parallel>
+template <bool Parallel, bool DirectLocalOr = false>
 struct Sync {
     static std::uint8_t loadByte(const std::uint8_t& b) {
         if constexpr (!Parallel) return b;
@@ -148,9 +148,11 @@ struct Sync {
             auto ref = std::atomic_ref(b);
 #if GRHSIM_SIM_GROUPS > 1
             // Multi-CCD: read-before-RMW avoids ~218-tick cross-CCD RFOs.
-            // Single-CCD (8T): skip extra branch & +500KB .text inside shared L3.
-            const auto old = ref.load(std::memory_order_relaxed);
-            if ((old & v) == v) return old;
+            // Single-CCD (8T) or HierStateCut island-local DirectLocalOr: skip extra branch & load inside shared L3.
+            if constexpr (!DirectLocalOr) {
+                const auto old = ref.load(std::memory_order_relaxed);
+                if ((old & v) == v) return old;
+            }
 #endif
             return ref.fetch_or(v, std::memory_order_relaxed);
         }
@@ -287,17 +289,27 @@ private:
     unsigned groupSize_ = 0;
     Topology topology_{};
     std::unique_ptr<CcdCommand[]> ccdCmd_;
+    std::unique_ptr<CcdCommand[]> ccdSibCmd_;
+    CcdCommand globalCmd_{};
     std::unique_ptr<CcdParking[]> ccdPark_;
     std::unique_ptr<CcdResult[]> ccdResult_;
     alignas(64) std::atomic<std::uint32_t> anyParked_{0};
-    HierFastFn hierFastFn_ = nullptr;
-    void* hierFastDesc_ = nullptr;
+    // P11D-2: Isolate read-mostly worker fast-dispatch metadata on its own 64B cache line
+    // (never dirtied in steady state) separate from root-written epoch_ and anyParked_!
+    struct alignas(64) FastBinding {
+        HierFastFn hierFastFn = nullptr;
+        void* hierFastDesc = nullptr;
+        bool joinOoo = true;
+        bool splitDispatch = false;
+        bool globalDispatch = false;
+        unsigned workerBareSpins = 64U;
+    };
+    FastBinding fastBinding_{};
+    alignas(64) std::uint64_t epoch_ = 0;
+    std::uint64_t generation_ = 0;
     FnPtr fn_ = nullptr;
     void* self_ = nullptr;
-    std::uint64_t epoch_ = 0;
-    std::uint64_t generation_ = 0;
     bool inSession_ = false;
-    bool joinOoo_ = true;
 #if GRHSIM_ENABLE_SPARSE_COMMIT
     unsigned sparseInlineMaxLanes_ = 16;
     std::uint64_t lastDirtyLaneMask_ = 0;
@@ -338,8 +350,10 @@ public:
     std::uint64_t currentEpoch() const noexcept { return epoch_; }
     std::uint64_t generation() const noexcept { return generation_; }
     void installHierFast(HierFastFn fn, void* desc) noexcept {
-        hierFastFn_ = fn;
-        hierFastDesc_ = desc;
+        if (__builtin_expect(fastBinding_.hierFastFn != fn || fastBinding_.hierFastDesc != desc, 0)) {
+            fastBinding_.hierFastFn = fn;
+            fastBinding_.hierFastDesc = desc;
+        }
     }
     bool runHierFast(std::uint8_t flags);
     std::uint32_t threadCount() const noexcept { return static_cast<std::uint32_t>(progress_.size()); }
@@ -595,6 +609,71 @@ inline bool pullStateSummary1(const std::uint64_t* changedWords, std::uint8_t* a
     return changed;
 }
 
+#if GRHSIM_SIM_THREADS > 64
+struct SenderMask {
+    std::uint64_t w[4]{0ULL, 0ULL, 0ULL, 0ULL};
+    explicit constexpr operator bool() const noexcept { return (w[0] | w[1] | w[2] | w[3]) != 0ULL; }
+    constexpr SenderMask& operator|=(const SenderMask& o) noexcept {
+        w[0] |= o.w[0]; w[1] |= o.w[1]; w[2] |= o.w[2]; w[3] |= o.w[3]; return *this;
+    }
+    constexpr SenderMask operator&(const SenderMask& o) const noexcept {
+        return {{w[0] & o.w[0], w[1] & o.w[1], w[2] & o.w[2], w[3] & o.w[3]}};
+    }
+    constexpr void set(unsigned b) noexcept { w[b >> 6] |= (UINT64_C(1) << (b & 63U)); }
+    constexpr bool test(unsigned b) const noexcept { return (w[b >> 6] & (UINT64_C(1) << (b & 63U))) != 0ULL; }
+};
+inline constexpr unsigned senderMaskPopcount(const SenderMask& m) noexcept {
+    return static_cast<unsigned>(__builtin_popcountll(m.w[0]) + __builtin_popcountll(m.w[1]) +
+                                 __builtin_popcountll(m.w[2]) + __builtin_popcountll(m.w[3]));
+}
+inline unsigned expandSenderMask(const SenderMask& m, unsigned ringShift, std::uint8_t* list) noexcept {
+    unsigned n = 0;
+    const unsigned startW = (ringShift >> 6) & 3U;
+    const unsigned bitShift = ringShift & 63U;
+    for (unsigned step = 0; step < 4U; ++step) {
+        const unsigned wi = (startW + step) & 3U;
+        const std::uint64_t v = m.w[wi];
+        if (!v) continue;
+        const unsigned base = wi << 6;
+        if (bitShift == 0U) {
+            std::uint64_t cur = v;
+            while (cur) {
+                list[n++] = static_cast<std::uint8_t>(base + static_cast<unsigned>(std::countr_zero(cur)));
+                cur &= cur - 1ULL;
+            }
+        } else {
+            std::uint64_t rm = std::rotr(v, bitShift);
+            while (rm) {
+                list[n++] = static_cast<std::uint8_t>(base + ((static_cast<unsigned>(std::countr_zero(rm)) + bitShift) & 63U));
+                rm &= rm - 1ULL;
+            }
+        }
+    }
+    return n;
+}
+#else
+using SenderMask = std::uint64_t;
+inline constexpr unsigned senderMaskPopcount(std::uint64_t m) noexcept {
+    return static_cast<unsigned>(__builtin_popcountll(m));
+}
+inline unsigned expandSenderMask(std::uint64_t m, unsigned ringShift, std::uint8_t* list) noexcept {
+    unsigned n = 0;
+    if (ringShift == 0U) {
+        while (m) {
+            list[n++] = static_cast<std::uint8_t>(std::countr_zero(m));
+            m &= m - 1ULL;
+        }
+    } else {
+        std::uint64_t rm = std::rotr(m, ringShift);
+        while (rm) {
+            list[n++] = static_cast<std::uint8_t>((static_cast<unsigned>(std::countr_zero(rm)) + ringShift) & 63U);
+            rm &= rm - 1ULL;
+        }
+    }
+    return n;
+}
+#endif
+
 // P9D-2: Direct single-page (summaryPages == 1) pull with stack sender list,
 // configurable deep prefetch distance PrefDist (saturating cross-CCD MSHRs),
 // and optional DeferHiCl pass (processes CL0 words 0..6 hot in L1D while prefetching
@@ -602,26 +681,15 @@ inline bool pullStateSummary1(const std::uint64_t* changedWords, std::uint8_t* a
 template<unsigned PrefDist = 8U, bool DeferHiCl = true, class Bank>
 [[gnu::always_inline]] inline bool pullStateFast(
     const Bank* banks, std::uint8_t* active,
-    std::uint64_t m, unsigned ringShift,
+    SenderMask m, unsigned ringShift,
     const std::uint32_t* begin,
     const InterestPage* pages,
     const InterestWord* words,
     const std::uint32_t* rows,
     const std::uint32_t* targets) noexcept {
-    std::uint8_t list[64];
-    unsigned n = 0;
-    if (ringShift == 0U) {
-        while (m) {
-            list[n++] = static_cast<std::uint8_t>(std::countr_zero(m));
-            m &= m - 1;
-        }
-    } else {
-        std::uint64_t rm = std::rotr(m, ringShift);
-        while (rm) {
-            list[n++] = static_cast<std::uint8_t>((static_cast<unsigned>(std::countr_zero(rm)) + ringShift) & 63U);
-            rm &= rm - 1;
-        }
-    }
+    constexpr unsigned kCap = (GRHSIM_SIM_THREADS > 64) ? 256U : 64U;
+    std::uint8_t list[kCap];
+    const unsigned n = expandSenderMask(m, ringShift, list);
     const unsigned pre = (n < PrefDist) ? n : PrefDist;
     for (unsigned k = 0; k < pre; ++k) {
         __builtin_prefetch(&banks[list[k]], 0, 1);
@@ -642,7 +710,7 @@ template<unsigned PrefDist = 8U, bool DeferHiCl = true, class Bank>
         }
     } else {
         struct Defer { std::uint8_t s; std::uint64_t wm; };
-        Defer def[64];
+        Defer def[kCap];
         unsigned nd = 0;
         for (unsigned i = 0; i < n; ++i) {
             if (i + PrefDist < n) __builtin_prefetch(&banks[list[i + PrefDist]], 0, 1);
@@ -676,6 +744,482 @@ template<unsigned PrefDist = 8U, bool DeferHiCl = true, class Bank>
         }
     }
     return changed;
+}
+
+// P11D-1 + P12D-1/2: Typed pool-pointer shadow copy engine + compact 1-CL DeltaBank +
+// selective-anchor value-buffered deferral (100% C++20 UB-free, zero %zmm/EVEX, zero .text bloat).
+struct ShadowCopyDesc {
+    static constexpr std::uint32_t kAnchorBit = 0x80000000U;
+    static constexpr std::uint32_t kBytesMask = 0x7fffffffU;
+    std::uint16_t srcPool;
+    std::uint16_t dstPool;
+    std::uint32_t srcCell;
+    std::uint32_t dstCell;
+    std::uint32_t elemBytes; // bit 31 = rollbackAnchor, bits [30:0] = byte size
+};
+
+struct ShadowCopyPage {
+    std::uint64_t mask;
+    std::uint32_t sender, page, first;
+};
+
+struct ShadowCopyWord {
+    std::uint64_t mask;
+    std::uint32_t first;
+    std::uint32_t pad;
+};
+
+struct ShadowDeferVal {
+    std::uint64_t val;
+    std::uint16_t dstPool;
+    std::uint16_t elemBytes;
+    std::uint32_t dstCell;
+};
+static_assert(sizeof(ShadowDeferVal) == 16);
+
+struct ShadowDeferBuf {
+    static constexpr std::size_t kInlineValCap = 512;
+    static constexpr std::size_t kInlineDescCap = 256;
+    ShadowDeferVal inlineVals[kInlineValCap];
+    const ShadowCopyDesc* inlineDescs[kInlineDescCap];
+    std::size_t inlineValCount = 0;
+    std::size_t inlineDescCount = 0;
+    std::vector<ShadowDeferVal> overflowVals;
+    std::vector<const ShadowCopyDesc*> overflowDescs;
+
+    [[gnu::always_inline]] void pushVal(std::uint16_t dstPool, std::uint32_t dstCell,
+                                        std::uint16_t elemBytes, std::uint64_t val) {
+        if (__builtin_expect(inlineValCount < kInlineValCap, 1))
+            inlineVals[inlineValCount++] = {val, dstPool, elemBytes, dstCell};
+        else
+            overflowVals.push_back({val, dstPool, elemBytes, dstCell});
+    }
+    [[gnu::always_inline]] void pushDesc(const ShadowCopyDesc* d) {
+        if (__builtin_expect(inlineDescCount < kInlineDescCap, 1))
+            inlineDescs[inlineDescCount++] = d;
+        else
+            overflowDescs.push_back(d);
+    }
+    [[gnu::always_inline]] void push(const ShadowCopyDesc* d) { pushDesc(d); }
+    void clear() noexcept {
+        inlineValCount = 0;
+        inlineDescCount = 0;
+        if (__builtin_expect(!overflowVals.empty(), 0)) overflowVals.clear();
+        if (__builtin_expect(!overflowDescs.empty(), 0)) overflowDescs.clear();
+    }
+    bool empty() const noexcept {
+        return inlineValCount == 0 && inlineDescCount == 0 &&
+               overflowVals.empty() && overflowDescs.empty();
+    }
+};
+
+[[gnu::always_inline]] inline void storeSmallShadowVal(void* const* dstPools,
+                                                       std::uint16_t dstPool,
+                                                       std::uint32_t dstCell,
+                                                       std::uint32_t elemBytes,
+                                                       std::uint64_t val) noexcept {
+    auto* dst = static_cast<std::uint8_t*>(dstPools[dstPool]) +
+                static_cast<std::size_t>(dstCell) * elemBytes;
+    switch (elemBytes) {
+    case 1U: *dst = static_cast<std::uint8_t>(val); return;
+    case 2U: { const auto v = static_cast<std::uint16_t>(val); std::memcpy(dst, &v, 2); return; }
+    case 4U: { const auto v = static_cast<std::uint32_t>(val); std::memcpy(dst, &v, 4); return; }
+    case 8U: std::memcpy(dst, &val, 8); return;
+    default: std::memcpy(dst, &val, elemBytes); return;
+    }
+}
+
+[[gnu::always_inline]] inline void copyShadowBytes(void* __restrict__ dst,
+                                                   const void* __restrict__ src,
+                                                   std::uint32_t bytes) noexcept {
+    auto* d = static_cast<std::uint8_t*>(dst);
+    const auto* s = static_cast<const std::uint8_t*>(src);
+    switch (bytes) {
+    case 1U: *d = *s; return;
+    case 2U: { std::uint16_t v; std::memcpy(&v, s, 2); std::memcpy(d, &v, 2); return; }
+    case 4U: { std::uint32_t v; std::memcpy(&v, s, 4); std::memcpy(d, &v, 4); return; }
+    case 8U: { std::uint64_t v; std::memcpy(&v, s, 8); std::memcpy(d, &v, 8); return; }
+    case 16U: {
+        std::uint64_t v0, v1;
+        std::memcpy(&v0, s, 8); std::memcpy(&v1, s + 8, 8);
+        std::memcpy(d, &v0, 8); std::memcpy(d + 8, &v1, 8);
+        return;
+    }
+    default: break;
+    }
+    std::uint32_t i = 0;
+    for (; i + 8U <= bytes; i += 8U) {
+        std::uint64_t v;
+        std::memcpy(&v, s + i, 8);
+        std::memcpy(d + i, &v, 8);
+    }
+    for (; i < bytes; ++i) d[i] = s[i];
+}
+
+[[gnu::always_inline]] inline void applyShadowCopyDesc(const void* const* srcPools,
+                                                       void* const* dstPools,
+                                                       const ShadowCopyDesc& e) noexcept {
+    const auto bytes = e.elemBytes & ShadowCopyDesc::kBytesMask;
+    const auto* src = static_cast<const std::uint8_t*>(srcPools[e.srcPool]) +
+                      static_cast<std::size_t>(e.srcCell) * bytes;
+    auto* dst = static_cast<std::uint8_t*>(dstPools[e.dstPool]) +
+                static_cast<std::size_t>(e.dstCell) * bytes;
+    copyShadowBytes(dst, src, bytes);
+}
+
+[[gnu::always_inline]] inline void applyShadowRollbackDesc(void* const* srcPoolsMut,
+                                                           const void* const* dstPools,
+                                                           const ShadowCopyDesc& e) noexcept {
+    const auto bytes = e.elemBytes & ShadowCopyDesc::kBytesMask;
+    auto* dstCanon = static_cast<std::uint8_t*>(srcPoolsMut[e.srcPool]) +
+                     static_cast<std::size_t>(e.srcCell) * bytes;
+    const auto* srcAnchor = static_cast<const std::uint8_t*>(dstPools[e.dstPool]) +
+                            static_cast<std::size_t>(e.dstCell) * bytes;
+    copyShadowBytes(dstCanon, srcAnchor, bytes);
+}
+
+inline void flushShadowDeferBuf(const void* const* srcPools,
+                                void* const* dstPools,
+                                const ShadowDeferBuf& buf) noexcept {
+    for (std::size_t i = 0; i < buf.inlineValCount; ++i) {
+        const auto& v = buf.inlineVals[i];
+        storeSmallShadowVal(dstPools, v.dstPool, v.dstCell, v.elemBytes, v.val);
+    }
+    for (const auto& v : buf.overflowVals)
+        storeSmallShadowVal(dstPools, v.dstPool, v.dstCell, v.elemBytes, v.val);
+    for (std::size_t i = 0; i < buf.inlineDescCount; ++i) {
+        if (i + 8 < buf.inlineDescCount) {
+            const auto& nxt = *buf.inlineDescs[i + 8];
+            const auto nb = nxt.elemBytes & ShadowCopyDesc::kBytesMask;
+            __builtin_prefetch(static_cast<const std::uint8_t*>(srcPools[nxt.srcPool]) +
+                               static_cast<std::size_t>(nxt.srcCell) * nb, 0, 1);
+        }
+        applyShadowCopyDesc(srcPools, dstPools, *buf.inlineDescs[i]);
+    }
+    for (const auto* d : buf.overflowDescs)
+        applyShadowCopyDesc(srcPools, dstPools, *d);
+}
+
+[[gnu::always_inline]] inline void applyShadowCopyWord(
+    std::uint64_t bits, const ShadowCopyWord& cw,
+    const ShadowCopyDesc* descs,
+    const void* const* srcPools, void* const* dstPools,
+    ShadowDeferBuf* deferBuf,
+    std::uint64_t packedMask = 0ULL,
+    std::uint32_t deltaBase = 0U,
+    const std::uint64_t* deltaVals = nullptr) noexcept {
+    auto cm = bits & cw.mask;
+    if (!cm) return;
+    while (cm) {
+        const auto b = static_cast<unsigned>(std::countr_zero(cm));
+        const auto bitMask = UINT64_C(1) << b;
+        const auto rank = static_cast<std::uint32_t>(std::popcount(cw.mask & (bitMask - 1ULL)));
+        const auto& e = descs[cw.first + rank];
+        const auto bytes = e.elemBytes & ShadowCopyDesc::kBytesMask;
+        if (packedMask & bitMask) {
+            const auto dIdx = deltaBase + static_cast<std::uint32_t>(std::popcount(packedMask & (bitMask - 1ULL)));
+            const auto val = deltaVals[dIdx];
+            const bool deferAnchor = (deferBuf != nullptr) && ((e.elemBytes & ShadowCopyDesc::kAnchorBit) != 0U);
+            if (deferAnchor) {
+                deferBuf->pushVal(e.dstPool, e.dstCell, static_cast<std::uint16_t>(bytes), val);
+            } else {
+                storeSmallShadowVal(dstPools, e.dstPool, e.dstCell, bytes, val);
+            }
+        } else if (deferBuf) {
+            // M12B: Preserve universal 2-pass MSHR prefetch+flush pipeline for ALL remote canonical reads!
+            const auto* src = static_cast<const std::uint8_t*>(srcPools[e.srcPool]) +
+                              static_cast<std::size_t>(e.srcCell) * bytes;
+            __builtin_prefetch(src, 0, 1);
+            deferBuf->pushDesc(&e);
+        } else {
+            applyShadowCopyDesc(srcPools, dstPools, e);
+        }
+        cm &= cm - 1ULL;
+    }
+}
+
+template<class DeltaBankT = void>
+[[gnu::always_inline]] inline bool pullStateShadowSummary1(
+    const std::uint64_t* changedPtr, std::uint8_t* active,
+    const void* const* srcPools, void* const* dstPools,
+    ShadowDeferBuf* deferBuf,
+    std::uint64_t wm,
+    std::uint64_t wakePgMask, std::uint32_t wakePgFirst,
+    const InterestWord* wakeWords, const std::uint32_t* wakeRows, const std::uint32_t* wakeTargets,
+    std::uint64_t copyPgMask, std::uint32_t copyPgFirst,
+    const ShadowCopyWord* copyWords, const ShadowCopyDesc* copyDescs,
+    const DeltaBankT* deltaBank = nullptr,
+    const std::uint64_t* deltaEligible = nullptr) noexcept {
+    bool changed = false;
+    const auto applyWake = [&](std::uint32_t entry) noexcept {
+        changed = true;
+        if (__builtin_expect((entry & 0x80000000U) == 0U, 1)) {
+            active[entry >> 8] |= static_cast<std::uint8_t>(entry);
+        } else {
+            auto index = entry & 0x7fffffffU;
+            std::uint32_t target;
+            do {
+                target = wakeTargets[index++];
+                active[(target & 0x7fffffffU) >> 8] |= static_cast<std::uint8_t>(target);
+            } while (target >> 31);
+        }
+    };
+    std::uint64_t packedWords = 0ULL;
+    if constexpr (!std::is_void_v<DeltaBankT>) {
+        if (deltaBank && (wm & copyPgMask)) packedWords = deltaBank->packedWords;
+    }
+    while (wm) {
+        const auto w = static_cast<unsigned>(std::countr_zero(wm));
+        const auto wBit = UINT64_C(1) << w;
+        const auto bits = changedPtr[w];
+        if (wakePgMask & wBit) {
+            const auto wRank = static_cast<std::uint32_t>(std::popcount(wakePgMask & (wBit - 1ULL)));
+            const auto& entry = wakeWords[wakePgFirst + wRank];
+            auto wb = bits & entry.mask;
+            if (wb) {
+                if (entry.uniform) {
+                    applyWake(entry.uniform);
+                } else {
+                    while (wb) {
+                        const auto bit = static_cast<unsigned>(std::countr_zero(wb));
+                        const auto rank = static_cast<std::uint32_t>(std::popcount(entry.mask & ((UINT64_C(1) << bit) - 1ULL)));
+                        applyWake(wakeRows[entry.first + rank]);
+                        wb &= wb - 1ULL;
+                    }
+                }
+            }
+        }
+        if (copyPgMask & wBit) {
+            const auto cRank = static_cast<std::uint32_t>(std::popcount(copyPgMask & (wBit - 1ULL)));
+            if constexpr (!std::is_void_v<DeltaBankT>) {
+                if (packedWords & wBit) {
+                    const auto pMask = bits & deltaEligible[w];
+                    applyShadowCopyWord(bits, copyWords[copyPgFirst + cRank], copyDescs,
+                                        srcPools, dstPools, deferBuf,
+                                        pMask, deltaBank->base[w], deltaBank->vals.data());
+                } else {
+                    applyShadowCopyWord(bits, copyWords[copyPgFirst + cRank], copyDescs,
+                                        srcPools, dstPools, deferBuf);
+                }
+            } else {
+                applyShadowCopyWord(bits, copyWords[copyPgFirst + cRank], copyDescs,
+                                    srcPools, dstPools, deferBuf);
+            }
+        }
+        wm &= wm - 1ULL;
+    }
+    return changed;
+}
+
+template<unsigned PrefDist = 8U, bool DeferHiCl = true, class Bank, class DeltaBankT = void, class EligibleArr = void>
+[[gnu::always_inline]] inline bool pullStateShadowFastDelta(
+    const Bank* banks, std::uint8_t* active,
+    const void* const* srcPools, void* const* dstPools,
+    ShadowDeferBuf* deferBuf,
+    SenderMask m, unsigned ringShift,
+    const std::uint32_t* wakeBegin, const InterestPage* wakePages,
+    const InterestWord* wakeWords, const std::uint32_t* wakeRows, const std::uint32_t* wakeTargets,
+    const std::uint32_t* copyBegin, const ShadowCopyPage* copyPages,
+    const ShadowCopyWord* copyWords, const ShadowCopyDesc* copyDescs,
+    const DeltaBankT* deltas = nullptr,
+    const EligibleArr* deltaEligible = nullptr) noexcept {
+    constexpr unsigned kCap = (GRHSIM_SIM_THREADS > 64) ? 256U : 64U;
+    std::uint8_t list[kCap];
+    const unsigned n = expandSenderMask(m, ringShift, list);
+    const auto prefSender = [&](unsigned s) noexcept {
+        __builtin_prefetch(&banks[s], 0, 1);
+        if constexpr (!std::is_void_v<DeltaBankT>) {
+            if (deltas && copyBegin[s] < copyBegin[s + 1]) __builtin_prefetch(&deltas[s], 0, 1);
+        }
+    };
+    const unsigned pre = (n < PrefDist) ? n : PrefDist;
+    for (unsigned k = 0; k < pre; ++k) prefSender(list[k]);
+    constexpr std::size_t bankWords = std::tuple_size_v<decltype(Bank::changed)>;
+    bool changed = false;
+    const auto wakeInfo = [&](unsigned s, std::uint64_t& wMask, std::uint32_t& wFirst) noexcept {
+        const auto wb = wakeBegin[s];
+        if (wb < wakeBegin[s + 1]) {
+            wMask = wakePages[wb].mask;
+            wFirst = wakePages[wb].first;
+        } else {
+            wMask = 0ULL;
+            wFirst = 0U;
+        }
+    };
+    const auto copyInfo = [&](unsigned s, std::uint64_t& cMask, std::uint32_t& cFirst) noexcept {
+        const auto cb = copyBegin[s];
+        if (cb < copyBegin[s + 1]) {
+            cMask = copyPages[cb].mask;
+            cFirst = copyPages[cb].first;
+        } else {
+            cMask = 0ULL;
+            cFirst = 0U;
+        }
+    };
+    const auto getDelta = [&](unsigned s) noexcept -> const DeltaBankT* {
+        if constexpr (!std::is_void_v<DeltaBankT>) return deltas ? &deltas[s] : nullptr;
+        else return nullptr;
+    };
+    const auto getElig = [&](unsigned s) noexcept -> const std::uint64_t* {
+        if constexpr (!std::is_void_v<EligibleArr>) return deltaEligible ? deltaEligible[s].data() : nullptr;
+        else return nullptr;
+    };
+    if constexpr (!DeferHiCl || bankWords <= 7U) {
+        for (unsigned i = 0; i < n; ++i) {
+            if (i + PrefDist < n) prefSender(list[i + PrefDist]);
+            const unsigned s = list[i];
+            std::uint64_t wMask, cMask;
+            std::uint32_t wFirst, cFirst;
+            wakeInfo(s, wMask, wFirst);
+            copyInfo(s, cMask, cFirst);
+            const auto& bank = banks[s];
+            const auto wm = bank.summary[0] & (wMask | cMask);
+            if (wm) {
+                changed |= pullStateShadowSummary1<DeltaBankT>(
+                    bank.changed.data(), active, srcPools, dstPools, deferBuf, wm,
+                    wMask, wFirst, wakeWords, wakeRows, wakeTargets,
+                    cMask, cFirst, copyWords, copyDescs, getDelta(s), getElig(s));
+            }
+        }
+    } else {
+        struct Defer { std::uint8_t s; std::uint64_t wm; };
+        Defer def[kCap];
+        unsigned nd = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            if (i + PrefDist < n) prefSender(list[i + PrefDist]);
+            const unsigned s = list[i];
+            std::uint64_t wMask, cMask;
+            std::uint32_t wFirst, cFirst;
+            wakeInfo(s, wMask, wFirst);
+            copyInfo(s, cMask, cFirst);
+            const auto& bank = banks[s];
+            const auto wm = bank.summary[0] & (wMask | cMask);
+            if (!wm) continue;
+            const auto wmLo = wm & UINT64_C(0x7f);
+            const auto wmHi = wm & ~UINT64_C(0x7f);
+            if (wmHi) {
+                if constexpr (bankWords > 7U)  if (wmHi & (UINT64_C(0xff) << 7))  __builtin_prefetch(&bank.changed[7], 0, 1);
+                if constexpr (bankWords > 15U) if (wmHi & (UINT64_C(0xff) << 15)) __builtin_prefetch(&bank.changed[15], 0, 1);
+                if constexpr (bankWords > 23U) if (wmHi & (UINT64_C(0xff) << 23)) __builtin_prefetch(&bank.changed[23], 0, 1);
+                if constexpr (bankWords > 31U) if (wmHi & (UINT64_C(0xff) << 31)) __builtin_prefetch(&bank.changed[31], 0, 1);
+                if constexpr (bankWords > 39U) if (wmHi & (UINT64_C(0xff) << 39)) __builtin_prefetch(&bank.changed[39], 0, 1);
+                if constexpr (bankWords > 47U) if (wmHi & (UINT64_C(0xff) << 47)) __builtin_prefetch(&bank.changed[47], 0, 1);
+                if constexpr (bankWords > 55U) if (wmHi & (UINT64_C(0xff) << 55)) __builtin_prefetch(&bank.changed[55], 0, 1);
+                def[nd++] = {static_cast<std::uint8_t>(s), wmHi};
+            }
+            if (wmLo) {
+                changed |= pullStateShadowSummary1<DeltaBankT>(
+                    bank.changed.data(), active, srcPools, dstPools, deferBuf, wmLo,
+                    wMask, wFirst, wakeWords, wakeRows, wakeTargets,
+                    cMask, cFirst, copyWords, copyDescs, getDelta(s), getElig(s));
+            }
+        }
+        for (unsigned j = 0; j < nd; ++j) {
+            const unsigned s = def[j].s;
+            std::uint64_t wMask, cMask;
+            std::uint32_t wFirst, cFirst;
+            wakeInfo(s, wMask, wFirst);
+            copyInfo(s, cMask, cFirst);
+            changed |= pullStateShadowSummary1<DeltaBankT>(
+                banks[s].changed.data(), active, srcPools, dstPools, deferBuf, def[j].wm,
+                wMask, wFirst, wakeWords, wakeRows, wakeTargets,
+                cMask, cFirst, copyWords, copyDescs, getDelta(s), getElig(s));
+        }
+    }
+    return changed;
+}
+
+template<unsigned PrefDist = 8U, bool DeferHiCl = true, class Bank>
+[[gnu::always_inline]] inline bool pullStateShadowFast(
+    const Bank* banks, std::uint8_t* active,
+    const void* const* srcPools, void* const* dstPools,
+    ShadowDeferBuf* deferBuf,
+    SenderMask m, unsigned ringShift,
+    const std::uint32_t* wakeBegin, const InterestPage* wakePages,
+    const InterestWord* wakeWords, const std::uint32_t* wakeRows, const std::uint32_t* wakeTargets,
+    const std::uint32_t* copyBegin, const ShadowCopyPage* copyPages,
+    const ShadowCopyWord* copyWords, const ShadowCopyDesc* copyDescs) noexcept {
+    return pullStateShadowFastDelta<PrefDist, DeferHiCl, Bank, void, void>(
+        banks, active, srcPools, dstPools, deferBuf, m, ringShift,
+        wakeBegin, wakePages, wakeWords, wakeRows, wakeTargets,
+        copyBegin, copyPages, copyWords, copyDescs, nullptr, nullptr);
+}
+
+template<class Bank>
+inline void pullShadowPages(const Bank* banks,
+                            const void* const* srcPools, void* const* dstPools,
+                            ShadowDeferBuf* deferBuf,
+                            std::span<const ShadowCopyPage> pages,
+                            const ShadowCopyWord* words,
+                            const ShadowCopyDesc* descs) noexcept {
+    for (const auto& pg : pages) {
+        const auto& bank = banks[pg.sender];
+        auto wm = bank.summary[pg.page] & pg.mask;
+        while (wm) {
+            const auto bit = static_cast<unsigned>(std::countr_zero(wm));
+            const auto rank = static_cast<std::uint32_t>(std::popcount(pg.mask & ((UINT64_C(1) << bit) - 1ULL)));
+            applyShadowCopyWord(bank.changed[pg.page * 64U + bit], words[pg.first + rank],
+                                descs, srcPools, dstPools, deferBuf);
+            wm &= wm - 1ULL;
+        }
+    }
+}
+
+template<std::size_t DeltaCap, class T, class Publish>
+inline void commitScalarRunDelta(T* q, const T* d, std::uint64_t* dirty, std::size_t begin,
+                                 std::size_t count, const Publish& publish,
+                                 std::uint8_t* deltaBase, std::uint64_t* deltaVals,
+                                 std::uint64_t& packedWords, std::uint32_t& deltaN,
+                                 bool& deltaOverflow) {
+    const auto end = begin + count;
+    for (auto w = begin / 64; w < (end + 63) / 64; ++w) {
+        auto bits = dirty[w];
+        if (!bits) continue;
+        if (w * 64 < begin) bits &= UINT64_MAX << (begin % 64);
+        if (w * 64 + 64 > end) bits &= UINT64_MAX >> (64 - end % 64);
+        dirty[w] &= ~bits;
+        std::uint64_t changed = 0;
+        if constexpr (sizeof(T) <= 8) {
+            std::uint64_t tmpVals[64];
+            std::uint32_t tmpN = 0;
+            for (; bits; bits &= bits - 1) {
+                const auto bit = std::countr_zero(bits);
+                const auto index = 64 * w + bit - begin;
+                if (d[index] != q[index]) {
+                    const auto v = d[index];
+                    q[index] = v;
+                    std::uint64_t raw = 0;
+                    std::memcpy(&raw, &v, sizeof(T));
+                    tmpVals[tmpN++] = raw;
+                    changed |= UINT64_C(1) << bit;
+                }
+            }
+            if (changed) {
+                const auto wBit = UINT64_C(1) << w;
+                if (__builtin_expect(!deltaOverflow && deltaN + tmpN <= DeltaCap, 1)) {
+                    if (!(packedWords & wBit)) {
+                        deltaBase[w] = static_cast<std::uint8_t>(deltaN);
+                        packedWords |= wBit;
+                    }
+                    for (std::uint32_t k = 0; k < tmpN; ++k) deltaVals[deltaN++] = tmpVals[k];
+                } else {
+                    packedWords &= ~wBit;
+                    deltaOverflow = true;
+                }
+                publish(w, changed);
+            }
+        } else {
+            for (; bits; bits &= bits - 1) {
+                const auto bit = std::countr_zero(bits);
+                const auto index = 64 * w + bit - begin;
+                if (d[index] != q[index]) {
+                    q[index] = d[index];
+                    changed |= UINT64_C(1) << bit;
+                }
+            }
+            if (changed) publish(w, changed);
+        }
+    }
 }
 
 template<class T, class Publish>
@@ -888,12 +1432,22 @@ class HierStateCutPlan {
 public:
     using Task = ComputePlan::Task;
     using CommitLocalFn = bool (*)(void*, std::uint32_t);
-    using CommitExportFn = bool (*)(void*, std::uint32_t, std::uint64_t&);
-    using CommitExportSummaryFn = bool (*)(void*, std::uint32_t, std::uint64_t&, std::uint64_t&);
-    using PullFn = void (*)(void*, std::uint32_t, std::uint64_t);
-    using PullWithSummaryFn = void (*)(void*, std::uint32_t, std::uint64_t, const std::uint64_t*);
+    using CommitExportFn = bool (*)(void*, std::uint32_t, SenderMask&);
+    using CommitExportSummaryFn = bool (*)(void*, std::uint32_t, SenderMask&, std::uint64_t&);
+    using PullFn = void (*)(void*, std::uint32_t, SenderMask);
+    using PullWithSummaryFn = void (*)(void*, std::uint32_t, SenderMask, const std::uint64_t*);
     using ReplayGateFn = bool (*)(void*);
     using RoundDirtyFn = bool (*)(void*, std::uint32_t) noexcept;
+    using PullDeferFn = void (*)(void*, std::uint32_t, SenderMask, ShadowDeferBuf*);
+    using FlushShadowsFn = void (*)(void*, const ShadowDeferBuf&) noexcept;
+    using RollbackFn = void (*)(void*) noexcept;
+
+    struct ShadowHooks {
+        bool b1LocalEligible;
+        PullDeferFn pullDefer;
+        FlushShadowsFn flushShadows;
+        RollbackFn rollbackExports;
+    };
 
     struct IslandSpec {
         std::span<const Task> tasks;
@@ -911,9 +1465,11 @@ public:
              PullFn pullTargets, ReplayGateFn replayGate = nullptr,
              RoundDirtyFn roundDirty = nullptr, std::uint32_t mode = 0U,
              CommitExportSummaryFn commitExportsSummary = nullptr,
-             PullWithSummaryFn pullTargetsSummary = nullptr);
+             PullWithSummaryFn pullTargetsSummary = nullptr,
+             ShadowHooks shadowHooks = {});
 
     std::uint64_t lastRoundDirtyMask() const noexcept { return lastRoundDirtyMask_; }
+    bool lastAborted() const noexcept { return lastAborted_; }
 
     void bindSources(std::span<const std::uint8_t> input,
                      std::span<const std::span<const std::size_t>> islandOffsets) {
@@ -972,6 +1528,22 @@ private:
         std::uint32_t id = 0;
         std::uint64_t ticks = 0;
         std::uint64_t peak = 0;
+    };
+    struct LaneP1Stats {
+        std::uint64_t bodyTicks = 0;
+        std::uint64_t blockedTicks = 0;
+        std::uint32_t waitCount = 0;
+    };
+    struct FrontierSample {
+        std::uint64_t eval = 0;
+        std::uint64_t r0 = 0;
+        std::uint64_t r1 = 0;
+        struct Lane {
+            std::uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0;
+            std::uint64_t bodyTicks = 0, blockedTicks = 0;
+            std::uint32_t waitCount = 0;
+        };
+        std::array<Lane, threads> lanes{};
     };
     struct alignas(64) LocalLane {
         std::vector<HotLocalStep> steps;
@@ -1051,7 +1623,7 @@ private:
         template<bool Sample>
         bool executeLocal(void* self, std::uint32_t l, std::uint64_t epochShift,
                           std::uint32_t oooWindow, unsigned localBareSpins,
-                          bool dumpTasks) noexcept(false);
+                          bool dumpTasks, LaneP1Stats* p1Stats = nullptr) noexcept(false);
     };
 
     enum class B1Decision : std::uint64_t {
@@ -1063,6 +1635,7 @@ private:
     struct alignas(64) B1LaneArrive {
         std::atomic<std::uint64_t> seq{0};
         std::exception_ptr error{};
+        bool p1Exit = false;
     };
     struct alignas(64) B1CcdArrive {
         std::atomic<std::uint64_t> seq{0};
@@ -1074,26 +1647,46 @@ private:
     struct alignas(64) B1TreeSlot {
         std::atomic<std::uint64_t> packed{0};
     };
+    struct alignas(64) B1AllSlot {
+        std::atomic<std::uint64_t> seq{0};
+        std::uint32_t firstErr = UINT32_MAX;
+        bool deferredExit = false;
+    };
+    struct alignas(64) P2LocalRel {
+        std::atomic<std::uint64_t> seq{0};
+        SenderMask activeMask{};
+        std::uint32_t firstErr = UINT32_MAX;
+        std::uint32_t firstP1Err = UINT32_MAX;
+        bool p1Exit = false;
+    };
+    struct alignas(64) P2PubSlot {
+        std::atomic<std::uint64_t> seq{0};
+        SenderMask activeMask{};
+        std::uint64_t roundDirty = 0;
+        std::uint32_t firstErr = UINT32_MAX;
+        std::uint32_t firstP1Err = UINT32_MAX;
+        bool p1Exit = false;
+    };
     struct alignas(64) B2LaneArrive {
         std::atomic<std::uint64_t> seq{0};
-        std::uint64_t mask = 0;
+        SenderMask mask{};
         std::uint64_t summary0 = 0;
         std::exception_ptr error{};
     };
     struct alignas(64) B2CcdArrive {
         std::atomic<std::uint64_t> seq{0};
-        std::uint64_t mask = 0;
+        SenderMask mask{};
         std::uint64_t roundDirty = 0;
         std::uint32_t firstErr = UINT32_MAX;
     };
     struct alignas(64) B2Release {
         std::atomic<std::uint64_t> seq{0};
-        std::uint64_t activeMask = 0;
+        SenderMask activeMask{};
         bool failed = false;
     };
     struct alignas(64) ButterflySlot {
         std::atomic<std::uint64_t> seq{0};
-        std::uint64_t mask = 0;
+        SenderMask mask{};
         std::uint64_t roundDirty = 0;
         std::uint32_t firstErr = UINT32_MAX;
     };
@@ -1106,6 +1699,7 @@ private:
         std::uint64_t b2Ticks = 0;
         std::uint64_t p3Ticks = 0;
         std::uint64_t curT0 = 0, curT1 = 0, curT2 = 0, curT3 = 0, curT4 = 0, curT5 = 0;
+        LaneP1Stats p1Stats{};
         bool curCompleted = false;
     };
     struct TaskDumpRecord {
@@ -1137,6 +1731,7 @@ private:
         PullWithSummaryFn pullTargetsSummary;
         ReplayGateFn replayGate;
         RoundDirtyFn roundDirty;
+        ShadowHooks shadowHooks;
         bool sampleProfile;
         bool dumpTasks;
     };
@@ -1155,6 +1750,7 @@ private:
         PullWithSummaryFn pullTargetsSummary = nullptr;
         ReplayGateFn replayGate = nullptr;
         RoundDirtyFn roundDirty = nullptr;
+        ShadowHooks shadowHooks{};
         std::uint32_t oooWindow = 12;
         unsigned barrierBareSpins = 64;
         unsigned localBareSpins = 8;
@@ -1165,9 +1761,12 @@ private:
     std::array<B1CcdArrive, physGroups> b1Ccd_{};
     std::array<B1Release, physGroups> b1CcdRel_{};
     std::array<B1TreeSlot, physGroups> b1Tree_{};
+    std::array<B1AllSlot, physGroups> b1All_{};
     std::array<B2LaneArrive, threads> b2Lane_{};
     std::array<B2CcdArrive, physGroups> b2Ccd_{};
     std::array<B2Release, physGroups> b2CcdRel_{};
+    std::array<P2LocalRel, physGroups> p2Loc_{};
+    std::array<P2PubSlot, physGroups> p2Pub_{};
     std::array<std::array<std::array<ButterflySlot, physGroups>, kBflyRounds>, 2> b2Bfly_{};
     // P8D-8: Packed 512B L1D-resident summary directory (1 exclusive 64B line per 8-core physical CCD).
     alignas(64) std::array<std::uint64_t, ((threads + 7U) & ~7U)> b2Summaries_{};
@@ -1196,6 +1795,11 @@ private:
     bool fastInstalled_ = false;
     bool b1OooGather_ = true;
     bool b1TreeBcast_ = false;
+    bool b1All2All_ = true;
+    bool streamingP2P3_ = true;
+    bool b1LocalOnlyEnv_ = true;
+    bool b1LocalAborted_ = false;
+    bool lastAborted_ = false;
     std::uint8_t b2ReduceMode_ = 1U; // 0=central, 1=ooo, 2=butterfly
     std::uint64_t profCalls_ = 0;
     std::uint64_t profSampled_ = 0;
@@ -1224,6 +1828,14 @@ private:
     std::uint64_t dumpSchedFingerprint_ = 0;
     std::vector<TaskDumpRecord> dumpRecords_;
 
+    bool dumpFrontierEnabled_ = false;
+    std::string dumpFrontierPath_;
+    std::uint32_t dumpFrontierStride_ = 127;
+    std::uint64_t dumpFrontierWarmup_ = 0;
+    std::uint32_t dumpFrontierMax_ = 4096;
+    std::uint64_t dumpFrontierInvocations_ = 0;
+    std::vector<FrontierSample> frontierSamples_;
+
     void resetBarriersAndProgress() noexcept;
     void flushDumpWindow();
     void updateDumpFingerprint();
@@ -1233,8 +1845,8 @@ private:
                                    std::uint32_t t, std::uint32_t c, std::uint32_t l);
     bool gatherOrRelease(void* self, RoundDirtyFn roundDirty, std::uint64_t seq, unsigned bareSpins,
                          bool sampleProfile, bool packSummary, std::uint32_t t, std::uint32_t c, std::uint32_t l,
-                         std::uint64_t localMask, std::uint64_t localSummary0,
-                         std::uint64_t& activeMask);
+                         SenderMask localMask, std::uint64_t localSummary0,
+                         SenderMask& activeMask);
     template<bool Sample>
     bool executeCore(ThreadPool& pool, Runtime& runtime, void* self,
                      std::uint64_t seq, std::uint64_t localEpochShift,
@@ -1243,6 +1855,7 @@ private:
                      CommitExportSummaryFn commitExportsSummary,
                      PullFn pullTargets, PullWithSummaryFn pullTargetsSummary,
                      ReplayGateFn replayGate, RoundDirtyFn roundDirty,
+                     const ShadowHooks& shadowHooks,
                      bool sampleProfile, bool dumpTasks, std::uint32_t t);
     template<bool Sample>
     static bool executeHierarchical(void* ptr, std::uint32_t t);
@@ -2810,9 +3423,19 @@ void ThreadPool::start()
         topology_.ccdMembers[c].push_back(t);
     }
     ccdCmd_ = std::make_unique<CcdCommand[]>(topology_.ccdCount);
+    ccdSibCmd_ = std::make_unique<CcdCommand[]>(topology_.ccdCount);
     ccdPark_ = std::make_unique<CcdParking[]>(topology_.ccdCount);
     ccdResult_ = std::make_unique<CcdResult[]>(topology_.ccdCount);
-    joinOoo_ = (envUint32("GRHSIM_JOIN_OOO", 1U) != 0U);
+    globalCmd_.command.store(0, std::memory_order_relaxed);
+    fastBinding_.joinOoo = (envUint32("GRHSIM_JOIN_OOO", 1U) != 0U);
+    fastBinding_.splitDispatch = false;
+    fastBinding_.globalDispatch = false;
+    if (const char* dm = std::getenv("GRHSIM_DISPATCH_MODE"); dm && *dm) {
+        const std::string_view sv(dm);
+        fastBinding_.splitDispatch = (sv == "split");
+        fastBinding_.globalDispatch = (sv == "global");
+    }
+    fastBinding_.workerBareSpins = envUint32("GRHSIM_WORKER_BARE_SPINS", 64U);
 #if GRHSIM_ENABLE_SPARSE_COMMIT
     if (const char* env = std::getenv("GRHSIM_SPARSE_INLINE_MAX_LANES"); env && *env) {
         char* end = nullptr;
@@ -2883,12 +3506,26 @@ std::uint64_t ThreadPool::dispatch(std::uint32_t mode, std::uint64_t activeCcdMa
     const auto ccd0 = topology_.threadCcd[0];
     // Loop 1: wake remote CCDs first (pipelining cross-CCD RFOs across Infinity Fabric),
     // then local CCD 0 last, avoiding same-line store->acquire-load store-buffer stalls.
-    for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
-        if (c == ccd0 || !(mask & (UINT64_C(1) << c))) continue;
-        ccdCmd_[c].command.store(cmd, std::memory_order_release);
+    if (fastBinding_.globalDispatch && (!mode || mask == allCcdMask())) {
+        globalCmd_.command.store(cmd, std::memory_order_release);
+    } else if (fastBinding_.splitDispatch) {
+        for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+            if (c == ccd0 || !(mask & (UINT64_C(1) << c))) continue;
+            ccdCmd_[c].command.store(cmd, std::memory_order_release);
+            if (!mode) ccdSibCmd_[c].command.store(cmd, std::memory_order_release);
+        }
+        if (mask & (UINT64_C(1) << ccd0)) {
+            ccdSibCmd_[ccd0].command.store(cmd, std::memory_order_release);
+            if (!mode) ccdCmd_[ccd0].command.store(cmd, std::memory_order_release);
+        }
+    } else {
+        for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
+            if (c == ccd0 || !(mask & (UINT64_C(1) << c))) continue;
+            ccdCmd_[c].command.store(cmd, std::memory_order_release);
+        }
+        if (mask & (UINT64_C(1) << ccd0))
+            ccdCmd_[ccd0].command.store(cmd, std::memory_order_release);
     }
-    if (mask & (UINT64_C(1) << ccd0))
-        ccdCmd_[ccd0].command.store(cmd, std::memory_order_release);
     // Loop 2: notify any parked workers (skip 8-CL CcdParking scan when anyParked_ == 0!).
     if (__builtin_expect(!mode || anyParked_.load(std::memory_order_relaxed) != 0U, 0)) {
         for (std::uint32_t c = 0; c < topology_.ccdCount; ++c) {
@@ -2980,7 +3617,7 @@ void ThreadPool::invokeHierFastAndArrive(std::uint32_t t, std::uint64_t seq, std
     line.again = false;
     if (__builtin_expect(static_cast<bool>(line.error), 0)) line.error = {};
     try {
-        line.again = hierFastFn_(hierFastDesc_, t, seq, flags);
+        line.again = fastBinding_.hierFastFn(fastBinding_.hierFastDesc, t, seq, flags);
     } catch (...) {
         line.error = std::current_exception();
         line.again = false;
@@ -2992,7 +3629,7 @@ void ThreadPool::invokeHierFastAndArrive(std::uint32_t t, std::uint64_t seq, std
     bool ccdAgain = line.again;
     std::uint32_t firstErr = line.error ? t : UINT32_MAX;
     const auto& members = topology_.ccdMembers[c];
-    if (joinOoo_ && members.size() > 2U && members.size() <= 64U) {
+    if (fastBinding_.joinOoo && members.size() > 2U && members.size() <= 64U) {
         const auto goal = (seq << 32) | DONE;
         std::uint64_t pending = 0;
         for (std::size_t idx = 0; idx < members.size(); ++idx)
@@ -3056,7 +3693,7 @@ bool ThreadPool::runHierFast(std::uint8_t flags)
     } else {
         again = ccdResult_[ccd0].again;
         firstErr = ccdResult_[ccd0].firstErrorLane;
-        if (joinOoo_ && topology_.ccdCount > 2U && topology_.ccdCount <= 64U) {
+        if (fastBinding_.joinOoo && topology_.ccdCount > 2U && topology_.ccdCount <= 64U) {
             std::uint64_t pending = allCcdMask() & ~(UINT64_C(1) << ccd0);
             unsigned spins = 0;
             unsigned wakeSpins = 0;
@@ -3110,31 +3747,39 @@ void ThreadPool::worker(std::uint32_t t)
     idleSpins = 64;
 #endif
     const auto ccd = topology_.threadCcd[t];
-    auto& cmdLine = ccdCmd_[ccd];
+    const bool useSplit = fastBinding_.splitDispatch;
+    const bool useGlobal = fastBinding_.globalDispatch;
+    const unsigned bareSpinLimit = fastBinding_.workerBareSpins;
+    const bool isLeader = (topology_.ccdLeader[ccd] == t);
+    auto& cmdAtom = useGlobal ? globalCmd_.command
+                              : ((useSplit && !isLeader) ? ccdSibCmd_[ccd].command : ccdCmd_[ccd].command);
     auto& park = ccdPark_[ccd];
     std::uint64_t seen = 0;
     for (;;) {
-        auto cmd = cmdLine.command.load(std::memory_order_relaxed);
+        auto cmd = cmdAtom.load(std::memory_order_relaxed);
         for (unsigned spin = 0; cmd == seen && spin < idleSpins; ++spin) {
 #if !GRHSIM_TSAN
-            if (spin >= 64U) pause();
+            if (spin >= bareSpinLimit) pause();
 #else
             pause();
 #endif
-            cmd = cmdLine.command.load(std::memory_order_relaxed);
+            cmd = cmdAtom.load(std::memory_order_relaxed);
         }
         if (cmd != seen) {
-            cmd = cmdLine.command.load(std::memory_order_acquire);
+            cmd = cmdAtom.load(std::memory_order_acquire);
         } else {
             std::unique_lock lock(park.mutex);
             park.parked.fetch_add(1, std::memory_order_seq_cst);
             anyParked_.fetch_add(1, std::memory_order_seq_cst);
             park.wake.wait(lock, [&] {
-                cmd = cmdLine.command.load(std::memory_order_seq_cst);
+                cmd = cmdAtom.load(std::memory_order_seq_cst);
                 return cmd != seen;
             });
             anyParked_.fetch_sub(1, std::memory_order_relaxed);
             park.parked.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (useSplit && isLeader) {
+            ccdSibCmd_[ccd].command.store(cmd, std::memory_order_release);
         }
         const auto mode = static_cast<std::uint8_t>(cmd & 255U);
         if (!mode) return;
@@ -3572,6 +4217,35 @@ void HierStateCutPlan::flushDumpWindow()
 
 HierStateCutPlan::~HierStateCutPlan()
 {
+    if (dumpFrontierEnabled_ && !frontierSamples_.empty()) {
+        if (auto* f = std::fopen(dumpFrontierPath_.c_str(), "w")) {
+            std::fprintf(f, "#GrhFrontierSamples01\tthreads=%u\tislands=%u\tlanes=%u\tphys_ccds=%u\tmode=%u\n",
+                         threads, logicalIslands, islandLanes, physGroups, dumpMode_);
+            std::fprintf(f, "sample\teval\tr0\tr1\tlane\tisland\tt0\tt1\tt2\tt3\tt4\tt5\tbody_ticks\tblocked_ticks\twaits\n");
+            for (std::size_t s = 0; s < frontierSamples_.size(); ++s) {
+                const auto& fs = frontierSamples_[s];
+                for (unsigned t = 0; t < threads; ++t) {
+                    const auto& ln = fs.lanes[t];
+                    std::fprintf(f, "%zu\t%llu\t%llu\t%llu\t%u\t%u\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%u\n",
+                                 s,
+                                 static_cast<unsigned long long>(fs.eval),
+                                 static_cast<unsigned long long>(fs.r0),
+                                 static_cast<unsigned long long>(fs.r1),
+                                 t, t / islandLanes,
+                                 static_cast<unsigned long long>(ln.t0),
+                                 static_cast<unsigned long long>(ln.t1),
+                                 static_cast<unsigned long long>(ln.t2),
+                                 static_cast<unsigned long long>(ln.t3),
+                                 static_cast<unsigned long long>(ln.t4),
+                                 static_cast<unsigned long long>(ln.t5),
+                                 static_cast<unsigned long long>(ln.bodyTicks),
+                                 static_cast<unsigned long long>(ln.blockedTicks),
+                                 ln.waitCount);
+                }
+            }
+            std::fclose(f);
+        }
+    }
     if (dumpTasksEnabled_) {
         flushDumpWindow();
         writeTaskCalibrationJson(
@@ -3630,9 +4304,12 @@ void HierStateCutPlan::resetBarriersAndProgress() noexcept
     for (auto& x : b1Ccd_) x.seq.store(0, std::memory_order_relaxed);
     for (auto& x : b1CcdRel_) x.packed.store(0, std::memory_order_relaxed);
     for (auto& x : b1Tree_) x.packed.store(0, std::memory_order_relaxed);
+    for (auto& x : b1All_) x.seq.store(0, std::memory_order_relaxed);
     for (auto& x : b2Lane_) x.seq.store(0, std::memory_order_relaxed);
     for (auto& x : b2Ccd_) x.seq.store(0, std::memory_order_relaxed);
     for (auto& x : b2CcdRel_) x.seq.store(0, std::memory_order_relaxed);
+    for (auto& x : p2Loc_) x.seq.store(0, std::memory_order_relaxed);
+    for (auto& x : p2Pub_) x.seq.store(0, std::memory_order_relaxed);
     for (auto& buf : b2Bfly_)
         for (auto& round : buf)
             for (auto& slot : round) slot.seq.store(0, std::memory_order_relaxed);
@@ -3656,25 +4333,45 @@ void HierStateCutPlan::initPolicy(bool freezeSchedule, std::uint32_t mode)
     fastDispatchEnabled_ = (envUint32("GRHSIM_HIER_FAST_DISPATCH", 1U) != 0);
     // Gate Hier incoming prefetch OFF by default (proven +453 t/c p3 regression on 64T #457).
     prefetchIncoming_ = (envUint32("GRHSIM_HIER_PREFETCH_INCOMING", 0U) != 0);
-    // P9D-1: Selectable B1 gather/broadcast & B2 reduce modes (defaults: ooo gather + direct bcast + ooo B2).
+    // P9D-1 + P10D-1/2: Selectable B1 gather/broadcast/all2all & streaming p2->p3 / B2 reduce modes.
+    // Defaults: P10D-1 streaming p2->p3 ON + P10D-2 1-hop all2all B1 ON (unless explicitly overridden
+    // via GRHSIM_B1_BCAST=tree, GRHSIM_B1_MODE=star, GRHSIM_B2_REDUCE=central|butterfly, or GRHSIM_STREAMING_P2P3=0).
     if (const char* s = std::getenv("GRHSIM_B1_GATHER"); s && *s) {
         b1OooGather_ = (std::string_view(s) != "seq");
     }
     if (const char* s = std::getenv("GRHSIM_B1_BCAST"); s && *s) {
         b1TreeBcast_ = (std::string_view(s) == "tree");
     }
+    b1All2All_ = !b1TreeBcast_;
+    if (const char* s = std::getenv("GRHSIM_B1_MODE"); s && *s) {
+        b1All2All_ = (std::string_view(s) == "all2all");
+    }
+    bool explicitB2Reduce = false;
     if (const char* s = std::getenv("GRHSIM_B2_REDUCE"); s && *s) {
         const std::string_view sv(s);
+        explicitB2Reduce = true;
         if (sv == "butterfly") b2ReduceMode_ = 2U;
         else if (sv == "central") b2ReduceMode_ = 0U;
         else b2ReduceMode_ = 1U;
     }
+    streamingP2P3_ = !explicitB2Reduce;
+    if (const char* s = std::getenv("GRHSIM_STREAMING_P2P3"); s && *s) {
+        streamingP2P3_ = (std::string_view(s) != "0");
+    }
+    b1LocalOnlyEnv_ = (envUint32("GRHSIM_B1_LOCAL_ONLY", 1U) != 0U);
     dumpMode_ = mode;
     if (const char* dumpPath = std::getenv("GRHSIM_DUMP_TASKS"); dumpPath && *dumpPath) {
         dumpTasksEnabled_ = true;
         dumpTasksPath_ = dumpPath;
         dumpWarmup_ = envUint32("GRHSIM_DUMP_TASKS_WARMUP", 0U);
         dumpStride_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_DUMP_TASKS_STRIDE", 1U));
+    }
+    if (const char* fPath = std::getenv("GRHSIM_DUMP_FRONTIER_SAMPLES"); fPath && *fPath) {
+        dumpFrontierEnabled_ = true;
+        dumpFrontierPath_ = fPath;
+        dumpFrontierWarmup_ = envUint32("GRHSIM_FRONTIER_WARMUP", 0U);
+        dumpFrontierStride_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_FRONTIER_STRIDE", 127U));
+        dumpFrontierMax_ = std::max<std::uint32_t>(1U, envUint32("GRHSIM_FRONTIER_MAX", 4096U));
     }
 }
 
@@ -3736,13 +4433,15 @@ bool HierStateCutPlan::IslandLocalPlan::scheduleLocal(const IslandSpec& spec, st
                 nodes[c.id].cost = estimate;
             }
         }
-        // Calibrated Zen-4 shared-L3 intra-CCD transfer (120t), wait (80t), and adaptive home affinity.
+        // Calibrated Zen-4 shared-L3 intra-CCD transfer (120t), wait (80t), and smooth home affinity
+        // (replaces the prior 30% fixedCount cliff with smooth ramp 70..120, overridable via GRHSIM_REFILL_PENALTY).
         constexpr unsigned transfer = 120U;
         constexpr unsigned waitPenalty = 80U;
         Id fixedCount = 0;
         for (Id i = 0; i < n; ++i)
             if (nodes[i].fixed) ++fixedCount;
-        const unsigned refillPenalty = (fixedCount * 100U < n * 30U) ? 70U : 120U;
+        const unsigned smoothRefill = 70U + std::min<unsigned>(50U, (fixedCount * 100U) / std::max<Id>(1U, n));
+        const unsigned refillPenalty = envUint32("GRHSIM_REFILL_PENALTY", smoothRefill);
         for (Id i = 0; i < n; ++i) {
             for (auto p : inputs(i))
                 nodes[i].top = std::max(nodes[i].top, nodes[p].top + nodes[p].cost);
@@ -3932,7 +4631,7 @@ bool HierStateCutPlan::IslandLocalPlan::scheduleLocal(const IslandSpec& spec, st
 template<bool Sample>
 bool HierStateCutPlan::IslandLocalPlan::executeLocal(void* self, std::uint32_t l, std::uint64_t epochShift,
                                                      std::uint32_t oooWindow, unsigned localBareSpins,
-                                                     bool dumpTasks)
+                                                     bool dumpTasks, LaneP1Stats* p1Stats)
 {
     auto& lane = lanes_[activeBuf_][l];
     if (lane.steps.empty()) return false;
@@ -3981,11 +4680,16 @@ bool HierStateCutPlan::IslandLocalPlan::executeLocal(void* self, std::uint32_t l
                                 ++k;
                             }
                             if (k != candidate.inputEnd) continue;
-                            const auto dt0 = __builtin_expect(dumpTasks, 0) ? sampleTicks() : 0;
+                            const bool timeCand = __builtin_expect(dumpTasks || p1Stats != nullptr, 0);
+                            const auto dt0 = timeCand ? sampleTicks() : 0;
                             again |= candidate.call(self);
-                            if (__builtin_expect(dumpTasks, 0)) {
-                                lane.dumpTicks[j] += sampleTicks() - dt0;
-                                ++lane.dumpCalls[j];
+                            if (timeCand) {
+                                const auto el = sampleTicks() - dt0;
+                                if (dumpTasks) {
+                                    lane.dumpTicks[j] += el;
+                                    ++lane.dumpCalls[j];
+                                }
+                                if (p1Stats) p1Stats->bodyTicks += el;
                             }
                             completed |= bit;
                             if (reachedLocal(wait.lane, epochShift, wait.step, known[wait.lane], cancelled)) {
@@ -3999,7 +4703,13 @@ bool HierStateCutPlan::IslandLocalPlan::executeLocal(void* self, std::uint32_t l
                     }
                 }
                 if (!reachedLocal(wait.lane, epochShift, wait.step, known[wait.lane], cancelled)) {
-                    if (!waitLocal(wait.lane, epochShift, wait.step, known[wait.lane], localBareSpins)) {
+                    const auto wt0 = __builtin_expect(p1Stats != nullptr, 0) ? sampleTicks() : 0;
+                    const bool okWait = waitLocal(wait.lane, epochShift, wait.step, known[wait.lane], localBareSpins);
+                    if (__builtin_expect(p1Stats != nullptr, 0)) {
+                        p1Stats->blockedTicks += sampleTicks() - wt0;
+                        ++p1Stats->waitCount;
+                    }
+                    if (!okWait) {
                         publishLocal(l, epochShift, kCancelStep);
                         return false;
                     }
@@ -4009,7 +4719,7 @@ bool HierStateCutPlan::IslandLocalPlan::executeLocal(void* self, std::uint32_t l
                 }
             }
             if (!(completed & 1)) {
-                const bool needTime = Sample || __builtin_expect(dumpTasks, 0);
+                const bool needTime = Sample || __builtin_expect(dumpTasks || p1Stats != nullptr, 0);
                 const auto start = needTime ? sampleTicks() : 0;
                 again |= step.call(self);
                 if (needTime) {
@@ -4022,6 +4732,9 @@ bool HierStateCutPlan::IslandLocalPlan::executeLocal(void* self, std::uint32_t l
                     if (__builtin_expect(dumpTasks, 0)) {
                         lane.dumpTicks[i] += elapsed;
                         ++lane.dumpCalls[i];
+                    }
+                    if (__builtin_expect(p1Stats != nullptr, 0)) {
+                        p1Stats->bodyTicks += elapsed;
                     }
                 }
             }
@@ -4107,6 +4820,58 @@ HierStateCutPlan::B1Decision HierStateCutPlan::gatherReplayRelease(
 
     constexpr unsigned activeCcds = (threads + physCores - 1U) / physCores;
     if constexpr (physGroups > 1) {
+        if (b1All2All_ && !replayGate && activeCcds >= 2U && activeCcds <= 64U) {
+            // P10D-2: 1-hop parallel all-to-all B1 across physical CCD leaders (when replayGate == nullptr).
+            // Enforces full global p1->p2 barrier (eliminating WAR hazards on exported grh_state_*) while
+            // replacing Thread-0's 2-hop gather+broadcast fanout with 1 parallel cross-CCD hop + L3-local release.
+            auto& mySlot = b1All_[c];
+            const bool myExit = runtime.hasDeferredExit();
+            mySlot.firstErr = firstErr;
+            mySlot.deferredExit = myExit;
+            mySlot.seq.store(seq, std::memory_order_release);
+
+            std::uint32_t globErr = firstErr;
+            bool globExit = myExit;
+            constexpr std::uint64_t allCcdBits = (activeCcds >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << (activeCcds & 63U)) - 1ULL);
+            std::uint64_t pending = allCcdBits & ~(UINT64_C(1) << c);
+            std::uint32_t wakeSpins = 0;
+            unsigned spins = 0;
+            while (pending) {
+                std::uint64_t scan = pending;
+                bool progressed = false;
+                while (scan) {
+                    const auto rc = static_cast<std::uint32_t>(std::countr_zero(scan));
+                    scan &= scan - 1ULL;
+                    if (b1All_[rc].seq.load(std::memory_order_relaxed) == seq) {
+                        (void)b1All_[rc].seq.load(std::memory_order_acquire);
+                        if (b1All_[rc].firstErr < globErr) globErr = b1All_[rc].firstErr;
+                        globExit |= b1All_[rc].deferredExit;
+                        pending &= ~(UINT64_C(1) << rc);
+                        progressed = true;
+                    }
+                }
+                if (!pending) break;
+                if (!progressed) {
+                    if (t == 0 && ++wakeSpins == 4096U) {
+                        pool.wakeParked(pool.allCcdMask());
+                        wakeSpins = 0;
+                    }
+                    spinPoll(spins, bareSpins);
+                } else {
+                    spins = 0;
+                }
+            }
+            const B1Decision decision = (globErr != UINT32_MAX) ? B1Decision::AbortError
+                                      : globExit ? B1Decision::AbortExit
+                                      : B1Decision::Commit;
+            if (c == 0) {
+                b1FirstErr_ = globErr;
+                if (__builtin_expect(static_cast<bool>(replayError_), 0)) replayError_ = {};
+            }
+            const auto packed = (seq << 2) | static_cast<std::uint64_t>(decision);
+            b1CcdRel_[c].packed.store(packed, std::memory_order_release);
+            return decision;
+        }
         if (c != 0) {
             b1Ccd_[c].firstErr = firstErr;
             b1Ccd_[c].seq.store(seq, std::memory_order_release);
@@ -4225,7 +4990,7 @@ HierStateCutPlan::B1Decision HierStateCutPlan::gatherReplayRelease(
 bool HierStateCutPlan::gatherOrRelease(
     void* self, RoundDirtyFn roundDirty, std::uint64_t seq, unsigned bareSpins,
     bool sampleProfile, bool packSummary, std::uint32_t t, std::uint32_t c, std::uint32_t l,
-    std::uint64_t localMask, std::uint64_t localSummary0, std::uint64_t& activeMask)
+    SenderMask localMask, std::uint64_t localSummary0, SenderMask& activeMask)
 {
     b2Lane_[t].mask = localMask;
     if (__builtin_expect(packSummary, 0)) b2Lane_[t].summary0 = localSummary0;
@@ -4239,7 +5004,7 @@ bool HierStateCutPlan::gatherOrRelease(
         return !b2CcdRel_[c].failed;
     }
 
-    std::uint64_t ccdMask = localMask;
+    SenderMask ccdMask = localMask;
     std::uint32_t firstErr = b2Lane_[t].error ? t : UINT32_MAX;
     const auto base = c * physCores;
     const auto end = std::min<std::uint32_t>(base + physCores, threads);
@@ -4282,7 +5047,7 @@ bool HierStateCutPlan::gatherOrRelease(
     const std::uint64_t ccdRoundDirty =
         (!roundDirty || roundDirty(self, c)) ? (UINT64_C(1) << c) : 0ULL;
 
-    std::uint64_t globMask = ccdMask;
+    SenderMask globMask = ccdMask;
     std::uint64_t globRoundDirty = ccdRoundDirty;
     constexpr unsigned activeCcds = (threads + physCores - 1U) / physCores;
     if constexpr (physGroups > 1) {
@@ -4311,7 +5076,7 @@ bool HierStateCutPlan::gatherOrRelease(
             if (c == 0) {
                 b2FirstErr_ = firstErr;
                 lastRoundDirtyMask_ = globRoundDirty;
-                if (sampleProfile) profActivePopSum_ += static_cast<std::uint64_t>(__builtin_popcountll(globMask));
+                if (sampleProfile) profActivePopSum_ += static_cast<std::uint64_t>(senderMaskPopcount(globMask));
             }
             b2CcdRel_[c].activeMask = globMask;
             b2CcdRel_[c].failed = failed;
@@ -4379,7 +5144,7 @@ bool HierStateCutPlan::gatherOrRelease(
     b2CcdRel_[0].activeMask = globMask;
     b2CcdRel_[0].failed = failed;
     b2CcdRel_[0].seq.store(seq, std::memory_order_release);
-    if (sampleProfile) profActivePopSum_ += static_cast<std::uint64_t>(__builtin_popcountll(globMask));
+    if (sampleProfile) profActivePopSum_ += static_cast<std::uint64_t>(senderMaskPopcount(globMask));
     activeMask = globMask;
     return !failed;
 }
@@ -4393,6 +5158,7 @@ bool HierStateCutPlan::executeCore(
     CommitExportSummaryFn commitExportsSummary,
     PullFn pullTargets, PullWithSummaryFn pullTargetsSummary,
     ReplayGateFn replayGate, RoundDirtyFn roundDirty,
+    const ShadowHooks& shadowHooks,
     bool sampleProfile, bool dumpTasks, std::uint32_t t)
 {
     const auto isl = t / islandLanes;
@@ -4400,25 +5166,267 @@ bool HierStateCutPlan::executeCore(
     const auto c = t / physCores;
     const auto l = t % physCores;
     const bool prof = sampleProfile;
+    const bool trackP1 = prof && dumpFrontierEnabled_;
 
     if (__builtin_expect(static_cast<bool>(b1Lane_[t].error), 0)) b1Lane_[t].error = {};
     if (__builtin_expect(static_cast<bool>(b2Lane_[t].error), 0)) b2Lane_[t].error = {};
-    if (prof) prof_[t].curCompleted = false;
+    if (prof) {
+        prof_[t].curCompleted = false;
+        if (trackP1) prof_[t].p1Stats = {};
+    }
 
     const auto t0 = prof ? sampleTicks() : 0;
     bool again = false;
     try {
         again = islands_[isl].template executeLocal<Sample>(
-            self, il, localEpochShift, oooWindow, localBareSpins, dumpTasks);
+            self, il, localEpochShift, oooWindow, localBareSpins, dumpTasks,
+            trackP1 ? &prof_[t].p1Stats : nullptr);
     } catch (...) {
         b1Lane_[t].error = std::current_exception();
         again = false;
     }
     const auto t1 = prof ? sampleTicks() : 0;
 
+    constexpr unsigned activeCcds = (threads + physCores - 1U) / physCores;
+    const bool useB1Local = (physGroups > 1) && b1LocalOnlyEnv_ && shadowHooks.b1LocalEligible &&
+        shadowHooks.pullDefer && shadowHooks.flushShadows && shadowHooks.rollbackExports &&
+        streamingP2P3_ && !replayGate && !commitLocalNba && !pullTargetsSummary &&
+        activeCcds >= 2U && activeCcds <= 64U;
+
+    if constexpr (physGroups > 1) {
+        if (useB1Local) {
+            // P11D-1 + P12D-2/3: Sound 1-hop local all-to-all B1 & B2 + speculative P2 +
+            // streaming P3 with selective-anchor value-buffered deferral + direct final batch!
+            // Step 1: 1-hop L3-local all-to-all B1 within physical CCD c (ZERO b1CcdRel_ 2nd-hop RFO storm!).
+            const bool myP1Exit = runtime.hasDeferredExit();
+            b1Lane_[t].p1Exit = myP1Exit;
+            b1Lane_[t].seq.store(seq, std::memory_order_release);
+
+            std::uint32_t localP1Err = b1Lane_[t].error ? t : UINT32_MAX;
+            bool localP1Exit = myP1Exit;
+            const auto base = c * physCores;
+            const auto end = std::min<std::uint32_t>(base + physCores, threads);
+            if ((end - base) > 2U && (end - base) <= 64U) {
+                const std::uint64_t allSib = ((end - base) >= 64U)
+                    ? ~UINT64_C(0) : ((UINT64_C(1) << ((end - base) & 63U)) - 1ULL);
+                std::uint64_t pend = allSib & ~(UINT64_C(1) << l);
+                std::uint32_t wakeSpins = 0;
+                unsigned spins = 0;
+                while (pend) {
+                    std::uint64_t sc = pend;
+                    bool progressed = false;
+                    while (sc) {
+                        const auto off = static_cast<std::uint32_t>(std::countr_zero(sc));
+                        sc &= sc - 1ULL;
+                        const auto m = base + off;
+                        if (b1Lane_[m].seq.load(std::memory_order_relaxed) == seq) {
+                            (void)b1Lane_[m].seq.load(std::memory_order_acquire);
+                            if (b1Lane_[m].error && m < localP1Err) localP1Err = m;
+                            localP1Exit |= b1Lane_[m].p1Exit;
+                            pend &= ~(UINT64_C(1) << off);
+                            progressed = true;
+                        }
+                    }
+                    if (!pend) break;
+                    if (!progressed) {
+                        if (l == 0 && ++wakeSpins == 4096U) { pool.wakeParked(pool.allCcdMask()); wakeSpins = 0; }
+                        spinPoll(spins, barrierBareSpins);
+                    } else {
+                        spins = 0;
+                    }
+                }
+            } else {
+                for (std::uint32_t m = base; m < end; ++m) {
+                    if (m == t) continue;
+                    std::uint32_t wakeSpins = 0;
+                    unsigned spins = 0;
+                    while (b1Lane_[m].seq.load(std::memory_order_relaxed) != seq) {
+                        if (l == 0 && ++wakeSpins == 4096U) { pool.wakeParked(pool.allCcdMask()); wakeSpins = 0; }
+                        spinPoll(spins, barrierBareSpins);
+                    }
+                    (void)b1Lane_[m].seq.load(std::memory_order_acquire);
+                    if (b1Lane_[m].error && m < localP1Err) localP1Err = m;
+                    localP1Exit |= b1Lane_[m].p1Exit;
+                }
+            }
+            const bool localOk = (localP1Err == UINT32_MAX) && !localP1Exit;
+            const auto t2 = prof ? sampleTicks() : 0;
+
+            // Step 2: Speculative P2 commit on CCD c (ONLY if local CCD c succeeded!).
+            SenderMask localChanged{};
+            if (localOk) {
+                try {
+                    if (commitExports) again |= commitExports(self, t, localChanged);
+                } catch (...) {
+                    b2Lane_[t].error = std::current_exception();
+                    localChanged = SenderMask{};
+                }
+            } else {
+                again = false;
+            }
+            const auto t3 = prof ? sampleTicks() : 0;
+
+            // 1-hop L3-local all-to-all P2 gather within CCD c (eliminates p2Loc_ 2nd-hop RFO storm!),
+            // while leader l == 0 publishes p2Pub_[c] to remote CCDs (always publishes even on abort!).
+            b2Lane_[t].mask = localOk ? localChanged : SenderMask{};
+            b2Lane_[t].seq.store(seq, std::memory_order_release);
+
+            SenderMask localCcdMask = localOk ? localChanged : SenderMask{};
+            std::uint32_t localFirstP2Err = b2Lane_[t].error ? t : UINT32_MAX;
+            if ((end - base) > 2U && (end - base) <= 64U) {
+                const std::uint64_t allSib = ((end - base) >= 64U)
+                    ? ~UINT64_C(0) : ((UINT64_C(1) << ((end - base) & 63U)) - 1ULL);
+                std::uint64_t pend = allSib & ~(UINT64_C(1) << l);
+                unsigned spins = 0;
+                while (pend) {
+                    std::uint64_t sc = pend;
+                    bool progressed = false;
+                    while (sc) {
+                        const auto off = static_cast<std::uint32_t>(std::countr_zero(sc));
+                        sc &= sc - 1ULL;
+                        const auto m = base + off;
+                        if (b2Lane_[m].seq.load(std::memory_order_relaxed) == seq) {
+                            (void)b2Lane_[m].seq.load(std::memory_order_acquire);
+                            localCcdMask |= b2Lane_[m].mask;
+                            if (b2Lane_[m].error && m < localFirstP2Err) localFirstP2Err = m;
+                            pend &= ~(UINT64_C(1) << off);
+                            progressed = true;
+                        }
+                    }
+                    if (!pend) break;
+                    if (!progressed) spinPoll(spins, barrierBareSpins);
+                    else spins = 0;
+                }
+            } else {
+                for (std::uint32_t m = base; m < end; ++m) {
+                    if (m == t) continue;
+                    unsigned spins = 0;
+                    while (b2Lane_[m].seq.load(std::memory_order_relaxed) != seq) spinPoll(spins, barrierBareSpins);
+                    (void)b2Lane_[m].seq.load(std::memory_order_acquire);
+                    localCcdMask |= b2Lane_[m].mask;
+                    if (b2Lane_[m].error && m < localFirstP2Err) localFirstP2Err = m;
+                }
+            }
+            std::uint64_t localRoundDirty = 0;
+            if (l == 0) {
+                localRoundDirty = (localOk && (!roundDirty || roundDirty(self, c))) ? (UINT64_C(1) << c) : 0ULL;
+                auto& pub = p2Pub_[c];
+                pub.activeMask = localCcdMask;
+                pub.roundDirty = localRoundDirty;
+                pub.firstErr = localFirstP2Err;
+                pub.firstP1Err = localP1Err;
+                pub.p1Exit = localP1Exit;
+                pub.seq.store(seq, std::memory_order_release);
+            }
+            const auto t4 = prof ? sampleTicks() : 0;
+
+            // Step 3: Streaming P3 with P12D-2 direct non-anchor + direct final batch (zero deferral on straggler CCD!).
+            ShadowDeferBuf deferBuf;
+            std::uint32_t firstP1Err = localP1Err;
+            bool anyP1Exit = localP1Exit;
+            std::uint32_t firstP2Err = localFirstP2Err;
+            std::uint64_t globRoundDirty = (t == 0) ? localRoundDirty : 0ULL;
+            SenderMask totalActive = localCcdMask;
+            constexpr std::uint64_t allCcdBits = (activeCcds >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << (activeCcds & 63U)) - 1ULL);
+            std::uint64_t pendingCcds = allCcdBits & ~(UINT64_C(1) << c);
+            SenderMask readyMask = localCcdMask;
+            {
+                std::uint64_t sc = pendingCcds;
+                while (sc) {
+                    const auto rc = static_cast<std::uint32_t>(std::countr_zero(sc));
+                    sc &= sc - 1ULL;
+                    if (p2Pub_[rc].seq.load(std::memory_order_relaxed) == seq) {
+                        (void)p2Pub_[rc].seq.load(std::memory_order_acquire);
+                        if (p2Pub_[rc].firstP1Err < firstP1Err) firstP1Err = p2Pub_[rc].firstP1Err;
+                        anyP1Exit |= p2Pub_[rc].p1Exit;
+                        if (p2Pub_[rc].firstErr < firstP2Err) firstP2Err = p2Pub_[rc].firstErr;
+                        if (t == 0) globRoundDirty |= p2Pub_[rc].roundDirty;
+                        const auto am = p2Pub_[rc].activeMask;
+                        readyMask |= am;
+                        totalActive |= am;
+                        pendingCcds &= ~(UINT64_C(1) << rc);
+                    }
+                }
+            }
+            if (readyMask && firstP1Err == UINT32_MAX && !anyP1Exit && firstP2Err == UINT32_MAX) {
+                shadowHooks.pullDefer(self, t, readyMask, &deferBuf);
+            }
+            std::uint32_t wakeSpins = 0;
+            while (pendingCcds) {
+                SenderMask batchMask{};
+                std::uint64_t sc = pendingCcds;
+                bool progressed = false;
+                while (sc) {
+                    const auto rc = static_cast<std::uint32_t>(std::countr_zero(sc));
+                    sc &= sc - 1ULL;
+                    if (p2Pub_[rc].seq.load(std::memory_order_relaxed) == seq) {
+                        (void)p2Pub_[rc].seq.load(std::memory_order_acquire);
+                        if (p2Pub_[rc].firstP1Err < firstP1Err) firstP1Err = p2Pub_[rc].firstP1Err;
+                        anyP1Exit |= p2Pub_[rc].p1Exit;
+                        if (p2Pub_[rc].firstErr < firstP2Err) firstP2Err = p2Pub_[rc].firstErr;
+                        if (t == 0) globRoundDirty |= p2Pub_[rc].roundDirty;
+                        const auto am = p2Pub_[rc].activeMask;
+                        batchMask |= am;
+                        totalActive |= am;
+                        pendingCcds &= ~(UINT64_C(1) << rc);
+                        progressed = true;
+                    }
+                }
+                if (batchMask && firstP1Err == UINT32_MAX && !anyP1Exit && firstP2Err == UINT32_MAX) {
+                    shadowHooks.pullDefer(self, t, batchMask, &deferBuf);
+                } else if (!progressed) {
+                    if (++wakeSpins == 4096U) { pool.wakeParked(pool.allCcdMask()); wakeSpins = 0; }
+                    ThreadPool::spinPause();
+                } else {
+                    wakeSpins = 0;
+                }
+            }
+            const bool globalOk = (firstP1Err == UINT32_MAX) && !anyP1Exit && (firstP2Err == UINT32_MAX);
+            if (__builtin_expect(globalOk, 1)) {
+                if (!deferBuf.empty()) shadowHooks.flushShadows(self, deferBuf);
+                if (t == 0) {
+                    b1LocalAborted_ = false;
+                    lastRoundDirtyMask_ = globRoundDirty;
+                    if (prof) profActivePopSum_ += static_cast<std::uint64_t>(senderMaskPopcount(totalActive));
+                }
+            } else {
+                // Abort/exit/exception: rollback anchors remain 100% intact for quiescent root rollback!
+                again = false;
+                if (t == 0) {
+                    b1LocalAborted_ = true;
+                    lastAborted_ = true;
+                    b1FirstErr_ = firstP1Err;
+                    b2FirstErr_ = firstP2Err;
+                    lastRoundDirtyMask_ = 0ULL;
+                }
+            }
+            const auto t5 = prof ? sampleTicks() : 0;
+            if (prof) {
+                auto& lp = prof_[t];
+                lp.p1Ticks += t1 - t0;
+                lp.b1Ticks += t2 - t1;
+                lp.p2Ticks += t3 - t2;
+                lp.b2Ticks += t4 - t3;
+                lp.p3Ticks += t5 - t4;
+                lp.curT0 = t0;
+                lp.curT1 = t1;
+                lp.curT2 = t2;
+                lp.curT3 = t3;
+                lp.curT4 = t4;
+                lp.curT5 = t5;
+                lp.curCompleted = true;
+            }
+            return again;
+        }
+    }
+
     const auto decision = gatherReplayRelease(pool, runtime, self, replayGate, seq, barrierBareSpins, t, c, l);
     const auto t2 = prof ? sampleTicks() : 0;
     if (decision != B1Decision::Commit) {
+        if (t == 0) {
+            lastAborted_ = true;
+            lastRoundDirtyMask_ = 0ULL;
+        }
         if (prof) {
             prof_[t].p1Ticks += t1 - t0;
             prof_[t].b1Ticks += t2 - t1;
@@ -4426,7 +5434,7 @@ bool HierStateCutPlan::executeCore(
         return false;
     }
 
-    std::uint64_t localChanged = 0;
+    SenderMask localChanged{};
     std::uint64_t localSummary0 = 0;
     try {
         if (commitLocalNba) again |= commitLocalNba(self, t);
@@ -4434,20 +5442,159 @@ bool HierStateCutPlan::executeCore(
         else if (commitExports) again |= commitExports(self, t, localChanged);
     } catch (...) {
         b2Lane_[t].error = std::current_exception();
-        localChanged = 0;
+        localChanged = SenderMask{};
         localSummary0 = 0;
     }
     const auto t3 = prof ? sampleTicks() : 0;
 
-    std::uint64_t activeMask = 0;
-    const bool packSummary = (pullTargetsSummary != nullptr);
-    const bool ok2 = gatherOrRelease(self, roundDirty, seq, barrierBareSpins, prof, packSummary, t, c, l,
-                                     localChanged, localSummary0, activeMask);
-    const auto t4 = prof ? sampleTicks() : 0;
+    std::uint64_t t4 = 0;
+    if constexpr (physGroups > 1) {
+        if (streamingP2P3_ && !pullTargetsSummary && activeCcds >= 2U && activeCcds <= 64U) {
+            // P10D-1: Lock-free streaming per-CCD p2 -> batched p3_pull (eliminates cross-CCD b2!).
+            // Step A: Pure L3-local intra-CCD p2 gather + separate p2Loc_[c] (L3-local) and p2Pub_[c] (remote).
+            b2Lane_[t].mask = localChanged;
+            b2Lane_[t].seq.store(seq, std::memory_order_release);
 
-    if (ok2 && activeMask) {
-        if (pullTargetsSummary) pullTargetsSummary(self, t, activeMask, b2Summaries_.data());
-        else if (pullTargets) pullTargets(self, t, activeMask);
+            SenderMask localCcdMask{};
+            std::uint64_t localRoundDirty = 0;
+            std::uint32_t localFirstErr = UINT32_MAX;
+            if (l == 0) {
+                localCcdMask = localChanged;
+                localFirstErr = b2Lane_[t].error ? t : UINT32_MAX;
+                const auto base = c * physCores;
+                const auto end = std::min<std::uint32_t>(base + physCores, threads);
+                if ((end - base) > 2U && (end - base) <= 64U) {
+                    const std::uint64_t allSib = ((end - base) >= 64U)
+                        ? ~UINT64_C(0) : ((UINT64_C(1) << ((end - base) & 63U)) - 1ULL);
+                    std::uint64_t pend = allSib & ~UINT64_C(1);
+                    unsigned spins = 0;
+                    while (pend) {
+                        std::uint64_t sc = pend;
+                        bool progressed = false;
+                        while (sc) {
+                            const auto off = static_cast<std::uint32_t>(std::countr_zero(sc));
+                            sc &= sc - 1ULL;
+                            const auto m = base + off;
+                            if (b2Lane_[m].seq.load(std::memory_order_relaxed) == seq) {
+                                (void)b2Lane_[m].seq.load(std::memory_order_acquire);
+                                localCcdMask |= b2Lane_[m].mask;
+                                if (b2Lane_[m].error && m < localFirstErr) localFirstErr = m;
+                                pend &= ~(UINT64_C(1) << off);
+                                progressed = true;
+                            }
+                        }
+                        if (!pend) break;
+                        if (!progressed) spinPoll(spins, barrierBareSpins);
+                        else spins = 0;
+                    }
+                } else {
+                    for (std::uint32_t m = base + 1; m < end; ++m) {
+                        unsigned spins = 0;
+                        while (b2Lane_[m].seq.load(std::memory_order_relaxed) != seq) spinPoll(spins, barrierBareSpins);
+                        (void)b2Lane_[m].seq.load(std::memory_order_acquire);
+                        localCcdMask |= b2Lane_[m].mask;
+                        if (b2Lane_[m].error && m < localFirstErr) localFirstErr = m;
+                    }
+                }
+                // Release L3-local siblings FIRST (dedicated p2Loc_[c], zero remote readers!).
+                auto& loc = p2Loc_[c];
+                loc.activeMask = localCcdMask;
+                loc.firstErr = localFirstErr;
+                loc.seq.store(seq, std::memory_order_release);
+
+                localRoundDirty = (!roundDirty || roundDirty(self, c)) ? (UINT64_C(1) << c) : 0ULL;
+                auto& pub = p2Pub_[c];
+                pub.activeMask = localCcdMask;
+                pub.roundDirty = localRoundDirty;
+                pub.firstErr = localFirstErr;
+                pub.seq.store(seq, std::memory_order_release);
+            } else {
+                unsigned spins = 0;
+                while (p2Loc_[c].seq.load(std::memory_order_relaxed) != seq) spinPoll(spins, barrierBareSpins);
+                (void)p2Loc_[c].seq.load(std::memory_order_acquire);
+                localCcdMask = p2Loc_[c].activeMask;
+                localFirstErr = p2Loc_[c].firstErr;
+            }
+            t4 = prof ? sampleTicks() : 0;
+
+            // Step B: Streaming batched p3_pull across physical CCDs as they finish p2!
+            std::uint32_t firstErr = localFirstErr;
+            std::uint64_t globRoundDirty = (t == 0) ? localRoundDirty : 0ULL;
+            SenderMask totalActive = localCcdMask;
+            constexpr std::uint64_t allCcdBits = (activeCcds >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << (activeCcds & 63U)) - 1ULL);
+            std::uint64_t pendingCcds = allCcdBits & ~(UINT64_C(1) << c);
+            SenderMask readyMask = localCcdMask;
+            {
+                std::uint64_t sc = pendingCcds;
+                while (sc) {
+                    const auto rc = static_cast<std::uint32_t>(std::countr_zero(sc));
+                    sc &= sc - 1ULL;
+                    if (p2Pub_[rc].seq.load(std::memory_order_relaxed) == seq) {
+                        (void)p2Pub_[rc].seq.load(std::memory_order_acquire);
+                        if (p2Pub_[rc].firstErr < firstErr) firstErr = p2Pub_[rc].firstErr;
+                        if (t == 0) globRoundDirty |= p2Pub_[rc].roundDirty;
+                        const auto am = p2Pub_[rc].activeMask;
+                        readyMask |= am;
+                        totalActive |= am;
+                        pendingCcds &= ~(UINT64_C(1) << rc);
+                    }
+                }
+            }
+            if (readyMask && firstErr == UINT32_MAX && pullTargets) {
+                pullTargets(self, t, readyMask);
+            }
+            while (pendingCcds) {
+                SenderMask batchMask{};
+                std::uint64_t sc = pendingCcds;
+                bool progressed = false;
+                while (sc) {
+                    const auto rc = static_cast<std::uint32_t>(std::countr_zero(sc));
+                    sc &= sc - 1ULL;
+                    if (p2Pub_[rc].seq.load(std::memory_order_relaxed) == seq) {
+                        (void)p2Pub_[rc].seq.load(std::memory_order_acquire);
+                        if (p2Pub_[rc].firstErr < firstErr) firstErr = p2Pub_[rc].firstErr;
+                        if (t == 0) globRoundDirty |= p2Pub_[rc].roundDirty;
+                        const auto am = p2Pub_[rc].activeMask;
+                        batchMask |= am;
+                        totalActive |= am;
+                        pendingCcds &= ~(UINT64_C(1) << rc);
+                        progressed = true;
+                    }
+                }
+                if (batchMask && firstErr == UINT32_MAX && pullTargets) {
+                    pullTargets(self, t, batchMask);
+                } else if (!progressed) {
+                    ThreadPool::spinPause();
+                }
+            }
+            if (t == 0) {
+                b2FirstErr_ = firstErr;
+                lastRoundDirtyMask_ = globRoundDirty;
+                if (prof) profActivePopSum_ += static_cast<std::uint64_t>(senderMaskPopcount(totalActive));
+            }
+        } else {
+            SenderMask activeMask{};
+            const bool packSummary = (pullTargetsSummary != nullptr);
+            const bool ok2 = gatherOrRelease(self, roundDirty, seq, barrierBareSpins, prof, packSummary, t, c, l,
+                                             localChanged, localSummary0, activeMask);
+            t4 = prof ? sampleTicks() : 0;
+
+            if (ok2 && activeMask) {
+                if (pullTargetsSummary) pullTargetsSummary(self, t, activeMask, b2Summaries_.data());
+                else if (pullTargets) pullTargets(self, t, activeMask);
+            }
+        }
+    } else {
+        SenderMask activeMask{};
+        const bool packSummary = (pullTargetsSummary != nullptr);
+        const bool ok2 = gatherOrRelease(self, roundDirty, seq, barrierBareSpins, prof, packSummary, t, c, l,
+                                         localChanged, localSummary0, activeMask);
+        t4 = prof ? sampleTicks() : 0;
+
+        if (ok2 && activeMask) {
+            if (pullTargetsSummary) pullTargetsSummary(self, t, activeMask, b2Summaries_.data());
+            else if (pullTargets) pullTargets(self, t, activeMask);
+        }
     }
     const auto t5 = prof ? sampleTicks() : 0;
 
@@ -4478,7 +5625,7 @@ bool HierStateCutPlan::executeHierarchical(void* ptr, std::uint32_t t)
         ctx.oooWindow, ctx.barrierBareSpins, ctx.localBareSpins,
         ctx.commitLocalNba, ctx.commitExports, ctx.commitExportsSummary,
         ctx.pullTargets, ctx.pullTargetsSummary,
-        ctx.replayGate, ctx.roundDirty, ctx.sampleProfile, ctx.dumpTasks, t);
+        ctx.replayGate, ctx.roundDirty, ctx.shadowHooks, ctx.sampleProfile, ctx.dumpTasks, t);
 }
 
 bool HierStateCutPlan::executeFastEntry(void* descPtr, std::uint32_t t, std::uint64_t seq, std::uint8_t flags)
@@ -4493,14 +5640,14 @@ bool HierStateCutPlan::executeFastEntry(void* descPtr, std::uint32_t t, std::uin
             d.oooWindow, d.barrierBareSpins, d.localBareSpins,
             d.commitLocalNba, d.commitExports, d.commitExportsSummary,
             d.pullTargets, d.pullTargetsSummary,
-            d.replayGate, d.roundDirty, sampleProf, doDump, t);
+            d.replayGate, d.roundDirty, d.shadowHooks, sampleProf, doDump, t);
     }
     return d.plan->template executeCore<true>(
         *d.pool, *d.runtime, d.self, seq, localEpochShift,
         d.oooWindow, d.barrierBareSpins, d.localBareSpins,
         d.commitLocalNba, d.commitExports, d.commitExportsSummary,
         d.pullTargets, d.pullTargetsSummary,
-        d.replayGate, d.roundDirty, sampleProf, doDump, t);
+        d.replayGate, d.roundDirty, d.shadowHooks, sampleProf, doDump, t);
 }
 
 bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::uint64_t eval,
@@ -4509,7 +5656,8 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
                            PullFn pullTargets, ReplayGateFn replayGate,
                            RoundDirtyFn roundDirty, std::uint32_t mode,
                            CommitExportSummaryFn commitExportsSummary,
-                           PullWithSummaryFn pullTargetsSummary)
+                           PullWithSummaryFn pullTargetsSummary,
+                           ShadowHooks shadowHooks)
 {
     initPolicy(freezeSchedule, mode);
     if (islands.size() != logicalIslands) throw std::logic_error("HierStateCutPlan island count mismatch");
@@ -4521,8 +5669,13 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
         }
         if (dumpTasksEnabled_) updateDumpFingerprint();
     }
-    const bool sampleProf = profileEnabled_ && ((profCalls_++ % 127ULL) == 0ULL);
-    if (sampleProf) ++profSampled_;
+    bool sampleFrontier = false;
+    if (dumpFrontierEnabled_ && eval >= dumpFrontierWarmup_ &&
+        frontierSamples_.size() < dumpFrontierMax_) {
+        sampleFrontier = ((dumpFrontierInvocations_++ % dumpFrontierStride_) == 0ULL);
+    }
+    const bool sampleProf = (profileEnabled_ && ((profCalls_++ % 127ULL) == 0ULL)) || sampleFrontier;
+    if (sampleProf && profileEnabled_) ++profSampled_;
     bool doDump = false;
     if (dumpTasksEnabled_) {
         ++dumpInvocations_;
@@ -4534,6 +5687,8 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
     }
     b1FirstErr_ = UINT32_MAX;
     b2FirstErr_ = UINT32_MAX;
+    b1LocalAborted_ = false;
+    lastAborted_ = false;
     if (__builtin_expect(static_cast<bool>(replayError_), 0)) replayError_ = {};
     lastRoundDirtyMask_ = (physGroups >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << physGroups) - 1ULL);
 
@@ -4557,10 +5712,14 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
                              fastDesc_.commitExportsSummary != commitExportsSummary ||
                              fastDesc_.pullTargets != pullTargets ||
                              fastDesc_.pullTargetsSummary != pullTargetsSummary ||
-                             fastDesc_.replayGate != replayGate || fastDesc_.roundDirty != roundDirty, 0)) {
+                             fastDesc_.replayGate != replayGate || fastDesc_.roundDirty != roundDirty ||
+                             fastDesc_.shadowHooks.b1LocalEligible != shadowHooks.b1LocalEligible ||
+                             fastDesc_.shadowHooks.pullDefer != shadowHooks.pullDefer ||
+                             fastDesc_.shadowHooks.flushShadows != shadowHooks.flushShadows ||
+                             fastDesc_.shadowHooks.rollbackExports != shadowHooks.rollbackExports, 0)) {
             fastDesc_ = {&pool, &runtime, self, this, commitLocalNba, commitExports,
                          commitExportsSummary, pullTargets, pullTargetsSummary,
-                         replayGate, roundDirty, oooWindow_, barrierBareSpins_, localBareSpins_};
+                         replayGate, roundDirty, shadowHooks, oooWindow_, barrierBareSpins_, localBareSpins_};
             fastInstalled_ = true;
         }
         pool.installHierFast(&executeFastEntry, &fastDesc_);
@@ -4590,7 +5749,7 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
         Context ctx{pool, runtime, self, *this, seq, localEpochShift, oooWindow_,
                     barrierBareSpins_, localBareSpins_,
                     commitLocalNba, commitExports, commitExportsSummary,
-                    pullTargets, pullTargetsSummary, replayGate, roundDirty,
+                    pullTargets, pullTargetsSummary, replayGate, roundDirty, shadowHooks,
                     sampleProf, doDump};
         if (!doSample) {
             again = pool.run(1, executeHierarchical<false>, &ctx, pool.allCcdMask());
@@ -4613,25 +5772,54 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
             if (lp.curT5 > f5) f5 = lp.curT5;
         }
         if (allDone && r1 >= f5) {
-            if (f1 < f0) f1 = f0;
-            if (f2 < f1) f2 = f1;
-            if (f3 < f2) f3 = f2;
-            if (f4 < f3) f4 = f3;
-            if (f5 < f4) f5 = f4;
-            profDispFrontier_ += (f0 - r0);
-            profP1Frontier_ += (f1 - f0);
-            profB1Frontier_ += (f2 - f1);
-            profP2Frontier_ += (f3 - f2);
-            profB2Frontier_ += (f4 - f3);
-            profP3Frontier_ += (f5 - f4);
-            profJoinFrontier_ += (r1 - f5);
-            profTotalFrontier_ += (r1 - r0);
-            ++profFrontierSampled_;
+            if (profileEnabled_) {
+                if (f1 < f0) f1 = f0;
+                if (f2 < f1) f2 = f1;
+                if (f3 < f2) f3 = f2;
+                if (f4 < f3) f4 = f3;
+                if (f5 < f4) f5 = f4;
+                profDispFrontier_ += (f0 - r0);
+                profP1Frontier_ += (f1 - f0);
+                profB1Frontier_ += (f2 - f1);
+                profP2Frontier_ += (f3 - f2);
+                profB2Frontier_ += (f4 - f3);
+                profP3Frontier_ += (f5 - f4);
+                profJoinFrontier_ += (r1 - f5);
+                profTotalFrontier_ += (r1 - r0);
+                ++profFrontierSampled_;
+            }
+            if (sampleFrontier) {
+                FrontierSample fs{};
+                fs.eval = eval;
+                fs.r0 = r0;
+                fs.r1 = r1;
+                for (unsigned t = 0; t < threads; ++t) {
+                    const auto& lp = prof_[t];
+                    fs.lanes[t] = {lp.curT0, lp.curT1, lp.curT2, lp.curT3, lp.curT4, lp.curT5,
+                                   lp.p1Stats.bodyTicks, lp.p1Stats.blockedTicks, lp.p1Stats.waitCount};
+                }
+                frontierSamples_.push_back(fs);
+            }
         }
     }
-    if (b1FirstErr_ != UINT32_MAX) std::rethrow_exception(b1Lane_[b1FirstErr_].error);
-    if (replayError_) std::rethrow_exception(replayError_);
-    if (b2FirstErr_ != UINT32_MAX) std::rethrow_exception(b2Lane_[b2FirstErr_].error);
+    if (__builtin_expect(b1LocalAborted_, 0)) {
+        b1LocalAborted_ = false;
+        lastAborted_ = true;
+        if (shadowHooks.rollbackExports) shadowHooks.rollbackExports(self);
+        again = false;
+    }
+    if (b1FirstErr_ != UINT32_MAX) {
+        lastAborted_ = true;
+        std::rethrow_exception(b1Lane_[b1FirstErr_].error);
+    }
+    if (replayError_) {
+        lastAborted_ = true;
+        std::rethrow_exception(replayError_);
+    }
+    if (b2FirstErr_ != UINT32_MAX) {
+        lastAborted_ = true;
+        std::rethrow_exception(b2Lane_[b2FirstErr_].error);
+    }
 
     if (doSample && ++samples_ == window_) {
         // Quiescent double-buffered local schedule rebuild for all I islands (never migrates fixed owners).

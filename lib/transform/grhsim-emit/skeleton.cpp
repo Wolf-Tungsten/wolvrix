@@ -4,6 +4,7 @@
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-partition/war-policy.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-progsynth/histogram.hpp"
 #include "../grhsim-partition/skeleton-decisions.hpp"
@@ -708,8 +709,13 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         (activity.slots.size() % activityWordBits != 0);
     model.privateMembers.emplace_back("static constexpr std::size_t SimThreads = " +
                                       std::to_string(model.simThreads) + ";");
-    model.privateMembers.emplace_back((model.stateCut && !model.hierStateCut) ? "using Sync = grh_runtime::Sync<false>;" :
-        "using Sync = grh_runtime::Sync<(SimThreads > 1)>;");
+    const bool directLocalOr = model.hierStateCut &&
+        (model.hierIslands >= model.cacheGroups) &&
+        partition::parseW13BoolEnv("GRHSIM_W13_LOCAL_OR_DIRECT", true);
+    model.privateMembers.emplace_back(
+        (model.stateCut && !model.hierStateCut) ? "using Sync = grh_runtime::Sync<false>;" :
+        directLocalOr ? "using Sync = grh_runtime::Sync<(SimThreads > 1), true>;" :
+                        "using Sync = grh_runtime::Sync<(SimThreads > 1)>;");
     if (activity.gsimByteDispatch)
         addByteActivity(model, activity);
     else
@@ -3031,13 +3037,26 @@ std::string_view dominantPulse(const std::map<std::string_view, std::size_t>& fr
     return dominant;
 }
 
+enum class W13PublicationPlanesMode : std::uint8_t { Fixed2, Fixed3, Fixed4, Auto };
+
+W13PublicationPlanesMode resolveW13PublicationPlanesMode() noexcept
+{
+    const char* raw = std::getenv("GRHSIM_W13_PUBLICATION_PLANES");
+    if (!raw || !*raw) return W13PublicationPlanesMode::Fixed2;
+    const std::string_view sv(raw);
+    if (sv == "auto" || sv == "AUTO") return W13PublicationPlanesMode::Auto;
+    if (sv == "3") return W13PublicationPlanesMode::Fixed3;
+    if (sv == "4") return W13PublicationPlanesMode::Fixed4;
+    return W13PublicationPlanesMode::Fixed2;
+}
+
 struct PublicationPlanes {
     struct Span {
         std::size_t begin = partition::noNode, length = 0, width = 0;
     };
     std::vector<Span> spans;
-    static constexpr std::size_t limit = 2;
-    std::vector<std::array<std::size_t, limit>> offsets;
+    static constexpr std::size_t maxLimit = 4;
+    std::vector<std::array<std::size_t, maxLimit>> offsets;
 
     std::string address(std::size_t byte, std::size_t plane) const {
         return "grh_incoming_[" + std::to_string(offsets[byte][plane]) + "]";
@@ -3046,7 +3065,7 @@ struct PublicationPlanes {
     std::string load(std::size_t byte) const {
         auto result = "Sync::loadByte(active_[" + std::to_string(byte) + "])";
         if (byte >= offsets.size() || offsets[byte][0] == partition::noNode) return result;
-        for (std::size_t i = 0; i < limit && offsets[byte][i] != partition::noNode; ++i)
+        for (std::size_t i = 0; i < maxLimit && offsets[byte][i] != partition::noNode; ++i)
             result += " | " + address(byte, i);
         return "(" + result + ")";
     }
@@ -3063,9 +3082,19 @@ struct PublicationPlanes {
         for (std::size_t i = 0; i < width; ++i) {
             const auto src = "src" + std::to_string(i);
             code += "    auto* " + src + " = &" + address(begin, i) + ";\n";
-            if (!paired || width != 2) code += "    Sync::drain<" + size + ">(dst, " + src + ");\n";
         }
-        if (paired && width == 2) code += "    Sync::drain<" + size + ">(dst, src0, src1);\n";
+        if (paired && width >= 2) {
+            for (std::size_t i = 0; i < width; i += 2) {
+                if (i + 1 < width)
+                    code += "    Sync::drain<" + size + ">(dst, src" + std::to_string(i) + ", src" +
+                            std::to_string(i + 1) + ");\n";
+                else
+                    code += "    Sync::drain<" + size + ">(dst, src" + std::to_string(i) + ");\n";
+            }
+        } else {
+            for (std::size_t i = 0; i < width; ++i)
+                code += "    Sync::drain<" + size + ">(dst, src" + std::to_string(i) + ");\n";
+        }
         body.insert(body.begin(), code + "}");
     }
 };
@@ -3143,6 +3172,24 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
     std::vector<bool> atomicRemote(consumer.size());
     PublicationPlanes result;
     result.spans.resize(tasks.size());
+    const auto planesMode = resolveW13PublicationPlanesMode();
+    std::vector<std::size_t> consumerSpanLen;
+    if (planesMode == W13PublicationPlanesMode::Auto) {
+        consumerSpanLen.assign(tasks.size(), 0);
+        for (const auto& task : tasks) {
+            std::size_t seen = 0;
+            std::size_t len = 0;
+            const auto stop = task.slotBegin + task.slotCount;
+            for (auto slot = task.slotBegin; slot < stop; slot = (slot / 8 + 1) * 8) {
+                const auto byte = byPart ? activity.byteIndex(slot) : slot / 8;
+                if (byte >= consumer.size() || consumer[byte] != task.id) continue;
+                if (seen == 0 && counts[byte].empty()) continue;
+                ++seen;
+                if (!counts[byte].empty()) len = seen;
+            }
+            consumerSpanLen[task.id] = len;
+        }
+    }
 
     struct Chain {
         std::vector<std::size_t> tasks;
@@ -3185,7 +3232,19 @@ PublicationPlanes separatePublishers(Skeleton& model, const partition::Schedule&
             atomicRemote[b] = remoteChains > 1;
             continue;
         }
-        const auto width = std::min(PublicationPlanes::limit, chains.size());
+        std::size_t allowedPlanes = 2;
+        if (planesMode == W13PublicationPlanesMode::Fixed3) {
+            allowedPlanes = 3;
+        } else if (planesMode == W13PublicationPlanesMode::Fixed4) {
+            allowedPlanes = 4;
+        } else if (planesMode == W13PublicationPlanesMode::Auto &&
+                   chains.size() >= 3 && consumerSpanLen[consumer[b]] <= 16) {
+            const std::size_t spilled3 = chains[2].weight;
+            const std::size_t spilled4 = (chains.size() >= 4) ? chains[3].weight : 0;
+            if (spilled3 + spilled4 >= 4)
+                allowedPlanes = (chains.size() >= 4 && (spilled4 >= 2 || spilled3 < 4)) ? 4 : 3;
+        }
+        const auto width = std::min(allowedPlanes, chains.size());
         for (std::size_t i = 0; i < width; ++i)
             for (auto task : chains[i].tasks) counts[b].emplace(task, i);
         span.width = std::max(span.width, width);
@@ -3988,26 +4047,35 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 planes.prependDrain(model.functions.back().statements, id, model.cacheGroups > 1);
             }
             Code body;
+            const bool quiescentLocalNba = hasHierLocalNba(model, shape) &&
+                partition::isQuiescentLocalNbaActive(schedule) && mode != Mode::Top;
             if ((mode == Mode::Top || mode == Mode::Sparse) && count <= 128) {
-                std::uint64_t keptLanesMask = 0;
+                std::vector<uint8_t> keptLane(shape.activity.transfers->workers.size(), 0);
                 std::uint64_t keptCcdsMask = 0;
                 body.emplace_back("bool again = false;");
                 for (const auto& task : tasks) {
                     if (keep[task.id]) {
-                        keptLanesMask |= (UINT64_C(1) << task.thread);
+                        if (task.thread < keptLane.size()) keptLane[task.thread] = 1;
                         keptCcdsMask |= (UINT64_C(1) << cut.physicalCcdOfLane(task.thread));
                         body.emplace_back("again |= " + name + "_task_" + std::to_string(task.id) + "();");
                     }
                 }
-                body.emplace_back("if (runtime_.hasDeferredExit()) return false;");
-                body.emplace_back("std::uint64_t active_senders = 0;");
+                if (quiescentLocalNba)
+                    body.emplace_back("if (runtime_.hasDeferredExit()) { nba_committed_ = true; return false; }");
+                else
+                    body.emplace_back("if (runtime_.hasDeferredExit()) return false;");
+                body.emplace_back("grh_runtime::SenderMask active_senders{};");
                 const auto& workers = shape.activity.transfers->workers;
                 for (std::size_t t = 0; t < workers.size(); ++t) {
-                    if (!workers[t].states.empty() && (keptLanesMask & (UINT64_C(1) << t)))
+                    if (!workers[t].states.empty() && keptLane[t])
                         body.emplace_back("again |= p_commit_" + std::to_string(t) + "(active_senders);");
                 }
                 body.emplace_back("if (active_senders) p_pull_inline(active_senders);");
                 body.emplace_back("join_round_flags(" + std::to_string(keptCcdsMask) + "ULL);");
+                if (quiescentLocalNba) {
+                    body.emplace_back("again |= commit_local_nba_quiescent();");
+                    body.emplace_back("nba_committed_ = true;");
+                }
                 body.emplace_back("return again;");
                 addFunction(model.functions, "bool", name, "", std::move(body));
                 return;
@@ -4109,7 +4177,7 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 body.emplace_back("}};");
                 body.emplace_back(plan + ".bindSources(grh_incoming_, island_sources);");
             }
-            const bool fuseLocalNba = hasHierLocalNba(model, shape) && mode != Mode::Top;
+            const bool fuseLocalNba = hasHierLocalNba(model, shape) && !quiescentLocalNba && mode != Mode::Top;
             const char* freezeArg = (mode != Mode::Fast || schedule.mtasks->freezeSchedule) ? "true" : "false";
             const std::string localNbaArg = fuseLocalNba
                 ? "[](void* p, std::uint32_t t) { return static_cast<Impl*>(p)->commit_local_nba_lane(t); }"
@@ -4118,21 +4186,41 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
             const char* rawSumFilter = std::getenv("GRHSIM_HIER_B2_SUMMARY_FILTER");
             const bool useSumFilter = rawSumFilter && *rawSumFilter && std::string_view(rawSumFilter) != "0";
-            body.emplace_back("const bool grh_again = " + plan +
+            const char* rawClBal = std::getenv("GRHSIM_PULL_CL_BALANCE");
+            const bool crossCcdPullSpill = rawClBal && *rawClBal &&
+                (std::string_view(rawClBal) == "cap" || std::string_view(rawClBal) == "global");
+            const bool b1LocalEligible =
+                model.hasStateShadows && !crossCcdPullSpill && !useSumFilter && !fuseLocalNba &&
+                shape.activity.transfers &&
+                shape.activity.transfers->shadowPlan.allRemoteReadsShadowed &&
+                shape.activity.transfers->shadowPlan.allExportsHaveAnchor;
+            const std::string shadowHooksArg = b1LocalEligible
+                ? ", grh_runtime::HierStateCutPlan::ShadowHooks{true, "
+                  "[](void* p, std::uint32_t t, grh_runtime::SenderMask m, grh_runtime::ShadowDeferBuf* d) { static_cast<Impl*>(p)->pull_export_lane_defer(t, m, d); }, "
+                  "[](void* p, const grh_runtime::ShadowDeferBuf& d) noexcept { static_cast<Impl*>(p)->flush_shadow_defer(d); }, "
+                  "[](void* p) noexcept { static_cast<Impl*>(p)->rollback_exports_and_shadows(); }}"
+                : "";
+            body.emplace_back((quiescentLocalNba ? "bool grh_again = " : "const bool grh_again = ") + plan +
                               ".run(mt_pool_, runtime_, this, runtime_.evaluationCount(), islands, " +
                               std::string(freezeArg) + ", " + localNbaArg +
-                              ", [](void* p, std::uint32_t t, std::uint64_t& m) { return static_cast<Impl*>(p)->commit_export_lane(t, m); }" +
-                              ", [](void* p, std::uint32_t t, std::uint64_t m) { static_cast<Impl*>(p)->pull_export_lane(t, m); }" +
+                              ", [](void* p, std::uint32_t t, grh_runtime::SenderMask& m) { return static_cast<Impl*>(p)->commit_export_lane(t, m); }" +
+                              ", [](void* p, std::uint32_t t, grh_runtime::SenderMask m) { static_cast<Impl*>(p)->pull_export_lane(t, m); }" +
                               ", nullptr" +
                               ", [](void* p, std::uint32_t c) noexcept { return static_cast<Impl*>(p)->round_flags_dirty_ccd(c); }, " +
                               std::to_string(modeCode) + "U" +
                               (useSumFilter
-                                  ? ", [](void* p, std::uint32_t t, std::uint64_t& m, std::uint64_t& s0) { return static_cast<Impl*>(p)->commit_export_lane_summary(t, m, s0); }"
-                                    ", [](void* p, std::uint32_t t, std::uint64_t m, const std::uint64_t* sum) { static_cast<Impl*>(p)->pull_export_lane_summary(t, m, sum); });"
-                                  : ", nullptr, nullptr);"));
+                                  ? ", [](void* p, std::uint32_t t, grh_runtime::SenderMask& m, std::uint64_t& s0) { return static_cast<Impl*>(p)->commit_export_lane_summary(t, m, s0); }"
+                                    ", [](void* p, std::uint32_t t, grh_runtime::SenderMask m, const std::uint64_t* sum) { static_cast<Impl*>(p)->pull_export_lane_summary(t, m, sum); }"
+                                  : ", nullptr, nullptr") +
+                              shadowHooksArg + ");");
             if (fuseLocalNba)
                 body.emplace_back("if (!runtime_.hasDeferredExit()) nba_committed_ = true;");
             body.emplace_back("if (const auto grh_rd = " + plan + ".lastRoundDirtyMask()) join_round_flags(grh_rd);");
+            if (quiescentLocalNba) {
+                body.emplace_back("if (!runtime_.hasDeferredExit() && !" + plan + ".lastAborted())");
+                body.emplace_back("    grh_again |= commit_local_nba_quiescent();");
+                body.emplace_back("nba_committed_ = true;");
+            }
             body.emplace_back("return grh_again;");
             addFunction(model.functions, "bool", name, "", std::move(body));
             return;
@@ -5977,16 +6065,30 @@ void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
         }
         commitDisp.emplace_back("default: return false;\n}");
         addFunction(model.functions, "bool", "commit_local_nba_lane", "std::uint32_t thread", std::move(commitDisp));
-        Code fallback{"if (!has_event || nba_committed_) return false;"};
+        const auto physL = std::max<std::size_t>(
+            1, model.simThreads / std::max<std::size_t>(1, model.cacheGroups));
+        std::uint64_t activeCcdsMask = 0ULL;
+        for (auto lane : activeLanes) {
+            const auto ccd = model.cacheGroups > 1 ? (lane / physL) : 0;
+            if (ccd < 64) activeCcdsMask |= (UINT64_C(1) << ccd);
+            else activeCcdsMask = ~UINT64_C(0);
+        }
+        Code quiescent;
+        if (shape.activity.observableEventPulses)
+            quiescent.emplace_back("need_event_ = true;");
+        quiescent.emplace_back("bool " + flag + " = false;");
+        for (auto lane : activeLanes)
+            quiescent.emplace_back(flag + " |= p_nba_local_lane_" + std::to_string(lane) + "();");
+        if (activeCcdsMask)
+            quiescent.emplace_back("join_round_flags(" + std::to_string(activeCcdsMask) + "ULL);");
+        quiescent.emplace_back("return " + flag + ";");
+        addFunction(model.functions, "bool", "commit_local_nba_quiescent", "", std::move(quiescent));
+        Code fallback;
         if (shape.activity.observableEventPulses)
             fallback.emplace_back("need_event_ |= has_event;");
-        fallback.emplace_back("bool " + flag + " = false;");
-        for (auto lane : activeLanes)
-            fallback.emplace_back(flag + " |= p_nba_local_lane_" + std::to_string(lane) + "();");
-        const auto ccdCount = std::max<std::size_t>(1, model.cacheGroups);
-        const std::uint64_t allCcdsMask = ccdCount >= 64
-            ? ~UINT64_C(0) : ((UINT64_C(1) << ccdCount) - 1);
-        fallback.emplace_back("join_round_flags(" + std::to_string(allCcdsMask) + "ULL);");
+        fallback.emplace_back("if (!has_event || nba_committed_ || runtime_.hasDeferredExit()) return false;");
+        fallback.emplace_back("const bool " + flag + " = commit_local_nba_quiescent();");
+        fallback.emplace_back("nba_committed_ = true;");
         fallback.emplace_back("return " + flag + ";");
         addFunction(model.functions, "bool", "p_nba", "bool has_event", std::move(fallback));
         return;
@@ -6190,6 +6292,8 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         auto dirty = wake;
         if (model.backdoor->deferredOutputs)
             dirty.emplace_back(dirtyAll("grh_output_dirty_", model.backdoor->deferredOutputs));
+        if (model.hasStateShadows)
+            dirty.emplace_back("sync_shadows();");
         addFunction(model.functions, "void", "backdoor_mark_all_dirty", "", std::move(dirty));
     }
     const auto& primary = shape.primaryClock;
@@ -6207,6 +6311,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     if (shape.activity.perfCounters) init.emplace_back("perf_ = {};");
     std::move(wake.begin(), wake.end(), std::back_inserter(init));
     init.emplace_back("initialize_storage();");
+    if (model.hasStateShadows) {
+        init.emplace_back("init_shadow_pools();");
+        init.emplace_back("sync_shadows();");
+    }
     if (options.dynamicCounts) {
         init.push_back("grh_count_exec_.fill(0);");
         init.push_back("grh_count_changed_.fill(0);");
@@ -6276,8 +6384,12 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
             "    if (need_event_) {",
             "        need_event_ = false;",
             "        has_event = p_event();",
-            "    }",
         });
+        if (model.hasStateShadows && shape.activity.transfers &&
+            shape.activity.transfers->shadowPlan.eventWritesShadowed) {
+            eval.emplace_back("        sync_shadows();");
+        }
+        eval.emplace_back("    }");
         if (model.parallelNba || hasHierLocalNba(model, shape)) {
             eval.emplace_back("    nba_committed_ = false;");
             if (model.parallelNba && isSparseCommitActive(model, shape))
@@ -6299,6 +6411,12 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     } else {
         eval.insert(eval.end(), {
             "    p_event();",
+        });
+        if (model.hasStateShadows && shape.activity.transfers &&
+            shape.activity.transfers->shadowPlan.eventWritesShadowed) {
+            eval.emplace_back("    sync_shadows();");
+        }
+        eval.insert(eval.end(), {
             shape.activity.preciseRoundContinuation ? "    const bool computeAgain = p_compute();" :
                                                       "    const bool computeChanged = p_compute();",
             "    const bool nbaChanged = p_nba();",
@@ -7195,8 +7313,11 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
         };
         for (const auto& field : model.publicMembers)
             model.snapshotFields.push_back("model_." + fieldName(field));
-        for (const auto& field : model.privateMembers)
-            model.snapshotFields.push_back(fieldName(field));
+        for (const auto& field : model.privateMembers) {
+            const auto name = fieldName(field);
+            if (name.starts_with("grh_shadow_")) continue;
+            model.snapshotFields.push_back(name);
+        }
         if (shape.activity.perfCounters) model.snapshotFields.push_back("perf_");
         if (options.dynamicCounts) {
             for (const auto name : {"exec", "changed", "attempts", "transitions", "scanned_words",
@@ -7215,6 +7336,8 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.cacheGroups = schedule.cacheGroups;
     model.stateCut = schedule.stateCut != nullptr;
     model.hierStateCut = schedule.stateCut && schedule.stateCut->hierarchical;
+    model.hasStateShadows = model.hierStateCut && shape.activity.transfers &&
+                            !shape.activity.transfers->shadowPlan.copies.empty();
     if (model.hierStateCut) {
         model.hierIslands = schedule.stateCut->islandCount;
         model.hierIslandLanes = schedule.stateCut->lanesPerIsland;

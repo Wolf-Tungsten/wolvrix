@@ -145,7 +145,8 @@ private:
 
     void foldPriorityRun(std::size_t index, core::ValueId result);
     void foldAssemblyReduction(std::size_t index, core::ValueId result, const LocalValueSet& used);
-    void foldShannonMux(std::size_t index, core::ValueId result, const LocalValueSet& used);
+    void foldShannonMux(std::size_t index, core::ValueId result, const LocalValueSet& used,
+                        std::uint32_t sharedCondCount);
     std::int32_t width(core::ValueId value) const;
     const Fact* fact(core::ValueId value) const;
     std::int32_t expressionWidth(core::OperationId operation, core::ValueId result,

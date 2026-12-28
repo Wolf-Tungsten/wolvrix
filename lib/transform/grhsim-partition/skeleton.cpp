@@ -836,7 +836,8 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addOutput(skeleton, shape, options.maxFunctionOps);
             render::addFixedPoints(skeleton, shape, options, threads);
             render::addSampling(skeleton, shape, options);
-            progsynth::optimizeNodeFunctions(skeleton.functions);
+            if (!options.dynamicCounts && !skeleton.provenanceGraph)
+                progsynth::optimizeNodeFunctions(skeleton.functions);
             if (const char* calMapPath = std::getenv("GRHSIM_EMIT_CAL_MAP"); calMapPath && *calMapPath) {
                 guide::CalMapData cal;
                 const bool hier = schedule.stateCut && schedule.stateCut->hierarchical;

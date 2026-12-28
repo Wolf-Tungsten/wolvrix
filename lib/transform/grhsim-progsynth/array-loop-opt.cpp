@@ -3,6 +3,10 @@
 #include "transform/grhsim-progsynth/p8-wave1.hpp"
 #include "transform/grhsim-progsynth/p8-wave2.hpp"
 #include "transform/grhsim-progsynth/p9-wave.hpp"
+#include "transform/grhsim-progsynth/p10-wave.hpp"
+#include "transform/grhsim-progsynth/p11-wave.hpp"
+#include "transform/grhsim-progsynth/p12-wave.hpp"
+#include "transform/grhsim-progsynth/p13-wave.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -2760,6 +2764,12 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
     ArrayLoopOptStats stats;
     if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_ARRAY_LOOP", true)) return stats;
 
+    // Phase-13 Wave 13 (`P13E-1`, default ON): Cross-function & single-function Pack72 direct-DPI packing!
+    // Must run on the full function list before per-function passes so segmented `segment_0` + `segment_1`
+    // producers/consumers can fuse directly into `arg_1`.
+    std::size_t globalP13Uid = 0;
+    p13_detail::runPack72DirectDpiPass(functions, stats, globalP13Uid);
+
     for (auto& fn : functions) {
         if (fn.isPublic) continue;
         const bool isNodeOrBatch =
@@ -2780,7 +2790,9 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             //   inside a single multi-line ModelStatement, so split and run per-statement!
             if (fn.statements.size() >= 16) {
                 if (p82_detail::runP82NodePasses(fn.statements, stats, uid)) touched = true;
+                if (p13_detail::runP13NodePasses(fn.statements, stats, uid)) touched = true;
                 if (p9_detail::runP9Passes(fn.statements, stats, uid, /*isSharedHelper=*/true)) touched = true;
+                if (p11_detail::runP11Passes(fn.statements, stats, uid, /*isSharedHelper=*/true)) touched = true;
                 if (p8_detail::runAffinePredicateVecPass(fn.statements, stats, uid)) touched = true;
                 if (p8_detail::runShiftFreePredicatePass(fn.statements, stats, uid)) touched = true;
                 if (p8_detail::runSparseStructuredWritePass(fn.statements, stats, uid)) touched = true;
@@ -2793,7 +2805,10 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                     if (p82_detail::runDotOrAndIndexedSelectPass(sub, stats, uid)) subTouched = true;
                     if (p82_detail::runPriorityTreePass(sub, stats, uid)) subTouched = true;
                     if (p82_detail::runAffineCrossbar3Pass(sub, stats, uid)) subTouched = true;
+                    if (p13_detail::runP13NodePasses(sub, stats, uid)) subTouched = true;
                     if (p9_detail::runP9Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
+                    if (p11_detail::runP11Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
+                    if (p12_detail::runP12Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
                     if (p8_detail::runAffinePredicateVecPass(sub, stats, uid)) subTouched = true;
                     if (p8_detail::runShiftFreePredicatePass(sub, stats, uid)) subTouched = true;
                     if (p8_detail::runSparseStructuredWritePass(sub, stats, uid)) subTouched = true;
@@ -2822,7 +2837,12 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
 
         if (fn.statements.size() >= 16) {
             if (runRowOrPass(fn.statements, stats, uid)) touched = true;
-            if (runStateSnapshotPass(fn.statements, uid)) touched = true;
+            if (runStateSnapshotPass(fn.statements, uid)) {
+                touched = true;
+                // P10E-2: Re-run ContigMaskDotOr after snapshot coalescing so `grh_ps_snap_*` selectors
+                // (e.g. `8T #25 compute_node_62685` & `64T #14 42207_segment_0`) match!
+                if (p82_detail::runDotOrAndIndexedSelectPass(fn.statements, stats, uid)) touched = true;
+            }
             if (runArrayCopyPass(fn.statements, stats)) touched = true;
             if (runMaskedWritePass(fn.statements, stats)) touched = true;
             if (runMaskedOrPairPass(fn.statements, stats)) touched = true;
@@ -2830,9 +2850,10 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             if (runSat2UpdatePass(fn.statements, stats)) touched = true;
             if (runPrio3GatePass(fn.statements, stats)) touched = true;
             if (runPack56Pass(fn.statements, stats, uid)) touched = true;
+            if (p13_detail::runPack56DirectDpiElimPass(fn.statements, stats)) touched = true;
         }
-        // Phase-9 Wave 9: For `p_compute_batch_*`, descend into each `if ((pendingByte & K) != 0) { ... }`
-        // sub-node arm (carrying ~51% of all XiangShan compute!) and run P82 + P9 + P8 passes per arm!
+        // Phase-9/10/13: For `p_compute_batch_*`, descend into each `if ((pendingByte & K) != 0) { ... }`
+        // sub-node arm (carrying ~51% of all XiangShan compute!) and run P82 + P13 + P9 + P10 + P8 passes per arm!
         if (fn.name.starts_with("p_compute_batch_")) {
             for (auto& st : fn.statements) {
                 if (st.code.size() < 384 || st.code.find("if ((pendingByte & ") == std::string::npos)
@@ -2842,11 +2863,16 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                         if (p82_detail::runDotOrAndIndexedSelectPass(arm, stats, uid)) c = true;
                         if (p82_detail::runPriorityTreePass(arm, stats, uid)) c = true;
                         if (p82_detail::runAffineCrossbar3Pass(arm, stats, uid)) c = true;
+                        if (p13_detail::runP13NodePasses(arm, stats, uid)) c = true;
                         if (p9_detail::runVectorPublishPass(arm, stats, uid, /*isSharedHelper=*/false)) c = true;
                         if (p9_detail::runSparseGatedGuardSkipPass(arm, stats, uid)) c = true;
                         if (p9_detail::runWideZeroFillPass(arm, stats, uid)) c = true;
                         if (p9_detail::runSparseCounterBank64Pass(arm, stats, uid)) c = true;
                         if (p9_detail::runSparseWriteBankPass(arm, stats, uid)) c = true;
+                        if (p10_detail::runP10Passes(arm, stats, uid)) c = true;
+                        if (p11_detail::runWideVectorPublishPass(arm, stats, uid, /*isSharedHelper=*/false)) c = true;
+                        if (p12_detail::runBulkFusePass(arm, stats, uid, /*isSharedHelper=*/false)) c = true;
+                        if (p12_detail::runBitIntBytePublishPass(arm, stats, uid)) c = true;
                         if (p8_detail::runAffinePredicateVecPass(arm, stats, uid)) c = true;
                         if (p8_detail::runShiftFreePredicatePass(arm, stats, uid)) c = true;
                         if (p8_detail::runSparseStructuredWritePass(arm, stats, uid)) c = true;
@@ -2856,8 +2882,16 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                 }
             }
         }
+        // Phase-13 Wave 13 (`P13E-3a` Decode Multi-Mask Unpack, `P13E-2` CAM Mode A/B, `P13E-4a` Frame Dot-OR; default ON)
+        if (p13_detail::runP13NodePasses(fn.statements, stats, uid)) touched = true;
         // Phase-9 Wave 9: Vectorized Contiguous Publish, Sparse Broadcast Guard-Skip, Wide Zero-Fill, Sparse Counter Banks!
         if (p9_detail::runP9Passes(fn.statements, stats, uid, /*isSharedHelper=*/false)) touched = true;
+        // Phase-10 Wave 10: BitInt Dynamic 1-Bit Limb Extract, Zero-Copy std::array Bypass, Compact AVX2 Sat2 Bank!
+        if (p10_detail::runP10Passes(fn.statements, stats, uid)) touched = true;
+        // Phase-11 Wave 11: Branch-Free Multi-Byte (u16/u32/u64) AVX2 Vector Publish!
+        if (p11_detail::runP11Passes(fn.statements, stats, uid, /*isSharedHelper=*/false)) touched = true;
+        // Phase-12 Wave 12: Fused `grh_bulk_values` AVX2 Compute-and-Publish + Strided BitInt Byte Publish!
+        if (p12_detail::runP12Passes(fn.statements, stats, uid, /*isSharedHelper=*/false)) touched = true;
         if (runMemcpyLoopPass(fn.statements, stats)) touched = true;
         if (runWideBitPackPass(fn.statements, stats)) touched = true;
         if (runArrayRevCopyPass(fn.statements, stats)) touched = true;
@@ -2876,7 +2910,11 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             "mcpyLoop=%zu(%zu) arrCopy=%zu(%zu) sat2=%zu(%zu) prio3=%zu(%zu) bitPack=%zu(%zu w) revCopy=%zu(%zu) "
             "| P8E: vecNz=%zu(%zu lanes) predS=%zu predW=%zu(%zu terms) spW=%zu(%zu grps) hoistW=%zu(%zu wrs) smHoist=%zu "
             "| P82E: rawDot=%zu ohIdx=%zu ctgDot=%zu(%zu terms) prio=%zu(%zu lanes) xb3=%zu(%zu grps) "
-            "| P9E: vecPub=%zu(%zu) gSkip=%zu(%zu) zeroFill=%zu cntBank=%zu(%zu)\n",
+            "| P9E: vecPub=%zu(%zu) gSkip=%zu(%zu) zeroFill=%zu cntBank=%zu(%zu) "
+            "| P10E: biExt=%zu arrByp=%zu sat2B=%zu(%zu) "
+            "| P11E: wVecPub=%zu(%zu) "
+            "| P12E: bulkFuse=%zu(%zu) biBytePub=%zu(%zu) "
+            "| P13E: pack72=%zu(%zu) pack56Dpi=%zu decUnp=%zu(%zu) camA=%zu(%zu q) camB=%zu(%zu) fDot=%zu(%zu)\n",
             stats.functionsTouched,
             stats.rowOrRuns, stats.rowOrRows,
             stats.maskedZeroRuns, stats.maskedZeroElems,
@@ -2903,7 +2941,17 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             stats.p9VecPubRuns, stats.p9VecPubElems,
             stats.p9GuardSkipRuns, stats.p9GuardSkipBranches,
             stats.p9WideZeroFills,
-            stats.p9CounterBanks, stats.p9CounterEntries);
+            stats.p9CounterBanks, stats.p9CounterEntries,
+            stats.p10BitIntExtracts, stats.p10ArrayBypasses,
+            stats.p10Sat2Banks, stats.p10Sat2Entries,
+            stats.p11WideVecPubRuns, stats.p11WideVecPubElems,
+            stats.p12BulkFuseRuns, stats.p12BulkFuseElems,
+            stats.p12BitIntBytePubRuns, stats.p12BitIntBytePubElems,
+            stats.p13Pack72Tables, stats.p13Pack72Records, stats.p13Pack56DirectDpi,
+            stats.p13DecodeUnpackRuns, stats.p13DecodeUnpackLanes,
+            stats.p13CamModeAGroups, stats.p13CamModeAQueries,
+            stats.p13CamModeBRuns, stats.p13CamModeBLanes,
+            stats.p13FrameDotOrTrees, stats.p13FrameDotOrTerms);
     }
     return stats;
 }

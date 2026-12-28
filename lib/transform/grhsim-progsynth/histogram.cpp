@@ -514,11 +514,99 @@ std::string emitCoalescedRearmUpdate(const ParsedRearmCall& rc) {
     return s;
 }
 
+// =============================================================================
+// P10E-1: Loop-Invariant Guard Hoisting & Histogram Fast-Path Unswitching
+//   Proves an expression is 100% loop-invariant across all rows of a
+//   `compute_shared_mask_*` loop (zero `p.`, zero `grh_v*`, zero writes to any
+//   referenced storage/state array inside `fullBody`).
+// =============================================================================
+bool isLoopInvariantSharedExpr(std::string_view expr, std::string_view fullBody) {
+    if (expr.empty()) return true;
+    if (expr.find("p.") != std::string_view::npos ||
+        expr.find("grh_v") != std::string_view::npos ||
+        expr.find("grh_m") != std::string_view::npos ||
+        expr.find("grh_rows") != std::string_view::npos ||
+        expr.find("active_") != std::string_view::npos ||
+        expr.find("Sync") != std::string_view::npos)
+        return false;
+
+    std::unordered_set<std::string> readArrs;
+    for (std::size_t i = 0; i < expr.size(); ) {
+        const char c = expr[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+            const std::size_t s = i++;
+            while (i < expr.size() && (std::isalnum(static_cast<unsigned char>(expr[i])) || expr[i] == '_')) ++i;
+            const auto tok = expr.substr(s, i - s);
+            if (tok.starts_with("grh_storage_") || tok.starts_with("grh_state_") || tok.starts_with("grh_shadow_")) {
+                readArrs.insert(std::string(tok));
+            }
+        } else {
+            ++i;
+        }
+    }
+    if (readArrs.empty()) return true;
+
+    std::string_view rem = fullBody;
+    while (!rem.empty()) {
+        const auto nl = rem.find('\n');
+        const auto ln = trim(nl == std::string_view::npos ? rem : rem.substr(0, nl));
+        rem = (nl == std::string_view::npos) ? std::string_view{} : rem.substr(nl + 1);
+        if (ln.empty()) continue;
+        for (const auto& arr : readArrs) {
+            if (ln.find(arr) == std::string_view::npos) continue;
+            if (ln.starts_with(arr + "[") ||
+                ln.find("&" + arr) != std::string_view::npos ||
+                ln.find("auto& ") != std::string_view::npos ||
+                ln.find("grh_progsynth_") != std::string_view::npos)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool hasSingleTopLevelOuterIf(const std::vector<std::string_view>& lines, std::string& condOut) {
+    if (lines.size() < 3) return false;
+    std::string_view first = lines.front();
+    if (!consumePrefix(first, "if (") || !consumeSuffix(first, ") {") || lines.back() != "}")
+        return false;
+    int depth = 0;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        for (char c : lines[i]) {
+            if (c == '{') ++depth;
+            else if (c == '}') --depth;
+        }
+        if (depth <= 0 && i + 1 < lines.size()) return false;
+    }
+    if (depth != 0) return false;
+    condOut = std::string(first);
+    return true;
+}
+
+struct HistUnswitchInfo {
+    std::string outerCond;
+    std::string resetCond;
+    std::string clearCond;
+    std::string updCond;
+    std::string incExpr;
+    std::string stateArr;
+    std::string stateBase;
+    std::string xExpr;
+    std::string binCall;
+    std::size_t numCounters = 0;
+    std::size_t numBoundedBins = 0;
+    bool identityMap = true;
+    std::vector<std::size_t> binToCounter;
+    bool hasOverflow = false;
+    std::string overflowEdgeExpr;
+    std::size_t overflowCounter = 0;
+};
+
 std::optional<std::string> specializeHistogramCore(
     std::string_view helperCode,
     std::string_view paramsDecl,
     std::string_view paramsTable,
-    const ParsedRearmCall* coalesceRearm)
+    const ParsedRearmCall* coalesceRearm,
+    HistUnswitchInfo* unswitchOut = nullptr)
 {
     if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_SHARED_HIST", true)) return std::nullopt;
 
@@ -1078,6 +1166,27 @@ std::optional<std::string> specializeHistogramCore(
         if (binToCounter[k] != k) { identityMap = false; break; }
     }
 
+    if (unswitchOut) {
+        unswitchOut->outerCond = outerCond;
+        unswitchOut->resetCond = resetCond;
+        unswitchOut->clearCond = clearCond;
+        unswitchOut->updCond = updCond;
+        unswitchOut->incExpr = incExpr;
+        unswitchOut->stateArr = stateArr;
+        unswitchOut->stateBase = stateBase;
+        unswitchOut->xExpr = xExpr;
+        unswitchOut->binCall = binCall;
+        unswitchOut->numCounters = N;
+        unswitchOut->numBoundedBins = numBoundedBins;
+        unswitchOut->identityMap = identityMap;
+        unswitchOut->binToCounter = binToCounter;
+        unswitchOut->hasOverflow = hasOverflow && overflowEdge.has_value();
+        if (unswitchOut->hasOverflow) {
+            unswitchOut->overflowEdgeExpr = overflowEdge->rawExpr;
+            unswitchOut->overflowCounter = overflowCounter;
+        }
+    }
+
     // 12. Emit 100% sound specialized body:
     //     - Sticky rearm executes unconditionally inside outerCond (or coalesced via RearmCertificate!).
     //     - Pre-clear counter sample `grh_hnext = grh_hc[grh_hbin] + inc` executes BEFORE clear!
@@ -1153,12 +1262,10 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
     std::string_view helperCode,
     std::string_view paramsDecl,
     std::string_view paramsTable,
-    bool /*wideMask*/,
+    bool wideMask,
     const RearmCertificate& cert)
 {
     if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_SHARED_MASK", true)) return std::nullopt;
-    if (!progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_REARM_COALESCE", true)) return std::nullopt;
-    if (!cert.isCertified()) return std::nullopt;
 
     // Require zero early exits (`return` / `continue` / `break`) so epilogue flush ALWAYS executes.
     if (helperCode.find("return") != std::string_view::npos ||
@@ -1166,7 +1273,6 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
         helperCode.find("break") != std::string_view::npos)
         return std::nullopt;
 
-    // Extract single top-level guarded sticky rearm `Sync::orByte(active_[idx], mask);`
     std::vector<std::string_view> lines;
     {
         std::string_view rem = helperCode;
@@ -1178,32 +1284,115 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
         }
     }
     if (lines.size() < 4) return std::nullopt;
-    std::string_view firstLine = lines.front();
-    if (!consumePrefix(firstLine, "if (") || !consumeSuffix(firstLine, ") {") || lines.back() != "}")
-        return std::nullopt;
 
-    const auto rcOpt = parseRearmCall(lines[1]);
-    if (!rcOpt) return std::nullopt;
+    std::string outerCond;
+    if (!hasSingleTopLevelOuterIf(lines, outerCond)) return std::nullopt;
 
-    // Certify NO OTHER `orByte` / `activate` / `active_[` access exists anywhere else in `helperCode`!
-    for (std::size_t i = 2; i < lines.size(); ++i) {
-        if (lines[i].find("orByte") != std::string_view::npos ||
-            lines[i].find("active_[") != std::string_view::npos ||
-            lines[i].find("activate") != std::string_view::npos)
-            return std::nullopt;
+    const bool allowUnswitch = progsynthEnvEnabled("GRHSIM_PROGSYNTH_P10_SHARED_UNSWITCH", true);
+    const bool outerInvariant = allowUnswitch && isLoopInvariantSharedExpr(outerCond, helperCode);
+
+    auto stripOuterIf = [&](std::string_view body) -> std::string {
+        const auto firstNl = body.find('\n');
+        const auto lastBrace = body.rfind('}');
+        if (firstNl == std::string_view::npos || lastBrace == std::string_view::npos || lastBrace <= firstNl)
+            return std::string(body);
+        return std::string(body.substr(firstNl + 1, lastBrace - firstNl - 1));
+    };
+
+    const bool canRearm = progsynthEnvEnabled("GRHSIM_PROGSYNTH_P8_REARM_COALESCE", true) && cert.isCertified();
+    std::optional<ParsedRearmCall> rcOpt;
+    if (canRearm) {
+        rcOpt = parseRearmCall(lines[1]);
+        if (rcOpt) {
+            for (std::size_t i = 2; i < lines.size(); ++i) {
+                if (lines[i].find("orByte") != std::string_view::npos ||
+                    lines[i].find("active_[") != std::string_view::npos ||
+                    lines[i].find("activate") != std::string_view::npos) {
+                    rcOpt.reset();
+                    break;
+                }
+            }
+        }
+    }
+
+    // Path 0 (P10E-1a): For non-rearm masked helpers, hoist loop-invariant outer guard!
+    // (Sticky-rearm helpers MUST pass RearmCertificate fail-closed!)
+    if (!rcOpt) {
+        if (!outerInvariant || parseRearmCall(lines[1]).has_value()) return std::nullopt;
+        MaskedLoopSpecialization spec;
+        spec.preamble = "if (!(" + outerCond + ")) return;";
+        spec.rowBody = stripOuterIf(helperCode);
+        return spec;
     }
 
     MaskedLoopSpecialization spec;
-    spec.preamble =
+    if (outerInvariant) {
+        spec.preamble = "if (!(" + outerCond + ")) return;\n";
+    }
+    spec.preamble +=
         "std::size_t grh_ps_rearm_idx = ~static_cast<std::size_t>(0);\n"
         "std::uint32_t grh_ps_rearm_mask = 0U;";
     spec.epilogue =
         "if (grh_ps_rearm_mask != 0U) " + rcOpt->syncPrefix +
         "(active_[grh_ps_rearm_idx], grh_ps_rearm_mask);";
 
-    // Path 1: Generalized histogram specialization (including nested inner guard `1398` class!)
-    if (auto hist = specializeHistogramCore(helperCode, paramsDecl, paramsTable, &*rcOpt)) {
-        spec.rowBody = std::move(*hist);
+    // Path 1: Generalized histogram specialization + P10E-1b loop-invariant unswitching!
+    HistUnswitchInfo hi;
+    if (auto hist = specializeHistogramCore(helperCode, paramsDecl, paramsTable, &*rcOpt, &hi)) {
+        spec.rowBody = outerInvariant ? stripOuterIf(*hist) : std::move(*hist);
+
+        if (outerInvariant &&
+            isLoopInvariantSharedExpr(hi.resetCond, helperCode) &&
+            isLoopInvariantSharedExpr(hi.clearCond, helperCode) &&
+            isLoopInvariantSharedExpr(hi.updCond, helperCode) &&
+            isLoopInvariantSharedExpr(hi.incExpr, helperCode)) {
+            const std::string ctzExpr = wideMask ? "__builtin_ctzll(grh_m)" : "__builtin_ctz(grh_m)";
+            const std::string oneLit = wideMask ? "1ULL" : "1U";
+            std::string fast = "\nconst bool grh_ps_hrst = " +
+                               (hi.resetCond.empty() ? std::string("false") : ("(" + hi.resetCond + ")")) + ";\n";
+            fast += "const bool grh_ps_hclr = " +
+                    (hi.clearCond.empty() ? std::string("false") : ("(" + hi.clearCond + ")")) + ";\n";
+            fast += "if (__builtin_expect(!grh_ps_hrst && !grh_ps_hclr, 1)) {\n"
+                    "    const bool grh_ps_hen = (" + hi.updCond + ");\n"
+                    "    const std::uint64_t grh_ps_hinc = static_cast<std::uint64_t>(" + hi.incExpr + ");\n"
+                    "    if (!grh_ps_hen || grh_ps_hinc == 0ULL) {\n"
+                    "        do {\n"
+                    "            const auto& p = grh_rows[static_cast<unsigned>(" + ctzExpr + ")];\n"
+                    + emitCoalescedRearmUpdate(*rcOpt) +
+                    "            grh_m &= grh_m - " + oneLit + ";\n"
+                    "        } while (grh_m);\n"
+                    "    } else {\n"
+                    "        do {\n"
+                    "            const auto& p = grh_rows[static_cast<unsigned>(" + ctzExpr + ")];\n"
+                    + emitCoalescedRearmUpdate(*rcOpt) +
+                    "            const std::uint64_t grh_hx = static_cast<std::uint64_t>(" + hi.xExpr + ");\n"
+                    "            const unsigned grh_hb = " + hi.binCall + ";\n"
+                    "            unsigned grh_hbin = " + std::to_string(hi.numCounters) + "U;\n";
+            if (hi.identityMap) {
+                fast += "            if (grh_hb < " + std::to_string(hi.numBoundedBins) + "U) grh_hbin = grh_hb;\n";
+            } else {
+                fast += "            static constexpr std::uint8_t grh_hmap[" + std::to_string(hi.numBoundedBins) + "] = {";
+                for (std::size_t k = 0; k < hi.numBoundedBins; ++k) {
+                    if (k) fast += ",";
+                    fast += std::to_string(hi.binToCounter[k]);
+                }
+                fast += "};\n"
+                        "            if (grh_hb < " + std::to_string(hi.numBoundedBins) + "U) grh_hbin = grh_hmap[grh_hb];\n";
+            }
+            if (hi.hasOverflow) {
+                fast += "            else if (grh_hx >= static_cast<std::uint64_t>(" +
+                        hi.overflowEdgeExpr + ")) grh_hbin = " + std::to_string(hi.overflowCounter) + "U;\n";
+            }
+            fast += "            if (grh_hbin < " + std::to_string(hi.numCounters) + "U)\n"
+                    "                " + hi.stateArr + "[" + hi.stateBase + " + grh_hbin] += grh_ps_hinc;\n"
+                    "            grh_m &= grh_m - " + oneLit + ";\n"
+                    "        } while (grh_m);\n"
+                    "    }\n"
+                    "    if (grh_ps_rearm_mask != 0U) " + rcOpt->syncPrefix + "(active_[grh_ps_rearm_idx], grh_ps_rearm_mask);\n"
+                    "    return;\n"
+                    "}";
+            spec.preamble += fast;
+        }
         return spec;
     }
 
@@ -1213,7 +1402,7 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
     if (rearmPos == std::string_view::npos) return std::nullopt;
     std::string body(helperCode);
     body.replace(rearmPos, lines[1].size(), emitCoalescedRearmUpdate(*rcOpt));
-    spec.rowBody = std::move(body);
+    spec.rowBody = outerInvariant ? stripOuterIf(body) : std::move(body);
     return spec;
 }
 

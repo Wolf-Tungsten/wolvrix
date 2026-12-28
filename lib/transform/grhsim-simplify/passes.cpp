@@ -640,6 +640,8 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 if (key == "-known-nonzero") { options.p8Boolean.knownNonzero = value == "1"; continue; }
                 if (key == "-mux-factor") { options.p8Boolean.muxFactor = value == "1"; continue; }
                 if (key == "-resub6") { options.p8Boolean.resub6 = value == "1"; continue; }
+                if (key == "-nested-mux") { options.p8Boolean.nestedMux = value == "1"; continue; }
+                if (key == "-bit-mask") { options.p8Boolean.bitMask = value == "1"; continue; }
             }
             if (options.step == Step::P8Hold) {
                 if (value == "0" || value == "1") {
@@ -662,6 +664,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             if (options.step == Step::P8Slice && (value == "0" || value == "1")) {
                 if (key == "-full") { options.p8Slice.fullReassembly = value == "1"; continue; }
                 if (key == "-partial") { options.p8Slice.partialRunFusion = value == "1"; continue; }
+                if (key == "-slice-collapse") { options.p8Slice.sliceCollapse = value == "1"; continue; }
             }
             if (options.step == Step::P8Factor) {
                 std::size_t parsed = 0;

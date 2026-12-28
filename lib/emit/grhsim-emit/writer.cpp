@@ -570,7 +570,9 @@ void renderSnapshot(std::ostream& out, const Skeleton& model)
     out << "    GrhSnapshotArchive archive(transfer, loading, UINT64_C(" << snapshotIdentity(model) << "), sizeof(Impl));\n"
         << "    runtime_.snapshot(archive);\n";
     for (const auto& field : model.snapshotFields) out << "    archive.field(" << field << ");\n";
-    out << "    archive.finish();\n}\n"
+    out << "    archive.finish();\n";
+    if (model.hasStateShadows) out << "    if (loading) sync_shadows();\n";
+    out << "}\n"
         << "\nvoid " << prefix << "save_snapshot(const std::function<void(void*, std::size_t)>& write) const\n"
         << "{\n    impl_->snapshot(write, false);\n}\n"
         << "\nvoid " << prefix << "load_snapshot(const std::function<void(void*, std::size_t)>& read)\n"
@@ -721,8 +723,9 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "    }\n"
         << "    try {\n"
         << "        auto* ptr = construct(storage, *this);\n"
-        << "        ptr->grh_mapped_bytes_ = mappedBytes;\n"
-        << "        impl_.reset(ptr);\n"
+        << "        ptr->grh_mapped_bytes_ = mappedBytes;\n";
+    if (model.hasStateShadows) out << "        ptr->init_shadow_pools();\n";
+    out << "        impl_.reset(ptr);\n"
         << "    } catch (...) {\n"
         << "#if defined(__linux__)\n"
         << "        if (mappedBytes) {\n"

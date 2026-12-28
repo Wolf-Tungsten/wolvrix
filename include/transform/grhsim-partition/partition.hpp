@@ -57,6 +57,7 @@ struct Node {
     std::size_t oversizedSemanticRoots = 0; // One oversized pre-pack cluster, or zero.
     std::optional<Event> snEvent = std::nullopt;
     std::vector<std::size_t> decodeFamilies; // EventTwoLayer only, in schedule family order.
+    std::uint32_t splitGroup = 0; // Wave 13 Pillar 1 anti-contraction split group ID (0 = unsplit).
 };
 
 struct Cones {

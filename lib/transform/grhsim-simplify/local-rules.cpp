@@ -131,6 +131,42 @@ std::size_t envShannonColdCost()
     return 32;
 }
 
+std::size_t envShannonMaskCost()
+{
+    const char* s = std::getenv("GRHSIM_P8_SHANNON_MASK_COST");
+    if (!s || !*s) return 40;
+    const std::string_view sv(s);
+    std::size_t v = 40;
+    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
+        return v;
+    return 40;
+}
+
+std::size_t envShannonSharedCost()
+{
+    const char* s = std::getenv("GRHSIM_P8_SHANNON_SHARED_COST");
+    if (!s || !*s) return 40;
+    const std::string_view sv(s);
+    std::size_t v = 40;
+    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
+        return v;
+    return 40;
+}
+
+std::size_t envShannonTwoSidedMin()
+{
+    const char* s = std::getenv("GRHSIM_P8_SHANNON_TWO_MIN");
+    if (!s || !*s) return 20;
+    const std::string_view sv(s);
+    std::size_t v = 20;
+    if (const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && v >= 4)
+        return v;
+    return 20;
+}
+
 bool isColdPredicate(const Graph& graph, ValueId cond)
 {
     const auto def = graph.valueDef(cond);
@@ -1182,7 +1218,8 @@ void LocalRules::foldAssemblyReduction(std::size_t index, ValueId result, const 
     saveLocalExpression(plan_, rewrite, std::move(expr));
 }
 
-void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalValueSet& used)
+void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalValueSet& used,
+                                std::uint32_t sharedCondCount)
 {
     if (!envShannonExitEnabled()) return;
     if (!scalarLogic(graph_, result)) return;
@@ -1199,7 +1236,12 @@ void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalVa
 
     const std::size_t minCost = envShannonMinCost();
     const std::size_t minColdCost = envShannonColdCost();
+    const std::size_t minMaskCost = envShannonMaskCost();
+    const std::size_t minSharedCost = envShannonSharedCost();
     const bool coldTrue = isColdPredicate(graph_, cond);
+    const auto selKind = plan_.members[index].select;
+    const bool isZeroMaskTrue = (selKind == LocalSelect::MaskTrue || selKind == LocalSelect::And);
+    const bool isZeroMaskFalse = (selKind == LocalSelect::MaskFalse || selKind == LocalSelect::AndNot);
     constexpr std::size_t kMaxConeOps = 128;
 
     struct Candidate {
@@ -1321,12 +1363,15 @@ void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalVa
         return best;
     };
 
-    // Evaluate both arms with a lower threshold (20) to check for two-sided disjoint Shannon first!
-    constexpr std::size_t kTwoSidedArmMin = 20;
-    Candidate cTrue = tryArm(1, kTwoSidedArmMin);
-    Candidate cFalse = tryArm(2, kTwoSidedArmMin);
+    // Evaluate both arms with a lower threshold to check for two-sided disjoint Shannon first!
+    const std::size_t twoSidedArmMin = envShannonTwoSidedMin();
+    const std::size_t probeMin = std::min({twoSidedArmMin, minCost, minColdCost, minMaskCost, minSharedCost});
+    Candidate cTrue = tryArm(1, probeMin);
+    Candidate cFalse = tryArm(2, probeMin);
 
-    if (cTrue.armIdx != 0 && cFalse.armIdx != 0 && cTrue.cost + cFalse.cost >= 44) {
+    if (cTrue.armIdx != 0 && cFalse.armIdx != 0 &&
+        cTrue.cost >= twoSidedArmMin && cFalse.cost >= twoSidedArmMin &&
+        cTrue.cost + cFalse.cost >= std::max<std::size_t>(44, twoSidedArmMin * 2 + 4)) {
         // Verify disjointness: neither arm's members overlap or reference the other's internal results.
         std::unordered_set<std::size_t> tSet(cTrue.members.begin(), cTrue.members.end());
         bool disjoint = true;
@@ -1372,10 +1417,18 @@ void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalVa
         }
     }
 
-    // One-sided Shannon: require cold threshold when cond is a cold conjunctive/eq predicate on TRUE arm, else minCost.
-    const std::size_t trueReq = coldTrue ? std::min(minCost, minColdCost) : minCost;
+    // One-sided Shannon: apply cold / zero-mask / shared-cond thresholds cleanly.
+    std::size_t trueReq = minCost;
+    std::size_t falseReq = minCost;
+    if (coldTrue) trueReq = std::min(trueReq, minColdCost);
+    if (isZeroMaskTrue) trueReq = std::min(trueReq, minMaskCost);
+    if (isZeroMaskFalse) falseReq = std::min(falseReq, minMaskCost);
+    if (sharedCondCount >= 4) {
+        trueReq = std::min(trueReq, minSharedCost);
+        falseReq = std::min(falseReq, minSharedCost);
+    }
     const bool okTrue = (cTrue.armIdx != 0 && cTrue.cost >= trueReq);
-    const bool okFalse = (cFalse.armIdx != 0 && cFalse.cost >= minCost);
+    const bool okFalse = (cFalse.armIdx != 0 && cFalse.cost >= falseReq);
     if (!okTrue && !okFalse) return;
     Candidate& chosen = (okFalse && (!okTrue || cFalse.cost > cTrue.cost)) ? cFalse : cTrue;
 
@@ -1400,6 +1453,21 @@ void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalVa
 
 void LocalRules::dropDead()
 {
+    std::unordered_map<std::uint64_t, std::uint32_t> condCounts;
+    if (options_.selects && envShannonExitEnabled() && !core::detail::firrtlProvenanceEnabled()) {
+        for (std::size_t i = 0; i < node_.members.size(); ++i) {
+            const auto& m = plan_.members[i];
+            if (m.omit || m.replacement || m.expression >= 0) continue;
+            const auto opId = node_.members[i];
+            if (graph_.opKind(opId) != op::mux) continue;
+            const auto args = graph_.opOperands(opId);
+            if (args.size() != 3) continue;
+            const auto cond = plan_.canonical(args[0]);
+            const std::uint64_t key =
+                (static_cast<std::uint64_t>(expressionRegion(i)) << 32) ^ static_cast<std::uint64_t>(cond.index);
+            ++condCounts[key];
+        }
+    }
     LocalValueSet used;
     for (std::size_t index = node_.members.size(); index-- > 0;) {
         auto& rewrite = plan_.members[index];
@@ -1417,8 +1485,19 @@ void LocalRules::dropDead()
         if (options_.selects && !rewrite.replacement && rewrite.expression < 0 && results.size() == 1 &&
             graph_.opKind(operation) == op::mux && !core::detail::firrtlProvenanceEnabled()) {
             foldPriorityRun(index, results.front());
-            if (!rewrite.replacement && rewrite.expression < 0)
-                foldShannonMux(index, results.front(), used);
+            if (!rewrite.replacement && rewrite.expression < 0) {
+                const auto args = graph_.opOperands(operation);
+                std::uint32_t sharedCnt = 0;
+                if (args.size() == 3) {
+                    const auto cond = plan_.canonical(args[0]);
+                    const std::uint64_t key =
+                        (static_cast<std::uint64_t>(expressionRegion(index)) << 32) ^
+                        static_cast<std::uint64_t>(cond.index);
+                    if (const auto it = condCounts.find(key); it != condCounts.end())
+                        sharedCnt = it->second;
+                }
+                foldShannonMux(index, results.front(), used, sharedCnt);
+            }
         }
         if (!rewrite.replacement && rewrite.expression < 0 && results.size() == 1 &&
             !core::detail::firrtlProvenanceEnabled()) {

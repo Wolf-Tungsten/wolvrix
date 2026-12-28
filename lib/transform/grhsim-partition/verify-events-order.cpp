@@ -1,5 +1,6 @@
 #include "verify-events.hpp"
 #include "effect-census.hpp"
+#include "transform/grhsim-partition/war-policy.hpp"
 
 #include "core/attributes.hpp"
 #include "dialect/grh/ops.hpp"
@@ -335,14 +336,29 @@ private:
                 previous = writer.operation;
             }
             if (first) {
+                // Wave 13 P2-A (Astra §4.1): Cross-node intra-island read-before-write may be
+                // relaxed ONLY for proven deferred exported states whose Phase-1 Compute writes
+                // never mutate canonical storage (`!requiresComputeWar`). Intra-node
+                // `member-read-before-write` and writer-order checks remain strictly enforced.
+                bool skipCrossNodeWar = false;
+                if (state.rows.size() == 1 && !schedule_.states.empty()) {
+                    const State* base = schedule_.states.data();
+                    const State* rowPtr = state.rows.front();
+                    if (rowPtr >= base && rowPtr < base + schedule_.states.size()) {
+                        const auto stateIdx = static_cast<std::size_t>(rowPtr - base);
+                        skipCrossNodeWar = !requiresComputeWar(graph_, schedule_, stateIdx);
+                    }
+                }
                 // The writer chain needs only one incoming edge from each reader node.
-                for (const auto& reader : state.readers) {
-                    if (schedule_.stateCut && schedule_.stateCut->operation[reader.operation.index] !=
-                        schedule_.stateCut->operation[first.index]) continue;
-                    const auto position = computePosition(reader.operation);
-                    if (reader.node != owner(first) && position != noNode && position >= computePosition(first))
-                        reportEdge("read-before-write", reader.operation, first,
-                                   " for state " + graph_.operationDisplayName(state.declaration));
+                if (!skipCrossNodeWar) {
+                    for (const auto& reader : state.readers) {
+                        if (schedule_.stateCut && schedule_.stateCut->operation[reader.operation.index] !=
+                            schedule_.stateCut->operation[first.index]) continue;
+                        const auto position = computePosition(reader.operation);
+                        if (reader.node != owner(first) && position != noNode && position >= computePosition(first))
+                            reportEdge("read-before-write", reader.operation, first,
+                                       " for state " + graph_.operationDisplayName(state.declaration));
+                    }
                 }
             }
             if (state.rows.empty()) {

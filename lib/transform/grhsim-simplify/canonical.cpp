@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -45,6 +46,14 @@ bool hasSemanticAttrs(const Graph& graph, OperationId operation)
 {
     for (const auto attr : graph.opAttrRange(operation))
         if (semanticAttr(attr.key())) return true;
+    return false;
+}
+
+bool hasNonSliceSemanticAttrs(const Graph& graph, OperationId operation)
+{
+    for (const auto attr : graph.opAttrRange(operation))
+        if (semanticAttr(attr.key()) && attr.key() != "sliceStart" && attr.key() != "sliceEnd")
+            return true;
     return false;
 }
 
@@ -1329,6 +1338,7 @@ bool simplifyUnsignedIntervals(Graph& graph, std::size_t threads, bool keepDecla
     }
 
     if (changed) {
+        cheapenGraph(graph, threads, keepDeclared);
         eliminateDeadCode(graph, threads, false, keepDeclared);
         refreshReadAccesses(graph);
         if (graph.metadata(partition::decodeFamilyCountMetadata).has_value())
@@ -1340,13 +1350,15 @@ bool simplifyUnsignedIntervals(Graph& graph, std::size_t threads, bool keepDecla
 bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
                        const P8BooleanOptions& options)
 {
-    if (!options.compositeImplication && !options.knownNonzero && !options.muxFactor && !options.resub6)
+    if (!options.compositeImplication && !options.knownNonzero && !options.muxFactor &&
+        !options.resub6 && !options.nestedMux && !options.bitMask)
         return false;
 
     bool anyChanged = false;
     const LogicalType bitType{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
 
-    for (unsigned round = 0; round < 2 && (options.compositeImplication || options.knownNonzero || options.muxFactor); ++round) {
+    for (unsigned round = 0; round < 2 && (options.compositeImplication || options.knownNonzero ||
+                                           options.muxFactor || options.nestedMux || options.bitMask); ++round) {
         const auto fireOps = collectFireProtectedOps(graph);
         const auto prot = collectProtectedValues(graph, fireOps, threads, keepDeclared);
         const auto ops = graph.operations();
@@ -1383,6 +1395,10 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
             }
         }
 
+        std::unordered_map<uint64_t, ValueId> orMemo;
+        std::unordered_map<uint64_t, ValueId> andMemo;
+        std::unordered_map<uint64_t, ValueId> bitSliceMemo;
+
         auto makeConstBit = [&](bool one, OperationId anchor) -> ValueId {
             const auto cOp = graph.createTemporaryOperation(op::constant);
             const auto cVal = graph.createTemporaryValue(bitType);
@@ -1390,6 +1406,45 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
             graph.addResult(cOp, cVal);
             core::detail::mergeFirrtlProvenance(graph, cOp, anchor);
             return cVal;
+        };
+
+        auto getBin1 = [&](OperationKind binKind, std::unordered_map<uint64_t, ValueId>& memo,
+                           ValueId a, ValueId b, OperationId anchor) -> ValueId {
+            if (a == b) return a;
+            const uint32_t lo = std::min(a.index, b.index);
+            const uint32_t hi = std::max(a.index, b.index);
+            const uint64_t key = (static_cast<uint64_t>(lo) << 32) | hi;
+            if (const auto it = memo.find(key); it != memo.end())
+                return it->second;
+            const auto bOp = graph.createTemporaryOperation(binKind);
+            const auto bVal = graph.createTemporaryValue(bitType);
+            graph.addOperand(bOp, a);
+            graph.addOperand(bOp, b);
+            graph.addResult(bOp, bVal);
+            if (const auto reg = readAttribute<std::string>(graph, anchor, regionAttr))
+                graph.setAttr(bOp, regionAttr, *reg);
+            core::detail::mergeFirrtlProvenance(graph, bOp, anchor);
+            memo.emplace(key, bVal);
+            return bVal;
+        };
+
+        auto getBitSlice = [&](ValueId x, uint32_t bitIdx, OperationId anchor) -> ValueId {
+            if (bitIdx == 0 && graph.valueWidth(x) == 1 && !graph.valueSigned(x))
+                return x;
+            const uint64_t key = (static_cast<uint64_t>(x.index) << 32) | bitIdx;
+            if (const auto it = bitSliceMemo.find(key); it != bitSliceMemo.end())
+                return it->second;
+            const auto sOp = graph.createTemporaryOperation(op::sliceStatic);
+            const auto sVal = graph.createTemporaryValue(bitType);
+            graph.addOperand(sOp, x);
+            graph.addResult(sOp, sVal);
+            graph.setAttr(sOp, "sliceStart", static_cast<int64_t>(bitIdx));
+            graph.setAttr(sOp, "sliceEnd", static_cast<int64_t>(bitIdx));
+            if (const auto reg = readAttribute<std::string>(graph, anchor, regionAttr))
+                graph.setAttr(sOp, regionAttr, *reg);
+            core::detail::mergeFirrtlProvenance(graph, sOp, anchor);
+            bitSliceMemo.emplace(key, sVal);
+            return sVal;
         };
 
         bool roundChanged = false;
@@ -1403,6 +1458,79 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
             const bool canEdit = !(opId.index < fireOps.size() && fireOps[opId.index]) &&
                                  !(keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(opId))) &&
                                  !hasSemanticAttrs(graph, opId);
+
+            // 0. Single-bit mask extract collapse:
+            //    reduceOr/Nor(x & (1<<k)) and eq/ne(x & (1<<k), 0 | 1<<k) -> sliceStatic(x, k, k) (or !bit).
+            if (options.bitMask && canEdit && isUnsignedBit(graph, res) &&
+                ((kind == op::reduceOr || kind == op::reduceNor) && args.size() == 1 ||
+                 (kind == op::eq || kind == op::ne) && args.size() == 2)) {
+                auto trySingleBitMask = [&](ValueId maskedVal, std::optional<uint64_t> cmpConst,
+                                            bool isEqOp) -> bool {
+                    const ValueId mv = stripCopy(graph, maskedVal);
+                    if (!isTwoStateScalar(graph, mv) || graph.valueSigned(mv)) return false;
+                    const int32_t w = graph.valueWidth(mv);
+                    if (w < 2 || w > 64) return false;
+                    const auto mDef = graph.valueDef(mv);
+                    if (!mDef || graph.opKind(mDef) != op::bitAnd ||
+                        (mDef.index < fireOps.size() && fireOps[mDef.index]))
+                        return false;
+                    const auto mArgs = graph.opOperands(mDef);
+                    if (mArgs.size() != 2 || !graph.sameValueType(mArgs[0], mv) ||
+                        !graph.sameValueType(mArgs[1], mv))
+                        return false;
+                    for (int side = 0; side < 2; ++side) {
+                        const auto maskLit = getLiteral(graph, mArgs[side]);
+                        if (!maskLit || maskLit->hasUnknown() || maskLit->getBitWidth() != static_cast<uint32_t>(w))
+                            continue;
+                        const auto maskOpt = maskLit->as<uint64_t>();
+                        if (!maskOpt || !std::has_single_bit(*maskOpt)) continue;
+                        const uint32_t bitIdx = static_cast<uint32_t>(std::countr_zero(*maskOpt));
+                        if (bitIdx >= static_cast<uint32_t>(w)) continue;
+                        const ValueId x = mArgs[1 - side];
+                        if (cmpConst.has_value()) {
+                            const uint64_t cv = *cmpConst;
+                            if (cv != 0ULL && cv != *maskOpt) {
+                                const ValueId c = makeConstBit(!isEqOp, opId);
+                                graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                                graph.replaceOperands(opId, std::span(&c, 1));
+                                graph.setOpKind(opId, op::assign);
+                                roundChanged = true;
+                                return true;
+                            }
+                            const bool wantInvert = isEqOp ? (cv == 0ULL) : (cv == *maskOpt);
+                            const ValueId bitV = getBitSlice(x, bitIdx, opId);
+                            graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                            graph.replaceOperands(opId, std::span(&bitV, 1));
+                            graph.setOpKind(opId, wantInvert ? op::logicNot : op::assign);
+                            roundChanged = true;
+                            return true;
+                        }
+                        const bool wantInvert = (kind == op::reduceNor);
+                        const ValueId bitV = getBitSlice(x, bitIdx, opId);
+                        graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                        graph.replaceOperands(opId, std::span(&bitV, 1));
+                        graph.setOpKind(opId, wantInvert ? op::logicNot : op::assign);
+                        roundChanged = true;
+                        return true;
+                    }
+                    return false;
+                };
+                bool bitMaskDone = false;
+                if (kind == op::reduceOr || kind == op::reduceNor) {
+                    bitMaskDone = trySingleBitMask(args[0], std::nullopt, false);
+                } else {
+                    for (int side = 0; side < 2 && !bitMaskDone; ++side) {
+                        const auto cLit = getLiteral(graph, args[side]);
+                        if (!cLit || cLit->hasUnknown() || cLit->getBitWidth() > 64) continue;
+                        if (graph.valueWidth(args[0]) != graph.valueWidth(args[1]) ||
+                            graph.valueSigned(args[0]) || graph.valueSigned(args[1]))
+                            continue;
+                        if (const auto cv = cLit->as<uint64_t>())
+                            bitMaskDone = trySingleBitMask(args[1 - side], *cv, kind == op::eq);
+                    }
+                }
+                if (bitMaskDone) continue;
+            }
 
             // 1. Known-nonzero reduction/comparison collapse.
             if (options.knownNonzero && canEdit && isUnsignedBit(graph, res)) {
@@ -1426,6 +1554,61 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
                     };
                     if (checkZeroCmp(args[0], args[1]) || checkZeroCmp(args[1], args[0]))
                         continue;
+                }
+            }
+
+            // 1b. FIRRTL-when-aware mux polarity + same-arm nested mux collapse (with CSE).
+            if (options.nestedMux && canEdit && kind == op::mux && args.size() == 3 &&
+                isTwoStateScalar(graph, res) && isUnsignedBit(graph, args[0]) &&
+                graph.sameValueType(args[1], res) && graph.sameValueType(args[2], res)) {
+                if (const auto cLit = getLiteral(graph, args[0]); cLit && !cLit->hasUnknown()) {
+                    graph.eraseAttr(opId, "firrtl.when");
+                    turnIntoAssign(graph, opId, isZeroLit(cLit) ? args[2] : args[1]);
+                    roundChanged = true;
+                    continue;
+                }
+                if (stripCopy(graph, args[1]) == stripCopy(graph, args[2])) {
+                    graph.eraseAttr(opId, "firrtl.when");
+                    turnIntoAssign(graph, opId, args[1]);
+                    roundChanged = true;
+                    continue;
+                }
+                if (const auto rawCond = invertedSource(graph, args[0]); rawCond && isUnsignedBit(graph, rawCond)) {
+                    const std::array swapped{rawCond, args[2], args[1]};
+                    graph.replaceOperands(opId, swapped);
+                    roundChanged = true;
+                    continue;
+                }
+                auto tryNested = [&](bool innerOnTrue) -> bool {
+                    const ValueId innerVal = innerOnTrue ? args[1] : args[2];
+                    const ValueId outerOther = stripCopy(graph, innerOnTrue ? args[2] : args[1]);
+                    const ValueId innerStripped = stripCopy(graph, innerVal);
+                    const auto innerDef = graph.valueDef(innerStripped);
+                    if (!innerDef || graph.opKind(innerDef) != op::mux) return false;
+                    if (innerDef.index < fireOps.size() && fireOps[innerDef.index]) return false;
+                    if (innerStripped.index < prot.size() && prot[innerStripped.index]) return false;
+                    if (graph.valueUsers(innerStripped).size() != 1) return false;
+                    const auto iArgs = graph.opOperands(innerDef);
+                    if (iArgs.size() != 3 || !isUnsignedBit(graph, iArgs[0]) ||
+                        !graph.sameValueType(iArgs[1], res) || !graph.sameValueType(iArgs[2], res))
+                        return false;
+                    if (innerOnTrue && stripCopy(graph, iArgs[2]) == outerOther) {
+                        const ValueId cVal = getBin1(op::bitAnd, andMemo, args[0], iArgs[0], opId);
+                        const std::array repl{cVal, iArgs[1], args[2]};
+                        graph.replaceOperands(opId, repl);
+                        return true;
+                    }
+                    if (!innerOnTrue && stripCopy(graph, iArgs[1]) == outerOther) {
+                        const ValueId cVal = getBin1(op::bitOr, orMemo, args[0], iArgs[0], opId);
+                        const std::array repl{cVal, args[1], iArgs[2]};
+                        graph.replaceOperands(opId, repl);
+                        return true;
+                    }
+                    return false;
+                };
+                if (tryNested(true) || tryNested(false)) {
+                    roundChanged = true;
+                    continue;
                 }
             }
 
@@ -1802,6 +1985,7 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
                 if (verifyBooleanConeEquivalence(graph, root, expr, 6).proven()) {
                     const ValueId c = makeConst1(one, opId);
                     graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                    graph.eraseAttr(opId, "firrtl.when");
                     graph.replaceOperands(opId, std::span(&c, 1));
                     graph.setOpKind(opId, op::assign);
                     resubChanged = true;
@@ -1818,6 +2002,7 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
                     if (verifyBooleanConeEquivalence(graph, root, expr, 6).proven()) {
                         const ValueId lv = leaves[i];
                         graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                        graph.eraseAttr(opId, "firrtl.when");
                         graph.replaceOperands(opId, std::span(&lv, 1));
                         graph.setOpKind(opId, op::assign);
                         resubChanged = true;
@@ -1832,6 +2017,7 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
                     if (verifyBooleanConeEquivalence(graph, root, expr, 6).proven()) {
                         const ValueId lv = leaves[i];
                         graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                        graph.eraseAttr(opId, "firrtl.when");
                         graph.replaceOperands(opId, std::span(&lv, 1));
                         graph.setOpKind(opId, op::logicNot);
                         resubChanged = true;
@@ -1849,6 +2035,7 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
                     expr.root = expr.addLeaf(otherV, 1, false);
                     if (verifyBooleanConeEquivalence(graph, root, expr, 6).proven()) {
                         graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                        graph.eraseAttr(opId, "firrtl.when");
                         graph.replaceOperands(opId, std::span(&otherV, 1));
                         graph.setOpKind(opId, op::assign);
                         resubChanged = true;
@@ -1906,6 +2093,7 @@ bool simplifyP8Boolean(Graph& graph, std::size_t threads, bool keepDeclared,
                         return getNot1(v, opId);
                     };
                     graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                    graph.eraseAttr(opId, "firrtl.when");
                     if (pat.kind <= 3) {
                         const std::array repl{a, b};
                         graph.replaceOperands(opId, repl);
@@ -2276,6 +2464,7 @@ bool simplifySparseHolds(Graph& graph, std::size_t threads, bool keepDeclared,
     }
 
     if (changed) {
+        cheapenGraph(graph, threads, keepDeclared);
         eliminateDeadCode(graph, threads, false, keepDeclared);
         refreshReadAccesses(graph);
         if (graph.metadata(partition::decodeFamilyCountMetadata).has_value())
@@ -2287,7 +2476,7 @@ bool simplifySparseHolds(Graph& graph, std::size_t threads, bool keepDeclared,
 bool simplifySliceReassembly(Graph& graph, std::size_t threads, bool keepDeclared,
                              const P8SliceOptions& options)
 {
-    if (!options.fullReassembly && !options.partialRunFusion)
+    if (!options.fullReassembly && !options.partialRunFusion && !options.sliceCollapse)
         return false;
 
     const auto fireOps = collectFireProtectedOps(graph);
@@ -2295,9 +2484,95 @@ bool simplifySliceReassembly(Graph& graph, std::size_t threads, bool keepDeclare
     bool changed = false;
 
     for (const auto opId : opsSnap) {
-        if (graph.opKind(opId) != op::concat) continue;
+        const auto kind = graph.opKind(opId);
         if (opId.index < fireOps.size() && fireOps[opId.index]) continue;
         if (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(opId))) continue;
+
+        // 0. P10B-2: Exact bit-origin collapse on sliceStatic through concat/slice/lShr/shl/replicate/mux/assign/bitOr.
+        if (options.sliceCollapse && kind == op::sliceStatic) {
+            if (hasNonSliceSemanticAttrs(graph, opId)) continue;
+            const auto args = graph.opOperands(opId);
+            const auto results = graph.opResults(opId);
+            if (args.size() != 1 || results.size() != 1) continue;
+            const ValueId res = results.front();
+            if (!isTwoStateScalar(graph, res) || graph.valueSigned(res)) continue;
+            const int32_t resW = graph.valueWidth(res);
+            if (resW <= 0 || resW > 4096) continue;
+            const auto loAttr = readAttribute<int64_t>(graph, opId, "sliceStart");
+            const auto hiAttr = readAttribute<int64_t>(graph, opId, "sliceEnd");
+            if (!loAttr || !hiAttr || *loAttr < 0 || *hiAttr != *loAttr + resW - 1 ||
+                *hiAttr >= graph.valueWidth(args[0]))
+                continue;
+            const auto srcDef = graph.valueDef(args[0]);
+            if (!srcDef) continue;
+            const auto sk = graph.opKind(srcDef);
+            if (sk != op::concat && sk != op::sliceStatic && sk != op::lShr && sk != op::shl &&
+                sk != op::replicate && sk != op::mux && sk != op::assign && sk != op::bitOr)
+                continue;
+
+            std::vector<BitOrigin> origins;
+            const BitOriginLimits limits{.maxWidth = 4096, .maxDepth = 6, .maxFields = 64};
+            if (!extractBitOrigins(graph, res, origins, nullptr, limits).proven() ||
+                static_cast<int32_t>(origins.size()) != resW)
+                continue;
+
+            bool allConst = true;
+            for (const auto& bit : origins) {
+                if (bit.kind == BitOrigin::Kind::Source) {
+                    allConst = false;
+                    break;
+                }
+            }
+            if (allConst) {
+                slang::SVInt bits(static_cast<slang::bitwidth_t>(resW), 0, false);
+                const slang::SVInt oneBit(1, 1, false);
+                for (int32_t b = 0; b < resW; ++b) {
+                    if (origins[static_cast<std::size_t>(b)].kind == BitOrigin::Kind::ConstantOne)
+                        bits.set(b, b, oneBit);
+                }
+                graph.eraseAttr(opId, "sliceStart");
+                graph.eraseAttr(opId, "sliceEnd");
+                graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                graph.eraseAttr(opId, "grhsim.zeroExtend");
+                graph.replaceOperands(opId, {});
+                graph.setOpKind(opId, op::constant);
+                graph.setAttr(opId, "constValue", bits.toString(slang::LiteralBase::Hex, true, resW));
+                changed = true;
+                continue;
+            }
+
+            if (origins[0].kind == BitOrigin::Kind::Source &&
+                origins[0].source && origins[0].source != res && origins[0].source != args[0]) {
+                const ValueId src = origins[0].source;
+                const uint32_t lo = origins[0].sourceBit;
+                bool contiguous = !graph.valueSigned(src) && isTwoStateScalar(graph, src) &&
+                                  static_cast<int64_t>(lo) + resW <= graph.valueWidth(src);
+                for (int32_t b = 1; contiguous && b < resW; ++b) {
+                    if (origins[static_cast<std::size_t>(b)].kind != BitOrigin::Kind::Source ||
+                        origins[static_cast<std::size_t>(b)].source != src ||
+                        origins[static_cast<std::size_t>(b)].sourceBit != lo + static_cast<uint32_t>(b))
+                        contiguous = false;
+                }
+                if (contiguous) {
+                    const std::array repl{src};
+                    graph.eraseAttr(opId, partition::decodeFamilyAttr);
+                    graph.eraseAttr(opId, "grhsim.zeroExtend");
+                    graph.replaceOperands(opId, repl);
+                    if (lo == 0 && resW == graph.valueWidth(src)) {
+                        graph.eraseAttr(opId, "sliceStart");
+                        graph.eraseAttr(opId, "sliceEnd");
+                        graph.setOpKind(opId, op::assign);
+                    } else {
+                        graph.setAttr(opId, "sliceStart", static_cast<int64_t>(lo));
+                        graph.setAttr(opId, "sliceEnd", static_cast<int64_t>(lo) + resW - 1);
+                    }
+                    changed = true;
+                }
+            }
+            continue;
+        }
+
+        if (kind != op::concat) continue;
         if (hasSemanticAttrs(graph, opId)) continue;
 
         const auto args = graph.opOperands(opId);
@@ -2426,6 +2701,7 @@ bool simplifySliceReassembly(Graph& graph, std::size_t threads, bool keepDeclare
     }
 
     if (changed) {
+        cheapenGraph(graph, threads, keepDeclared);
         eliminateDeadCode(graph, threads, false, keepDeclared);
         refreshReadAccesses(graph);
         if (graph.metadata(partition::decodeFamilyCountMetadata).has_value())

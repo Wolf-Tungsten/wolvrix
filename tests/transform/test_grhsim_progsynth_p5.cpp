@@ -2735,6 +2735,944 @@ int main() {
     PS_CHECK(dis.find("%ymm") != std::string::npos);
 }
 
+// =============================================================================
+// Test 10: Phase-10 Wave 10 SyGuS Behavioral Synthesis (`P10E-1a/1b` Shared-Mask
+// Invariant Guard Hoist & Histogram Fast-Path Unswitching, `P10E-2` Non-Contiguous
+// Offset-Table Dot-OR, `P10E-3` _BitInt(224/256) Dynamic 1-Bit Limb Extract,
+// `P10E-4` Zero-Copy std::array Single-Write Bypass, `P10E-5` Compact AVX2 Sat2 Bank)
+// 1,000 randomized non-canonical 0..255 trials + negative checks + PROT_NONE + 0 EVEX!
+// =============================================================================
+void testP10WaveTransformsEndToEnd() {
+    auto joinFn = [](const emit::ModelFunction& f) {
+        std::string s;
+        for (const auto& st : f.statements) { s += st.code; s.push_back('\n'); }
+        return s;
+    };
+
+    // 10A. P10E-1a (Non-rearm loop-invariant outer guard hoist) & P10E-1b (Histogram fast-path unswitching!)
+    const std::string nonRearmHelper = R"(
+if ((grh_storage_0[1] != 0) | (grh_storage_0[2] != 0)) {
+    grh_state_4[static_cast<std::size_t>(p.f0)] = grh_state_4[static_cast<std::size_t>(p.f0)] + 1ULL;
+    grh_state_4[static_cast<std::size_t>(p.f0) + 1U] = 0ULL;
+}
+)";
+    progsynth::RearmCertificate uncert{};
+    const auto p10aOpt = progsynth::trySpecializeSharedMaskedLoop(nonRearmHelper, "", "", true, uncert);
+    PS_CHECK(p10aOpt.has_value());
+    PS_CHECK(p10aOpt->preamble.find("if (!((grh_storage_0[1] != 0) | (grh_storage_0[2] != 0))) return;") != std::string::npos);
+
+    // P10E-1b: Dynamic-inc histogram (`1346` class) with certified rearm -> MUST emit `!grh_ps_hrst && !grh_ps_hclr` + `grh_ps_hinc == 0ULL` fast path!
+    const std::string hist1346 = R"(
+if ((grh_storage_0[1] != 0) | (grh_storage_0[10] != 0) | (grh_storage_0[11] != 0)) {
+Sync::orByte(active_[static_cast<std::size_t>(p.f3)], static_cast<std::uint32_t>(p.f4));
+std::uint8_t grh_v0{};
+std::uint8_t grh_v1{};
+std::uint8_t grh_v2{};
+std::uint8_t grh_v3{};
+std::uint8_t grh_v4{};
+std::uint8_t grh_v5{};
+std::uint8_t grh_v6{};
+std::uint8_t grh_v7{};
+std::uint8_t grh_v8{};
+std::uint8_t grh_v9{};
+std::uint8_t grh_v10{};
+std::uint8_t grh_v11{};
+const auto grh_x = grh_storage_0[static_cast<std::size_t>(p.f5)];
+grh_v0 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_x) >= static_cast<std::uint32_t>(static_cast<std::uint64_t>(p.f6))));
+grh_v1 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_x) < static_cast<std::uint32_t>(static_cast<std::uint64_t>(p.f7))));
+grh_v2 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_v0) & static_cast<std::uint32_t>(grh_v1)));
+grh_v3 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_x) >= static_cast<std::uint32_t>(static_cast<std::uint64_t>(p.f7))));
+grh_v4 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_x) < static_cast<std::uint32_t>(static_cast<std::uint64_t>(p.f8))));
+grh_v5 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_v3) & static_cast<std::uint32_t>(grh_v4)));
+grh_v6 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_x) >= static_cast<std::uint32_t>(static_cast<std::uint64_t>(p.f8))));
+grh_v7 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_x) < static_cast<std::uint32_t>(static_cast<std::uint64_t>(p.f9))));
+grh_v8 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_v6) & static_cast<std::uint32_t>(grh_v7)));
+const auto grh_en_g = grh_storage_0[10];
+grh_v9 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_v2) & static_cast<std::uint32_t>(grh_en_g)));
+grh_v10 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_v5) & static_cast<std::uint32_t>(grh_en_g)));
+grh_v11 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_v8) & static_cast<std::uint32_t>(grh_en_g)));
+std::uint64_t grh_c0 = grh_state_4[static_cast<std::size_t>(p.f2)];
+std::uint64_t grh_c1 = grh_state_4[static_cast<std::size_t>(p.f2) + 1U];
+std::uint64_t grh_c2 = grh_state_4[static_cast<std::size_t>(p.f2) + 2U];
+if ((grh_storage_0[11] != 0)) {
+{
+grh_c0 = static_cast<std::uint64_t>(0x0ULL);
+}
+{
+grh_c1 = static_cast<std::uint64_t>(0x0ULL);
+}
+{
+grh_c2 = static_cast<std::uint64_t>(0x0ULL);
+}
+}
+{
+std::uint64_t grh_a0{};
+grh_a0 = static_cast<std::uint64_t>(grh_state_4[static_cast<std::size_t>(p.f2)]);
+std::uint64_t grh_b0{};
+grh_b0 = static_cast<std::uint64_t>((static_cast<std::uint64_t>(grh_a0) + static_cast<std::uint64_t>(grh_storage_1[5])));
+const bool grh_en = static_cast<bool>((grh_v9 != 0));
+const auto grh_val = static_cast<std::uint64_t>(static_cast<std::uint64_t>(grh_b0));
+grh_c0 = static_cast<std::uint64_t>(__builtin_unpredictable(grh_en) ? grh_val : grh_c0);
+}
+{
+std::uint64_t grh_a1{};
+grh_a1 = static_cast<std::uint64_t>(grh_state_4[static_cast<std::size_t>(p.f2) + 1U]);
+std::uint64_t grh_b1{};
+grh_b1 = static_cast<std::uint64_t>((static_cast<std::uint64_t>(grh_a1) + static_cast<std::uint64_t>(grh_storage_1[5])));
+const bool grh_en = static_cast<bool>((grh_v10 != 0));
+const auto grh_val = static_cast<std::uint64_t>(static_cast<std::uint64_t>(grh_b1));
+grh_c1 = static_cast<std::uint64_t>(__builtin_unpredictable(grh_en) ? grh_val : grh_c1);
+}
+{
+std::uint64_t grh_a2{};
+grh_a2 = static_cast<std::uint64_t>(grh_state_4[static_cast<std::size_t>(p.f2) + 2U]);
+std::uint64_t grh_b2{};
+grh_b2 = static_cast<std::uint64_t>((static_cast<std::uint64_t>(grh_a2) + static_cast<std::uint64_t>(grh_storage_1[5])));
+const bool grh_en = static_cast<bool>((grh_v11 != 0));
+const auto grh_val = static_cast<std::uint64_t>(static_cast<std::uint64_t>(grh_b2));
+grh_c2 = static_cast<std::uint64_t>(__builtin_unpredictable(grh_en) ? grh_val : grh_c2);
+}
+if ((grh_storage_0[1] != 0)) {
+{
+grh_c0 = static_cast<std::uint64_t>(0x0ULL);
+}
+{
+grh_c1 = static_cast<std::uint64_t>(0x0ULL);
+}
+{
+grh_c2 = static_cast<std::uint64_t>(0x0ULL);
+}
+}
+grh_state_4[static_cast<std::size_t>(p.f2)] = grh_c0;
+grh_state_4[static_cast<std::size_t>(p.f2) + 1U] = grh_c1;
+grh_state_4[static_cast<std::size_t>(p.f2) + 2U] = grh_c2;
+}
+)";
+    const std::string pDecl1346 = "struct SharedParams_1346 {\n"
+                                  "    std::uint32_t f2;\n    std::uint32_t f3;\n    std::uint8_t f4;\n"
+                                  "    std::uint32_t f5;\n    std::uint32_t f6;\n    std::uint32_t f7;\n"
+                                  "    std::uint32_t f8;\n    std::uint32_t f9;\n};";
+    const std::string pTbl1346 = "static constexpr SharedParams_1346 kSharedParams_1346[2] = {\n"
+                                 "    {0U, 1U, 1U, 20U, 2U, 3U, 4U, 5U},\n"
+                                 "    {3U, 1U, 2U, 21U, 10U, 11U, 12U, 13U},\n};";
+    progsynth::RearmCertificate cert{true, true, true, true, true, true, true, true, true, true};
+    const auto p10bOpt = progsynth::trySpecializeSharedMaskedLoop(hist1346, pDecl1346, pTbl1346, true, cert);
+    PS_CHECK(p10bOpt.has_value());
+    PS_CHECK(p10bOpt->preamble.find("grh_ps_hinc == 0ULL") != std::string::npos);
+
+    // 10B. P10E-2: Non-contiguous-data N=19 ContigMaskDotOr (`62685` / `42207_seg0` class: >8 runs on `grh_storage_21`!)
+    emit::ModelFunction fn62685;
+    fn62685.name = "compute_node_62685";
+    {
+        static constexpr int kNonContigOffs[19] = {3, 17, 29, 31, 40, 55, 62, 71, 88, 93, 104, 118, 121, 137, 145, 159, 168, 179, 190};
+        std::string decls;
+        for (int i = 0; i < 19; ++i) decls += "std::uint8_t grh_l_g" + std::to_string(i) + "{};\n";
+        for (int i = 1; i < 19; ++i) decls += "std::uint8_t grh_l_or" + std::to_string(i) + "{};\n";
+        fn62685.statements.emplace_back(std::move(decls));
+        for (int i = 0; i < 19; ++i) {
+            fn62685.statements.emplace_back(
+                "const auto grh_load_" + std::to_string(i) + " = grh_storage_21[" + std::to_string(kNonContigOffs[i]) + "];\n"
+                "const bool grh_condition_" + std::to_string(i) + " = (grh_storage_20[" + std::to_string(i) + "] != 0);\n"
+                "grh_l_g" + std::to_string(i) + " = static_cast<std::uint8_t>((((0 - static_cast<std::uint32_t>(grh_condition_" +
+                std::to_string(i) + ")) & static_cast<std::uint32_t>(grh_load_" + std::to_string(i) + "))));");
+        }
+        fn62685.statements.emplace_back(
+            "grh_l_or1 = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_l_g0) | static_cast<std::uint32_t>(grh_l_g1)));");
+        for (int i = 2; i < 19; ++i) {
+            fn62685.statements.emplace_back(
+                "grh_l_or" + std::to_string(i) + " = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_l_or" +
+                std::to_string(i - 1) + ") | static_cast<std::uint32_t>(grh_l_g" + std::to_string(i) + ")));");
+        }
+        fn62685.statements.emplace_back("out_62685 = grh_l_or18;");
+    }
+
+    // 10C. P10E-3 (`_BitInt(224/256) >> idx` 1-bit limb-extract) + P10E-4 (`std::array<u8, 160>` zero-copy bypass) + NEGATIVE multi-use checks!
+    emit::ModelFunction fn34342;
+    fn34342.name = "compute_node_34342";
+    {
+        fn34342.statements.emplace_back(
+            "unsigned _BitInt(224) grh_l_t224{};\n"
+            "unsigned _BitInt(256) grh_l_t256{};\n"
+            "unsigned _BitInt(256) grh_l_t256_multi{};\n"
+            "std::array<std::uint8_t, 160> grh_l_arr1{};\n"
+            "std::array<std::uint8_t, 160> grh_l_arr_multi{};");
+        // Guarded 224-bit extract
+        fn34342.statements.emplace_back(
+            "{\nconst auto& next = static_cast<unsigned _BitInt(224)>((grh_idx224 < 224 ? static_cast<unsigned _BitInt(224)>((static_cast<unsigned _BitInt(224)>(grh_src224) >> static_cast<unsigned>(grh_idx224))) : 0));\n"
+            "if constexpr (std::endian::native == std::endian::little && std::is_same_v<std::remove_cvref_t<decltype(next)>, std::remove_cvref_t<decltype(grh_l_t224)>>) std::memcpy(&grh_l_t224, &next, 28); else grh_l_t224 = static_cast<std::remove_cvref_t<decltype(grh_l_t224)>>(next);\n}");
+        fn34342.statements.emplace_back(
+            "out_b224 = static_cast<std::uint8_t>(((static_cast<std::uint32_t>((grh_runtime::loadBitIntLimb(grh_l_t224, 0U) & 0x1ULL))) & 0x1ULL));");
+        // Unguarded 256-bit extract
+        fn34342.statements.emplace_back(
+            "{\nconst auto& next = static_cast<unsigned _BitInt(256)>((static_cast<unsigned _BitInt(256)>(grh_src256) >> static_cast<unsigned>(grh_idx256)));\n"
+            "if constexpr (std::endian::native == std::endian::little && std::is_same_v<std::remove_cvref_t<decltype(next)>, std::remove_cvref_t<decltype(grh_l_t256)>>) std::memcpy(&grh_l_t256, &next, 32); else grh_l_t256 = static_cast<std::remove_cvref_t<decltype(grh_l_t256)>>(next);\n}");
+        fn34342.statements.emplace_back(
+            "out_b256 = static_cast<std::uint8_t>(((static_cast<std::uint32_t>((grh_runtime::loadBitIntLimb(grh_l_t256, 0U) & 0x1ULL))) & 0x1ULL));");
+        // NEGATIVE P10E-3: multi-use `grh_l_t256_multi` MUST NOT be eliminated!
+        fn34342.statements.emplace_back(
+            "{\nconst auto& next = static_cast<unsigned _BitInt(256)>((static_cast<unsigned _BitInt(256)>(grh_src256) >> static_cast<unsigned>(grh_idx256)));\n"
+            "if constexpr (std::endian::native == std::endian::little && std::is_same_v<std::remove_cvref_t<decltype(next)>, std::remove_cvref_t<decltype(grh_l_t256_multi)>>) std::memcpy(&grh_l_t256_multi, &next, 32); else grh_l_t256_multi = static_cast<std::remove_cvref_t<decltype(grh_l_t256_multi)>>(next);\n}");
+        fn34342.statements.emplace_back(
+            "out_b256_m1 = static_cast<std::uint8_t>(((static_cast<std::uint32_t>((grh_runtime::loadBitIntLimb(grh_l_t256_multi, 0U) & 0x1ULL))) & 0x1ULL));");
+        fn34342.statements.emplace_back(
+            "out_b256_m2 = static_cast<std::uint8_t>((grh_runtime::loadBitIntLimb(grh_l_t256_multi, 1U) & 0x1ULL));");
+        // P10E-4: Zero-copy `std::array<uint8_t, 160>` single-write bypass
+        fn34342.statements.emplace_back(
+            "{\nstd::array<std::uint8_t, 160> grh_c_assembly_1 = grh_arr_src;\n{\n"
+            "const bool grh_ok = static_cast<bool>((grh_idxW < 160));\n"
+            "auto& grh_slot = grh_c_assembly_1[__builtin_unpredictable(grh_ok) ? static_cast<std::size_t>(static_cast<std::size_t>(grh_idxW)) : std::size_t{0}];\n"
+            "grh_slot = static_cast<std::uint8_t>(__builtin_unpredictable(grh_ok) ? static_cast<std::uint8_t>(grh_valW) : grh_slot);\n}\n"
+            "grh_l_arr1 = grh_c_assembly_1;\n}");
+        fn34342.statements.emplace_back(
+            "out_arr = static_cast<std::uint8_t>(((((grh_idxR < 160) ? grh_l_arr1[static_cast<std::size_t>(grh_idxR)] : 0)) & 0x1ULL));");
+        // NEGATIVE P10E-4: multi-use `grh_l_arr_multi` MUST NOT be eliminated!
+        fn34342.statements.emplace_back(
+            "{\nstd::array<std::uint8_t, 160> grh_c_assembly_2 = grh_arr_src;\n{\n"
+            "const bool grh_ok = static_cast<bool>((grh_idxW < 160));\n"
+            "auto& grh_slot = grh_c_assembly_2[__builtin_unpredictable(grh_ok) ? static_cast<std::size_t>(static_cast<std::size_t>(grh_idxW)) : std::size_t{0}];\n"
+            "grh_slot = static_cast<std::uint8_t>(__builtin_unpredictable(grh_ok) ? static_cast<std::uint8_t>(grh_valW) : grh_slot);\n}\n"
+            "grh_l_arr_multi = grh_c_assembly_2;\n}");
+        fn34342.statements.emplace_back(
+            "out_arr_m1 = static_cast<std::uint8_t>(((((grh_idxR < 160) ? grh_l_arr_multi[static_cast<std::size_t>(grh_idxR)] : 0)) & 0x1ULL));");
+        fn34342.statements.emplace_back("out_arr_m2 = grh_l_arr_multi[0];");
+        for (int i = 0; i < 6; ++i) fn34342.statements.emplace_back("(void)0;");
+    }
+
+    // 10D. P10E-5: Compact AVX2-skipping 2-bit saturating counter bank (`85081_segment_5` class: 20 entries!)
+    emit::ModelFunction fn85081;
+    fn85081.name = "compute_node_85081_segment_5";
+    for (int i = 0; i < 20; ++i) {
+        const std::string s = std::to_string(i);
+        const std::string chgV = (i < 10) ? "grh_s2_chg0" : "grh_s2_chg1";
+        fn85081.statements.emplace_back(
+            "{\nauto& cell = grh_state_549[5][" + std::to_string(10 + i) + "];\n"
+            "auto grh_cur = cell;\n{\n"
+            "const bool grh_en = static_cast<bool>((grh_storage_210[" + std::to_string(100 + i) + "] != 0));\n"
+            "const auto grh_val = static_cast<std::uint8_t>(static_cast<std::uint8_t>(((0x2ULL) & 0x3ULL)));\n"
+            "grh_cur = static_cast<std::uint8_t>(__builtin_unpredictable(grh_en) ? grh_val : grh_cur);\n}\n{\n"
+            "std::uint8_t grh_l_nz" + s + "{};\n"
+            "grh_l_nz" + s + " = static_cast<std::uint8_t>((grh_locals_3[" + std::to_string(10 + i) + "] != 0));\n"
+            "std::uint8_t grh_l_sb" + s + "{};\n"
+            "grh_l_sb" + s + " = static_cast<std::uint8_t>((((static_cast<std::uint32_t>(grh_locals_3[" + std::to_string(10 + i) +
+            "]) - static_cast<std::uint32_t>(grh_locals_3[" + std::to_string(60 + i) + "]))) & 0x3ULL));\n"
+            "std::uint8_t grh_l_dc" + s + "{};\n"
+            "grh_l_dc" + s + " = static_cast<std::uint8_t>((__builtin_unpredictable((grh_l_nz" + s + " != 0)) ? grh_l_sb" + s +
+            " : grh_locals_3[" + std::to_string(10 + i) + "]));\n"
+            "const bool grh_en = static_cast<bool>((grh_storage_210[" + std::to_string(200 + 2 * i) + "] != 0));\n"
+            "const auto grh_val = static_cast<std::uint8_t>(static_cast<std::uint8_t>(((grh_l_dc" + s + ") & 0x3ULL)));\n"
+            "grh_cur = static_cast<std::uint8_t>(__builtin_unpredictable(grh_en) ? grh_val : grh_cur);\n}\n{\n"
+            "std::uint8_t grh_l_e3" + s + "{};\n"
+            "grh_l_e3" + s + " = static_cast<std::uint8_t>(grh_locals_3[" + std::to_string(10 + i) + "] == 0x3ULL);\n"
+            "std::uint8_t grh_l_ad" + s + "{};\n"
+            "grh_l_ad" + s + " = static_cast<std::uint8_t>((((static_cast<std::uint32_t>(grh_locals_3[" + std::to_string(10 + i) +
+            "]) + static_cast<std::uint32_t>(grh_locals_3[" + std::to_string(60 + i) + "]))) & 0x3ULL));\n"
+            "std::uint8_t grh_l_ic" + s + "{};\n"
+            "grh_l_ic" + s + " = static_cast<std::uint8_t>((__builtin_unpredictable((grh_l_e3" + s + " != 0)) ? grh_locals_3[" +
+            std::to_string(10 + i) + "] : grh_l_ad" + s + "));\n"
+            "const bool grh_en = static_cast<bool>((grh_storage_210[" + std::to_string(201 + 2 * i) + "] != 0));\n"
+            "const auto grh_val = static_cast<std::uint8_t>(static_cast<std::uint8_t>(((grh_l_ic" + s + ") & 0x3ULL)));\n"
+            "grh_cur = static_cast<std::uint8_t>(__builtin_unpredictable(grh_en) ? grh_val : grh_cur);\n}\n"
+            "const auto next = grh_cur;\n" + chgV + " |= static_cast<std::uint64_t>(next != cell);\ncell = next;\n}");
+    }
+
+    const std::string orig62685 = joinFn(fn62685);
+    const std::string orig34342 = joinFn(fn34342);
+    const std::string orig85081 = joinFn(fn85081);
+
+    std::vector<emit::ModelFunction> fns{fn62685, fn34342, fn85081};
+    const auto stats = progsynth::optimizeNodeFunctions(fns);
+
+    PS_CHECK(stats.p82ContigDotOrs == 1 && stats.p82DotOrTerms == 19);
+    PS_CHECK(stats.p10BitIntExtracts == 2); // multi-use rejected!
+    PS_CHECK(stats.p10ArrayBypasses == 1);  // multi-use rejected!
+    PS_CHECK(stats.p10Sat2Banks == 1 && stats.p10Sat2Entries == 20);
+
+    const std::string opt62685 = joinFn(fns[0]);
+    const std::string opt34342 = joinFn(fns[1]);
+    const std::string opt85081 = joinFn(fns[2]);
+    PS_CHECK(opt62685.find("grh_ps_doff_") != std::string::npos);
+    PS_CHECK(opt34342.find("grh_ps_bi_") != std::string::npos);
+    PS_CHECK(opt34342.find("grh_ps_ab_") != std::string::npos);
+    PS_CHECK(opt85081.find("grh_ps_s2b_") != std::string::npos);
+    PS_CHECK(opt85081.find("__builtin_ia32_pmovmskb256") != std::string::npos);
+
+    const auto tmpDir = makeTempDir();
+    const auto testCpp = tmpDir / "p10w_caller.cpp";
+    const auto objPath = tmpDir / "p10w_caller.o";
+    const auto binPath = tmpDir / "p10w_verify_bin";
+
+    std::string src = R"(#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <type_traits>
+#include <sys/mman.h>
+namespace grh_runtime {
+// Matches `wolvrix/lib/emit/grhsim-emit/runtime_text.hpp:1305` EXACTLY: 2nd arg is `byteOffset` (0, 8, 16, 24)!
+template <typename T>
+inline std::uint64_t loadBitIntLimb(const T& v, std::size_t byteOffset) noexcept {
+    std::uint64_t out = 0ULL;
+    if (byteOffset < sizeof(T)) {
+        const std::size_t n = (sizeof(T) - byteOffset < 8U) ? (sizeof(T) - byteOffset) : 8U;
+        std::memcpy(&out, reinterpret_cast<const std::uint8_t*>(&v) + byteOffset, n);
+    }
+    return out;
+}
+}
+struct Sync {
+    static inline int orCount = 0;
+    static void orByte(std::uint8_t& dst, std::uint32_t m) { ++orCount; dst |= static_cast<std::uint8_t>(m); }
+};
+struct SharedParams_1346 { std::uint32_t f2, f3; std::uint8_t f4; std::uint32_t f5, f6, f7, f8, f9; };
+struct Model {
+    std::uint8_t grh_storage_0[64]{};
+    std::uint64_t grh_storage_1[16]{};
+    std::uint64_t grh_state_4[32]{};
+    std::uint8_t active_[16]{};
+    std::uint8_t* grh_storage_20 = nullptr;
+    std::uint8_t grh_storage_21[256]{};
+    std::uint8_t out_62685 = 0;
+    unsigned _BitInt(224) grh_src224{};
+    unsigned _BitInt(256) grh_src256{};
+    std::uint8_t grh_idx224 = 0, grh_idx256 = 0;
+    std::uint8_t out_b224 = 0, out_b256 = 0, out_b256_m1 = 0, out_b256_m2 = 0;
+    std::array<std::uint8_t, 160> grh_arr_src{};
+    std::uint8_t grh_idxW = 0, grh_idxR = 0, grh_valW = 0;
+    std::uint8_t out_arr = 0, out_arr_m1 = 0, out_arr_m2 = 0;
+    std::uint8_t grh_state_549[6][64]{};
+    std::uint8_t grh_storage_210[300]{};
+    std::uint8_t grh_locals_3[128]{};
+    std::uint64_t grh_s2_chg0 = 0, grh_s2_chg1 = 0;
+
+    void f1346_orig(std::uint64_t grh_m, const SharedParams_1346* grh_rows) {
+        do { const auto& p = grh_rows[__builtin_ctzll(grh_m)];
+)";
+    src += hist1346 + " grh_m &= grh_m - 1ULL; } while (grh_m); }\n";
+    src += "    void f1346_opt(std::uint64_t grh_m, const SharedParams_1346* grh_rows) {\n" +
+           p10bOpt->preamble + "\n        do { const auto& p = grh_rows[__builtin_ctzll(grh_m)];\n" +
+           p10bOpt->rowBody + " grh_m &= grh_m - 1ULL; } while (grh_m);\n" + p10bOpt->epilogue + "\n    }\n";
+    src += "    void f62685_orig() {\n" + orig62685 + "}\n    void f62685_opt() {\n" + opt62685 + "}\n";
+    src += "    void f34342_orig() {\n" + orig34342 + "}\n    void f34342_opt() {\n" + opt34342 + "}\n";
+    src += "    void f85081_orig() {\n" + orig85081 + "}\n    void f85081_opt() {\n" + opt85081 + "}\n";
+    src += R"(};
+static std::uint64_t rng = 0x1020304050607080ULL;
+static std::uint64_t nextRng() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
+int main() {
+    static constexpr SharedParams_1346 kRows[4] = {
+        {0U, 1U, 1U, 20U, 2U, 3U, 4U, 5U},
+        {3U, 1U, 2U, 21U, 10U, 11U, 12U, 13U},
+        {6U, 1U, 4U, 22U, 0U, 1U, 2U, 3U},
+        {9U, 2U, 8U, 23U, 5U, 6U, 7U, 8U},
+    };
+    void* mem = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) std::abort();
+    if (mprotect(static_cast<char*>(mem) + 4096, 4096, PROT_NONE) != 0) std::abort();
+    auto* selEnd = static_cast<std::uint8_t*>(mem) + 4096 - 19;
+
+    for (int t = 0; t < 1000; ++t) {
+        Model a, b;
+        a.grh_storage_20 = b.grh_storage_20 = selEnd;
+
+        // 10A: P10E-1b unswitched histogram (outerCond=0, inc=0 pure-rearm, en=1 inc>0, clr=1, rst=1!)
+        for (int i = 0; i < 32; ++i) a.grh_state_4[i] = b.grh_state_4[i] = nextRng();
+        a.grh_storage_0[1]  = b.grh_storage_0[1]  = (t % 13 == 0) ? 1U : 0U;
+        a.grh_storage_0[10] = b.grh_storage_0[10] = (t % 5 == 0) ? 0U : ((t % 5 == 1) ? 2U : 1U);
+        a.grh_storage_0[11] = b.grh_storage_0[11] = (t % 11 == 0) ? 1U : 0U;
+        a.grh_storage_1[5]  = b.grh_storage_1[5]  = (t % 4 == 0) ? 0ULL : (nextRng() & 7ULL);
+        for (int k = 20; k <= 23; ++k) a.grh_storage_0[k] = b.grh_storage_0[k] = static_cast<std::uint8_t>(nextRng() & 15U);
+        const std::uint64_t mask = static_cast<std::uint64_t>((t % 15) + 1);
+        a.f1346_orig(mask, kRows); b.f1346_opt(mask, kRows);
+        if (std::memcmp(a.grh_state_4, b.grh_state_4, sizeof(a.grh_state_4)) != 0 ||
+            std::memcmp(a.active_, b.active_, sizeof(a.active_)) != 0) std::abort();
+
+        // 10B: P10E-2 non-contiguous N=19 dot-OR + PROT_NONE boundary!
+        std::memset(selEnd, 0, 19);
+        for (int i = 0; i < 256; ++i) a.grh_storage_21[i] = b.grh_storage_21[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        if (t % 3 == 1) selEnd[t % 19] = static_cast<std::uint8_t>((t & 1) ? 2 : 0x80);
+        else if (t % 3 == 2) { for (int i = 0; i < 19; ++i) if ((nextRng() & 3U) == 0) selEnd[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU); }
+        a.f62685_orig(); b.f62685_opt();
+        if (a.out_62685 != b.out_62685) std::abort();
+
+        // 10C: P10E-3 (_BitInt(224/256) >> idx across ALL 0..255!) & P10E-4 (std::array bypass incl. OOB!)
+        std::uint64_t w[4] = {nextRng(), nextRng(), nextRng(), nextRng()};
+        std::memcpy(&a.grh_src224, w, 28); std::memcpy(&b.grh_src224, w, 28);
+        std::memcpy(&a.grh_src256, w, 32); std::memcpy(&b.grh_src256, w, 32);
+        a.grh_idx224 = b.grh_idx224 = static_cast<std::uint8_t>(t < 256 ? t : (nextRng() & 0xFFU));
+        a.grh_idx256 = b.grh_idx256 = static_cast<std::uint8_t>(t < 256 ? t : (nextRng() & 0xFFU));
+        for (int i = 0; i < 160; ++i) a.grh_arr_src[i] = b.grh_arr_src[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        a.grh_idxW = b.grh_idxW = static_cast<std::uint8_t>(t % 200);
+        a.grh_idxR = b.grh_idxR = (t % 3 == 0) ? a.grh_idxW : static_cast<std::uint8_t>(nextRng() % 200);
+        a.grh_valW = b.grh_valW = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        a.f34342_orig(); b.f34342_opt();
+        if (a.out_b224 != b.out_b224 || a.out_b256 != b.out_b256 ||
+            a.out_b256_m1 != b.out_b256_m1 || a.out_b256_m2 != b.out_b256_m2 ||
+            a.out_arr != b.out_arr || a.out_arr_m1 != b.out_arr_m1 || a.out_arr_m2 != b.out_arr_m2) std::abort();
+
+        // 10D: P10E-5 20-entry AVX2-skipping 2-bit saturating counter bank (incl. all-zero chunk & non-canonical >3!)
+        for (int i = 0; i < 64; ++i) a.grh_state_549[5][i] = b.grh_state_549[5][i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 128; ++i) a.grh_locals_3[i] = b.grh_locals_3[i] = static_cast<std::uint8_t>((t % 4 == 0) ? (nextRng() & 0xFFU) : (nextRng() & 3U));
+        std::memset(a.grh_storage_210, 0, sizeof(a.grh_storage_210));
+        std::memset(b.grh_storage_210, 0, sizeof(b.grh_storage_210));
+        if (t % 3 != 0) {
+            for (int i = 100; i < 260; ++i) {
+                if ((nextRng() & 7U) == 0) a.grh_storage_210[i] = b.grh_storage_210[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+            }
+        }
+        a.f85081_orig(); b.f85081_opt();
+        if (a.grh_s2_chg0 != b.grh_s2_chg0 || a.grh_s2_chg1 != b.grh_s2_chg1 ||
+            std::memcmp(a.grh_state_549, b.grh_state_549, sizeof(a.grh_state_549)) != 0) std::abort();
+    }
+    munmap(mem, 8192);
+    std::cout << "[PASS] Test 10: P10E Wave 10 (SharedUnswitch + NonContigDotOR + BitIntLimbExt + ArrBypass + AVX2 Sat2Bank) 1000 non-canonical trials + PROT_NONE + 0 EVEX 100% bit-exact!\n";
+    return 0;
+}
+)";
+    writeText(testCpp, src);
+
+    const std::string cxx = findCompiler();
+    const std::string cmd =
+        cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
+        testCpp.string() + " -o " + objPath.string() + " && " +
+        cxx + " " + objPath.string() + " -o " + binPath.string() + " && " +
+        binPath.string();
+    const int rc = std::system(cmd.c_str());
+    PS_CHECK(rc == 0);
+
+    const auto disasmPath = tmpDir / "p10w_disasm.txt";
+    const std::string disCmd = "objdump -d " + objPath.string() + " > " + disasmPath.string();
+    PS_CHECK(std::system(disCmd.c_str()) == 0);
+    std::ifstream dfs(disasmPath);
+    std::string dis((std::istreambuf_iterator<char>(dfs)), std::istreambuf_iterator<char>());
+    PS_CHECK(dis.find("%zmm") == std::string::npos);
+    PS_CHECK(dis.find("%k0") == std::string::npos && dis.find("%k1") == std::string::npos);
+    PS_CHECK(dis.find("%ymm") != std::string::npos);
+}
+
+// =============================================================================
+// Test 11: Phase-11 Wave 11 Branch-Free SyGuS Synthesis (`P11E-0` Pillar-A
+// `grh_shadow_*` Read-Only Compatibility, `P11E-1` Branch-Free Multi-chgVar
+// `pmovmskb256`/`pmovmskb128`/64b Vector Publish, `P11E-2` Branch-Free Multi-Byte
+// `uint64_t`/`uint32_t`/`uint16_t` AVX2 Vector Publish incl. mismatched-width src)
+// 1,000 randomized non-canonical 0..255 trials + negative alias & shadow-write
+// rejections + PROT_NONE + Clang-22 `-mno-avx512f` + 0 %zmm & 0 EVEX %k0..7!
+// =============================================================================
+void testP11WaveTransformsEndToEnd() {
+    auto joinFn = [](const emit::ModelFunction& f) {
+        std::string s;
+        for (const auto& st : f.statements) { s += st.code; s.push_back('\n'); }
+        return s;
+    };
+
+    // 11A. P11E-0: `grh_shadow_*` loop-invariant outer guard hoist in histogram.cpp!
+    const std::string shadowHelper = R"(
+if ((grh_shadow_0[1] != 0) | (grh_shadow_0[2] != 0)) {
+    grh_state_4[static_cast<std::size_t>(p.f0)] = grh_state_4[static_cast<std::size_t>(p.f0)] + 1ULL;
+    grh_state_4[static_cast<std::size_t>(p.f0) + 1U] = 0ULL;
+}
+)";
+    progsynth::RearmCertificate uncert{};
+    const auto p11ShadowOpt = progsynth::trySpecializeSharedMaskedLoop(shadowHelper, "", "", true, uncert);
+    PS_CHECK(p11ShadowOpt.has_value());
+    PS_CHECK(p11ShadowOpt->preamble.find("if (!((grh_shadow_0[1] != 0) | (grh_shadow_0[2] != 0))) return;") != std::string::npos);
+
+    // 11B. P11E-1 + P11E-0 + P11E-2 in one node function!
+    emit::ModelFunction fnP11;
+    fnP11.name = "compute_node_110001";
+    {
+        // (1) P11E-1: 38-lane `loadBitIntLimb` unpack across 4 `chgVar`s (6+6+10+16 -> 32B pmovmskb256 + 6B tail!)
+        for (int i = 0; i < 38; ++i) {
+            const std::string cv = (i < 6) ? "grh_mc_0" : (i < 12) ? "grh_mc_1" : (i < 22) ? "grh_mc_2" : "grh_mc_3";
+            const std::string limbExpr = (i == 0)
+                ? "(((static_cast<std::uint32_t>((grh_runtime::loadBitIntLimb(grh_limb_src, 0U) & 0x1ULL))) & 0x1ULL))"
+                : ("(((static_cast<std::uint32_t>(((grh_runtime::loadBitIntLimb(grh_limb_src, 0U) >> " +
+                   std::to_string(i) + "U) & 0x1ULL))) & 0x1ULL))");
+            fnP11.statements.emplace_back(
+                "{\nconst auto next = static_cast<std::uint8_t>(" + limbExpr + ");\n"
+                + cv + " |= static_cast<std::uint8_t>(next != grh_storage_10[" + std::to_string(i) + "]);\n"
+                "grh_storage_10[" + std::to_string(i) + "] = next;\n}");
+        }
+        // (2) P11E-1 + P11E-0: 27-lane `BitAnd` reading `grh_shadow_0[i]` across 3 `chgVar`s (16B pmovmskb128 + 8B dw + 3B tail!)
+        for (int i = 0; i < 27; ++i) {
+            const std::string cv = (i < 9) ? "grh_mc_4" : (i < 18) ? "grh_mc_5" : "grh_mc_6";
+            fnP11.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_shadow_0[" +
+                std::to_string(i) + "]) & static_cast<std::uint32_t>(grh_mask_s)));\n"
+                + cv + " |= static_cast<std::uint8_t>(next != grh_storage_11[" + std::to_string(i) + "]);\n"
+                "grh_storage_11[" + std::to_string(i) + "] = next;\n}");
+        }
+        // (3) NEGATIVE P11E-0: writes to `grh_shadow_0` MUST NEVER vectorize!
+        for (int i = 0; i < 16; ++i) {
+            fnP11.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint8_t>(grh_storage_12[" + std::to_string(i) + "]);\n"
+                "grh_neg_chg |= static_cast<std::uint8_t>(next != grh_shadow_0[" + std::to_string(40 + i) + "]);\n"
+                "grh_shadow_0[" + std::to_string(40 + i) + "] = next;\n}");
+        }
+        // (4) P11E-2: 6-lane `uint64_t` CopyMask (`& 0xffffffffffffULL`) reading `grh_shadow_1` across 2 `chgVar`s (4+2)!
+        for (int i = 0; i < 6; ++i) {
+            const std::string cv = (i < 3) ? "grh_w64_c0" : "grh_w64_c1";
+            fnP11.statements.emplace_back(
+                "{\nconst auto next = static_cast<std::uint64_t>((grh_shadow_1[" + std::to_string(i) + "] & 0xffffffffffffULL));\n"
+                + cv + " |= static_cast<std::uint8_t>(next != grh_state_64[" + std::to_string(i) + "]);\n"
+                "grh_state_64[" + std::to_string(i) + "] = next;\n}");
+        }
+        // (5) P11E-2: 11-lane `uint32_t` Mux (`(cond[i] != 0) ? a[i] : b[i]`) across 3 `chgVar`s (8+3)!
+        for (int i = 0; i < 11; ++i) {
+            const std::string cv = (i < 4) ? "grh_w32_c0" : (i < 8) ? "grh_w32_c1" : "grh_w32_c2";
+            fnP11.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint32_t>((__builtin_unpredictable((grh_shadow_0[" +
+                std::to_string(10 + i) + "] != 0)) ? grh_storage_32a[" + std::to_string(i) +
+                "] : grh_storage_32b[" + std::to_string(i) + "]));\n"
+                + cv + " |= static_cast<std::uint8_t>(next != grh_state_32[" + std::to_string(i) + "]);\n"
+                "grh_state_32[" + std::to_string(i) + "] = next;\n}");
+        }
+        // (6) P11E-2: 19-lane `uint16_t` BitOr (16+3, single chgVar) + 16-lane `uint16_t` ConstFill (`0x1234`)!
+        for (int i = 0; i < 19; ++i) {
+            fnP11.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint16_t>((static_cast<std::uint32_t>(grh_storage_16a[" +
+                std::to_string(i) + "]) | static_cast<std::uint32_t>(grh_storage_16b[" + std::to_string(i) + "])));\n"
+                "grh_w16_c0 |= static_cast<std::uint8_t>(next != grh_state_16a[" + std::to_string(i) + "]);\n"
+                "grh_state_16a[" + std::to_string(i) + "] = next;\n}");
+        }
+        for (int i = 0; i < 16; ++i) {
+            fnP11.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint16_t>(0x1234ULL);\n"
+                "grh_w16_c1 |= static_cast<std::uint8_t>(next != grh_state_16b[" + std::to_string(i) + "]);\n"
+                "grh_state_16b[" + std::to_string(i) + "] = next;\n}");
+        }
+        // (7) P11E-2: 8-lane `uint64_t` CopyMask from mismatched-width `uint8_t` source array (compile-time `if constexpr`!)
+        for (int i = 0; i < 8; ++i) {
+            fnP11.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint64_t>(grh_storage_12[" + std::to_string(i) + "]);\n"
+                "grh_w64_c2 |= static_cast<std::uint8_t>(next != grh_state_65[" + std::to_string(i) + "]);\n"
+                "grh_state_65[" + std::to_string(i) + "] = next;\n}");
+        }
+        // (8) NEGATIVE P11E-2: overlapping forward-carried `uint64_t` copy `dst[i+1] = dst[i]` (MUST NOT vectorize!)
+        for (int i = 0; i < 8; ++i) {
+            fnP11.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint64_t>(grh_state_66[" + std::to_string(i) + "]);\n"
+                "grh_w64_neg |= static_cast<std::uint8_t>(next != grh_state_66[" + std::to_string(i + 1) + "]);\n"
+                "grh_state_66[" + std::to_string(i + 1) + "] = next;\n}");
+        }
+    }
+
+    const std::string origP11 = joinFn(fnP11);
+    std::vector<emit::ModelFunction> fns{fnP11};
+    const auto stats = progsynth::optimizeNodeFunctions(fns);
+
+    // Expect: 2 P9E/P11E-1 runs (38 + 27 = 65 elems; shadow write rejected!),
+    //         5 P11E-2 wide runs (6 + 11 + 19 + 16 + 8 = 60 elems; overlapping u64 copy rejected!)
+    PS_CHECK(stats.p9VecPubRuns == 2 && stats.p9VecPubElems == 38 + 27);
+    PS_CHECK(stats.p11WideVecPubRuns == 5 && stats.p11WideVecPubElems == 6 + 11 + 19 + 16 + 8);
+
+    const std::string optP11 = joinFn(fns[0]);
+    PS_CHECK(optP11.find("grh_ps_vp_") != std::string::npos);
+    PS_CHECK(optP11.find("grh_ps_wvp_") != std::string::npos);
+    PS_CHECK(optP11.find("__builtin_ia32_pmovmskb256") != std::string::npos);
+    PS_CHECK(optP11.find("__builtin_ia32_pmovmskb128") != std::string::npos);
+
+    const auto tmpDir = makeTempDir();
+    const auto testCpp = tmpDir / "p11w_caller.cpp";
+    const auto objPath = tmpDir / "p11w_caller.o";
+    const auto binPath = tmpDir / "p11w_verify_bin";
+
+    std::string src = R"(#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <sys/mman.h>
+namespace grh_runtime {
+inline std::uint64_t loadBitIntLimb(std::uint64_t w, std::size_t byteOffset) noexcept { return byteOffset == 0U ? w : 0ULL; }
+}
+struct Model {
+    std::uint8_t* grh_shadow_0 = nullptr;
+    std::uint8_t* grh_storage_12 = nullptr;
+    std::uint64_t* grh_shadow_1 = nullptr;
+    std::uint8_t grh_storage_10[38]{}, grh_storage_11[27]{};
+    std::uint64_t grh_state_64[6]{}, grh_state_65[8]{}, grh_state_66[10]{};
+    std::uint32_t grh_storage_32a[11]{}, grh_storage_32b[11]{}, grh_state_32[11]{};
+    std::uint16_t grh_storage_16a[19]{}, grh_storage_16b[19]{}, grh_state_16a[19]{}, grh_state_16b[16]{};
+    std::uint64_t grh_limb_src = 0;
+    std::uint8_t grh_mask_s = 0;
+    std::uint8_t grh_mc_0 = 0, grh_mc_1 = 0, grh_mc_2 = 0, grh_mc_3 = 0, grh_mc_4 = 0, grh_mc_5 = 0, grh_mc_6 = 0;
+    std::uint8_t grh_neg_chg = 0, grh_w64_c0 = 0, grh_w64_c1 = 0, grh_w64_c2 = 0, grh_w64_neg = 0;
+    std::uint8_t grh_w32_c0 = 0, grh_w32_c1 = 0, grh_w32_c2 = 0, grh_w16_c0 = 0, grh_w16_c1 = 0;
+
+    void fp11_orig() {
+)";
+    src += origP11 + "}\n    void fp11_opt() {\n" + optP11 + "}\n};\n";
+    src += R"(
+static std::uint64_t rng = 0x1122334455667788ULL;
+static std::uint64_t nextRng() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
+int main() {
+    // PROT_NONE guard page right at exact array ends to prove zero over-read!
+    void* m1 = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* m2 = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* m3 = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m1 == MAP_FAILED || m2 == MAP_FAILED || m3 == MAP_FAILED) std::abort();
+    if (mprotect(static_cast<char*>(m1) + 4096, 4096, PROT_NONE) != 0 ||
+        mprotect(static_cast<char*>(m2) + 4096, 4096, PROT_NONE) != 0 ||
+        mprotect(static_cast<char*>(m3) + 4096, 4096, PROT_NONE) != 0) std::abort();
+    auto* shA = static_cast<std::uint8_t*>(m1) + 4096 - 64;
+    auto* shB = static_cast<std::uint8_t*>(m1) + 4096 - 128;
+    auto* su8 = static_cast<std::uint8_t*>(m2) + 4096 - 16;
+    auto* su64 = reinterpret_cast<std::uint64_t*>(static_cast<char*>(m3) + 4096 - 6 * sizeof(std::uint64_t));
+
+    for (int t = 0; t < 1000; ++t) {
+        Model a, b;
+        a.grh_shadow_0 = shA; b.grh_shadow_0 = shB;
+        a.grh_storage_12 = b.grh_storage_12 = su8;
+        a.grh_shadow_1 = b.grh_shadow_1 = su64;
+        for (int i = 0; i < 64; ++i) shA[i] = shB[i] = static_cast<std::uint8_t>((t % 5 == 0) ? 0U : (nextRng() & 0xFFU));
+        for (int i = 0; i < 16; ++i) su8[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 6; ++i) su64[i] = nextRng();
+        for (int i = 0; i < 38; ++i) a.grh_storage_10[i] = b.grh_storage_10[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 27; ++i) a.grh_storage_11[i] = b.grh_storage_11[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 6; ++i) a.grh_state_64[i] = b.grh_state_64[i] = (t % 4 == 0) ? (su64[i] & 0xffffffffffffULL) : nextRng();
+        for (int i = 0; i < 8; ++i) a.grh_state_65[i] = b.grh_state_65[i] = (t % 4 == 0) ? su8[i] : nextRng();
+        for (int i = 0; i < 10; ++i) a.grh_state_66[i] = b.grh_state_66[i] = nextRng();
+        for (int i = 0; i < 11; ++i) {
+            a.grh_storage_32a[i] = b.grh_storage_32a[i] = static_cast<std::uint32_t>(nextRng());
+            a.grh_storage_32b[i] = b.grh_storage_32b[i] = static_cast<std::uint32_t>(nextRng());
+            a.grh_state_32[i]    = b.grh_state_32[i]    = (t % 4 == 0) ? a.grh_storage_32b[i] : static_cast<std::uint32_t>(nextRng());
+        }
+        for (int i = 0; i < 19; ++i) {
+            a.grh_storage_16a[i] = b.grh_storage_16a[i] = static_cast<std::uint16_t>(nextRng());
+            a.grh_storage_16b[i] = b.grh_storage_16b[i] = static_cast<std::uint16_t>(nextRng());
+            a.grh_state_16a[i]   = b.grh_state_16a[i]   = static_cast<std::uint16_t>(nextRng());
+        }
+        for (int i = 0; i < 16; ++i) a.grh_state_16b[i] = b.grh_state_16b[i] = (t % 3 == 0) ? 0x1234U : static_cast<std::uint16_t>(nextRng());
+        a.grh_limb_src = b.grh_limb_src = nextRng();
+        a.grh_mask_s = b.grh_mask_s = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+
+        // Edge case t==0: exact 1-lane change in each chgVar group + non-canonical Mux cond=0x80 & 0x02!
+        if (t == 0) {
+            for (int i = 0; i < 38; ++i) a.grh_storage_10[i] = b.grh_storage_10[i] = static_cast<std::uint8_t>((a.grh_limb_src >> i) & 1ULL);
+            a.grh_storage_10[11] ^= 1U; b.grh_storage_10[11] ^= 1U; // only group 1 changes!
+            shA[10] = shB[10] = 0x80; shA[15] = shB[15] = 0x02; shA[19] = shB[19] = 0x00;
+        }
+        a.fp11_orig(); b.fp11_opt();
+        if (std::memcmp(shA, shB, 64) != 0 ||
+            std::memcmp(a.grh_storage_10, b.grh_storage_10, sizeof(a.grh_storage_10)) != 0 ||
+            std::memcmp(a.grh_storage_11, b.grh_storage_11, sizeof(a.grh_storage_11)) != 0 ||
+            std::memcmp(a.grh_state_64, b.grh_state_64, sizeof(a.grh_state_64)) != 0 ||
+            std::memcmp(a.grh_state_65, b.grh_state_65, sizeof(a.grh_state_65)) != 0 ||
+            std::memcmp(a.grh_state_66, b.grh_state_66, sizeof(a.grh_state_66)) != 0 ||
+            std::memcmp(a.grh_state_32, b.grh_state_32, sizeof(a.grh_state_32)) != 0 ||
+            std::memcmp(a.grh_state_16a, b.grh_state_16a, sizeof(a.grh_state_16a)) != 0 ||
+            std::memcmp(a.grh_state_16b, b.grh_state_16b, sizeof(a.grh_state_16b)) != 0 ||
+            a.grh_mc_0 != b.grh_mc_0 || a.grh_mc_1 != b.grh_mc_1 || a.grh_mc_2 != b.grh_mc_2 || a.grh_mc_3 != b.grh_mc_3 ||
+            a.grh_mc_4 != b.grh_mc_4 || a.grh_mc_5 != b.grh_mc_5 || a.grh_mc_6 != b.grh_mc_6 ||
+            a.grh_neg_chg != b.grh_neg_chg || a.grh_w64_c0 != b.grh_w64_c0 || a.grh_w64_c1 != b.grh_w64_c1 ||
+            a.grh_w64_c2 != b.grh_w64_c2 || a.grh_w64_neg != b.grh_w64_neg ||
+            a.grh_w32_c0 != b.grh_w32_c0 || a.grh_w32_c1 != b.grh_w32_c1 || a.grh_w32_c2 != b.grh_w32_c2 ||
+            a.grh_w16_c0 != b.grh_w16_c0 || a.grh_w16_c1 != b.grh_w16_c1) std::abort();
+    }
+    munmap(m1, 8192); munmap(m2, 8192); munmap(m3, 8192);
+    std::cout << "[PASS] Test 11: P11E Wave 11 (ShadowCompat + MultiChgVecPub + WideU16/U32/U64 AVX2 VecPub) 1000 non-canonical trials + PROT_NONE + 0 EVEX 100% bit-exact!\n";
+    return 0;
+}
+)";
+    writeText(testCpp, src);
+
+    const std::string cxx = findCompiler();
+    const std::string cmd =
+        cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
+        testCpp.string() + " -o " + objPath.string() + " && " +
+        cxx + " " + objPath.string() + " -o " + binPath.string() + " && " +
+        binPath.string();
+    const int rc = std::system(cmd.c_str());
+    PS_CHECK(rc == 0);
+
+    const auto disasmPath = tmpDir / "p11w_disasm.txt";
+    const std::string disCmd = "objdump -d " + objPath.string() + " > " + disasmPath.string();
+    PS_CHECK(std::system(disCmd.c_str()) == 0);
+    std::ifstream dfs(disasmPath);
+    std::string dis((std::istreambuf_iterator<char>(dfs)), std::istreambuf_iterator<char>());
+    PS_CHECK(dis.find("%zmm") == std::string::npos);
+    PS_CHECK(dis.find("%k0") == std::string::npos && dis.find("%k1") == std::string::npos);
+    PS_CHECK(dis.find("%ymm") != std::string::npos);
+}
+
+// =============================================================================
+// Test 12: Phase-12 Wave 12 Branch-Free SyGuS Synthesis (`P12E-1` Fused
+// `grh_bulk_values[N]` AVX2 Compute-and-Publish incl. forward +1, reverse -1
+// shuffle, 2-way interleaved outer-product `vec[k/2] & {s0,s1}[k&1]`, non-canon
+// Mux, shadow reads, and in-place reverse alias rejection; `P12E-2` Strided
+// `loadBitIntLimb` Byte-Extract Publish incl. stride -7 multi-chgVar `pmovmskb256`
+// and stride +1 compact AVX2 loop)
+// 1,000 randomized non-canonical 0..255 trials + PROT_NONE + 0 %zmm & 0 EVEX!
+// =============================================================================
+void testP12WaveTransformsEndToEnd() {
+    auto joinFn = [](const emit::ModelFunction& f) {
+        std::string s;
+        for (const auto& st : f.statements) { s += st.code; s.push_back('\n'); }
+        return s;
+    };
+
+    emit::ModelFunction fnP12;
+    fnP12.name = "compute_node_120001";
+    {
+        // (1) P12E-1: 35-lane Forward +1 BitAnd reading `grh_shadow_0` -> fused memcmp+memcpy!
+        fnP12.statements.emplace_back("std::uint8_t grh_bulk_values[35];");
+        for (int i = 0; i < 35; ++i) {
+            fnP12.statements.emplace_back(
+                "grh_bulk_values[" + std::to_string(i) + "] = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_mask_s) & static_cast<std::uint32_t>(grh_shadow_0[" +
+                std::to_string(i) + "])));");
+        }
+        fnP12.statements.emplace_back(
+            "grh_bf_c0 |= static_cast<std::uint8_t>(std::memcmp(&grh_storage_10[0], grh_bulk_values, sizeof(grh_bulk_values)) != 0);");
+        fnP12.statements.emplace_back(
+            "std::memcpy(&grh_storage_10[0], grh_bulk_values, sizeof(grh_bulk_values));");
+
+        // (2) P12E-1: 32-lane Reverse -1 BitAnd (`p_compute_batch_50_15` I6 #21 style!) -> fused memcmp+memcpy!
+        fnP12.statements.emplace_back("{");
+        fnP12.statements.emplace_back("std::uint8_t grh_bulk_values[32];");
+        for (int i = 0; i < 32; ++i) {
+            fnP12.statements.emplace_back(
+                "grh_bulk_values[" + std::to_string(i) + "] = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_storage_1[" +
+                std::to_string(31 - i) + "]) & static_cast<std::uint32_t>(grh_shadow_0[" + std::to_string(31 - i) + "])));");
+        }
+        fnP12.statements.emplace_back(
+            "grh_bf_c1 |= static_cast<std::uint8_t>(std::memcmp(&grh_storage_11[0], grh_bulk_values, sizeof(grh_bulk_values)) != 0);");
+        fnP12.statements.emplace_back(
+            "std::memcpy(&grh_storage_11[0], grh_bulk_values, sizeof(grh_bulk_values));");
+        fnP12.statements.emplace_back("}");
+
+        // (3) P12E-1: 40-lane 2-way interleaved outer-product (`tu114.cpp` style with 2-use SSA loads!)
+        fnP12.statements.emplace_back("{");
+        fnP12.statements.emplace_back("std::uint8_t grh_bulk_values[40];");
+        for (int j = 0; j < 20; ++j) {
+            const std::string lv = "grh_load_dup_" + std::to_string(j);
+            fnP12.statements.emplace_back("const auto " + lv + " = grh_storage_2[" + std::to_string(j) + "];");
+            fnP12.statements.emplace_back(
+                "grh_bulk_values[" + std::to_string(2 * j) + "] = static_cast<std::uint8_t>((static_cast<std::uint32_t>(" +
+                lv + ") & static_cast<std::uint32_t>(grh_pair_s0)));");
+            fnP12.statements.emplace_back(
+                "grh_bulk_values[" + std::to_string(2 * j + 1) + "] = static_cast<std::uint8_t>((static_cast<std::uint32_t>(" +
+                lv + ") & static_cast<std::uint32_t>(grh_pair_s1)));");
+        }
+        fnP12.statements.emplace_back(
+            "grh_bf_c2 |= static_cast<std::uint8_t>(std::memcmp(&grh_storage_12[0], grh_bulk_values, sizeof(grh_bulk_values)) != 0);");
+        fnP12.statements.emplace_back(
+            "std::memcpy(&grh_storage_12[0], grh_bulk_values, sizeof(grh_bulk_values));");
+        fnP12.statements.emplace_back("}");
+
+        // (4) P12E-1: 19-lane Non-Canonical Mux (16B + 3B tail!)
+        fnP12.statements.emplace_back("{");
+        fnP12.statements.emplace_back("std::uint8_t grh_bulk_values[19];");
+        for (int i = 0; i < 19; ++i) {
+            fnP12.statements.emplace_back(
+                "grh_bulk_values[" + std::to_string(i) + "] = static_cast<std::uint8_t>((__builtin_unpredictable((grh_shadow_0[" +
+                std::to_string(i) + "] != 0)) ? grh_storage_1[" + std::to_string(i) + "] : grh_storage_2[" + std::to_string(i) + "]));");
+        }
+        fnP12.statements.emplace_back(
+            "grh_bf_c3 |= static_cast<std::uint8_t>(std::memcmp(&grh_storage_13[0], grh_bulk_values, sizeof(grh_bulk_values)) != 0);");
+        fnP12.statements.emplace_back(
+            "std::memcpy(&grh_storage_13[0], grh_bulk_values, sizeof(grh_bulk_values));");
+        fnP12.statements.emplace_back("}");
+
+        // (5) NEGATIVE ALIAS P12E-1: in-place reverse-stride `-1` `dst[i] = dst[15 - i]` -> MUST NOT fuse onto dst!
+        fnP12.statements.emplace_back("{");
+        fnP12.statements.emplace_back("std::uint8_t grh_bulk_values[16];");
+        for (int i = 0; i < 16; ++i) {
+            fnP12.statements.emplace_back(
+                "grh_bulk_values[" + std::to_string(i) + "] = static_cast<std::uint8_t>(grh_storage_14[" + std::to_string(15 - i) + "]);");
+        }
+        fnP12.statements.emplace_back(
+            "grh_bf_c4 |= static_cast<std::uint8_t>(std::memcmp(&grh_storage_14[0], grh_bulk_values, sizeof(grh_bulk_values)) != 0);");
+        fnP12.statements.emplace_back(
+            "std::memcpy(&grh_storage_14[0], grh_bulk_values, sizeof(grh_bulk_values));");
+        fnP12.statements.emplace_back("}");
+
+        // (6) P12E-2: 40-lane strided `loadBitIntLimb` (`stride = -7`, `p_compute_batch_50_14` I6 #3 style!) across 2 `chgVar`s!
+        for (int k = 0; k < 40; ++k) {
+            fnP12.statements.emplace_back("std::uint8_t grh_l_bi_" + std::to_string(k) + "{};");
+        }
+        for (int k = 0; k < 40; ++k) {
+            const int bp = 290 - 7 * k;
+            const int bo = (bp / 8) * 8;
+            const int sh = (bp % 8) * 8;
+            const std::string limbCall = (sh == 0)
+                ? ("(grh_runtime::loadBitIntLimb(grh_storage_280[0], " + std::to_string(bo) + "U) & 0xffULL)")
+                : ("((grh_runtime::loadBitIntLimb(grh_storage_280[0], " + std::to_string(bo) + "U) >> " + std::to_string(sh) + "U) & 0xffULL)");
+            const std::string cv = (k < 20) ? "grh_bib_c0" : "grh_bib_c1";
+            fnP12.statements.emplace_back(
+                "grh_l_bi_" + std::to_string(k) + " = static_cast<std::uint8_t>(((static_cast<std::uint32_t>(" + limbCall + ")) & 0xffULL));");
+            fnP12.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_l_bi_" + std::to_string(k) +
+                ") != static_cast<std::uint32_t>(0x0ULL)));\n"
+                + cv + " |= static_cast<std::uint8_t>(next != grh_storage_15[" + std::to_string(k) + "]);\n"
+                "grh_storage_15[" + std::to_string(k) + "] = next;\n}");
+        }
+
+        // (7) P12E-2: 36-lane stride +1 CopyMask (`& 0x7fULL`) single-chgVar compact AVX2 loop!
+        for (int k = 0; k < 36; ++k) {
+            fnP12.statements.emplace_back("std::uint8_t grh_l_bc_" + std::to_string(k) + "{};");
+        }
+        for (int k = 0; k < 36; ++k) {
+            const int bo = (k / 8) * 8;
+            const int sh = (k % 8) * 8;
+            const std::string limbCall = (sh == 0)
+                ? ("(grh_runtime::loadBitIntLimb(grh_storage_281[0], " + std::to_string(bo) + "U) & 0x7fULL)")
+                : ("((grh_runtime::loadBitIntLimb(grh_storage_281[0], " + std::to_string(bo) + "U) >> " + std::to_string(sh) + "U) & 0x7fULL)");
+            fnP12.statements.emplace_back(
+                "grh_l_bc_" + std::to_string(k) + " = static_cast<std::uint8_t>(((static_cast<std::uint32_t>(" + limbCall + ")) & 0xffULL));");
+            fnP12.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint8_t>(grh_l_bc_" + std::to_string(k) + ");\n"
+                "grh_bib_c2 |= static_cast<std::uint8_t>(next != grh_storage_16[" + std::to_string(k) + "]);\n"
+                "grh_storage_16[" + std::to_string(k) + "] = next;\n}");
+        }
+    }
+
+    const std::string origP12 = joinFn(fnP12);
+    std::vector<emit::ModelFunction> fns{fnP12};
+    const auto stats = progsynth::optimizeNodeFunctions(fns);
+
+    // Expect: 5 P12E-1 bulkFuse runs (35+32+40+19+16 = 142 elems; case 5 falls back to FillOnly preserving memcmp/memcpy!),
+    //         2 P12E-2 biBytePub runs (40+36 = 76 elems)!
+    PS_CHECK(stats.p12BulkFuseRuns == 5 && stats.p12BulkFuseElems == 35 + 32 + 40 + 19 + 16);
+    PS_CHECK(stats.p12BitIntBytePubRuns == 2 && stats.p12BitIntBytePubElems == 40 + 36);
+
+    const std::string optP12 = joinFn(fns[0]);
+    PS_CHECK(optP12.find("grh_ps_bf_") != std::string::npos);
+    PS_CHECK(optP12.find("grh_ps_bib_") != std::string::npos);
+    PS_CHECK(optP12.find("__builtin_shufflevector") != std::string::npos);
+    PS_CHECK(optP12.find("__builtin_ia32_pmovmskb256") != std::string::npos);
+    // Cases 1..4 MUST have zero `std::memcmp` left, while Case 5 (in-place reverse alias) MUST keep its `std::memcmp`!
+    PS_CHECK(optP12.find("std::memcmp(&grh_storage_10") == std::string::npos);
+    PS_CHECK(optP12.find("std::memcmp(&grh_storage_11") == std::string::npos);
+    PS_CHECK(optP12.find("std::memcmp(&grh_storage_12") == std::string::npos);
+    PS_CHECK(optP12.find("std::memcmp(&grh_storage_13") == std::string::npos);
+    PS_CHECK(optP12.find("std::memcmp(&grh_storage_14") != std::string::npos);
+
+    const auto tmpDir = makeTempDir();
+    const auto testCpp = tmpDir / "p12w_caller.cpp";
+    const auto objPath = tmpDir / "p12w_caller.o";
+    const auto binPath = tmpDir / "p12w_verify_bin";
+
+    std::string src = R"(#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <sys/mman.h>
+namespace grh_runtime {
+template <typename T>
+inline std::uint64_t loadBitIntLimb(const T& v, std::size_t byteOffset) noexcept {
+    std::uint64_t out = 0ULL;
+    if (byteOffset < sizeof(T)) {
+        const std::size_t n = (sizeof(T) - byteOffset < 8U) ? (sizeof(T) - byteOffset) : 8U;
+        std::memcpy(&out, reinterpret_cast<const std::uint8_t*>(&v) + byteOffset, n);
+    }
+    return out;
+}
+}
+struct Model {
+    std::uint8_t* grh_shadow_0 = nullptr;
+    std::uint8_t* grh_storage_1 = nullptr;
+    std::uint8_t* grh_storage_2 = nullptr;
+    std::uint8_t grh_storage_10[35]{}, grh_storage_11[32]{}, grh_storage_12[40]{}, grh_storage_13[19]{}, grh_storage_14[16]{};
+    std::uint8_t grh_storage_15[40]{}, grh_storage_16[36]{};
+    unsigned _BitInt(2400) grh_storage_280[1]{};
+    unsigned _BitInt(320) grh_storage_281[1]{};
+    std::uint8_t grh_mask_s = 0, grh_pair_s0 = 0, grh_pair_s1 = 0;
+    std::uint8_t grh_bf_c0 = 0, grh_bf_c1 = 0, grh_bf_c2 = 0, grh_bf_c3 = 0, grh_bf_c4 = 0;
+    std::uint8_t grh_bib_c0 = 0, grh_bib_c1 = 0, grh_bib_c2 = 0;
+
+    void fp12_orig() {
+)";
+    src += origP12 + "}\n    void fp12_opt() {\n" + optP12 + "}\n};\n";
+    src += R"(
+static std::uint64_t rng = 0xabcdef0123456789ULL;
+static std::uint64_t nextRng() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
+int main() {
+    // PROT_NONE guard pages right at exact ends of shadow_0[35], storage_1[32], storage_2[20]!
+    void* m1 = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* m2 = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* m3 = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m1 == MAP_FAILED || m2 == MAP_FAILED || m3 == MAP_FAILED) std::abort();
+    if (mprotect(static_cast<char*>(m1) + 4096, 4096, PROT_NONE) != 0 ||
+        mprotect(static_cast<char*>(m2) + 4096, 4096, PROT_NONE) != 0 ||
+        mprotect(static_cast<char*>(m3) + 4096, 4096, PROT_NONE) != 0) std::abort();
+    auto* sh0 = static_cast<std::uint8_t*>(m1) + 4096 - 35;
+    auto* st1 = static_cast<std::uint8_t*>(m2) + 4096 - 32;
+    auto* st2 = static_cast<std::uint8_t*>(m3) + 4096 - 20;
+
+    for (int t = 0; t < 1000; ++t) {
+        Model a, b;
+        a.grh_shadow_0 = b.grh_shadow_0 = sh0;
+        a.grh_storage_1 = b.grh_storage_1 = st1;
+        a.grh_storage_2 = b.grh_storage_2 = st2;
+        for (int i = 0; i < 35; ++i) sh0[i] = static_cast<std::uint8_t>((t % 5 == 0) ? 0U : (nextRng() & 0xFFU));
+        for (int i = 0; i < 32; ++i) st1[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 20; ++i) st2[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 35; ++i) a.grh_storage_10[i] = b.grh_storage_10[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 32; ++i) a.grh_storage_11[i] = b.grh_storage_11[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 40; ++i) a.grh_storage_12[i] = b.grh_storage_12[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 19; ++i) a.grh_storage_13[i] = b.grh_storage_13[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 16; ++i) a.grh_storage_14[i] = b.grh_storage_14[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 40; ++i) a.grh_storage_15[i] = b.grh_storage_15[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        for (int i = 0; i < 36; ++i) a.grh_storage_16[i] = b.grh_storage_16[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        std::uint8_t bi2400[300], bi320[40];
+        for (int i = 0; i < 300; ++i) bi2400[i] = static_cast<std::uint8_t>((t % 4 == 0) ? 0U : ((nextRng() & 3U) == 0 ? 0U : (nextRng() & 0xFFU)));
+        for (int i = 0; i < 40; ++i) bi320[i] = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        std::memcpy(&a.grh_storage_280[0], bi2400, 300); std::memcpy(&b.grh_storage_280[0], bi2400, 300);
+        std::memcpy(&a.grh_storage_281[0], bi320, 40);   std::memcpy(&b.grh_storage_281[0], bi320, 40);
+        a.grh_mask_s = b.grh_mask_s = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        a.grh_pair_s0 = b.grh_pair_s0 = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+        a.grh_pair_s1 = b.grh_pair_s1 = static_cast<std::uint8_t>(nextRng() & 0xFFU);
+
+        // Edge case t==0: non-canonical Mux cond 0x02/0x80 + single-lane chgVar diff!
+        if (t == 0) {
+            sh0[0] = 0x02; sh0[1] = 0x80; sh0[2] = 0x00;
+            for (int k = 0; k < 40; ++k) a.grh_storage_15[k] = b.grh_storage_15[k] = static_cast<std::uint8_t>(bi2400[290 - 7 * k] != 0);
+            a.grh_storage_15[25] ^= 1U; b.grh_storage_15[25] ^= 1U; // only chg1 changes!
+        }
+        a.fp12_orig(); b.fp12_opt();
+        if (std::memcmp(a.grh_storage_10, b.grh_storage_10, sizeof(a.grh_storage_10)) != 0 ||
+            std::memcmp(a.grh_storage_11, b.grh_storage_11, sizeof(a.grh_storage_11)) != 0 ||
+            std::memcmp(a.grh_storage_12, b.grh_storage_12, sizeof(a.grh_storage_12)) != 0 ||
+            std::memcmp(a.grh_storage_13, b.grh_storage_13, sizeof(a.grh_storage_13)) != 0 ||
+            std::memcmp(a.grh_storage_14, b.grh_storage_14, sizeof(a.grh_storage_14)) != 0 ||
+            std::memcmp(a.grh_storage_15, b.grh_storage_15, sizeof(a.grh_storage_15)) != 0 ||
+            std::memcmp(a.grh_storage_16, b.grh_storage_16, sizeof(a.grh_storage_16)) != 0 ||
+            a.grh_bf_c0 != b.grh_bf_c0 || a.grh_bf_c1 != b.grh_bf_c1 || a.grh_bf_c2 != b.grh_bf_c2 ||
+            a.grh_bf_c3 != b.grh_bf_c3 || a.grh_bf_c4 != b.grh_bf_c4 ||
+            a.grh_bib_c0 != b.grh_bib_c0 || a.grh_bib_c1 != b.grh_bib_c1 || a.grh_bib_c2 != b.grh_bib_c2) std::abort();
+    }
+    munmap(m1, 8192); munmap(m2, 8192); munmap(m3, 8192);
+    std::cout << "[PASS] Test 12: P12E Wave 12 (Fused Bulk AVX2 Fwd/Rev/Dup2/Mux + Strided BitInt BytePub) 1000 non-canonical trials + PROT_NONE + 0 EVEX 100% bit-exact!\n";
+    return 0;
+}
+)";
+    writeText(testCpp, src);
+
+    const std::string cxx = findCompiler();
+    const std::string cmd =
+        cxx + " -std=c++20 -O3 -march=native -mno-avx512f -mllvm -x86-cmov-converter=false -c " +
+        testCpp.string() + " -o " + objPath.string() + " && " +
+        cxx + " " + objPath.string() + " -o " + binPath.string() + " && " +
+        binPath.string();
+    const int rc = std::system(cmd.c_str());
+    PS_CHECK(rc == 0);
+
+    const auto disasmPath = tmpDir / "p12w_disasm.txt";
+    const std::string disCmd = "objdump -d " + objPath.string() + " > " + disasmPath.string();
+    PS_CHECK(std::system(disCmd.c_str()) == 0);
+    std::ifstream dfs(disasmPath);
+    std::string dis((std::istreambuf_iterator<char>(dfs)), std::istreambuf_iterator<char>());
+    PS_CHECK(dis.find("%zmm") == std::string::npos);
+    PS_CHECK(dis.find("%k0") == std::string::npos && dis.find("%k1") == std::string::npos);
+    PS_CHECK(dis.find("%ymm") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -2747,5 +3685,8 @@ int main() {
     testP8Wave1TransformsEndToEnd();
     testP8Wave2TransformsEndToEnd();
     testP9WaveTransformsEndToEnd();
+    testP10WaveTransformsEndToEnd();
+    testP11WaveTransformsEndToEnd();
+    testP12WaveTransformsEndToEnd();
     return 0;
 }

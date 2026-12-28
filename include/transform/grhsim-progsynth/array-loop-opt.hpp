@@ -66,6 +66,32 @@ struct ArrayLoopOptStats {
     std::size_t p9WideZeroFills = 0;
     std::size_t p9CounterBanks = 0;
     std::size_t p9CounterEntries = 0;
+    // Phase-10 Wave 10 (`P10E-3` BitInt 1-bit limb extract, `P10E-4` std::array bypass, `P10E-5` Sat2 bank)
+    std::size_t p10BitIntExtracts = 0;
+    std::size_t p10ArrayBypasses = 0;
+    std::size_t p10Sat2Banks = 0;
+    std::size_t p10Sat2Entries = 0;
+    // Phase-11 Wave 11 (`P11E-2` Branch-Free Multi-Byte u16/u32/u64 AVX2 Vector Publish)
+    std::size_t p11WideVecPubRuns = 0;
+    std::size_t p11WideVecPubElems = 0;
+    // Phase-12 Wave 12 (`P12E-1` Fused `grh_bulk_values` AVX2 Compute-and-Publish, `P12E-2` Strided BitInt Byte Publish)
+    std::size_t p12BulkFuseRuns = 0;
+    std::size_t p12BulkFuseElems = 0;
+    std::size_t p12BitIntBytePubRuns = 0;
+    std::size_t p12BitIntBytePubElems = 0;
+    // Phase-13 Wave 13 (`P13E-1` Pack72 Direct-DPI + Pack56 Copy-Elim, `P13E-3a` Decode Multi-Mask Unpack,
+    // `P13E-2` Byte-SIMD CAM Mode A/B, `P13E-4a` Frame-Aware Dot-OR + 8B SWAR/SSE)
+    std::size_t p13Pack72Tables = 0;
+    std::size_t p13Pack72Records = 0;
+    std::size_t p13Pack56DirectDpi = 0;
+    std::size_t p13DecodeUnpackRuns = 0;
+    std::size_t p13DecodeUnpackLanes = 0;
+    std::size_t p13CamModeAGroups = 0;
+    std::size_t p13CamModeAQueries = 0;
+    std::size_t p13CamModeBRuns = 0;
+    std::size_t p13CamModeBLanes = 0;
+    std::size_t p13FrameDotOrTrees = 0;
+    std::size_t p13FrameDotOrTerms = 0;
 };
 
 // Optimize unrolled contiguous row-OR and masked/guarded state-array update loops

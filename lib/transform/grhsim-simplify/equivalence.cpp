@@ -188,6 +188,64 @@ ProofResult extractBitOriginsRec(
             return {ProofStatus::Proven, {}};
         }
     }
+    if (kind == op::lShr && args.size() == 2 &&
+        isTwoStateScalarLogic(graph, args[0]) && isTwoStateScalarLogic(graph, args[1]) &&
+        !graph.valueSigned(args[0]) && !graph.valueSigned(args[1])) {
+        if (const auto shiftLit = detail::scalarLogicLiteral(graph, args[1], limits.maxWidth);
+            shiftLit && !shiftLit->hasUnknown()) {
+            const int32_t lhsW = graph.valueWidth(args[0]);
+            const bool oversize = shiftLit->getActiveBits() > 64 ||
+                                  shiftLit->as<uint64_t>().value() >= static_cast<uint64_t>(lhsW);
+            if (oversize) {
+                out.assign(static_cast<std::size_t>(width), {BitOrigin::Kind::ConstantZero, {}, 0});
+                return {ProofStatus::Proven, {}};
+            }
+            const uint64_t k = shiftLit->as<uint64_t>().value();
+            std::vector<BitOrigin> lhs;
+            const auto sub = extractBitOriginsRec(graph, args[0], lhs, stopAt, limits, depth + 1, active);
+            if (!sub.proven()) return sub;
+            out.assign(static_cast<std::size_t>(width), {BitOrigin::Kind::ConstantZero, {}, 0});
+            const int32_t copyBits = static_cast<int32_t>(
+                std::min<uint64_t>(static_cast<uint64_t>(width), static_cast<uint64_t>(lhsW) - k));
+            for (int32_t bit = 0; bit < copyBits; ++bit)
+                out[static_cast<std::size_t>(bit)] = lhs[static_cast<std::size_t>(k + static_cast<uint64_t>(bit))];
+            return {ProofStatus::Proven, {}};
+        }
+    }
+    if (kind == op::replicate && args.size() == 1 &&
+        isTwoStateScalarLogic(graph, args[0]) && !graph.valueSigned(args[0])) {
+        const auto rep = readAttribute<int64_t>(graph, def, "rep");
+        const int32_t srcW = graph.valueWidth(args[0]);
+        if (rep && *rep > 0 && srcW > 0 && *rep * static_cast<int64_t>(srcW) == width) {
+            std::vector<BitOrigin> src;
+            const auto sub = extractBitOriginsRec(graph, args[0], src, stopAt, limits, depth + 1, active);
+            if (!sub.proven()) return sub;
+            out.resize(static_cast<std::size_t>(width));
+            for (int32_t bit = 0; bit < width; ++bit)
+                out[static_cast<std::size_t>(bit)] = src[static_cast<std::size_t>(bit % srcW)];
+            return {ProofStatus::Proven, {}};
+        }
+    }
+    if (kind == op::mux && args.size() == 3 && depth < 3 &&
+        isTwoStateScalarLogic(graph, args[0]) &&
+        isTwoStateScalarLogic(graph, args[1]) && isTwoStateScalarLogic(graph, args[2]) &&
+        !graph.valueSigned(args[1]) && !graph.valueSigned(args[2]) &&
+        graph.valueWidth(args[1]) == width && graph.valueWidth(args[2]) == width) {
+        std::vector<BitOrigin> armT;
+        std::vector<BitOrigin> armF;
+        const auto subT = extractBitOriginsRec(graph, args[1], armT, stopAt, limits, depth + 1, active);
+        if (!subT.proven()) return subT;
+        const auto subF = extractBitOriginsRec(graph, args[2], armF, stopAt, limits, depth + 1, active);
+        if (!subF.proven()) return subF;
+        out.resize(static_cast<std::size_t>(width));
+        for (int32_t bit = 0; bit < width; ++bit) {
+            if (armT[static_cast<std::size_t>(bit)] == armF[static_cast<std::size_t>(bit)])
+                out[static_cast<std::size_t>(bit)] = armT[static_cast<std::size_t>(bit)];
+            else
+                out[static_cast<std::size_t>(bit)] = {BitOrigin::Kind::Source, value, static_cast<uint32_t>(bit)};
+        }
+        return {ProofStatus::Proven, {}};
+    }
     if (kind == op::bitOr && args.size() == 2 &&
         isTwoStateScalarLogic(graph, args[0]) && isTwoStateScalarLogic(graph, args[1]) &&
         graph.valueWidth(args[0]) == width && graph.valueWidth(args[1]) == width) {

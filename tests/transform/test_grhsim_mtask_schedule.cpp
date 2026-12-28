@@ -7,6 +7,7 @@
 #include "transform/grhsim-partition/mode-order.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/grhsim-partition/scenario-balance.hpp"
+#include "transform/grhsim-partition/shape.hpp"
 #include "transform/pass_factory.hpp"
 #include "../../lib/transform/grhsim-partition/effect-census.hpp"
 #include "../../lib/transform/grhsim-partition/shape-decisions.hpp"
@@ -1673,7 +1674,163 @@ void checkPhase8HierGeometryAndArrayGuard() {
             unsetenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH");
             unsetenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH");
         }
+
+        // 4d. Wave 11 P11C-2: Multi-scenario #GrhWarmStartScenarios01 (upper-level stochastic bilevel)
+        //     + lower-level stochastic augmented-DAG lane-order refinement (GRHSIM_ISLAND_SCENARIO_SCHED=1).
+        {
+            const fs::path scenPath = root / "p11_warmstart_scenarios.tsv";
+            const uint32_t hotIsl = giantOrigIsl;
+            const uint32_t coolIsl = 1u - hotIsl;
+            {
+                std::ofstream sf(scenPath);
+                sf << "#GrhWarmStartScenarios01\n#islands 2\n#scenarios 4\n";
+                // 4 scenarios across 2 workloads: hotIsl spikes sharply in scenarios 0..2, coolIsl mild in 3.
+                auto writeW = [&](int k, int wl, double prob, double pHot, double pCool) {
+                    const double p0 = (hotIsl == 0) ? pHot : pCool;
+                    const double p1 = (hotIsl == 0) ? pCool : pHot;
+                    sf << "W\t" << k << "\t" << wl << "\t" << prob
+                       << "\t" << p0 << "\t" << p1
+                       << "\t" << (p0 * 4.0) << "\t" << (p1 * 4.0) << "\n";
+                };
+                writeW(0, 0, 0.30, 34000, 12000);
+                writeW(1, 0, 0.25, 38000, 11000);
+                writeW(2, 1, 0.25, 32000, 13000);
+                writeW(3, 1, 0.20, 26000, 14000);
+                sf << "S\tws_giant_mem\t35000\t36000\t34000\t28000\n";
+                for (int r = 0; r < 16; ++r)
+                    sf << "S\tws_reg_" << r << "\t6000\t7000\t5500\t4500\n";
+            }
+            setenv("GRHSIM_WARMSTART_ISLAND_ASSIGN", assignPath.c_str(), 1);
+            setenv("GRHSIM_WARMSTART_SCENARIOS", scenPath.c_str(), 1);
+            setenv("GRHSIM_ISLAND_SCENARIO_SCHED", "1", 1);
+            setenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH", "0.15", 1);
+            setenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH", "0.50", 1);
+            Fixture f(/*populate=*/false);
+            buildWarmFixture(f);
+            runWarmPipeline(f);
+            const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
+            std::size_t hotCountBefore = 0, hotCountAfter = 0;
+            for (std::size_t s = 0; s < sched.states.size(); ++s) {
+                const auto sym = f.graph.symbolText(f.graph.operationSymbol(sched.states[s].declaration));
+                if (sym == "ws_giant_mem") {
+                    require(sched.stateCut->owner[s] == giantOrigIsl, "P11C-2 must keep giant array pinned");
+                    require(!sched.stateCut->exported[s], "P11C-2 must keep giant array non-exported");
+                }
+                if (savedOwners[s] == hotIsl) ++hotCountBefore;
+                if (sched.stateCut->owner[s] == hotIsl) ++hotCountAfter;
+            }
+            require(hotCountAfter < hotCountBefore, "P11C-2 stochastic bilevel must shed states off tail-hot island");
+            const auto shape4d = planShape(
+                f.design, f.graph, sched, /*threads=*/8, /*maxFunctionOps=*/64,
+                /*dynamicCounts=*/false, /*local=*/nullptr, /*preciseRoundContinuation=*/false,
+                /*activityWordRegisters=*/true, /*elidePerfCounters=*/true,
+                /*segmentLargeSupernodes=*/false, /*sampleState=*/false,
+                /*segmentMaxOps=*/std::nullopt, /*gsimByteDispatch=*/true);
+            const auto issues4d = verifyShape(f.graph, sched, shape4d, /*threads=*/8);
+            require(issues4d.empty(), "P11C-2 refined stochastic schedule must pass verifyShape (validTaskBytes)");
+            unsetenv("GRHSIM_WARMSTART_ISLAND_ASSIGN");
+            unsetenv("GRHSIM_WARMSTART_SCENARIOS");
+            unsetenv("GRHSIM_ISLAND_SCENARIO_SCHED");
+            unsetenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH");
+            unsetenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH");
+        }
         unsetenv("GRHSIM_P2_COMMIT_BALANCE");
+    }
+
+    // 5. Wave 11 P11C-1: Per-Island L3-Local Imported State Shadows (grh_shadow_*) + ShadowPlan invariants
+    //    + grhsim-partition-verify-plan PASS + GRHSIM_HIER_SHADOW=0 clean disable.
+    {
+        setEnv("GRHSIM_HIER_REPCUT", "1");
+        setEnv("GRHSIM_HIER_ISLANDS", "2");
+        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "1048576");
+
+        auto buildCrossIslandFixture = [&](Fixture& f) {
+            auto clk = f.edge("clk");
+            auto din = f.input("din");
+            // Create 12 registers in a ring so ANY 2-island cut produces cross-island remote reads!
+            constexpr int N = 12;
+            std::vector<ValueId> rv(N);
+            for (int i = 0; i < N; ++i) {
+                const std::string nm = "sh_reg_" + std::to_string(i);
+                auto decl = f.add(grh::op::registerDecl, nm);
+                grh::setStateLogicalType(f.graph, decl, f.bit);
+                auto rd = f.add(grh::op::registerReadPort, nm + "_r");
+                f.graph.setAttr(rd, "regSymbol", nm);
+                rv[i] = f.result(rd);
+            }
+            for (int i = 0; i < N; ++i) {
+                const std::string nm = "sh_reg_" + std::to_string(i);
+                auto nxt = f.result(f.add(grh::op::bitXor, nm + "_x", {rv[(i + N - 1) % N], din}));
+                auto wr = f.add(sim::op::registerWritePort, nm + "_w", {clk, din, nxt});
+                f.graph.setAttr(wr, "regSymbol", nm);
+                f.graph.setAttr(wr, "writerOrder", int64_t{0});
+            }
+            auto outV = rv[0];
+            for (int i = 1; i < N; ++i)
+                outV = f.result(f.add(grh::op::bitXor, "sh_out_" + std::to_string(i), {outV, rv[i]}));
+            auto outOp = f.add(grh::op::assign, "sh_dout_drv", {outV});
+            auto dout = f.graph.createValue(f.graph.internSymbol("dout"), f.bit);
+            f.graph.addResult(outOp, dout);
+            f.graph.bindOutputPort("dout", dout);
+        };
+
+        auto runShadowCase = [&](const char* shadowEnv) {
+            setenv("GRHSIM_HIER_SHADOW", shadowEnv, 1);
+            Fixture f(/*populate=*/false);
+            buildCrossIslandFixture(f);
+            f.run("grhsim-partition-cones",
+                  {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1"});
+            f.run("grhsim-partition-coarsen", {"-in-memory"});
+            f.run("grhsim-partition-merge",
+                  {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1",
+                   "-exact-wake-sources", "-same-activity"});
+            f.run("grhsim-partition-verify-events", {"-in-memory"});
+
+            const auto& cached = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph));
+            const auto shape = planShape(
+                f.design, f.graph, cached.schedule, /*threads=*/8, /*maxFunctionOps=*/64,
+                /*dynamicCounts=*/false, /*local=*/nullptr, /*preciseRoundContinuation=*/false,
+                /*activityWordRegisters=*/true, /*elidePerfCounters=*/true,
+                /*segmentLargeSupernodes=*/false, /*sampleState=*/false,
+                /*segmentMaxOps=*/std::nullopt, /*gsimByteDispatch=*/true);
+            const auto issues = verifyShape(f.graph, cached.schedule, shape, /*threads=*/8);
+            require(issues.empty(), "verifyShape failed with P11C-1 shadowPlan");
+            require(shape.activity.transfers != nullptr, "hierarchical shape must populate activity.transfers");
+            const auto& sp = shape.activity.transfers->shadowPlan;
+            if (std::string_view(shadowEnv) == "1") {
+                require(sp.allRemoteReadsShadowed, "P11C-1 must shadow 100% of remote reads");
+                require(sp.allExportsHaveAnchor, "P11C-1 must assign rollbackAnchor for every exported state");
+                require(!sp.eventWritesShadowed, "P11C-1 ring fixture should have no Event writes to shadowed states");
+                require(!sp.copies.empty(), "P11C-1 ring fixture must generate cross-island ShadowCopy entries");
+                std::unordered_map<std::size_t, std::size_t> anchorCnt;
+                for (const auto& sc : sp.copies) {
+                    require(sc.dstIsland != cached.schedule.stateCut->owner[sc.state],
+                            "ShadowCopy dstIsland must be remote from state owner");
+                    require(sc.writerLane / cached.schedule.stateCut->lanesPerIsland == sc.dstIsland,
+                            "ShadowCopy writerLane must belong to dstIsland");
+                    if (sc.rollbackAnchor) ++anchorCnt[sc.state];
+                }
+                for (const auto& [sid, cnt] : anchorCnt) {
+                    (void)sid;
+                    require(cnt == 1, "each exported state must have exactly one rollbackAnchor");
+                }
+                bool sawShadowDecl = false;
+                for (const auto& decl : shape.members)
+                    if (decl.find("grh_shadow_") != std::string::npos) sawShadowDecl = true;
+                require(sawShadowDecl, "P11C-1 must declare grh_shadow_ pools in Shape::members");
+                bool sawShadowRead = false;
+                for (const auto& stmts : shape.nodes)
+                    for (const auto& st : stmts)
+                        if (st.code.find("grh_shadow_") != std::string::npos) sawShadowRead = true;
+                require(sawShadowRead, "P11C-1 remote compute readers must read from grh_shadow_ pools");
+            } else {
+                require(sp.copies.empty() && !sp.allRemoteReadsShadowed,
+                        "GRHSIM_HIER_SHADOW=0 must disable ShadowPlan cleanly");
+            }
+            unsetenv("GRHSIM_HIER_SHADOW");
+        };
+        runShadowCase("1");
+        runShadowCase("0");
     }
 }
 

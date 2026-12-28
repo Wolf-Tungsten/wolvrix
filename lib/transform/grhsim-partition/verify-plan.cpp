@@ -1,5 +1,6 @@
 #include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-partition/commit-plan.hpp"
+#include "transform/grhsim-partition/war-policy.hpp"
 
 #include "local-internal.hpp"
 #include "../grhsim-emit/shape-internal.hpp"
@@ -2421,6 +2422,79 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
         if (const auto use = fixedUses.find(op); use != fixedUses.end() && use->second != 0)
             issues.emplace_back("Missing fixed-point shape for " + graph.operationDisplayName(op));
     verifyHotPlan(graph, schedule, shape, issues);
+    if (schedule.stateCut && schedule.stateCut->hierarchical) {
+        const auto& cut = *schedule.stateCut;
+        std::vector<std::uint32_t> nodeLane(schedule.nodes.size(), UINT32_MAX);
+        if (schedule.mtasks) {
+            for (const auto& task : schedule.mtasks->tasks) {
+                for (auto n : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
+                    if (n < nodeLane.size()) nodeLane[n] = static_cast<std::uint32_t>(task.thread);
+            }
+        }
+        for (std::size_t s = 0; s < schedule.states.size(); ++s) {
+            const auto& row = schedule.states[s];
+            const std::uint32_t ownerIsl = s < cut.owner.size() ? cut.owner[s] : UINT32_MAX;
+            const std::uint32_t islBegin = ownerIsl != UINT32_MAX ? ownerIsl * cut.lanesPerIsland : UINT32_MAX;
+            const std::uint32_t islEnd = ownerIsl != UINT32_MAX ? islBegin + cut.lanesPerIsland : 0u;
+            if (!row.writers.empty() && !requiresComputeWar(graph, schedule, s)) {
+                const auto stateName = graph.operationDisplayName(row.declaration);
+                if (!isDeferredExportState(schedule, s) ||
+                    (row.declaration && graph.opKind(row.declaration) == grh::op::latch)) {
+                    issues.emplace_back("W13-P2A: WAR relaxed for ineligible state " + stateName);
+                    continue;
+                }
+                const auto* entry = shape.activity.transfer(s);
+                if (!shape.activity.transfers || !entry || entry->dirty.empty() || entry->bit.empty()) {
+                    issues.emplace_back("W13-P2A: Missing deferred transfer metadata for WAR-relaxed state " + stateName);
+                    continue;
+                }
+                std::vector<OperationId> writeOps;
+                for (auto wNode : row.writers) {
+                    if (wNode >= schedule.nodes.size()) continue;
+                    if (wNode < cut.islandOfNode.size() && cut.islandOfNode[wNode] != ownerIsl)
+                        issues.emplace_back("W13-P2A: Writer outside owner island for WAR-relaxed state " + stateName);
+                    if (schedule.mtasks && s < cut.commitOwner.size() &&
+                        nodeLane[wNode] != cut.commitOwner[s])
+                        issues.emplace_back("W13-P2A: Writer lane disagrees with exclusive commitOwner for " + stateName);
+                    for (auto op : schedule.nodes[wNode].members)
+                        if (isWrite(graph.opKind(op)) && stateDeclaration(graph, op) == row.declaration)
+                            writeOps.push_back(op);
+                }
+                if (s >= cut.commitOwner.size() || cut.commitOwner[s] < islBegin || cut.commitOwner[s] >= islEnd)
+                    issues.emplace_back("W13-P2A: commitOwner out of owning island range for " + stateName);
+                if (entry->pending.empty()) {
+                    for (auto op : writeOps) {
+                        if (!shape.activity.transfers->logs.contains(op))
+                            issues.emplace_back("W13-P2A: Missing port replay log for WAR-relaxed array state " + stateName);
+                    }
+                } else {
+                    if (entry->single && writeOps.size() > 1) {
+                        const bool validMerged = row.writers.size() == 1 &&
+                            shape_detail::planMergedWrites(graph, schedule.nodes[row.writers.front()], shape)
+                                .contains(row.declaration);
+                        if (!validMerged)
+                            issues.emplace_back("W13-P2A: entry.single disagrees with merged-write lowering for " + stateName);
+                    }
+                    if (!entry->single) {
+                        for (auto op : writeOps) {
+                            if (!shape.activity.transfers->logs.contains(op))
+                                issues.emplace_back("W13-P2A: Missing multi-port scalar transfer log for " + stateName);
+                        }
+                    }
+                }
+            }
+            if (!row.nba.empty()) {
+                const auto stateName = graph.operationDisplayName(row.declaration);
+                if (s < cut.exported.size() && cut.exported[s])
+                    issues.emplace_back("W13-P2B: Exported hierarchical state illegally placed in LocalNba: " + stateName);
+                if (s < cut.commitKind.size() && cut.commitKind[s] != CommitKind::LocalNba)
+                    issues.emplace_back("W13-P2B: Hierarchical NBA state missing CommitKind::LocalNba: " + stateName);
+                const auto lane = hierLocalNbaOwnerLane(schedule, s);
+                if (lane < islBegin || lane >= islEnd)
+                    issues.emplace_back("W13-P2B: Hierarchical LocalNba owner lane outside owning island for " + stateName);
+            }
+        }
+    }
     if (schedule.mtasks && schedule.cacheGroups > 1) {
         const auto sparsePlan = buildSparseCommitPlan(graph, schedule);
         std::string err;

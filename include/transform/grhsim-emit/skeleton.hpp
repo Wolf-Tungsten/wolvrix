@@ -87,6 +87,7 @@ struct Skeleton {
     bool eventTwoLayer = false;
     bool stateCut = false;
     bool hierStateCut = false;
+    bool hasStateShadows = false;
     bool parallelNba = false;
     bool nbaAllRegisters = false;
     bool deferNegedge = false;

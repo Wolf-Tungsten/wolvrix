@@ -57,6 +57,7 @@ struct Node {
     std::size_t oversizedSemanticRoots = 0; // One oversized pre-pack cluster, or zero.
     std::optional<Event> snEvent = std::nullopt;
     std::vector<std::size_t> decodeFamilies; // EventTwoLayer only, in schedule family order.
+    std::uint32_t splitGroup = 0; // Wave 13 Pillar 1 anti-contraction split group ID (0 = unsplit).
 };
 
 struct Cones {
@@ -261,6 +262,50 @@ struct DemandPlan {
 };
 
 
+// Exclusive per-state commit classification (Phase-7 Hierarchical RepCut).
+enum class CommitKind : uint8_t {
+    LocalInPlace = 0, // Non-exported state updated in-place inside owning CCD during Phase 1.
+    LocalNba     = 1, // Non-exported state deferred to fused Phase-2 local NBA commit.
+    ExportScalar = 2, // Exported scalar: owner-lane pending + dirty_words -> Phase-2 compare+commit.
+    ExportArray  = 3, // Exported array: owner-lane grh_log_* + dirty_words -> Phase-2 port replay.
+};
+
+// Phase-8 authoritative decoupling of logical RepCut islands (I x B) from physical CCDs (P x L).
+// Invariants: I * B == P * L == simThreads, B divides L, and after canonical renumbering into
+// physical execution order: physicalCcdOfIsland[i] == (i * B) / L and globalLaneOf[i * B + b] == i * B + b.
+struct HierGeometry {
+    uint32_t logicalIslands = 0;       // I (e.g. 8 for 8x8, 16 for 16x4, 2 for 2x4)
+    uint32_t lanesPerIsland = 0;       // B (e.g. 8 for 8x8, 4 for 16x4 or 2x4)
+    uint32_t physicalCcds = 0;         // P (e.g. 8 for 64T, 4 for 32T, 1 for 8T)
+    uint32_t lanesPerPhysicalCcd = 0;  // L (e.g. 8 on EPYC Zen-4)
+    std::vector<uint32_t> physicalCcdOfIsland; // [I] -> physical CCD p in [0..P-1]
+    std::vector<uint32_t> globalLaneOf;        // [I*B] -> global lane t in [0..I*B-1]
+
+    bool valid() const noexcept {
+        return logicalIslands > 1 && lanesPerIsland > 0 &&
+               physicalCcds > 0 && lanesPerPhysicalCcd > 0 &&
+               logicalIslands * lanesPerIsland == physicalCcds * lanesPerPhysicalCcd &&
+               (lanesPerPhysicalCcd % lanesPerIsland == 0) &&
+               physicalCcdOfIsland.size() == logicalIslands &&
+               globalLaneOf.size() == static_cast<std::size_t>(logicalIslands) * lanesPerIsland;
+    }
+    uint32_t totalLanes() const noexcept { return logicalIslands * lanesPerIsland; }
+    uint32_t islandsPerPhysicalCcd() const noexcept {
+        return lanesPerIsland ? (lanesPerPhysicalCcd / lanesPerIsland) : 0u;
+    }
+    uint32_t physicalCcdOfLane(uint32_t globalLane) const noexcept {
+        return lanesPerPhysicalCcd ? (globalLane / lanesPerPhysicalCcd) : 0u;
+    }
+    uint32_t logicalIslandOfLane(uint32_t globalLane) const noexcept {
+        return lanesPerIsland ? (globalLane / lanesPerIsland) : 0u;
+    }
+};
+
+// Resolve requested Hierarchical RepCut geometry from environment (GRHSIM_HIER_REPCUT + optional
+// GRHSIM_HIER_ISLANDS). Returns std::nullopt when Hierarchical RepCut is disabled or inapplicable
+// (preserving 8T 1x8 golden path when GRHSIM_HIER_ISLANDS is unset).
+std::optional<HierGeometry> resolveHierGeometry(std::size_t simThreads, std::size_t physicalCcds);
+
 // Ownership is indexed by operation, then by box and declaration after packing.
 // A slice has exclusive write access to its state even when it migrates.
 struct StateCut {
@@ -269,6 +314,49 @@ struct StateCut {
     std::size_t sliceCount() const { return closure.size(); }
     std::vector<bool> exported;
     std::size_t exports = 0, copies = 0, remoteBits = 0, crossGroupBits = 0;
+
+    // Phase-7/8 Hierarchical RepCut fields (active iff hierarchical == true; 1-level StateCut leaves false).
+    // Strictly separates the ownership identities:
+    //   1. operation[op.index]   -> logical island id i in [0..islandCount-1]
+    //   2. islandOfNode[nodeId]  -> logical island id i in [0..islandCount-1]
+    //   3. commitOwner[stateIdx] -> global lane t in [0..I*B-1] owning ALL Phase-1 pending/log writes
+    //                               & Phase-2 commit for stateIdx (immutable across epochs!)
+    //   4. pullOwner of taskId   -> schedule.mtasks->tasks[taskId].thread (or P8D physical CL owner)
+    //   5. commitKind[stateIdx]  -> exclusive CommitKind (exported states excluded from LocalNba)
+    //   6. geometry              -> authoritative logical (I, B) vs physical (P, L) mapping!
+    bool hierarchical = false;
+    uint32_t islandCount = 0;    // == geometry.logicalIslands (I)
+    uint32_t lanesPerIsland = 0; // == geometry.lanesPerIsland (B)
+    HierGeometry geometry;
+    std::vector<uint32_t> islandOfNode;
+    std::vector<uint32_t> commitOwner;
+    std::vector<CommitKind> commitKind;
+    std::vector<uint8_t> exportHotBucket; // 0=hottest..4=coldest exported state bucket for dense CL packing
+    // Contiguous per-island task index range [islandTaskBegin[i], islandTaskEnd[i]) inside schedule.mtasks->tasks.
+    std::vector<uint32_t> islandTaskBegin;
+    std::vector<uint32_t> islandTaskEnd;
+
+    uint32_t physicalCcdCount() const noexcept {
+        return geometry.valid() ? geometry.physicalCcds : islandCount;
+    }
+    uint32_t lanesPerPhysicalCcd() const noexcept {
+        return geometry.valid() ? geometry.lanesPerPhysicalCcd : lanesPerIsland;
+    }
+    uint32_t physicalCcdOfIsland(uint32_t isl) const noexcept {
+        return (geometry.valid() && isl < geometry.physicalCcdOfIsland.size())
+            ? geometry.physicalCcdOfIsland[isl]
+            : isl;
+    }
+    uint32_t physicalCcdOfLane(uint32_t globalLane) const noexcept {
+        if (geometry.valid()) return geometry.physicalCcdOfLane(globalLane);
+        return lanesPerIsland ? (globalLane / lanesPerIsland) : 0u;
+    }
+    uint32_t transferOwner(std::size_t stateIdx) const {
+        return hierarchical ? commitOwner[stateIdx] : owner[stateIdx];
+    }
+    std::size_t transferWorkerCount() const {
+        return hierarchical ? static_cast<std::size_t>(islandCount) * lanesPerIsland : sliceCount();
+    }
 };
 
 struct Schedule {
@@ -401,7 +489,8 @@ SplitSharedMetrics splitSharedValues(core::Graph& graph, Schedule& schedule,
                                      std::optional<double> budget, guide::Model* model = nullptr, bool keepDeclared = true);
 std::size_t replicateClusterInputs(core::Graph& graph, Schedule& schedule, std::size_t threads,
                                    std::size_t budget, bool keepDeclared);
-void splitEventWriteData(core::Graph& graph, Schedule& schedule, double epsilon, std::size_t threads, bool keepDeclared = true);
+void splitEventWriteData(core::Graph& graph, Schedule& schedule, double epsilon, std::size_t threads,
+                         bool keepDeclared = true, guide::Model* model = nullptr);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
                     std::size_t threads, std::ostream* decisions = nullptr,
                     const guide::Model& model = {}, bool keepDeclared = true);

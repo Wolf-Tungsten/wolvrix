@@ -10,6 +10,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
+#include "transform/grhsim-progsynth/idiom-emit.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
@@ -48,17 +49,14 @@ std::string_view runtimeHeaderFor(const Skeleton& model)
 {
     if (model.cacheGroups != 2 || model.stateCut) return runtimeHeader;
     static const auto parallel = [] {
-        constexpr auto drain = runtimeHeader.find("    static void drain(");
-        constexpr auto newline = runtimeHeader.find('\n', drain);
         constexpr auto plan = runtimeHeader.find("class ComputePlan {");
         constexpr auto access = runtimeHeader.find("private:\n", plan);
         constexpr auto step = runtimeHeader.find("    struct Step {", access);
         constexpr auto end = runtimeHeader.find("    };", step);
-        static_assert(newline < plan && plan < access && access < step && step < end && end != std::string_view::npos);
+        static_assert(plan < access && access < step && step < end && end != std::string_view::npos);
         std::string header(runtimeHeader);
         header.insert(end, "        const std::uint8_t* source = nullptr;\n");
         header.replace(access, std::string_view("private:\n").size(), parallelSources);
-        header.insert(newline + 1, parallelShortDrain);
         return header;
     }();
     return parallel;
@@ -66,12 +64,14 @@ std::string_view runtimeHeaderFor(const Skeleton& model)
 
 std::string_view runtimeFor(const Skeleton& model)
 {
-    if (model.cacheGroups <= 1) return runtimeSource;
+    if (model.cacheGroups <= 1 || model.stateCut) return runtimeSource;
     const auto compose = [](bool prefetch) {
-        constexpr auto begin = runtimeSource.find("    using Progress =");
+        constexpr auto sched = runtimeSource.find("void ComputePlan::schedule(");
+        constexpr auto begin = runtimeSource.find("    using Progress =", sched);
         constexpr auto end = runtimeSource.find("    longest_ = 0;", begin);
         constexpr auto wait = runtimeSource.find("        while (cursor < step.end) {", end);
-        static_assert(begin < end && end < wait && wait != std::string_view::npos);
+        static_assert(sched != std::string_view::npos && sched < begin && begin < end && end < wait &&
+                      wait != std::string_view::npos);
         std::ostringstream out;
         out << runtimeSource.substr(0, begin) << parallelAssignment;
         indent(out, runtimeSource.substr(begin, end - begin));
@@ -524,6 +524,7 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
     out << "    void sync_observer() {" << (model.deferNegedge ? " flush_negedge(); " : "") << "}\n";
     if (model.snapshot)
         out << "    void snapshot(const std::function<void(void*, std::size_t)>& transfer, bool loading);\n";
+    out << "    std::size_t grh_mapped_bytes_ = 0;\n";
     out << "};\n";
 }
 
@@ -541,6 +542,8 @@ std::uint64_t snapshotIdentity(const Skeleton& model)
     add(std::to_string(model.cacheGroups));
     add(runtimeHeaderFor(model));
     add(runtimeFor(model));
+    add(progsynth::kProgsynthRuntimeHeader);
+    add(progsynth::kProgsynthRuntimeSource);
     for (const auto& field : model.publicMembers) add(field);
     for (const auto& field : model.privateMembers) add(field);
     for (const auto& field : model.snapshotFields) add(field);
@@ -567,7 +570,9 @@ void renderSnapshot(std::ostream& out, const Skeleton& model)
     out << "    GrhSnapshotArchive archive(transfer, loading, UINT64_C(" << snapshotIdentity(model) << "), sizeof(Impl));\n"
         << "    runtime_.snapshot(archive);\n";
     for (const auto& field : model.snapshotFields) out << "    archive.field(" << field << ");\n";
-    out << "    archive.finish();\n}\n"
+    out << "    archive.finish();\n";
+    if (model.hasStateShadows) out << "    if (loading) sync_shadows();\n";
+    out << "}\n"
         << "\nvoid " << prefix << "save_snapshot(const std::function<void(void*, std::size_t)>& write) const\n"
         << "{\n    impl_->snapshot(write, false);\n}\n"
         << "\nvoid " << prefix << "load_snapshot(const std::function<void(void*, std::size_t)>& read)\n"
@@ -674,8 +679,9 @@ void renderBackdoor(std::ostream& out, const Skeleton& model)
 
 void renderApi(std::ostream& out, const Skeleton& model, std::string_view internal)
 {
-    out << "#include \"" << internal << "\"\n\n#include <new>\n";
-    if (model.dynamicCounts) out << "#include <charconv>\n#include <cstdlib>\n";
+    out << "#include \"" << internal << "\"\n\n#include <cstdint>\n#include <cstdlib>\n#include <limits>\n#include <new>\n"
+        << "#if defined(__linux__)\n#include <sys/mman.h>\n#endif\n";
+    if (model.dynamicCounts) out << "#include <charconv>\n";
     if (model.backdoor) out << "#include <variant>\n";
     out << '\n';
     const auto prefix = model.className + "::";
@@ -688,12 +694,45 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "    };\n"
         << "    constexpr auto alignment = std::align_val_t{alignof(Impl)};\n"
         << "    constexpr bool overAligned = alignof(Impl) > __STDCPP_DEFAULT_NEW_ALIGNMENT__;\n"
-        << "    void* storage = overAligned\n"
-        << "        ? ::operator new(sizeof(Impl), alignment)\n"
-        << "        : ::operator new(sizeof(Impl));\n"
+        << "    void* storage = nullptr;\n"
+        << "    std::size_t mappedBytes = 0;\n"
+        << "#if defined(__linux__)\n"
+        << "    constexpr std::size_t huge = std::size_t{2} << 20;\n"
+        << "    if (sizeof(Impl) >= huge && !std::getenv(\"GRHSIM_NO_HUGEPAGE\")) {\n"
+        << "        const std::size_t alignedSize = ((sizeof(Impl) + huge - 1) / huge) * huge;\n"
+        << "        if (alignedSize >= sizeof(Impl) && alignedSize <= std::numeric_limits<std::size_t>::max() - huge) {\n"
+        << "            void* raw = ::mmap(nullptr, alignedSize + huge, PROT_READ | PROT_WRITE,\n"
+        << "                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+        << "            if (raw != MAP_FAILED) {\n"
+        << "                const auto base = reinterpret_cast<std::uintptr_t>(raw);\n"
+        << "                const auto aligned = (base + huge - 1) & ~(huge - 1);\n"
+        << "                if (aligned > base) ::munmap(raw, aligned - base);\n"
+        << "                const auto tail = (base + alignedSize + huge) - (aligned + alignedSize);\n"
+        << "                if (tail > 0) ::munmap(reinterpret_cast<void*>(aligned + alignedSize), tail);\n"
+        << "                storage = reinterpret_cast<void*>(aligned);\n"
+        << "                mappedBytes = alignedSize;\n"
+        << "                ::madvise(storage, mappedBytes, MADV_HUGEPAGE);\n"
+        << "            }\n"
+        << "        }\n"
+        << "    }\n"
+        << "#endif\n"
+        << "    if (!storage) {\n"
+        << "        storage = overAligned\n"
+        << "            ? ::operator new(sizeof(Impl), alignment)\n"
+        << "            : ::operator new(sizeof(Impl));\n"
+        << "    }\n"
         << "    try {\n"
-        << "        impl_.reset(construct(storage, *this));\n"
+        << "        auto* ptr = construct(storage, *this);\n"
+        << "        ptr->grh_mapped_bytes_ = mappedBytes;\n";
+    if (model.hasStateShadows) out << "        ptr->init_shadow_pools();\n";
+    out << "        impl_.reset(ptr);\n"
         << "    } catch (...) {\n"
+        << "#if defined(__linux__)\n"
+        << "        if (mappedBytes) {\n"
+        << "            ::munmap(storage, mappedBytes);\n"
+        << "            throw;\n"
+        << "        }\n"
+        << "#endif\n"
         << "        if constexpr (overAligned) {\n"
         << "            ::operator delete(storage, alignment);\n"
         << "        } else {\n"
@@ -701,26 +740,39 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "        }\n"
         << "        throw;\n"
         << "    }\n}\n"
-        << prefix << '~' << model.className << "()";
+        << prefix << '~' << model.className << "()\n{\n";
     if (model.dynamicCounts) {
-        out << R"cpp(
-{
-    impl_->saveDynamicCounts(".latest.bin");
-    if (!impl_->grh_count_path_.empty()) {
-        std::fprintf(stderr, "GRHSIM_DISPATCH scanned_words=%llu nonempty_words=%llu eligible_words=%llu "
-                             "event_blocks=%llu event_total=%llu\n",
-                     static_cast<unsigned long long>(impl_->grh_count_scanned_words_),
-                     static_cast<unsigned long long>(impl_->grh_count_nonempty_words_),
-                     static_cast<unsigned long long>(impl_->grh_count_eligible_words_),
-                     static_cast<unsigned long long>(impl_->grh_count_event_blocks_),
-                     static_cast<unsigned long long>(impl_->grh_count_event_total_));
+        out << R"cpp(    if (impl_) {
+        impl_->saveDynamicCounts(".latest.bin");
+        if (!impl_->grh_count_path_.empty()) {
+            std::fprintf(stderr, "GRHSIM_DISPATCH scanned_words=%llu nonempty_words=%llu eligible_words=%llu "
+                                 "event_blocks=%llu event_total=%llu\n",
+                         static_cast<unsigned long long>(impl_->grh_count_scanned_words_),
+                         static_cast<unsigned long long>(impl_->grh_count_nonempty_words_),
+                         static_cast<unsigned long long>(impl_->grh_count_eligible_words_),
+                         static_cast<unsigned long long>(impl_->grh_count_event_blocks_),
+                         static_cast<unsigned long long>(impl_->grh_count_event_total_));
+        }
     }
-}
 )cpp";
-        renderDynamicCounts(out, model);
-    } else {
-        out << " = default;\n";
     }
+    out << "    if (auto* ptr = impl_.release()) {\n"
+        << "        const auto mappedBytes = ptr->grh_mapped_bytes_;\n"
+        << "        ptr->~Impl();\n"
+        << "#if defined(__linux__)\n"
+        << "        if (mappedBytes) {\n"
+        << "            ::munmap(ptr, mappedBytes);\n"
+        << "            return;\n"
+        << "        }\n"
+        << "#endif\n"
+        << "        constexpr auto alignment = std::align_val_t{alignof(Impl)};\n"
+        << "        if constexpr (alignof(Impl) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {\n"
+        << "            ::operator delete(ptr, alignment);\n"
+        << "        } else {\n"
+        << "            ::operator delete(ptr);\n"
+        << "        }\n"
+        << "    }\n}\n";
+    if (model.dynamicCounts) renderDynamicCounts(out, model);
     for (const auto& function : model.functions) {
         if (!function.isPublic) continue;
         out << '\n';
@@ -1080,12 +1132,20 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
         out << "#define GRHSIM_SIM_GROUPS " << model.cacheGroups << "\n";
         out << "#define GRHSIM_SIM_GROUP_CORES " << model.simThreads / model.cacheGroups << "\n";
         out << "#define GRHSIM_SIM_THREADS " << model.simThreads << "\n";
+        out << "#define GRHSIM_HIER_ISLANDS "
+            << (model.hierIslands ? model.hierIslands : model.cacheGroups) << "\n";
+        out << "#define GRHSIM_HIER_ISLAND_LANES "
+            << (model.hierIslandLanes ? model.hierIslandLanes : (model.simThreads / model.cacheGroups)) << "\n";
+        const bool enableSparseCommit = std::ranges::any_of(model.privateMembers, [](const std::string& m) {
+            return m.find("commit_state_") != std::string::npos;
+        });
+        out << "#define GRHSIM_ENABLE_SPARSE_COMMIT " << (enableSparseCommit ? 1 : 0) << "\n";
         if (model.cacheGroups > 1 || model.stateCut)
             out << "#if defined(__ELF__) && defined(__GNUC__)\n"
                    "#define GRHSIM_GROUP_TEXT(g) [[gnu::section(\".text.grhsim.\" #g)]]\n"
                    "#else\n#define GRHSIM_GROUP_TEXT(g)\n#endif\n";
         if (model.snapshot) headerText.insert(headerText.find("    void beginEval();"), snapshotRuntimeMethod);
-        out << headerText;
+        out << headerText << '\n' << progsynth::kProgsynthRuntimeHeader << '\n';
         if (model.waveform && std::getenv("WOLVRIX_GRHSIM_DEEP_TRACE")) {
             constexpr auto pos = waveformRuntimeHeader.find("    struct Pool {");
             static_assert(pos != std::string_view::npos);
@@ -1134,7 +1194,8 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
             source.path = model.fileStem + "_runtime.cpp";
             writeFile(output, source, [&](auto& out) {
                 out << "#include \"" << runtime << "\"\n"
-                    << runtimeFor(model);
+                    << runtimeFor(model) << '\n'
+                    << progsynth::kProgsynthRuntimeSource << '\n';
             });
         } else {
             source.path = model.fileStem + "_api.cpp";

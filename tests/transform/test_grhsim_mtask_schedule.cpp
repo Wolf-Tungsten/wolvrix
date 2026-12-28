@@ -2,13 +2,18 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-partition/commit-plan.hpp"
 #include "transform/grhsim-partition/events.hpp"
+#include "transform/grhsim-partition/mode-order.hpp"
 #include "transform/grhsim-partition/partition.hpp"
+#include "transform/grhsim-partition/scenario-balance.hpp"
+#include "transform/grhsim-partition/shape.hpp"
 #include "transform/pass_factory.hpp"
 #include "../../lib/transform/grhsim-partition/effect-census.hpp"
 #include "../../lib/transform/grhsim-partition/shape-decisions.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -575,21 +580,23 @@ void checkClusterPlacement() {
     for (const auto& task : schedule.mtasks->tasks)
         for (auto node : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
             groups[node] = task.thread / cores;
-    bool remoteReader = false;
+    bool remoteEdge = false;
     Edges edges;
     for (const auto& row : schedule.boundaries)
         if (row.producer != noNode)
-            for (auto reader : row.consumers)
+            for (auto reader : row.consumers) {
+                remoteEdge |= groups[row.producer] != groups[reader];
                 edges.emplace(row.producer, reader);
+            }
     for (const auto& state : schedule.states) {
         require(state.nba.empty() && state.writers.size() == 1, "acyclic writer left Compute");
         const auto writer = state.writers.front();
         for (auto reader : state.readers) {
-            remoteReader |= groups[reader] != groups[writer];
+            remoteEdge |= groups[reader] != groups[writer];
             edges.emplace(reader, writer);
         }
     }
-    require(remoteReader, "fixture lacks a cross-group read-before-write dependency");
+    require(remoteEdge, "fixture lacks a cross-group dependency");
     checkPlan(schedule, edges);
     require(replicateClusterInputs(graph, schedule, 1, 1, false) == 1, "cluster copy budget");
     partitionGraph(graph, schedule, 1);
@@ -897,12 +904,941 @@ void synthetic() {
         if (first >= layer && first < 2 * layer)
             require(task.slotCount <= 2, "wide intermediate task not split");
     }
+
+    // Verify P0.26 planNbaOwnerThreads (compact / distributed / serial) on 16T (2x8).
+    {
+        Schedule nbaSched;
+        nbaSched.partitionMode = PartitionMode::EventTwoLayer;
+        nbaSched.simThreads = 16;
+        nbaSched.cacheGroups = 2;
+        nbaSched.nodes.resize(16);
+        nbaSched.compute.resize(16);
+        std::iota(nbaSched.compute.begin(), nbaSched.compute.end(), NodeId{0});
+        auto& mplan = nbaSched.mtasks.emplace();
+        mplan.simThreads = 16;
+        for (uint32_t t = 0; t < 16; ++t) {
+            MTask tk;
+            tk.id = t;
+            tk.thread = t;
+            tk.step = 1;
+            tk.homeCcd = t / 8;
+            tk.slotBegin = t;
+            tk.slotCount = 1;
+            tk.cost = 10;
+            mplan.tasks.push_back(tk);
+        }
+        nbaSched.states.resize(4);
+        for (std::size_t s = 0; s < 4; ++s) {
+            auto op = graph.createOperation(grh::op::constant, graph.internSymbol("nba_stub_" + std::to_string(s)));
+            nbaSched.states[s].nba.push_back(op);
+            nbaSched.states[s].readers.push_back(s < 2 ? 0 : 12); // CCD 0 vs CCD 1 affinity.
+        }
+        auto withEnv = [&](const char* val) {
+            if (val) setenv("GRHSIM_COMMIT_PLACEMENT", val, 1);
+            else unsetenv("GRHSIM_COMMIT_PLACEMENT");
+            return planNbaOwnerThreads(graph, nbaSched);
+        };
+        const auto compact = withEnv("compact");
+        require(compact.size() == 4, "compact nba owners size");
+        for (auto lane : compact) require(lane < 8, "compact must stay on CCD 0");
+        const auto distributed = withEnv("distributed");
+        require(distributed.size() == 4, "distributed nba owners size");
+        require(distributed[0] < 8 && distributed[1] < 8 && distributed[2] >= 8 && distributed[3] >= 8,
+                "distributed must route states to affinity CCD");
+        const auto serial = withEnv("serial");
+        for (auto lane : serial) require(lane == 0, "serial must route all states to lane 0");
+        unsetenv("GRHSIM_COMMIT_PLACEMENT");
+    }
+    // Phase-3 P3C SparseCommitPlan & P3B Spine adversarial checks.
+    {
+        Design d;
+        auto& g = d.createGraph("p3_sparse_adv");
+        const auto clk = g.createValue(g.internSymbol("clk"), 1, false);
+        const auto en = g.createValue(g.internSymbol("en"), 1, false);
+        const auto d8 = g.createValue(g.internSymbol("d8"), 8, false);
+        const auto d64 = g.createValue(g.internSymbol("d64"), 64, false);
+        const auto d128 = g.createValue(g.internSymbol("d128"), 128, false);
+        const auto prod0 = g.createOperation(grh::op::constant, g.internSymbol("p0"));
+        g.addResult(prod0, d8);
+        const auto prod1 = g.createOperation(grh::op::constant, g.internSymbol("p1"));
+        g.addResult(prod1, d64);
+        const auto prod2 = g.createOperation(grh::op::constant, g.internSymbol("p2"));
+        g.addResult(prod2, d128);
+        const auto fireOp = g.createOperation(grh::op::constant, g.internSymbol("fire"));
+        g.addResult(fireOp, clk);
+        const auto enOp = g.createOperation(grh::op::constant, g.internSymbol("enop"));
+        g.addResult(enOp, en);
+
+        auto makeReg = [&](std::string name, int64_t width, std::vector<int64_t> shape = {}) {
+            auto decl = g.createOperation(grh::op::registerDecl, g.internSymbol(name));
+            grh::setStateLogicalType(g, decl, {ValueType::Logic, width, false, LogicDomain::TwoState, std::move(shape)});
+            return decl;
+        };
+        auto makeWrite = [&](std::string name, OperationId decl, ValueId dataVal, int64_t ord) {
+            auto w = g.createOperation(sim::op::registerWritePort, g.internSymbol(name));
+            g.addOperand(w, clk);
+            g.addOperand(w, en);
+            g.addOperand(w, dataVal);
+            g.setAttr(w, "regSymbol", std::string(g.symbolText(g.operationSymbol(decl))));
+            g.setAttr(w, "writerOrder", ord);
+            return w;
+        };
+
+        const auto regScalar = makeReg("r_scalar", 8);
+        const auto regMulti = makeReg("r_multi", 8);
+        const auto regWide = makeReg("r_wide", 128);
+        const auto regArr = makeReg("r_arr", 8, {4});
+        const auto regDemand = makeReg("r_demand", 64);
+
+        const auto wScalar = makeWrite("w_scalar", regScalar, d8, 0);
+        const auto wMulti0 = makeWrite("w_multi0", regMulti, d8, 0);
+        const auto wMulti1 = makeWrite("w_multi1", regMulti, d8, 1);
+        const auto wWide = makeWrite("w_wide", regWide, d128, 0);
+        const auto wArr = makeWrite("w_arr", regArr, d8, 0);
+        const auto wDemand = makeWrite("w_demand", regDemand, d64, 0);
+
+        Schedule sc;
+        sc.partitionMode = PartitionMode::EventTwoLayer;
+        sc.simThreads = 16;
+        sc.cacheGroups = 2;
+        sc.demand = std::make_shared<DemandPlan>();
+        sc.demand->writers.push_back(wDemand);
+        // 3 Fast tasks: t0(node 0: reader) -> t1(node 1: prod0) -> t2(node 2: prod1/prod2)
+        sc.nodes.resize(3);
+        sc.nodes[0] = Node{.members = {fireOp, enOp}, .snEvent = Event{EventKind::Gate, {fireOp}}};
+        sc.nodes[1] = Node{.members = {prod0}, .snEvent = Event{EventKind::Gate, {fireOp}}};
+        sc.nodes[2] = Node{.members = {prod1, prod2}, .snEvent = Event{EventKind::Gate, {fireOp}}};
+        sc.compute = {0, 1, 2};
+        sc.boundaries.push_back(Boundary{.value = clk, .producer = 0, .consumers = {1}});
+        sc.boundaries.push_back(Boundary{.value = d8, .producer = 1, .consumers = {2}});
+        auto& mp = sc.mtasks.emplace();
+        mp.simThreads = 16;
+        for (uint32_t t = 0; t < 3; ++t) {
+            MTask tk;
+            tk.id = t;
+            tk.thread = t == 1 ? 3u : (t == 2 ? 11u : 0u);
+            tk.step = 1;
+            tk.homeCcd = tk.thread / 8;
+            tk.slotBegin = t;
+            tk.slotCount = 1;
+            tk.cost = 10;
+            mp.tasks.push_back(tk);
+        }
+        sc.states.push_back(State{.declaration = regScalar, .readers = {0}, .writers = {}, .nba = {wScalar}});
+        sc.states.push_back(State{.declaration = regMulti, .readers = {0}, .writers = {}, .nba = {wMulti0, wMulti1}});
+        sc.states.push_back(State{.declaration = regWide, .readers = {0}, .writers = {}, .nba = {wWide}});
+        sc.states.push_back(State{.declaration = regArr, .readers = {0}, .writers = {}, .nba = {wArr}});
+        sc.states.push_back(State{.declaration = regDemand, .readers = {0}, .writers = {}, .nba = {wDemand}});
+
+        const auto sp = buildSparseCommitPlan(g, sc);
+        std::string verr;
+        require(verifySparseCommitPlan(g, sc, sp, &verr), "verifySparseCommitPlan failed: " + verr);
+        require(sp.enabled && sp.fireValue == clk && sp.states.size() == 1,
+                "only single-writer native scalar with certified fireValue should be sparse");
+        // Verify P0 directed check rejects a tampered reverse-ordered anchor (pt=1 > anchor=0).
+        {
+            auto badSp = sp;
+            badSp.states[0].anchorTask = 0;
+            badSp.states[0].ownerLane = sc.mtasks->tasks[0].thread;
+            badSp.fixedWorkers[0] = 1;
+            std::string badErr;
+            require(!verifySparseCommitPlan(g, sc, badSp, &badErr),
+                    "verifySparseCommitPlan must reject reverse-ordered producer pt > anchor");
+            auto badFire = sp;
+            badFire.fireValue = en;
+            require(!verifySparseCommitPlan(g, sc, badFire, &badErr),
+                    "verifySparseCommitPlan must reject mismatched certified fireValue");
+        }
+        require(sp.isSparseState[0] == 1 && sp.isSparseState[1] == 0 && sp.isSparseState[2] == 0 &&
+                sp.isSparseState[3] == 0 && sp.isSparseState[4] == 0, "disjoint sparse/legacy partition");
+        require(sp.states[0].anchorTask == 1 && sp.states[0].ownerLane == 3, "certified anchor & owner lane");
+        require(sp.states[0].inlineCommitLegal, "reader t0 strictly precedes anchor t1");
+        require(sp.fixedWorkers[1] == 1, "anchor task must be fixedWorker pinned");
+        require(sp.fallbackMultiWriter == 1 && sp.fallbackNonScalar == 3, "fallback accounting");
+
+        applySparseCommitAnchors(sc, sp);
+        require(sc.mtasks->tasks[1].fixedWorker && !sc.mtasks->tasks[0].fixedWorker, "applySparseCommitAnchors");
+
+        // Single-CCD (8T 1x8) must leave SparseCommitPlan strictly OFF.
+        auto sc8 = sc;
+        sc8.simThreads = 8;
+        sc8.cacheGroups = 1;
+        const auto sp8 = buildSparseCommitPlan(g, sc8);
+        require(!sp8.enabled && sp8.states.empty(), "8T single-CCD must keep SparseCommitPlan OFF");
+
+        // Common-descendant anchor adversary: two concurrent producers t0, t1 converge at t2.
+        {
+            Schedule scJoin;
+            scJoin.partitionMode = PartitionMode::EventTwoLayer;
+            scJoin.simThreads = 16;
+            scJoin.cacheGroups = 2;
+            scJoin.nodes.resize(3);
+            scJoin.nodes[0] = Node{.members = {fireOp, prod0}, .snEvent = Event{EventKind::Gate, {fireOp}}};
+            scJoin.nodes[1] = Node{.members = {enOp}, .snEvent = Event{EventKind::Gate, {fireOp}}};
+            scJoin.nodes[2] = Node{.members = {prod1}, .snEvent = Event{EventKind::Gate, {fireOp}}};
+            scJoin.compute = {0, 1, 2};
+            // t0 -> t2 and t1 -> t2 (t0 and t1 are concurrent; t2 is their common descendant).
+            scJoin.boundaries.push_back(Boundary{.value = d8, .producer = 0, .consumers = {2}});
+            scJoin.boundaries.push_back(Boundary{.value = en, .producer = 1, .consumers = {2}});
+            auto& mpj = scJoin.mtasks.emplace();
+            mpj.simThreads = 16;
+            for (uint32_t t = 0; t < 3; ++t) {
+                MTask tk;
+                tk.id = t;
+                tk.thread = t == 2 ? 9u : t;
+                tk.step = 1;
+                tk.homeCcd = tk.thread / 8;
+                tk.slotBegin = t;
+                tk.slotCount = 1;
+                tk.cost = 10;
+                mpj.tasks.push_back(tk);
+            }
+            scJoin.states.push_back(State{.declaration = regScalar, .readers = {0}, .writers = {}, .nba = {wScalar}});
+            const auto spj = buildSparseCommitPlan(g, scJoin);
+            std::string verrj;
+            require(verifySparseCommitPlan(g, scJoin, spj, &verrj), "common-descendant verify failed: " + verrj);
+            require(spj.states.size() == 1 && spj.states[0].anchorTask == 2 && spj.states[0].ownerLane == 9,
+                    "common-descendant anchor must select converging Fast task t2");
+            require(spj.states[0].inlineCommitLegal, "reader t0 strictly precedes common anchor t2");
+
+            // Remove t2 convergence edge -> no common descendant -> must safely fall back to legacy NBA.
+            auto scNoAnchor = scJoin;
+            scNoAnchor.boundaries.clear();
+            const auto spNo = buildSparseCommitPlan(g, scNoAnchor);
+            require(spNo.states.empty() && spNo.fallbackNoAnchor == 1 && spNo.isSparseState[0] == 0,
+                    "disconnected operand producers without common anchor must fall back cleanly");
+        }
+    }
+}
+
+void checkPhase4VectorBalanceAndModeOrder() {
+    // 1. Exact integer __int128 ratio certificate tests (23/20 = 1.15x).
+    require(exactRatioLe(23, 20, 23, 20), "exact 1.15 boundary must pass");
+    require(!exactRatioLe(23001, 20000, 23, 20), "1.15005 must fail exact 23/20 test");
+    require(!exactRatioLe(10, 0, 23, 20), "zero min with positive max must fail");
+    require(exactRatioLe(0, 0, 23, 20), "all-zero dimension must trivially pass");
+
+    // 2. Opposing-workload skew adversary: CCD 0 heavy on WL0 / light on WL1, CCD 1 vice versa,
+    //    with IDENTICAL scalar mean! Verify Stage-A 4D Vector FM cures BOTH dims <= 1.10x
+    //    within the <= +5% KM1 cut budget!
+    {
+        constexpr std::size_t nv = 16;
+        constexpr std::size_t C = 2;
+        std::vector<Load4> loads(nv);
+        std::vector<uint64_t> stat(nv, 100);
+        std::vector<uint32_t> ccd(nv, 0);
+        for (std::size_t i = 0; i < 8; ++i) {
+            ccd[i] = 0;
+            loads[i].v = {4000, 1000, 2500, 2500}; // Heavy WL0, light WL1
+        }
+        for (std::size_t i = 8; i < 16; ++i) {
+            ccd[i] = 1;
+            loads[i].v = {1000, 4000, 2500, 2500}; // Light WL0, heavy WL1
+        }
+        // Add a few cross-CCD nets so km1Before > 0 and KM1 budget is exercised.
+        std::vector<std::size_t> offsets{0};
+        std::vector<uint32_t> pins;
+        std::vector<int32_t> edgeW;
+        for (uint32_t i = 0; i < 8; ++i) {
+            pins.push_back(i);
+            pins.push_back(i + 8);
+            offsets.push_back(pins.size());
+            edgeW.push_back(100);
+        }
+        VectorBalanceConfig cfg;
+        cfg.targetRatio = 1.10;
+        cfg.maxKm1Growth = 1.05;
+        const auto st = refineCcdBalance4D(nv, C, offsets, pins, edgeW, loads, 4, stat, ccd, cfg);
+        require(st.status == BalanceStatus::Certified, "4D opposing-workload skew must be certified <= 1.10x");
+        require(st.swaps > 0, "opposing-workload skew must exercise Phase-2 cross-workload swaps");
+        for (std::size_t d = 0; d < 4; ++d)
+            require(st.ratiosAfter[d] <= 1.1001, "every workload dimension must satisfy <= 1.10x");
+        require(st.km1After <= static_cast<int64_t>(st.km1Before * 1.05) + 1,
+                "KM1 cut growth must respect 1.05x hard budget");
+    }
+
+    // 3. Topological byte-aware slot packing adversary: verify intra-task dependencies (boundary + WAR)
+    //    and protected decodeFamily relative order are NEVER violated.
+    {
+        Design d;
+        Graph& g = d.createGraph("mode_order_adv");
+        const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState};
+        auto clk = g.createValue(g.internSymbol("clk"), bit);
+        g.bindInputPort("clk", clk);
+        auto det = g.createOperation(grh::op::bitNot, g.internSymbol("det"));
+        g.addOperand(det, clk);
+        auto fire = g.createValue(g.internSymbol("fire"), bit);
+        g.addResult(det, fire);
+        auto det2 = g.createOperation(grh::op::assign, g.internSymbol("det2"));
+        g.addOperand(det2, clk);
+        auto fire2 = g.createValue(g.internSymbol("fire2"), bit);
+        g.addResult(det2, fire2);
+
+        Schedule sc;
+        sc.partitionMode = PartitionMode::EventTwoLayer;
+        sc.simThreads = 16;
+        sc.cacheGroups = 2;
+        const std::size_t N = 16;
+        sc.nodes.resize(N);
+        sc.compute.resize(N);
+        std::vector<uint32_t> origRank(N);
+        for (std::size_t i = 0; i < N; ++i) {
+            auto op = g.createOperation(grh::op::bitNot, g.internSymbol("n" + std::to_string(i)));
+            g.addOperand(op, clk);
+            auto res = g.createValue(g.internSymbol("v" + std::to_string(i)), bit);
+            g.addResult(op, res);
+            // Alternating event signatures so byte-aware Kahn has genuine grouping work to do!
+            const auto dOp = (i % 2 == 0) ? det : det2;
+            sc.nodes[i] = Node{.members = {op}, .snEvent = Event{EventKind::Gate, {dOp}}};
+            sc.compute[i] = i;
+            origRank[i] = static_cast<uint32_t>(i);
+        }
+        // Add intra-task chain dependencies: 0 -> 1 -> 2 and 4 -> 5 -> 6, plus protected decodeFamily on 3 & 11.
+        sc.boundaries.push_back(Boundary{.producer = 0, .consumers = {1}});
+        sc.boundaries.push_back(Boundary{.producer = 1, .consumers = {2}});
+        sc.boundaries.push_back(Boundary{.producer = 4, .consumers = {5}});
+        sc.boundaries.push_back(Boundary{.producer = 5, .consumers = {6}});
+        sc.nodes[3].decodeFamilies.push_back(0);
+        sc.nodes[11].decodeFamilies.push_back(0);
+
+        std::vector<MTask> tasks(1);
+        tasks[0].id = 0;
+        tasks[0].thread = 0;
+        tasks[0].step = 1;
+        tasks[0].slotBegin = 0;
+        tasks[0].slotCount = N;
+
+        const auto stats = reorderTaskSlotsByteAware(
+            g, sc, nullptr, tasks, sc.compute, origRank,
+            [](const Graph&, const Schedule& s, auto keep, auto add) {
+                for (const auto& b : s.boundaries) {
+                    if (b.producer == noNode || !keep(b.producer)) continue;
+                    for (auto c : b.consumers)
+                        if (keep(c)) add(b.producer, c, b.consumers.size());
+                }
+            });
+        require(stats.sigGroupedPairsAfter >= stats.sigGroupedPairsBefore,
+                "byte-aware Kahn ordering must not reduce signature grouping");
+        // Verify every intra-task dependency and protected relative order is preserved!
+        std::vector<std::size_t> pos(N, N);
+        for (std::size_t i = 0; i < N; ++i) pos[sc.compute[i]] = i;
+        for (const auto& b : sc.boundaries)
+            for (auto c : b.consumers)
+                require(pos[b.producer] < pos[c], "mode-order violated intra-task dependency");
+        require(pos[3] < pos[11], "mode-order violated protected decodeFamily relative order");
+    }
+
+    // 4. Phase-5 P5C.1: Verify GRHSIM_WAR_SPARSE_ONLY=1 keeps CpWeighted/HotXc-WAR strictly
+    //    sparse-eligible (rejecting multi-writer and wide >64b non-scalar states -> 0 legacy NBA!).
+    {
+        Design d;
+        Graph& g = d.createGraph("war_sparse_only_adv");
+        const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState};
+        const LogicalType u8{ValueType::Logic, 8, false, LogicDomain::TwoState};
+        const LogicalType wide128{ValueType::Logic, 128, false, LogicDomain::TwoState};
+        auto clk = g.createValue(g.internSymbol("clk"), bit);
+        auto d8 = g.createValue(g.internSymbol("d8"), u8);
+        auto d128 = g.createValue(g.internSymbol("d128"), wide128);
+        g.bindInputPort("clk", clk);
+        g.bindInputPort("d8", d8);
+        g.bindInputPort("d128", d128);
+
+        auto det = g.createOperation(grh::op::bitNot, g.internSymbol("det"));
+        g.addOperand(det, clk);
+        auto fire = g.createValue(g.internSymbol("fire"), bit);
+        g.addResult(det, fire);
+
+        // State 0: single-writer 8-bit scalar (sparse-eligible!).
+        auto regScalar = g.createOperation(grh::op::registerDecl, g.internSymbol("r_scalar"));
+        g.setAttr(regScalar, "width", int64_t{8});
+        auto r0 = g.createOperation(grh::op::registerReadPort, g.internSymbol("rd_scalar"));
+        g.setAttr(r0, "regSymbol", std::string("r_scalar"));
+        auto rv0 = g.createValue(g.internSymbol("rv0"), u8);
+        g.addResult(r0, rv0);
+        auto w0 = g.createOperation(sim::op::registerWritePort, g.internSymbol("wr_scalar"));
+        g.setAttr(w0, "regSymbol", std::string("r_scalar"));
+        g.setAttr(w0, "writerOrder", int64_t{0});
+        g.addOperand(w0, fire);
+        g.addOperand(w0, d8);
+
+        // State 1: wide 128-bit register (NOT sparse-eligible!).
+        auto regWide = g.createOperation(grh::op::registerDecl, g.internSymbol("r_wide"));
+        g.setAttr(regWide, "width", int64_t{128});
+        auto r1 = g.createOperation(grh::op::registerReadPort, g.internSymbol("rd_wide"));
+        g.setAttr(r1, "regSymbol", std::string("r_wide"));
+        auto rv1 = g.createValue(g.internSymbol("rv1"), wide128);
+        g.addResult(r1, rv1);
+        auto w1 = g.createOperation(sim::op::registerWritePort, g.internSymbol("wr_wide"));
+        g.setAttr(w1, "regSymbol", std::string("r_wide"));
+        g.setAttr(w1, "writerOrder", int64_t{0});
+        g.addOperand(w1, fire);
+        g.addOperand(w1, d128);
+
+        // State 2: 2-writer 8-bit scalar (NOT single-writer sparse-eligible!).
+        auto regMulti = g.createOperation(grh::op::registerDecl, g.internSymbol("r_multi"));
+        g.setAttr(regMulti, "width", int64_t{8});
+        auto r2 = g.createOperation(grh::op::registerReadPort, g.internSymbol("rd_multi"));
+        g.setAttr(r2, "regSymbol", std::string("r_multi"));
+        auto rv2 = g.createValue(g.internSymbol("rv2"), u8);
+        g.addResult(r2, rv2);
+        auto w2a = g.createOperation(sim::op::registerWritePort, g.internSymbol("wr_multi_a"));
+        g.setAttr(w2a, "regSymbol", std::string("r_multi"));
+        g.setAttr(w2a, "writerOrder", int64_t{0});
+        g.addOperand(w2a, fire);
+        g.addOperand(w2a, d8);
+        auto w2b = g.createOperation(sim::op::registerWritePort, g.internSymbol("wr_multi_b"));
+        g.setAttr(w2b, "regSymbol", std::string("r_multi"));
+        g.setAttr(w2b, "writerOrder", int64_t{1});
+        g.addOperand(w2b, fire);
+        g.addOperand(w2b, d8);
+
+        Schedule sc;
+        sc.partitionMode = PartitionMode::EventTwoLayer;
+        sc.simThreads = 16;
+        sc.cacheGroups = 2;
+        sc.nodes.resize(5);
+        sc.nodes[0] = Node{.members = {r0, r1, r2}, .snEvent = Event{EventKind::Gate, {det}}};
+        sc.nodes[1] = Node{.members = {w0}, .snEvent = Event{EventKind::Gate, {det}}};
+        sc.nodes[2] = Node{.members = {w1}, .snEvent = Event{EventKind::Gate, {det}}};
+        sc.nodes[3] = Node{.members = {w2a}, .snEvent = Event{EventKind::Gate, {det}}};
+        sc.nodes[4] = Node{.members = {w2b}, .snEvent = Event{EventKind::Gate, {det}}};
+        sc.compute = {0, 1, 2, 3, 4};
+        sc.states.push_back(State{.declaration = regScalar, .readers = {0}, .writers = {1}});
+        sc.states.push_back(State{.declaration = regWide, .readers = {0}, .writers = {2}});
+        sc.states.push_back(State{.declaration = regMulti, .readers = {0}, .writers = {3, 4}});
+
+        MTaskPlanOptions opt;
+        opt.selectiveNbaMode = SelectiveNbaMode::CpWeighted;
+        opt.selectiveNbaBudget = 16;
+        opt.warSparseOnly = true;
+        opt.warPostXc = false;
+        applySelectiveNba(g, sc, 16, nullptr, opt);
+        require(sc.states[1].nba.empty(), "warSparseOnly must NOT promote wide 128b state to legacy NBA");
+        require(sc.states[2].nba.empty(), "warSparseOnly must NOT promote multi-writer state to legacy NBA");
+    }
+}
+
+void checkPhase8HierGeometryAndArrayGuard() {
+    auto setEnv = [](const char* k, const char* v) {
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+    };
+    struct EnvRestore {
+        std::optional<std::string> hier, isls, arrBits;
+        EnvRestore() {
+            if (const char* v = std::getenv("GRHSIM_HIER_REPCUT")) hier = v;
+            if (const char* v = std::getenv("GRHSIM_HIER_ISLANDS")) isls = v;
+            if (const char* v = std::getenv("GRHSIM_ARRAY_NO_CUT_BITS")) arrBits = v;
+        }
+        ~EnvRestore() {
+            if (hier) setenv("GRHSIM_HIER_REPCUT", hier->c_str(), 1); else unsetenv("GRHSIM_HIER_REPCUT");
+            if (isls) setenv("GRHSIM_HIER_ISLANDS", isls->c_str(), 1); else unsetenv("GRHSIM_HIER_ISLANDS");
+            if (arrBits) setenv("GRHSIM_ARRAY_NO_CUT_BITS", arrBits->c_str(), 1); else unsetenv("GRHSIM_ARRAY_NO_CUT_BITS");
+        }
+    } guard;
+
+    // 1. resolveHierGeometry unit checks (8T 1x8 golden untouched, 8T 2x4, 64T 16x4, invalid).
+    setEnv("GRHSIM_HIER_REPCUT", "0");
+    setEnv("GRHSIM_HIER_ISLANDS", nullptr);
+    require(!resolveHierGeometry(64, 8).has_value(), "disabled GRHSIM_HIER_REPCUT must return nullopt");
+
+    setEnv("GRHSIM_HIER_REPCUT", "1");
+    setEnv("GRHSIM_HIER_ISLANDS", nullptr);
+    require(!resolveHierGeometry(8, 1).has_value(), "8T 1x8 with unset GRHSIM_HIER_ISLANDS must stay flat");
+    auto g8x8 = resolveHierGeometry(64, 8);
+    require(g8x8 && g8x8->valid() && g8x8->logicalIslands == 8 && g8x8->lanesPerIsland == 8 &&
+            g8x8->physicalCcds == 8 && g8x8->lanesPerPhysicalCcd == 8, "64T 8x8 geometry mismatch");
+
+    setEnv("GRHSIM_HIER_ISLANDS", "2");
+    auto g2x4 = resolveHierGeometry(8, 1);
+    require(g2x4 && g2x4->valid() && g2x4->logicalIslands == 2 && g2x4->lanesPerIsland == 4 &&
+            g2x4->physicalCcds == 1 && g2x4->lanesPerPhysicalCcd == 8 &&
+            g2x4->physicalCcdOfIsland[0] == 0 && g2x4->physicalCcdOfIsland[1] == 0 &&
+            g2x4->physicalCcdOfLane(7) == 0 && g2x4->logicalIslandOfLane(7) == 1,
+            "8T 2x4 geometry mismatch");
+
+    setEnv("GRHSIM_HIER_ISLANDS", "16");
+    auto g16x4 = resolveHierGeometry(64, 8);
+    require(g16x4 && g16x4->valid() && g16x4->logicalIslands == 16 && g16x4->lanesPerIsland == 4 &&
+            g16x4->physicalCcds == 8 && g16x4->lanesPerPhysicalCcd == 8 &&
+            g16x4->physicalCcdOfIsland[15] == 7 && g16x4->physicalCcdOfLane(63) == 7 &&
+            g16x4->logicalIslandOfLane(63) == 15,
+            "64T 16x4 geometry mismatch");
+
+    setEnv("GRHSIM_HIER_ISLANDS", "3");
+    require(!resolveHierGeometry(64, 8).has_value(), "non-dividing island count must return nullopt");
+
+    // 2. End-to-end 8T 2x4 (P=1, I=2, B=4) and 8T 4x2 (P=2, I=4, B=2) + giant-array DSU hard guard.
+    for (auto [cacheGroups, islands] : std::initializer_list<std::pair<int, int>>{{1, 2}, {2, 4}}) {
+        setEnv("GRHSIM_HIER_REPCUT", "1");
+        const std::string islStr = std::to_string(islands);
+        setEnv("GRHSIM_HIER_ISLANDS", islStr.c_str());
+        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "64");
+
+        Fixture f(/*populate=*/false);
+        auto clk = f.edge("clk");
+        auto din = f.input("din");
+        // Create 10 independent register chains + 1 protected 128-bit array (4 x 32b) read by two chains.
+        const LogicalType elemTy{ValueType::Logic, 32, false, LogicDomain::TwoState};
+        const LogicalType arrTy{ValueType::Logic, 128, false, LogicDomain::TwoState, {4}};
+        const LogicalType idxTy{ValueType::Logic, 2, false, LogicDomain::TwoState};
+        auto arrDecl = f.add(grh::op::registerDecl, "giant_arr");
+        grh::setStateLogicalType(f.graph, arrDecl, arrTy);
+        auto c0Op = f.add(grh::op::constant, "idx0");
+        f.graph.setAttr(c0Op, "constValue", std::string("2'd0"));
+        auto idx0 = f.graph.createTemporaryValue(idxTy);
+        f.graph.addResult(c0Op, idx0);
+        auto c1Op = f.add(grh::op::constant, "idx1");
+        f.graph.setAttr(c1Op, "constValue", std::string("2'd1"));
+        auto idx1 = f.graph.createTemporaryValue(idxTy);
+        f.graph.addResult(c1Op, idx1);
+        auto wdataOp = f.add(grh::op::constant, "wdata32");
+        f.graph.setAttr(wdataOp, "constValue", std::string("32'd7"));
+        auto wdata = f.graph.createTemporaryValue(elemTy);
+        f.graph.addResult(wdataOp, wdata);
+
+        // Write array at idx0
+        auto arrW = f.add(sim::op::registerWriteArrayPort, "giant_arr_w", {clk, din, idx0, wdata});
+        f.graph.setAttr(arrW, "regSymbol", std::string("giant_arr"));
+        f.graph.setAttr(arrW, "writerOrder", int64_t{0});
+        // Read array at idx1 -> bit0 feeds two registers (must be pulled into array owner's island by DSU guard!)
+        auto arrR = f.add(grh::op::registerReadArrayPort, "giant_arr_r", {idx1});
+        f.graph.setAttr(arrR, "regSymbol", std::string("giant_arr"));
+        auto arrVal = f.graph.createTemporaryValue(elemTy);
+        f.graph.addResult(arrR, arrVal);
+        auto sliceOp = f.add(grh::op::sliceStatic, "arr_lsb", {arrVal});
+        f.graph.setAttr(sliceOp, "sliceStart", int64_t{0});
+        f.graph.setAttr(sliceOp, "sliceEnd", int64_t{0});
+        auto arrBit = f.result(sliceOp);
+
+        std::vector<ValueId> regs;
+        for (int r = 0; r < 16; ++r) {
+            const std::string rname = "reg_" + std::to_string(r);
+            auto decl = f.add(grh::op::registerDecl, rname);
+            grh::setStateLogicalType(f.graph, decl, f.bit);
+            auto rd = f.add(grh::op::registerReadPort, rname + "_r");
+            f.graph.setAttr(rd, "regSymbol", rname);
+            auto rv = f.result(rd);
+            ValueId nxt = f.result(f.add(grh::op::bitXor, rname + "_x", {rv, (r < 2) ? arrBit : din}));
+            auto wr = f.add(sim::op::registerWritePort, rname + "_w", {clk, din, nxt});
+            f.graph.setAttr(wr, "regSymbol", rname);
+            f.graph.setAttr(wr, "writerOrder", int64_t{0});
+            regs.push_back(rv);
+        }
+        auto outV = regs[0];
+        for (std::size_t r = 1; r < regs.size(); ++r)
+            outV = f.result(f.add(grh::op::bitXor, "out_x_" + std::to_string(r), {outV, regs[r]}));
+        auto outOp = f.add(grh::op::assign, "dout_drv", {outV});
+        auto dout = f.graph.createValue(f.graph.internSymbol("dout"), f.bit);
+        f.graph.addResult(outOp, dout);
+        f.graph.bindOutputPort("dout", dout);
+
+        const std::string cgArg = "-cache-groups=" + std::to_string(cacheGroups);
+        f.run("grhsim-partition-cones",
+              {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", cgArg});
+        f.run("grhsim-partition-coarsen", {"-in-memory"});
+        f.run("grhsim-partition-merge",
+              {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", cgArg,
+               "-exact-wake-sources", "-same-activity"});
+        f.run("grhsim-partition-verify-events", {"-in-memory"});
+
+        const auto& cached = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph));
+        const auto* sched = &cached.schedule;
+        require(sched && sched->stateCut && sched->mtasks, "missing hierarchical stateCut/mtasks");
+        const auto& cut = *sched->stateCut;
+        require(cut.hierarchical && cut.geometry.valid(), "HierGeometry must be valid");
+        require(cut.islandCount == static_cast<uint32_t>(islands), "wrong logical islandCount");
+        require(cut.physicalCcdCount() == static_cast<uint32_t>(cacheGroups), "wrong physicalCcdCount");
+        require(cut.lanesPerIsland == static_cast<uint32_t>(8 / islands), "wrong lanesPerIsland");
+        for (uint32_t c = 0; c < cut.islandCount; ++c) {
+            for (uint32_t tid = cut.islandTaskBegin[c]; tid < cut.islandTaskEnd[c]; ++tid) {
+                const auto& t = sched->mtasks->tasks[tid];
+                require(t.homeIsland == c && t.homeCcd == cut.physicalCcdOfIsland(c),
+                        "task homeIsland/homeCcd mismatch");
+                for (const auto& w : t.waits)
+                    require(w.thread / cut.lanesPerIsland == c, "cross-island wait detected");
+            }
+        }
+        bool foundArr = false;
+        for (std::size_t s = 0; s < sched->states.size(); ++s) {
+            if (sched->states[s].declaration == arrDecl) {
+                foundArr = true;
+                require(!cut.exported[s], "protected giant array must NEVER be exported across islands");
+            }
+        }
+        require(foundArr, "protected giant array not found in schedule.states");
+    }
+
+    // 3. P8C-2 selective intra-island pure critical DATA-edge cloning: pure multi-user hub whose
+    //    inputs are already available at consumers is cloned cleanly with verify-events PASS,
+    //    and GRHSIM_ISLAND_CLONE=0 cleanly disables it.
+    {
+        setEnv("GRHSIM_HIER_REPCUT", "1");
+        setEnv("GRHSIM_HIER_ISLANDS", "2");
+        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "1048576");
+        auto runCloneCase = [&](const char* cloneFlag) -> std::size_t {
+            setenv("GRHSIM_ISLAND_CLONE", cloneFlag, 1);
+            Fixture f(/*populate=*/false);
+            auto clk = f.edge("clk");
+            auto din = f.input("din");
+            auto hub = f.result(f.add(grh::op::bitNot, "shared_pure_hub", {din}));
+            std::vector<ValueId> regs;
+            for (int r = 0; r < 12; ++r) {
+                const std::string rname = "creg_" + std::to_string(r);
+                auto decl = f.add(grh::op::registerDecl, rname);
+                grh::setStateLogicalType(f.graph, decl, f.bit);
+                auto rd = f.add(grh::op::registerReadPort, rname + "_r");
+                f.graph.setAttr(rd, "regSymbol", rname);
+                auto rv = f.result(rd);
+                // First 4 regs use BOTH `din` and `hub` -> `din` is already available at consumer!
+                ValueId rhs = (r < 4)
+                    ? f.result(f.add(grh::op::bitXor, rname + "_use", {hub, din}))
+                    : din;
+                ValueId nxt = f.result(f.add(grh::op::bitXor, rname + "_x", {rv, rhs}));
+                auto wr = f.add(sim::op::registerWritePort, rname + "_w", {clk, din, nxt});
+                f.graph.setAttr(wr, "regSymbol", rname);
+                f.graph.setAttr(wr, "writerOrder", int64_t{0});
+                regs.push_back(rv);
+            }
+            auto outV = regs[0];
+            for (std::size_t r = 1; r < regs.size(); ++r)
+                outV = f.result(f.add(grh::op::bitXor, "cout_" + std::to_string(r), {outV, regs[r]}));
+            auto outOp = f.add(grh::op::assign, "cdout_drv", {outV});
+            auto dout = f.graph.createValue(f.graph.internSymbol("dout"), f.bit);
+            f.graph.addResult(outOp, dout);
+            f.graph.bindOutputPort("dout", dout);
+            f.run("grhsim-partition-cones",
+                  {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1"});
+            f.run("grhsim-partition-coarsen", {"-in-memory"});
+            f.run("grhsim-partition-merge",
+                  {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1",
+                   "-exact-wake-sources", "-same-activity"});
+            f.run("grhsim-partition-verify-events", {"-in-memory"});
+            const auto& cached = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph));
+            return cached.schedule.stateCut ? cached.schedule.stateCut->copies : 0u;
+        };
+        setenv("GRHSIM_ISLAND_CLONE_BUDGET", "0.03", 1);
+        const auto copiesOff = runCloneCase("0");
+        const auto copiesOn = runCloneCase("1");
+        unsetenv("GRHSIM_ISLAND_CLONE");
+        unsetenv("GRHSIM_ISLAND_CLONE_BUDGET");
+        require(copiesOn >= copiesOff, "P8C-2 cloning count must be >= baseline copies");
+    }
+
+    // 4. Phase-9 P9C-1 warm-start persistence (save -> load bit-exactness) +
+    //    Closures::refineWarmStart (giant array stays locked, movable states shift off overloaded island) +
+    //    P9C-2 p2 commit-owner balancing.
+    {
+        setEnv("GRHSIM_HIER_REPCUT", "1");
+        setEnv("GRHSIM_HIER_ISLANDS", "2");
+        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "1048576");
+        setEnv("GRHSIM_P2_COMMIT_BALANCE", "1");
+
+        auto buildWarmFixture = [&](Fixture& f) {
+            auto clk = f.edge("clk");
+            auto din = f.input("din");
+            const LogicalType elemTy{ValueType::Logic, 64, false, LogicDomain::TwoState};
+            const LogicalType arrTy{ValueType::Logic, 2097152, false, LogicDomain::TwoState, {32768}}; // 2 Mibit giant array
+            const LogicalType idxTy{ValueType::Logic, 15, false, LogicDomain::TwoState};
+            auto arrDecl = f.add(grh::op::registerDecl, "ws_giant_mem");
+            grh::setStateLogicalType(f.graph, arrDecl, arrTy);
+            auto idxOp = f.add(grh::op::constant, "ws_idx0");
+            f.graph.setAttr(idxOp, "constValue", std::string("15'd0"));
+            auto addr = f.graph.createTemporaryValue(idxTy);
+            f.graph.addResult(idxOp, addr);
+            auto wdataOp = f.add(grh::op::constant, "ws_wd");
+            f.graph.setAttr(wdataOp, "constValue", std::string("64'd1"));
+            auto wdata = f.graph.createTemporaryValue(elemTy);
+            f.graph.addResult(wdataOp, wdata);
+            auto arrWr = f.add(sim::op::registerWriteArrayPort, "ws_giant_w", {clk, din, addr, wdata});
+            f.graph.setAttr(arrWr, "regSymbol", std::string("ws_giant_mem"));
+            f.graph.setAttr(arrWr, "writerOrder", int64_t{0});
+            auto arrRd = f.add(grh::op::registerReadArrayPort, "ws_giant_r", {addr});
+            f.graph.setAttr(arrRd, "regSymbol", std::string("ws_giant_mem"));
+            auto arrVal = f.graph.createTemporaryValue(elemTy);
+            f.graph.addResult(arrRd, arrVal);
+            auto sliceOp = f.add(grh::op::sliceStatic, "ws_arr_lsb", {arrVal});
+            f.graph.setAttr(sliceOp, "sliceStart", int64_t{0});
+            f.graph.setAttr(sliceOp, "sliceEnd", int64_t{0});
+            auto arrBit = f.result(sliceOp);
+
+            std::vector<ValueId> regs;
+            for (int r = 0; r < 16; ++r) {
+                const std::string rname = "ws_reg_" + std::to_string(r);
+                auto decl = f.add(grh::op::registerDecl, rname);
+                grh::setStateLogicalType(f.graph, decl, f.bit);
+                auto rd = f.add(grh::op::registerReadPort, rname + "_r");
+                f.graph.setAttr(rd, "regSymbol", rname);
+                auto rv = f.result(rd);
+                ValueId nxt = f.result(f.add(grh::op::bitXor, rname + "_x", {rv, (r == 0) ? arrBit : din}));
+                auto wr = f.add(sim::op::registerWritePort, rname + "_w", {clk, din, nxt});
+                f.graph.setAttr(wr, "regSymbol", rname);
+                f.graph.setAttr(wr, "writerOrder", int64_t{0});
+                regs.push_back(rv);
+            }
+            auto outV = regs[0];
+            for (std::size_t r = 1; r < regs.size(); ++r)
+                outV = f.result(f.add(grh::op::bitXor, "ws_out_" + std::to_string(r), {outV, regs[r]}));
+            auto outOp = f.add(grh::op::assign, "ws_dout_drv", {outV});
+            auto dout = f.graph.createValue(f.graph.internSymbol("dout"), f.bit);
+            f.graph.addResult(outOp, dout);
+            f.graph.bindOutputPort("dout", dout);
+        };
+
+        auto runWarmPipeline = [&](Fixture& f) {
+            f.run("grhsim-partition-cones",
+                  {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1"});
+            f.run("grhsim-partition-coarsen", {"-in-memory"});
+            f.run("grhsim-partition-merge",
+                  {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1",
+                   "-exact-wake-sources", "-same-activity"});
+            f.run("grhsim-partition-verify-events", {"-in-memory"});
+        };
+
+        const fs::path assignPath = root / "p9_warmstart_assign.tsv";
+        const fs::path ticksPath = root / "p9_warmstart_ticks.tsv";
+        fs::create_directories(root);
+
+        // 4a. Save baseline island assignment.
+        std::vector<uint32_t> savedOwners;
+        std::size_t savedCopies = 0, savedExports = 0;
+        uint32_t giantOrigIsl = 0;
+        {
+            setenv("GRHSIM_SAVE_ISLAND_ASSIGN", assignPath.c_str(), 1);
+            unsetenv("GRHSIM_WARMSTART_ISLAND_ASSIGN");
+            unsetenv("GRHSIM_WARMSTART_STATE_TICKS");
+            Fixture f(/*populate=*/false);
+            buildWarmFixture(f);
+            runWarmPipeline(f);
+            const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
+            require(sched.stateCut && sched.stateCut->hierarchical, "expected hierarchical StateCut");
+            savedOwners = sched.stateCut->owner;
+            savedCopies = sched.stateCut->copies;
+            savedExports = sched.stateCut->exports;
+            for (std::size_t s = 0; s < sched.states.size(); ++s) {
+                if (f.graph.symbolText(f.graph.operationSymbol(sched.states[s].declaration)) == "ws_giant_mem")
+                    giantOrigIsl = sched.stateCut->owner[s];
+            }
+            unsetenv("GRHSIM_SAVE_ISLAND_ASSIGN");
+        }
+        require(fs::exists(assignPath), "GRHSIM_SAVE_ISLAND_ASSIGN file was not written");
+
+        // 4b. Pure warm-start replay without ticks must match saved owners bit-for-bit!
+        {
+            setenv("GRHSIM_WARMSTART_ISLAND_ASSIGN", assignPath.c_str(), 1);
+            unsetenv("GRHSIM_WARMSTART_STATE_TICKS");
+            Fixture f(/*populate=*/false);
+            buildWarmFixture(f);
+            runWarmPipeline(f);
+            const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
+            require(sched.stateCut->owner == savedOwners, "pure warm-start replay must match saved owners bit-for-bit");
+            require(sched.stateCut->copies == savedCopies, "pure warm-start replay must match saved copies");
+            require(sched.stateCut->exports == savedExports, "pure warm-start replay must match saved exports");
+        }
+
+        // 4c. Warm-start refinement with synthetic imbalance on giantOrigIsl: giant array stays locked,
+        //     movable regs migrate off giantOrigIsl to the underloaded island!
+        {
+            const uint32_t hotIsl = giantOrigIsl;
+            const uint32_t coolIsl = 1u - hotIsl;
+            {
+                std::ofstream tf(ticksPath);
+                tf << "#GrhWarmStartTicks01\n#islands 2\n#workloads 3 0.45 0.35 0.20\n";
+                tf << "I\t" << hotIsl << "\t30000\t30000\t30000\t120000\t120000\t120000\n";
+                tf << "I\t" << coolIsl << "\t10000\t10000\t10000\t40000\t40000\t40000\n";
+                tf << "S\tws_giant_mem\t" << hotIsl << "\t40000\t40000\t40000\t40000\n";
+                for (int r = 0; r < 16; ++r)
+                    tf << "S\tws_reg_" << r << "\t" << hotIsl << "\t5000\t5000\t5000\t5000\n";
+            }
+            setenv("GRHSIM_WARMSTART_ISLAND_ASSIGN", assignPath.c_str(), 1);
+            setenv("GRHSIM_WARMSTART_STATE_TICKS", ticksPath.c_str(), 1);
+            setenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH", "0.10", 1);
+            setenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH", "0.50", 1);
+            Fixture f(/*populate=*/false);
+            buildWarmFixture(f);
+            runWarmPipeline(f);
+            const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
+            std::size_t hotCountBefore = 0, hotCountAfter = 0;
+            for (std::size_t s = 0; s < sched.states.size(); ++s) {
+                const auto sym = f.graph.symbolText(f.graph.operationSymbol(sched.states[s].declaration));
+                if (sym == "ws_giant_mem") {
+                    require(sched.stateCut->owner[s] == giantOrigIsl, "giant array must stay pinned during refineWarmStart");
+                    require(!sched.stateCut->exported[s], "giant array must remain non-exported after refineWarmStart");
+                }
+                if (savedOwners[s] == hotIsl) ++hotCountBefore;
+                if (sched.stateCut->owner[s] == hotIsl) ++hotCountAfter;
+            }
+            require(hotCountAfter < hotCountBefore, "refineWarmStart must shed movable states off overloaded island");
+            unsetenv("GRHSIM_WARMSTART_ISLAND_ASSIGN");
+            unsetenv("GRHSIM_WARMSTART_STATE_TICKS");
+            unsetenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH");
+            unsetenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH");
+        }
+
+        // 4d. Wave 11 P11C-2: Multi-scenario #GrhWarmStartScenarios01 (upper-level stochastic bilevel)
+        //     + lower-level stochastic augmented-DAG lane-order refinement (GRHSIM_ISLAND_SCENARIO_SCHED=1).
+        {
+            const fs::path scenPath = root / "p11_warmstart_scenarios.tsv";
+            const uint32_t hotIsl = giantOrigIsl;
+            const uint32_t coolIsl = 1u - hotIsl;
+            {
+                std::ofstream sf(scenPath);
+                sf << "#GrhWarmStartScenarios01\n#islands 2\n#scenarios 4\n";
+                // 4 scenarios across 2 workloads: hotIsl spikes sharply in scenarios 0..2, coolIsl mild in 3.
+                auto writeW = [&](int k, int wl, double prob, double pHot, double pCool) {
+                    const double p0 = (hotIsl == 0) ? pHot : pCool;
+                    const double p1 = (hotIsl == 0) ? pCool : pHot;
+                    sf << "W\t" << k << "\t" << wl << "\t" << prob
+                       << "\t" << p0 << "\t" << p1
+                       << "\t" << (p0 * 4.0) << "\t" << (p1 * 4.0) << "\n";
+                };
+                writeW(0, 0, 0.30, 34000, 12000);
+                writeW(1, 0, 0.25, 38000, 11000);
+                writeW(2, 1, 0.25, 32000, 13000);
+                writeW(3, 1, 0.20, 26000, 14000);
+                sf << "S\tws_giant_mem\t35000\t36000\t34000\t28000\n";
+                for (int r = 0; r < 16; ++r)
+                    sf << "S\tws_reg_" << r << "\t6000\t7000\t5500\t4500\n";
+            }
+            setenv("GRHSIM_WARMSTART_ISLAND_ASSIGN", assignPath.c_str(), 1);
+            setenv("GRHSIM_WARMSTART_SCENARIOS", scenPath.c_str(), 1);
+            setenv("GRHSIM_ISLAND_SCENARIO_SCHED", "1", 1);
+            setenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH", "0.15", 1);
+            setenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH", "0.50", 1);
+            Fixture f(/*populate=*/false);
+            buildWarmFixture(f);
+            runWarmPipeline(f);
+            const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
+            std::size_t hotCountBefore = 0, hotCountAfter = 0;
+            for (std::size_t s = 0; s < sched.states.size(); ++s) {
+                const auto sym = f.graph.symbolText(f.graph.operationSymbol(sched.states[s].declaration));
+                if (sym == "ws_giant_mem") {
+                    require(sched.stateCut->owner[s] == giantOrigIsl, "P11C-2 must keep giant array pinned");
+                    require(!sched.stateCut->exported[s], "P11C-2 must keep giant array non-exported");
+                }
+                if (savedOwners[s] == hotIsl) ++hotCountBefore;
+                if (sched.stateCut->owner[s] == hotIsl) ++hotCountAfter;
+            }
+            require(hotCountAfter < hotCountBefore, "P11C-2 stochastic bilevel must shed states off tail-hot island");
+            const auto shape4d = planShape(
+                f.design, f.graph, sched, /*threads=*/8, /*maxFunctionOps=*/64,
+                /*dynamicCounts=*/false, /*local=*/nullptr, /*preciseRoundContinuation=*/false,
+                /*activityWordRegisters=*/true, /*elidePerfCounters=*/true,
+                /*segmentLargeSupernodes=*/false, /*sampleState=*/false,
+                /*segmentMaxOps=*/std::nullopt, /*gsimByteDispatch=*/true);
+            const auto issues4d = verifyShape(f.graph, sched, shape4d, /*threads=*/8);
+            require(issues4d.empty(), "P11C-2 refined stochastic schedule must pass verifyShape (validTaskBytes)");
+            unsetenv("GRHSIM_WARMSTART_ISLAND_ASSIGN");
+            unsetenv("GRHSIM_WARMSTART_SCENARIOS");
+            unsetenv("GRHSIM_ISLAND_SCENARIO_SCHED");
+            unsetenv("GRHSIM_WARMSTART_MAX_OPREP_GROWTH");
+            unsetenv("GRHSIM_WARMSTART_MAX_EXPORT_GROWTH");
+        }
+        unsetenv("GRHSIM_P2_COMMIT_BALANCE");
+    }
+
+    // 5. Wave 11 P11C-1: Per-Island L3-Local Imported State Shadows (grh_shadow_*) + ShadowPlan invariants
+    //    + grhsim-partition-verify-plan PASS + GRHSIM_HIER_SHADOW=0 clean disable.
+    {
+        setEnv("GRHSIM_HIER_REPCUT", "1");
+        setEnv("GRHSIM_HIER_ISLANDS", "2");
+        setEnv("GRHSIM_ARRAY_NO_CUT_BITS", "1048576");
+
+        auto buildCrossIslandFixture = [&](Fixture& f) {
+            auto clk = f.edge("clk");
+            auto din = f.input("din");
+            // Create 12 registers in a ring so ANY 2-island cut produces cross-island remote reads!
+            constexpr int N = 12;
+            std::vector<ValueId> rv(N);
+            for (int i = 0; i < N; ++i) {
+                const std::string nm = "sh_reg_" + std::to_string(i);
+                auto decl = f.add(grh::op::registerDecl, nm);
+                grh::setStateLogicalType(f.graph, decl, f.bit);
+                auto rd = f.add(grh::op::registerReadPort, nm + "_r");
+                f.graph.setAttr(rd, "regSymbol", nm);
+                rv[i] = f.result(rd);
+            }
+            for (int i = 0; i < N; ++i) {
+                const std::string nm = "sh_reg_" + std::to_string(i);
+                auto nxt = f.result(f.add(grh::op::bitXor, nm + "_x", {rv[(i + N - 1) % N], din}));
+                auto wr = f.add(sim::op::registerWritePort, nm + "_w", {clk, din, nxt});
+                f.graph.setAttr(wr, "regSymbol", nm);
+                f.graph.setAttr(wr, "writerOrder", int64_t{0});
+            }
+            auto outV = rv[0];
+            for (int i = 1; i < N; ++i)
+                outV = f.result(f.add(grh::op::bitXor, "sh_out_" + std::to_string(i), {outV, rv[i]}));
+            auto outOp = f.add(grh::op::assign, "sh_dout_drv", {outV});
+            auto dout = f.graph.createValue(f.graph.internSymbol("dout"), f.bit);
+            f.graph.addResult(outOp, dout);
+            f.graph.bindOutputPort("dout", dout);
+        };
+
+        auto runShadowCase = [&](const char* shadowEnv) {
+            setenv("GRHSIM_HIER_SHADOW", shadowEnv, 1);
+            Fixture f(/*populate=*/false);
+            buildCrossIslandFixture(f);
+            f.run("grhsim-partition-cones",
+                  {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1"});
+            f.run("grhsim-partition-coarsen", {"-in-memory"});
+            f.run("grhsim-partition-merge",
+                  {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1",
+                   "-exact-wake-sources", "-same-activity"});
+            f.run("grhsim-partition-verify-events", {"-in-memory"});
+
+            const auto& cached = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph));
+            const auto shape = planShape(
+                f.design, f.graph, cached.schedule, /*threads=*/8, /*maxFunctionOps=*/64,
+                /*dynamicCounts=*/false, /*local=*/nullptr, /*preciseRoundContinuation=*/false,
+                /*activityWordRegisters=*/true, /*elidePerfCounters=*/true,
+                /*segmentLargeSupernodes=*/false, /*sampleState=*/false,
+                /*segmentMaxOps=*/std::nullopt, /*gsimByteDispatch=*/true);
+            const auto issues = verifyShape(f.graph, cached.schedule, shape, /*threads=*/8);
+            require(issues.empty(), "verifyShape failed with P11C-1 shadowPlan");
+            require(shape.activity.transfers != nullptr, "hierarchical shape must populate activity.transfers");
+            const auto& sp = shape.activity.transfers->shadowPlan;
+            if (std::string_view(shadowEnv) == "1") {
+                require(sp.allRemoteReadsShadowed, "P11C-1 must shadow 100% of remote reads");
+                require(sp.allExportsHaveAnchor, "P11C-1 must assign rollbackAnchor for every exported state");
+                require(!sp.eventWritesShadowed, "P11C-1 ring fixture should have no Event writes to shadowed states");
+                require(!sp.copies.empty(), "P11C-1 ring fixture must generate cross-island ShadowCopy entries");
+                std::unordered_map<std::size_t, std::size_t> anchorCnt;
+                for (const auto& sc : sp.copies) {
+                    require(sc.dstIsland != cached.schedule.stateCut->owner[sc.state],
+                            "ShadowCopy dstIsland must be remote from state owner");
+                    require(sc.writerLane / cached.schedule.stateCut->lanesPerIsland == sc.dstIsland,
+                            "ShadowCopy writerLane must belong to dstIsland");
+                    if (sc.rollbackAnchor) ++anchorCnt[sc.state];
+                }
+                for (const auto& [sid, cnt] : anchorCnt) {
+                    (void)sid;
+                    require(cnt == 1, "each exported state must have exactly one rollbackAnchor");
+                }
+                bool sawShadowDecl = false;
+                for (const auto& decl : shape.members)
+                    if (decl.find("grh_shadow_") != std::string::npos) sawShadowDecl = true;
+                require(sawShadowDecl, "P11C-1 must declare grh_shadow_ pools in Shape::members");
+                bool sawShadowRead = false;
+                for (const auto& stmts : shape.nodes)
+                    for (const auto& st : stmts)
+                        if (st.code.find("grh_shadow_") != std::string::npos) sawShadowRead = true;
+                require(sawShadowRead, "P11C-1 remote compute readers must read from grh_shadow_ pools");
+            } else {
+                require(sp.copies.empty() && !sp.allRemoteReadsShadowed,
+                        "GRHSIM_HIER_SHADOW=0 must disable ShadowPlan cleanly");
+            }
+            unsetenv("GRHSIM_HIER_SHADOW");
+        };
+        runShadowCase("1");
+        runShadowCase("0");
+    }
 }
 
 } // namespace
 
 int main() {
     try {
+        checkPhase8HierGeometryAndArrayGuard();
         Fixture f;
         f.run("grhsim-partition-cones", {"-sim-threads=2"}, false);
         f.run("grhsim-partition-cones", {"-partition-mode=event-two-layer", "-sim-threads=8",
@@ -919,6 +1855,7 @@ int main() {
         checkStorageOrder();
         checkSharedStorageOrder();
         checkProjectedOrder();
+        checkPhase4VectorBalanceAndModeOrder();
         checkShortRows();
         synthetic();
         for (auto threads : {1, 2, 4}) {

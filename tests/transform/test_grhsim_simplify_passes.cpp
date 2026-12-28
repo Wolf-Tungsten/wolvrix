@@ -477,8 +477,8 @@ void checkOptimizations()
 }
 
 struct StateFixture {
-    static constexpr LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
-    static constexpr LogicalType byte{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
+    inline static const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
+    inline static const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
 
     explicit StateFixture(Design& design) : graph(design.createGraph("dut"))
     {

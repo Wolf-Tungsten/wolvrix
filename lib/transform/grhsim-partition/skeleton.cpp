@@ -6,16 +6,20 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "shape-decisions.hpp"
+#include "transform/grhsim-guide/calibration.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
+#include "transform/grhsim-progsynth/array-loop-opt.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "skeleton-decisions.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace wolvrix::lib::transform::partition {
@@ -523,8 +527,16 @@ ActivityTables planValueActivityTables(const ActivityPlan& activity, std::size_t
         bool hasBackward = false;
         for (const auto& row : activity.valueFallbacks) {
             hasBackward |= row.backward;
-            rows.push_back(row.backward ? std::vector<std::size_t>{} : flattenMasks(row.words, false));
-            backwardRows.push_back(row.backward ? flattenMasks(row.words, true) : std::vector<std::size_t>{});
+            if (!activity.hotPlan) {
+                rows.push_back(row.backward ? std::vector<std::size_t>{} : flattenMasks(row.words, false));
+                backwardRows.push_back(row.backward ? flattenMasks(row.words, true) : std::vector<std::size_t>{});
+            } else {
+                std::vector<ActivityPlan::WordMask> eff;
+                eff.reserve(row.words.size());
+                for (const auto& w : row.words) eff.push_back(activity.effectiveWordMask(w));
+                rows.push_back(row.backward ? std::vector<std::size_t>{} : flattenMasks(eff, false));
+                backwardRows.push_back(row.backward ? flattenMasks(eff, true) : std::vector<std::size_t>{});
+            }
         }
         result.values = planMaskRows(rows, shardSize);
         if (hasBackward) result.backwardValues = planMaskRows(backwardRows, shardSize);
@@ -536,17 +548,22 @@ std::optional<ActivityTable> planStateActivityTable(const ActivityPlan& activity
 {
     std::vector<std::size_t> stateEntries;
     stateEntries.reserve(activity.stateTableEntries);
+    const auto effectiveBits = [&](const ActivityPlan::StateWordMask& mask) -> std::size_t {
+        if (!activity.hotPlan) return static_cast<std::size_t>(mask.readers | mask.writers);
+        const auto effReaders = activity.effectiveWordMask({mask.word, mask.readers, 0}).mask;
+        return static_cast<std::size_t>(effReaders | mask.writers);
+    };
     for (std::size_t state = 0; state < activity.states.size(); ++state) {
         if (activity.states[state].tableBegin == noNode) continue;
         for (const auto& mask : activity.stateMasks(state)) {
             stateEntries.push_back(mask.word);
-            stateEntries.push_back(static_cast<std::size_t>(mask.readers | mask.writers));
+            stateEntries.push_back(effectiveBits(mask));
         }
     }
     for (const auto op : activity.leafTables) {
         for (const auto& mask : activity.leafReaders.at(op)) {
             stateEntries.push_back(mask.word);
-            stateEntries.push_back(static_cast<std::size_t>(mask.readers | mask.writers));
+            stateEntries.push_back(effectiveBits(mask));
         }
     }
     if (stateEntries.empty()) return std::nullopt;
@@ -819,6 +836,153 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addOutput(skeleton, shape, options.maxFunctionOps);
             render::addFixedPoints(skeleton, shape, options, threads);
             render::addSampling(skeleton, shape, options);
+            if (!options.dynamicCounts && !skeleton.provenanceGraph)
+                progsynth::optimizeNodeFunctions(skeleton.functions);
+            if (const char* calMapPath = std::getenv("GRHSIM_EMIT_CAL_MAP"); calMapPath && *calMapPath) {
+                guide::CalMapData cal;
+                const bool hier = schedule.stateCut && schedule.stateCut->hierarchical;
+                const auto physCcds = static_cast<std::uint32_t>(std::max<std::size_t>(1, schedule.cacheGroups));
+                const auto physL = static_cast<std::uint32_t>(
+                    std::max<std::size_t>(1, schedule.simThreads / physCcds));
+                cal.header.physicalCcds = hier ? schedule.stateCut->physicalCcdCount() : physCcds;
+                cal.header.lanesPerPhysicalCcd = hier ? schedule.stateCut->lanesPerPhysicalCcd() : physL;
+                cal.header.islands = hier ? schedule.stateCut->islandCount : 1U;
+                cal.header.lanesPerIsland = hier ? schedule.stateCut->lanesPerIsland
+                                                 : static_cast<std::uint32_t>(schedule.simThreads);
+                std::uint64_t schedFp = UINT64_C(14695981039346656037);
+                const auto mixFp = [&](std::uint64_t v) {
+                    schedFp ^= v;
+                    schedFp *= UINT64_C(1099511628211);
+                };
+                mixFp(schedule.simThreads);
+                mixFp(cal.header.islands);
+                mixFp(cal.header.lanesPerIsland);
+                mixFp(schedule.compute.size());
+                std::unordered_map<std::uint64_t, std::uint32_t> regionIdxByKey;
+                const auto internRegion = [&](std::string_view sym) -> std::uint32_t {
+                    auto name = guide::extractStableRegionName(sym, 4U);
+                    const auto key = guide::computeStableRegionKey(sym, 4U);
+                    auto [it, inserted] = regionIdxByKey.try_emplace(key, static_cast<std::uint32_t>(cal.regions.size()));
+                    if (inserted) {
+                        const auto parentKey = guide::computeStableRegionKey(sym, 3U);
+                        cal.regions.push_back({key, parentKey, std::move(name)});
+                    }
+                    return it->second;
+                };
+                // P8D-7c: Map nodes to real semantic state declaration symbols (never raw tmp_op_*).
+                std::vector<std::uint32_t> nodePrimaryState(schedule.nodes.size(), UINT32_MAX);
+                std::vector<std::string> stateDeclSyms(schedule.states.size());
+                for (std::size_t si = 0; si < schedule.states.size(); ++si) {
+                    const auto& st = schedule.states[si];
+                    stateDeclSyms[si] = graph.operationDisplayName(st.declaration);
+                    for (auto n : st.writers)
+                        if (n < nodePrimaryState.size() && nodePrimaryState[n] == UINT32_MAX)
+                            nodePrimaryState[n] = static_cast<std::uint32_t>(si);
+                    for (auto n : st.readers)
+                        if (n < nodePrimaryState.size() && nodePrimaryState[n] == UINT32_MAX)
+                            nodePrimaryState[n] = static_cast<std::uint32_t>(si);
+                }
+                const auto isSyntheticName = [](std::string_view s) {
+                    return s.empty() || s.starts_with("tmp_op_") || s.starts_with("tmp_") || s.starts_with("_tmp");
+                };
+                const auto resolveSemanticSym = [&](core::OperationId op, std::size_t nodeId,
+                                                    std::uint32_t& outStateOrd) -> std::string {
+                    outStateOrd = (nodeId < nodePrimaryState.size() && nodePrimaryState[nodeId] != UINT32_MAX)
+                        ? nodePrimaryState[nodeId] : 0U;
+                    if (const auto regDecl = graph.referencedOperation(op, "regSymbol")) {
+                        auto s = graph.operationDisplayName(regDecl);
+                        if (!isSyntheticName(s)) return s;
+                    }
+                    if (const auto memDecl = graph.referencedOperation(op, "memSymbol")) {
+                        auto s = graph.operationDisplayName(memDecl);
+                        if (!isSyntheticName(s)) return s;
+                    }
+                    for (const auto res : graph.opResults(op)) {
+                        auto vn = graph.valueDisplayName(res);
+                        if (!isSyntheticName(vn)) return vn;
+                    }
+                    auto opName = graph.operationDisplayName(op);
+                    if (!isSyntheticName(opName)) return opName;
+                    if (nodeId < nodePrimaryState.size() && nodePrimaryState[nodeId] != UINT32_MAX)
+                        return stateDeclSyms[nodePrimaryState[nodeId]];
+                    return opName;
+                };
+                const auto estimateOpTicks = [&](core::OperationId op) -> float {
+                    std::size_t maxW = 1;
+                    for (const auto res : graph.opResults(op))
+                        maxW = std::max<std::size_t>(maxW, static_cast<std::size_t>(std::max<std::int32_t>(1, graph.valueWidth(res))));
+                    const float limbs = static_cast<float>((maxW + 63) / 64);
+                    const auto k = graph.opKind(op);
+                    if (k == dialect::grh::op::mul || k == dialect::grh::op::div || k == dialect::grh::op::mod)
+                        return 4.0f * limbs;
+                    if (k == dialect::grh::op::registerReadPort || k == dialect::grh::op::registerWritePort ||
+                        k == dialect::grh::op::latchReadPort || k == dialect::grh::op::latchWritePort)
+                        return 2.0f * limbs;
+                    if (k == dialect::grh::op::mux || k == dialect::grh::op::concat)
+                        return 1.5f * limbs;
+                    return 1.0f * limbs;
+                };
+                if (schedule.mtasks) {
+                    const auto& tasks = schedule.mtasks->tasks;
+                    cal.tasks.reserve(tasks.size());
+                    for (const auto& task : tasks) {
+                        guide::CalTaskRow row{};
+                        row.task = static_cast<std::uint32_t>(task.id);
+                        row.island = hier ? task.homeIsland : 0U;
+                        row.physicalCcd = hier ? schedule.stateCut->physicalCcdOfLane(task.thread)
+                                               : static_cast<std::uint32_t>(task.thread / physL);
+                        row.homeLane = task.thread;
+                        row.fixedHome = task.fixedWorker ? 1U : 0U;
+                        row.entryBegin = static_cast<std::uint32_t>(cal.regionEntries.size());
+                        mixFp((static_cast<std::uint64_t>(row.island) << 32) | row.task);
+                        mixFp(row.homeLane);
+                        struct RegAgg { float activeTicks = 0.0f; float expTicks = 0.0f; std::uint32_t stateOrd = 0; };
+                        std::unordered_map<std::uint32_t, RegAgg> regAgg;
+                        for (std::size_t s = task.slotBegin; s < task.slotBegin + task.slotCount; ++s) {
+                            const auto nodeId = schedule.compute[s];
+                            const auto& members = schedule.nodes[nodeId].members;
+                            for (const auto op : members) {
+                                std::uint32_t stOrd = 0;
+                                const auto sym = resolveSemanticSym(op, nodeId, stOrd);
+                                const auto rIdx = internRegion(sym);
+                                const float tk = estimateOpTicks(op);
+                                auto& agg = regAgg[rIdx];
+                                agg.activeTicks += tk;
+                                agg.expTicks += tk;
+                                if (agg.stateOrd == 0 && stOrd != 0) agg.stateOrd = stOrd;
+                            }
+                        }
+                        for (const auto& [rIdx, agg] : regAgg) {
+                            cal.regionEntries.push_back({rIdx, agg.stateOrd, agg.activeTicks, agg.expTicks});
+                        }
+                        row.entryCount = static_cast<std::uint32_t>(cal.regionEntries.size()) - row.entryBegin;
+                        row.featureBegin = static_cast<std::uint32_t>(cal.featureEntries.size());
+                        cal.featureEntries.push_back({
+                            guide::CalFeatureKind::DispatchChecks, 0U, row.task,
+                            static_cast<float>(task.slotCount), static_cast<float>(task.slotCount) * 2.5f
+                        });
+                        row.featureCount = static_cast<std::uint32_t>(cal.featureEntries.size()) - row.featureBegin;
+                        cal.tasks.push_back(row);
+                    }
+                }
+                cal.header.taskCount = static_cast<std::uint32_t>(cal.tasks.size());
+                cal.header.regionCount = static_cast<std::uint32_t>(cal.regions.size());
+                cal.header.entryCount = static_cast<std::uint32_t>(cal.regionEntries.size());
+                cal.header.featureCount = static_cast<std::uint32_t>(cal.featureEntries.size());
+                cal.header.scheduleFingerprint = schedFp;
+                (void)guide::writeCalMap01(calMapPath, cal);
+            }
+            if (!shape.decodeDictDefinitions.empty() && !skeleton.functions.empty()) {
+                auto* target = &skeleton.functions.front();
+                for (auto& fn : skeleton.functions) {
+                    if (!fn.isPublic) {
+                        target = &fn;
+                        break;
+                    }
+                }
+                if (!target->tableDefinition.empty()) target->tableDefinition += "\n";
+                target->tableDefinition += shape.decodeDictDefinitions;
+            }
             if (skeleton.waveform)
                 skeleton.privateMembers.emplace_back("std::unique_ptr<grh_runtime::Waveform> grh_waveform_{};");
             break;
@@ -842,12 +1006,64 @@ std::uint64_t ActivityPlan::againMask(std::size_t word, std::uint64_t mask, std:
     return mask & topWordMask.at(word) & scanned;
 }
 
+ActivityPlan::WordMask ActivityPlan::effectiveWordMask(WordMask raw) const
+{
+    if (!hotPlan || !raw.mask) return raw;
+    const auto& hp = *hotPlan;
+    const auto baseSlot = raw.word * activityWordBits;
+    std::uint64_t mask = raw.mask;
+    std::uint64_t backward = raw.backward;
+    if (!hp.guardLeaderSlot.empty()) {
+        std::uint64_t remapped = 0;
+        std::uint64_t remappedBack = 0;
+        for (auto bits = mask; bits; bits &= bits - 1) {
+            const auto bit = static_cast<std::size_t>(std::countr_zero(bits));
+            const auto slot = baseSlot + bit;
+            const auto leader = slot < hp.guardLeaderSlot.size() ? hp.guardLeaderSlot[slot] : partition::noNode;
+            const auto dstBit = leader != partition::noNode ? (leader % activityWordBits) : bit;
+            const auto dstMask = std::uint64_t{1} << dstBit;
+            remapped |= dstMask;
+            if ((backward >> bit) & 1U) remappedBack |= dstMask;
+        }
+        mask = remapped;
+        backward = remappedBack;
+    }
+    if (raw.word < hp.deadWordMask.size()) {
+        const auto dead = hp.deadWordMask[raw.word];
+        mask &= ~dead;
+        backward &= ~dead;
+    }
+    return {raw.word, mask, backward};
+}
+
+bool ActivityPlan::fallbackHasLiveConsumers(std::size_t row) const
+{
+    if (row >= valueFallbacks.size()) return false;
+    if (!hotPlan) return !valueFallbacks[row].words.empty();
+    for (const auto& w : valueFallbacks[row].words) {
+        if (effectiveWordMask(w).mask != 0) return true;
+    }
+    return false;
+}
+
+bool ActivityPlan::valueNeedsActivity(std::size_t boundary) const
+{
+    const auto& row = values.at(boundary);
+    if (row.fallback != partition::noNode) return fallbackHasLiveConsumers(row.fallback);
+    if (!hotPlan) return !row.words.empty();
+    for (const auto& w : row.words) {
+        if (effectiveWordMask(w).mask != 0) return true;
+    }
+    return false;
+}
+
 ActivityPlan::WordMask ActivityPlan::stateMask(const StateWordMask& word, std::size_t writerSlot) const
 {
     auto writers = word.writers;
     if (writerSlot != partition::noNode && word.word == writerSlot / activityWordBits)
         writers &= ~(std::uint64_t{1} << (writerSlot % activityWordBits));
-    const auto mask = word.readers | writers;
+    const auto readers = hotPlan ? effectiveWordMask({word.word, word.readers, 0}).mask : word.readers;
+    const auto mask = readers | writers;
     return {word.word, mask, againMask(word.word, mask, writerSlot)};
 }
 

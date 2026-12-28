@@ -1,4 +1,6 @@
 #include "transform/grhsim-reconstruct/reconstruct.hpp"
+#include "transform/grhsim-progsynth/cost-model.hpp"
+#include "transform/grhsim-progsynth/idiom-emit.hpp"
 
 #include "../scalar-logic.hpp"
 #include "core/attributes.hpp"
@@ -95,6 +97,9 @@ struct Matcher {
     }
 
     // R-01 and R-02. The false arm retains the original no-hit value.
+    // Phase-2 Zen-4 Cost Gate: contiguous `sequence(bits)` stays >= 3 arms,
+    // while discrete `bitpack` feeding `ctz` requires >= 8 arms (ctz4 ternary
+    // is 1.90x faster and 17% smaller .text than shift-OR bitpack + tzcnt).
     void priority(OperationId root, ValueId out) {
         Inputs bits;
         auto tail = out;
@@ -116,19 +121,121 @@ struct Matcher {
             bits.push_back(a[0]);
             tail = a[2];
         }
-        if (bits.size() < 3 || tail == out) return;
-        if (count) {
-            if (auto x = sequence(bits, true)) {
-                replace(root, sim::op::clz, {x, tail});
-                ++stats.leading;
-            } else {
-                replace(root, sim::op::ctz, {pack(bits), tail});
-                ++stats.trailing;
+        if (bits.size() >= 3 && tail != out) {
+            if (count) {
+                if (auto x = sequence(bits, true)) {
+                    replace(root, sim::op::clz, {x, tail});
+                    ++stats.leading;
+                    return;
+                }
+                if (auto x = sequence(bits, false)) {
+                    replace(root, sim::op::ctz, {x, tail});
+                    ++stats.trailing;
+                    return;
+                }
+                const progsynth::Zen4KernelCostModel costModel;
+                const bool gateDiscrete = progsynth::progsynthEnvEnabled("GRHSIM_PROGSYNTH_IDIOM_COST", true);
+                if (!gateDiscrete || costModel.shouldPackDiscreteCtz(bits.size())) {
+                    replace(root, sim::op::ctz, {pack(bits), tail});
+                    ++stats.trailing;
+                }
+                return;
             }
-        } else if (int(bits.size()) == width && constant(tail) == 0) {
-            const auto x = pack(bits);
-            replace(root, op::bitAnd, {x, make(op::sub, width, {tail, x})});
-            ++stats.isolated;
+            if (int(bits.size()) == width && constant(tail) == 0) {
+                const auto x = pack(bits);
+                replace(root, op::bitAnd, {x, make(op::sub, width, {tail, x})});
+                ++stats.isolated;
+                return;
+            }
+        }
+        // Balanced binary-tree priority encoder fallback for contiguous `sequence(bits)` (>= 4 arms):
+        // Chisel PriorityEncoder often emits `mux(or(b0..b_{k-1}), tree_lo, tree_hi)`.
+        priorityTree(root, out);
+    }
+
+    // Collect balanced binary-tree priority encoder where every mux condition is
+    // the OR-reduction of the low-priority half's bits and leaves are sequential constants 0..N-1.
+    bool collectOrLeaves(ValueId v, std::vector<ValueId>& outBits, unsigned depth) const {
+        if (!depth || outBits.size() >= limit || !word(v) || g.valueWidth(v) != 1) return false;
+        if (const auto d = producer(v, op::bitOr)) {
+            for (const auto a : g.opOperands(d))
+                if (!collectOrLeaves(a, outBits, depth - 1)) return false;
+            return true;
+        }
+        outBits.push_back(v);
+        return true;
+    }
+
+    bool collectPriorityTree(ValueId v, ValueId outSample, Inputs& bits, ValueId& fallback,
+                             uint64_t expectedBase, unsigned depth) const {
+        if (!depth || bits.size() >= limit) return false;
+        const auto d = producer(v, op::mux);
+        if (!d) {
+            if (const auto c = constant(v); c && *c == expectedBase) return false;
+            return false;
+        }
+        const auto a = g.opOperands(d);
+        if (!word(a[0]) || g.valueWidth(a[0]) != 1 || !g.sameValueType(a[1], outSample) ||
+            !g.sameValueType(a[2], outSample)) return false;
+        // Leaf mux: `mux(bit_k, k, fallback_or_next)`
+        if (const auto c1 = constant(a[1]); c1 && *c1 == expectedBase) {
+            bits.push_back(a[0]);
+            if (const auto c2 = constant(a[2]); c2 && *c2 == expectedBase + 1) {
+                // Terminal pair `(k, k+1)` — only valid if a[2] is the final fallback constant.
+                fallback = a[2];
+                return true;
+            }
+            if (producer(a[2], op::mux))
+                return collectPriorityTree(a[2], outSample, bits, fallback, expectedBase + 1, depth - 1);
+            fallback = a[2];
+            return true;
+        }
+        // Internal balanced split: `mux(or(leftBits), leftTree, rightTree)`
+        std::vector<ValueId> condBits;
+        if (!collectOrLeaves(a[0], condBits, 16) || condBits.size() < 2) return false;
+        const std::size_t before = bits.size();
+        ValueId leftFb{};
+        if (!collectPriorityTree(a[1], outSample, bits, leftFb, expectedBase, depth - 1)) return false;
+        const std::size_t leftCount = bits.size() - before;
+        // Left tree either produced `condBits.size()` bits directly, or `condBits.size() - 1` bits
+        // plus its final constant `expectedBase + leftCount` covered by the remaining bit in `condBits`.
+        if (leftCount == condBits.size()) {
+            for (std::size_t k = 0; k < leftCount; ++k) {
+                if (std::ranges::find(condBits, bits[before + k]) == condBits.end()) return false;
+            }
+        } else if (leftCount + 1 == condBits.size()) {
+            const auto cFb = constant(leftFb);
+            if (!cFb || *cFb != expectedBase + leftCount) return false;
+            ValueId missing{};
+            for (const auto cb : condBits) {
+                if (std::ranges::find(bits.begin() + static_cast<std::ptrdiff_t>(before), bits.end(), cb) == bits.end()) {
+                    if (missing) return false;
+                    missing = cb;
+                }
+            }
+            if (!missing) return false;
+            bits.push_back(missing);
+        } else {
+            return false;
+        }
+        const uint64_t nextBase = expectedBase + (bits.size() - before);
+        if (producer(a[2], op::mux))
+            return collectPriorityTree(a[2], outSample, bits, fallback, nextBase, depth - 1);
+        fallback = a[2];
+        return true;
+    }
+
+    void priorityTree(OperationId root, ValueId out) {
+        if (!progsynth::progsynthEnvEnabled("GRHSIM_PROGSYNTH_BALANCED_PE", true)) return;
+        Inputs bits;
+        ValueId fallback{};
+        if (!collectPriorityTree(out, out, bits, fallback, 0, 12) || bits.size() < 4 || !fallback) return;
+        if (auto x = sequence(bits, true)) {
+            replace(root, sim::op::clz, {x, fallback});
+            ++stats.leading;
+        } else if (auto x = sequence(bits, false)) {
+            replace(root, sim::op::ctz, {x, fallback});
+            ++stats.trailing;
         }
     }
 

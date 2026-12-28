@@ -55,7 +55,8 @@ std::string cacheAssignment(std::string_view name, std::string_view expression, 
 void addField(Shape& shape, const std::string& type, const std::string& name);
 std::string storageCellName(std::string_view prefix, std::size_t pool, std::size_t cell);
 void declareStoragePool(Shape& shape, std::string_view prefix, std::size_t id,
-                        const std::string& type, std::size_t cells, bool fillElements);
+                        const std::string& type, std::size_t cells, bool fillElements,
+                        bool align64 = false);
 std::string declareLocal(std::string_view type, std::string_view name);
 void nameModel(Shape& shape, std::string_view publicTop);
 bool traceVisible(const LogicalType& type, std::string_view name = {}, bool memory = false);
@@ -173,6 +174,9 @@ public:
                         bool borrowedArray = false) const;
 
     Statement make(OperationId operation, bool nba = false, const partition::LocalMember* local = nullptr) const;
+    std::string lowerSparseStage(OperationId op, std::string_view nextExpr, std::string_view addedVar,
+                                 std::uint64_t dirtyBit, bool allowChangeFilter, bool omitFireGuard) const;
+    std::string lowerSparseCommit(OperationId op, std::string_view nextExpr, bool changeFiltered) const;
     bool canSelectWrite(OperationId operation, bool candidate) const;
     std::string write(OperationId operation, bool nba,
                       std::span<const std::string> operands = {}, std::string_view preparation = {},
@@ -297,7 +301,8 @@ void lowerDeferredOutputs(Shape& shape, const Graph& graph, const Lowering& outp
 Statement lowerDecoder(const partition::DecodeFamily& family, std::size_t familyId,
                        std::span<const OperationId> members, const DecodeShape& layout,
                        const ActivityPlan& activity, std::size_t activitySlot,
-                       const Graph& graph, const OutputPublications& publications);
+                       const Graph& graph, const OutputPublications& publications,
+                       std::string_view dictLookup = {});
 
 struct OperationShape {
     std::vector<Statement> statements;

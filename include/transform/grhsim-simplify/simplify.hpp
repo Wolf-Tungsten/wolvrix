@@ -13,6 +13,7 @@ namespace wolvrix::lib::transform::simplify {
 
 inline constexpr auto fixedPoint = static_cast<core::OperationKind>(0x10020);
 inline constexpr std::string_view sourceAttr = "grhsim.simplify.source";
+inline constexpr std::string_view regionAttr = "grhsim.simplify.region";
 inline constexpr std::string_view valueSourcesMetadata = "grhsim.simplify.value-sources";
 inline constexpr std::string_view importMetadata = "grhsim.simplify.imported";
 inline constexpr std::string_view fixedPointBodyMetadata = "grhsim.simplify.fixed-point-body";
@@ -71,6 +72,96 @@ bool reclaimStateOperands(core::Graph& graph, std::vector<core::ValueId> pending
 bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOperation, bool keepDeclared = true);
 bool shareGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
 bool cheapenGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
+enum class WordMatchSharing : uint8_t {
+    Global,
+    Region,
+    Private,
+};
+
+struct WordMatchOptions {
+    bool enabled = false;
+    WordMatchSharing sharing = WordMatchSharing::Region;
+    bool concatReduce = false;
+    bool prefixFactor = false;
+    bool andLift = true;
+    bool cubeMin = true;
+    bool boundarySafe = false;
+};
+
+struct CanonicalOptions {
+    bool balanceMux = false;
+};
+
+struct P8FactorOptions {
+    std::size_t minProducts = 32;
+    std::size_t maxProducts = 1024;
+    std::size_t minSavingPercent = 20;
+    std::size_t minNetRemoved = 16;
+};
+
+struct P8IntervalOptions {
+    bool unitIntervals = true;
+    bool modularRanges = false;
+    bool preserveHistogram = true;
+};
+
+struct P8BooleanOptions {
+    bool compositeImplication = true;
+    bool knownNonzero = true;
+    bool muxFactor = true;
+    bool resub6 = true;
+    bool nestedMux = true;
+    bool bitMask = true;
+};
+
+struct HistogramIntervalBin {
+    core::OperationId andOp{};
+    core::ValueId predicate{};
+    uint64_t lower = 0;
+    uint64_t upper = 0;
+    int32_t width = 0;
+};
+
+struct HistogramPredicateGroup {
+    core::ValueId input{};
+    std::vector<HistogramIntervalBin> bins;
+};
+
+std::vector<HistogramPredicateGroup> collectHistogramPredicateGroups(const core::Graph& graph);
+
+bool canonicalizeGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
+                       const CanonicalOptions& options = {});
+bool rewriteExtendedAssemblies(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
+bool eliminateExclusivePriorityMasks(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
+bool rewriteWordMatches(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
+                        const WordMatchOptions& options = {});
+bool factorPredicateRectangles(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
+                               const P8FactorOptions& options = {});
+bool simplifyUnsignedIntervals(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
+                               const P8IntervalOptions& options = {});
+bool simplifyP8Boolean(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
+                       const P8BooleanOptions& options = {});
+
+struct P8HoldOptions {
+    bool h1 = true;
+    bool h23 = true;
+    bool preserveHistogram = true;
+    bool zeroCmpOnly = true;
+    bool wideOnly = false;
+    bool skipPerf = true;
+    uint32_t maxOverrides = 3;
+};
+
+struct P8SliceOptions {
+    bool fullReassembly = true;
+    bool partialRunFusion = true;
+    bool sliceCollapse = true;
+};
+
+bool simplifySparseHolds(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
+                         const P8HoldOptions& options = {});
+bool simplifySliceReassembly(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
+                             const P8SliceOptions& options = {});
 void refreshReadAccesses(core::Graph& graph);
 std::string verifyReadAccess(const core::Graph& graph, core::OperationId operation);
 

@@ -135,6 +135,11 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/shape-rules.cpp
     lib/transform/grhsim-simplify/state-declarations.cpp
     lib/transform/grhsim-simplify/verify.cpp
+    lib/transform/grhsim-simplify/assembly-rewrite.cpp
+    lib/transform/grhsim-simplify/canonical.cpp
+    lib/transform/grhsim-simplify/equivalence.cpp
+    lib/transform/grhsim-simplify/priority.cpp
+    lib/transform/grhsim-simplify/wordmatch.cpp
     lib/transform/grhsim-guide/model.cpp
     lib/transform/grhsim-guide/passes.cpp
     lib/transform/grhsim-guide/size.cpp
@@ -487,6 +492,22 @@ register_test_exe(grhsim-reconstruct)
 add_executable(grhsim-simplify-pass-tests tests/transform/test_grhsim_simplify_passes.cpp)
 target_link_libraries(grhsim-simplify-pass-tests PRIVATE wolvrix-lib)
 register_test_exe(grhsim-simplify-pass-tests)
+
+add_executable(grhsim-simplify-canonical-test tests/transform/test_grhsim_simplify_canonical.cpp)
+target_link_libraries(grhsim-simplify-canonical-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-canonical-test)
+
+add_executable(grhsim-simplify-assembly-test tests/transform/test_grhsim_simplify_assembly.cpp)
+target_link_libraries(grhsim-simplify-assembly-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-assembly-test)
+
+add_executable(grhsim-simplify-differential-test tests/transform/test_grhsim_simplify_differential.cpp)
+target_link_libraries(grhsim-simplify-differential-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-differential-test)
+
+add_executable(grhsim-simplify-wordmatch-test tests/transform/test_grhsim_simplify_wordmatch.cpp)
+target_link_libraries(grhsim-simplify-wordmatch-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-wordmatch-test)
 
 add_executable(grhsim-guide-model-test tests/transform/test_grhsim_guide_model.cpp)
 target_link_libraries(grhsim-guide-model-test PRIVATE wolvrix-lib)

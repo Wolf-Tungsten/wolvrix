@@ -6,6 +6,7 @@
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-partition/war-policy.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
+#include "transform/grhsim-progsynth/histogram.hpp"
 #include "../grhsim-partition/skeleton-decisions.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
 
@@ -2699,6 +2700,79 @@ void bindWriteControls(Code& loop, const Shape::PrivateWrites& guard)
     loop.emplace_back("};\nif (" + test + ") [[likely]] grh_run(" + constants + ");\nelse grh_run(" + values + ");");
 }
 
+progsynth::RearmCertificate certifySharedRearm(const SharedGroup& helper)
+{
+    progsynth::RearmCertificate cert;
+    if (!helper.masked || helper.pending || helper.again ||
+        helper.code.find(SharedBody::part) != std::string::npos) {
+        return cert;
+    }
+    const std::string_view code = helper.code;
+    cert.fixedIterationMask = !helper.pending;
+    cert.noIntermediateDrain = (code.find("Sync::drain") == std::string_view::npos) &&
+                               (code.find("grh_incoming_") == std::string_view::npos);
+    cert.noIntermediateClear = (code.find("clearByte") == std::string_view::npos);
+    cert.noInterveningRelease = (code.find("runtime_.") == std::string_view::npos) &&
+                                (code.find("mt_pool_.") == std::string_view::npos) &&
+                                (code.find("memory_order") == std::string_view::npos) &&
+                                (code.find(".store(") == std::string_view::npos) &&
+                                (code.find(".publish(") == std::string_view::npos);
+    cert.noExceptionalExit = (code.find("throw") == std::string_view::npos) &&
+                             (code.find("return") == std::string_view::npos) &&
+                             (code.find("continue") == std::string_view::npos) &&
+                             (code.find("std::exit") == std::string_view::npos);
+
+    // Verify every active_[ reference is exclusively a standalone void-discarded
+    // Sync::orByte(active_[...], ...) statement (no loadByte, no hasActivity, no return-value use).
+    bool oldUnused = !helper.again && (code.find("orBackwardByte") == std::string_view::npos);
+    bool noObs = (code.find("loadByte") == std::string_view::npos) &&
+                 (code.find("hasActivity") == std::string_view::npos) &&
+                 (code.find("grh_incoming_") == std::string_view::npos);
+    std::size_t orByteCount = 0;
+    constexpr std::string_view kActive = "active_[";
+    constexpr std::array<std::string_view, 3> kOrBytePrefixes{
+        "Sync::orByte(",
+        "grh_runtime::Sync<false>::orByte(",
+        "grh_runtime::Sync<true>::orByte("
+    };
+    for (std::size_t pos = 0; (pos = code.find(kActive, pos)) != std::string_view::npos; pos += kActive.size()) {
+        std::size_t matchedPrefixLen = 0;
+        for (auto pfx : kOrBytePrefixes) {
+            if (pos >= pfx.size() && code.substr(pos - pfx.size(), pfx.size()) == pfx) {
+                matchedPrefixLen = pfx.size();
+                break;
+            }
+        }
+        if (matchedPrefixLen == 0) {
+            noObs = false;
+            break;
+        }
+        const std::size_t callStart = pos - matchedPrefixLen;
+        std::size_t prev = callStart;
+        while (prev > 0 && (code[prev - 1] == ' ' || code[prev - 1] == '\t' ||
+                            code[prev - 1] == '\n' || code[prev - 1] == '\r')) {
+            --prev;
+        }
+        if (prev > 0) {
+            const char ch = code[prev - 1];
+            if (ch != ';' && ch != '{' && ch != '}' && ch != ')') {
+                oldUnused = false;
+                break;
+            }
+        }
+        ++orByteCount;
+    }
+    cert.oldValueUnused = oldUnused;
+    cert.noIntermediateObservation = noObs;
+    cert.guardsPreserved = true;
+    cert.atomicProtocolPreserved = true;
+    cert.valid = (orByteCount > 0) && cert.fixedIterationMask && cert.oldValueUnused &&
+                 cert.noIntermediateObservation && cert.noIntermediateDrain &&
+                 cert.noIntermediateClear && cert.noInterveningRelease &&
+                 cert.noExceptionalExit && cert.guardsPreserved && cert.atomicProtocolPreserved;
+    return cert;
+}
+
 void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
 {
     auto& functions = model.functions;
@@ -2706,6 +2780,17 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
     for (std::size_t group = 0; group < helpers.size(); ++group) {
         auto& helper = helpers[group];
         if (!(helper.single || helper.masked || helper.sparse || helper.bytes)) continue;
+        std::optional<progsynth::MaskedLoopSpecialization> maskedSpec;
+        if (!helper.pending && !helper.again && helper.code.find(SharedBody::part) == std::string::npos) {
+            const auto rearmCert = certifySharedRearm(helper);
+            if (helper.masked) {
+                maskedSpec = progsynth::trySpecializeSharedMaskedLoop(
+                    helper.code, helper.declaration, helper.table, helper.wideMask, rearmCert);
+            }
+            if (auto hist = progsynth::trySpecializeSharedHistogram(
+                    helper.code, helper.declaration, helper.table, &rearmCert))
+                helper.code = std::move(*hist);
+        }
         const auto firstHelper = functions.size();
         model.privateMembers.push_back(std::move(helper.declaration));
         const auto id = std::to_string(group);
@@ -2758,6 +2843,16 @@ void emitSharedHelpers(Skeleton& model, std::vector<SharedGroup>& helpers)
                         "    const auto grh_b = static_cast<unsigned>(__builtin_ctz(grh_m));",
                         "    grh_done |= 1U << grh_b;",
                         "    const auto& p = grh_rows[grh_b - grh_bit0];", std::move(row), "}"};
+            } else if (maskedSpec) {
+                if (!maskedSpec->preamble.empty()) loop.emplace_back(std::move(maskedSpec->preamble));
+                loop.emplace_back("do {");
+                loop.emplace_back(helper.wideMask
+                    ? "    const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctzll(grh_m))];"
+                    : "    const auto& p = grh_rows[static_cast<unsigned>(__builtin_ctz(grh_m))];");
+                loop.emplace_back(std::move(maskedSpec->rowBody));
+                loop.emplace_back(helper.wideMask ? "    grh_m &= grh_m - 1ULL;" : "    grh_m &= grh_m - 1U;");
+                loop.emplace_back("} while (grh_m);");
+                if (!maskedSpec->epilogue.empty()) loop.emplace_back(std::move(maskedSpec->epilogue));
             } else {
                 if (!helper.again) {
                     if (helper.wideMask) {

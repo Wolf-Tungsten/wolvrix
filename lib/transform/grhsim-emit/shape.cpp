@@ -11,6 +11,9 @@
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-progsynth/idiom-emit.hpp"
+#include "transform/grhsim-progsynth/masked-pop-matrix.hpp"
+#include "transform/grhsim-progsynth/segment-tile.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "slang/numeric/SVInt.h"
@@ -744,6 +747,139 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
     const auto publishResult = [&](std::string expr) {
         return publish(result, expr, local ? local->expressionWidth : -1);
     };
+    if (const auto* dp = local && localPlan_ ? localPlan_->discretePopSum(*local) : nullptr) {
+        std::vector<std::string> terms;
+        terms.reserve(dp->bits.size());
+        for (const auto b : dp->bits) terms.push_back(value(b));
+        return publishResult(progsynth::emitBalancedSumExpr(terms, dp->resultWidth));
+    }
+    if (const auto* sp = local && localPlan_ ? localPlan_->smallPriority(*local) : nullptr) {
+        std::vector<std::string> conds;
+        conds.reserve(sp->conditions.size());
+        for (const auto c : sp->conditions) conds.push_back(value(c));
+        return publishResult(progsynth::emitSmallPriorityTernaryExpr(
+            conds, value(sp->fallback), uintType(sp->resultWidth)));
+    }
+    if (const auto* oh = local && localPlan_ ? localPlan_->ohToUInt(*local) : nullptr) {
+        const auto srcMask = oh->sourceWidth == 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << oh->sourceWidth) - 1ULL);
+        const char* fn = oh->sourceWidth <= 32 ? "grh_progsynth_ohtouint_u32" : "grh_progsynth_ohtouint_u64";
+        const char* argTy = oh->sourceWidth <= 32 ? "std::uint32_t" : "std::uint64_t";
+        return publishResult(std::string(fn) + "(static_cast<" + argTy + ">(static_cast<std::uint64_t>(" +
+                             value(oh->source) + ") & " + hexWord(srcMask) + "))");
+    }
+    if (const auto* wb = local && localPlan_ ? localPlan_->wideByteNonZero(*local) : nullptr) {
+        const auto wbId = static_cast<std::uint32_t>(local->wideByteNonZero);
+        const bool isFirst = (local->wideByteNonZeroLane & 0x100) != 0;
+        const auto lane = static_cast<std::uint32_t>(local->wideByteNonZeroLane & 0xFF);
+        const std::string mv = "grh_ps_wbnz_" + number(wbId);
+        std::string prefix;
+        if (isFirst) {
+            prefix = "const std::uint64_t " + mv + " = grh_progsynth_wide_byte_nz_mask(&(" +
+                     value(wb->source) + "), " + number(wb->byteBase) + "U, " +
+                     number(wb->byteCount) + "U);\n";
+        }
+        return prefix + publishResult("static_cast<std::uint8_t>((" + mv + " >> " + number(lane) + "U) & 1U)");
+    }
+    if (const auto* ms = local && localPlan_ ? localPlan_->matrixSimd(*local) : nullptr) {
+        const auto msId = static_cast<std::uint32_t>(local->matrixSimd);
+        const auto outIdx = static_cast<std::uint32_t>(local->matrixSimdOutput);
+        const std::string outArr = "grh_ps_mat_" + number(msId);
+        std::string prefix;
+        if (outIdx == 0) {
+            const std::size_t nR = ms->numRows;
+            const std::size_t nC = ms->numCols;
+            prefix = "alignas(64) std::uint8_t " + outArr + "[" + number(nC) + "];\n{\n";
+            if (ms->sharedContigState && ms->sharedPerm.size() == nR) {
+                const auto& st = states_.at(ms->sharedContigState);
+                prefix += "alignas(32) static constexpr std::uint8_t " + outArr + "_perm[" + number(nR) + "] = {";
+                for (std::size_t i = 0; i < nR; ++i) {
+                    if (i) prefix += ",";
+                    prefix += number(ms->sharedPerm[i]);
+                }
+                prefix += "};\nalignas(32) std::uint8_t " + outArr + "_sh[" + number(nR) + "];\n";
+                prefix += "grh_progsynth_load_perm_u8(&" + st.member + "[" + number(ms->sharedContigBase) + "], " +
+                          outArr + "_perm, " + outArr + "_sh, " + number(nR) + "U);\n";
+            } else {
+                prefix += "alignas(32) const std::uint8_t " + outArr + "_sh[" + number(nR) + "] = {";
+                for (std::size_t i = 0; i < nR; ++i) {
+                    if (i) prefix += ",";
+                    const auto vExpr = value(ms->sharedVals[i]);
+                    prefix += ms->sharedInverts[i]
+                        ? ("static_cast<std::uint8_t>(((" + vExpr + ") & 1U) == 0U)")
+                        : ("static_cast<std::uint8_t>(" + vExpr + ")");
+                }
+                prefix += "};\n";
+            }
+            prefix += "alignas(64) const std::uint8_t " + outArr + "_m[" + number(nR * nC) + "] = {";
+            for (std::size_t k = 0; k < nR * nC; ++k) {
+                if (k) prefix += ",";
+                const auto vExpr = value(ms->matVals[k]);
+                prefix += (!ms->sharedSelects && ms->matInverts[k])
+                    ? ("static_cast<std::uint8_t>(((" + vExpr + ") & 1U) == 0U)")
+                    : ("static_cast<std::uint8_t>(" + vExpr + ")");
+            }
+            prefix += "};\n";
+            if (ms->sharedSelects) {
+                const char* fn = ms->isDot1b ? "grh_progsynth_mat_dot1b_u8" : "grh_progsynth_mat_mux1h_u8";
+                prefix += std::string(fn) + "(" + outArr + "_sh, " + outArr + "_m, " + outArr + ", " +
+                          number(nR) + "U, " + number(nC) + "U);\n}\n";
+            } else {
+                prefix += "grh_progsynth_mat_shared_data_u8(" + outArr + "_sh, " + outArr + "_m, " + outArr + ", " +
+                          number(nR) + "U, " + number(nC) + "U, " + (ms->isDot1b ? "true" : "false") + ");\n}\n";
+            }
+        }
+        std::string resExpr = outArr + "[" + number(outIdx) + "]";
+        for (const auto rv : ms->colResiduals[outIdx])
+            resExpr = "(" + resExpr + " | static_cast<std::uint8_t>(" + value(rv) + "))";
+        const std::uint32_t maskBits = (1U << ms->colWidths[outIdx]) - 1U;
+        return prefix + publishResult("static_cast<std::uint8_t>((" + resExpr + ") & " + number(maskBits) + "U)");
+    }
+    if (const auto* pm = local && localPlan_ ? localPlan_->maskedPopMatrix(*local) : nullptr) {
+        const auto pmId = static_cast<std::uint32_t>(local->maskedPopMatrix);
+        const bool isFirst = (local->maskedPopMatrixOutput & 0x100) != 0;
+        const auto outIdx = static_cast<std::uint32_t>(local->maskedPopMatrixOutput & 0xFF);
+        std::string prefix;
+        if (isFirst) {
+            std::vector<std::string> s0, s1, dv;
+            s0.reserve(pm->selectors0.size());
+            for (const auto v : pm->selectors0) s0.push_back(value(v));
+            s1.reserve(pm->selectors1.size());
+            for (const auto v : pm->selectors1) s1.push_back(value(v));
+            dv.reserve(pm->dataVals.size());
+            for (const auto v : pm->dataVals) dv.push_back(value(v));
+            prefix = progsynth::emitMaskedPopMatrix(pmId, *pm, s0, s1, dv);
+        }
+        const std::uint32_t maskBits = pm->outputWidths[outIdx] >= 32 ? ~0U : ((1U << pm->outputWidths[outIdx]) - 1U);
+        return prefix + publishResult("static_cast<std::uint8_t>(grh_ps_popm_" + number(pmId) + "[" +
+                                      number(outIdx) + "] & " + number(maskBits) + "U)");
+    }
+    if (const auto* rt = local && localPlan_ ? localPlan_->reductionTile(*local) : nullptr) {
+        auto tileDataExpr = [&](std::size_t idx, const auto& refs, const auto& vals) -> std::string {
+            if (idx < refs.size() && refs[idx].state) {
+                std::string expr = states_.at(refs[idx].state).member;
+                for (const auto coord : refs[idx].indices) expr += "[" + number(coord) + "]";
+                return expr;
+            }
+            return value(vals[idx]);
+        };
+        std::vector<std::string> se, de, pme, re;
+        se.reserve(rt->sels.size());
+        for (const auto v : rt->sels) se.push_back(value(v));
+        de.reserve(rt->dataVals.size());
+        for (std::size_t k = 0; k < rt->dataVals.size(); ++k)
+            de.push_back(tileDataExpr(k, rt->dataStateRefs, rt->dataVals));
+        re.reserve(rt->residuals.size());
+        for (const auto v : rt->residuals) re.push_back(value(v));
+        std::vector<std::vector<std::string>> pde(rt->packedTiles.size());
+        pme.reserve(rt->packedTiles.size());
+        for (std::size_t t = 0; t < rt->packedTiles.size(); ++t) {
+            pme.push_back(value(rt->packedTiles[t].selMask));
+            pde[t].reserve(rt->packedTiles[t].dataVals.size());
+            for (std::size_t a = 0; a < rt->packedTiles[t].dataVals.size(); ++a)
+                pde[t].push_back(tileDataExpr(a, rt->packedTiles[t].dataStateRefs, rt->packedTiles[t].dataVals));
+        }
+        return publishResult(progsynth::emitLocalReductionTile(*rt, se, de, pme, pde, re));
+    }
     if (local && local->replacement)
         return publishResult(value(local->replacement));
     if (const auto* expression = local && localPlan_ ? localPlan_->expression(*local) : nullptr) {
@@ -1161,6 +1297,28 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                 const auto def = graph_.valueDef(v);
                 return def && graph_.opKind(def) == grh::op::constant;
             })) {
+            if (type.width > 0 && type.width <= 64) {
+                const std::uint64_t valMask = UINT64_MAX >> (64 - type.width);
+                std::vector<std::uint64_t> cVals;
+                std::vector<std::string> cSpellings;
+                cVals.reserve(args.size() - 1);
+                cSpellings.reserve(args.size() - 1);
+                bool allTwoStateU64 = true;
+                for (size_t i = 1; i < args.size(); ++i) {
+                    const auto bits = simplify::logicConstant(graph_, args[i]);
+                    if (!bits || bits->hasUnknown() || bits->getBitWidth() > 64) {
+                        allTwoStateU64 = false;
+                        break;
+                    }
+                    cVals.push_back(bits->getRawPtr()[0] & valMask);
+                    cSpellings.push_back(operand(i));
+                }
+                if (allTwoStateU64) {
+                    if (auto folded = progsynth::tryEmitFoldedOneHotMuxConst(
+                            select, operandType(0).width, word, zero, cVals, cSpellings))
+                        return publishResult(*folded);
+                }
+            }
             std::string table = "{\nstatic constexpr " + word + " choices[] = {";
             for (size_t i = 1; i < args.size(); ++i) table += cast(word, operand(i)) + ",";
             return table + "};\n" + lookup("choices", "") + "}\n";
@@ -3253,7 +3411,7 @@ OperationShape makeOperation(const Design& design, const Graph& graph, const Low
     OperationShape result;
     const auto kind = graph.opKind(op);
     const std::string prefix = phase == Phase::Compute ? "grh_c" : phase == Phase::Event ? "grh_e" : "grh_o";
-    if ((!local || (!local->replacement && local->expression < 0)) &&
+    if ((!local || (!local->replacement && local->expression < 0 && !local->hasProgSynth())) &&
         addAssembly(result, graph, lowering, op, prefix)) return result;
     if (kind == simplify::fixedPoint) {
         const auto bodyName = readAttribute<std::string>(graph, op, "bodyGraph").value();

@@ -10,6 +10,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
+#include "transform/grhsim-progsynth/idiom-emit.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
@@ -541,6 +542,8 @@ std::uint64_t snapshotIdentity(const Skeleton& model)
     add(std::to_string(model.cacheGroups));
     add(runtimeHeaderFor(model));
     add(runtimeFor(model));
+    add(progsynth::kProgsynthRuntimeHeader);
+    add(progsynth::kProgsynthRuntimeSource);
     for (const auto& field : model.publicMembers) add(field);
     for (const auto& field : model.privateMembers) add(field);
     for (const auto& field : model.snapshotFields) add(field);
@@ -1142,7 +1145,7 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
                    "#define GRHSIM_GROUP_TEXT(g) [[gnu::section(\".text.grhsim.\" #g)]]\n"
                    "#else\n#define GRHSIM_GROUP_TEXT(g)\n#endif\n";
         if (model.snapshot) headerText.insert(headerText.find("    void beginEval();"), snapshotRuntimeMethod);
-        out << headerText << '\n';
+        out << headerText << '\n' << progsynth::kProgsynthRuntimeHeader << '\n';
         if (model.waveform && std::getenv("WOLVRIX_GRHSIM_DEEP_TRACE")) {
             constexpr auto pos = waveformRuntimeHeader.find("    struct Pool {");
             static_assert(pos != std::string_view::npos);
@@ -1191,7 +1194,8 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
             source.path = model.fileStem + "_runtime.cpp";
             writeFile(output, source, [&](auto& out) {
                 out << "#include \"" << runtime << "\"\n"
-                    << runtimeFor(model) << '\n';
+                    << runtimeFor(model) << '\n'
+                    << progsynth::kProgsynthRuntimeSource << '\n';
             });
         } else {
             source.path = model.fileStem + "_api.cpp";

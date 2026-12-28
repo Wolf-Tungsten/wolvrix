@@ -444,6 +444,7 @@ struct Shape {
     std::vector<std::string> publicMembers;
     std::vector<std::string> members;
     std::vector<std::string> declarations;
+    std::string decodeDictDefinitions;
     std::vector<std::string> initializeBytes; // All real slots active, trailing padding clear.
     std::vector<Statement> initialize;
     std::vector<Statement> input;

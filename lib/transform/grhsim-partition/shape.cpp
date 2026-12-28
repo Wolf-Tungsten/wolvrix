@@ -5,6 +5,7 @@
 #include "transform/grhsim-partition/commit-plan.hpp"
 #include "transform/grhsim-partition/war-policy.hpp"
 #include "transform/grhsim-guide/hot-classification.hpp"
+#include "transform/grhsim-progsynth/decode-dictionary.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
@@ -4089,6 +4090,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     shape.nodeEpilogues.resize(nodeCount);
     if (eventTwoLayer) shape.activity.nodePublications.resize(nodeCount);
     shape.decodeFamilies.resize(schedule.decodeFamilies.size());
+    progsynth::DecodeDictionaryPlan decodeDicts;
+    if (!schedule.decodeFamilies.empty() && !dynamicCounts && !sampleState &&
+        !core::detail::firrtlProvenanceEnabled()) {
+        decodeDicts = progsynth::buildDecodeDictionaries(graph, schedule);
+        if (!decodeDicts.empty()) {
+            shape.declarations.push_back(decodeDicts.emitDeclarations());
+            shape.decodeDictDefinitions = decodeDicts.emitDefinitions();
+        }
+    }
     const auto lowerBatch = [&](std::size_t slot) {
         if (slot < eventCount) {
             lowerCone(slot, eventOps, Phase::Event, eventNames, eventShapes[slot]);
@@ -4109,6 +4119,12 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 const auto& plan = schedule.decodeFamilies.at(family);
                 layout = planDecoder(plan, slot, computeNames.at(plan.input), computeNames, boundaries, shape.activity);
                 std::string dictLookup;
+                if (const auto it = decodeDicts.bindings.find(family); it != decodeDicts.bindings.end()) {
+                    if (const auto baseIt = computeNames.find(it->second.baseInput); baseIt != computeNames.end()) {
+                        if (auto lk = decodeDicts.emitLookup(family, baseIt->second))
+                            dictLookup = std::move(*lk);
+                    }
+                }
                 batch.statements.push_back(lowerDecoder(plan, family, node.members, layout, shape.activity,
                                                         activitySlots[slot], graph, publications, dictLookup));
                 shape.nodeGates[slot] = gate(graph, event, detectors(node));
@@ -4274,6 +4290,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     auto& layout = shape.decodeFamilies[id];
                     layout = planDecoder(family, slot, scope.storage(family.input), computeNames, boundaries, shape.activity);
                     std::string dictLookup;
+                    if (const auto it = decodeDicts.bindings.find(id); it != decodeDicts.bindings.end()) {
+                        if (auto lk = decodeDicts.emitLookup(id, scope.value(it->second.baseInput)))
+                            dictLookup = std::move(*lk);
+                    }
                     decoders.statements.push_back(lowerDecoder(family, id, members, layout, shape.activity,
                                                                activitySlot, graph, publications, dictLookup));
                     shape.nodeUsesActivityTables[slot] |= !layout.words.empty();

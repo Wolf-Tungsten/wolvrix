@@ -155,6 +155,13 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/local-rules.cpp
     lib/transform/grhsim-simplify/normalize.cpp
     lib/transform/grhsim-reconstruct/idioms.cpp
+    lib/transform/grhsim-progsynth/local-synth.cpp
+    lib/transform/grhsim-progsynth/route-coalesce.cpp
+    lib/transform/grhsim-progsynth/masked-pop-matrix.cpp
+    lib/transform/grhsim-progsynth/histogram.cpp
+    lib/transform/grhsim-progsynth/decode-dictionary.cpp
+    lib/transform/grhsim-progsynth/segment-tile.cpp
+    lib/transform/grhsim-progsynth/array-loop-opt.cpp
     lib/transform/grhsim-simplify/passes.cpp
     lib/transform/grhsim-simplify/shape-rules.cpp
     lib/transform/grhsim-simplify/state-declarations.cpp
@@ -521,6 +528,26 @@ add_executable(grhsim-reconstruct tests/transform/test_grhsim_reconstruct.cpp)
 target_link_libraries(grhsim-reconstruct PRIVATE wolvrix-lib)
 target_compile_definitions(grhsim-reconstruct PRIVATE RECONSTRUCT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-reconstruct")
 register_test_exe(grhsim-reconstruct)
+
+add_executable(grhsim-progsynth-v050-test tests/transform/test_grhsim_progsynth_v050.cpp)
+target_link_libraries(grhsim-progsynth-v050-test PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-progsynth-v050-test PRIVATE WOLVRIX_CXX="${CMAKE_CXX_COMPILER}")
+register_test_exe(grhsim-progsynth-v050-test)
+
+add_executable(grhsim-progsynth-p3-test tests/transform/test_grhsim_progsynth_p3.cpp)
+target_link_libraries(grhsim-progsynth-p3-test PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-progsynth-p3-test PRIVATE WOLVRIX_CXX="${CMAKE_CXX_COMPILER}")
+register_test_exe(grhsim-progsynth-p3-test)
+
+add_executable(grhsim-progsynth-p5-test tests/transform/test_grhsim_progsynth_p5.cpp)
+target_link_libraries(grhsim-progsynth-p5-test PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-progsynth-p5-test PRIVATE WOLVRIX_CXX="${CMAKE_CXX_COMPILER}")
+register_test_exe(grhsim-progsynth-p5-test)
+
+add_executable(grhsim-progsynth-p13-test tests/transform/test_grhsim_progsynth_p13.cpp)
+target_link_libraries(grhsim-progsynth-p13-test PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-progsynth-p13-test PRIVATE WOLVRIX_CXX="${CMAKE_CXX_COMPILER}")
+register_test_exe(grhsim-progsynth-p13-test)
 
 add_executable(grhsim-simplify-pass-tests tests/transform/test_grhsim_simplify_passes.cpp)
 target_link_libraries(grhsim-simplify-pass-tests PRIVATE wolvrix-lib)

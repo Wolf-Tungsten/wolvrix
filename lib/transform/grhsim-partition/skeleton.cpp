@@ -8,6 +8,7 @@
 #include "shape-decisions.hpp"
 #include "transform/grhsim-guide/calibration.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
+#include "transform/grhsim-progsynth/array-loop-opt.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "skeleton-decisions.hpp"
 
@@ -835,6 +836,8 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addOutput(skeleton, shape, options.maxFunctionOps);
             render::addFixedPoints(skeleton, shape, options, threads);
             render::addSampling(skeleton, shape, options);
+            if (!options.dynamicCounts && !skeleton.provenanceGraph)
+                progsynth::optimizeNodeFunctions(skeleton.functions);
             if (const char* calMapPath = std::getenv("GRHSIM_EMIT_CAL_MAP"); calMapPath && *calMapPath) {
                 guide::CalMapData cal;
                 const bool hier = schedule.stateCut && schedule.stateCut->hierarchical;
@@ -968,6 +971,17 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
                 cal.header.featureCount = static_cast<std::uint32_t>(cal.featureEntries.size());
                 cal.header.scheduleFingerprint = schedFp;
                 (void)guide::writeCalMap01(calMapPath, cal);
+            }
+            if (!shape.decodeDictDefinitions.empty() && !skeleton.functions.empty()) {
+                auto* target = &skeleton.functions.front();
+                for (auto& fn : skeleton.functions) {
+                    if (!fn.isPublic) {
+                        target = &fn;
+                        break;
+                    }
+                }
+                if (!target->tableDefinition.empty()) target->tableDefinition += "\n";
+                target->tableDefinition += shape.decodeDictDefinitions;
             }
             if (skeleton.waveform)
                 skeleton.privateMembers.emplace_back("std::unique_ptr<grh_runtime::Waveform> grh_waveform_{};");

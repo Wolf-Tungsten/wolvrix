@@ -1271,7 +1271,7 @@ void LocalRules::foldShannonMux(std::size_t index, ValueId result, const LocalVa
                 !sameRegion(f->member, index))
                 return nullptr;
             const auto& m = plan_.members[f->member];
-            if (m.omit || m.replacement || m.expression >= 0 || m.select != LocalSelect::None)
+            if (m.omit || m.replacement || m.expression >= 0 || m.select != LocalSelect::None || m.hasProgSynth())
                 return nullptr;
             const auto opId = node_.members[f->member];
             if (!isPureShannonOp(graph_.opKind(opId)) || graph_.opResults(opId).size() != 1)

@@ -2890,7 +2890,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         states.emplace(declaration, std::move(state));
         addState(shape, graph, declaration, states.at(declaration), pool, cell, previousName, zeroedInitializers);
     }
-    finishStateDump(shape, statePrefix, statePoolCount);
+    finishStateDump(shape, graph, statePrefix, statePoolCount);
     if (shape.backdoor) {
         shape.backdoor->poolCount = statePoolCount;
         std::ranges::sort(shape.backdoor->states, {}, [](const auto& state) {
@@ -2968,7 +2968,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         computeNames.emplace(graph.opOperands(w)[2],persistent.add("std::uint64_t"));
     std::vector<std::string> inputMembers;
     inputMembers.reserve(inputs.size());
-    for (const auto& port : inputs) inputMembers.push_back(addPublicPort(shape, graph, port, ports));
+    for (const auto& port : inputs) inputMembers.push_back(addPublicPort(shape, graph, port, ports, true));
 
     OutputPublications publications;
     std::size_t dirtyOutputs = 0;
@@ -2986,7 +2986,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         publications.reserve(outputs.size());
         for (const auto& port : outputs) {
             using Source = Shape::OutputPort::Source;
-            const auto member = addPublicPort(shape, graph, port, ports);
+            const auto member = addPublicPort(shape, graph, port, ports, false);
             const auto def = graph.valueDef(port.value);
             const auto source = !def ? Source::Input :
                 schedule.cones.operations.at(def) == partition::Cone::Event ? Source::Event : Source::Compute;
@@ -4373,7 +4373,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     mergeCone(shape, shape.output, shape.outputBlockEnds, outputShapes, declarations);
     if (!schedule.cones.activityDrivenOutputs) {
         for (const auto& port : outputs) {
-            const auto member = addPublicPort(shape, graph, port, ports);
+            const auto member = addPublicPort(shape, graph, port, ports, false);
             auto code = stringLiterals.contains(port.value) ? assignment(member, output.value(port.value)) :
                 outputCode(member, output.storage(port.value), graph.valueLogicalType(port.value));
             shape.afterOutput.push_back({{}, std::move(code), {}, port.value});

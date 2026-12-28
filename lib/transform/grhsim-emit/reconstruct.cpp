@@ -3,6 +3,7 @@
 #include "shape-internal.hpp"
 #include "../constant_index.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
+#include "../trace_names.hpp"
 #include "../../emit/grhsim-emit/coverage_runtime_text.hpp"
 #include "../../emit/grhsim-emit/trace_runtime_text.hpp"
 
@@ -10,11 +11,11 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
-#include <fnmatch.h>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -31,6 +32,14 @@ namespace grh = dialect::grh;
 namespace sim = dialect::grhsim;
 
 using Code = std::vector<std::string>;
+
+void appendIndex(std::string& data, std::size_t value) {
+    while (value >= 128) {
+        data += static_cast<char>((value & 127) | 128);
+        value >>= 7;
+    }
+    data += static_cast<char>(value);
+}
 
 std::string dotted(std::string name) {
     std::ranges::replace(name, '$', '.');
@@ -63,13 +72,19 @@ class Reconstruction {
     Code fields, initialize, hits, samples, connect, unavailable;
     Cone before, after, trace;
     static constexpr std::size_t chunk = 256;
+    enum class Visit : unsigned char { Unseen, Pending, Done };
+    std::vector<Visit> traceVisits;
     std::vector<ValueId> traceOrder;
     std::unordered_map<ValueId, std::size_t, ValueIdHash> traceInputs;
     std::vector<std::size_t> traceSlots;
     std::size_t traceBytes = 0;
-    std::size_t aliasCount = 0;
     Code schedule;
-    std::map<std::string, std::pair<std::string, std::size_t>> pools;
+    struct TracePool {
+        std::string name;
+        std::size_t index = 0;
+        std::size_t count = 0;
+    };
+    std::map<std::string, TracePool> pools;
     std::size_t slots = 0;
     bool coverage = core::generationOption("coverage");
     bool nets = core::generationOption("nets");
@@ -226,11 +241,14 @@ class Reconstruction {
     }
 
     std::string traceCell(ValueId id, const LogicalType& type) {
-        auto& [pool, count] = pools[privateType(type)];
-        if (pool.empty()) pool = "net" + number(pools.size());
+        auto& pool = pools[privateType(type)];
+        if (pool.name.empty()) {
+            pool.index = pools.size() - 1;
+            pool.name = "net" + number(pool.index + 1);
+        }
         if (id.index >= traceSlots.size()) traceSlots.resize(std::size_t(id.index) + 1);
-        traceSlots[id.index] = count;
-        return pool + "[" + number(count++) + "]";
+        traceSlots[id.index] = pool.count;
+        return pool.name + "[" + number(pool.count++) + "]";
     }
 
     struct TraceRange {
@@ -326,15 +344,18 @@ class Reconstruction {
         edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
         std::vector<bool> sends(count + 1);
         for (std::size_t start = 0; start < edges.size();) {
-            std::string row = "{ static constexpr grh_runtime::TraceSchedule::Edge edges[] = {\n";
+            std::string row;
             const auto end = std::min(start + 512, edges.size());
+            const auto batch = end - start;
             while (start < end) {
                 const auto& edge = edges[start++];
                 sends[edge.producer] = true;
-                row += "{" + number(edge.producer) + "," + number(edge.pool) + "," +
-                       number(edge.slot) + "," + number(edge.consumer) + "},\n";
+                appendIndex(row, edge.producer);
+                appendIndex(row, edge.pool);
+                appendIndex(row, edge.slot);
+                appendIndex(row, edge.consumer);
             }
-            schedule.push_back(row + "}; plan.bind(edges, std::size(edges)); }");
+            schedule.push_back("plan.bind<" + number(batch) + ">(" + quoteCpp(row) + ");");
         }
         schedule.push_back("plan.finish(" + number(count) + ");");
         for (std::size_t block = 0; block < count; ++block) {
@@ -370,7 +391,7 @@ class Reconstruction {
                 const auto size = std::size_t(type.width / width) * stride;
                 TraceRange range{name, {}, 0, size};
                 if (net) {
-                    range.pool = pools.at(privateType(type)).first;
+                    range.pool = pools.at(privateType(type)).name;
                     range.slot = traceSlots.at(net.index);
                 }
                 sources.push_back(range);
@@ -441,7 +462,7 @@ class Reconstruction {
         return true;
     }
 
-    void lowerTrace() {
+    void lowerTrace(std::size_t threads) {
         if (traceOrder.empty()) return;
         std::vector<std::size_t> lastUse;
         for (const auto id : traceOrder)
@@ -458,13 +479,11 @@ class Reconstruction {
                 if (!inputs.contains(arg) && !lastUse[arg.index]) lastUse[arg.index] = i + 1;
             }
         }
-        const Lowering lower(graph, Phase::Output, names, names, states, boundaries, activity);
         for (std::size_t i = 0; i < traceOrder.size(); ++i) {
             const auto id = traceOrder[i];
             if (!id) continue;
             auto& var = names.at(id);
             auto& code = trace.code[i];
-            const auto op = graph.valueDef(id);
             if (var.empty()) {
                 const auto type = graph.valueLogicalType(id);
                 if (type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64 &&
@@ -475,28 +494,43 @@ class Reconstruction {
                     var = traceCell(id, type);
                 }
             }
-            if (copyTraceArray(op, id, code)) continue;
+        }
+        const Lowering lower(graph, Phase::Output, names, names, states, boundaries, activity);
+        simplify::parallelFor(traceOrder.size(), traceOrder.size() >= 16384 ? threads : 1, [&](std::size_t index) {
+            const auto id = traceOrder[index];
+            if (!id) return;
+            auto& code = trace.code[index];
+            const auto op = graph.valueDef(id);
+            if (copyTraceArray(op, id, code)) return;
             if (auto build = lower.assembly(op, "assembly"))
                 code += "{\n" + declareAssembly(*build, "assembly") + lower.publish(id, "assembly") + "}\n";
             else
                 code += lower.make(op).code;
-        }
+        });
         cacheTraceBlocks(lastUse);
     }
 
     std::string require(Cone& cone, ValueId value) {
-        if (cone.done.contains(value)) return names.at(value);
+        const bool tracing = &cone == &trace;
+        if (tracing) {
+            if (value.index >= traceVisits.size()) traceVisits.resize(std::size_t(value.index) + 1);
+            if (traceVisits[value.index] == Visit::Done) return {};
+            if (traceVisits[value.index] == Visit::Pending) throw Missing("combinational loop");
+        } else if (cone.done.contains(value)) return names.at(value);
         if (auto it = failed.find(value); it != failed.end()) throw Missing(it->second);
-        if (!pending.insert(value).second) throw Missing("combinational loop");
+        if (tracing) traceVisits[value.index] = Visit::Pending;
+        else if (!pending.insert(value).second) throw Missing("combinational loop");
         try {
             const auto type = graph.valueLogicalType(value);
-            auto var = "v" + number(value.index);
+            std::string var;
             // Keep the shared declaration small even for millions of intermediates.
-            if (names.contains(value)) var = names.at(value);
-            else if (&cone == &trace) var = inputs.contains(value) ? traceCell(value, type) : "";
+            if (!tracing) var = names.contains(value) ? names.at(value) : "v" + number(value.index);
             std::string code;
             if (auto input = inputs.find(value); input != inputs.end()) {
-                if (&cone == &trace) traceInputs.emplace(value, cone.code.size());
+                if (tracing) {
+                    var = traceCell(value, type);
+                    traceInputs.emplace(value, cone.code.size());
+                }
                 code = inputCode(input->second, var, type, "", nullptr, false);
             } else {
                 const auto op = graph.valueDef(value);
@@ -507,11 +541,11 @@ class Reconstruction {
                     throw Missing("cannot replay " + std::string(toString(kind)));
                 if (grh::isRegisterReadPortKind(kind) || kind == grh::op::latchReadPort) {
                     stateCell(partition::stateDeclaration(graph, op), cone, op);
-                    stateDependent.insert(value);
+                    if (!tracing) stateDependent.insert(value);
                 }
                 for (auto arg : graph.opOperands(op)) {
                     require(cone, arg);
-                    if (stateDependent.contains(arg)) stateDependent.insert(value);
+                    if (!tracing && stateDependent.contains(arg)) stateDependent.insert(value);
                 }
                 if (kind == sim::op::edgeDetect) {
                     if (&cone == &trace) throw Missing("edge event has no stable waveform value");
@@ -547,11 +581,15 @@ class Reconstruction {
             if (&cone != &trace && declared.insert(value).second)
                 fields.push_back(privateType(type) + " " + var + "{};");
             cone.code.push_back(std::move(code));
-            pending.erase(value);
-            cone.done.insert(value);
+            if (tracing) traceVisits[value.index] = Visit::Done;
+            else {
+                pending.erase(value);
+                cone.done.insert(value);
+            }
             return var;
         } catch (const Missing& error) {
-            pending.erase(value);
+            if (tracing) traceVisits[value.index] = Visit::Unseen;
+            else pending.erase(value);
             failed.emplace(value, error.what());
             throw;
         }
@@ -639,29 +677,61 @@ class Reconstruction {
         }
     }
 
-    void findNets() {
+    void findNets(std::size_t threads) {
         std::istringstream options(core::generationOption("nets"));
         const bool hidePrivate = core::generationFlag("hide-underscore");
         Code patterns;
-        for (std::string pattern; std::getline(options, pattern);) patterns.push_back(pattern);
+        for (std::string pattern; std::getline(options, pattern);) patterns.push_back(trace_names::decode(pattern));
         std::vector<bool> matched(patterns.size());
-        std::map<std::string, ValueId> selected;
-        auto select = [&](const std::string& path, ValueId value) {
-            if (hidePrivate && (path.starts_with("_") || path.find("._") != std::string::npos)) return;
+        std::unordered_map<std::string, std::string> instances, modules;
+        if (auto metadata = graph.metadata("grhsim.debugInstances")) {
+            const auto& rows = std::get<Code>(*metadata);
+            for (std::size_t index = 0; index < rows.size(); index += 3) {
+                instances.emplace(rows[index], rows.at(index + 1));
+                modules.emplace(rows.at(index + 1), rows.at(index + 2));
+            }
+        }
+        auto display = [&](std::string name) {
+            for (auto pos = name.rfind('$'); pos != name.npos; pos = pos ? name.rfind('$', pos - 1) : name.npos) {
+                const auto found = instances.find(name.substr(0, pos));
+                if (found != instances.end()) {
+                    name.replace(0, pos, found->second);
+                    break;
+                }
+            }
+            return dotted(std::move(name));
+        };
+        struct Selection {
+            ValueId value;
+            std::size_t leaf;
+            unsigned direction;
+        };
+        std::map<std::string, Selection> selected;
+        auto select = [&](const std::string& encoded, ValueId value, unsigned direction = 0) {
+            if (hidePrivate && (encoded.starts_with("_") || encoded.find("._") != std::string::npos)) return;
             const auto type = graph.valueLogicalType(value);
             if (type.kind != ValueType::Logic || type.width <= 0 || !traceVisible(type)) return;
+            const auto path = trace_names::decode(encoded);
+            const auto leaf = encoded.rfind('.') + 1;
+            bool include = false;
             for (std::size_t i = 0; i < patterns.size(); ++i) {
-                if (fnmatch(patterns[i].c_str(), path.c_str(), 0)) continue;
-                matched[i] = true;
-                if (auto [it, fresh] = selected.emplace(path, value); !fresh && it->second != value)
-                    throw std::invalid_argument("Ambiguous trace path " + path);
+                if (trace_names::matches(patterns[i], path)) matched[i] = include = true;
             }
+            if (!include) return;
+            const auto [position, fresh] = selected.emplace(path, Selection{value, leaf, direction});
+            if (fresh) return;
+            const auto& previous = position->second;
+            if (previous.direction && !direction && previous.leaf > leaf) return;
+            if (previous.value != value) throw std::invalid_argument("Ambiguous trace path " + path);
         };
         if (auto aliases = graph.metadata("grhsim.debugPorts")) {
             const auto& ports = std::get<Code>(*aliases);
             for (std::size_t i = 0; i < ports.size(); i += 2) {
-                const ValueId value{static_cast<uint32_t>(std::stoul(ports.at(i + 1))), 0, graph.id()};
-                select(ports[i], value);
+                const auto& binding = ports.at(i + 1);
+                const auto direction = binding.starts_with('i') ? 1U : binding.starts_with('o') ? 2U : 0U;
+                const auto offset = direction || binding.starts_with('n') ? 1 : 0;
+                const ValueId value{static_cast<uint32_t>(std::stoul(binding.substr(offset))), 0, graph.id()};
+                select(ports[i], value, direction);
             }
         }
         // Register reads need not carry the source symbol themselves. A whole
@@ -672,14 +742,14 @@ class Reconstruction {
                 !graph.opOperands(op).empty() || graph.opResults(op).size() != 1) continue;
             const auto state = partition::stateDeclaration(graph, op);
             if (!graph.operationSymbol(state).valid()) continue;
-            const auto path = dotted(graph.operationDisplayName(state));
-            if (!selected.contains(path)) select(path, graph.opResults(op).front());
+            const auto path = display(graph.operationDisplayName(state));
+            if (!selected.contains(trace_names::decode(path))) select(path, graph.opResults(op).front());
         }
         for (const auto value : graph.values()) {
             if (!graph.valueSymbol(value).valid() || graph.valueIsInput(value) ||
                 graph.valueIsOutput(value) || graph.valueIsInout(value) || !graph.valueDef(value)) continue;
             if (!graph.isDeclaredSymbol(graph.valueSymbol(value))) continue;
-            select(dotted(graph.valueDisplayName(value)), value);
+            select(display(graph.valueDisplayName(value)), value);
         }
         for (std::size_t i = 0; i < patterns.size(); ++i)
             if (!matched[i] && patterns[i] != "*") throw std::invalid_argument("No internal net matches " + patterns[i]);
@@ -687,8 +757,8 @@ class Reconstruction {
         ValueNames saved;
         saved.swap(names);
         if (selected.size() >= 16384) {
-            for (const auto& [path, value] : selected) {
-                try { require(trace, value); }
+            for (const auto& [path, signal] : selected) {
+                try { require(trace, signal.value); }
                 catch (const Missing&) {}
             }
             std::unordered_map<std::string_view, ValueId> reads;
@@ -709,17 +779,19 @@ class Reconstruction {
             }
             simplify::canonicalizeTrace(graph, traceOrder, aliases);
             for (auto& entry : selected)
-                if (const auto alias = aliases[entry.second.index]) entry.second = alias;
+                if (const auto alias = aliases[entry.second.value.index]) entry.second.value = alias;
         }
-        struct Declaration {
-            std::size_t position;
-            std::size_t alias = 0;
+        std::string records;
+        const auto flush = [&] {
+            if (records.empty()) return;
+            connect.push_back("bindings.bind(" + quoteCpp(records) + ", " + number(records.size()) + ");");
+            records.clear();
         };
-        std::unordered_map<ValueId, Declaration, ValueIdHash> declarations;
+        std::unordered_map<ValueId, std::size_t, ValueIdHash> declarations;
         Code scopes;
-        for (const auto& [path, selectedValue] : selected) {
+        for (const auto& [path, signal] : selected) {
             try {
-                auto value = selectedValue;
+                auto value = signal.value;
                 require(trace, value);
                 const auto type = graph.valueLogicalType(value);
                 while (!inputs.contains(value)) {
@@ -732,36 +804,40 @@ class Reconstruction {
                 auto& cell = names.at(value);
                 if (cell.empty()) cell = traceCell(value, type);
                 Code next{"nets"};
-                std::string_view leaf(path);
-                for (auto dot = leaf.find('.'); dot != leaf.npos; dot = leaf.find('.')) {
-                    if (dot) next.emplace_back(leaf.substr(0, dot));
-                    leaf.remove_prefix(dot + 1);
+                const std::string_view leaf = std::string_view(path).substr(signal.leaf);
+                for (std::size_t start = 0; start < signal.leaf;) {
+                    const auto dot = path.find('.', start);
+                    if (dot > start) next.emplace_back(path.substr(start, dot - start));
+                    start = dot + 1;
                 }
                 std::size_t shared = 0;
                 while (shared < scopes.size() && shared < next.size() && scopes[shared] == next[shared]) ++shared;
-                for (auto i = shared; i < scopes.size(); ++i) connect.push_back("wave.leaveScope();");
-                for (auto i = shared; i < next.size(); ++i)
-                    connect.push_back("wave.enterScope(" + quoteCpp(next[i]) + ");");
-                scopes = std::move(next);
-                const auto& pool = pools.at(privateType(type)).first;
-                const auto args = cell + ", " + quoteCpp(leaf) + ", " + number(type.leafWidth()) + ", ";
-                const auto [position, fresh] = declarations.try_emplace(value, Declaration{connect.size()});
-                if (fresh) {
-                    connect.push_back("wave.add(" + args + pool + ");");
-                } else {
-                    auto& first = position->second;
-                    if (!first.alias) {
-                        first.alias = ++aliasCount;
-                        connect[first.position].insert(0, "aliases[" + number(first.alias - 1) + "] = ");
-                    }
-                    connect.push_back("wave.alias(" + args + "aliases[" + number(first.alias - 1) + "]);");
+                records.append(scopes.size() - shared, '\0');
+                std::size_t length = 0;
+                for (std::size_t i = 0; i < next.size(); ++i) {
+                    if (i) length += next[i].size() + (i > 1);
+                    if (i < shared) continue;
+                    appendIndex(records, 1);
+                    records.append(next[i]).push_back('\0');
+                    if (const auto module = modules.find(path.substr(0, length)); module != modules.end())
+                        records.append(module->second);
+                    records.push_back('\0');
                 }
+                scopes = std::move(next);
+                const auto [position, fresh] = declarations.try_emplace(value, declarations.size() + 1);
+                appendIndex(records, pools.at(privateType(type)).index + 2);
+                appendIndex(records, traceSlots.at(value.index));
+                appendIndex(records, type.leafWidth());
+                appendIndex(records, 4 * (fresh ? 0 : position->second) + signal.direction);
+                records.append(leaf).push_back('\0');
+                if (records.size() >= 8192) flush();
             } catch (const Missing& error) {
                 unavailable.push_back("net\t-\t-\t" + path + "\t" + error.what());
             }
         }
-        for (std::size_t i = 0; i < scopes.size(); ++i) connect.push_back("wave.leaveScope();");
-        lowerTrace();
+        records.append(scopes.size(), '\0');
+        flush();
+        lowerTrace(threads);
         names.swap(saved);
     }
 
@@ -772,9 +848,8 @@ class Reconstruction {
 
     void method(std::ostream& out, std::string name, const Code& code, bool wave = false) {
         const std::string arg = wave ? "grh_runtime::Waveform& wave" : "";
-        const bool withAliases = wave && aliasCount;
-        const auto partArgs = arg + (withAliases ? ", fstHandle* aliases" : "");
-        const std::size_t perFile = &code == &schedule ? chunk : 16384;
+        const auto partArgs = wave ? "grh_runtime::TraceBindings& bindings" : "";
+        const std::size_t perFile = wave || &code == &schedule ? chunk : 16384;
         // Amortize dispatch while keeping each trace block independently
         // skippable and its temporary names local to that block.
         constexpr std::size_t traceBatch = 8 * chunk;
@@ -806,17 +881,21 @@ class Reconstruction {
         }
         if (file.is_open()) file.close();
         out << "    void " << name << "(" << arg << ") {\n";
-        if (withAliases) out << "        std::vector<fstHandle> aliases(" << aliasCount << ");\n";
+        if (wave) {
+            out << "        grh_runtime::TraceBindings bindings(wave);\n";
+            for (std::size_t index = 0; index < pools.size(); ++index)
+                out << "        bindings.pool(net" << index + 1 << ");\n";
+        }
         if (tracing && !schedule.empty()) out << "        if (!reuseTrace) prepare();\n        plan.begin(reuseTrace);\n";
         for (std::size_t i = 0; i < code.size(); i += step) {
             if (tracing && !schedule.empty()) out << "        if (plan.active[" << i / step << "]) ";
-            out << "        " << name << i << "(" << (withAliases ? "wave, aliases.data()" : wave ? "wave" : "") << ");\n";
+            out << "        " << name << i << "(" << (wave ? "bindings" : "") << ");\n";
         }
         out << "    }\n";
     }
 
 public:
-    Reconstruction(const Graph& graph, const std::filesystem::path& path) : graph(graph) {
+    Reconstruction(const Graph& graph, const std::filesystem::path& path, std::size_t threads) : graph(graph) {
         std::ifstream file(path);
         if (!file) throw std::runtime_error("Missing GRHSIM storage bindings");
         Binding record;
@@ -836,7 +915,7 @@ public:
             }
         }
         if (coverage) findSites();
-        if (nets) findNets();
+        if (nets) findNets(threads);
         if (!replay.empty()) historyUpdates();
     }
 
@@ -863,20 +942,22 @@ public:
         for (const auto& line : unavailable) report << line << '\n';
         report.close();
 
-        if (trace.code.size() >= 16384 || connect.size() >= 16384) {
+        if (trace.code.size() >= 16384 || connect.size() >= chunk) {
             parts = dir / (stem + "_debug");
             dataType = debug + "::Data";
         }
         out.open(dir / (stem + (parts.empty() ? "_debug.cpp" : "_debug.hpp")));
+        if (!parts.empty()) out << "#pragma once\n";
         out << "#include \"" << stem << "_internal.hpp\"\n";
         if (!replay.empty()) out << "#include <cstring>\n";
         if (coverage) out << coverageRuntimeHeader;
+        if (nets) out << traceBindingHeader;
         if (!schedule.empty()) out << traceRuntimeHeader;
         out << "\nstruct " << debug << "::Data {\n    " << model << "& dut;\n"
             << "    " << model << "::Impl& live;\n";
         for (const auto& field : fields) out << "    " << field << '\n';
         for (const auto& [type, pool] : pools)
-            out << "    " << type << " " << pool.first << "[" << pool.second << "]{};\n";
+            out << "    " << type << " " << pool.name << "[" << pool.count << "]{};\n";
         if (!replay.empty()) {
             out << "    std::uint64_t steps{};\n"
                 << "    void checkHistory() const {\n"
@@ -969,8 +1050,8 @@ public:
 } // namespace
 
 void writeReconstruction(const core::Graph& graph, const std::filesystem::path& bindings,
-                         const std::filesystem::path& output, std::string_view publicTop) {
-    Reconstruction(graph, bindings).write(output, publicTop);
+                         const std::filesystem::path& output, std::string_view publicTop, std::size_t threads) {
+    Reconstruction(graph, bindings, threads).write(output, publicTop);
 }
 
 } // namespace wolvrix::lib::transform::emit

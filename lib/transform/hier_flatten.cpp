@@ -5,6 +5,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "input_validation.hpp"
+#include "trace_names.hpp"
 
 #include "core/detail/block_executor.hpp"
 #include "core/wolvrix.hpp"
@@ -17,7 +18,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
-#include <fnmatch.h>
 #include <functional>
 #include <limits>
 #include <map>
@@ -281,6 +281,7 @@ namespace wolvrix::lib::transform
         {
             std::string moduleName;
             std::string instanceName;
+            std::string tracePath;
             std::vector<wolvrix::lib::core::SemanticId> semantics;
             std::vector<std::string> semanticPortNames;
             std::vector<wolvrix::lib::core::SemanticId> semanticPortNodes;
@@ -504,6 +505,9 @@ namespace wolvrix::lib::transform
             std::vector<std::string> nodeInstancePath;
             std::vector<std::string> debugPatterns;
             std::vector<std::string> debugPorts;
+            std::vector<std::string> debugInstances;
+            std::string debugPrefix;
+            bool waveform = false;
             core::detail::FirrtlProvenance externalProvenance;
             ExternalInstanceBindings externalInstances;
             struct PendingSemanticAnchor
@@ -847,6 +851,29 @@ namespace wolvrix::lib::transform
             return out;
         }
 
+        void recordTraceGroups(const core::Graph &graph, std::string_view prefix, InlineState &state)
+        {
+            if (graph.generateGroups().empty()) return;
+            std::unordered_set<std::string_view> seen;
+            for (const auto &group : graph.generateGroups())
+            {
+                for (const auto symbol : group.symbols)
+                {
+                    if (!symbol.valid()) continue;
+                    const std::string_view name = graph.symbolText(symbol);
+                    const auto separator = name.rfind('$');
+                    if (separator == name.npos || !separator) continue;
+                    const auto scope = name.substr(0, separator);
+                    if (!seen.emplace(scope).second) continue;
+                    auto path = makeHierName(state.debugPrefix, scope);
+                    std::ranges::replace(path, '$', '.');
+                    state.debugInstances.push_back(makeHierName(prefix, scope));
+                    state.debugInstances.push_back(std::move(path));
+                    state.debugInstances.emplace_back();
+                }
+            }
+        }
+
         std::string uniqueInstanceComponent(InlineState &state,
                                              std::string_view parentPrefix,
                                              std::string base)
@@ -1142,6 +1169,19 @@ namespace wolvrix::lib::transform
             component = uniqueInstanceComponent(state, prefix, component);
             const std::string childPrefix = makeHierName(prefix, component);
             const std::string semanticComponent = baseName + component.substr(normalizedBase.size());
+            const auto parentLength = state.debugPrefix.size();
+            if (state.waveform)
+            {
+                if (parentLength) state.debugPrefix += '.';
+                state.debugPrefix += trace_names::decode(info.tracePath.empty() ? semanticComponent : info.tracePath);
+                state.debugInstances.push_back(childPrefix);
+                state.debugInstances.push_back(state.debugPrefix);
+                auto module = child->metadata("ingest.link.sourceModule");
+                if (!module) module = child->metadata("ingest.sourceModule");
+                const auto* original = module ? std::get_if<std::string>(&*module) : nullptr;
+                state.debugInstances.push_back(original ? *original : info.moduleName);
+                recordTraceGroups(*child, childPrefix, state);
+            }
             const auto bridgeStart = state.semanticBridges.size();
 
             auto mapValue = [&](wolvrix::lib::core::ValueId src) -> std::optional<wolvrix::lib::core::ValueId> {
@@ -1371,26 +1411,26 @@ namespace wolvrix::lib::transform
             // parent value or changing hierarchical state identifiers.
             if (!state.debugPatterns.empty())
             {
-                auto recordPort = [&](const auto& port, const auto& name) {
-                    auto path = makeHierName(childPrefix, name);
-                    std::ranges::replace(path, '$', '.');
+                auto recordPort = [&](const auto& port, const auto& name, char direction) {
+                    auto encoded = state.debugPrefix + "." + std::string(name);
+                    const auto path = trace_names::decode(encoded);
                     for (const auto& pattern : state.debugPatterns)
                     {
-                        if (fnmatch(pattern.c_str(), path.c_str(), 0)) continue;
+                        if (!trace_names::matches(pattern, path)) continue;
                         const auto mapped = childPortMap.get(port.value);
                         if (mapped)
                         {
-                            state.debugPorts.push_back(std::move(path));
-                            state.debugPorts.push_back(std::to_string(mapped.index));
+                            state.debugPorts.push_back(std::move(encoded));
+                            state.debugPorts.push_back(direction + std::to_string(mapped.index));
                         }
                         break;
                     }
                 };
-                for (const auto& port : childInputs) recordPort(port, port.name);
+                for (const auto& port : childInputs) recordPort(port, port.name, 'i');
                 for (const auto& port : childOutputs) {
-                    recordPort(port, port.name);
+                    recordPort(port, port.name, 'o');
                     if (port.name.starts_with("__xmr_r_") && child->isDeclaredSymbol(child->valueSymbol(port.value)))
-                        recordPort(port, child->valueDisplayName(port.value));
+                        recordPort(port, child->valueDisplayName(port.value), 'n');
                 }
             }
             bool externalAdapter = false;
@@ -1478,6 +1518,7 @@ namespace wolvrix::lib::transform
                                                     info.semantics, portNodeMap, state);
             state.externalProvenance = std::move(previousExternal);
             state.nodeInstancePath.pop_back();
+            state.debugPrefix.resize(parentLength);
             return success;
         }
 
@@ -1486,6 +1527,7 @@ namespace wolvrix::lib::transform
             InstanceInfo info;
             info.moduleName = getAttrString(op, "moduleName").value_or(std::string());
             info.instanceName = getAttrString(op, "instanceName").value_or(std::string());
+            info.tracePath = getAttrString(op, "sv.tracePath").value_or(std::string());
             if (const auto line = op.attr("firrtl.line"))
                 if (const auto value = std::get_if<int64_t>(&*line)) info.firrtlLine = *value;
             info.operands.assign(op.operands().begin(), op.operands().end());
@@ -1514,6 +1556,7 @@ namespace wolvrix::lib::transform
                 info.firrtlProvenance = core::detail::firrtlProvenance(graph, opId);
             info.moduleName = getAttrStringBorrowed(attrs, "moduleName").value_or(std::string_view());
             info.instanceName = getAttrStringBorrowed(attrs, "instanceName").value_or(std::string_view());
+            info.tracePath = getAttrStringBorrowed(attrs, "sv.tracePath").value_or(std::string_view());
             for (const auto attr : attrs)
                 if (attr.key() == "firrtl.line")
                     if (const auto value = attr.value().get<int64_t>()) info.firrtlLine = *value;
@@ -2877,11 +2920,13 @@ namespace wolvrix::lib::transform
         state.profile = profile;
         state.numThreads = numThreads;
         state.symProtect = options_.symProtect;
+        state.waveform = core::generationFlag("waveform") || core::generationOption("nets");
+        if (state.waveform) recordTraceGroups(*top, {}, state);
         if (const auto* patterns = core::generationOption("nets"))
         {
             std::istringstream stream(patterns);
             for (std::string pattern; std::getline(stream, pattern);)
-                state.debugPatterns.push_back(pattern);
+                state.debugPatterns.push_back(trace_names::decode(pattern));
         }
         state.graphError = [this](const wolvrix::lib::core::Graph &graph, std::string message) {
             error(graph, std::move(message));
@@ -3009,6 +3054,8 @@ namespace wolvrix::lib::transform
             commitSemanticAnchors(state, *top);
             if (!state.debugPorts.empty())
                 top->setMetadata("grhsim.debugPorts", std::move(state.debugPorts));
+            if (!state.debugInstances.empty())
+                top->setMetadata("grhsim.debugInstances", std::move(state.debugInstances));
             // Moving source topology destroys its graph. The semantic path
             // retains sources until validation and the root transaction commit.
             if (!maintainsSemantics && !options_.preserveFlattenedModules)

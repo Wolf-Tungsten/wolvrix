@@ -57,7 +57,9 @@
   | 公开头与内部头 | 公开类写入 `publicMembers` 和标为 `isPublic` 的方法，并持有 `std::unique_ptr<Impl>`。内部头先在全局作用域写 `declarations`（例如 DPI 宿主原型、Compute 跨段帧声明），再定义含模型引用、`privateMembers` 及全部函数签名的嵌套聚合 `Impl`。在 `Impl` 的声明中，返回类型名以 `::PerfCounters` 结尾时缩为 `PerfCounters` |
   | 构造、析构及兼容方法 | 声明构造和析构，删除复制构造与赋值。关闭动态计数时析构默认生成，开启时见 E-09。`set_runtime_profile_enabled(true)` 抛 `std::logic_error`，传假直接返回。`dump_runtime_profile() const` 为空。 |
   | 波形接口 | `configure_waveform(enabled)` 转发 `enabled, nullptr`。默认构建对启用请求抛 `std::logic_error`，`waveform_enabled() const` 返回假。生成时启用 FST 后，`configure_waveform(true, path)` 打开文件并绑定信号，空指针路径取 `wave.fst`。`waveform_enabled()` 表示当前是否打开。`configure_waveform(false)`、重新打开和析构均关闭旧文件。 |
-  | FST 采样 | 宿主在需要的求值边界调用 `dump_waveform(std::uint64_t time)`，时间单位为 1 ns，同一文件内时间戳单调不减。打开后的第一次采样写全量值，此后只写有变化的值。文件关闭时调用直接返回。 |
+  | FST 采样 | 宿主在需要的求值边界调用 `dump_waveform(std::uint64_t time)`，时间单位为 1 ns，同一文件内时间戳单调不减。打开后的第一次采样写全量值，此后只写有变化的值。文件关闭时调用直接返回。值变化块使用 FastLZ 压缩；香山 LightSSS 长回放中，LZ4 写出的文件能读取控制信号，但全信号解码失败。 |
+  | 内部波形描述表 | 生成器按路径顺序写变长无符号整数（每字节低 7 位为数据，高位为继续标志，低位组在前）。记录 0 退出作用域，1 后接各自以零结尾的实例名和模块类型，≥2 则减 2 得池号，后接槽号、叶位宽、绑定号与零结尾的叶名。绑定号低两位为 FST 方向（0 内部、1 输入、2 输出），右移两位后为别名号，0 新建句柄，否则引用此前从 1 编号的声明。例：`2,3,8,1,"data\\0"` 在池 0 槽 3 声明 8 位输入 data。每次打开波形时顺序解码；调度边按生产块、池、槽、消费块编码，在首次准备调度时解码。采样热路径不解码。 |
+  | 重建并行性 | 先串行确定共享槽、块内临时变量和依赖顺序。至少 16384 个表达式槽位时按 `-threads` 并行生成各自的代码，合并后顺序构造调度；不改变运行期块顺序。 |
   | 内部波形重建 | 独立观察器按依赖顺序执行重建块。每次打开文件后的首帧全量重建。后续采样仅在块的全部外部操作数和读取的持久状态逐字节相同时复用结果。动态索引需比较整个源数组及外部索引依赖。端口刷新、拆分状态拷贝、依赖无法完整比较或比较成本过高的块继续执行。缓存仅属于观察器，不改变模型调度与覆盖率采样。 |
   | 模型快照 | 生成时启用后提供 `save_snapshot(write) const` 和 `load_snapshot(read)`，两个参数类型均为 `const std::function<void(void*, std::size_t)>&`。宿主负责按回调顺序完整写出或读入指定字节数，写出时只读缓冲区，短读写须抛异常。状态范围和校验见 E-21。 |
   | `-backdoor=1` | 生成 `BackdoorStatus` 和按 `uint32_t state_id` 访问的六个方法。读写 `logic` 用 `uint64_t` 字数组的 span，读写 `real` 用 `double`，`string` 读入调用方字符串，写入时复制 `string_view`。仅在 `eval()` 正常返回后开放，进入下一次 `init()` 或 `eval()` 时关闭。 |
@@ -652,7 +654,7 @@ resumed.eval();
   | 文件初始化（Readmem） | 显式 `InitSpec` 的类型属性向量须齐全、等长，`-1` 表示缺省范围。要求有效数组、非空路径及 `hex/bin` 格式（16/2），首项为 readmem 时先补缺省填充。缺省 `first=0,count=rows-first`，范围合法且 `count>0` 才调用 `readmem(ptr,rows,path,radix,0,first,first+count-1)` 并逐叶清理整个状态数组的位宽 |
   | 文件 token 读取 | 按空白切词、跳过行/块注释，`@address` 设十六进制地址。起始地址 `max(origin,start)`，仅在 `address≥origin`、`address-origin<count`、`start≤address≤end` 时解析数据并写入。数据词忽略下划线，X/Z/? 当零。地址达到 `size_t` 最大值后停止推进，下一显式地址恢复访问 |
   | 状态导出 | `stream` 为 `nullptr` 时返回，否则按已定顺序输出。标量 `dump`、数组 `dumpArray` 输出 `名称=值` 后换行。标量 Logic 用十六进制，Real、String 用各自格式；数组从扁平最高位按十六进制输出，省前导零，全零为 `0`。初始化按 P-23 分批。各行依次编码与前一显示名相同的前缀字节数、后缀字节数、后缀原文、池号、池内槽和两倍叶宽加符号位。整数采用无符号 LEB128，首行以前一名称为空串起步。每次访问独立重建当前名称，下一行覆盖该缓冲，波形绑定当场使用名称。Real 和 String 的叶宽字段填 0。每次导出只绑定当前实例的池首址与类型读取函数，通过常量引用访问标量及扁平数组，包括 `_BitInt` 宽值。无状态时省去表和循环。 |
-  | 波形信号 | FST 根作用域使用净化后的顶层名，直接包含公开端口。`visitStates` 复用状态导出表，在 `state` 下绑定持久状态，私有数组按扁平叶下标展开。例如 `SnapshotTop.state.bank[3]`。临时组合值不在记录范围内。首个时间戳前结束层次声明，采样时按逻辑叶宽屏蔽高位填充。 |
+  | 波形信号 | FST 根作用域直接包含公开端口。`hier-flatten` 在启用波形时保存实例前缀、显示路径、模块类型；`visitStates` 复用状态导出表，在 `state` 下按实例绑定持久状态，私有数组按扁平叶下标展开。深度波形在 `nets` 下按实例绑定可重建信号，子模块端口优先于父层同路径的别名。例：`Top.state.u.bank[3]` 对应实例 u 的状态；`Top.nets.u.io.data` 对应 u 下的叶名 `io.data`，字段分隔符 `__DOT__` 不生成模块。首个时间戳前结束层次声明，采样时按逻辑叶宽屏蔽高位填充。 |
   | 模型快照范围 | 在两次 `eval()` 之间保存或恢复端口、状态池、边界值、边沿历史、活动位、事件和输出脏位、已启用的计数器、求值次数、随机数状态和监视标记。模型引用、波形句柄等宿主资源留在当前实例。宿主另存 RAM、外设和 Difftest 等模型外状态。 |
   | 模型快照格式 | 同一模型及宿主 ABI 下使用。文件头包含标识、版本、模型指纹与 `sizeof(Impl)`。指纹覆盖声明、字段、函数语句、运行时代码和表项。`_BitInt` 等可平凡复制的字段保存原始字节，String 保存长度及内容。读取先暂存各字段，核对头部和末尾 64 位校验和后才写入本实例。全程保持宿主波形的时间戳和缓存，回退仿真时间时应另开文件。 |
   | 两态 Logic 状态的 `Constant` 或非随机 `Fill` 字面量解析为全零，且此前没有该状态的非零、随机或 Readmem 初始化 | 范围和字面量照常完整校验，省去逐状态清零写入，因为状态池已先执行 `.fill({})`。遇到非零、随机或 Readmem 记录后，该状态后续的局部零填充继续发射。来源追踪启用时，把省去的声明来源附到对应池的 `.fill({})` 语句。 |
@@ -744,12 +746,12 @@ resumed.eval();
   | 适用条件 | 结果 |
   | --- | --- |
   | 普通对象规则 | 依赖源及清单头，归档依赖对象和 Makefile。 |
-  | `GRHSIM_MODEL_PCH` 精确为 `1` | 函数组 TU 对象和 API 对象依赖内部头的 PCH，以 `-include-pch` 编译。PCH 依赖内部头、清单头和 Makefile。 |
+  | `GRHSIM_MODEL_PCH` 精确为 `1` | 函数组 TU 对象和 API 对象依赖内部头的 PCH，以 `-include-pch` 编译。发布入口生成的分片调试对象使用独立的调试头 PCH，与调试对象同用 `-O1 -g0`。两套 PCH 各自依赖对应头、清单头和 Makefile。 |
   | 香山包装启用 PCH | `GRHSIM_XIANGSHAN_BENCH_PCH_OVERLAY` 非空时附加对应 Makefile，空时 `build_grhsim_xiangshan_bench_emu` 检查生成 Makefile 是否包含 `GRHSIM_MODEL_PCH`。 |
   | 独立 `run` 入口 | `--generate-only` 关闭时才调用编译目标，传入编译器、编译标志和并行度。 |
 
 - **参数** 生成 Makefile 只在 `CXX` 未定义或为 Make 内建默认时设 `clang++`，以 `?=` 设 `CXXFLAGS=-std=c++20 -O1 -Wno-psabi`、`AR=ar`，直接引用默认空的 `CPPFLAGS`。`--cxx`、`GRHSIM_TEST_CXX` 默认传 `clang++`，`--cxxflags`、`GRHSIM_TEST_CXXFLAGS` 默认传 `-std=c++20 -O2 -Wno-psabi`。`GRHSIM_MODEL_PCH` 在生成 Makefile 未赋值，香山构建包装默认 1；`GRHSIM_XIANGSHAN_BENCH_PCH_OVERLAY` 默认空。`--generate-only` 默认关，`GRHSIM_EMIT_COMPILE` 默认 1，设 0 则传 `--generate-only`。`GRHSIM_EMIT_SKIP_BUILD` 默认 0，设 1 跳过生成器构建依赖；`--compile-jobs`、`GRHSIM_TEST_COMPILE_JOBS` 默认 1；`--case-jobs` 默认 1，HDLBits Make 目标传 `GRHSIM_TEST_CASE_JOBS`，默认 8。
-- **例子** 内部头 `grhsim_LogPerfEndpoint_internal.hpp`、`GRHSIM_MODEL_PCH=1` → `PCH := $(INTERNAL_HEADER).pch`，只有 `grhsim_LogPerfEndpoint_tu*.o` 与 `grhsim_LogPerfEndpoint_api.o` 获 PCH 对象规则。
+- **例子** 内部头 `grhsim_LogPerfEndpoint_internal.hpp`、`GRHSIM_MODEL_PCH=1` → `PCH := $(INTERNAL_HEADER).pch`，供 `grhsim_LogPerfEndpoint_tu*.o` 与 `grhsim_LogPerfEndpoint_api.o` 使用。若另有分片观察器，`grhsim_LogPerfEndpoint_debug*.o` 使用 `grhsim_LogPerfEndpoint_debug.hpp.pch`。
 - **代码位置** `lib/emit/grhsim-emit/writer.cpp` · `renderMakefile`、`writeModel`。
 - **相关代码** `scripts/grhsim/emit.py` · `compile_command`、`compile_model`、`run_case`、`main`；`scripts/grhsim/emit.mk`；`scripts/grhsim/xiangshan-build.mk`。
 

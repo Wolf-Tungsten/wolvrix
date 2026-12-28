@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "core/generation_options.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "mixed.hpp"
@@ -23342,6 +23343,21 @@ private:
                 if (!name.empty())
                 {
                     graph_.setAttr(op, "instanceName", std::string(name));
+                    if (plan_.body && instance.getParentScope() != plan_.body &&
+                        (core::generationFlag("waveform") || core::generationOption("nets")))
+                    {
+                        auto path = instance.getHierarchicalPath();
+                        const auto prefix = plan_.body->getHierarchicalPath() + ".";
+                        if (path.starts_with(prefix))
+                        {
+                            path.erase(0, prefix.size());
+                            const auto leaf = path.rfind('.') + 1;
+                            auto scope = path.substr(0, leaf);
+                            std::ranges::replace(scope, '[', '.');
+                            std::erase(scope, ']');
+                            graph_.setAttr(op, "sv.tracePath", scope + path.substr(leaf));
+                        }
+                    }
                 }
             }
 

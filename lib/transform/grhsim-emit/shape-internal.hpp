@@ -61,7 +61,7 @@ std::string declareLocal(std::string_view type, std::string_view name);
 void nameModel(Shape& shape, std::string_view publicTop);
 bool traceVisible(const LogicalType& type, std::string_view name = {}, bool memory = false);
 std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
-                          std::unordered_set<std::string>& names);
+                          std::unordered_set<std::string>& names, bool input);
 void addDecoderSelection(Shape& shape, std::size_t count);
 void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, ActivityPlan::WordMask target,
                                std::string& prologue, std::string& epilogue,
@@ -71,7 +71,7 @@ void requireTwoState(const LogicalType& type, std::string_view where);
 void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
               std::size_t pool, std::size_t cell, std::string& previousName,
               std::vector<std::vector<OperationId>>& zeroedInitializers);
-void finishStateDump(Shape& shape, std::string_view prefix, std::size_t poolCount);
+void finishStateDump(Shape& shape, const Graph& graph, std::string_view prefix, std::size_t poolCount);
 void planSamples(Shape& shape, const Graph& graph, const States& states,
                  const ValueNames& compute, const ValueNames& event, const ValueNames& output,
                  const ElementWidths& elements);

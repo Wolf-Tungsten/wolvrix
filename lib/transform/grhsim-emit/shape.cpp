@@ -1,6 +1,7 @@
 #include "core/generation_options.hpp"
 #include "shape-internal.hpp"
 #include "../constant_index.hpp"
+#include "../trace_names.hpp"
 #include "../grhsim-partition/shape-decisions.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
 #include "../grhsim-simplify/shape-rules.hpp"
@@ -2879,15 +2880,16 @@ bool traceVisible(const LogicalType& type, std::string_view name, bool memory) {
 }
 
 std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
-                          std::unordered_set<std::string>& names) {
+                          std::unordered_set<std::string>& names, bool input) {
     const auto member = identifier(port.name);
     if (!names.emplace(member).second)
         throw std::invalid_argument("Event-staged port names collide after C++ sanitization: " + member);
     const auto type = graph.valueLogicalType(port.value);
     shape.publicMembers.push_back(publicType(type) + " " + member + "{};");
     if (shape.waveform && traceVisible(type, port.name))
-        shape.waveformPorts.push_back("wave->add(model_." + member + ", " + quoteCpp(port.name) +
-            ", " + number(type.kind == ValueType::Logic ? type.leafWidth() : 0) + ");");
+        shape.waveformPorts.push_back("wave->add(model_." + member + ", " + quoteCpp(trace_names::decode(port.name)) +
+            ", " + number(type.kind == ValueType::Logic ? type.leafWidth() : 0) +
+            ", nullptr, " + (input ? "FST_VD_INPUT" : "FST_VD_OUTPUT") + ");");
     shape.initialize.push_back({{}, "model_." + member + " = {};\n"});
     return "model_." + member;
 }
@@ -3207,7 +3209,7 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
     previousName = name;
 }
 
-void finishStateDump(Shape& shape, std::string_view prefix, std::size_t poolCount) {
+void finishStateDump(Shape& shape, const Graph& graph, std::string_view prefix, std::size_t poolCount) {
     if (!poolCount) return;
     std::string code = ";\ngrh_runtime::DumpCursor fields{descriptors, descriptors + sizeof(descriptors) - 1};\n";
     if (shape.waveform) {
@@ -3215,7 +3217,19 @@ void finishStateDump(Shape& shape, std::string_view prefix, std::size_t poolCoun
         code += "if (wave) {\n    const grh_runtime::Waveform::Pool statePools[] = {\n";
         for (std::size_t pool = 0; pool < poolCount; ++pool)
             code += "        grh_runtime::Waveform::pool(" + std::string(prefix) + number(pool) + "),\n";
-        code += "    };\n    wave->addStates(statePools, fields);\n    return;\n}\n";
+        code += "    };\n    wave->addStates(statePools, fields,\n";
+        if (auto instances = graph.metadata("grhsim.debugInstances")) {
+            std::string records;
+            for (const auto& text : std::get<std::vector<std::string>>(*instances)) {
+                records.append(text).push_back('\0');
+                if (records.size() >= 8192) {
+                    code += quoteCpp(records) + "\n";
+                    records.clear();
+                }
+            }
+            if (!records.empty()) code += quoteCpp(records) + "\n";
+        }
+        code += "        \"\");\n    return;\n}\n";
     }
     code += "const grh_runtime::DumpPool pools[] = {\n";
     for (std::size_t pool = 0; pool < poolCount; ++pool)

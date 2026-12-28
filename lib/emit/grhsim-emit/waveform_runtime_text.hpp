@@ -148,11 +148,11 @@ public:
         : writer_(fstWriterCreate(path ? path : "wave.fst", 1))
     {
         if (!writer_) throw std::runtime_error("Cannot open GRHSIM FST waveform");
-        fstWriterSetPackType(writer_, FST_WR_PT_LZ4);
+        fstWriterSetPackType(writer_, FST_WR_PT_FASTLZ);
         fstWriterSetFileType(writer_, FST_FT_VERILOG);
         fstWriterSetTimescale(writer_, -9);
         fstWriterSetVersion(writer_, "wolvrix grhsim");
-        fstWriterSetScope(writer_, FST_ST_VCD_MODULE, top, nullptr);
+        fstWriterSetScope(writer_, FST_ST_VCD_MODULE, top, top);
     }
     Waveform(const Waveform&) = delete;
     Waveform& operator=(const Waveform&) = delete;
@@ -163,7 +163,8 @@ public:
     }
 
     template<class T>
-    fstHandle add(const T& cell, const char* name, std::uint32_t width, const void* pool = nullptr)
+    fstHandle add(const T& cell, const char* name, std::uint32_t width, const void* pool = nullptr,
+                  fstVarDir direction = FST_VD_IMPLICIT)
     {
         if constexpr (requires { std::tuple_size<T>::value; }) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -175,7 +176,7 @@ public:
                     fstHandle first = 0;
                     for (std::size_t i = 0; i < size; ++i) {
                         auto element = std::string(name) + "[" + std::to_string(i) + "]";
-                        const auto handle = fstWriterCreateVar(writer_, FST_VT_SV_LOGIC, FST_VD_IMPLICIT,
+                        const auto handle = fstWriterCreateVar(writer_, FST_VT_SV_LOGIC, direction,
                                                                width, element.c_str(), 0);
                         if (!i) first = handle;
                         if (!handle || handle != first + i) throw std::runtime_error("Invalid FST memory handles");
@@ -191,7 +192,7 @@ public:
             fstHandle first = 0;
             for (std::size_t i = 0; i < cell.size(); ++i) {
                 auto element = std::string(name) + "[" + std::to_string(i) + "]";
-                const auto handle = add(cell[i], element.c_str(), width, cell.data());
+                const auto handle = add(cell[i], element.c_str(), width, cell.data(), direction);
                 if (!i) first = handle;
             }
             return first;
@@ -199,7 +200,7 @@ public:
             constexpr auto kind = std::is_same_v<T, double> ? FST_VT_VCD_REAL :
                                   std::is_same_v<T, std::string> ? FST_VT_GEN_STRING : FST_VT_SV_LOGIC;
             if constexpr (std::is_same_v<T, double>) width = 64;
-            const auto handle = fstWriterCreateVar(writer_, kind, FST_VD_IMPLICIT, width, name, 0);
+            const auto handle = fstWriterCreateVar(writer_, kind, direction, width, name, 0);
             if (!handle) throw std::runtime_error("Cannot declare GRHSIM FST signal");
             if constexpr (std::is_same_v<T, std::uint8_t> || std::is_same_v<T, std::uint16_t> ||
                           std::is_same_v<T, std::uint32_t> || std::is_same_v<T, std::uint64_t>) {
@@ -233,16 +234,68 @@ public:
         }};
     }
 
-    void addStates(const Pool* pools, DumpCursor& fields)
+    void addStates(const Pool* pools, DumpCursor& fields, const char* instances)
     {
-        fstWriterSetScope(writer_, FST_ST_VCD_MODULE, "state", nullptr);
+        struct Scope {
+            const char* module = nullptr;
+            Scope* parent = nullptr;
+            bool visible = false;
+            std::map<std::string, Scope> children;
+            std::vector<std::pair<std::string, DumpField>> entries;
+        };
+        Scope root;
+        std::map<std::string_view, Scope*> lookup;
+        const auto read = [&] {
+            const auto* text = instances;
+            instances += std::strlen(text) + 1;
+            return text;
+        };
+        while (*instances) {
+            const auto* key = read();
+            std::string_view path(read());
+            auto* scope = &root;
+            while (!path.empty()) {
+                const auto dot = path.find('.');
+                auto& child = scope->children[std::string(path.substr(0, dot))];
+                child.parent = scope;
+                scope = &child;
+                if (dot == path.npos) break;
+                path.remove_prefix(dot + 1);
+            }
+            scope->module = read();
+            lookup.emplace(key, scope);
+        }
         DumpField field;
         while (fields.next(field)) {
             if (field.hidden) continue;
-            const auto& source = pools[field.pool];
-            source.bind(*this, source.base, field);
+            auto* scope = &root;
+            std::string_view name(field.name);
+            for (auto pos = name.rfind('$'); pos != name.npos; pos = pos ? name.rfind('$', pos - 1) : name.npos) {
+                auto found = lookup.find(name.substr(0, pos));
+                if (found == lookup.end()) continue;
+                scope = found->second;
+                name.remove_prefix(pos + 1);
+                break;
+            }
+            auto& [leaf, entry] = scope->entries.emplace_back(std::string(name), field);
+            entry.name = nullptr;
+            for (auto pos = leaf.find("__DOT__"); pos != leaf.npos; pos = leaf.find("__DOT__", pos + 1))
+                leaf.replace(pos, 7, ".");
+            for (; scope && !scope->visible; scope = scope->parent) scope->visible = true;
         }
-        fstWriterSetUpscope(writer_);
+        const auto visit = [&](auto&& self, Scope& scope, const char* name) -> void {
+            const auto kind = scope.parent && (!scope.module || !*scope.module) ? FST_ST_VCD_GENERATE : FST_ST_VCD_MODULE;
+            fstWriterSetScope(writer_, kind, name, scope.module);
+            for (auto& [leaf, entry] : scope.entries) {
+                entry.name = leaf.c_str();
+                const auto& source = pools[entry.pool];
+                source.bind(*this, source.base, entry);
+            }
+            for (auto& [childName, child] : scope.children)
+                if (child.visible) self(self, child, childName.c_str());
+            fstWriterSetUpscope(writer_);
+        };
+        visit(visit, root, "state");
     }
 
     void dump(std::uint64_t time)
@@ -266,22 +319,25 @@ public:
 
 inline constexpr std::string_view waveformNetMethods = R"GRHSIM(
     template<class T>
-    fstHandle alias(const T& cell, const char* name, std::uint32_t width, fstHandle handle)
+    fstHandle alias(const T& cell, const char* name, std::uint32_t width, fstHandle handle, fstVarDir direction)
     {
         if constexpr (requires { std::tuple_size<T>::value; }) {
             for (std::size_t index = 0; index < cell.size(); ++index) {
                 auto element = std::string(name) + "[" + std::to_string(index) + "]";
-                handle = alias(cell[index], element.c_str(), width, handle);
+                handle = alias(cell[index], element.c_str(), width, handle, direction);
             }
             return handle;
         } else {
-            if (!handle || fstWriterCreateVar(writer_, FST_VT_SV_LOGIC, FST_VD_IMPLICIT, width, name, handle) != handle)
+            if (!handle || fstWriterCreateVar(writer_, FST_VT_SV_LOGIC, direction, width, name, handle) != handle)
                 throw std::runtime_error("Invalid GRHSIM FST alias");
             return handle + 1;
         }
     }
 
-    void enterScope(const char* name) { fstWriterSetScope(writer_, FST_ST_VCD_MODULE, name, nullptr); }
+    void enterScope(const char* name, const char* module, bool root)
+    {
+        fstWriterSetScope(writer_, root || *module ? FST_ST_VCD_MODULE : FST_ST_VCD_GENERATE, name, module);
+    }
     void leaveScope() { fstWriterSetUpscope(writer_); }
 
 )GRHSIM";

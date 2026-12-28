@@ -5,6 +5,73 @@
 
 namespace wolvrix::lib::transform::emit {
 
+inline constexpr std::string_view traceBindingHeader = R"GRHSIM(
+namespace grh_runtime {
+inline std::size_t traceIndex(const char*& cursor)
+{
+    std::size_t value = 0;
+    for (unsigned shift = 0; ; shift += 7) {
+        const auto byte = static_cast<unsigned char>(*cursor++);
+        value |= static_cast<std::size_t>(byte & 127U) << shift;
+        if (!(byte & 128U)) return value;
+    }
+}
+
+class TraceBindings {
+    struct Pool {
+        const void* base;
+        fstHandle (*bind)(Waveform&, const void*, std::size_t, const char*, std::uint32_t, fstHandle, fstVarDir);
+    };
+    Waveform& wave;
+    std::vector<Pool> pools;
+    std::vector<fstHandle> handles;
+    std::size_t depth = 0;
+
+public:
+    explicit TraceBindings(Waveform& target) : wave(target) {}
+
+    template<class T>
+    void pool(const T* cells)
+    {
+        pools.push_back({cells, [](Waveform& target, const void* base, std::size_t slot,
+                                   const char* name, std::uint32_t width, fstHandle alias, fstVarDir direction) {
+            const auto& cell = static_cast<const T*>(base)[slot];
+            return alias ? target.alias(cell, name, width, alias, direction) :
+                           target.add(cell, name, width, base, direction);
+        }});
+    }
+
+    void bind(const char* cursor, std::size_t bytes)
+    {
+        const auto* end = cursor + bytes;
+        while (cursor < end) {
+            const auto tag = traceIndex(cursor);
+            if (tag == 0) {
+                wave.leaveScope();
+                --depth;
+                continue;
+            }
+            if (tag == 1) {
+                const auto* name = cursor;
+                cursor += std::strlen(cursor) + 1;
+                wave.enterScope(name, cursor, depth++ == 0);
+            } else {
+                const auto& source = pools[tag - 2];
+                const auto slot = traceIndex(cursor);
+                const auto width = static_cast<std::uint32_t>(traceIndex(cursor));
+                const auto binding = traceIndex(cursor);
+                const auto alias = binding >> 2;
+                const auto handle = source.bind(wave, source.base, slot, cursor, width,
+                                                alias ? handles[alias - 1] : 0, static_cast<fstVarDir>(binding & 3));
+                if (!alias) handles.push_back(handle);
+            }
+            cursor += std::strlen(cursor) + 1;
+        }
+    }
+};
+}
+)GRHSIM";
+
 inline constexpr std::string_view traceRuntimeHeader = R"GRHSIM(
 namespace grh_runtime {
 class TraceSchedule {
@@ -51,8 +118,17 @@ public:
         required[block / 8] |= 1u << (block % 8);
     }
 
-    void bind(const Edge* edges, std::size_t count)
+    template<std::size_t count>
+    void bind(const char* cursor)
     {
+        Edge edges[count];
+        for (std::size_t index = 0; index < count; ++index) {
+            auto& edge = edges[index];
+            edge.producer = static_cast<std::uint32_t>(traceIndex(cursor));
+            edge.pool = static_cast<std::uint32_t>(traceIndex(cursor));
+            edge.slot = static_cast<std::uint32_t>(traceIndex(cursor));
+            edge.consumer = static_cast<std::uint32_t>(traceIndex(cursor));
+        }
         for (std::size_t index = 0; index < count;) {
             const auto& edge = edges[index];
             const auto& source = pools[edge.pool];

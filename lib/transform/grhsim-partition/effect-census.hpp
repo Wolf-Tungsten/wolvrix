@@ -76,7 +76,8 @@ EffectAggregation collectEffectAggregation(const core::Graph& graph, const Cones
                                            std::size_t simThreads = 1, ThreadsDpi threadsDpi = ThreadsDpi::None,
                                            const StateCut* cut = nullptr);
 void partitionEventNodes(const core::Graph& graph, Schedule& schedule, std::size_t threads,
-                         const guide::Model& model, std::ostream* semanticOwnership);
+                         const guide::Model& model, std::ostream* semanticOwnership,
+                         const guide::Model* jointActivityModel = nullptr);
 EventGuideMetrics collectEventGuideMetrics(const core::Graph& graph, const Schedule& schedule,
                                           const EventAnalysis& analysis, const guide::Model& model);
 std::vector<std::uint32_t> writeEffectDag(slang::JsonWriter& writer, const core::Graph& graph,

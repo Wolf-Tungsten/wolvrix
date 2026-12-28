@@ -1,4 +1,6 @@
 #include "transform/grhsim-partition/shape.hpp"
+#include "transform/grhsim-partition/commit-plan.hpp"
+#include "transform/grhsim-partition/war-policy.hpp"
 
 #include "local-internal.hpp"
 #include "../grhsim-emit/shape-internal.hpp"
@@ -484,6 +486,14 @@ bool validByteInitialization(const Shape& shape)
         for (auto b = byte + 1; b < padded; ++b)
             expected.push_back("active_[" + std::to_string(b) + "] = 0U;");
     }
+    if (shape.activity.hotPlan && shape.activity.taskBytes.empty()) {
+        const auto& bytes = shape.activity.hotPlan->bytes;
+        for (std::size_t b = 0; b < bytes.size(); ++b) {
+            if (bytes[b].ownedMask && bytes[b].liveActivity != bytes[b].ownedMask)
+                expected.push_back("active_[" + std::to_string(b) + "] = " +
+                                   std::to_string(bytes[b].liveActivity) + "U;");
+        }
+    }
     return shape.initializeBytes == expected && std::ranges::none_of(shape.initialize, [](const auto& s) {
         return s.code.find("active_[") != std::string::npos || s.code.find("active_.") != std::string::npos;
     });
@@ -903,17 +913,20 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
                 return;
             }
             ++want;
+            const auto effReaders = activity.hotPlan
+                ? activity.effectiveWordMask({word.word, readers, 0}).mask
+                : readers;
             if (eventTwoLayer && !state.nba.empty() && activity.stateMask(word, partition::noNode) !=
-                ActivityPlan::WordMask{word.word, readers | writers, (readers | writers) & topWords[word.word]}) {
+                ActivityPlan::WordMask{word.word, effReaders | writers, (effReaders | writers) & topWords[word.word]}) {
                 invalid[i] |= wrongActivity;
                 return;
             }
             for (const auto writer : state.writers) {
                 const auto publisher = positions[writer];
                 const auto first = word.word * activityWordBits;
-                auto targets = readers | writers;
+                auto targets = effReaders | writers;
                 if (publisher >= first && publisher - first < activityWordBits)
-                    targets = readers | (writers & ~(std::uint64_t{1} << (publisher - first)));
+                    targets = effReaders | (writers & ~(std::uint64_t{1} << (publisher - first)));
                 std::uint64_t backward = 0;
                 if (publisher >= first) {
                     const auto count = std::min(activityWordBits, publisher - first + 1);
@@ -1104,7 +1117,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         const auto declaration = schedule.states[state].declaration;
         states.emplace(declaration, state);
         const auto type = emit::shape_detail::privateType(grh::stateLogicalType(graph, declaration));
-        const auto key = schedule.stateCut ? std::to_string(schedule.stateCut->owner[state]) + ":" + type : type;
+        const auto key = schedule.stateCut ? std::to_string(schedule.stateCut->transferOwner(state)) + ":" + type : type;
         auto& [pool, cell] = pools.try_emplace(key, pools.size(), 0).first->second;
         members[state] = emit::shape_detail::storageCellName("grh_state_", pool, cell++);
     }
@@ -1230,8 +1243,9 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         };
         const auto includeValue = [&](std::size_t boundary) {
             const auto& row = activity.values[boundary];
-            if (row.fallback != noNode) valueRows.insert(row.fallback);
-            else {
+            if (row.fallback != noNode) {
+                if (activity.fallbackHasLiveConsumers(row.fallback)) valueRows.insert(row.fallback);
+            } else {
                 const auto id = schedule.boundaries[boundary].value;
                 planner.value(id, graph.valueDef(id), boundary, storageType(graph, id, &elements));
             }
@@ -1492,6 +1506,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                     !hasContinuationCode(code, activity.requestFlag("need_event_")))
                     invalid[node] |= wrongNeedEvent;
                 if (row.fallback != noNode) {
+                    if (!activity.fallbackHasLiveConsumers(row.fallback)) return;
                     const auto prefix = frame + valueFlag(row.fallback);
                     covered &= hasActivityCode(code, prefix + " = true;\n") ||
                         hasActivityCode(code, prefix + " |= change_mask != 0;\n");
@@ -1499,7 +1514,9 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
                 }
                 const auto id = schedule.boundaries[boundary].value;
                 const bool scalar = shape_detail::useScalarPublication(storageType(graph, id, &elements), false);
-                for (const auto& word : row.words) {
+                for (const auto& rawWord : row.words) {
+                    const auto word = activity.effectiveWordMask(rawWord);
+                    if (!word.mask) continue;
                     const auto notify = activity.valueFilters.contains(boundary) ?
                         activity.publishFiltered(activity.valueFilters.at(boundary), word, slot, merged, frame) :
                         activity.publishWord(word, slot, merged, frame, scalar ? "change_mask" : "",
@@ -1817,8 +1834,13 @@ void checkDecoders(const Graph& graph, const partition::Schedule& schedule, cons
         for (std::size_t row = 0; row < layout.rows.size(); ++row) {
             const auto& result = layout.rows[row];
             const auto boundary = boundaries.at(family.rows[row].result);
-            const auto expected = boundary == partition::noNode ? std::span<const ActivityPlan::WordMask>{} :
-                shape.activity.valueMasks(boundary);
+            std::vector<ActivityPlan::WordMask> expected;
+            if (boundary != partition::noNode) {
+                for (const auto& rawMask : shape.activity.valueMasks(boundary)) {
+                    const auto eff = shape.activity.effectiveWordMask(rawMask);
+                    if (eff.mask) expected.push_back(eff);
+                }
+            }
             const bool resample = boundary != partition::noNode && shape.activity.values[boundary].eventResample;
             const bool wrongBoundarySlot = eventTwoLayer && boundary != noNode &&
                 (boundary >= shape.boundarySlots.size() || shape.boundarySlots[boundary] !=
@@ -2089,6 +2111,89 @@ bool checkSegmentFrame(const Shape::NodeSegments& segments, const std::vector<St
            std::ranges::all_of(fields, [](const auto& field) { return field.second.referenced; });
 }
 
+void verifyHotPlan(const Graph& graph, const partition::Schedule& schedule, const Shape& shape,
+                   std::vector<std::string>& issues)
+{
+    const auto& activity = shape.activity;
+    if (!activity.hotPlan) return;
+    const auto& hp = *activity.hotPlan;
+    const std::size_t nodeCount = schedule.nodes.size();
+    const std::size_t slotCount = schedule.compute.size();
+    if (hp.nodes.size() != nodeCount || hp.guardLeaderSlot.size() != slotCount || !hp.dominantDetector) {
+        issues.emplace_back("HotPlan H01: size or dominant detector mismatch");
+        return;
+    }
+    for (std::size_t n = 0; n < nodeCount; ++n) {
+        const auto& hn = hp.nodes[n];
+        const auto& node = schedule.nodes[n];
+        if (hn.mode == ActivityPlan::HotMode::DirectFastPure) {
+            if (hn.direct != ActivityPlan::DirectKind::DominantOnly || !hn.permanentlyDeadActivity)
+                issues.emplace_back("HotPlan H03: unsupported direct kind on node " + std::to_string(n));
+            if (!node.snEvent || node.snEvent->kind != EventKind::Gate || node.snEvent->detectors.size() != 1 ||
+                node.snEvent->detectors.front() != hp.dominantDetector || node.decodeFamily ||
+                !node.decodeFamilies.empty() || activity.stickyEnable.contains(n))
+                issues.emplace_back("HotPlan H03: DirectFastPure node violates dominant-only gate " + std::to_string(n));
+            for (const auto op : node.members) {
+                const auto k = graph.opKind(op);
+                if (isWrite(k) || sim::isWriter(k) || k == sim::op::dpicCall || k == sim::op::systemTask ||
+                    k == dialect::grh::op::dpicCall || k == dialect::grh::op::systemTask ||
+                    k == sim::op::systemFunction || k == simplify::fixedPoint) {
+                    issues.emplace_back("HotPlan H02: DirectFastPure node violates purity " + std::to_string(n));
+                    break;
+                }
+            }
+            const auto slot = activity.slots[n];
+            const auto bit = std::uint64_t{1} << (slot % activityWordBits);
+            if ((hp.deadWordMask[slot / activityWordBits] & bit) == 0)
+                issues.emplace_back("HotPlan H05: DirectFastPure node missing from deadWordMask");
+        }
+    }
+    for (std::size_t g = 0; g < hp.groups.size(); ++g) {
+        const auto& grp = hp.groups[g];
+        if (grp.memberCount < 2 || grp.memberCount > 8 || grp.physicalByte >= hp.bytes.size()) {
+            issues.emplace_back("HotPlan H07: invalid GuardGroup size/byte " + std::to_string(g));
+            continue;
+        }
+        std::uint8_t expectMask = 0;
+        for (std::uint32_t k = 0; k < grp.memberCount; ++k) {
+            const auto slot = grp.firstSlot + k;
+            if (slot >= slotCount || activity.byteIndex(slot) != grp.physicalByte) {
+                issues.emplace_back("HotPlan H07: GuardGroup spans physical byte " + std::to_string(g));
+                break;
+            }
+            const auto n = schedule.compute[slot];
+            if (hp.nodes[n].mode != ActivityPlan::HotMode::GuardedGroup || hp.nodes[n].group != g)
+                issues.emplace_back("HotPlan H07: GuardGroup member mismatch " + std::to_string(g));
+            if (k > 0 && hp.guardLeaderSlot[slot] != grp.firstSlot)
+                issues.emplace_back("HotPlan H07: GuardGroup leader mapping mismatch " + std::to_string(g));
+            expectMask |= static_cast<std::uint8_t>(1U << (slot % 8));
+        }
+        if (expectMask != grp.memberMask || grp.leaderBit != (1U << (grp.firstSlot % 8)))
+            issues.emplace_back("HotPlan H07: GuardGroup bitmask mismatch " + std::to_string(g));
+    }
+    for (std::size_t b = 0; b < schedule.boundaries.size(); ++b) {
+        for (const auto& raw : activity.valueMasks(b)) {
+            if (raw.word < hp.deadWordMask.size() && (raw.backward & hp.deadWordMask[raw.word]) != 0)
+                issues.emplace_back("HotPlan H11: dead DirectFastPure node has incoming backward bit on boundary " +
+                                    std::to_string(b));
+            const auto eff = activity.effectiveWordMask(raw);
+            const auto base = raw.word * activityWordBits;
+            for (auto bits = raw.mask; bits; bits &= bits - 1) {
+                const auto bit = static_cast<std::size_t>(std::countr_zero(bits));
+                const auto slot = base + bit;
+                const bool isDead = raw.word < hp.deadWordMask.size() && ((hp.deadWordMask[raw.word] >> bit) & 1ULL);
+                const auto leader = slot < hp.guardLeaderSlot.size() ? hp.guardLeaderSlot[slot] : noNode;
+                const auto dstBit = leader != noNode ? (leader % activityWordBits) : bit;
+                const bool isLive = ((eff.mask >> dstBit) & 1ULL) != 0;
+                if (isDead == isLive) {
+                    issues.emplace_back("HotPlan H04: target partition violation on boundary " + std::to_string(b));
+                    break;
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedule& schedule,
@@ -2316,6 +2421,178 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
     for (const auto op : graph.operations())
         if (const auto use = fixedUses.find(op); use != fixedUses.end() && use->second != 0)
             issues.emplace_back("Missing fixed-point shape for " + graph.operationDisplayName(op));
+    verifyHotPlan(graph, schedule, shape, issues);
+    if (schedule.stateCut && schedule.stateCut->hierarchical) {
+        const auto& cut = *schedule.stateCut;
+        std::vector<std::uint32_t> nodeLane(schedule.nodes.size(), UINT32_MAX);
+        if (schedule.mtasks) {
+            for (const auto& task : schedule.mtasks->tasks) {
+                for (auto n : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
+                    if (n < nodeLane.size()) nodeLane[n] = static_cast<std::uint32_t>(task.thread);
+            }
+        }
+        for (std::size_t s = 0; s < schedule.states.size(); ++s) {
+            const auto& row = schedule.states[s];
+            const std::uint32_t ownerIsl = s < cut.owner.size() ? cut.owner[s] : UINT32_MAX;
+            const std::uint32_t islBegin = ownerIsl != UINT32_MAX ? ownerIsl * cut.lanesPerIsland : UINT32_MAX;
+            const std::uint32_t islEnd = ownerIsl != UINT32_MAX ? islBegin + cut.lanesPerIsland : 0u;
+            if (!row.writers.empty() && !requiresComputeWar(graph, schedule, s)) {
+                const auto stateName = graph.operationDisplayName(row.declaration);
+                if (!isDeferredExportState(schedule, s) ||
+                    (row.declaration && graph.opKind(row.declaration) == grh::op::latch)) {
+                    issues.emplace_back("W13-P2A: WAR relaxed for ineligible state " + stateName);
+                    continue;
+                }
+                const auto* entry = shape.activity.transfer(s);
+                if (!shape.activity.transfers || !entry || entry->dirty.empty() || entry->bit.empty()) {
+                    issues.emplace_back("W13-P2A: Missing deferred transfer metadata for WAR-relaxed state " + stateName);
+                    continue;
+                }
+                std::vector<OperationId> writeOps;
+                for (auto wNode : row.writers) {
+                    if (wNode >= schedule.nodes.size()) continue;
+                    if (wNode < cut.islandOfNode.size() && cut.islandOfNode[wNode] != ownerIsl)
+                        issues.emplace_back("W13-P2A: Writer outside owner island for WAR-relaxed state " + stateName);
+                    if (schedule.mtasks && s < cut.commitOwner.size() &&
+                        nodeLane[wNode] != cut.commitOwner[s])
+                        issues.emplace_back("W13-P2A: Writer lane disagrees with exclusive commitOwner for " + stateName);
+                    for (auto op : schedule.nodes[wNode].members)
+                        if (isWrite(graph.opKind(op)) && stateDeclaration(graph, op) == row.declaration)
+                            writeOps.push_back(op);
+                }
+                if (s >= cut.commitOwner.size() || cut.commitOwner[s] < islBegin || cut.commitOwner[s] >= islEnd)
+                    issues.emplace_back("W13-P2A: commitOwner out of owning island range for " + stateName);
+                if (entry->pending.empty()) {
+                    for (auto op : writeOps) {
+                        if (!shape.activity.transfers->logs.contains(op))
+                            issues.emplace_back("W13-P2A: Missing port replay log for WAR-relaxed array state " + stateName);
+                    }
+                } else {
+                    if (entry->single && writeOps.size() > 1) {
+                        const bool validMerged = row.writers.size() == 1 &&
+                            shape_detail::planMergedWrites(graph, schedule.nodes[row.writers.front()], shape)
+                                .contains(row.declaration);
+                        if (!validMerged)
+                            issues.emplace_back("W13-P2A: entry.single disagrees with merged-write lowering for " + stateName);
+                    }
+                    if (!entry->single) {
+                        for (auto op : writeOps) {
+                            if (!shape.activity.transfers->logs.contains(op))
+                                issues.emplace_back("W13-P2A: Missing multi-port scalar transfer log for " + stateName);
+                        }
+                    }
+                }
+            }
+            if (!row.nba.empty()) {
+                const auto stateName = graph.operationDisplayName(row.declaration);
+                if (s < cut.exported.size() && cut.exported[s])
+                    issues.emplace_back("W13-P2B: Exported hierarchical state illegally placed in LocalNba: " + stateName);
+                if (s < cut.commitKind.size() && cut.commitKind[s] != CommitKind::LocalNba)
+                    issues.emplace_back("W13-P2B: Hierarchical NBA state missing CommitKind::LocalNba: " + stateName);
+                const auto lane = hierLocalNbaOwnerLane(schedule, s);
+                if (lane < islBegin || lane >= islEnd)
+                    issues.emplace_back("W13-P2B: Hierarchical LocalNba owner lane outside owning island for " + stateName);
+            }
+        }
+    }
+    if (schedule.mtasks && schedule.cacheGroups > 1) {
+        const auto sparsePlan = buildSparseCommitPlan(graph, schedule);
+        std::string err;
+        if (!verifySparseCommitPlan(graph, schedule, sparsePlan, &err))
+            issues.emplace_back("SparseCommitPlan verification failed: " + err);
+    }
+    if (shape.sparseCommit) {
+        const auto& sc = *shape.sparseCommit;
+        if (sc.enabled) {
+            if (schedule.stateCut || !schedule.mtasks || schedule.cacheGroups <= 1)
+                issues.emplace_back("SC01: SparseCommitLowering enabled on unsupported configuration");
+            if (sc.inlineCommitEnabled)
+                issues.emplace_back("SC17: Inline Phase-1 sparse commit must stay disabled");
+            if (!sc.fireValue || sc.fireExpr.empty())
+                issues.emplace_back("SC04: SparseCommitLowering missing certified fireValue/fireExpr");
+            if (sc.isSparseState.size() != schedule.states.size() ||
+                sc.isBankState.size() != schedule.states.size() ||
+                sc.isLegacyState.size() != schedule.states.size())
+                issues.emplace_back("SC01: SparseCommitLowering partition bitmap size mismatch");
+            if (schedule.mtasks) {
+                const auto& tasks = schedule.mtasks->tasks;
+                std::vector<bool> keepAll(tasks.size(), true);
+                const auto allPreds = projectMTaskPredecessors(graph, schedule, keepAll);
+                MTaskOrder allOrder;
+                allOrder.include(allPreds, keepAll);
+                std::vector<std::uint32_t> nodeToTask(schedule.nodes.size(), UINT32_MAX);
+                for (const auto& t : tasks)
+                    for (auto n : std::span(schedule.compute).subspan(t.slotBegin, t.slotCount))
+                        if (n < nodeToTask.size()) nodeToTask[n] = static_cast<std::uint32_t>(t.id);
+                std::size_t maxOpIdx = 0;
+                for (auto op : graph.operations()) maxOpIdx = std::max<std::size_t>(maxOpIdx, op.index);
+                std::vector<std::uint32_t> opToTask(maxOpIdx + 1, UINT32_MAX);
+                for (std::size_t n = 0; n < schedule.nodes.size(); ++n) {
+                    if (nodeToTask[n] == UINT32_MAX) continue;
+                    for (auto op : schedule.nodes[n].members)
+                        if (op.index < opToTask.size()) opToTask[op.index] = nodeToTask[n];
+                    const auto mapFam = [&](std::size_t famId) {
+                        for (const auto& row : schedule.decodeFamilies.at(famId).rows) {
+                            const auto d = graph.valueDef(row.result);
+                            if (d && d.index < opToTask.size()) opToTask[d.index] = nodeToTask[n];
+                        }
+                    };
+                    if (schedule.nodes[n].decodeFamily) mapFam(*schedule.nodes[n].decodeFamily);
+                    for (const auto famId : schedule.nodes[n].decodeFamilies) mapFam(famId);
+                }
+
+                std::vector<std::uint8_t> seenState(schedule.states.size(), 0);
+                std::set<std::pair<std::uint32_t, std::uint32_t>> seenOwnerSlots;
+                std::set<std::tuple<std::uint32_t, std::uint8_t, std::uint32_t>> seenTypedSlots;
+                for (const auto& e : sc.entries) {
+                    if (e.stateIndex >= schedule.states.size() || seenState[e.stateIndex]++)
+                        issues.emplace_back("SC02: Duplicate or out-of-range sparse stateIndex");
+                    if (e.stateIndex < schedule.states.size()) {
+                        const auto& st = schedule.states[e.stateIndex];
+                        if (!st.writers.empty() || st.nba.size() != 1 || st.nba.front() != e.writeOp ||
+                            st.declaration != e.declaration)
+                            issues.emplace_back("SC03: SparseCommitEntry does not match peeled single-writer state");
+                    }
+                    if (e.ownerLane >= schedule.simThreads || e.anchorTask >= tasks.size() ||
+                        tasks[e.anchorTask].thread != e.ownerLane)
+                        issues.emplace_back("SC06: SparseCommitEntry ownerLane/anchorTask mismatch");
+                    if (e.anchorTask < tasks.size() && !tasks[e.anchorTask].fixedWorker)
+                        issues.emplace_back("SC07: SparseCommitEntry anchorTask missing fixedWorker pin");
+                    const auto wArgs = graph.opOperands(e.writeOp);
+                    if (wArgs.empty() || wArgs[0] != sc.fireValue)
+                        issues.emplace_back("SC04: SparseCommitEntry fire operand differs from certified fireValue");
+                    for (auto val : wArgs) {
+                        const auto def = graph.valueDef(val);
+                        if (!def || def.index >= opToTask.size() || opToTask[def.index] == UINT32_MAX) continue;
+                        const auto pt = opToTask[def.index];
+                        if (pt > e.anchorTask || (pt != e.anchorTask && !allOrder.ordered(pt, e.anchorTask)))
+                            issues.emplace_back("SC08: SparseCommitEntry operand producer not directedly <= anchorTask");
+                    }
+                    if (!seenOwnerSlots.emplace(e.ownerLane, e.slotInOwner).second)
+                        issues.emplace_back("SC11: Duplicate (ownerLane, slotInOwner) in SparseCommitLowering");
+                    if (!seenTypedSlots.emplace(e.ownerLane, e.widthClass, e.localTypedIndex).second)
+                        issues.emplace_back("SC11: Duplicate typed candidate slot in SparseCommitLowering");
+                    if (e.dirtyWord != (e.slotInOwner >> 6) ||
+                        e.dirtyBit != (UINT64_C(1) << (e.slotInOwner & 63U)))
+                        issues.emplace_back("SC12: Inconsistent dirtyWord/dirtyBit in SparseCommitLowering");
+                    if (e.stageCode.empty() || e.commitCode.empty())
+                        issues.emplace_back("SC15: Empty stageCode/commitCode in SparseCommitLowering");
+                }
+                for (std::size_t s = 0; s < schedule.states.size(); ++s) {
+                    const unsigned membership = static_cast<unsigned>(sc.isBankState[s] != 0) +
+                        static_cast<unsigned>(sc.isSparseState[s] != 0) +
+                        static_cast<unsigned>(sc.isLegacyState[s] != 0);
+                    const bool hasNba = !shape.nba[s].empty();
+                    if (hasNba && membership != 1)
+                        issues.emplace_back("SC18: Non-disjoint or incomplete NBA partition for state " + std::to_string(s));
+                    if (!hasNba && membership != 0)
+                        issues.emplace_back("SC18: Empty NBA state marked in partition for state " + std::to_string(s));
+                    if ((sc.isSparseState[s] != 0) != (seenState[s] != 0))
+                        issues.emplace_back("SC18: isSparseState disagrees with entries for state " + std::to_string(s));
+                }
+            }
+        }
+    }
     return issues;
 }
 

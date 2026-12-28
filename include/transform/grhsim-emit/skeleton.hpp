@@ -71,6 +71,8 @@ struct Skeleton {
     std::vector<std::string> privateMembers;
     std::size_t simThreads = 1;
     std::size_t cacheGroups = 1;
+    std::size_t hierIslands = 0;
+    std::size_t hierIslandLanes = 0;
     bool snapshot = false;
     std::vector<std::string> snapshotFields;
     std::vector<std::string> declarations;
@@ -84,7 +86,10 @@ struct Skeleton {
     bool dynamicCounts = false;
     bool eventTwoLayer = false;
     bool stateCut = false;
+    bool hierStateCut = false;
+    bool hasStateShadows = false;
     bool parallelNba = false;
+    bool nbaAllRegisters = false;
     bool deferNegedge = false;
     bool activityDrivenOutputs = false;
     bool sampleState = false;

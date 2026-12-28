@@ -24,7 +24,9 @@ EventLayout eventLayout(const core::Graph& graph, const Schedule& schedule);
 struct StorageOrder {
     std::vector<std::size_t> nodes, states;
 };
+std::vector<std::uint32_t> planNbaOwnerThreads(const core::Graph& graph, const Schedule& schedule);
 StorageOrder storageOrder(const Schedule& schedule);
+StorageOrder storageOrder(const Schedule& schedule, std::span<const std::uint32_t> nbaOwners);
 
 ElementWidths planElements(const core::Graph& graph);
 core::LogicalType storageType(const core::Graph& graph, core::ValueId value, const ElementWidths* elements);

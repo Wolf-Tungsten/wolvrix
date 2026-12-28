@@ -14,6 +14,7 @@ using Rows = std::vector<int64_t>;
 constexpr int64_t version = 2;
 constexpr int64_t nodeRowMarker = -1;
 constexpr int64_t topologyMarker = -17;
+constexpr int64_t mtaskMetaMarker = -18;
 constexpr int64_t threadsMarker = -2;
 constexpr int64_t eventKindBase = static_cast<int64_t>(NodeKind::Call) + 1;
 constexpr std::string_view epsilonKey = "grhsim.partition.epsilon";
@@ -254,6 +255,21 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
                 for (const auto& wait : task.waits) {
                     rows.push_back(wait.thread);
                     rows.push_back(wait.step);
+                }
+            }
+            const bool hasMeta = plan->freezeSchedule ||
+                plan->placementMode != PlacementMode::LegacyFallback ||
+                std::ranges::any_of(plan->tasks, [](const MTask& task) {
+                    return task.homeCcd != 0 || task.bLevel != 0;
+                });
+            if (hasMeta) {
+                rows.push_back(mtaskMetaMarker);
+                rows.push_back(static_cast<int64_t>(plan->freezeSchedule ? 1 : 0));
+                rows.push_back(static_cast<int64_t>(plan->placementMode));
+                rows.push_back(static_cast<int64_t>(plan->tasks.size()));
+                for (const auto& task : plan->tasks) {
+                    rows.push_back(static_cast<int64_t>(task.homeCcd));
+                    rows.push_back(static_cast<int64_t>(task.bLevel));
                 }
             }
         }
@@ -577,6 +593,21 @@ Schedule readSchedule(const Graph& graph)
             if (slot != result.compute.size())
                 throw std::invalid_argument("Incomplete stage-two MTask schedule");
             plan.maxThreadCost = std::ranges::max(work);
+            if (reader.nextIs(mtaskMetaMarker)) {
+                reader.next();
+                const auto freeze = reader.size();
+                const auto modeVal = reader.size();
+                const auto metaCount = reader.size();
+                if (freeze > 1 || modeVal > static_cast<std::size_t>(PlacementMode::LegacyFallback) ||
+                    metaCount != plan.tasks.size())
+                    throw std::invalid_argument("Invalid stage-two MTask metadata");
+                plan.freezeSchedule = freeze != 0;
+                plan.placementMode = static_cast<PlacementMode>(modeVal);
+                for (std::size_t i = 0; i < metaCount; ++i) {
+                    plan.tasks[i].homeCcd = static_cast<uint32_t>(reader.size());
+                    plan.tasks[i].bLevel = static_cast<uint64_t>(reader.size());
+                }
+            }
         }
     }
     reader.finish();

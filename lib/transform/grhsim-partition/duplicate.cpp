@@ -14,6 +14,7 @@
 #include "transform/grhsim-partition/agenda.hpp"
 #include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-partition/events.hpp"
+#include "transform/grhsim-partition/outer-repcut.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
@@ -509,7 +510,8 @@ std::size_t replicateClusterInputs(Graph& graph, Schedule& schedule, std::size_t
     return schedule.copies.size() - before;
 }
 
-void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::size_t threads, bool keepDeclared)
+void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::size_t threads,
+                         bool keepDeclared, guide::Model* model)
 {
     if (schedule.partitionMode != PartitionMode::EventTwoLayer ||
         !std::isfinite(epsilon) || epsilon < 0 || epsilon > 1)
@@ -520,7 +522,13 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
     if (schedule.units.empty() || !schedule.boundaryCost)
         return;
     const auto* scalarReadSetting = std::getenv("GRHSIM_PARTITION_SCALAR_STATE_READ_LOCALIZATION");
-    const bool localizeScalarStateReads = !scalarReadSetting || std::string_view(scalarReadSetting) != "0";
+    const bool envHierRepCut = resolveHierGeometry(schedule.simThreads, schedule.cacheGroups).has_value();
+    // On single-CCD (1T/8T 1x8) and Hierarchical RepCut (independent 1x8 CCD islands with 0 cross-CCD WAR),
+    // localizing scalar state reads into writers cuts active_[] traffic & supernode count ~45%.
+    // On flat multi-CCD (cacheGroups > 1 without HierRepCut), keep OFF to avoid cross-CCD WAR chains.
+    const bool localizeScalarStateReads = scalarReadSetting
+        ? (std::string_view(scalarReadSetting) != "0")
+        : (schedule.cacheGroups <= 1 || envHierRepCut);
 
     struct Reader {
         OperationId operation;
@@ -785,6 +793,45 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             for (const auto input : inputs)
                 reserved[graph.valueDef(input).index] = true;
         }
+
+        // Phase-4 Track 2B (2D Double Partitioning Outer Vertical Layer):
+        // Strictly multi-CCD without Hierarchical RepCut (which runs its own full C-CCD outer RepCut).
+        // 8T (1x8) is 100% untouched.
+        if (schedule.cacheGroups > 1 && !envHierRepCut) {
+            const auto outerCloneable = [&](OperationId op) {
+                const auto* source = events.find(op);
+                if (!source || source->selfEvent != emptyEvent || source->userEvent == emptyEvent ||
+                    sharedPhase[op.index] ||
+                    (!cheapOperation(graph, op) && !cheapScalarStateRead(graph, op)) ||
+                    !canCloneOperation(graph, op) ||
+                    (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(op))))
+                    return false;
+                const auto results = graph.opResults(op);
+                if (results.size() != 1) return false;
+                const auto result = results.front();
+                return !visible.contains(result) && !graph.valueIsInput(result) && !graph.valueIsOutput(result) &&
+                       !graph.valueIsInout(result) && !(keepDeclared && graph.isDeclaredSymbol(graph.valueSymbol(result)));
+            };
+            std::vector<uint8_t> outerReserved = reserved;
+            for (const auto& sp : splits)
+                for (const auto& r : sp.readers)
+                    if (r.operation.index < outerReserved.size())
+                        outerReserved[r.operation.index] = 1;
+            std::vector<OuterRepCutSplit> outerSplits;
+            runOuterCcdRepCutAndFreeRead(
+                graph, schedule, events, ownership, sharedPhase, rank, outerReserved, model, keepDeclared,
+                [](const Graph& g, OperationId op) { return cheapOperation(g, op); },
+                [](const Graph& g, OperationId op) { return cheapScalarStateRead(g, op); },
+                outerCloneable, outerSplits);
+            for (auto& os : outerSplits) {
+                Split sp;
+                sp.cone = std::move(os.cone);
+                sp.readers.reserve(os.readers.size());
+                for (const auto& r : os.readers)
+                    sp.readers.push_back({r.operation, r.operand});
+                splits.push_back(std::move(sp));
+            }
+        }
     }
     if (splits.empty())
         return;
@@ -796,13 +843,22 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
                 const auto it = replacements.find(input);
                 return it == replacements.end() ? input : it->second;
             });
-            replacements.emplace(graph.opResults(member).front(), replica);
+            const auto originalResult = graph.opResults(member).front();
+            replacements.emplace(originalResult, replica);
             schedule.copies.push_back({member, copy, noNode});
+            if (model && model->supportsCloneInheritance())
+                guide::inheritClonedRecords(*model, member, copy, originalResult, replica);
         }
         const auto root = replacements.at(graph.opResults(split.cone.back()).front());
-        for (const auto& reader : split.readers)
-            graph.replaceOperand(reader.operation, reader.operand, root);
+        for (const auto& reader : split.readers) {
+            const auto origVal = graph.opOperands(reader.operation)[reader.operand];
+            const auto it = replacements.find(origVal);
+            graph.replaceOperand(reader.operation, reader.operand,
+                                 it != replacements.end() ? it->second : root);
+        }
     }
+    if (model)
+        guide::invalidateEventNeeds(*model);
     schedule.cones = classifyCones(graph, threads, false, {}, true);
     coarsenGraph(graph, schedule, threads);
 }

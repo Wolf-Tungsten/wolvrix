@@ -143,22 +143,38 @@ class Waveform {
         }
     }
 
+    unsigned scopeDepth_ = 1;
+    decltype(WaveformOptions::portName) portName_;
+    void closeScopes()
+    {
+        while (scopeDepth_) {
+            fstWriterSetUpscope(writer_);
+            --scopeDepth_;
+        }
+    }
+
 public:
-    Waveform(const char* path, const char* top)
-        : writer_(fstWriterCreate(path ? path : "wave.fst", 1))
+    Waveform(const char* path, const char* top, const WaveformOptions& options)
+        : writer_(fstWriterCreate(path ? path : "wave.fst", 1)), portName_(options.portName)
     {
         if (!writer_) throw std::runtime_error("Cannot open GRHSIM FST waveform");
         fstWriterSetPackType(writer_, FST_WR_PT_FASTLZ);
         fstWriterSetFileType(writer_, FST_FT_VERILOG);
-        fstWriterSetTimescale(writer_, -9);
+        fstWriterSetTimescale(writer_, options.timescale);
         fstWriterSetVersion(writer_, "wolvrix grhsim");
-        fstWriterSetScope(writer_, FST_ST_VCD_MODULE, top, top);
+        std::string_view scope = options.scope ? options.scope : top;
+        for (auto dot = scope.find('.'); dot != scope.npos; dot = scope.find('.')) {
+            fstWriterSetScope(writer_, FST_ST_VCD_MODULE, std::string(scope.substr(0, dot)).c_str(), nullptr);
+            ++scopeDepth_;
+            scope.remove_prefix(dot + 1);
+        }
+        fstWriterSetScope(writer_, FST_ST_VCD_MODULE, scope.data(), top);
     }
     Waveform(const Waveform&) = delete;
     Waveform& operator=(const Waveform&) = delete;
     ~Waveform()
     {
-        if (first_) fstWriterSetUpscope(writer_);
+        closeScopes();
         fstWriterClose(writer_);
     }
 
@@ -166,6 +182,7 @@ public:
     fstHandle add(const T& cell, const char* name, std::uint32_t width, const void* pool = nullptr,
                   fstVarDir direction = FST_VD_IMPLICIT)
     {
+        if (portName_ && direction != FST_VD_IMPLICIT && !pool) name = portName_(name);
         if constexpr (requires { std::tuple_size<T>::value; }) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
             using Element = typename T::value_type;
@@ -303,7 +320,7 @@ public:
         if (!first_ && time < time_) throw std::invalid_argument("GRHSIM FST time moved backwards");
         // libfst flushes the hierarchy before the first timestamp and later
         // compresses it via mmap. Finish all scopes before that flush.
-        if (first_) fstWriterSetUpscope(writer_);
+        if (first_) closeScopes();
         if (first_ || time != time_) fstWriterEmitTimeChange(writer_, time);
         std::apply([&](auto&... batch) { (batch.dump(writer_, first_), ...); }, scalars_);
         for (const auto& signal : signals_) signal.sample(*this, signal);

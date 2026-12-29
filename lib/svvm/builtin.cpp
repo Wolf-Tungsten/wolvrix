@@ -99,9 +99,13 @@ V Runtime::builtin(const CallExpression& c, Env f) {
         if (!t) fail(loc, "expected variable for " + std::string(name));
         return *t;
     };
-    if (name == "$dumpfile" || name == "$dumpvars") {
-        if (name == "$dumpfile") get(0);
-        std::cerr << site(loc) << ": warning: " << name << " ignored, waveform tracing disabled\n";
+    if (name == "$dumpfile") {
+        if (vcd.is_open()) fail(loc, "$dumpfile after tracing started");
+        vcdPath = str(get(0));
+        return {};
+    }
+    if (name == "$dumpvars") {
+        selectDump(c, f);
         return {};
     }
     if (name == "constraint_mode" && c.isSystemCall()) {

@@ -313,6 +313,9 @@ void Runtime::bindModel(const InstanceSymbol& instance) {
     auto& api = it->second.base;
     auto& dut = bound.emplace_back();
     dut.api = &api;
+    dut.path = instance.getHierarchicalPath();
+    if (auto debug = modelDebug.find(name); debug != modelDebug.end())
+        dut.debug = debug->second;
     dut.eval4 = it->second.eval4;
     if (dut.eval4) dut.fourState.resize(api.size);
     dut.ports.resize(api.size);

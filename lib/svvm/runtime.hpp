@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -122,6 +123,8 @@ struct BoundModel {
         bool continuous = false;
     };
     const Model* api = nullptr;
+    std::string path;
+    const ModelDebug* debug = nullptr;
     std::shared_ptr<void> instance;
     std::vector<const E*> ports;
     decltype(ModelV2::eval4) eval4 = nullptr;
@@ -166,6 +169,7 @@ struct Runtime {
     std::unordered_set<V*> randDisabled;
     std::unordered_map<V*, std::unordered_set<uint64_t>> randCycles;
     std::deque<Coverage> groups;
+    void reportCoverage(bool writeFile);
     V constructCoverage(const E& expr, Env frame);
     V coverageCall(const CallExpression& call, Env frame);
     std::unordered_map<V*, ClockSignal> clocks;
@@ -186,6 +190,17 @@ struct Runtime {
     std::unordered_map<std::string, ModelV2> models;
     std::unordered_map<std::string, RandomizeInitialX> modelInitializers;
     std::unordered_map<std::string, ModelHdl> modelHdl;
+    std::unordered_map<std::string, const ModelDebug*> modelDebug;
+    std::string debugDir = ".";
+    std::string vcdPath = "dump.vcd";
+    std::ofstream vcd;
+    std::vector<BoundModel*> traced;
+    std::vector<BoundModel*> vcdModels;
+    std::vector<std::string> vcdPrevious;
+    void openDebug();
+    void dumpDebug();
+    void finishDebug();
+    void selectDump(const CallExpression& call, Env frame);
     std::deque<BoundModel> bound;
     std::vector<const InstanceSymbol*> interfaces{nullptr};
     std::unordered_map<const Symbol*, uint64_t> interfaceIds;

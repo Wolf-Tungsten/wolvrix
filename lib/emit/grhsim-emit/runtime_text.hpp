@@ -69,6 +69,12 @@ struct CountOptions {
     std::uint64_t evalsPerCycle = 1;
 };
 
+struct WaveformOptions {
+    int timescale = -9;
+    const char* scope = nullptr;
+    const char* (*portName)(const char*) = nullptr;
+};
+
 struct RuntimeOptions {
     bool hugePages = true;
     ScheduleOptions schedule;

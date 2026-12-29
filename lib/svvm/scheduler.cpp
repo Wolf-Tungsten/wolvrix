@@ -1,6 +1,5 @@
 #include "runtime.hpp"
 #include "slang/ast/types/NetType.h"
-#include "slang/syntax/AllSyntax.h"
 #include <cmath>
 #include <limits>
 #include <sys/mman.h>
@@ -300,6 +299,7 @@ void Runtime::startup() {
         if (pkg->name != "std") collect(*pkg);
     for (auto* top : compilation.getRoot().topInstances)
         collect(top->body);
+    openDebug();
     // Declaration initializers can read other variables' power-up values.
     if (initSeed && !randomizeInitialX) {
         for (auto* var : variables)
@@ -394,6 +394,7 @@ void Runtime::run() {
             } else if (!drives.empty() &&
                        (timers.empty() || drives.begin()->first <= timers.begin()->first)) {
                 auto batch = drives.extract(drives.begin());
+                if (batch.key() != now) dumpDebug();
                 snapshot();
                 now = batch.key();
                 if (!timers.empty() && timers.begin()->first == now) {
@@ -411,6 +412,7 @@ void Runtime::run() {
                 for (auto pid : first.mapped())
                     enqueue(pid);
                 if (!ready.empty()) {
+                    if (first.key() != now) dumpDebug();
                     snapshot();
                     now = first.key();
                 }
@@ -431,32 +433,8 @@ void Runtime::run() {
     }
     for (auto* stmt : finals)
         exec(*stmt, std::make_shared<Frame>());
-    for (auto& group : groups) {
-        for (auto& member : group.type->getBody().members()) {
-            auto it = group.hits.find(&member);
-            if (it == group.hits.end()) continue;
-            auto label = group.type->name;
-            if (label.empty() && group.type->getSyntax())
-                label = group.type->getSyntax()->as<syntax::CovergroupDeclarationSyntax>().name.valueText();
-            std::cout << "[svvm] coverage " << label << ".";
-            if (!member.name.empty())
-                std::cout << member.name;
-            else if (member.kind == SymbolKind::CoverCross) {
-                std::cout << "cross";
-                for (auto* point : member.as<CoverCrossSymbol>().targets)
-                    std::cout << "_" << point->name;
-            } else
-                std::cout << site(member.location);
-            std::cout << " samples=" << group.samples << " hits=";
-            bool first = true;
-            for (auto count : it->second) {
-                if (!first) std::cout << ",";
-                first = false;
-                std::cout << count;
-            }
-            std::cout << '\n';
-        }
-    }
+    dumpDebug();
+    finishDebug();
     for (auto& dut : bound)
         std::cout << "[svvm] model=" << dut.api->module << " evaluations=" << dut.evaluations << '\n';
     std::cout << "[svvm] finish time=" << localTime(root) << " steps=" << steps

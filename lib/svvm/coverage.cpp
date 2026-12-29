@@ -1,6 +1,69 @@
 #include "runtime.hpp"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/text/Json.h"
+#include <filesystem>
 
 namespace wolvrix::svvm::runtime {
+
+void Runtime::reportCoverage(bool writeFile) {
+    JsonWriter json;
+    json.startArray();
+    uint64_t instance = 0;
+    for (auto& group : groups) {
+        ++instance;
+        auto label = group.type->name;
+        if (label.empty() && group.type->getSyntax())
+            label = group.type->getSyntax()->as<syntax::CovergroupDeclarationSyntax>().name.valueText();
+        for (auto& member : group.type->getBody().members()) {
+            auto it = group.hits.find(&member);
+            if (it == group.hits.end()) continue;
+            std::string name(member.name);
+            if (name.empty() && member.kind == SymbolKind::CoverCross) {
+                name = "cross";
+                for (auto* point : member.as<CoverCrossSymbol>().targets)
+                    name += "_" + std::string(point->name);
+            }
+            if (name.empty()) name = site(member.location);
+            std::cout << "[svvm] coverage " << label << "." << name << " samples=" << group.samples << " hits=";
+            bool first = true;
+            for (auto count : it->second) {
+                if (!first) std::cout << ",";
+                first = false;
+                std::cout << count;
+            }
+            std::cout << '\n';
+            if (!writeFile) continue;
+            json.startObject();
+            json.writeProperty("group");
+            json.writeValue(label);
+            json.writeProperty("instance");
+            json.writeValue(instance);
+            json.writeProperty("point");
+            json.writeValue(name);
+            if (auto* point = member.as_if<CoverpointSymbol>(); point && group.partitions.at(point).empty()) {
+                json.writeProperty("bin_names");
+                json.startArray();
+                for (auto& bin : point->membersOfType<CoverageBinSymbol>())
+                    if (bin.binsKind == CoverageBinSymbol::Bins) json.writeValue(bin.name);
+                json.endArray();
+            }
+            json.writeProperty("samples");
+            json.writeValue(group.samples);
+            json.writeProperty("hits");
+            json.startArray();
+            for (auto count : it->second) json.writeValue(count);
+            json.endArray();
+            json.endObject();
+        }
+    }
+    if (!writeFile) return;
+    json.endArray();
+    auto path = std::filesystem::path(debugDir) / "functional-coverage.json";
+    std::ofstream stream(path);
+    stream << json.view() << '\n';
+    stream.close();
+    if (!stream) throw std::runtime_error("cannot write " + path.string());
+}
 
 V Runtime::constructCoverage(const E& expr, Env frame) {
     auto& type = expr.type->getCanonicalType().as<CovergroupType>();

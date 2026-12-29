@@ -19,6 +19,12 @@ void Runtime::loadLibrary(const char* path) {
         throw std::runtime_error("invalid or duplicate model in " + std::string(path));
     if (auto hdl = reinterpret_cast<ModelHdl>(dlsym(lib, "svvm_model_hdl_v1")))
         modelHdl.emplace(model->module, hdl);
+    if (auto getDebug = reinterpret_cast<const ModelDebug* (*)()>(dlsym(lib, "svvm_model_debug_v1"))) {
+        auto* debug = getDebug();
+        if (!debug || bool(debug->open) != bool(debug->dump))
+            throw std::runtime_error("invalid model debug hooks in " + std::string(path));
+        modelDebug.emplace(model->module, debug);
+    }
     if (v2) {
         auto hook = reinterpret_cast<RandomizeInitialX>(dlsym(lib, "svvm_model_randomize_initial_x"));
         if (hook) modelInitializers.emplace(model->module, hook);

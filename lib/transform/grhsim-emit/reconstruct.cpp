@@ -934,6 +934,7 @@ public:
         if (coverage) header << "    void configure_coverage(bool enabled);\n    void reset_coverage();\n"
                                 "    void write_coverage(const char* path) const;\n    void resync();\n";
         if (nets) header << "    void configure_waveform(bool enabled, const char* path = nullptr);\n"
+                            "    void configure_waveform(bool enabled, const char* path, const grh_runtime::WaveformOptions& options);\n"
                             "    void dump_waveform(std::uint64_t time);\n";
         header << "};\n";
         header.close();
@@ -1033,7 +1034,9 @@ public:
         }
         if (nets) {
             out << "void " << debug << "::configure_waveform(bool enabled, const char* path) {\n"
-                << "    auto& d = *data_;\n    d.dut.configure_waveform(enabled, path);\n"
+                << "    configure_waveform(enabled, path, {});\n}\n"
+                << "void " << debug << "::configure_waveform(bool enabled, const char* path, const grh_runtime::WaveformOptions& options) {\n"
+                << "    auto& d = *data_;\n    d.dut.configure_waveform(enabled, path, options);\n"
                 << "    d.traceReady = false;\n    d.attached = d.dut.waveform_enabled();\n"
                 << "    if (d.attached) d.connect(*d.live.grh_waveform_);\n}\n"
                 << "void " << debug << "::dump_waveform(std::uint64_t time) {\n"

@@ -372,6 +372,7 @@ target_link_libraries(wolvrix-svvm PRIVATE slang::slang)
 add_library(svvm-runtime STATIC EXCLUDE_FROM_ALL
     lib/svvm/main.cpp
     lib/svvm/scheduler.cpp
+    lib/svvm/debug.cpp
     lib/svvm/statement.cpp
     lib/svvm/value.cpp
     lib/svvm/call.cpp

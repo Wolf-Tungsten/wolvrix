@@ -47,4 +47,10 @@ using RandomizeInitialX = void (*)(void*);
 // or zero for unknown or inaccessible paths. Null data queries existence.
 using ModelHdl = unsigned (*)(void*, const char*, std::uint64_t* data, bool write);
 
+struct ModelDebug {
+    void (*open)(void*, const char* path, int timescale);
+    void (*dump)(void*, std::uint64_t time);
+    void (*coverage)(void*, const char* path);
+};
+
 } // namespace wolvrix::svvm

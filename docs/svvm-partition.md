@@ -83,6 +83,17 @@ A replay file uses `--random-replay FILE`.
    calls each model on initialization and input changes, then schedules changed
    outputs through its NBA queue. Each model has separate state.
 
+## Debug hooks
+
+A model library may also export `extern "C" const ModelDebug* svvm_model_debug_v1()`
+without changing its V1 or V2 model layout. SVVM calls the optional `open` hook
+after binding all models, passing the FST path and the base-10 exponent of
+one simulation tick in seconds. The matching `dump` hook receives the current
+tick before time advances and once after final blocks. Neither hook evaluates
+the DUT. Model destruction closes the writer. The optional `coverage` hook
+writes the RTL counters at finish; SVVM separately reports testbench
+covergroups. With no hooks, ordinary model evaluation is unchanged.
+
 ## UVM register access
 
 Pass `--backdoor-path partition_hdl.dut.state` for each register to expose.

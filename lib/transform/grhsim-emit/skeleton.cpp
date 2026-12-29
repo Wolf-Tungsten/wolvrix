@@ -6486,12 +6486,15 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     if (model.waveform) {
         Code open{"grh_waveform_.reset();", "if (!enabled) return;",
                   "auto wave = std::make_unique<grh_runtime::Waveform>(path, \"" +
-                      model.fileStem.substr(filePrefix.size()) + "\");"};
+                      model.fileStem.substr(filePrefix.size()) + "\", options);"};
         for (auto& line : shape.waveformPorts) open.emplace_back(std::move(line));
         open.emplace_back("visitStates(nullptr, wave.get());");
         open.emplace_back("grh_waveform_ = std::move(wave);");
         addFunction(model.functions, "void", "configure_waveform", "bool enabled, const char* path",
-                    std::move(open), true, "", "enabled, path");
+                    {"configure_waveform(enabled, path, {});"}, true, "", "enabled, path");
+        addFunction(model.functions, "void", "configure_waveform",
+                    "bool enabled, const char* path, const grh_runtime::WaveformOptions& options",
+                    std::move(open), true, "", "enabled, path, options");
         addFunction(model.functions, "bool", "waveform_enabled", "",
                     {"return bool(grh_waveform_);"}, true, " const");
         addFunction(model.functions, "void", "dump_waveform", "std::uint64_t time",

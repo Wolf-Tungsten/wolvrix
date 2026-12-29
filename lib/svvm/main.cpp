@@ -12,6 +12,7 @@ int svvmMain(int argc, char** argv) {
         const char* plan = nullptr;
         bool checkPlan = false;
         const char* replay = nullptr;
+        const char* debugDir = nullptr;
         bool zeroUnknownInputs = false;
         unsigned seed = 1;
         std::optional<uint64_t> initSeed;
@@ -39,6 +40,9 @@ int svvmMain(int argc, char** argv) {
             } else if (std::string_view(argv[end]) == "--sv-lib") {
                 if (++end >= argc) throw std::runtime_error("--sv-lib requires a path");
                 libs.push_back(argv[end]);
+            } else if (std::string_view(argv[end]) == "--debug-dir") {
+                if (++end >= argc || debugDir) throw std::runtime_error("expected one --debug-dir path");
+                debugDir = argv[end];
             } else if (std::string_view(argv[end]) == "--random-replay") {
                 if (++end >= argc || replay) throw std::runtime_error("expected one --random-replay path");
                 replay = argv[end];
@@ -69,6 +73,7 @@ int svvmMain(int argc, char** argv) {
         if (plan || !dutPaths.empty()) vm.selectDuts(dutPaths, plan, checkPlan);
         if (plan && !checkPlan) return 0;
         vm.random.seed(seed);
+        if (debugDir) vm.debugDir = debugDir;
         vm.initSeed = initSeed;
         vm.randomizeInitialX = randomizeInitialX;
         vm.zeroUnknownInputs = zeroUnknownInputs;

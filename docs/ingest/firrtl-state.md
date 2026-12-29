@@ -149,7 +149,7 @@ move calculations across state sampling or event phases.
 
 ## Verification
 
-Run `make test_firrtl_state` through the playground Makefile. It checks semantic
+The `firrtl-state` CTest case checks semantic
 errors, reset inference, init/invalid policies, signed extension, self-reset,
 conditional declaration semantics, empty state and node ownership. It compares
 ordinary GRH, JSON reload and simplify against equivalent SV and independent
@@ -165,7 +165,7 @@ forwarding currently leaves the aggregate output undriven. The reference state
 and all writes remain arrays; tests reject undriven reference outputs.
 
 Fixtures: `tests/ingest/data/firrtl/state/`. Generated models and checkpoints:
-`build/artifacts/firrtl-state/`. Playground logs: `ptmp/firrtl-ingest/F05/`.
+`build/artifacts/firrtl-state/`.
 Memory/effects are documented in [firrtl-memory.md](firrtl-memory.md) and
 [firrtl-effects.md](firrtl-effects.md); mixed-language linking and Python options are F07;
 whole-node CSE and node-aware nonsink grouping remain F08/F09.

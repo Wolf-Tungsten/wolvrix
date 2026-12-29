@@ -389,6 +389,12 @@ struct BackdoorPlan {
     std::size_t deferredOutputs = 0;
 };
 
+struct GuardedPlan {
+    bool fast = false;
+    bool fallback = false;
+    std::vector<std::string> inputs, masks, outputs;
+};
+
 struct Shape {
     struct PrimaryClock {
         std::string port, cell, unchanged;
@@ -399,6 +405,11 @@ struct Shape {
     std::vector<std::string> nbaTriggers;
     struct BankRow { std::size_t state; std::string fire, clear, cell, delta; std::uint64_t resetValue; };
     std::vector<BankRow> bank;
+    GuardedPlan guarded;
+    bool randomInit = false;
+    bool residualX = false;
+    bool packedLogic = false;
+    bool logicDpi = false;
     struct PrivateWrites {
         struct Control {
             std::string cell;
@@ -448,6 +459,7 @@ struct Shape {
     std::string decodeDictDefinitions;
     std::vector<std::string> initializeBytes; // All real slots active, trailing padding clear.
     std::vector<Statement> initialize;
+    std::vector<Statement> randomizeInitialX;
     std::vector<Statement> input;
     std::vector<Statement> event;
     std::vector<std::size_t> eventBlockEnds;

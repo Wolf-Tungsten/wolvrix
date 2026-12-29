@@ -10,7 +10,7 @@ namespace wolvrix::lib::dialect::grh {
 inline bool isPureSystemFunction(std::string_view name) noexcept
 {
     constexpr std::string_view names[]{"clog2", "bits", "countbits", "countones", "isunknown", "onehot", "onehot0",
-        "signed", "unsigned", "itor", "rtoi", "bitstoreal", "realtobits", "shortrealtobits", "bitstoshortreal",
+        "signed", "unsigned", "sformatf", "psprintf", "itor", "rtoi", "bitstoreal", "realtobits", "shortrealtobits", "bitstoshortreal",
         "ln", "log10", "exp", "sqrt", "pow", "floor", "ceil", "sin", "cos", "tan", "asin", "acos", "atan",
         "atan2", "hypot", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh"};
     return std::ranges::find(names, name) != std::end(names);

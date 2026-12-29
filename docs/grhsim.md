@@ -5,13 +5,13 @@ The GRHSIM release uses the Wolvrix design, graph, types and
 [GRHSIM dialect](grh/grhsim-dialect.md) represents events, writes and calls.
 The `grhsim-emit` pass writes a two-state C++20 model.
 
-For example, with the release launcher on `PATH`, run these commands from
-the playground root to generate and build the mixed-language accumulator.
+To generate and build the mixed-language accumulator from a GRHSIM source
+checkout after installation:
 
 ```sh
-grhsim --top-module Accumulator --Mdir ptmp/accumulator --backdoor \
-    grhsim-release/example/Accumulator.fir grhsim-release/example/Adder.sv
-make -C ptmp/accumulator
+bin/grhsim --top-module Accumulator --Mdir build/accumulator --backdoor \
+    example/Accumulator.fir example/Adder.sv
+make -C build/accumulator
 ```
 
 The output includes `grhsim_Accumulator.hpp`, generated sources, a Makefile
@@ -32,8 +32,8 @@ See the [rule index](grhsim-rules/README.md) for pass names and options.
 
 ## Python and checkpoints
 
-The release launcher keeps the verified event schedule in memory. The
-playground's staged pipeline can also save a v2 partition checkpoint.
+The release launcher keeps the verified event schedule in memory. A staged
+pipeline can also save a v2 partition checkpoint.
 Given a checkpoint for a graph named `top`, rebuild the local plan, layout
 and skeleton in one session before writing the model.
 
@@ -81,12 +81,9 @@ preserves edge history. Call `eval()` again to update the outputs.
 
 ## Validation
 
-Run the relevant Make targets from the playground root.
+Run the example and smoke tests from a GRHSIM source checkout:
 
 ```sh
-make test_wolvrix
-make test_grhsim_emit_entry test_grhsim_emit_runtime
-make check_grhsim_rules
-make -C grhsim-release py_install
-make -C scripts/grhsim/release-tests test
+make py_install
+make example test-topology test-trace
 ```

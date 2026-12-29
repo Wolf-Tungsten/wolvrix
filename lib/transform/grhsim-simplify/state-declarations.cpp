@@ -73,7 +73,7 @@ std::vector<State> collectStates(const Graph& graph, std::size_t threads)
     return states;
 }
 
-bool protectedState(const Graph& graph, const State& state, bool keepDeclared)
+bool observedState(const Graph& graph, const State& state, bool keepDeclared)
 {
     const auto named = [&](OperationId operation) {
         return keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation));
@@ -84,6 +84,23 @@ bool protectedState(const Graph& graph, const State& state, bool keepDeclared)
         return named(reader) || std::ranges::any_of(graph.valueUsers(result), [&](const ValueUser& user) {
             return graph.opKind(user.operation) == fixedPoint;
         });
+    });
+}
+
+bool protectedState(const Graph& graph, const State& state, bool keepDeclared)
+{
+    return graph.opAttrRange(state.declaration).find("grhsim.initialXMask") ||
+           readAttribute<bool>(graph, state.declaration, "grhsim.initialXShadow").value_or(false) ||
+           readAttribute<bool>(graph, state.declaration, "grhsim.initialXPacked").value_or(false) ||
+           observedState(graph, state, keepDeclared);
+}
+
+bool removableUnread(const Graph& graph, const State& state, bool preserveRounds)
+{
+    if (!state.readers.empty() || (preserveRounds && !state.writers.empty())) return false;
+    const auto init = grh::explicitStateInitSpec(graph, state.declaration);
+    return std::ranges::none_of(init, [](const grh::InitStep& step) {
+        return step.random || step.kind == grh::InitKind::Random || step.kind == grh::InitKind::Readmem;
     });
 }
 
@@ -161,6 +178,46 @@ struct Candidate {
     LogicalType type;
     std::size_t hash = 0;
 };
+
+// Residual-X initialization reads and updates both cells. Only a complete,
+// private pair can disappear. Its random stream is local to its declaration.
+void markUnreadPairs(const Graph& graph, std::span<const State> states, const StateOptions& options,
+                     bool preserveRounds, std::span<Candidate> candidates, StateStats& stats)
+{
+    if (!options.unread || !options.unreadPairs || graph.metadata("grhsim.randomizeInitialX") != AttributeValue(true))
+        return;
+    std::unordered_map<OperationId, std::size_t, OperationIdHash> owners;
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        const auto name = graph.opAttrRange(states[i].declaration).find("grhsim.initialXMask");
+        if (!name) continue;
+        const auto shadow = graph.findOperation(name->value().asString());
+        const auto [it, inserted] = owners.emplace(shadow, i);
+        if (!inserted) it->second = states.size();
+    }
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        const auto& shadow = states[i];
+        if (!shadow.readers.empty()) continue;
+        if (readAttribute<bool>(graph, shadow.declaration, "grhsim.initialXPacked").value_or(false) &&
+            !owners.contains(shadow.declaration) && !observedState(graph, shadow, options.keepDeclared) &&
+            removableUnread(graph, shadow, preserveRounds)) {
+            candidates[i].unread = true;
+            continue;
+        }
+        const auto it = owners.find(shadow.declaration);
+        if (it == owners.end() || it->second == states.size()) continue;
+        const auto& data = states[it->second];
+        if (!data.readers.empty() || owners.contains(data.declaration) ||
+            !readAttribute<bool>(graph, shadow.declaration, "grhsim.initialXShadow").value_or(false) ||
+            graph.opAttrRange(shadow.declaration).find("grhsim.initialXMask") ||
+            graph.opKind(shadow.declaration) != graph.opKind(data.declaration) ||
+            grh::stateLogicalType(graph, shadow.declaration) != grh::stateLogicalType(graph, data.declaration))
+            continue;
+        if (observedState(graph, data, options.keepDeclared) || observedState(graph, shadow, options.keepDeclared) ||
+            !removableUnread(graph, data, preserveRounds) || !removableUnread(graph, shadow, preserveRounds)) continue;
+        candidates[i].unread = candidates[it->second].unread = true;
+        ++stats.unreadPairs;
+    }
+}
 
 std::size_t mixHash(std::size_t hash, std::size_t argument)
 {
@@ -1158,12 +1215,9 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
         if (protectedState(view, state, options.keepDeclared)) return;
         const bool scalarRegister = view.opKind(state.declaration) == grh::op::registerDecl;
         auto& candidate = candidates[i];
-        if (options.unread && state.readers.empty() && (!preserveRounds || state.writers.empty())) {
-            const auto init = grh::explicitStateInitSpec(view, state.declaration);
-            candidate.unread = std::ranges::none_of(init, [](const grh::InitStep& step) {
-                return step.random || step.kind == grh::InitKind::Random || step.kind == grh::InitKind::Readmem;
-            });
-            if (candidate.unread) return;
+        if (options.unread && removableUnread(view, state, preserveRounds)) {
+            candidate.unread = true;
+            return;
         }
         if ((!options.invariant && !options.duplicate) || !scalarRegister) return;
         candidate.type = grh::stateLogicalType(view, state.declaration);
@@ -1193,6 +1247,7 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
         candidate.hash = transitionHash(view, state, candidate, aliases);
     });
 
+    markUnreadPairs(graph, states, options, preserveRounds, candidates, stats);
     // Compare signatures against earlier retained declarations and commit in
     // graph order. The hash is only an index for the exact transition check.
     std::unordered_multimap<std::size_t, std::size_t> representatives;

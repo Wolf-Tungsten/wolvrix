@@ -233,6 +233,35 @@ module stmt_lowerer_foreach_large_stmt(
     end
 endmodule
 
+module stmt_lowerer_product(
+    input logic [1:0] x, y,
+    output logic [3:0] pair, full
+);
+    always_comb begin
+        pair = {x * y, y};
+        full = x * y;
+    end
+endmodule
+
+module stmt_lowerer_wildcards(
+    input logic [3:0] key, tag,
+    output logic [2:0] hits
+);
+    always_comb begin
+        casez (key)
+            4'bx1??: hits[0] = 1;
+            tag: hits[0] = 1;
+            default: hits[0] = 0;
+        endcase
+        casex (key)
+            4'b1xxx: hits[1] = 1;
+            tag: hits[1] = 1;
+            default: hits[1] = 0;
+        endcase
+        hits[2] = key inside {tag, [4'd2:4'd7]};
+    end
+endmodule
+
 module stmt_lowerer_case_inside_stmt(
     input logic [7:0] sel,
     input logic a,

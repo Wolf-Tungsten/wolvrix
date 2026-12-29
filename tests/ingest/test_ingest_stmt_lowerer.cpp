@@ -325,18 +325,9 @@ int testCase(const std::filesystem::path& sourcePath) {
     if (lowering.writes.size() != 3) {
         return fail("Expected 3 write intents in " + sourcePath.string());
     }
-    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::eq)) {
-        return fail("Missing eq op in " + sourcePath.string());
-    }
-    if (hasOp(lowering, ::wolvrix::lib::dialect::grh::op::caseEq)) {
-        std::size_t opCount = 0;
-        for (const auto& value : lowering.values) {
-            if (value.kind == wolvrix::lib::ingest::ExprNodeKind::Operation) {
-                ++opCount;
-            }
-        }
-        return fail("Unexpected case-eq op (ops=" + std::to_string(opCount) + ") in " +
-                    sourcePath.string());
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::caseEq) ||
+        hasOp(lowering, ::wolvrix::lib::dialect::grh::op::eq)) {
+        return fail("Four-state case with default must preserve exact matching in " + sourcePath.string());
     }
     if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicOr)) {
         return fail("Missing logic-or op in " + sourcePath.string());
@@ -459,6 +450,52 @@ int testCaseX2State(const std::filesystem::path& sourcePath) {
     if (diagnostics.hasError()) {
         return fail("Unexpected Convert diagnostics errors in " + sourcePath.string());
     }
+    return 0;
+}
+
+int testProductWidth(const std::filesystem::path& sourcePath) {
+    using namespace wolvrix::lib::ingest;
+    ConvertDiagnostics diagnostics;
+    ModulePlan plan;
+    LoweringPlan lowering;
+    if (!buildLoweringPlan(sourcePath, "stmt_lowerer_product", diagnostics, plan, lowering) ||
+        diagnostics.hasError()) {
+        return fail("Failed to lower product widths in " + sourcePath.string());
+    }
+    bool narrow = false, wide = false;
+    for (const auto& value : lowering.values) {
+        if (value.kind != ExprNodeKind::Operation || value.op != wolvrix::lib::dialect::grh::op::mul) continue;
+        narrow |= value.widthHint == 2;
+        wide |= value.widthHint == 4;
+    }
+    if (!narrow || !wide) return fail("Expected a 2-bit concat operand and a 4-bit assigned product");
+    return 0;
+}
+
+int testWildcards(const std::filesystem::path& sourcePath) {
+    using namespace wolvrix::lib::ingest;
+    using Kind = ExprNode::WildcardCase;
+    namespace op = wolvrix::lib::dialect::grh::op;
+    ConvertDiagnostics diagnostics;
+    ModulePlan plan;
+    LoweringPlan lowering;
+    if (!buildLoweringPlan(sourcePath, "stmt_lowerer_wildcards", diagnostics, plan, lowering) ||
+        diagnostics.hasError()) return fail("Failed to lower wildcard selectors and membership");
+
+    std::unordered_set<Kind> modes;
+    for (const auto& node : lowering.values) {
+        if (node.wildcardCase == Kind::None) continue;
+        modes.insert(node.wildcardCase);
+        if (node.wildcardCase == Kind::MaskedZ || node.wildcardCase == Kind::MaskedX) {
+            const auto& masked = lowering.values.at(node.operands.at(0));
+            if (masked.op != op::bitAnd || lowering.values.at(masked.operands.at(1)).widthHint != 4 ||
+                lowering.values.at(node.operands.at(1)).widthHint != 4)
+                return fail("Lost the width of a wildcard case mask or label");
+        }
+    }
+    if (modes.size() != 4 || !hasOp(lowering, op::wildcardEq) ||
+        !hasOp(lowering, op::ge) || !hasOp(lowering, op::le))
+        return fail("Missing wildcard case mode or membership comparison");
     return 0;
 }
 
@@ -1614,6 +1651,12 @@ int main() {
         return status;
     }
     if (int status = testCaseX2State(sourcePath); status != 0) {
+        return status;
+    }
+    if (int status = testProductWidth(sourcePath); status != 0) {
+        return status;
+    }
+    if (int status = testWildcards(sourcePath); status != 0) {
         return status;
     }
     if (int status = testCaseInside(sourcePath); status != 0) {

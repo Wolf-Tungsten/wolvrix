@@ -250,37 +250,10 @@ discarded independently. The largest single module still determines peak AST
 memory; this stage does not promise a fixed-memory parser independent of module
 size.
 
-Use the playground Makefile:
-
-```sh
-make test_firrtl_parser
-make inspect_firrtl_inputs FIRRTL_INPUT=/path/to/SimTop.fir
-make inspect_firrtl_inputs FIRRTL_INPUT=/path/to/SimTop.fir FIRRTL_INSPECT_FLAGS='--module SimTop'
-make inspect_firrtl_inputs FIRRTL_INPUT=/path/to/SimTop.fir FIRRTL_INSPECT_FLAGS='--index-only'
-make test_firrtl_parser_inputs
-make verify_firrtl_inputs
-make test_wolvrix
-```
-
-The inspection target prints input SHA-256, declaration/interface and body
-counts, wall time and peak RSS. Its default mode checks every body and shared
-interface signature; `--index-only` explicitly reports `interfaces-only`.
-It returns nonzero for parse/signature errors. Logs and workflow temporary files
-belong under `ptmp/firrtl-ingest/F03/`; checked-in fixtures are under
-`tests/ingest/data/firrtl/`. Performance numbers and the exact local large-input
-identities are recorded in the playground's F03 implementation record.
-
-The playground's `pdocs/firrtl-ingest/inputs.json` freezes the acceptance input.
-`verify_firrtl_inputs` checks the FIRRTL, parser fixtures, generated SV inventory,
-generation log and cached specification before running the inspector. It requires
-successful validation of every module body, compares all persistent syntax and
-interface counters, then hashes the inputs again to detect changes during the
-run. The full SV file inventory and inspection log are written under
-`ptmp/firrtl-ingest/F03/input-verify/`. This gate checks syntax and input identity;
-SV binding and behavioral equivalence remain later stages.
-
-`freeze_firrtl_inputs` captures a new manifest after the same validation and
-refuses to overwrite an existing one. To evaluate a different input, supply a new
-`FIRRTL_INPUT_MANIFEST` path together with `FIRRTL_INPUT`,
-`FIRRTL_INPUT_SV_FILELIST`, `FIRRTL_INPUT_GENERATION_LOG` and `FIRRTL_INPUT_SPEC`.
-The specification cache must contain the pinned revision referenced above.
+The `firrtl-parser` test uses checked-in fixtures under
+`tests/ingest/data/firrtl/`. For large-input validation, distinguish
+interface-only indexing from validation of every module body. Record the
+input digest, declaration/interface and body counts, wall time and peak RSS.
+Compare the input digest before and after measurement to detect changes.
+These checks establish syntax and input identity, not SV binding or
+behavioral equivalence.

@@ -37,6 +37,24 @@ Every selection data operand matches the result type. The producer must prove
 mutual exclusion and set `atMostOneHot=true`. A missing or false assertion is
 invalid. The OR of overlapping masks must retain its original semantics.
 
+## Packed four-state operations
+
+`0x1000f grhsim.packedLogic` is a pure operation with one result. Its
+`packedOpcode` selects an operation from `grhsim_packed::Op`. A packed
+N-bit value occupies a two-state scalar of width 2N, with 1 ≤ N ≤ 32.
+The low half holds A and the high half holds A XOR B. For one bit the
+codes for 0, 1, X and Z are 00, 11, 01 and 10 respectively.
+
+* `Pack(A, B)` takes equal-width value and mask planes. For example,
+  `Pack(2'b10, 2'b11)` yields `4'b0110`, representing `2'bxz`.
+  `Value(p)` and `Mask(p)` recover the original planes.
+* Unary operations take one packed word. Binary operations take the
+  packed left and right operands in that order. Comparisons and
+  reductions yield a packed one-bit result.
+* `Select(condition, yes, no)` takes a packed one-bit condition followed
+  by two packed data words of equal width. An unknown condition merges
+  the branches bitwise, so `X ? 2'b01 : 2'b00` evaluates to `2'b0x`.
+
 ## Events and independent write ports
 
 `grhsim.edgeDetect(event) -> fire` takes one scalar Logic bit and returns one

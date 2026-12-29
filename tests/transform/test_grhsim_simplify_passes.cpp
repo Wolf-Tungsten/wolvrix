@@ -6,6 +6,7 @@
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "dialect/grhsim/packed_logic.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/pass_factory.hpp"
 
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <map>
 #include <ranges>
 #include <stdexcept>
 
@@ -338,6 +340,42 @@ void checkProjection()
     require(!run(design, "grhsim-simplify-two-state"), "Two-state projection was not idempotent");
 }
 
+void checkFourStateMapping() {
+    constexpr auto pass = "grhsim-simplify-two-state-map";
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    const auto result = graph.createValue(4, false);
+    const auto id = constant(graph, "literal", result);
+    graph.setAttr(id, "constValue", std::string("4'b10xz"));
+    graph.bindOutputPort("out", result);
+    auto projected = design.clone();
+    require(run(projected, pass, {"-logic-domain=2state"}), "No two-state projection");
+    auto& two = *projected.findGraph("dut");
+    const auto out = two.outputPorts().front().value;
+    require(two.outputPorts().size() == 1 && two.valueDomain(out) == LogicDomain::TwoState &&
+            readAttribute<std::string>(two, two.valueDef(out), "constValue") == "4'b10xz",
+            "Default projection must retain the original literal and port layout");
+    require(graph.valueDomain(result) == LogicDomain::FourState, "Mapping changed source graph");
+    require(run(design, pass, {"-logic-domain=4state"}), "No four-state mapping");
+    require(graph.outputPorts().size() == 2 && graph.outputPorts()[1].name == "out__bval", "Bad paired port");
+    const auto shadow = graph.valueDef(graph.outputPorts()[1].value);
+    require(readAttribute<std::string>(graph, id, "constValue") == "4'b1010" &&
+            readAttribute<std::string>(graph, shadow, "constValue") == "4'b0011", "Lost unknown literal bits");
+    for (auto v : graph.values())
+        require(graph.valueDomain(v) == LogicDomain::TwoState, "Residual four-state logic");
+    require(!run(design, pass, {"-logic-domain=4state"}), "Mapping twice changed the graph");
+    std::string error;
+    const std::string_view invalid[]{"-logic-domain=invalid"};
+    require(!transform::makePass(pass, invalid, error), "Invalid domain accepted");
+    const std::string_view duplicate[]{"-logic-domain=4state", "-logic-domain=2state"};
+    require(!transform::makePass(pass, duplicate, error), "Duplicate domain accepted");
+    const std::string_view invalidVariant[]{"-logic-domain=4state", "-guarded-variant=bad"};
+    require(!transform::makePass(pass, invalidVariant, error), "Invalid variant accepted");
+    const std::string_view unpaired[]{"-guarded-variant=fast"};
+    require(!transform::makePass(pass, unpaired, error), "Guarded two-state mapping accepted");
+}
+
 void makeOptimizationGraph(Design& design)
 {
     auto& graph = design.createGraph("dut");
@@ -580,6 +618,373 @@ void checkPackedRegisters()
             require(grh::stateInitSpec(f.graph, op).front().value == "32'd67305985", "packed reset order");
     }
     require(declarations == 2 && f.graph.findOperation("r4"), "distinct predicate packed");
+}
+
+void checkMixedWidthFourStateMapping()
+{
+    // Build GRH directly. The SV and FIRRTL frontends normally widen the narrow
+    // operand before mapping, which would hide a left-operand width dependency.
+    const auto check = [](OperationKind kind, bool leftSigned, std::string leftBits,
+                          bool rightSigned, std::string rightBits, uint64_t expectedA, uint64_t expectedB) {
+        Design design;
+        StateFixture f(design);
+        auto& graph = f.graph;
+        const LogicalType narrow{ValueType::Logic, 2, leftSigned, LogicDomain::FourState, {}};
+        const LogicalType wide{ValueType::Logic, 5, rightSigned, LogicDomain::FourState, {}};
+        const auto x = f.literal("narrow", narrow, std::move(leftBits));
+        const auto y = f.literal("wide", wide, std::move(rightBits));
+        auto type = wide;
+        type.isSigned = leftSigned && rightSigned;
+        const auto addOutput = [&](std::string_view name, ValueId lhs, ValueId rhs) {
+            const auto result = graph.createTemporaryValue(type);
+            f.op(kind, name, {lhs, rhs}, result);
+            graph.bindOutputPort(name, result);
+        };
+        addOutput("xy", x, y);
+        addOutput("yx", y, x);
+        require(run(design, "grhsim-simplify-two-state-map", {"-logic-domain=4state"}), "Mapping skipped");
+        for (const auto& port : graph.outputPorts())
+            require(graph.valueSigned(port.value) == type.isSigned, "Mixed-width output changed signedness");
+        for (const auto id : graph.operations()) {
+            const auto error = verifyOpDefinition(graph, id);
+            require(error.empty(), error);
+        }
+        const auto outputs = grhsim_test::Oracle(graph).eval({}).outputs;
+        const auto bits = [&](const std::string& name) {
+            // The oracle prints a negative sign outside the sized literal.
+            const std::string_view literal = outputs.at(name);
+            const bool negative = literal.starts_with('-');
+            auto value = slang::SVInt::fromString(literal.substr(negative ? 1 : 0));
+            if (negative) value = -value;
+            value.setSigned(false);
+            require(value.getBitWidth() == 5, "Mixed-width result lost high bits");
+            return value.as<uint64_t>();
+        };
+        require(bits("xy") == expectedA && bits("yx") == expectedA, "Mixed-width value mismatch");
+        require(bits("xy__bval") == expectedB && bits("yx__bval") == expectedB, "Mixed-width mask mismatch");
+    };
+    check(grh::op::bitOr, false, "2'b0x", false, "5'b10000", 17, 1);
+    check(grh::op::bitOr, true, "2'sbx0", true, "5'sb00001", 31, 30);
+    check(grh::op::bitAnd, true, "2'sbz1", true, "5'sb10101", 21, 20);
+    check(grh::op::bitAnd, true, "2'sbz1", false, "5'b10111", 3, 2);
+
+    // XNOR complements only known bits. Both operators consume Z as X.
+    check(grh::op::bitXor, false, "2'b0x", false, "5'b10z10", 0b10111, 0b00101);
+    check(grh::op::bitXnor, false, "2'b0x", false, "5'b10z10", 0b01101, 0b00101);
+    // Sign extension copies a known one in A, or a high-impedance sign in B.
+    check(grh::op::bitXor, true, "2'sb1x", true, "5'sb10z10", 0b01101, 0b00101);
+    check(grh::op::bitXnor, true, "2'sb1x", true, "5'sb10z10", 0b10111, 0b00101);
+    check(grh::op::bitXor, true, "2'sbz1", true, "5'sb10111", 0b11110, 0b11110);
+    check(grh::op::bitXnor, true, "2'sbz1", true, "5'sb10111", 0b11111, 0b11110);
+    // Either unsigned operand forces zero extension of both rails.
+    check(grh::op::bitXor, true, "2'sbz1", false, "5'b10111", 0b10110, 0b00010);
+    check(grh::op::bitXnor, true, "2'sbz1", false, "5'b10111", 0b01011, 0b00010);
+    check(grh::op::bitXor, false, "2'b1z", true, "5'sbx1011", 0b11001, 0b10001);
+    check(grh::op::bitXnor, false, "2'b1z", true, "5'sbx1011", 0b10111, 0b10001);
+}
+
+void checkMixedWidthComparisons()
+{
+    // The result is one bit, but the data and both masks must be compared
+    // at the wider operand's width. Only RHS unknowns are wildcards.
+    const auto check = [](bool narrowSigned, std::string x, bool wideSigned, std::string y,
+                          char logical, char exact, char wildXY, char wildYX) {
+        Design design;
+        StateFixture f(design);
+        auto& g = f.graph;
+        const auto a = f.literal("x", {ValueType::Logic, 2, narrowSigned, LogicDomain::FourState, {}}, x);
+        const auto b = f.literal("y", {ValueType::Logic, 5, wideSigned, LogicDomain::FourState, {}}, y);
+        const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::FourState, {}};
+        std::map<std::string, char> expected;
+        const auto add = [&](std::string name, OperationKind eq, OperationKind ne, char xy, char yx) {
+            for (const bool reverse : {false, true}) {
+                const auto v = reverse ? yx : xy;
+                for (const bool invert : {false, true}) {
+                    const auto port = name + (reverse ? "_yx" : "_xy") + (invert ? "_ne" : "_eq");
+                    const auto result = g.createTemporaryValue(bit);
+                    f.op(invert ? ne : eq, port, {reverse ? b : a, reverse ? a : b}, result);
+                    g.bindOutputPort(port, result);
+                    expected[port] = !invert || v == 'x' ? v : (v == '1' ? '0' : '1');
+                }
+            }
+        };
+        add("logical", grh::op::eq, grh::op::ne, logical, logical);
+        add("exact", grh::op::caseEq, grh::op::caseNe, exact, exact);
+        add("wild", grh::op::wildcardEq, grh::op::wildcardNe, wildXY, wildYX);
+        require(run(design, "grhsim-simplify-two-state-map", {"-logic-domain=4state"}), "Mapping skipped");
+        for (const auto id : g.operations()) {
+            const auto error = verifyOpDefinition(g, id);
+            require(error.empty(), error);
+        }
+        const auto outputs = grhsim_test::Oracle(g).eval({}).outputs;
+        const auto value = [&](const std::string& name) {
+            return slang::SVInt::fromString(outputs.at(name)).as<uint64_t>();
+        };
+        for (const auto& [name, v] : expected)
+            require(value(name) == (v != '0') && value(name + "__bval") == (v == 'x'),
+                    "Mixed comparison mismatch for " + x + " " + name + " " + y);
+    };
+    check(false, "2'b0x", false, "5'b1000x", '0', '0', '0', '0');
+    check(false, "2'b00", false, "5'bx0000", 'x', '0', '1', 'x');
+    check(true, "2'sbz1", true, "5'sbzzzz1", 'x', '1', '1', '1');
+    check(true, "2'sbz1", false, "5'bzzzz1", 'x', '0', '1', 'x');
+    check(true, "2'sb1x", true, "5'sb1111z", 'x', '0', '1', '1');
+}
+
+void checkPackedWriteMask()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    auto byte = f.byte;
+    byte.domain = LogicDomain::FourState;
+    const auto clock = f.input("clock");
+    const auto enable = f.input("enable");
+    const auto mask = f.input("mask", f.byte);
+    const auto data = f.input("data", byte);
+    const auto state = f.reg("q", "8'b10xz_xz01", byte);
+    const auto q = graph.createTemporaryValue(byte);
+    graph.setAttr(f.op(grh::op::registerReadPort, "read", {}, q), "regSymbol", std::string("q"));
+    graph.bindOutputPort("out", q);
+    f.write("update", "q", 0, {enable, data, mask, clock}, grh::op::registerWriteMaskPort);
+
+    require(run(design, "grhsim-simplify-two-state-map",
+                {"-logic-domain=4state", "-randomize-initial-x=1", "-packed-logic=1"}),
+            "Packed state mapping skipped");
+    const auto args = graph.opOperands(graph.findOperation("update"));
+    require(grh::stateLogicalType(graph, state).width == 16 && graph.valueWidth(args[1]) == 16 &&
+            graph.valueWidth(args[2]) == 16, "Masked state and write port layouts disagree");
+    const auto copy = graph.valueDef(args[2]);
+    require(graph.opKind(copy) == grh::op::replicate && graph.opOperands(copy).front() == mask &&
+            readAttribute<int64_t>(graph, copy, "rep") == 2,
+            "A write mask must enable both physical bits for each selected logic bit");
+}
+
+void checkKnownStateMapping()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    auto byte = f.byte, bit = f.bit;
+    byte.domain = bit.domain = LogicDomain::FourState;
+    const auto clock = f.input("clock", bit);
+    const auto data = f.input("data", byte);
+    const auto enable = f.literal("enable", bit, "1'b1");
+    const auto one = f.literal("one", byte, "8'd1");
+    auto read = [&](std::string name) {
+        f.reg(name, "8'h00", byte);
+        const auto v = graph.createTemporaryValue(byte);
+        graph.setAttr(f.op(grh::op::registerReadPort, name + "_read", {}, v), "regSymbol", name);
+        graph.bindOutputPort(name + "_out", v);
+        return v;
+    };
+    const auto q = read("counter");
+    const auto next = graph.createTemporaryValue(byte);
+    const auto add = f.op(grh::op::add, "increment", {q, one}, next);
+    f.write("count", "counter", 0, {enable, next, clock});
+    const auto first = read("first"), second = read("second");
+    // Reverse order forces the analysis to follow state feedback.
+    f.write("copy", "second", 0, {enable, first, clock});
+    const auto selected = graph.createTemporaryValue(byte);
+    f.op(grh::op::mux, "choose", {clock, data, second}, selected);
+    f.write("load", "first", 0, {enable, selected, clock});
+    const auto exact = graph.createTemporaryValue(bit);
+    f.op(grh::op::caseEq, "same", {data, one}, exact);
+    graph.bindOutputPort("exact", exact);
+    const auto quotient = graph.createTemporaryValue(byte);
+    f.op(grh::op::div, "divide", {one, q}, quotient);
+    graph.bindOutputPort("quotient", quotient);
+
+    require(run(design, "grhsim-simplify-two-state-map", {"-logic-domain=4state"}), "Mapping skipped");
+    require(!graph.findOperation("counter__bval") && graph.opKind(add) == grh::op::add,
+            "Known counter feedback should stay single-rail");
+    require(graph.findOperation("first__bval") && graph.findOperation("second__bval"),
+            "Unknown data did not propagate through state feedback");
+    auto outputDef = [&](std::string_view name) {
+        for (const auto& p : graph.outputPorts())
+            if (p.name == name) return graph.valueDef(p.value);
+        throw std::runtime_error("Missing output mask");
+    };
+    for (auto name : {"counter_out__bval", "exact__bval"}) {
+        const auto id = outputDef(name);
+        require(graph.opKind(id) == grh::op::constant && readAttribute<std::string>(graph, id, "constValue") == "'0",
+                "Known output must retain a zero mask port");
+    }
+    require(graph.opKind(outputDef("quotient__bval")) != grh::op::constant,
+            "Division by a possibly zero known integer needs a dynamic mask");
+}
+
+void checkKnownArrayMapping()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::FourState, {}};
+    const LogicalType array{ValueType::Logic, 24, false, LogicDomain::FourState, {3}};
+    const auto base = f.literal("base", array, "'0");
+    const auto enable = f.input("enable");
+    const auto index = f.input("index", {ValueType::Logic, 2, false, LogicDomain::TwoState, {}});
+    const auto data = f.input("data", byte);
+    const auto zero = f.literal("zero", byte, "8'h00");
+    const std::array<ValueId, 1> coords{index};
+    const grh::CombArrayUpdateEntry entries[]{{enable, coords, data}, {enable, coords, zero}};
+    const auto result = grh::createCombArrayUpdate(graph, base, entries);
+    graph.bindOutputPort("result", result);
+    const auto read = graph.createTemporaryValue(byte);
+    f.op(grh::op::sliceArray, "lookup", {base, index}, read);
+    graph.bindOutputPort("lookup", read);
+    const auto inRange = graph.createTemporaryValue(byte);
+    f.op(grh::op::sliceArray, "in_range", {result, enable}, inRange);
+    graph.bindOutputPort("in_range", inRange);
+    require(run(design, "grhsim-simplify-two-state-map", {"-logic-domain=4state"}), "No array mapping");
+    const auto shadow = graph.valueDef(graph.outputPorts()[3].value);
+    for (const auto id : {graph.valueDef(result), shadow}) {
+        require(graph.opKind(id) == grh::op::combArrayUpdate && grh::verifyCombArrayUpdate(graph, id).empty(),
+                "Known controls must preserve compact, well-typed array updates");
+        const auto args = graph.opOperands(id);
+        require(args[1] == enable && args[2] == index && args[4] == enable && args[5] == index,
+                "Mask updates changed control or index");
+    }
+    require(graph.opOperands(shadow)[3] == graph.inputPorts().back().value,
+            "Mask update did not use the input mask");
+    require(graph.opKind(graph.valueDef(graph.outputPorts()[4].value)) != grh::op::constant,
+            "Known index 3 still produces X for a three-row array");
+    for (auto v : {inRange, graph.outputPorts()[5].value})
+        require(graph.opKind(graph.valueDef(v)) == grh::op::sliceArray,
+                "A proven in-range index should read directly without an invalid-address mux");
+}
+
+void checkSignedStateIndexMapping()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::FourState, {}};
+    const LogicalType array{ValueType::Logic, 32, false, LogicDomain::FourState, {4}};
+    const auto index = f.input("index", {ValueType::Logic, 2, true, LogicDomain::TwoState, {}});
+    const auto base = f.literal("base", array, "32'h04030201");
+    f.reg("rows", "32'h04030201", array);
+    const auto state = graph.createTemporaryValue(byte);
+    const auto raw = graph.createTemporaryValue(byte);
+    const auto read = f.op(grh::op::registerReadArrayPort, "row_read", {index}, state);
+    graph.setAttr(read, "regSymbol", std::string("rows"));
+    f.op(grh::op::sliceArray, "raw_read", {base, index}, raw);
+    graph.bindOutputPort("state", state);
+    graph.bindOutputPort("raw", raw);
+    require(run(design, "grhsim-simplify-two-state-map", {"-logic-domain=4state"}), "Mapping skipped");
+    require(!graph.findOperation("rows__bval"), "Known storage acquired a redundant mask");
+    grhsim_test::Oracle oracle(graph);
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto outputs = oracle.eval({{"index", i}}).outputs;
+        const auto value = [&](const std::string& name) {
+            return slang::SVInt::fromString(outputs.at(name)).as<uint64_t>();
+        };
+        require(value("state") == (i < 2 ? i + 1 : 255) && value("state__bval") == (i < 2 ? 0 : 255),
+                "A negative state address must produce X even with known storage and address bits");
+        require(value("raw") == i + 1 && value("raw__bval") == 0,
+                "Raw sliceArray coordinates must retain unsigned interpretation");
+    }
+}
+
+void checkUnreadInitialXPairs()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::FourState, {}};
+    const auto clock = f.input("clock");
+    const auto data = f.input("data", byte);
+    const auto enabled = f.literal("enabled", f.bit, "1'b1");
+    for (const std::string name : {"unused", "read_a", "read_b", "random", "shared", "other"}) {
+        f.reg(name, "'x", byte);
+        f.write("write_" + name, name, 0, {enabled, data, clock});
+    }
+    run(design, "grhsim-simplify-two-state-map", {"-logic-domain=4state", "-randomize-initial-x=1"});
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    // Only one half is observed. Both cells still participate at time zero.
+    f.read("read_a");
+    f.read("read_b__bval");
+    grh::setStateInitSpec(graph, graph.findOperation("random"), {{grh::InitKind::Random}});
+    graph.setAttr(graph.findOperation("other"), "grhsim.initialXMask", std::string("shared__bval"));
+    auto intact = [&](const std::string& name) {
+        return graph.findOperation(name) && graph.findOperation(name + "__bval");
+    };
+    simplify::StateOptions options;
+    simplify::StateStats stats;
+    options.unreadPairs = true;
+    graph.addDeclaredSymbol(graph.operationSymbol(graph.findOperation("unused")));
+    simplify::optimizeStateDeclarations(graph, 2, options, false, stats);
+    require(intact("unused"), "Declared symbol protection lost an initialization pair");
+    graph.removeDeclaredSymbol(graph.operationSymbol(graph.findOperation("unused")));
+    options.keepDeclared = false;
+    simplify::optimizeStateDeclarations(graph, 2, options, true, stats);
+    require(intact("unused"), "Observable settling rounds lost an initialization pair");
+    run(design, "grhsim-simplify-state", {"-unread=0", "-unread-pairs=1"}, 2, false);
+    run(design, "grhsim-simplify-state", {}, 2, false);
+    require(intact("unused"), "Removing an initialization pair requires both options");
+    require(run(design, "grhsim-simplify-state", {"-unread-pairs=1"}, 2, false),
+            "Unread pair did not trigger state optimization");
+    require(!graph.findOperation("unused") && !graph.findOperation("unused__bval") &&
+                !graph.findOperation("write_unused") &&
+                graph.metadata("grhsim.simplify.state.unread-pairs") == AttributeValue(int64_t{1}) &&
+                graph.metadata("grhsim.simplify.state.unread") == AttributeValue(int64_t{2}),
+            "An unread initialization pair must be removed as a unit");
+    for (const auto name : {"read_a", "read_b", "random", "shared", "other"})
+        require(intact(name), "Observable or nonunique initialization pair lost");
+    require(!run(design, "grhsim-simplify-state", {"-unread-pairs=1"}, 2, false),
+            "Unread pair elimination did not converge");
+    run(design, "grhsim-simplify-verify");
+}
+
+void checkGuardedReadMapping()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    auto byte = f.byte, bit = f.bit;
+    byte.domain = bit.domain = LogicDomain::FourState;
+    const LogicalType array{ValueType::Logic, 24, false, LogicDomain::FourState, {3}};
+    const auto base = f.literal("base", array, "'0");
+    const auto index = f.input("index", f.byte);
+    const auto three = f.literal("extent", byte, "8'd3");
+    const auto zero = f.literal("zero", byte, "8'd0");
+    const auto lane = f.literal("lane", {ValueType::Logic, 32, false, LogicDomain::FourState, {}}, "32'd2");
+    const auto valid = graph.createTemporaryValue(bit);
+    f.op(grh::op::lt, "valid", {index, three}, valid);
+    auto read = [&](const std::string& name, ValueId address, bool expose) {
+        const auto raw = graph.createTemporaryValue(byte);
+        f.op(grh::op::sliceArray, name, {base, address}, raw);
+        if (expose) graph.bindOutputPort(name, raw);
+        const auto selected = graph.createTemporaryValue(byte);
+        f.op(grh::op::mux, name + "_mux", {valid, raw, zero}, selected);
+        graph.bindOutputPort(name + "_result", selected);
+    };
+    read("fixed", lane, true);
+    read("private", index, false);
+    read("visible", index, true);
+    read("wrong_index", three, false);
+    const auto nonzero = graph.createTemporaryValue(bit);
+    f.op(grh::op::reduceOr, "test", {index}, nonzero);
+    const auto div = graph.createTemporaryValue(byte);
+    f.op(grh::op::div, "div", {three, index}, div);
+    const auto guarded = graph.createTemporaryValue(byte);
+    f.op(grh::op::mux, "if_nonzero", {nonzero, div, zero}, guarded);
+    graph.bindOutputPort("selected", guarded);
+    require(run(design, "grhsim-simplify-two-state-map", {"-logic-domain=4state"}), "No mapping");
+    auto known = [&](std::string_view name) {
+        for (const auto& port : graph.outputPorts()) {
+            if (port.name != name) continue;
+            const auto def = graph.valueDef(port.value);
+            return graph.opKind(def) == grh::op::constant &&
+                   readAttribute<std::string>(graph, def, "constValue") == "'0";
+        }
+        throw std::runtime_error("Missing mask port");
+    };
+    require(known("fixed__bval") && known("private_result__bval") && known("selected__bval"),
+            "A wide constant index or a proven guard introduced a dynamic mask");
+    require(!known("visible__bval") && !known("wrong_index_result__bval"),
+            "Guard removed X from an exposed read or an unrelated address");
 }
 
 void checkBooleanMux()
@@ -1791,6 +2196,35 @@ void checkWriteSideEffect()
     }
 }
 
+void checkDpiLogicSignature()
+{
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const auto input = f.input("data", f.byte);
+    const auto decl = f.op(grh::op::dpicImport, "observe", {});
+    graph.setAttr(decl, "argsName", std::vector<std::string>{"data"});
+    graph.setAttr(decl, "argsDirection", std::vector<std::string>{"input"});
+    graph.setAttr(decl, "argsWidth", std::vector<int64_t>{8});
+    graph.setAttr(decl, "argsSigned", std::vector<bool>{false});
+    graph.setAttr(decl, "argsType", std::vector<std::string>{"svLogicVecVal"});
+    const auto call = f.op(grh::op::dpicCall, "invoke", {input});
+    graph.setAttr(call, "targetImportSymbol", std::string("observe"));
+    const auto valid = [&] { return sim::verifyDpiSignature(graph, call, 0).empty(); };
+    require(!valid(), "A logic vector requires the four-state DPI helpers");
+    graph.setMetadata("grhsim.logicDpi", true);
+    require(valid(), "A 4-bit logic vector must accept exactly 8 storage bits");
+    graph.setAttr(decl, "argsType", std::vector<std::string>{"svLogic"});
+    require(!valid(), "A scalar logic argument must have two storage bits");
+    const auto one = f.input("one", f.bit);
+    graph.replaceOperands(call, std::span(&one, 1));
+    graph.setAttr(decl, "argsWidth", std::vector<int64_t>{1});
+    graph.setAttr(decl, "argsType", std::vector<std::string>{"svLogicVecVal"});
+    require(!valid(), "A packed logic argument must have both planes");
+    graph.setAttr(decl, "argsType", std::vector<std::string>{"svBitVecVal"});
+    require(valid(), "A single packed bit passes by pointer");
+}
+
 void checkStatelessDpiRounds()
 {
     for (const bool stateless : {false, true}) {
@@ -2004,6 +2438,111 @@ void checkEventIdentities(bool conflict)
             "The rebuilt gate is not the sorted left fold");
 }
 
+void checkPackedLogic()
+{
+    using namespace wolvrix::grhsim_packed;
+    // Truth tables indexed by the low pair in 0, X, Z, 1 order.
+    constexpr Word inv[] = {3, 1, 1, 0};
+    constexpr Word norm[] = {0, 1, 1, 3};
+    constexpr Word aval[] = {0, 1, 0, 1};
+    constexpr Word bval[] = {0, 1, 1, 0};
+    for (Word a = 0; a < 4; ++a) {
+        require(apply(Op::Pack, 1, aval[a], bval[a]) == a &&
+                apply(Op::Value, 1, a) == aval[a] && apply(Op::Mask, 1, a) == bval[a] &&
+                apply(Op::Known, 1, a) == (a == 3), "Bad packed conversion");
+        require(apply(Op::Invert, 1, a) == inv[a] && apply(Op::Normalize, 1, a) == norm[a],
+                "Bad packed unary logic");
+        for (Word b = 0; b < 4; ++b) {
+            const auto different = bval[a] || bval[b] ? 1 : a ^ b;
+            require(apply(Op::Xor, 1, a, b) == different && apply(Op::Xnor, 1, a, b) == inv[different] &&
+                    apply(Op::Equal, 1, a, b) == inv[different] && apply(Op::Unequal, 1, a, b) == different,
+                    "Bad packed binary logic");
+            const auto pair = apply(Op::Pack, 2, aval[a] | aval[b] << 1, bval[a] | bval[b] << 1);
+            const auto both = norm[a] & norm[b];
+            const auto either = norm[a] | norm[b];
+            require(apply(Op::ReduceAnd, 2, pair) == both && apply(Op::ReduceNand, 2, pair) == inv[both] &&
+                    apply(Op::ReduceOr, 2, pair) == either && apply(Op::ReduceNor, 2, pair) == inv[either],
+                    "Bad packed reduction");
+            for (Word c = 0; c < 4; ++c) {
+                const auto merged = a == b && !bval[a] ? a : 1;
+                const auto selected = c == 0 ? b : c == 3 ? a : merged;
+                require(apply(Op::Select, 1, c, a, b) == selected, "Bad packed selector");
+                if (a != 2 && b != 2 && c != 2)
+                    require(apply(Op::SelectX, 1, c, a, b) == selected, "Bad Z-free selector");
+            }
+        }
+    }
+    for (unsigned width = 1; width <= 32; ++width) {
+        const auto bits = (Word{1} << width) - 1;
+        const auto a = UINT64_C(0x8f0295b6f0aa593c);
+        const auto b = UINT64_C(0xf138ed327ff24dd8);
+        const auto raw = apply(Op::Pack, width, a, b);
+        const auto dirty = raw | ~(~Word{} >> (64 - 2 * width));
+        require(apply(Op::Value, width, dirty) == (a & bits) &&
+                apply(Op::Mask, width, dirty) == (b & bits) &&
+                apply(Op::Known, width, dirty) == (a & ~b & bits), "Bad packed field width");
+        for (Word rng : {a, b, ~a, ~b})
+            require(randomize(width, raw, rng) == apply(Op::Pack, width, a & (~b | rng), b & ~a),
+                    "Packed randomization changed known values, Z or seed bit order");
+    }
+    require(apply(Op::Equal, 2, 0x1, 0xa) == 0 && apply(Op::Unequal, 2, 0x1, 0xa) == 3,
+            "Known mismatch must dominate an unknown comparison bit");
+}
+
+void checkPackedAliases()
+{
+    using Code = wolvrix::grhsim_packed::Op;
+    Design design;
+    StateFixture f(design);
+    auto& graph = f.graph;
+    const LogicalType pair{ValueType::Logic, 2, false, LogicDomain::TwoState, {}};
+    const auto word = f.input("word", pair);
+    const auto select = f.input("select", pair);
+    const auto a = f.input("a");
+    const auto b = f.input("b");
+    const auto packed = [&](std::string_view name, Code code, std::initializer_list<ValueId> args) {
+        const auto result = graph.createTemporaryValue(code == Code::Mask ? f.bit : pair);
+        const auto id = f.op(sim::op::packedLogic, name, args, result);
+        graph.setAttr(id, "packedOpcode", static_cast<int64_t>(code));
+        return result;
+    };
+    const auto observe = [&](std::string name, ValueId v) {
+        const auto output = graph.createTemporaryValue(graph.valueLogicalType(v));
+        const auto id = f.op(grh::op::bitNot, name, {v}, output);
+        graph.bindOutputPort(name + "_out", output);
+        return id;
+    };
+    const auto low = graph.createTemporaryValue(f.bit);
+    const auto slice = f.op(grh::op::sliceStatic, "low", {word}, low);
+    graph.setAttr(slice, "sliceStart", int64_t{0});
+    graph.setAttr(slice, "sliceEnd", int64_t{0});
+    const auto mask = packed("mask", Code::Mask, {word});
+    const auto repack = observe("repack", packed("join", Code::Pack, {low, mask}));
+    const auto mixed = observe("mixed", packed("other", Code::Pack, {low, b}));
+    const auto original = packed("source", Code::Pack, {a, b});
+    const auto unpack = observe("unpack", packed("extract", Code::Mask, {original}));
+    const auto same = observe("same", packed("same_x", Code::SelectX, {select, word, word}));
+    const auto mayZ = observe("may_z", packed("same_z", Code::Select, {select, word, word}));
+    const auto high = f.literal("high", pair, "2'b11");
+    const auto chosen = observe("chosen", packed("choose", Code::Select, {high, word, original}));
+    require(simplify::cheapenGraph(graph, 2), "Packed identities did not simplify");
+    const auto source = [&](OperationId id) { return graph.opOperands(id).front(); };
+    require(source(repack) == word && source(unpack) == b && source(same) == word && source(chosen) == word,
+            "Lost a packed identity");
+    require(source(mixed) != word && source(mayZ) != word, "Discarded an independent mask or Z merge");
+    require(!simplify::cheapenGraph(graph, 2), "Packed aliases did not converge");
+
+    const auto zero = f.literal("zero", f.bit, "1'b0");
+    const auto one = f.literal("one", f.bit, "1'b1");
+    const auto known = packed("known", Code::Pack, {one, zero});
+    const auto z = packed("z", Code::Pack, {zero, one});
+    graph.bindOutputPort("known_out", known);
+    graph.bindOutputPort("z_out", z);
+    require(simplify::eliminateGraph(graph, 2, true), "Shared packed literals did not fold");
+    for (const auto v : {known, z})
+        require(graph.opKind(graph.valueDef(v)) == grh::op::constant, "Shared inputs blocked a packed constant");
+}
+
 void checkFixedPointInterface()
 {
     Design design;
@@ -2046,6 +2585,8 @@ int main()
 {
     try {
         checkSimplifyOptions();
+        checkPackedLogic();
+        checkPackedAliases();
         checkArithmeticPrefixes();
         checkElimination();
         checkPackedRegisters();
@@ -2058,6 +2599,15 @@ int main()
         checkDeadOperationBatch();
         checkUnsignedZeroComparison();
         checkProjection();
+        checkFourStateMapping();
+        checkMixedWidthFourStateMapping();
+        checkMixedWidthComparisons();
+        checkKnownStateMapping();
+        checkPackedWriteMask();
+        checkKnownArrayMapping();
+        checkSignedStateIndexMapping();
+        checkUnreadInitialXPairs();
+        checkGuardedReadMapping();
         checkOptimizations();
         checkEventIdentities(false);
         checkEventIdentities(true);
@@ -2074,6 +2624,7 @@ int main()
         checkSingletonUpdatePriority();
         checkArrayFeedback();
         checkWriteSideEffect();
+        checkDpiLogicSignature();
         checkStatelessDpiRounds();
         checkWriteEventReplay(false);
         checkWriteEventReplay(true);

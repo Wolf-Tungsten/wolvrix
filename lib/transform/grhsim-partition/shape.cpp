@@ -2808,7 +2808,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         else
             ++shape.rewrites.elementConversions;
     }
-    nameModel(shape, publicTop.empty() ? graph.symbol() : publicTop);
+    nameModel(shape, graph, publicTop.empty() ? graph.symbol() : publicTop);
     const auto accountValues = [&](const Graph& scope) {
         for (const auto id : scope.values()) {
             const auto detail = scope.valueLogicalType(id);
@@ -2889,6 +2889,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         StateShape state{type, storageCellName(statePrefix, pool, cell), i};
         states.emplace(declaration, std::move(state));
         addState(shape, graph, declaration, states.at(declaration), pool, cell, previousName, zeroedInitializers);
+    }
+    if (shape.residualX) {
+        for (const auto& state : schedule.states)
+            planInitialX(shape, graph, states, state.declaration);
     }
     finishStateDump(shape, graph, statePrefix, statePoolCount);
     if (shape.backdoor) {

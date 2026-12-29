@@ -37,6 +37,8 @@ bool aTrueMetadata(const Graph& graph, std::string_view key) {
     return value && std::get_if<bool>(&*value) && std::get<bool>(*value);
 }
 
+} // namespace
+
 // An iterative search keeps deep generated datapaths off the host call stack.
 std::vector<Component> cyclicComponents(const Graph& graph, std::size_t threads) {
     const auto ops = graph.operations();
@@ -119,6 +121,7 @@ std::vector<Component> cyclicComponents(const Graph& graph, std::size_t threads)
     return components;
 }
 
+namespace {
 // A one-to-one dependency between packed bit intervals. Array element zero
 // starts at bit zero, including when the logical type has multiple axes.
 struct Route {

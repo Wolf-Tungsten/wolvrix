@@ -94,6 +94,20 @@ void typesAndPolicies() {
     require(::wolvrix::lib::dialect::grh::stateLogicalType(graph, reg).shape == std::vector<int64_t>{4}, "register shape lost");
     require(::wolvrix::lib::dialect::grh::stateLogicalType(graph, reg).domain == ::wolvrix::lib::core::LogicDomain::FourState, "state domain silently projected");
     require(::wolvrix::lib::dialect::grh::stateInitSpec(graph, reg).at(0).value == "32'bx", "default state init is not indeterminate");
+    require(!graph.getOperation(reg).attr("grhsim.randomInit"), "default state marked for random power-up");
+    auto randomized = source("rename", ingest::FirrtlInitPolicy::Random);
+    require(randomized.success(), diagnostics(randomized));
+    auto restored = roundTrip(*randomized.design);
+    valid(restored);
+    const auto& randomGraph = *restored.findGraph("top");
+    const auto table = randomGraph.findOperation("table");
+    const auto init = ::wolvrix::lib::dialect::grh::stateInitSpec(randomGraph, table);
+    require(std::get<std::string>(*randomGraph.metadata("firrtl.initPolicy")) == "random" &&
+            ::wolvrix::lib::core::readAttribute<bool>(randomGraph, table, "grhsim.randomInit").value_or(false) &&
+            init.size() == 1 && init.front().kind == ::wolvrix::lib::dialect::grh::InitKind::Random,
+            "random register initialization lost on round trip");
+    require(count(randomGraph, ::wolvrix::lib::dialect::grh::op::registerWritePort) == 1,
+            "random power-up removed the register's reset writer");
     auto requestDefault = unannotatedText("state-default", "    input clk : Clock\n    regreset r : UInt<4>, clk, UInt<1>(0), UInt<4>(7)\n");
     require(requestDefault.success(), diagnostics(requestDefault));
     auto& defaultGraph = *requestDefault.design->findGraph("top");

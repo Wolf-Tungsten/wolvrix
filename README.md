@@ -18,13 +18,12 @@ This model keeps design data, intermediate pass results, diagnostics, and debugg
 
 ## Build
 
-Run build, installation and test workflows through the playground Makefile,
-from the playground root:
+For a GRHSIM source installation, run these commands from the GRHSIM
+repository root. The installer initializes the pinned Wolvrix sources.
 
 ```bash
-git submodule update --init --recursive
-make build
 make py_install
+source build/venv/bin/activate
 ```
 
 ## The Basic Python Workflow

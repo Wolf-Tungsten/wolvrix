@@ -365,6 +365,18 @@ struct ExprNode {
     // Source element geometry for typed array constructors. Flat struct-field
     // slices need an explicit equal-width assign before entering arrayCreate.
     std::optional<wolvrix::lib::core::LogicalType> arrayElementType;
+    // Operand zero tests procedural truth (only a known nonzero value is true).
+    bool proceduralCondition = false;
+    enum class WildcardCase : uint8_t { None, Z, X, MaskedZ, MaskedX };
+    WildcardCase wildcardCase = WildcardCase::None;
+    // Synthetic low-bit truncation for packed indexing, never an RTL cast.
+    bool packedIndexClamp = false;
+    // The translated bit offset of an indexed part-select can be negative.
+    bool packedOffset = false;
+    // Offset of the first indexed lane in a multi-bit packed element select.
+    int32_t packedAnchor = -1;
+    // Width of the part-select on synthetic shifts and disjoint write masks.
+    int32_t packedWriteWidth = 0;
     int32_t widthHint = 0;
     int32_t sliceWidth = 0;
     bool isSigned = false;
@@ -397,6 +409,8 @@ struct WriteSlice {
     ExprNodeId right = kInvalidPlanIndex;
     PlanSymbolId member;
     slang::SourceLocation location{};
+    bool signedIndex = false;
+    const slang::ast::Type* baseType = nullptr;
 };
 
 struct WriteIntent {
@@ -439,6 +453,7 @@ struct DpiImportInfo {
     std::vector<std::string> argsName;
     std::vector<bool> argsSigned;
     std::vector<std::string> argsType;
+    std::vector<bool> argsPacked;
     bool hasReturn = false;
     int64_t returnWidth = 0;
     bool returnSigned = false;

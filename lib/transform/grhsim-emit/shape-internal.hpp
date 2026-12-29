@@ -58,7 +58,7 @@ void declareStoragePool(Shape& shape, std::string_view prefix, std::size_t id,
                         const std::string& type, std::size_t cells, bool fillElements,
                         bool align64 = false);
 std::string declareLocal(std::string_view type, std::string_view name);
-void nameModel(Shape& shape, std::string_view publicTop);
+void nameModel(Shape& shape, const Graph& graph, std::string_view publicTop);
 bool traceVisible(const LogicalType& type, std::string_view name = {}, bool memory = false);
 std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
                           std::unordered_set<std::string>& names, bool input);
@@ -72,6 +72,7 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
               std::size_t pool, std::size_t cell, std::string& previousName,
               std::vector<std::vector<OperationId>>& zeroedInitializers);
 void finishStateDump(Shape& shape, const Graph& graph, std::string_view prefix, std::size_t poolCount);
+void planInitialX(Shape& shape, const Graph& graph, const States& states, OperationId declaration);
 void planSamples(Shape& shape, const Graph& graph, const States& states,
                  const ValueNames& compute, const ValueNames& event, const ValueNames& output,
                  const ElementWidths& elements);

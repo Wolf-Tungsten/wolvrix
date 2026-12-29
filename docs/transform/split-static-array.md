@@ -271,4 +271,4 @@ out = grh.registerReadArrayPort(r, 1)
 
 完整节点载荷包含真实 symbol、位置、类型／domain、operands／results、attrs、完整 binding context 与 state target。graph context 包含 metadata、端口引用、declared symbols 和 generate groups。反向 uses 可由 operands 重建；分配器／intern pool 和静态来源树节点不属于本合约的活跃节点范围，header 明示排除项。GRH ref 同时保留 ID 和 generation，禁止因 ID 重用而混淆实体。
 
-全节点重放和跨端测量的阶段记录统一见 `pdocs/firrtl-ingest/F27-node-evolution.md`；来源对应、结构重放及电路行为等价是分别验证的结论。
+来源对应、结构重放及电路行为等价是分别验证的结论。

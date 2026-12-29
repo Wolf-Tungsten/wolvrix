@@ -84,13 +84,15 @@ namespace wolvrix::app::pybind
             if (const auto paths = field(firrtl, "resource_roots")) strings(paths, request.firrtl.resourceRoots);
             const auto invalid = stringField(firrtl, "invalid_policy", "unknown");
             const auto init = stringField(firrtl, "init_policy", "unknown");
-            if (invalid != "unknown" && invalid != "zero" && invalid != "firtool")
-                throw std::invalid_argument("FIRRTL invalid_policy must be 'unknown', 'zero' or 'firtool'");
-            if (init != "unknown" && init != "zero")
-                throw std::invalid_argument("FIRRTL init_policy must be 'unknown' or 'zero'");
+            if (invalid != "unknown" && invalid != "zero" && invalid != "firtool" && invalid != "firtool-sv")
+                throw std::invalid_argument("FIRRTL invalid_policy must be 'unknown', 'zero', 'firtool' or 'firtool-sv'");
+            if (init != "unknown" && init != "zero" && init != "random")
+                throw std::invalid_argument("FIRRTL init_policy must be 'unknown', 'zero' or 'random'");
             if (invalid == "zero") request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Zero;
             if (invalid == "firtool") request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Firtool;
-            request.firrtl.initPolicy = init == "zero" ? ingest::FirrtlInitPolicy::Zero : ingest::FirrtlInitPolicy::Unknown;
+            if (invalid == "firtool-sv") request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::FirtoolSv;
+            if (init == "zero") request.firrtl.initPolicy = ingest::FirrtlInitPolicy::Zero;
+            if (init == "random") request.firrtl.initPolicy = ingest::FirrtlInitPolicy::Random;
         }
         if (bindings == Py_None) return;
         if (!PyList_Check(bindings)) throw std::invalid_argument("external_bindings must be a list");

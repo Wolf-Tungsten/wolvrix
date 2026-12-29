@@ -10,6 +10,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "dialect/grhsim/packed_logic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -719,7 +720,9 @@ bool foldConstants(Graph& graph, std::size_t threads, bool keepDeclared)
             }
             // Folding replaces one operation with a constant. Require at least
             // one producer that the replacement makes dead.
-            if (!removesOperand) return;
+            // A packed literal can also discharge downstream selectors and
+            // plane conversions even when its zero mask is shared.
+            if (!removesOperand && kind != sim::op::packedLogic) return;
             // Keep evaluation consistent with operand-sized GRH arithmetic
             // and the staged emitter's native expressions.
             if (kind == op::add || kind == op::sub || kind == op::mul || kind == op::div || kind == op::mod ||
@@ -1850,6 +1853,37 @@ ValueId cheaperOperand(const Graph& graph, OperationId operation, const Aliases&
     for (const auto arg : args)
         if (graph.valueDomain(arg) != LogicDomain::TwoState || graph.valueType(arg) != ValueType::Logic ||
             !graph.valueShape(arg).empty()) return {};
+    if (kind == sim::op::packedLogic) {
+        using Code = grhsim_packed::Op;
+        const auto code = [&](OperationId id) {
+            if (!id || graph.opKind(id) != sim::op::packedLogic) return Code::Count;
+            return static_cast<Code>(readAttribute<int64_t>(graph, id, "packedOpcode").value());
+        };
+        const auto first = operand(0);
+        const auto producer = graph.valueDef(first);
+        switch (code(operation)) {
+        case Code::SelectX:
+            if (operand(1) == operand(2)) return operand(1);
+            [[fallthrough]];
+        case Code::Select:
+            if (const auto select = detail::constantIndex(graph, first); select && (*select == 0 || *select == 3))
+                return operand(*select ? 1 : 2);
+            break;
+        case Code::Mask:
+            if (code(producer) == Code::Pack) return canonical(aliases, graph.opOperands(producer)[1]);
+            break;
+        case Code::Pack: {
+            const auto mask = graph.valueDef(operand(1));
+            if (code(mask) != Code::Mask || !producer || graph.opKind(producer) != op::sliceStatic ||
+                readAttribute<int64_t>(graph, producer, "sliceStart") != 0) break;
+            const auto word = canonical(aliases, graph.opOperands(mask)[0]);
+            if (canonical(aliases, graph.opOperands(producer)[0]) == word) return word;
+            break;
+        }
+        default: break;
+        }
+        return {};
+    }
     if (args.size() == 1 && graph.valueWidth(args[0]) == 1 &&
         (kind == op::reduceAnd || kind == op::reduceOr || kind == op::reduceXor)) return operand(0);
     if (args.size() != 2) return {};

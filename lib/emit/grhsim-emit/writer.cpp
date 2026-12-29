@@ -3,6 +3,8 @@
 
 #include "backdoor_runtime_text.hpp"
 #include "parallel_runtime_text.hpp"
+#include "guarded_runtime_text.hpp"
+#include "packed_logic_text.hpp"
 #include "runtime_text.hpp"
 #include "snapshot_runtime_text.hpp"
 #include "waveform_runtime_text.hpp"
@@ -471,7 +473,10 @@ void renderHeader(std::ostream& out, const Skeleton& model)
             << model.maxNativeWidth << " bits\"\n#endif\n\n";
     if (model.snapshot) out << "#include <cstddef>\n#include <functional>\n\n";
     if (model.backdoor) out << "#include <span>\n#include <string_view>\n\n";
+    if (model.guarded.fallback) out << "namespace grh_runtime { struct Replay; }\n";
     out << runtimeOptions << "\nclass " << model.className << " {\npublic:\n";
+    if (model.guarded.fast) out << "    bool using_fallback() const;\n";
+    if (model.guarded.fallback) out << "    grh_runtime::Replay& replay_log();\n";
     if (core::generationOption("bindings")) out << "    class Debug;\n";
     if (model.backdoor) {
         out << "    enum class BackdoorStatus : std::uint8_t {\n"
@@ -505,6 +510,8 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
         << "#include <algorithm>\n#include <array>\n#include <bitset>\n"
         << "#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n#include <limits>\n"
         << "#include <span>\n#include <stdexcept>\n#include <string_view>\n#include <utility>\n";
+    if (model.guarded.fast) out << "#include \"" << model.fileStem << "_fallback.hpp\"\n";
+    if (model.guarded.fast || model.guarded.fallback) out << guardedRuntime;
     if (model.activityDrivenOutputs) out << "#include <bit>\n";
     if (model.dynamicCounts) out << "#include <string>\n";
     if (model.sampleState) out << "#include \"" << model.fileStem << "_sampling.hpp\"\n";
@@ -515,6 +522,16 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
     if (!model.declarations.empty()) out << '\n';
 
     out << "struct " << model.className << "::Impl {\n";
+    if (model.guarded.fast || model.guarded.fallback)
+        out << "    grh_runtime::Replay replay_{};\n";
+    if (model.guarded.fast) {
+        out << "    struct Inputs {\n";
+        for (const auto& name : model.guarded.inputs)
+            out << "        decltype(" << model.className << "::" << name << ") " << name << ";\n";
+        out << "    };\n    std::deque<Inputs> history_;\n"
+               "    std::unique_ptr<" << model.className << "_Fallback> fallback_;\n"
+               "    bool initialized_ = false;\n";
+    }
     for (const auto& declaration : model.privateMembers)
         indent(out, declaration);
     for (const auto& function : model.functions) {
@@ -661,6 +678,44 @@ void renderBackdoor(std::ostream& out, const Skeleton& model)
     }
 }
 
+void renderGuardedEval(std::ostream& out, const Skeleton& model)
+{
+    const auto& plan = model.guarded;
+    out << "auto& fast = *impl_;\n"
+           "    auto& slow = fast.fallback_;\n"
+           "    bool interrupted = false;\n"
+           "    if (!slow) {\n"
+           "        constexpr std::size_t budget = 128u << 20;\n"
+           "        if (fast.history_.size() * sizeof(Impl::Inputs) + fast.replay_.bytes < budget";
+    for (const auto& name : plan.masks)
+        out << "\n            && !grh_runtime::hasMask(this->" << name << ")";
+    out << ") {\n            fast.history_.push_back({";
+    for (const auto& name : plan.inputs) out << "this->" << name << ", ";
+    out << "});\n"
+           "            try { fast.eval(); return; }\n"
+           "            catch (const grh_runtime::UnknownWrite&) { interrupted = true; }\n"
+           "        }\n"
+           "        slow = std::make_unique<" << model.className << "_Fallback>();\n"
+           "        if (fast.initialized_) slow->init(" << (model.randomInit ? "fast.init_seed_" : "") << ");\n"
+           "        auto& log = slow->replay_log();\n"
+           "        log = std::move(fast.replay_);\n"
+           "        log.mode = grh_runtime::Replay::Mode::Restore;\n"
+           "        for (const auto& frame : fast.history_) {\n";
+    for (const auto& name : plan.inputs) out << "            slow->" << name << " = frame." << name << ";\n";
+    out << "            if (interrupted && &frame == &fast.history_.back())\n"
+           "                log.mode = grh_runtime::Replay::Mode::Interrupted;\n"
+           "            slow->eval();\n"
+           "        }\n"
+           "        log.finish();\n"
+           "        std::deque<Impl::Inputs>().swap(fast.history_);\n"
+           "    }\n"
+           "    if (!interrupted) {\n";
+    for (const auto& name : plan.inputs) out << "        slow->" << name << " = this->" << name << ";\n";
+    out << "        slow->eval();\n    }\n";
+    for (const auto& name : plan.outputs) out << "    this->" << name << " = slow->" << name << ";\n";
+    out << "}\n";
+}
+
 void renderApi(std::ostream& out, const Skeleton& model, std::string_view internal)
 {
     out << "#include \"" << internal << "\"\n\n#include <cstdint>\n#include <cstdlib>\n#include <limits>\n#include <new>\n"
@@ -668,6 +723,10 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
     if (model.backdoor) out << "#include <variant>\n";
     out << '\n';
     const auto prefix = model.className + "::";
+    if (model.guarded.fast)
+        out << "bool " << prefix << "using_fallback() const { return bool(impl_->fallback_); }\n";
+    if (model.guarded.fallback)
+        out << "grh_runtime::Replay& " << prefix << "replay_log() { return impl_->replay_; }\n";
     // Aggregate initialization avoids Clang's 16-bit constructor-initializer count.
     // Keeping allocation outside the aggregate initializer bounds optimization time.
     out << prefix << model.className << "() : " << model.className << "(RuntimeOptions{"
@@ -729,7 +788,8 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "            ::operator delete(storage);\n"
         << "        }\n"
         << "        throw;\n"
-        << "    }\n}\n"
+        << "    }\n"
+        << "    if (!options.instancePath.empty()) impl_->runtime_.setScope(options.instancePath);\n}\n"
         << prefix << '~' << model.className << "()\n{\n";
     if (model.dynamicCounts) {
         out << R"cpp(    if (impl_) {
@@ -770,6 +830,19 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         out << "\n{\n    ";
         if (model.deferNegedge && function.name != "eval")
             out << "impl_->flush_negedge();\n    ";
+        if (model.randomInit && function.name == "init")
+            out << "init(1);\n}\n\nvoid " << prefix << "init(std::uint64_t seed)\n{\n    impl_->init_seed_ = seed;\n    ";
+        if (model.guarded.fast) {
+            if (function.name == "eval") {
+                renderGuardedEval(out, model);
+                continue;
+            }
+            if (function.name == "init")
+                out << "impl_->fallback_.reset();\n    impl_->history_.clear();\n"
+                       "    impl_->replay_ = {};\n    impl_->initialized_ = true;\n    ";
+            else if (function.name == "dumpState")
+                out << "if (impl_->fallback_) return impl_->fallback_->dumpState(stream);\n    ";
+        }
         if (function.result != "void") out << "return ";
         out << "impl_->" << function.name << '(' << function.arguments << ");\n}\n";
     }
@@ -1136,6 +1209,8 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
                    "#else\n#define GRHSIM_GROUP_TEXT(g)\n#endif\n";
         if (model.snapshot) headerText.insert(headerText.find("    void beginEval();"), snapshotRuntimeMethod);
         out << runtimeOptions << headerText << '\n' << progsynth::kProgsynthRuntimeHeader << '\n';
+        if (model.packedLogic) out << '\n' << packedLogicText;
+        if (model.logicDpi) out << '\n' << logicDpiHeader;
         if (model.waveform && core::generationFlag("deep-trace")) {
             constexpr auto pos = waveformRuntimeHeader.find("    struct Pool {");
             static_assert(pos != std::string_view::npos);

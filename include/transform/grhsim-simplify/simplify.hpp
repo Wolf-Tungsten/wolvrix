@@ -10,6 +10,10 @@
 #include <thread>
 
 namespace wolvrix::lib::transform::simplify {
+enum class PowerUp { Default, Uninitialized, ResidualX };
+bool projectTwoState(core::Graph& graph, std::size_t threads);
+bool mapFourState(core::Graph& graph, std::string_view variant = {}, PowerUp powerUp = PowerUp::Default,
+                  bool packedLogic = false, std::size_t threads = 1);
 
 inline constexpr auto fixedPoint = static_cast<core::OperationKind>(0x10020);
 inline constexpr std::string_view sourceAttr = "grhsim.simplify.source";
@@ -65,6 +69,7 @@ void parallelFor(std::size_t count, std::size_t threads, Body&& body)
 }
 
 bool importGraph(core::Graph& graph, std::size_t threads);
+std::vector<std::vector<core::OperationId>> cyclicComponents(const core::Graph& graph, std::size_t threads);
 bool normalizeGraph(core::Graph& graph, std::size_t threads);
 std::string verifyFixedPoint(const core::Graph& graph, core::OperationId operation);
 
@@ -176,6 +181,7 @@ struct StateOptions {
     bool splitArrays = true;
     bool packNarrow = false;
     bool keepDeclared = true;
+    bool unreadPairs = false;
 };
 struct StateStats {
     int64_t coalesce = 0;
@@ -189,6 +195,7 @@ struct StateStats {
     int64_t groupedWrites = 0;
     int64_t splitArrays = 0;
     int64_t splitArrayLeaves = 0;
+    int64_t unreadPairs = 0;
 };
 inline constexpr std::string_view writeGroupAttr = "grhsim.simplify.state.write-group";
 bool isAlwaysEnabled(const core::Graph& graph, core::ValueId enable);

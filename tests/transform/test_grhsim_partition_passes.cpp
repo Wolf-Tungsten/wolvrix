@@ -6018,6 +6018,28 @@ void testEventConeCopies()
     require(split.copies.size() == 1 && ordinary.graph.opOperands(a)[0] != ordinary.graph.opOperands(b)[0],
             "An ordinary pure reader in a different domain should receive a local producer");
 
+    // Exercise both the direct lookup and the indexed high-fanout lookup.
+    // Only a destination already reading the shared input may receive a copy.
+    for (const int fanout : {4, 80}) {
+        for (const bool present : {false, true}) {
+            EventFixture wide;
+            wide.declareRegister("peer");
+            const auto mask = wide.value(wide.invert("mask", wide.data));
+            const auto candidate = wide.invert("candidate", mask);
+            wide.write("first", "reg", wide.clk, wide.enable, wide.value(candidate));
+            const auto peer = wide.write("peer_write", "peer", wide.rst, present ? mask : wide.enable,
+                                         wide.value(candidate));
+            for (int i = 0; i < fanout; ++i) {
+                const auto name = "extra" + std::to_string(i);
+                wide.declareRegister(name);
+                wide.write(name + "_write", name, wide.clk, wide.enable, mask);
+            }
+            pack(wide, "-boundary-cost=8");
+            const auto changed = wide.graph.opOperands(peer)[2] != wide.value(candidate);
+            require(changed == present, "Shared input lookup changed copy eligibility");
+        }
+    }
+
     EventFixture state;
     state.declareRegister("peer");
     const auto read = state.read("state_read", "reg");

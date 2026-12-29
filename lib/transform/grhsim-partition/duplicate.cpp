@@ -26,6 +26,8 @@
 #include <ranges>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace wolvrix::lib::transform::partition {
 namespace {
@@ -595,6 +597,27 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
         std::map<uint32_t, std::vector<Reader>> groups;
         std::unordered_set<uint32_t> pinned;
         std::vector<uint32_t> sameGateWrites;
+        // The graph and ownership are immutable until all splits are priced.
+        // Avoid rescanning a shared mask's entire fanout for every destination.
+        std::unordered_map<ValueId, std::vector<uint32_t>, ValueIdHash> computeOwners;
+        const auto hasComputeUse = [&](ValueId input, uint32_t destination) {
+            const auto users = graph.valueUsers(input);
+            if (users.size() <= 64) {
+                return std::ranges::any_of(users, [&](const auto& use) {
+                    return owner(use.operation) == destination && events.isComputeUse(use.operation, use.operandIndex);
+                });
+            }
+            const auto [it, inserted] = computeOwners.try_emplace(input);
+            auto& owners = it->second;
+            if (inserted) {
+                owners.reserve(users.size());
+                for (const auto& use : users)
+                    if (events.isComputeUse(use.operation, use.operandIndex))
+                        owners.push_back(owner(use.operation));
+                std::ranges::sort(owners);
+            }
+            return std::ranges::binary_search(owners, destination);
+        };
         // Visit two-use loads first to localize them before larger cones.
         std::vector<OperationId> candidates, smallReads, others;
         for (const auto producer : schedule.units | std::views::reverse) {
@@ -756,10 +779,7 @@ void splitEventWriteData(Graph& graph, Schedule& schedule, double epsilon, std::
             // reader in place even if every domain is eligible.
             for (const auto& [destination, readers] : groups) {
                 const bool addsInput = std::ranges::any_of(inputs, [&](ValueId input) {
-                    return owner(graph.valueDef(input)) != destination &&
-                           std::ranges::none_of(graph.valueUsers(input), [&](const auto& use) {
-                               return owner(use.operation) == destination && events.isComputeUse(use.operation, use.operandIndex);
-                           });
+                    return owner(graph.valueDef(input)) != destination && !hasComputeUse(input, destination);
                 });
                 if (addsInput)
                     pinned.insert(destination);

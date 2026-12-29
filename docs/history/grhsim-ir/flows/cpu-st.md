@@ -89,7 +89,7 @@ P_large_sink 操作数产自 P_general）。V3-M3 起预测式 B7（`grhsim.clon
 
 纯计算/读结构，保留观察点与数组快照；不会在 C 段布局或调度完成后偷偷融合长链。
 
-playground 的标准 `make xs_wolf_grhsim_ir_emu` 固定使用 firtool
+当时的 XS 仿真流程固定使用 firtool
 `--preserve-aggregate=all`，产物位于 `ptmp/xs/`，无需额外 aggregate 或优化 flag。
 GRH 段固定执行 mux-tree-fold、register-write-normalize、guarded mux-tree-fold；
 shared-boundary cloning、whole/phase simplify、state-store
@@ -370,20 +370,7 @@ legacy 是代码结构与性能的参考，不是可以直接套用的规模假�
 
 ## 8. 项目执行入口
 
-下列目标属于集成仓库 `wolvrix-playground/Makefile`，不是 wolvrix 子仓库根目录的命令。
-先在集成仓库根目录加载项目环境；构建、安装、测试和仿真一律使用 Makefile 入口，不手工
-拼接 CMake、编译器、链接器或 Python 构建命令。临时输出放项目内 `ptmp/`。
-
-```sh
-mkdir -p ptmp/cpu-st-tmp ptmp/cpu-st-ccache
-export TMPDIR="$PWD/ptmp/cpu-st-tmp"
-export CCACHE_DIR="$PWD/ptmp/cpu-st-ccache"
-make test_grhsim_cpu_phases
-make test_grhsim_cpu_stores
-make test_grhsim_cpu_phase_emit
-make py_install
-make run_all_hdlbits_grhsim_ir_tests SKIP_PY_INSTALL=1
-```
+以下为历史实验记录，不是当前版本的构建说明。
 
 生成新的 XS 模型时选择独立、尚不存在或为空的输出目录；要复用 flat checkpoint，显式设置
 `XS_WOLF_GRHSIM_IR_RESUME_FROM_FLAT_GRH_JSON=1` 和其输入路径。`XS_WOLF_GRHSIM_IR_CPU_TARGET_BATCH_COUNT`

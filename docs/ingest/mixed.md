@@ -289,8 +289,7 @@ publication and diagnostic order.
 
 ## Validation
 
-Use playground Make targets `test_ingest_mixed`, `test_ingest_python`,
-`test_firrtl_target`, `test_wolvrix` and `test_grhsim_emit_entry`. Compiled fixtures
+The `ingest-mixed` CTest case and related compiled fixtures
 cover both alternating directions, typed parameters, aggregate/flip/array ABI,
 macros/includes, all three blackbox transports and edge-sensitive DPI effects.
 Negative cases require no design publication. The frozen target executes original

@@ -74,9 +74,45 @@ struct RuntimeOptions {
     ScheduleOptions schedule;
     SampleOptions sample;
     CountOptions counts;
+    std::string instancePath;
 };
 
 }
+#endif
+)GRHSIM";
+
+inline constexpr std::string_view logicDpiHeader = R"GRHSIM(
+#ifndef WOLVRIX_GRHSIM_LOGIC_DPI_HPP
+#define WOLVRIX_GRHSIM_LOGIC_DPI_HPP
+namespace grh_runtime {
+
+template<std::size_t Width, std::size_t Count, class Bits>
+void dpiLogicPack(std::array<t_vpi_vecval, Count>& words, const Bits& bits)
+{
+    static_assert(Count == (Width + 31) / 32 && sizeof(Bits) * 8 >= 2 * Width);
+    for (std::size_t i = 0; i < Count; ++i) {
+        words[i].aval = static_cast<std::uint32_t>(bits >> (i * 32));
+        words[i].bval = static_cast<std::uint32_t>(bits >> (Width + i * 32));
+    }
+    if constexpr (Width % 32) {
+        words.back().aval &= (1u << (Width % 32)) - 1;
+        words.back().bval &= (1u << (Width % 32)) - 1;
+    }
+}
+
+template<std::size_t Width, std::size_t Count, class Bits>
+void dpiLogicUnpack(Bits& bits, const std::array<t_vpi_vecval, Count>& words)
+{
+    static_assert(Count == (Width + 31) / 32 && sizeof(Bits) * 8 >= 2 * Width);
+    bits = 0;
+    for (std::size_t i = 0; i < Count; ++i) {
+        const auto mask = i + 1 == Count && Width % 32 ? (1u << (Width % 32)) - 1 : ~0u;
+        bits |= static_cast<Bits>(words[i].aval & mask) << (i * 32);
+        bits |= static_cast<Bits>(words[i].bval & mask) << (Width + i * 32);
+    }
+}
+
+} // namespace grh_runtime
 #endif
 )GRHSIM";
 
@@ -2644,6 +2680,7 @@ class Runtime {
 public:
     ~Runtime();
     explicit Runtime(std::string_view scope) : scope_(scope) {}
+    void setScope(std::string_view scope) { scope_ = scope; }
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
 
@@ -2698,6 +2735,7 @@ public:
     void monitor(std::function<void()> effect);
     void showMonitor(std::string_view name, std::initializer_list<Argument> arguments);
     void task(std::string_view name, std::initializer_list<Argument> arguments);
+    void sformat(std::string* out, std::initializer_list<Argument> arguments) const;
     void showMonitorArguments(std::string_view name, std::span<const Argument> arguments);
     void taskArguments(std::string_view name, std::span<const Argument> arguments);
 
@@ -2709,7 +2747,7 @@ private:
     void closeFiles() noexcept;
     void write(std::uint32_t descriptor, std::string_view text);
 
-    std::string_view scope_;
+    std::string scope_;
     std::uint64_t evaluationCount_ = 0;
     std::uint64_t rng_ = UINT64_C(0x9e3779b97f4a7c15);
     bool monitorEnabled_ = true;
@@ -3151,6 +3189,12 @@ void Runtime::showMonitorArguments(std::string_view name, std::span<const Argume
         taskArguments(name, arguments);
     monitorPrevious_ = std::move(snapshot);
     monitorPending_ = false;
+}
+
+void Runtime::sformat(std::string* out, std::initializer_list<Argument> arguments) const
+{
+    out->clear();
+    format(out, arguments, scope_);
 }
 
 void Runtime::task(std::string_view name, std::initializer_list<Argument> arguments)

@@ -67,8 +67,7 @@ legal optimization. Categories overlap.
 [Compute partitioning](../transform/grhsim-transforms.md#phase-extraction-and-partitioning)
 uses the surviving SemanticTree members after optimization and phase extraction.
 
-Playground validation targets: `test_firrtl_node_attributes`,
-`test_wolvrix`. Transparency tests optimize annotated and stripped copies of
+The `firrtl-node-attributes` transparency tests optimize annotated and stripped copies of
 one graph and compare normalized functional structure/sharing plus independent
 behavior. `inspect_firrtl_node_retention` / `inspect_firrtl_partitions` measure a
 real hierarchy, metadata/JSON bytes and wall/RSS. Their stripped copy is only a

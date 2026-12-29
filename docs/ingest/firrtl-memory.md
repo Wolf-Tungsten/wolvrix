@@ -121,5 +121,5 @@ target test executes original Xiangshan Queue2 and masked 138-bit SRAM modules
 from the full frozen file without blackboxes.
 
 Fixtures: `tests/ingest/data/firrtl/memory/`. Models: `build/artifacts/firrtl-memory/`
-and `firrtl-target/`. Logs: playground `ptmp/firrtl-ingest/F06/`. Whole-design
+and `firrtl-target/`. Whole-design
 module linking remains F07.

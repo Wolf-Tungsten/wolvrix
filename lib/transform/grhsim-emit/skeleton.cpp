@@ -947,9 +947,9 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
 
 namespace {
 
-std::string computeFrame(partition::NodeId node)
+std::string computeFrame(partition::NodeId node, const Shape& shape)
 {
-    return "GRHFrame_" + std::to_string(node);
+    return (shape.guarded.fallback ? "GRHFallbackFrame_" : "GRHFrame_") + std::to_string(node);
 }
 
 bool usesVariable(const auto& statements, std::string_view name)
@@ -1308,7 +1308,7 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
             body.emplace_back("if (__builtin_expect(" + shape_detail::condition(enable) + ", 0)) {", fallback);
         }
         if (!segments.fields.empty()) {
-            const auto type = computeFrame(node);
+            const auto type = computeFrame(node, shape);
             body.emplace_back(type + " frame;", fallback);
             parameter(type + "&", "frame");
         }
@@ -1771,7 +1771,7 @@ void normalizeByteBits(std::string& text)
     }
 }
 
-SharedBody parseSharedBody(const Code& local, std::span<const ModelFunction> segments = {},
+SharedBody parseSharedBody(const Shape& shape, const Code& local, std::span<const ModelFunction> segments = {},
                            const Shape::NodeSegments* layout = nullptr, partition::NodeId node = partition::noNode)
 {
     std::string text;
@@ -1781,7 +1781,7 @@ SharedBody parseSharedBody(const Code& local, std::span<const ModelFunction> seg
     std::string frame, prefix;
     if (layout) {
         if (segments.size() != layout->ends.size() || segments.empty()) return {};
-        frame = computeFrame(node);
+        frame = computeFrame(node, shape);
         prefix = "compute_node_" + std::to_string(node) + "_segment_";
         for (const auto& field : layout->fields) text += "    " + field + "\n";
         layoutEnd = text.size();
@@ -4895,7 +4895,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             const bool inlineBody = small && (options.dynamicCounts || size <= nodeBudget) && inlineBudget.fits(local);
             if (share) {
                 if (((model.stateCut && !model.hierStateCut) || !schedule.mtasks) && shape.nodeSegments[node].ends.empty())
-                    candidates[slot] = parseSharedBody(local);
+                    candidates[slot] = parseSharedBody(shape, local);
                 candidates[slot].outlined = !inlineBody;
             } else if (!inlineBody) {
                 const auto call = addByteNode(functions, node, std::move(local), origin);
@@ -5021,7 +5021,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         simplify::parallelFor(bodies.size(), threads, [&](std::size_t slot) {
             if (!shape.nodeSegments[schedule.compute[slot]].ends.empty()) return;
             const bool outlined = candidates[slot].outlined;
-            candidates[slot] = parseSharedBody(bodies[slot]);
+            candidates[slot] = parseSharedBody(shape, bodies[slot]);
             candidates[slot].outlined = outlined;
         });
     } else if (parallel && (!model.stateCut || model.hierStateCut)) {
@@ -5053,7 +5053,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         const auto first = std::ranges::find(group, name, &ModelFunction::name);
         if (first == group.end() || static_cast<std::size_t>(group.end() - first) < layout.ends.size()) return;
         auto& candidate = candidates[slot];
-        candidate = parseSharedBody(bodies[slot], {first, layout.ends.size()}, &layout, node);
+        candidate = parseSharedBody(shape, bodies[slot], {first, layout.ends.size()}, &layout, node);
         candidate.outlined = true;
     });
     auto calls = shareBodies(model, shape, schedule.compute, candidates, sharedHelpers, chainOrdered, slotGroup);
@@ -5594,7 +5594,7 @@ void addCompute(Skeleton& model, const core::Graph& graph, const partition::Sche
     for (partition::NodeId node = 0; node < shape.nodeSegments.size(); ++node) {
         const auto& segments = shape.nodeSegments[node];
         if (segments.fields.empty()) continue;
-        auto declaration = "struct " + computeFrame(node) + " {\n";
+        auto declaration = "struct " + computeFrame(node, shape) + " {\n";
         for (const auto& field : segments.fields) declaration += "    " + field + "\n";
         model.declarations.push_back(declaration + "};");
     }
@@ -6244,6 +6244,17 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     constexpr std::string_view filePrefix = "grhsim_";
     model.privateMembers.push_back("grh_runtime::Runtime runtime_{\"" +
                                    model.fileStem.substr(filePrefix.size()) + "\"};");
+    if (model.randomInit) {
+        model.privateMembers.emplace_back("std::uint64_t init_seed_ = 1;");
+        if (model.snapshot) model.snapshotFields.push_back("init_seed_");
+        // SplitMix64 has no absorbing seed. Each row continues its declaration's stream.
+        addFunction(model.functions, "std::uint64_t", "power_up_word", "std::uint64_t& state", {
+            "auto word = (state += 0x9e3779b97f4a7c15ULL);",
+            "word = (word ^ (word >> 30)) * 0xbf58476d1ce4e5b9ULL;",
+            "word = (word ^ (word >> 27)) * 0x94d049bb133111ebULL;",
+            "return word ^ (word >> 31);"
+        });
+    }
     addPhase(model.functions, "initialize_storage", shape.initialize, options.maxFunctionOps,
              model.provenanceGraph);
     Code wake;
@@ -6270,6 +6281,16 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
             wake.emplace_back("active_.back() = " + wordMask((uint64_t{1} << bits) - 1) + ";");
     }
     Code init;
+    if (shape.residualX) {
+        addPhase(model.functions, "fill_initial_x", shape.randomizeInitialX, options.maxFunctionOps,
+                 model.provenanceGraph);
+        model.privateMembers.emplace_back("bool initial_x_pending_ = false;");
+        if (model.snapshot) model.snapshotFields.push_back("initial_x_pending_");
+        init.emplace_back("initial_x_pending_ = true;");
+        Code fill{"if (!initial_x_pending_) return;", "initial_x_pending_ = false;", "fill_initial_x();"};
+        fill.insert(fill.end(), wake.begin(), wake.end());
+        addFunction(model.functions, "void", "randomize_initial_x", "", std::move(fill), true);
+    }
     if (model.backdoor) {
         // Only schedule work. Resetting storage or detector history would lose the write.
         model.privateMembers.push_back("bool grh_backdoor_ready_ = false;");
@@ -7277,6 +7298,10 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
         model.nodeProvenance = collectNodeProvenance(graph, schedule, threads);
         model.computeProvenanceSlots = schedule.compute;
     }
+    model.guarded = shape.guarded;
+    model.randomInit = shape.randomInit;
+    model.packedLogic = shape.packedLogic;
+    model.logicDpi = shape.logicDpi;
     model.className = std::move(shape.className);
     model.fileStem = std::move(shape.fileStem);
     model.publicMembers = std::move(shape.publicMembers);
@@ -7312,6 +7337,8 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
         if (shape.sampling)
             throw std::invalid_argument("GRHSIM snapshot cannot be combined with state sampling");
     }
+    if (model.randomInit)
+        model.publicMembers.emplace_back("void init(std::uint64_t seed);");
     model.privateMembers.insert(model.privateMembers.begin(), model.className + "& model_;");
     model.declarations = std::move(shape.declarations);
     model.maxNativeWidth = shape.maxNativeWidth;

@@ -180,5 +180,4 @@ cover Probe aggregates/arrays/aliases, layer selection/boundaries, annotation
 preservation and located rejection. Target validation executes original
 JtagBypassChain with Verification.Assert enabled, legal traces and an illegal
 combination that must terminate. Models live under
-`build/artifacts/firrtl-effects/` and `firrtl-target/`; logs under playground
-`ptmp/firrtl-ingest/F06/`.
+`build/artifacts/firrtl-effects/` and `firrtl-target/`.

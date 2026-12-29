@@ -84,6 +84,20 @@ module packed_aggregate_whole_reg(
     assign out = r1;
 endmodule
 
+module packed_aggregate_range_write(
+    input logic clk,
+    input logic [2:0] addr,
+    input logic [7:0] data,
+    output wire [3:0] out
+);
+    logic [1:4][3:0] lanes;
+    always_ff @(posedge clk) begin
+        lanes[addr +: 2] <= data;
+        lanes[3] <= data[3:0];
+    end
+    assign out = lanes[addr];
+endmodule
+
 module packed_aggregate_indexed_mem(
     input logic clk,
     input logic [1:0] addr,

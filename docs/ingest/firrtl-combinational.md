@@ -313,25 +313,14 @@ or event equivalence.
 
 ## Verification
 
-Run through the playground Makefile:
-
-```sh
-make test_firrtl_comb
-make test_firrtl_aggregate
-make test_firrtl_widths
-make test_f28_semantic_tree
-make test_array_create
-make test_transform_shape_mapping
-make test_grhsim_emit_runtime
-make test_wolvrix
-```
+The CTest suites include `firrtl-comb`, `firrtl-aggregate`, `firrtl-widths`
+and `firrtl-semantic-tree`.
 
 The FIRRTL suites compare ordinary GRH with independent arithmetic and geometric
 expectations and JSON reload. The dedicated F28 suite checks annotated Node
 membership through ingest, XMR and flatten; execution suites explicitly opt out
 of annotations for later simplify and GrhSIM conversion. They also check source
 locations, staged errors, resets, zero widths, port selection and failed-read
-atomicity. `test_firrtl_comb` emits, compiles and executes three GrhSIM models:
+atomicity. `firrtl-comb` emits, compiles and executes three GrhSIM models:
 basic node/when logic, Bundle/Vector dynamic accesses and writes, and signed
-arithmetic. Generated models live in `build/artifacts/firrtl-comb`; build and test
-logs use playground `ptmp/firrtl-ingest/F04`.
+arithmetic. Generated models live in `build/artifacts/firrtl-comb`.

@@ -726,5 +726,3 @@ Python `Session.semantic_snapshot()`、`semantic_exchange_start()` 和
 静态导出不要求开启演化记录，公共演化也不要求旧 JSONL trace。公共 schema
 为 `semantic-node-exchange.v1`，与 GSIM 采用相同 TSV 契约；连接 coverage
 和 replayComplete 分别报告，库存可重放不表示隐藏实现或电路行为等价。
-详细列、转义规则、使用及校验见
-[F29 公共交换格式](../../../pdocs/firrtl-ingest/F29-node-changes.md#公共-semanticnode-交换格式)。

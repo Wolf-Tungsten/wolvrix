@@ -35,8 +35,8 @@ std::string diagnosticFile(const SourcePosition& position, bool normalizeGenerat
     }
     // Slang can report paths relative to the test's working directory.
     auto file = std::filesystem::absolute(position.file).lexically_normal().generic_string();
-    constexpr std::string_view transactions = "/ptmp/firrtl-ingest/transactions/";
-    const auto start = file.find(transactions);
+    const auto transactions = (std::filesystem::temp_directory_path() / "wolvrix-ingest-transactions").generic_string() + "/";
+    const auto start = file.rfind(transactions, 0);
     if (start != std::string::npos) {
         const auto begin = start + transactions.size();
         const auto end = file.find('/', begin);

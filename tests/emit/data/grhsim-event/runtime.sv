@@ -26,7 +26,7 @@ module top (
             assert (1'b0) else ;
         end
         if (write_file) begin
-            $fdisplay(fd, "stored=%0h", hex_value);
+            $fdisplay(fd, "%s", $sformatf("stored=%0h", hex_value));
             $fwrite(fd, "end");
             $fclose(fd);
             $fdisplay(32'h8000_0001, "wide=%0h", hex_value);
@@ -35,6 +35,6 @@ module top (
                      binary_value, binary_value, binary_value);
         end
         if (stop_ok) $finish(0);
-        if (stop_error) $fatal(1, "requested failure");
+        if (stop_error) $fatal(1, $sformatf("requested failure at %0d", addr));
     end
 endmodule

@@ -1,6 +1,7 @@
 #include "dialect/grhsim/ops.hpp"
 #include "core/detail/attribute_keys.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/packed_logic.hpp"
 
 #include "slang/numeric/SVInt.h"
 
@@ -198,14 +199,23 @@ namespace {
         const auto matches = [&](ValueId value, std::string_view kind, int64_t width, bool sign, bool input = false) {
             const auto parsed = parseDpiValueType(kind);
             const auto actual = graph.valueLogicalType(value);
+            if (kind == "svLogic" || kind == "svLogicVecVal") {
+                if (graph.metadata("grhsim.logicDpi") != ir::AttributeValue(true) ||
+                    sign || actual.domain != LogicDomain::TwoState || width < 2 || width % 2 ||
+                    (kind == "svLogic" && width != 2)) return false;
+            }
+            if (kind == "svBitVecVal" && (width != 1 || actual.domain != LogicDomain::TwoState)) return false;
             return parsed && actual.kind == *parsed && actual.shape.empty() &&
                    (*parsed != ValueType::Logic || (actual.width == width &&
                     (actual.isSigned == sign || (input && permitInputSignViews))));
         };
-        if (output && !matches(results[0], ir::readAttribute<std::string>(graph, target, "returnType").value_or("logic"),
-                              ir::readAttribute<int64_t>(graph, target, "returnWidth").value_or(1),
-                              ir::readAttribute<bool>(graph, target, "returnSigned").value_or(false)))
-            return "DPI return type differs from the import";
+        if (output) {
+            const auto kind = ir::readAttribute<std::string>(graph, target, "returnType").value_or("logic");
+            if (kind == "svLogicVecVal" || kind == "svBitVecVal") return "DPI vectors require output arguments";
+            if (!matches(results[0], kind, ir::readAttribute<int64_t>(graph, target, "returnWidth").value_or(1),
+                         ir::readAttribute<bool>(graph, target, "returnSigned").value_or(false)))
+                return "DPI return type differs from the import";
+        }
         for (std::size_t i = 0; i < directions.size(); ++i)
             if (directions[i] != "input" && directions[i] != "output" && directions[i] != "inout")
                 return "Unknown DPI argument direction";
@@ -280,6 +290,55 @@ namespace {
                     return "Empty count must have the result type";
             }
             return {};
+        }
+    };
+
+    constexpr AttrSchema packedAttrs[]{{"packedOpcode", index<int64_t>, true}};
+
+    class PackedLogicDefinition final : public OpDefination {
+    public:
+        PackedLogicDefinition()
+            : OpDefination(op::packedLogic, "grhsim.packedLogic", "grhsim", OpEffect::Pure, true, true,
+                           1, 3, 1, 1, packedAttrs) {}
+
+        std::string verify(const Graph& graph, OperationId operation) const override
+        {
+            using grhsim_packed::Op;
+            const auto code = ir::readAttribute<int64_t>(graph, operation, "packedOpcode").value();
+            if (code < 0 || code >= static_cast<int64_t>(Op::Count)) return "Invalid packed logic opcode";
+            const auto args = graph.opOperands(operation);
+            const auto result = graph.opResults(operation).front();
+            auto scalar = [&](ValueId v) {
+                return graph.valueType(v) == ValueType::Logic && graph.valueShape(v).empty() &&
+                       graph.valueDomain(v) == LogicDomain::TwoState && graph.valueWidth(v) <= 64;
+            };
+            if (!scalar(result) || !std::ranges::all_of(args, scalar))
+                return "Packed logic requires scalar TwoState storage up to 64 bits";
+            const auto opcode = static_cast<Op>(code);
+            const auto width = graph.valueWidth(args.front());
+            const auto out = graph.valueWidth(result);
+            if (opcode != Op::Pack && width % 2) return "Incomplete packed logic bit";
+            const auto valid = [&] {
+                switch (opcode) {
+                case Op::Pack: return args.size() == 2 && graph.valueWidth(args[1]) == width && out == 2 * width;
+                case Op::Value: case Op::Mask: case Op::Known: return args.size() == 1 && out * 2 == width;
+                case Op::Normalize: case Op::Invert: return args.size() == 1 && out == width;
+                case Op::Select: case Op::SelectX:
+                    return args.size() == 3 && width == 2 && out % 2 == 0 &&
+                           graph.valueWidth(args[1]) == out && graph.valueWidth(args[2]) == out;
+                case Op::Add: case Op::Sub: case Op::Mul: case Op::Xor: case Op::Xnor:
+                    return args.size() == 2 && graph.valueWidth(args[1]) == width && out == width;
+                case Op::Less: case Op::LessEqual: case Op::SignedLess: case Op::SignedLessEqual:
+                case Op::Equal: case Op::Unequal:
+                    return args.size() == 2 && graph.valueWidth(args[1]) == width && out == 2;
+                case Op::ReduceXor: case Op::ReduceXnor:
+                case Op::ReduceAnd: case Op::ReduceNand: case Op::ReduceOr: case Op::ReduceNor:
+                    return args.size() == 1 && out == 2;
+                case Op::Count: break;
+                }
+                return false;
+            };
+            return valid() ? "" : "Packed logic operand or result width mismatch";
         }
     };
 
@@ -474,10 +533,11 @@ namespace {
         static const SystemTaskDefinition systemTask;
         static const SystemFunctionDefinition systemFunction;
         static const DpicCallDefinition dpicCall;
+        static const PackedLogicDefinition packedLogic;
         const OpDefination* definitions[]{
             &ctz, &clz, &popcount, &oneHotMux, &bitpack,
             &edgeDetect, &registerWritePort, &registerWriteMaskPort, &registerWriteArrayPort, &registerWriteArrayMaskPort, &registerFillPort, &latchWritePort,
-            &systemTask, &systemFunction, &dpicCall
+            &systemTask, &systemFunction, &dpicCall, &packedLogic
         };
         registerOpDefinations(definitions);
         constexpr std::string_view keys[]{
@@ -556,7 +616,8 @@ ir::OperationId writerTarget(const ir::Graph& graph, ir::OperationId writer)
 std::optional<ir::ValueType> parseDpiValueType(std::string_view name) noexcept
 {
     if (name == "bit" || name == "byte" || name == "shortint" || name == "int" ||
-        name == "longint" || name == "integer" || name == "time") return ir::ValueType::Logic;
+        name == "longint" || name == "integer" || name == "time" ||
+        name == "svLogic" || name == "svLogicVecVal" || name == "svBitVecVal") return ir::ValueType::Logic;
     if (name == "shortreal" || name == "realtime") return ir::ValueType::Real;
     return ir::parseValueType(name);
 }

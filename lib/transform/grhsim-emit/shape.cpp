@@ -16,6 +16,7 @@
 #include "transform/grhsim-progsynth/idiom-emit.hpp"
 #include "transform/grhsim-progsynth/masked-pop-matrix.hpp"
 #include "transform/grhsim-progsynth/segment-tile.hpp"
+#include "dialect/grhsim/packed_logic.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "slang/numeric/SVInt.h"
@@ -1103,6 +1104,16 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                ", " + number(source.leafWidth()) + ", 0, " + number(type.width) + ");\n";
     };
     switch (kind) {
+    case sim::op::packedLogic: {
+        using grhsim_packed::Op;
+        const auto code = readAttribute<int64_t>(graph_, op, "packedOpcode").value();
+        const auto operation = static_cast<Op>(code);
+        const auto width = (grhsim_packed::outputWidth(operation) ? type.width : operandType(0).width) / 2;
+        std::string expr = "wolvrix::grhsim_packed::apply(static_cast<wolvrix::grhsim_packed::Op>(" +
+                           number(code) + "), " + number(width);
+        for (std::size_t i = 0; i < args.size(); ++i) expr += ", " + operand(i);
+        return publishResult(expr + ")");
+    }
     case grh::op::constant:
         return publishResult(literal(readAttribute<std::string>(graph_, op, "constValue").value(), type));
     case grh::op::assign: {
@@ -2374,6 +2385,14 @@ std::string Lowering::systemFunction(OperationId op, ValueId result) const {
         const std::string resultExpr = name == "onehot" ? "(count == 1)" :
                                        name == "onehot0" ? "(count <= 1)" : "count";
         body += publish(result, resultExpr) + "}\n";
+    } else if (name == "sformatf" || name == "psprintf") {
+        std::string arguments;
+        for (auto arg : args) {
+            if (!arguments.empty()) arguments += ", ";
+            arguments += argument(arg);
+        }
+        body = "{\nstd::string formatted;\nruntime_.sformat(&formatted, {" + arguments + "});\n" +
+               publish(result, "std::move(formatted)") + "}\n";
     } else if (name == "isunknown") body = publish(result, "0");
     else if (name == "bits") body = publish(result, number(graph_.valueWidth(args[0])));
     else if (name == "signed" || name == "unsigned") body = publish(result, a(0));
@@ -2511,7 +2530,7 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
     const auto process = readAttribute<std::string>(graph_, op, "procKind").value();
     constexpr std::string_view supported[] = {
         "display", "write", "strobe", "monitor", "fdisplay", "fwrite", "fstrobe", "fmonitor",
-        "info", "warning", "error", "fatal", "finish", "stop", "fclose", "monitoroff", "monitoron"
+        "info", "warning", "error", "fatal", "finish", "stop", "fclose", "monitoroff", "monitoron", "grhsim_check_known"
     };
     if (process == "final" || (std::ranges::find(supported, name) == std::end(supported) &&
                                name != "fflush"))
@@ -2645,6 +2664,12 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
         call = "runtime_." + std::string(monitor ? "showMonitor" : "task") +
             (rank.empty() ? "(" : "Ordered(" + rank + ", ") + quoteCpp(name) + ", {" + arguments + "});\n";
     }
+    if (const auto site = readAttribute<int64_t>(graph_, op, "grhsim.replaySite")) {
+        if (monitor || strobe || name == "monitoroff" || name == "monitoron")
+            throw std::invalid_argument("Guarded simulation requires immediate tasks");
+        call = guarded("!replay_.consume(" + number(*site) + ")", call);
+    }
+    if (name == "grhsim_check_known") call = "throw grh_runtime::UnknownWrite{};\n";
     if (callOnly) return call;
     std::string body = call;
     if (monitor || strobe) {
@@ -2717,6 +2742,8 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
     std::string call = "::" + symbol + "(";
     std::string body;
     std::string publishResults;
+    const auto site = readAttribute<int64_t>(graph_, op, "grhsim.replaySite");
+    std::string captured = returned ? ", return_value" : "";
     std::size_t read = 2;
     std::size_t readInout = 2 + std::ranges::count(directions, "input");
     std::size_t write = returned;
@@ -2734,15 +2761,24 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
         const auto source = input ? args[read++] : inout ? args[readInout++] : ValueId{};
         const auto result = input ? ValueId{} : results[inout ? writeInout++ : write++];
         const auto& kind = kinds[slot];
-        const bool packed = !unsignedHost && type.kind == ValueType::Logic && type.width > 1 &&
-            (kind == "bit" || (kind == "logic" && type.width > 64));
+        if (site && result) {
+            if (type.kind == ValueType::String)
+                throw std::invalid_argument("Guarded simulation cannot journal string DPI outputs");
+            captured += ", " + local;
+        }
+        const bool logicVector = kind == "svLogicVecVal";
+        const bool packed = logicVector || kind == "svBitVecVal" ||
+            (!unsignedHost && type.kind == ValueType::Logic && type.width > 1 &&
+             (kind == "bit" || (kind == "logic" && type.width > 64)));
         if (packed) {
-            const auto word = kind == "bit" ? "std::uint32_t" : "struct t_vpi_vecval";
+            const auto bits = logicVector ? type.width / 2 : type.width;
+            const auto word = kind == "bit" || kind == "svBitVecVal" ? "std::uint32_t" : "struct t_vpi_vecval";
             if (input) declaration += "const ";
             declaration += std::string(word) + "*";
             body += "std::array<" + std::string(word) + ", " +
-                number((static_cast<std::uint64_t>(type.width) + 31) / 32) + "> " + local + "{};\n";
-            const auto width = number(type.width);
+                number((static_cast<std::uint64_t>(bits) + 31) / 32) + "> " + local + "{};\n";
+            const auto width = number(bits);
+            const std::string helper = logicVector ? "grh_runtime::dpiLogic" : "grh_runtime::dpi";
             if (source) {
                 const auto srcExpr = value(source);
                 const auto srcType = storageType(graph_, source, elements_);
@@ -2750,13 +2786,13 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
                     srcType.shape.empty() && srcType.kind == ValueType::Logic &&
                     srcType.domain == LogicDomain::TwoState && srcType.width == type.width &&
                     simpleLvalue(srcExpr);
-                body += "grh_runtime::dpiPack<" + width + ">(" + local + ", " +
+                body += helper + "Pack<" + width + ">(" + local + ", " +
                     (directWideRef ? srcExpr : clean(srcExpr, type)) + ");\n";
             }
             if (result) {
                 const auto unpacked = local + "_bits";
                 publishResults += privateType(type) + " " + unpacked + ";\n" +
-                    "grh_runtime::dpiUnpack<" + width + ">(" + unpacked + ", " + local + ");\n";
+                    helper + "Unpack<" + width + ">(" + unpacked + ", " + local + ");\n";
                 publishResults += publish(result, unpacked);
             }
             call += local + ".data()";
@@ -2773,10 +2809,15 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
     }
     declaration += ");";
     call += ")";
-    if (returned) {
-        body += "const auto return_value = " + call + ";\n";
-        body += publish(results[0], "return_value");
-    } else body += call + ";\n";
+    if (site) {
+        const auto fields = number(*site) + captured;
+        if (returned) body += returnType + " return_value{};\n";
+        auto invoke = (returned ? "return_value = " : "") + call + ";\n";
+        if (!captured.empty()) invoke += "replay_.save(" + fields + ");\n";
+        body += guarded("!replay_.consume(" + fields + ")", invoke);
+    } else if (returned) body += "const auto return_value = " + call + ";\n";
+    else body += call + ";\n";
+    if (returned) body += publish(results[0], "return_value");
     body += publishResults;
     for (const auto result : results)
         body += sampleSource(result);
@@ -2862,10 +2903,27 @@ std::string declareAssembly(const Assembly& assembly, std::string_view name) {
     return code;
 }
 
-void nameModel(Shape& shape, std::string_view publicTop) {
+void nameModel(Shape& shape, const Graph& graph, std::string_view publicTop) {
     const auto root = identifier(publicTop);
+    shape.residualX = graph.metadata("grhsim.randomizeInitialX") == AttributeValue(true);
+    shape.packedLogic = graph.metadata("grhsim.packedLogic") == AttributeValue(true);
+    shape.logicDpi = graph.metadata("grhsim.logicDpi") == AttributeValue(true);
+    shape.randomInit = shape.residualX;
     shape.className = "GrhSIM_" + root;
     shape.fileStem = "grhsim_" + root;
+    const auto variant = graph.metadata("grhsim.fourStateVariant");
+    if (variant == AttributeValue(std::string("fallback"))) {
+        shape.guarded.fallback = true;
+        shape.className += "_Fallback";
+        shape.fileStem += "_fallback";
+    } else if (variant == AttributeValue(std::string("fast"))) {
+        shape.guarded.fast = true;
+        for (const auto& port : graph.inputPorts()) shape.guarded.inputs.push_back(identifier(port.name));
+        for (const auto& port : graph.outputPorts()) shape.guarded.outputs.push_back(identifier(port.name));
+        if (auto masks = graph.metadata("grhsim.inputMasks"))
+            for (const auto& name : std::get<std::vector<std::string>>(*masks))
+                shape.guarded.masks.push_back(identifier(name));
+    }
     shape.waveform = core::generationFlag("waveform");
 }
 
@@ -3085,6 +3143,48 @@ void requireTwoState(const LogicalType& type, std::string_view where) {
         throw std::invalid_argument("Four-state Logic is unsupported by event-staged at " + std::string(where));
 }
 
+static std::string powerUpSeed(std::string_view name) {
+    uint64_t key = UINT64_C(14695981039346656037);
+    for (const unsigned char c : name) key = (key ^ c) * UINT64_C(1099511628211);
+    return "std::uint64_t rng = init_seed_ ^ " + hexWord(key) + ";\n";
+}
+
+void planInitialX(Shape& shape, const Graph& graph, const States& states, OperationId op) {
+    if (shape.packedLogic && readAttribute<bool>(graph, op, "grhsim.initialXPacked").value_or(false)) {
+        const auto& data = states.at(op);
+        if (!data.type.shape.empty() || data.type.width > 64 || data.type.width % 2)
+            throw std::invalid_argument("invalid packed initialization target");
+        auto body = "{\n" + powerUpSeed(graph.operationDisplayName(op));
+        body += "auto& cell = " + data.member + ";\n";
+        body += "cell = wolvrix::grhsim_packed::randomize(" + number(data.type.width / 2) +
+                ", cell, power_up_word(rng));\n}\n";
+        shape.randomizeInitialX.push_back({op, std::move(body)});
+        return;
+    }
+    const auto mask = readAttribute<std::string>(graph, op, "grhsim.initialXMask");
+    if (!mask) return;
+    const auto& data = states.at(op);
+    const auto other = states.find(graph.findOperation(*mask));
+    if (other == states.end() || other->second.type != data.type)
+        throw std::invalid_argument("missing or mismatched initialization mask " + *mask);
+    const auto leaf = leafType(data.type);
+    const auto type = privateType(leaf);
+    const bool array = !data.type.shape.empty();
+    std::string body = "{\n" + powerUpSeed(graph.operationDisplayName(op));
+    if (array) body += "for (std::size_t i = 0; i < " + number(data.type.width / leaf.width) + "; ++i) {\n";
+    const auto suffix = array ? "[i]" : "";
+    body += "auto& a = " + data.member + suffix + ";\nauto& b = " + other->second.member + suffix + ";\n";
+    if (leaf.width > 64) {
+        body += type + " bits = 0;\nfor (unsigned shift = 0; shift < " + number(leaf.width) +
+            "; shift += 64) bits |= " + cast(type, "power_up_word(rng)") + " << shift;\n";
+    } else body += "const auto bits = power_up_word(rng);\n";
+    // X is 11 and Z is 01. Clear b only where a was set. Draw a full
+    // row even if every bit is known, so later rows keep their stream.
+    body += "const auto x = a & b;\nb &= ~a;\na ^= x & ~bits;\n";
+    body += array ? "}\n}\n" : "}\n";
+    shape.randomizeInitialX.push_back({op, std::move(body)});
+}
+
 void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
               std::size_t pool, std::size_t slot, std::string& previousName,
               std::vector<std::vector<OperationId>>& zeroedInitializers) {
@@ -3097,7 +3197,8 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
     bool poolZeroed = state.type.kind == ValueType::Logic && state.type.domain == LogicDomain::TwoState;
     // State storage is allocated in typed pools. Declaration identity remains in
     // the state dump and initialization records.
-    for (const auto& init : grh::stateInitSpec(graph, op)) {
+    const auto initializers = grh::stateInitSpec(graph, op);
+    for (const auto& init : initializers) {
         const auto first = init.start.value_or(0);
         const auto count = init.count.value_or(rows - first);
         if (first > rows || count > rows - first)
@@ -3112,7 +3213,7 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
                 // FIRRTL memory initializers can exceed SVInt::MAX_BITS. In
                 // two-state storage both canonical fills are exactly zero.
                 const auto width = number(state.type.width);
-                const bool zero = init.value == width + "'bx" || init.value == width + "'b0" ||
+                const bool zero = init.value == "'0" || init.value == width + "'bx" || init.value == width + "'b0" ||
                     static_cast<bool>(parseBits(init.value, state.type.width, state.type.isSigned) == 0);
                 if (poolZeroed && !init.random && zero) {
                     if (core::detail::firrtlProvenanceEnabled()) {
@@ -3149,7 +3250,16 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
             if (init.seed)
                 prefix = "std::uint64_t rng = " + hexWord(static_cast<uint64_t>(*init.seed)) + ";\n";
             if (random) {
-                const auto generator = init.seed ? "grh_runtime::nextRandom(rng)" : "runtime_.random()";
+                const bool powerUp = &init == &initializers.front() && !init.seed &&
+                    readAttribute<bool>(graph, op, "grhsim.randomInit").value_or(false);
+                if (powerUp) {
+                    // Flattened state names survive storage packing and schedule changes.
+                    // Never consume the simulated $random stream for power-up values.
+                    shape.randomInit = true;
+                    prefix = powerUpSeed(name);
+                }
+                const auto generator = powerUp ? "power_up_word(rng)" :
+                    init.seed ? "grh_runtime::nextRandom(rng)" : "runtime_.random()";
                 if (leaf.width > 64) {
                     expr = "{\n" + elementType + " bits = 0;\n"
                         "for (unsigned shift = 0; shift < " + number(leaf.width) + "; shift += 64) bits |= " +

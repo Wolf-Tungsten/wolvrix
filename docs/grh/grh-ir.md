@@ -757,8 +757,8 @@ res[0] = constValue
 | `grh.ne` | `oper[0] != oper[1]` | 任一位含 `X`/`Z` 且不形成确定不等时结果为 `X` |
 | `grh.caseEq` | `oper[0] === oper[1]` | 按位精确比较（含 `X`/`Z`），结果恒为 `0`/`1` |
 | `grh.caseNe` | `oper[0] !== oper[1]` | 按位精确比较（含 `X`/`Z`），结果恒为 `0`/`1` |
-| `grh.wildcardEq` | `oper[0] ==? oper[1]` | 任一操作数的 `X`/`Z` 视为通配符，结果恒为 `0`/`1` |
-| `grh.wildcardNe` | `oper[0] !=? oper[1]` | 任一操作数的 `X`/`Z` 视为通配符，结果恒为 `0`/`1` |
+| `grh.wildcardEq` | `oper[0] ==? oper[1]` | 仅右侧 `X`/`Z` 位通配。其余位有确定不等时为 `0`，否则左侧仍有未知时为 `X`，全部匹配时为 `1` |
+| `grh.wildcardNe` | `oper[0] !=? oper[1]` | 对 `wildcardEq` 的结果取反，`X` 仍为 `X` |
 
 
 ### 6.2.4 逻辑运算
@@ -890,6 +890,36 @@ res[0] = oper[0] ? oper[1] : oper[2]
 - 当 `sliceWidth == 1` 时：`res[0] = oper[0][oper[1]]`（1-bit 位选择）
 - 当 `sliceWidth > 1` 时：`res[0] = oper[0][oper[1] +: sliceWidth]`（索引部分选择）
 
+**SystemVerilog 位序和部分越界**
+
+SV 导入把声明的右端映射到物理位 0。设 `i` 为所选元素中数值最小的下标，
+`n` 为选中元素数，`r` 为声明右界，`w` 为每个元素的位宽。降序声明的
+起始偏移为 `(i - r) * w`，升序声明为 `(r - n + 1 - i) * w`。
+例如 `logic [4:19] word` 的 `word[5 +: 4]` 从物理位 11 开始，宽 4。
+对 `word[8 -: 4]` 先取 `i = 8 - 4 + 1`，得到相同结果。
+
+以下标记只描述 SV 导入形成的操作，供四态 `two-state-map` 还原选择和写入语义。
+
+- `sv.packedIndexClamp` 标在截短下标的 `grh.sliceStatic` 上。映射使用截短前的值
+  检查越界及 X/Z，用户写出的显式截短仍然有效。
+- `sv.packedOffset` 标在可能产生负偏移的 `grh.sliceDynamic` 上。偏移按补码解释。
+  若选择宽 4 且偏移为 −1，结果是 `{word[2:0], 1'bx}`，这里使用物理位编号。
+  下标含 X/Z 时整个读取结果为 X。
+- `sv.packedAnchor` 标在多位 packed 数组的动态范围读取和写入所用的合成移位上，
+  表示基准元素的最低位相对 `oper[1]` 的偏移。若 `oper[1] + sv.packedAnchor`
+  在向量外，读结果为全 X，写入无效。
+  例如 `logic [1:4][3:0] lanes` 的 `lanes[i +: 2]` 使用偏移 `(3-i)*4`、宽度 8、
+  锚点 4。`i=0` 时基准元素在数组外，结果为 `8'hxx`，`i=4` 时基准元素存在，
+  结果为 `{lanes[4], 4'hx}`。
+- `sv.packedWrite` 的整数值是原始选择的位宽。导入为动态写入分别构造
+  `grh.shl(data, offset)` 和 `grh.shl(mask, offset)`，后者的 mask 从低位起置相应个数的 1。
+  寄存器用 `grh.bitAnd(old, ~shiftedMask)` 保留旧位，再用
+  `grh.bitOr(kept, shiftedData)` 合并。存储器写口直接使用移位后的数据与掩码。
+  这些操作在 A、B 两路上分别路由，未写位和新写入的 Z 均保持。下标含 X/Z 时两个
+  移位结果均为零，写入无效。带 `sv.packedOffset` 的合成移位还处理低端越界。
+  例如把 `4'b10zx` 写到偏移 −1，对普通向量先将目标裁至 3 位，再写入低 3 位
+  `0zx`。动态选择 RAM 字的一部分时，移位不带 `sv.packedOffset`，负偏移抑制整次写入。
+  用户 RTL 中的普通移位和按位运算不带这些标记。
 
 
 **grh.sliceArray**（数组元素访问，stage-02 重定义）

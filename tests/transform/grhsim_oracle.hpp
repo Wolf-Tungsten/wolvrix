@@ -328,6 +328,7 @@ protected:
     static SVInt literal(const std::string& input, int32_t width, bool sign) {
         SVInt bits;
         if (input == "x" || input == "'x") bits = SVInt::createFillX(width, sign);
+        else if (input == "'0") bits = SVInt(width, 0, sign);
         else if (input == "'1") bits = ~SVInt(width, 0, sign);
         else { bits = SVInt::fromString(input); bits.setSigned(sign); bits = bits.resize(width); }
         return bits;
@@ -736,7 +737,8 @@ protected:
             bool valid = true;
             for (std::size_t i = 1; i < args.size(); ++i) {
                 auto bits = a(i);
-                if (checkArrayReadAxes_) bits.setSigned(false);
+                // grh.sliceArray coordinates are unsigned in every stage.
+                bits.setSigned(false);
                 const auto index = bits.as<uint64_t>();
                 if (checkArrayReadAxes_ && (!index || *index >= static_cast<uint64_t>(shape[i - 1]))) {
                     valid = false;

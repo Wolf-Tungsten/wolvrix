@@ -60,6 +60,10 @@ struct ModelTable {
 };
 
 struct Skeleton {
+    GuardedPlan guarded;
+    bool randomInit = false;
+    bool packedLogic = false;
+    bool logicDpi = false;
     struct TranslationUnit {
         std::size_t first;
         std::size_t count;

@@ -451,6 +451,7 @@ resumed.eval();
   | 适用条件 | 结果 |
   | --- | --- |
   | `clog2(x)` | 非零工作值先减 1，再右移至零并计次 |
+  | `sformatf(fmt, ...)`、`psprintf(fmt, ...)` | 纯函数。`Runtime::sformat` 复用系统任务的 `format`，将结果写入字符串并发布。`%m` 使用 `RuntimeOptions.instancePath` 指定的 DUT 根路径，缺省使用模型顶层名 |
   | `countones/onehot/onehot0(x)` | 循环 `bits &= bits - 1` 到零，分别给计数、`count == 1`、`count <= 1` |
   | `isunknown/bits/signed/unsigned(x)` | 分别给二态零、输入宽度、原输入位模式（后两种） |
   | `time/realtime()`、`random/urandom()` | 前两种读取求值计数，`realtime` 转为 `double`；后两种使用运行时随机数 |

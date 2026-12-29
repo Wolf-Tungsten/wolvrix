@@ -24,6 +24,7 @@ inline constexpr auto clz = static_cast<core::OperationKind>(0x1000b);
 inline constexpr auto popcount = static_cast<core::OperationKind>(0x1000c);
 inline constexpr auto oneHotMux = static_cast<core::OperationKind>(0x1000d);
 inline constexpr auto bitpack = static_cast<core::OperationKind>(0x1000e);
+inline constexpr auto packedLogic = static_cast<core::OperationKind>(0x1000f);
 } // namespace op
 
 inline constexpr bool isWordOperation(core::OperationKind kind) noexcept

@@ -291,8 +291,7 @@ owners/results, overlapping/disjoint two-port masks and reset-priority
 negatives. A real FIRRTL fixture exercises the accepted prefix and a ten-step
 state/memory trace with Node annotations both enabled and disabled. The local
 native suites and two paired batch16 fixtures pass; this is bounded behavior
-evidence, not a full-chip conclusion. The full plan and current limits are in
-[the F33 implementation record](../../../pdocs/firrtl-ingest/F33-constant-analysis-dce-alignment-plan.md).
+evidence, not a full-chip conclusion.
 
 Functional paired captures use an external supervisor with a locked budget of
 twice each matched three-sample GSIM median. Independent fresh graphs are
@@ -357,7 +356,6 @@ a common execution owner and retains the first eligible representative.
 These three passes accept unpartitioned SemanticTree and `grh.combArrayUpdate`
 graphs through the fourth explicit DCE. Conversion preserves the SemanticTree. The F34 Make entry points cover native
 regressions, GSIM stops, reference collection, and R0–R4 capture.
-[F34 plan and results](../../../pdocs/firrtl-ingest/F34-post-third-dce-alignment-plan.md)
 
 Bit-level narrowing and structural splitting are performed by the ordinary-GRH
 `used-bits` and `split-nodes` passes before conversion. No converted-graph

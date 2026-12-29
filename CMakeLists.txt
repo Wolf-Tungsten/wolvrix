@@ -140,6 +140,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-progsynth/segment-tile.cpp
     lib/transform/grhsim-progsynth/array-loop-opt.cpp
     lib/transform/grhsim-simplify/passes.cpp
+    lib/transform/grhsim-simplify/two-state-map.cpp
     lib/transform/grhsim-simplify/shape-rules.cpp
     lib/transform/grhsim-simplify/state-declarations.cpp
     lib/transform/grhsim-simplify/verify.cpp
@@ -226,6 +227,14 @@ set(WOLVRIX_LIB_SOURCES
 )
 
 add_library(wolvrix-lib SHARED $<TARGET_OBJECTS:wolvrix-grh-core-objects> ${WOLVRIX_LIB_SOURCES})
+
+# Use the same scalar four-state primitives during folding and in the standalone model.
+set(GRHSIM_PACKED_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/include/dialect/grhsim/packed_logic.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GRHSIM_PACKED_HEADER}")
+file(READ "${GRHSIM_PACKED_HEADER}" GRHSIM_PACKED_SOURCE)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/packed_logic_text.hpp" CONTENT
+    "inline constexpr char packedLogicText[] = R\"grhsim(@GRHSIM_PACKED_SOURCE@)grhsim\";\n" @ONLY)
+target_include_directories(wolvrix-lib PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 target_include_directories(wolvrix-lib
     PUBLIC
@@ -355,6 +364,29 @@ endif()
 
 enable_testing()
 
+# Experimental testbench interpreter. Kept off the RTL model link path.
+add_library(wolvrix-svvm SHARED EXCLUDE_FROM_ALL lib/svvm/edge_vm.cpp)
+target_include_directories(wolvrix-svvm PUBLIC include)
+target_link_libraries(wolvrix-svvm PRIVATE slang::slang)
+add_library(svvm-runtime STATIC EXCLUDE_FROM_ALL
+    lib/svvm/main.cpp
+    lib/svvm/scheduler.cpp
+    lib/svvm/statement.cpp
+    lib/svvm/value.cpp
+    lib/svvm/call.cpp
+    lib/svvm/builtin.cpp
+    lib/svvm/dpi.cpp
+    lib/svvm/dpi_call.cpp
+    lib/svvm/model.cpp
+    lib/svvm/partition.cpp
+    lib/svvm/random.cpp
+    lib/svvm/coverage.cpp)
+target_include_directories(svvm-runtime PUBLIC include)
+target_link_libraries(svvm-runtime PUBLIC slang::slang ${CMAKE_DL_LIBS})
+target_precompile_headers(svvm-runtime PRIVATE lib/svvm/runtime.hpp)
+add_executable(svvm EXCLUDE_FROM_ALL lib/svvm/launcher.cpp)
+target_link_libraries(svvm PRIVATE svvm-runtime)
+
 # -----------------------------------------------------------------------------
 # Tests
 # -----------------------------------------------------------------------------
@@ -373,6 +405,10 @@ file(MAKE_DIRECTORY "${EMIT_ARTIFACT_DIR}")
 function(register_test_exe target_name)
     add_test(NAME "${target_name}" COMMAND $<TARGET_FILE:${target_name}>)
 endfunction()
+
+add_executable(svvm-edge-vm tests/svvm/test_edge_vm.cpp)
+target_link_libraries(svvm-edge-vm PRIVATE wolvrix-svvm)
+register_test_exe(svvm-edge-vm)
 
 # Explicit diagnostic target; allocation budgets are observations, not CTests.
 add_executable(grh-allocation-bench EXCLUDE_FROM_ALL tests/grh/bench_grh_allocations.cpp)

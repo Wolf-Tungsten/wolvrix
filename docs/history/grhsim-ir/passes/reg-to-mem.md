@@ -5,8 +5,8 @@
 # Recovering scalarized tables
 
 > **RETIRED — 2026-10-10 (stage-07 sub-stage 7c-3).** The `grhsim.reg-to-mem`
-> and `grhsim.reg-to-mem-analyze` passes, their tests, and the playground
-> Makefile targets/scripts around them are removed. After stage-04/06
+> and `grhsim.reg-to-mem-analyze` passes, their tests, and the associated
+> Makefile targets/scripts are removed. After stage-04/06
 > preserve-aggregate carried arrays end-to-end from firtool RTL into GrhSIM
 > IR, the frontend no longer scalarizes register families, so this pass had
 > no input left; measured results also showed disabling it was never a
@@ -186,7 +186,7 @@ linearization convention. Diagnostics report `declared_families` and
 pattern holds). Earlier columns are unchanged.
 
 
-The playground Makefile provides `test_grhsim_reg_to_mem`, `analyze_grhsim_reg_to_mem`
+The retired targets were `test_grhsim_reg_to_mem`, `analyze_grhsim_reg_to_mem`
 and `rewrite_grhsim_reg_to_mem`. The last two accept `GRHSIM_AUDIT_MODEL` and
 `GRHSIM_REG_TO_MEM_REPORT`. Tests compare scalar and rewritten state transitions,
 including address collisions, global else-if guards, reset, old-state feedback,

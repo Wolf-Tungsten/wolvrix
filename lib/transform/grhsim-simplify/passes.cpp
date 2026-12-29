@@ -31,6 +31,7 @@ constexpr std::pair<std::string_view, bool StateOptions::*> stateFlags[] = {
     {"-invariant", &StateOptions::invariant}, {"-unread", &StateOptions::unread},
     {"-duplicate", &StateOptions::duplicate}, {"-groups", &StateOptions::groups},
     {"-split-arrays", &StateOptions::splitArrays}, {"-pack-narrow", &StateOptions::packNarrow},
+    {"-unread-pairs", &StateOptions::unreadPairs},
 };
 
 constexpr std::pair<std::string_view, int64_t StateStats::*> stateCounters[] = {
@@ -40,6 +41,7 @@ constexpr std::pair<std::string_view, int64_t StateStats::*> stateCounters[] = {
     {"duplicate", &StateStats::duplicate}, {"groups", &StateStats::groups},
     {"grouped-writes", &StateStats::groupedWrites},
     {"split-arrays", &StateStats::splitArrays}, {"split-array-leaves", &StateStats::splitArrayLeaves},
+    {"unread-pairs", &StateStats::unreadPairs},
 };
 
 struct StateCounts {
@@ -262,7 +264,7 @@ const bool registered = [] {
 enum class Step { Projection, Import, Normalize, Eliminate, Share, Cheapen, Canonical, Assembly, Priority, WordMatch, P8Factor, P8Interval, P8Boolean, P8Hold, P8Slice, State, Verify, Stats };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
-    {"grhsim-simplify-two-state", Step::Projection},
+    {"grhsim-simplify-two-state-map", Step::Projection},
     {"grhsim-simplify-import", Step::Import}, {"grhsim-simplify-normalize", Step::Normalize},
     {"grhsim-simplify-fold", Step::Eliminate},
     {"grhsim-simplify-share", Step::Share}, {"grhsim-simplify-cheapen", Step::Cheapen},
@@ -281,6 +283,11 @@ constexpr std::pair<std::string_view, Step> steps[] = {
 
 struct Options {
     Step step;
+    bool fourState = false;
+    bool randomizeUninitialized = false;
+    bool randomizeInitialX = false;
+    bool packedLogic = false;
+    std::string variant;
     std::size_t threads = 1;
     bool requireDeadOperation = false;
     bool allGraphs = false;
@@ -302,45 +309,6 @@ bool imported(const Graph& graph)
     return graph.metadata(importMetadata) == AttributeValue(true);
 }
 
-bool projectTwoState(Graph& graph, std::size_t threads)
-{
-    if (imported(graph))
-        throw std::invalid_argument("Two-state projection requires a graph before stage-one import");
-    namespace grh = dialect::grh;
-    const auto values = graph.values();
-    const auto operations = graph.operations();
-    std::vector<uint8_t> projectValue(values.size());
-    std::vector<uint8_t> projectState(operations.size());
-    parallelFor(values.size(), values.size() < 65536 ? 1 : threads, [&](std::size_t i) {
-        projectValue[i] = graph.valueType(values[i]) == ValueType::Logic &&
-                          graph.valueDomain(values[i]) == LogicDomain::FourState;
-    });
-    parallelFor(operations.size(), operations.size() < 65536 ? 1 : threads, [&](std::size_t i) {
-        const auto kind = graph.opKind(operations[i]);
-        if (kind == grh::op::registerDecl || kind == grh::op::latch) {
-            const auto type = grh::stateLogicalType(graph, operations[i]);
-            projectState[i] = type.kind == ValueType::Logic && type.domain == LogicDomain::FourState;
-        }
-    });
-    bool changed = false;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (projectValue[i]) {
-            auto type = graph.valueLogicalType(values[i]);
-            type.domain = LogicDomain::TwoState;
-            graph.setValueLogicalType(values[i], type);
-            changed = true;
-        }
-    }
-    for (std::size_t i = 0; i < operations.size(); ++i) {
-        if (projectState[i]) {
-            auto type = grh::stateLogicalType(graph, operations[i]);
-            type.domain = LogicDomain::TwoState;
-            grh::setStateLogicalType(graph, operations[i], type);
-            changed = true;
-        }
-    }
-    return changed;
-}
 
 void writeStats(const std::filesystem::path& path, std::size_t operationCount,
                 std::size_t fixedPointCount,
@@ -414,7 +382,14 @@ public:
             stateOptions.keepDeclared = keepDeclared;
             for (auto* graph : selected) {
                 if (options_.step == Step::Projection) {
-                    result.changed |= projectTwoState(*graph, options_.threads);
+                    if (imported(*graph))
+                        throw std::invalid_argument("Two-state mapping requires a graph before stage-one import");
+                    result.changed |= options_.fourState ?
+                        mapFourState(*graph, options_.variant,
+                                     options_.randomizeInitialX ? PowerUp::ResidualX :
+                                     options_.randomizeUninitialized ? PowerUp::Uninitialized : PowerUp::Default,
+                                     options_.packedLogic, options_.threads) :
+                        projectTwoState(*graph, options_.threads);
                     continue;
                 }
                 if (options_.step == Step::Import) {
@@ -493,8 +468,8 @@ public:
                                 accumulateStateCounts(*graph, "before", state.before);
                                 accumulateStateCounts(*graph, "after", state.after);
                                 for (const auto& [key, member] : stateCounters)
-                                    state.stats.*member += std::get<int64_t>(*graph->metadata(
-                                        "grhsim.simplify.state." + std::string(key)));
+                                    state.stats.*member += std::get<int64_t>(graph->metadata(
+                                        "grhsim.simplify.state." + std::string(key)).value_or(int64_t{0}));
                             }
                         }
                         info(*graph, "stage-one operations=" + std::to_string(graph->operations().size()));
@@ -603,6 +578,30 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             continue;
         }
         if (!value.empty() && seen.insert(key).second) {
+            if (options.step == Step::Projection && key == "-packed-logic" && (value == "1" || value == "0")) {
+                options.packedLogic = value == "1";
+                continue;
+            }
+            if (options.step == Step::Projection && key == "-randomize-initial-x" &&
+                (value == "1" || value == "0")) {
+                options.randomizeInitialX = value == "1";
+                continue;
+            }
+            if (options.step == Step::Projection && key == "-randomize-uninitialized" &&
+                (value == "1" || value == "0")) {
+                options.randomizeUninitialized = value == "1";
+                continue;
+            }
+            if (options.step == Step::Projection && key == "-guarded-variant" &&
+                (value == "fast" || value == "fallback")) {
+                options.variant = value;
+                continue;
+            }
+            if (options.step == Step::Projection && key == "-logic-domain" &&
+                (value == "2state" || value == "4state")) {
+                options.fourState = value == "4state";
+                continue;
+            }
             if (options.step == Step::State && (value == "0" || value == "1")) {
                 const auto flag = std::ranges::find_if(stateFlags, [key](const auto& entry) {
                     return entry.first == key;
@@ -726,6 +725,22 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         error = "Cannot combine -all-graphs with -top";
         return nullptr;
     }
+    if (options.packedLogic && (!options.fourState || !options.variant.empty())) {
+        error = "-packed-logic requires a single four-state model";
+        return nullptr;
+    }
+    if (options.randomizeUninitialized && !options.fourState) {
+        error = "-randomize-uninitialized requires -logic-domain=4state";
+        return nullptr;
+    }
+    if (options.randomizeInitialX && (!options.fourState || options.randomizeUninitialized || !options.variant.empty())) {
+        error = "-randomize-initial-x requires a single four-state model without eager initialization";
+        return nullptr;
+    }
+    if (!options.variant.empty() && !options.fourState) {
+        error = "-guarded-variant requires -logic-domain=4state";
+        return nullptr;
+    }
     return std::make_unique<SimplifyPass>(name, std::move(options));
 }
 
@@ -752,6 +767,8 @@ std::unique_ptr<core::Pass> makeSimplifyPass(std::string_view name,
                                            std::span<const std::string_view> arguments,
                                            std::string& error)
 {
+    if (name == "grhsim-simplify-two-state")
+        return makePassForStep(name, Step::Projection, arguments, error);
     const auto step = std::ranges::find_if(steps, [name](const auto& entry) { return entry.first == name; });
     if (step == std::end(steps)) {
         error = "Unknown stage-one pass: " + std::string(name);

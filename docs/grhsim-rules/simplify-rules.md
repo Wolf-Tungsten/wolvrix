@@ -37,17 +37,73 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 | S-25 | 按静态范围化简地址和位操作 | 按静态范围折叠地址、检查或越界位段。 |
 | S-26 | 拆分纯定址寄存器数组并清理死读口 | 将静态可定位的数组状态投影为标量寄存器，并让 S-20 删除无人读取的叶。 |
 
-## 导入前二态投影 · `grhsim-simplify-two-state`
+## 导入前二态投影 · `grhsim-simplify-two-state-map`
+
+`-packed-logic=1` 在单模型四态中把部分 1 到 32 位内部标量和残余 X 寄存器编码为
+`{aval ^ bval, aval}`。低 W 位存 aval，高 W 位存 aval 与 bval 的异或。
+取高低两半的同一位组成一对，0、1、X、Z 分别是 00、11、01、10。
+例如 `4'b10xz` 在端口用 `aval=4'b1010` 和 `bval=4'b0011` 表示，内部为
+`8'b1001_1010`。已知选择和路由保留 Z，按位与、或先把 Z 归一为 X，再对编码值运算。
+写掩码的每个有效位复制两份。零时刻填充仍按原状态名和逻辑位号取随机位。
+
+该 pass 默认关闭打包。发布入口在单模型四态启用 `-randomize-initial-x=1`
+且没有波形、回门、快照和调试重建时默认传入 `-packed-logic=1`，分区容量取 8。
+打包只改变内部表示。设置 `-packed-logic=0` 时，值与掩码分离传递。
+
+纯操作 `grhsim.packedLogic` 的 `packedOpcode` 取自 `grhsim_packed::Op`。
+所有实参和结果均为二态标量。下表中 P、Q 是等宽的编码字，W 是原逻辑位数。
+
+| 名称 | 操作数，按顺序排列 | 结果 |
+| --- | --- | --- |
+| Pack | W 位 aval、W 位 bval | 2W 位 P |
+| Value、Mask、Known | P | W 位 aval、bval 或确定为 1 的位 |
+| Normalize、Invert | P | 2W 位编码的 Z 转 X 或逻辑位取反 |
+| Select、SelectX | 2 位编码条件、真臂 P、假臂 Q | 2W 位结果。条件未知时只保留相同的已知位。SelectX 要求全部实参不含 Z |
+| Xor、Xnor | P、Q | 2W 位异或或同或 |
+| Equal、Unequal | P、Q | 2 位比较结果。已知位有差异时直接确定结果 |
+| ReduceAnd、ReduceNand、ReduceOr、ReduceNor | P | 2 位归约结果 |
+| Add、Sub、Mul | P、Q | 2W 位结果。任一操作数有 X/Z 时返回全 X |
+| Less、LessEqual、SignedLess、SignedLessEqual | P、Q | 2 位比较结果。按逻辑位宽 W 比较，遇 X/Z 返回 X |
+| ReduceXor、ReduceXnor | P | 2 位奇偶归约结果。遇 X/Z 返回 X |
+
+为保留原有的逐位依赖分析，映射前位于组合反馈环中的操作沿用分离表示。
+若条件 c 和数据 d 都不含 Z，`c ? d : 0` 可以把 c 的编码重复 W 次，与 d 的编码按位相与。
+例如 `c=X`、`d=2'b10`，按高低两半分别重复条件，计算为 `0011 & 1010 = 0010`，解码得到 `2'bx0`。
+同样可处理真臂为零或任一臂全一的情况。任一实参可能含 Z 时保留通用选择运算。
+
+发布入口使用 `-logic-domain=2state`（默认）或 `-logic-domain=4state`。旧名称 `grhsim-simplify-two-state` 保留为兼容别名。四态模式在前端导入完成后、GRHSIM 图导入前将逻辑值映射为等宽的两态 aval 和 bval，01 表示 Z，11 表示 X。端口原名传 aval，原名追加 `__bval` 传 bval。实现见 `lib/transform/grhsim-simplify/two-state-map.cpp` 的 `mapFourState`。下面的有损投影仅用于默认模式。
+
+四态入口先在原图上求可能出现的值域。每个值从已知开始，最多提升到可能含 X、可能含 X/Z 两级。四态输入允许 X/Z，未初始化的四态状态按 X 处理。写口将数据的值域传到状态，再传到全部读口，直到反馈不再改变值域。除零和越界读即使操作数已知也可能产生 X。精确比较和两态 DPI 返回值已知。四态 DPI 结果允许 X/Z。逻辑运算消耗 Z，选择器的数据分支和切片可以传递 Z。
+
+单模型四态的 DPI 调用保留参数个数、次序、条件和触发事件。传给 C 的 `logic` 标量用
+`svLogic`，编码 0、1、Z、X 依次为 0、1、2、3。`logic [W-1:0]` 和 `integer`
+在调用节点上用 2W 位无符号 `{bval, aval}`，与上表的内部编码分开。
+发射时按低字在前拆成 `svLogicVecVal` 数组，每个元素依次存 32 位 aval 和 32 位 bval。
+例如 `4'b10xz` 在调用节点是 `8'b0011_1010`，C 看到首字 `{10, 3}`。输出按相反顺序合并，
+屏蔽不足一字的填充位。单元素 packed 向量也通过指针传递，导入属性 `sv.dpiPacked`
+在存在这种形参时按声明顺序标出各参数是否为 packed 数组。
+
+已证明掩码为零的内部值和状态复用两态运算及存储，原四态输出仍提供零掩码端口。例如已知初值的自增计数器只需一份寄存器，即使其时钟可能是 X/Z。已知选择信号的 mux 只分别选择数据和掩码。所有使能和索引均已知的 `combArrayUpdate(base, enable, indices…, data, …)` 在掩码侧复用相同的使能和索引，以 base 和各组 data 的掩码代替对应数据，保留分组顺序。四态读索引只绕过导入器标记的 `sv.packedIndexClamp`，保留 RTL 的显式位选。
+
+保留 aval 和 bval 两路。需要时局部计算可能为 1 的位 P 和确定为 1 的位 K。有 Z 时 `P = aval | bval`、`K = aval & ~bval`，只有 X 时 `P = aval`、`K = aval ^ bval`。已知位直接复用 aval。拼接、静态切片、重复和等宽赋值传递原始两路，已知选择的三目运算保留选中分支的 Z。未知选择只保留两支相同的已知位，Z 与 Z 也合并成 X。异宽相等比较在求差、合并掩码或取反前对两路作相同扩展，仅在双方都有符号时作符号扩展。
+
+归约与、或及其取反形式若由同一字的 4 到 64 个一位静态切片组成，映射前记录每个位置需要的 1 和 0。源字可以是至多 64 位的拼接，允许等宽赋值与取反。用已知位上的不匹配和参与位上的未知掩码各做一次归约。例如 `&{w[3],~w[2],w[1],w[0]}` 要求 `1011`。输入 `10x1` 得 X，输入 `00x1` 得 0。重复位置若同时要求 1 和 0，仅在该位已知时判定冲突。未匹配的结构按常规四态运算处理。
+
+`-randomize-uninitialized=1` 和 `-randomize-initial-x=1` 只适用于四态，二者互斥。前者在 init 时填隐式存储初值，显式赋值优先。后者要求单模型，在零时刻驱动和 NBA 静止后按存储当前值一次性填充 `aval & bval` 所选的位，保留 Z、已知位及边沿历史。例中 `4'b1xz0` 可变为 `4'b10z0` 或 `4'b11z0`。运行期写 X 不再填充。FIRRTL 随机初值在该模式下先呈现 X。只有标记为可折叠、无复位且同一原始声明在所有实例中的全部写使能都可证明关闭的 FIRRTL 标量寄存器才按 firtool 规则取零。`-guarded-variant=fast` 和 `fallback` 仅供独立的双模型实验使用。
+
+状态数组读写逐维检查地址。宽度为 w 的有符号状态端口把位模式按无符号数与 `min(轴长, 2^(w-1))` 比较，覆盖负数和正向越界。越界或含 X/Z 的地址读出 X，写使能为零。例如深度 4 的寄存器数组用 `2'sb11` 读第 −1 行得到 X，同一位模式作为无符号下标则访问第 3 行。组合 `grh.sliceArray` 的坐标始终按无符号解释。
 
 ### S-01 将 Logic 值和状态投影到二态
 
 展平前可用 `-all-graphs` 投影整个设计。字级重构后保留二态域，导入允许通过定义校验的纯字级算子。常量折叠和局部已知位分析须保留计数的无命中值、打包位序及选择器的全零结果。
 
 - **做什么**　将四态 Logic 值及寄存器、锁存器声明的逻辑域改为二态。保留位宽、符号性、形状和字面量文本，声明写回 `width`、`isSigned`、`valueType`、`domain` 及非空 `shape`。投影后的仿真域不再区分 X/Z。
-- **何时适用**　导入前遍历所选图的所有值，包括端口、操作结果和成形数组。先解析状态类型，宽度须在 `[1, INT32_MAX]`，`isSigned` 须为布尔值，种类和域须可解析，缺省为 Logic 和四态。非空形状限 Logic 寄存器，约束见 S-06。没有四态 Logic 值或声明时报告无改动。
+- **何时适用**　导入前遍历所选图的所有值，包括端口、操作结果和成形数组。先解析状态类型，宽度须在 `[1, INT32_MAX]`，`isSigned` 须为布尔值，种类和域须可解析，缺省为 Logic 和四态。非空形状限 Logic 寄存器，约束见 S-06。没有四态 Logic 值、声明或待处理的常量通配符比较时报告无改动。
 - **参数**　直接调用须显式运行本 pass。独立化简入口的 `run_simplify(project_two_state=False)` 和 `run_grhsim_simplify` 默认关闭，`generate_staged`、其专用 Make 生成目标和 medium 驱动显式开启。从分图检查点重放时跳过化简。根 Make 的 `XS_FIRRTL_SIMULATION_MODEL` 默认为 `event`，香山设为 `event-staged` 时经 staged 入口投影。
 - **例子**　`constant(){constValue="2'bx1"} → x:四态无符号 Logic<2>` → 保留字面量和结果 ID，`x` 变为二态。
-- **代码位置**　`lib/transform/grhsim-simplify/passes.cpp` · `projectTwoState`、`imported`、`SimplifyPass::run`。
+- **通配符**　`wildcardEq(lhs, rhs)` 与 `wildcardNe(lhs, rhs)` 的等宽常量右操作数在投影时保留 X/Z 所在的无关位。左操作数为待比较值，右操作数为匹配模式。例如 `x ==? 4'b1?0?` 变为 `(x & 4'b1010) == 4'b1000`，不改变其他使用者读取的字面量。
+- **相关代码**　`lib/transform/grhsim-simplify/passes.cpp` · `imported`、`SimplifyPass::run`。
+- **代码位置**　`lib/transform/grhsim-simplify/two-state-map.cpp` · `projectTwoState`、`projectWildcard`、`mapFourState`。
 - **相关代码**　`lib/dialect/grh/builders.cpp` · `stateLogicalType`、`setStateLogicalType`。
 
 ## 导入 · `grhsim-simplify-import`
@@ -246,6 +302,10 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
 ### S-12 折叠常量和无符号零边界
 
+纯操作 `grhsim.packedLogic` 的所有输入都为常量时，允许折叠共享输入，不要求有可删除的生产者。
+例如多个打包操作共用一位零掩码，`Pack(1, 0)` 可以直接折叠为 `2'b11`。
+折叠和生成代码使用相同的 `grhsim_packed::apply` 实现。
+
 - **做什么**　按拓扑层求值，原地改成 `constant`，保留结果 ID、逻辑类型、`grhsim.simplify.source` 和 FIRRTL 来源。按结果宽度和符号性写 `constValue`，二态先将 X/Z 投影为零，已知值用十六进制，含未知位用二进制。死代码消除随后回收多余的输入常量。
 - **何时适用**　初次删死代码后的无环外图。候选为符号未声明、至少一个操作数的单结果 Pure 运算，排除 `fixedPoint`、`sliceStatic/Dynamic` 和 `caseEq/Ne`、`wildcardEq/Ne`。所有输入及结果均为无形状 Logic，宽度至多 4096 位。通常每个输入须是可解析的直接常量或前序折叠结果。至少一个输入恰有一次使用，值不受 S-13 所列保护，且定义运算的符号未声明。受保护的结果可以原地折叠。
 - **无符号零边界**　此特例允许另一个输入为变量，且无需回收生产者。两个输入须为二态标量 Logic，至少一个无符号，结果为一位二态标量。零操作数由 `constantZero` 识别，可经过至多 16 层 `assign`，各层保留位宽和符号性。设 `x` 为比较时按无符号解释的输入，则 `lt(x,0)`、`gt(0,x)` 得零，`ge(x,0)`、`le(0,x)` 得一。例中 `x` 是 97 位无符号输入，`zero` 是其他运算仍在使用的八位常量零。折叠 `ge(x,zero)` 后结果为 `1'h1`，即使运算总数不变也报告修改。两侧均为有符号时保留关系比较。
@@ -337,6 +397,12 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`rewriteAssemblies`、`assemblyLayouts`、`throughViews`、`exclusivelyUsed`、`protectedValues`、`canonical`。
 
 ### S-16 消除等价复制和恒等运算
+
+对二态标量编码的四态值，`Mask(Pack(A, B))` 直接取 B。
+若 P 为 2W 位，`Pack(P[W-1:0], Mask(P))` 可复用 P，要求两个来源在别名消除后相同。
+替换值与结果的类型必须一致。`Select` 和 `SelectX` 遇到常量条件 00 或 11
+分别取假臂或真臂。仅无 Z 的 `SelectX` 可在两臂相同时直接取任一臂。
+例如条件 X、两臂 Z 时，`Select` 仍应返回 X。
 
 - **私有移位网络**　检查一个形状为 `[S+1]` 的二态无符号拼接，2 ≤ S ≤ 12，每行宽度为 W，4 ≤ W ≤ 4096。它只能供 `sliceArray(rows, S)` 读取最后一行，数组和读结果未保护。第 0 行从低位起逐一切取完整的 W 位标量 x。每个后续行由 W 个私有的一位 `mux(c, t, f)` 构成，三个操作数依次为条件、真臂和假臂。整行的条件均为同一无符号 S 位距离 d 的第 k 位，各行恰使用一次 0 至 S−1 的每个 k。假臂为上一行同位置的位，真臂为上一行沿同一方向逻辑移位 2^k 位后的对应位，要求 2^k < W。所有移入位都是同一位 b，允许直接重复或取自 `mux(b, 全一, 全零)` 的完整连续切片。所有操作数都须为二态，除数组外各值为无符号标量，行内结果不可保护、复用为另一行定义或在网络之外使用。
 
@@ -460,13 +526,14 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
   | 适用条件 | 结果 |
   | --- | --- |
   | 寄存器或锁存器无读口，显式 InitSpec 无 `random` 标记、`Random` 或 `Readmem`。轮数保护生效时还须无剩余写口 | 删除状态 |
+  | 时间零残余 X 初始化使用 `grhsim.initialXMask` 和 `grhsim.initialXShadow` 关联同类型声明。启用 `-unread-pairs=1` 和 `-unread=1`，引用一对一，两侧都满足上一行且无受保护符号 | 同时删除两侧。每对有独立的随机流。仅一侧无读者时保留两侧 |
   | 未开启 `-gen-bindings` 的无形状二态一位锁存器，唯一写口 `latchWritePort(!ck,D,1)` 依次给出使能、数据和全掩码。读口 `L` 仅经 `ck & mux(!ck,D,L)` 或 `ck & L` 供普通上升沿检测器使用。允许 `ck` 为另一层同构门，逐层回溯至图输入。各层使能限纯运算、常量和同根上升沿寄存器。使能源寄存器的每个写口须包含同根上升沿，附加上升沿只允许导入时标注的异步复位或已证明的常量复位，不接受异域、锁存反馈或外部输入 | 从叶向根折叠。两层使能 `a,b` 下的写口 `write(posedge(g2),en,x)` 变为 `write(posedge(ck),en & a & b,x)`，三个操作数依次为触发、使能、写数据。信号公开、读者不匹配或检测器兼作初始复位时保留原电路。多沿写口要求其余上升沿对应的复位有效时原使能为零，或同一触发下最高优先级的整状态写口必定覆盖为常量。后者保持复位优先级，数据使能合取门控条件，复位写保留复位通路 |
   | 无形状 Logic 寄存器，宽度至多 4096，读口全为结果无形状的 `registerReadPort`，有效 InitSpec 恰一个 `Constant`，每个写口都能证明保持初值 | 读口原地改成 `constant`，保留结果 ID，移除 `regSymbol`，删除状态。读口、写口均可为空 |
 
   保持初值证明仅接受标量普通或带掩码寄存器写。写使能为已知零，或数据与初值精确相等时通过，精确比较区分 X/Z。掩码写也可用已知全零掩码通过，或在数据、初值及掩码均已知时证明覆盖位相等。操作数常量须由无形状 Logic 的直接 `constant` 定义并带 `constValue`。按声明类型解析初值和操作数，二态投影 X/Z。未明示的标量初值默认二态零、四态 X，含 X/Z 的初值格式化为二进制，其余用十六进制。
 
   启用 `-coalesce` 或 `-unread` 时检查轮数保护。任一未标记 `grhsim.stateless=true` 的非事件驱动 DPI 调用、非事件驱动且未证明为无条件 `initial` 的系统任务，或非 Pure 系统函数均触发保护。存在带结果的 DPI 调用（包括无状态调用）且边沿检测输入的定义链可追到 DPI 调用时也触发。轮数保护约束删除无人读状态及 S-19 的写口归并。非事件驱动且 `procKind=initial` 的系统任务，条件用 S-18 的字面量解析获证已知非零时，仅保护 S-19。
-- **参数**　`-unread=1`、`-invariant=1`，先试删除无人读状态。
+- **参数**　`-unread=1`、`-invariant=1`，先试删除无人读状态。`-unread-pairs` 默认关闭。发布入口只在无回门、快照、波形及调试重建的残余 X 模式开启。统计 `unread-pairs` 以对为单位，`unread` 包含每对的两项声明。
 - **例子**　`q` 初值 `8'hA5`，仅有 `registerWriteMaskPort(f,en,8'h15,8'h0f; q,0)`，其中 `f` 为事件门、`en` 为写使能，低四位经掩码写后仍为 `4'h5`。`registerReadPort(; regSymbol=q)` → `constant(8'hA5)`，删除声明及写。
 - **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`constantBits`、`preservesInitialValue`、`optimizeStateDeclarations`、`eraseState`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`roundProtection`、`isUnconditionalInitialTask`；`lib/transform/grhsim-simplify/eliminate.cpp` · `isAlwaysEnabled`、`foldClockGates`。
 - **相关代码**　`lib/dialect/grh/builders.cpp` · `explicitStateInitSpec`、`stateInitSpec`。
@@ -583,7 +650,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
 | Pass | 入口 | 日程与行为 | 规则 |
 | --- | --- | --- | --- |
-| `grhsim-simplify-two-state` | `lib/transform/grhsim-simplify/passes.cpp` · `projectTwoState` | 按入口选择在导入前投影逻辑域。 | S-01 |
+| `grhsim-simplify-two-state-map` | `lib/transform/grhsim-simplify/two-state-map.cpp` · `projectTwoState` | 按入口选择在导入前投影逻辑域。 | S-01 |
 | `grhsim-simplify-import` | `lib/transform/grhsim-simplify/import.cpp` · `importGraph` | 建立声明、初值、写口、调用、事件门和来源注记。已导入时直接返回。 | S-02～S-06 |
 | `grhsim-simplify-normalize` | `lib/transform/grhsim-simplify/normalize.cpp` · `normalizeGraph` | 依次展开透明读、分离环内索引状态读、拆解位依赖、收缩残余组合环。 | S-07～S-10 |
 | `grhsim-simplify-fold` | `lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph` | 删除不可达代码、折叠常量，有折叠时再清死代码。 | S-11、S-12 |
@@ -634,7 +701,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
 | 检查什么 | 失败时报告 | 代码位置 |
 | --- | --- | --- |
-| 顶层可选中，pass 参数合法且无重复，投影发生在导入前，后续 pass 已有导入标志 | `Unknown stage-one top …`、`Stage one requires a top graph or -top=NAME`、`Invalid … option: …`、`Two-state projection requires a graph before stage-one import` 或 `Stage-one import is required for …`。 | `lib/transform/grhsim-simplify/passes.cpp` · `SimplifyPass::selectGraphs`、`makeSimplifyPass`、`projectTwoState`、`SimplifyPass::run` |
+| 顶层可选中，pass 参数合法且无重复，投影发生在导入前，后续 pass 已有导入标志 | `Unknown stage-one top …`、`Stage one requires a top graph or -top=NAME`、`Invalid … option: …`、`Two-state mapping requires a graph before stage-one import` 或 `Stage-one import is required for …`。 | `lib/transform/grhsim-simplify/passes.cpp` · `SimplifyPass::selectGraphs`、`makeSimplifyPass`、`SimplifyPass::run` |
 | 导入输入是普通扁平 GRH。无 `grhsim.model`、未链接黑盒、实例、XMR 或已分图操作，结果定义无冲突 | `Stage one requires an ordinary flattened GRH graph`、`Unsupported blackbox module … requires a linked implementation`、`Import requires a fully flattened and resolved graph`、`Import requires an unpartitioned GRH operation` 或 `Result … has a conflicting defining operation`。 | `lib/transform/grhsim-simplify/import.cpp` · `importGraph`、`planConversion` |
 | 值类型、use-list、输入外部绑定、操作数与定义完整。已用的无驱动值可补默认值，inout 输入侧无内部生产者 | 非 Logic 缺驱动为 `undriven non-Logic value`。其余报告 `Inout port … input is already driven by …`、`Invalid input/output/inout port …`、`references an absent producer`、`has no producer or external source`、`operand is absent from the graph`、`result does not reference this operation` 或底层类型、use-list 错误。 | `lib/transform/grhsim-simplify/import.cpp` · `importGraph`。`lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph` |
 | 语义节点引用有效。导入后的图声明为 `event-staged`，无待转换操作及语义所有权、绑定或边界 | `Invalid SemanticNode source`、`Expected an imported event-staged graph`、`unconverted operation in stage-one graph`、`… retains SemanticNode ownership` 或 `Stage one retains semantic bindings or boundaries`。 | `lib/transform/grhsim-simplify/import.cpp` · `sourceNames`、`planConversion`、`importGraph`。`lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph` |

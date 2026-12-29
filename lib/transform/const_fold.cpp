@@ -5,6 +5,7 @@
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "dialect/grhsim/packed_logic.hpp"
 #include "input_validation.hpp"
 #include "dirty_worklist.hpp"
 #include "ingest/node_attributes.hpp"
@@ -1006,6 +1007,22 @@ namespace wolvrix::lib::transform
         const core::Graph& graph, core::OperationId operation, std::span<const slang::SVInt> operands,
         core::OperationKind kind)
     {
+        if (kind == dialect::grhsim::op::packedLogic) {
+            if (operands.empty() || operands.size() > 3 || graph.opOperands(operation).size() != operands.size() ||
+                !core::verifyOpDefinition(graph, operation).empty()) return {};
+            using grhsim_packed::Op;
+            const auto op = static_cast<Op>(core::readAttribute<int64_t>(graph, operation, "packedOpcode").value());
+            const auto result = graph.opResults(operation).front();
+            const auto width = graph.valueWidth(result);
+            const auto bits = (grhsim_packed::outputWidth(op) ? width : operands[0].getBitWidth()) / 2;
+            std::uint64_t args[3]{};
+            for (std::size_t i = 0; i < operands.size(); ++i) {
+                if (operands[i].hasUnknown()) return {};
+                args[i] = operands[i].getRawPtr()[0];
+            }
+            return slang::SVInt(width, grhsim_packed::apply(op, bits, args[0], args[1], args[2]),
+                                graph.valueSigned(result));
+        }
         if (!isFoldable(kind) || graph.opOperands(operation).size() != operands.size() ||
             graph.opResults(operation).size() != 1 ||
             graph.valueType(graph.opResults(operation)[0]) != core::ValueType::Logic) return {};

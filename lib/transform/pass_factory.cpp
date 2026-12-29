@@ -78,7 +78,7 @@ namespace wolvrix::lib::transform
             "grh-to-grhsim",
             "grhsim-reconstruct-idioms",
             "grhsim-reconstruct-verify",
-            "grhsim-simplify-two-state",
+            "grhsim-simplify-two-state-map",
             "grhsim-simplify-import",
             "grhsim-simplify-normalize",
             "grhsim-simplify-fold",

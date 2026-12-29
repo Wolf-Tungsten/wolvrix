@@ -227,6 +227,69 @@ void heldReadAddress() {
     valid(*randomized.design);
     require(count(*randomized.design->findGraph("top"), ::wolvrix::lib::dialect::grh::op::systemFunction) == 1,
             "disabled read must sample one random word per port clock");
+
+    request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::FirtoolSv;
+    request.firrtl.initPolicy = ingest::FirrtlInitPolicy::Zero;
+    auto sv = ingest::readSources(request);
+    require(sv.success(), diagnostics(sv));
+    const auto& graph = *sv.design->findGraph("top");
+    require(std::get<std::string>(*graph.metadata("firrtl.invalidPolicy")) == "firtool-sv" &&
+            count(graph, ::wolvrix::lib::dialect::grh::op::systemFunction) == 0,
+            "disabled SV read should return X without a random draw");
+    grhsim_test::Oracle model(graph, {}, nullptr, true);
+    const auto sample = [&](uint64_t en, uint64_t wr, uint64_t addr, uint64_t data) {
+        model.eval({{"clk", 0}, {"en", en}, {"wr", wr}, {"addr", addr}, {"data", data}});
+        return slang::SVInt::fromString(model.eval({{"clk", 1}}).outputs.at("y"));
+    };
+    const auto x = slang::SVInt::createFillX(8, false);
+    require(exactlyEqual(sample(1, 1, 2, 42), x), "shared port did not return X during write");
+    require(sample(1, 0, 2, 0).as<uint64_t>() == 42, "shared port lost its enabled read");
+    require(exactlyEqual(sample(0, 0, 2, 0), x), "disabled read incorrectly held known data");
+    require(sample(1, 0, 2, 0).as<uint64_t>() == 42, "disabled read changed memory contents");
+
+    request.firrtl.initPolicy = ingest::FirrtlInitPolicy::Random;
+    auto powerUp = ingest::readSources(request);
+    require(powerUp.success(), diagnostics(powerUp));
+    auto restored = roundTrip(*powerUp.design);
+    valid(restored);
+    const auto& ram = *restored.findGraph("top");
+    std::size_t states = 0;
+    for (const auto op : ram.operations()) {
+        if (ram.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerDecl) continue;
+        ++states;
+        const auto init = ::wolvrix::lib::dialect::grh::stateInitSpec(ram, op);
+        require(::wolvrix::lib::core::readAttribute<bool>(ram, op, "grhsim.randomInit").value_or(false) &&
+                init.size() == 1 && init.front().kind == ::wolvrix::lib::dialect::grh::InitKind::Random,
+                "memory or pipeline lost random power-up");
+    }
+    require(states == 4, "expected memory, delayed address, read enable and write mode");
+}
+void svCombinationalRead() {
+    auto result = unannotatedText("memory-sv-comb", R"FIR(    input clk : Clock
+    input en : UInt<1>
+    input data : UInt<8>
+    output y : UInt<8>
+    output tied : UInt<1>
+    output quotient : UInt<8>
+    cmem m : UInt<8>[1]
+    write mport w = m[UInt<1>(0)], clk
+    connect w, data
+    when en :
+      read mport r = m[UInt<1>(0)], clk
+    connect y, r
+    invalidate tied
+    connect quotient, div(data, en)
+)FIR", ingest::FirrtlInvalidPolicy::FirtoolSv);
+    require(result.success(), diagnostics(result));
+    grhsim_test::Oracle model(*result.design->findGraph("top"), {}, nullptr, true);
+    model.eval({{"clk", 0}, {"en", 1}, {"data", 53}});
+    const auto enabled = model.eval({{"clk", 1}}).outputs;
+    require(slang::SVInt::fromString(enabled.at("y")).as<uint64_t>() == 53, "enabled cmem lost its data");
+    const auto disabled = model.eval({{"en", 0}}).outputs;
+    require(slang::SVInt::fromString(disabled.at("tied")).as<uint64_t>() == 0, "unresolved invalidate not tied to zero");
+    for (const auto* port : {"y", "quotient"})
+        require(exactlyEqual(slang::SVInt::fromString(disabled.at(port)), slang::SVInt::createFillX(8, false)),
+                std::string("runtime X lost on ") + port);
 }
 void depthOne() {
     auto result = unannotatedText("memory-depth-one", R"FIR(    input clk : Clock
@@ -486,7 +549,7 @@ void test() {
     partialArrayPort();
     synchronousLaneRdwr();
     bundleRdwr();
-    fourState(); heldReadAddress(); depthOne(); chirrtlDepthOne();
+    fourState(); heldReadAddress(); svCombinationalRead(); depthOne(); chirrtlDepthOne();
     aggregateAndClocks("masked"); aggregateAndClocks("multi-clock"); aggregateAndClocks("chirrtl");
     error("memory-zero-depth", "    cmem m : UInt<8>[0]\n", "depth and write latency");
     error("memory-const-write", "    input clk : Clock\n    cmem m : const UInt<8>[2]\n    write mport w = m[UInt<1>(0)], clk\n    connect w, UInt<8>(1)\n", "constant memory");

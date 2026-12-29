@@ -212,6 +212,11 @@ private:
     ValueId constant(const LogicalType& type, std::string bits, Range range);
     ValueId number(int64_t value, int32_t width, Range range);
     ValueId invalid(const LogicalType& type, Range range);
+    bool firtoolRules() const {
+        return options_.invalidPolicy == FirrtlInvalidPolicy::Firtool ||
+               options_.invalidPolicy == FirrtlInvalidPolicy::FirtoolSv;
+    }
+    void initializeState(core::OperationId state, const LogicalType& type, Range range);
     ValueId view(ValueId value, const LogicalType& type, Range range);
     ValueId adapt(ValueId value, const LogicalType& type, Range range);
     ValueId slice(ValueId value, int64_t start, int64_t width, bool sign, Range range);
@@ -394,6 +399,19 @@ ValueId Lowerer::number(int64_t value, int32_t width, Range range) {
 ValueId Lowerer::invalid(const LogicalType& type, Range range) {
     return constant(type, options_.invalidPolicy == FirrtlInvalidPolicy::Zero ? "0" : "x", range);
 }
+void Lowerer::initializeState(core::OperationId state, const LogicalType& type, Range range) {
+    dialect::grh::InitStep init;
+    if (options_.initPolicy == FirrtlInitPolicy::Random) {
+        init.kind = dialect::grh::InitKind::Random;
+        graph_.setAttr(state, "grhsim.randomInit", true);
+    } else {
+        if (type.width > std::numeric_limits<int32_t>::max()) init.kind = dialect::grh::InitKind::Fill;
+        const auto width = init.kind == dialect::grh::InitKind::Fill ? type.leafWidth() : type.width;
+        init.value = std::to_string(width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
+    }
+    dialect::grh::setStateInitSpec(graph_, state, {init});
+    graph_.setOpSrcLocView(state, location(range));
+}
 ValueId Lowerer::view(ValueId value, const LogicalType& type, Range range) {
     if (graph_.valueLogicalType(value) == type) return value;
     return op(::wolvrix::lib::dialect::grh::op::assign, type, {value}, range);
@@ -466,7 +484,7 @@ ValueId Lowerer::inBounds(ValueId value, int64_t extent, Range range) {
 ValueId Lowerer::readIndex(ExprId expression, int64_t extent, Range range, ValueId& valid) {
     auto value = index(expression);
     if (semantics_.staticIndex(expression)) return value;
-    if (options_.invalidPolicy == FirrtlInvalidPolicy::Firtool) {
+    if (firtoolRules()) {
         // FIRTool lowers a Vec read to a power-of-two mux padded with lane zero.
         if (extent == 1) return number(0, 1, range);
         const auto bits = static_cast<int32_t>(std::bit_width(static_cast<uint64_t>(extent - 1)));
@@ -890,8 +908,13 @@ void Lowerer::connect(const Connection& connection) {
         }
     }
     core::SemanticId directSource = 0;
-    const auto referenced = connection.invalid ? invalid(dataType, connection.range) :
-        expression(connection.source.expression, connection.source.fields, &directSource);
+    // FIRTool ties unresolved invalid connections to zero in the emitted
+    // SV. Keep this local to invalidate statements: disabled reads and
+    // division by zero still produce X.
+    const auto referenced = !connection.invalid ?
+        expression(connection.source.expression, connection.source.fields, &directSource) :
+        options_.invalidPolicy == FirrtlInvalidPolicy::FirtoolSv ? constant(dataType, "0", connection.range) :
+        invalid(dataType, connection.range);
     auto data = connection.invalid ? referenced : adapt(referenced, dataType, connection.range);
     if (semantics_.memoryPorts.contains(path.name)) {
         const LogicalType bit{core::ValueType::Logic, 1, false};
@@ -986,7 +1009,7 @@ void Lowerer::connect(const Connection& connection) {
         // Expanding a last-axis write onto invalid lanes gives mux(sel, data,
         // invalid) for each lane. FIRTool folds each such mux to data. Only
         // replace a completely invalid row, never a defined or pending write.
-        if (options_.invalidPolicy == FirrtlInvalidPolicy::Firtool && !driver.updates &&
+        if (firtoolRules() && !driver.updates &&
             !connection.invalid && driver.pieces && driver.trackPieceDefinedGuards &&
             !semantics_.staticIndex(path.indices[path.indices.size() - 1])) {
             const auto lanes = fullType.shape[path.indices.size() - 1];
@@ -1174,8 +1197,7 @@ ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range ran
         const auto state = graph_.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl);
         const std::string symbol(graph_.getOperation(state).symbolText());
         dialect::grh::setStateLogicalType(graph_, state, type);
-        dialect::grh::InitStep init; init.value = std::to_string(type.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
-        dialect::grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(range));
+        initializeState(state, type, range);
         graph_.setAttr(state, "firrtl.memoryPipeline", true);
         setOpSemantic(state, current);
         const auto write = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
@@ -1245,7 +1267,8 @@ void Lowerer::memories() {
         return false;
     };
     for (const auto& [name, memory] : semantics_.memories) {
-        const bool canScalarize = !memory.standard && memory.depth == 1 && memory.readLatency == 0 &&
+        const bool svRead = options_.invalidPolicy == FirrtlInvalidPolicy::FirtoolSv;
+        const bool canScalarize = !svRead && !memory.standard && memory.depth == 1 && memory.readLatency == 0 &&
             memory.readUnderWrite == "undefined" &&
             std::ranges::any_of(memory.ports, [](const auto& port) { return port.read; }) &&
             std::ranges::count_if(memory.ports, [](const auto& port) { return port.write; }) == 1 &&
@@ -1255,7 +1278,8 @@ void Lowerer::memories() {
             if (const auto existing = graph_.metadata("firrtl.readUnderWriteWarnings"))
                 warnings = std::get<std::vector<std::string>>(*existing);
             warnings.push_back("memory '" + name + "' read-under-write=undefined uses new-value collision behavior" +
-                (options_.invalidPolicy == FirrtlInvalidPolicy::Firtool && memory.readLatency > 0 ?
+                (svRead ? " and returns X when disabled" :
+                 options_.invalidPolicy == FirrtlInvalidPolicy::Firtool && memory.readLatency > 0 ?
                  " and holds the read address when disabled" : " and ungated disabled/OOB reads for two-state simulation"));
             graph_.setMetadata("firrtl.readUnderWriteWarnings", warnings);
         }
@@ -1283,7 +1307,7 @@ void Lowerer::memories() {
         }
         struct Port {
             const MemoryPort* source; core::SemanticId semantic = 0;
-            ValueId address, clock, readEnable, writeEnable;
+            ValueId address, clock, readEnable, writeEnable, delayedWriteMode;
             ValueId writeAddress, writeData, writeMask;
         };
         core::SemanticPathId memoryPath = 0, storagePath = 0;
@@ -1320,12 +1344,7 @@ void Lowerer::memories() {
             const auto state = graph_.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl);
             const std::string symbol(graph_.getOperation(state).symbolText());
             dialect::grh::setStateLogicalType(graph_, state, storage);
-            dialect::grh::InitStep init;
-            // A large memory has no corresponding packed SSA value.
-            if (storage.width > std::numeric_limits<int32_t>::max()) init.kind = dialect::grh::InitKind::Fill;
-            const auto initWidth = init.kind == dialect::grh::InitKind::Fill ? storage.leafWidth() : storage.width;
-            init.value = std::to_string(initWidth) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
-            dialect::grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(memory.range));
+            initializeState(state, storage, memory.range);
             graph_.setAttr(state, "firrtl.memory", name); graph_.setAttr(state, "firrtl.readUnderWrite", memory.readUnderWrite);
             graph_.setAttr(state, "firrtl.memoryDepth", static_cast<int64_t>(memory.depth));
             graph_.setAttr(state, "firrtl.memoryReadLatency", static_cast<int64_t>(memory.readLatency));
@@ -1360,6 +1379,15 @@ void Lowerer::memories() {
                     continue;
                 }
                 SemanticScope scope(currentSemantic_, lowered.semantic);
+                const auto setReadMode = [&](ValueId mode) {
+                    // The SV wrapper has separate enable and mode flops.
+                    // They power up independently before the first clock.
+                    if (svRead && memory.readLatency && memory.readUnderWrite != "old")
+                        lowered.delayedWriteMode = mode;
+                    else
+                        lowered.readEnable = both(lowered.readEnable,
+                            op(dialect::grh::op::bitNot, bit, {mode}, port.range), port.range);
+                };
                 if (memory.standard) {
                     auto address = field("addr").value;
                     lowered.address = address ? address : number(0, 1, port.range);
@@ -1371,7 +1399,7 @@ void Lowerer::memories() {
                     if (port.read && port.write) {
                         const auto mode = field("wmode").value;
                         boundaryReference(field("wmode").semantic, mode);
-                        lowered.readEnable = both(lowered.readEnable, op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {mode}, port.range), port.range);
+                        setReadMode(mode);
                         lowered.writeEnable = both(lowered.writeEnable, mode, port.range);
                     }
                     if (port.write) {
@@ -1403,7 +1431,7 @@ void Lowerer::memories() {
                         lowered.readEnable = guard(port.guard, port.range);
                     }
                     lowered.clock = clockSource(expression(*port.clock));
-                    if (!scalar && port.read && port.write) lowered.readEnable = both(lowered.readEnable, op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {writeModes.at(port.name)}, port.range), port.range);
+                    if (!scalar && port.read && port.write) setReadMode(writeModes.at(port.name));
                 }
                 if (memory.standard && port.write) {
                     lowered.writeEnable = both(lowered.writeEnable, op(::wolvrix::lib::dialect::grh::op::reduceOr, bit, {lowered.writeMask}, port.range), port.range);
@@ -1471,14 +1499,21 @@ void Lowerer::memories() {
                 } else if (port.source->read) {
                     auto address = port.address, enable = port.readEnable;
                     const bool delayAddress = memory.readUnderWrite != "old";
-                    const bool gateRead = memory.readUnderWrite != "undefined";
+                    // An undefined collision policy does not make a disabled read
+                    // valid. The SV wrapper samples the address and read enable
+                    // unconditionally, then selects X for disabled reads.
+                    const bool gateRead = svRead || memory.readUnderWrite != "undefined";
                     if (delayAddress) {
-                        // In a synchronous FIRTool memory the read address register
-                        // holds on disabled cycles, including writes on a shared port.
+                        // Preserve the held-address two-state memory model.
                         const bool hold = !gateRead && options_.invalidPolicy == FirrtlInvalidPolicy::Firtool;
                         address = pipeline(address, port.clock, memory.readLatency, port.source->range, true,
                                            hold ? enable : ValueId{});
                         if (gateRead) enable = pipeline(enable, port.clock, memory.readLatency, port.source->range);
+                        if (port.delayedWriteMode) {
+                            const auto range = port.source->range;
+                            const auto mode = pipeline(port.delayedWriteMode, port.clock, memory.readLatency, range);
+                            enable = both(enable, op(dialect::grh::op::bitNot, bit, {mode}, range), range);
+                        }
                     }
                     data = op(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, type, {address}, port.source->range);
                     graph_.setAttr(graph_.valueDef(data), "regSymbol", symbol);
@@ -1724,9 +1759,13 @@ ModuleSignature Lowerer::run() {
     graph_.setMetadata("firrtl.sourceUnit", std::string(semantics_.source.unit()));
     if (options_.nodeAnnotations)
         graph_.setMetadata("firrtl.nodeAnnotations", true);
-    graph_.setMetadata("firrtl.invalidPolicy", std::string(options_.invalidPolicy == FirrtlInvalidPolicy::Firtool ?
-        "firtool" : options_.invalidPolicy == FirrtlInvalidPolicy::Unknown ? "unknown" : "zero"));
-    graph_.setMetadata("firrtl.initPolicy", std::string(options_.initPolicy == FirrtlInitPolicy::Unknown ? "unknown" : "zero"));
+    graph_.setMetadata("firrtl.invalidPolicy", std::string(
+        options_.invalidPolicy == FirrtlInvalidPolicy::FirtoolSv ? "firtool-sv" :
+        options_.invalidPolicy == FirrtlInvalidPolicy::Firtool ? "firtool" :
+        options_.invalidPolicy == FirrtlInvalidPolicy::Unknown ? "unknown" : "zero"));
+    graph_.setMetadata("firrtl.initPolicy", std::string(
+        options_.initPolicy == FirrtlInitPolicy::Random ? "random" :
+        options_.initPolicy == FirrtlInitPolicy::Unknown ? "unknown" : "zero"));
     graph_.setMetadata("firrtl.enabledLayers", options_.enabledLayers);
     core::SemanticTree* semanticTree = nullptr;
     if (options_.nodeAnnotations)
@@ -1773,8 +1812,11 @@ ModuleSignature Lowerer::run() {
                         graph_.setAttr(state, "grhsimFsmStates", codes);
                     }
                 }
-                dialect::grh::InitStep init; init.value = std::to_string(type.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
-                dialect::grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(declaration.range));
+                initializeState(state, type, declaration.range);
+                if (options_.invalidPolicy == FirrtlInvalidPolicy::FirtoolSv &&
+                    options_.initPolicy == FirrtlInitPolicy::Random &&
+                    !declaration.state->reset && type.shape.empty())
+                    graph_.setAttr(state, "firrtl.foldUnwritten", std::string(module.name) + "/" + symbol);
                 const auto read = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
                 graph_.addResult(read, value); graph_.setAttr(read, "regSymbol", symbol); graph_.setOpSrcLocView(read, location(declaration.range));
                 if (semantic) {
@@ -1841,7 +1883,7 @@ ModuleSignature Lowerer::run() {
     // FIRTool removes reset on leaves whose entire initializer is invalid.
     // The ordinary coverage check below still requires every lane to be
     // driven. Any potentially valid connect disqualifies the whole leaf.
-    if (options_.invalidPolicy == FirrtlInvalidPolicy::Firtool) {
+    if (firtoolRules()) {
         std::unordered_map<const Driver*, bool> invalidOnly;
         for (const auto& connection : semantics_.connections) {
             if (!connection.guard) continue;

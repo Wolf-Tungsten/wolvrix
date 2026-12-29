@@ -396,6 +396,23 @@ int testPackedAggregateWholeReg(const std::filesystem::path& sourcePath) {
     return 0;
 }
 
+int testPackedAggregateRangeWrite(const std::filesystem::path& sourcePath) {
+    wolvrix::lib::ingest::ConvertDiagnostics diagnostics;
+    wolvrix::lib::ingest::ModulePlan plan;
+    wolvrix::lib::ingest::LoweringPlan lowering;
+    if (!buildMemoryPlan(sourcePath, "packed_aggregate_range_write", diagnostics, plan, lowering) ||
+        diagnostics.hasError() || !lowering.memoryReads.empty() || !lowering.memoryWrites.empty()) {
+        return fail("Mixed lane and range accesses must share vector write-back");
+    }
+    for (const auto& signal : plan.signals) {
+        if (plan.symbolTable.text(signal.symbol) != "lanes") continue;
+        if (signal.width == 16 && signal.elementWidth == 4 && signal.shape.empty() && !signal.memoryRows)
+            return 0;
+        return fail("Expected a 16-bit vector with 4-bit packed lanes");
+    }
+    return fail("Missing packed variable lanes");
+}
+
 int testPackedAggregateIndexedMem(const std::filesystem::path& sourcePath) {
     wolvrix::lib::ingest::ConvertDiagnostics diagnostics;
     wolvrix::lib::ingest::ModulePlan plan;
@@ -961,6 +978,9 @@ int main() {
         return result;
     }
     if (int result = testPackedAggregateWholeReg(sourcePath); result != 0) {
+        return result;
+    }
+    if (int result = testPackedAggregateRangeWrite(sourcePath); result != 0) {
         return result;
     }
     if (int result = testPackedAggregateIndexedMem(sourcePath); result != 0) {

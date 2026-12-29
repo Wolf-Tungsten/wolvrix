@@ -1,6 +1,7 @@
 [submodule "external/slang"]
 	path = external/slang
-	url = https://github.com/MikePopoloski/slang
+	url = https://github.com/Wolf-Tungsten/slang.git
+	branch = wolvrix/keyword-member-names
 [submodule "external/libfst"]
 	path = external/libfst
 	url = https://github.com/gtkwave/libfst.git

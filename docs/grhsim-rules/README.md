@@ -32,7 +32,7 @@
 | 归属 | 数量 | pass |
 | --- | ---: | --- |
 | 重构 | 2 | `grhsim-reconstruct-idioms`、`grhsim-reconstruct-verify` |
-| 化简 | 8 | `grhsim-simplify-two-state`、`grhsim-simplify-import`、`grhsim-simplify-normalize`、`grhsim-simplify-fold`、`grhsim-simplify-share`、`grhsim-simplify-cheapen`、`grhsim-simplify-state`、`grhsim-simplify-verify` |
+| 化简 | 8 | `grhsim-simplify-two-state-map`、`grhsim-simplify-import`、`grhsim-simplify-normalize`、`grhsim-simplify-fold`、`grhsim-simplify-share`、`grhsim-simplify-cheapen`、`grhsim-simplify-state`、`grhsim-simplify-verify` |
 | 分图指导模型 | 1 | `grhsim-guide` |
 | 分图 | 12 | `grhsim-partition-decode`、`grhsim-partition-cones`、`grhsim-partition-coarsen`、`grhsim-partition-merge`、`grhsim-partition-duplicate`、`grhsim-partition-order`、`grhsim-partition-verify`、`grhsim-partition-verify-events`、`grhsim-partition-local`、`grhsim-partition-shape`、`grhsim-partition-verify-plan`、`grhsim-partition-skeleton` |
 | 发射 | 1 | `grhsim-emit` |
@@ -98,7 +98,7 @@
 
 | 参数 | 默认或入口 | 作用与规则 | 接收 pass |
 | --- | --- | --- | --- |
-| `-all-graphs` | 关闭 | 展平前投影全部模块，S-01 | `grhsim-simplify-two-state` |
+| `-all-graphs` | 关闭 | 展平前投影全部模块，S-01 | `grhsim-simplify-two-state-map` |
 | `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-reconstruct-*`、`grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `--generation-option`、`--event-staged-generation-option`、`GRHSIM_GENERATION_OPTIONS` | 内部驱动可重复传入 `名称=值` | 分阶段转发原生参数，其余转换为公共生成参数；发布入口不提供此选项 | — |
 | `-gen-ingest-transaction-dir` | 默认系统临时目录 | 混合前端事务临时文件的父目录 | — |
@@ -134,7 +134,13 @@
 | `-h1`、`-h23` | 1、1 | 识别选择器自保持及增量为零时的自保持 | `grhsim-simplify-p8-hold` |
 | `-wide-only`、`-skip-perf`、`-max-overrides` | 0、1、3（0～4） | 仅对宽于 64 位的数据做 H2/H3、跳过性能寄存器、限制外层覆盖深度 | `grhsim-simplify-p8-hold` |
 | `-full`、`-partial`、`-slice-collapse` | 均为 1 | 完整重组、连续片段合并、嵌套切片折叠 | `grhsim-simplify-p8-slice` |
+| `-logic-domain` | `2state` | 选择原两态投影或 `4state` 双向量映射，S-01 | `grhsim-simplify-two-state-map` |
+| `-randomize-uninitialized` | `0` | 设为 `1` 时在初始化阶段随机填充四态存储的隐式初值，S-01 | `grhsim-simplify-two-state-map` |
+| `-randomize-initial-x` | `0` | 设为 `1` 时在零时刻静止后一次性填充四态存储中残留的 X，S-01 | `grhsim-simplify-two-state-map` |
+| `-packed-logic` | `0` | 单模型四态下用同一机器字的高低两半编码窄标量，保留端口的 aval、bval 形式，S-01 | `grhsim-simplify-two-state-map` |
+| `-guarded-variant` | 未设置 | 实验双模型的 `fast` 或 `fallback` 变体，S-01 | `grhsim-simplify-two-state-map` |
 | `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups`、`-split-arrays` | 均开 | 写口、状态声明、寄存器数组拆分及写组，S-18～S-22、S-26 | `grhsim-simplify-state` |
+| `-unread-pairs` | 关 | 和 `-unread` 一起删除无人读的残余 X 初始化状态对，S-20 | `grhsim-simplify-state` |
 | `-in-memory` | 直接 pass 关，完整驱动开 | 阶段二从会话存取调度，校验要求同一会话有当前图修订的调度 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify,verify-events}`、`grhsim-stats -part=partition` |
 | `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动的旧模式默认开，事件模式要求关 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
 | `-partition-mode` | `legacy` | 定锥时记录模式。独立分图和代码生成入口的 `--partition-mode event-two-layer` 或 `GRHSIM_PARTITION_MODE=event-two-layer` 启用 P-28～P-34 | `grhsim-partition-cones`、`grhsim-partition-merge` |

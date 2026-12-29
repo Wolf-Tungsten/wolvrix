@@ -8,6 +8,7 @@
 #include "slang/analysis/AnalysisManager.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/Compilation.h"
+#include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/driver/Driver.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Scope.h"
@@ -43,6 +44,7 @@
 #include "slang/syntax/SyntaxVisitor.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -92,6 +94,179 @@ InterfaceScanResult scanSvInterfaces(const IngestRequest& request) {
 }
 
 namespace {
+// Packed vectors store the right bound at bit zero. Given the least
+// numeric subscript of a part-select, its LSB comes from the highest
+// selected subscript if the declaration is ascending.
+struct PackedSelection {
+    int64_t origin = 0;
+    bool ascending = false;
+    bool biased = false;
+
+    int64_t lowBit(int64_t index) const {
+        return ascending ? origin - index : index - origin;
+    }
+
+    void indexDown(int64_t count) {
+        origin += count - 1;
+        biased = count > 1;
+    }
+
+    int32_t anchor(bool down, int64_t width, int64_t lane) const {
+        if (lane == 1) return -1;
+        return ascending == down ? 0 : static_cast<int32_t>(width - lane);
+    }
+};
+
+PackedSelection packedSelection(int64_t left, int64_t right, int64_t count) {
+    if (left < right) return {right - count + 1, true};
+    return {right, false};
+}
+
+PackedSelection packedSelection(const slang::ast::Type* type, int64_t count) {
+    if (!type) return {};
+    const auto* packed = type->getCanonicalType().as_if<slang::ast::PackedArrayType>();
+    if (!packed) return {};
+    const auto range = packed->range;
+    return packedSelection(range.left, range.right, count);
+}
+
+int64_t packedLaneWidth(const slang::ast::Type* type) {
+    if (!type) return 1;
+    const auto* packed = type->getCanonicalType().as_if<slang::ast::PackedArrayType>();
+    return packed ? std::max<int64_t>(1, packed->elementType.getBitstreamWidth()) : 1;
+}
+
+bool hasSignedOffset(const slang::ast::RangeSelectExpression& range) {
+    if (range.getSelectionKind() == slang::ast::RangeSelectionKind::Simple) return false;
+    const auto selection = packedSelection(range.value().type, 1);
+    return selection.ascending || selection.origin != 0 || range.left().type->isSigned() ||
+           range.getSelectionKind() == slang::ast::RangeSelectionKind::IndexedDown;
+}
+
+int32_t packedAnchor(const slang::ast::RangeSelectExpression& range) {
+    const auto lane = packedLaneWidth(range.value().type);
+    if (lane == 1 || range.getSelectionKind() == slang::ast::RangeSelectionKind::Simple) return -1;
+    const bool down = range.getSelectionKind() == slang::ast::RangeSelectionKind::IndexedDown;
+    const auto selection = packedSelection(range.value().type, 1);
+    return selection.anchor(down, range.type->getBitWidth(), lane);
+}
+
+// Reserve room for both a full unsigned index and a signed range bound.
+// A negative bound must be sign-extended before it becomes an unsigned GRH literal.
+int32_t packedOffsetWidth(int32_t width) {
+    return static_cast<int32_t>(std::min<int64_t>(int64_t(std::max(width, 32)) + 2,
+                                                  std::numeric_limits<int32_t>::max()));
+}
+
+std::string packedBound(int64_t value, int32_t width) {
+    if (value >= 0) return std::to_string(value);
+    auto bits = slang::SVInt(64, static_cast<uint64_t>(value), true).resize(width);
+    bits.setSigned(false);
+    return bits.toString(slang::LiteralBase::Binary, true);
+}
+
+// Convert a source subscript to a physical offset. For [i -: n] the
+// least numeric subscript is i - (n - 1), so bias the origin instead.
+template<typename Resize, typename Constant, typename Binary>
+ExprNodeId packedIndex(const LoweringPlan& lowering, ExprNodeId index, PackedSelection selection,
+                       bool signedIndex, int64_t laneWidth, Resize resize, Constant constant, Binary binary) {
+    namespace op = ::wolvrix::lib::dialect::grh::op;
+    if (index >= lowering.values.size()) return kInvalidPlanIndex;
+    int32_t width = lowering.values[index].widthHint;
+    if (width <= 0) width = 32;
+    const bool translated = selection.ascending || selection.origin != 0;
+    // Padding and lane checks need room even if a negative bound cancels
+    // the bias, e.g. a [12:-3] vector selected with [i -: 4].
+    if (translated || signedIndex || selection.biased) {
+        width = packedOffsetWidth(width);
+        index = resize(index, width, signedIndex);
+    }
+    if (translated) {
+        auto bound = constant(packedBound(selection.origin, width), width);
+        if (selection.ascending) std::swap(index, bound);
+        index = binary(op::sub, index, bound, width);
+    }
+    if (laneWidth > 1) {
+        const int extra = std::bit_width(static_cast<uint64_t>(laneWidth - 1));
+        if (width > std::numeric_limits<int32_t>::max() - extra) return kInvalidPlanIndex;
+        width += extra;
+        index = resize(index, width, translated || signedIndex);
+        index = binary(op::mul, index, constant(std::to_string(laneWidth), width), width);
+    }
+    return index;
+}
+
+template<typename Builder>
+ExprNodeId packedWriteIndex(Builder& builder, LoweringPlan& lowering, const WriteSlice& slice,
+                            PackedSelection selection, int64_t laneWidth, ExprNodeId index) {
+    const auto location = slice.location;
+    return packedIndex(lowering, index, selection, slice.signedIndex, laneWidth,
+        [&](ExprNodeId id, int32_t width, bool sign) {
+            return builder.resizeValueToWidth(id, width, sign, location);
+        },
+        [&](std::string literal, int32_t width) {
+            auto id = builder.addConstantLiteral(std::move(literal), location);
+            if (id != kInvalidPlanIndex) lowering.values[id].widthHint = width;
+            return id;
+        },
+        [&](auto kind, ExprNodeId lhs, ExprNodeId rhs, int32_t width) {
+            return builder.makeOperationWithWidth(kind, {lhs, rhs}, width, location);
+        });
+}
+
+std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& lowering, ExprNodeId id);
+
+template<typename Append, typename Resize>
+ExprNodeId packedReadIndex(const ModulePlan& plan, LoweringPlan& lowering,
+                           const slang::ast::Type* type, ExprNodeId index,
+                           slang::SourceLocation location, bool signedIndex, int64_t count,
+                           bool laneOnly, bool down, Append append, Resize resize) {
+    if (!type || !type->isIntegral() || index >= lowering.values.size()) return index;
+    auto selection = packedSelection(type, count);
+    if (down) selection.indexDown(count);
+    const auto constant = [&](std::string literal, int32_t width) {
+        ExprNode node;
+        node.kind = ExprNodeKind::Constant;
+        node.literal = std::move(literal);
+        node.location = location;
+        node.widthHint = width;
+        return append(std::move(node));
+    };
+    const auto stride = laneOnly ? 1 : packedLaneWidth(type);
+    // Keep static subscripts visible to the bit-level dependency analysis.
+    // Widening a literal via a replicated sign bit obscures constant slices.
+    if (signedIndex && lowering.values[index].kind != ExprNodeKind::Symbol) {
+        const auto value = evalConstInt(plan, lowering, index);
+        const auto bits = lowering.values[index].widthHint;
+        if (value && *value >= 0 && (bits >= 64 || (bits > 0 && *value < (int64_t{1} << (bits - 1)))))
+            signedIndex = false;
+    }
+    index = packedIndex(lowering, index, selection, signedIndex, stride, resize, constant,
+        [&](auto kind, ExprNodeId lhs, ExprNodeId rhs, int32_t width) {
+            ExprNode node;
+            node.kind = ExprNodeKind::Operation;
+            node.op = kind;
+            node.operands = {lhs, rhs};
+            node.location = location;
+            node.widthHint = width;
+            return append(std::move(node));
+        });
+    if (laneOnly || index == kInvalidPlanIndex || type->getBitstreamWidth() <= 1) return index;
+    const int32_t bits = std::bit_width(type->getBitstreamWidth() - 1);
+    const bool truncates = lowering.values[index].widthHint > bits;
+    const auto result = resize(index, bits, false);
+    if (truncates && result != kInvalidPlanIndex && result != index)
+        lowering.values[result].packedIndexClamp = true;
+    return result;
+}
+
+std::optional<int32_t> getPackedArrayElementWidth(const slang::ast::Type* type) {
+    if (!type) return std::nullopt;
+    const auto width = packedLaneWidth(type);
+    if (width <= 1 || width >= int64_t(type->getBitstreamWidth())) return std::nullopt;
+    return static_cast<int32_t>(width);
+}
+
 struct InterfaceReferences : slang::syntax::SyntaxVisitor<InterfaceReferences> {
     std::set<std::string> definitions, instances;
     void handle(const slang::syntax::ModuleDeclarationSyntax& module) {
@@ -232,6 +407,15 @@ IngestResult readSystemVerilog(const IngestRequest& request,
     bool hasSlangIssues = false;
     bool hasSlangErrors = false;
     for (const auto& diagnostic : compilation.getAllDiagnostics()) {
+        // Slang binds ports of unused modules without a target type. An
+        // implicit assignment pattern there has no context until instantiated.
+        if (diagnostic.code == slang::diag::AssignmentPatternNoContext && diagnostic.symbol &&
+            !request.tops.empty()) {
+            const auto* scope = diagnostic.symbol->as_if<slang::ast::Scope>();
+            if (!scope) scope = diagnostic.symbol->getParentScope();
+            if (scope && scope->isUninstantiated()) continue;
+        }
+        driver.diagEngine.issue(diagnostic);
         const auto severity = slang::getDefaultSeverity(diagnostic.code);
         hasSlangIssues |= severity >= slang::DiagnosticSeverity::Warning;
         hasSlangErrors |= severity >= slang::DiagnosticSeverity::Error || diagnostic.isError();
@@ -242,7 +426,6 @@ IngestResult readSystemVerilog(const IngestRequest& request,
         }
     }
     if (hasSlangIssues) {
-        driver.reportCompilation(compilation, /* quiet */ true);
         reportSlangDiagnostics();
     }
     if (hasSlangErrors) {
@@ -594,9 +777,6 @@ std::optional<std::string> extractXmrPath(const slang::ast::HierarchicalValueExp
     return std::nullopt;
 }
 
-std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& lowering,
-                                    ExprNodeId id);
-
 std::string typeParameterToString(const slang::ast::TypeParameterSymbol& param)
 {
     return sanitizeParamToken(param.getTypeAlias().toString());
@@ -651,6 +831,7 @@ bool hasBlackboxImplementation(const slang::ast::InstanceBodySymbol& body)
             return true;
         }
         if (member.as_if<slang::ast::ContinuousAssignSymbol>() ||
+            member.as_if<slang::ast::PrimitiveInstanceSymbol>() ||
             member.as_if<slang::ast::ProceduralBlockSymbol>() ||
             member.as_if<slang::ast::InstanceSymbol>() ||
             member.as_if<slang::ast::InstanceArraySymbol>() ||
@@ -3372,6 +3553,21 @@ struct StmtLowererState {
             scanExpression(*cond.expr);
         }
 
+        // Parameter checks in initial blocks often contain simulation-only
+        // diagnostics. Do not lower the unreachable arm after specialization.
+        if (eventContext.procKind == ProcKind::Initial && stmt.conditions.size() == 1 &&
+            !covers("branch"))
+        {
+            slang::ast::EvalContext ctx(*plan.body);
+            if (auto value = evalConstantBool(*stmt.conditions.front().expr, ctx))
+            {
+                if (*value)
+                    visitStatement(stmt.ifTrue);
+                else if (stmt.ifFalse)
+                    visitStatement(*stmt.ifFalse);
+                return;
+            }
+        }
         ExprNodeId combinedCond = kInvalidPlanIndex;
         for (const auto& cond : stmt.conditions)
         {
@@ -3491,6 +3687,7 @@ struct StmtLowererState {
                 continue;
             }
             ExprNodeId mux = makeMux(combinedCond, lhs, rhs, stmt.sourceRange.start());
+            if (mux != kInvalidPlanIndex) lowering.values[mux].proceduralCondition = true;
             if (mux != kInvalidPlanIndex)
             {
                 merged[index] = mux;
@@ -3529,7 +3726,7 @@ struct StmtLowererState {
         if (stmt.condition != slang::ast::CaseStatementCondition::Inside)
         {
             CaseTwoStateAnalysis analysis = analyzeCaseTwoState(stmt);
-            caseCoversAll = analysis.hasDefault || analysis.twoStateComplete;
+            caseCoversAll = analysis.hasDefault || (analysis.twoStateComplete && isTwoStateExpr(stmt.expr));
             if (!caseCoversAll || !analysis.canLowerTwoState)
             {
                 mode = CaseLoweringMode::FourState;
@@ -3541,6 +3738,8 @@ struct StmtLowererState {
             caseCoversAll = stmt.defaultCase != nullptr;
         }
 
+        if (stmt.condition == slang::ast::CaseStatementCondition::Normal && !isTwoStateExpr(stmt.expr))
+            mode = CaseLoweringMode::FourState;
         if (warnFourState && diagnostics)
         {
             std::string originSymbol = describeFileLocation(stmt.sourceRange.start());
@@ -3634,6 +3833,49 @@ struct StmtLowererState {
             probe("branch", site, combineGuard(unmatched, currentFlowGuard(), site), "no-match");
         }
         popCaseCoverage();
+    }
+
+    void handleGate(const slang::ast::PrimitiveInstanceSymbol& gate)
+    {
+        namespace op = ::wolvrix::lib::dialect::grh::op;
+        const auto name = gate.primitiveType.name;
+        if (name != "and" && name != "or" && name != "xor")
+            return;
+        const auto ports = gate.getPortConnections();
+        const auto [strong0, strong1] = gate.getDriveStrength();
+        const auto* output = ports.empty() ? nullptr :
+            ports.front()->as_if<slang::ast::AssignmentExpression>();
+        const auto* lhs = output ? output->left().as_if<slang::ast::NamedValueExpression>() : nullptr;
+        const auto target = lhs ? lookupPlanSignal(plan, lhs->symbol) : PlanSymbolId{};
+        if (!lhs || !target.valid() || lhs->type->getBitWidth() != 1 || ports.size() < 3 ||
+            strong0 || strong1)
+        {
+            if (diagnostics) diagnostics->error(gate.location, "Expected logic gate with scalar output and default strength");
+            return;
+        }
+        warnIgnoredTiming(gate.getDelay(), "gate");
+        const auto saved = domain;
+        domain = ControlDomain::Combinational;
+        const auto kind = name == "and" ? op::bitAnd : name == "or" ? op::bitOr : op::bitXor;
+        auto value = lowerExpression(*ports[1]);
+        for (const auto* input : ports.subspan(2))
+        {
+            const auto rhs = lowerExpression(*input);
+            if (value == kInvalidPlanIndex || rhs == kInvalidPlanIndex)
+            {
+                domain = saved;
+                return;
+            }
+            value = makeOperationWithWidth(kind, {value, rhs}, 1, gate.location);
+        }
+        WriteIntent intent;
+        intent.target = target;
+        intent.value = value;
+        intent.guard = currentGuard(gate.location);
+        intent.domain = domain;
+        intent.location = gate.location;
+        recordWriteIntent(std::move(intent));
+        domain = saved;
     }
 
     void handleNetInitializer(const slang::ast::NetSymbol& net)
@@ -4485,6 +4727,7 @@ struct StmtLowererState {
 
     void handleAssignment(const slang::ast::AssignmentExpression& expr)
     {
+        warnIgnoredTiming(expr.timingControl, "intra-assignment");
         // stage-04: whole-struct assignments expand field-wise.
         if (!expr.op && expr.left().type && isStructTyped(*expr.left().type))
         {
@@ -5647,6 +5890,7 @@ private:
         info.argsName.reserve(formals.size());
         info.argsSigned.reserve(formals.size());
         info.argsType.reserve(formals.size());
+        info.argsPacked.reserve(formals.size());
 
         for (const auto* formal : formals)
         {
@@ -5691,6 +5935,7 @@ private:
             info.argsName.push_back(std::string(formal->name));
             info.argsSigned.push_back(isSigned);
             info.argsType.push_back(typeName);
+            info.argsPacked.push_back(formalType.isPackedArray());
         }
 
         const slang::ast::Type& returnType = subroutine.getReturnType();
@@ -5722,6 +5967,7 @@ private:
                lhs.argsName == rhs.argsName &&
                lhs.argsSigned == rhs.argsSigned &&
                lhs.argsType == rhs.argsType &&
+               lhs.argsPacked == rhs.argsPacked &&
                lhs.hasReturn == rhs.hasReturn &&
                lhs.returnWidth == rhs.returnWidth &&
                lhs.returnSigned == rhs.returnSigned &&
@@ -6530,7 +6776,9 @@ private:
         {
             return kInvalidPlanIndex;
         }
-        return makeOperation(::wolvrix::lib::dialect::grh::op::logicNot, {operand}, location);
+        const auto id = makeOperation(::wolvrix::lib::dialect::grh::op::logicNot, {operand}, location);
+        if (id != kInvalidPlanIndex) lowering.values[id].proceduralCondition = true;
+        return id;
     }
 
     ExprNodeId makeMux(ExprNodeId cond, ExprNodeId lhs, ExprNodeId rhs,
@@ -6603,6 +6851,21 @@ private:
         return "timing control";
     }
 
+public:
+    void warnIgnoredTiming(const slang::ast::TimingControl* timing, std::string_view site)
+    {
+        if (!diagnostics || !timing) return;
+        std::string message = "Ignoring " + std::string(site) + " " + describeTiming(*timing);
+        if (timing->syntax)
+        {
+            const auto text = timing->syntax->toString();
+            const auto first = text.find_first_not_of(" \t\n\r");
+            if (first != std::string::npos) message += " " + text.substr(first);
+        }
+        diagnostics->warn(timing->sourceRange.start(), message + "; lowering without timing semantics");
+    }
+
+private:
     void warnTimedStatement(const slang::ast::TimedStatement& stmt)
     {
         if (!diagnostics)
@@ -8487,73 +8750,6 @@ private:
         return nullptr;
     }
 
-    int64_t getPackedIndexOffset(const slang::ast::Type* baseType) const
-    {
-        if (!baseType)
-        {
-            return 0;
-        }
-        const auto& canonical = baseType->getCanonicalType();
-        if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-        {
-            return 0;
-        }
-        const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-        return std::min<int64_t>(packed.range.left, packed.range.right);
-    }
-
-    ExprNodeId adjustPackedElementLaneIndex(const slang::ast::Type* baseType,
-                                            ExprNodeId index,
-                                            slang::SourceLocation location)
-    {
-        if (!baseType || index == kInvalidPlanIndex)
-        {
-            return index;
-        }
-        const auto& canonical = baseType->getCanonicalType();
-        if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-        {
-            return index;
-        }
-        const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-        int32_t indexWidthHint = 0;
-        if (index < lowering.values.size())
-        {
-            indexWidthHint = lowering.values[index].widthHint;
-        }
-        if (indexWidthHint <= 0)
-        {
-            indexWidthHint = 32;
-        }
-
-        ExprNodeId adjusted = index;
-        const int64_t low = std::min<int64_t>(packed.range.left, packed.range.right);
-        const int64_t high = std::max<int64_t>(packed.range.left, packed.range.right);
-        if (packed.range.left <= packed.range.right)
-        {
-            ExprNodeId highId = addConstantLiteral(std::to_string(high), location);
-            if (highId != kInvalidPlanIndex && highId < lowering.values.size())
-            {
-                lowering.values[highId].widthHint = indexWidthHint;
-            }
-            return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sub,
-                                          {highId, adjusted}, indexWidthHint,
-                                          location);
-        }
-        if (low != 0)
-        {
-            ExprNodeId lowId = addConstantLiteral(std::to_string(low), location);
-            if (lowId != kInvalidPlanIndex && lowId < lowering.values.size())
-            {
-                lowering.values[lowId].widthHint = indexWidthHint;
-            }
-            adjusted = makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sub,
-                                              {adjusted, lowId}, indexWidthHint,
-                                              location);
-        }
-        return adjusted;
-    }
-
     ExprNodeId scalePackedElementLaneIndex(ExprNodeId laneIndex, int64_t elementWidth,
                                            slang::SourceLocation location)
     {
@@ -8595,55 +8791,6 @@ private:
                                       {laneIndex, widthId},
                                       static_cast<int32_t>(mulWidthHint),
                                       location);
-    }
-
-    std::optional<std::pair<int64_t, int64_t>>
-    getPackedArrayElementSlice(const slang::ast::Type* baseType) const
-    {
-        if (!baseType || !plan.body)
-        {
-            return std::nullopt;
-        }
-        const auto& canonical = baseType->getCanonicalType();
-        if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-        {
-            return std::nullopt;
-        }
-        const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-        const uint64_t widthRaw =
-            computeFixedWidth(packed.elementType, *plan.body, diagnostics);
-        if (widthRaw == 0)
-        {
-            return std::nullopt;
-        }
-        const uint64_t totalWidthRaw =
-            computeFixedWidth(canonical, *plan.body, diagnostics);
-        if (totalWidthRaw <= widthRaw || widthRaw <= 1)
-        {
-            return std::nullopt;
-        }
-        const int64_t elementWidth =
-            widthRaw > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
-                ? static_cast<int64_t>(std::numeric_limits<int32_t>::max())
-                : static_cast<int64_t>(widthRaw);
-        if (elementWidth <= 0)
-        {
-            return std::nullopt;
-        }
-        const int64_t offset = std::min<int64_t>(packed.range.left, packed.range.right);
-        return std::make_pair(offset, elementWidth);
-    }
-
-    std::optional<int32_t> getPackedArrayElementWidth(const slang::ast::Type* baseType) const
-    {
-        auto packedElement = getPackedArrayElementSlice(baseType);
-        if (!packedElement || packedElement->second <= 0)
-        {
-            return std::nullopt;
-        }
-        return packedElement->second > static_cast<int64_t>(std::numeric_limits<int32_t>::max())
-                   ? std::numeric_limits<int32_t>::max()
-                   : static_cast<int32_t>(packedElement->second);
     }
 
     ExprNodeId applyProceduralSliceUpdate(PlanSymbolId target,
@@ -8690,16 +8837,8 @@ private:
             {
                 return kInvalidPlanIndex;
             }
-            if (auto packedElement = getPackedArrayElementSlice(baseType))
-            {
-                low = (*indexConst - packedElement->first) * packedElement->second;
-                width = packedElement->second;
-            }
-            else
-            {
-                low = *indexConst;
-                width = 1;
-            }
+            low = *indexConst;
+            width = 1;
             break;
         }
         case WriteSliceKind::RangeSelect: {
@@ -8740,12 +8879,12 @@ private:
             return kInvalidPlanIndex;
         }
 
-        const int64_t packedOffset = getPackedIndexOffset(baseType);
-        if (packedOffset != 0 && slice.kind != WriteSliceKind::BitSelect)
-        {
-            low -= packedOffset;
-        }
-        if (width <= 0 || low < 0)
+        const auto laneWidth = packedLaneWidth(baseType);
+        if (width <= 0 || width > std::numeric_limits<int32_t>::max() / laneWidth)
+            return kInvalidPlanIndex;
+        low = packedSelection(baseType, width).lowBit(low) * laneWidth;
+        width *= laneWidth;
+        if (low < 0)
         {
             return kInvalidPlanIndex;
         }
@@ -9197,6 +9336,8 @@ private:
         std::string maskedLiteral =
             maskedValue.toString(slang::LiteralBase::Binary, true);
         info.maskedValue = addConstantLiteral(std::move(maskedLiteral), location);
+        lowering.values.at(info.mask).widthHint = static_cast<int32_t>(width);
+        lowering.values.at(info.maskedValue).widthHint = static_cast<int32_t>(width);
         return info;
     }
 
@@ -9292,6 +9433,24 @@ private:
         return makeLogicAnd(lowerBound, upperBound, location);
     }
 
+    ExprNodeId lowerWildcardPattern(const slang::ast::Expression& expr)
+    {
+        // Keep elaborated extension bits in the literal. Lowering the cast
+        // to a concat first would hide the wildcard mask from projection.
+        slang::ast::EvalContext ctx(*plan.body);
+        if (auto bits = evalConstantValue(expr, ctx); bits && bits->hasUnknown())
+        {
+            auto id = addConstantLiteral(bits->toString(slang::LiteralBase::Binary, true),
+                                         expr.sourceRange.start());
+            auto& node = lowering.values.at(id);
+            node.widthHint = static_cast<int32_t>(bits->getBitWidth());
+            node.isSigned = bits->isSigned();
+            return id;
+        }
+        WidthContextScope scope(*this, caseControlWidth(expr));
+        return lowerExpression(expr);
+    }
+
     ExprNodeId buildInsideItemMatch(ExprNodeId control,
                                     const slang::ast::Expression& controlExpr,
                                     const slang::ast::Expression& item,
@@ -9307,7 +9466,7 @@ private:
             return kInvalidPlanIndex;
         }
 
-        ExprNodeId itemId = lowerExpression(item);
+        ExprNodeId itemId = lowerWildcardPattern(item);
         if (itemId == kInvalidPlanIndex)
         {
             return kInvalidPlanIndex;
@@ -9389,14 +9548,13 @@ private:
             {
                 CaseMaskInfo maskInfo =
                     buildCaseWildcardMask(controlExpr, *expr, condition, location);
+                using Wildcard = ExprNode::WildcardCase;
+                const bool matchX = condition == slang::ast::CaseStatementCondition::WildcardXOrZ;
                 if (maskInfo.mask == kInvalidPlanIndex ||
                     maskInfo.maskedValue == kInvalidPlanIndex)
                 {
-                    reportUnsupported(*expr,
-                                      "Wildcard case item not constant; fallback to case equality");
-                    term = mode == CaseLoweringMode::FourState
-                               ? makeCaseEq(control, itemId, location)
-                               : makeEq(control, itemId, location);
+                    term = makeCaseEq(control, itemId, location);
+                    lowering.values.at(term).wildcardCase = matchX ? Wildcard::X : Wildcard::Z;
                 }
                 else
                 {
@@ -9408,6 +9566,7 @@ private:
                             ? ::wolvrix::lib::dialect::grh::op::caseEq
                             : ::wolvrix::lib::dialect::grh::op::eq;
                     term = makeOperation(eqOp, {maskedControl, maskInfo.maskedValue}, location);
+                    lowering.values.at(term).wildcardCase = matchX ? Wildcard::MaskedX : Wildcard::MaskedZ;
                 }
             }
             else
@@ -10874,115 +11033,17 @@ private:
             return kInvalidPlanIndex;
         }
 
-        auto adjustPackedIndex =
-            [&](const slang::ast::Type* baseType, ExprNodeId index,
-                slang::SourceLocation location) -> ExprNodeId {
-            if (!baseType || index == kInvalidPlanIndex)
-            {
-                return index;
-            }
-            const auto& canonical = baseType->getCanonicalType();
-            if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-            {
-                return index;
-            }
-            const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-            const int64_t offset =
-                std::min<int64_t>(packed.range.left, packed.range.right);
-            uint64_t elementWidthRaw = packed.elementType.getBitstreamWidth();
-            if (elementWidthRaw == 0)
-            {
-                elementWidthRaw = 1;
-            }
-            constexpr uint64_t maxWidth =
-                static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-            const int64_t elementWidth =
-                elementWidthRaw > maxWidth ? static_cast<int64_t>(maxWidth)
-                                           : static_cast<int64_t>(elementWidthRaw);
-            int32_t indexWidthHint = 0;
-            if (index < lowering.values.size())
-            {
-                indexWidthHint = lowering.values[index].widthHint;
-            }
-            if (indexWidthHint <= 0)
-            {
-                indexWidthHint = 32;
-            }
-            ExprNodeId adjustedId = index;
-            if (offset != 0)
-            {
-                ExprNode offsetNode;
-                offsetNode.kind = ExprNodeKind::Constant;
-                offsetNode.literal = std::to_string(offset);
-                offsetNode.location = location;
-                offsetNode.widthHint = indexWidthHint;
-                ExprNodeId offsetId = addNode(nullptr, std::move(offsetNode));
-                ExprNode subNode;
-                subNode.kind = ExprNodeKind::Operation;
-                subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
-                subNode.operands = {adjustedId, offsetId};
-                subNode.location = location;
-                subNode.tempSymbol = makeTempSymbol();
-                subNode.widthHint = indexWidthHint;
-                adjustedId = addNode(nullptr, std::move(subNode));
-            }
-            if (elementWidth > 1)
-            {
-                int32_t elementWidthHint = 0;
-                for (int64_t temp = elementWidth; temp > 0; temp >>= 1)
-                {
-                    ++elementWidthHint;
-                }
-                if (elementWidthHint <= 0)
-                {
-                    elementWidthHint = 1;
-                }
-                const int32_t constWidthHint =
-                    elementWidthHint > indexWidthHint ? elementWidthHint : indexWidthHint;
-                int64_t mulWidthHint =
-                    static_cast<int64_t>(indexWidthHint) + elementWidthHint;
-                if (mulWidthHint > std::numeric_limits<int32_t>::max())
-                {
-                    mulWidthHint = std::numeric_limits<int32_t>::max();
-                }
-                ExprNode widthNode;
-                widthNode.kind = ExprNodeKind::Constant;
-                widthNode.literal = std::to_string(elementWidth);
-                widthNode.location = location;
-                widthNode.widthHint = constWidthHint;
-                ExprNodeId widthId = addNode(nullptr, std::move(widthNode));
-                const int32_t mulWidth = static_cast<int32_t>(mulWidthHint);
-                adjustedId = resizeValueToWidth(adjustedId, mulWidth, false,
-                                                location);
-                widthId = resizeValueToWidth(widthId, mulWidth, false,
-                                             location);
-                ExprNode mulNode;
-                mulNode.kind = ExprNodeKind::Operation;
-                mulNode.op = ::wolvrix::lib::dialect::grh::op::mul;
-                mulNode.operands = {adjustedId, widthId};
-                mulNode.location = location;
-                mulNode.tempSymbol = makeTempSymbol();
-                mulNode.widthHint = mulWidth;
-                adjustedId = addNode(nullptr, std::move(mulNode));
-            }
-            // Clamp packed-array bit indices to the addressing width of the bitstream.
-            uint64_t bitstreamWidth = canonical.getBitstreamWidth();
-            if (bitstreamWidth > 1)
-            {
-                uint64_t temp = bitstreamWidth - 1;
-                int32_t clampWidth = 0;
-                while (temp > 0 && clampWidth < std::numeric_limits<int32_t>::max())
-                {
-                    ++clampWidth;
-                    temp >>= 1;
-                }
-                if (clampWidth > 0)
-                {
-                    adjustedId =
-                        resizeValueToWidth(adjustedId, clampWidth, false, location);
-                }
-            }
-            return adjustedId;
+        auto adjustPackedIndex = [&](const slang::ast::Type* baseType, ExprNodeId index,
+                                     slang::SourceLocation location, bool signedIndex,
+                                     int64_t count = 1, bool laneOnly = false, bool down = false) {
+            return packedReadIndex(plan, lowering, baseType, index, location, signedIndex, count, laneOnly, down,
+                [&](ExprNode node) {
+                    if (node.kind == ExprNodeKind::Operation) node.tempSymbol = makeTempSymbol();
+                    return addNode(nullptr, std::move(node));
+                },
+                [&](ExprNodeId id, int32_t width, bool sign) {
+                    return resizeValueToWidth(id, width, sign, location);
+                });
         };
 
         auto applyConversion =
@@ -11536,6 +11597,8 @@ private:
                     sysNode.kind = ExprNodeKind::Operation;
                     sysNode.op = ::wolvrix::lib::dialect::grh::op::systemFunction;
                     sysNode.systemName = name;
+                    if (name == "sformatf" || name == "psprintf")
+                        sysNode.valueType = wolvrix::lib::core::ValueType::String;
                     sysNode.location = expr.sourceRange.start();
                     sysNode.tempSymbol = makeTempSymbol();
                     sysNode.isSigned = expr.type ? expr.type->isSigned() : false;
@@ -11784,7 +11847,10 @@ private:
             // comparison sizing, instead of inheriting the result width.
             ExprNodeId lhs = isBoolean ? lowerWithExprWidth(binary->left())
                                        : lowerExpression(binary->left());
-            ExprNodeId rhs = isBoolean ? lowerWithExprWidth(binary->right())
+            const bool wildcard = *opKind == ::wolvrix::lib::dialect::grh::op::wildcardEq ||
+                                  *opKind == ::wolvrix::lib::dialect::grh::op::wildcardNe;
+            ExprNodeId rhs = wildcard ? lowerWildcardPattern(binary->right())
+                            : isBoolean ? lowerWithExprWidth(binary->right())
                                        : lowerExpression(binary->right());
             if (lhs == kInvalidPlanIndex || rhs == kInvalidPlanIndex)
             {
@@ -11817,23 +11883,15 @@ private:
                 {
                     targetWidth = widthContext;
                 }
-                if (targetWidth == 0 && lhsWidth > 0 && rhsWidth > 0)
+                // A self-determined product (e.g. a concatenation operand)
+                // has the elaborated expression width, not a full double-width result.
+                if (targetWidth == 0 && *opKind == ::wolvrix::lib::dialect::grh::op::mul)
                 {
-                    if (*opKind == ::wolvrix::lib::dialect::grh::op::mul)
-                    {
-                        const int64_t combined =
-                            static_cast<int64_t>(lhsWidth) + static_cast<int64_t>(rhsWidth);
-                        const int64_t maxValue =
-                            static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-                        targetWidth = combined > maxValue
-                                          ? std::numeric_limits<int32_t>::max()
-                                          : static_cast<int32_t>(combined);
-                    }
-                    else
-                    {
-                        targetWidth = std::max(lhsWidth, rhsWidth);
-                    }
+                    applyExprWidthHint(node);
+                    targetWidth = node.widthHint;
                 }
+                if (targetWidth == 0 && lhsWidth > 0 && rhsWidth > 0)
+                    targetWidth = std::max(lhsWidth, rhsWidth);
             }
             else if (isBitwise)
             {
@@ -11999,7 +12057,25 @@ private:
                 }
             }
             node.kind = ExprNodeKind::Operation;
-            node.op = ::wolvrix::lib::dialect::grh::op::concat;
+            if (expr.type->isString())
+            {
+                // String concatenation has no packed width. Pass each piece
+                // as data so embedded percent signs are never directives.
+                ExprNode format;
+                format.kind = ExprNodeKind::Constant;
+                format.valueType = wolvrix::lib::core::ValueType::String;
+                format.location = node.location;
+                for (size_t i = 0; i < operands.size(); ++i) format.literal += "%s";
+                format.widthHint = static_cast<int32_t>(format.literal.size() * 8);
+                operands.insert(operands.begin(), addNode(nullptr, std::move(format)));
+                node.op = ::wolvrix::lib::dialect::grh::op::systemFunction;
+                node.systemName = "sformatf";
+                node.valueType = wolvrix::lib::core::ValueType::String;
+                node.procKind = eventContext.procKind;
+                node.hasTiming = eventContext.hasTiming;
+            }
+            else
+                node.op = ::wolvrix::lib::dialect::grh::op::concat;
             node.operands = std::move(operands);
             node.tempSymbol = makeTempSymbol();
             applyExprWidthHint(node);
@@ -12106,13 +12182,13 @@ private:
             if (auto elementWidth = getPackedArrayElementWidth(select->value().type))
             {
                 ExprNodeId laneIndex =
-                    adjustPackedElementLaneIndex(select->value().type, index,
-                                                 select->sourceRange.start());
+                    adjustPackedIndex(select->value().type, index, select->sourceRange.start(),
+                                      select->selector().type->isSigned(), 1, true);
                 return makeSliceArray(value, laneIndex, *elementWidth,
                                       select->sourceRange.start());
             }
-            index = adjustPackedIndex(select->value().type, index,
-                                      select->sourceRange.start());
+            index = adjustPackedIndex(select->value().type, index, select->sourceRange.start(),
+                                      select->selector().type->isSigned());
             node.kind = ExprNodeKind::Operation;
             node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
             node.operands = {value, index};
@@ -12159,147 +12235,14 @@ private:
             {
                 sliceWidth = 1;
             }
-            auto addConst = [&](int64_t literal) -> ExprNodeId {
-                ExprNode constNode;
-                constNode.kind = ExprNodeKind::Constant;
-                constNode.literal = std::to_string(literal);
-                constNode.location = range->sourceRange.start();
-                constNode.widthHint = indexWidth;
-                return addNode(nullptr, std::move(constNode));
-            };
-            auto addSub = [&](ExprNodeId lhs, ExprNodeId rhs) -> ExprNodeId {
-                ExprNode subNode;
-                subNode.kind = ExprNodeKind::Operation;
-                subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
-                subNode.operands = {lhs, rhs};
-                subNode.location = range->sourceRange.start();
-                subNode.tempSymbol = makeTempSymbol();
-                subNode.widthHint = indexWidth;
-                return addNode(nullptr, std::move(subNode));
-            };
-            auto addAdd = [&](ExprNodeId lhs, ExprNodeId rhs) -> ExprNodeId {
-                ExprNode addNodeValue;
-                addNodeValue.kind = ExprNodeKind::Operation;
-                addNodeValue.op = ::wolvrix::lib::dialect::grh::op::add;
-                addNodeValue.operands = {lhs, rhs};
-                addNodeValue.location = range->sourceRange.start();
-                addNodeValue.tempSymbol = makeTempSymbol();
-                addNodeValue.widthHint = indexWidth;
-                return addNode(nullptr, std::move(addNodeValue));
-            };
-            ExprNodeId indexExpr = kInvalidPlanIndex;
-            switch (range->getSelectionKind())
-            {
-            case slang::ast::RangeSelectionKind::Simple: {
-                auto leftConst = evalConstInt(plan, lowering, left);
-                auto rightConst = evalConstInt(plan, lowering, right);
-                if (!leftConst || !rightConst)
-                {
-                    reportUnsupported(expr, "Dynamic range select is unsupported");
-                    return kInvalidPlanIndex;
-                }
-                const int64_t low = std::min(*leftConst, *rightConst);
-                indexExpr = addConst(low);
-                break;
-            }
-            case slang::ast::RangeSelectionKind::IndexedUp:
-                indexExpr = left;
-                break;
-            case slang::ast::RangeSelectionKind::IndexedDown: {
-                auto widthConst = evalConstInt(plan, lowering, right);
-                if (widthConst)
-                {
-                    if (*widthConst <= 0)
-                    {
-                        reportUnsupported(expr, "Indexed part-select width must be positive");
-                        return kInvalidPlanIndex;
-                    }
-                    if (*widthConst == 1)
-                    {
-                        indexExpr = left;
-                    }
-                    else
-                    {
-                        ExprNodeId offset = addConst(*widthConst - 1);
-                        indexExpr = addSub(left, offset);
-                    }
-                }
-                else
-                {
-                    ExprNodeId one = addConst(1);
-                    ExprNodeId widthMinus = addSub(right, one);
-                    indexExpr = addSub(left, widthMinus);
-                }
-                break;
-            }
-            default:
-                reportUnsupported(expr, "Unsupported range select kind");
-                return kInvalidPlanIndex;
-            }
-            if (indexExpr == kInvalidPlanIndex)
-            {
-                return kInvalidPlanIndex;
-            }
-            if (auto packedElement = getPackedArrayElementSlice(range->value().type))
-            {
-                const auto& canonical = range->value().type->getCanonicalType();
-                const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-                const bool ascending = packed.range.left <= packed.range.right;
-                ExprNodeId elementStart = indexExpr;
-
-                if (range->getSelectionKind() == slang::ast::RangeSelectionKind::Simple)
-                {
-                    auto leftConst = evalConstInt(plan, lowering, left);
-                    auto rightConst = evalConstInt(plan, lowering, right);
-                    if (!leftConst || !rightConst)
-                    {
-                        reportUnsupported(expr, "Dynamic range select is unsupported");
-                        return kInvalidPlanIndex;
-                    }
-                    const int64_t low = std::min<int64_t>(packed.range.left, packed.range.right);
-                    const int64_t high = std::max<int64_t>(packed.range.left, packed.range.right);
-                    auto laneOf = [&](int64_t svIndex) -> int64_t {
-                        return ascending ? high - svIndex : svIndex - low;
-                    };
-                    const int64_t startLane = std::min(laneOf(*leftConst), laneOf(*rightConst));
-                    indexExpr = addConst(startLane * packedElement->second);
-                }
-                else
-                {
-                    auto widthConst = evalConstInt(plan, lowering, right);
-                    if (widthConst && *widthConst > 1)
-                    {
-                        const bool needUpperEndpoint =
-                            (range->getSelectionKind() == slang::ast::RangeSelectionKind::IndexedUp &&
-                             ascending) ||
-                            (range->getSelectionKind() == slang::ast::RangeSelectionKind::IndexedDown &&
-                             !ascending);
-                        if (needUpperEndpoint)
-                        {
-                            ExprNodeId offset = addConst(*widthConst - 1);
-                            if (range->getSelectionKind() ==
-                                slang::ast::RangeSelectionKind::IndexedUp)
-                            {
-                                elementStart = addAdd(left, offset);
-                            }
-                            else
-                            {
-                                elementStart = addSub(left, offset);
-                            }
-                        }
-                    }
-                    elementStart = adjustPackedElementLaneIndex(
-                        range->value().type, elementStart, range->sourceRange.start());
-                    indexExpr = scalePackedElementLaneIndex(
-                        elementStart, packedElement->second, range->sourceRange.start());
-                }
-            }
-            else
-            {
-                indexExpr =
-                    adjustPackedIndex(range->value().type, indexExpr,
-                                      range->sourceRange.start());
-            }
+            const slang::ast::Type* baseType = range->value().type;
+            const int64_t laneCount = sliceWidth / packedLaneWidth(baseType);
+            const auto kind = range->getSelectionKind();
+            const bool simple = kind == slang::ast::RangeSelectionKind::Simple;
+            // For a simple range the right operand is already the physical LSB.
+            const auto indexExpr = adjustPackedIndex(baseType, simple ? right : left,
+                range->sourceRange.start(), (simple ? range->right() : range->left()).type->isSigned(),
+                simple ? 1 : laneCount, false, kind == slang::ast::RangeSelectionKind::IndexedDown);
             if (indexExpr == kInvalidPlanIndex)
             {
                 return kInvalidPlanIndex;
@@ -12307,11 +12250,18 @@ private:
             node.kind = ExprNodeKind::Operation;
             node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
             node.operands = {value, indexExpr};
+            node.packedOffset = hasSignedOffset(*range);
+            node.packedAnchor = packedAnchor(*range);
             node.tempSymbol = makeTempSymbol();
             node.widthHint = sliceWidth;
             return addNodeForExpr(std::move(node));
         }
 
+        if (const auto* in = expr.as_if<slang::ast::InsideExpression>()) {
+            const auto value = lowerExpression(in->left());
+            return buildCaseItemMatch(value, in->left(), slang::ast::CaseStatementCondition::Inside,
+                                      in->rangeList(), expr.sourceRange.start(), CaseLoweringMode::FourState);
+        }
         reportUnsupported(expr, "Unsupported expression kind");
         return kInvalidPlanIndex;
     }
@@ -12575,6 +12525,8 @@ private:
             slice.kind = WriteSliceKind::BitSelect;
             slice.index = index;
             slice.location = select->sourceRange.start();
+            slice.signedIndex = select->selector().type->isSigned();
+            slice.baseType = select->value().type;
             slices.push_back(std::move(slice));
             return base;
         }
@@ -12615,6 +12567,8 @@ private:
             slice.left = left;
             slice.right = right;
             slice.location = range->sourceRange.start();
+            slice.signedIndex = range->left().type->isSigned();
+            slice.baseType = range->value().type;
             slices.push_back(std::move(slice));
             return base;
         }
@@ -12706,10 +12660,12 @@ private:
             return tryExtractInitValue(conv.operand());
         }
 
-        // Case 1: IntegerLiteral -> hex string representation
+        // Raw word zero omits both high words and the X/Z encoding.
         if (rhs.kind == slang::ast::ExpressionKind::IntegerLiteral) {
             const auto& lit = rhs.as<slang::ast::IntegerLiteral>();
             auto value = lit.getValue();
+            if (value.hasUnknown() || value.getBitWidth() > 64)
+                return value.toString(slang::LiteralBase::Binary, true);
             std::ostringstream oss;
             // Output as hex with appropriate width (at least 1 hex digit)
             oss << value.getBitWidth() << "'h" << std::hex << std::setfill('0');
@@ -12719,18 +12675,10 @@ private:
             return oss.str();
         }
 
-        // Case 2: UnbasedUnsizedIntegerLiteral -> "0" or "1"
+        // Slang has already expanded '0, '1, 'x and 'z to the context width.
         if (rhs.kind == slang::ast::ExpressionKind::UnbasedUnsizedIntegerLiteral) {
             const auto& lit = rhs.as<slang::ast::UnbasedUnsizedIntegerLiteral>();
-            auto value = lit.getValue();
-            // Check if it's 0 or 1
-            if (value.getRawPtr()[0] == 0) {
-                return "0";
-            } else if (value.getRawPtr()[0] == 1) {
-                return "1";
-            }
-            // Other unsized values -> treat as complex
-            return "";
+            return lit.getValue().toString(slang::LiteralBase::Binary, true);
         }
 
         // Case 3: $random or $urandom call
@@ -12804,8 +12752,32 @@ private:
         init.memory = memorySym;
         init.kind = "literal";
         init.initValue = std::move(initValue);
-        init.start = -1;  // Unknown index (loop variable)
+        init.start = -1;
         init.len = 0;
+        // A static element assignment overrides only its addressed row.
+        // Match the declaration-order offsets used by the read and write ports.
+        const auto* info = findSignalBySymbol(plan, memorySym);
+        if (info && !info->unpackedDims.empty() && target.slices.size() == info->unpackedDims.size()) {
+            int64_t row = 0;
+            bool fixed = true;
+            for (size_t i = 0; i < target.slices.size(); ++i) {
+                const auto& slice = target.slices[i];
+                if (slice.kind != WriteSliceKind::BitSelect) return false;
+                const auto index = evalConstInt(plan, lowering, slice.index);
+                if (!index) {
+                    fixed = false;
+                    break;
+                }
+                const auto& dim = info->unpackedDims[i];
+                if (*index < std::min(dim.left, dim.right) || *index > std::max(dim.left, dim.right))
+                    return true;
+                row = row * dim.extent + (dim.left < dim.right ? *index - dim.left : dim.left - *index);
+            }
+            if (fixed) {
+                init.start = row;
+                init.len = 1;
+            }
+        }
         init.location = expr.sourceRange.start();
 
         lowering.memoryInits.push_back(std::move(init));
@@ -13451,6 +13423,7 @@ void lowerStmtProceduralBlock(const slang::ast::ProceduralBlockSymbol& block,
 void lowerStmtContinuousAssign(const slang::ast::ContinuousAssignSymbol& assign,
                                StmtLowererState& state)
 {
+    state.warnIgnoredTiming(assign.getDelay(), "continuous assignment");
     const ControlDomain saved = state.domain;
     state.domain = ControlDomain::Combinational;
     if (state.covers("line"))
@@ -13461,8 +13434,14 @@ void lowerStmtContinuousAssign(const slang::ast::ContinuousAssignSymbol& assign,
 
 void lowerStmtMemberSymbol(const slang::ast::Symbol& member, StmtLowererState& state)
 {
+    if (const auto* gate = member.as_if<slang::ast::PrimitiveInstanceSymbol>())
+    {
+        state.handleGate(*gate);
+        return;
+    }
     if (const auto* net = member.as_if<slang::ast::NetSymbol>())
     {
+        state.warnIgnoredTiming(net->getDelay(), "net");
         if (net->getInitializer())
         {
             state.handleNetInitializer(*net);
@@ -14758,6 +14737,24 @@ void StmtLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
     {
         lowerStmtMemberSymbol(member, state);
     }
+    // A range across packed lanes is one vector write. Keep all accesses
+    // to that variable on the flat write-back path, including single lanes.
+    // Real unpacked memories still use indexed ports and word write masks.
+    std::vector<bool> rangeWrites(plan.symbolTable.size());
+    for (const auto& stmt : lowering.loweredStmts) {
+        const auto& write = stmt.write;
+        if (stmt.kind == LoweredStmtKind::Write && !write.isXmr && write.target.valid() &&
+            !write.slices.empty() && write.slices.front().kind == WriteSliceKind::RangeSelect)
+            rangeWrites[write.target.index] = true;
+    }
+    for (auto& signal : plan.signals) {
+        if (!isPackedAggregateVariable(signal) || !signal.symbol.valid() || !rangeWrites[signal.symbol.index])
+            continue;
+        signal.elementWidth = signal.width;
+        signal.width = static_cast<int32_t>(flattenedAggregateWidth(signal));
+        signal.shape.clear();
+        signal.memoryRows = 0;
+    }
     for (auto& [symbol, domain] : lowering.fsmStates)
     {
         std::ranges::sort(domain);
@@ -14767,8 +14764,31 @@ void StmtLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
 
 namespace {
 
-std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& lowering,
-                                    ExprNodeId id);
+std::optional<std::string> makeMaskLiteral(int64_t width, int64_t lo, int64_t hi);
+
+// Shift the data and mask together. These shifts route selected bits and
+// accept an unknown subscript as a suppressed write, unlike a user shift.
+template<typename Builder>
+std::pair<ExprNodeId, ExprNodeId> packedWriteParts(Builder& builder, LoweringPlan& lowering,
+                                                 ExprNodeId value, ExprNodeId index, int32_t width,
+                                                 int32_t span, bool signedOffset, int32_t anchor,
+                                                 slang::SourceLocation location) {
+    namespace op = ::wolvrix::lib::dialect::grh::op;
+    const auto ones = makeMaskLiteral(width, 0, std::min(span, width) - 1);
+    if (!ones || index == kInvalidPlanIndex) return {kInvalidPlanIndex, kInvalidPlanIndex};
+    const auto window = builder.addConstantLiteral(*ones, location);
+    const auto extended = builder.resizeValueToWidth(value, width, false, location);
+    const auto shift = [&](ExprNodeId operand) {
+        const auto id = builder.makeOperationWithWidth(op::shl, {operand, index}, width, location);
+        if (id != kInvalidPlanIndex) {
+            lowering.values[id].packedWriteWidth = span;
+            lowering.values[id].packedOffset = signedOffset;
+            lowering.values[id].packedAnchor = anchor;
+        }
+        return id;
+    };
+    return {shift(extended), shift(window)};
+}
 
 class WriteBackBuilder {
 public:
@@ -14821,8 +14841,10 @@ public:
         {
             widthHint = lowering_.values[rhs].widthHint;
         }
-        return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::mux,
-                                      {cond, lhs, rhs}, widthHint, location);
+        const auto id = makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::mux,
+                                               {cond, lhs, rhs}, widthHint, location);
+        if (id != kInvalidPlanIndex) lowering_.values[id].proceduralCondition = true;
+        return id;
     }
 
     ExprNodeId addSymbol(PlanSymbolId symbol, slang::SourceLocation location)
@@ -15362,6 +15384,8 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
 
     struct SliceSelection {
         bool isStatic = false;
+        bool signedOffset = false;
+        int32_t anchor = -1;
         ExprNodeId indexExpr = kInvalidPlanIndex;
         int64_t low = 0;
         int64_t width = 0;
@@ -15422,127 +15446,12 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         return true;
     };
 
-    auto getPackedIndexOffset = [&](const slang::ast::Type* baseType) -> int64_t {
-        if (!baseType)
-        {
-            return 0;
-        }
-        const auto& canonical = baseType->getCanonicalType();
-        if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-        {
-            return 0;
-        }
-        const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-        return std::min<int64_t>(packed.range.left, packed.range.right);
-    };
-
-    auto getPackedArrayElementSlice =
-        [&](const slang::ast::Type* baseType)
-        -> std::optional<std::pair<int64_t, int64_t>> {
-        if (!baseType || !plan.body)
-        {
-            return std::nullopt;
-        }
-        const auto& canonical = baseType->getCanonicalType();
-        if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-        {
-            return std::nullopt;
-        }
-        const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-        const uint64_t widthRaw =
-            computeFixedWidth(packed.elementType, *plan.body, context_.diagnostics);
-        if (widthRaw == 0)
-        {
-            return std::nullopt;
-        }
-        const uint64_t totalWidthRaw =
-            computeFixedWidth(canonical, *plan.body, context_.diagnostics);
-        if (totalWidthRaw <= widthRaw || widthRaw <= 1)
-        {
-            return std::nullopt;
-        }
-        const int64_t elementWidth =
-            widthRaw > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
-                ? static_cast<int64_t>(std::numeric_limits<int32_t>::max())
-                : static_cast<int64_t>(widthRaw);
-        if (elementWidth <= 0)
-        {
-            return std::nullopt;
-        }
-        const int64_t offset = std::min<int64_t>(packed.range.left, packed.range.right);
-        return std::make_pair(offset, elementWidth);
-    };
-
-    auto applyPackedIndexOffset = [&](ExprNodeId indexExpr, int64_t offset,
-                                      slang::SourceLocation location) -> ExprNodeId {
-        if (indexExpr == kInvalidPlanIndex || offset == 0)
-        {
-            return indexExpr;
-        }
-        int32_t widthHint = 0;
-        if (indexExpr < lowering.values.size())
-        {
-            widthHint = lowering.values[indexExpr].widthHint;
-        }
-        if (widthHint <= 0)
-        {
-            widthHint = 32;
-        }
-        ExprNodeId offsetId =
-            builder.addConstantLiteralWithWidth(std::to_string(offset), widthHint,
-                                                location);
-        return builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sub,
-                                              {indexExpr, offsetId}, widthHint,
-                                              location);
-    };
-
-    auto applyPackedElementIndex =
-        [&](ExprNodeId indexExpr, int64_t offset, int64_t elementWidth,
-            slang::SourceLocation location) -> ExprNodeId {
-        ExprNodeId adjusted = applyPackedIndexOffset(indexExpr, offset, location);
-        if (adjusted == kInvalidPlanIndex || elementWidth <= 1)
-        {
-            return adjusted;
-        }
-        int32_t widthHint = 0;
-        if (adjusted < lowering.values.size())
-        {
-            widthHint = lowering.values[adjusted].widthHint;
-        }
-        if (widthHint <= 0)
-        {
-            widthHint = 32;
-        }
-        int32_t elementWidthHint = 0;
-        for (int64_t temp = elementWidth; temp > 0; temp >>= 1)
-        {
-            ++elementWidthHint;
-        }
-        if (elementWidthHint <= 0)
-        {
-            elementWidthHint = 1;
-        }
-        const int32_t constWidthHint =
-            std::max(elementWidthHint, widthHint);
-        int64_t mulWidthHint = static_cast<int64_t>(widthHint) + elementWidthHint;
-        if (mulWidthHint > std::numeric_limits<int32_t>::max())
-        {
-            mulWidthHint = std::numeric_limits<int32_t>::max();
-        }
-        ExprNodeId widthId = builder.addConstantLiteralWithWidth(
-            std::to_string(elementWidth), constWidthHint, location);
-        return builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::mul,
-                                              {adjusted, widthId},
-                                              static_cast<int32_t>(mulWidthHint),
-                                              location);
-    };
 
     auto resolveSliceSelection =
         [&](const WriteSlice& slice, const slang::ast::Type* baseType,
             int64_t baseWidth, SliceSelection& out, const SignalInfo* leafInfo = nullptr,
             std::size_t leafDim = 0) -> bool {
         out = {};
-        const int64_t packedOffset = getPackedIndexOffset(baseType);
         bool elementSliceResolved = false;
         switch (slice.kind)
         {
@@ -15572,62 +15481,16 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     const auto lane = array.range.left <= array.range.right ? *indexConst - array.range.left : array.range.left - *indexConst;
                     out.low = lane * out.width;
                 } else {
-                    auto lane = slice.index;
-                    if (array.range.left <= array.range.right) lane = applyPackedIndexOffset(lane, array.range.left, slice.location);
-                    else {
-                        const auto left = builder.addConstantLiteral(std::to_string(array.range.left), slice.location);
-                        lane = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sub, {left, lane}, 32, slice.location);
-                    }
-                    out.indexExpr = applyPackedElementIndex(lane, 0, out.width, slice.location);
+                    const PackedSelection layout{array.range.left, array.range.left > array.range.right};
+                    out.indexExpr = packedWriteIndex(builder, lowering, slice, layout, out.width, slice.index);
                 }
                 elementSliceResolved = true;
                 break;
             }
-            auto packedElement = getPackedArrayElementSlice(baseType);
-            if (!packedElement && leafInfo && leafDim < leafInfo->packedDimInfos.size())
-            {
-                // stage-07: SoA-split leaves carry their outer array dims as
-                // SignalInfo metadata, not in the leaf type. The select
-                // consumes the outermost remaining dim; the lane width is the
-                // leaf's flat width divided by that dim's extent (the dim
-                // list also contains the leaf's own width dim, so multiplying
-                // an element width by the remaining dims would double-count).
-                const UnpackedDimInfo& dim = leafInfo->packedDimInfos[leafDim];
-                const int64_t extent = std::max<int32_t>(1, dim.extent);
-                const int64_t laneWidth =
-                    std::max<int64_t>(1, (baseWidth > 0 ? baseWidth : 1) / extent);
-                packedElement = std::pair{std::min<int64_t>(dim.left, dim.right),
-                                          laneWidth};
-            }
-            out.width = packedElement ? packedElement->second : 1;
-            out.subWidth = out.width;
-            elementSliceResolved = packedElement.has_value();
-            if (indexConst)
-            {
-                out.isStatic = true;
-                if (packedElement)
-                {
-                    out.low = (*indexConst - packedElement->first) *
-                              packedElement->second;
-                }
-                else
-                {
-                    out.low = *indexConst;
-                }
-            }
-            else
-            {
-                if (packedElement)
-                {
-                    out.indexExpr = applyPackedElementIndex(
-                        slice.index, packedElement->first,
-                        packedElement->second, slice.location);
-                }
-                else
-                {
-                    out.indexExpr = slice.index;
-                }
-            }
+            out.width = 1;
+            out.isStatic = indexConst.has_value();
+            if (out.isStatic) out.low = *indexConst;
+            else out.indexExpr = slice.index;
             break;
         }
         case WriteSliceKind::RangeSelect: {
@@ -15685,17 +15548,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
             }
             else
             {
-                ExprNodeId indexExpr = slice.left;
-                if (slice.rangeKind == WriteRangeKind::IndexedDown && out.width > 1)
-                {
-                    ExprNodeId offset =
-                        builder.addConstantLiteral(std::to_string(out.width - 1),
-                                                   slice.location);
-                    indexExpr =
-                        builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
-                                              {slice.left, offset}, slice.location);
-                }
-                out.indexExpr = indexExpr;
+                out.indexExpr = slice.left;
             }
             break;
         }
@@ -15703,24 +15556,42 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
             return false;
         }
 
-        if ((slice.kind == WriteSliceKind::BitSelect ||
-             slice.kind == WriteSliceKind::RangeSelect) &&
-            packedOffset != 0 &&
-            !(slice.kind == WriteSliceKind::BitSelect &&
-              elementSliceResolved))
+        if (slice.kind == WriteSliceKind::RangeSelect ||
+            (slice.kind == WriteSliceKind::BitSelect && !elementSliceResolved))
         {
+            auto selection = packedSelection(baseType, out.width);
+            int64_t laneWidth = 1;
+            const bool splitLeaf = leafInfo && leafDim < leafInfo->packedDimInfos.size() &&
+                                   (!baseType || baseWidth != int64_t(baseType->getBitstreamWidth()));
+            if (!splitLeaf && baseType) {
+                const auto* packed = baseType->getCanonicalType().as_if<slang::ast::PackedArrayType>();
+                if (packed) {
+                    laneWidth = std::max<int64_t>(1, packed->elementType.getBitstreamWidth());
+                    if (slice.kind == WriteSliceKind::BitSelect) out.subType = &packed->elementType;
+                }
+            }
+            // Split struct leaves carry outer dimensions in signal metadata.
+            if (splitLeaf) {
+                const auto& dim = leafInfo->packedDimInfos[leafDim];
+                laneWidth = std::max<int64_t>(1, baseWidth / std::max(1, dim.extent));
+                selection = packedSelection(dim.left, dim.right, out.width);
+            }
+            if (out.width > std::numeric_limits<int32_t>::max() / laneWidth) return false;
+            out.width *= laneWidth;
+            out.subWidth = out.width;
             if (out.isStatic)
             {
-                out.low -= packedOffset;
+                out.low = selection.lowBit(out.low) * laneWidth;
             }
             else
             {
-                out.indexExpr =
-                    applyPackedIndexOffset(out.indexExpr, packedOffset, slice.location);
-                if (out.indexExpr == kInvalidPlanIndex)
-                {
-                    return false;
-                }
+                const bool down = slice.rangeKind == WriteRangeKind::IndexedDown;
+                if (down) selection.indexDown(out.width / laneWidth);
+                if (slice.kind == WriteSliceKind::RangeSelect)
+                    out.anchor = selection.anchor(down, out.width, laneWidth);
+                out.signedOffset = out.width > 1 && (selection.ascending || selection.origin != 0 || slice.signedIndex);
+                out.indexExpr = packedWriteIndex(builder, lowering, slice, selection, laneWidth, out.indexExpr);
+                if (out.indexExpr == kInvalidPlanIndex) return false;
             }
         }
 
@@ -15777,8 +15648,12 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         {
             indexExpr = builder.addConstantLiteral(std::to_string(slice.low), location);
         }
-        return builder.makeSliceDynamic(base, indexExpr,
-                                        static_cast<int32_t>(slice.width), location);
+        const auto result = builder.makeSliceDynamic(base, indexExpr, static_cast<int32_t>(slice.width), location);
+        if (result != kInvalidPlanIndex) {
+            lowering.values[result].packedOffset = slice.signedOffset;
+            lowering.values[result].packedAnchor = slice.anchor;
+        }
+        return result;
     };
 
     auto spliceStatic = [&](ExprNodeId base, const SliceSelection& slice, ExprNodeId value,
@@ -15820,50 +15695,18 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
     };
 
     auto spliceDynamic = [&](ExprNodeId base, const SliceSelection& slice, ExprNodeId value,
-                             int64_t baseWidth,
-                             slang::SourceLocation location) -> ExprNodeId {
-        int32_t widthHint = baseWidth > 0
-                                ? static_cast<int32_t>(
-                                      std::min<int64_t>(baseWidth,
-                                                        std::numeric_limits<int32_t>::max()))
-                                : 0;
-        ExprNodeId one = builder.addConstantLiteralWithWidth("1", widthHint, location);
-        ExprNodeId widthLiteral =
-            builder.addConstantLiteral(std::to_string(slice.width), location);
-        ExprNodeId shifted =
-            builder.makeOperation(::wolvrix::lib::dialect::grh::op::shl,
-                                  {one, widthLiteral}, location);
-        ExprNodeId ones =
-            builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
-                                  {shifted, one}, location);
-        ExprNodeId mask =
-            builder.makeOperation(::wolvrix::lib::dialect::grh::op::shl,
-                                  {ones, slice.indexExpr}, location);
-        ExprNodeId inverted =
-            builder.makeOperation(::wolvrix::lib::dialect::grh::op::bitNot, {mask}, location);
-        ExprNodeId masked =
-            builder.makeOperation(::wolvrix::lib::dialect::grh::op::bitAnd, {base, inverted}, location);
-        ExprNodeId extendedValue = value;
-        if (baseWidth > slice.width)
-        {
-            const int64_t padWidth = baseWidth - slice.width;
-            const std::string zeroLiteral =
-                std::to_string(padWidth) + "'b0";
-            ExprNodeId zeros = builder.addConstantLiteralWithWidth(
-                zeroLiteral,
-                static_cast<int32_t>(std::min<int64_t>(
-                    padWidth, std::numeric_limits<int32_t>::max())),
-                location);
-            extendedValue = builder.makeConcat({zeros, value},
-                                               static_cast<int32_t>(baseWidth), location);
+                             int64_t baseWidth, slang::SourceLocation location) -> ExprNodeId {
+        namespace op = ::wolvrix::lib::dialect::grh::op;
+        if (baseWidth > std::numeric_limits<int32_t>::max()) return kInvalidPlanIndex;
+        const auto [data, mask] = packedWriteParts(builder, lowering, value, slice.indexExpr,
+                                                  baseWidth, slice.width, slice.signedOffset, slice.anchor, location);
+        const auto inverse = builder.makeOperation(op::bitNot, {mask}, location);
+        const auto masked = builder.makeOperation(op::bitAnd, {base, inverse}, location);
+        const auto merged = builder.makeOperation(op::bitOr, {masked, data}, location);
+        for (auto id : {masked, merged}) {
+            if (id != kInvalidPlanIndex) lowering.values[id].packedWriteWidth = slice.width;
         }
-        ExprNodeId shiftedValue =
-            builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
-                                           {extendedValue, slice.indexExpr},
-                                           static_cast<int32_t>(baseWidth),
-                                           location);
-        return builder.makeOperation(::wolvrix::lib::dialect::grh::op::bitOr,
-                                     {masked, shiftedValue}, location);
+        return merged;
     };
 
     std::function<ExprNodeId(ExprNodeId, const slang::ast::Type*, int64_t,
@@ -19871,196 +19714,70 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         const int64_t memWidth = subWidth;
         if (write.slices.size() == indexCount + 1)
         {
-            const WriteSlice& dataSlice = write.slices[indexCount];
-            if (dataSlice.kind == WriteSliceKind::BitSelect)
-            {
-                isMasked = true;
-                const int32_t widthHint =
-                    static_cast<int32_t>(std::min<int64_t>(
-                        memWidth, std::numeric_limits<int32_t>::max()));
-                const ExprNodeId bitIndex = dataSlice.index;
-                if (bitIndex == kInvalidPlanIndex)
-                {
-                    continue;
-                }
-                const std::string oneLiteral = std::to_string(memWidth) + "'b1";
-                ExprNodeId one = builder.addConstantLiteral(oneLiteral, write.location);
-                mask = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
-                                                      {one, bitIndex}, widthHint,
-                                                      write.location);
-                data = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
-                                                      {write.value, bitIndex},
-                                                      widthHint, write.location);
-            }
-            else if (dataSlice.kind == WriteSliceKind::RangeSelect)
-            {
-                isMasked = true;
-                const int32_t widthHint =
-                    static_cast<int32_t>(std::min<int64_t>(
-                        memWidth, std::numeric_limits<int32_t>::max()));
-                auto leftConst = evalConstInt(plan, lowering, dataSlice.left);
-                auto rightConst = evalConstInt(plan, lowering, dataSlice.right);
-                if (dataSlice.rangeKind == WriteRangeKind::Simple)
-                {
-                    if (!leftConst || !rightConst)
-                    {
-                        if (context_.diagnostics)
-                        {
-                            context_.diagnostics->warn(
-                                write.location,
-                                "Memory range mask bounds must be constant");
-                        }
-                        continue;
-                    }
-                    int64_t lo = std::min(*leftConst, *rightConst);
-                    int64_t hi = std::max(*leftConst, *rightConst);
-                    if (lo < 0 || hi < lo || hi >= memWidth)
-                    {
-                        if (context_.diagnostics)
-                        {
-                            context_.diagnostics->warn(
-                                write.location,
-                                "Memory range mask exceeds memory width");
-                        }
-                        continue;
-                    }
-                    auto literal = makeMaskLiteral(memWidth, lo, hi);
-                    if (!literal)
-                    {
-                        continue;
-                    }
-                    mask = builder.addConstantLiteral(*literal, write.location);
-                    if (lo != 0)
-                    {
-                        ExprNodeId shift =
-                            builder.addConstantLiteral(std::to_string(lo), write.location);
-                        data = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
-                                                              {write.value, shift},
-                                                              widthHint, write.location);
-                    }
-                    else
-                    {
-                        data = write.value;
-                    }
-                }
-                else if (dataSlice.rangeKind == WriteRangeKind::IndexedUp ||
-                         dataSlice.rangeKind == WriteRangeKind::IndexedDown)
-                {
-                    ExprNodeId base = dataSlice.left;
-                    ExprNodeId width = dataSlice.right;
-                    if (base == kInvalidPlanIndex || width == kInvalidPlanIndex)
-                    {
-                        continue;
-                    }
-                    auto widthConst = evalConstInt(plan, lowering, width);
-                    if (!widthConst)
-                    {
-                        if (context_.diagnostics)
-                        {
-                            context_.diagnostics->warn(
-                                write.location,
-                                "Indexed part-select width must be constant");
-                        }
-                        continue;
-                    }
-                    if (*widthConst <= 0)
-                    {
-                        if (context_.diagnostics)
-                        {
-                            context_.diagnostics->warn(
-                                write.location,
-                                "Indexed part-select width must be positive");
-                        }
-                        continue;
-                    }
-                    if (*widthConst > memWidth)
-                    {
-                        if (context_.diagnostics)
-                        {
-                            context_.diagnostics->warn(
-                                write.location,
-                                "Indexed part-select exceeds memory width");
-                        }
-                        continue;
-                    }
-                    auto baseConst = evalConstInt(plan, lowering, base);
-                    if (baseConst)
-                    {
-                        int64_t lo = 0;
-                        int64_t hi = 0;
-                        if (dataSlice.rangeKind == WriteRangeKind::IndexedUp)
-                        {
-                            lo = *baseConst;
-                            hi = *baseConst + *widthConst - 1;
-                        }
-                        else
-                        {
-                            lo = *baseConst - *widthConst + 1;
-                            hi = *baseConst;
-                        }
-                        if (lo < 0 || hi < lo || hi >= memWidth)
-                        {
-                            if (context_.diagnostics)
-                            {
-                                context_.diagnostics->warn(
-                                    write.location,
-                                    "Indexed part-select exceeds memory width");
-                            }
-                            continue;
-                        }
-                    }
-                    else
-                    {
-                        if (context_.diagnostics)
-                        {
-                            context_.diagnostics->warn(
-                                write.location,
-                                "Indexed part-select base is dynamic; bounds check skipped");
-                        }
-                    }
-                    ExprNodeId widthLiteral =
-                        builder.addConstantLiteral(std::to_string(*widthConst), write.location);
-                    const std::string oneLiteral = std::to_string(memWidth) + "'b1";
-                    ExprNodeId one = builder.addConstantLiteral(oneLiteral, write.location);
-                    ExprNodeId shifted = builder.makeOperation(::wolvrix::lib::dialect::grh::op::shl,
-                                                               {one, widthLiteral}, write.location);
-                    ExprNodeId ones =
-                        builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
-                                              {shifted, one}, write.location);
-                    ExprNodeId shift = base;
-                    if (dataSlice.rangeKind == WriteRangeKind::IndexedDown)
-                    {
-                        ExprNodeId baseMinus =
-                            builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
-                                                  {base, widthLiteral}, write.location);
-                        shift = builder.makeOperation(::wolvrix::lib::dialect::grh::op::add,
-                                                      {baseMinus, one}, write.location);
-                    }
-                    mask = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
-                                                          {ones, shift}, widthHint,
-                                                          write.location);
-                    data = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
-                                                          {write.value, shift},
-                                                          widthHint, write.location);
-                }
-                else
-                {
-                    if (context_.diagnostics)
-                    {
-                        context_.diagnostics->error(write.location,
-                                                   "Dynamic memory range mask is unsupported");
-                    }
-                    continue;
-                }
-            }
-            else
-            {
+            const WriteSlice& slice = write.slices[indexCount];
+            const auto warn = [&](std::string_view message) {
+                if (context_.diagnostics) context_.diagnostics->warn(write.location, std::string(message));
+            };
+            const bool bit = slice.kind == WriteSliceKind::BitSelect;
+            if (!bit && slice.kind != WriteSliceKind::RangeSelect) {
                 if (context_.diagnostics)
-                {
-                    context_.diagnostics->error(write.location,
-                                               "Unsupported memory write slice kind");
-                }
+                    context_.diagnostics->error(write.location, "Unsupported memory write slice kind");
                 continue;
+            }
+            const auto index = bit ? slice.index : slice.left;
+            const auto left = evalConstInt(plan, lowering, index);
+            const auto right = bit ? std::optional<int64_t>{1} : evalConstInt(plan, lowering, slice.right);
+            const bool simple = !bit && slice.rangeKind == WriteRangeKind::Simple;
+            if (!right || (simple && !left)) {
+                warn(simple ? "Memory range mask bounds must be constant"
+                            : "Indexed part-select width must be constant");
+                continue;
+            }
+            if ((left && !std::in_range<int32_t>(*left)) || (simple && !std::in_range<int32_t>(*right))) {
+                warn("Memory range mask exceeds memory width");
+                continue;
+            }
+            const int64_t count = simple ? std::abs(*left - *right) + 1 : *right;
+            const int64_t laneWidth = packedLaneWidth(slice.baseType);
+            if (count <= 0) {
+                warn("Indexed part-select width must be positive");
+                continue;
+            }
+            const auto boundsMessage = simple ? "Memory range mask exceeds memory width"
+                                              : "Indexed part-select exceeds memory width";
+            if (count > memWidth / laneWidth) {
+                warn(boundsMessage);
+                continue;
+            }
+            const int32_t span = static_cast<int32_t>(count * laneWidth);
+            auto selection = packedSelection(slice.baseType, count);
+            const bool down = slice.rangeKind == WriteRangeKind::IndexedDown;
+            if (down) selection.indexDown(count);
+            isMasked = true;
+            if (left) {
+                const auto lane = selection.lowBit(simple ? std::min(*left, *right) : *left);
+                if (lane < 0 || lane > (memWidth - span) / laneWidth) {
+                    warn(boundsMessage);
+                    continue;
+                }
+                const auto lo = lane * laneWidth;
+                const auto literal = makeMaskLiteral(memWidth, lo, lo + span - 1);
+                if (!literal) continue;
+                mask = builder.addConstantLiteral(*literal, write.location);
+                data = builder.resizeValueToWidth(write.value, memWidth, false, write.location);
+                if (lo) {
+                    const auto shift = builder.addConstantLiteral(std::to_string(lo), write.location);
+                    data = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
+                                                          {data, shift}, memWidth, write.location);
+                }
+            } else {
+                if (!bit) warn("Indexed part-select base is dynamic; bounds check skipped");
+                const auto offset = packedWriteIndex(builder, lowering, slice, selection, laneWidth, index);
+                // Drop an indexed RAM write starting below physical bit
+                // zero. Unlike a vector update it must not clip onto bit zero.
+                const int32_t anchor = bit ? -1 : selection.anchor(down, span, laneWidth);
+                std::tie(data, mask) = packedWriteParts(builder, lowering, write.value, offset,
+                                                        memWidth, span, false, anchor, write.location);
             }
         }
 
@@ -20293,7 +20010,8 @@ private:
                                                       int64_t high,
                                                       bool isSigned,
                                                       wolvrix::lib::core::ValueType valueType,
-                                                      slang::SourceLocation location)
+                                                      slang::SourceLocation location,
+                                                      bool packedIndexClamp = false)
     {
         if (!base.valid() || low < 0 || high < low)
         {
@@ -20314,7 +20032,7 @@ private:
         }
 
         const wolvrix::lib::core::OperationId baseDefId = baseValue.definingOp();
-        if (baseDefId.valid())
+        if (baseDefId.valid() && !packedIndexClamp)
         {
             const wolvrix::lib::core::Operation baseDef = graph_.getOperation(baseDefId);
             if (baseDef.kind() == ::wolvrix::lib::dialect::grh::op::concat)
@@ -20381,6 +20099,8 @@ private:
         graph_.addOperand(op, base);
         graph_.setAttr(op, "sliceStart", low);
         graph_.setAttr(op, "sliceEnd", high);
+        if (packedIndexClamp)
+            graph_.setAttr(op, "sv.packedIndexClamp", true);
         wolvrix::lib::core::SymbolId sym = makeInternalValueSymbol();
         wolvrix::lib::core::ValueId result =
             graph_.createValue(sym, static_cast<int32_t>(width),
@@ -21884,6 +21604,12 @@ private:
             graph_.setAttr(op, "argsName", info.argsName);
             graph_.setAttr(op, "argsSigned", info.argsSigned);
             graph_.setAttr(op, "argsType", info.argsType);
+            // A one-bit packed formal has a pointer ABI, unlike a scalar.
+            for (size_t i = 0; i < info.argsPacked.size(); ++i) {
+                if (!info.argsPacked[i] || info.argsWidth[i] != 1) continue;
+                graph_.setAttr(op, "sv.dpiPacked", info.argsPacked);
+                break;
+            }
             graph_.setAttr(op, "hasReturn", info.hasReturn);
             if (info.hasReturn)
             {
@@ -22460,133 +22186,58 @@ private:
                 {
                     return false;
                 }
-                out.target = base.target;
-                int64_t low = base.low;
-                if (*indexConst > 0 &&
-                    low > std::numeric_limits<int64_t>::max() - *indexConst)
-                {
+                const slang::ast::Type* type = select->value().type;
+                const int64_t width = packedLaneWidth(type);
+                const auto lane = packedSelection(type, 1).lowBit(*indexConst);
+                if (lane < 0 || lane > (std::numeric_limits<int64_t>::max() - base.low) / width)
                     return false;
-                }
-                out.low = low + *indexConst;
-                out.width = 1;
+                out.target = base.target;
+                out.low = base.low + lane * width;
+                out.width = width;
                 out.location = select->sourceRange.start();
                 out.isSlice = true;
                 return out.target.valid();
             }
             if (const auto* range = expr.as_if<slang::ast::RangeSelectExpression>())
             {
-                NetArrayBinding netBinding;
-                if (resolveNetArrayBinding(range->value(), netBinding))
-                {
-                    ExprNodeId left = connectionLowerer_.lowerExpression(range->left());
-                    ExprNodeId right = connectionLowerer_.lowerExpression(range->right());
-                    auto leftConst = evalConstInt(plan_, lowering_, left);
-                    auto rightConst = evalConstInt(plan_, lowering_, right);
-                    if (!leftConst || !rightConst)
-                    {
-                        return false;
-                    }
-                    out.target = netBinding.target;
-                    out.location = range->sourceRange.start();
-                    out.isSlice = true;
-                    switch (range->getSelectionKind())
-                    {
-                    case slang::ast::RangeSelectionKind::Simple: {
-                        const int64_t lo = std::min(*leftConst, *rightConst);
-                        const int64_t hi = std::max(*leftConst, *rightConst);
-                        out.low = netBinding.low + lo;
-                        out.width = hi - lo + 1;
-                        break;
-                    }
-                    case slang::ast::RangeSelectionKind::IndexedUp:
-                    case slang::ast::RangeSelectionKind::IndexedDown: {
-                        if (*rightConst <= 0)
-                        {
-                            return false;
-                        }
-                        const int64_t width = *rightConst;
-                        if (range->getSelectionKind() ==
-                            slang::ast::RangeSelectionKind::IndexedDown)
-                        {
-                            out.low = netBinding.low + *leftConst - width + 1;
-                        }
-                        else
-                        {
-                            out.low = netBinding.low + *leftConst;
-                        }
-                        out.width = width;
-                        break;
-                    }
-                    default:
-                        return false;
-                    }
-                    return out.target.valid();
-                }
                 OutputBinding base;
-                if (!self(self, range->value(), portWidth, base))
-                {
+                NetArrayBinding netBinding;
+                if (resolveNetArrayBinding(range->value(), netBinding)) {
+                    base.target = netBinding.target;
+                    base.low = netBinding.low;
+                } else if (!self(self, range->value(), portWidth, base)) {
                     return false;
                 }
-                ExprNodeId left = connectionLowerer_.lowerExpression(range->left());
-                ExprNodeId right = connectionLowerer_.lowerExpression(range->right());
-                auto leftConst = evalConstInt(plan_, lowering_, left);
-                auto rightConst = evalConstInt(plan_, lowering_, right);
+                const auto left = connectionLowerer_.lowerExpression(range->left());
+                const auto right = connectionLowerer_.lowerExpression(range->right());
+                const auto first = evalConstInt(plan_, lowering_, left);
+                const auto second = evalConstInt(plan_, lowering_, right);
+                if (!first || !second) return false;
+                int64_t low = *first;
+                int64_t count = *second;
+                switch (range->getSelectionKind()) {
+                case slang::ast::RangeSelectionKind::Simple:
+                    low = std::min(*first, *second);
+                    count = std::max(*first, *second) - low + 1;
+                    break;
+                case slang::ast::RangeSelectionKind::IndexedDown:
+                    low -= count - 1;
+                    break;
+                case slang::ast::RangeSelectionKind::IndexedUp:
+                    break;
+                default: return false;
+                }
+                const slang::ast::Type* type = range->value().type;
+                const auto width = packedLaneWidth(type);
+                const auto lane = packedSelection(type, count).lowBit(low);
+                if (count <= 0 || count > std::numeric_limits<int32_t>::max() / width ||
+                    lane < 0 || lane > (std::numeric_limits<int64_t>::max() - base.low) / width)
+                    return false;
                 out.target = base.target;
                 out.location = range->sourceRange.start();
                 out.isSlice = true;
-                switch (range->getSelectionKind())
-                {
-                case slang::ast::RangeSelectionKind::Simple: {
-                    if (!leftConst || !rightConst)
-                    {
-                        return false;
-                    }
-                    const int64_t lo = std::min(*leftConst, *rightConst);
-                    const int64_t hi = std::max(*leftConst, *rightConst);
-                    int64_t low = base.low;
-                    if (lo > 0 &&
-                        low > std::numeric_limits<int64_t>::max() - lo)
-                    {
-                        return false;
-                    }
-                    out.low = low + lo;
-                    out.width = hi - lo + 1;
-                    break;
-                }
-                case slang::ast::RangeSelectionKind::IndexedUp:
-                case slang::ast::RangeSelectionKind::IndexedDown: {
-                    if (!leftConst || !rightConst)
-                    {
-                        return false;
-                    }
-                    if (*rightConst <= 0)
-                    {
-                        return false;
-                    }
-                    const int64_t width = *rightConst;
-                    int64_t low = base.low;
-                    int64_t indexLow = 0;
-                    if (range->getSelectionKind() ==
-                        slang::ast::RangeSelectionKind::IndexedDown)
-                    {
-                        indexLow = *leftConst - width + 1;
-                    }
-                    else
-                    {
-                        indexLow = *leftConst;
-                    }
-                    if (indexLow > 0 &&
-                        low > std::numeric_limits<int64_t>::max() - indexLow)
-                    {
-                        return false;
-                    }
-                    out.low = low + indexLow;
-                    out.width = width;
-                    break;
-                }
-                default:
-                    return false;
-                }
+                out.low = base.low + lane * width;
+                out.width = count * width;
                 return out.target.valid();
             }
             return false;
@@ -23782,6 +23433,19 @@ private:
             }
             if (overlap)
             {
+                // No resolution is needed for a local wire used solely as a
+                // sink for otherwise unconnected instance outputs.
+                const auto* symbol = plan_.body->find(plan_.symbolTable.text(target));
+                if (!hasWritebackBase && symbol && symbol->as_if<slang::ast::NetSymbol>() &&
+                    symbol->getSyntax() && graph_.getValue(targetValue).users().empty() &&
+                    std::ranges::none_of(plan_.ports, [&](const auto& p) { return p.symbol.index == targetIndex; }) &&
+                    std::ranges::all_of(writes, [&](const auto& w) {
+                        return !w.explicitSlice && w.low == 0 && w.width == targetWidth;
+                    }))
+                {
+                    const auto [read, written] = plan_.body->getCompilation().isReferenced(*symbol->getSyntax());
+                    if (written && !read) continue;
+                }
                 if (context_.diagnostics)
                 {
                     context_.diagnostics->error(
@@ -24226,286 +23890,14 @@ private:
         {
         }
 
-        ExprNodeId adjustPackedIndex(const slang::ast::Type* baseType,
-                                     ExprNodeId index,
-                                     slang::SourceLocation location)
-        {
-            if (!baseType || index == kInvalidPlanIndex)
-            {
-                return index;
-            }
-            const auto& canonical = baseType->getCanonicalType();
-            if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-            {
-                return index;
-            }
-            const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-            const int64_t offset =
-                std::min<int64_t>(packed.range.left, packed.range.right);
-            uint64_t elementWidthRaw = packed.elementType.getBitstreamWidth();
-            if (elementWidthRaw == 0)
-            {
-                elementWidthRaw = 1;
-            }
-            constexpr uint64_t maxWidth =
-                static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-            const int64_t elementWidth =
-                elementWidthRaw > maxWidth ? static_cast<int64_t>(maxWidth)
-                                           : static_cast<int64_t>(elementWidthRaw);
-            int32_t indexWidthHint = 0;
-            if (index < state_.lowering_.values.size())
-            {
-                indexWidthHint = state_.lowering_.values[index].widthHint;
-            }
-            if (indexWidthHint <= 0)
-            {
-                indexWidthHint = 32;
-            }
-            ExprNodeId adjustedId = index;
-            if (offset != 0)
-            {
-                ExprNode offsetNode;
-                offsetNode.kind = ExprNodeKind::Constant;
-                offsetNode.literal = std::to_string(offset);
-                offsetNode.location = location;
-                offsetNode.widthHint = indexWidthHint;
-                ExprNodeId offsetId = addSyntheticNode(std::move(offsetNode));
-                ExprNode subNode;
-                subNode.kind = ExprNodeKind::Operation;
-                subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
-                subNode.operands = {adjustedId, offsetId};
-                subNode.location = location;
-                subNode.widthHint = indexWidthHint;
-                adjustedId = addSyntheticNode(std::move(subNode));
-            }
-            if (elementWidth > 1)
-            {
-                int32_t elementWidthHint = 0;
-                for (int64_t temp = elementWidth; temp > 0; temp >>= 1)
-                {
-                    ++elementWidthHint;
-                }
-                if (elementWidthHint <= 0)
-                {
-                    elementWidthHint = 1;
-                }
-                const int32_t constWidthHint =
-                    elementWidthHint > indexWidthHint ? elementWidthHint : indexWidthHint;
-                int64_t mulWidthHint =
-                    static_cast<int64_t>(indexWidthHint) + elementWidthHint;
-                if (mulWidthHint > std::numeric_limits<int32_t>::max())
-                {
-                    mulWidthHint = std::numeric_limits<int32_t>::max();
-                }
-                ExprNode widthNode;
-                widthNode.kind = ExprNodeKind::Constant;
-                widthNode.literal = std::to_string(elementWidth);
-                widthNode.location = location;
-                widthNode.widthHint = constWidthHint;
-                ExprNodeId widthId = addSyntheticNode(std::move(widthNode));
-                const int32_t mulWidth = static_cast<int32_t>(mulWidthHint);
-                adjustedId = resizeValueToWidth(adjustedId, mulWidth, false,
-                                                location);
-                widthId = resizeValueToWidth(widthId, mulWidth, false,
-                                             location);
-                ExprNode mulNode;
-                mulNode.kind = ExprNodeKind::Operation;
-                mulNode.op = ::wolvrix::lib::dialect::grh::op::mul;
-                mulNode.operands = {adjustedId, widthId};
-                mulNode.location = location;
-                mulNode.widthHint = mulWidth;
-                adjustedId = addSyntheticNode(std::move(mulNode));
-            }
-            uint64_t bitstreamWidth = canonical.getBitstreamWidth();
-            if (bitstreamWidth > 1)
-            {
-                uint64_t temp = bitstreamWidth - 1;
-                int32_t clampWidth = 0;
-                while (temp > 0 && clampWidth < std::numeric_limits<int32_t>::max())
-                {
-                    ++clampWidth;
-                    temp >>= 1;
-                }
-                if (clampWidth > 0)
-                {
-                    ExprNode zeroNode;
-                    zeroNode.kind = ExprNodeKind::Constant;
-                    zeroNode.literal = "0";
-                    zeroNode.location = location;
-                    zeroNode.widthHint = clampWidth;
-                    ExprNodeId zeroId = addSyntheticNode(std::move(zeroNode));
-                    ExprNode sliceNode;
-                    sliceNode.kind = ExprNodeKind::Operation;
-                    sliceNode.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
-                    sliceNode.operands = {adjustedId, zeroId};
-                    sliceNode.location = location;
-                    sliceNode.widthHint = clampWidth;
-                    adjustedId = addSyntheticNode(std::move(sliceNode));
-                }
-            }
-            return adjustedId;
-        }
-
-        ExprNodeId adjustPackedElementLaneIndex(const slang::ast::Type* baseType,
-                                                ExprNodeId index,
-                                                slang::SourceLocation location)
-        {
-            if (!baseType || index == kInvalidPlanIndex)
-            {
-                return index;
-            }
-            const auto& canonical = baseType->getCanonicalType();
-            if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-            {
-                return index;
-            }
-            const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-            int32_t indexWidthHint = 0;
-            if (index < state_.lowering_.values.size())
-            {
-                indexWidthHint = state_.lowering_.values[index].widthHint;
-            }
-            if (indexWidthHint <= 0)
-            {
-                indexWidthHint = 32;
-            }
-            const int64_t low = std::min<int64_t>(packed.range.left, packed.range.right);
-            const int64_t high = std::max<int64_t>(packed.range.left, packed.range.right);
-            if (packed.range.left <= packed.range.right)
-            {
-                ExprNode constNode;
-                constNode.kind = ExprNodeKind::Constant;
-                constNode.literal = std::to_string(high);
-                constNode.location = location;
-                constNode.widthHint = indexWidthHint;
-                ExprNodeId highId = addSyntheticNode(std::move(constNode));
-                ExprNode subNode;
-                subNode.kind = ExprNodeKind::Operation;
-                subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
-                subNode.operands = {highId, index};
-                subNode.location = location;
-                subNode.widthHint = indexWidthHint;
-                return addSyntheticNode(std::move(subNode));
-            }
-            if (low == 0)
-            {
-                return index;
-            }
-            ExprNode constNode;
-            constNode.kind = ExprNodeKind::Constant;
-            constNode.literal = std::to_string(low);
-            constNode.location = location;
-            constNode.widthHint = indexWidthHint;
-            ExprNodeId lowId = addSyntheticNode(std::move(constNode));
-            ExprNode subNode;
-            subNode.kind = ExprNodeKind::Operation;
-            subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
-            subNode.operands = {index, lowId};
-            subNode.location = location;
-            subNode.widthHint = indexWidthHint;
-            return addSyntheticNode(std::move(subNode));
-        }
-
-        ExprNodeId scalePackedElementLaneIndex(ExprNodeId laneIndex,
-                                               int64_t elementWidth,
-                                               slang::SourceLocation location)
-        {
-            if (laneIndex == kInvalidPlanIndex || elementWidth <= 1)
-            {
-                return laneIndex;
-            }
-            int32_t indexWidthHint = 0;
-            if (laneIndex < state_.lowering_.values.size())
-            {
-                indexWidthHint = state_.lowering_.values[laneIndex].widthHint;
-            }
-            if (indexWidthHint <= 0)
-            {
-                indexWidthHint = 32;
-            }
-            int32_t elementWidthHint = 0;
-            for (int64_t temp = elementWidth; temp > 0; temp >>= 1)
-            {
-                ++elementWidthHint;
-            }
-            if (elementWidthHint <= 0)
-            {
-                elementWidthHint = 1;
-            }
-            const int32_t constWidthHint =
-                std::max(indexWidthHint, elementWidthHint);
-            int64_t mulWidthHint =
-                static_cast<int64_t>(indexWidthHint) + elementWidthHint;
-            if (mulWidthHint > std::numeric_limits<int32_t>::max())
-            {
-                mulWidthHint = std::numeric_limits<int32_t>::max();
-            }
-            ExprNode widthNode;
-            widthNode.kind = ExprNodeKind::Constant;
-            widthNode.literal = std::to_string(elementWidth);
-            widthNode.location = location;
-            widthNode.widthHint = constWidthHint;
-            ExprNodeId widthId = addSyntheticNode(std::move(widthNode));
-            ExprNode mulNode;
-            mulNode.kind = ExprNodeKind::Operation;
-            mulNode.op = ::wolvrix::lib::dialect::grh::op::mul;
-            mulNode.operands = {laneIndex, widthId};
-            mulNode.location = location;
-            mulNode.widthHint = static_cast<int32_t>(mulWidthHint);
-            return addSyntheticNode(std::move(mulNode));
-        }
-
-        std::optional<std::pair<int64_t, int64_t>>
-        getPackedArrayElementSlice(const slang::ast::Type* baseType) const
-        {
-            if (!baseType || !state_.plan_.body)
-            {
-                return std::nullopt;
-            }
-            const auto& canonical = baseType->getCanonicalType();
-            if (canonical.kind != slang::ast::SymbolKind::PackedArrayType)
-            {
-                return std::nullopt;
-            }
-            const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-            const uint64_t widthRaw =
-                computeFixedWidth(packed.elementType, *state_.plan_.body,
-                                  state_.context_.diagnostics);
-            if (widthRaw == 0)
-            {
-                return std::nullopt;
-            }
-            const uint64_t totalWidthRaw =
-                computeFixedWidth(canonical, *state_.plan_.body,
-                                  state_.context_.diagnostics);
-            if (totalWidthRaw <= widthRaw || widthRaw <= 1)
-            {
-                return std::nullopt;
-            }
-            const int64_t elementWidth =
-                widthRaw > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
-                    ? static_cast<int64_t>(std::numeric_limits<int32_t>::max())
-                    : static_cast<int64_t>(widthRaw);
-            if (elementWidth <= 0)
-            {
-                return std::nullopt;
-            }
-            const int64_t offset =
-                std::min<int64_t>(packed.range.left, packed.range.right);
-            return std::make_pair(offset, elementWidth);
-        }
-
-        std::optional<int32_t> getPackedArrayElementWidth(const slang::ast::Type* baseType) const
-        {
-            auto packedElement = getPackedArrayElementSlice(baseType);
-            if (!packedElement || packedElement->second <= 0)
-            {
-                return std::nullopt;
-            }
-            return packedElement->second >
-                       static_cast<int64_t>(std::numeric_limits<int32_t>::max())
-                       ? std::numeric_limits<int32_t>::max()
-                       : static_cast<int32_t>(packedElement->second);
+        ExprNodeId adjustPackedIndex(const slang::ast::Type* baseType, ExprNodeId index,
+                                     slang::SourceLocation location, bool signedIndex,
+                                     int64_t count = 1, bool laneOnly = false, bool down = false) {
+            return packedReadIndex(state_.plan_, state_.lowering_, baseType, index, location, signedIndex, count, laneOnly, down,
+                [&](ExprNode node) { return addSyntheticNode(std::move(node)); },
+                [&](ExprNodeId id, int32_t width, bool sign) {
+                    return resizeValueToWidth(id, width, sign, location);
+                });
         }
 
         // ================= stage-04 struct support (connection side) =================
@@ -25610,8 +25002,8 @@ private:
                 }
                 if (auto elementWidth = getPackedArrayElementWidth(select->value().type))
                 {
-                    index = adjustPackedElementLaneIndex(select->value().type, index,
-                                                         select->sourceRange.start());
+                    index = adjustPackedIndex(select->value().type, index, select->sourceRange.start(),
+                                              select->selector().type->isSigned(), 1, true);
                     node.kind = ExprNodeKind::Operation;
                     node.op = ::wolvrix::lib::dialect::grh::op::sliceArray;
                     node.operands = {value, index};
@@ -25619,8 +25011,8 @@ private:
                     node.sliceWidth = *elementWidth;
                     return addNode(expr, std::move(node));
                 }
-                index = adjustPackedIndex(select->value().type, index,
-                                          select->sourceRange.start());
+                index = adjustPackedIndex(select->value().type, index, select->sourceRange.start(),
+                                          select->selector().type->isSigned());
                 node.kind = ExprNodeKind::Operation;
                 node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
                 node.operands = {value, index};
@@ -25636,170 +25028,13 @@ private:
                 {
                     return kInvalidPlanIndex;
                 }
-                auto getWidthHint = [&](ExprNodeId id) -> int32_t {
-                    if (id == kInvalidPlanIndex ||
-                        id >= state_.lowering_.values.size())
-                    {
-                        return 0;
-                    }
-                    return state_.lowering_.values[id].widthHint;
-                };
-                int32_t indexWidth = getWidthHint(left);
-                if (indexWidth <= 0)
-                {
-                    indexWidth = getWidthHint(right);
-                }
-                if (indexWidth <= 0)
-                {
-                    indexWidth = 32;
-                }
-                auto addConst = [&](int64_t literal) -> ExprNodeId {
-                    ExprNode constNode;
-                    constNode.kind = ExprNodeKind::Constant;
-                    constNode.literal = std::to_string(literal);
-                    constNode.location = range->sourceRange.start();
-                    constNode.widthHint = indexWidth;
-                    return addSyntheticNode(std::move(constNode));
-                };
-                auto addSub = [&](ExprNodeId lhs, ExprNodeId rhs) -> ExprNodeId {
-                    ExprNode subNode;
-                    subNode.kind = ExprNodeKind::Operation;
-                    subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
-                    subNode.operands = {lhs, rhs};
-                    subNode.location = range->sourceRange.start();
-                    subNode.widthHint = indexWidth;
-                    return addSyntheticNode(std::move(subNode));
-                };
-                auto addAdd = [&](ExprNodeId lhs, ExprNodeId rhs) -> ExprNodeId {
-                    ExprNode addNodeValue;
-                    addNodeValue.kind = ExprNodeKind::Operation;
-                    addNodeValue.op = ::wolvrix::lib::dialect::grh::op::add;
-                    addNodeValue.operands = {lhs, rhs};
-                    addNodeValue.location = range->sourceRange.start();
-                    addNodeValue.widthHint = indexWidth;
-                    return addSyntheticNode(std::move(addNodeValue));
-                };
-                ExprNodeId indexExpr = kInvalidPlanIndex;
-                switch (range->getSelectionKind())
-                {
-                case slang::ast::RangeSelectionKind::Simple: {
-                    auto leftConst = evalConstInt(state_.plan_, state_.lowering_, left);
-                    auto rightConst = evalConstInt(state_.plan_, state_.lowering_, right);
-                    if (!leftConst || !rightConst)
-                    {
-                        reportUnsupported(expr, "Dynamic range select is unsupported");
-                        return kInvalidPlanIndex;
-                    }
-                    const int64_t low = std::min(*leftConst, *rightConst);
-                    indexExpr = addConst(low);
-                    break;
-                }
-                case slang::ast::RangeSelectionKind::IndexedUp:
-                    indexExpr = left;
-                    break;
-                case slang::ast::RangeSelectionKind::IndexedDown: {
-                    auto widthConst = evalConstInt(state_.plan_, state_.lowering_, right);
-                    if (widthConst)
-                    {
-                        if (*widthConst <= 0)
-                        {
-                            reportUnsupported(expr, "Indexed part-select width must be positive");
-                            return kInvalidPlanIndex;
-                        }
-                        if (*widthConst == 1)
-                        {
-                            indexExpr = left;
-                        }
-                        else
-                        {
-                            ExprNodeId offset = addConst(*widthConst - 1);
-                            indexExpr = addSub(left, offset);
-                        }
-                    }
-                    else
-                    {
-                        ExprNodeId one = addConst(1);
-                        ExprNodeId widthMinus = addSub(right, one);
-                        indexExpr = addSub(left, widthMinus);
-                    }
-                    break;
-                }
-                default:
-                    reportUnsupported(expr, "Unsupported range select kind");
-                    return kInvalidPlanIndex;
-                }
-                if (indexExpr == kInvalidPlanIndex)
-                {
-                    return kInvalidPlanIndex;
-                }
-                if (auto packedElement = getPackedArrayElementSlice(range->value().type))
-                {
-                    const auto& canonical = range->value().type->getCanonicalType();
-                    const auto& packed = canonical.as<slang::ast::PackedArrayType>();
-                    const bool ascending = packed.range.left <= packed.range.right;
-                    ExprNodeId elementStart = indexExpr;
-                    if (range->getSelectionKind() == slang::ast::RangeSelectionKind::Simple)
-                    {
-                        auto leftConst = evalConstInt(state_.plan_, state_.lowering_, left);
-                        auto rightConst = evalConstInt(state_.plan_, state_.lowering_, right);
-                        if (!leftConst || !rightConst)
-                        {
-                            reportUnsupported(expr, "Dynamic range select is unsupported");
-                            return kInvalidPlanIndex;
-                        }
-                        const int64_t low =
-                            std::min<int64_t>(packed.range.left, packed.range.right);
-                        const int64_t high =
-                            std::max<int64_t>(packed.range.left, packed.range.right);
-                        auto laneOf = [&](int64_t svIndex) -> int64_t {
-                            return ascending ? high - svIndex : svIndex - low;
-                        };
-                        const int64_t startLane =
-                            std::min(laneOf(*leftConst), laneOf(*rightConst));
-                        indexExpr = addConst(startLane * packedElement->second);
-                    }
-                    else
-                    {
-                        auto widthConst = evalConstInt(state_.plan_, state_.lowering_, right);
-                        if (widthConst && *widthConst > 1)
-                        {
-                            const bool needUpperEndpoint =
-                                (range->getSelectionKind() ==
-                                     slang::ast::RangeSelectionKind::IndexedUp &&
-                                 ascending) ||
-                                (range->getSelectionKind() ==
-                                     slang::ast::RangeSelectionKind::IndexedDown &&
-                                 !ascending);
-                            if (needUpperEndpoint)
-                            {
-                                ExprNodeId offset = addConst(*widthConst - 1);
-                                if (range->getSelectionKind() ==
-                                    slang::ast::RangeSelectionKind::IndexedUp)
-                                {
-                                    elementStart = addAdd(left, offset);
-                                }
-                                else
-                                {
-                                    elementStart = addSub(left, offset);
-                                }
-                            }
-                        }
-                        elementStart =
-                            adjustPackedElementLaneIndex(range->value().type,
-                                                         elementStart,
-                                                         range->sourceRange.start());
-                        indexExpr =
-                            scalePackedElementLaneIndex(elementStart,
-                                                        packedElement->second,
-                                                        range->sourceRange.start());
-                    }
-                }
-                else
-                {
-                    indexExpr =
-                        adjustPackedIndex(range->value().type, indexExpr,
-                                          range->sourceRange.start());
-                }
+                const slang::ast::Type* baseType = range->value().type;
+                const int64_t laneCount = range->type->getBitWidth() / packedLaneWidth(baseType);
+                const auto kind = range->getSelectionKind();
+                const bool simple = kind == slang::ast::RangeSelectionKind::Simple;
+                const auto indexExpr = adjustPackedIndex(baseType, simple ? right : left,
+                    range->sourceRange.start(), (simple ? range->right() : range->left()).type->isSigned(),
+                    simple ? 1 : laneCount, false, kind == slang::ast::RangeSelectionKind::IndexedDown);
                 if (indexExpr == kInvalidPlanIndex)
                 {
                     return kInvalidPlanIndex;
@@ -25807,6 +25042,8 @@ private:
                 node.kind = ExprNodeKind::Operation;
                 node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
                 node.operands = {value, indexExpr};
+                node.packedOffset = hasSignedOffset(*range);
+                node.packedAnchor = packedAnchor(*range);
                 return addNode(expr, std::move(node));
             }
 
@@ -26167,7 +25404,7 @@ private:
                 {
                     wolvrix::lib::core::ValueId result =
                         createStaticSliceValue(operands[0], start, end,
-                                               false, node.valueType, node.location);
+                                               false, node.valueType, node.location, node.packedIndexClamp);
                     if (result.valid())
                     {
                         valueByExpr_[id] = result;
@@ -26183,6 +25420,8 @@ private:
             graph_.addOperand(op, operands[0]);
             graph_.addOperand(op, operands[1]);
             graph_.setAttr(op, "sliceWidth", static_cast<int64_t>(width));
+            if (node.packedOffset) graph_.setAttr(op, "sv.packedOffset", true);
+            if (node.packedAnchor >= 0) graph_.setAttr(op, "sv.packedAnchor", int64_t(node.packedAnchor));
             wolvrix::lib::core::SymbolId sym =
                 makeInternalValueSymbol();
             wolvrix::lib::core::ValueId result =
@@ -26304,6 +25543,21 @@ private:
         }
         wolvrix::lib::core::OperationId op =
             createOp(node.op, wolvrix::lib::core::SymbolId::invalid(), node.location);
+        if (node.proceduralCondition)
+            graph_.setAttr(op, "sv.proceduralCondition", true);
+        if (node.wildcardCase != ExprNode::WildcardCase::None) {
+            using Wildcard = ExprNode::WildcardCase;
+            graph_.setAttr(op, "sv.caseWildcardX", node.wildcardCase == Wildcard::X ||
+                           node.wildcardCase == Wildcard::MaskedX);
+            if (node.wildcardCase == Wildcard::MaskedX || node.wildcardCase == Wildcard::MaskedZ)
+                graph_.setAttr(op, "sv.caseMasked", true);
+        }
+        if (node.packedWriteWidth)
+            graph_.setAttr(op, "sv.packedWrite", int64_t(node.packedWriteWidth));
+        if (node.packedOffset)
+            graph_.setAttr(op, "sv.packedOffset", true);
+        if (node.packedAnchor >= 0)
+            graph_.setAttr(op, "sv.packedAnchor", int64_t(node.packedAnchor));
         for (const auto& operand : operands)
         {
             graph_.addOperand(op, operand);

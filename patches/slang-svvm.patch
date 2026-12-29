@@ -1,0 +1,156 @@
+diff --git a/include/slang/ast/Expression.h b/include/slang/ast/Expression.h
+index 591a46e7c..1573a5991 100644
+--- a/include/slang/ast/Expression.h
++++ b/include/slang/ast/Expression.h
+@@ -376,7 +376,7 @@ protected:
+         Compilation& compilation, LookupResult& result, SourceRange sourceRange,
+         const syntax::InvocationExpressionSyntax* invocation,
+         const syntax::ArrayOrRandomizeMethodExpressionSyntax* withClause,
+-        const ASTContext& context);
++        const ASTContext& context, const Expression* virtualInterface = nullptr);
+ 
+     static Expression& bindSelectExpression(Compilation& compilation,
+                                             const syntax::ElementSelectExpressionSyntax& syntax,
+diff --git a/include/slang/ast/Lookup.h b/include/slang/ast/Lookup.h
+index 1c7ff4dd7..c8fb79082 100644
+--- a/include/slang/ast/Lookup.h
++++ b/include/slang/ast/Lookup.h
+@@ -168,6 +168,9 @@ struct SLANG_EXPORT LookupResult {
+     /// Note that there can still be errors even if a symbol is found.
+     const Symbol* found = nullptr;
+ 
++    /// The handle used to enter a virtual interface during dotted lookup.
++    const Symbol* virtualInterface = nullptr;
++
+     /// If the lookup found a system subroutine, a pointer to it is returned here
+     /// and the @a found field will be nullptr.
+     const SystemSubroutine* systemSubroutine = nullptr;
+diff --git a/include/slang/ast/expressions/MiscExpressions.h b/include/slang/ast/expressions/MiscExpressions.h
+index 327f7b3a8..d004005e8 100644
+--- a/include/slang/ast/expressions/MiscExpressions.h
++++ b/include/slang/ast/expressions/MiscExpressions.h
+@@ -24,6 +24,10 @@ public:
+     /// The symbol referred to by name.
+     const ValueSymbol& symbol;
+ 
++    /// For a virtual interface access, the handle selecting the actual instance.
++    /// 'symbol' belongs to the type's placeholder instance.
++    const Expression* virtualInterface = nullptr;
++
+     bool requireLValueImpl(const ASTContext& context, SourceLocation location,
+                            bitmask<AssignFlags> flags) const;
+ 
+@@ -134,6 +138,9 @@ public:
+     /// if this expression was created via hierarchical reference.
+     HierarchicalReference hierRef;
+ 
++    /// Receiver of a clocking block event selected through a virtual interface.
++    const Expression* virtualInterface = nullptr;
++
+     ArbitrarySymbolExpression(const Scope& scope, const Symbol& symbol, const Type& type,
+                               const HierarchicalReference* hierRef, SourceRange sourceRange);
+ 
+diff --git a/source/ast/Expression.cpp b/source/ast/Expression.cpp
+index c0cb4a2c7..8b13acea9 100644
+--- a/source/ast/Expression.cpp
++++ b/source/ast/Expression.cpp
+@@ -1064,7 +1064,8 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
+                                          SourceRange sourceRange,
+                                          const InvocationExpressionSyntax* invocation,
+                                          const ArrayOrRandomizeMethodExpressionSyntax* withClause,
+-                                         const ASTContext& context) {
++                                         const ASTContext& context,
++                                         const Expression* virtualInterface) {
+     const Symbol* symbol = result.found;
+     if (!symbol)
+         return badExpr(comp, nullptr);
+@@ -1114,13 +1115,18 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
+         }
+     }
+ 
++    if (!virtualInterface && result.virtualInterface)
++        virtualInterface = comp.emplace<NamedValueExpression>(
++            result.virtualInterface->as<ValueSymbol>(), sourceRange);
++
+     Expression* expr;
+     switch (symbol->kind) {
+         case SymbolKind::Subroutine: {
+             SLANG_ASSERT(result.selectors.empty());
+             SourceRange callRange = invocation ? invocation->sourceRange() : sourceRange;
+-            expr = &CallExpression::fromLookup(comp, &symbol->as<SubroutineSymbol>(), nullptr,
+-                                               invocation, withClause, callRange, context);
++            expr = &CallExpression::fromLookup(comp, &symbol->as<SubroutineSymbol>(),
++                                               virtualInterface, invocation, withClause, callRange,
++                                               context);
+             invocation = nullptr;
+             withClause = nullptr;
+             break;
+@@ -1166,6 +1172,11 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
+         }
+     }
+ 
++    if (virtualInterface && ValueExpressionBase::isKind(expr->kind))
++        expr->as<ValueExpressionBase>().virtualInterface = virtualInterface;
++    else if (virtualInterface && expr->kind == ExpressionKind::ArbitrarySymbol)
++        expr->as<ArbitrarySymbolExpression>().virtualInterface = virtualInterface;
++
+     // Drill down into member accesses.
+     for (size_t i = 0; i < result.selectors.size(); i++) {
+         auto& selector = result.selectors[i];
+@@ -1184,7 +1195,7 @@ Expression& Expression::bindLookupResult(Compilation& comp, LookupResult& result
+                     return badExpr(comp, expr);
+ 
+                 return bindLookupResult(comp, nextResult, sourceRange, invocation, withClause,
+-                                        context);
++                                        context, expr);
+             }
+ 
+             if (i == result.selectors.size() - 1) {
+diff --git a/source/ast/Lookup.cpp b/source/ast/Lookup.cpp
+index 07697aab5..ef61cfa0b 100644
+--- a/source/ast/Lookup.cpp
++++ b/source/ast/Lookup.cpp
+@@ -70,6 +70,7 @@ bool LookupResult::hasError() const {
+ 
+ void LookupResult::clear() {
+     found = nullptr;
++    virtualInterface = nullptr;
+     systemSubroutine = nullptr;
+     upwardCount = 0;
+     flags = LookupResultFlags::None;
+@@ -323,6 +324,7 @@ bool lookupDownward(std::span<const NamePlusLoc> nameParts, NameComponents name,
+                     auto& type = symbol->as<ValueSymbol>().getType();
+                     if (type.isVirtualInterface()) {
+                         isVirtualIface = true;
++                        result.virtualInterface = symbol;
+                         context.getCompilation().noteReference(*symbol);
+                         symbol = getVirtualInterfaceTarget(type, context, name.range);
+                         return false;
+diff --git a/source/ast/types/Type.cpp b/source/ast/types/Type.cpp
+index beb5c0ca4..c598ae7ed 100644
+--- a/source/ast/types/Type.cpp
++++ b/source/ast/types/Type.cpp
+@@ -944,8 +944,8 @@ std::string Type::toString() const {
+ }
+ 
+ size_t Type::hash() const {
+-    size_t h = size_t(kind);
+     auto& ct = getCanonicalType();
++    size_t h = size_t(ct.kind);
+     if (ct.isScalar()) {
+         auto sk = ct.as<ScalarType>().scalarKind;
+         if (sk == ScalarType::Reg)
+@@ -986,8 +986,11 @@ size_t Type::hash() const {
+     }
+     else if (ct.kind == SymbolKind::VirtualInterfaceType) {
+         auto& vi = ct.as<VirtualInterfaceType>();
+-        hash_combine(h, &vi.iface);
+-        hash_combine(h, vi.modport);
++        // Each occurrence can have a distinct placeholder instance. isMatching()
++        // compares definitions and modport names, then checks parameter values.
++        hash_combine(h, &vi.iface.getDefinition());
++        if (vi.modport)
++            hash_combine(h, vi.modport->name);
+     }
+     else {
+         h = (size_t)slang::hash<const Type*>()(&ct);

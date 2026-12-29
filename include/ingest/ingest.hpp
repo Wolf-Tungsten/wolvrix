@@ -114,8 +114,10 @@ struct ExternalBinding {
     std::vector<PortBinding> ports;
 };
 
-enum class FirrtlInvalidPolicy { Unknown, Zero, Firtool };
-enum class FirrtlInitPolicy { Unknown, Zero };
+// FirtoolSv uses the emitted SystemVerilog memory port semantics, including
+// disabled reads returning X. Firtool keeps the existing held-address model.
+enum class FirrtlInvalidPolicy { Unknown, Zero, Firtool, FirtoolSv };
+enum class FirrtlInitPolicy { Unknown, Zero, Random };
 
 struct FirrtlOptions {
     std::optional<std::string> expectedVersion;

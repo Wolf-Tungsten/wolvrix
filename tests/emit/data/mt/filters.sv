@@ -5,8 +5,8 @@ module top(input logic clk, input logic [31:0] data,
     logic [31:0] tag_q;
     logic [127:0] upper_q;
     wire [31:0] word_sum = data + 32'h7fffffff;
-    logic [127:0] packet;
-    wire [127:0] total = packet + {96'd0, data};
+    logic [129:0] packet;
+    wire [129:0] total = packet + {98'd0, data};
     wire [31:0] flags = data + fields[31:0];
     logic [31:0] bank [0:15];
     always @(posedge clk) begin
@@ -21,13 +21,13 @@ module top(input logic clk, input logic [31:0] data,
         from_c <= word_sum[19:12];
         from_d <= word_sum[26:19];
         fields <= {data & 32'hff000000, data};
-        packet <= {data & 32'hf0000000, 32'd0, 32'd0, data};
+        packet <= {data & 32'hf0000000, 66'd0, data};
         slice_lo <= fields[31:0];
         slice_hi <= fields[63:32];
         limb_lo <= packet[31:0];
-        limb_hi <= packet[127:96];
+        limb_hi <= packet[129:98];
         sum_lo <= total[31:0];
-        sum_hi <= total[127:96];
+        sum_hi <= total[129:98];
         bitmap <= (flags & 32'h10002000) | {24'b0, flags[7:0]};
         if (data[0]) bank[0] <= data;
         if (data[1]) bank[1] <= ~data;

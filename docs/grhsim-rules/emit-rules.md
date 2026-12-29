@@ -604,7 +604,7 @@ resumed.eval();
   | 旧模式的传统／精确续轮 | 传统状态变化置 `changed=true`。精确模式后向目标的槽号 ≤ 发布槽号，每个后向位仅在从 0 变 1 时请求额外轮，执行 `changed \|= (mask & backward & ~previous) != 0`。状态变化时，NBA 写、Event 读该状态或存在可观察事件脉冲均强制续轮。边界值变化请求 Event 重采样须同时满足脉冲不可观察、值有 Compute 生产者且供 Event 读取、定义在 Event 锥外。 |
 
 - **固定叶表行**　一个箱内写 `a[0]` 和 `a[1]` 时分别调用各自的 `activateState` 或 `activateBackwardState` 区间。过滤行不合并为按声明延后的变化标志。表中仅保存目标并集，保留自身位和续轮区间按写口计算。
-- **位域通知**　`publishFiltered` 使用覆盖旧值前计算的 `grh_diff = next ^ old`。例如读者仅取 `v[7:4]`，从 `0x21` 变到 `0x22` 时差值为 3，该读者不置位。同一活动字中单源位到单读者位的相同位移合用一个移位与掩码。宽值在原生无符号宽整数上按需检查相交的 64 位分段。脏块和事件重采样仍看完整判变，分段累加、当前字节旁路、独立发布面与后向检查使用筛选后的目标。
+- **位域通知**　`publishFiltered` 使用覆盖旧值前计算的 `grh_diff = next ^ old`。例如读者仅取 `v[7:4]`，从 `0x21` 变到 `0x22` 时差值为 3，该读者不置位。同一活动字中单源位到单读者位的相同位移合用一个移位与掩码。宽值在原生无符号宽整数上按需检查相交的 64 位分段。宽边界值的差值用 `auto` 而非 `const auto`，避免 Clang 19.1.7 在初始化 130 位差值时崩溃。脏块和事件重采样仍看完整判变，分段累加、当前字节旁路、独立发布面与后向检查使用筛选后的目标。
 - **参数** 值或状态的通知目标超过 8 个活动字时采用共享表（P-14），表的分片和索引见 P-24。`-round-continuation`／`--round-continuation`／`--event-staged-round-continuation`／`GRHSIM_EVENT_ROUND_CONTINUATION` 选 `legacy`（直接 Shape pass 默认）或 `precise`，GRHSIM Python 驱动缺省不传、Make 空。局部活动字开关见 E-08，动态计数开启时关闭局部字（E-09）。活动输出发布见 E-22。
 - **例子** 槽 4 写 `q:UInt<8>`，读者为槽 3、4，写者为槽 4、8：改值时置 `0x118`，自身位因读者身份保留。解码序号从 2 到 7 时，清第 1 行、置第 6 行，仅这两行发布。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`、`Lowering::reactivate`、`Lowering::systemTask`、`Lowering::dpi`、`activation`、`decoderLookup`、`lowerDecoder`、`publishOutputs`；`lib/transform/grhsim-emit/shape-internal.hpp` · `appendPublications`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::accumulate`、`ActivityPlan::markActive`、`ActivityPlan::markComputeActive`、`ActivityPlan::markDecoderActive`、`publishBytes`、`ActivityPlan::valueChanged`、`ActivityPlan::valueTableChanged`、`ActivityPlan::stateChanged`、`ActivityPlan::valueMasks`、`addActivity`。
@@ -747,6 +747,7 @@ resumed.eval();
   | 适用条件 | 结果 |
   | --- | --- |
   | 普通对象规则 | 依赖源及清单头，归档依赖对象和 Makefile。 |
+  | 默认目标收到无限并发的 `-j` | 仅在没有上级 jobserver 时，递归调用 Make 以 `nproc` 为模型编译并发上限（不可用时取 4）。不改串行、显式 `-jN` 或 jobserver 模式，也不改变仿真线程数。 |
   | `GRHSIM_MODEL_PCH` 精确为 `1` | 函数组 TU 对象和 API 对象依赖内部头的 PCH，以 `-include-pch` 编译。发布入口生成的分片调试对象使用独立的调试头 PCH，与调试对象同用 `-O1 -g0`。两套 PCH 各自依赖对应头、清单头和 Makefile。 |
   | 香山包装启用 PCH | `GRHSIM_XIANGSHAN_BENCH_PCH_OVERLAY` 非空时附加对应 Makefile，空时 `build_grhsim_xiangshan_bench_emu` 检查生成 Makefile 是否包含 `GRHSIM_MODEL_PCH`。 |
   | 独立 `run` 入口 | `--generate-only` 关闭时才调用编译目标，传入编译器、编译标志和并行度。 |

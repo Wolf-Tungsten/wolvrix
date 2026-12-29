@@ -1910,7 +1910,40 @@ ValueId cheaperOperand(const Graph& graph, OperationId operation, const Aliases&
     if (const auto alias = useIdentity(a, b, true)) return alias;
     return useIdentity(b, a, false);
 }
+bool redirectIdentities(Graph& graph, const Levels& levels, const std::vector<uint8_t>& protectedValue,
+                        std::size_t threads, bool keepDeclared)
+{
+    Aliases aliases(idCapacity(graph.values()));
+    std::size_t begin = 0;
+    for (const auto end : levels.ends) {
+        parallelFor(end - begin, end - begin < 1024 ? 1 : threads, [&](std::size_t i) {
+            const auto operation = levels.operations[begin + i];
+            const auto kind = graph.opKind(operation);
+            if (kind == fixedPoint || operationEffect(graph, operation) != OpEffect::Pure ||
+                graph.opResults(operation).size() != 1 || (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation)))) return;
+            const auto result = graph.opResults(operation).front();
+            if (protectedValue[result.index]) return;
+            const auto alias = cheaperOperand(graph, operation, aliases);
+            if (alias && graph.sameValueType(alias, result)) aliases[result.index] = alias;
+        });
+        begin = end;
+    }
+    return commitAliases(graph, aliases, keepDeclared);
+}
+
 } // namespace
+
+bool simplifyCombinationalLeaf(Graph& graph)
+{
+    if (graph.semanticTree() || !graph.metadata("firrtl.version") ||
+        !std::ranges::all_of(graph.operations(), [&](OperationId operation) {
+            return graph.opKind(operation) != op::instance && operationEffect(graph, operation) == OpEffect::Pure;
+        })) return false;
+    bool changed = redirectIdentities(graph, topologicalLevels(graph, 1), protectedValues(graph, 1, false), 1, false);
+    changed |= eliminateGraph(graph, 1, true, false);
+    changed |= shareGraph(graph, 1, false);
+    return changed;
+}
 
 void refreshReadAccesses(Graph& graph) {
     annotateReadAccesses(graph, 1, 0);
@@ -2579,22 +2612,7 @@ bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
     }
     if (assembled || extended) protectedValue = protectedValues(graph, threads, keepDeclared);
     if (narrowed || assembled || extended) levels = topologicalLevels(graph, threads);
-    Aliases aliases(idCapacity(graph.values()));
-    std::size_t begin = 0;
-    for (const auto end : levels.ends) {
-        parallelFor(end - begin, end - begin < 1024 ? 1 : threads, [&](std::size_t i) {
-            const auto operation = levels.operations[begin + i];
-            const auto kind = graph.opKind(operation);
-            if (kind == fixedPoint || operationEffect(graph, operation) != OpEffect::Pure ||
-                graph.opResults(operation).size() != 1 || (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation)))) return;
-            const auto result = graph.opResults(operation).front();
-            if (protectedValue[result.index]) return;
-            const auto alias = cheaperOperand(graph, operation, aliases);
-            if (alias && graph.sameValueType(alias, result)) aliases[result.index] = alias;
-        });
-        begin = end;
-    }
-    const bool aliased = commitAliases(graph, aliases, keepDeclared);
+    const bool aliased = redirectIdentities(graph, levels, protectedValue, threads, keepDeclared);
     const bool named = keepDeclared && removeNamedCopies(graph, protectedValue, threads);
     const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue);
     const bool reads = annotateReadAccesses(graph, threads, muxes);

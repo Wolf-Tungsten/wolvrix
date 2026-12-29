@@ -898,6 +898,7 @@ public:
 
 private:
     friend class Graph;
+    void compactImpl(bool sortPorts);
     struct ShapePool {
         std::vector<int64_t> dims;
         std::vector<Range> ranges{{0, 0}};
@@ -1387,6 +1388,7 @@ public:
     // This is the public compaction boundary used by ingest/flatten; it keeps
     // the historical freeze name and ID/JSON ordering contract.
     void compact();
+    void compactForRewrite();
     // Prepare a safe source in a prefix worker. A one-shot, nonserialized
     // receipt lets flatten report the same source-freeze work at its boundary.
     void compactForFlatten();
@@ -1685,6 +1687,7 @@ public:
 private:
     friend class Design;
     friend class Value;
+    void compactImpl(bool sortPorts);
     bool eraseOpUncheckedImpl(OperationId op, std::vector<OperationId>* pending);
 
     GraphStore& mutableStore(bool affectsLocalCycles = true);

@@ -629,7 +629,7 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         if (notifyOutput) updates += activity_.dirtyOutputValue(id, false, scalar ? "change_mask" : "");
         if (scalar) return maskedStore(updates, activity_.valueFilters.contains(boundary->second));
         return "{\nconst auto& next = " + wideRef + ";\nif (" + difference() + ") {\n" +
-               (activity_.valueFilters.contains(boundary->second) ? "const auto grh_diff = next ^ " + destination + ";\n" : "") +
+               (activity_.valueFilters.contains(boundary->second) ? "auto grh_diff = next ^ " + destination + ";\n" : "") +
                (countChange ? std::string("grh_count_changed = true;\n") : std::string{}) +
                store() + updates + "}\n}\n";
     }

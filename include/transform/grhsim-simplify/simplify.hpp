@@ -77,6 +77,7 @@ bool eliminateDeadCode(core::Graph& graph, std::size_t threads, bool requireDead
 bool reclaimStateOperands(core::Graph& graph, std::vector<core::ValueId> pending, bool keepDeclared = true);
 bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOperation, bool keepDeclared = true);
 bool shareGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
+bool simplifyCombinationalLeaf(core::Graph& graph);
 bool cheapenGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
 enum class WordMatchSharing : uint8_t {
     Global,

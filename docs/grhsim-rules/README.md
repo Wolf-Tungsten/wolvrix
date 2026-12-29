@@ -99,6 +99,7 @@
 | 参数 | 默认或入口 | 作用与规则 | 接收 pass |
 | --- | --- | --- | --- |
 | `-all-graphs` | 关闭 | 展平前投影全部模块，S-01 | `grhsim-simplify-two-state-map` |
+| `-simplify-leaves` | 关闭 | 仅配合 `-all-graphs` 在二态投影后先化简无环 FIRRTL 纯组合叶模块，S-01 | `grhsim-simplify-two-state-map` |
 | `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-reconstruct-*`、`grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `--generation-option`、`--event-staged-generation-option`、`GRHSIM_GENERATION_OPTIONS` | 内部驱动可重复传入 `名称=值` | 分阶段转发原生参数，其余转换为公共生成参数；发布入口不提供此选项 | — |
 | `-gen-ingest-transaction-dir` | 默认系统临时目录 | 混合前端事务临时文件的父目录 | — |
@@ -120,6 +121,7 @@
 | `-pack-narrow` | 关 | 合并同使能窄寄存器 | `grhsim-simplify-state` |
 | `-sim-threads`、`-threads-dpi` | 1、`none` | `grhsim` 通过 --threads 和 --threads-dpi 配置仿真线程，线程数 1～256，DPI 策略 `none` 或 `all`。多线程仅支持事件两层模式和 gsim-byte 派发。1T 直接执行批次。多线程按宏任务依赖生成初始日程，运行时分模式采样并在轮间重排，见 P-30、P-34、E-05 | `grhsim-partition-cones`、`grhsim-partition-merge` |
 | `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
+| `-compact-sparse` | 关闭 | 在化简后压缩稀疏 ID，保持端口次序，S-14～S-17 | `grhsim-simplify-cheapen` |
 | `-balance-mux` | 0 | 首轮尝试平衡多路选择树 | `grhsim-simplify-canonical` |
 | `-mode` | `off` | 字级匹配预设：`off`、`region`、`safe`、`legacy` | `grhsim-simplify-wordmatch` |
 | `-sharing` | `region` | 子表达式共享范围：`global`、`region`、`private` | `grhsim-simplify-wordmatch` |
@@ -209,7 +211,7 @@
 | `-gen-hide-underscore` | 关 | 发布脚本在 `default` 波形等级设置，跳过路径中有下划线开头字段的内部重建信号，E-01 | — |
 | `-gen-coverage`、`-gen-coverage-modules`、`-gen-fsms`、`-gen-history`、`-gen-nets` | 关 | 重建时选择覆盖类型、模块、寄存器状态域、内部波形路径，E-01 | — |
 | `-gen-snapshot` | 生成时默认关，设为 `1` 启用 | 生成模型状态的保存和恢复接口，E-01 | — |
-| `GRHSIM_MODEL_PCH`、`CXX`、`CXXFLAGS`、`CPPFLAGS`、`AR` | 见发射表 | 生成模型的构建入口，E-25 | — |
+| `GRHSIM_MODEL_PCH`、`CXX`、`CXXFLAGS`、`CPPFLAGS`、`AR`、`MAKE`、`MAKEFLAGS` | 见发射表 | 生成模型的构建入口，E-25 | — |
 
 ## 待迁移规则
 

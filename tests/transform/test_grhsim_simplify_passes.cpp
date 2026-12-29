@@ -83,6 +83,10 @@ void checkSimplifyOptions()
     require(parse("grhsim-simplify-wordmatch", {"-mode=safe", "-sharing=private"}) != nullptr,
             "valid wordmatch options rejected");
     require(!parse("grhsim-simplify-wordmatch", {"-mode=invalid"}), "accepted unknown wordmatch mode");
+    require(!parse("grhsim-simplify-two-state-map", {"-simplify-leaves"}), "accepted flat leaf processing");
+    require(!parse("grhsim-simplify-two-state-map", {"-all-graphs", "-simplify-leaves", "-logic-domain=4state"}),
+            "accepted four-state leaf processing");
+    require(!parse("grhsim-simplify-cheapen", {"-compact-sparse", "-compact-sparse"}), "accepted duplicate compaction");
 }
 
 void checkArithmeticPrefixes()
@@ -172,6 +176,51 @@ void checkArithmeticPrefixes()
     manager.addPass(transform::makePass("grh.verify", {}, error));
     PassDiagnostics diagnostics;
     require(manager.run(design, diagnostics).success, "Dialect verification failed after narrowing");
+}
+
+void checkHierarchicalSimplification()
+{
+    Design design;
+    auto& graph = design.createGraph("dut");
+    design.markAsTop("dut");
+    graph.setMetadata("firrtl.version", std::string("4.0.0"));
+    auto source = value(graph, "z");
+    graph.bindInputPort("z", source);
+    graph.bindInputPort("a", value(graph, "a"));
+    for (const auto name : {"first", "second", "third", "out"}) {
+        const auto result = value(graph, name);
+        const auto copy = graph.createTemporaryOperation(grh::op::assign);
+        graph.addOperand(copy, source);
+        graph.addResult(copy, result);
+        source = result;
+    }
+    graph.bindOutputPort("out", source);
+    auto flat = design.clone();
+    for (const auto mode : {"unproven", "annotated", "protected"}) {
+        auto skipped = design.clone();
+        auto& module = *skipped.findGraph("dut");
+        const std::string_view policy(mode);
+        if (policy == "annotated") module.getOrCreateSemanticTree("source", "dut", "dut");
+        if (policy != "unproven") module.markLocalCyclesChecked();
+        run(skipped, "grhsim-simplify-two-state-map", {"-all-graphs", "-simplify-leaves"}, 1, policy == "protected");
+        require(module.operations().size() == 4, "Leaf processing bypassed a safety guard");
+    }
+    graph.markLocalCyclesChecked();
+    run(design, "grhsim-simplify-two-state-map", {"-all-graphs", "-simplify-leaves"}, 1, false);
+    require(graph.operations().size() == 1 && graph.opOperands(graph.operations().front()).front() == graph.findValue("z"),
+            "Leaf aliases were not forwarded to the input port");
+    auto& top = *flat.findGraph("dut");
+    run(flat, "grhsim-simplify-two-state-map");
+    run(flat, "grhsim-simplify-import");
+    run(flat, "grhsim-simplify-normalize");
+    run(flat, "grhsim-simplify-cheapen", {"-compact-sparse"}, 1, false);
+    require(top.operations().size() == 1 && top.operations().front().index == 1 &&
+            top.inputPorts().front().name == "z" && top.inputPorts().back().name == "a" &&
+            top.outputPorts().front().value == top.findValue("out") &&
+            top.valueDef(top.findValue("out")) == top.operations().front(), "Compaction changed the port ABI or driver");
+    run(flat, "grhsim-simplify-verify");
+    top.freeze();
+    require(top.inputPorts().front().name == "a", "Rewrite compaction disabled canonical freeze");
 }
 
 void checkElimination()
@@ -2588,6 +2637,7 @@ int main()
         checkPackedLogic();
         checkPackedAliases();
         checkArithmeticPrefixes();
+        checkHierarchicalSimplification();
         checkElimination();
         checkPackedRegisters();
         checkBooleanMux();

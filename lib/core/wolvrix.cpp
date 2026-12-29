@@ -1463,6 +1463,11 @@ namespace wolvrix::lib::core
 
     void GraphStore::compact()
     {
+        compactImpl(true);
+    }
+
+    void GraphStore::compactImpl(bool sortPorts)
+    {
         std::vector<uint32_t> valueRemap(values_.size() + 1, 0);
         std::vector<uint32_t> opRemap(operations_.size() + 1, 0);
         std::size_t valueCount = 0, opCount = 0;
@@ -1560,10 +1565,12 @@ namespace wolvrix::lib::core
         for (const Port& port : outputPorts_) next.outputPorts_.push_back({port.name, remapValue(port.value)});
         for (const InoutPort& port : inoutPorts_)
             next.inoutPorts_.push_back({port.name, remapValue(port.in), remapValue(port.out), remapValue(port.oe)});
-        const auto portLess = [](const auto& lhs, const auto& rhs) { return lhs.name < rhs.name; };
-        std::sort(next.inputPorts_.begin(), next.inputPorts_.end(), portLess);
-        std::sort(next.outputPorts_.begin(), next.outputPorts_.end(), portLess);
-        std::sort(next.inoutPorts_.begin(), next.inoutPorts_.end(), portLess);
+        if (sortPorts) {
+            const auto portLess = [](const auto& lhs, const auto& rhs) { return lhs.name < rhs.name; };
+            std::sort(next.inputPorts_.begin(), next.inputPorts_.end(), portLess);
+            std::sort(next.outputPorts_.begin(), next.outputPorts_.end(), portLess);
+            std::sort(next.inoutPorts_.begin(), next.inoutPorts_.end(), portLess);
+        }
         next.topology_->operands.shrink_to_fit();
         next.topology_->results.shrink_to_fit();
         next.topology_->operandUseIndices.shrink_to_fit();
@@ -5548,6 +5555,16 @@ namespace wolvrix::lib::core
 
     void Graph::compact()
     {
+        compactImpl(true);
+    }
+
+    void Graph::compactForRewrite()
+    {
+        compactImpl(false);
+    }
+
+    void Graph::compactImpl(bool sortPorts)
+    {
         preparedFlattenFreeze_.reset();
         if (compacted_) return;
         owner_->touch();
@@ -5589,7 +5606,7 @@ namespace wolvrix::lib::core
             semanticBindingOps_.clear();
             semanticBindingNodes_.clear();
         }
-        store_->compact();
+        store_->compactImpl(sortPorts);
         if (semanticTree_) {
             semanticTree_->clearMembers();
             for (const auto value : values())
@@ -5600,7 +5617,7 @@ namespace wolvrix::lib::core
                     semanticTree_->addOperation(id, {op.index, op.generation});
         }
         ++srcLocEpoch_;
-        compacted_ = true;
+        compacted_ = sortPorts;
 
     }
 

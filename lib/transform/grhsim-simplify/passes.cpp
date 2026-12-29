@@ -290,7 +290,9 @@ struct Options {
     std::string variant;
     std::size_t threads = 1;
     bool requireDeadOperation = false;
+    bool compactSparse = false;
     bool allGraphs = false;
+    bool simplifyLeaves = false;
     StateOptions state;
     CanonicalOptions canonical;
     WordMatchOptions wordMatch;
@@ -384,12 +386,15 @@ public:
                 if (options_.step == Step::Projection) {
                     if (imported(*graph))
                         throw std::invalid_argument("Two-state mapping requires a graph before stage-one import");
+                    const bool simplifyLeaf = options_.simplifyLeaves && !keepDeclared && graph->localCyclesChecked();
                     result.changed |= options_.fourState ?
                         mapFourState(*graph, options_.variant,
                                      options_.randomizeInitialX ? PowerUp::ResidualX :
                                      options_.randomizeUninitialized ? PowerUp::Uninitialized : PowerUp::Default,
                                      options_.packedLogic, options_.threads) :
                         projectTwoState(*graph, options_.threads);
+                    if (simplifyLeaf)
+                        result.changed |= simplifyCombinationalLeaf(*graph);
                     continue;
                 }
                 if (options_.step == Step::Import) {
@@ -408,9 +413,14 @@ public:
                     case Step::Share:
                         result.changed |= shareGraph(*graph, options_.threads, keepDeclared);
                         break;
-                    case Step::Cheapen:
-                        result.changed |= cheapenGraph(*graph, options_.threads, keepDeclared);
+                    case Step::Cheapen: {
+                        const bool changed = cheapenGraph(*graph, options_.threads, keepDeclared);
+                        const auto live = graph->operations();
+                        if (changed && options_.compactSparse && !live.empty() && live.back().index > 2 * live.size())
+                            graph->compactForRewrite();
+                        result.changed |= changed;
                         break;
+                    }
                     case Step::Canonical:
                         result.changed |= canonicalizeGraph(*graph, options_.threads, keepDeclared, options_.canonical);
                         break;
@@ -573,6 +583,14 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             options.allGraphs = true;
             continue;
         }
+        if (argument == "-simplify-leaves" && options.step == Step::Projection && seen.insert(key).second) {
+            options.simplifyLeaves = true;
+            continue;
+        }
+        if (argument == "-compact-sparse" && options.step == Step::Cheapen && seen.insert(key).second) {
+            options.compactSparse = true;
+            continue;
+        }
         if (argument == "-require-dead-operation" && options.step == Step::Eliminate && seen.insert(key).second) {
             options.requireDeadOperation = true;
             continue;
@@ -723,6 +741,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
     }
     if (options.allGraphs && !options.top.empty()) {
         error = "Cannot combine -all-graphs with -top";
+        return nullptr;
+    }
+    if (options.simplifyLeaves && (!options.allGraphs || options.fourState)) {
+        error = "-simplify-leaves requires -all-graphs and two-state projection";
         return nullptr;
     }
     if (options.packedLogic && (!options.fourState || !options.variant.empty())) {
